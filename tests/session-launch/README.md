@@ -10,7 +10,11 @@
 
 `supervise` 从同一发布执行核心并传入 `WDECK_MANAGED=1`、`WDECK_SESSION_ID`、`WDECK_FPS_EXCLUSIVE=1`、`WDECK_PERF_JOURNAL` 和 `WDECK_HEARTBEAT`。有 `platform/armada/controller.sh` 时调用其 `wdeck_prepare` 和 `wdeck_restore`，包括部分准备失败后的清理。独立 `flock` 父进程持有监督锁，子进程继承不到该文件描述符。
 
-核心将 `PID COUNTER` 以一行文字原子写进 `$XDG_RUNTIME_DIR/wdeck/heartbeat`。第一次有效记录表示 READY，随后每八秒增加计数。只接受本次核心的 PID，重复或倒退计数不延长租约。45 秒未收到首次有效记录或运行中 60 秒无新记录时，监督方结束自己创建的核心并执行清理。正常运行无总时限。核心结束后优先尝试同一合成器环境下的性能恢复，再释放本次设备保护。单次启动票据已经消耗，下一次正常登录使用原厂入口。
+核心将 `PID COUNTER` 以一行文字原子写进 `$XDG_RUNTIME_DIR/wdeck/heartbeat`。第一次有效记录表示 READY，随后约每六秒增加计数。只接受本次核心的 PID，重复或倒退计数不延长租约。45 秒未收到首次有效记录或运行中 60 秒无新记录时，监督方结束自己创建的核心并执行清理。正常运行无总时限。核心结束后优先尝试同一合成器环境下的性能恢复，再释放本次设备保护。单次启动票据已经消耗，下一次正常登录使用原厂入口。
+
+独立 KDE 通过 `enter --desktop` 发出注销确认，再由 `wdeck-desktop-entry` 临时用户服务复检原座席和手柄并预约。`--check-desktop` 只读检查。以 `plasma-kwin_wayland.service` 实际进程的身份、登录 ID 和环境识别独立桌面，同时要求游戏服务不在运行。嵌套桌面和锁屏不允许切换。原生独立程序可能没有可识别的游戏标记，注销前仍须手动保存工作并结束游戏。
+
+进入桌面、关机和重启分别对应已就绪核心的退出码 90、91、92。监督进程核对退出核心的心跳，在恢复电源、显示、性能和控制器后重新确认当前活动会话，最后才交给操作系统执行。恢复或归属检查失败时放弃该请求。普通退出回原版 Steam。不会写入待重放的关机或重启标志。`test_supervisor_checks_active_seat_and_restores_before_system_action` 使用替身记录调用顺序，真机仅测试桌面切换。
 
 若预约时接电无限期 OLED 保护已启用，记录同一 `pds-oled` 路径。进入时再由该工具确认接电状态，并在已确认的主 Gamescope 上恢复暗屏。监督方只清理自己新启用的模式及自己创建的主屏别名。整个过程不合成按键。
 

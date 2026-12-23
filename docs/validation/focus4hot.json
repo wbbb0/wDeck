@@ -1,0 +1,36 @@
+{
+  "passed": true,
+  "mode": "managed",
+  "switches_requested": 200,
+  "switches_confirmed": 200,
+  "round_trips_confirmed": 100,
+  "focus_ms": {
+    "min": 0.757,
+    "p50": 7.258,
+    "p95": 9.043,
+    "p99": 13.939,
+    "max": 14.714
+  },
+  "overlays": {
+    "switcher": {
+      "open_ms": 2.046,
+      "close_ms": 3.279
+    },
+    "sidebar": {
+      "open_ms": 9.224,
+      "close_ms": 3.453
+    }
+  },
+  "probe_pairs": 203,
+  "batches_sent": 407,
+  "expected_events": {
+    "A": 600,
+    "B": 612
+  },
+  "received_events": {
+    "A": 600,
+    "B": 612
+  },
+  "phase": "close sidebar",
+  "error": null
+}

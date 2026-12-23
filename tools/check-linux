@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Build and run portable checks. --ui additionally runs X11 clients offline.
+set -euo pipefail
+umask 077
+root=$(cd "$(dirname -- "$0")/.." && pwd -P)
+cd "$root"
+if [[ $# -gt 1 || ( $# == 1 && $1 != --ui ) ]]; then
+    printf 'usage: %s [--ui]\n' "$0" >&2
+    exit 2
+fi
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+for script in arm enter entry supervise controller.sh; do
+    /usr/bin/bash -n "platform/armada/$script"
+done
+for suite in tests/session-launch/test_install.py tests/buttons/test_buttons.py \
+    tests/notifications/test_notifications.py tests/session-launch/test_session_launch.py \
+    crates/device/tests/platform_test.py; do
+    python3 -I -B "$suite"
+done
+if (( $# == 0 )); then
+    exit 0
+fi
+cargo build --workspace --locked
+target=$(cargo metadata --format-version 1 --locked --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+bin="$target/debug"
+for tool in Xvfb xauth xdotool xvfb-run dbus-run-session unshare; do
+    command -v "$tool" >/dev/null || { echo "required: $tool" >&2; exit 1; }
+done
+ns=(unshare --net)
+if ! "${ns[@]}" true 2>/dev/null; then
+    ns=(unshare --user --map-root-user --net)
+    "${ns[@]}" true || { echo "a private network namespace is required for --ui" >&2; exit 1; }
+fi
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+export XDG_RUNTIME_DIR="$scratch/runtime"
+mkdir -m 700 "$XDG_RUNTIME_DIR" "$scratch/out"
+unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS XAUTHORITY
+export WD_ISOLATED=1 SLINT_BACKEND=winit-femtovg
+export CARGO_NET_OFFLINE=true TMPDIR="$scratch"
+x=(xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp +extension RANDR +extension GLX')
+"${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/session"
+"${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/ui-smoke.py "$bin/wdeck-home" "$scratch/out/home"
+"${ns[@]}" python3 -B tools/check-focus/focus_check.py self-test
+"${ns[@]}" bash tests/fixtures/run-headless.sh
+echo "Offline X11 checks passed"

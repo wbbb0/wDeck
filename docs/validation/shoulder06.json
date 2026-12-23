@@ -1,0 +1,11 @@
+{
+  "switches": 100,
+  "pressed_mask": 256,
+  "held_on_single_release": true,
+  "released_at_handoff": true,
+  "neutral_after_release": true,
+  "key_events": {
+    "A": 300,
+    "B": 300
+  }
+}

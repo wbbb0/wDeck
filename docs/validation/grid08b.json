@@ -1,0 +1,27 @@
+{
+  "mode": "grid",
+  "refresh": 120,
+  "events": 88,
+  "route_ms": {
+    "n": 88,
+    "min": 0.114,
+    "p50": 2.843,
+    "p95": 4.972,
+    "p99": 5.708,
+    "max": 5.708
+  },
+  "elapsed_s": 7.31,
+  "completed_hz": 118.88,
+  "callback_hz": 119.02,
+  "frame_ms": {
+    "n": 869,
+    "min": 8.291,
+    "p50": 8.297,
+    "p95": 8.3,
+    "p99": 8.303,
+    "max": 74.677
+  },
+  "above_1_5_frames": 3,
+  "missing_routes": 0,
+  "all_routed": true
+}

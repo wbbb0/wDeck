@@ -1,0 +1,27 @@
+{
+  "mode": "snap",
+  "refresh": 120,
+  "events": 32,
+  "route_ms": {
+    "n": 32,
+    "min": 0.51,
+    "p50": 2.869,
+    "p95": 5.068,
+    "p99": 5.113,
+    "max": 5.113
+  },
+  "elapsed_s": 5.605,
+  "completed_hz": 119.36,
+  "callback_hz": 119.01,
+  "frame_ms": {
+    "n": 666,
+    "min": 8.295,
+    "p50": 8.302,
+    "p95": 8.305,
+    "p99": 8.315,
+    "max": 16.611
+  },
+  "above_1_5_frames": 4,
+  "missing_routes": 0,
+  "all_routed": true
+}

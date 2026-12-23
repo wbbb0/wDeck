@@ -1,0 +1,9 @@
+{
+ "phase":"closed", "arch":32,
+ "portable_present_before":1, "profile_present_before":0,
+ "portable_read":7, "profile_read":0, "portable_written":8, "profile_written":1,
+ "cjk_glyphs":1, "d3d11_ok":1, "d3d11_hresult":"0x00000000", "feature_level":45056,
+ "avi_file":"0x00000000", "avi_stream":"0x00000000", "raw_stream":0,
+ "video_open":1, "video_frames":236, "audio_api_ok":1,
+ "f6_down":1, "f6_up":1, "left_down":1, "left_up":1, "mouse_moves":2
+}

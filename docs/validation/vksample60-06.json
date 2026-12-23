@@ -1,0 +1,13 @@
+{
+  "requested_limit": 60,
+  "refresh": 120,
+  "limiter_feedback": 1,
+  "samples": 255,
+  "hz": 60.45,
+  "completed_hz": 60.45,
+  "ms": {
+    "p50": 16.597,
+    "p95": 16.602,
+    "p99": 16.602
+  }
+}

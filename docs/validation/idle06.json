@@ -1,0 +1,34 @@
+{
+  "seconds": 32.0,
+  "one_core_pct": 0.69,
+  "pss_mib": 267.14,
+  "added": 0,
+  "removed": 0,
+  "tasks": [
+    {
+      "name": "wdeck-session",
+      "cpu": 0.25,
+      "pss_mib": 54.72
+    },
+    {
+      "name": "wdeck-home",
+      "cpu": 0.0,
+      "pss_mib": 95.17
+    },
+    {
+      "name": "notifications.py",
+      "cpu": 0.0,
+      "pss_mib": 22.21
+    },
+    {
+      "name": "buttons.py",
+      "cpu": 0.0,
+      "pss_mib": 15.35
+    },
+    {
+      "name": "wdeck-shell-bottom",
+      "cpu": 0.0,
+      "pss_mib": 79.69
+    }
+  ]
+}

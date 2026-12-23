@@ -477,7 +477,9 @@ entry_main "$@"
         self.assertEqual(entry.returncode, 0, stdout + stderr)
 
     def test_unsafe_runtime_paths_and_lock_are_rejected(self):
-        (self.runtime / "wdeck").mkdir(mode=0o755)
+        # Explicit mode also exercises the refusal under a private caller umask.
+        (self.runtime / "wdeck").mkdir()
+        (self.runtime / "wdeck").chmod(0o755)
         self.assert_command(self.arm("once"), 1)
         (self.runtime / "wdeck").chmod(0o700)
         (self.runtime / "wdeck/arm.lock").symlink_to(self.log)

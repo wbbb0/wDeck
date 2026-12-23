@@ -1,0 +1,27 @@
+{
+  "mode": "rapid",
+  "refresh": 120,
+  "events": 80,
+  "route_ms": {
+    "n": 80,
+    "min": 0.162,
+    "p50": 3.178,
+    "p95": 5.045,
+    "p99": 5.179,
+    "max": 5.179
+  },
+  "elapsed_s": 6.005,
+  "completed_hz": 120.06,
+  "callback_hz": 119.9,
+  "frame_ms": {
+    "n": 719,
+    "min": 8.295,
+    "p50": 8.301,
+    "p95": 8.304,
+    "p99": 8.305,
+    "max": 16.602
+  },
+  "above_1_5_frames": 1,
+  "missing_routes": 0,
+  "all_routed": true
+}

@@ -47,3 +47,11 @@ python3 -B tools/check-focus/focus_check.py self-test
 ```
 
 此命令启动专用 Xvfb，使用模拟的焦点仲裁和 Gamescope 根属性，真实测试 XTest、A/B 窗口收件、覆盖开合与守卫。WSLg 上在单独的 X11 socket 挂载命名空间中运行，例如开发环境的 `wd-x`。自测结果用于核对工具本身，真实 wDeck 核心的验收使用 `run`。
+
+## 帧时间、首帧与静置
+
+`latency.py` 只在 `enter --trial` 创建的诊断会话中向租用的虚拟手柄回放方向事件。关闭所有其他应用和浮动通知，确认主页处于最近游玩第一项，`grid` 则从全部游戏首行开始。`shift` 与 `grid` 需要足以滚动的合成库。使用 `python3 -B tools/check-focus/latency.py first` 采集 32 次软件输入的首帧反馈，其他模式有 `rapid`、`snap`、`shift` 和 `grid`。工具同时读取 Gamescope v6 回调和本次核心及主页的时间记录。输出 JSON 含缺失数与百分位，不能当成物理触点到屏幕发光的延迟。
+
+`shoulders.py TEST_DIR --cycles 100` 对专用 A/B 测试窗口回放双肩按住、交接和释放。`ui_check.py` 只向已确认属于本次诊断库的 UI 发送输入，每次核对实际窗口身份和焦点，不用于真实游戏或正式库。
+
+`python3 -B tools/check-focus/idle.py 45` 只读取受管会话核心作用域的 CPU 和 PSS。测量时不运行游戏、移动焦点或中途切换会话。结果范围与[实机记录](../../docs/validation/README.md)一致。

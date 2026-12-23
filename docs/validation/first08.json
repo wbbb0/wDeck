@@ -1,0 +1,44 @@
+{
+  "mode": "first",
+  "refresh": 120,
+  "events": 32,
+  "route_ms": {
+    "n": 32,
+    "min": 0.326,
+    "p50": 2.5,
+    "p95": 4.896,
+    "p99": 5.01,
+    "max": 5.01
+  },
+  "elapsed_s": 14.885,
+  "first_render_ms": {
+    "n": 32,
+    "min": 1.654,
+    "p50": 6.256,
+    "p95": 8.859,
+    "p99": 11.232,
+    "max": 11.232
+  },
+  "first_feedback_ms": {
+    "n": 32,
+    "min": 12.938,
+    "p50": 19.754,
+    "p95": 23.647,
+    "p99": 42.636,
+    "max": 42.636
+  },
+  "second_frame_ms": {
+    "n": 32,
+    "min": 8.299,
+    "p50": 8.316,
+    "p95": 8.319,
+    "p99": 8.32,
+    "max": 8.32
+  },
+  "slow_second_frames": 0,
+  "missing_renders": 0,
+  "missing_feedback": 0,
+  "missing_second_frames": 0,
+  "missing_routes": 0,
+  "all_routed": true
+}

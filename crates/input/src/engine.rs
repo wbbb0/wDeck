@@ -252,6 +252,7 @@ impl Engine {
                     block_device(state, &self.preset);
                 }
             }
+            InputCommand::SetBottomTimeout(seconds) => self.bottom.set_timeout(seconds, now),
             InputCommand::SetBottomState(state) => {
                 self.release(|source| matches!(source, Source::Bottom(_)));
                 if let Some(request) = self.bottom.set_state(state, now) {
@@ -663,6 +664,7 @@ impl Engine {
             self.finish_home((phase != HomePhase::Between).then_some(HomeAction::ShowHome));
         }
         if self.bottom.idle(now) {
+            self.release(|source| matches!(source, Source::Bottom(_)));
             self.event(InputEvent::BottomIdle);
         }
         let elapsed = self

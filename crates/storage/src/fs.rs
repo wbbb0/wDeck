@@ -3,9 +3,9 @@ use std::ffi::{CString, OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io;
 use std::mem::{self, MaybeUninit};
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
 const MUST_STAY_ON_MOUNT: u64 = 0x01;
@@ -65,9 +65,238 @@ impl Stamp {
             changed: (metadata.ctime(), metadata.ctime_nsec()),
         }
     }
+
+    pub(crate) fn same_after_remount(&self, previous: Self) -> bool {
+        *self
+            == Self {
+                device: self.device,
+                ..previous
+            }
+    }
 }
 
 pub struct Dir(File);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MountClass {
+    Local,
+    Network,
+    Unsupported,
+}
+
+fn classify_filesystem(name: &str) -> MountClass {
+    match name {
+        "ext2" | "ext3" | "ext4" | "btrfs" | "f2fs" | "xfs" | "zfs" | "bcachefs" | "vfat"
+        | "msdos" | "exfat" | "ntfs3" | "ntfs" | "tmpfs" | "overlay" => MountClass::Local,
+        "cifs" | "smb3" | "smbfs" | "nfs" | "nfs4" | "9p" | "afs" | "ceph" | "coda"
+        | "glusterfs" | "lustre" | "autofs" => MountClass::Network,
+        value if value == "fuse" || value.starts_with("fuse.") => MountClass::Network,
+        _ => MountClass::Unsupported,
+    }
+}
+
+struct MountRecord<'a> {
+    device: (u32, u32),
+    root: &'a [u8],
+    point: &'a [u8],
+    filesystem: &'a str,
+}
+
+fn mount_record(table: &[u8], id: u64) -> Option<MountRecord<'_>> {
+    for line in table.split(|byte| *byte == b'\n') {
+        let mut fields = line.split(|byte| *byte == b' ');
+        let mount_id = fields
+            .next()
+            .and_then(|field| std::str::from_utf8(field).ok())
+            .and_then(|field| field.parse::<u64>().ok());
+        if mount_id == Some(id) {
+            let _parent = fields.next()?;
+            let device = std::str::from_utf8(fields.next()?).ok()?.split_once(':')?;
+            let root = fields.next()?;
+            let point = fields.next()?;
+            fields.find(|field| *field == b"-")?;
+            return Some(MountRecord {
+                device: (device.0.parse().ok()?, device.1.parse().ok()?),
+                root,
+                point,
+                filesystem: std::str::from_utf8(fields.next()?).ok()?,
+            });
+        }
+    }
+    None
+}
+
+fn mount_id(fd: BorrowedFd<'_>) -> io::Result<u64> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))?;
+    info.lines()
+        .find_map(|line| {
+            line.strip_prefix("mnt_id:")
+                .and_then(|value| value.trim().parse().ok())
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "mount identity unavailable"))
+}
+
+fn with_mount<T>(file: &File, f: impl FnOnce(MountRecord<'_>) -> io::Result<T>) -> io::Result<T> {
+    use std::io::Read;
+    let id = mount_id(file.as_fd())?;
+    let mut table = Vec::new();
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    File::open("/proc/self/mountinfo")?
+        .take(LIMIT)
+        .read_to_end(&mut table)?;
+    let record = mount_record(&table, id).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "opened mount is unavailable in mountinfo",
+        )
+    })?;
+    f(record)
+}
+
+pub(crate) fn file_mount_class(file: &File) -> io::Result<MountClass> {
+    with_mount(file, |record| Ok(classify_filesystem(record.filesystem)))
+}
+
+fn mount_path(value: &[u8]) -> io::Result<PathBuf> {
+    let mut output = Vec::with_capacity(value.len());
+    let mut chars = value.iter().copied();
+    while let Some(value) = chars.next() {
+        if value != b'\\' {
+            output.push(value);
+            continue;
+        }
+        let parse_escape = |next: Option<u8>| {
+            next.filter(|byte| (b'0'..=b'7').contains(byte))
+                .map(|byte| byte - b'0')
+        };
+        let value = parse_escape(chars.next())
+            .zip(parse_escape(chars.next()))
+            .zip(parse_escape(chars.next()))
+            .and_then(|((first, second), third)| {
+                u8::try_from(u16::from(first) * 64 + u16::from(second) * 8 + u16::from(third)).ok()
+            })
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid mount path escape")
+            })?;
+        output.push(value);
+    }
+    Ok(PathBuf::from(OsStr::from_bytes(&output)))
+}
+
+fn volume_uuid(device: (u32, u32)) -> io::Result<String> {
+    // Consult udev's block filesystem IDs using the device of the open mount.
+    // A recycled /dev node, or a mount's textual source, is not a stable ID.
+    let entries = std::fs::read_dir("/dev/disk/by-uuid")?;
+    let mut found = None;
+    for entry in entries {
+        let entry = entry?;
+        let Ok(meta) = std::fs::metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.file_type().is_block_device()
+            || (libc::major(meta.rdev()), libc::minor(meta.rdev())) != device
+        {
+            continue;
+        }
+        if found.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "local volume UUID is ambiguous",
+            ));
+        }
+        found = entry
+            .file_name()
+            .into_string()
+            .ok()
+            .map(|uuid| uuid.to_ascii_lowercase());
+    }
+    found.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "local volume UUID is unavailable",
+        )
+    })
+}
+
+/// Persistent identity of one directory on a supported local volume.
+///
+/// The filesystem ID avoids transient block-device names and mount IDs.
+/// Directory birth time supplements the inode when the filesystem exposes it.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RootIdentity {
+    filesystem_type: u32,
+    filesystem_id: [u8; 8],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    volume_uuid: Option<String>,
+    inode: u64,
+    birth_time: Option<(i64, i64)>,
+}
+
+impl RootIdentity {
+    pub fn capture(path: &Path) -> io::Result<Self> {
+        // O_PATH avoids opening a terminal untriggered autofs map.
+        Self::from_dir(&Dir::open_flags(path, libc::O_PATH, true)?)
+    }
+
+    pub(crate) fn open_local_dir(path: &Path) -> io::Result<Dir> {
+        let handle = Dir::open_flags(path, libc::O_PATH, true)?;
+        Dir::from_file(File::open(Dir::descriptor_path(&handle.0))?)
+    }
+
+    pub fn from_dir(dir: &Dir) -> io::Result<Self> {
+        let volume_uuid = with_mount(&dir.0, |mount| {
+            match classify_filesystem(mount.filesystem) {
+                MountClass::Local => {}
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "library requires a supported local filesystem",
+                    ))
+                }
+            }
+            match mount.filesystem {
+                // These filesystems derive their kernel ID from on-disk identity.
+                // Temporary filesystems provide an identity for the mount's lifetime.
+                "ext2" | "ext3" | "ext4" | "btrfs" | "zfs" | "tmpfs" | "overlay" => Ok(None),
+                _ => volume_uuid(mount.device).map(Some).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "local volume UUID is unavailable",
+                    )
+                }),
+            }
+        })?;
+        let metadata = dir.metadata()?;
+        let mut stats = MaybeUninit::<libc::statfs>::uninit();
+        check(unsafe { libc::fstatfs(dir.0.as_raw_fd(), stats.as_mut_ptr()) })?;
+        let stats = unsafe { stats.assume_init() };
+        let filesystem_id = if volume_uuid.is_some() {
+            [0; 8]
+        } else {
+            unsafe { (&raw const stats.f_fsid).cast::<[u8; 8]>().read_unaligned() }
+        };
+        if (volume_uuid.is_none() && filesystem_id == [0; 8]) || metadata.ino() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "local volume has no usable filesystem identity",
+            ));
+        }
+        let birth_time = metadata.created().ok().and_then(|time| {
+            let since_epoch = time.duration_since(std::time::UNIX_EPOCH).ok()?;
+            Some((
+                i64::try_from(since_epoch.as_secs()).ok()?,
+                i64::from(since_epoch.subsec_nanos()),
+            ))
+        });
+        Ok(Self {
+            filesystem_type: stats.f_type as u32,
+            filesystem_id,
+            volume_uuid,
+            inode: metadata.ino(),
+            birth_time,
+        })
+    }
+}
 
 fn file_from_fd(fd: libc::c_long) -> io::Result<File> {
     if fd < 0 {
@@ -126,6 +355,10 @@ fn open_component(
 
 impl Dir {
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_flags(path, libc::O_RDONLY, false)
+    }
+
+    fn open_flags(path: &Path, flags: i32, local_only: bool) -> io::Result<Self> {
         if !path.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -133,6 +366,7 @@ impl Dir {
             ));
         }
         let mut parent = Self(File::open("/")?);
+        let mut last_mount = None;
         for part in path.components() {
             match part {
                 Component::RootDir => {}
@@ -142,10 +376,22 @@ impl Dir {
                     parent = Self(open_component(
                         parent.0.as_fd(),
                         name,
-                        libc::O_RDONLY | libc::O_DIRECTORY,
+                        flags | libc::O_DIRECTORY,
                         0,
                         false,
                     )?);
+                    if local_only {
+                        let id = parent.mount_id()?;
+                        if last_mount != Some(id)
+                            && file_mount_class(&parent.0)? != MountClass::Local
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::Unsupported,
+                                "library requires a supported local filesystem",
+                            ));
+                        }
+                        last_mount = Some(id);
+                    }
                 }
                 _ => {
                     return Err(io::Error::new(
@@ -195,9 +441,22 @@ impl Dir {
     }
 
     pub fn read_at(&self, name: &OsStr, stay: bool) -> io::Result<File> {
-        // NONBLOCK prevents FIFO opens from blocking. Reject special
-        // types using an O_PATH probe before opening for I/O.
+        self.read_at_checked(name, stay, false)
+    }
+
+    pub(crate) fn read_local_at(&self, name: &OsStr) -> io::Result<File> {
+        self.read_at_checked(name, false, true)
+    }
+
+    fn read_at_checked(&self, name: &OsStr, stay: bool, local_only: bool) -> io::Result<File> {
+        // Reject special types and untrusted mounts before opening for I/O.
         let probe = open_component(self.0.as_fd(), name, libc::O_PATH, 0, stay)?;
+        if local_only && file_mount_class(&probe)? != MountClass::Local {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "expected a local source",
+            ));
+        }
         let metadata = probe.metadata()?;
         if !(metadata.is_file() || metadata.is_dir()) {
             return Err(io::Error::new(
@@ -299,7 +558,11 @@ impl Dir {
     }
 
     pub fn read_dir(&self) -> io::Result<std::fs::ReadDir> {
-        std::fs::read_dir(Self::descriptor_path(&self.0))
+        std::fs::read_dir(self.descriptor_location())
+    }
+
+    pub(crate) fn descriptor_location(&self) -> PathBuf {
+        Self::descriptor_path(&self.0)
     }
 
     fn descriptor_path(file: &File) -> PathBuf {
@@ -368,13 +631,37 @@ impl Dir {
     }
 
     pub fn mount_id(&self) -> io::Result<u64> {
-        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", self.0.as_raw_fd()))?;
-        info.lines()
-            .find_map(|line| {
-                line.strip_prefix("mnt_id:")
-                    .and_then(|value| value.trim().parse().ok())
-            })
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "mount identity unavailable"))
+        mount_id(self.0.as_fd())
+    }
+
+    pub(crate) fn local_mount_path(&self) -> io::Result<((u32, u32), PathBuf)> {
+        with_mount(&self.0, |record| {
+            if classify_filesystem(record.filesystem) != MountClass::Local {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "directory is not on a local mount",
+                ));
+            }
+            let path = std::fs::read_link(Self::descriptor_path(&self.0))?;
+            if path.as_os_str().as_bytes().ends_with(b" (deleted)") {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "directory is no longer linked",
+                ));
+            }
+            let point = mount_path(record.point)?;
+            let relative = path.strip_prefix(point).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "directory is outside its mount point",
+                )
+            })?;
+            Ok((record.device, mount_path(record.root)?.join(relative)))
+        })
+    }
+
+    pub(crate) fn raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
     }
 
     pub fn available(&self) -> io::Result<u64> {
@@ -424,5 +711,30 @@ pub fn remove_child(dir: &Dir, name: &OsStr, depth: usize) -> io::Result<()> {
             dir.unlink(name, false)
         }
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mountinfo_chooses_the_descriptor_mount_instead_of_a_stacked_path() {
+        let table = b"18 5 11:5 /dir\\040with\\040spaces /example rw - ext4 /dev/device rw\n\
+                      22 5 0:55 / /example rw shared:9 - cifs //fixture/share rw\n";
+        let local = mount_record(table, 18).unwrap();
+        let network = mount_record(table, 22).unwrap();
+        assert_eq!(local.device, (11, 5));
+        assert_eq!(
+            mount_path(local.root).unwrap(),
+            Path::new("/dir with spaces")
+        );
+        assert_eq!(local.point, network.point);
+        assert_eq!(classify_filesystem(local.filesystem), MountClass::Local);
+        assert_eq!(classify_filesystem(network.filesystem), MountClass::Network);
+        assert_eq!(classify_filesystem("autofs"), MountClass::Network);
+        assert_eq!(classify_filesystem("nfs4"), MountClass::Network);
+        assert_eq!(classify_filesystem("fuse.sshfs"), MountClass::Network);
+        assert!(mount_record(table, 33).is_none());
     }
 }

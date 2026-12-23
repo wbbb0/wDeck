@@ -129,7 +129,6 @@ impl wdeck_ui::Application for Files {
         if self.tabs.is_empty() {
             return;
         }
-        let start = self.index.saturating_sub(4);
         let mut names: Vec<_> = self.tabs.iter().map(Browser::name).collect();
         if names.len() > 5 {
             for (i, name) in names.iter_mut().enumerate() {
@@ -138,7 +137,6 @@ impl wdeck_ui::Application for Files {
                 }
             }
         }
-        let _ = start;
         c.w.set_tab(self.index as i32);
         c.w.set_tabs(strings(&names));
         let tab = &mut self.tabs[self.index];

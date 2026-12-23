@@ -367,6 +367,58 @@ fn ui_receives_fixed_navigational_actions_independent_of_game_preset() {
 }
 
 #[test]
+fn bottom_dark_transition_consumes_even_a_tap_completed_before_the_reply() {
+    for quick_release in [true, false] {
+        let now = Instant::now();
+        let mut engine = Engine::default();
+        focus(&mut engine, GAME, Preset::default());
+        take(&mut engine);
+        let contacts = |sequence, count| InputCommand::BottomContacts {
+            generation: 1,
+            sequence,
+            count,
+        };
+        let press = |sequence, pressed| InputCommand::BottomAction {
+            generation: 1,
+            sequence,
+            action: BottomAction::MouseButton {
+                button: MouseButton::Left,
+                pressed,
+            },
+        };
+        engine.configure(InputCommand::SetBottomState(BottomState::On), now);
+        engine.configure(InputCommand::SetBottomTimeout(5), now);
+        let dark = at(now, 5000);
+        engine.tick(dark);
+        assert_eq!(take(&mut engine).0, [InputEvent::BottomIdle]);
+        engine.configure(contacts(1, 1), dark);
+        engine.configure(press(1, true), dark);
+        if quick_release {
+            engine.configure(press(1, false), dark);
+            engine.configure(contacts(1, 0), dark);
+        }
+        assert_eq!(take(&mut engine), (vec![], vec![]));
+        engine.configure(InputCommand::SetBottomState(BottomState::Off), dark);
+        assert_eq!(take(&mut engine).0, [InputEvent::BottomWake { request: 1 }]);
+        engine.configure(
+            InputCommand::BottomBrightness {
+                request: 1,
+                restored: true,
+            },
+            dark,
+        );
+        engine.configure(press(1, true), dark);
+        engine.configure(press(1, false), dark);
+        engine.configure(contacts(1, 0), dark);
+        assert!(take(&mut engine).1.is_empty());
+        engine.configure(contacts(2, 1), dark);
+        engine.configure(press(2, true), dark);
+        engine.configure(press(2, false), dark);
+        assert_eq!(take(&mut engine).1, [mouse(true), mouse(false)]);
+    }
+}
+
+#[test]
 fn bottom_wake_consumes_all_first_group_and_ui_accepts_next_group() {
     let now = Instant::now();
     let mut engine = Engine::default();

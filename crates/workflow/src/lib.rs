@@ -17,7 +17,7 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use model::{Slot, Step, Task};
 use rusqlite::{params, Connection, Transaction};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 use wdeck_metadata::{ApprovedQuery, Visibility};
@@ -26,7 +26,7 @@ use wdeck_storage::{
     self as storage, Cancellation, ImportMode, ImportPlan, Issue, Job, JobState, RarBackend,
     SessionPassword,
 };
-use worker::{Action, Completion, Metadata, Work};
+use worker::{Action, Completion, Metadata, PeSource, Work};
 
 #[derive(Clone, Debug)]
 pub enum Outcome {
@@ -34,7 +34,7 @@ pub enum Outcome {
     Dismiss(String),
     Notify(Toast),
     OpenPicker(Pick, PathBuf),
-    Published(Installation),
+    Published(Box<Installation>),
 }
 
 pub struct Workflow {
@@ -53,15 +53,27 @@ pub struct Workflow {
     local_backend: Option<LocalBackend>,
     token: u64,
     protected_roots: Vec<PathBuf>,
+    move_roots: storage::MoveRoots,
     protection_epoch: u64,
 }
 
 impl Workflow {
     pub fn open(db: &Connection, root: PathBuf, art_dir: PathBuf) -> Result<Self> {
+        Self::open_protected(db, root, art_dir, Vec::new())
+    }
+
+    /// Inject the session's protection list before any persisted work can run.
+    pub fn open_protected(
+        db: &Connection,
+        root: PathBuf,
+        art_dir: PathBuf,
+        mut roots: Vec<PathBuf>,
+    ) -> Result<Self> {
         ensure!(
             root.is_absolute() && art_dir.is_absolute(),
             "library and artwork roots must be absolute"
         );
+        normalize_protected(&mut roots)?;
         storage::install_schema(db)?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS workflow_tasks(
@@ -77,7 +89,7 @@ impl Workflow {
             let mut task: Task = serde_json::from_str(&data)?;
             if key == DRAFT_TASK && task.mode == ImportMode::Move {
                 task.mode = ImportMode::Reference;
-                task.message = "本版本暂不提供移动，请重新选择文件处理方式。".into();
+                task.message = "重启后请重新选择文件处理方式。".into();
             }
             if key == DRAFT_TASK && task.source.is_none() && !task.root_custom {
                 task.root = root.clone();
@@ -102,7 +114,8 @@ impl Workflow {
             rar: RarBackend::discover(),
             local_backend: LocalBackend::discover(),
             token: 0,
-            protected_roots: Vec::new(),
+            protected_roots: roots,
+            move_roots: storage::MoveRoots::default(),
             protection_epoch: 0,
         };
         let keys: Vec<_> = result
@@ -148,16 +161,29 @@ impl Workflow {
     /// Refresh protected installs, runtime prefixes and externally-managed
     /// roots. A writable library container is not an installed game root.
     pub fn set_protected_roots(&mut self, mut roots: Vec<PathBuf>) -> Result<()> {
-        ensure!(
-            roots.iter().all(|path| path.is_absolute()
-                && !path.components().any(|part| part == Component::ParentDir)),
-            "protected paths must be absolute paths without traversal"
-        );
-        roots.sort_unstable();
-        roots.dedup();
+        normalize_protected(&mut roots)?;
         if self.protected_roots != roots {
             self.protection_epoch = self.protection_epoch.saturating_add(1);
             self.protected_roots = roots;
+            if let Some((_, cancel, _)) = &self.active {
+                cancel.cancel();
+            }
+        }
+        Ok(())
+    }
+
+    /// Opt in only to trusted Downloads and Games roots of the current user.
+    pub fn set_move_roots(&mut self, roots: Vec<PathBuf>) -> Result<()> {
+        let roots = storage::MoveRoots::new(roots)?;
+        if self.move_roots != roots {
+            self.move_roots = roots;
+            self.protection_epoch = self.protection_epoch.saturating_add(1);
+            if let Some((_, cancel, _)) = &self.active {
+                cancel.cancel();
+            }
+            for task in self.tasks.values_mut() {
+                task.bump();
+            }
         }
         Ok(())
     }
@@ -193,7 +219,8 @@ impl Workflow {
             .filter(|(key, task)| !task.hidden && !self.parked.contains(key.as_str()))
             .map(|(key, task)| Card {
                 id: key.clone(),
-                title: if key == DRAFT_TASK {
+                terminate_run: None,
+                title: if key == DRAFT_TASK && task.existing.is_none() {
                     "添加游戏".into()
                 } else {
                     task.title()
@@ -202,6 +229,8 @@ impl Workflow {
                 art: task.art.icon.clone(),
                 close_label: if matches!(task.step, Step::Done | Step::Review) {
                     "关闭".into()
+                } else if task.existing.is_some() {
+                    "取消编辑".into()
                 } else {
                     "取消导入".into()
                 },
@@ -214,10 +243,19 @@ impl Workflow {
     pub fn page(&self, task_key: &str) -> Option<Page> {
         self.tasks
             .get(task_key)
-            .map(|task| pages::page(task_key, task))
+            .map(|task| pages::page(task_key, task, &self.move_roots))
     }
 
     pub fn add(&mut self, db: &Connection) -> Result<Vec<Outcome>> {
+        if self
+            .tasks
+            .get(DRAFT_TASK)
+            .is_some_and(|task| task.existing.is_some())
+        {
+            return Ok(vec![
+                self.notice(DRAFT_TASK, "请先完成或取消当前资料编辑，再添加游戏")
+            ]);
+        }
         if !self.tasks.contains_key(DRAFT_TASK) {
             let task = Task::new(self.root.clone());
             save(db, DRAFT_TASK, &task)?;
@@ -227,8 +265,23 @@ impl Workflow {
     }
 
     pub fn add_from(&mut self, db: &Connection, source: PathBuf) -> Result<Vec<Outcome>> {
-        if !self.tasks.contains_key(DRAFT_TASK) {
-            ensure!(source.is_absolute(), "expected a local source path");
+        ensure!(source.is_absolute(), "expected a local source path");
+        if let Some(task) = self.tasks.get_mut(DRAFT_TASK) {
+            if task.existing.is_some()
+                || task
+                    .source
+                    .as_ref()
+                    .is_some_and(|current| *current != source)
+            {
+                return Ok(vec![
+                    self.notice(DRAFT_TASK, "请先完成或取消当前草稿，再从此处添加游戏")
+                ]);
+            }
+            if task.source.is_none() {
+                choose_source(task, source);
+                self.changed(db, DRAFT_TASK)?;
+            }
+        } else {
             let mut task = Task::new(self.root.clone());
             choose_source(&mut task, source);
             save(db, DRAFT_TASK, &task)?;
@@ -241,11 +294,14 @@ impl Workflow {
         if let Some(key) = self.editing_key(&existing.id) {
             return Ok(vec![Outcome::Show(key.into())]);
         }
-        if !self.tasks.contains_key(DRAFT_TASK) {
-            let task = Task::edit(existing, self.root.clone());
-            save(db, DRAFT_TASK, &task)?;
-            self.tasks.insert(DRAFT_TASK.into(), task);
+        if self.tasks.contains_key(DRAFT_TASK) {
+            return Ok(vec![
+                self.notice(DRAFT_TASK, "请先完成或取消当前草稿，再编辑此游戏")
+            ]);
         }
+        let task = Task::edit(existing, self.root.clone());
+        save(db, DRAFT_TASK, &task)?;
+        self.tasks.insert(DRAFT_TASK.into(), task);
         Ok(vec![Outcome::Show(DRAFT_TASK.into())])
     }
 
@@ -283,7 +339,10 @@ impl Workflow {
             "art-next" => self.transition(db, key, Step::Confirm),
             "back" => self.back(db, key),
             "close" => self.cancel(db, key),
-            "confirm" => self.confirm(db, key, register),
+            "confirm" if self.tasks[key].mode == ImportMode::Move => {
+                self.transition(db, key, Step::MoveConfirm)
+            }
+            "confirm" | "confirm-move" => self.confirm(db, key, register),
             "lookup" => self.lookup(db, key),
             "releases" => self.request_releases(key, false),
             "more-releases" => self.request_releases(key, true),
@@ -368,8 +427,13 @@ impl Workflow {
             | Step::Done => Ok(vec![Outcome::Dismiss(key.into())]),
             Step::Metadata if task.existing.is_some() => Ok(vec![Outcome::Dismiss(key.into())]),
             Step::Metadata => self.transition(db, key, Step::Entry),
+            Step::Artwork if task.reveal.is_some() => {
+                self.task(key)?.reveal = None;
+                self.changed(db, key)
+            }
             Step::Artwork => self.transition(db, key, Step::Metadata),
             Step::Confirm => self.transition(db, key, Step::Artwork),
+            Step::MoveConfirm => self.transition(db, key, Step::Confirm),
         }
     }
 
@@ -453,15 +517,36 @@ impl Workflow {
         } else {
             None
         };
-        if matches!(completion, Completion::Verify(_))
-            && epoch.is_some_and(|epoch| epoch != self.protection_epoch)
-            && self
+        if epoch.is_some_and(|epoch| epoch != self.protection_epoch) {
+            if matches!(&completion, Completion::Verify(_))
+                && self.tasks.get(&key).is_some_and(|task| {
+                    task.step == Step::Publishing && task.mode == ImportMode::Move
+                })
+            {
+                let result = self.publication_failed(db, &key, Issue::Review);
+                self.dispatch();
+                return result;
+            }
+            let retry = self
                 .tasks
                 .get(&key)
-                .is_some_and(|task| task.step == Step::Publishing)
-        {
-            if let Some(job) = self.tasks[&key].prepared.clone() {
-                self.queue(&key, Work::Verify(job));
+                .and_then(|task| match (&completion, task.step) {
+                    (Completion::Prepare(job, passwords, _), Step::Preparing) => {
+                        Some(Work::Prepare(job.as_ref().clone(), passwords.clone()))
+                    }
+                    (Completion::Verify(_), Step::Publishing) => {
+                        task.prepared.clone().map(Work::Verify)
+                    }
+                    (Completion::Recover(job, _), Step::Publishing) => {
+                        Some(Work::Recover(job.as_ref().clone()))
+                    }
+                    (Completion::Cleanup(job, Err(_)), _) => {
+                        Some(Work::Cleanup(job.as_ref().clone()))
+                    }
+                    _ => None,
+                });
+            if let Some(work) = retry {
+                self.queue(&key, work);
                 return Ok(Vec::new());
             }
         }
@@ -507,7 +592,11 @@ impl Workflow {
     }
 
     fn transition(&mut self, db: &Connection, key: &str, step: Step) -> Result<Vec<Outcome>> {
-        self.task(key)?.step = step;
+        let task = self.task(key)?;
+        task.step = step;
+        if task.pending_meta.is_none() {
+            task.message.clear();
+        }
         self.changed(db, key)
     }
 
@@ -534,7 +623,11 @@ impl Workflow {
                 mode: task.mode,
             };
             self.check_reservation(&key, &plan)?;
-            task.prepared = Some(storage::create_idempotent(&transaction, task.id, &plan)?);
+            task.prepared = Some(if plan.mode == ImportMode::Move {
+                storage::create_move_idempotent(&transaction, task.id, &plan, &self.move_roots)?
+            } else {
+                storage::create_idempotent(&transaction, task.id, &plan)?
+            });
             task.step = Step::Preparing;
         }
         task.bump();
@@ -580,6 +673,12 @@ impl Workflow {
     {
         let task = &self.tasks[key];
         ensure!(!task.name.trim().is_empty(), "enter the game title");
+        if task.mode == ImportMode::Move {
+            ensure!(
+                task.step == Step::MoveConfirm,
+                "move requires a fresh second confirmation"
+            );
+        }
         if task.existing.is_some() {
             let installation = task.installation(None)?;
             let mut done = task.clone();
@@ -590,12 +689,13 @@ impl Workflow {
             save(&tx, key, &done)?;
             tx.commit()?;
             self.tasks.insert(key.into(), done);
-            return Ok(vec![Outcome::Published(installation)]);
+            return Ok(vec![Outcome::Published(Box::new(installation))]);
         }
         let job = task
             .prepared
             .as_ref()
             .ok_or_else(|| anyhow!("files are not ready"))?;
+        ensure!(job.plan.mode == task.mode, "file handling mode changed");
         let relative = task
             .entry
             .as_ref()
@@ -626,12 +726,22 @@ impl Workflow {
         task.prepared = Some(job.clone());
         task.issue = job.issue;
         match job.state {
+            JobState::Pending if job.plan.mode == ImportMode::Move => {
+                task.step = Step::Preparing;
+                task.issue = Some(Issue::Review);
+            }
             JobState::Pending => {
                 task.step = Step::Preparing;
-                self.queue(key, Work::Prepare(job, Vec::new()));
+                self.pending
+                    .push_back((key.into(), Work::Prepare(job, Vec::new())));
             }
             JobState::Waiting => task.step = Step::Preparing,
-            JobState::Ready if matches!(task.step, Step::Preparing | Step::Publishing) => {
+            JobState::Ready
+                if matches!(
+                    task.step,
+                    Step::Preparing | Step::MoveConfirm | Step::Publishing
+                ) =>
+            {
                 task.step = if task.entry.is_some() {
                     Step::Confirm
                 } else {
@@ -640,15 +750,15 @@ impl Workflow {
             }
             JobState::Publishing => {
                 task.step = Step::Publishing;
-                self.queue(key, Work::Recover(job));
+                self.pending.push_back((key.into(), Work::Recover(job)));
             }
             JobState::CancelPending => {
                 task.step = Step::Cancelling;
-                self.queue(key, Work::Cleanup(job));
+                self.pending.push_back((key.into(), Work::Cleanup(job)));
             }
             JobState::Published => {
                 task.step = Step::Done;
-                self.queue(key, Work::Cleanup(job));
+                self.pending.push_back((key.into(), Work::Cleanup(job)));
             }
             JobState::Cancelled => {
                 self.erase(db, key)?;
@@ -689,6 +799,7 @@ impl Workflow {
             self.rar.clone(),
             cancel,
             protected,
+            self.move_roots.clone(),
         );
     }
 
@@ -744,11 +855,15 @@ impl Workflow {
         if let Some(path) = destination_for_plan(plan) {
             paths.push(path);
         }
-        let occupied = paths.iter().any(|path| {
-            protected
-                .iter()
-                .any(|other| storage::lexical_overlap(path, other))
-        });
+        let occupied = plan
+            .library_root
+            .as_ref()
+            .is_some_and(|library| protected.iter().any(|other| library.starts_with(other)))
+            || paths.iter().any(|path| {
+                protected
+                    .iter()
+                    .any(|other| storage::lexical_overlap(path, other))
+            });
         ensure!(!occupied, "来源或目标与已登记游戏、受管位置或在途任务重叠");
         if plan.mode == ImportMode::ExtractRar {
             if let Some(group) = storage::source_volume_group(&plan.source) {
@@ -786,6 +901,7 @@ impl Workflow {
                     "0" => ImportMode::Reference,
                     "1" => ImportMode::Copy,
                     "2" => ImportMode::ExtractRar,
+                    "3" => ImportMode::Move,
                     _ => return Ok(Vec::new()),
                 }
             }
@@ -805,7 +921,9 @@ impl Workflow {
                     "1" => Runner::Native,
                     "2" => Runner::Java,
                     _ => return Ok(Vec::new()),
-                }
+                };
+                task.pe = None;
+                task.pending_meta = None;
             }
             "entry" => {
                 let number: usize = value.parse()?;
@@ -843,19 +961,37 @@ impl Workflow {
                 task.pe = None;
                 task.pending_meta = None;
             }
+            "clear-chosen-cover" | "clear-chosen-hero" | "clear-chosen-icon" => {
+                let slot = match field {
+                    "clear-chosen-hero" => Slot::Hero,
+                    "clear-chosen-icon" => Slot::Icon,
+                    _ => Slot::Cover,
+                };
+                task.art_mut(slot).clear();
+                task.preview = None;
+            }
             "inspect-pe" => {
-                if let (Some(job), Some(entry)) = (&task.prepared, &task.entry) {
-                    action = Some(Action::Pe(job.clone(), entry.clone()));
+                if let Some(source) = PeSource::for_task(task) {
+                    task.pe = None;
+                    action = Some(Action::Pe(source));
                 }
             }
             "pe-name" => {
-                if let Some(name) = task.pe.as_ref().and_then(|pe| pe.product_name.clone()) {
+                if let Some(name) = task
+                    .pe
+                    .as_ref()
+                    .and_then(|pe| pe.evidence.product_name.clone())
+                {
                     task.name = name.clone();
                     task.query = name;
                 }
             }
             "pe-maker" => {
-                if let Some(maker) = task.pe.as_ref().and_then(|pe| pe.company_name.clone()) {
+                if let Some(maker) = task
+                    .pe
+                    .as_ref()
+                    .and_then(|pe| pe.evidence.company_name.clone())
+                {
                     task.maker = maker;
                 }
             }
@@ -911,17 +1047,17 @@ impl Workflow {
                         }
                     }
                 } else if let Some(index) = index_of(field, "pe-icon-") {
-                    if let (Some(job), Some(entry), Some(group)) = (
-                        &task.prepared,
-                        &task.entry,
-                        task.pe.as_ref().and_then(|pe| pe.icon_groups.get(index)),
+                    if let (Some(source), Some(pe), Some((group, frame))) = (
+                        PeSource::for_task(task),
+                        &task.pe,
+                        task.icon_choices().get(index).copied(),
                     ) {
                         action = Some(Action::Icon(
-                            job.clone(),
-                            entry.clone(),
+                            source,
+                            pe.stamp,
                             group.id.clone(),
                             group.language,
-                            group.preferred_frame,
+                            frame.id,
                             cache,
                         ));
                     }
@@ -1041,12 +1177,34 @@ impl Workflow {
             }
             Ok(Metadata::Artwork(slot, image)) => {
                 *task.art_mut(slot) = image.thumbnail.to_string_lossy().into_owned();
+                task.preview = Some(slot);
             }
             Ok(Metadata::Pe(evidence)) => task.pe = Some(evidence),
             Err(error) => {
                 task.message =
                     if let Some(error) = error.downcast_ref::<wdeck_metadata::MetadataError>() {
-                        error.to_string()
+                        use wdeck_metadata::MetadataError::*;
+                        match error {
+                            InvalidQuery | InvalidId | InvalidPage => "请检查 VNDB 编号或查询词",
+                            NetworkUnavailable
+                            | ProviderUnavailable
+                            | AccessDenied
+                            | ProviderResponseInvalid => "VNDB 暂不可用，可手动填写或稍后重试",
+                            TimedOut => "读取资料超时，请重试",
+                            RateLimited => "VNDB 请求过于频繁，请稍后重试",
+                            ImageHidden => "显示前请先确认图片内容",
+                            InvalidImageReference | InvalidImage => "无法读取图片格式或来源",
+                            InvalidPe => "无法读取该程序的 Windows 资源",
+                            IconUnavailable => "没有可用的 EXE 图标",
+                            TooLarge => "文件超出处理上限",
+                            LocalFileUnavailable if task.step == Step::Artwork => {
+                                "无法读取所选文件，可选择本地图标或图片"
+                            }
+                            LocalFileUnavailable => "无法读取所选文件",
+                            CacheUnavailable => "无法保存图片缓存",
+                            InvalidRequest => "无法处理所选资料",
+                        }
+                        .into()
                     } else {
                         "读取本地资料失败".into()
                     };
@@ -1076,7 +1234,7 @@ impl Workflow {
             return Ok(Vec::new());
         }
         match completion {
-            Completion::Prepare(job, result) => match result {
+            Completion::Prepare(job, _, result) => match result {
                 Ok(prepared) => {
                     let storage_job = storage::record_prepared(db, id, &prepared)?;
                     let task = self.task(key)?;
@@ -1111,7 +1269,7 @@ impl Workflow {
                 }
                 match result.and_then(|verified| {
                     let task = self.tasks[key].clone();
-                    storage::publish_verified(db, id, verified, |tx, published| {
+                    storage::publish_verified(db, id, *verified, |tx, published| {
                         register(tx, &task.installation(Some(published))?)
                     })
                 }) {
@@ -1195,9 +1353,9 @@ impl Workflow {
     ) -> Result<Vec<Outcome>> {
         let installation = self.tasks[key].installation(Some(published))?;
         if !self.protected_roots.contains(&installation.root) {
-            self.protected_roots.push(installation.root.clone());
-            self.protected_roots.sort_unstable();
-            self.protection_epoch = self.protection_epoch.saturating_add(1);
+            let mut roots = self.protected_roots.clone();
+            roots.push(installation.root.clone());
+            self.set_protected_roots(roots)?;
         }
         let task = self.task(key)?;
         task.step = Step::Done;
@@ -1208,7 +1366,7 @@ impl Workflow {
         if let Some(job) = job {
             self.queue(key, Work::Cleanup(job));
         }
-        Ok(vec![Outcome::Published(installation)])
+        Ok(vec![Outcome::Published(Box::new(installation))])
     }
 
     fn notice(&self, key: &str, body: &str) -> Outcome {
@@ -1222,6 +1380,17 @@ impl Workflow {
     }
 }
 
+fn normalize_protected(roots: &mut Vec<PathBuf>) -> Result<()> {
+    ensure!(
+        roots.iter().all(|path| path.is_absolute()
+            && !path.components().any(|part| part == Component::ParentDir)),
+        "protected paths must be absolute paths without traversal"
+    );
+    roots.sort_unstable();
+    roots.dedup();
+    Ok(())
+}
+
 fn index_of(field: &str, prefix: &str) -> Option<usize> {
     field.strip_prefix(prefix)?.parse().ok()
 }
@@ -1231,6 +1400,17 @@ fn destination_for_plan(plan: &ImportPlan) -> Option<PathBuf> {
 }
 
 fn choose_source(task: &mut Task, path: PathBuf) {
+    let is_archive = path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rar"));
+    if is_archive {
+        task.mode = ImportMode::ExtractRar;
+    } else if matches!(task.mode, ImportMode::ExtractRar | ImportMode::Move) {
+        task.mode = ImportMode::Reference;
+    }
+    if task.mode == ImportMode::Reference && likely_shared(&path) {
+        task.mode = ImportMode::Copy;
+    }
     task.name = path
         .file_stem()
         .and_then(|name| name.to_str())
@@ -1238,6 +1418,13 @@ fn choose_source(task: &mut Task, path: PathBuf) {
         .into();
     task.query = task.name.clone();
     task.source = Some(path);
+}
+
+// Presentation hint only. The storage worker establishes the mount type on
+// its directory descriptor before referencing an installation or staging data.
+fn likely_shared(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str() == "NasRoot")
+        || path.starts_with("/run/user") && path.components().any(|part| part.as_os_str() == "gvfs")
 }
 
 fn runner_for(kind: storage::EntryKind) -> Runner {
@@ -1254,4 +1441,137 @@ fn save(db: &Connection, key: &str, task: &Task) -> Result<()> {
         params![key, serde_json::to_string(task)?],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod protection_tests {
+    use super::*;
+    use std::{fs, time::Duration};
+
+    fn pending_worker(wizard: &Workflow) -> anyhow::Result<WorkerEvent> {
+        loop {
+            let event = wizard.events().recv_timeout(Duration::from_secs(5))?;
+            if matches!(&event.completion, Completion::Prepare(..)) {
+                return Ok(event);
+            }
+        }
+    }
+
+    fn pending_job(
+        db: &Connection,
+        root: &Path,
+        art: &Path,
+        source: &Path,
+        library: &Path,
+    ) -> Result<String> {
+        // Persist the exact state left if the actor stops after the transaction
+        // commits and before the worker receives the job.
+        drop(Workflow::open(db, root.into(), art.into())?);
+        let mut task = Task::new(library.into());
+        task.source = Some(source.into());
+        task.mode = ImportMode::Copy;
+        task.step = Step::Preparing;
+        let plan = ImportPlan {
+            source: source.into(),
+            library_root: Some(library.into()),
+            destination: None,
+            mode: ImportMode::Copy,
+        };
+        task.prepared = Some(storage::create_idempotent(db, task.id, &plan)?);
+        let key = task_key(task.id);
+        save(db, &key, &task)?;
+        Ok(key)
+    }
+
+    #[test]
+    fn first_recovered_pending_job_cannot_stage_under_a_protected_install() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("library");
+        let installed = root.join("installed");
+        let library = installed.join("save");
+        let source = temp.path().join("source");
+        let art = temp.path().join("art");
+        fs::create_dir_all(&library)?;
+        fs::create_dir(&source)?;
+        fs::write(source.join("game.exe"), b"source")?;
+        fs::write(library.join("existing"), b"retained")?;
+        let db = Connection::open_in_memory()?;
+        let key = pending_job(&db, &root, &art, &source, &library)?;
+        let mut wizard = Workflow::open_protected(&db, root, art, vec![installed])?;
+        let event = pending_worker(&wizard)?;
+        wizard.handle(&db, event, |_, _| panic!("prepared work must not publish"))?;
+        assert_eq!(wizard.tasks[&key].issue, Some(Issue::Conflict));
+        assert!(!library.join(".wdeck-staging").exists());
+        assert_eq!(fs::read(library.join("existing"))?, b"retained");
+        Ok(())
+    }
+
+    #[test]
+    fn changed_protection_rechecks_a_prepared_completion_before_accepting_it() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("library");
+        let source = temp.path().join("source");
+        let art = temp.path().join("art");
+        fs::create_dir(&root)?;
+        fs::create_dir(&source)?;
+        fs::write(source.join("game.exe"), b"source")?;
+        let db = Connection::open_in_memory()?;
+        let key = pending_job(&db, &root, &art, &source, &root)?;
+        let mut wizard = Workflow::open(&db, root.clone(), art)?;
+        let event = pending_worker(&wizard)?;
+        assert!(matches!(event.completion, Completion::Prepare(_, _, Ok(_))));
+        wizard.set_protected_roots(vec![root])?;
+        wizard.handle(&db, event, |_, _| panic!("prepared work must not publish"))?;
+        assert!(wizard.busy());
+        let rechecked = pending_worker(&wizard)?;
+        wizard.handle(&db, rechecked, |_, _| {
+            panic!("prepared work must not publish")
+        })?;
+        assert_eq!(wizard.tasks[&key].issue, Some(Issue::Conflict));
+        Ok(())
+    }
+
+    #[test]
+    fn protected_published_path_is_left_intact_for_review_on_recovery() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("library");
+        let source = temp.path().join("source");
+        let art = temp.path().join("art");
+        fs::create_dir(&root)?;
+        fs::create_dir(&source)?;
+        fs::write(source.join("game.exe"), b"game data")?;
+        let db = Connection::open_in_memory()?;
+        let key = pending_job(&db, &root, &art, &source, &root)?;
+        let mut task = serde_json::from_str::<Task>(&db.query_row(
+            "SELECT data FROM workflow_tasks WHERE task_key=?1",
+            [&key],
+            |row| row.get::<_, String>(0),
+        )?)?;
+        let job = storage::load(&db, task.id)?.unwrap();
+        let prepared = storage::prepare(
+            &job,
+            &storage::WorkOptions::default(),
+            &Cancellation::default(),
+        )?;
+        storage::record_prepared(&db, job.id, &prepared)?;
+        storage::set_destination(&db, job.id, Path::new("staged-game"))?;
+        let destination = root.join("staged-game");
+        assert!(storage::publish(&db, job.id, |_, _| Err(anyhow!(
+            "simulate loss before registration"
+        )))
+        .is_err());
+        assert!(destination.join("game.exe").is_file());
+        task.step = Step::Publishing;
+        task.prepared = storage::load(&db, job.id)?;
+        save(&db, &key, &task)?;
+
+        let mut wizard = Workflow::open_protected(&db, root, art, vec![destination.clone()])?;
+        let event = wizard.events().recv_timeout(Duration::from_secs(5))?;
+        wizard.handle(&db, event, |_, _| {
+            panic!("a protected target must not be registered")
+        })?;
+        assert_eq!(storage::load(&db, job.id)?.unwrap().state, JobState::Review);
+        assert_eq!(fs::read(destination.join("game.exe"))?, b"game data");
+        Ok(())
+    }
 }

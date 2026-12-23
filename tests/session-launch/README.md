@@ -2,7 +2,11 @@
 
 发布目录为 `~/.local/share/wdeck/releases/<tag>`。`current` 可以指向该发布，票据始终固定到实际发布路径。使用 `bash ~/.local/share/wdeck/current/platform/armada/arm once` 预约下次启动原厂 Steam unit 时进入 wDeck，或把 `once` 换成 `cancel` 取消。两条命令都只管理当前用户运行目录中与票据匹配的临时 drop-in，不启动、停止或重启正在运行的会话。
 
+`enter --check` 只核验本机座席、厂商脚本、发布文件和原版 Steam 是否空闲。实际执行 `enter` 或 `enter --trial` 时，脚本会再核对 Steam 进程身份后请求正常退出。启动请求被消费后仍会等待本次会话就绪，通过固定发布中的存活核心进程、当前座席和本次运行目录核验心跳。取消、启动失败和等待超时分别报告。中断或超时时，脚本只撤销仍未消费的本次票据。
+
 `entry` 校验并消费一次性票据，移除匹配的 override，重新加载用户 unit。在启动 wDeck 前核对两个厂商脚本的 SHA-256 及当前本地 `seat0` 会话。只解析与当前验证版本一致的厂商脚本。临时副本保留设备 quirks、显示启动及退出流程，隔离模式、EDID 与短期启动记录，省去 Steam 通知、Mangoapp、Steam 配置写入与旧 Steam 恢复钩子。任一步预检不满足即启动原厂入口。试验脚本和会话选择都留在当前用户的运行目录。原厂 Steam 的特定 client override 不会被加载进 wDeck。
+
+随机票据凭据只在用户私有运行目录和启动脚本自身的未导出变量中流转。一次性 unit override 使用凭据摘要，启动的客户端和游戏环境中不传递凭据或摘要。
 
 `supervise` 从同一发布执行核心并传入 `WDECK_MANAGED=1`、`WDECK_SESSION_ID`、`WDECK_FPS_EXCLUSIVE=1`、`WDECK_PERF_JOURNAL` 和 `WDECK_HEARTBEAT`。有 `platform/armada/controller.sh` 时调用其 `wdeck_prepare` 和 `wdeck_restore`，包括部分准备失败后的清理。独立 `flock` 父进程持有监督锁，子进程继承不到该文件描述符。
 

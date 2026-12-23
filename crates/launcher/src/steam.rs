@@ -111,8 +111,7 @@ impl SteamClient {
 
     pub fn status(&mut self) -> Result<SteamStatus> {
         self.reap_helpers();
-        let processes = process::snapshot()?;
-        let state = self.status_in(&processes);
+        let (processes, state) = self.census()?;
         match state {
             SteamStatus::External | SteamStatus::Ready { .. } | SteamStatus::Stopping => {
                 return Ok(state)
@@ -124,6 +123,13 @@ impl SteamClient {
             && self.relaunched < 2
             && !self.has_steam_helpers(&processes)
         {
+            let (fresh, state) = self.census()?;
+            if state != SteamStatus::Stopped {
+                return Ok(state);
+            }
+            if self.has_steam_helpers(&fresh) {
+                return Ok(SteamStatus::Starting);
+            }
             self.relaunched += 1;
             self.bootstrap = Some(self.spawn_control(&[])?);
             return Ok(SteamStatus::Starting);
@@ -150,10 +156,8 @@ impl SteamClient {
             SteamStatus::Stopped => {
                 // Check again immediately before invoking a wrapper that may hand off to an
                 // existing client. Any remaining Steam helpers also make the instance ambiguous.
-                let processes = process::snapshot()?;
-                if self.status_in(&processes) != SteamStatus::Stopped
-                    || self.has_steam_helpers(&processes)
-                {
+                let (processes, state) = self.census()?;
+                if state != SteamStatus::Stopped || self.has_steam_helpers(&processes) {
                     return Err(LauncherError::SteamExternalClient);
                 }
                 self.token = Uuid::new_v4().to_string();
@@ -175,10 +179,13 @@ impl SteamClient {
     }
 
     pub fn open_app(&mut self, id: &str) -> Result<SteamAppRun> {
+        self.open_app_before(id, Instant::now() + START_TIMEOUT)
+    }
+    pub fn open_app_before(&mut self, id: &str, deadline: Instant) -> Result<SteamAppRun> {
         let id = app_id(id)?.to_string();
         let client = self.ready()?;
         let uri = format!("steam://rungameid/{id}");
-        let request = self.send(client, &["-ifrunning", &uri])?;
+        let request = self.send_before(client, &["-ifrunning", &uri], Some(deadline))?;
         Ok(SteamAppRun {
             app_id: id,
             client,
@@ -187,9 +194,16 @@ impl SteamClient {
     }
 
     pub fn show_install(&mut self, id: &str) -> Result<()> {
+        self.show_install_before(id, Instant::now() + START_TIMEOUT)
+    }
+    pub fn show_install_before(&mut self, id: &str, deadline: Instant) -> Result<()> {
         let id = app_id(id)?;
         let client = self.ready()?;
-        self.send(client, &["-ifrunning", &format!("steam://install/{id}")])?;
+        self.send_before(
+            client,
+            &["-ifrunning", &format!("steam://install/{id}")],
+            Some(deadline),
+        )?;
         Ok(())
     }
 
@@ -197,8 +211,8 @@ impl SteamClient {
     /// provenance before applying any per-install routing or settings.
     pub fn game_processes(&self, id: &str) -> Result<Vec<SteamProcess>> {
         let id = app_id(id)?.to_string();
-        let processes = process::snapshot()?;
-        let owner = self.owner_from(&processes)?;
+        let (processes, state) = self.census()?;
+        let owner = Self::owner_from(state)?;
         Ok(processes
             .values()
             .filter_map(|process| {
@@ -211,15 +225,15 @@ impl SteamClient {
     /// One /proc snapshot for the managed Steam client, its UI helpers, and its games.
     /// The compositor still decides which of these PIDs actually owns a window.
     pub fn owned_processes(&self) -> Result<Vec<SteamProcess>> {
-        let processes = process::snapshot()?;
-        let owner = if self.status_in(&processes) == SteamStatus::Stopping {
+        let (processes, state) = self.census()?;
+        let owner = if state == SteamStatus::Stopping {
             processes
                 .values()
                 .find(|process| main_candidate(process))
                 .map(|process| process.identity)
                 .ok_or(LauncherError::SteamNotReady)?
         } else {
-            self.owner_from(&processes)?
+            Self::owner_from(state)?
         };
         Ok(processes
             .values()
@@ -246,8 +260,8 @@ impl SteamClient {
     }
 
     pub fn identify_app_process(&self, identity: ProcessIdentity) -> Result<Option<SteamProcess>> {
-        let processes = process::snapshot()?;
-        let owner = self.owner_from(&processes)?;
+        let (processes, state) = self.census()?;
+        let owner = Self::owner_from(state)?;
         Ok(processes
             .get(&identity.pid)
             .filter(|process| process.identity == identity)
@@ -255,8 +269,8 @@ impl SteamClient {
     }
 
     pub fn processes_for_launch(&self, launch: &SteamAppRun) -> Result<Vec<SteamProcess>> {
-        let processes = process::snapshot()?;
-        let owner = self.owner_from(&processes)?;
+        let (processes, state) = self.census()?;
+        let owner = Self::owner_from(state)?;
         if launch.client != owner {
             return Err(LauncherError::SteamExternalClient);
         }
@@ -285,8 +299,8 @@ impl SteamClient {
         if active_game_known_to_session {
             return Err(LauncherError::SteamActiveGame);
         }
-        let processes = process::snapshot()?;
-        if self.owner_from(&processes)? != client {
+        let (processes, state) = self.census()?;
+        if Self::owner_from(state)? != client {
             return Err(LauncherError::SteamExternalClient);
         }
         if processes
@@ -302,6 +316,13 @@ impl SteamClient {
     }
 
     pub fn poll_shutdown(&mut self) -> Result<SteamShutdown> {
+        self.poll_shutdown_with(process::snapshot)
+    }
+
+    fn poll_shutdown_with(
+        &mut self,
+        snapshot: impl FnMut() -> Result<BTreeMap<u32, Process>>,
+    ) -> Result<SteamShutdown> {
         self.reap_helpers();
         let _ = self.reap_bootstrap()?;
         let Some(since) = self.stopping else {
@@ -311,13 +332,15 @@ impl SteamClient {
                 Err(LauncherError::SteamNotReady)
             };
         };
-        let processes = process::snapshot()?;
-        let main_exists = processes.values().any(main_candidate);
-        if self.status_in(&processes) == SteamStatus::External {
+        let (processes, state) = self.census_with(snapshot)?;
+        if state == SteamStatus::External {
             self.stopping = None;
             return Err(LauncherError::SteamExternalClient);
         }
-        if !main_exists && !self.has_steam_helpers(&processes) && self.bootstrap.is_none() {
+        if !processes.values().any(main_candidate)
+            && !self.has_steam_helpers(&processes)
+            && self.bootstrap.is_none()
+        {
             self.stopping = None;
             self.started = None;
             return Ok(SteamShutdown::Complete);
@@ -335,6 +358,54 @@ impl SteamClient {
             SteamStatus::External => Err(LauncherError::SteamExternalClient),
             _ => Err(LauncherError::SteamNotReady),
         }
+    }
+
+    fn census(&self) -> Result<(BTreeMap<u32, Process>, SteamStatus)> {
+        self.census_with(process::snapshot)
+    }
+
+    fn census_with(
+        &self,
+        mut snapshot: impl FnMut() -> Result<BTreeMap<u32, Process>>,
+    ) -> Result<(BTreeMap<u32, Process>, SteamStatus)> {
+        let processes = snapshot()?;
+        let state = self.status_in(&processes);
+        if state != SteamStatus::External {
+            return Ok((processes, state));
+        }
+        // A candidate can exit during verification. Also, a freshly forked
+        // helper can still have Steam's comm until it execs its own executable.
+        let fresh = snapshot()?;
+        let state = self.status_in(&fresh);
+        if state == SteamStatus::External {
+            return Ok((fresh, state));
+        }
+        let unresolved = processes.values().filter(|p| main_candidate(p)).any(|old| {
+            if let Some(new) = fresh
+                .get(&old.identity.pid)
+                .filter(|p| p.identity == old.identity)
+            {
+                // The fresh classification accepted its only Steam candidate
+                // with the full ownership check, or this PID has become a helper.
+                if main_candidate(new)
+                    || new.exe().is_some_and(|exe| {
+                        exe.file_name()
+                            .is_some_and(|name| name != "steam" && name != "steam (deleted)")
+                    })
+                {
+                    return false;
+                }
+            }
+            !process::exited(old.identity)
+        });
+        Ok((
+            fresh,
+            if unresolved {
+                SteamStatus::External
+            } else {
+                state
+            },
+        ))
     }
 
     fn status_in(&self, processes: &BTreeMap<u32, Process>) -> SteamStatus {
@@ -360,8 +431,8 @@ impl SteamClient {
         }
     }
 
-    fn owner_from(&self, processes: &BTreeMap<u32, Process>) -> Result<ProcessIdentity> {
-        match self.status_in(processes) {
+    fn owner_from(state: SteamStatus) -> Result<ProcessIdentity> {
+        match state {
             SteamStatus::Ready { client } => Ok(client),
             SteamStatus::External => Err(LauncherError::SteamExternalClient),
             _ => Err(LauncherError::SteamNotReady),
@@ -437,12 +508,23 @@ impl SteamClient {
     }
 
     fn send(&mut self, expected: ProcessIdentity, args: &[&str]) -> Result<ProcessIdentity> {
+        self.send_before(expected, args, None)
+    }
+    fn send_before(
+        &mut self,
+        expected: ProcessIdentity,
+        args: &[&str],
+        deadline: Option<Instant>,
+    ) -> Result<ProcessIdentity> {
         if self.helpers.len() >= 8 {
             return Err(LauncherError::SteamNotReady);
         }
-        let processes = process::snapshot()?;
-        if self.owner_from(&processes)? != expected {
+        let (_, state) = self.census()?;
+        if Self::owner_from(state)? != expected {
             return Err(LauncherError::SteamExternalClient);
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(LauncherError::SteamNotReady);
         }
         let mut child = self.spawn_control(args)?;
         let identity = process::inspect_process(child.id());
@@ -510,6 +592,110 @@ impl SteamClient {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn blocked_process(binary: &Path) -> Child {
+        assert!(Command::new("/bin/cp")
+            .arg("/bin/cat")
+            .arg(binary)
+            .status()
+            .unwrap()
+            .success());
+        Command::new(binary)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    fn fixture_client(root: &Path) -> SteamClient {
+        fs::create_dir(root.join("steamapps")).unwrap();
+        SteamClient::new(SteamSettings {
+            steam_root: root.to_owned(),
+            wrapper: "/bin/true".into(),
+            display: ":19".into(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn shutdown_rechecks_an_exited_candidate_but_rejects_a_live_external_client() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let mut client = fixture_client(root);
+        let mut process = blocked_process(&root.join("steam"));
+        let candidate = process::info(process.id()).unwrap();
+        assert!(main_candidate(&candidate));
+        let census = BTreeMap::from([(candidate.identity.pid, candidate)]);
+
+        client.stopping = Some(Instant::now());
+        let mut calls = 0;
+        assert_eq!(
+            client.poll_shutdown_with(|| {
+                calls += 1;
+                Ok(census.clone())
+            }),
+            Err(LauncherError::SteamExternalClient)
+        );
+        assert_eq!(calls, 2);
+        assert!(process.try_wait().unwrap().is_none());
+
+        client.stopping = Some(Instant::now());
+        let mut incomplete = [census.clone(), BTreeMap::new()].into_iter();
+        assert_eq!(
+            client.poll_shutdown_with(|| Ok(incomplete.next().unwrap())),
+            Err(LauncherError::SteamExternalClient)
+        );
+        assert!(process.try_wait().unwrap().is_none());
+
+        client.stopping = Some(Instant::now());
+        drop(process.stdin.take());
+        assert!(process.wait().unwrap().success());
+        let mut samples = [census, BTreeMap::new()].into_iter();
+        assert_eq!(
+            client.poll_shutdown_with(|| Ok(samples.next().unwrap())),
+            Ok(SteamShutdown::Complete)
+        );
+        assert!(samples.next().is_none());
+    }
+
+    #[test]
+    fn fresh_census_checks_the_executable_of_a_renamed_live_candidate() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let client = fixture_client(root);
+        for (binary, expected) in [
+            ("helper", SteamStatus::Stopped),
+            ("steam", SteamStatus::External),
+        ] {
+            let mut child = blocked_process(&root.join(binary));
+            let process = process::info(child.id()).unwrap();
+            let mut old = process.clone();
+            old.comm = "steam".into();
+            let mut fresh = process;
+            fresh.comm = "helper".into();
+            let mut samples = [
+                BTreeMap::from([(child.id(), old)]),
+                BTreeMap::from([(child.id(), fresh)]),
+            ]
+            .into_iter();
+            assert_eq!(
+                client
+                    .census_with(|| Ok(samples.next().unwrap()))
+                    .unwrap()
+                    .1,
+                expected
+            );
+            assert!(samples.next().is_none());
+            assert!(child.try_wait().unwrap().is_none());
+            drop(child.stdin.take());
+            assert!(child.wait().unwrap().success());
+        }
+    }
+}
+
 fn main_candidate(process: &Process) -> bool {
     !process.dead() && process.comm == "steam"
 }
@@ -544,7 +730,7 @@ fn decimal_game_id(id: &str) -> bool {
         && id.parse::<u64>().is_ok()
 }
 
-fn verify_idle(steam_root: &Path) -> Result<()> {
+pub fn verify_idle(steam_root: &Path) -> Result<()> {
     let snapshot = scan_manifests(steam_root)?;
     if snapshot
         .entries

@@ -1,6 +1,7 @@
 use crate::{
     check_cancel, fail, Cancellation, InstallGuard, Result, SaveBase, SaveCandidate, SaveIssue,
     SaveLimits, SaveRoots, SaveSelection, SaveStore, Snapshot, SnapshotId, SnapshotKind,
+    SnapshotListing,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -9,14 +10,16 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 use wdeck_storage::fs::{remove_child, Dir, Identity, Stamp};
+use wdeck_storage::RootIdentity;
 
 const MAX_RECORD: u64 = 64 * 1024 * 1024;
 const SNAPSHOTS: &str = "snapshots";
 const MANIFEST: &str = "manifest.json";
+const MAX_CATALOG: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Content {
@@ -38,10 +41,51 @@ pub(crate) struct Manifest {
     pub entries: Vec<Entry>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum DirectoryIdentity {
+    Durable(RootIdentity),
+    Legacy(Identity),
+}
+
+impl DirectoryIdentity {
+    pub fn capture(dir: &Dir) -> Result<Self> {
+        Ok(Self::Durable(RootIdentity::from_dir(dir)?))
+    }
+
+    pub fn matches(&self, dir: &Dir) -> Result<bool> {
+        Ok(match self {
+            Self::Durable(expected) => RootIdentity::from_dir(dir)? == *expected,
+            // The old format cannot prove a match across a new device number.
+            Self::Legacy(expected) => dir.identity()? == *expected,
+        })
+    }
+}
+
+#[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RootsIdentity {
-    game: Option<Identity>,
-    prefix: Option<Identity>,
+    game: Option<DirectoryIdentity>,
+    prefix: Option<DirectoryIdentity>,
+}
+
+impl RootsIdentity {
+    pub fn matches(&self, roots: &Roots, legacy: bool, uses_game: bool) -> Result<bool> {
+        let matches = |expected: Option<&DirectoryIdentity>, observed: Option<&Dir>| match (
+            expected, observed,
+        ) {
+            (None, None) => Ok(true),
+            (Some(expected), Some(dir))
+                if matches!(expected, DirectoryIdentity::Legacy(_)) == legacy =>
+            {
+                expected.matches(dir)
+            }
+            _ => Ok(false),
+        };
+        // Older prefix-only restores may have started without a game guard.
+        Ok(((!uses_game && self.game.is_none())
+            || matches(self.game.as_ref(), roots.game.as_ref())?)
+            && matches(self.prefix.as_ref(), roots.prefix.as_ref())?)
+    }
 }
 
 pub(crate) struct Roots {
@@ -53,14 +97,17 @@ impl Roots {
     pub fn open<'a>(
         paths: &SaveRoots,
         targets: impl IntoIterator<Item = &'a SaveSelection>,
+        lock: &InstallGuard,
     ) -> Result<Self> {
         let mut bases = BTreeSet::new();
         for target in targets {
             validate_target(target)?;
             bases.insert(target.base);
         }
-        let game = if bases.contains(&SaveBase::Game) {
-            Some(Dir::open(&paths.game)?)
+        let game = if bases.contains(&SaveBase::Game) || lock.game.is_some() {
+            let game = Dir::open(&paths.game)?;
+            lock.check_game(&game)?;
+            Some(game)
         } else {
             None
         };
@@ -76,10 +123,25 @@ impl Roots {
         Ok(Self { game, prefix })
     }
 
-    pub fn identity(&self) -> Result<RootsIdentity> {
+    pub fn identity(&self) -> Result<(Option<Identity>, Option<Identity>)> {
+        Ok((
+            self.game.as_ref().map(Dir::identity).transpose()?,
+            self.prefix.as_ref().map(Dir::identity).transpose()?,
+        ))
+    }
+
+    pub fn durable_identity(&self) -> Result<RootsIdentity> {
         Ok(RootsIdentity {
-            game: self.game.as_ref().map(Dir::identity).transpose()?,
-            prefix: self.prefix.as_ref().map(Dir::identity).transpose()?,
+            game: self
+                .game
+                .as_ref()
+                .map(DirectoryIdentity::capture)
+                .transpose()?,
+            prefix: self
+                .prefix
+                .as_ref()
+                .map(DirectoryIdentity::capture)
+                .transpose()?,
         })
     }
 
@@ -144,16 +206,18 @@ fn system_directory(name: &str) -> bool {
         "logs",
         "shadercache",
         "packages",
+        "fex-emu",
+        "downloads",
+        "pictures",
+        "templates",
+        "videos",
+        "music",
     ]
     .iter()
     .any(|excluded| excluded.eq_ignore_ascii_case(name))
 }
 
-/// Discover common game-local folders and at most the immediate children of
-/// real Proton save buckets. Linked Documents folders are intentionally skipped.
-pub(crate) fn discover(paths: &SaveRoots) -> Result<Vec<SaveCandidate>> {
-    let game = Dir::open(&paths.game)?;
-    let mut candidates = Vec::new();
+fn portable(game: &Dir, base: &Path, candidates: &mut Vec<SaveCandidate>) -> Result<()> {
     for entry in game.entries(8192)? {
         let Some(name) = entry.to_str() else { continue };
         if ["save", "saves", "savedata", "savegames"]
@@ -164,10 +228,32 @@ pub(crate) fn discover(paths: &SaveRoots) -> Result<Vec<SaveCandidate>> {
             candidates.push(SaveCandidate {
                 selection: SaveSelection {
                     base: SaveBase::Game,
-                    relative: PathBuf::from(entry),
+                    relative: base.join(entry),
                 },
                 recommended: true,
             });
+        }
+    }
+    Ok(())
+}
+
+/// Check only the install root, the selected executable's directory, and
+/// immediate children of real Proton buckets. Never follow a user link.
+pub(crate) fn discover(paths: &SaveRoots, game: &Dir) -> Result<Vec<SaveCandidate>> {
+    let mut candidates = Vec::new();
+    portable(game, Path::new(""), &mut candidates)?;
+    if let Some(entry) = &paths.entry_dir {
+        validate_target(&SaveSelection {
+            base: SaveBase::Game,
+            relative: entry.clone(),
+        })?;
+        if !candidates
+            .iter()
+            .any(|c| entry.starts_with(&c.selection.relative))
+        {
+            if let Ok(dir) = game.read_path(entry).and_then(Dir::from_file) {
+                portable(&dir, entry, &mut candidates)?;
+            }
         }
     }
     let Some(prefix) = &paths.prefix else {
@@ -388,11 +474,65 @@ fn scan(
 }
 
 pub(crate) fn write_record<T: Serialize>(directory: &Dir, name: &str, value: &T) -> Result<()> {
-    let mut file = directory.create_file(OsStr::new(name), 0o600)?;
-    serde_json::to_writer(&mut file, value)?;
-    file.sync_all()?;
-    directory.sync()?;
-    Ok(())
+    publish_file(directory, name, |file| {
+        let mut writer = RecordWriter {
+            inner: io::BufWriter::new(file),
+            remaining: MAX_RECORD,
+        };
+        if let Err(error) = serde_json::to_writer(&mut writer, value) {
+            if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) {
+                return Err(fail(SaveIssue::Limit, "save record exceeds size limit"));
+            }
+            return Err(io::Error::from(error).into());
+        }
+        writer.flush()?;
+        Ok(())
+    })
+}
+
+struct RecordWriter<W> {
+    inner: W,
+    remaining: u64,
+}
+
+impl<W: Write> Write for RecordWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "save record exceeds size limit",
+            ));
+        }
+        let count = self.inner.write(bytes)?;
+        self.remaining -= count as u64;
+        Ok(count)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Put a completed, synced file at a new name without replacing an existing record.
+pub(crate) fn publish_file(
+    directory: &Dir,
+    name: &str,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
+    let temporary = format!(".{name}.tmp-{}", Uuid::new_v4());
+    let temp = OsStr::new(&temporary);
+    let mut file = directory.create_file(temp, 0o600)?;
+    let result = (|| {
+        write(&mut file)?;
+        file.sync_all()?;
+        directory.rename_noreplace(temp, directory, OsStr::new(name))?;
+        directory.sync()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = directory.unlink(temp, false);
+    }
+    result
 }
 
 pub(crate) fn read_record<T: serde::de::DeserializeOwned>(
@@ -400,11 +540,20 @@ pub(crate) fn read_record<T: serde::de::DeserializeOwned>(
     name: &str,
 ) -> Result<T> {
     let file = directory.read(OsStr::new(name))?;
-    if !file.metadata()?.is_file() || file.metadata()?.len() > MAX_RECORD {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_RECORD {
         return Err(fail(SaveIssue::InvalidSnapshot, "invalid snapshot record"));
     }
-    serde_json::from_reader(io::BufReader::new(file.take(MAX_RECORD)))
-        .map_err(|_| fail(SaveIssue::InvalidSnapshot, "snapshot record is unreadable"))
+    let mut input = io::BufReader::new(file.take(MAX_RECORD + 1));
+    let value = serde_json::from_reader(&mut input)
+        .map_err(|_| fail(SaveIssue::InvalidSnapshot, "snapshot record is unreadable"))?;
+    if input.get_ref().limit() == 0 {
+        return Err(fail(
+            SaveIssue::InvalidSnapshot,
+            "snapshot record exceeds size limit",
+        ));
+    }
+    Ok(value)
 }
 
 pub(crate) fn store_dir(lock: &InstallGuard) -> Result<Dir> {
@@ -423,7 +572,16 @@ pub(crate) fn open_snapshot(
     lock: &InstallGuard,
     id: SnapshotId,
 ) -> Result<(Dir, Manifest)> {
-    let directory = store_dir(lock)?.child(OsStr::new(&id.to_string()))?;
+    open_snapshot_at(store, lock, &store_dir(lock)?, id)
+}
+
+fn open_snapshot_at(
+    store: &SaveStore,
+    lock: &InstallGuard,
+    root: &Dir,
+    id: SnapshotId,
+) -> Result<(Dir, Manifest)> {
+    let directory = root.child(OsStr::new(&id.to_string()))?;
     directory.check_private()?;
     let manifest: Manifest = read_record(&directory, MANIFEST)?;
     if manifest.version != 1
@@ -479,6 +637,124 @@ pub(crate) fn open_snapshot(
         ));
     }
     Ok((directory, manifest))
+}
+
+#[derive(Serialize, Deserialize)]
+struct Retirement {
+    installation: Uuid,
+    snapshot: SnapshotId,
+    directory: RootIdentity,
+}
+
+fn retirement_names(id: SnapshotId) -> (String, String) {
+    (format!(".retired-{id}"), format!(".retirement-{id}.json"))
+}
+
+fn reclaim_retired(root: &Dir, lock: &InstallGuard, id: SnapshotId) -> Result<()> {
+    let (retired, receipt) = retirement_names(id);
+    let proof: Retirement = read_record(root, &receipt)?;
+    if proof.installation != lock.install || proof.snapshot != id {
+        return Err(fail(
+            SaveIssue::InvalidSnapshot,
+            "snapshot retirement identity mismatch",
+        ));
+    }
+    let retired = OsStr::new(&retired);
+    match root.child(retired) {
+        Ok(dir) => {
+            dir.check_private()?;
+            if RootIdentity::from_dir(&dir)? != proof.directory {
+                return Err(fail(
+                    SaveIssue::InvalidSnapshot,
+                    "retired snapshot directory changed",
+                ));
+            }
+            let entries = dir.entries(100_001)?;
+            for name in &entries {
+                let blob = name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix("blob-"))
+                    .is_some_and(|index| {
+                        index.len() == 6 && index.bytes().all(|c| c.is_ascii_digit())
+                    });
+                let metadata = dir.read(name)?.metadata()?;
+                if (name != MANIFEST && !blob) || !metadata.is_file() || metadata.nlink() != 1 {
+                    return Err(fail(
+                        SaveIssue::InvalidSnapshot,
+                        "unrecognized retired snapshot payload retained",
+                    ));
+                }
+            }
+            for name in entries {
+                dir.unlink(&name, false)?;
+            }
+            dir.sync()?;
+            if root.child(retired)?.identity()? != dir.identity()? {
+                return Err(fail(
+                    SaveIssue::InvalidSnapshot,
+                    "retired snapshot directory changed",
+                ));
+            }
+            root.unlink(retired, true)?;
+            root.sync()?;
+        }
+        // An intent can survive a crash before the rename or after rmdir.
+        // Neither case authorizes deleting the original UUID directory.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    root.unlink(OsStr::new(&receipt), false)?;
+    root.sync()?;
+    Ok(())
+}
+
+fn retire(store: &SaveStore, lock: &InstallGuard, root: &Dir, snapshot: &Snapshot) -> Result<()> {
+    let (dir, manifest) = open_snapshot_at(store, lock, root, snapshot.id)?;
+    if manifest.summary != *snapshot {
+        return Err(fail(
+            SaveIssue::Changed,
+            "snapshot changed before retirement",
+        ));
+    }
+    let (retired, receipt) = retirement_names(snapshot.id);
+    write_record(
+        root,
+        &receipt,
+        &Retirement {
+            installation: lock.install,
+            snapshot: snapshot.id,
+            directory: RootIdentity::from_dir(&dir)?,
+        },
+    )?;
+    let name = snapshot.id.to_string();
+    let name = OsStr::new(&name);
+    if root.child(name)?.identity()? != dir.identity()? {
+        return Err(fail(
+            SaveIssue::Changed,
+            "snapshot changed before retirement",
+        ));
+    }
+    root.rename_noreplace(name, root, OsStr::new(&retired))?;
+    root.sync()?;
+    reclaim_retired(root, lock, snapshot.id)
+}
+
+fn retry_retirements(root: &Dir, lock: &InstallGuard) {
+    let Ok(names) = root.entries(MAX_CATALOG) else {
+        return;
+    };
+    for name in names {
+        let id = name
+            .to_str()
+            .and_then(|text| text.strip_prefix(".retirement-"))
+            .and_then(|text| text.strip_suffix(".json"))
+            .and_then(|text| Uuid::parse_str(text).ok());
+        if let Some(id) = id {
+            if name == retirement_names(id).1.as_str() {
+                let _ = reclaim_retired(root, lock, id);
+            }
+        }
+    }
 }
 
 pub(crate) struct Builder {
@@ -598,7 +874,11 @@ pub(crate) fn capture(
             "invalid save selection or retention count",
         ));
     }
-    let roots = Roots::open(paths, selected)?;
+    let rotate = matches!(kind, SnapshotKind::Automatic | SnapshotKind::UncertainExit);
+    if rotate {
+        retry_retirements(&store_dir(lock)?, lock);
+    }
+    let roots = Roots::open(paths, selected, lock)?;
     let selected: Vec<_> = selected
         .iter()
         .collect::<BTreeSet<_>>()
@@ -628,35 +908,45 @@ pub(crate) fn capture(
             content: Some(content),
         });
     }
-    if Roots::open(paths, &selected)?.identity()? != roots.identity()?
+    if Roots::open(paths, &selected, lock)?.identity()? != roots.identity()?
         || scan(&roots, &selected, store.limits, cancel)? != (files, skipped)
     {
         return Err(fail(SaveIssue::Changed, "save set changed during snapshot"));
     }
     check_cancel(cancel)?;
     let snapshot = builder.commit(lock, kind, entries, skipped)?;
-    if kind == SnapshotKind::Automatic {
-        let snapshots = store_dir(lock)?;
-        let automatic = list(store, lock)?
-            .into_iter()
-            .filter(|entry| entry.kind == kind && entry.id != snapshot.id);
-        for old in automatic.skip(retain - 1) {
-            remove_child(&snapshots, OsStr::new(&old.id.to_string()), 3)?;
-            snapshots.sync()?;
+    if rotate {
+        // A cleanup failure cannot undo an already committed snapshot.
+        if let Ok(root) = store_dir(lock) {
+            if let Ok(listing) = list(store, lock, &root) {
+                let older = listing
+                    .snapshots
+                    .into_iter()
+                    .filter(|entry| entry.kind == kind && entry.id != snapshot.id);
+                for old in older.skip(retain - 1) {
+                    let _ = retire(store, lock, &root, &old);
+                }
+            }
         }
     }
     Ok(snapshot)
 }
 
-pub(crate) fn list(store: &SaveStore, lock: &InstallGuard) -> Result<Vec<Snapshot>> {
-    let mut entries = Vec::new();
-    for name in store_dir(lock)?.entries(10_000)? {
+pub(crate) fn list(store: &SaveStore, lock: &InstallGuard, root: &Dir) -> Result<SnapshotListing> {
+    let mut entries = SnapshotListing::default();
+    for name in root.entries(MAX_CATALOG)? {
         let Some(id) = name.to_str().and_then(|name| Uuid::parse_str(name).ok()) else {
             continue;
         };
-        entries.push(open_snapshot(store, lock, id)?.1.summary);
+        if name != id.to_string().as_str() {
+            continue;
+        }
+        match open_snapshot_at(store, lock, root, id) {
+            Ok((_, manifest)) => entries.snapshots.push(manifest.summary),
+            Err(_) => entries.unavailable.push(id),
+        }
     }
-    entries.sort_by(|left, right| {
+    entries.snapshots.sort_by(|left, right| {
         (right.created_unix_millis, right.id).cmp(&(left.created_unix_millis, left.id))
     });
     Ok(entries)
@@ -676,4 +966,128 @@ pub(crate) fn ensure_content(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::issue;
+    use serde::ser::SerializeSeq;
+    use std::fs;
+
+    #[test]
+    fn rotation_recovers_retired_directory_after_manifest_removal_and_preserves_replacements(
+    ) -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let game = temp.path().join("game");
+        fs::create_dir(&game)?;
+        fs::write(game.join("save.dat"), b"first")?;
+        let paths = SaveRoots {
+            game,
+            entry_dir: None,
+            prefix: None,
+        };
+        let store = SaveStore::open(&temp.path().join("store"))?;
+        let lock = store.lock(Uuid::new_v4())?;
+        let selection = [SaveSelection {
+            base: SaveBase::Game,
+            relative: "save.dat".into(),
+        }];
+        let capture =
+            |kind| store.snapshot(&lock, &paths, &selection, kind, 1, &Cancellation::default());
+        let manual = capture(SnapshotKind::Manual)?;
+        let old = capture(SnapshotKind::Automatic)?;
+        let root = store_dir(&lock)?;
+        let (retired, receipt) = retirement_names(old.id);
+        let old_name = old.id.to_string();
+        let dir = root.child(OsStr::new(&old_name))?;
+        write_record(
+            &root,
+            &receipt,
+            &Retirement {
+                installation: lock.install,
+                snapshot: old.id,
+                directory: RootIdentity::from_dir(&dir)?,
+            },
+        )?;
+        root.rename_noreplace(OsStr::new(&old_name), &root, OsStr::new(&retired))?;
+        root.sync()?;
+        dir.unlink(OsStr::new(MANIFEST), false)?;
+        dir.sync()?;
+
+        let unrelated = Uuid::new_v4();
+        let (foreign, foreign_receipt) = retirement_names(unrelated);
+        let foreign_dir = root.mkdir(OsStr::new(&foreign), 0o700)?;
+        write_record(
+            &foreign_dir,
+            "blob-000000",
+            &"leave unrelated payload intact",
+        )?;
+        write_record(
+            &root,
+            &foreign_receipt,
+            &Retirement {
+                installation: lock.install,
+                snapshot: unrelated,
+                directory: RootIdentity::from_dir(&dir)?,
+            },
+        )?;
+        let (_, abandoned) = retirement_names(manual.id);
+        let manual_dir = root.child(OsStr::new(&manual.id.to_string()))?;
+        write_record(
+            &root,
+            &abandoned,
+            &Retirement {
+                installation: lock.install,
+                snapshot: manual.id,
+                directory: RootIdentity::from_dir(&manual_dir)?,
+            },
+        )?;
+        let visible = store.list_with_issues(&lock)?;
+        assert_eq!(visible.snapshots.as_slice(), std::slice::from_ref(&manual));
+        assert!(visible.unavailable.is_empty());
+        fs::write(paths.game.join("save.dat"), b"next")?;
+        let good = capture(SnapshotKind::Automatic)?;
+        assert!(!root.has_name(OsStr::new(&retired))?);
+        assert!(!root.has_name(OsStr::new(&receipt))?);
+        assert!(!root.has_name(OsStr::new(&abandoned))?);
+        assert_eq!(
+            read_record::<String>(&foreign_dir, "blob-000000")?,
+            "leave unrelated payload intact"
+        );
+        let snapshots = store.list(&lock)?;
+        assert_eq!(snapshots.len(), 2);
+        assert!(snapshots.contains(&good));
+        assert!(snapshots.contains(&manual));
+        Ok(())
+    }
+
+    #[test]
+    fn record_write_and_read_have_the_same_size_limit() -> Result<()> {
+        struct Oversized;
+        impl Serialize for Oversized {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                serializer: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                let block = "x".repeat(1024 * 1024);
+                let mut sequence = serializer.serialize_seq(Some(64))?;
+                for _ in 0..64 {
+                    sequence.serialize_element(&block)?;
+                }
+                sequence.end()
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        let root = Dir::open(temp.path())?;
+        let error = write_record(&root, "oversized.json", &Oversized).unwrap_err();
+        assert_eq!(issue(&error), SaveIssue::Limit);
+        assert!(root.entries(2)?.is_empty());
+        let oversized = root.create_file(OsStr::new("oversized.json"), 0o600)?;
+        oversized.set_len(MAX_RECORD + 1)?;
+        let error = read_record::<serde_json::Value>(&root, "oversized.json").unwrap_err();
+        assert_eq!(issue(&error), SaveIssue::InvalidSnapshot);
+        Ok(())
+    }
 }

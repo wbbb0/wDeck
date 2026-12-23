@@ -6,25 +6,30 @@
 
 /// Descriptor-relative Linux filesystem operations shared with the save store.
 pub mod fs;
+pub use fs::RootIdentity;
 mod jobs;
 mod names;
 mod protection;
 mod rar;
+mod relocation;
 mod tree;
 mod work;
 
 pub use jobs::{
-    begin_attempt, create, create_idempotent, finish_cleanup, finish_recovery, install_schema,
-    list, load, publish, publish_verified, record_failure, record_prepared, recover,
-    request_cancel, set_destination, Recovery, RecoveryCheck,
+    begin_attempt, create, create_idempotent, create_move_idempotent, finish_cleanup,
+    finish_recovery, install_schema, list, load, publish, publish_verified, record_failure,
+    record_prepared, recover, request_cancel, set_destination, Recovery, RecoveryCheck,
 };
 pub use names::vn_destination;
 pub use protection::{check_disjoint, lexical_overlap, source_scope};
 #[doc(hidden)]
 pub use rar::worker_entry;
 pub use rar::{source_volume_group, RarBackend};
+pub use relocation::MoveRoots;
 pub use work::{
-    cleanup, inspect_recovery, open_preview, prepare, verify_for_publish, Prepared, Verified,
+    check_job_library, cleanup, cleanup_protected, inspect_recovery, open_installed_entry,
+    open_preview, prepare, prepare_move, prepare_protected, verify_for_publish,
+    verify_move_for_publish, Prepared, Verified,
 };
 
 use serde::{Deserialize, Serialize};
@@ -79,6 +84,8 @@ pub struct Job {
     pub prepared: Option<Prepared>,
     pub published: Option<Published>,
     pub issue: Option<Issue>,
+    #[serde(default)]
+    pub target_root: Option<RootIdentity>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -103,6 +110,8 @@ pub struct Published {
     pub path: PathBuf,
     pub source_retained: bool,
     pub entries: Vec<EntryCandidate>,
+    #[serde(default)]
+    pub origin: RootIdentity,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -152,6 +161,9 @@ pub fn issue(error: &anyhow::Error) -> Issue {
     if let Some(error) = error.downcast_ref::<io::Error>() {
         if error.kind() == io::ErrorKind::InvalidData {
             return Issue::UnsafePath;
+        }
+        if error.kind() == io::ErrorKind::Unsupported {
+            return Issue::Unsupported;
         }
         match error.raw_os_error() {
             Some(libc::ENOSPC | libc::EDQUOT) => return Issue::NoSpace,

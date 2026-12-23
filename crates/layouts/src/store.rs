@@ -510,6 +510,9 @@ fn constraint_error(error: rusqlite::Error) -> LayoutError {
 }
 
 pub(crate) fn stable_path(path: &str) -> bool {
+    if matches!(path, "inputplumber:xb360" | "inputplumber:keyboard") {
+        return true;
+    }
     path.len() <= 512
         && !path.chars().any(char::is_control)
         && !path.contains("/../")

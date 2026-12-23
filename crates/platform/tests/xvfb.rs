@@ -217,6 +217,35 @@ fn focus(connection: &RustConnection, window: Window) {
         .unwrap();
 }
 
+#[test]
+#[ignore = "requires a local Xvfb executable with XRes"]
+fn nested_close_only_reaches_the_verified_focused_child() {
+    let server = Server::start();
+    let (connection, root) = server.connect();
+    let id = window(&connection, root, b"nested", true);
+    let _other = window(&connection, root, b"dialog", true);
+    focus(&connection, id);
+    let pid = std::process::id();
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+    let start: u64 = stat
+        .rsplit_once(") ")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let request = |name: &str, tick| wdeck_platform::close_inner_window(name, &[(pid, tick)]);
+    assert!(request("host:0", start).is_err());
+    assert!(request(&server.display, start + 1).is_err());
+    request(&server.display, start).unwrap();
+    wait_x11(&connection, |event| {
+        matches!(event, XEvent::ClientMessage(e)
+        if e.window==id && e.data.as_data32()[0] == atom(&connection, b"WM_DELETE_WINDOW"))
+    });
+}
+
 fn keycode(connection: &RustConnection, symbol: u32) -> u8 {
     let setup = connection.setup();
     let first = setup.min_keycode;
@@ -618,6 +647,7 @@ fn gamescope_contract_checks_keyboard_base_and_graphics_identity() {
             }
     });
 
+    set(&connection, root, b"GAMESCOPE_FOCUSED_APP_GFX", &[20]);
     platform
         .commands
         .send(Command::Layer {
@@ -628,7 +658,6 @@ fn gamescope_contract_checks_keyboard_base_and_graphics_identity() {
             mode: LayerMode::Passthrough,
         })
         .unwrap();
-    set(&connection, root, b"GAMESCOPE_FOCUSED_APP_GFX", &[20]);
     focus(&connection, second);
     wait_event(&platform, |event| {
         event
@@ -640,12 +669,55 @@ fn gamescope_contract_checks_keyboard_base_and_graphics_identity() {
     assert_eq!(get(&connection, overlay, b"STEAM_INPUT_FOCUS"), [0]);
     assert_eq!(pointer_click(&connection, root), second);
 
+    // A stale passive request cannot reselect the previous app. Hiding the
+    // helper leaves the compositor's current base control untouched as well.
+    platform
+        .commands
+        .send(Command::Layer {
+            generation: 5,
+            window: overlay,
+            base: first,
+            app_id: 10,
+            mode: LayerMode::Passthrough,
+        })
+        .unwrap();
+    wait_event(&platform, |event| {
+        matches!(event, Event::Failed { generation: 5, .. })
+    });
+    assert_eq!(
+        get(&connection, root, b"GAMESCOPECTRL_BASELAYER_WINDOW"),
+        [second]
+    );
+    platform
+        .commands
+        .send(Command::Layer {
+            generation: 6,
+            window: overlay,
+            base: first,
+            app_id: 10,
+            mode: LayerMode::Hidden,
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while get(&connection, overlay, b"_NET_WM_WINDOW_OPACITY") != [0] {
+        assert!(Instant::now() < deadline, "overlay was not hidden");
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        get(&connection, root, b"GAMESCOPECTRL_BASELAYER_WINDOW"),
+        [second]
+    );
+    assert_eq!(
+        connection.get_input_focus().unwrap().reply().unwrap().focus,
+        second
+    );
+
     // Even a failed request to restore a vanished base must relinquish the overlay.
     connection.destroy_window(second).unwrap().check().unwrap();
     platform
         .commands
         .send(Command::Layer {
-            generation: 5,
+            generation: 7,
             window: overlay,
             base: second,
             app_id: 20,
@@ -653,7 +725,7 @@ fn gamescope_contract_checks_keyboard_base_and_graphics_identity() {
         })
         .unwrap();
     wait_event(&platform, |event| {
-        matches!(event, Event::Failed { generation: 5, .. })
+        matches!(event, Event::Failed { generation: 7, .. })
     });
     assert_eq!(
         connection
@@ -727,6 +799,7 @@ fn gamescope_focus_confirmation_during_window_inventory_bursts() {
             .ignore_error();
     };
     let mut timings = Vec::new();
+    let mut verified_timings = Vec::new();
     for generation in 1..=100 {
         let (target, app_id) = if generation % 2 == 1 {
             (second, 20)
@@ -778,12 +851,168 @@ fn gamescope_focus_confirmation_during_window_inventory_bursts() {
                 }
         });
         timings.push(start.elapsed());
+        platform
+            .commands
+            .send(Command::VerifyFocus { generation })
+            .unwrap();
+        wait_event(&platform, |event| {
+            matches!(event, Event::FocusVerified { generation: confirmed, windows }
+                if *confirmed == generation && windows.len() == 1 && windows[0].window == target)
+        });
+        verified_timings.push(start.elapsed());
     }
     timings.sort_unstable();
+    verified_timings.sort_unstable();
     eprintln!(
         "100 focus exchanges with 48 inventory updates each: p50={:?} p95={:?} p99={:?}",
         timings[49], timings[94], timings[98]
     );
+    eprintln!(
+        "100 exchanges including final verification: p50={:?} p95={:?} p99={:?}",
+        verified_timings[49], verified_timings[94], verified_timings[98]
+    );
+    platform.commands.send(Command::Shutdown).unwrap();
+    platform.thread.join().unwrap();
+}
+
+#[test]
+#[ignore = "requires a local Xvfb executable; launches a private display"]
+fn mapped_dialog_is_cataloged_before_external_focus_and_retires_old_confirmation() {
+    let server = Server::start();
+    let (connection, root) = server.connect();
+    let original = window(&connection, root, b"game", true);
+    let frame = window(&connection, root, b"frame", true);
+    let dialog = window(&connection, root, b"save dialog", false);
+    connection
+        .reparent_window(dialog, frame, 0, 0)
+        .unwrap()
+        .check()
+        .unwrap();
+    set(&connection, dialog, b"WM_TRANSIENT_FOR", &[original]);
+    set(&connection, root, b"_NET_CLIENT_LIST", &[original]);
+    let platform = spawn(Some(server.display.clone())).unwrap();
+    wait_event(
+        &platform,
+        |event| matches!(event, Event::Windows(windows) if windows.len() == 1),
+    );
+    platform
+        .commands
+        .send(Command::Focus {
+            generation: 1,
+            window: original,
+            app_id: 0,
+        })
+        .unwrap();
+    wait_event(&platform, |event| {
+        *event
+            == Event::Focused {
+                generation: 1,
+                window: original,
+            }
+    });
+
+    // The client adds the dialog to the catalog and takes focus before the
+    // output acknowledgment. Its frame is not part of the client catalog.
+    let clients = atom(&connection, b"_NET_CLIENT_LIST");
+    connection.grab_server().unwrap().check().unwrap();
+    connection.map_window(dialog).unwrap().ignore_error();
+    connection
+        .change_property32(
+            PropMode::REPLACE,
+            root,
+            clients,
+            AtomEnum::WINDOW,
+            &[original, dialog],
+        )
+        .unwrap()
+        .ignore_error();
+    connection
+        .set_input_focus(InputFocus::PARENT, dialog, CURRENT_TIME)
+        .unwrap()
+        .ignore_error();
+    connection.ungrab_server().unwrap().check().unwrap();
+    platform
+        .commands
+        .send(Command::VerifyFocus { generation: 1 })
+        .unwrap();
+    let mut cataloged = false;
+    let mut external = false;
+    let mut rejected = false;
+    wait_event(&platform, |event| {
+        match event {
+            Event::Windows(windows) => {
+                cataloged |= windows.iter().any(|w| w.window == dialog && w.mapped)
+            }
+            Event::ExternalFocus {
+                window: Some(window),
+            } => {
+                assert_eq!(*window, dialog);
+                assert!(cataloged);
+                external = true;
+            }
+            Event::Failed { generation: 1, .. } => rejected = true,
+            Event::FocusVerified { generation: 1, .. } => panic!("old window was verified"),
+            _ => (),
+        }
+        external && rejected
+    });
+
+    platform
+        .commands
+        .send(Command::Focus {
+            generation: 2,
+            window: dialog,
+            app_id: 0,
+        })
+        .unwrap();
+    wait_event(&platform, |event| {
+        *event
+            == Event::Focused {
+                generation: 2,
+                window: dialog,
+            }
+    });
+    platform
+        .commands
+        .send(Command::VerifyFocus { generation: 2 })
+        .unwrap();
+    let fresh = wait_event(&platform, |event| {
+        matches!(event, Event::FocusVerified { generation: 2, .. })
+    });
+    assert!(matches!(fresh, Event::FocusVerified { windows, .. }
+        if windows[0].window == dialog && windows[0].pid_verified && windows[0].mapped));
+
+    platform
+        .commands
+        .send(Command::Close {
+            window: dialog,
+            pid: std::process::id(),
+        })
+        .unwrap();
+    let message = wait_x11(
+        &connection,
+        |event| matches!(event, XEvent::ClientMessage(m) if m.window == dialog),
+    );
+    assert!(
+        matches!(message, XEvent::ClientMessage(m) if m.data.as_data32()[0] == atom(&connection, b"WM_DELETE_WINDOW"))
+    );
+    connection.destroy_window(dialog).unwrap().check().unwrap();
+    set(&connection, root, b"_NET_CLIENT_LIST", &[original]);
+    wait_event(
+        &platform,
+        |event| matches!(event, Event::Windows(windows) if windows.len() == 1),
+    );
+    platform
+        .commands
+        .send(Command::VerifyFocus { generation: 2 })
+        .unwrap();
+    wait_event(&platform, |event| {
+        assert!(!matches!(
+            event,
+            Event::FocusVerified { generation: 2, .. } | Event::Error(_)
+        ));
+        matches!(event, Event::Failed { generation: 2, .. })
+    });
     platform.commands.send(Command::Shutdown).unwrap();
     platform.thread.join().unwrap();
 }

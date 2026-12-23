@@ -164,11 +164,11 @@ pub fn timing(role: Role, event: &str) {
     unsafe {
         libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
     }
-    eprintln!(
-        "timing {} {} {}",
-        role.task(),
-        event,
-        ts.tv_sec * 1_000_000 + ts.tv_nsec / 1000
+    // Keep diagnostics intact when several children inherit one journal stream.
+    let us = ts.tv_sec * 1_000_000 + ts.tv_nsec / 1000;
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr(),
+        format!("timing {} {event} {us}\n", role.task()).as_bytes(),
     );
 }
 

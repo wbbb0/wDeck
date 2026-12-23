@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 """Use a disposable HOME on a dedicated Xvfb display. No service overrides."""
-import os, subprocess, sys, time, tempfile, signal, sqlite3, json
+import os, subprocess, sys, time, tempfile, signal, sqlite3, json, ctypes
 from pathlib import Path
 from PIL import ImageGrab
 binary=Path(sys.argv[1]).resolve()
 out=Path(sys.argv[2]).resolve()
 out.mkdir(parents=True, exist_ok=True)
 assert "WD_ISOLATED" in os.environ and os.environ["DISPLAY"].startswith(":")
+# Keep Xvfb alive across the intentional gap between complete session launches.
+# Without a client the server may reset while the next session connects.
+x11 = ctypes.CDLL("libX11.so.6")
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+display_guard = x11.XOpenDisplay(None)
+assert display_guard, "dedicated Xvfb display unavailable"
 def run(*args):
     return subprocess.run(list(map(str,args)),text=True,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL).stdout.strip()
 def key(*keys):
@@ -83,4 +90,5 @@ with tempfile.TemporaryDirectory(prefix="wd-home-") as d, (out/"smoke.log").open
         if p.poll() is None:stop()
         log.flush()
         print("\n".join(s for s in (out/"smoke.log").read_text().splitlines() if not s.startswith("timing "))[-1200:])
+x11.XCloseDisplay(display_guard)
 print("session checks passed")

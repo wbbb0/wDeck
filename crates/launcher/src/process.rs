@@ -177,6 +177,18 @@ pub(crate) fn same_process(expected: ProcessIdentity) -> bool {
     stat(expected.pid).is_some_and(|process| process.identity == expected && !process.dead())
 }
 
+/// Absence from the filtered census does not prove that a process exited.
+pub(crate) fn exited(expected: ProcessIdentity) -> bool {
+    match read_bounded(&proc_path(expected.pid, "stat"), 4096) {
+        Ok(bytes) => parse_stat(expected.pid, &String::from_utf8_lossy(&bytes))
+            .is_some_and(|process| process.identity != expected || process.dead()),
+        Err(error) => {
+            error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH)
+        }
+    }
+}
+
 fn proc_path(pid: u32, item: &str) -> PathBuf {
     PathBuf::from(format!("/proc/{pid}")).join(item)
 }
@@ -300,9 +312,198 @@ pub(crate) fn environment(process: &Process) -> Option<Environment> {
     same_process(process.identity).then_some(Environment(data))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn termination_targets(
+    run: &RunIdentity,
+    group: &str,
+    members: &std::collections::BTreeSet<u32>,
+    nested_children: Option<&[ProcessIdentity]>,
+) -> Result<Vec<TerminationTarget>> {
+    if run.process_group <= 1 || run.process_group != run.root.pid {
+        return Err(LauncherError::ProcessUnavailable);
+    }
+    if members.is_empty() {
+        return Ok(Vec::new());
+    }
+    let snapshot = ProcessSnapshot::capture()?;
+    // Membership in a process group or scope alone does not establish that
+    // the process belongs to this run. Both also have to remain exclusive.
+    if snapshot.processes.values().any(|process| {
+        !process.dead()
+            && process.pgrp == run.process_group
+            && !members.contains(&process.identity.pid)
+    }) {
+        return Err(LauncherError::ProcessUnavailable);
+    }
+    // Nested games commonly call setsid(). The trusted subreaper identified
+    // these descendants by exact PID + start time. Never signal the outer
+    // compositor, its X server, the reaper, or a non-descendant helper.
+    if nested_children.is_some_and(|ids| {
+        ids.is_empty()
+            || ids.iter().any(|id| {
+                !members.contains(&id.pid)
+                    || id.pid == run.root.pid
+                    || !snapshot.processes.get(&id.pid).is_some_and(|p| {
+                        p.identity == *id && is_descendant(&snapshot.processes, p, run.root)
+                    })
+            })
+    }) {
+        return Err(LauncherError::ProcessUnavailable);
+    }
+    let mut targets = Vec::with_capacity(members.len());
+    for pid in members {
+        let process = snapshot
+            .processes
+            .get(pid)
+            .ok_or(LauncherError::ProcessUnavailable)?;
+        let inner = nested_children.is_some_and(|ids| ids.contains(&process.identity));
+        let pgid = if inner {
+            process.pgrp
+        } else {
+            run.process_group
+        };
+        if pgid <= 1
+            || process.identity.start_ticks < run.root.start_ticks
+            || !in_termination_scope(process, process.identity, pgid, group)
+            || !(is_descendant(&snapshot.processes, process, run.root)
+                || snapshot.game_token(process) == Some(run.run_id))
+        {
+            return Err(LauncherError::ProcessUnavailable);
+        }
+        if nested_children.is_none() || inner {
+            targets.push(TerminationTarget::open(process.identity, pgid, group)?);
+        }
+    }
+    // Notify the more recent children before the initial launcher process.
+    targets.sort_unstable_by_key(|target| {
+        (
+            target.identity == run.root,
+            std::cmp::Reverse(target.identity.start_ticks),
+        )
+    });
+    Ok(targets)
+}
+
+#[cfg(target_os = "linux")]
+fn in_termination_scope(
+    process: &Process,
+    expected: ProcessIdentity,
+    pgid: u32,
+    group: &str,
+) -> bool {
+    !process.dead()
+        && process.identity == expected
+        && process.identity.pid != std::process::id()
+        && process.pgrp == pgid
+        && process.cgroup.as_deref() == Some(group)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) struct TerminationTarget {
+    identity: ProcessIdentity,
+    pgid: u32,
+    pidfd: std::os::fd::OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+impl TerminationTarget {
+    fn open(identity: ProcessIdentity, pgid: u32, group: &str) -> Result<Self> {
+        use std::os::fd::FromRawFd;
+
+        let pid =
+            libc::pid_t::try_from(identity.pid).map_err(|_| LauncherError::ProcessUnavailable)?;
+        if pid <= 1 || identity.pid == std::process::id() {
+            return Err(LauncherError::ProcessUnavailable);
+        }
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+        if fd < 0 {
+            return Err(LauncherError::ProcessUnavailable);
+        }
+        let target = Self {
+            identity,
+            pgid,
+            pidfd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as _) },
+        };
+        // Open the pidfd first, then verify the live numeric lookup. Even if
+        // the PID is recycled later, this descriptor cannot address its replacement.
+        if !info(identity.pid)
+            .is_some_and(|process| in_termination_scope(&process, identity, pgid, group))
+            || target.signal(0).is_err()
+        {
+            return Err(LauncherError::ProcessUnavailable);
+        }
+        Ok(target)
+    }
+
+    pub(crate) fn terminate(&self, group: &str) -> Result<()> {
+        match info(self.identity.pid) {
+            Some(process) if in_termination_scope(&process, self.identity, self.pgid, group) => (),
+            Some(process) if process.identity == self.identity && process.dead() => return Ok(()),
+            _ => {
+                return match self.signal(0) {
+                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+                    _ => Err(LauncherError::ProcessUnavailable),
+                }
+            }
+        }
+        match self.signal(libc::SIGTERM) {
+            Ok(()) => Ok(()),
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+            Err(_) => Err(LauncherError::ProcessUnavailable),
+        }
+    }
+
+    fn signal(&self, signal: libc::c_int) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.pidfd.as_raw_fd(),
+                signal,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pidfd_rejects_a_stale_process_identity_before_signaling() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("2")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let current = info(child.id()).unwrap();
+        let Some(group) = current.cgroup.as_deref() else {
+            child.wait().unwrap();
+            return;
+        };
+        let stale = ProcessIdentity {
+            start_ticks: current.identity.start_ticks + 1,
+            ..current.identity
+        };
+        assert!(TerminationTarget::open(stale, current.pgrp, group).is_err());
+        assert!(
+            TerminationTarget::open(current.identity, current.pgrp, "/unrelated.scope").is_err()
+        );
+        assert!(child.try_wait().unwrap().is_none());
+        let target = TerminationTarget::open(current.identity, current.pgrp, group).unwrap();
+        target.terminate(group).unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+    }
 
     #[test]
     fn parses_real_process_ticks_and_cgroup_boundaries() {

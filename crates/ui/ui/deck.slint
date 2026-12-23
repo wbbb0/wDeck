@@ -154,7 +154,7 @@ export component Deck inherits Window {
         init=>{self.take-focus();}
         action(s)=>{root.action(s);}hit(i,b)=>{root.press(i,b);}
     }
-    if foot>0px || (role=="shell" && (editing || modal)) : Footer {
+    if active && (foot>0px || (role=="shell" && (editing || modal))) : Footer {
         y:parent.height - self.height;height:max(root.foot,53*Palette.u);actions:root.hints;
         show-home:root.sheet-mode && !root.modal && !root.editing;
         hit(id)=>{root.action(id);}

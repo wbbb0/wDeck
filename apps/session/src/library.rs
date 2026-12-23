@@ -3,6 +3,76 @@ use crate::pages::View;
 use run::{Start, Update};
 use wdeck_workflow::Outcome;
 
+pub(super) enum CloseRequest {
+    Window { task: String, window: u32, pid: u32 },
+    Nested { task: String, run: uuid::Uuid },
+}
+
+pub(super) fn protected_roots(
+    paths: &Paths,
+    games: &[db::Record],
+    steam_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut roots = steam_roots.to_vec();
+    roots.extend([
+        paths.data.clone(),
+        paths.runtime.clone(),
+        paths.home.join(".local/share/Steam"),
+        paths.home.join(".local/share/wdeck"),
+        paths.home.join(".local/share/wdeck-diagnostics/wdeck"),
+        paths.home.join(".steam"),
+    ]);
+    roots.extend(games.iter().map(|r| r.install.root.clone()));
+    roots
+}
+
+/// Only automatic launch waits for a stable window. Manual task switching
+/// stays immediate. Wine and Steam often create a throwaway window first.
+#[derive(Default)]
+pub(super) struct LaunchGate {
+    candidate: Option<(focus::Target, Instant)>,
+    attempts: u8,
+    pub(super) timer: Option<Receiver<Instant>>,
+}
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchDecision {
+    Wait,
+    Focus,
+    Notify,
+}
+impl LaunchGate {
+    fn observe(&mut self, target: Option<focus::Target>, now: Instant) -> LaunchDecision {
+        let Some(target) = target else {
+            self.candidate = None;
+            self.timer = None;
+            return LaunchDecision::Wait;
+        };
+        if self.attempts >= 3 {
+            return LaunchDecision::Notify;
+        }
+        if let Some((prev, deadline)) = &self.candidate {
+            if prev == &target {
+                if now < *deadline {
+                    return LaunchDecision::Wait;
+                }
+                self.timer = None;
+                return LaunchDecision::Focus;
+            }
+        }
+        let deadline = now + Duration::from_millis(100);
+        self.candidate = Some((target, deadline));
+        self.timer = Some(crossbeam_channel::at(deadline));
+        LaunchDecision::Wait
+    }
+    pub(super) fn failed(&mut self, target: &focus::Target) {
+        if self.candidate.as_ref().is_some_and(|(t, _)| t == target) {
+            self.attempts = self.attempts.saturating_add(1);
+            self.candidate = None;
+            self.timer = None;
+        }
+    }
+}
+
 impl Core {
     pub(super) fn game(&self, key: &str) -> Result<db::Record> {
         self.games
@@ -33,15 +103,11 @@ impl Core {
         self.ui.emit(Role::Home, Event::Library { games, apps });
     }
     pub(super) fn protect_roots(&mut self) -> Result<()> {
-        let mut roots = self.steam_roots.clone();
-        roots.extend([
-            self.paths.data.clone(),
-            self.paths.runtime.clone(),
-            self.paths.home.join(".local/share/Steam"),
-            self.paths.home.join(".steam"),
-        ]);
-        roots.extend(self.games.iter().map(|r| r.install.root.clone()));
-        self.workflow.set_protected_roots(roots)
+        self.workflow.set_protected_roots(protected_roots(
+            &self.paths,
+            &self.games,
+            &self.steam_roots,
+        ))
     }
     pub(super) fn reload(&mut self) -> Result<()> {
         self.games = db::list(&self.db)?;
@@ -82,7 +148,9 @@ impl Core {
         list.extend(self.workflow.cards());
         list.extend(
             self.tasks
-                .cards(&self.games, &self.apps, |w, p| self.ui.owns(w, p)),
+                .cards(&self.games, &self.apps, &self.pending_launch, |w, p| {
+                    self.ui.owns(w, p)
+                }),
         );
         let task = self.owner_task();
         for c in &mut list {
@@ -105,6 +173,46 @@ impl Core {
             self.ui.emit(Role::Switcher, Event::Tasks(self.card_list()));
         }
     }
+    pub(super) fn terminate_run(&mut self, task: &str, run: &str) -> Result<()> {
+        let Some(card) = self.card_list().into_iter().find(|c| c.id == task) else {
+            return Ok(());
+        };
+        if card.terminate_run.as_deref() != Some(run) {
+            return Ok(());
+        }
+        let run = uuid::Uuid::try_parse(run)?;
+        self.run
+            .requests
+            .try_send(Start::Terminate {
+                task: task.into(),
+                run,
+            })
+            .map_err(|_| anyhow::anyhow!("launch queue full"))?;
+        self.inform("已请求应用退出");
+        Ok(())
+    }
+    pub(super) fn send_close(&mut self, request: CloseRequest, foreground: bool) -> Result<()> {
+        match request {
+            CloseRequest::Window { task, window, pid } => {
+                self.services
+                    .display
+                    .send(platform::Command::Close { window, pid })?;
+                let _ = self.run.requests.try_send(Start::RequestedClose(task));
+                if foreground {
+                    self.focus.closing = Some(window);
+                }
+            }
+            CloseRequest::Nested { task, run } => {
+                if self.tasks.nested.get(&task) == Some(&run) {
+                    self.run
+                        .requests
+                        .try_send(Start::CloseNested { task, run })
+                        .map_err(|_| anyhow::anyhow!("launch queue full"))?;
+                }
+            }
+        }
+        Ok(())
+    }
     pub(super) fn close(&mut self, task: &str) -> Result<()> {
         if !self
             .card_list()
@@ -118,7 +226,7 @@ impl Core {
                 self.run
                     .requests
                     .try_send(Start::ShutdownSteam {
-                        busy: !self.tasks.steam_games.is_empty(),
+                        busy: self.tasks.steam_busy(&self.games, &self.pending_launch),
                     })
                     .map_err(|_| anyhow::anyhow!("launch queue full"))?;
                 self.inform("已请求正常退出 Steam");
@@ -140,9 +248,17 @@ impl Core {
             }
             _ => {
                 if let Some(w) = self.tasks.owned_window(task).filter(|w| w.supports_delete) {
-                    let close = platform::Command::Close {
-                        window: w.window,
-                        pid: w.pid,
+                    let close = if let Some(&run) = self.tasks.nested.get(task) {
+                        CloseRequest::Nested {
+                            task: task.into(),
+                            run,
+                        }
+                    } else {
+                        CloseRequest::Window {
+                            task: task.into(),
+                            window: w.window,
+                            pid: w.pid,
+                        }
                     };
                     // Keep an already foreground game visible for a save dialog.
                     // Never refocus the window after asking it to disappear.
@@ -150,7 +266,7 @@ impl Core {
                         self.resume()?;
                         self.control.close_after_focus = Some((self.focus.epoch, close));
                     } else {
-                        self.services.display.send(close)?;
+                        self.send_close(close, false)?;
                     }
                 }
             }
@@ -199,6 +315,7 @@ impl Core {
             return self.go(id);
         }
         self.pending_launch.insert(id.into(), Instant::now());
+        self.monitor.launch_gate = Default::default();
         self.launching = Some(id.into());
         self.library();
         self.cards();
@@ -223,7 +340,11 @@ impl Core {
             self.library();
             Ok(())
         } else {
-            self.launch(&format!("app:{id}"), Start::Desktop(app), None)
+            self.launch(
+                &format!("app:{id}"),
+                Start::Desktop(app, Instant::now() + run::LAUNCH_TIMEOUT),
+                None,
+            )
         }
     }
     pub(super) fn game_action(&mut self, id: &str, action: GameAction) -> Result<()> {
@@ -239,6 +360,8 @@ impl Core {
                         self.launch(
                             "steam",
                             Start::Steam {
+                                task: "steam".into(),
+                                deadline: Instant::now() + run::LAUNCH_TIMEOUT,
                                 app,
                                 installed: false,
                             },
@@ -248,6 +371,8 @@ impl Core {
                         self.launch(
                             id,
                             Start::Steam {
+                                task: id.into(),
+                                deadline: Instant::now() + run::LAUNCH_TIMEOUT,
                                 app: app.clone(),
                                 installed: true,
                             },
@@ -262,7 +387,11 @@ impl Core {
                         }
                     }
                     let policy = wdeck_archive_ui::policy(&self.db, r.install.id)?;
-                    self.launch(id, Start::Game(Box::new(r), policy), None)?;
+                    self.launch(
+                        id,
+                        Start::Game(Box::new(r), policy, Instant::now() + run::LAUNCH_TIMEOUT),
+                        None,
+                    )?;
                 }
             }
             GameAction::Details => self.push(home, View::Details(id.into()))?,
@@ -290,67 +419,92 @@ impl Core {
         }
         Ok(())
     }
+    pub(super) fn launch_focused(&mut self, task: &str) {
+        self.pending_launch.remove(task);
+        self.dispatched.remove(task);
+        if self.launching.as_deref() == Some(task) {
+            self.launching = None;
+            self.monitor.launch_gate = Default::default();
+        }
+    }
     pub(super) fn find_launch(&mut self) -> Result<()> {
-        let ready = self
+        if self.focus.target.is_some() || self.waiting.is_some() || !self.focus.confirmed {
+            return Ok(());
+        }
+        let superseded = self
             .pending_launch
             .keys()
-            .filter(|k| self.known_task(k))
+            .filter(|k| self.launching.as_ref() != Some(*k) && self.known_task(k))
             .cloned()
             .collect::<Vec<_>>();
-        for id in ready {
-            self.pending_launch.remove(&id);
-            if self.launching.as_ref() != Some(&id) {
-                continue;
-            }
-            if self.known_task(&id) {
-                self.launching = None;
-                if self
-                    .focus
-                    .current
-                    .as_ref()
-                    .is_some_and(|s| s.layer.is_none() && s.base.role == Some(Role::Home))
-                {
-                    self.go(&id)?;
-                } else if self.owner_task().as_ref() != Some(&id) {
-                    self.banner(Toast {
-                        id,
-                        title: "应用已就绪".into(),
-                        body: "按 Home 查看".into(),
-                        ..Default::default()
-                    });
+        for id in superseded {
+            self.launch_focused(&id);
+        }
+        let Some(id) = self.launching.clone() else {
+            return Ok(());
+        };
+        let target = self.tasks.target(&id, |w, p| self.ui.owns(w, p));
+        let decision = self.monitor.launch_gate.observe(target, Instant::now());
+        if decision == LaunchDecision::Wait {
+            return Ok(());
+        }
+        if decision == LaunchDecision::Focus
+            && self
+                .focus
+                .active()
+                .is_some_and(|t| t.role == Some(Role::Home))
+        {
+            return self.go(&id);
+        }
+        self.launch_focused(&id);
+        if self.owner_task().as_ref() != Some(&id) {
+            self.banner(Toast {
+                id,
+                title: if decision == LaunchDecision::Notify {
+                    "无法自动切换到应用"
+                } else {
+                    "应用已就绪"
                 }
-            }
+                .into(),
+                body: "按 Home 查看".into(),
+                ..Default::default()
+            });
         }
         Ok(())
     }
     pub(super) fn expire_launches(&mut self) -> Result<()> {
+        if !self.pending_launch.is_empty() {
+            self.find_launch()?;
+        }
         let expired = self
             .pending_launch
             .iter()
-            .filter(|(_, t)| t.elapsed() >= Duration::from_secs(90))
+            .filter(|(_, t)| t.elapsed() >= run::LAUNCH_TIMEOUT)
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         for id in expired {
-            self.pending_launch.remove(&id);
             if self.launching.as_ref() == Some(&id) {
                 self.launching = None;
+                self.monitor.launch_gate = Default::default();
+                self.inform("启动等待超时，仍在核对进程");
             }
-            if self.tasks.groups.get(&id).is_some_and(|g| g.is_empty())
+            // A slow filesystem operation may still hold the install or its saves.
+            // Keep ownership until an error/exit or an acknowledged Steam URI.
+            if self.dispatched.remove(&id)
+                && self.tasks.groups.get(&id).is_some_and(|g| g.is_empty())
                 && !self.tasks.steam_games.contains(&id)
             {
                 self.forget_run(&id)?;
                 self.inform("启动超时，未发现正在运行的应用");
-            } else {
+            } else if self.tasks.groups.get(&id).is_some_and(|g| !g.is_empty()) {
+                self.pending_launch.remove(&id);
                 self.inform("应用仍在运行，尚未发现窗口");
             }
         }
         Ok(())
     }
     fn forget_run(&mut self, id: &str) -> Result<()> {
-        if self.launching.as_deref() == Some(id) {
-            self.launching = None;
-        }
-        self.pending_launch.remove(id);
+        self.launch_focused(id);
         self.focus.forget(id);
         self.tasks.remove(id);
         self.played.remove(id);
@@ -373,6 +527,27 @@ impl Core {
     }
     pub(super) fn runtime(&mut self, event: Update) -> Result<()> {
         match event {
+            Update::Nested(task, run) => {
+                if self.tasks.present(&task) {
+                    self.tasks.nested.insert(task, run);
+                }
+            }
+            Update::StopOffer(task, offer) => {
+                if self.tasks.present(&task) {
+                    if let Some(offer) = offer {
+                        self.tasks.stoppable.insert(task, offer);
+                    } else {
+                        self.tasks.stoppable.remove(&task);
+                    }
+                    self.cards();
+                }
+            }
+            Update::Warning(message) => self.inform(message),
+            Update::Dispatched(task) => {
+                if self.pending_launch.contains_key(&task) {
+                    self.dispatched.insert(task);
+                }
+            }
             Update::Processes(id, list) => {
                 self.tasks.groups.insert(id, list);
                 self.find_launch()?;
@@ -381,10 +556,24 @@ impl Core {
             Update::Finished(id) => {
                 if id == "steam" {
                     self.tasks.steam_ready = false;
-                    for key in std::mem::take(&mut self.tasks.steam_games) {
+                    // The runtime's event queue is ordered. An unacknowledged
+                    // launch can already belong to the next Steam instance.
+                    let mut old = std::mem::take(&mut self.tasks.steam_games);
+                    old.extend(
+                        self.dispatched
+                            .iter()
+                            .filter(|k| k.as_str() != "steam")
+                            .cloned(),
+                    );
+                    for key in old {
                         self.forget_run(&key)?;
                     }
                     self.workers.queue(Work::Scan);
+                    if self.pending_launch.contains_key(&id) && !self.dispatched.contains(&id) {
+                        self.tasks.groups.entry(id).or_default().clear();
+                        self.cards();
+                        return Ok(());
+                    }
                 } else if self.game(&id).is_ok_and(|r| r.steam.is_none()) {
                     self.pending_backups.insert(id.clone());
                 }
@@ -516,5 +705,45 @@ impl Core {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    fn target(window: u32) -> focus::Target {
+        focus::Target {
+            task: "sample".into(),
+            role: None,
+            window,
+            app_id: 42,
+        }
+    }
+    #[test]
+    fn a_short_lived_splash_does_not_trigger_or_accelerate_the_handoff() {
+        let mut g = LaunchGate::default();
+        let base = Instant::now();
+        let at = |ms| base + Duration::from_millis(ms);
+        assert_eq!(g.observe(Some(target(2)), at(0)), LaunchDecision::Wait);
+        assert_eq!(g.observe(None, at(50)), LaunchDecision::Wait);
+        assert!(g.timer.is_none());
+        assert_eq!(g.observe(Some(target(2)), at(60)), LaunchDecision::Wait);
+        assert_eq!(g.observe(Some(target(3)), at(155)), LaunchDecision::Wait);
+        assert_eq!(g.observe(Some(target(3)), at(245)), LaunchDecision::Wait);
+        assert_eq!(g.observe(Some(target(3)), at(255)), LaunchDecision::Focus);
+    }
+    #[test]
+    fn a_failing_program_has_a_bounded_automatic_handoff_budget() {
+        let mut g = LaunchGate::default();
+        let mut now = Instant::now();
+        for xid in 2..5 {
+            let t = target(xid);
+            assert_eq!(g.observe(Some(t.clone()), now), LaunchDecision::Wait);
+            now += Duration::from_millis(110);
+            assert_eq!(g.observe(Some(t.clone()), now), LaunchDecision::Focus);
+            g.failed(&t);
+        }
+        assert_eq!(g.observe(Some(target(5)), now), LaunchDecision::Notify);
+        assert!(g.timer.is_none());
     }
 }

@@ -1,7 +1,9 @@
 use anyhow::Result;
 use rusqlite::{params, Connection, Transaction};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -46,6 +48,31 @@ impl Fixture {
             .db
             .query_row("SELECT COUNT(*) FROM installations", [], |row| row.get(0))?)
     }
+
+    fn installation(&self) -> Result<Installation> {
+        Ok(Installation {
+            id: Uuid::new_v4(),
+            name: "已登记的游戏".into(),
+            developer: String::new(),
+            origin: Some(wdeck_storage::RootIdentity::capture(&self.source)?),
+            root: self.source.clone(),
+            entry: self.source.join("起動.exe"),
+            runner: Runner::Proton,
+            art: Artwork::default(),
+            vndb_work: None,
+            vndb_release: None,
+        })
+    }
+}
+
+fn start_edit(wizard: &mut Workflow, fixture: &Fixture, existing: Installation) -> Result<String> {
+    let out = wizard.edit(&fixture.db, existing)?;
+    assert!(matches!(out.as_slice(), [Outcome::Show(key)] if key == DRAFT_TASK));
+    let out = field(wizard, fixture, DRAFT_TASK, "start", "")?;
+    let [Outcome::Show(key)] = out.as_slice() else {
+        panic!("expected editor task");
+    };
+    Ok(key.clone())
 }
 
 fn register(db: &Transaction<'_>, installation: &Installation) -> Result<()> {
@@ -159,6 +186,7 @@ fn offline_existing_steam_metadata_update_keeps_entry_and_never_prepares_files()
     let fixture = Fixture::new()?;
     let mut wizard = fixture.open()?;
     let existing = Installation {
+        origin: None,
         id: Uuid::new_v4(),
         name: "Old title".into(),
         developer: "Maker".into(),
@@ -174,8 +202,17 @@ fn offline_existing_steam_metadata_update_keeps_entry_and_never_prepares_files()
     let [Outcome::Show(key)] = outcomes.as_slice() else {
         panic!("expected edit task");
     };
+    assert!(!wizard
+        .page(key)
+        .unwrap()
+        .fields
+        .iter()
+        .any(|f| f.key == "inspect-pe"));
     field(&mut wizard, &fixture, key, "name", "New title")?;
     field(&mut wizard, &fixture, key, "metadata-next", "")?;
+    let artwork = wizard.page(key).unwrap();
+    assert!(artwork.fields.iter().any(|f| f.key == "local-icon"));
+    assert!(!artwork.fields.iter().any(|f| f.key == "inspect-pe"));
     field(&mut wizard, &fixture, key, "art-next", "")?;
     let outcomes = field(&mut wizard, &fixture, key, "confirm", "")?;
     let [Outcome::Published(result)] = outcomes.as_slice() else {
@@ -185,6 +222,102 @@ fn offline_existing_steam_metadata_update_keeps_entry_and_never_prepares_files()
     assert_eq!(result.entry, existing.entry);
     assert_eq!(result.runner, Runner::Steam);
     assert_eq!(result.id, existing.id);
+    assert!(wdeck_storage::list(&fixture.db)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn editing_another_game_cannot_open_the_current_unrelated_draft() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut wizard = fixture.open()?;
+    let existing = fixture.installation()?;
+    wizard.add_from(&fixture.db, fixture.source.clone())?;
+    let revision = wizard.page(DRAFT_TASK).unwrap().revision;
+    let blocked = wizard.edit(&fixture.db, existing.clone())?;
+    assert!(matches!(blocked.as_slice(), [Outcome::Notify(_)]));
+    assert!(!wizard.editing(&existing.id));
+    assert_eq!(wizard.page(DRAFT_TASK).unwrap().revision, revision);
+    wizard.cancel(&fixture.db, DRAFT_TASK)?;
+
+    wizard.edit(&fixture.db, existing.clone())?;
+    assert!(
+        matches!(wizard.edit(&fixture.db, existing.clone())?.as_slice(), [Outcome::Show(key)] if key == DRAFT_TASK)
+    );
+    let another = Installation {
+        id: Uuid::new_v4(),
+        name: "另一个游戏".into(),
+        ..existing.clone()
+    };
+    assert!(matches!(
+        wizard.edit(&fixture.db, another.clone())?.as_slice(),
+        [Outcome::Notify(_)]
+    ));
+    assert!(matches!(
+        wizard
+            .add_from(&fixture.db, fixture.source.clone())?
+            .as_slice(),
+        [Outcome::Notify(_)]
+    ));
+    assert!(wizard.editing(&existing.id));
+    assert!(!wizard.editing(&another.id));
+    let editing = wizard.page(DRAFT_TASK).unwrap();
+    assert!(editing.title.contains(&existing.name));
+    assert!(editing
+        .fields
+        .iter()
+        .any(|field| field.key == "editing-game" && field.value == existing.name));
+    Ok(())
+}
+
+#[test]
+fn failed_or_cancelled_installed_pe_read_keeps_editor_safe_and_local_art_available() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let existing = fixture.installation()?;
+    let mut wizard = fixture.open()?;
+    let key = start_edit(&mut wizard, &fixture, existing.clone())?;
+    field(&mut wizard, &fixture, &key, "metadata-next", "")?;
+    let revision = wizard.page(&key).unwrap().revision;
+    drop(wizard);
+
+    let previous = fixture._temp.path().join("previous-root");
+    fs::rename(&existing.root, &previous)?;
+    fs::create_dir(&existing.root)?;
+    fs::write(&existing.entry, b"replacement entry")?;
+    let mut reopened = fixture.open()?;
+    assert!(!reopened.busy());
+    assert!(reopened.events().is_empty());
+    assert!(reopened
+        .field(
+            &fixture.db,
+            &key,
+            revision,
+            "inspect-pe",
+            String::new(),
+            register
+        )?
+        .is_empty());
+    assert!(!reopened.busy());
+    field(&mut reopened, &fixture, &key, "inspect-pe", "")?;
+    assert!(reopened.busy());
+    event(&mut reopened, &fixture, register)?;
+    let artwork = reopened.page(&key).unwrap();
+    assert!(artwork.error.contains("无法读取"));
+    assert!(artwork.fields.iter().any(|field| field.key == "local-icon"));
+    assert!(!artwork
+        .fields
+        .iter()
+        .any(|field| field.key.starts_with("pe-icon-")));
+
+    field(&mut reopened, &fixture, &key, "inspect-pe", "")?;
+    reopened.cancel(&fixture.db, &key)?;
+    let replacement_editor = start_edit(&mut reopened, &fixture, existing.clone())?;
+    assert_ne!(replacement_editor, key);
+    assert!(reopened.busy());
+    event(&mut reopened, &fixture, register)?;
+    assert!(!reopened.busy());
+    assert!(reopened.page(&key).is_none());
+    assert!(reopened.page(&replacement_editor).unwrap().error.is_empty());
+    assert_eq!(fixture.count()?, 0);
     assert!(wdeck_storage::list(&fixture.db)?.is_empty());
     Ok(())
 }
@@ -219,6 +352,7 @@ fn open_edit_is_unique_and_idle_editor_does_not_prevent_quit() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut wizard = fixture.open()?;
     let existing = Installation {
+        origin: None,
         id: Uuid::new_v4(),
         name: "existing".into(),
         developer: String::new(),
@@ -289,6 +423,169 @@ fn same_reference_directory_with_different_entry_files_is_reserved() -> Result<(
     Ok(())
 }
 
+fn move_fixture() -> Result<(Fixture, Vec<PathBuf>)> {
+    let mut fixture = Fixture::new()?;
+    let downloads = fixture.source.parent().unwrap().join("Downloads");
+    fs::create_dir(&downloads)?;
+    let game = downloads.join("作品");
+    fs::rename(&fixture.source, &game)?;
+    fixture.source = game;
+    let games = downloads.parent().unwrap().join("Games");
+    fs::rename(&fixture.library, &games)?;
+    fixture.library = games.clone();
+    Ok((fixture, vec![downloads, games]))
+}
+
+fn start_move(wizard: &mut Workflow, fixture: &Fixture) -> Result<String> {
+    wizard.add_from(&fixture.db, fixture.source.clone())?;
+    field(wizard, fixture, DRAFT_TASK, "mode", "3")?;
+    let out = field(wizard, fixture, DRAFT_TASK, "start", "")?;
+    let [Outcome::Show(key)] = out.as_slice() else {
+        panic!("expected move draft")
+    };
+    reach_confirm(wizard, fixture, key)?;
+    Ok(key.clone())
+}
+
+#[test]
+#[ignore = "requires an isolated unprivileged Linux PID namespace for /proc occupancy checks"]
+fn explicit_move_requires_two_fresh_confirmations_and_preserves_inode() -> Result<()> {
+    let (fixture, roots) = move_fixture()?;
+    let mut wizard = fixture.open()?;
+    wizard.set_move_roots(roots.clone())?;
+    let key = start_move(&mut wizard, &fixture)?;
+    let original = fs::metadata(fixture.source.join("起動.exe"))?;
+    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    let page = wizard.page(&key).unwrap();
+    assert_eq!(page.primary, "confirm-move");
+    assert!(page.note.contains("旧路径将失效"));
+    let saved: String = fixture.db.query_row(
+        "SELECT data FROM workflow_tasks WHERE task_key = ?1",
+        [&key],
+        |row| row.get(0),
+    )?;
+    let saved: serde_json::Value = serde_json::from_str(&saved)?;
+    assert_eq!(saved["step"], "Confirm");
+    assert_eq!(saved["mode"], "move");
+    assert_eq!(
+        wdeck_storage::list(&fixture.db)?[0].state,
+        wdeck_storage::JobState::Ready
+    );
+    let target = fixture.library.join("作品");
+    for (prefix, expected) in [("move-source-", &fixture.source), ("move-target-", &target)] {
+        let chunks: Vec<_> = page
+            .fields
+            .iter()
+            .filter(|field| field.key.starts_with(prefix))
+            .collect();
+        assert!(!chunks.is_empty());
+        assert!(chunks.iter().all(|field| field.disabled));
+        let displayed: String = chunks
+            .iter()
+            .flat_map(|field| [field.detail.as_str(), field.value.as_str()])
+            .collect();
+        assert_eq!(displayed, expected.to_string_lossy());
+    }
+    assert!(!target.exists());
+    assert!(!fixture.library.join(".wdeck-staging").exists());
+
+    drop(wizard);
+    let mut wizard = fixture.open()?;
+    wizard.set_move_roots(roots)?;
+    assert_eq!(wizard.page(&key).unwrap().primary, "confirm");
+    assert!(wizard
+        .field(
+            &fixture.db,
+            &key,
+            page.revision,
+            "confirm-move",
+            String::new(),
+            register
+        )?
+        .is_empty());
+    assert!(fixture.source.is_dir());
+    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    field(&mut wizard, &fixture, &key, "back", "")?;
+    assert_eq!(wizard.page(&key).unwrap().primary, "confirm");
+    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    field(&mut wizard, &fixture, &key, "confirm-move", "")?;
+    assert!(matches!(
+        event(&mut wizard, &fixture, register)?.as_slice(),
+        [Outcome::Published(_)]
+    ));
+    let moved = fs::metadata(target.join("起動.exe"))?;
+    assert_eq!(
+        (moved.dev(), moved.ino(), moved.mode()),
+        (original.dev(), original.ino(), original.mode())
+    );
+    assert!(!fixture.source.exists());
+    assert_eq!(fixture.count()?, 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated unprivileged Linux PID namespace for /proc occupancy checks"]
+fn move_refuses_a_working_directory_and_watched_changes_after_verification() -> Result<()> {
+    let (fixture, roots) = move_fixture()?;
+    fs::create_dir(fixture.source.join("save"))?;
+    let nested = fixture.source.join("save/slot.dat");
+    fs::write(&nested, b"previous save")?;
+    let mut wizard = fixture.open()?;
+    wizard.set_move_roots(roots)?;
+    let key = start_move(&mut wizard, &fixture)?;
+    let mut other = Command::new("/bin/sh")
+        .args(["-c", "read line || :"])
+        .current_dir(&fixture.source)
+        .stdin(Stdio::piped())
+        .spawn()?;
+    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    field(&mut wizard, &fixture, &key, "confirm-move", "")?;
+    event(&mut wizard, &fixture, |_, _| {
+        panic!("occupied source moved")
+    })?;
+    assert!(wizard.page(&key).unwrap().error.contains("请先关闭"));
+    assert!(fixture.source.is_dir());
+    drop(other.stdin.take());
+    assert!(other.wait()?.success());
+
+    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    field(&mut wizard, &fixture, &key, "confirm-move", "")?;
+    let verified = wizard.events().recv_timeout(Duration::from_secs(5))?;
+    fs::write(nested, b"changed after the worker returned")?;
+    wizard.handle(&fixture.db, verified, |_, _| panic!("changed source moved"))?;
+    assert!(fixture.source.is_dir());
+    assert_eq!(fixture.count()?, 0);
+    assert!(!fixture.library.join("作品").exists());
+    Ok(())
+}
+
+#[test]
+fn move_reserves_source_paths_on_the_same_disk_and_can_cancel() -> Result<()> {
+    let (fixture, roots) = move_fixture()?;
+    let mut wizard = fixture.open()?;
+    wizard.set_move_roots(roots)?;
+    let key = start_move(&mut wizard, &fixture)?;
+    wizard.add_from(&fixture.db, fixture.source.join("起動.exe"))?;
+    assert!(field(&mut wizard, &fixture, DRAFT_TASK, "start", "").is_err());
+    assert_eq!(wdeck_storage::list(&fixture.db)?.len(), 1);
+
+    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    field(&mut wizard, &fixture, &key, "confirm-move", "")?;
+    wizard.cancel(&fixture.db, &key)?;
+    for _ in 0..5 {
+        if wizard.page(&key).is_none() {
+            break;
+        }
+        event(&mut wizard, &fixture, |_, _| {
+            panic!("cancelled move published")
+        })?;
+    }
+    assert!(fixture.source.join("起動.exe").is_file());
+    assert!(!fixture.library.join("作品").exists());
+    assert!(wizard.page(&key).is_none());
+    Ok(())
+}
+
 #[test]
 fn review_card_can_be_parked_until_next_session_without_deleting_evidence() -> Result<()> {
     let fixture = Fixture::new()?;
@@ -331,6 +628,7 @@ fn metadata_worker_stays_busy_after_closing_its_page() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut wizard = fixture.open()?;
     let existing = Installation {
+        origin: None,
         id: Uuid::new_v4(),
         name: "existing".into(),
         developer: String::new(),
@@ -562,5 +860,99 @@ fn sandbox_reads_real_pe_and_caches_png_without_exposing_source_directory() -> R
         .iter()
         .any(|field| field.key == "chosen-icon"));
     assert_eq!(fs::read_dir(&fixture.art)?.count(), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Bubblewrap and the actual synthetic PE with multiple icon sizes"]
+fn installed_editor_reads_pe_and_applies_multiple_sizes_without_reimporting() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new()?;
+    fs::set_permissions(&fixture.art, fs::Permissions::from_mode(0o700))?;
+    let pe = PathBuf::from(std::env::var_os("WD_WORKFLOW_TEST_PE").unwrap());
+    let entry = fixture.source.join("起動.exe");
+    fs::copy(&pe, &entry)?;
+    let existing = fixture.installation()?;
+    let tx = fixture.db.unchecked_transaction()?;
+    register(&tx, &existing)?;
+    tx.commit()?;
+    let mut wizard = fixture.open()?;
+    wizard.set_local_backend(Some(wdeck_workflow::LocalBackend {
+        bubblewrap: PathBuf::from(std::env::var_os("WD_TEST_BWRAP").unwrap()),
+        worker: PathBuf::from(env!("CARGO_BIN_EXE_wdeck-workflow-metadata")),
+    }));
+    let key = start_edit(&mut wizard, &fixture, existing.clone())?;
+    assert!(wizard.events().is_empty());
+    field(&mut wizard, &fixture, &key, "inspect-pe", "")?;
+    event(&mut wizard, &fixture, register)?;
+    let metadata = wizard.page(&key).unwrap();
+    assert!(metadata.error.is_empty(), "{}", metadata.error);
+    assert!(metadata
+        .fields
+        .iter()
+        .any(|f| f.key == "pe-name" && f.detail == "wDeck Media Test"));
+    assert!(metadata
+        .fields
+        .iter()
+        .any(|f| f.key == "pe-maker" && f.detail == "Fixture Studio"));
+    field(&mut wizard, &fixture, &key, "pe-maker", "")?;
+    field(&mut wizard, &fixture, &key, "metadata-next", "")?;
+    let artwork = wizard.page(&key).unwrap();
+    let frame_key = |size: &str| {
+        artwork
+            .fields
+            .iter()
+            .find(|f| f.key.starts_with("pe-icon-") && f.label.contains(size))
+            .unwrap()
+            .key
+            .clone()
+    };
+    let small = frame_key("16 × 16");
+    let large = frame_key("64 × 64");
+    field(&mut wizard, &fixture, &key, &small, "")?;
+    event(&mut wizard, &fixture, register)?;
+    let small_artwork = wizard.page(&key).unwrap();
+    assert!(small_artwork.error.is_empty(), "{}", small_artwork.error);
+    let small_preview = small_artwork.art;
+    field(&mut wizard, &fixture, &key, &large, "")?;
+    event(&mut wizard, &fixture, register)?;
+    let artwork = wizard.page(&key).unwrap();
+    assert!(artwork.error.is_empty(), "{}", artwork.error);
+    let selected = artwork.art;
+    assert!(Path::new(&selected).is_file());
+    assert!(Path::new(&small_preview).is_file());
+    assert_ne!(selected, small_preview);
+
+    let replaced = fixture.source.join("new-entry.exe");
+    fs::copy(&pe, &replaced)?;
+    fs::rename(&replaced, &entry)?;
+    field(&mut wizard, &fixture, &key, &small, "")?;
+    event(&mut wizard, &fixture, register)?;
+    let artwork = wizard.page(&key).unwrap();
+    assert!(artwork.error.contains("无法读取"));
+    assert_eq!(artwork.art, selected);
+    drop(wizard);
+
+    let mut reopened = fixture.open()?;
+    let artwork = reopened.page(&key).unwrap();
+    assert_eq!(artwork.art, selected);
+    assert!(!artwork
+        .fields
+        .iter()
+        .any(|field| field.key.starts_with("pe-icon-")));
+    assert!(!reopened.busy());
+    field(&mut reopened, &fixture, &key, "art-next", "")?;
+    let outcomes = field(&mut reopened, &fixture, &key, "confirm", "")?;
+    let [Outcome::Published(result)] = outcomes.as_slice() else {
+        panic!("expected metadata update");
+    };
+    assert_eq!(result.art.icon, selected);
+    assert_eq!(result.developer, "Fixture Studio");
+    assert_eq!(result.id, existing.id);
+    assert_eq!(result.root, existing.root);
+    assert_eq!(result.entry, existing.entry);
+    assert_eq!(result.origin, existing.origin);
+    assert_eq!(fixture.count()?, 1);
+    assert!(wdeck_storage::list(&fixture.db)?.is_empty());
     Ok(())
 }

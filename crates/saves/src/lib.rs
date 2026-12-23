@@ -7,6 +7,7 @@ mod restore;
 mod snapshot;
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
@@ -16,6 +17,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use wdeck_storage::fs::{Dir, Identity};
 pub use wdeck_storage::Cancellation;
+pub use wdeck_storage::RootIdentity;
 
 pub type Result<T> = anyhow::Result<T>;
 pub type SnapshotId = Uuid;
@@ -75,6 +77,8 @@ fn check_cancel(cancel: &Cancellation) -> Result<()> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SaveRoots {
     pub game: PathBuf,
+    /// Relative parent of the selected executable. Never explore sibling games.
+    pub entry_dir: Option<PathBuf>,
     /// An app-owned Proton pfx directory, if used by this installation.
     pub prefix: Option<PathBuf>,
 }
@@ -110,6 +114,7 @@ pub enum SnapshotKind {
     Manual,
     Automatic,
     BeforeRestore,
+    UncertainExit,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -121,6 +126,12 @@ pub struct Snapshot {
     pub files: usize,
     pub bytes: u64,
     pub skipped_entries: usize,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SnapshotListing {
+    pub snapshots: Vec<Snapshot>,
+    pub unavailable: Vec<SnapshotId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,6 +175,7 @@ pub struct InstallGuard {
     room: Dir,
     store_identity: Identity,
     _lock: File,
+    game: Option<(Identity, File)>,
 }
 
 impl SaveStore {
@@ -202,33 +214,40 @@ impl SaveStore {
         let room = self.root.ensure_child(OsStr::new(&name), 0o700)?;
         room.check_private()?;
         self.root.sync()?;
-        let lock = match room.create_file(OsStr::new("install-lock"), 0o600) {
-            Ok(lock) => {
-                lock.sync_all()?;
-                room.sync()?;
-                lock
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                room.read(OsStr::new("install-lock"))?
-            }
-            Err(error) => return Err(error.into()),
-        };
-        if !lock.metadata()?.is_file() {
-            return Err(fail(SaveIssue::UnsafePath, "invalid install lock"));
-        }
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::WouldBlock {
-                return Err(fail(SaveIssue::Busy, "installation is in use"));
-            }
-            return Err(error.into());
-        }
+        let lock = exclusive_lock(&room, OsStr::new("install-lock"))?;
         Ok(InstallGuard {
             install,
             room,
             store_identity: self.root.identity()?,
             _lock: lock,
+            game: None,
         })
+    }
+
+    /// Guard both the installation and the physical game directory. Different
+    /// IDs resolving to the same directory cannot run or mutate saves together.
+    pub fn lock_for(
+        &self,
+        install: Uuid,
+        roots: &SaveRoots,
+        origin: Option<&RootIdentity>,
+    ) -> Result<InstallGuard> {
+        let mut guard = self.lock(install)?;
+        let game = Dir::open(&roots.game)?;
+        check_origin(&game, origin)?;
+        let identity = game.identity()?;
+        let directory = self.root.ensure_child(OsStr::new(".game-locks"), 0o700)?;
+        directory.check_private()?;
+        let key = format!("{:x}", Sha256::digest(serde_json::to_vec(&identity)?));
+        let lock = exclusive_lock(&directory, OsStr::new(&key))?;
+        if Dir::open(&roots.game)?.identity()? != identity {
+            return Err(fail(
+                SaveIssue::Changed,
+                "game directory changed while acquiring its lock",
+            ));
+        }
+        guard.game = Some((identity, lock));
+        Ok(guard)
     }
 
     fn check_guard(&self, lock: &InstallGuard) -> Result<()> {
@@ -246,7 +265,28 @@ impl SaveStore {
     }
 
     pub fn discover(&self, roots: &SaveRoots) -> Result<Vec<SaveCandidate>> {
-        snapshot::discover(roots)
+        self.discover_with_origin(roots, None)
+    }
+
+    pub fn discover_with_origin(
+        &self,
+        roots: &SaveRoots,
+        origin: Option<&RootIdentity>,
+    ) -> Result<Vec<SaveCandidate>> {
+        let game = Dir::open(&roots.game)?;
+        check_origin(&game, origin)?;
+        snapshot::discover(roots, &game)
+    }
+
+    pub fn discover_guarded(
+        &self,
+        lock: &InstallGuard,
+        roots: &SaveRoots,
+    ) -> Result<Vec<SaveCandidate>> {
+        self.check_guard(lock)?;
+        let game = Dir::open(&roots.game)?;
+        lock.check_game(&game)?;
+        snapshot::discover(roots, &game)
     }
 
     pub fn snapshot(
@@ -267,8 +307,12 @@ impl SaveStore {
     }
 
     pub fn list(&self, lock: &InstallGuard) -> Result<Vec<Snapshot>> {
+        Ok(self.list_with_issues(lock)?.snapshots)
+    }
+
+    pub fn list_with_issues(&self, lock: &InstallGuard) -> Result<SnapshotListing> {
         self.check_guard(lock)?;
-        snapshot::list(self, lock)
+        snapshot::list(self, lock, &snapshot::store_dir(lock)?)
     }
 
     pub fn needs_recovery(&self, lock: &InstallGuard) -> Result<bool> {
@@ -291,4 +335,53 @@ impl SaveStore {
         self.check_guard(lock)?;
         restore::recover(self, lock, roots)
     }
+}
+
+fn exclusive_lock(room: &Dir, name: &OsStr) -> Result<File> {
+    let lock = match room.create_file(name, 0o600) {
+        Ok(lock) => {
+            lock.sync_all()?;
+            room.sync()?;
+            lock
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => room.read(name)?,
+        Err(error) => return Err(error.into()),
+    };
+    if !lock.metadata()?.is_file() {
+        return Err(fail(SaveIssue::UnsafePath, "invalid install lock"));
+    }
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return Err(fail(SaveIssue::Busy, "installation is in use"));
+        }
+        return Err(error.into());
+    }
+    Ok(lock)
+}
+
+impl InstallGuard {
+    fn check_game(&self, game: &Dir) -> Result<()> {
+        if let Some((identity, _)) = self.game.as_ref() {
+            if *identity != game.identity()? {
+                return Err(fail(
+                    SaveIssue::Changed,
+                    "game directory changed since locking",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn check_origin(game: &Dir, origin: Option<&RootIdentity>) -> Result<()> {
+    if let Some(expected) = origin {
+        if RootIdentity::from_dir(game).ok().as_ref() != Some(expected) {
+            return Err(fail(
+                SaveIssue::Changed,
+                "game directory belongs to a different storage origin",
+            ));
+        }
+    }
+    Ok(())
 }

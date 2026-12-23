@@ -265,7 +265,7 @@ impl Notices {
         self.history.iter().filter(|notice| !notice.read).count()
     }
 
-    pub fn page(&mut self, detail: Option<&str>) -> Page {
+    pub fn page(&mut self, detail: Option<&str>, private: bool) -> Page {
         self.pinned = detail
             .filter(|id| self.get(id).is_some())
             .map(str::to_owned);
@@ -288,15 +288,21 @@ impl Notices {
         }
         for notice in self.history.iter().rev() {
             let source = notice.source_label();
-            let summary = concise_text(&notice.toast.body, 52);
-            let detail = if summary.is_empty() {
+            let summary = if private {
+                String::new()
+            } else {
+                concise_text(&notice.toast.body, 52)
+            };
+            let detail = if private {
+                "打开查看内容".into()
+            } else if summary.is_empty() {
                 source.to_owned()
             } else {
                 format!("{source} · {summary}")
             };
             let mut field = Field::new(
                 format!("notices.open.{}", notice.toast.id),
-                &notice.toast.title,
+                if private { source } else { &notice.toast.title },
             )
             .note(detail)
             .action();
@@ -468,6 +474,7 @@ impl Notices {
         match &notice.source {
             Source::Task(task) => {
                 if task.is_some() {
+                    page.cursor = "notices.task".into();
                     page.push(Field::new("notices.task", "打开任务").action().primary());
                 }
                 if !notice.closed {
@@ -861,6 +868,24 @@ mod tests {
     }
 
     #[test]
+    fn privacy_hides_title_and_preview_until_explicit_open() {
+        let mut notices = isolated();
+        let toast = notices.push(task_notice("import:private"));
+        let list = notices.page(None, true);
+        let wire = serde_json::to_string(&list).unwrap();
+        assert!(!wire.contains("任务完成") && !wire.contains("校验通过"));
+        assert!(wire.contains("任务通知") && wire.contains("未读"));
+        assert_eq!(notices.unread(), 1);
+        assert!(serde_json::to_string(&notices.page(None, false))
+            .unwrap()
+            .contains("校验通过"));
+        assert!(serde_json::to_string(&notices.page(Some(&toast.id), true))
+            .unwrap()
+            .contains("校验通过"));
+        assert_eq!(notices.unread(), 0);
+    }
+
+    #[test]
     fn local_history_remains_usable_without_a_native_service() {
         let mut notices = isolated();
         assert!(matches!(
@@ -885,7 +910,8 @@ mod tests {
                 .unwrap(),
             Effect::Detail(a.id.clone())
         );
-        let page = notices.page(Some(&a.id));
+        let page = notices.page(Some(&a.id), true);
+        assert_eq!(page.cursor, "notices.task");
         assert!(page.fields.iter().any(|field| field.label == "校验通过"));
         assert_eq!(notices.unread(), 1);
         assert_eq!(
@@ -909,7 +935,7 @@ mod tests {
             owned: true,
         });
         let a = notices.handle(wire(1, "Original\u{202e} title")).unwrap();
-        notices.page(Some(&a.id));
+        notices.page(Some(&a.id), true);
         let b = notices.handle(wire(2, "New title")).unwrap();
         assert_eq!(notices.unread(), 1);
         assert!(!notices.active(&a.id, a.generation));
@@ -931,7 +957,7 @@ mod tests {
             notices.push(task_notice("test"));
         }
         assert_eq!(notices.history.len(), HISTORY_LIMIT);
-        let page = notices.page(Some(&a.id));
+        let page = notices.page(Some(&a.id), true);
         assert_eq!(page.title, "Original title");
         assert!(page.fields.iter().any(|field| field.label == "第二行"));
         assert!(notices.action(Some(&a.id), "notices.action.0").is_err());
@@ -1049,18 +1075,21 @@ for line in sys.stdin:
         let script = PathBuf::from(std::env::var_os("WDECK_TEST_NOTICE_SCRIPT").unwrap());
         // Re-exec on a new bus so this test never acquires the application's desktop bus name.
         if std::env::var_os("WDECK_TEST_NOTICE_PRIVATE_BUS").is_none() {
-            let status = Command::new("/usr/bin/dbus-run-session")
+            let test = std::thread::current().name().unwrap().to_owned();
+            let result = Command::new("/usr/bin/dbus-run-session")
                 .arg("--")
                 .arg(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "tests::reads_actions_and_releases_the_bus_with_the_packaged_daemon",
-                    "--ignored",
-                ])
+                .args(["--exact", &test, "--ignored", "--nocapture"])
                 .env("WDECK_TEST_NOTICE_PRIVATE_BUS", "1")
-                .status()
+                .output()
                 .unwrap();
-            assert!(status.success());
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            // libtest also exits zero for a stale filter that matched no tests.
+            assert!(String::from_utf8_lossy(&result.stdout).contains("wdeck-bus-roundtrip-ok"));
             return;
         }
         let mut notices = Notices::open(script, true);
@@ -1111,5 +1140,6 @@ sys.exit(0 if seen == [(int(identity), "source-key")] else 1)
         assert!(Command::new("/usr/bin/python3").args(["-I", "-B", "-c",
             "import dbus,sys;sys.exit(int(dbus.SessionBus().name_has_owner('org.freedesktop.Notifications')))"])
             .status().unwrap().success());
+        println!("wdeck-bus-roundtrip-ok");
     }
 }

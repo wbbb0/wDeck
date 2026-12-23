@@ -172,6 +172,8 @@ pub struct Application {
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Card {
     pub id: String,
+    #[serde(default)]
+    pub terminate_run: Option<String>,
     pub title: String,
     pub subtitle: String,
     pub art: String,
@@ -207,6 +209,7 @@ pub enum Control {
     Link,
     Action,
     Read,
+    Path,
     Toggle(bool),
     Choice {
         items: Vec<String>,
@@ -239,6 +242,10 @@ pub struct Field {
     pub control: Control,
     pub disabled: bool,
     pub primary: bool,
+    /// The value has a stable meaning across live refreshes of this page.
+    /// Leave off for accounts, indexed resources and destructive actions.
+    #[serde(default)]
+    pub keep_edit: bool,
 }
 impl Field {
     pub fn new(key: impl Into<String>, label: impl Into<String>) -> Self {
@@ -266,6 +273,10 @@ impl Field {
     }
     pub fn primary(mut self) -> Self {
         self.primary = true;
+        self
+    }
+    pub fn keep_edit(mut self) -> Self {
+        self.keep_edit = true;
         self
     }
     pub fn action(mut self) -> Self {
@@ -325,7 +336,7 @@ impl Field {
             return false;
         }
         match &self.control {
-            Control::Read | Control::Progress { .. } => false,
+            Control::Read | Control::Path | Control::Progress { .. } => false,
             Control::Choice { items, .. } => value.parse::<usize>().is_ok_and(|x| x < items.len()),
             Control::Range { min, max, step, .. } => value.parse::<i32>().is_ok_and(|x| {
                 *step > 0
@@ -380,6 +391,41 @@ impl Page {
     pub fn push(&mut self, field: Field) {
         self.fields.push(field);
     }
+    /// Two monospace lines per dialog row. Preserve every separator and
+    /// prefer wrapping at directory boundaries to splitting a filename.
+    pub fn path(&mut self, key: &str, label: &str, path: &std::path::Path) {
+        let path = path.to_string_lossy();
+        let mut rest = path.as_ref();
+        let mut index = 0;
+        while !rest.is_empty() {
+            let mut field = Field::new(
+                format!("{key}-{index}"),
+                if index == 0 { label } else { "续" },
+            )
+            .readonly();
+            field.control = Control::Path;
+            for line in [&mut field.detail, &mut field.value] {
+                let (mut end, mut boundary, mut width) = (0, 0, 0);
+                for (at, ch) in rest.char_indices() {
+                    width += if ch.is_ascii() { 1 } else { 2 };
+                    if width > 40 {
+                        break;
+                    }
+                    end = at + ch.len_utf8();
+                    if ch == '/' {
+                        boundary = end;
+                    }
+                }
+                if end < rest.len() && boundary > 1 {
+                    end = boundary;
+                }
+                line.push_str(&rest[..end]);
+                rest = &rest[end..];
+            }
+            self.push(field);
+            index += 1;
+        }
+    }
     pub fn dialog(&self) -> bool {
         matches!(self.style, Style::Dialog | Style::Confirm)
     }
@@ -415,4 +461,28 @@ pub enum Pick {
     Entry,
     Save,
     Directory,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_path_rows_keep_every_character_in_order() {
+        let path = format!("/home/player/Games/制作組/{}test.exe", "名".repeat(78));
+        let mut page = Page::default();
+        page.path("game", "入口", path.as_ref());
+        assert!(page.fields.len() > 2);
+        assert_eq!(page.fields[0].detail, "/home/player/Games/制作組/");
+        assert!(page.fields.iter().all(|f| f.disabled && !f.checked("")));
+        let mut displayed = String::new();
+        for f in &page.fields {
+            for line in [&f.detail, &f.value] {
+                let cells: usize = line.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+                assert!(cells <= 40);
+                displayed.push_str(line);
+            }
+        }
+        assert_eq!(displayed, path);
+    }
 }

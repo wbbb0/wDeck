@@ -62,15 +62,30 @@ pub enum Command {
         window: u32,
         pid: u32,
     },
+    VerifyFocus {
+        generation: u64,
+    },
     Scan,
     Shutdown,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Event {
-    Focused { generation: u64, window: u32 },
-    Failed { generation: u64, message: String },
-    ExternalFocus { window: Option<u32> },
+    Focused {
+        generation: u64,
+        window: u32,
+    },
+    FocusVerified {
+        generation: u64,
+        windows: Vec<WindowInfo>,
+    },
+    Failed {
+        generation: u64,
+        message: String,
+    },
+    ExternalFocus {
+        window: Option<u32>,
+    },
     Windows(Vec<WindowInfo>),
     Shortcut(Shortcut),
     Error(String),
@@ -80,6 +95,44 @@ pub struct Platform {
     pub commands: Sender<Command>,
     pub events: Receiver<Event>,
     pub thread: JoinHandle<()>,
+}
+
+/// Request a normal application exit inside a dedicated compositor. Never
+/// send WM_DELETE to the compositor itself as a fallback.
+#[cfg(unix)]
+pub fn close_inner_window(display: &str, owners: &[(u32, u64)]) -> Result<(), String> {
+    if !display.strip_prefix(':').is_some_and(|id| {
+        !id.is_empty()
+            && id.len() <= 12
+            && id.split('.').count() <= 2
+            && id
+                .split('.')
+                .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    }) || owners.is_empty()
+    {
+        return Err("missing nested display or owners".into());
+    }
+    let mut inner = x11::Display::connect(Some(display))?;
+    let windows = inner.scan()?.ok_or("no nested windows")?;
+    let focused = inner.keyboard_focus()?;
+    let mut owned = windows.iter().filter(|w| {
+        w.mapped
+            && !w.overlay
+            && w.pid_verified
+            && w.start_time
+                .is_some_and(|start| owners.contains(&(w.pid, start)))
+    });
+    let picked = if let Some(id) = focused {
+        owned.find(|w| w.window == id)
+    } else {
+        let first = owned.next();
+        first.filter(|_| owned.next().is_none())
+    }
+    .ok_or("no unambiguous owned inner window")?;
+    if inner.keyboard_focus()? != focused {
+        return Err("nested focus changed".into());
+    }
+    inner.close(picked.window, picked.pid)
 }
 
 pub fn spawn(display: Option<String>) -> io::Result<Platform> {

@@ -7,11 +7,49 @@ source "$script_dir/arm"
 
 stock_fallback() {
     log "$1; starting the original Steam session"
+    finish_entry failed
     if [[ -n ${arm_lock:-} ]]; then
         flock -u "$arm_lock" || true
         exec {arm_lock}>&-
     fi
     exec /usr/bin/bash "$stock_launcher" steam
+}
+
+finish_entry() {
+    if [[ -n ${entry_receipt:-} ]]; then
+        set_result "$entry_receipt" "$1" || log 'could not record one-shot result'
+        entry_receipt=
+    fi
+    if [[ -n ${entry_pending_token:-} ]]; then
+        remove_owned_request "$entry_pending_path" "$entry_pending_token" "$entry_pending_version" ||
+            log 'could not finish cleaning the one-shot override'
+        entry_pending_token=
+    fi
+    if [[ -n ${entry_run_dir:-} ]]; then
+        clean_launch_files "$entry_run_dir"
+        entry_run_dir=
+    fi
+}
+
+stop_entry() {
+    local code=$1 outcome=failed allowance
+    trap - EXIT
+    trap '' INT TERM HUP
+    if [[ -n ${entry_launcher_start:-} &&
+          $(live_process_start "$entry_launcher" 2>/dev/null) == "$entry_launcher_start" ]]; then
+        kill -TERM "$entry_launcher" 2>/dev/null || true
+        for allowance in {1..12}; do
+            [[ $(live_process_start "$entry_launcher" 2>/dev/null) == "$entry_launcher_start" ]] || break
+            sleep 0.1
+        done
+        if [[ $(live_process_start "$entry_launcher" 2>/dev/null) == "$entry_launcher_start" ]]; then
+            entry_run_dir=
+        fi
+    elif (( code == 0 )) && [[ ${entry_started:-0} == 1 ]]; then
+        outcome=ended
+    fi
+    finish_entry "$outcome"
+    exit "$code"
 }
 
 local_session() {
@@ -113,26 +151,50 @@ clean_launch_files() {
 }
 
 entry_main() {
-    local token=${1:-} entry_path run_dir session='' try exit_code=0
+    local +x identifier=${1:-} expected
+    local entry_path session='' try exit_code=0
+    export -n entry_pending_token
+    unset arm_lock
+    entry_receipt= entry_run_dir= entry_launcher= entry_launcher_start= entry_started=0 entry_pending_token=
     setup_paths || stock_fallback 'runtime directory is unavailable'
     entry_path="$release/platform/armada/entry"
-    [[ "$token" =~ ^[a-f0-9]{32}$ ]] || stock_fallback 'one-shot token is missing'
-    [[ ! -L "$state/arm.lock" ]] || stock_fallback 'one-shot lock is not a regular runtime file'
-    exec {arm_lock}>>"$state/arm.lock"
-    flock -w 15 -x "$arm_lock" || stock_fallback 'could not acquire the one-shot lock'
+    [[ $# == 1 && ( "$identifier" =~ ^[a-f0-9]{64}$ || "$identifier" =~ ^[a-f0-9]{32}$ ) ]] ||
+        stock_fallback 'one-shot request is missing'
+    open_arm_lock || stock_fallback 'could not acquire the one-shot lock'
     if ! read_ticket; then
-        if owns_drop_in "$entry_path" "$token"; then
+        if [[ ! -e "$ticket" && ! -L "$ticket" ]] && owns_drop_in_for_id "$entry_path" "$identifier"; then
             rm -f -- "$drop_in"
             reload_units || true
+            if [[ "$identifier" =~ ^[a-f0-9]{64}$ ]] && ! read_result "$identifier"; then
+                set_result "$identifier" failed || true
+            fi
         fi
         stock_fallback 'one-shot ticket has already been consumed'
     fi
-    if [[ "$ticket_token" != "$token" || "$ticket_entry" != "$entry_path" ]] || ! owns_drop_in "$entry_path" "$token"; then
+    if [[ "$ticket_version" == 2 ]]; then
+        expected=$(attempt_id "$ticket_token") || stock_fallback 'could not verify the one-shot request'
+    else
+        expected=$ticket_token
+    fi
+    if [[ "$expected" != "$identifier" || "$ticket_entry" != "$entry_path" ]] ||
+       ! owns_drop_in "$entry_path" "$ticket_token" "$ticket_version"; then
         stock_fallback 'one-shot ticket and unit override do not match'
+    fi
+    trap 'stop_entry "$?"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    entry_pending_token=$ticket_token
+    entry_pending_path=$entry_path
+    entry_pending_version=$ticket_version
+    if [[ "$ticket_version" == 2 ]]; then
+        entry_receipt=$identifier
+        set_result "$entry_receipt" claimed || stock_fallback 'could not record the one-shot claim'
     fi
     rm -- "$ticket" || stock_fallback 'could not consume the one-shot ticket'
     rm -- "$drop_in" || stock_fallback 'could not remove the one-shot override'
     reload_units || stock_fallback 'could not reload the original Steam unit'
+    entry_pending_token=
     flock -u "$arm_lock"
     exec {arm_lock}>&-
     verify_vendor || stock_fallback 'stock launch scripts no longer match the verified Armada build'
@@ -141,22 +203,32 @@ entry_main() {
         sleep 0.25
     done
     [[ -n "$session" ]] || stock_fallback 'no active local seat0 session'
-    run_dir=$(mktemp -d -- "$state/session.XXXXXXXX") || stock_fallback 'could not create the trial runtime directory'
-    if ! prepare_vendor "$stock_launcher" "$stock_session" "$run_dir" "$stock_launcher_hash" "$stock_session_hash" ||
-       ! /usr/bin/bash -n "$run_dir/launcher" || ! /usr/bin/bash -n "$run_dir/steam"; then
-        clean_launch_files "$run_dir"
+    entry_run_dir=$(mktemp -d -- "$state/session.XXXXXXXX") || stock_fallback 'could not create the trial runtime directory'
+    if ! prepare_vendor "$stock_launcher" "$stock_session" "$entry_run_dir" "$stock_launcher_hash" "$stock_session_hash" ||
+       ! /usr/bin/bash -n "$entry_run_dir/launcher" || ! /usr/bin/bash -n "$entry_run_dir/steam"; then
         stock_fallback 'could not prepare the temporary Gamescope launcher'
     fi
-    : >"$run_dir/short-session-tracker"
-    export WDECK_RUN_DIR="$run_dir" WDECK_PATCHED_STEAM="$run_dir/steam"
+    : >"$entry_run_dir/short-session-tracker"
+    if [[ -n "$entry_receipt" ]]; then
+        set_result "$entry_receipt" starting "$session" "$entry_run_dir" ||
+            stock_fallback 'could not publish the one-shot session'
+    fi
+    export WDECK_RUN_DIR="$entry_run_dir" WDECK_PATCHED_STEAM="$entry_run_dir/steam"
     export WDECK_SUPERVISOR="$armada_dir/supervise" WDECK_OLED_HELPER="$ticket_oled"
     export WDECK_SESSION_ID="$session" WDECK_RELEASE_DIR="$release"
     unset WDECK_TRIAL WDECK_TIMING
     if [[ "$ticket_mode" == trial ]]; then
         export WDECK_TRIAL=1 WDECK_TIMING=1
     fi
-    /usr/bin/bash "$run_dir/launcher" steam || exit_code=$?
-    clean_launch_files "$run_dir"
+    unset ticket_token
+    /usr/bin/bash "$entry_run_dir/launcher" steam &
+    entry_launcher=$!
+    entry_launcher_start=$(live_process_start "$entry_launcher" 2>/dev/null || true)
+    entry_started=1
+    wait "$entry_launcher" || exit_code=$?
+    entry_launcher= entry_launcher_start=
+    if (( exit_code == 0 )); then finish_entry ended; else finish_entry failed; fi
+    trap - EXIT INT TERM HUP
     return "$exit_code"
 }
 

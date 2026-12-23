@@ -2,16 +2,18 @@ use crate::fs::{remove_child, Dir, Identity, Stamp};
 use crate::jobs::RecoveryCheck;
 use crate::names::{absolute_path, component_key, path_key, target_key};
 use crate::rar::{extract, ArchiveSource};
+use crate::relocation::{owned, reject_steam_tree, same_mount, MoveGuard, MoveRoots};
 use crate::tree::{scan_dir, Binding, Tree, TreeWalk};
 use crate::{
     problem, Cancellation, EntryCandidate, ImportMode, ImportPlan, Issue, Job, JobId, JobState,
-    Limits, Published, Result, WorkOptions, WorkPhase,
+    Limits, Published, Result, RootIdentity, WorkOptions, WorkPhase,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 const STAGING: &str = ".wdeck-staging";
@@ -32,6 +34,8 @@ pub struct Prepared {
     pub generation: u64,
     pub entries: Vec<EntryCandidate>,
     pub bytes: u64,
+    #[serde(default)]
+    pub origin: RootIdentity,
     pub(crate) strategy: Strategy,
     pub(crate) source: Binding,
     pub(crate) library: Option<Identity>,
@@ -39,6 +43,8 @@ pub struct Prepared {
     pub(crate) tree: Tree,
     pub(crate) archive: Option<ArchiveSource>,
     pub(crate) limits: Limits,
+    #[serde(default)]
+    approved_move: bool,
 }
 
 impl Prepared {
@@ -61,7 +67,9 @@ pub struct Verified {
     pub(crate) generation: u64,
     pub(crate) destination: Option<PathBuf>,
     artifact: Binding,
+    origin: RootIdentity,
     destination_parents: Vec<Stamp>,
+    move_guard: Option<MoveGuard>,
 }
 
 struct Stage {
@@ -76,6 +84,8 @@ struct Owner {
     job: JobId,
     room: Identity,
     library: Identity,
+    #[serde(default)]
+    durable: Option<(RootIdentity, RootIdentity)>,
 }
 
 impl Stage {
@@ -90,44 +100,30 @@ impl Stage {
             library.sync()?;
         }
         let name = OsString::from(job.to_string());
-        let mut new_room = false;
-        let room = if create {
-            match parent.mkdir(&name, 0o700) {
-                Ok(room) => {
-                    new_room = true;
-                    room
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                    parent.child(&name)?
-                }
-                Err(error) => return Err(error.into()),
+        let room = match parent.child(&name) {
+            Ok(room) => room,
+            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                Self::create_room(&parent, &name, library, job)?
             }
-        } else {
-            parent.child(&name)?
+            Err(error) => return Err(error.into()),
         };
         room.check_private()?;
         let room_identity = room.identity()?;
         let library_identity = library.identity()?;
-        if new_room {
-            let mut marker = room.create_file(OsStr::new(MARKER), 0o600)?;
-            serde_json::to_writer(
-                &mut marker,
-                &Owner {
-                    job,
-                    room: room_identity,
-                    library: library_identity,
-                },
-            )?;
-            marker.sync_all()?;
-            room.sync()?;
-            parent.sync()?;
-        }
+        let durable = (
+            RootIdentity::from_dir(&room)?,
+            RootIdentity::from_dir(library)?,
+        );
         let marker = room
             .read(OsStr::new(MARKER))
             .map_err(|_| problem(Issue::Review, "unknown staging directory ownership"))?;
         let owner: Owner = serde_json::from_reader(marker.take(4096))
             .map_err(|_| problem(Issue::Review, "invalid staging ownership record"))?;
-        if owner.job != job || owner.room != room_identity || owner.library != library_identity {
+        let matches = match owner.durable {
+            Some(expected) => expected == durable,
+            None => owner.room == room_identity && owner.library == library_identity,
+        };
+        if owner.job != job || !matches {
             return Err(problem(
                 Issue::Review,
                 "unknown staging directory ownership",
@@ -157,12 +153,75 @@ impl Stage {
             }
             return Err(error.into());
         }
+        if parent.child(&name)?.identity()? != room_identity {
+            return Err(problem(
+                Issue::Review,
+                "staging directory changed while opening",
+            ));
+        }
         Ok(Self {
             parent,
             room,
             name,
             _guard: guard,
         })
+    }
+
+    fn create_room(parent: &Dir, name: &OsStr, library: &Dir, job: JobId) -> Result<Dir> {
+        // Only publish the formal name after a complete owner record is durable.
+        // An interrupted initializer stays outside the job namespace.
+        let temporary = OsString::from(format!(".init-{}", uuid::Uuid::new_v4()));
+        let room = parent.mkdir(&temporary, 0o700)?;
+        room.check_private()?;
+        let mut marker = room.create_file(OsStr::new(MARKER), 0o600)?;
+        let owner = Owner {
+            job,
+            room: room.identity()?,
+            library: library.identity()?,
+            durable: Some((
+                RootIdentity::from_dir(&room)?,
+                RootIdentity::from_dir(library)?,
+            )),
+        };
+        serde_json::to_writer(&mut marker, &owner)?;
+        marker.sync_all()?;
+        room.sync()?;
+        if parent.child(&temporary)?.identity()? != owner.room {
+            return Err(problem(Issue::Review, "staging initializer changed"));
+        }
+        match parent.rename_noreplace(&temporary, parent, name) {
+            Ok(()) => {
+                parent.sync()?;
+                Ok(room)
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if parent.child(&temporary)?.identity()? != owner.room {
+                    return Err(problem(Issue::Review, "staging initializer changed"));
+                }
+                room.unlink(OsStr::new(MARKER), false)?;
+                parent.unlink(&temporary, true)?;
+                parent.sync()?;
+                Ok(parent.child(name)?)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn retire(&self) -> Result<OsString> {
+        self.room.sync()?;
+        if self.parent.child(&self.name)?.identity()? != self.room.identity()? {
+            return Err(problem(
+                Issue::Review,
+                "staging directory changed during cleanup",
+            ));
+        }
+        let retired = OsString::from(format!(".retired-{}", uuid::Uuid::new_v4()));
+        self.parent
+            .rename_noreplace(&self.name, &self.parent, &retired)?;
+        // Preserve the owner record until the disappearance of the formal name
+        // is durable. A crash after this point cannot expose an unowned job room.
+        self.parent.sync()?;
+        Ok(retired)
     }
 
     fn clear_payload(&self) -> Result<()> {
@@ -181,12 +240,12 @@ impl Stage {
     }
 }
 
-pub(crate) fn validate_plan(plan: &ImportPlan) -> Result<()> {
+pub(crate) fn validate_plan(plan: &ImportPlan, allow_move: bool) -> Result<()> {
     absolute_path(&plan.source)?;
-    if plan.mode == ImportMode::Move && !cfg!(test) {
+    if plan.mode == ImportMode::Move && !allow_move {
         return Err(problem(
             Issue::Unsupported,
-            "directory move is disabled in the current release",
+            "directory move requires an explicit policy",
         ));
     }
     match (plan.mode, &plan.library_root, &plan.destination) {
@@ -211,11 +270,25 @@ pub(crate) fn validate_plan(plan: &ImportPlan) -> Result<()> {
     }
 }
 
-fn open_source(path: &Path) -> Result<(Dir, OsString, File, Binding)> {
+fn open_source(plan: &ImportPlan) -> Result<(Dir, OsString, File, Binding)> {
     let result = (|| -> io::Result<_> {
-        let (parent, name) = Dir::follow_parent(path)?;
-        let file = parent.read_at(&name, true)?;
-        Ok((parent, name, file))
+        if matches!(plan.mode, ImportMode::Reference | ImportMode::Move) {
+            let parent_path = plan
+                .source
+                .parent()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let name = plan
+                .source
+                .file_name()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let parent = RootIdentity::open_local_dir(parent_path)?;
+            let file = parent.read_local_at(name)?;
+            Ok((parent, name.to_owned(), file))
+        } else {
+            let (parent, name) = Dir::follow_parent(&plan.source)?;
+            let file = parent.read_at(&name, false)?;
+            Ok((parent, name, file))
+        }
     })();
     let (parent, name, file) = match result {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -224,31 +297,44 @@ fn open_source(path: &Path) -> Result<(Dir, OsString, File, Binding)> {
         Err(error) if error.kind() == io::ErrorKind::InvalidData => {
             return Err(problem(Issue::UnsafePath, "unsupported source file type"));
         }
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            return Err(problem(
+                Issue::Unsupported,
+                "network sources must be copied or extracted",
+            ));
+        }
         result => result?,
     };
     let binding = Binding::of(&file)?;
     Ok((parent, name, file, binding))
 }
 
-fn open_library(plan: &ImportPlan, expected: Option<Identity>) -> Result<Dir> {
-    let path = plan
+fn open_library(job: &Job) -> Result<Dir> {
+    let path = job
+        .plan
         .library_root
         .as_ref()
         .ok_or_else(|| problem(Issue::Review, "missing library root"))?;
-    let dir = Dir::open(path).map_err(|error| {
+    let dir = RootIdentity::open_local_dir(path).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             problem(Issue::SourceUnavailable, "library root is unavailable")
         } else {
             error.into()
         }
     })?;
-    if let Some(expected) = expected {
-        if dir.identity()? != expected {
-            return Err(problem(
-                Issue::Review,
-                "library mount or directory has changed",
-            ));
-        }
+    let matches = match job.target_root.as_ref() {
+        Some(expected) => RootIdentity::from_dir(&dir)? == *expected,
+        None => job
+            .prepared
+            .as_ref()
+            .and_then(|prepared| prepared.library)
+            .is_some_and(|expected| dir.identity().ok() == Some(expected)),
+    };
+    if !matches {
+        return Err(problem(
+            Issue::Review,
+            "library mount or directory has changed",
+        ));
     }
     Ok(dir)
 }
@@ -276,6 +362,40 @@ fn walk_source(
 /// Run on an I/O thread. An incomplete preparation is safe to retry after
 /// the old worker has stopped. Completed content is passed to the actor.
 pub fn prepare(job: &Job, options: &WorkOptions, cancel: &Cancellation) -> Result<Prepared> {
+    prepare_protected(job, options, cancel, &[])
+}
+
+/// Validate the selected library against installed and externally managed
+/// roots before creating its private staging directory.
+pub fn prepare_protected(
+    job: &Job,
+    options: &WorkOptions,
+    cancel: &Cancellation,
+    protected: &[PathBuf],
+) -> Result<Prepared> {
+    prepare_with_move(job, options, cancel, protected, None)
+}
+
+pub fn prepare_move(
+    job: &Job,
+    options: &WorkOptions,
+    cancel: &Cancellation,
+    protected: &[PathBuf],
+    roots: &MoveRoots,
+) -> Result<Prepared> {
+    if job.plan.mode != ImportMode::Move {
+        return Err(problem(Issue::UnsafePath, "expected a move job"));
+    }
+    prepare_with_move(job, options, cancel, protected, Some(roots))
+}
+
+fn prepare_with_move(
+    job: &Job,
+    options: &WorkOptions,
+    cancel: &Cancellation,
+    protected: &[PathBuf],
+    roots: Option<&MoveRoots>,
+) -> Result<Prepared> {
     if !matches!(job.state, JobState::Pending | JobState::Waiting) {
         return Err(problem(
             Issue::Busy,
@@ -284,23 +404,69 @@ pub fn prepare(job: &Job, options: &WorkOptions, cancel: &Cancellation) -> Resul
     }
     options.limits.validate()?;
     cancel.check()?;
-    validate_plan(&job.plan)?;
-    let (source_parent, source_name, file, source) = open_source(&job.plan.source)?;
+    validate_plan(&job.plan, roots.is_some())?;
+    let (source_parent, source_name, file, source) = open_source(&job.plan)?;
     let mut archive = None;
     let mut library_identity = None;
-    let (strategy, tree, artifact) = if job.plan.mode == ImportMode::Reference {
-        let tree = walk_source(file, &source_name, None, options, cancel, WorkPhase::Scan)?;
-        (Strategy::Reference, tree, source)
-    } else {
-        let library = open_library(&job.plan, None)?;
-        library_identity = Some(library.identity()?);
-        if job.plan.mode == ImportMode::Move
-            && source.directory
-            && source_parent.mount_id()? == library.mount_id()?
-        {
-            let tree = walk_source(file, &source_name, None, options, cancel, WorkPhase::Scan)?;
-            (Strategy::Move, tree, source)
+    let (strategy, mut tree, artifact, origin) = if job.plan.mode == ImportMode::Reference {
+        let origin = if source.directory {
+            RootIdentity::from_dir(&Dir::from_file(file.try_clone()?)?)?
         } else {
+            RootIdentity::from_dir(&source_parent)?
+        };
+        let tree = walk_source(file, &source_name, None, options, cancel, WorkPhase::Scan)?;
+        (Strategy::Reference, tree, source, origin)
+    } else {
+        let library = open_library(job)?;
+        crate::protection::check_library_container(
+            job.plan.library_root.as_deref().unwrap(),
+            &library,
+            protected,
+            cancel,
+        )?;
+        if source.directory {
+            crate::protection::check_library_container(
+                job.plan.library_root.as_deref().unwrap(),
+                &library,
+                std::slice::from_ref(&job.plan.source),
+                cancel,
+            )?;
+        }
+        // A different path may have appeared during the protection checks.
+        if RootIdentity::from_dir(&library)? != RootIdentity::from_dir(&open_library(job)?)? {
+            return Err(problem(
+                Issue::Review,
+                "library mount or directory has changed",
+            ));
+        }
+        library_identity = Some(library.identity()?);
+        if job.plan.mode == ImportMode::Move {
+            if !source.directory {
+                return Err(problem(
+                    Issue::UnsafePath,
+                    "move requires a local game directory",
+                ));
+            }
+            let source_dir = Dir::from_file(file.try_clone()?)?;
+            same_mount(&source_dir, &source_parent)?;
+            same_mount(&source_dir, &library)?;
+            if let Some(roots) = roots {
+                roots.check_source(&job.plan.source, &source_dir)?;
+                if !roots.allows_library(job.plan.library_root.as_deref().unwrap()) {
+                    return Err(problem(
+                        Issue::UnsafePath,
+                        "move library must be inside Downloads or Games",
+                    ));
+                }
+                crate::check_disjoint(std::slice::from_ref(&job.plan.source), protected, cancel)?;
+                owned(&library.metadata()?)?;
+            }
+            let origin = RootIdentity::from_dir(&source_dir)?;
+            let tree = walk_source(file, &source_name, None, options, cancel, WorkPhase::Scan)?;
+            reject_steam_tree(&tree)?;
+            (Strategy::Move, tree, source, origin)
+        } else {
+            cancel.check()?;
             let stage = Stage::open(&library, job.id, true)?;
             cancel.check()?;
             stage.clear_payload()?;
@@ -312,18 +478,11 @@ pub fn prepare(job: &Job, options: &WorkOptions, cancel: &Cancellation) -> Resul
                         "select a RAR archive or one of its volumes",
                     ));
                 }
-                let stage_path = job
-                    .plan
-                    .library_root
-                    .as_ref()
-                    .unwrap()
-                    .join(STAGING)
-                    .join(&stage.name);
                 archive = Some(extract(
                     &source_parent,
                     &source_name,
                     &stage.room,
-                    &stage_path,
+                    &payload,
                     options,
                     cancel,
                 )?);
@@ -341,21 +500,30 @@ pub fn prepare(job: &Job, options: &WorkOptions, cancel: &Cancellation) -> Resul
             payload.sync()?;
             stage.room.sync()?;
             stage.parent.sync()?;
-            (Strategy::Payload, tree, stage.payload()?.1)
+            (
+                Strategy::Payload,
+                tree,
+                stage.payload()?.1,
+                RootIdentity::from_dir(&payload)?,
+            )
         }
     };
     cancel.check()?;
-    if open_source(&job.plan.source)?.3 != source {
+    if open_source(&job.plan)?.3 != source {
         return Err(problem(
             Issue::SourceChanged,
             "source changed during preparation",
         ));
+    }
+    for item in &mut tree.items {
+        item.stamp = None;
     }
     Ok(Prepared {
         job_id: job.id,
         generation: job.generation,
         entries: tree.candidates(),
         bytes: tree.bytes,
+        origin,
         strategy,
         source,
         library: library_identity,
@@ -363,6 +531,7 @@ pub fn prepare(job: &Job, options: &WorkOptions, cancel: &Cancellation) -> Resul
         tree,
         archive,
         limits: options.limits,
+        approved_move: roots.is_some(),
     })
 }
 
@@ -372,8 +541,44 @@ fn need_prepared(job: &Job) -> Result<&Prepared> {
         .ok_or_else(|| problem(Issue::Review, "job has no verified contents"))
 }
 
+fn matches_prepared_directory(dir: &Dir, prepared: &Prepared) -> Result<bool> {
+    if prepared.origin == RootIdentity::default() {
+        Ok(dir.identity()? == prepared.artifact.identity)
+    } else {
+        Ok(RootIdentity::from_dir(dir)? == prepared.origin)
+    }
+}
+
+/// Open the recorded entry through the same local directory handle whose
+/// volume and identity were verified. Descendants cannot cross mounts or use
+/// symbolic links. Call only on an explicit read request from an I/O worker.
+pub fn open_installed_entry(root: &Path, origin: &RootIdentity, entry: &Path) -> Result<File> {
+    absolute_path(root)?;
+    absolute_path(entry)?;
+    let relative = entry
+        .strip_prefix(root)
+        .map_err(|_| problem(Issue::UnsafePath, "entry is outside the installation"))?;
+    path_key(relative, Limits::default().depth)?;
+    let directory = RootIdentity::open_local_dir(root)?;
+    if RootIdentity::from_dir(&directory)? != *origin {
+        return Err(problem(
+            Issue::SourceChanged,
+            "installation directory or volume changed",
+        ));
+    }
+    let file = directory.read_path(relative)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(problem(
+            Issue::UnsafePath,
+            "entry must be a regular non-linked file",
+        ));
+    }
+    Ok(file)
+}
+
 fn check_source(job: &Job, prepared: &Prepared) -> Result<(Dir, OsString, File, Binding)> {
-    let source = open_source(&job.plan.source)?;
+    let source = open_source(&job.plan)?;
     if source.3 != prepared.source {
         return Err(problem(
             Issue::SourceChanged,
@@ -402,10 +607,13 @@ pub fn open_preview(job: &Job, relative: &Path) -> Result<File> {
             )
         })?;
     let file = if prepared.strategy == Strategy::Payload {
-        let library = open_library(&job.plan, prepared.library)?;
+        let library = open_library(job)?;
         let stage = Stage::open(&library, job.id, false)?;
         let (payload, binding) = stage.payload()?;
-        if binding != prepared.artifact {
+        if binding != prepared.artifact
+            && !(binding.stamp.same_after_remount(prepared.artifact.stamp)
+                && matches_prepared_directory(&payload, prepared)?)
+        {
             return Err(problem(Issue::Review, "staging directory has changed"));
         }
         payload.read_path(relative)?
@@ -425,11 +633,37 @@ pub fn open_preview(job: &Job, relative: &Path) -> Result<File> {
 }
 
 pub fn verify_for_publish(job: &Job, cancel: &Cancellation) -> Result<Verified> {
+    verify_with_move(job, cancel, None)
+}
+
+pub fn verify_move_for_publish(
+    job: &Job,
+    cancel: &Cancellation,
+    protected: &[PathBuf],
+    roots: &MoveRoots,
+) -> Result<Verified> {
+    if job.plan.mode != ImportMode::Move {
+        return Err(problem(Issue::UnsafePath, "expected a move job"));
+    }
+    verify_with_move(job, cancel, Some((roots, protected)))
+}
+
+fn verify_with_move(
+    job: &Job,
+    cancel: &Cancellation,
+    move_policy: Option<(&MoveRoots, &[PathBuf])>,
+) -> Result<Verified> {
     if job.state != JobState::Ready {
         return Err(problem(Issue::Busy, "job is not ready for publication"));
     }
     let prepared = need_prepared(job)?;
-    validate_plan(&job.plan)?;
+    validate_plan(&job.plan, move_policy.is_some())?;
+    if job.plan.mode == ImportMode::Move && !approved_move(prepared) {
+        return Err(problem(
+            Issue::Review,
+            "prepare the move again under the approved roots",
+        ));
+    }
     cancel.check()?;
     if prepared.strategy != Strategy::Reference && job.plan.destination.is_none() {
         return Err(problem(
@@ -438,7 +672,7 @@ pub fn verify_for_publish(job: &Job, cancel: &Cancellation) -> Result<Verified> 
         ));
     }
     let (source_parent, source_name, source_file, source) = check_source(job, prepared)?;
-    let (artifact, tree) = if prepared.strategy == Strategy::Payload {
+    let (artifact, tree, origin) = if prepared.strategy == Strategy::Payload {
         if let Some(archive) = &prepared.archive {
             archive.verify(&source_parent, prepared.limits, cancel)?;
         } else {
@@ -461,11 +695,20 @@ pub fn verify_for_publish(job: &Job, cancel: &Cancellation) -> Result<Verified> 
                 ));
             }
         }
-        let library = open_library(&job.plan, prepared.library)?;
+        let library = open_library(job)?;
         let stage = Stage::open(&library, job.id, false)?;
         let (payload, artifact) = stage.payload()?;
-        (artifact, scan_dir(&payload, prepared.limits, cancel)?)
+        (
+            artifact,
+            scan_dir(&payload, prepared.limits, cancel)?,
+            RootIdentity::from_dir(&payload)?,
+        )
     } else {
+        let origin = if source.directory {
+            RootIdentity::from_dir(&Dir::from_file(source_file.try_clone()?)?)?
+        } else {
+            RootIdentity::from_dir(&source_parent)?
+        };
         let options = WorkOptions {
             limits: prepared.limits,
             ..WorkOptions::default()
@@ -478,12 +721,22 @@ pub fn verify_for_publish(job: &Job, cancel: &Cancellation) -> Result<Verified> 
             cancel,
             WorkPhase::Verify,
         )?;
-        (source, tree)
+        (source, tree, origin)
     };
-    if artifact != prepared.artifact || !prepared.tree.matches_content(&tree) {
+    let require_old_binding =
+        prepared.strategy != Strategy::Payload || prepared.origin == RootIdentity::default();
+    if (require_old_binding && artifact != prepared.artifact)
+        || !prepared.tree.matches_content(&tree)
+    {
         return Err(problem(
             Issue::SourceChanged,
             "prepared contents changed before publication",
+        ));
+    }
+    if prepared.origin != RootIdentity::default() && prepared.origin != origin {
+        return Err(problem(
+            Issue::SourceChanged,
+            "installation directory identity has changed",
         ));
     }
     if check_source(job, prepared)?.3 != source {
@@ -493,17 +746,33 @@ pub fn verify_for_publish(job: &Job, cancel: &Cancellation) -> Result<Verified> 
         ));
     }
     let destination_parents = if let Some(destination) = &job.plan.destination {
-        let library = open_library(&job.plan, prepared.library)?;
+        let library = open_library(job)?;
         verify_destination(&library, destination, cancel)?
     } else {
         Vec::new()
+    };
+    let move_guard = if let Some((roots, protected)) = move_policy {
+        let directory = Dir::from_file(source_parent.read(&source_name)?)?;
+        Some(MoveGuard::verify(
+            roots.clone(),
+            &job.plan,
+            (&directory, source.stamp),
+            &open_library(job)?,
+            protected,
+            &tree,
+            cancel,
+        )?)
+    } else {
+        None
     };
     Ok(Verified {
         job_id: job.id,
         generation: job.generation,
         destination: job.plan.destination.clone(),
         artifact,
+        origin,
         destination_parents,
+        move_guard,
     })
 }
 
@@ -514,6 +783,7 @@ pub(crate) struct Rename {
     destination_name: OsString,
     expected: Identity,
     _stage: Option<Stage>,
+    move_guard: Option<(MoveGuard, Stamp)>,
 }
 
 impl Rename {
@@ -521,6 +791,17 @@ impl Rename {
         let file = self.source.read(&self.source_name)?;
         if Identity::of(&file)? != self.expected {
             return Err(problem(Issue::Review, "rename source was replaced"));
+        }
+        if let Some((guard, destination_stamp)) = &self.move_guard {
+            guard.validate_handles(&Dir::from_file(file)?, &self.destination)?;
+            require_destination_stamp(&self.destination, Some(destination_stamp))?;
+            if Identity::of(&self.source.read(&self.source_name)?)? != self.expected {
+                return Err(problem(
+                    Issue::SourceChanged,
+                    "move source changed during publication",
+                ));
+            }
+            guard.check_changes()?;
         }
         self.source.rename_noreplace(
             &self.source_name,
@@ -630,7 +911,6 @@ pub(crate) fn publication(job: &Job, verified: Verified) -> Result<(Published, O
         || verified.job_id != job.id
         || verified.generation != job.generation
         || verified.destination != job.plan.destination
-        || verified.artifact != prepared.artifact
     {
         return Err(problem(Issue::Busy, "publication verification is stale"));
     }
@@ -639,11 +919,24 @@ pub(crate) fn publication(job: &Job, verified: Verified) -> Result<(Published, O
         path: job.plan.source.clone(),
         source_retained: prepared.strategy != Strategy::Move,
         entries: prepared.entries.clone(),
+        origin: verified.origin,
     };
     if prepared.strategy == Strategy::Reference {
+        let (parent, _, file, binding) = check_source(job, prepared)?;
+        let current_origin = if binding.directory {
+            RootIdentity::from_dir(&Dir::from_file(file)?)?
+        } else {
+            RootIdentity::from_dir(&parent)?
+        };
+        if published.origin != current_origin {
+            return Err(problem(
+                Issue::SourceChanged,
+                "installation directory identity has changed",
+            ));
+        }
         return Ok((published, None));
     }
-    let library = open_library(&job.plan, prepared.library)?;
+    let library = open_library(job)?;
     let destination_path = job
         .plan
         .destination
@@ -655,8 +948,20 @@ pub(crate) fn publication(job: &Job, verified: Verified) -> Result<(Published, O
         .as_ref()
         .unwrap()
         .join(destination_path);
+    if job.plan.mode == ImportMode::Move {
+        if !approved_move(prepared) || verified.move_guard.is_none() {
+            return Err(problem(Issue::Review, "move verification is missing"));
+        }
+        if let Some(guard) = &verified.move_guard {
+            guard.validate_target()?;
+        }
+    }
     let (destination, destination_name) =
         destination_parent(&library, destination_path, &verified.destination_parents)?;
+    let move_guard = match verified.move_guard {
+        Some(guard) => Some((guard, Stamp::of(&destination.metadata()?))),
+        None => None,
+    };
     let (source, source_name, stage) = if prepared.strategy == Strategy::Move {
         let (source_parent, source_name, _, _) = check_source(job, prepared)?;
         (source_parent, source_name, None)
@@ -681,8 +986,9 @@ pub(crate) fn publication(job: &Job, verified: Verified) -> Result<(Published, O
             source_name,
             destination,
             destination_name,
-            expected: prepared.artifact.identity,
+            expected: verified.artifact.identity,
             _stage: stage,
+            move_guard,
         }),
     ))
 }
@@ -693,7 +999,10 @@ pub fn inspect_recovery(job: &Job, cancel: &Cancellation) -> Result<RecoveryChec
     }
     cancel.check()?;
     let prepared = need_prepared(job)?;
-    let library = open_library(&job.plan, prepared.library)?;
+    if job.plan.mode == ImportMode::Move && !approved_move(prepared) {
+        return Ok(RecoveryCheck::Review);
+    }
+    let library = open_library(job)?;
     let relative = job
         .plan
         .destination
@@ -712,16 +1021,14 @@ pub fn inspect_recovery(job: &Job, cancel: &Cancellation) -> Result<RecoveryChec
         stage.room.has_name(OsStr::new(PAYLOAD))?
     };
     if let Some(file) = target {
-        if original
-            || Identity::of(&file)? != prepared.artifact.identity
-            || !file.metadata()?.is_dir()
-        {
+        if original || !file.metadata()?.is_dir() {
             return Ok(RecoveryCheck::Review);
         }
         let dir = Dir::from_file(file)?;
-        if !prepared
-            .tree
-            .matches_content(&scan_dir(&dir, prepared.limits, cancel)?)
+        if !matches_prepared_directory(&dir, prepared)?
+            || !prepared
+                .tree
+                .matches_content(&scan_dir(&dir, prepared.limits, cancel)?)
         {
             return Ok(RecoveryCheck::Review);
         }
@@ -730,12 +1037,14 @@ pub fn inspect_recovery(job: &Job, cancel: &Cancellation) -> Result<RecoveryChec
     if !original {
         return Ok(RecoveryCheck::Review);
     }
-    let artifact = if prepared.strategy == Strategy::Move {
-        check_source(job, prepared)?.3
+    let matches = if prepared.strategy == Strategy::Move {
+        check_source(job, prepared)?.3 == prepared.artifact
     } else {
-        Stage::open(&library, job.id, false)?.payload()?.1
+        let stage = Stage::open(&library, job.id, false)?;
+        let (payload, _) = stage.payload()?;
+        matches_prepared_directory(&payload, prepared)?
     };
-    if artifact != prepared.artifact {
+    if !matches {
         return Ok(RecoveryCheck::Review);
     }
     Ok(RecoveryCheck::Retry)
@@ -743,11 +1052,17 @@ pub fn inspect_recovery(job: &Job, cancel: &Cancellation) -> Result<RecoveryChec
 
 pub(crate) fn recovered_publication(job: &Job) -> Result<Published> {
     let prepared = need_prepared(job)?;
-    let library = open_library(&job.plan, prepared.library)?;
+    if job.plan.mode == ImportMode::Move && !approved_move(prepared) {
+        return Err(problem(
+            Issue::Review,
+            "move recovery authorization is missing",
+        ));
+    }
+    let library = open_library(job)?;
     let relative = job.plan.destination.as_ref().unwrap();
     let (target, name) = library.path_parent(relative, false)?;
-    let file = target.read(&name)?;
-    if Identity::of(&file)? != prepared.artifact.identity {
+    let directory = Dir::from_file(target.read(&name)?)?;
+    if !matches_prepared_directory(&directory, prepared)? {
         return Err(problem(
             Issue::Review,
             "publication target changed during recovery",
@@ -778,12 +1093,30 @@ pub(crate) fn recovered_publication(job: &Job) -> Result<Published> {
         path: job.plan.library_root.as_ref().unwrap().join(relative),
         source_retained: prepared.strategy != Strategy::Move,
         entries: prepared.entries.clone(),
+        origin: RootIdentity::from_dir(&directory)?,
     })
+}
+
+fn approved_move(prepared: &Prepared) -> bool {
+    prepared.approved_move && prepared.strategy == Strategy::Move
 }
 
 /// Perform owned-only cleanup after the actor has inhibited publication and
 /// signalled/awaited the worker. Flock prevents racing a still-active worker.
 pub fn cleanup(job: &Job) -> Result<()> {
+    cleanup_protected(job, &[], &Cancellation::default())
+}
+
+/// Check the bound library directory without claiming its protected children.
+pub fn check_job_library(job: &Job, protected: &[PathBuf], cancel: &Cancellation) -> Result<()> {
+    if let Some(path) = &job.plan.library_root {
+        let library = open_library(job)?;
+        crate::protection::check_library_container(path, &library, protected, cancel)?;
+    }
+    Ok(())
+}
+
+pub fn cleanup_protected(job: &Job, protected: &[PathBuf], cancel: &Cancellation) -> Result<()> {
     if !matches!(
         job.state,
         JobState::CancelPending | JobState::Cancelled | JobState::Published
@@ -798,10 +1131,14 @@ pub fn cleanup(job: &Job) -> Result<()> {
     {
         return Ok(());
     }
-    let library = open_library(
-        &job.plan,
-        job.prepared.as_ref().and_then(|prepared| prepared.library),
+    let library = open_library(job)?;
+    crate::protection::check_library_container(
+        job.plan.library_root.as_deref().unwrap(),
+        &library,
+        protected,
+        cancel,
     )?;
+    cancel.check()?;
     let stage = match Stage::open(&library, job.id, false) {
         Err(error)
             if error
@@ -812,16 +1149,67 @@ pub fn cleanup(job: &Job) -> Result<()> {
         }
         stage => stage?,
     };
+    cancel.check()?;
     stage.clear_payload()?;
-    if stage.parent.child(&stage.name)?.identity()? != stage.room.identity()? {
-        return Err(problem(
-            Issue::Review,
-            "staging directory changed during cleanup",
-        ));
-    }
+    let retired = stage.retire()?;
     stage.room.unlink(OsStr::new(MARKER), false)?;
     stage.room.unlink(OsStr::new(LOCK), false)?;
-    stage.parent.unlink(&stage.name, true)?;
+    if stage.parent.child(&retired)?.identity()? != stage.room.identity()? {
+        return Err(problem(Issue::Review, "retired staging directory changed"));
+    }
+    stage.parent.unlink(&retired, true)?;
     stage.parent.sync()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn interrupted_initialization_keeps_unknown_directories_and_allows_retry() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let library = Dir::open(temp.path())?;
+        let parent = library.mkdir(OsStr::new(STAGING), 0o700)?;
+        parent.mkdir(OsStr::new(".init-orphan"), 0o700)?;
+        let job = uuid::Uuid::new_v4();
+        let stage = Stage::open(&library, job, true)?;
+        assert!(stage.room.has_name(OsStr::new(MARKER))?);
+        assert!(parent.has_name(OsStr::new(".init-orphan"))?);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_retirement_never_leaves_an_unowned_formal_room() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let library_path = temp.path().join("library");
+        fs::create_dir(&source)?;
+        fs::create_dir(&library_path)?;
+        let db = rusqlite::Connection::open_in_memory()?;
+        crate::install_schema(&db)?;
+        let job = crate::create(
+            &db,
+            &ImportPlan {
+                source,
+                library_root: Some(library_path.clone()),
+                destination: None,
+                mode: ImportMode::Copy,
+            },
+        )?;
+        let library = Dir::open(&library_path)?;
+        let stage = Stage::open(&library, job.id, true)?;
+        let job = crate::request_cancel(&db, job.id)?;
+        let retired = stage.retire()?;
+        assert!(!stage.parent.has_name(&stage.name)?);
+        assert!(stage.room.has_name(OsStr::new(MARKER))?);
+        stage.room.unlink(OsStr::new(MARKER), false)?;
+        drop(stage);
+        // Power loss after removing the marker leaves an unknown tombstone.
+        // The job can finish and the unprovable directory remains quarantined.
+        cleanup(&job)?;
+        assert!(library_path.join(STAGING).join(retired).exists());
+        Ok(())
+    }
 }

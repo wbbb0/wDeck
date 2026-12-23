@@ -7,6 +7,12 @@ impl Core {
         if !self.ui.valid(r, epoch, msg.seq) {
             return Ok(());
         }
+        // Home can already be mapped while one of the two exclusive device
+        // grabs is still pending. No client may create work in this interval.
+        if !self.monitor.accepts(self.managed, &msg.command) {
+            self.inform("正在连接手柄，请稍候");
+            return Ok(());
+        }
         let generation = msg.generation;
         if let Command::Pong(challenge) = msg.command {
             self.ui.pong(r, challenge);
@@ -17,7 +23,9 @@ impl Core {
                 return Ok(());
             }
             if r == Role::Bottom {
-                self.send_input(Input::SetBottomState(if self.control.bottom_lit {
+                self.send_input(Input::SetBottomState(if self.control.bottom_requested {
+                    Light::Suspended
+                } else if self.control.bottom_lit {
                     Light::On
                 } else {
                     Light::Off
@@ -34,14 +42,19 @@ impl Core {
                 self.ui.emit(
                     r,
                     Event::Bottom {
-                        lit: self.control.bottom_lit,
-                        timeout: 60,
+                        lit: self.control.bottom_lit && !self.control.bottom_requested,
+                        timeout: self.control.bottom_timeout,
                     },
                 );
             } else {
                 self.services.display.send(platform::Command::Scan)?;
                 self.ready_window()?;
             }
+            return Ok(());
+        }
+        // Preserve keepalives, but consume no new commands while a confirmed
+        // session exit is outstanding, including requests already in flight.
+        if self.control.leaving.is_some() {
             return Ok(());
         }
         if r == Role::Bottom {
@@ -102,6 +115,9 @@ impl Core {
                 self.go(&id)?
             }
             Command::Close { id } if r == Role::Switcher => self.close(&id)?,
+            Command::Terminate { id, run } if r == Role::Switcher => {
+                self.terminate_run(&id, &run)?
+            }
             Command::Shelf { tab } if r == Role::Shell && tab < 4 => {
                 self.pages.shelf = tab;
                 self.pages.detail = None;
@@ -216,11 +232,20 @@ impl Core {
             Update::Catalog(catalog, fingerprint) => {
                 self.control.fingerprint = fingerprint;
                 if let Some(catalog) = catalog {
-                    self.steam_roots = catalog
+                    let mut roots: Vec<_> = catalog
                         .libraries
                         .iter()
                         .map(|l| l.root.join("steamapps"))
                         .collect();
+                    if !catalog.complete {
+                        roots.extend(self.steam_roots.iter().cloned());
+                    }
+                    roots.sort();
+                    roots.dedup();
+                    if roots != self.steam_roots {
+                        db::set(&self.db, "steam_roots", &roots)?;
+                        self.steam_roots = roots;
+                    }
                     if db::reconcile(&self.db, &catalog)? {
                         self.reload()?;
                     } else {
@@ -257,7 +282,16 @@ impl Core {
                 role,
                 ticket,
                 result,
-            } => self.device_page(role, ticket, result),
+                bottom_adjusted,
+            } => {
+                // A deliberate backlight write applies even if the settings
+                // page was dismissed while the system processed the request.
+                if bottom_adjusted && !self.control.bottom_lit && !self.control.bottom_requested {
+                    self.control.bottom_requested =
+                        self.workers.queue(Work::WakeBottom { request: 0 });
+                }
+                self.device_page(role, ticket, result);
+            }
             Update::Error(message) => self.inform(message),
             Update::Volume(level) => {
                 self.control.snapshot.output_volume = Some(level);
@@ -277,18 +311,26 @@ impl Core {
                 }
                 self.workers.queue(Work::Status);
             }
-            Update::System { ok, desktop } => {
-                if !ok {
-                    self.inform("系统未接受请求");
-                } else if desktop {
+            Update::System { ok } => {
+                let Some(role) = self.control.leaving.take() else {
+                    return Ok(());
+                };
+                if ok {
                     self.done = true;
-                } else if let Some(r) = self.focus.active().and_then(|t| t.role) {
-                    self.back(r)?;
+                } else {
+                    if matches!(self.pages.view(role), Some(pages::View::Confirm(_))) {
+                        self.pop(role)?;
+                    }
+                    self.inform("系统未接受请求");
                 }
             }
             Update::Sleeping(slept) => {
                 self.control.bottom_requested = false;
                 self.control.bottom_lit = !slept;
+                if slept && self.control.bottom_timeout == 0 {
+                    self.control.bottom_requested =
+                        self.workers.queue(Work::WakeBottom { request: 0 });
+                }
                 self.send_input(Input::SetBottomState(if slept {
                     Light::Off
                 } else {
@@ -298,11 +340,13 @@ impl Core {
                     Role::Bottom,
                     Event::Bottom {
                         lit: !slept,
-                        timeout: 60,
+                        timeout: self.control.bottom_timeout,
                     },
                 );
+                self.refresh_backlights();
             }
             Update::Awakened { request, ok } => {
+                self.control.bottom_requested = false;
                 self.control.bottom_lit = ok;
                 if request == 0 {
                     self.send_input(Input::SetBottomState(if ok {
@@ -320,11 +364,13 @@ impl Core {
                     Role::Bottom,
                     Event::Bottom {
                         lit: ok,
-                        timeout: 60,
+                        timeout: self.control.bottom_timeout,
                     },
                 );
                 if !ok {
                     self.inform("副屏背光暂时无法恢复");
+                } else {
+                    self.refresh_backlights();
                 }
             }
         }
@@ -450,7 +496,8 @@ impl Core {
     }
     pub(super) fn toast(&mut self, t: Toast) {
         self.status();
-        if self.theme.quiet
+        if self.control.leaving.is_some()
+            || self.theme.quiet
             || !self.focus.confirmed
             || self
                 .focus

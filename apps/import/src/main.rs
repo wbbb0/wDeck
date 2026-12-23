@@ -77,7 +77,9 @@ impl wdeck_ui::Application for Wizard {
         if let Some(b) = &mut self.browser {
             b.render(c);
         } else {
-            c.w.set_page(true);
+            // A restored task may open directly into a confirmation dialog.
+            // Do not leave a loading label or another task under the modal.
+            c.w.set_page(!c.remote.as_ref().is_some_and(|p| p.page.dialog()));
             if c.remote.is_none() {
                 c.w.set_data(wdeck_ui::SheetData {
                     title: "正在打开导入任务…".into(),

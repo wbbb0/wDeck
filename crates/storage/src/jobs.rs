@@ -2,7 +2,7 @@ use crate::names::target_key;
 use crate::work::{publication, recovered_publication, validate_plan, Prepared, Verified};
 use crate::{
     inspect_recovery, problem, verify_for_publish, Cancellation, ImportMode, ImportPlan, Issue,
-    Job, JobId, JobState, Published, Result,
+    Job, JobId, JobState, Published, Result, RootIdentity,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::de::DeserializeOwned;
@@ -20,9 +20,19 @@ pub fn install_schema(db: &Connection) -> Result<()> {
             plan            TEXT NOT NULL,
             prepared        TEXT,
             published       TEXT,
-            issue           TEXT
+            issue           TEXT,
+            target_root     TEXT
         );",
     )?;
+    let mut columns = db.prepare("PRAGMA table_info(storage_jobs)")?;
+    let columns_have_root = columns
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .contains(&"target_root".to_owned());
+    drop(columns);
+    if !columns_have_root {
+        db.execute("ALTER TABLE storage_jobs ADD COLUMN target_root TEXT", [])?;
+    }
     Ok(())
 }
 
@@ -31,6 +41,28 @@ pub fn create(db: &Connection, plan: &ImportPlan) -> Result<Job> {
 }
 
 pub fn create_idempotent(db: &Connection, id: JobId, plan: &ImportPlan) -> Result<Job> {
+    create_with_move(db, id, plan, false)
+}
+
+pub fn create_move_idempotent(
+    db: &Connection,
+    id: JobId,
+    plan: &ImportPlan,
+    roots: &crate::MoveRoots,
+) -> Result<Job> {
+    if plan.mode != ImportMode::Move || !roots.allows(&plan.source) {
+        return Err(problem(Issue::UnsafePath, "move source is not approved"));
+    }
+    create_with_move(db, id, plan, true)
+}
+
+fn create_with_move(
+    db: &Connection,
+    id: JobId,
+    plan: &ImportPlan,
+    allow_move: bool,
+) -> Result<Job> {
+    validate_plan(plan, allow_move)?;
     if let Some(job) = load(db, id)? {
         if &job.plan != plan {
             return Err(problem(
@@ -40,13 +72,18 @@ pub fn create_idempotent(db: &Connection, id: JobId, plan: &ImportPlan) -> Resul
         }
         return Ok(job);
     }
-    validate_plan(plan)?;
+    let target_root = plan
+        .library_root
+        .as_deref()
+        .map(RootIdentity::capture)
+        .transpose()?;
     db.execute(
-        "INSERT INTO storage_jobs (id, generation, state, plan) VALUES (?1, 1, ?2, ?3)",
+        "INSERT INTO storage_jobs (id, generation, state, plan, target_root) VALUES (?1, 1, ?2, ?3, ?4)",
         params![
             id.to_string(),
             serde_json::to_string(&JobState::Pending)?,
-            serde_json::to_string(plan)?
+            serde_json::to_string(plan)?,
+            target_root.as_ref().map(serde_json::to_string).transpose()?,
         ],
     )?;
     require_job(db, id)
@@ -84,12 +121,16 @@ fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
             .get::<_, Option<String>>(6)?
             .map(|data| decode(6, &data))
             .transpose()?,
+        target_root: row
+            .get::<_, Option<String>>(7)?
+            .map(|data| decode(7, &data))
+            .transpose()?,
     })
 }
 
 pub fn load(db: &Connection, id: JobId) -> Result<Option<Job>> {
     Ok(db.query_row(
-        "SELECT id, generation, state, plan, prepared, published, issue FROM storage_jobs WHERE id = ?1",
+        "SELECT id, generation, state, plan, prepared, published, issue, target_root FROM storage_jobs WHERE id = ?1",
         [id.to_string()],
         job_row,
     ).optional()?)
@@ -97,7 +138,7 @@ pub fn load(db: &Connection, id: JobId) -> Result<Option<Job>> {
 
 pub fn list(db: &Connection) -> Result<Vec<Job>> {
     let mut statement = db.prepare(
-        "SELECT id, generation, state, plan, prepared, published, issue FROM storage_jobs ORDER BY rowid",
+        "SELECT id, generation, state, plan, prepared, published, issue, target_root FROM storage_jobs ORDER BY rowid",
     )?;
     let rows = statement.query_map([], job_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -293,6 +334,12 @@ where
             return Err(error);
         }
         rename.sync()?;
+        if RootIdentity::capture(&published.path)? != published.origin {
+            return Err(problem(
+                Issue::Review,
+                "installation path changed during publication",
+            ));
+        }
     }
     register(db, &published, register_installation)?;
     Ok(published)
@@ -370,40 +417,52 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn experimental_same_volume_move_is_visible_before_registration_and_recovers() -> Result<()> {
+    fn old_move_intent_without_explicit_approval_stays_in_review() -> Result<()> {
         let fixture = tempfile::tempdir()?;
-        let source = fixture.path().join("source");
-        let library = fixture.path().join("library");
+        let downloads = fixture.path().join("Downloads");
+        let source = downloads.join("game");
+        let library = fixture.path().join("Games");
+        fs::create_dir(&downloads)?;
         fs::create_dir(&source)?;
         fs::create_dir(&library)?;
         fs::write(source.join("fixture.exe"), b"original fixture")?;
         let db = Connection::open_in_memory()?;
         install_schema(&db)?;
-        let job = create(
+        let roots = crate::MoveRoots::new(vec![downloads, library.clone()])?;
+        let job = create_move_idempotent(
             &db,
+            Uuid::new_v4(),
             &ImportPlan {
                 source: source.clone(),
                 library_root: Some(library.clone()),
                 destination: Some(PathBuf::from("target")),
                 mode: ImportMode::Move,
             },
+            &roots,
         )?;
-        let prepared = crate::prepare(
+        let prepared = crate::prepare_move(
             &job,
             &crate::WorkOptions::default(),
             &Cancellation::default(),
+            &[],
+            &roots,
         )?;
-        record_prepared(&db, job.id, &prepared)?;
-        assert!(publish(&db, job.id, |_, _| anyhow::bail!("fixture commit failure")).is_err());
-        assert!(!source.exists());
+        let mut legacy = serde_json::to_value(prepared)?;
+        legacy.as_object_mut().unwrap().remove("approved_move");
+        db.execute(
+            "UPDATE storage_jobs SET state = ?1, prepared = ?2 WHERE id = ?3",
+            params![
+                serde_json::to_string(&JobState::Publishing)?,
+                serde_json::to_string(&legacy)?,
+                job.id.to_string()
+            ],
+        )?;
         assert_eq!(
-            fs::read(library.join("target/fixture.exe"))?,
-            b"original fixture"
+            recover(&db, job.id, |_, _| panic!("registered legacy move"))?,
+            Recovery::Review
         );
-        let Recovery::Published(published) = recover(&db, job.id, |_, _| Ok(()))? else {
-            panic!("expected completed move intent");
-        };
-        assert!(!published.source_retained);
+        assert_eq!(fs::read(source.join("fixture.exe"))?, b"original fixture");
+        assert!(!library.join("target").exists());
         Ok(())
     }
 }

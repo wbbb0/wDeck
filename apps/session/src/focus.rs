@@ -69,6 +69,7 @@ pub enum Phase {
     Restore,
     Compositor,
     Output,
+    Verify,
 }
 #[derive(Default)]
 pub struct Focus {
@@ -79,6 +80,7 @@ pub struct Focus {
     pub compositor: u64,
     passive_request: Option<(u64, Option<Layer>)>,
     pub overlay: Option<Layer>,
+    pub closing: Option<u32>,
     pub history: VecDeque<String>,
     pub since: Option<Instant>,
     pub confirmed: bool,
@@ -175,6 +177,17 @@ impl Focus {
         s.layer = self.passive_request.take()?.1;
         Some(s.layer.is_some())
     }
+    pub fn reject_banner(&mut self, generation: u64) -> Option<Option<Layer>> {
+        if self.passive_request.as_ref().map(|(id, _)| *id) != Some(generation) {
+            return None;
+        }
+        let (_, requested) = self.passive_request.take()?;
+        let old = self.current.as_mut()?.layer.take();
+        self.overlay = None;
+        // A failed show may already have mapped the window. A failed hide may
+        // have left the old passive layer behind. Try one cleanup at most.
+        Some(requested.or(old))
+    }
     pub fn ack_window(&mut self, generation: u64, window: u32) -> Option<Target> {
         if generation != self.compositor || self.phase != Phase::Compositor {
             return None;
@@ -186,8 +199,25 @@ impl Focus {
         self.phase = Phase::Output;
         Some(owner)
     }
+    pub fn output_ready(&mut self, epoch: u64) -> Option<u64> {
+        if epoch != self.epoch || self.phase != Phase::Output {
+            return None;
+        }
+        self.phase = Phase::Verify;
+        Some(self.compositor)
+    }
+    pub fn verifying(&self, generation: u64) -> bool {
+        generation == self.compositor && self.phase == Phase::Verify
+    }
+    pub fn scene_to_validate(&self) -> Option<&Scene> {
+        match self.phase {
+            Phase::Output | Phase::Verify => self.target.as_ref(),
+            Phase::Idle if self.confirmed => self.current.as_ref(),
+            _ => None,
+        }
+    }
     pub fn commit(&mut self, generation: u64) -> Option<Scene> {
-        if generation != self.epoch || self.phase != Phase::Output {
+        if !self.verifying(generation) {
             return None;
         }
         let scene = self.target.take()?;
@@ -228,7 +258,8 @@ mod tests {
         let id = f.request(s);
         f.commands();
         assert!(f.ack_window(f.compositor, w).is_some());
-        assert!(f.commit(id).is_some());
+        let compositor = f.output_ready(id).unwrap();
+        assert!(f.commit(compositor).is_some());
     }
     #[test]
     fn toast_does_not_own_input_or_advance_epoch() {
@@ -255,6 +286,27 @@ mod tests {
         assert!(f.ack_banner(stale, 42).is_none());
         assert_eq!(f.commands().len(), 2);
     }
+
+    #[test]
+    fn rejected_toast_releases_only_the_passive_layer() {
+        let mut f = Focus::default();
+        focus(&mut f, scene("home", 42));
+        let epoch = f.epoch;
+        f.banner(50, true).unwrap();
+        assert_eq!(f.reject_banner(f.compositor - 1), None);
+        let layer = f.reject_banner(f.compositor).unwrap().unwrap();
+        assert_eq!(layer.window, 50);
+        assert!(f.overlay.is_none());
+        assert!(matches!(
+            f.banner(layer.window, false),
+            Some(Command::Layer {
+                mode: LayerMode::Hidden,
+                ..
+            })
+        ));
+        assert_eq!(f.reject_banner(f.compositor), Some(None));
+        assert!(f.valid(epoch, Role::Home));
+    }
     #[test]
     fn stale_generation_and_history() {
         let mut f = Focus::default();
@@ -278,5 +330,28 @@ mod tests {
         assert_eq!(f.commands().len(), 2);
         assert!(f.ack_window(a * 2, 20).is_none());
         assert!(f.commit(a).is_none());
+    }
+
+    #[test]
+    fn invalidation_between_compositor_output_and_final_verification_retires_epoch() {
+        let mut f = Focus::default();
+        focus(&mut f, scene("home", 42));
+        let old_epoch = f.request(scene("game", 43));
+        f.commands();
+        let old_generation = f.compositor;
+        f.ack_window(old_generation, 43).unwrap();
+        assert_eq!(f.scene_to_validate(), Some(&scene("game", 43)));
+        let replacement_epoch = f.request(scene("game", 44));
+        assert!(f.output_ready(old_epoch).is_none());
+        assert!(f.commit(old_generation).is_none());
+        f.commands();
+        f.ack_window(f.compositor, 44).unwrap();
+        assert!(f.commit(f.compositor).is_none());
+        let verification = f.output_ready(replacement_epoch).unwrap();
+        assert_eq!(f.scene_to_validate(), Some(&scene("game", 44)));
+        f.request(scene("home", 42));
+        assert!(f.commit(verification).is_none());
+        assert!(!f.confirmed);
+        assert_eq!(f.current, Some(scene("home", 42)));
     }
 }

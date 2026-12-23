@@ -43,6 +43,11 @@ pub(crate) struct Item {
     pub(crate) bytes: u64,
     pub(crate) digest: Option<[u8; 32]>,
     mode: u32,
+    #[serde(default)]
+    native_image: bool,
+    /// Observed on the worker and held only until the publication decision.
+    #[serde(skip)]
+    pub(crate) stamp: Option<Stamp>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -70,10 +75,10 @@ impl Tree {
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
                 {
                     EntryKind::WindowsExe
-                } else if item.mode & 0o111 != 0 {
-                    EntryKind::NativeExecutable
                 } else if extension.is_some_and(|extension| extension.eq_ignore_ascii_case("jar")) {
                     EntryKind::JavaJar
+                } else if item.mode & 0o111 != 0 && item.native_image {
+                    EntryKind::NativeExecutable
                 } else {
                     return None;
                 };
@@ -192,6 +197,8 @@ impl<'a> TreeWalk<'a> {
                 bytes: 0,
                 digest: None,
                 mode: 0,
+                native_image: false,
+                stamp: Some(Stamp::of(&metadata)),
             });
             let output = destination
                 .map(|(dir, name)| dir.mkdir(name, 0o755))
@@ -222,11 +229,17 @@ impl<'a> TreeWalk<'a> {
         };
         let mut hasher = Sha256::new();
         let mut read = 0_u64;
+        let mut header = [0u8; 4];
         loop {
             self.cancel.check()?;
             let length = file.read(&mut self.buffer)?;
             if length == 0 {
                 break;
+            }
+            if read < 4 {
+                let offset = read as usize;
+                let n = (4 - offset).min(length);
+                header[offset..offset + n].copy_from_slice(&self.buffer[..n]);
             }
             read += length as u64;
             if read > bytes {
@@ -264,6 +277,8 @@ impl<'a> TreeWalk<'a> {
             bytes,
             digest: Some(hasher.finalize().into()),
             mode,
+            native_image: header == *b"\x7fELF" || header.starts_with(b"#!"),
+            stamp: Some(stamp),
         });
         Ok(())
     }

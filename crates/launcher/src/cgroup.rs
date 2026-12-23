@@ -1,5 +1,6 @@
 use crate::{process, read_bounded, LauncherError, Result};
 use std::{
+    collections::BTreeSet,
     ffi::CString,
     fs::{self, File, OpenOptions},
     io::{self, Read},
@@ -23,6 +24,7 @@ const CGROUP2_SUPER_MAGIC: libc::c_long = 0x6367_7270;
 
 pub(crate) struct OwnedScope {
     path: PathBuf,
+    directory: File,
     device: u64,
     inode: u64,
     uid: u32,
@@ -32,25 +34,68 @@ impl OwnedScope {
     fn create(parent: &Path, run: Uuid) -> Option<Self> {
         let path = parent.join(format!("wdeck-{run}.scope"));
         fs::create_dir(&path).ok()?;
-        let metadata = fs::symlink_metadata(&path).ok()?;
-        if !metadata.is_dir() {
+        // Pin the original directory so replacement of its name cannot recycle
+        // its inode or redirect later membership reads.
+        let directory = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&path)
+            .ok()?;
+        let metadata = directory.metadata().ok()?;
+        if metadata.uid() != unsafe { libc::geteuid() } {
             return None;
         }
         Some(Self {
             path,
+            directory,
             device: metadata.dev(),
             inode: metadata.ino(),
             uid: metadata.uid(),
         })
     }
 
-    fn empty_and_owned(&self) -> bool {
+    fn still_owned(&self) -> bool {
         fs::symlink_metadata(&self.path).is_ok_and(|metadata| {
             metadata.is_dir()
                 && metadata.dev() == self.device
                 && metadata.ino() == self.inode
                 && metadata.uid() == self.uid
-        }) && unpopulated(&self.path)
+        }) && self.uid == unsafe { libc::geteuid() }
+    }
+
+    fn pinned_path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))
+    }
+
+    fn empty_and_owned(&self) -> bool {
+        self.still_owned() && unpopulated(&self.pinned_path())
+    }
+
+    pub(crate) fn members(&self, run: &process::RunIdentity) -> Result<(String, BTreeSet<u32>)> {
+        let group = scope_path(&self.path).ok_or(LauncherError::CgroupUnavailable)?;
+        let parent = Path::new(&group)
+            .parent()
+            .and_then(Path::to_str)
+            .ok_or(LauncherError::CgroupUnavailable)?;
+        let current = process::cgroup_for_proc(Path::new("/proc/self/cgroup"))
+            .ok_or(LauncherError::CgroupUnavailable)?;
+        let pinned = self.pinned_path();
+        if run.dedicated_cgroup.as_deref() != Some(group.as_str())
+            || run.cgroup.as_deref() != Some(group.as_str())
+            || self.path.file_name().and_then(|name| name.to_str())
+                != Some(format!("wdeck-{}.scope", run.run_id).as_str())
+            || !process::cgroup_contains(parent, &current)
+            || process::cgroup_contains(&group, &current)
+            || !self.still_owned()
+            || !is_cgroup2(&pinned)
+        {
+            return Err(LauncherError::CgroupUnavailable);
+        }
+        let members = leaf_members(&pinned)?;
+        if !self.still_owned() {
+            return Err(LauncherError::CgroupUnavailable);
+        }
+        Ok((group, members))
     }
 }
 
@@ -96,6 +141,28 @@ pub(crate) fn configure_scope(
     };
     let path = owned.path.clone();
     Ok(prepare(command, &path, Some(owned)).ok())
+}
+
+fn leaf_members(path: &Path) -> Result<BTreeSet<u32>> {
+    let stats = read_bounded(&path.join("cgroup.stat"), 4096)
+        .map_err(|_| LauncherError::CgroupUnavailable)?;
+    if !stats
+        .split(|byte| *byte == b'\n')
+        .any(|line| line == b"nr_descendants 0")
+    {
+        return Err(LauncherError::CgroupUnavailable);
+    }
+    let bytes = read_bounded(&path.join("cgroup.procs"), 256 * 1024)
+        .map_err(|_| LauncherError::CgroupUnavailable)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| LauncherError::ProcessUnavailable)?;
+    text.lines()
+        .map(|line| {
+            line.parse::<u32>()
+                .ok()
+                .filter(|&pid| pid > 1 && pid != std::process::id())
+                .ok_or(LauncherError::ProcessUnavailable)
+        })
+        .collect()
 }
 
 fn prepare(command: &mut Command, path: &Path, owned: Option<OwnedScope>) -> Result<ScopeLaunch> {
@@ -239,7 +306,7 @@ fn delegated_marker(path: &Path) -> bool {
             value.as_mut_ptr().cast(),
             1,
         ) == 1
-            && value == [b'1']
+            && value == *b"1"
     }
 }
 
@@ -338,6 +405,29 @@ mod tests {
         fs::rename(&scope.path, old).unwrap();
         fs::create_dir(&scope.path).unwrap();
         assert!(!scope.empty_and_owned());
+    }
+
+    #[test]
+    fn validates_complete_leaf_membership_and_rejects_nested_groups() {
+        let root = tempfile::tempdir().unwrap();
+        let stats = root.path().join("cgroup.stat");
+        let members = root.path().join("cgroup.procs");
+        fs::write(&stats, "nr_descendants 0\nnr_dying_descendants 1\n").unwrap();
+        fs::write(&members, "100\n200\n").unwrap();
+        assert_eq!(
+            leaf_members(root.path()).unwrap(),
+            BTreeSet::from([100, 200])
+        );
+        fs::write(&members, "100\n1\n").unwrap();
+        assert_eq!(
+            leaf_members(root.path()),
+            Err(LauncherError::ProcessUnavailable)
+        );
+        fs::write(&stats, "nr_descendants 1\n").unwrap();
+        assert_eq!(
+            leaf_members(root.path()),
+            Err(LauncherError::CgroupUnavailable)
+        );
     }
 
     #[test]

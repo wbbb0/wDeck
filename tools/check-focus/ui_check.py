@@ -43,7 +43,8 @@ def key(x,info,role,op):
         check(not x.any_key_down(held),"test key already held")
         x.inject([(code,True) for code in held] + [(code,False) for code in reversed(held)])
 def mouse(x,info,role,op):
-    button,px,py = map(int,op.split(","))
+    button,px,py,*end = map(int,op.split(","))
+    check(not end or len(end)==2 and button==1, "invalid drag")
     check(button in (1,3,4,5), "unsupported pointer command")
     guard_session(info,check_heartbeat=True)
     with x.grabbed():
@@ -51,6 +52,7 @@ def mouse(x,info,role,op):
         attrs=x.attrs(window)
         check(identify(x,info,window)==role and attrs and
               0<=px<attrs.width and 0<=py<attrs.height, "invalid click target")
+        check(not end or 0<=end[0]<attrs.width and 0<=end[1]<attrs.height, "invalid drag target")
         xt=x.xtest
         move=xt.XTestFakeMotionEvent
         move.argtypes=[PTR, INT, INT, INT, XID]
@@ -64,7 +66,12 @@ def mouse(x,info,role,op):
         x.call("QueryPointer",INT,(XID,x.root),*((c.POINTER(type(i)),c.byref(i)) for i in args))
         check(child.value==window,"pointer recipient mismatch")
         click(x.display,button,1,0)
-        click(x.display,button,0,0)
+        try:
+            if end:
+                for step in range(1,13):
+                    move(x.display,-1,px+(end[0]-px)*step//12,py+(end[1]-py)*step//12,0)
+        finally:
+            click(x.display,button,0,0)
         x.sync()
 def main():
     info=diagnostic()

@@ -38,7 +38,7 @@ export component Editor inherits Rectangle {
     in-out property <string> value <=> input.text;
     callback action(string);
     callback hit(int,bool);
-    public function take-focus(){input.focus();}
+    public function take-focus(){input.focus();input.select-all();}
     background:#000a;
     TouchArea {clicked=>{root.action("B");}}
     Rectangle {

@@ -1,0 +1,149 @@
+#!/usr/bin/bash
+# Request a single login from an idle, stock Pocket DS Steam session.
+# Refuse any other desktop, unverified Steam process, or active work.
+set -euo pipefail
+umask 077
+export PATH=/usr/bin:/bin
+here=$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")
+source "$here/arm"
+
+check_seat() {
+    local seat props
+    seat=$(timeout 3 loginctl show-seat seat0 --property=ActiveSession --value) || return 1
+    [[ $seat =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+    props=$(timeout 3 loginctl show-session "$seat" -p User -p Seat -p Active -p Remote) || return 1
+    grep -qxF "User=$UID" <<<"$props" && grep -qxF Seat=seat0 <<<"$props" &&
+        grep -qxF Active=yes <<<"$props" && grep -qxF Remote=no <<<"$props" || return 1
+    active_seat=$seat
+}
+
+steam_process() {
+    local steam proc group unit_group root start executable
+    timeout 3s systemctl --user is-active --quiet "$stock_unit" || return 1
+    steam=$(pgrep -u "$UID" -x steam) || return 1
+    start=$(live_process_start "$steam") || return 1
+    proc=/proc/$steam
+    root=$(realpath -e "$HOME/.local/share/Steam") || return 1
+    executable=$(readlink -e "$proc/exe") || return 1
+    [[ "$executable" == "$root"/*/steam && "${executable#"$root/"}" =~ ^[A-Za-z0-9_.-]+/steam$ ]] || return 1
+    grep -zxq -- '-gamepadui' "$proc/cmdline" || return 1
+    grep -zxq -- 'DISPLAY=:0' "$proc/environ" || return 1
+    group=$(sed -n 's/^0:://p' "$proc/cgroup") || return 1
+    unit_group=$(timeout 3s systemctl --user show "$stock_unit" -p ControlGroup --value) || return 1
+    [[ "$unit_group" == /* && "$unit_group" != / &&
+        ( "$group" == "$unit_group" || "$group" == "$unit_group"/* ) ]] || return 1
+    [[ $(pgrep -u "$UID" -x steam) == "$steam" && $(live_process_start "$steam") == "$start" ]] || return 1
+    printf '%s %s\n' "$steam" "$start"
+}
+
+check_idle() {
+    local initial apps
+    initial=$(steam_process) || return 1
+    if pgrep -u "$UID" -x 'wdeck-session|wineserver|wine|wine64|wine-preloader|proton|java|javaw|pressure-vessel|reaper' >/dev/null; then
+        return 1
+    fi
+    apps=$(timeout 3 xprop -root GAMESCOPE_FOCUSABLE_APPS | cut -d= -f2 | tr -d ' ') || return 1
+    case "$apps" in 769|902611,769|769,902611) ;; *) return 1 ;; esac
+    timeout 6 "$release/bin/wdeck-session" --check-steam-idle || return 1
+    steam_identity=$(steam_process) || return 1
+    [[ "$steam_identity" == "$initial" ]]
+}
+
+confirm_idle() {
+    check_seat && [[ "$active_seat" == "$2" ]] && check_idle && [[ "$steam_identity" == "$1" ]]
+}
+
+send_steam_exit() {
+    timeout -k 1 12 /usr/bin/steam -ifrunning -shutdown >/dev/null 2>&1
+}
+
+shutdown_original() {
+    check_seat && [[ "$active_seat" == "$2" ]] && [[ $(steam_process) == "$1" ]] || return 1
+    send_steam_exit
+}
+
+run_interruptible() {
+    local status=0
+    # The step may start descendants. Their descriptor must never keep the ticket lock.
+    (exec {arm_lock}>&-; "$@") &
+    arm_step_pid=$!
+    arm_step_start=$(live_process_start "$arm_step_pid" 2>/dev/null || true)
+    wait "$arm_step_pid" || status=$?
+    arm_step_pid=
+    return "$status"
+}
+
+ready_core() {
+    local expected_seat=$1 directory=$2 path="$state/heartbeat" pid counter extra start process
+    private_directory "$directory" || return 1
+    [[ -f "$path" && -O "$path" && ! -L "$path" ]] || return 1
+    [[ $(stat -Lc %s -- "$path") -le 64 ]] || return 1
+    read -r pid counter extra <"$path" || return 1
+    [[ "${counter:-}" =~ ^(0|[1-9][0-9]{0,17})$ && -z ${extra:-} ]] || return 1
+    start=$(live_process_start "$pid") || return 1
+    process=/proc/$pid
+    [[ $(readlink -e -- "$process/exe") == "$release/bin/wdeck-session" ]] || return 1
+    grep -zxqF -- "WDECK_RUN_DIR=$directory" "$process/environ" &&
+        grep -zxqF -- "WDECK_SESSION_ID=$expected_seat" "$process/environ" &&
+        grep -zxqF -- WDECK_MANAGED=1 "$process/environ" || return 1
+    check_seat && [[ "$active_seat" == "$expected_seat" && $(live_process_start "$pid") == "$start" ]]
+}
+
+wait_for_request() {
+    local id=$1 count=0 limit=${2:-180}
+    while (( count < limit )); do
+        if read_result "$id"; then
+            case "$result_phase" in
+                cancelled) log '本次启动请求已取消'; return 1 ;;
+                failed|ended) log '本次会话未通过启动检查或已退出'; return 1 ;;
+                starting)
+                    if ready_core "$result_session" "$result_dir"; then
+                        log '本次 wDeck 会话已就绪，下次正常登录仍使用原版 Steam'
+                        return 0
+                    fi
+                    ;;
+            esac
+        fi
+        count=$((count + 1))
+        sleep .5
+    done
+    log '等待本次会话就绪超时，请检查 Steam 是否仍有任务或确认框'
+    return 1
+}
+
+main() {
+    local mode=once steam_identity before active_seat original_seat
+    local +x id
+    case "$#:${1:-}" in
+        0:) ;;
+        1:--check) mode=check ;;
+        1:--trial) mode=trial ;;
+        *) log 'usage: enter [--check | --trial]'; return 2 ;;
+    esac
+    export DISPLAY=:0
+    setup_paths
+    check_seat && verify_vendor || { log '需要已验证版本的 Armada 本地游戏会话'; return 1; }
+    cd -- "$release"
+    sha256sum --status --check SHA256SUMS || { log '版本文件校验失败'; return 1; }
+    check_idle || { log '请先回到原版 Steam，等游戏、下载和云同步全部结束后重试'; return 1; }
+    before=$steam_identity
+    original_seat=$active_seat
+    timeout 9 python3 -I -B "$armada_dir/controller.py" check || return 1
+    [[ $mode != check ]] || { log '可以进入一次性会话'; return 0; }
+    open_arm_lock 10 || return 1
+    begin_request || return 1
+    id=$(attempt_id "$arm_owned_token") || return 1
+    arm_once "$mode" "$arm_owned_token" || return 1
+    if ! run_interruptible confirm_idle "$before" "$original_seat"; then
+        log 'Steam 状态变化，已取消'
+        return 1
+    fi
+    if ! run_interruptible shutdown_original "$before" "$original_seat"; then
+        log '原版客户端未接受退出请求，已取消'
+        return 1
+    fi
+    flock -u "$arm_lock" || return 1
+    wait_for_request "$id"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

@@ -4,6 +4,7 @@ mod catalogue;
 mod cgroup;
 mod game;
 mod kv;
+mod locale;
 mod nested;
 mod process;
 mod steam;
@@ -21,14 +22,16 @@ pub use catalogue::{
     SteamInstallation, SteamLibrary,
 };
 pub use game::{
-    launch, launch_nested, resolve_runtime, LaunchSpec, LaunchedGame, Runner, RuntimeFingerprint,
+    launch, launch_checked, launch_nested, resolve_runtime, LaunchSpec, LaunchedGame, Runner,
+    RuntimeFingerprint,
 };
-pub use nested::nested_capabilities;
+pub use nested::{nested_capabilities, NestedWindows};
 pub use process::{
     inspect_process, ProcessEvidence, ProcessIdentity, ProcessMatch, ProcessSnapshot, RunIdentity,
 };
 pub use steam::{
-    SteamAppRun, SteamClient, SteamProcess, SteamSettings, SteamShutdown, SteamStatus,
+    verify_idle as verify_steam_idle, SteamAppRun, SteamClient, SteamProcess, SteamSettings,
+    SteamShutdown, SteamStatus,
 };
 
 pub type Result<T> = std::result::Result<T, LauncherError>;

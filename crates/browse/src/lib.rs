@@ -72,12 +72,16 @@ fn unescape_mount(value: &str) -> Option<PathBuf> {
     local_path(&path).then_some(path)
 }
 
-fn mount_points(table: &str) -> impl Iterator<Item = PathBuf> + '_ {
+fn mount_points(table: &str) -> impl Iterator<Item = (PathBuf, bool)> + '_ {
     table.lines().filter_map(|line| {
-        let (mounted, _) = line.split_once(" - ")?;
+        let (mounted, volume) = line.split_once(" - ")?;
         // Leave the filesystem-specific volume identifier and mount options
         // alone. They can contain usernames, share paths or credentials.
-        unescape_mount(mounted.split_ascii_whitespace().nth(4)?)
+        let smb = matches!(volume.split_ascii_whitespace().next()?, "cifs" | "smb3");
+        Some((
+            unescape_mount(mounted.split_ascii_whitespace().nth(4)?)?,
+            smb,
+        ))
     })
 }
 
@@ -145,20 +149,38 @@ fn locations(home: Option<&Path>, user: Option<&str>, mountinfo: &str) -> Vec<It
     entries.push(location("挂载介质", PathBuf::from("/media"), ""));
     let mut seen: HashSet<_> = entries.iter().map(|entry| entry.path.clone()).collect();
     let mut mounts: Vec<_> = mount_points(mountinfo)
-        .filter(|point| {
+        .filter(|(point, smb)| {
+            if point
+                .components()
+                .any(|part| part.as_os_str().as_encoded_bytes().starts_with(b"."))
+            {
+                return false;
+            }
+            if *smb && point.file_name().is_some() && !point.starts_with("/run/media") {
+                // Kernel mounts outside the removable media layout are also
+                // selectable. Avoid surfacing a different user's home or a
+                // private session. No stat, realpath or server query here.
+                let personal = point.starts_with("/home") || point.starts_with("/var/home");
+                return !point.starts_with("/run/user")
+                    && (!personal || home.is_some_and(|root| point.starts_with(root)));
+            }
             let under_media = point.starts_with("/media") && point != Path::new("/media");
             under_media
                 || removable
                     .as_ref()
                     .is_some_and(|root| point.starts_with(root) && point != root)
         })
-        .filter(|point| seen.insert(point.clone()))
+        .filter(|(point, _)| seen.insert(point.clone()))
         .take(CHILD_LIMIT - entries.len())
         .collect();
     mounts.sort_unstable();
-    entries.extend(mounts.into_iter().filter_map(|point| {
+    entries.extend(mounts.into_iter().filter_map(|(point, smb)| {
         let name = point.file_name()?.to_str()?.to_owned();
-        Some(location(&name, point, "已挂载"))
+        Some(location(
+            &name,
+            point,
+            if smb { "SMB · 已挂载" } else { "已挂载" },
+        ))
     }));
     entries
 }
@@ -293,13 +315,25 @@ mod tests {
     fn locations_use_mount_metadata_without_reading_any_shortcut() {
         let table = r"50 20 8:5 / /run/media/deck/USB\040Disk rw - ext4 /dev/sdb1 rw
 51 20 8:5 / /media/archive rw - cifs //user:password@example/archive rw
-52 20 8:5 / /run/media/other/secret rw - ext4 /dev/sdb2 rw";
+52 20 8:5 / /run/media/other/secret rw - cifs //other/share rw
+53 20 8:6 / /var/mnt/Storage\040Box rw - smb3 //example/box rw
+54 20 8:7 / /srv/private/.hidden rw - cifs //example/hidden rw
+55 20 8:8 / /srv/content rw - cifs //user:password@example/archive rw
+56 20 8:9 / /var/home/other/another rw - cifs //example/another rw
+57 20 8:10 / /srv/content rw - cifs //example/nested rw";
         let entries = locations(Some(Path::new("/unmounted/home")), Some("deck"), table);
         assert!(entries
             .iter()
             .any(|entry| entry.path == Path::new("/unmounted/home/NasRoot")));
         assert!(entries.iter().any(|entry| entry.name == "USB Disk"));
         assert!(entries.iter().any(|entry| entry.name == "archive"));
+        assert!(entries
+            .iter()
+            .any(|entry| entry.name == "Storage Box" && entry.detail.contains("SMB")));
+        assert_eq!(entries.iter().filter(|e| e.name == "content").count(), 1);
+        assert!(!entries
+            .iter()
+            .any(|entry| matches!(entry.name.as_str(), ".hidden" | "another")));
         assert!(!format!("{entries:?}").contains("password"));
         assert!(!entries.iter().any(|entry| entry.name == "secret"));
     }

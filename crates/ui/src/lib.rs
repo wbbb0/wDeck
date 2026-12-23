@@ -17,7 +17,7 @@ slint::include_modules!();
 
 use images::Cache;
 use keyboard::Keyboard;
-use slint::{ComponentHandle, ModelRc, SharedString};
+use slint::{ComponentHandle, Model, ModelRc, SharedString};
 use std::{cell::RefCell, collections::HashMap, time::Duration};
 use transport::Link;
 use wdeck_protocol::*;
@@ -25,11 +25,55 @@ use wdeck_protocol::*;
 pub fn model<T: Clone + 'static>(data: Vec<T>) -> ModelRc<T> {
     ModelRc::new(slint::VecModel::from(data))
 }
+/// Keep repeaters alive while navigating. In particular, changing focus or
+/// completing a single thumbnail should not rebuild every on-screen tile.
+pub fn sync_rows<T: Clone + PartialEq + 'static>(
+    current: ModelRc<T>,
+    rows: Vec<T>,
+    replace: impl FnOnce(ModelRc<T>),
+) {
+    let Some(items) = current.as_any().downcast_ref::<slint::VecModel<T>>() else {
+        replace(model(rows));
+        return;
+    };
+    while items.row_count() > rows.len() {
+        items.remove(items.row_count() - 1);
+    }
+    let count = items.row_count();
+    for (index, row) in rows.into_iter().enumerate() {
+        if index >= count {
+            items.push(row);
+        } else if items.row_data(index).as_ref() != Some(&row) {
+            items.set_row_data(index, row);
+        }
+    }
+}
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+    #[test]
+    fn changed_rows_retain_the_model_identity_across_scroll_and_resize() {
+        let input = model(vec![4, 5, 6]);
+        for next in [
+            vec![4, 5, 6],
+            vec![5, 6, 7, 8],
+            vec![9],
+            vec![],
+            vec![9, 10],
+        ] {
+            sync_rows(input.clone(), next.clone(), |_| {
+                panic!("recreated a live list")
+            });
+            assert_eq!(input.iter().collect::<Vec<_>>(), next);
+        }
+    }
+}
 pub fn strings(items: impl IntoIterator<Item = impl AsRef<str>>) -> ModelRc<SharedString> {
     model(items.into_iter().map(|s| s.as_ref().into()).collect())
 }
 pub fn hints(w: &Deck, items: &[(Nav, &str)]) {
-    w.set_hints(model(
+    sync_rows(
+        w.get_hints(),
         items
             .iter()
             .filter(|(_, s)| !s.is_empty())
@@ -39,7 +83,8 @@ pub fn hints(w: &Deck, items: &[(Nav, &str)]) {
                 action: format!("{n:?}").into(),
             })
             .collect(),
-    ));
+        |rows| w.set_hints(rows),
+    );
 }
 
 pub trait Application: 'static {
@@ -152,11 +197,27 @@ impl Context {
             if p.as_ref()
                 .is_none_or(|new| new.id != old.page.id || new.revision != old.page.revision)
             {
-                if matches!(self.edit, Some(Edit::Field { remote: true, .. })) {
-                    self.end_edit();
+                if let Some(choice) = self.local.as_mut().and_then(|p| p.choice.as_mut()) {
+                    if let Some(revision) = old
+                        .renewed_edit(p.as_ref(), &choice.field, choice.revision)
+                        .filter(|_| choice.remote)
+                    {
+                        choice.revision = revision;
+                    } else {
+                        self.local = None;
+                    }
                 }
-                if self.local.as_ref().is_some_and(|p| p.choice.is_some()) {
-                    self.local = None;
+                if let Some(Edit::Field {
+                    remote: true,
+                    revision,
+                    key,
+                }) = self.edit.as_mut()
+                {
+                    if let Some(current) = old.renewed_edit(p.as_ref(), key, *revision) {
+                        *revision = current;
+                    } else {
+                        self.end_edit();
+                    }
                 }
             }
         }
@@ -292,7 +353,7 @@ impl Runtime {
                 }
             }
             Action::Receive(Event::Page(ref mut page)) => {
-                c.set_page(page.take());
+                c.set_page(page.take().map(|p| *p));
                 // The application can reconcile navigation such as the shell tab.
             }
             Action::Receive(Event::Bottom { lit, .. }) => {

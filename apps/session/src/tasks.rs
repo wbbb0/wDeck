@@ -10,6 +10,8 @@ use wdeck_protocol::{Card, Role};
 pub struct Tasks {
     pub windows: Vec<WindowInfo>,
     pub groups: HashMap<String, Vec<Process>>,
+    pub stoppable: HashMap<String, crate::run::StopOffer>,
+    pub nested: HashMap<String, uuid::Uuid>,
     pub steam_games: HashSet<String>,
     pub steam_ready: bool,
     pub selected: HashMap<String, u32>,
@@ -20,6 +22,22 @@ fn active(w: &WindowInfo) -> bool {
     w.mapped && !w.overlay && w.window > 1
 }
 impl Tasks {
+    pub fn steam_busy(
+        &self,
+        games: &[Record],
+        pending: &HashMap<String, std::time::Instant>,
+    ) -> bool {
+        !self.steam_games.is_empty()
+            || pending.contains_key("steam")
+            || pending
+                .keys()
+                .filter_map(|id| uuid::Uuid::try_parse(id).ok())
+                .any(|id| {
+                    games
+                        .iter()
+                        .any(|r| r.install.id == id && r.steam.is_some())
+                })
+    }
     pub fn present(&self, id: &str) -> bool {
         self.groups.contains_key(id)
     }
@@ -40,6 +58,8 @@ impl Tasks {
     }
     pub fn remove(&mut self, id: &str) {
         self.groups.remove(id);
+        self.stoppable.remove(id);
+        self.nested.remove(id);
         self.selected.remove(id);
         self.steam_games.remove(id);
         self.ids.remove(id);
@@ -136,6 +156,7 @@ impl Tasks {
         &self,
         games: &[Record],
         apps: &[wdeck_browse::DesktopApp],
+        pending: &HashMap<String, std::time::Instant>,
         ui: impl Fn(u32, u32) -> bool,
     ) -> Vec<Card> {
         let mut list = vec![];
@@ -155,16 +176,28 @@ impl Tasks {
             };
             if key == "steam" {
                 card.title = "Steam".into();
-                if self.steam_ready && self.steam_games.is_empty() {
+                let busy = self.steam_busy(games, pending);
+                if self.steam_ready && !busy {
                     card.close_label = "退出 Steam".into()
                 } else {
                     card.close_label.clear()
                 }
                 if !self.steam_games.is_empty() {
                     card.subtitle = "游戏运行中".into();
+                } else if busy {
+                    card.subtitle = "正在启动".into();
                 }
             } else if let Some(r) = games.iter().find(|r| r.id() == *key) {
                 card.title = r.install.name.clone();
+                if r.steam.is_none() {
+                    if let Some(offer) = self
+                        .stoppable
+                        .get(key)
+                        .filter(|o| o.after_close || card.close_label.is_empty())
+                    {
+                        card.terminate_run = Some(offer.run.to_string());
+                    }
+                }
                 card.art = r.install.art.cover.clone();
                 if w.is_some() {
                     card.subtitle = r.game(true).origin().into();
@@ -194,6 +227,59 @@ impl Tasks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dispatch_does_not_create_a_gap_in_steam_shutdown_protection() {
+        let mut tasks = Tasks {
+            steam_ready: true,
+            ..Default::default()
+        };
+        tasks.groups.insert("steam".into(), vec![]);
+        let id = uuid::Uuid::new_v4();
+        let key = id.to_string();
+        let record = Record {
+            install: wdeck_workflow::Installation {
+                id,
+                name: "example".into(),
+                developer: String::new(),
+                root: "/unused".into(),
+                origin: None,
+                entry: Default::default(),
+                runner: wdeck_protocol::Runner::Steam,
+                art: Default::default(),
+                vndb_work: None,
+                vndb_release: None,
+            },
+            steam: Some("42".into()),
+            options: Default::default(),
+            title_override: false,
+            favorite: false,
+            hidden: false,
+            last_played: 0,
+            added: 0,
+            available: true,
+        };
+        let check = |t: &Tasks, pending: &HashMap<_, _>, busy| {
+            let games = std::slice::from_ref(&record);
+            assert_eq!(t.steam_busy(games, pending), busy);
+            let c = t
+                .cards(games, &[], pending, |_, _| false)
+                .into_iter()
+                .find(|c| c.id == "steam")
+                .unwrap();
+            assert_eq!(c.close_label.is_empty(), busy);
+        };
+        let mut pending = HashMap::new();
+        check(&tasks, &pending, false);
+        pending.insert(key.clone(), std::time::Instant::now());
+        tasks.groups.insert(key.clone(), vec![]);
+        check(&tasks, &pending, true);
+        tasks.steam_games.insert(key.clone());
+        pending.remove(&key);
+        check(&tasks, &pending, true);
+        tasks.remove(&key);
+        pending.insert("app:files".into(), std::time::Instant::now());
+        check(&tasks, &pending, false);
+    }
     fn window() -> WindowInfo {
         WindowInfo {
             window: 501,
@@ -225,7 +311,7 @@ mod tests {
         w.pid_verified = false;
         assert!(t.owner(&w).is_none());
         t.windows.push(w.clone());
-        let cards = t.cards(&[], &[], |_, _| false);
+        let cards = t.cards(&[], &[], &HashMap::new(), |_, _| false);
         assert!(cards.iter().all(|c| c.close_label.is_empty()));
         w.pid_verified = true;
         t.groups.insert("second".into(), vec![p]);

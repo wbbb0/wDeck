@@ -1,17 +1,20 @@
 use crate::local_worker::{self, LocalBackend, ReadKind};
-use crate::model::Slot;
-use anyhow::{anyhow, Result};
+use crate::model::{PeInspection, Slot, Task};
+use anyhow::{anyhow, ensure, Result};
 use crossbeam_channel::Sender;
+use std::fs::File;
+use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use wdeck_metadata::{
-    ApprovedQuery, CachedImage, ImageCandidate, PeEvidence, ReleasePage, VndbClient, WorkCandidate,
-    WorkerResponse,
+    ApprovedQuery, CachedImage, ImageCandidate, MetadataError, ReleasePage, VndbClient,
+    WorkCandidate, WorkerResponse,
 };
+use wdeck_storage::fs::Stamp;
 use wdeck_storage::{
     self as storage, Cancellation, Issue, Job, Prepared, Progress, RarBackend, RecoveryCheck,
-    SessionPassword, Verified, WorkOptions,
+    RootIdentity, SessionPassword, Verified, WorkOptions,
 };
 
 pub struct WorkerEvent {
@@ -28,10 +31,10 @@ pub(crate) enum Work {
 
 pub(crate) enum Completion {
     Progress(Progress),
-    Prepare(Job, Result<Prepared>),
-    Verify(Result<Verified>),
-    Recover(Job, Result<RecoveryCheck>),
-    Cleanup(Job, Result<()>),
+    Prepare(Box<Job>, Vec<Arc<SessionPassword>>, Result<Box<Prepared>>),
+    Verify(Result<Box<Verified>>),
+    Recover(Box<Job>, Result<RecoveryCheck>),
+    Cleanup(Box<Job>, Result<()>),
     Metadata(u64, Result<Metadata>),
 }
 
@@ -40,15 +43,77 @@ pub(crate) enum Action {
     Releases(String, u16),
     Local(Slot, PathBuf, PathBuf),
     Vndb(Slot, ImageCandidate, bool, PathBuf),
-    Pe(Job, PathBuf),
-    Icon(Job, PathBuf, String, u16, u16, PathBuf),
+    Pe(PeSource),
+    Icon(PeSource, Stamp, String, u16, u16, PathBuf),
+}
+
+pub(crate) enum PeSource {
+    Prepared(Box<Job>, PathBuf),
+    Installed {
+        root: PathBuf,
+        origin: RootIdentity,
+        entry: PathBuf,
+    },
+}
+
+impl PeSource {
+    pub fn for_task(task: &Task) -> Option<Self> {
+        if !task.can_inspect_pe() {
+            return None;
+        }
+        if let Some(existing) = &task.existing {
+            return Some(Self::Installed {
+                root: existing.root.clone(),
+                origin: existing.origin.clone()?,
+                entry: existing.entry.clone(),
+            });
+        }
+        Some(Self::Prepared(
+            Box::new(task.prepared.clone()?),
+            task.entry.clone()?,
+        ))
+    }
+
+    fn open(&self) -> Result<File> {
+        match self {
+            Self::Installed {
+                root,
+                origin,
+                entry,
+            } => storage::open_installed_entry(root, origin, entry),
+            Self::Prepared(job, entry) => storage::open_preview(job, entry),
+        }
+        .map_err(|_| MetadataError::LocalFileUnavailable.into())
+    }
+
+    fn read(
+        &self,
+        backend: Option<&LocalBackend>,
+        kind: ReadKind,
+        cache: Option<&Path>,
+        expected: Option<Stamp>,
+    ) -> Result<(WorkerResponse, Stamp)> {
+        let file = self.open()?;
+        let stamp = Stamp::of(&file.metadata()?);
+        ensure!(
+            expected.is_none_or(|expected| stamp == expected),
+            MetadataError::LocalFileUnavailable
+        );
+        let check = file.try_clone()?;
+        let response = local_worker::read(backend, file, kind, cache)?;
+        ensure!(
+            Stamp::of(&check.metadata()?) == stamp,
+            MetadataError::LocalFileUnavailable
+        );
+        Ok((response, stamp))
+    }
 }
 
 pub(crate) enum Metadata {
     Works(Vec<WorkCandidate>),
     Releases(u16, ReleasePage),
     Artwork(Slot, CachedImage),
-    Pe(PeEvidence),
+    Pe(PeInspection),
 }
 
 pub(crate) fn dispatch(
@@ -58,6 +123,7 @@ pub(crate) fn dispatch(
     rar: Option<RarBackend>,
     cancel: Cancellation,
     protected: Vec<PathBuf>,
+    move_roots: storage::MoveRoots,
 ) {
     std::thread::spawn(move || {
         let completion = match work {
@@ -81,11 +147,16 @@ pub(crate) fn dispatch(
                     progress: Some(progress),
                     ..WorkOptions::default()
                 };
-                let mut attempts = passwords.into_iter();
+                let mut attempts = passwords.iter().cloned();
                 options.password = attempts.next();
                 let result = loop {
-                    let result = check_roots(&job, &protected, &cancel)
-                        .and_then(|()| storage::prepare(&job, &options, &cancel));
+                    let result = check_roots(&job, &protected, &cancel).and_then(|()| {
+                        if job.plan.mode == storage::ImportMode::Move {
+                            storage::prepare_move(&job, &options, &cancel, &protected, &move_roots)
+                        } else {
+                            storage::prepare_protected(&job, &options, &cancel, &protected)
+                        }
+                    });
                     if result.as_ref().err().is_some_and(|error| {
                         matches!(
                             storage::issue(error),
@@ -99,20 +170,35 @@ pub(crate) fn dispatch(
                     }
                     break result;
                 };
-                Completion::Prepare(job, result)
+                Completion::Prepare(Box::new(job), passwords, result.map(Box::new))
             }
             Work::Verify(job) => {
                 let result = check_roots(&job, &protected, &cancel)
-                    .and_then(|()| storage::verify_for_publish(&job, &cancel));
-                Completion::Verify(result)
+                    .and_then(|()| storage::check_job_library(&job, &protected, &cancel))
+                    .and_then(|()| {
+                        if job.plan.mode == storage::ImportMode::Move {
+                            storage::verify_move_for_publish(&job, &cancel, &protected, &move_roots)
+                        } else {
+                            storage::verify_for_publish(&job, &cancel)
+                        }
+                    });
+                Completion::Verify(result.map(Box::new))
             }
             Work::Recover(job) => {
-                let result = storage::inspect_recovery(&job, &cancel);
-                Completion::Recover(job, result)
+                let checks = check_roots(&job, &protected, &cancel)
+                    .and_then(|()| storage::check_job_library(&job, &protected, &cancel));
+                let result = match checks {
+                    Ok(()) => storage::inspect_recovery(&job, &cancel),
+                    Err(error) if storage::issue(&error) == Issue::Conflict => {
+                        Ok(RecoveryCheck::Review)
+                    }
+                    Err(error) => Err(error),
+                };
+                Completion::Recover(Box::new(job), result)
             }
             Work::Cleanup(job) => {
-                let result = storage::cleanup(&job);
-                Completion::Cleanup(job, result)
+                let result = storage::cleanup_protected(&job, &protected, &cancel);
+                Completion::Cleanup(Box::new(job), result)
             }
         };
         let _ = send.send(WorkerEvent { key, completion });
@@ -160,30 +246,28 @@ fn metadata(action: Action, backend: Option<&LocalBackend>) -> Result<Metadata> 
             slot,
             local_worker::remote(backend, candidate, reveal, &cache)?,
         )?,
-        Action::Pe(job, entry) => {
-            match local_worker::read(
-                backend,
-                storage::open_preview(&job, &entry)?,
-                ReadKind::Pe,
-                None,
-            )? {
-                WorkerResponse::Pe { evidence } => Metadata::Pe(evidence),
+        Action::Pe(source) => {
+            let (response, stamp) = source.read(backend, ReadKind::Pe, None, None)?;
+            match response {
+                WorkerResponse::Pe { evidence } => Metadata::Pe(PeInspection { evidence, stamp }),
                 WorkerResponse::Error { error } => return Err(error.into()),
                 _ => return Err(anyhow!("unexpected local metadata response")),
             }
         }
-        Action::Icon(job, entry, group, language, frame, cache) => image(
+        Action::Icon(source, stamp, group, language, frame, cache) => image(
             Slot::Icon,
-            local_worker::read(
-                backend,
-                storage::open_preview(&job, &entry)?,
-                ReadKind::Icon {
-                    group,
-                    language,
-                    frame,
-                },
-                Some(&cache),
-            )?,
+            source
+                .read(
+                    backend,
+                    ReadKind::Icon {
+                        group,
+                        language,
+                        frame,
+                    },
+                    Some(&cache),
+                    Some(stamp),
+                )?
+                .0,
         )?,
     })
 }

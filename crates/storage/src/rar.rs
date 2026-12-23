@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -241,7 +242,7 @@ pub(crate) fn extract(
     source: &Dir,
     selected: &OsStr,
     room: &Dir,
-    stage_path: &Path,
+    payload: &Dir,
     options: &WorkOptions,
     cancel: &Cancellation,
 ) -> Result<ArchiveSource> {
@@ -272,7 +273,7 @@ pub(crate) fn extract(
     room.sync()?;
     check_space(room, 1, options.limits.keep_free_bytes)?;
     options.progress(WorkPhase::Extract, 0, 0);
-    run_worker(backend, stage_path, &catalog[0].1, options, cancel)?;
+    run_worker(backend, &input, payload, &catalog[0].1, options, cancel)?;
     remove_child(room, OsStr::new(INPUT), 70)?;
     room.sync()?;
     Ok(ArchiveSource { tree, volumes })
@@ -289,7 +290,8 @@ impl Drop for RunningWorker {
 
 fn run_worker(
     backend: &RarBackend,
-    stage: &Path,
+    input_dir: &Dir,
+    output_dir: &Dir,
     first: &str,
     options: &WorkOptions,
     cancel: &Cancellation,
@@ -311,6 +313,20 @@ fn run_worker(
     });
     let [bubblewrap, worker, library] = resolved;
     let mut command = Command::new(bubblewrap?);
+    let input_fd = input_dir.raw_fd();
+    let output_fd = output_dir.raw_fd();
+    // The two directory handles stay open until the worker exits. Change
+    // their inheritance flags only in the forked child before exec.
+    unsafe {
+        command.pre_exec(move || {
+            for fd in [input_fd, output_fd] {
+                if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
     command.env_clear().args([
         "--unshare-all",
         "--die-with-parent",
@@ -334,11 +350,11 @@ fn run_worker(
         .arg("--ro-bind")
         .arg(library?)
         .arg("/native-unrar.so")
-        .arg("--ro-bind")
-        .arg(stage.join(INPUT))
+        .arg("--ro-bind-fd")
+        .arg(input_fd.to_string())
         .arg("/input")
-        .arg("--bind")
-        .arg(stage.join("payload"))
+        .arg("--bind-fd")
+        .arg(output_fd.to_string())
         .arg("/output")
         .args([
             "--remount-ro",

@@ -18,6 +18,30 @@ pub struct Choice {
 }
 
 impl Panel {
+    /// Keep the input buffer only for the same opted-in, non-sensitive
+    /// control and the same original value. A refreshed capability is
+    /// still needed for submission.
+    pub fn renewed_edit(&self, next: Option<&Page>, key: &str, revision: u64) -> Option<u64> {
+        let next = next?;
+        if next.id != self.page.id
+            || self.page.revision != revision
+            || next.style != self.page.style
+        {
+            return None;
+        }
+        let original = self.page.fields.iter().find(|f| f.key == key)?;
+        if original.disabled
+            || !original.keep_edit
+            || !matches!(
+                original.control,
+                Control::Text { secret: false, .. } | Control::Choice { .. }
+            )
+        {
+            return None;
+        }
+        let mut fields = next.fields.iter().filter(|f| f.key == key);
+        (fields.next() == Some(original) && fields.next().is_none()).then_some(next.revision)
+    }
     pub fn new(page: Page) -> Self {
         let mut v = Self::default();
         v.replace(page);
@@ -71,7 +95,7 @@ impl Panel {
         self.index = match nav {
             Nav::Up => i.saturating_sub(w),
             Nav::Down if i / w < end / w => (i + w).min(end),
-            Nav::Left if i % w > 0 => i - 1,
+            Nav::Left if !i.is_multiple_of(w) => i - 1,
             Nav::Right if i % w + 1 < w => (i + 1).min(end),
             Nav::Lt => 0,
             Nav::Rt => (i + 6 * w).min(end),
@@ -170,6 +194,7 @@ pub(crate) fn line(f: &Field, cache: &mut Cache) -> Line {
         Control::Action => "action",
         Control::Link => "link",
         Control::Read => "read",
+        Control::Path => "path",
         Control::Toggle(x) => {
             out.on = *x;
             "toggle"
@@ -217,6 +242,40 @@ pub(crate) fn line(f: &Field, cache: &mut Cache) -> Line {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_refresh_only_preserves_opted_in_unchanged_non_secret_edits() {
+        let plain = Field::new("duration", "时间").edit(4).value("60");
+        let stable = plain.clone().keep_edit();
+        let choice = Field::new("timeout", "熄灯")
+            .choice(["30", "60"], 1)
+            .keep_edit();
+        for f in [stable.clone(), choice] {
+            let mut next = Page::new("display", "显示").fields([f.clone()]);
+            let p = Panel::new(next.clone());
+            next.revision = 4;
+            next.push(Field::new("brightness", "亮度").value("0"));
+            assert_eq!(p.renewed_edit(Some(&next), &f.key, 0), Some(4));
+            assert_eq!(p.renewed_edit(Some(&next), &f.key, 3), None);
+            next.fields[0].value.push('1');
+            assert_eq!(p.renewed_edit(Some(&next), &f.key, 0), None);
+            next.fields[0] = f.clone();
+            next.id = "other".into();
+            assert_eq!(p.renewed_edit(Some(&next), &f.key, 0), None);
+            assert_eq!(p.renewed_edit(None, &f.key, 0), None);
+        }
+        for f in [
+            plain,
+            stable.clone().password(),
+            stable.clone().off(true),
+            stable.action(),
+        ] {
+            let mut next = Page::new("p", "").fields([f]);
+            let p = Panel::new(next.clone());
+            next.revision = 1;
+            assert_eq!(p.renewed_edit(Some(&next), "duration", 0), None);
+        }
+    }
+
     #[test]
     fn stable_cursor_reorder_and_uneven_last_row() {
         let mut p = Panel::new(

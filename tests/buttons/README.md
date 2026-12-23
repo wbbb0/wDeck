@@ -5,9 +5,9 @@
 ## 接入
 
 1. 监督进程用 `WDECK_MANAGED=1 /usr/bin/python3 -I -u <release>/platform/armada/buttons.py --probe --power` 检查电源与合盖。替换为 `--probe --volume` 检查两个音量键，也可组合两组参数。探测只检查身份、过滤、时钟和状态快照，全部可用返回 `0`，有缺项或拒绝权限返回 `2`，标准输出为空。探测使用普通会话用户的权限，失败时在标准错误标出设备、步骤及可用的 errno。
-2. 接管电源前，监督进程确认 `armada-powerbuttond.service` 的 Steam 电源 URI 监听与活动的厂商休眠流程已退出，再为本次受管会话持有 `handle-power-key:handle-lid-switch` 的 logind `block` 锁。这两个低层锁仅交接按键和盖子的处理权，实际系统休眠仍可执行。运行桥接器和停止接管时应以监督进程的生命周期为准。桥接进程异常退出或启动失败时，释放本次锁，由默认策略接管，或在下一次成功启动后重新获取。厂商服务的恢复沿原厂会话生命周期进行，独立临时停止过的活动服务应按其原状态恢复。[systemd-inhibit](https://www.freedesktop.org/software/systemd/man/latest/systemd-inhibit.html)
-3. 由会话进程直接启动 `/usr/bin/python3 -I -u <release>/platform/armada/buttons.py --parent-pid <会话进程的 PID> --power --volume`，继承 `WDECK_MANAGED=1`。`--power` 和 `--volume` 分别授权一组来源，按已交接的能力加参数。标准输入和输出各接一根私有管道，保持输入写端打开，持续读标准输出。正常结束关闭输入写端，桥接器在 EOF 时结束。父进程先退出时由 pidfd 唤醒回收。桥接器按非阻塞方式发送请求，输出读端长期阻塞或已关闭时会报错退出。
-4. 标准输出以 LF 分隔，仅解析下表的五个字面值。标准错误用作诊断。正常结束返回 `0`，运行错误返回 `1`，授权参数或管道不满足时返回 `2`。不传两组授权参数时直接退出，设备保持关闭。
+2. 启用 `--lease` 时，桥接器验证电源键和合盖来源，为本次交接持有 logind 低层阻止锁，登记租约后暂停处于运行状态的 `armada-powerbuttond.service`。桥接器主动退出会恢复厂商服务。机身电源键或盖子来源丢失时也结束接管。遭遇强制结束时，会话先确认厂商服务恢复，然后至多重启桥接器一次。监督器在会话启动和清理时也检查遗留租约。[systemd-inhibit](https://www.freedesktop.org/software/systemd/man/latest/systemd-inhibit.html)
+3. 由会话进程直接启动 `/usr/bin/python3 -I -u <release>/platform/armada/buttons.py --parent-pid <会话进程的 PID> --power --volume --lease`，继承 `WDECK_MANAGED=1`。标准输入和输出各接一根私有管道，保持输入写端打开，持续读标准输出。正常结束关闭输入写端，桥接器在 EOF 时结束。父进程先退出时由 pidfd 唤醒回收。桥接器按非阻塞方式发送请求，输出读端长期阻塞或已关闭时会报错退出。
+4. 标准输出以 LF 分隔，包含下表的五个动作，以及接管未完成时发出的 `stock-power` 状态。标准错误用作诊断。正常结束返回 `0`，运行错误返回 `1`，授权参数或管道不满足时返回 `2`。
 
 | 设备和代码 | `id/bustype` | 输出 |
 | --- | --- | --- |
@@ -25,3 +25,9 @@
 在仓库根目录的 Linux 环境运行 `python3 -I -B tests/buttons/test_buttons.py`。测试用合成 evdev 记录、临时目录、私有管道及真实 inotify 和 pidfd，覆盖短按和长按、合盖争用、音量重复、过滤错误、流掉报、持键时拔插、恢复抑制、父进程退出、EOF 和输出背压。模拟验证只读打开与 ioctl 参数。Pocket DS 上已通过 `--probe --power --volume`，实体事件和休眠恢复留待受管会话验收。
 
 实机验收依次检查两组 `--probe`、短按一次休眠、长按只打开一次菜单、合盖和重新开盖、通过实体电源键唤醒后保持清醒、分别按两个音量键只调整一次，以及启用 `pds-oled` 暗屏时音量键可同时恢复亮度。退出受管会话后，确认厂商会话重获电源和合盖处理。
+
+## Pocket DS 控制器重连
+
+受管会话监听 `/dev/input` 节点变更。已核验的虚拟节点失效后，监听器向同一个 InputPlumber 实例确认 Pocket DS 来源、配置和虚拟目标，再更新会话内的节点清单。正常使用期间没有周期性 D-Bus 请求。虚拟目标重名或固有身份、配置发生变化时，监听器不会接管替代节点。监督器先结束监听器，再执行原厂配置恢复。
+
+本地回放覆盖节点和来源编号改变、同名虚拟目标冲突、外部配置变更以及父进程退出。实机验证限于受管会话空闲时，临时使用当前复合设备的 `SetTargetDevices` 移除 `xb360` 并立即恢复三个原有目标，随后检查新节点已进入私有清单并可操作界面。

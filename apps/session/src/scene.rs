@@ -1,6 +1,6 @@
 use super::*;
 use crate::focus::{Layer, Phase, Scene, Target};
-use platform::{Command as Display, Event as X, Shortcut};
+use platform::{Command as Display, Event as X, Shortcut, WindowInfo};
 use wdeck_input::{HomeAction, Navigation, Preset, Target as ReceiverTarget};
 
 fn role_of(task: &str) -> Option<Role> {
@@ -13,6 +13,48 @@ fn role_of(task: &str) -> Option<Role> {
         _ => None,
     }
 }
+
+fn owns_target(
+    ui: &clients::Clients,
+    tasks: &Tasks,
+    target: &Target,
+    windows: &[WindowInfo],
+) -> bool {
+    let Some(window) = windows
+        .iter()
+        .find(|w| w.window == target.window && w.mapped)
+    else {
+        return false;
+    };
+    if let Some(role) = target.role {
+        return ui.window(role) == Some(window.window)
+            && ui.pid(role) == Some(window.pid)
+            && window.pid_verified
+            && window.start_time.is_some()
+            && (role.is_layer() || window.app_id == role.app_id());
+    }
+    if window.overlay
+        || (target.app_id != 0 && window.app_id != 0 && target.app_id != window.app_id)
+    {
+        return false;
+    }
+    if target.task.starts_with("window:") {
+        tasks.owner(window).is_none()
+            && !ui.owns(window.window, window.pid)
+            && Tasks::foreign_id(window) == target.task
+    } else {
+        tasks.owner(window) == Some(&target.task)
+    }
+}
+
+fn owns_scene(ui: &clients::Clients, tasks: &Tasks, scene: &Scene, windows: &[WindowInfo]) -> bool {
+    owns_target(ui, tasks, &scene.base, windows)
+        && scene.layer.as_ref().is_none_or(|layer| {
+            let target = Target::ui(layer.role, layer.window, layer.role.task().into());
+            owns_target(ui, tasks, &target, windows)
+        })
+}
+
 impl Core {
     fn send_x(&self, x: Display) -> Result<()> {
         self.services
@@ -46,6 +88,71 @@ impl Core {
             None => self.tasks.target(id, |w, p| self.ui.owns(w, p)).is_some(),
         }
     }
+    fn recover_scene(&mut self, scene: Scene) -> Result<()> {
+        if let Some(role) = scene.base.role {
+            if role == Role::Import && !self.known_task(&scene.base.task) {
+                return self.go("home");
+            }
+            if let Some(epoch) = self
+                .ui
+                .epoch(role)
+                .filter(|_| self.window_for(role).is_none())
+            {
+                return self.lost(role, epoch);
+            }
+            return self.go(&scene.base.task);
+        }
+        if let Some(base) = self
+            .tasks
+            .target(&scene.base.task, |w, p| self.ui.owns(w, p))
+        {
+            if self.focus.closing != Some(base.window) {
+                return self.request_focus(Scene { base, layer: None });
+            }
+        }
+        self.go("home")
+    }
+
+    fn external_focus(&mut self, window: Option<u32>) -> Result<()> {
+        let Some(mut scene) = self.focus.scene_to_validate().cloned() else {
+            return Ok(());
+        };
+        // A passive toast shares the app's focus. Remove it before following
+        // a dialog instead of sending a new layer request to the old parent.
+        if scene.layer.as_ref().is_some_and(|l| l.passive)
+            || self.focus.overlay.as_ref().is_some_and(|l| l.passive)
+        {
+            self.hide_toast()?;
+            scene.layer = None;
+        }
+        // A same-task dialog gets a full handoff with its own verified XID.
+        if scene.layer.is_none() && scene.base.role.is_none() {
+            if let Some(w) = self.tasks.windows.iter().find(|w| {
+                Some(w.window) == window
+                    && w.mapped
+                    && !w.overlay
+                    && (self.focus.closing != Some(w.window) || scene.base.window != w.window)
+                    && self.tasks.owner(w) == Some(&scene.base.task)
+            }) {
+                let mut base = scene.base;
+                base.window = w.window;
+                if self.focus.closing == Some(w.window) {
+                    // Focus returned from a verified same-task dialog.
+                    self.focus.closing = None;
+                }
+                if w.app_id != 0 {
+                    base.app_id = w.app_id;
+                }
+                return self.request_focus(Scene { base, layer: None });
+            }
+        }
+        if self.focus.closing != Some(scene.base.window)
+            && owns_scene(&self.ui, &self.tasks, &scene, &self.tasks.windows)
+        {
+            return self.request_focus(scene);
+        }
+        self.recover_scene(scene)
+    }
     pub(super) fn go(&mut self, id: &str) -> Result<()> {
         if let Some(role) = role_of(id) {
             if role == Role::Import && !self.known_task(id) {
@@ -63,6 +170,9 @@ impl Core {
             return self.wait_for(role, id, false);
         }
         if let Some(target) = self.tasks.target(id, |w, p| self.ui.owns(w, p)) {
+            if self.focus.closing == Some(target.window) {
+                self.focus.closing = None;
+            }
             self.request_focus(Scene {
                 base: target,
                 layer: None,
@@ -217,41 +327,21 @@ impl Core {
                     })
                     .collect();
                 self.tasks.windows = windows;
+                if self.focus.closing.is_some_and(|closing| {
+                    !self
+                        .tasks
+                        .windows
+                        .iter()
+                        .any(|w| w.window == closing && w.mapped)
+                }) {
+                    self.focus.closing = None;
+                }
                 let _ = self.run.requests.try_send(run::Start::Windows(procs));
                 self.ready_window()?;
                 self.find_launch()?;
-                if self.focus.confirmed {
-                    if let Some(s) = &self.focus.current {
-                        let missing = !self
-                            .tasks
-                            .windows
-                            .iter()
-                            .any(|w| w.mapped && w.window == s.base.window);
-                        let conflicted = s.base.role.is_none()
-                            && !s.base.task.starts_with("window:")
-                            && self
-                                .tasks
-                                .windows
-                                .iter()
-                                .find(|w| w.window == s.base.window)
-                                .is_some_and(|w| self.tasks.owner(w) != Some(s.base.task.as_str()));
-                        if conflicted {
-                            return self.go("home");
-                        }
-                        if missing && self.waiting.is_none() {
-                            if s.base.role.is_some() {
-                                // A UI process death is handled by its private pipe.
-                                if let Some((role, epoch)) =
-                                    s.base.role.and_then(|r| Some((r, self.ui.epoch(r)?)))
-                                {
-                                    self.lost(role, epoch)?;
-                                }
-                            } else if self.known_task(&s.base.task) {
-                                self.resume()?;
-                            } else {
-                                self.go("home")?;
-                            }
-                        }
+                if let Some(scene) = self.focus.scene_to_validate().cloned() {
+                    if !owns_scene(&self.ui, &self.tasks, &scene, &self.tasks.windows) {
+                        self.recover_scene(scene)?;
                     }
                 }
                 self.cards();
@@ -286,61 +376,66 @@ impl Core {
                     })?;
                 }
             }
+            X::FocusVerified {
+                generation,
+                windows,
+            } if self.focus.verifying(generation) => {
+                let Some(scene) = self.focus.target.as_ref() else {
+                    return Ok(());
+                };
+                if !owns_scene(&self.ui, &self.tasks, scene, &windows) {
+                    if self.launching.as_ref() == Some(&scene.base.task) {
+                        self.monitor.launch_gate.failed(&scene.base);
+                    }
+                    return self.go("home");
+                }
+                if let Some(scene) = self.focus.commit(generation) {
+                    self.activated(scene)?;
+                }
+            }
             X::Failed {
                 generation,
                 message,
-            } if generation == self.focus.compositor => {
-                eprintln!("wDeck focus failed: {message}");
-                let time = Instant::now();
-                self.monitor
-                    .recently_failed
-                    .retain(|t| t.elapsed() < Duration::from_secs(15));
-                self.monitor.recently_failed.push_back(time);
-                ensure!(
-                    self.monitor.recently_failed.len() < 6,
-                    "compositor failed to acknowledge Home"
-                );
-                self.go("home")?;
-            }
-            X::ExternalFocus { window } if self.focus.confirmed => {
-                let Some(scene) = self.focus.current.clone() else {
-                    return Ok(());
-                };
-                // External focus is untrusted until our own fresh observation and
-                // a second compositor acknowledgement agree on the new owner.
-                if scene.layer.is_none() && scene.base.role.is_none() {
-                    if let Some(w) = self
-                        .tasks
-                        .windows
-                        .iter()
-                        .find(|w| Some(w.window) == window && w.mapped && !w.overlay)
-                    {
-                        if self.tasks.owner(w) == Some(&scene.base.task) {
-                            let mut t = scene.base.clone();
-                            t.window = w.window;
-                            if w.app_id != 0 {
-                                t.app_id = w.app_id;
-                            }
-                            self.tasks.selected.insert(t.task.clone(), w.window);
-                            return self.request_focus(Scene {
-                                base: t,
-                                layer: None,
-                            });
+            } if generation == self.focus.compositor
+                && matches!(
+                    self.focus.phase,
+                    Phase::Compositor | Phase::Verify | Phase::Idle
+                ) =>
+            {
+                if let Some(cleanup) = self.focus.reject_banner(generation) {
+                    self.hide_toast()?;
+                    if let Some(layer) = cleanup {
+                        if let Some(command) = self.focus.banner(layer.window, false) {
+                            self.send_x(command)?;
                         }
                     }
+                    return Ok(());
                 }
-                self.request_focus(scene)?;
+                eprintln!("wDeck focus failed: {message}");
+                // A disappearing splash or a game that rejects focus must
+                // never exhaust the recovery budget for the shell itself.
+                if let Some(s) = self.focus.target.as_ref().or(self.focus.current.as_ref()) {
+                    if s.layer.is_none() && s.base.role == Some(Role::Home) {
+                        let failures = &mut self.monitor.home_failures;
+                        failures.retain(|t| t.elapsed() < Duration::from_secs(15));
+                        failures.push_back(Instant::now());
+                        ensure!(failures.len() < 6, "compositor failed to acknowledge Home");
+                    } else if self.launching.as_ref() == Some(&s.base.task) {
+                        self.monitor.launch_gate.failed(&s.base);
+                    }
+                }
+                self.go("home")?;
             }
+            X::ExternalFocus { window } => self.external_focus(window)?,
+            X::Shortcut(_) if !self.monitor.interactive(self.managed) => {}
             X::Shortcut(action) if self.focus.confirmed => self.shortcut(action)?,
             X::Shortcut(action) => {
                 // X11 can report the new focus just before the output thread
                 // acknowledges it. Carry one global gesture over this gap.
                 self.monitor.pending_shortcut = Some((self.focus.epoch, action, Instant::now()));
             }
-            X::Error(message) => {
-                if self.monitor.errors.insert("x11") {
-                    eprintln!("X11: {message}");
-                }
+            X::Error(message) if self.monitor.errors.insert("x11") => {
+                eprintln!("X11: {message}");
             }
             _ => {}
         }
@@ -351,6 +446,9 @@ impl Core {
         self.go(&key)
     }
     fn shortcut(&mut self, action: Shortcut) -> Result<()> {
+        if self.control.leaving.is_some() {
+            return Ok(());
+        }
         match action {
             Shortcut::Quick => self.toggle(Role::Shell),
             Shortcut::Switcher => self.home_shortcut(),
@@ -369,6 +467,16 @@ impl Core {
         self.toggle(Role::Switcher)
     }
     pub(super) fn input(&mut self, ev: InputEvent) -> Result<()> {
+        if (self.control.leaving.is_some() || !self.monitor.interactive(self.managed))
+            && matches!(
+                &ev,
+                InputEvent::Home { .. }
+                    | InputEvent::QuickAccess { .. }
+                    | InputEvent::Navigate { .. }
+            )
+        {
+            return Ok(());
+        }
         match ev {
             InputEvent::Stopped { generation }
                 if generation == self.focus.epoch && self.focus.phase == Phase::Release =>
@@ -376,8 +484,8 @@ impl Core {
                 self.released()?
             }
             InputEvent::FocusReady { generation } => {
-                if let Some(s) = self.focus.commit(generation) {
-                    self.activated(s)?;
+                if let Some(generation) = self.focus.output_ready(generation) {
+                    self.send_x(Display::VerifyFocus { generation })?;
                 }
             }
             InputEvent::QuickAccess { generation }
@@ -421,12 +529,19 @@ impl Core {
                     self.ui.emit(role, Event::Navigate(nav));
                 }
             }
-            InputEvent::BottomIdle
+            InputEvent::BottomIdle => {
+                // The input thread suspends the touch gate before this event.
+                // Resume if the timeout changed or the worker rejected the job.
                 if self.ui.alive(Role::Bottom)
                     && self.control.bottom_lit
-                    && !self.control.bottom_requested =>
-            {
-                self.control.bottom_requested = self.workers.queue(Work::SleepBottom);
+                    && !self.control.bottom_requested
+                {
+                    self.control.bottom_requested =
+                        self.control.bottom_timeout != 0 && self.workers.queue(Work::SleepBottom);
+                    if !self.control.bottom_requested {
+                        self.send_input(Input::SetBottomState(wdeck_input::BottomState::On))?;
+                    }
+                }
             }
             InputEvent::BottomWake { request } => {
                 if !self.workers.queue(Work::WakeBottom { request }) {
@@ -444,14 +559,14 @@ impl Core {
             }
             InputEvent::OutputLost { generation } if generation == self.focus.epoch => {
                 self.monitor
-                    .recently_failed
+                    .input_failures
                     .retain(|at| at.elapsed() < Duration::from_secs(10));
-                self.monitor.recently_failed.push_back(Instant::now());
+                self.monitor.input_failures.push_back(Instant::now());
                 ensure!(
-                    self.monitor.recently_failed.len() <= 6,
+                    self.monitor.input_failures.len() <= 6,
                     "input repeatedly unavailable"
                 );
-                if self.monitor.recently_failed.len() >= 3 {
+                if self.monitor.input_failures.len() >= 3 {
                     self.go("home")?;
                 } else if let Some((role, id, passive, _)) = self.waiting.clone() {
                     self.wait_for(role, &id, passive)?;
@@ -461,7 +576,11 @@ impl Core {
                     .clone()
                     .or_else(|| self.focus.current.clone())
                 {
-                    self.request_focus(s)?;
+                    if self.focus.closing == Some(s.base.window) {
+                        self.recover_scene(s)?;
+                    } else {
+                        self.request_focus(s)?;
+                    }
                 } else {
                     self.go("home")?;
                 }
@@ -493,10 +612,10 @@ impl Core {
                 .selected
                 .insert(s.base.task.clone(), s.base.window);
         }
-        if !self.monitor.ready && owner.role == Some(Role::Home) {
-            self.monitor.ready = true;
+        self.launch_focused(&s.base.task);
+        if !self.monitor.home_focused && owner.role == Some(Role::Home) {
+            self.monitor.home_focused = true;
             self.checkpoint()?;
-            eprintln!("wDeck ready");
             if self.managed && std::path::Path::new("/usr/bin/armada-run-bottom").is_file() {
                 self.start_bottom();
             }
@@ -587,7 +706,7 @@ impl Core {
         self.update_performance()?;
         if let Some((epoch, close)) = self.control.close_after_focus.take() {
             if epoch == generation && self.focus.epoch == generation {
-                self.send_x(close)?;
+                self.send_close(close, true)?;
             }
         }
         if let Some((epoch, action, at)) = self.monitor.pending_shortcut.take() {
@@ -674,5 +793,67 @@ impl Core {
             self.library();
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wdeck_launcher::ProcessIdentity;
+
+    #[test]
+    fn output_scene_rejects_a_missing_window_and_a_new_owner_of_the_same_xid() {
+        let (sender, _receiver) = crossbeam_channel::unbounded();
+        let ui = clients::Clients::new(sender);
+        let mut tasks = Tasks::default();
+        tasks.groups.insert(
+            "game".into(),
+            vec![ProcessIdentity {
+                pid: 10,
+                start_ticks: 20,
+            }],
+        );
+        let scene = Scene {
+            base: Target {
+                task: "game".into(),
+                role: None,
+                window: 50,
+                app_id: 100,
+            },
+            layer: None,
+        };
+        let original = WindowInfo {
+            window: 50,
+            pid: 10,
+            app_id: 100,
+            class: String::new(),
+            title: "game".into(),
+            transient_for: None,
+            mapped: true,
+            supports_delete: true,
+            start_time: Some(20),
+            pid_verified: true,
+            overlay: false,
+        };
+        assert!(owns_scene(
+            &ui,
+            &tasks,
+            &scene,
+            std::slice::from_ref(&original)
+        ));
+        assert!(!owns_scene(&ui, &tasks, &scene, &[]));
+        let reused_xid = WindowInfo {
+            start_time: Some(21),
+            ..original.clone()
+        };
+        assert!(!owns_scene(&ui, &tasks, &scene, &[reused_xid]));
+        tasks.groups.insert(
+            "other".into(),
+            vec![ProcessIdentity {
+                pid: 10,
+                start_ticks: 20,
+            }],
+        );
+        assert!(!owns_scene(&ui, &tasks, &scene, &[original]));
     }
 }

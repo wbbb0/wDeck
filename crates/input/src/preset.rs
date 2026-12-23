@@ -338,35 +338,23 @@ impl Preset {
             match binding {
                 Binding::Disabled => (),
                 Binding::GamepadButton { button }
-                    if self.mode == OutputMode::Gamepad && !button.reserved() =>
-                {
-                    ()
-                }
+                    if self.mode == OutputMode::Gamepad && !button.reserved() => {}
                 Binding::Key { .. } | Binding::MouseButton { .. }
-                    if self.mode == OutputMode::KeyboardMouse =>
-                {
-                    ()
-                }
+                    if self.mode == OutputMode::KeyboardMouse => {}
                 Binding::Chord { keys }
                     if self.mode == OutputMode::KeyboardMouse
                         && (2..=Self::MAX_CHORD_KEYS).contains(&keys.len())
                         && keys
                             .iter()
                             .enumerate()
-                            .all(|(i, key)| !keys[..i].contains(key)) =>
-                {
-                    ()
-                }
+                            .all(|(i, key)| !keys[..i].contains(key)) => {}
                 Binding::Scroll {
                     horizontal,
                     vertical,
                 } if self.mode == OutputMode::KeyboardMouse
                     && (-32..=32).contains(horizontal)
                     && (-32..=32).contains(vertical)
-                    && (*horizontal != 0 || *vertical != 0) =>
-                {
-                    ()
-                }
+                    && (*horizontal != 0 || *vertical != 0) => {}
                 _ => return Err(PresetError(format!("invalid binding for {button:?}"))),
             }
         }

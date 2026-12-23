@@ -7,11 +7,11 @@ license.workspace = true
 publish = false
 
 [dependencies]
+flate2 = "1"
 libc.workspace = true
 serde.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 wdeck-performance.workspace = true
 
-[dev-dependencies]
 tempfile.workspace = true

@@ -468,11 +468,7 @@ fn extract(first: &str, context: &mut Context) -> Result<()> {
             }
             parent.ensure_child(&name, 0o755)?.sync()?;
         } else {
-            let remaining = context
-                .limits
-                .bytes
-                .checked_sub(context.output_bytes)
-                .unwrap_or(0);
+            let remaining = context.limits.bytes.saturating_sub(context.output_bytes);
             if length > remaining {
                 return Err(problem(Issue::Limit, "RAR output exceeds byte limit"));
             }
@@ -568,6 +564,14 @@ fn limit(resource: libc::__rlimit_resource_t, cap: libc::rlim_t) -> Result<()> {
 }
 
 fn run() -> Result<()> {
+    // The launcher passes the bind handles only to Bubblewrap. This process
+    // uses the sandbox mounts and the password pipe, never inherited handles.
+    if unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) } != 0 {
+        return Err(problem(
+            Issue::BackendUnavailable,
+            "cannot close inherited archive handles",
+        ));
+    }
     limit(libc::RLIMIT_CORE, 0)?;
     limit(libc::RLIMIT_AS, 1536 * 1024 * 1024)?;
     limit(libc::RLIMIT_NOFILE, 256)?;

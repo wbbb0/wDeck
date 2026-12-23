@@ -266,7 +266,7 @@ impl Pe {
             _ => return Err(MetadataError::InvalidPe),
         };
         let mut sections = Vec::with_capacity(section_count);
-        for section in headers[optional_size..].chunks_exact(40) {
+        for section in headers[optional_size..].as_chunks::<40>().0 {
             sections.push(Section {
                 rva: le_u32(section, 12).ok_or(MetadataError::InvalidPe)?,
                 raw_size: le_u32(section, 16).ok_or(MetadataError::InvalidPe)?,
@@ -416,7 +416,9 @@ fn resource_name(data: &[u8], offset: usize) -> Option<String> {
 
 fn utf16(bytes: &[u8]) -> String {
     let units = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
         .take_while(|unit| *unit != 0)
         .collect::<Vec<_>>();
@@ -483,7 +485,9 @@ fn group_frames(group: &[u8]) -> Vec<GroupFrame> {
         return Vec::new();
     }
     group[6..]
-        .chunks_exact(14)
+        .as_chunks::<14>()
+        .0
+        .iter()
         .take(count)
         .filter_map(|entry| {
             Some(GroupFrame {

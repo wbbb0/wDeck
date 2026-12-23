@@ -168,7 +168,7 @@ fn read_shard(
             result.insert(id, AppInfo { name: None, kind });
             continue;
         }
-        if length < 20 || length > 4 * 1024 * 1024 {
+        if !(20..=4 * 1024 * 1024).contains(&length) {
             continue;
         }
         let blob = data.get(offset.checked_add(20)?..offset.checked_add(length)?)?;
@@ -241,7 +241,12 @@ impl<'a> BinaryKv<'a> {
                 self.data = self.data.get(4..)?;
             }
             5 => {
-                let length = self.data.chunks_exact(2).position(|unit| unit == [0, 0])?;
+                let length = self
+                    .data
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .position(|unit| *unit == [0, 0])?;
                 self.data = self.data.get(length * 2 + 2..)?;
             }
             7 | 10 => {

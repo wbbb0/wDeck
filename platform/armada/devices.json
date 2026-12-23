@@ -3,12 +3,14 @@
     "name": "Microsoft X-Box 360 pad",
     "vendor": 1118,
     "product": 654,
+    "path": "inputplumber:xb360",
     "buttons": { "home": null }
   },
   {
     "name": "InputPlumber Keyboard",
     "vendor": 4660,
     "product": 22136,
+    "path": "inputplumber:keyboard",
     "buttons": {
       "home": 183,
       "quick_access": 184,

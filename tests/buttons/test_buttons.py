@@ -5,8 +5,10 @@ import ctypes
 import errno
 import importlib.util
 import io
+import json
 import os
 import queue
+import signal
 import stat
 import subprocess
 import sys
@@ -24,6 +26,10 @@ SPEC = importlib.util.spec_from_file_location("wdeck_buttons", SCRIPT)
 buttons = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = buttons
 SPEC.loader.exec_module(buttons)
+
+CONTROLLER_SPEC = importlib.util.spec_from_file_location("wdeck_controller", SCRIPT.with_name("controller.py"))
+controller = importlib.util.module_from_spec(CONTROLLER_SPEC)
+CONTROLLER_SPEC.loader.exec_module(controller)
 
 POWER, LID = buttons.POWER, buttons.LID
 UP, DOWN = buttons.VOLUME_UP, buttons.VOLUME_DOWN
@@ -339,8 +345,11 @@ class BridgeTest(unittest.TestCase):
         for source in list(self.devices.endpoints):
             self.devices.remove(source)
 
-    def start(self, wanted):
-        self.bridge = buttons.Bridge(self.devices, wanted, self.actions.put, sleep_delta=lambda: self.delta)
+    def start(self, wanted, power_handoff=False):
+        self.bridge = buttons.Bridge(
+            self.devices, wanted, self.actions.put,
+            sleep_delta=lambda: self.delta, power_handoff=power_handoff,
+        )
 
         def run():
             try:
@@ -410,6 +419,17 @@ class BridgeTest(unittest.TestCase):
         self.assert_stopped()
         self.assertIsNotNone(self.stdin_writer)
 
+    def test_leased_bridge_stops_when_its_lid_source_is_lost(self):
+        self.devices.insert(POWER, "event1")
+        self.devices.insert(LID, "event2")
+        self.start((POWER, LID), power_handoff=True)
+        for _ in range(2):
+            self.devices.opens.get(timeout=2)
+        self.devices.remove(LID)
+        self.assertIsInstance(self.errors.get(timeout=2), buttons.HandoffLost)
+        self.assert_stopped()
+        self.assertTrue(self.actions.empty())
+
 
 class EntryTest(unittest.TestCase):
     def test_explicit_groups_require_managed_environment_and_direct_parent(self):
@@ -436,6 +456,317 @@ class EntryTest(unittest.TestCase):
                 os.close(rfd)
             with self.assertRaises(buttons.OutputClosed):
                 buttons.emit_request(b"volume-up\n")
+
+
+class PowerLeaseTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.stock = self.root / "stock"
+        self.stock.write_text("active")
+        self.calls = []
+
+    def lease(self):
+        lease = buttons.PowerLease(self.root)
+
+        def systemctl(verb, *args):
+            self.calls.append(verb)
+            if verb == "start":
+                self.stock.write_text("active")
+            return subprocess.CompletedProcess(args, 0, self.stock.read_bytes())
+
+        lease.systemctl = systemctl
+        self.addCleanup(lease.close)
+        return lease
+
+    def test_sigkill_releases_lock_and_recovers_vendor_before_next_lease(self):
+        original = self.lease()
+        read, write = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.close(read)
+                original.lock()
+                original.write_marker()
+                self.stock.write_text("inactive")
+                os.write(write, b"y")
+                time.sleep(30)
+            finally:
+                os._exit(2)
+        os.close(write)
+        with os.fdopen(read, "rb") as ready:
+            try:
+                self.assertEqual(ready.read(1), b"y")
+                replacement = self.lease()
+                with self.assertRaises(BlockingIOError):
+                    replacement.lock()
+                self.assertEqual(original.read_marker()["pid"], pid)
+                self.assertEqual(self.stock.read_text(), "inactive")
+            finally:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+        replacement = self.lease()
+        self.assertTrue(replacement.recover())
+        self.assertEqual(self.stock.read_text(), "active")
+        self.assertFalse(replacement.marker.exists())
+        self.assertEqual(self.calls, ["start", "show"])
+
+    def test_failed_restore_leaves_original_marker_for_the_next_attempt(self):
+        original = self.lease()
+        original.lock()
+        original.write_marker()
+        original.systemctl = lambda *args: subprocess.CompletedProcess(args, 1, b"")
+        self.assertFalse(original.close())
+        record = original.read_marker()
+        self.assertEqual(record["pid"], os.getpid())
+        replacement = self.lease()
+        self.assertFalse(replacement.recover())
+        self.assertEqual(replacement.read_marker(), record)
+        self.assertEqual(self.calls, [])
+
+    def test_legacy_recovery_requires_explicit_opt_in(self):
+        lease = self.lease()
+        lease.marker.write_text("active\n")
+        lease.marker.chmod(0o600)
+        with self.assertRaises(ValueError):
+            lease.recover()
+        lease.close()
+        self.assertTrue(lease.marker.exists())
+        self.assertTrue(lease.recover(legacy=True))
+        self.assertFalse(lease.marker.exists())
+        self.assertEqual(self.calls, ["start", "show"])
+
+
+class ControllerEvidenceTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.sys = self.root / "sys"
+        self.dev = self.root / "dev"
+        self.virtual = self.root / "virtual"
+        self.sys.mkdir()
+        self.dev.mkdir()
+        self.virtual.mkdir()
+        self.node_meta = Path("/dev/null").stat()
+        self.nodes = {}
+
+    def add(self, number, kind, parent):
+        name, vendor, product = controller.EVDEV_TARGETS[kind]
+        event = f"event{number}"
+        node = parent / f"input{number}"
+        sys_event = node / event
+        sys_event.mkdir(parents=True)
+        (node / "id").mkdir()
+        (node / "name").write_text(name + "\n")
+        (node / "id/vendor").write_text(f"{vendor:04x}\n")
+        (node / "id/product").write_text(f"{product:04x}\n")
+        dev = self.node_meta.st_rdev
+        (sys_event / "dev").write_text(f"{os.major(dev)}:{os.minor(dev)}\n")
+        (self.sys / event).symlink_to(sys_event)
+        self.nodes[self.dev / event] = self.node_meta
+
+    def scan(self):
+        return controller.evdev_targets(self.sys, self.dev, self.virtual)
+
+    def test_only_new_gamepad_and_unique_virtual_keyboard_can_be_published(self):
+        self.add(9, "keyboard", self.virtual)
+        self.add(11, "xb360", self.root / "physical-usb")
+        descriptions = [("keyboard", "InputPlumber Keyboard"), ("mouse", None),
+                        ("xb360", "Microsoft X-Box 360 pad")]
+        device = SimpleNamespace(read=lambda key: {
+            "Name": "AYANEO Pocket DS", "InterceptMode": 0, "ProfileName": controller.PROFILE,
+        }[key], target_descriptions=lambda: descriptions)
+        lstat = Path.lstat
+        with patch.object(Path, "lstat", lambda path: self.nodes[path] if path in self.nodes else lstat(path)):
+            before = self.scan()
+            self.assertEqual(before["xb360"], [])
+            self.add(12, "xb360", self.virtual)
+            evidence = controller.match_targets(device, before, self.scan)
+            self.assertIn("keyboard event9 ", evidence)
+            self.assertIn("xb360 event12 ", evidence)
+            with self.assertRaisesRegex(RuntimeError, "unique"):
+                controller.match_targets(device, self.scan(), self.scan, wait=0.01)
+            self.add(13, "xb360", self.virtual)
+            with self.assertRaisesRegex(RuntimeError, "unique"):
+                controller.match_targets(device, before, self.scan, wait=0.01)
+
+    def test_matching_virtual_name_with_another_id_is_ambiguous(self):
+        self.add(9, "keyboard", self.virtual)
+        self.add(11, "keyboard", self.virtual)
+        (self.virtual / "input11/id/product").write_text("0012\n")
+        self.add(12, "xb360", self.virtual)
+        lstat = Path.lstat
+        with patch.object(Path, "lstat", lambda path: self.nodes[path] if path in self.nodes else lstat(path)):
+            self.assertFalse(controller.unique_nodes(self.scan()))
+
+
+class ControllerReconnectTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.classes = self.root / "class"
+        self.platform = self.root / "platform"
+        self.journal = self.root / "controller.json"
+        self.targets = self.root / "controller-targets"
+        self.token = "b" * 32
+        self.yaml = f"name: {controller.PROFILE}\ndescription: wdeck-{self.token}\n"
+        self.values = {"Name": "AYANEO Pocket DS", "InterceptMode": 0,
+                       "PersistentId": "synthetic-pocket-ds", "ProfileName": controller.PROFILE,
+                       "ProfilePath": "", "TargetDevices": ["keyboard0", "gamepad0", "mouse0"]}
+        self.set_sources(1)
+        self.device = SimpleNamespace(
+            owner=":1.2", bus_id="synthetic-bus", properties=lambda: dict(self.values), close=lambda: None,
+            profile_yaml=lambda: self.yaml, still_owns_bus=lambda: True,
+            target_descriptions=lambda paths: [
+                ("keyboard", "InputPlumber Keyboard"), ("mouse", None),
+                ("xb360", "Microsoft X-Box 360 pad")],
+        )
+        self.scan = {
+            "keyboard": [("event9", "/sys/devices/virtual/input/input11/event9", 3, 42, 2)],
+            "xb360": [("event13", "/sys/devices/virtual/input/input52/event13", 3, 97, 6)],
+        }
+        source_identity = controller.device_identity
+        normalized = lambda device, values: source_identity(device, values, self.classes, self.platform)
+        self.enterContext(patch.object(controller, "device_identity", normalized))
+        self.lease = {"v": 2, **normalized(self.device, self.values), "token": self.token,
+                      "restoring": False, "digest": None}
+        self.lease["digest"] = controller.profile_digest(self.device, self.values, self.lease)
+        controller.publish(self.journal, json.dumps(self.lease))
+        controller.publish(self.targets, "old")
+
+    def set_sources(self, generation, *, different_port=False):
+        first = self.platform / "usb/port1"
+        second = self.platform / ("usb/external" if different_port else "usb/port2")
+        native = first / f"0003:1C4F:0002.{generation:04X}"
+        control = second / f"0003:4001:0428.{generation:04X}"
+        paths = []
+        for n, base, device_name in [(5, native, "AYANEO DEVICE"), (6, control, "AYANEO Controller")]:
+            node = base / "input" / f"input{n + generation}"
+            node.mkdir(parents=True)
+            (node / "name").write_text(device_name)
+            event = f"event{n + generation}"
+            handle = self.classes / "input" / event
+            handle.mkdir(parents=True)
+            (handle / "device").symlink_to(node)
+            paths.append("/dev/input/" + event)
+        hid = f"hidraw{generation}"
+        handle = self.classes / "hidraw" / hid
+        handle.mkdir(parents=True)
+        (handle / "device").symlink_to(control)
+        self.values["SourceDevicePaths"] = paths + ["/dev/" + hid]
+
+    def refresh(self, alive=lambda: True):
+        return controller.refresh_targets(self.journal, self.targets, self.lease, alive,
+                                          lambda: self.device, lambda: self.scan)
+
+    def test_renumbered_nodes_reconnect_with_same_lease_and_sources(self):
+        self.set_sources(4)
+        self.assertTrue(self.refresh())
+        self.assertIn("xb360 event13 /sys/devices/virtual/input/input52/event13", self.targets.read_text())
+        self.assertEqual(controller.read_lease(self.journal), self.lease)
+
+    def test_different_owner_profile_sources_or_persistent_id_never_rebind(self):
+        for key, alternate in [("PersistentId", "synthetic-other"), ("ProfileName", "Another Profile"),
+                               ("InterceptMode", 1)]:
+            with self.subTest(key=key):
+                old = self.values[key]
+                self.values[key] = alternate
+                self.assertIsNone(self.refresh())
+                self.assertFalse(self.targets.exists())
+                self.values[key] = old
+                controller.publish(self.targets, "old")
+        self.device.owner = ":1.99"
+        self.assertIsNone(self.refresh())
+        self.assertFalse(self.targets.exists())
+        self.device.owner = ":1.2"
+        self.device.bus_id = "replacement-bus"
+        controller.publish(self.targets, "old")
+        self.assertIsNone(self.refresh())
+        self.assertFalse(self.targets.exists())
+        self.device.bus_id = "synthetic-bus"
+        self.yaml += "mapping: []\n"
+        controller.publish(self.targets, "old")
+        self.assertIsNone(self.refresh())
+        self.assertFalse(self.targets.exists())
+        self.yaml = self.yaml.replace("mapping: []\n", "")
+        self.set_sources(4, different_port=True)
+        controller.publish(self.targets, "old")
+        self.assertIsNone(self.refresh())
+        self.assertFalse(self.targets.exists())
+
+    def test_busy_missing_and_ambiguous_targets_leave_existing_manifest_untouched(self):
+        with controller.controller_lock(self.root):
+            with self.assertRaises(BlockingIOError):
+                self.refresh()
+        self.assertIsNone(self.refresh(alive=lambda: False))
+        self.assertEqual(self.targets.read_text(), "old")
+        self.scan["xb360"].append(self.scan["xb360"][0])
+        self.assertFalse(self.refresh())
+        self.assertEqual(self.targets.read_text(), "old")
+        self.scan["xb360"].clear()
+        self.assertFalse(self.refresh())
+        self.assertEqual(self.targets.read_text(), "old")
+        controller.publish(self.journal, json.dumps({**self.lease, "restoring": True}), replace=True)
+        self.assertIsNone(self.refresh())
+        self.assertEqual(self.targets.read_text(), "old")
+
+    def test_stock_restore_checks_profile_before_making_changes(self):
+        calls = []
+        kinds = list(controller.LEASE)
+        self.device.read = self.values.__getitem__
+        self.device.targets = lambda: tuple(kinds)
+
+        def revert():
+            self.assertTrue(controller.read_lease(self.journal)["restoring"])
+            calls.append("revert")
+            self.values.update(ProfileName="Default", ProfilePath=controller.DEFAULT)
+
+        def set_targets(new_kinds):
+            calls.append("targets")
+            kinds[:] = new_kinds
+
+        self.device.revert = revert
+        self.device.set_targets = set_targets
+        self.yaml += "mapping: []\n"
+        with self.assertRaises(controller.OwnershipChanged):
+            controller.restore(self.device, self.journal)
+        self.assertEqual(calls, [])
+        self.assertEqual(controller.read_lease(self.journal), self.lease)
+        self.yaml = self.yaml.replace("mapping: []\n", "")
+        controller.restore(self.device, self.journal)
+        self.assertEqual(calls, ["revert", "targets"])
+        self.assertFalse(self.journal.exists())
+
+    def test_watch_checks_only_on_input_events_and_stops_when_parent_exits(self):
+        checks, attempts = queue.Queue(), queue.Queue()
+        stale = threading.Event()
+        read_fd, write_fd = os.pipe()
+        directory = self.root / "input"
+        directory.mkdir()
+        event_fd = controller.input_watch(directory)
+        self.addCleanup(os.close, read_fd)
+        self.addCleanup(os.close, write_fd)
+        self.addCleanup(os.close, event_fd)
+
+        def current():
+            checks.put(True)
+            return not stale.is_set()
+
+        def refresh():
+            attempts.put(True)
+            return True
+
+        watch = threading.Thread(target=controller.watch_loop, args=(read_fd, event_fd, current, refresh), daemon=True)
+        watch.start()
+        checks.get(timeout=2)
+        with self.assertRaises(queue.Empty):
+            checks.get(timeout=0.25)
+        (directory / "unrelated").touch()
+        checks.get(timeout=2)
+        self.assertTrue(attempts.empty())
+        stale.set()
+        (directory / "event18").touch()
+        attempts.get(timeout=2)
+        os.write(write_fd, b"x")
+        watch.join(timeout=2)
+        self.assertFalse(watch.is_alive())
 
 
 if __name__ == "__main__":

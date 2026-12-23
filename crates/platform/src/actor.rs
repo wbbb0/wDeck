@@ -57,12 +57,14 @@ pub(crate) fn spawn(display: Option<String>) -> io::Result<Platform> {
                 shortcuts: Shortcuts::default(),
                 generation: 0,
                 pending: None,
+                confirmed: None,
                 last_focus: FocusSignature::default(),
                 scan_requested: false,
+                verify_requested: None,
             };
             actor.register_shortcuts();
             actor.scan();
-            actor.observe_focus();
+            actor.observe_focus(false);
             loop {
                 let mut handled = 0;
                 for command in bridge_rx.try_iter().take(COMMAND_BATCH) {
@@ -128,8 +130,10 @@ struct Actor {
     shortcuts: Shortcuts,
     generation: u64,
     pending: Option<Pending>,
+    confirmed: Option<(u64, ExpectedFocus)>,
     last_focus: FocusSignature,
     scan_requested: bool,
+    verify_requested: Option<u64>,
 }
 
 impl Actor {
@@ -176,6 +180,10 @@ impl Actor {
                 }
                 return;
             }
+            Command::VerifyFocus { generation } => {
+                self.verify_requested = Some(generation);
+                return;
+            }
             Command::Scan => {
                 self.display.force_scan();
                 self.scan_requested = true;
@@ -184,6 +192,7 @@ impl Actor {
             _ => return,
         };
         self.generation = generation;
+        self.confirmed = None;
         if let Some(old) = self.pending.take() {
             self.report(Event::Failed {
                 generation: old.generation,
@@ -203,7 +212,40 @@ impl Actor {
                 message,
             }),
         }
-        self.observe_focus();
+        self.observe_focus(false);
+    }
+
+    fn verify_focus(&mut self, generation: u64) {
+        let Some((_, expected)) = self.confirmed.filter(|(current, _)| *current == generation)
+        else {
+            self.report(Event::Failed {
+                generation,
+                message: "focus confirmation no longer current".into(),
+            });
+            return;
+        };
+        let windows = self.display.focus_windows(expected);
+        self.observe_focus(false);
+        match windows {
+            Ok(windows)
+                if self
+                    .confirmed
+                    .is_some_and(|(current, _)| current == generation) =>
+            {
+                self.report(Event::FocusVerified {
+                    generation,
+                    windows,
+                });
+            }
+            Ok(_) => self.report(Event::Failed {
+                generation,
+                message: "focus changed before output verification".into(),
+            }),
+            Err(message) => self.report(Event::Failed {
+                generation,
+                message,
+            }),
+        }
     }
 
     fn receive_x11(&mut self) -> Result<bool, String> {
@@ -256,7 +298,7 @@ impl Actor {
             .as_ref()
             .is_some_and(|pending| !shortcuts.is_empty() || Instant::now() >= pending.deadline);
         if inspect_focus {
-            self.observe_focus();
+            scan = self.observe_focus(scan);
         }
         for shortcut in shortcuts {
             self.report(Event::Shortcut(shortcut));
@@ -267,13 +309,17 @@ impl Actor {
         if scan {
             self.scan();
         }
+        let verify = self.verify_requested.take();
+        if let Some(generation) = verify {
+            self.verify_focus(generation);
+        }
         // Round trips can move new X11 events into x11rb's user-space queue.
         // Give commands another turn and inspect that queue before polling the fd.
-        Ok(full_batch || inspect_focus || keyboard_mapping || scan)
+        Ok(full_batch || inspect_focus || keyboard_mapping || scan || verify.is_some())
     }
 
-    fn observe_focus(&mut self) {
-        let actual = match self.display.focus_signature() {
+    fn observed_focus(&mut self) -> FocusSignature {
+        match self.display.focus_signature() {
             Ok(window) => window,
             Err(message) => {
                 if let Some(pending) = self.pending.take() {
@@ -286,35 +332,50 @@ impl Actor {
                 }
                 FocusSignature::default()
             }
-        };
+        }
+    }
+
+    fn observe_focus(&mut self, mut scan: bool) -> bool {
+        let mut actual = self.observed_focus();
         if let Some(pending) = &self.pending {
             if self.display.matches_focus(actual, pending.expected) {
                 let pending = self.pending.take().expect("active focus request");
                 self.last_focus = actual;
+                self.confirmed = Some((pending.generation, pending.expected));
                 self.report(Event::Focused {
                     generation: pending.generation,
                     window: pending.expected.keyboard,
                 });
-                return;
+                return scan;
             }
-            if Instant::now() < pending.deadline {
-                return;
+            if Instant::now() >= pending.deadline {
+                let pending = self.pending.take().expect("active focus request");
+                self.report(Event::Failed {
+                    generation: pending.generation,
+                    message: format!(
+                        "focus was not confirmed for window {}",
+                        pending.expected.keyboard
+                    ),
+                });
+            } else if !pending.expected.visibility_only {
+                return scan;
             }
-            let pending = self.pending.take().expect("active focus request");
-            self.report(Event::Failed {
-                generation: pending.generation,
-                message: format!(
-                    "focus was not confirmed for window {}",
-                    pending.expected.keyboard
-                ),
-            });
+        }
+        if self.last_focus != actual && scan {
+            // When a newly mapped child has become the focus, the catalog must
+            // identify it before the session attempts to recover its owner.
+            self.scan();
+            scan = false;
+            actual = self.observed_focus();
         }
         if self.last_focus != actual {
             self.last_focus = actual;
+            self.confirmed = None;
             self.report(Event::ExternalFocus {
                 window: actual.keyboard,
             });
         }
+        scan
     }
 }
 

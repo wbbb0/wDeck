@@ -5,6 +5,50 @@ mod system;
 use super::*;
 use wdeck_layouts::LayoutEffect;
 
+const BOTTOM_PRESETS: &[u32] = &[0, 30, 60, 120];
+fn bottom_time_fields(page: &mut Page, timeout: u32) {
+    let index = BOTTOM_PRESETS.iter().position(|&t| t == timeout);
+    let mut names = vec![
+        "常亮".to_owned(),
+        "30 秒".into(),
+        "60 秒".into(),
+        "120 秒".into(),
+    ];
+    if index.is_none() {
+        names.push(format!("{timeout} 秒"));
+    }
+    page.push(
+        Field::new("bottom.timeout", "副屏熄灯时间")
+            .keep_edit()
+            .choice(names, index.unwrap_or(BOTTOM_PRESETS.len())),
+    );
+    page.push(
+        Field::new("bottom.seconds", "自定义秒数")
+            .keep_edit()
+            .edit(4)
+            .note("5 – 3600 秒")
+            .value(if timeout == 0 {
+                String::new()
+            } else {
+                timeout.to_string()
+            }),
+    );
+}
+
+fn bottom_seconds(key: &str, value: &str, current: u32) -> Option<u32> {
+    match key {
+        "bottom.timeout" => {
+            let index = value.parse::<usize>().ok()?;
+            BOTTOM_PRESETS.get(index).copied().or_else(|| {
+                (index == BOTTOM_PRESETS.len() && !BOTTOM_PRESETS.contains(&current))
+                    .then_some(current)
+            })
+        }
+        "bottom.seconds" => value.parse::<u32>().ok().filter(|v| (5..=3600).contains(v)),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum View {
     System,
@@ -91,11 +135,11 @@ impl Core {
             }
         }
         let p = self.pages.grant(r, view, page);
-        self.ui.emit(r, Event::Page(Some(p)));
+        self.ui.emit(r, Event::Page(Some(Box::new(p))));
     }
     pub(super) fn replay(&self, r: Role) {
         let p = self.pages.permits.get(&r).map(|p| p.wire.clone());
-        self.ui.emit(r, Event::Page(p));
+        self.ui.emit(r, Event::Page(p.map(Box::new)));
     }
     fn clear(&mut self, r: Role) {
         self.pages.device.remove(&r);
@@ -105,11 +149,20 @@ impl Core {
     }
     pub(super) fn push(&mut self, role: Role, view: View) -> Result<()> {
         let stack = self.pages.stacks.entry(role).or_default();
-        if stack.last() != Some(&view) {
+        let added = stack.last() != Some(&view);
+        if added {
             ensure!(stack.len() < 12, "too many views");
             stack.push(view);
         }
-        self.render_page(role)
+        let prior = self.pages.layout;
+        if let Err(error) = self.render_page(role) {
+            self.pages.layout = prior;
+            if added {
+                self.pages.stacks.entry(role).or_default().pop();
+            }
+            return Err(error);
+        }
+        Ok(())
     }
     pub(super) fn pop(&mut self, role: Role) -> Result<()> {
         self.pages.device.remove(&role);
@@ -219,8 +272,16 @@ impl Core {
             }
             View::Saves(id) => {
                 let g = self.game(id)?;
-                self.archives
-                    .view(&self.db, g.install.id, g.roots(&self.paths))?
+                ensure!(
+                    g.install.origin.is_some(),
+                    "旧版条目缺少目录标识，请确认文件并重新添加"
+                );
+                self.archives.view_with_origin(
+                    &self.db,
+                    g.install.id,
+                    g.roots(&self.paths),
+                    g.install.origin.clone(),
+                )?
             }
             View::Layout(owner) => {
                 self.pages.layout = Some(r);
@@ -231,11 +292,11 @@ impl Core {
             View::Shelf(tab) => match tab {
                 0 => self.quick_page(),
                 1 => self.playing_page(),
-                2 => self.notices.page(None),
+                2 => self.notices.page(None, self.theme.private),
                 _ => Page::new("power", "电源")
                     .fields([Field::new("power", "电源选项").glyph("power")]),
             },
-            View::Notice(id) => self.notices.page(Some(id)),
+            View::Notice(id) => self.notices.page(Some(id), self.theme.private),
         };
         self.present(r, view, p);
         self.status();
@@ -267,6 +328,24 @@ impl Core {
         }
         Ok(())
     }
+    pub(super) fn refresh_backlights(&mut self) {
+        for role in [Role::Home, Role::Shell] {
+            if !matches!(self.pages.view(role), Some(View::Device(ref section)) if section == "display")
+            {
+                continue;
+            }
+            // Re-read the actual level and the original value needed for
+            // compare-before-write. Keep the old view visible while reading.
+            let ticket = self.pages.next();
+            if self.workers.queue(Work::Devices {
+                role,
+                ticket,
+                section: "display".into(),
+            }) {
+                self.pages.device.insert(role, ticket);
+            }
+        }
+    }
     pub(super) fn device_page(&mut self, r: Role, ticket: u64, result: Result<Page, String>) {
         if self.pages.device.get(&r) != Some(&ticket) {
             return;
@@ -274,7 +353,34 @@ impl Core {
         self.pages.device.remove(&r);
         if let Some(view @ View::Device(_)) = self.pages.view(r) {
             match result {
-                Ok(page) => self.present(r, view, page),
+                Ok(mut page) => {
+                    if page.id == "device.display"
+                        && self.ui.alive(Role::Bottom)
+                        && page
+                            .fields
+                            .iter()
+                            .any(|f| f.key == "device.display.bottom" && !f.disabled)
+                    {
+                        bottom_time_fields(&mut page, self.control.bottom_timeout);
+                    }
+                    if page.id == "device.update" {
+                        let version = self
+                            .paths
+                            .bin
+                            .parent()
+                            .filter(|p| p.parent().is_some_and(|d| d.ends_with("releases")))
+                            .and_then(|p| p.file_name())
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(env!("CARGO_PKG_VERSION"));
+                        page.fields.insert(
+                            0,
+                            Field::new("version.wdeck", "wDeck")
+                                .value(version)
+                                .readonly(),
+                        );
+                    }
+                    self.present(r, view, page);
+                }
                 Err(message) => {
                     if let Some(mut prior) = self.pages.permits.get(&r).cloned() {
                         prior.wire.revision = prior.original;
@@ -310,6 +416,37 @@ impl Core {
             }
             View::Device(_) => {
                 if self.pages.device.contains_key(&r) {
+                    return Ok(());
+                }
+                if matches!(key, "bottom.timeout" | "bottom.seconds") {
+                    let Some(timeout) = bottom_seconds(key, &value, self.control.bottom_timeout)
+                    else {
+                        self.inform("请输入 5 到 3600 之间的整数");
+                        return Ok(());
+                    };
+                    db::set(&self.db, "bottom_timeout", &timeout)?;
+                    self.control.bottom_timeout = timeout;
+                    self.send_input(Input::SetBottomTimeout(timeout))?;
+                    if timeout == 0 && !self.control.bottom_lit && !self.control.bottom_requested {
+                        ensure!(
+                            self.workers.queue(Work::WakeBottom { request: 0 }),
+                            "bottom worker unavailable"
+                        );
+                        self.control.bottom_requested = true;
+                    }
+                    let mut updated = self
+                        .pages
+                        .permits
+                        .get(&r)
+                        .context("missing page")?
+                        .wire
+                        .clone();
+                    updated.revision = inner;
+                    updated
+                        .fields
+                        .retain(|f| !matches!(f.key.as_str(), "bottom.timeout" | "bottom.seconds"));
+                    bottom_time_fields(&mut updated, timeout);
+                    self.present(r, view, updated);
                     return Ok(());
                 }
                 let ticket = self.pages.next();
@@ -418,6 +555,26 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn display_timeout_accepts_only_the_shown_values() {
+        let mut page = Page::new("device.display", "显示");
+        bottom_time_fields(&mut page, 45);
+        for (i, t) in [0, 30, 60, 120, 45].into_iter().enumerate() {
+            let v = i.to_string();
+            assert!(page.accepts(0, "bottom.timeout", &v));
+            assert_eq!(bottom_seconds("bottom.timeout", &v, 45), Some(t));
+        }
+        assert_eq!(bottom_seconds("bottom.timeout", "4", 60), None);
+        for invalid in ["", "0", "4", "3601", "-500", "5.0"] {
+            assert_eq!(bottom_seconds("bottom.seconds", invalid, 0), None);
+        }
+        for valid in [5, 45, 3600] {
+            assert_eq!(
+                bottom_seconds("bottom.seconds", &valid.to_string(), 0),
+                Some(valid)
+            );
+        }
+    }
     #[test]
     fn cannot_replay_other_views_or_stale_revisions() {
         let mut p = Pages::default();

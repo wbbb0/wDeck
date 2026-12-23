@@ -3,6 +3,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
+#include <objbase.h>
 #include <d3d11.h>
 #include <mmsystem.h>
 #include <vfw.h>
@@ -25,6 +26,10 @@ static PAVIFILE avi;
 static PAVISTREAM stream;
 static PGETFRAME decoder;
 static LONG frame_first, frame_count;
+static HRESULT avi_open_status = E_FAIL, stream_status = E_FAIL;
+static BOOL raw_stream;
+static BITMAPINFOHEADER frame_format;
+static BYTE raw_frame[160*90*3];
 static HFONT title_font;
 static BOOL auto_close;
 
@@ -148,25 +153,35 @@ static void report_state(const char *phase, BOOL saved_portable, BOOL saved_prof
         " \"portable_present_before\":%u, \"profile_present_before\":%u,\n"
         " \"portable_read\":%u, \"profile_read\":%u, \"portable_written\":%u, \"profile_written\":%u,\n"
         " \"cjk_glyphs\":%u, \"d3d11_ok\":%u, \"d3d11_hresult\":\"0x%08X\", \"feature_level\":%u,\n"
+        " \"avi_file\":\"0x%08X\", \"avi_stream\":\"0x%08X\", \"raw_stream\":%u,\n"
         " \"video_open\":%u, \"video_frames\":%u, \"audio_api_ok\":%u,\n"
         " \"f6_down\":%u, \"f6_up\":%u, \"left_down\":%u, \"left_up\":%u, \"mouse_moves\":%u\n}\n",
         phase, (unsigned)(sizeof(void *) * 8), portable_exists != 0, profile_exists != 0,
         before_portable, before_profile, saved_portable ? before_portable + 1 : 0,
         saved_profile ? before_profile + 1 : 0, glyphs_ok != 0, SUCCEEDED(d3d_result),
-        (unsigned)d3d_result, (unsigned)d3d_level, video_ok != 0, shown_frames, audio_ok != 0,
+        (unsigned)d3d_result, (unsigned)d3d_level, (unsigned)avi_open_status,
+        (unsigned)stream_status, raw_stream != 0, video_ok != 0, shown_frames, audio_ok != 0,
         key_down, key_up, mouse_down, mouse_up, mouse_moves))) {
         write_atomic(report, text, (DWORD)strlen(text));
     }
 }
 
 static void media_open(void) {
+    LONG size = sizeof(frame_format);
     AVIFileInit();
-    if (AVIFileOpenW(&avi, movie, OF_READ | OF_SHARE_DENY_WRITE, NULL) == AVIERR_OK
-        && AVIFileGetStream(avi, &stream, streamtypeVIDEO, 0) == AVIERR_OK) {
+    avi_open_status = AVIFileOpenW(&avi, movie, OF_READ | OF_SHARE_DENY_WRITE, NULL);
+    if (avi_open_status != AVIERR_OK) return;
+    stream_status = AVIFileGetStream(avi, &stream, streamtypeVIDEO, 0);
+    if (stream_status == AVIERR_OK) {
         decoder = AVIStreamGetFrameOpen(stream, NULL);
         frame_first = AVIStreamStart(stream);
         frame_count = AVIStreamLength(stream);
-        video_ok = decoder != NULL && frame_first >= 0 && frame_count > 0;
+        /* A raw BI_RGB stream needs no installed compression driver. */
+        if (!decoder && AVIStreamReadFormat(stream, frame_first, &frame_format, &size) == AVIERR_OK
+            && size == sizeof(frame_format) && frame_format.biWidth == 160 && frame_format.biHeight == 90
+            && frame_format.biCompression == BI_RGB && frame_format.biBitCount == 24)
+            raw_stream = TRUE;
+        video_ok = (raw_stream || decoder != NULL) && frame_first >= 0 && frame_count > 0;
     }
 }
 
@@ -198,11 +213,15 @@ static void draw(HWND window) {
         TextOutW(dc, 26, 103, line, (int)wcslen(line));
     }
     if (video_ok) {
-        BITMAPINFOHEADER *bitmap = AVIStreamGetFrame(decoder, frame_first + (LONG)(shown_frames % (unsigned)frame_count));
+        LONG bytes = 0, count = 0, index = frame_first + (LONG)(shown_frames % (unsigned)frame_count);
+        BITMAPINFOHEADER *bitmap = NULL;
+        if (decoder) bitmap = AVIStreamGetFrame(decoder, index);
+        else if (raw_stream && AVIStreamRead(stream, index, 1, raw_frame, sizeof(raw_frame), &bytes, &count) == AVIERR_OK
+                 && bytes == sizeof(raw_frame) && count == 1) bitmap = &frame_format;
         if (bitmap && bitmap->biSize == sizeof(BITMAPINFOHEADER) && bitmap->biBitCount == 24
             && bitmap->biCompression == BI_RGB && bitmap->biWidth == 160 && bitmap->biHeight == 90) {
             if (StretchDIBits(dc, 26, 156, 480, 270, 0, 0, 160, 90,
-                             (const BYTE *)bitmap + bitmap->biSize, (const BITMAPINFO *)bitmap,
+                             raw_stream ? raw_frame : (const BYTE *)bitmap + bitmap->biSize, (const BITMAPINFO *)bitmap,
                              DIB_RGB_COLORS, SRCCOPY) != GDI_ERROR) ++shown_frames;
         }
     }
@@ -267,6 +286,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR args, int sho
     d3d_result = D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0,
                                    D3D11_SDK_VERSION, &device, &d3d_level, NULL);
     if (device) ID3D11Device_Release(device);
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     media_open();
     cls.lpfnWndProc = window_proc;
     cls.hInstance = instance;
@@ -290,6 +310,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, LPWSTR args, int sho
         DispatchMessageW(&msg);
     }
     media_close();
+    CoUninitialize();
     if (title_font) DeleteObject(title_font);
     return (int)msg.wParam;
 }

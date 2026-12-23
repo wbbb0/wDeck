@@ -10,6 +10,10 @@ pub(crate) struct BottomGate {
     wake: Option<u64>,
     serial: u64,
     idle_since: Option<Instant>,
+    timeout: Option<Duration>,
+    // A complete tap can be shorter than a sysfs write and its reply.
+    sleep_in_flight: bool,
+    touched_during_sleep: bool,
 }
 
 impl Default for BottomGate {
@@ -23,6 +27,9 @@ impl Default for BottomGate {
             wake: None,
             serial: 0,
             idle_since: None,
+            timeout: Some(Duration::from_secs(60)),
+            sleep_in_flight: false,
+            touched_during_sleep: false,
         }
     }
 }
@@ -34,11 +41,20 @@ impl BottomGate {
     }
 
     pub fn set_state(&mut self, state: BottomState, now: Instant) -> Option<u64> {
+        let touched = std::mem::take(&mut self.touched_during_sleep);
+        self.sleep_in_flight = false;
+        if state == BottomState::Suspended {
+            // The old touch client went away, so its last release cannot arrive.
+            self.contacts = 0;
+            self.drain = false;
+            self.sequence = None;
+        }
         self.state = state;
         self.wake = None;
-        self.invalidate();
+        self.accepted = None;
+        self.drain = self.contacts != 0;
         self.idle_since = (state == BottomState::On && self.contacts == 0).then_some(now);
-        if state == BottomState::Off && self.contacts > 0 {
+        if state == BottomState::Off && (self.contacts > 0 || touched) {
             return self.request_wake();
         }
         None
@@ -90,6 +106,7 @@ impl BottomGate {
         if first {
             self.accepted = None;
             self.idle_since = None;
+            self.touched_during_sleep |= self.sleep_in_flight && permitted;
         }
         if !permitted || self.state != BottomState::On || self.drain {
             if self.state == BottomState::On && self.contacts == 0 {
@@ -110,14 +127,65 @@ impl BottomGate {
         self.state == BottomState::On && !self.drain && self.accepted == Some(sequence)
     }
 
+    pub fn set_timeout(&mut self, seconds: u32, now: Instant) {
+        self.timeout = (seconds != 0).then(|| Duration::from_secs(seconds.into()));
+        self.idle_since = (self.state == BottomState::On && self.contacts == 0).then_some(now);
+    }
+
     pub fn idle(&mut self, now: Instant) -> bool {
         if self
             .idle_since
-            .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(60))
+            .zip(self.timeout)
+            .is_some_and(|(at, timeout)| now.saturating_duration_since(at) >= timeout)
         {
-            self.idle_since = None;
+            // Close the gate on the input thread before publishing BottomIdle.
+            // The worker may turn the light off before its reply reaches us.
+            self.set_state(BottomState::Suspended, now);
+            self.sleep_in_flight = true;
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_sleep_and_replaced_client_leave_the_next_gesture_usable() {
+        let mut gate = BottomGate::default();
+        let now = Instant::now();
+        gate.set_state(BottomState::On, now);
+        assert!(gate.idle(now + Duration::from_secs(60)));
+        gate.contacts(7, 1, true, now);
+        assert_eq!(gate.set_state(BottomState::On, now), None);
+        assert!(!gate.accepts(7));
+        gate.contacts(7, 0, true, now);
+        gate.contacts(8, 1, true, now);
+        assert!(gate.accepts(8));
+        gate.set_state(BottomState::Suspended, now);
+        gate.set_state(BottomState::On, now);
+        gate.contacts(1, 1, true, now);
+        assert!(gate.accepts(1));
+    }
+
+    #[test]
+    fn changing_interval_preserves_contacts_and_restarts_deadline() {
+        let mut gate = BottomGate::default();
+        let now = Instant::now();
+        let at = |s| now + Duration::from_secs(s);
+        gate.set_state(BottomState::On, at(0));
+        assert!(!gate.idle(at(59)));
+        gate.set_timeout(0, at(59));
+        assert!(!gate.idle(at(999)));
+        gate.contacts(1, 1, true, at(1000));
+        gate.set_timeout(30, at(1001));
+        assert!(gate.accepts(1));
+        assert!(!gate.idle(at(1040)));
+        gate.contacts(1, 0, true, at(1050));
+        assert!(!gate.idle(at(1079)));
+        assert!(gate.idle(at(1080)));
+        assert!(!gate.idle(at(1081)));
     }
 }

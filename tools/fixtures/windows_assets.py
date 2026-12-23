@@ -71,6 +71,21 @@ def game_directory(out, arch):
 
 def generate(out):
     metadata = {}
+    # Generated DIB icons provide three sizes without carrying third-party media.
+    sizes = (16, 32, 64)
+    directory = bytearray(struct.pack("<HHH", 0, 1, len(sizes)))
+    data = bytearray()
+    for size in sizes:
+        xor = bytearray()
+        for y in range(size):
+            for x in range(size):
+                pixel = (158, 238, 65, 255) if x * 4 // size == y * 4 // size else (55, 35, 19, 255)
+                xor.extend(pixel)
+        mask = bytes(((size + 31) // 32) * 4 * size)
+        dib = struct.pack("<IiiHHIIiiII", 40, size, size * 2, 1, 32, 0, len(xor), 0, 0, 0, 0) + xor + mask
+        directory.extend(struct.pack("<BBBBHHII", size, size, 0, 0, 1, 32, len(dib), 6+16*len(sizes)+len(data)))
+        data.extend(dib)
+    (out / "synthetic.ico").write_bytes(directory + data)
     for arch in ARCHES:
         game = game_directory(out, arch)
         (game / "save").mkdir(parents=True)

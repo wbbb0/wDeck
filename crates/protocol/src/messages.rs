@@ -32,6 +32,10 @@ pub enum Command {
     Close {
         id: String,
     },
+    Terminate {
+        id: String,
+        run: String,
+    },
     Field {
         revision: u64,
         key: String,
@@ -116,7 +120,7 @@ pub enum Event {
         apps: Vec<Application>,
     },
     Tasks(Vec<Card>),
-    Page(Option<Page>),
+    Page(Option<Box<Page>>),
     Navigate(Nav),
     Browse(Listing),
     Pick {

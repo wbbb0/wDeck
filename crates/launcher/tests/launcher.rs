@@ -2,20 +2,35 @@
 
 use std::{
     fs::{self, File, FileTimes},
-    os::unix::fs::{symlink, PermissionsExt},
+    os::unix::{
+        fs::symlink,
+        process::{CommandExt, ExitStatusExt},
+    },
     path::{Path, PathBuf},
+    process::Command,
     thread,
     time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
 use wdeck_launcher::{
-    discover_steam, launch, resolve_runtime, LaunchSpec, LauncherError, Runner, SteamClient,
-    SteamInstallState, SteamSettings, SteamShutdown, SteamStatus,
+    discover_steam, launch, launch_checked, resolve_runtime, LaunchSpec, LauncherError, Runner,
+    SteamClient, SteamInstallState, SteamSettings, SteamShutdown, SteamStatus,
 };
 
 fn script(path: &Path, text: &str) {
-    fs::write(path, text).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    // Keep executable writers out of the test process. Concurrent spawns can
+    // inherit its open descriptors before exec closes even CLOEXEC handles.
+    assert!(Command::new("/bin/sh")
+        .args([
+            "-c",
+            "set -e; printf '%s' \"$2\" > \"$1\"; chmod 755 \"$1\"",
+            "fixture"
+        ])
+        .arg(path)
+        .arg(text)
+        .status()
+        .unwrap()
+        .success());
 }
 
 fn wait_for<T>(mut task: impl FnMut() -> Option<T>) -> T {
@@ -100,6 +115,38 @@ fn traversal_and_symlink_outside_install_are_rejected() {
 }
 
 #[test]
+fn rejecting_the_final_launch_lease_does_not_run_the_entry() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path();
+    script(
+        &root.join("start"),
+        "#!/bin/sh\nprintf '%s\\n' invoked >> \"$1\"\n",
+    );
+    let mut request = spec(root, "start");
+    let denied = root.join("denied");
+    request.args = vec![denied.to_str().unwrap().into()];
+    let mut checks = 0;
+    let result = launch_checked(&request, &Default::default(), 800, 600, || {
+        checks += 1;
+        assert!(!denied.exists());
+        Err(LauncherError::InvalidInstall)
+    });
+    assert!(matches!(result, Err(LauncherError::InvalidInstall)));
+    assert_eq!(checks, 1);
+
+    let accepted = root.join("accepted");
+    request.args = vec![accepted.to_str().unwrap().into()];
+    let mut run = launch_checked(&request, &Default::default(), 800, 600, || {
+        assert!(!accepted.exists());
+        Ok(())
+    })
+    .unwrap();
+    assert!(run.wait().unwrap().success());
+    assert_eq!(fs::read_to_string(accepted).unwrap(), "invoked\n");
+    assert!(!denied.exists());
+}
+
+#[test]
 fn identifies_detached_game_after_launch_wrapper_exits() {
     let temporary = tempfile::tempdir().unwrap();
     script(
@@ -147,18 +194,138 @@ fn a_single_snapshot_identifies_separate_runs_and_their_detached_children() {
             .parse::<u32>()
             .unwrap()
     };
-    let snapshot = wdeck_launcher::ProcessSnapshot::capture().unwrap();
-    let first_owned = first.processes_in(&snapshot);
-    let second_owned = second.processes_in(&snapshot);
-    assert!(first_owned
-        .iter()
-        .any(|process| process.identity.pid == child(&first_root)));
-    assert!(second_owned
-        .iter()
-        .any(|process| process.identity.pid == child(&second_root)));
+    let first_child = child(&first_root);
+    let second_child = child(&second_root);
+    let (first_owned, second_owned) = wait_for(|| {
+        // Each shell writes the child PID before the detached exec has
+        // necessarily completed. Wait for both to be visible in one census.
+        let snapshot = wdeck_launcher::ProcessSnapshot::capture().unwrap();
+        let first_owned = first.processes_in(&snapshot);
+        let second_owned = second.processes_in(&snapshot);
+        let ready = first_owned.iter().any(|p| p.identity.pid == first_child)
+            && second_owned.iter().any(|p| p.identity.pid == second_child);
+        ready.then_some((first_owned, second_owned))
+    });
     assert!(first_owned.iter().all(|process| second_owned
         .iter()
         .all(|other| process.identity != other.identity)));
+}
+
+#[test]
+#[ignore = "requires an isolated cgroup-v2 unit delegated to the test user and WDECK_MANAGED=1"]
+fn termination_signals_only_owned_run_in_a_delegated_unit() {
+    let temporary = tempfile::tempdir().unwrap();
+    script(
+        &temporary.path().join("wait"),
+        "#!/bin/sh\nexec /bin/sleep 8\n",
+    );
+    script(
+        &temporary.path().join("wait-tree"),
+        "#!/bin/sh\n/bin/sleep 8 &\nchild=$!\nprintf '%s\\n' \"$child\" > child\nwait \"$child\"\n",
+    );
+    let mut requested = launch(&spec(temporary.path(), "wait-tree")).unwrap();
+    let mut sibling = launch(&spec(temporary.path(), "wait")).unwrap();
+    let intended = requested
+        .identity()
+        .dedicated_cgroup
+        .as_ref()
+        .unwrap()
+        .clone();
+    let sibling_group = sibling
+        .identity()
+        .dedicated_cgroup
+        .as_ref()
+        .unwrap()
+        .clone();
+    assert_ne!(intended, sibling_group);
+    let game_child = wait_for(|| {
+        fs::read_to_string(temporary.path().join("child"))
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+    });
+    assert!(requested
+        .processes()
+        .unwrap()
+        .iter()
+        .any(|member| member.identity.pid == game_child));
+    assert!(requested.can_terminate());
+    assert!(sibling.can_terminate());
+
+    // This child belongs to the test, not either launched run. Simulate an
+    // external process mistakenly migrated into the game's delegated scope.
+    let mut foreign = std::process::Command::new("/bin/sleep")
+        .arg("8")
+        .spawn()
+        .unwrap();
+    let scope = Path::new("/sys/fs/cgroup").join(intended.trim_start_matches('/'));
+    fs::write(scope.join("cgroup.procs"), foreign.id().to_string()).unwrap();
+    assert!(!requested.can_terminate());
+    assert_eq!(
+        requested.terminate_owned(),
+        Err(LauncherError::ProcessUnavailable)
+    );
+    assert!(foreign.try_wait().unwrap().is_none());
+    assert!(requested.try_wait().unwrap().is_none());
+    fs::write(
+        scope.parent().unwrap().join("cgroup.procs"),
+        foreign.id().to_string(),
+    )
+    .unwrap();
+
+    // A same-session process can join the numeric group without inheriting
+    // this launch's identity. Even migration into the scope must not grant it.
+    let pgid = libc::pid_t::try_from(requested.identity().process_group).unwrap();
+    let mut borrowed_group = std::process::Command::new("/bin/sleep")
+        .arg("2")
+        .process_group(pgid)
+        .spawn()
+        .unwrap();
+    assert!(!requested.can_terminate());
+    fs::write(scope.join("cgroup.procs"), borrowed_group.id().to_string()).unwrap();
+    assert_eq!(
+        requested.terminate_owned(),
+        Err(LauncherError::ProcessUnavailable)
+    );
+    assert!(requested.try_wait().unwrap().is_none());
+    assert!(borrowed_group.wait().unwrap().success());
+
+    requested.terminate_owned().unwrap();
+    let status = wait_for(|| requested.try_wait().unwrap());
+    assert!(status.signal() == Some(libc::SIGTERM) || status.code() == Some(128 + libc::SIGTERM));
+    wait_for(|| requested.processes().unwrap().is_empty().then_some(()));
+    assert!(!requested.can_terminate());
+    assert!(sibling.try_wait().unwrap().is_none());
+    assert!(foreign.try_wait().unwrap().is_none());
+    sibling.terminate_owned().unwrap();
+    assert_eq!(
+        wait_for(|| sibling.try_wait().unwrap()).signal(),
+        Some(libc::SIGTERM)
+    );
+
+    // An explicit caller-created scope is valid for launch but cannot grant
+    // termination authority, even when the sole member is the game process.
+    let explicit = scope
+        .parent()
+        .unwrap()
+        .join(format!("wdeck-test-{}.scope", Uuid::new_v4()));
+    fs::create_dir(&explicit).unwrap();
+    script(
+        &temporary.path().join("short"),
+        "#!/bin/sh\nexec /bin/sleep 0.2\n",
+    );
+    let mut borrowed = spec(temporary.path(), "short");
+    borrowed.cgroup = Some(explicit.clone());
+    let mut borrowed = launch(&borrowed).unwrap();
+    assert!(!borrowed.can_terminate());
+    assert_eq!(
+        borrowed.terminate_owned(),
+        Err(LauncherError::CgroupUnavailable)
+    );
+    assert!(borrowed.wait().unwrap().success());
+    fs::remove_dir(explicit).unwrap();
+    assert!(foreign.wait().unwrap().success());
 }
 
 fn manifest(root: &Path, id: u32, name: &str, flags: u32, build: u32) {
@@ -286,8 +453,14 @@ fn steam_commands_require_current_ownership_and_idle_evidence() {
     }
     let main = root.join("steam");
     let helper = root.join("steamwebhelper");
-    fs::copy("/bin/bash", &main).unwrap();
-    fs::copy("/bin/bash", &helper).unwrap();
+    for binary in [&main, &helper] {
+        assert!(Command::new("/bin/cp")
+            .arg("/bin/bash")
+            .arg(binary)
+            .status()
+            .unwrap()
+            .success());
+    }
     let closed = root.join("close");
     let commands = root.join("commands");
     let wrapper = root.join("wrap");
@@ -326,6 +499,15 @@ for i in {{1..140}}; do [ -e \"$2\" ] && wait && exit 0; /bin/sleep .05; done' w
         other.shutdown(false),
         Err(LauncherError::SteamExternalClient)
     );
+    assert_eq!(
+        other.open_app("42"),
+        Err(LauncherError::SteamExternalClient)
+    );
+    assert_eq!(
+        other.show_install("42"),
+        Err(LauncherError::SteamExternalClient)
+    );
+    assert!(!commands.exists());
     assert_eq!(steam.shutdown(true), Err(LauncherError::SteamActiveGame));
     fs::write(root.join("steamapps/downloading/active"), "busy").unwrap();
     assert_eq!(steam.shutdown(false), Err(LauncherError::SteamBusy));

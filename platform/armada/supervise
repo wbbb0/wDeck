@@ -38,6 +38,22 @@ finish_child() {
     if [[ -n "${child_pid:-}" ]]; then wait "$child_pid" 2>/dev/null || true; fi
 }
 
+finish_controller_watch() {
+    if [[ -n "$controller_pid" && -n "$controller_start" &&
+          $(process_start "$controller_pid" 2>/dev/null) == "$controller_start" ]]; then
+        kill -TERM "$controller_pid" 2>/dev/null || true
+        local allowance
+        for allowance in {1..8}; do
+            [[ $(process_start "$controller_pid" 2>/dev/null) == "$controller_start" ]] || break
+            sleep 0.1
+        done
+        if [[ $(process_start "$controller_pid" 2>/dev/null) == "$controller_start" ]]; then
+            kill -KILL "$controller_pid" 2>/dev/null || true
+        fi
+    fi
+    if [[ -n "$controller_pid" ]]; then wait "$controller_pid" 2>/dev/null || true; fi
+}
+
 heartbeat() {
     local pid counter trailing
     [[ -f "$WDECK_HEARTBEAT" && -O "$WDECK_HEARTBEAT" && ! -L "$WDECK_HEARTBEAT" ]] || return 1
@@ -78,14 +94,9 @@ prepare_oled() {
 cleanup_supervisor() {
     local exit_code=$1
     trap - EXIT INT TERM HUP
+    finish_controller_watch
     finish_child
-    if [[ -f "$run_state/power.lease" && ! -L "$run_state/power.lease" ]]; then
-        if timeout 8s systemctl --user start armada-powerbuttond.service; then
-            rm -f -- "$run_state/power.lease"
-        else
-            say 'stock power handler will be started by the next session'
-        fi
-    fi
+    recover_stock_power || say 'stock power handler recovery is pending'
     if [[ -f "$run_state/bottom.json" && ! -L "$run_state/bottom.json" ]]; then
         timeout 8s "$core" --recover-bottom || say 'bottom backlight recovery pending'
     fi
@@ -109,6 +120,11 @@ cleanup_supervisor() {
     say "core result $exit_code; returning to the original session entry"
 }
 
+recover_stock_power() {
+    /usr/bin/timeout --foreground --kill-after=1s 14s /usr/bin/python3 -I -B \
+        "$resolved_release/platform/armada/buttons.py" --recover-lease --legacy-lease
+}
+
 supervise_with_lock() {
     local startup=$1 stale=$2 self run_state
     [[ -n ${XDG_RUNTIME_DIR:-} && "$XDG_RUNTIME_DIR" == /* && -d "$XDG_RUNTIME_DIR" &&
@@ -127,6 +143,7 @@ supervise_with_lock() {
 supervise_main() {
     local startup=$1 stale=$2 resolved_release started now latest last_counter=-1 controller
     local child_pid='' child_start='' oled_alias='' started_oled=0 created_oled_alias=0 controller_prepared=0
+    local controller_pid='' controller_start=''
     local run_state core perf_recover wayland_socket oled_helper=${WDECK_OLED_HELPER:-}
     [[ -n ${WDECK_SESSION_ID:-} && -n ${WDECK_RELEASE_DIR:-} && -n ${DISPLAY:-} &&
        -n ${GAMESCOPE_WAYLAND_DISPLAY:-} && -n ${XDG_RUNTIME_DIR:-} ]] || { say 'managed session environment is incomplete'; return 1; }
@@ -158,6 +175,7 @@ supervise_main() {
     trap 'exit 143' TERM
     trap 'exit 130' INT
     trap 'exit 129' HUP
+    recover_stock_power || { say 'previous power handoff has not recovered'; exit 1; }
     prepare_oled || { say 'could not resume recorded OLED protection'; exit 1; }
     controller="$resolved_release/platform/armada/controller.sh"
     if [[ -r "$controller" ]]; then
@@ -168,6 +186,11 @@ supervise_main() {
             exit 1
         fi
         wdeck_prepare || { say 'controller adapter failed to prepare'; exit 1; }
+        if declare -F wdeck_watch >/dev/null; then
+            wdeck_watch "$$" &
+            controller_pid=$!
+            controller_start=$(process_start "$controller_pid" 2>/dev/null || true)
+        fi
     fi
     # The one-shot unit override has already expired. A child scope delegates
     # only this incarnation. systemd-run --scope execs in place, preserving PID.

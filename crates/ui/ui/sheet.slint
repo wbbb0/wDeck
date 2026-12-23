@@ -44,7 +44,15 @@ component ItemRow inherits Rectangle {
     if root.image : Image { x:root.margin;y:(root.height - self.height)/2;
         height:min(root.height - 10*Palette.u,(root.tile ? 46 : root.compact ? 26 : 36)*Palette.u);
         width:self.height;image-fit:contain;source:root.data.pix; }
-    if !root.tile-color : Rectangle {
+    if root.data.kind=="path" : Rectangle {
+        x:root.margin; width:parent.width - 2*self.x; height:parent.height;
+        Label { x:0px; text:root.data.title; color:Palette.subtle; font-size:13*Palette.u;
+            width:61*Palette.u; height:parent.height; }
+        Label { x:62*Palette.u; width:parent.width - self.x; height:parent.height;
+            text:root.data.note + (root.data.value!="" ? "\n" + root.data.value : "");
+            font-family:"Noto Sans Mono"; font-size:12*Palette.u; font-weight:400; }
+    }
+    if !root.tile-color && root.data.kind!="path" : Rectangle {
         x:root.start;width:max(0px,root.width - self.x - root.margin - root.value-room);
         y:root.meter ? -5*Palette.u : 0px;height:parent.height;
         Label {
@@ -67,6 +75,7 @@ component ItemRow inherits Rectangle {
     }
     property <length> value-room: data.kind=="toggle" ? 57*Palette.u : data.value!="" ? min(trailing.preferred-width + 14*Palette.u, self.width*0.53) : data.kind=="link" && !tile ? 25*Palette.u : 0px;
     trailing:=Label {
+        visible:root.data.kind!="path";
         text:root.data.value!="" ? root.data.value : root.data.kind=="link" && !root.tile ? "›" : "";
         x:parent.width - self.width - root.margin;
         y:root.meter ? -6*Palette.u : 0px; width:root.value-room;height:parent.height;

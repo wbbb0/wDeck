@@ -19,8 +19,10 @@ FILES = {
 }
 FILES |= {"platform/armada/" + f for f in "arm entry supervise controller.sh controller.py notifications.py devices.json".split()}
 FILES |= {"bin/libunrar.so", "licenses/UnRAR.txt", "SHA256SUMS"}
-OPTIONAL = {"platform/armada/buttons.py"}
+OPTIONAL = {"platform/armada/buttons.py", "platform/armada/enter", "bin/wdeck-game-host"}
 DIRS = {"bin", "licenses", "platform", "platform/armada"}
+EXECUTABLES = {name for name in FILES | OPTIONAL if name.startswith("bin/") or
+               Path(name).name in ("arm", "entry", "enter", "supervise")}
 
 def check(condition, reason):
     if not condition:
@@ -47,12 +49,28 @@ def extract(stream, root):
             with bundle.extractfile(m) as source, dst.open("xb") as out:
                 shutil.copyfileobj(source, out)
                 check(out.tell() == m.size, "partial file")
-            if m.name.startswith("bin/") or dst.name in ("arm", "entry", "supervise"):
+            if m.name in EXECUTABLES:
                 dst.chmod(0o700)
             names.add(m.name)
     check(FILES <= names, "incomplete bundle")
 
 def verify(root):
+    # Validate the filesystem layout before reading anything through it.
+    # Rollback operates on an existing directory which may have been edited.
+    installed = set()
+    for path in root.rglob("*"):
+        name = str(path.relative_to(root))
+        info = path.lstat()
+        check(info.st_uid == os.getuid() and info.st_mode & 0o022 == 0, "unsafe release ownership or mode")
+        if name in DIRS:
+            check(stat.S_ISDIR(info.st_mode), "unexpected directory")
+            continue
+        check(name in FILES | OPTIONAL and stat.S_ISREG(info.st_mode) and
+              info.st_nlink == 1 and 0 < info.st_size <= 64*1024**2, "unexpected release path")
+        if name in EXECUTABLES:
+            check(info.st_mode & stat.S_IXUSR and os.access(path, os.X_OK), "unexecutable file " + name)
+        installed.add(name)
+    check(FILES <= installed and (root/"SHA256SUMS").stat().st_size <= 16384, "incomplete release")
     seen = {"SHA256SUMS"}
     for line in (root / "SHA256SUMS").read_text(encoding="ascii").splitlines():
         digest, name = line.split("  ", 1)
@@ -62,14 +80,15 @@ def verify(root):
         check(path.is_file() and path.resolve() == path, "unexpected path")
         with path.open("rb") as f:
             check(hashlib.file_digest(f, "sha256").hexdigest() == digest, "release hash mismatch")
-    check(FILES <= seen and seen == {str(p.relative_to(root)) for p in root.rglob("*") if not p.is_dir()},
-          "unexpected files")
+    check(FILES <= seen and seen == installed, "unexpected files")
     if os.uname().machine == "aarch64":
         for f in (root/"bin").iterdir():
             result = subprocess.run(["ldd", f], env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
                                     capture_output=True, check=True, timeout=8)
             check(b"not found" not in result.stdout + result.stderr, "missing dynamic library for " + f.name)
-    for name in ("arm", "supervise", "entry", "controller.sh"):
+    for name in ("arm", "supervise", "entry", "enter", "controller.sh"):
+        if name == "enter" and not (root/"platform/armada"/name).exists():
+            continue
         subprocess.run(["/usr/bin/bash", "-n", root/"platform/armada"/name], check=True, timeout=8)
 
 def main():
@@ -104,6 +123,7 @@ def main():
                     fresh.rename(final)
         else:
             check(final.resolve() == final and final.is_dir(), "unknown version")
+            private(final)
             verify(final)
         pending = base / (".current-" + uuid.uuid4().hex)
         pending.symlink_to(final.relative_to(base))

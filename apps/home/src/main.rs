@@ -1,8 +1,8 @@
 mod library;
 use library::{Library, FILTERS, SORTS};
 use wdeck_protocol::*;
-use wdeck_ui::slint::{Image, SharedString};
-use wdeck_ui::{hints, model, strings, Action, Context, Cover, Panel, Size};
+use wdeck_ui::slint::{Model, SharedString};
+use wdeck_ui::{hints, strings, sync_rows, Action, Context, Cover, Panel, Size};
 
 fn main() -> anyhow::Result<()> {
     wdeck_ui::run(Role::Home, Home::default())
@@ -19,7 +19,6 @@ struct Home {
     pending: String,
     layout: String,
     hero_path: String,
-    previous_tab: usize,
 }
 impl Default for Home {
     fn default() -> Self {
@@ -52,7 +51,6 @@ impl Default for Home {
             pending: String::new(),
             layout: String::new(),
             hero_path: String::new(),
-            previous_tab: 1,
         }
     }
 }
@@ -395,11 +393,14 @@ impl Home {
                 &g.art.hero
             };
             let img = c.image(path, Size::Wide);
-            if self.hero_path != *path
-                || (w.get_hero().size().width == 0 && w.get_previous().size().width == 0)
-            {
-                if img.size().width > 0 || path.is_empty() {
-                    self.hero_path = path.clone();
+            let visible = if w.get_blend() {
+                w.get_hero()
+            } else {
+                w.get_previous()
+            };
+            if self.hero_path != *path || visible != img {
+                self.hero_path = path.clone();
+                if visible != img {
                     let next = !w.get_blend();
                     if next {
                         w.set_hero(img);
@@ -407,9 +408,23 @@ impl Home {
                         w.set_previous(img);
                     }
                     w.set_blend(next);
-                } else if self.hero_path != *path {
-                    w.set_hero(Image::default());
-                    w.set_previous(Image::default());
+                }
+            }
+            if l.top {
+                // One neighbor on either side, within the existing LRU budget.
+                for pos in [l.history.checked_sub(1), Some(l.history + 1)]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(&j) = l.recent.get(pos) {
+                        let art = &l.games[j].art;
+                        let path = if art.hero.is_empty() {
+                            &art.cover
+                        } else {
+                            &art.hero
+                        };
+                        c.image(path, Size::Wide);
+                    }
                 }
             }
         }
@@ -427,10 +442,16 @@ impl Home {
         let shift = l.shift.floor() as usize;
         let a = shift.saturating_sub(4);
         let b = (shift + l.columns + 5).min(l.recent.len());
-        w.set_recent(model((a..b).map(|i| tile(i as i32, l.recent[i])).collect()));
-        w.set_grid(model(
+        sync_rows(
+            w.get_recent(),
+            (a..b).map(|i| tile(i as i32, l.recent[i])).collect(),
+            |rows| w.set_recent(rows),
+        );
+        sync_rows(
+            w.get_grid(),
             l.window().map(|i| tile(i as i32, l.grid[i])).collect(),
-        ));
+            |rows| w.set_grid(rows),
+        );
         let mut labels = vec![(Nav::Lb, if n == 2 { "游戏库" } else { "应用" })];
         if !l.recent.is_empty() {
             labels.push(if l.top {
@@ -502,7 +523,9 @@ impl wdeck_ui::Application for Home {
     }
     fn render(&mut self, c: &mut Context) {
         let w = c.w.clone_strong();
-        w.set_tabs(strings(["应用", "游戏库", "收藏", "系统"]));
+        if w.get_tabs().row_count() == 0 {
+            w.set_tabs(strings(["应用", "游戏库", "收藏", "系统"]));
+        }
         w.set_tab(self.tab as i32);
         w.set_page(self.tab == 0 || self.tab == 3);
         match self.tab {
@@ -540,6 +563,5 @@ impl wdeck_ui::Application for Home {
             }
             _ => self.draw_library(c),
         }
-        self.previous_tab = self.tab;
     }
 }

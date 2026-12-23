@@ -1,6 +1,7 @@
 #!/usr/bin/bash
 # Arm or cancel a single wDeck entry for the next start of the stock Steam unit.
 set -euo pipefail
+set +x
 
 stock_launcher=/usr/share/gamescope-session-plus/gamescope-session-plus
 stock_session=/usr/share/gamescope-session-plus/sessions.d/steam
@@ -9,6 +10,13 @@ stock_session_hash=5769b231a7e51f831d8b0fffac288245741ac9c726cf52f707b54c3509de1
 stock_unit=gamescope-session-plus@steam.service
 
 log() { printf 'wDeck: %s\n' "$*" >&2; }
+
+private_directory() {
+    local directory=$1 forbidden=${2:-0077} mode
+    [[ -d "$directory" && -O "$directory" && ! -L "$directory" ]] || return 1
+    mode=$(stat -Lc %a -- "$directory") || return 1
+    (( (8#$mode & forbidden) == 0 ))
+}
 
 setup_paths() {
     local entry_path
@@ -26,9 +34,12 @@ setup_paths() {
     drop_dir="$runtime/systemd/user/$stock_unit.d"
     drop_in="$drop_dir/90-wdeck-once.conf"
     ticket="$state/once"
+    results="$state/once-results"
     umask 077
     mkdir -p -- "$state" || return 1
-    [[ -d "$state" && -O "$state" && ! -L "$state" ]] || return 1
+    private_directory "$state" || return 1
+    mkdir -p -- "$results" || return 1
+    private_directory "$results"
 }
 
 valid_entry_path() {
@@ -45,22 +56,58 @@ verify_vendor() {
         "$stock_session_hash" "$stock_session" | sha256sum --check --status
 }
 
+attempt_id() {
+    local +x digest
+    digest=$(printf '%s' "$1" | sha256sum) || return 1
+    printf '%s\n' "${digest%% *}"
+}
+
+new_token() { tr -d '-' </proc/sys/kernel/random/uuid; }
+
 write_drop_in() {
-    local entry=$1 token=$2 escaped
+    local entry=$1 version=${3:-2}
+    local +x token=$2 identifier
+    [[ "$token" =~ ^[a-f0-9]{32}$ ]] || return 1
+    if [[ "$version" == 1 ]]; then identifier=$token; else identifier=$(attempt_id "$token") || return 1; fi
+    write_drop_in_for_id "$entry" "$identifier"
+}
+
+write_drop_in_for_id() {
+    local entry=$1 escaped
+    local +x identifier=$2
     valid_entry_path "$entry" || return 1
-    [[ "$token" =~ ^[a-f0-9]{32}$ && "$entry" != *[$'\r\n']* ]] || return 1
+    [[ ( "$identifier" =~ ^[a-f0-9]{64}$ || "$identifier" =~ ^[a-f0-9]{32}$ ) &&
+        "$entry" != *[$'\r\n']* ]] || return 1
     escaped=${entry//\\/\\\\}
     escaped=${escaped//\"/\\\"}
     escaped=${escaped//%/%%}
-    printf '# wDeck one-shot %s\n[Service]\nExecStart=\nExecStart=:/usr/bin/bash "%s" %s\n' "$token" "$escaped" "$token"
+    printf '# wDeck one-shot %s\n[Service]\nExecStart=\nExecStart=:/usr/bin/bash "%s" %s\n' "$identifier" "$escaped" "$identifier"
+}
+
+safe_drop_path() {
+    local directory
+    [[ "$drop_dir" == "$(realpath -m -- "$drop_dir")" ]] || return 1
+    for directory in "$runtime/systemd" "$runtime/systemd/user" "$drop_dir"; do
+        if [[ -e "$directory" || -L "$directory" ]]; then
+            private_directory "$directory" 0022 || return 1
+        fi
+    done
 }
 
 read_ticket() {
     [[ -f "$ticket" && -O "$ticket" && ! -L "$ticket" ]] || return 1
+    [[ $(stat -Lc %s -- "$ticket") -le 4096 ]] || return 1
     local -a lines
-    mapfile -t lines <"$ticket"
-    [[ ${#lines[@]} == 3 || ( ${#lines[@]} == 4 && ${lines[3]} == trial ) ]] || return 1
-    ticket_mode=${lines[3]:-once}
+    mapfile -n 6 -t lines <"$ticket"
+    ticket_version=1
+    case ${#lines[@]} in
+        3) ticket_mode=once ;;
+        4) [[ ${lines[3]} == trial ]] || return 1; ticket_mode=trial ;;
+        5) [[ ${lines[4]} == 2 && ( ${lines[3]} == once || ${lines[3]} == trial ) ]] || return 1
+           ticket_version=2; ticket_mode=${lines[3]} ;;
+        *) return 1 ;;
+    esac
+    export -n ticket_token
     ticket_token=${lines[0]}
     ticket_entry=${lines[1]}
     ticket_oled=${lines[2]}
@@ -70,8 +117,57 @@ read_ticket() {
 }
 
 owns_drop_in() {
+    local +x identifier
+    if [[ ${3:-2} == 1 ]]; then identifier=$2; else identifier=$(attempt_id "$2") || return 1; fi
+    owns_drop_in_for_id "$1" "$identifier"
+}
+
+owns_drop_in_for_id() {
     [[ -f "$drop_in" && -O "$drop_in" && ! -L "$drop_in" ]] || return 1
-    cmp -s -- "$drop_in" <(write_drop_in "$1" "$2")
+    safe_drop_path || return 1
+    cmp -s -- "$drop_in" <(write_drop_in_for_id "$1" "$2")
+}
+
+set_result() {
+    local id=$1 phase=$2 temporary
+    [[ "$id" =~ ^[a-f0-9]{64}$ ]] || return 1
+    temporary=$(mktemp -- "$results/.status.XXXXXXXX") || return 1
+    if ! printf '%s\n' "$phase" "${@:3}" >"$temporary" ||
+       ! mv -fT -- "$temporary" "$results/$id"; then
+        rm -f -- "$temporary"
+        return 1
+    fi
+}
+
+read_result() {
+    local id=$1 path="$results/$1"
+    [[ "$id" =~ ^[a-f0-9]{64}$ && -f "$path" && -O "$path" && ! -L "$path" ]] || return 1
+    [[ $(stat -Lc %s -- "$path") -le 4096 ]] || return 1
+    local -a lines
+    mapfile -n 4 -t lines <"$path" || return 1
+    result_session= result_dir=
+    case "${#lines[@]}:${lines[0]:-}" in
+        1:claimed|1:failed|1:cancelled|1:ended) ;;
+        3:starting)
+            [[ ${lines[1]} =~ ^[A-Za-z0-9_-]+$ && ${lines[2]} == "$state"/session.* ]] || return 1
+            [[ ${lines[2]#"$state/session."} =~ ^[A-Za-z0-9]{8}$ ]] || return 1
+            result_session=${lines[1]}
+            result_dir=${lines[2]}
+            ;;
+        *) return 1 ;;
+    esac
+    result_phase=${lines[0]}
+}
+
+live_process_start() {
+    local pid=$1 row rest
+    [[ "$pid" =~ ^[1-9][0-9]*$ && "$pid" != 1 && -O "/proc/$pid" ]] || return 1
+    IFS= read -r row <"/proc/$pid/stat" || return 1
+    rest=${row##*) }
+    local -a fields
+    read -ra fields <<<"$rest"
+    [[ "${fields[0]:-}" != Z && "${fields[19]:-}" =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "${fields[19]}"
 }
 
 reload_units() { timeout 12s systemctl --user daemon-reload; }
@@ -95,7 +191,9 @@ find_oled() {
 }
 
 arm_once() {
-    local entry="$release/platform/armada/entry" token oled drop_temp ticket_temp mode=${1:-once}
+    local entry="$release/platform/armada/entry" oled drop_temp ticket_temp id mode=$1
+    local +x token=$2
+    [[ ( "$mode" == once || "$mode" == trial ) && "$token" =~ ^[a-f0-9]{32}$ ]] || return 2
     valid_entry_path "$entry" || { log 'install this release before arming it'; return 1; }
     [[ -r "$entry" && -r "$armada_dir/supervise" && -x "$release/bin/wdeck-session" &&
        -x "$release/bin/wdeck-performance-recover" ]] || { log 'release files are missing'; return 1; }
@@ -104,33 +202,90 @@ arm_once() {
         log 'a ticket or override already exists; cancel the pending wDeck entry first'
         return 1
     fi
-    [[ "$drop_dir" == "$(realpath -m -- "$drop_dir")" ]] || return 1
+    safe_drop_path || return 1
     mkdir -p -- "$drop_dir" || return 1
-    [[ -d "$drop_dir" && -O "$drop_dir" && ! -L "$drop_dir" ]] || return 1
-    token=$(tr -d '-' </proc/sys/kernel/random/uuid) || return 1
+    safe_drop_path || return 1
+    id=$(attempt_id "$token") || return 1
+    find "$results" -regextype posix-extended -mindepth 1 -maxdepth 1 -type f -mmin +15 \
+        -regex '.*/([a-f0-9]{64}|\.status\.[A-Za-z0-9]{8})' -delete || true
     oled=$(find_oled || true)
-    ticket_temp=$(mktemp -- "$state/.ticket.XXXXXXXX") || return 1
-    if ! drop_temp=$(mktemp -- "$drop_dir/.wdeck.XXXXXXXX"); then
-        rm -f -- "$ticket_temp"
-        return 1
-    fi
-    if ! { printf '%s\n%s\n%s\n' "$token" "$entry" "$oled" && { [[ "$mode" == once ]] || printf 'trial\n'; }; } >"$ticket_temp" ||
-       ! write_drop_in "$entry" "$token" >"$drop_temp" ||
+    ticket_temp="$state/.ticket.$id"
+    drop_temp="$drop_dir/.wdeck.$id"
+    if ! (set -o noclobber; printf '%s\n%s\n%s\n%s\n2\n' "$token" "$entry" "$oled" "$mode" >"$ticket_temp") ||
+       ! (set -o noclobber; write_drop_in "$entry" "$token" >"$drop_temp") ||
        ! ln -- "$ticket_temp" "$ticket" || ! ln -- "$drop_temp" "$drop_in"; then
-        if [[ "$ticket_temp" -ef "$ticket" ]]; then rm -f -- "$ticket"; fi
-        rm -f -- "$ticket_temp" "$drop_temp"
         log 'could not publish the one-shot ticket and override'
         return 1
     fi
     rm -f -- "$ticket_temp" "$drop_temp"
     if ! reload_units; then
-        if owns_drop_in "$entry" "$token"; then rm -f -- "$drop_in"; fi
-        if read_ticket && [[ "$ticket_token" == "$token" ]]; then rm -f -- "$ticket"; fi
-        reload_units || true
         log 'could not load the one-shot override'
         return 1
     fi
     log 'armed for the next local Steam session start'
+}
+
+remove_owned_request() {
+    local entry=$1 version=$3 remove_ticket=0 remove_drop=0 id result=0
+    local +x token=$2
+    if read_ticket && [[ "$ticket_entry" == "$entry" && "$ticket_token" == "$token" &&
+                         "$ticket_version" == "$version" ]]; then
+        remove_ticket=1
+    fi
+    if owns_drop_in "$entry" "$token" "$version"; then remove_drop=1; fi
+    if (( remove_ticket )); then rm -- "$ticket" || result=1; fi
+    if (( remove_drop )); then rm -- "$drop_in" || result=1; fi
+    if (( remove_drop || remove_ticket )); then
+        if [[ "$version" == 2 ]]; then
+            id=$(attempt_id "$token") || result=1
+            if [[ -n "$id" ]] && ! read_result "$id"; then set_result "$id" cancelled || result=1; fi
+        fi
+        reload_units || result=1
+    fi
+    return "$result"
+}
+
+clean_unfinished_request() {
+    local status=$1 id
+    trap - EXIT
+    trap '' INT TERM HUP
+    if [[ -n "${arm_step_pid:-}" && -n "${arm_step_start:-}" &&
+          $(live_process_start "$arm_step_pid" 2>/dev/null) == "$arm_step_start" ]]; then
+        kill -TERM "$arm_step_pid" 2>/dev/null || true
+    fi
+    if [[ -n "${arm_owned_token:-}" ]]; then
+        if flock -w 10 -x "$arm_lock"; then
+            id=$(attempt_id "$arm_owned_token") || exit "$status"
+            rm -f -- "$state/.ticket.$id"
+            if safe_drop_path; then
+                rm -f -- "$drop_dir/.wdeck.$id"
+            fi
+            remove_owned_request "$arm_owned_entry" "$arm_owned_token" 2 ||
+                log '本次预约仍需清理，请检查 arm cancel'
+        else
+            log '无法锁定本次预约以完成清理'
+        fi
+    fi
+    exit "$status"
+}
+
+begin_request() {
+    export -n arm_owned_token
+    arm_owned_token=$(new_token) || return 1
+    [[ "$arm_owned_token" =~ ^[a-f0-9]{32}$ ]] || return 1
+    arm_owned_entry="$release/platform/armada/entry"
+    trap 'clean_unfinished_request "$?"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+}
+
+open_arm_lock() {
+    unset arm_lock
+    [[ ! -L "$state/arm.lock" && ( ! -e "$state/arm.lock" ||
+        ( -f "$state/arm.lock" && -O "$state/arm.lock" ) ) ]] || return 1
+    exec {arm_lock}>>"$state/arm.lock" || return 1
+    flock -w "${1:-15}" -x "$arm_lock"
 }
 
 arm_cancel() {
@@ -140,21 +295,25 @@ arm_cancel() {
     fi
     read_ticket || { log 'no matching wDeck ticket for the existing override'; return 1; }
     if [[ -e "$drop_in" || -L "$drop_in" ]]; then
-        owns_drop_in "$ticket_entry" "$ticket_token" || { log 'existing override is not owned by this ticket'; return 1; }
-        rm -- "$drop_in" || return 1
+        owns_drop_in "$ticket_entry" "$ticket_token" "$ticket_version" ||
+            { log 'existing override is not owned by this ticket'; return 1; }
     fi
-    rm -- "$ticket" || return 1
-    reload_units || return 1
+    remove_owned_request "$ticket_entry" "$ticket_token" "$ticket_version" || return 1
     log 'cancelled the pending wDeck entry'
 }
 
 arm_main() {
     [[ $# == 1 && ( "$1" == once || "$1" == trial || "$1" == cancel ) ]] || { log 'usage: arm once | trial | cancel'; return 2; }
     setup_paths || { log 'cannot identify a private runtime directory'; return 1; }
-    [[ ! -L "$state/arm.lock" ]] || return 1
-    exec {arm_lock}>>"$state/arm.lock"
-    flock -w 15 -x "$arm_lock"
-    if [[ "$1" == cancel ]]; then arm_cancel; else arm_once "$1"; fi
+    open_arm_lock || return 1
+    if [[ "$1" == cancel ]]; then
+        arm_cancel
+    else
+        begin_request || return 1
+        arm_once "$1" "$arm_owned_token" || return 1
+        arm_owned_token=
+        trap - EXIT INT TERM HUP
+    fi
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then arm_main "$@"; fi

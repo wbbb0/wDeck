@@ -65,6 +65,14 @@ impl Record {
     pub fn roots(&self, paths: &Paths) -> wdeck_saves::SaveRoots {
         wdeck_saves::SaveRoots {
             game: self.install.root.clone(),
+            entry_dir: self
+                .install
+                .entry
+                .strip_prefix(&self.install.root)
+                .ok()
+                .and_then(|p| p.parent())
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_owned()),
             prefix: (self.install.runner == Runner::Proton)
                 .then(|| paths.prefixes.join(self.id()).join("pfx")),
         }
@@ -212,6 +220,16 @@ pub fn theme(db: &Connection) -> Result<Theme> {
         ..Theme::default()
     }))
 }
+/// Trials have a different registration database. They cannot see which
+/// folders the regular library has claimed, so they must never relocate them.
+pub fn move_roots(home: &Path, trial: bool) -> Vec<PathBuf> {
+    if trial {
+        vec![home.join(".local/share/wdeck-diagnostics/Games")]
+    } else {
+        vec![home.join("Downloads"), home.join("Games")]
+    }
+}
+
 pub fn library_root(db: &Connection, paths: &Paths) -> Result<PathBuf> {
     let v: Option<PathBuf> = preference(db, "games")?;
     if let Some(path) = v {
@@ -259,7 +277,11 @@ pub fn register(tx: &Transaction<'_>, install: &Installation) -> Result<()> {
     let id = install.id.to_string();
     let record = if let Some(mut r) = get(tx, &id)? {
         ensure!(
-            r.install.runner == install.runner,
+            r.install.runner == install.runner
+                && (r.steam.is_some()
+                    || (r.install.root == install.root
+                        && r.install.origin == install.origin
+                        && r.install.entry == install.entry)),
             "cannot reassign a runner during metadata update"
         );
         let mut next = install.clone();
@@ -278,7 +300,9 @@ pub fn register(tx: &Transaction<'_>, install: &Installation) -> Result<()> {
         for other in list(tx)? {
             let old = &other.install.root;
             ensure!(
-                !install.root.starts_with(old) && !old.starts_with(&install.root),
+                !install.root.starts_with(old)
+                    && !old.starts_with(&install.root)
+                    && (install.origin.is_none() || install.origin != other.install.origin),
                 "game tree already registered"
             );
         }
@@ -317,6 +341,7 @@ pub fn reconcile(db: &Connection, catalog: &SteamCatalog) -> Result<bool> {
         let mut r = get(&tx, &id.to_string())?.unwrap_or_else(|| Record {
             install: Installation {
                 id,
+                origin: None,
                 name: game.title.clone(),
                 developer: String::new(),
                 root: first.path.clone(),
@@ -370,8 +395,22 @@ pub fn reconcile(db: &Connection, catalog: &SteamCatalog) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trial_and_regular_move_sources_do_not_overlap() {
+        let home = Path::new("/var/home/player");
+        let trial = move_roots(home, true);
+        let regular = move_roots(home, false);
+        assert_eq!(trial, [home.join(".local/share/wdeck-diagnostics/Games")]);
+        assert_eq!(regular, [home.join("Downloads"), home.join("Games")]);
+        for path in &regular {
+            assert!(!trial
+                .iter()
+                .any(|t| path.starts_with(t) || t.starts_with(path)));
+        }
+    }
     fn record() -> Installation {
         Installation {
+            origin: None,
             id: Uuid::new_v4(),
             name: "日本語".into(),
             developer: "テスト".into(),

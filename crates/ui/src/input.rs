@@ -66,7 +66,7 @@ impl Context {
             return self.submit(choice.revision, choice.field, value, choice.remote);
         }
         let value = match field.control {
-            Control::Read | Control::Progress { .. } => return None,
+            Control::Read | Control::Path | Control::Progress { .. } => return None,
             Control::Text { secret, limit } => {
                 self.editor(
                     &field.label,

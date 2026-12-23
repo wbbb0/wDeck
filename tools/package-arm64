@@ -29,7 +29,7 @@ make -C "$tmp/unrar" -j "${CARGO_BUILD_JOBS:-4}" lib CXX="${cross}g++" >"$tmp/bu
 "${cross}strip" -s "$tmp/unrar/libunrar.so"
 stage="$tmp/pack"
 mkdir -p "$stage"/{platform/armada,bin,licenses}
-for b in session home switcher shell import files metadata-worker workflow-metadata performance-recover rar-worker; do
+for b in session home switcher shell import files metadata-worker workflow-metadata performance-recover rar-worker game-host; do
     install -m 755 "$target/$triple/device/wdeck-$b" "$stage/bin/"
 done
 install -m 644 "$tmp/unrar/license.txt" "$stage/licenses/UnRAR.txt"
@@ -37,7 +37,7 @@ install -m 755 "$tmp/unrar/libunrar.so" "$stage/bin/"
 for binary in "$stage/bin/"*; do
     LC_ALL=C readelf -h "$binary" | grep -Eq 'Machine: +AArch64$'
 done
-install -m 755 platform/armada/{arm,entry,supervise} "$stage/platform/armada/"
+install -m 755 platform/armada/{arm,entry,enter,supervise} "$stage/platform/armada/"
 install -m 644 platform/armada/{notifications.py,controller.py,controller.sh,devices.json} "$stage/platform/armada/"
 if [[ -e platform/armada/buttons.py ]]; then
     install -m 644 platform/armada/buttons.py "$stage/platform/armada/"

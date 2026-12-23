@@ -9,6 +9,37 @@ use wdeck_device::{Device, DeviceSnapshot};
 use wdeck_launcher::{RuntimeFingerprint, SteamCatalog};
 use wdeck_protocol::*;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SystemAction {
+    Desktop,
+    Shutdown,
+    Restart,
+}
+impl SystemAction {
+    pub fn parse(key: &str) -> Option<Self> {
+        match key {
+            "desktop" => Some(Self::Desktop),
+            "off" => Some(Self::Shutdown),
+            "restart" => Some(Self::Restart),
+            _ => None,
+        }
+    }
+    fn execute(self, device: &Device) -> bool {
+        let (program, arg) = match self {
+            Self::Desktop => ("/usr/bin/steamos-session-select", "desktop"),
+            Self::Shutdown => ("/usr/bin/systemctl", "poweroff"),
+            Self::Restart => ("/usr/bin/systemctl", "reboot"),
+        };
+        device.active()
+            && std::process::Command::new("/usr/bin/timeout")
+                .args(["--kill-after=2", "12", program, arg])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+    }
+}
+
 pub enum Work {
     Directory {
         role: Role,
@@ -42,10 +73,7 @@ pub enum Work {
     Scan,
     Apps,
     Status,
-    System {
-        program: &'static str,
-        arg: &'static str,
-    },
+    System(SystemAction),
     SleepBottom,
     WakeBottom {
         request: u64,
@@ -69,11 +97,11 @@ pub enum Update {
     },
     System {
         ok: bool,
-        desktop: bool,
     },
     Page {
         role: Role,
         ticket: u64,
+        bottom_adjusted: bool,
         result: Result<Page, String>,
     },
     Error(String),
@@ -98,6 +126,8 @@ impl Workers {
         let (files, dirs) = bounded(16);
         for _ in 0..3 {
             let (dirs, tx) = (dirs.clone(), tx.clone());
+            let diagnostic = crate::enabled("WDECK_TRIAL")
+                .then(|| paths.home.join(".local/share/wdeck-diagnostics/Games"));
             thread::spawn(move || {
                 while let Ok(Work::Directory {
                     role,
@@ -107,7 +137,7 @@ impl Workers {
                     epoch,
                 }) = dirs.recv()
                 {
-                    let page = if path == std::path::Path::new(":nas") {
+                    let mut page = if path == std::path::Path::new(":nas") {
                         let locations = wdeck_browse::list(serial, std::path::Path::new(""), false);
                         let actual = locations
                             .entries
@@ -122,6 +152,21 @@ impl Workers {
                     } else {
                         wdeck_browse::list(serial, &path, hidden)
                     };
+                    if path.as_os_str().is_empty() {
+                        if let Some(test_dir) = &diagnostic {
+                            page.entries.insert(
+                                0,
+                                Item {
+                                    name: "测试游戏目录".into(),
+                                    path: test_dir.clone(),
+                                    directory: true,
+                                    detail: "仅诊断会话".into(),
+                                    icon: "folder".into(),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
                     if tx.send(Update::Listed { role, page, epoch }).is_err() {
                         break;
                     }
@@ -135,6 +180,9 @@ impl Workers {
             let device = open_device(seat_buttons);
             for button in buttons {
                 let result = match button {
+                    Work::System(action) => Update::System {
+                        ok: action.execute(&device),
+                    },
                     Work::VolumeStep(up) => match device.adjust_output(up) {
                         Ok(level) => Update::Volume(level),
                         Err(e) => Update::Error(e.to_string()),
@@ -157,18 +205,6 @@ impl Workers {
             let mut shell = open_device(device_seat);
             while let Ok(action) = actions.recv() {
                 let result = match action {
-                    Work::System { program, arg } => {
-                        let ok = std::process::Command::new("/usr/bin/timeout")
-                            .args(["12", program, arg])
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .status()
-                            .is_ok_and(|s| s.success());
-                        Update::System {
-                            ok,
-                            desktop: arg == "desktop",
-                        }
-                    }
                     Work::Status => Update::Status(device.snapshot()),
                     Work::Devices {
                         role,
@@ -177,6 +213,7 @@ impl Workers {
                     } => Update::Page {
                         role,
                         ticket,
+                        bottom_adjusted: false,
                         result: Ok(if role == Role::Shell {
                             shell.load(&section)
                         } else {
@@ -195,12 +232,14 @@ impl Workers {
                         } else {
                             &mut home
                         };
+                        let result = panel
+                            .apply(revision, &key, &value)
+                            .map_err(|e| e.to_string());
                         Update::Page {
                             role,
                             ticket,
-                            result: panel
-                                .apply(revision, &key, &value)
-                                .map_err(|e| e.to_string()),
+                            bottom_adjusted: key == "device.display.bottom" && result.is_ok(),
+                            result,
                         }
                     }
                     Work::Volume(v) => match device.set_output_volume(v) {
@@ -324,7 +363,7 @@ impl Workers {
     }
     pub fn queue(&self, w: Work) -> bool {
         let tx = match &w {
-            Work::VolumeStep(_) | Work::Sleep { .. } => &self.chassis,
+            Work::VolumeStep(_) | Work::Sleep { .. } | Work::System(_) => &self.chassis,
             Work::Directory { .. } => &self.files,
             Work::SleepBottom | Work::WakeBottom { .. } | Work::Shutdown => &self.bottom,
             Work::Scan | Work::Apps => &self.library,

@@ -3,10 +3,7 @@ import {Pill} from "chrome.slint";
 
 component Tile inherits Rectangle {
     in property <Cover> data;
-    in property <bool> selected;
     border-radius:11*Palette.u;
-    if selected : Rectangle {x:-4*Palette.u; y:self.x; width:parent.width - 2*self.x; height:parent.height - 2*self.y;
-        border-radius:14*Palette.u; border-width:2.4*Palette.u; border-color:Palette.accent; }
     Rectangle {border-radius:parent.border-radius;clip:true;background:Palette.paper;
         if root.data.pix.width > 0 : Image {x:0px;y:0px;width:parent.width;height:parent.height;source:root.data.pix;image-fit:cover;}
         if root.data.pix.width == 0 : Rectangle {
@@ -23,6 +20,11 @@ component Tile inherits Rectangle {
                 font-size:13*Palette.u;horizontal-alignment:center;}
         }
     }
+}
+component Selection inherits Rectangle {
+    in property <bool> dragging;
+    border-radius:14*Palette.u; border-width:2.4*Palette.u; border-color:Palette.accent;
+    animate x, y {duration: root.dragging ? 0ms : Palette.smooth; easing:cubic-bezier(0.2,0.77,0.14,1);}
 }
 export component Library inherits Rectangle {
     in property <[Cover]> recent;
@@ -69,8 +71,12 @@ export component Library inherits Rectangle {
         stage:=Rectangle { x:0px;y:0px;
             width:parent.width; height:parent.height - root.th - 99*Palette.u;
             background:#191919;clip:true;
-            for layer[i] in [root.hero,root.previous] : Image {
-                x:0px;y:0px;width:parent.width;height:parent.height;source:layer; image-fit:cover; opacity: (i==0)==root.blend ? 1 : 0;
+            Image {
+                width:parent.width;height:parent.height;source:root.hero;image-fit:cover;opacity:root.blend ? 1 : 0;
+                animate opacity {duration:Palette.smooth; easing:ease-out;}
+            }
+            Image {
+                width:parent.width;height:parent.height;source:root.previous;image-fit:cover;opacity:root.blend ? 0 : 1;
                 animate opacity {duration:Palette.smooth; easing:ease-out;}
             }
             Rectangle {background:@linear-gradient(90deg,#000d 0%,#0009 29%,#0003 61%,#0000 88%);}
@@ -94,7 +100,13 @@ export component Library inherits Rectangle {
         for item in root.recent : Tile {
             x:root.side + item.index*root.pitch - root.x-offset;
             y:stage.height + 71*Palette.u; width:root.tw;height:root.th;
-            data:item;selected:item.index==root.last && root.top;
+            data:item;
+        }
+        if root.top : Selection {
+            dragging:root.dragging;
+            x:root.side + (root.last - root.shift)*root.pitch - 4*Palette.u;
+            y:stage.height + 67*Palette.u;
+            width:root.tw + 8*Palette.u; height:root.th + 8*Palette.u;
         }
     }
     all:=Rectangle {
@@ -104,7 +116,13 @@ export component Library inherits Rectangle {
                 x:root.side + mod(item.index,max(1,root.columns))*root.pitch;
                 y:5*Palette.u + floor(item.index/max(1,root.columns))*root.line - root.grid-offset;
                 width:root.tw; height:root.th;
-                data:item;selected:item.index==root.current && !root.top;
+                data:item;
+            }
+            if !root.top && root.count>0 : Selection {
+                dragging:root.dragging;
+                x:root.side + mod(root.current,max(1,root.columns))*root.pitch - 4*Palette.u;
+                y:1*Palette.u + (floor(root.current/max(1,root.columns)) - root.scroll)*root.line;
+                width:root.tw + 8*Palette.u; height:root.th + 8*Palette.u;
             }
         }
         Label {x:root.side; y:0px;width:parent.width*0.42; height:68*Palette.u; font-weight:750;font-size:19*Palette.u;

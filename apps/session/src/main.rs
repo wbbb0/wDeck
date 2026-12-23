@@ -144,21 +144,98 @@ impl Services {
 #[derive(Default)]
 struct Monitoring {
     heartbeat: Option<PathBuf>,
-    ready: bool,
+    home_focused: bool,
     sequence: u64,
     next: Option<Instant>,
     status: Option<Instant>,
-    recently_failed: VecDeque<Instant>,
+    input_failures: VecDeque<Instant>,
+    home_failures: VecDeque<Instant>,
+    launch_gate: library::LaunchGate,
     last_scan: Option<Instant>,
     pending_shortcut: Option<(u64, platform::Shortcut, Instant)>,
     errors: HashSet<&'static str>,
     low: bool,
+    controller_nodes: HashMap<String, u64>,
+    controller_missing: Option<Instant>,
+    controller_notified: bool,
+    power_failed: bool,
+}
+impl Monitoring {
+    fn interactive(&self, managed: bool) -> bool {
+        !managed || self.sequence != 0
+    }
+
+    fn accepts(&self, managed: bool, cmd: &Command) -> bool {
+        self.interactive(managed) || matches!(cmd, Command::Pong(_) | Command::Online { .. })
+    }
+
+    fn controls_ready(&self) -> bool {
+        !self.power_failed
+            && ["inputplumber:xb360", "inputplumber:keyboard"]
+                .iter()
+                .all(|key| self.controller_nodes.contains_key(*key))
+    }
+
+    fn can_publish(&self, managed: bool) -> bool {
+        // Startup requires confirmed focus AND both exclusive device grabs.
+        // Later disconnections use the reconnection grace period while keeping
+        // the watchdog alive, so a running game does not lose the whole seat.
+        self.home_focused && (self.sequence > 0 || !managed || self.controls_ready())
+    }
+}
+#[cfg(test)]
+mod monitoring_tests {
+    use super::*;
+    #[test]
+    fn no_launch_or_import_while_the_first_heartbeat_is_pending() {
+        let mut m = Monitoring {
+            home_focused: true,
+            ..Default::default()
+        };
+        m.controller_nodes.insert("inputplumber:xb360".into(), 1);
+        let play = Command::Game {
+            id: "test".into(),
+            action: GameAction::Play,
+        };
+        let add = Command::Open(Route::Add);
+        assert!(!m.can_publish(true));
+        assert!(m.accepts(true, &Command::Pong(1)));
+        assert!(m.accepts(true, &Command::Online { window: 1 }));
+        assert!(!m.accepts(true, &play) && !m.accepts(true, &add));
+        assert!(m.accepts(false, &play));
+        m.controller_nodes.insert("inputplumber:keyboard".into(), 2);
+        assert!(m.can_publish(true) && !m.accepts(true, &play));
+        m.sequence = 1;
+        assert!(m.accepts(true, &play) && m.accepts(true, &add));
+    }
+
+    #[test]
+    fn readiness_waits_for_both_grabs_and_keeps_heartbeats_during_rebinding() {
+        let mut m = Monitoring::default();
+        assert!(!m.can_publish(false));
+        m.home_focused = true;
+        assert!(m.can_publish(false));
+        assert!(!m.can_publish(true));
+        m.controller_nodes.insert("inputplumber:keyboard".into(), 1);
+        assert!(!m.can_publish(true));
+        m.controller_nodes.insert("inputplumber:xb360".into(), 2);
+        assert!(m.can_publish(true));
+        m.power_failed = true;
+        assert!(!m.can_publish(true));
+        m.power_failed = false;
+        m.sequence = 1;
+        m.controller_nodes.remove("inputplumber:xb360");
+        assert!(m.can_publish(true) && !m.controls_ready());
+        m.controller_nodes.insert("inputplumber:xb360".into(), 3);
+        assert!(m.controls_ready());
+    }
 }
 #[derive(Default)]
 struct Controls {
     power_menu: bool,
+    leaving: Option<Role>,
     suspended_at: Option<Instant>,
-    close_after_focus: Option<(u64, platform::Command)>,
+    close_after_focus: Option<(u64, library::CloseRequest)>,
     snapshot: wdeck_device::DeviceSnapshot,
     capabilities: perf::Capabilities,
     nested: perf::NestedCapabilities,
@@ -169,6 +246,7 @@ struct Controls {
     control_serial: u64,
     restore_pending: bool,
     bottom_lit: bool,
+    bottom_timeout: u32,
     bottom_requested: bool,
     bottom_disabled: bool,
 }
@@ -196,6 +274,7 @@ struct Core {
     pins: HashSet<String>,
     launching: Option<String>,
     pending_launch: HashMap<String, Instant>,
+    dispatched: HashSet<String>,
     pending_backups: HashSet<String>,
     played: HashSet<String>,
     steam_roots: Vec<PathBuf>,
@@ -238,14 +317,29 @@ impl Core {
             None
         };
         let services = Services::open(&paths, tx, &db, managed)?;
+        let bottom_timeout = db::preference::<u32>(&db, "bottom_timeout")?
+            .filter(|v| *v == 0 || (5..=3600).contains(v))
+            .unwrap_or(60);
+        services
+            .input
+            .send(Input::SetBottomTimeout(bottom_timeout))?;
         let _ = services.input.send(Input::SetQuiet(theme.quiet));
         let _ = services.input.send(Input::SetDoubleClick(
             db::preference(&db, "double_home")?.unwrap_or(true),
         ));
         let games = db::list(&db)?;
         let pins = db::preference(&db, "pins")?.unwrap_or_default();
-        let workflow =
-            wdeck_workflow::Workflow::open(&db, db::library_root(&db, &paths)?, paths.art.clone())?;
+        let steam_roots: Vec<PathBuf> = db::preference(&db, "steam_roots")?.unwrap_or_default();
+        let mut workflow = wdeck_workflow::Workflow::open_protected(
+            &db,
+            db::library_root(&db, &paths)?,
+            paths.art.clone(),
+            library::protected_roots(&paths, &games, &steam_roots),
+        )?;
+        let movable = db::move_roots(&paths.home, enabled("WDECK_TRIAL"));
+        if workflow.set_move_roots(movable).is_err() {
+            eprintln!("wDeck: local folder moves unavailable");
+        }
         let archives = wdeck_archive_ui::Archives::open(paths.saves.clone())?;
         let run = run::Runtime::spawn(paths.clone());
         let workers = workers::Workers::new(&paths, seat);
@@ -273,6 +367,7 @@ impl Core {
             pages: Default::default(),
             control: Controls {
                 bottom_lit: true,
+                bottom_timeout,
                 ..Default::default()
             },
             monitor: Monitoring {
@@ -286,7 +381,8 @@ impl Core {
             pins,
             launching: None,
             pending_launch: HashMap::new(),
-            steam_roots: vec![],
+            dispatched: HashSet::new(),
+            steam_roots,
             pending_backups: HashSet::new(),
             played: HashSet::new(),
             pending_files: None,
@@ -298,7 +394,6 @@ impl Core {
             bottom_events: 0,
             done: false,
         };
-        core.protect_roots()?;
         core.library();
         core.go("home")?;
         Ok(core)
@@ -314,9 +409,12 @@ impl Core {
         unsafe {
             libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
         }
-        eprintln!(
-            "timing session {what} {}",
-            ts.tv_sec * 1000000 + ts.tv_nsec / 1000
+        // Journald splits an inherited stderr stream when the writer PID
+        // changes. Emit each measurement in one write, including its newline.
+        let us = ts.tv_sec * 1_000_000 + ts.tv_nsec / 1000;
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            format!("timing session {what} {us}\n").as_bytes(),
         );
     }
     fn inform(&mut self, text: impl Into<String>) {
@@ -332,7 +430,9 @@ impl Core {
         }
     }
     fn checkpoint(&mut self) -> Result<()> {
-        if self.monitor.ready && self.monitor.next.is_none_or(|t| t <= Instant::now()) {
+        if self.monitor.can_publish(self.managed)
+            && self.monitor.next.is_none_or(|t| t <= Instant::now())
+        {
             self.monitor.sequence += 1;
             if let Some(path) = &self.monitor.heartbeat {
                 let tmp = path.with_extension("part");
@@ -343,6 +443,9 @@ impl Core {
                 fs::rename(tmp, path)?;
             }
             self.monitor.next = Some(Instant::now() + Duration::from_secs(6));
+            if self.monitor.sequence == 1 {
+                eprintln!("wDeck ready");
+            }
         }
         Ok(())
     }
@@ -357,6 +460,7 @@ impl Core {
     }
     fn tick(&mut self) -> Result<()> {
         self.checkpoint()?;
+        self.check_controls();
         for (role, epoch) in self.ui.slow() {
             self.lost(role, epoch)?;
         }
@@ -402,6 +506,31 @@ impl Core {
         self.status();
         Ok(())
     }
+    fn check_controls(&mut self) {
+        if !self.managed || !self.monitor.home_focused {
+            return;
+        }
+        if self.monitor.controls_ready() {
+            if std::mem::take(&mut self.monitor.controller_notified) {
+                self.inform("手柄已重新连接");
+            }
+            self.monitor.controller_missing = None;
+            return;
+        }
+        let elapsed = self
+            .monitor
+            .controller_missing
+            .get_or_insert_with(Instant::now)
+            .elapsed();
+        if elapsed >= Duration::from_secs(3) && !self.monitor.controller_notified {
+            self.monitor.controller_notified = true;
+            self.inform("设备控制异常，任务结束后将返回原会话");
+        }
+        if elapsed >= Duration::from_secs(15) && !self.busy() {
+            eprintln!("wDeck control lease unavailable, returning to stock");
+            self.done = true;
+        }
+    }
     fn serve(
         &mut self,
         signals: Receiver<Signal>,
@@ -411,9 +540,15 @@ impl Core {
         let jobs = self.workflow.events().clone();
         let saves = self.archives.events().clone();
         let system = self.notices.events().clone();
+        let never = crossbeam_channel::never();
         while !self.done && !STOP.load(Ordering::Acquire) {
+            let launched = self.monitor.launch_gate.timer.as_ref().unwrap_or(&never);
             crossbeam_channel::select! {
                 recv(ticker)->_=>self.tick()?,
+                recv(launched)->_=>{
+                    self.monitor.launch_gate.timer = None;
+                    self.find_launch()?;
+                },
                 recv(clients)->event=>match event?{
                     clients::Update::Lost(r,e)=>self.lost(r,e)?,
                     clients::Update::Request(r,e,msg)=>{
@@ -425,9 +560,25 @@ impl Core {
                     }
                 },
                 recv(signals)->ev=>match ev?{
-                    Signal::Chassis(button) => self.chassis(button)?,
+                    Signal::Chassis(button) => {
+                        if matches!(button,hardware::Button::Disconnected|hardware::Button::RecoveryFailed) {
+                            self.monitor.power_failed=true;
+                        }
+                        self.chassis(button)?;
+                    }
                     Signal::Ended(name)=>anyhow::bail!("required service stopped: {name}"),
-                    Signal::Controller(msg)=>self.input(msg)?,
+                    Signal::Controller(msg)=>{
+                        match &msg {
+                            wdeck_input::InputEvent::DeviceAdded(d) => {
+                                self.monitor.controller_nodes.insert(d.path.clone(),d.id);
+                            },
+                            wdeck_input::InputEvent::DeviceRemoved{device} => {
+                                self.monitor.controller_nodes.retain(|_,id| id!=device);
+                            },
+                            _ => {}
+                        }
+                        self.input(msg)?
+                    },
                     Signal::Power(msg)=>self.power(msg)?,
                     Signal::Display(msg)=>self.display(msg)?,
                 },
@@ -471,11 +622,18 @@ fn clock() -> String {
     }
 }
 fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--close-inner")) {
+        return run::deliver_inner_close();
+    }
     unsafe {
         libc::umask(0o077);
         libc::signal(libc::SIGTERM, terminate as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, terminate as *const () as libc::sighandler_t);
         libc::signal(libc::SIGHUP, terminate as *const () as libc::sighandler_t);
+    }
+    if std::env::args().nth(1).as_deref() == Some("--check-steam-idle") {
+        let root = wdeck_launcher::default_steam_root().context("未找到 Steam 库")?;
+        return Ok(wdeck_launcher::verify_steam_idle(&root)?);
     }
     let managed = enabled("WDECK_MANAGED");
     ensure!(

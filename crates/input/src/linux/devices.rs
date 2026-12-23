@@ -2,8 +2,12 @@ use crate::*;
 use evdev::{raw_stream::RawDevice, AbsoluteAxisCode, EventSummary, KeyCode, SynchronizationCode};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    fs,
+    io::{self, Read as _},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -12,11 +16,147 @@ pub(super) const VIRTUAL_NAME: &str = "wDeck Virtual Gamepad";
 const SCAN_INTERVAL: Duration = Duration::from_millis(750);
 const HAT_X: u16 = 0x10;
 const HAT_Y: u16 = 0x11;
+const MANAGED_TARGET: &str = "inputplumber:";
+const SYS_INPUT: &str = "/sys/class/input";
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct NodeId {
+    dev: u64,
+    inode: u64,
+    rdev: u64,
+}
+
+impl From<fs::Metadata> for NodeId {
+    fn from(meta: fs::Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            inode: meta.ino(),
+            rdev: meta.rdev(),
+        }
+    }
+}
+
+struct Target {
+    node: PathBuf,
+    sys_event: PathBuf,
+    identity: NodeId,
+}
+
+impl Target {
+    fn present(&self, node: &Path, sys: &Path) -> bool {
+        self.node == node
+            && fs::symlink_metadata(node).is_ok_and(|meta| {
+                meta.file_type().is_char_device() && NodeId::from(meta) == self.identity
+            })
+            && fs::canonicalize(sys.join(node.file_name().unwrap_or_default()))
+                .is_ok_and(|sys_event| sys_event == self.sys_event)
+    }
+}
+
+#[derive(Default)]
+struct Targets(BTreeMap<String, Target>);
+
+impl Targets {
+    fn load(selectors: &[DeviceSelector]) -> Self {
+        if std::env::var("WDECK_MANAGED").as_deref() != Ok("1")
+            || !selectors
+                .iter()
+                .any(|selector| managed_kind(selector).is_some())
+        {
+            return Self::default();
+        }
+        let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+            return Self::default();
+        };
+        let root = runtime.join("wdeck");
+        let uid = unsafe { libc::geteuid() };
+        if !root.is_absolute()
+            || !fs::symlink_metadata(&root)
+                .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0)
+        {
+            return Self::default();
+        }
+        let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(root.join("controller-targets"))
+        else {
+            return Self::default();
+        };
+        const MAX: u64 = 512;
+        if !file.metadata().is_ok_and(|meta| {
+            meta.is_file() && meta.uid() == uid && meta.mode() & 0o077 == 0 && meta.len() <= MAX
+        }) {
+            return Self::default();
+        }
+        let mut value = String::new();
+        if file.take(MAX + 1).read_to_string(&mut value).is_err() || value.len() as u64 > MAX {
+            return Self::default();
+        }
+        Self::parse(&value).unwrap_or_default()
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        let mut targets = BTreeMap::new();
+        for line in value.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let kind = fields.next()?;
+            let event = fields.next()?;
+            let sys_event = Path::new(fields.next()?);
+            let virtual_input = sys_event
+                .parent()?
+                .strip_prefix("/sys/devices/virtual/input")
+                .ok()?;
+            if !matches!(kind, "keyboard" | "xb360")
+                || !numbered(event, "event")
+                || !virtual_input
+                    .to_str()
+                    .is_some_and(|input| numbered(input, "input"))
+                || sys_event
+                    != Path::new("/sys/devices/virtual/input")
+                        .join(virtual_input)
+                        .join(event)
+            {
+                return None;
+            }
+            let identity = NodeId {
+                dev: fields.next()?.parse().ok()?,
+                inode: fields.next()?.parse().ok()?,
+                rdev: fields.next()?.parse().ok()?,
+            };
+            let node = Path::new("/dev/input").join(event);
+            if fields.next().is_some()
+                || targets.values().any(|t: &Target| t.node == node)
+                || targets
+                    .insert(
+                        kind.to_owned(),
+                        Target {
+                            node,
+                            sys_event: sys_event.to_owned(),
+                            identity,
+                        },
+                    )
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        (targets.len() == 2).then_some(Self(targets))
+    }
+
+    fn target(&self, selector: &DeviceSelector) -> Option<&Target> {
+        managed_kind(selector).and_then(|kind| self.0.get(kind))
+    }
+}
+
+fn managed_kind(selector: &DeviceSelector) -> Option<&str> {
+    selector.path.as_deref()?.strip_prefix(MANAGED_TARGET)
+}
 
 struct Device {
     raw: RawDevice,
     info: DeviceInfo,
-    identity: (u64, u64),
+    identity: NodeId,
     keys: BTreeMap<u16, Button>,
     axes: BTreeMap<u16, (Axis, AxisCalibration)>,
     hat: [Option<Button>; 2],
@@ -28,12 +168,11 @@ impl Device {
     fn open(
         path: &Path,
         raw: RawDevice,
+        identity: NodeId,
         selector: &DeviceSelector,
         selector_index: usize,
         id: u64,
     ) -> io::Result<Self> {
-        let metadata = fs::metadata(path)?;
-        let identity = (metadata.dev(), metadata.ino());
         set_nonblocking(&raw)?;
         let raw_keys = raw.supported_keys();
         let raw_abs = raw.supported_absolute_axes();
@@ -377,10 +516,14 @@ impl Devices {
             .map(|entry| entry.path())
             .filter(|path| is_event(path))
             .collect();
+        let sys = Path::new(SYS_INPUT);
+        let targets = Targets::load(&self.selectors);
+        let selectors = &self.selectors;
         self.failed.retain(|path| paths.contains(path));
         self.opened.retain(|path, device| {
             let same = paths.contains(path)
-                && fs::metadata(path).is_ok_and(|meta| (meta.dev(), meta.ino()) == device.identity);
+                && fs::metadata(path).is_ok_and(|meta| NodeId::from(meta) == device.identity)
+                && selector_path(path, &selectors[device.selector], &targets, sys);
             if !same {
                 out.push(Ok(PhysicalEvent::Disconnect {
                     device: device.info.id,
@@ -395,7 +538,7 @@ impl Devices {
             // Opening unrelated evdev nodes can wake I2C sensors and block
             // the output thread for hundreds of milliseconds. Use sysfs as
             // a negative filter only. Always verify the opened fd again.
-            if !candidate(&path, &self.selectors, Path::new("/sys/class/input")) {
+            if !candidate(&path, &self.selectors, &targets, sys) {
                 continue;
             }
             let raw = match RawDevice::open(&path) {
@@ -405,7 +548,7 @@ impl Devices {
                         selector
                             .path
                             .as_ref()
-                            .is_some_and(|p| path_matches(&path, p))
+                            .is_some_and(|_| selector_path(&path, selector, &targets, sys))
                     }) && self.failed.insert(path.clone())
                     {
                         out.push(Err(format!("open {}: {error}", path.display())));
@@ -416,16 +559,29 @@ impl Devices {
             if raw.name() == Some(VIRTUAL_NAME) {
                 continue;
             }
-            let Some((index, selector)) = self
-                .selectors
-                .iter()
-                .enumerate()
-                .find(|(_, selector)| matches(&raw, &path, selector))
+            let Ok(meta) = fs::metadata(format!("/proc/self/fd/{}", raw.as_raw_fd())) else {
+                continue;
+            };
+            if !meta.file_type().is_char_device() {
+                continue;
+            }
+            let identity = NodeId::from(meta);
+            if !fs::metadata(&path).is_ok_and(|meta| NodeId::from(meta) == identity) {
+                continue;
+            }
+            let Some((index, selector)) =
+                self.selectors.iter().enumerate().find(|(_, selector)| {
+                    matches(&raw, selector)
+                        && selector_path(&path, selector, &targets, sys)
+                        && targets
+                            .target(selector)
+                            .is_none_or(|target| target.identity == identity)
+                })
             else {
                 continue;
             };
             self.generation += 1;
-            match Device::open(&path, raw, selector, index, self.generation).and_then(
+            match Device::open(&path, raw, identity, selector, index, self.generation).and_then(
                 |mut device| {
                     let snapshot = device.snapshot()?;
                     Ok((device, snapshot))
@@ -445,17 +601,15 @@ impl Devices {
     }
 }
 
-fn candidate(path: &Path, selectors: &[DeviceSelector], sys: &Path) -> bool {
+fn candidate(path: &Path, selectors: &[DeviceSelector], targets: &Targets, sys: &Path) -> bool {
     let Some(event) = path.file_name() else {
         return false;
     };
     let device = sys.join(event).join("device");
     let name = fs::read_to_string(device.join("name")).ok();
     selectors.iter().any(|s| {
-        if let Some(expected) = &s.path {
-            if !path_matches(path, expected) {
-                return false;
-            }
+        if !selector_path(path, s, targets, sys) {
+            return false;
         }
         if s.name.is_empty() {
             return s.path.is_some();
@@ -465,31 +619,7 @@ fn candidate(path: &Path, selectors: &[DeviceSelector], sys: &Path) -> bool {
     })
 }
 
-#[cfg(test)]
-mod filter_tests {
-    use super::*;
-    #[test]
-    fn polling_does_not_open_unrelated_devices() {
-        let sys = std::env::temp_dir().join(format!("wdeck-devices-{}", std::process::id()));
-        fs::create_dir(&sys).unwrap();
-        let dev = sys.join("event9/device");
-        fs::create_dir_all(&dev).unwrap();
-        let selectors = [DeviceSelector {
-            name: "InputPlumber Keyboard".into(),
-            ..Default::default()
-        }];
-        let path = Path::new("/dev/input/event9");
-        assert!(!candidate(path, &selectors, &sys));
-        fs::write(dev.join("name"), "pmic_pwrkey\n").unwrap();
-        assert!(!candidate(path, &selectors, &sys));
-        fs::write(dev.join("name"), "InputPlumber Keyboard\n").unwrap();
-        assert!(candidate(path, &selectors, &sys));
-        assert!(!candidate(path, &[DeviceSelector::default()], &sys));
-        fs::remove_dir_all(sys).unwrap();
-    }
-}
-
-fn matches(device: &RawDevice, path: &Path, selector: &DeviceSelector) -> bool {
+fn matches(device: &RawDevice, selector: &DeviceSelector) -> bool {
     let id = device.input_id();
     // A wildcard is never a valid source. A stable path alone is explicit selection.
     (!selector.name.is_empty() || selector.path.is_some())
@@ -498,21 +628,28 @@ fn matches(device: &RawDevice, path: &Path, selector: &DeviceSelector) -> bool {
         && selector
             .product
             .is_none_or(|product| id.product() == product)
-        && selector
-            .path
-            .as_ref()
-            .is_none_or(|source| path_matches(path, source))
 }
 
-fn path_matches(path: &Path, source: &str) -> bool {
+fn selector_path(path: &Path, selector: &DeviceSelector, targets: &Targets, sys: &Path) -> bool {
+    if managed_kind(selector).is_some() {
+        return targets
+            .target(selector)
+            .is_some_and(|target| target.present(path, sys));
+    }
+    selector
+        .path
+        .as_deref()
+        .is_none_or(|source| path_matches(path, source, sys))
+}
+
+fn path_matches(path: &Path, source: &str, sys: &Path) -> bool {
     let source = Path::new(source);
     if fs::canonicalize(source).is_ok_and(|candidate| candidate == path) {
         return true;
     }
     source.starts_with("/sys/devices")
         && fs::canonicalize(
-            Path::new("/sys/class/input")
-                .join(path.file_name().unwrap_or_default())
+            sys.join(path.file_name().unwrap_or_default())
                 .join("device"),
         )
         .is_ok_and(|candidate| candidate.starts_with(source))
@@ -521,10 +658,13 @@ fn path_matches(path: &Path, source: &str) -> bool {
 fn is_event(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .and_then(|name| name.strip_prefix("event"))
-        .is_some_and(|suffix| {
-            !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
-        })
+        .is_some_and(|name| numbered(name, "event"))
+}
+
+fn numbered(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    })
 }
 
 fn set_nonblocking(device: &RawDevice) -> io::Result<()> {
@@ -579,5 +719,89 @@ pub(super) fn default_axis(axis: Axis) -> u16 {
         Axis::RightX => 3,
         Axis::RightY => 4,
         Axis::RightTrigger => 5,
+    }
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+    #[test]
+    fn polling_does_not_open_unrelated_devices() {
+        let sys = std::env::temp_dir().join(format!("wdeck-devices-{}", std::process::id()));
+        fs::create_dir(&sys).unwrap();
+        let dev = sys.join("event9/device");
+        fs::create_dir_all(&dev).unwrap();
+        let selectors = [DeviceSelector {
+            name: "InputPlumber Keyboard".into(),
+            ..Default::default()
+        }];
+        let path = Path::new("/dev/input/event9");
+        let targets = Targets::default();
+        assert!(!candidate(path, &selectors, &targets, &sys));
+        fs::write(dev.join("name"), "pmic_pwrkey\n").unwrap();
+        assert!(!candidate(path, &selectors, &targets, &sys));
+        fs::write(dev.join("name"), "InputPlumber Keyboard\n").unwrap();
+        assert!(candidate(path, &selectors, &targets, &sys));
+        assert!(!candidate(
+            path,
+            &[DeviceSelector::default()],
+            &targets,
+            &sys
+        ));
+        fs::remove_dir_all(sys).unwrap();
+    }
+
+    #[test]
+    fn inputplumber_target_manifest_binds_unique_virtual_nodes() {
+        let manifest = concat!(
+            "keyboard event9 /sys/devices/virtual/input/input11/event9 3 42 2\n",
+            "xb360 event12 /sys/devices/virtual/input/input51/event12 3 43 3\n",
+        );
+        let targets = Targets::parse(manifest).unwrap();
+        let selector = DeviceSelector {
+            name: "Microsoft X-Box 360 pad".into(),
+            path: Some("inputplumber:xb360".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            targets.target(&selector).unwrap().node,
+            Path::new("/dev/input/event12")
+        );
+        assert!(Targets::parse(&manifest.replace("input51/event12", "input51/event13")).is_none());
+        assert!(Targets::parse(&manifest.replace("event12", "event9")).is_none());
+        assert!(Targets::parse(&manifest.replace("/virtual/", "/platform/")).is_none());
+        assert!(Targets::parse(&manifest.replace("xb360 ", "keyboard ")).is_none());
+        assert!(!selector_path(
+            Path::new("/dev/input/event12"),
+            &selector,
+            &Targets::default(),
+            Path::new(SYS_INPUT),
+        ));
+    }
+
+    #[test]
+    fn replacement_sysfs_or_device_node_revokes_matching_target() {
+        use std::os::unix::fs::symlink;
+        let sys = std::env::temp_dir().join(format!("wdeck-targets-{}", std::process::id()));
+        fs::create_dir(&sys).unwrap();
+        let original = sys.join("original");
+        let replacement = sys.join("replacement");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir(&replacement).unwrap();
+        let node = PathBuf::from("/dev/null");
+        let mut target = Target {
+            sys_event: original.clone(),
+            identity: fs::symlink_metadata(&node).unwrap().into(),
+            node,
+        };
+        symlink(&original, sys.join("null")).unwrap();
+        assert!(target.present(&target.node, &sys));
+        target.identity.inode += 1;
+        assert!(!target.present(&target.node, &sys));
+        target.identity.inode -= 1;
+        fs::remove_file(sys.join("null")).unwrap();
+        symlink(&replacement, sys.join("null")).unwrap();
+        assert!(!target.present(&target.node, &sys));
+        fs::remove_dir_all(sys).unwrap();
     }
 }

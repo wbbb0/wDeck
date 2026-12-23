@@ -49,15 +49,27 @@ pub struct RuntimeFingerprint {
 }
 
 pub struct LaunchedGame {
+    nested_host: Option<PathBuf>,
     identity: RunIdentity,
     child: Child,
     prefix: Option<PathBuf>,
     _lock: Option<File>,
     #[cfg(target_os = "linux")]
-    _scope: Option<crate::cgroup::OwnedScope>,
+    scope: Option<crate::cgroup::OwnedScope>,
 }
 
 impl LaunchedGame {
+    pub fn is_nested(&self) -> bool {
+        self.nested_host.is_some()
+    }
+
+    pub fn nested_windows(&self) -> Result<crate::nested::NestedWindows> {
+        let host = self
+            .nested_host
+            .as_ref()
+            .ok_or(LauncherError::GraphicsUnavailable)?;
+        crate::nested::windows(&self.identity, host)
+    }
     pub fn identity(&self) -> &RunIdentity {
         &self.identity
     }
@@ -72,6 +84,68 @@ impl LaunchedGame {
 
     pub fn prefix(&self) -> Option<&Path> {
         self.prefix.as_deref()
+    }
+
+    /// Whether this launch currently has at least one revalidated, signalable
+    /// process in its own delegated scope. Check again when acting.
+    pub fn can_terminate(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.termination_targets()
+                .is_ok_and(|(_, targets)| !targets.is_empty())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    /// Request a graceful exit through pidfds for this launch's verified scope.
+    /// Successful delivery does not imply that the application has exited.
+    pub fn terminate_owned(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let (group, targets) = self.termination_targets()?;
+            for target in targets {
+                target.terminate(&group)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(LauncherError::CgroupUnavailable)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn termination_targets(&self) -> Result<(String, Vec<process::TerminationTarget>)> {
+        let scope = self
+            .scope
+            .as_ref()
+            .ok_or(LauncherError::CgroupUnavailable)?;
+        let (group, members) = scope.members(&self.identity)?;
+        let nested = self
+            .is_nested()
+            .then(|| self.nested_windows())
+            .transpose()?;
+        let targets = process::termination_targets(
+            &self.identity,
+            &group,
+            &members,
+            nested.as_ref().map(|n| n.owners.as_slice()),
+        )?;
+        if let Some(before) = nested {
+            let current = self.nested_windows()?;
+            if before != current {
+                return Err(LauncherError::ProcessUnavailable);
+            }
+        }
+        // Resolve all pidfds and recheck that the scope is stable before
+        // sending any signal. Callers can retry harmless membership churn.
+        if scope.members(&self.identity)? != (group.clone(), members) {
+            return Err(LauncherError::ProcessUnavailable);
+        }
+        Ok((group, targets))
     }
 
     pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
@@ -172,7 +246,7 @@ fn tool_installation(manifest: &Manifest) -> Result<(PathBuf, String)> {
 }
 
 pub fn launch(spec: &LaunchSpec) -> Result<LaunchedGame> {
-    launch_with(spec, None)
+    launch_with(spec, None, || Ok(()))
 }
 
 pub fn launch_nested(
@@ -184,10 +258,31 @@ pub fn launch_nested(
     launch_with(
         spec,
         Some(crate::nested::Nested::probe(graphics, width, height)?),
+        || Ok(()),
     )
 }
 
-fn launch_with(spec: &LaunchSpec, nested: Option<crate::nested::Nested>) -> Result<LaunchedGame> {
+/// Check the mount and launch lease again after slow runtime discovery
+/// and prefix preparation, immediately before the process is created.
+pub fn launch_checked(
+    spec: &LaunchSpec,
+    graphics: &wdeck_performance::LaunchGraphics,
+    width: u32,
+    height: u32,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<LaunchedGame> {
+    let nested = if *graphics == Default::default() {
+        None
+    } else {
+        Some(crate::nested::Nested::probe(graphics, width, height)?)
+    };
+    launch_with(spec, nested, check)
+}
+fn launch_with(
+    spec: &LaunchSpec,
+    nested: Option<crate::nested::Nested>,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<LaunchedGame> {
     if spec.install_id.is_nil() || !spec.install_root.is_absolute() {
         return Err(LauncherError::InvalidInstall);
     }
@@ -281,6 +376,13 @@ fn launch_with(spec: &LaunchSpec, nested: Option<crate::nested::Nested>) -> Resu
             .map_err(|_| LauncherError::RuntimeUnavailable)?;
             let cache = private_subdirectory(&directory, ".cache")?;
             let mut command = Command::new(&tools.slr);
+            if let Some(locale) = spec.locale.as_deref() {
+                if let Some(path) =
+                    crate::locale::prepare(&tools.slr, &cache, &tools.fingerprint.digest, locale)?
+                {
+                    command.env("LOCPATH", path);
+                }
+            }
             command
                 .arg("--verb=waitforexitandrun")
                 .arg("--")
@@ -299,9 +401,13 @@ fn launch_with(spec: &LaunchSpec, nested: Option<crate::nested::Nested>) -> Resu
         }
     };
     command.args(&spec.args);
-    if let Some(nested) = nested {
-        command = nested.wrap(command);
-    }
+    let nested_host = if let Some(nested) = nested {
+        let host = crate::nested::host_program()?;
+        command = nested.wrap(&host, command);
+        Some(host)
+    } else {
+        None
+    };
     sanitize_environment(&mut command);
     command
         .current_dir(working_dir)
@@ -332,6 +438,7 @@ fn launch_with(spec: &LaunchSpec, nested: Option<crate::nested::Nested>) -> Resu
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    check()?;
     let mut child = command.spawn().map_err(|_| LauncherError::LaunchFailed)?;
     drop(command);
     #[cfg(target_os = "linux")]
@@ -352,12 +459,13 @@ fn launch_with(spec: &LaunchSpec, nested: Option<crate::nested::Nested>) -> Resu
         runtime,
     };
     Ok(LaunchedGame {
+        nested_host,
         identity,
         child,
         prefix,
         _lock: lock,
         #[cfg(target_os = "linux")]
-        _scope: owned_scope,
+        scope: owned_scope,
     })
 }
 
@@ -407,7 +515,7 @@ fn windows_executable(path: &Path) -> bool {
             return Some(false);
         }
         let pe = u32::from_le_bytes(dos[60..].try_into().ok()?);
-        if pe < 64 || pe > 16 * 1024 * 1024 {
+        if !(64..=16 * 1024 * 1024).contains(&pe) {
             return Some(false);
         }
         file.seek(SeekFrom::Start(u64::from(pe))).ok()?;
@@ -527,7 +635,7 @@ pub(crate) fn sanitize_environment(command: &mut Command) {
             || name.starts_with("PRESSURE_VESSEL_")
             || matches!(
                 name,
-                "WINEPREFIX" | "WINESERVER" | "WINELOADER" | "LD_PRELOAD" | "LD_AUDIT"
+                "WINEPREFIX" | "WINESERVER" | "WINELOADER" | "LD_PRELOAD" | "LD_AUDIT" | "LOCPATH"
             )
         {
             // Preserve only the Proton paths explicitly set on this launch command.
@@ -552,7 +660,93 @@ pub(crate) fn sanitize_environment(command: &mut Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires an isolated delegated unit, DISPLAY and WDECK_TEST_GAME_HOST"]
+    fn closing_detached_inner_helper_spares_the_compositor_and_foreign_process() {
+        use std::{
+            os::unix::fs::PermissionsExt,
+            time::{Duration, Instant},
+        };
+        let host = PathBuf::from(std::env::var_os("WDECK_TEST_GAME_HOST").unwrap())
+            .canonicalize()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let script = root.join("compositor");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+DISPLAY=:92 "$1" /bin/sh -c 'setsid /bin/sleep 12 & echo $! > helper; exit 0'
+printf 'host %s' "$?" > orderly
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut game = launch(&LaunchSpec {
+            install_id: Uuid::new_v4(),
+            install_root: root.to_owned(),
+            working_dir: None,
+            entry: "compositor".into(),
+            args: vec![host.display().to_string()],
+            locale: None,
+            prefix_root: root.join("prefix"),
+            runner: Runner::Native,
+            expected_runtime: None,
+            cgroup: None,
+        })
+        .unwrap();
+        game.nested_host = Some(host);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let wait = || {
+            assert!(Instant::now() < deadline, "helper or root did not settle");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let helper = loop {
+            if let Some(pid) = fs::read_to_string(root.join("helper"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+            {
+                if process::info(pid).is_some_and(|p| p.pgrp == pid) && game.can_terminate() {
+                    break pid;
+                }
+            }
+            wait();
+        };
+        let windows = game.nested_windows().unwrap();
+        assert_eq!(windows.display, ":92");
+        assert_eq!(windows.owners, [process::inspect_process(helper).unwrap()]);
+        let scope = Path::new("/sys/fs/cgroup").join(
+            game.identity
+                .dedicated_cgroup
+                .as_ref()
+                .unwrap()
+                .trim_start_matches('/'),
+        );
+        let mut other = Command::new("/bin/sleep").arg("3").spawn().unwrap();
+        fs::write(scope.join("cgroup.procs"), other.id().to_string()).unwrap();
+        assert!(!game.can_terminate());
+        assert_eq!(
+            game.terminate_owned(),
+            Err(LauncherError::ProcessUnavailable)
+        );
+        assert!(other.try_wait().unwrap().is_none());
+        assert!(game.try_wait().unwrap().is_none());
+        fs::write(
+            scope.parent().unwrap().join("cgroup.procs"),
+            other.id().to_string(),
+        )
+        .unwrap();
+        game.terminate_owned().unwrap();
+        while game.try_wait().unwrap().is_none() {
+            wait();
+        }
+        assert_eq!(fs::read_to_string(root.join("orderly")).unwrap(), "host 1");
+        assert!(!process::same_process(windows.owners[0]));
+        assert!(other.try_wait().unwrap().is_none());
+        assert!(other.wait().unwrap().success());
+    }
 
     #[test]
     fn tracked_children_keep_x11_and_drop_other_display_sockets() {
@@ -609,8 +803,15 @@ mod tests {
             (&proton, "#!/bin/sh\nexit 1\n"),
             (&entrypoint, "#!/bin/sh\nprintf '%s\\n' \"$@\" \"$STEAM_COMPAT_DATA_PATH\" \"$STEAM_COMPAT_TOOL_PATHS\" > report\nif [ ! -e \"$STEAM_COMPAT_DATA_PATH/保存.sav\" ]; then echo save > \"$STEAM_COMPAT_DATA_PATH/保存.sav\"; fi\n"),
         ] {
-            fs::write(path, script).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            // A helper writes the executable so parallel tests cannot inherit
+            // its writer while their commands are being spawned.
+            assert!(Command::new("/bin/sh")
+                .args(["-c", "set -e; printf '%s' \"$2\" > \"$1\"; chmod 700 \"$1\"", "fixture"])
+                .arg(path)
+                .arg(script)
+                .status()
+                .unwrap()
+                .success());
         }
         let root = fixture.path().join("日本語 directory");
         fs::create_dir(&root).unwrap();

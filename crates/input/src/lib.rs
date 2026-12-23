@@ -179,6 +179,8 @@ pub enum InputCommand {
     },
     ObserveDevice(Option<u64>),
     SetBottomState(BottomState),
+    /// Backlight idle interval in seconds. Zero keeps the panel lit.
+    SetBottomTimeout(u32),
     BottomContacts {
         generation: u64,
         sequence: u64,

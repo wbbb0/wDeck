@@ -1,0 +1,509 @@
+use crate::fs::{Dir, RootIdentity, Stamp};
+use crate::tree::Tree;
+use crate::{problem, Cancellation, Issue, Result};
+use std::collections::HashSet;
+use std::ffi::{CString, OsStr};
+use std::fs::{self, File, Metadata};
+use std::io::{self, BufRead, BufReader, Read};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const MAX_MOVE_ENTRIES: usize = 16_384;
+const MAX_PROC_ENTRIES: usize = 32_768;
+const MAX_OPEN_REFERENCES: usize = 100_000;
+const VERIFICATION_LIFETIME: Duration = Duration::from_secs(2);
+
+/// A session-provided, pinned allowlist for moving downloaded or local games.
+/// The caller must pass the Downloads and Games directories of its home.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MoveRoots(Vec<(PathBuf, RootIdentity)>);
+
+impl MoveRoots {
+    pub fn new(mut paths: Vec<PathBuf>) -> Result<Self> {
+        paths.sort_unstable();
+        paths.dedup();
+        let mut roots = Vec::new();
+        for path in paths {
+            crate::names::absolute_path(&path)?;
+            if !path
+                .file_name()
+                .is_some_and(|name| name == "Downloads" || name == "Games")
+            {
+                return Err(problem(Issue::UnsafePath, "invalid movable source root"));
+            }
+            let home = path.parent().ok_or_else(unsafe_location)?;
+            let home = RootIdentity::open_local_dir(home)?;
+            owned(&home.metadata()?)?;
+            let dir = match home.child(path.file_name().unwrap()) {
+                Ok(dir) => dir,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            owned(&dir.metadata()?)?;
+            roots.push((path, RootIdentity::from_dir(&dir)?));
+        }
+        Ok(Self(roots))
+    }
+
+    /// A lexical hint for the source picker. Storage verifies the open handles.
+    pub fn allows(&self, path: &Path) -> bool {
+        self.roots_for(path).is_some()
+    }
+
+    pub fn allows_library(&self, path: &Path) -> bool {
+        self.allows(path) || self.0.iter().any(|(root, _)| root == path)
+    }
+
+    fn roots_for<'a>(&'a self, path: &Path) -> Option<(&'a Path, &'a RootIdentity)> {
+        self.0.iter().find_map(|(root, identity)| {
+            let tail = path.strip_prefix(root).ok()?;
+            let allowed =
+                tail.components().all(|part| match part {
+                    Component::Normal(name) => name.to_str().is_some_and(|name| {
+                        !name.starts_with('.')
+                        && !name.eq_ignore_ascii_case("steamapps")
+                        && !name.eq_ignore_ascii_case("steam")
+                        && !name.chars().any(|ch| ch.is_control()
+                            || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+                    }),
+                    _ => false,
+                });
+            (!tail.as_os_str().is_empty() && allowed).then_some((root.as_path(), identity))
+        })
+    }
+
+    pub(crate) fn check_source(&self, path: &Path, source: &Dir) -> Result<()> {
+        let (root, identity) = self.roots_for(path).ok_or_else(unsafe_location)?;
+        let mut opened = RootIdentity::open_local_dir(root)?;
+        if RootIdentity::from_dir(&opened)? != *identity {
+            return Err(problem(Issue::SourceChanged, "movable source root changed"));
+        }
+        reject_steam_library(&opened)?;
+        for component in path.strip_prefix(root)?.components() {
+            opened = opened.child(component.as_os_str())?;
+            owned(&opened.metadata()?)?;
+            reject_steam_library(&opened)?;
+        }
+        if opened.identity()? != source.identity()? {
+            return Err(problem(Issue::SourceChanged, "move source binding changed"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_target(&self, library: &Path, target: &Path) -> Result<()> {
+        if !self.allows(target) || !target.starts_with(library) {
+            return Err(unsafe_location());
+        }
+        let (root, identity) = self.roots_for(target).ok_or_else(unsafe_location)?;
+        if !library.starts_with(root) {
+            return Err(unsafe_location());
+        }
+        let mut opened = RootIdentity::open_local_dir(root)?;
+        if RootIdentity::from_dir(&opened)? != *identity {
+            return Err(problem(Issue::SourceChanged, "move target root changed"));
+        }
+        reject_steam_library(&opened)?;
+        for component in target
+            .parent()
+            .ok_or_else(unsafe_location)?
+            .strip_prefix(root)?
+            .components()
+        {
+            match opened.child(component.as_os_str()) {
+                Ok(child) => {
+                    owned(&child.metadata()?)?;
+                    reject_steam_library(&child)?;
+                    opened = child;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn reject_steam_library(dir: &Dir) -> Result<()> {
+    if dir.has_name(OsStr::new("steamapps"))? {
+        return Err(problem(Issue::UnsafePath, "move overlaps a Steam library"));
+    }
+    Ok(())
+}
+
+pub(crate) fn reject_steam_tree(tree: &Tree) -> Result<()> {
+    let steam = tree.items.iter().any(|item| {
+        item.digest.is_none()
+            && item
+                .path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.eq_ignore_ascii_case("steamapps"))
+    });
+    if steam {
+        return Err(problem(
+            Issue::UnsafePath,
+            "move source contains a Steam library",
+        ));
+    }
+    Ok(())
+}
+
+fn unsafe_location() -> anyhow::Error {
+    problem(
+        Issue::UnsafePath,
+        "move requires an owned game directory inside Downloads or Games",
+    )
+}
+
+pub(crate) fn owned(metadata: &Metadata) -> Result<()> {
+    if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+        return Err(unsafe_location());
+    }
+    Ok(())
+}
+
+pub(crate) fn same_mount(source: &Dir, target: &Dir) -> Result<()> {
+    if source.mount_id()? != target.mount_id()? {
+        return Err(problem(
+            Issue::Unsupported,
+            "move requires the same local mount; choose copy instead",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) struct MoveGuard {
+    roots: MoveRoots,
+    source: PathBuf,
+    library: PathBuf,
+    target: PathBuf,
+    source_stamp: Stamp,
+    checked: Instant,
+    changes: Changes,
+}
+
+impl MoveGuard {
+    pub(crate) fn verify(
+        roots: MoveRoots,
+        plan: &crate::ImportPlan,
+        source_snapshot: (&Dir, Stamp),
+        destination: &Dir,
+        protected: &[PathBuf],
+        tree: &Tree,
+        cancel: &Cancellation,
+    ) -> Result<Self> {
+        let (source, source_stamp) = source_snapshot;
+        if tree.items.len() >= MAX_MOVE_ENTRIES {
+            return Err(problem(
+                Issue::Limit,
+                "move source contains too many entries; choose copy instead",
+            ));
+        }
+        let library = plan.library_root.clone().ok_or_else(unsafe_location)?;
+        let target = library.join(plan.destination.as_ref().ok_or_else(unsafe_location)?);
+        roots.check_source(&plan.source, source)?;
+        roots.check_target(&library, &target)?;
+        crate::check_disjoint(
+            std::slice::from_ref(&plan.source),
+            std::slice::from_ref(&target),
+            cancel,
+        )?;
+        crate::check_disjoint(&[plan.source.clone(), target.clone()], protected, cancel)?;
+        owned(&destination.metadata()?)?;
+        same_mount(source, destination)?;
+        let changes = Changes::new()?;
+        changes.watch(&source.descriptor_location())?;
+        let mut identities = HashSet::with_capacity(tree.items.len() + 1);
+        let metadata = source.metadata()?;
+        check_stamp(&metadata, &source_stamp)?;
+        identities.insert(file_id(&metadata));
+        for item in &tree.items {
+            cancel.check()?;
+            let file = source.read_path(&item.path)?;
+            let meta = file.metadata()?;
+            if meta.is_dir() {
+                let dir = Dir::from_file(file)?;
+                changes.watch(&dir.descriptor_location())?;
+            }
+            owned(&meta)?;
+            if Some(Stamp::of(&meta)) != item.stamp {
+                return Err(problem(
+                    Issue::SourceChanged,
+                    "move source contents changed",
+                ));
+            }
+            identities.insert(file_id(&meta));
+        }
+        check_activity(&plan.source, &identities, cancel)?;
+        for item in &tree.items {
+            cancel.check()?;
+            if Some(Stamp::of(&source.read_path(&item.path)?.metadata()?)) != item.stamp {
+                return Err(problem(
+                    Issue::SourceChanged,
+                    "move source contents changed",
+                ));
+            }
+        }
+        check_stamp(&source.metadata()?, &source_stamp)?;
+        changes.check()?;
+        Ok(Self {
+            roots,
+            source: plan.source.clone(),
+            library,
+            target,
+            source_stamp,
+            checked: Instant::now(),
+            changes,
+        })
+    }
+
+    pub(crate) fn check_fresh(&self) -> Result<()> {
+        if self.checked.elapsed() >= VERIFICATION_LIFETIME {
+            return Err(problem(
+                Issue::Review,
+                "move verification expired; confirm again",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_target(&self) -> Result<()> {
+        self.check_fresh()?;
+        self.roots.check_target(&self.library, &self.target)
+    }
+
+    pub(crate) fn validate_handles(&self, source: &Dir, destination: &Dir) -> Result<()> {
+        self.validate_target()?;
+        check_stamp(&source.metadata()?, &self.source_stamp)?;
+        self.roots.check_source(&self.source, source)?;
+        let parent = self.target.parent().ok_or_else(unsafe_location)?;
+        if RootIdentity::open_local_dir(parent)?.identity()? != destination.identity()? {
+            return Err(problem(Issue::Review, "move target parent changed"));
+        }
+        same_mount(source, destination)
+    }
+
+    pub(crate) fn check_changes(&self) -> Result<()> {
+        self.changes.check()
+    }
+}
+
+struct Changes(File);
+
+impl Changes {
+    fn new() -> Result<Self> {
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if fd < 0 {
+            return Err(watch_unavailable());
+        }
+        Ok(Self(unsafe { File::from_raw_fd(fd) }))
+    }
+
+    fn watch(&self, directory: &Path) -> Result<()> {
+        const EVENTS: u32 = libc::IN_ONLYDIR
+            | libc::IN_MODIFY
+            | libc::IN_ATTRIB
+            | libc::IN_CLOSE_WRITE
+            | libc::IN_CREATE
+            | libc::IN_DELETE
+            | libc::IN_MOVED_FROM
+            | libc::IN_MOVED_TO
+            | libc::IN_DELETE_SELF
+            | libc::IN_MOVE_SELF;
+        let path = CString::new(directory.as_os_str().as_bytes())?;
+        if unsafe { libc::inotify_add_watch(self.0.as_raw_fd(), path.as_ptr(), EVENTS) } < 0 {
+            return Err(watch_unavailable());
+        }
+        Ok(())
+    }
+
+    fn check(&self) -> Result<()> {
+        // A nonempty queue, including overflow or unmount, invalidates the proof.
+        let mut events = &self.0;
+        match events.read(&mut [0; 4096]) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            Ok(count) if count > 0 => Err(problem(Issue::SourceChanged, "move source changed")),
+            _ => Err(watch_unavailable()),
+        }
+    }
+}
+
+fn watch_unavailable() -> anyhow::Error {
+    problem(
+        Issue::Unsupported,
+        "cannot monitor move source; choose copy instead",
+    )
+}
+
+fn check_stamp(metadata: &Metadata, expected: &Stamp) -> Result<()> {
+    if Stamp::of(metadata) != *expected {
+        return Err(problem(
+            Issue::SourceChanged,
+            "move source directory changed",
+        ));
+    }
+    Ok(())
+}
+
+type FileId = (u32, u32, u64);
+
+fn file_id(metadata: &Metadata) -> FileId {
+    (
+        libc::major(metadata.dev()),
+        libc::minor(metadata.dev()),
+        metadata.ino(),
+    )
+}
+
+fn in_use() -> anyhow::Error {
+    problem(
+        Issue::Busy,
+        "close programs using this directory before moving it",
+    )
+}
+
+fn known_gone(proc: &Path) -> bool {
+    matches!(fs::symlink_metadata(proc), Err(error) if error.kind() == io::ErrorKind::NotFound)
+}
+
+fn hidden(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+    )
+}
+
+fn check_activity(
+    source: &Path,
+    identities: &HashSet<FileId>,
+    cancel: &Cancellation,
+) -> Result<()> {
+    let uid = unsafe { libc::geteuid() };
+    let pid = std::process::id();
+    let mut references = 0;
+    for (index, entry) in fs::read_dir("/proc")?.enumerate() {
+        cancel.check()?;
+        if index == MAX_PROC_ENTRIES {
+            return Err(in_use());
+        }
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(process) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        if process == pid {
+            continue;
+        }
+        let proc = entry.path();
+        let status = match fs::read_to_string(proc.join("status")) {
+            Ok(status) => status,
+            Err(error) if hidden(&error) => continue,
+            Err(_) if known_gone(&proc) => continue,
+            Err(_) => return Err(in_use()),
+        };
+        let uids = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Uid:"))
+            .ok_or_else(in_use)?;
+        if !uids
+            .split_whitespace()
+            .any(|value| value.parse::<u32>().ok() == Some(uid))
+            || status
+                .lines()
+                .any(|line| line.starts_with("State:\tZ") || line.starts_with("State:\tX"))
+        {
+            continue;
+        }
+        if let Err(error) = check_process(&proc, source, identities, &mut references, cancel) {
+            if !known_gone(&proc) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_process(
+    proc: &Path,
+    source: &Path,
+    identities: &HashSet<FileId>,
+    references: &mut usize,
+    cancel: &Cancellation,
+) -> Result<()> {
+    for name in ["cwd", "root", "exe"] {
+        check_link(&proc.join(name), source, identities)?;
+    }
+    match fs::read_dir(proc.join("fd")) {
+        Ok(entries) => {
+            for entry in entries {
+                cancel.check()?;
+                *references += 1;
+                if *references >= MAX_OPEN_REFERENCES {
+                    return Err(in_use());
+                }
+                match entry {
+                    Ok(entry) => check_link(&entry.path(), source, identities)?,
+                    Err(error) if hidden(&error) => continue,
+                    Err(_) => return Err(in_use()),
+                }
+            }
+        }
+        Err(error) if hidden(&error) => (),
+        Err(_) => return Err(in_use()),
+    }
+    let maps = match File::open(proc.join("maps")) {
+        Ok(maps) => maps,
+        Err(error) if hidden(&error) => return Ok(()),
+        Err(_) => return Err(in_use()),
+    };
+    for line in BufReader::new(maps).lines() {
+        cancel.check()?;
+        *references += 1;
+        if *references >= MAX_OPEN_REFERENCES {
+            return Err(in_use());
+        }
+        let line = match line {
+            Ok(line) => line,
+            Err(error) if hidden(&error) => return Ok(()),
+            Err(_) => return Err(in_use()),
+        };
+        let mut fields = line.split_ascii_whitespace();
+        let Some((major, minor)) = fields.nth(3).and_then(|device| device.split_once(':')) else {
+            return Err(in_use());
+        };
+        let id = (
+            u32::from_str_radix(major, 16),
+            u32::from_str_radix(minor, 16),
+            fields.next().and_then(|inode| inode.parse::<u64>().ok()),
+        );
+        let (Ok(major), Ok(minor), Some(inode)) = id else {
+            return Err(in_use());
+        };
+        if inode != 0 && identities.contains(&(major, minor, inode)) {
+            return Err(in_use());
+        }
+    }
+    Ok(())
+}
+
+fn check_link(link: &Path, source: &Path, identities: &HashSet<FileId>) -> Result<()> {
+    let target = match fs::read_link(link) {
+        Ok(target) => target,
+        Err(error) if hidden(&error) => return Ok(()),
+        Err(_) => return Err(in_use()),
+    };
+    if target.starts_with(source) {
+        return Err(in_use());
+    }
+    if target.is_absolute() {
+        match fs::metadata(link) {
+            Ok(meta) if identities.contains(&file_id(&meta)) => return Err(in_use()),
+            Ok(_) => (),
+            Err(error) if hidden(&error) => (),
+            Err(_) => return Err(in_use()),
+        }
+    }
+    Ok(())
+}

@@ -180,12 +180,21 @@ fn layout_names_default_associations_and_gamepad_permissions_are_protected() {
 
 #[test]
 fn test_subscription_live_events_and_calibration_teardown_are_scoped_to_the_device() {
+    exercise_calibration("/dev/input/by-id/usb-fixture");
+}
+
+#[test]
+fn inputplumber_calibration_survives_event_node_changes() {
+    exercise_calibration("inputplumber:xb360");
+}
+
+fn exercise_calibration(path: &str) {
     let db = db();
     let mut ui = Layouts::default();
     let info = DeviceInfo {
         id: 22,
         name: "Fixture pad".into(),
-        path: "/dev/input/by-id/usb-fixture".into(),
+        path: path.into(),
         buttons: vec![Button::South, Button::LeftTrigger, Button::QuickAccess],
         axes: vec![Axis::LeftX, Axis::LeftTrigger],
     };

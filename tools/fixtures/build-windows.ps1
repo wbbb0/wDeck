@@ -46,6 +46,10 @@ $oldLib = [System.Environment]::GetEnvironmentVariable('LIB')
 try {
     $env:INCLUDE = @((Join-Path $VCTools 'include'), (Join-Path $sdkInclude 'um'),
                      (Join-Path $sdkInclude 'shared'), (Join-Path $sdkInclude 'ucrt')) -join ';'
+    $resource = Join-Path $OutputDirectory 'fixture.res'
+    $resourceCompiler = Join-Path $sdk ('bin/' + $SdkVersion + '/x64/rc.exe')
+    & $resourceCompiler /nologo /i $OutputDirectory /fo $resource (Join-Path $PSScriptRoot 'windows.rc')
+    if ($LASTEXITCODE) { throw 'Synthetic resources could not be compiled.' }
     foreach ($arch in @('x86', 'x64')) {
         $env:LIB = @((Join-Path $VCTools ('lib/' + $arch)),
                      (Join-Path $sdkLib ('um/' + $arch)), (Join-Path $sdkLib ('ucrt/' + $arch))) -join ';'
@@ -53,7 +57,7 @@ try {
         $game = Join-Path $OutputDirectory $layout.$arch
         $exe = Join-Path $game ('wdeck-fixture-' + $arch + '.exe')
         $object = Join-Path $OutputDirectory ('fixture-' + $arch + '.obj')
-        & $cl /nologo /utf-8 /W4 /O2 /MT "/Fe$exe" "/Fo$object" $source /link /subsystem:windows user32.lib gdi32.lib d3d11.lib winmm.lib vfw32.lib
+        & $cl /nologo /utf-8 /W4 /O2 /MT "/Fe$exe" "/Fo$object" $source $resource /link /subsystem:windows user32.lib gdi32.lib d3d11.lib winmm.lib vfw32.lib ole32.lib
         if ($LASTEXITCODE) { throw "MSVC compilation failed for $arch." }
     }
 }

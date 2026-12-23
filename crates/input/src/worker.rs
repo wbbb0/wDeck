@@ -135,10 +135,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                     match event {
                         Ok(PhysicalEvent::Disconnect { .. }) => (),
                         Ok(PhysicalEvent::Connect { ref info, .. })
-                            if disconnected.contains(&info.id) =>
-                        {
-                            ()
-                        }
+                            if disconnected.contains(&info.id) => {}
                         Ok(
                             PhysicalEvent::Button { device, .. }
                             | PhysicalEvent::Axis { device, .. },

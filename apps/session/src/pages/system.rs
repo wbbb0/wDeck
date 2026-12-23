@@ -1,5 +1,21 @@
 use super::*;
 use crate::pages::game::selected;
+use crate::workers::SystemAction;
+
+impl Controls {
+    fn request_exit(
+        &mut self,
+        role: Role,
+        action: SystemAction,
+        submit: impl FnOnce(Work) -> bool,
+    ) -> bool {
+        if self.leaving.is_some() || !submit(Work::System(action)) {
+            return false;
+        }
+        self.leaving = Some(role);
+        true
+    }
+}
 
 fn power_label(key: &str) -> &'static str {
     match key {
@@ -110,7 +126,7 @@ impl Core {
         }
         p
     }
-    fn busy(&self) -> bool {
+    pub(crate) fn busy(&self) -> bool {
         !self.tasks.groups.is_empty()
             || !self.pending_backups.is_empty()
             || !self.pending_launch.is_empty()
@@ -177,6 +193,11 @@ impl Core {
         p.push(
             Field::new("brightness", "主屏亮度")
                 .glyph("sun")
+                .value(if light == 0 && s.main_backlight.is_some() {
+                    "背光关闭"
+                } else {
+                    ""
+                })
                 .range(1, 100, 1, light.max(1) as i32)
                 .off(!self.managed || s.main_backlight.as_ref().is_none_or(|v| v.write_blocked)),
         );
@@ -260,7 +281,7 @@ impl Core {
                 db::set(&self.db, "theme", &self.theme)?;
                 self.ui.broadcast(Event::Theme(self.theme.clone()));
                 self.send_input(Input::SetQuiet(self.theme.quiet))?;
-                if self.theme.quiet {
+                if self.theme.quiet || key == "private" && self.theme.private {
                     self.hide_toast()?;
                 }
             }
@@ -290,7 +311,7 @@ impl Core {
                 self.game_action(&k[7..], GameAction::Restore)?
             }
             (View::Power, _) => return self.push(r, View::Confirm(key.into())),
-            (View::Confirm(action), "yes") => return self.execute(action),
+            (View::Confirm(action), "yes") => return self.execute(r, action),
             (View::Shelf(0), "volume") => {
                 let level = value.parse::<u8>()?;
                 if self.workers.queue(Work::Volume(level)) {
@@ -325,7 +346,10 @@ impl Core {
         }
         self.render_page(r)
     }
-    fn execute(&mut self, key: &str) -> Result<()> {
+    fn execute(&mut self, role: Role, key: &str) -> Result<()> {
+        if self.control.leaving.is_some() {
+            return Ok(());
+        }
         if self.busy() && key != "sleep" {
             self.inform("请先结束正在运行的任务");
             return Ok(());
@@ -335,15 +359,54 @@ impl Core {
             return Ok(());
         }
         ensure!(self.managed, "no managed seat");
-        let (program, arg) = match key {
-            "desktop" => ("/usr/bin/steamos-session-select", "desktop"),
-            "off" => ("/usr/bin/systemctl", "poweroff"),
-            "sleep" => return self.sleep_request(false, true),
-            "restart" => ("/usr/bin/systemctl", "reboot"),
-            _ => return Ok(()),
+        if key == "sleep" {
+            return self.sleep_request(false, true);
+        }
+        let Some(action) = SystemAction::parse(key) else {
+            return Ok(());
         };
-        self.workers.queue(Work::System { program, arg });
-        self.inform("已请求系统执行");
+        if !self
+            .control
+            .request_exit(role, action, |work| self.workers.queue(work))
+        {
+            self.inform("系统正忙，请稍后重试");
+            return Ok(());
+        }
+        self.present(
+            role,
+            View::Confirm(key.to_owned()),
+            Page::new("leaving", power_label(key))
+                .style(Style::Dialog)
+                .fields([Field::new("waiting", "正在等待系统响应…").readonly()]),
+        );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn accepted_exit_excludes_further_actions_until_a_reply() {
+        let mut ctrl = Controls::default();
+        assert!(SystemAction::parse("sleep").is_none());
+        assert!(SystemAction::parse("cancel").is_none());
+        assert!(SystemAction::parse("/usr/bin/systemctl").is_none());
+        assert!(!ctrl.request_exit(Role::Shell, SystemAction::Desktop, |_| false));
+        assert!(ctrl.leaving.is_none());
+        for (key, action) in [
+            ("desktop", SystemAction::Desktop),
+            ("off", SystemAction::Shutdown),
+            ("restart", SystemAction::Restart),
+        ] {
+            assert_eq!(SystemAction::parse(key), Some(action));
+            assert!(ctrl.request_exit(
+                Role::Home,
+                action,
+                |w| matches!(w, Work::System(a) if a == action)
+            ));
+            assert!(!ctrl.request_exit(Role::Shell, action, |_| panic!("second exit was queued")));
+            assert_eq!(ctrl.leaving.take(), Some(Role::Home));
+        }
     }
 }

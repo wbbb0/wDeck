@@ -5,6 +5,7 @@ import argparse
 import ctypes
 import errno
 import fcntl
+import json
 import os
 import re
 import selectors
@@ -12,6 +13,7 @@ import stat
 import subprocess
 import struct
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -275,7 +277,8 @@ def watch_invalid(fd):
 
 
 class Bridge:
-    def __init__(self, devices, wanted, emit, clock=boottime, sleep_delta=suspend_delta):
+    def __init__(self, devices, wanted, emit, clock=boottime, sleep_delta=suspend_delta,
+                 power_handoff=False):
         self.devices = devices
         self.wanted = wanted
         self.buttons = Buttons(emit)
@@ -285,6 +288,11 @@ class Bridge:
         self.streams = {}
         self.watch = None
         self.retry_at = None
+        self.power_handoff = power_handoff
+
+    def check_handoff(self):
+        if self.power_handoff and (POWER not in self.streams or LID not in self.streams):
+            raise HandoffLost("power or lid input disappeared")
 
     def close_stream(self, selector, source):
         stream = self.streams.pop(source)
@@ -327,6 +335,7 @@ class Bridge:
         self.retry_at = None
         if self.watch is None or len(self.streams) != len(self.wanted):
             self.retry_at = self.clock() + RETRY_SECONDS
+        self.check_handoff()
 
     def run(self, input_fd, parent_fd):
         with selectors.DefaultSelector() as selector:
@@ -374,11 +383,16 @@ class Bridge:
                     raise
                 except OSError:
                     self.close_stream(selector, stream.source)
+                    self.check_handoff()
                     self.retry_at = self.clock() + RETRY_SECONDS
             self.buttons.tick(self.clock())
 
 
 class OutputClosed(Exception):
+    pass
+
+
+class HandoffLost(Exception):
     pass
 
 
@@ -412,41 +426,143 @@ class PowerLease:
     """Keep the low-level inhibitor across the entire hand-off."""
     unit = "armada-powerbuttond.service"
 
-    def __init__(self):
+    def __init__(self, root=None):
         self.fd = None
-        self.stopped = False
-        self.marker = Path(os.environ.get("XDG_RUNTIME_DIR","/nonexistent")) / "wdeck/power.lease"
+        self.lock_fd = None
+        self.record = None
+        self.root = root if root is not None else Path(os.environ.get("XDG_RUNTIME_DIR", "/nonexistent")) / "wdeck"
+        self.marker = self.root / "power.lease"
 
-    def systemctl(self, verb):
-        return subprocess.run(["/usr/bin/systemctl","--user",verb,self.unit],
-                              stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL,timeout=6).returncode
+    def lock(self, wait=0):
+        info = self.root.lstat()
+        if not self.root.is_absolute() or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise RuntimeError("unsafe session state directory")
+        fd = os.open(self.root / "power.lock", os.O_CREAT | os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise RuntimeError("unsafe power lock")
+            until = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= until:
+                        raise
+                    time.sleep(0.05)
+        except BaseException:
+            os.close(fd)
+            raise
+        self.lock_fd = fd
 
-    def acquire(self):
+    def systemctl(self, *args):
+        # Keep the lock in the bounded command even if this Python process is
+        # killed. A pending stop must complete before anyone attempts a start.
+        return subprocess.run(
+            ["/usr/bin/timeout", "--foreground", "--kill-after=1s", "3s",
+             "/usr/bin/systemctl", "--user", *args, self.unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            pass_fds=(self.lock_fd,),
+        )
+
+    def state(self):
+        result = self.systemctl("show", "--property=ActiveState", "--value")
+        return result.stdout.strip().decode("ascii") if result.returncode == 0 else None
+
+    def read_marker(self, legacy=False):
+        try:
+            fd = os.open(self.marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 256:
+                raise RuntimeError("unsafe power lease")
+            data = stream.read(257)
+        if legacy and data == b"active\n":
+            return "legacy"
+        record = json.loads(data)
+        if (type(record) is not dict or set(record) != {"v", "pid", "start"}
+                or record["v"] != 1 or type(record["pid"]) is not int or record["pid"] <= 1
+                or type(record["start"]) is not int or record["start"] <= 0):
+            raise RuntimeError("invalid power lease")
+        return record
+
+    def write_marker(self):
+        record = {"v": 1, "pid": os.getpid(), "start": process_start(os.getpid())}
+        if record["start"] is None:
+            raise RuntimeError("unknown power lease owner")
+        fd, temporary = tempfile.mkstemp(prefix=".power-", dir=self.root)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(record, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.link(temporary, self.marker, follow_symlinks=False)
+            self.record = record
+        finally:
+            os.unlink(temporary)
+
+    def stop(self, owner_alive):
         import dbus
-        if self.systemctl("is-active") != 0 or self.marker.is_symlink():
-            return False
         bus = dbus.SystemBus()
-        obj = bus.get_object("org.freedesktop.login1","/org/freedesktop/login1",introspect=False)
-        self.fd = dbus.Interface(obj,"org.freedesktop.login1.Manager").Inhibit(
-            "handle-power-key:handle-suspend-key:handle-lid-switch","wDeck",
-            "Pocket DS power and lid buttons","block",timeout=4).take()
-        self.marker.write_text("active\n")
-        self.stopped = True
-        if self.systemctl("stop") != 0 or self.systemctl("is-active") != 3:
+        obj = bus.get_object("org.freedesktop.login1", "/org/freedesktop/login1", introspect=False)
+        self.fd = dbus.Interface(obj, "org.freedesktop.login1.Manager").Inhibit(
+            "handle-power-key:handle-suspend-key:handle-lid-switch", "wDeck",
+            "Pocket DS power and lid buttons", "block", timeout=4).take()
+        if not owner_alive():
             return False
-        print("wDeck: power and lid acquired",file=sys.stderr)
+        self.write_marker()
+        return self.systemctl("stop").returncode == 0 and self.state() == "inactive"
+
+    def acquire(self, owner_alive):
+        self.lock()
+        if (not owner_alive() or self.read_marker() is not None or self.state() != "active"
+                or not self.stop(owner_alive)):
+            return False
+        print("wDeck: power and lid acquired", file=sys.stderr)
         return True
+
+    def restore(self, record, legacy=False):
+        if record is None:
+            return True
+        if self.read_marker(legacy) != record:
+            return False
+        # Starting the unit synchronously also replaces a pending stop job.
+        if self.systemctl("start").returncode != 0 or self.state() != "active":
+            return False
+        self.marker.unlink()
+        return True
+
+    def recover(self, legacy=False):
+        self.lock(wait=5)
+        record = self.read_marker(legacy)
+        if isinstance(record, dict) and process_start(record["pid"]) == record["start"]:
+            return False
+        return self.restore(record, legacy)
 
     def close(self):
         try:
-            if self.stopped and self.systemctl("start") == 0:
-                self.stopped = False
-                self.marker.unlink(missing_ok=True)
+            return self.restore(self.record)
         finally:
+            self.record = None
             if self.fd is not None:
                 os.close(self.fd)
                 self.fd = None
+            if self.lock_fd is not None:
+                os.close(self.lock_fd)
+                self.lock_fd = None
+
+
+def process_start(pid):
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+        if fields[0] != "Z":
+            return int(fields[19])
+    except (OSError, IndexError, ValueError):
+        pass
+    return None
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, add_help=False)
@@ -454,12 +570,22 @@ def main():
     parser.add_argument("--power", action="store_true", help="listen for power and lid requests")
     parser.add_argument("--volume", action="store_true", help="listen for volume requests")
     parser.add_argument("--lease", action="store_true", help="hand over vendor events while running")
+    parser.add_argument("--recover-lease", action="store_true", help="restore an abandoned power handoff")
+    parser.add_argument("--legacy-lease", action="store_true", help="permit recovery of the previous marker format")
     parser.add_argument("--probe", action="store_true", help="return 2 if selected sources are unavailable")
     parser.add_argument("--parent-pid", type=int, help="PID of the direct managing process")
     args = parser.parse_args()
     if args.help:
         parser.print_help(sys.stderr)
         return 0
+    if args.recover_lease:
+        if os.environ.get("WDECK_MANAGED") != "1":
+            return 2
+        lease = PowerLease()
+        try:
+            return 0 if lease.recover(args.legacy_lease) else 1
+        finally:
+            lease.close()
     enabled = ((POWER, LID) if args.power else ()) + ((VOLUME_UP, VOLUME_DOWN) if args.volume else ())
     if not enabled and not args.probe:
         return 0
@@ -476,30 +602,37 @@ def main():
         return 2
     parent_fd = os.pidfd_open(args.parent_pid)
     lease = PowerLease()
+    def owner_alive():
+        return os.getppid() == args.parent_pid
+
     try:
+        handoff = False
         if args.lease and args.power:
-            ok = False
             try:
-                ok = probe(devices,(POWER,LID)) == 0 and lease.acquire()
+                handoff = probe(devices, (POWER, LID)) == 0 and lease.acquire(owner_alive)
             except Exception as error:
-                print("wDeck: power handoff failed",type(error).__name__,file=sys.stderr)
-            if not ok:
-                lease.close()
+                print("wDeck: power handoff failed", type(error).__name__, file=sys.stderr)
+            if not handoff:
+                if not lease.close():
+                    return 1
+                emit_request(b"stock-power\n")
                 enabled = tuple(s for s in enabled if s not in (POWER,LID))
                 if not enabled:
                     return 2
-        if os.getppid() == args.parent_pid:
+        if owner_alive():
             os.set_blocking(sys.stdout.fileno(), False)
-            Bridge(devices, enabled, emit_request).run(sys.stdin.fileno(), parent_fd)
+            Bridge(devices, enabled, emit_request, power_handoff=handoff).run(sys.stdin.fileno(), parent_fd)
     finally:
         os.close(parent_fd)
-        lease.close()
+        restored = lease.close()
+    if not restored:
+        return 1
     return 0
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (OSError, OutputClosed) as error:
-        print(f"wDeck chassis buttons: {error}", file=sys.stderr)
+    except (OSError, RuntimeError, ValueError, OutputClosed, HandoffLost) as error:
+        print("wDeck chassis buttons failed:", type(error).__name__, file=sys.stderr)
         sys.exit(1)

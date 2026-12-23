@@ -12,8 +12,65 @@ use std::{
 };
 use wdeck_performance::{LaunchGraphics, NestedCapabilities};
 
+#[derive(Eq, PartialEq)]
+pub struct NestedWindows {
+    pub display: String,
+    pub owners: Vec<crate::ProcessIdentity>,
+}
+
+/// The inner display comes from our own live subreaper, never a title,
+/// game-supplied path, or an arbitrary process exporting a run token.
+pub(crate) fn windows(run: &crate::RunIdentity, host: &Path) -> Result<NestedWindows> {
+    use crate::process::{environment, is_descendant, snapshot, GAME_TOKEN};
+    let processes = snapshot()?;
+    let denied = LauncherError::ProcessUnavailable;
+    let root = processes
+        .get(&run.root.pid)
+        .filter(|p| p.identity == run.root && !p.dead())
+        .ok_or(denied.clone())?;
+    let mut hosts = processes.values().filter(|p| {
+        !p.dead()
+            && p.identity != root.identity
+            && is_descendant(&processes, p, run.root)
+            && p.exe().as_deref() == Some(host)
+    });
+    let service = hosts.next().ok_or(denied.clone())?;
+    if hosts.next().is_some() {
+        return Err(denied);
+    }
+    let env = environment(service).ok_or(denied.clone())?;
+    let token = run.run_id.to_string();
+    let outer = std::env::var("DISPLAY").map_err(|_| denied.clone())?;
+    let display = env
+        .get("DISPLAY")
+        .filter(|d| x11_display(d) && d.split('.').next() != outer.split('.').next())
+        .ok_or(denied.clone())?;
+    if !env.matches(GAME_TOKEN, &token) || !crate::process::same_process(root.identity) {
+        return Err(denied);
+    }
+    let owners: Vec<_> = processes
+        .values()
+        .filter(|p| {
+            !p.dead()
+                && p.identity != service.identity
+                && is_descendant(&processes, p, service.identity)
+        })
+        .map(|p| p.identity)
+        .collect();
+    if owners.is_empty() || !crate::process::same_process(service.identity) {
+        return Err(denied);
+    }
+    Ok(NestedWindows {
+        display: display.to_owned(),
+        owners,
+    })
+}
+
 /// Probe by the same rules used at launch. Absence is an availability result.
 pub fn nested_capabilities() -> NestedCapabilities {
+    if host_program().is_err() {
+        return NestedCapabilities::default();
+    }
     let Ok(path) = executable(Path::new("/usr/bin/gamescope")) else {
         return NestedCapabilities::default();
     };
@@ -22,6 +79,17 @@ pub fn nested_capabilities() -> NestedCapabilities {
     };
     let available = Nested::from_help(path, &help, &LaunchGraphics::default(), 1920, 1080).is_ok();
     NestedCapabilities::from_help(&help, available)
+}
+
+pub(crate) fn host_program() -> Result<PathBuf> {
+    let path = std::env::current_exe()
+        .map_err(|_| LauncherError::GraphicsUnavailable)?
+        .with_file_name("wdeck-game-host");
+    let actual = executable(&path).map_err(|_| LauncherError::GraphicsUnavailable)?;
+    if path != actual {
+        return Err(LauncherError::GraphicsUnavailable);
+    }
+    Ok(path)
 }
 
 pub(crate) struct Nested {
@@ -86,11 +154,12 @@ impl Nested {
         Ok(Self { path, args })
     }
 
-    pub(crate) fn wrap(self, inner: Command) -> Command {
+    pub(crate) fn wrap(self, host: &Path, inner: Command) -> Command {
         let mut command = Command::new(self.path);
         command
             .args(self.args)
             .arg("--")
+            .arg(host)
             .arg(inner.get_program())
             .args(inner.get_args());
         for (key, value) in inner.get_envs() {
@@ -214,7 +283,7 @@ mod tests {
                 "does not change compositor",
             ])
             .env("STEAM_COMPAT_DATA_PATH", "/prefix/uuid");
-        let command = scope.wrap(inner);
+        let command = scope.wrap(Path::new("/test/wdeck-game-host"), inner);
         let args = command
             .get_args()
             .map(|arg| arg.to_str().unwrap())
@@ -238,6 +307,7 @@ mod tests {
                 "-F",
                 "nearest",
                 "--",
+                "/test/wdeck-game-host",
                 "/usr/bin/java",
                 "-jar",
                 "/tmp/検証 game.jar",

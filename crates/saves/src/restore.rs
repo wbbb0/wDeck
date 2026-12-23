@@ -1,16 +1,18 @@
 use crate::snapshot::{
-    blob_name, current_content, ensure_content, open_file, open_snapshot, read_record, transfer,
-    write_record, Builder, Content, Entry, Manifest, Roots, RootsIdentity,
+    blob_name, current_content, ensure_content, open_file, open_snapshot, publish_file,
+    read_record, transfer, write_record, Builder, Content, DirectoryIdentity, Entry, Manifest,
+    Roots, RootsIdentity,
 };
 use crate::{
-    check_cancel, fail, Cancellation, Failure, InstallGuard, RestoreOutcome, Result, SaveIssue,
-    SaveRoots, SaveStore, SnapshotId, SnapshotKind,
+    check_cancel, fail, Cancellation, Failure, InstallGuard, RestoreOutcome, Result, SaveBase,
+    SaveIssue, SaveRoots, SaveStore, SnapshotId, SnapshotKind,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::io;
+use std::io::Read;
 use uuid::Uuid;
-use wdeck_storage::fs::{remove_child, Dir, Identity};
+use wdeck_storage::fs::{remove_child, Dir};
 
 const ACTIVE: &str = "restore-active";
 const INTENT: &str = "intent.json";
@@ -18,6 +20,7 @@ const DONE: &str = "done.json";
 const SCRATCH_OWNER: &str = "owner.json";
 const SWAP: &str = "swap";
 const FALLBACK: &str = "fallback";
+const INTENT_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 struct Intent {
@@ -29,7 +32,7 @@ struct Intent {
     roots: RootsIdentity,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
 enum Done {
     Restored,
     RolledBack,
@@ -38,7 +41,14 @@ enum Done {
 #[derive(Eq, PartialEq, Serialize, Deserialize)]
 struct Owner {
     operation: Uuid,
-    directory: Identity,
+    directory: DirectoryIdentity,
+}
+
+#[derive(Eq, PartialEq, Serialize, Deserialize)]
+struct Cleanup {
+    operation: Uuid,
+    parent: DirectoryIdentity,
+    directory: DirectoryIdentity,
 }
 
 struct Operation {
@@ -74,8 +84,9 @@ fn begin(
 ) -> Result<Operation> {
     require_clean(lock)?;
     let (next_dir, next) = open_snapshot(store, lock, next_id)?;
-    let roots = Roots::open(paths, next.entries.iter().map(|entry| &entry.target))?;
+    let roots = Roots::open(paths, next.entries.iter().map(|entry| &entry.target), lock)?;
     let identities = roots.identity()?;
+    let durable_roots = roots.durable_identity()?;
     for (index, entry) in next.entries.iter().enumerate() {
         check_cancel(cancel)?;
         if let Some(content) = entry.content {
@@ -108,7 +119,8 @@ fn begin(
             ));
         }
     }
-    if Roots::open(paths, next.entries.iter().map(|entry| &entry.target))?.identity()? != identities
+    if Roots::open(paths, next.entries.iter().map(|entry| &entry.target), lock)?.identity()?
+        != identities
     {
         return Err(fail(SaveIssue::Changed, "save root changed before restore"));
     }
@@ -116,12 +128,12 @@ fn begin(
     let before = before_builder.commit(lock, SnapshotKind::BeforeRestore, entries, 0)?;
     let (before_dir, before) = open_snapshot(store, lock, before.id)?;
     let intent = Intent {
-        version: 1,
+        version: INTENT_VERSION,
         operation: Uuid::new_v4(),
         installation: lock.install,
         next: next_id,
         before: before.summary.id,
-        roots: identities,
+        roots: durable_roots,
     };
     let temporary = format!(".intent-{}", intent.operation);
     let journal = lock.room.mkdir(OsStr::new(&temporary), 0o700)?;
@@ -144,7 +156,10 @@ fn load_operation(store: &SaveStore, lock: &InstallGuard, paths: &SaveRoots) -> 
     let journal = lock.room.child(OsStr::new(ACTIVE))?;
     journal.check_private()?;
     let intent: Intent = read_record(&journal, INTENT)?;
-    if intent.version != 1 || intent.installation != lock.install || intent.before == intent.next {
+    if !matches!(intent.version, 1 | INTENT_VERSION)
+        || intent.installation != lock.install
+        || intent.before == intent.next
+    {
         return Err(fail(
             SaveIssue::InvalidSnapshot,
             "restore journal identity or version mismatch",
@@ -165,8 +180,15 @@ fn load_operation(store: &SaveStore, lock: &InstallGuard, paths: &SaveRoots) -> 
             "restore journal targets do not match",
         ));
     }
-    let roots = Roots::open(paths, next.entries.iter().map(|entry| &entry.target))?;
-    if roots.identity()? != intent.roots {
+    let roots = Roots::open(paths, next.entries.iter().map(|entry| &entry.target), lock)?;
+    let uses_game = next
+        .entries
+        .iter()
+        .any(|entry| entry.target.base == SaveBase::Game);
+    if !intent
+        .roots
+        .matches(&roots, intent.version == 1, uses_game)?
+    {
         return Err(fail(
             SaveIssue::RecoveryNeeded,
             "restore roots are unavailable or have changed",
@@ -183,42 +205,101 @@ fn load_operation(store: &SaveStore, lock: &InstallGuard, paths: &SaveRoots) -> 
     })
 }
 
-fn scratch_name(operation: Uuid, index: usize) -> String {
-    format!(".wdeck-save-{operation}-{index}")
+fn scratch_name(operation: Uuid, index: usize, modern: bool) -> String {
+    let version = if modern { "v2-" } else { "" };
+    format!(".wdeck-save-{version}{operation}-{index}")
 }
 
-fn open_scratch(parent: &Dir, operation: Uuid, index: usize, create: bool) -> Result<Option<Dir>> {
-    let name = scratch_name(operation, index);
-    let name = OsStr::new(&name);
-    let directory = match parent.child(name) {
-        Ok(directory) => directory,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if !create {
-                return Ok(None);
-            }
-            let directory = parent.mkdir(name, 0o700)?;
-            let owner = Owner {
-                operation,
-                directory: directory.identity()?,
-            };
-            write_record(&directory, SCRATCH_OWNER, &owner)?;
-            parent.sync()?;
-            return Ok(Some(directory));
-        }
+fn small_file(directory: &Dir, name: &str) -> Result<Option<Vec<u8>>> {
+    let file = match directory.read(OsStr::new(name)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    directory.check_private()?;
+    if !file.metadata()?.is_file() {
+        return Err(fail(SaveIssue::RecoveryNeeded, "unexpected restore marker"));
+    }
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes)?;
+    if bytes.len() > 4096 {
+        return Err(fail(SaveIssue::RecoveryNeeded, "oversized restore marker"));
+    }
+    Ok(Some(bytes))
+}
+
+fn existing_scratch(parent: &Dir, name: &str) -> Result<Option<Dir>> {
+    match parent.child(OsStr::new(name)) {
+        Ok(dir) => {
+            dir.check_private()?;
+            Ok(Some(dir))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn owned_scratch(dir: &Dir, operation: Uuid, legacy: bool) -> Result<bool> {
+    let marker = small_file(dir, SCRATCH_OWNER)?;
+    if let Some(owner) = marker
+        .as_deref()
+        .and_then(|data| serde_json::from_slice::<Owner>(data).ok())
+    {
+        if owner.operation == operation && owner.directory.matches(dir)? {
+            return Ok(true);
+        }
+    } else if legacy {
+        let expected = serde_json::to_vec(&Owner {
+            operation,
+            directory: DirectoryIdentity::Legacy(dir.identity()?),
+        })?;
+        let entries = dir.entries(3)?;
+        // Old writers created the directory and owner in separate steps. An
+        // unproven directory without payload is left untouched; recover elsewhere.
+        if match marker {
+            None => entries.is_empty(),
+            Some(marker) => {
+                marker.len() < expected.len()
+                    && expected.starts_with(&marker)
+                    && entries == [OsStr::new(SCRATCH_OWNER)]
+            }
+        } {
+            return Ok(false);
+        }
+    }
+    Err(fail(
+        SaveIssue::RecoveryNeeded,
+        "restore scratch directory ownership changed",
+    ))
+}
+
+fn open_scratch(parent: &Dir, operation: Uuid, index: usize) -> Result<Dir> {
+    let modern = scratch_name(operation, index, true);
+    if let Some(dir) = existing_scratch(parent, &modern)? {
+        owned_scratch(&dir, operation, false)?;
+        return Ok(dir);
+    }
+    let legacy = scratch_name(operation, index, false);
+    if let Some(dir) = existing_scratch(parent, &legacy)? {
+        if owned_scratch(&dir, operation, true)? {
+            return Ok(dir);
+        }
+    }
+    let temporary = format!(
+        ".wdeck-save-preparing-{operation}-{index}-{}",
+        Uuid::new_v4()
+    );
+    let dir = parent.mkdir(OsStr::new(&temporary), 0o700)?;
     let owner = Owner {
         operation,
-        directory: directory.identity()?,
+        directory: DirectoryIdentity::capture(&dir)?,
     };
-    if read_record::<Owner>(&directory, SCRATCH_OWNER)? != owner {
-        return Err(fail(
-            SaveIssue::RecoveryNeeded,
-            "restore scratch directory ownership changed",
-        ));
+    if let Err(error) = write_record(&dir, SCRATCH_OWNER, &owner) {
+        let _ = parent.unlink(OsStr::new(&temporary), true);
+        return Err(error);
     }
-    Ok(Some(directory))
+    parent.rename_noreplace(OsStr::new(&temporary), parent, OsStr::new(&modern))?;
+    parent.sync()?;
+    Ok(dir)
 }
 
 fn at(directory: &Dir, name: &OsStr, limit: u64, cancel: &Cancellation) -> Result<Option<Content>> {
@@ -315,7 +396,7 @@ fn install(
         ));
     }
     let (parent, destination) = root.path_parent(&next.target.relative, desired.is_some())?;
-    let scratch = open_scratch(&parent, operation.intent.operation, index, true)?.unwrap();
+    let scratch = open_scratch(&parent, operation.intent.operation, index)?;
     let staged = if forward { SWAP } else { FALLBACK };
     let mut staged = OsStr::new(staged);
     if let Some(desired) = desired {
@@ -323,8 +404,13 @@ fn install(
             staged = OsStr::new(SWAP);
         } else {
             if scratch.has_name(staged)? {
-                // A previous attempt may have stopped part-way through a
-                // write. This file is in the verified operation scratch.
+                let present = at(&scratch, staged, limit, cancel)?;
+                if present != before.content && present != next.content {
+                    return Err(fail(
+                        SaveIssue::RecoveryNeeded,
+                        "unrecognized staged save retained",
+                    ));
+                }
                 scratch.unlink(staged, false)?;
             }
             if parent.available()? < desired.bytes {
@@ -334,14 +420,15 @@ fn install(
                 ));
             }
             let input = blob.read(OsStr::new(&blob_name(index)))?;
-            let mut output = scratch.create_file(staged, 0o600)?;
-            if transfer(input, Some(&mut output), desired.bytes, cancel)? != desired {
-                return Err(fail(
-                    SaveIssue::InvalidSnapshot,
-                    "restore input no longer matches its manifest",
-                ));
-            }
-            scratch.sync()?;
+            publish_file(&scratch, if forward { SWAP } else { FALLBACK }, |output| {
+                if transfer(input, Some(output), desired.bytes, cancel)? != desired {
+                    return Err(fail(
+                        SaveIssue::InvalidSnapshot,
+                        "restore input no longer matches its manifest",
+                    ));
+                }
+                Ok(())
+            })?;
         }
     }
     check_cancel(cancel)?;
@@ -377,10 +464,160 @@ fn verify_targets(
     Ok(())
 }
 
-fn finish(lock: &InstallGuard, operation: &Operation, done: Done) -> Result<RestoreOutcome> {
-    let tag = OsStr::new(DONE);
-    if !operation.journal.has_name(tag)? {
-        write_record(&operation.journal, DONE, &done)?;
+enum DoneRecord {
+    Missing,
+    Truncated,
+    Complete(Done),
+}
+
+fn done_record(dir: &Dir) -> Result<DoneRecord> {
+    let Some(bytes) = small_file(dir, DONE)? else {
+        return Ok(DoneRecord::Missing);
+    };
+    if let Ok(done) = serde_json::from_slice(&bytes) {
+        return Ok(DoneRecord::Complete(done));
+    }
+    if [b"\"Restored\"".as_slice(), b"\"RolledBack\"".as_slice()]
+        .into_iter()
+        .any(|complete| bytes.len() < complete.len() && complete.starts_with(&bytes))
+    {
+        return Ok(DoneRecord::Truncated);
+    }
+    Err(fail(
+        SaveIssue::RecoveryNeeded,
+        "unrecognized restore completion record",
+    ))
+}
+
+fn temporary_payload(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    [".swap.tmp-", ".fallback.tmp-", ".owner.json.tmp-"]
+        .into_iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix)
+                .and_then(|suffix| Uuid::parse_str(suffix).ok())
+                .is_some()
+        })
+}
+
+fn cleanup_scratch(
+    parent: &Dir,
+    operation: &Operation,
+    index: usize,
+    modern: bool,
+    limit: u64,
+) -> Result<()> {
+    let name = scratch_name(operation.intent.operation, index, modern);
+    let Some(dir) = existing_scratch(parent, &name)? else {
+        return Ok(());
+    };
+    let tag = format!("scratch-cleanup-{index}-{}.json", u8::from(modern));
+    let directory = dir.identity()?;
+    let has_receipt = operation.journal.has_name(OsStr::new(&tag))?;
+    let has_owner = dir.has_name(OsStr::new(SCRATCH_OWNER))?;
+    if has_receipt {
+        let receipt: Cleanup = read_record(&operation.journal, &tag)?;
+        if receipt.operation != operation.intent.operation
+            || !receipt.parent.matches(parent)?
+            || !receipt.directory.matches(&dir)?
+        {
+            return Err(fail(
+                SaveIssue::RecoveryNeeded,
+                "restore cleanup identity changed",
+            ));
+        }
+        if !has_owner && !dir.entries(1)?.is_empty() {
+            return Err(fail(
+                SaveIssue::RecoveryNeeded,
+                "unowned restore cleanup payload retained",
+            ));
+        }
+    } else if !owned_scratch(&dir, operation.intent.operation, !modern)? {
+        return Ok(());
+    }
+    if has_owner {
+        owned_scratch(&dir, operation.intent.operation, false)?;
+        let mut payload = Vec::new();
+        for entry in dir.entries(32)? {
+            if entry == SCRATCH_OWNER {
+                continue;
+            }
+            if entry == SWAP || entry == FALLBACK {
+                let contents = at(&dir, &entry, limit, &Cancellation::default())?;
+                if contents != operation.before.entries[index].content
+                    && contents != operation.next.entries[index].content
+                {
+                    return Err(fail(
+                        SaveIssue::RecoveryNeeded,
+                        "unrecognized restore payload retained",
+                    ));
+                }
+            } else if !temporary_payload(&entry) || !dir.read(&entry)?.metadata()?.is_file() {
+                return Err(fail(
+                    SaveIssue::RecoveryNeeded,
+                    "unrecognized restore scratch contents retained",
+                ));
+            }
+            payload.push(entry);
+        }
+        if !has_receipt {
+            write_record(
+                &operation.journal,
+                &tag,
+                &Cleanup {
+                    operation: operation.intent.operation,
+                    parent: DirectoryIdentity::capture(parent)?,
+                    directory: DirectoryIdentity::capture(&dir)?,
+                },
+            )?;
+        }
+        for entry in payload {
+            dir.unlink(&entry, false)?;
+        }
+        // The receipt authorizes resuming the final rmdir if owner.json is
+        // already gone. Persist payload removal before unlinking the owner.
+        dir.sync()?;
+        dir.unlink(OsStr::new(SCRATCH_OWNER), false)?;
+        dir.sync()?;
+    }
+    if parent.child(OsStr::new(&name))?.identity()? != directory {
+        return Err(fail(
+            SaveIssue::RecoveryNeeded,
+            "restore cleanup identity changed",
+        ));
+    }
+    parent.unlink(OsStr::new(&name), true)?;
+    parent.sync()?;
+    Ok(())
+}
+
+fn finish(
+    lock: &InstallGuard,
+    operation: &Operation,
+    done: Done,
+    limit: u64,
+) -> Result<RestoreOutcome> {
+    match done_record(&operation.journal)? {
+        DoneRecord::Missing => write_record(&operation.journal, DONE, &done)?,
+        DoneRecord::Truncated => {
+            let partial = format!(".incomplete-done-{}", Uuid::new_v4());
+            operation.journal.rename_noreplace(
+                OsStr::new(DONE),
+                &operation.journal,
+                OsStr::new(&partial),
+            )?;
+            operation.journal.sync()?;
+            write_record(&operation.journal, DONE, &done)?;
+        }
+        DoneRecord::Complete(recorded) if recorded != done => {
+            return Err(fail(
+                SaveIssue::RecoveryNeeded,
+                "restore completion record disagrees",
+            ));
+        }
+        DoneRecord::Complete(_) => {}
     }
     for (index, entry) in operation.next.entries.iter().enumerate() {
         let root = operation.roots.dir(entry.target.base)?;
@@ -389,11 +626,8 @@ fn finish(lock: &InstallGuard, operation: &Operation, done: Done) -> Result<Rest
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
-        if open_scratch(&parent, operation.intent.operation, index, false)?.is_some() {
-            let name = scratch_name(operation.intent.operation, index);
-            remove_child(&parent, OsStr::new(&name), 3)?;
-            parent.sync()?;
-        }
+        cleanup_scratch(&parent, operation, index, true, limit)?;
+        cleanup_scratch(&parent, operation, index, false, limit)?;
     }
     let retired = format!(".retired-{}", operation.intent.operation);
     lock.room
@@ -436,7 +670,7 @@ pub(crate) fn restore(
         })?;
         return Err(error);
     }
-    finish(lock, &operation, Done::Restored)
+    finish(lock, &operation, Done::Restored, store.limits.max_bytes)
 }
 
 pub(crate) fn recover(
@@ -449,10 +683,9 @@ pub(crate) fn recover(
     }
     let operation = load_operation(store, lock, paths)?;
     let cancel = Cancellation::default();
-    if operation.journal.has_name(OsStr::new(DONE))? {
-        let done = read_record(&operation.journal, DONE)?;
+    if let DoneRecord::Complete(done) = done_record(&operation.journal)? {
         verify_targets(&operation, done, store.limits.max_bytes, &cancel)?;
-        return finish(lock, &operation, done);
+        return finish(lock, &operation, done, store.limits.max_bytes);
     }
     // Validate the entire before-image before writing anything. Preserve any
     // post-interruption files that no longer match either known version.
@@ -488,17 +721,18 @@ pub(crate) fn recover(
         store.limits.max_bytes,
         &cancel,
     )?;
-    finish(lock, &operation, Done::RolledBack)
+    finish(lock, &operation, Done::RolledBack, store.limits.max_bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{issue, SaveBase, SaveSelection};
+    use crate::{issue, SaveSelection};
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
     use std::process::Command;
+    use wdeck_storage::{fs::Identity, RootIdentity};
 
     struct Fixture {
         directory: tempfile::TempDir,
@@ -579,6 +813,7 @@ mod tests {
     fn paths(root: &Path) -> SaveRoots {
         SaveRoots {
             game: root.join("game"),
+            entry_dir: None,
             prefix: Some(root.join("pfx")),
         }
     }
@@ -662,6 +897,27 @@ mod tests {
                 &Cancellation::default(),
             )
             .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn portable_discovery_checks_only_the_selected_executable_directory() -> Result<()> {
+        let mut f = Fixture::new()?;
+        let deep = PathBuf::from("games/検証 VN/x64");
+        f.paths.entry_dir = Some(deep.clone());
+        fs::create_dir_all(f.paths.game.join(&deep).join("SAVE"))?;
+        fs::create_dir_all(f.paths.game.join("games/検証 VN/x86/save"))?;
+        let local = f
+            .store
+            .discover(&f.paths)?
+            .into_iter()
+            .filter(|c| c.recommended)
+            .map(|c| c.selection.relative)
+            .collect::<Vec<_>>();
+        assert!(local.contains(&deep.join("SAVE")));
+        assert_eq!(local.len(), 2);
+        f.paths.entry_dir = Some("../bad".into());
+        assert!(f.store.discover(&f.paths).is_err());
         Ok(())
     }
 
@@ -767,6 +1023,396 @@ mod tests {
         assert_eq!(
             fixture.store.recover(&lock, &fixture.paths)?,
             RestoreOutcome::Clean
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn partial_done_marker_rolls_back_instead_of_blocking_recovery() -> Result<()> {
+        use std::io::Write;
+        let fixture = Fixture::new()?;
+        let snapshot = fixture.old_snapshot()?;
+        fixture.change_live()?;
+        let lock = fixture.store.lock(fixture.id)?;
+        let cancel = Cancellation::default();
+        let operation = begin(&fixture.store, &lock, &fixture.paths, snapshot, &cancel)?;
+        for index in 0..operation.next.entries.len() {
+            install(
+                &operation,
+                index,
+                true,
+                fixture.store.limits.max_bytes,
+                &cancel,
+            )?;
+        }
+        let mut partial = operation.journal.create_file(OsStr::new(DONE), 0o600)?;
+        partial.write_all(b"\"Resto")?;
+        partial.sync_all()?;
+        assert!(matches!(
+            fixture.store.recover(&lock, &fixture.paths)?,
+            RestoreOutcome::RolledBack { .. }
+        ));
+        assert_eq!(fs::read(fixture.prefix_file())?, b"new prefix");
+        assert!(!fixture.paths.game.join("savedata/第一章").exists());
+        assert!(!fixture.store.needs_recovery(&lock)?);
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_receipt_resumes_after_owner_marker_has_been_unlinked() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let snapshot = fixture.old_snapshot()?;
+        fixture.change_live()?;
+        let lock = fixture.store.lock(fixture.id)?;
+        let cancel = Cancellation::default();
+        let operation = begin(&fixture.store, &lock, &fixture.paths, snapshot, &cancel)?;
+        for index in 0..operation.next.entries.len() {
+            install(
+                &operation,
+                index,
+                true,
+                fixture.store.limits.max_bytes,
+                &cancel,
+            )?;
+        }
+        write_record(&operation.journal, DONE, &Done::Restored)?;
+        let parent = Dir::open(&fixture.paths.game.join("savedata"))?;
+        let name = scratch_name(operation.intent.operation, 0, true);
+        let scratch = parent.child(OsStr::new(&name))?;
+        write_record(
+            &operation.journal,
+            "scratch-cleanup-0-1.json",
+            &Cleanup {
+                operation: operation.intent.operation,
+                parent: DirectoryIdentity::Legacy(parent.identity()?),
+                directory: DirectoryIdentity::Legacy(scratch.identity()?),
+            },
+        )?;
+        scratch.unlink(OsStr::new(SCRATCH_OWNER), false)?;
+        scratch.sync()?;
+        assert!(matches!(
+            fixture.store.recover(&lock, &fixture.paths)?,
+            RestoreOutcome::Restored { .. }
+        ));
+        assert!(!parent.has_name(OsStr::new(&name))?);
+        assert_eq!(fs::read(fixture.prefix_file())?, b"old prefix");
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_restore_requires_the_original_device_and_recovers_when_it_still_matches() -> Result<()>
+    {
+        let fixture = Fixture::new()?;
+        let snapshot = fixture.old_snapshot()?;
+        fixture.change_live()?;
+        let lock = fixture.store.lock(fixture.id)?;
+        let cancel = Cancellation::default();
+        let operation = begin(&fixture.store, &lock, &fixture.paths, snapshot, &cancel)?;
+        install(&operation, 0, true, fixture.store.limits.max_bytes, &cancel)?;
+        let parent = Dir::open(&fixture.paths.game.join("savedata"))?;
+        let scratch = parent.child(OsStr::new(&scratch_name(
+            operation.intent.operation,
+            0,
+            true,
+        )))?;
+        scratch.unlink(OsStr::new(SCRATCH_OWNER), false)?;
+        write_record(
+            &scratch,
+            SCRATCH_OWNER,
+            &Owner {
+                operation: operation.intent.operation,
+                directory: DirectoryIdentity::Legacy(scratch.identity()?),
+            },
+        )?;
+        let mut legacy = serde_json::to_value(&operation.intent)?;
+        legacy["version"] = 1.into();
+        let game = serde_json::to_value(operation.roots.dir(SaveBase::Game)?.identity()?)?;
+        let prefix = serde_json::to_value(operation.roots.dir(SaveBase::Prefix)?.identity()?)?;
+        legacy["roots"] = serde_json::json!({"game": game, "prefix": prefix});
+        let mut stale = legacy.clone();
+        let device = stale["roots"]["game"]["device"].as_u64().unwrap();
+        stale["roots"]["game"]["device"] = (device ^ 1).into();
+        operation.journal.unlink(OsStr::new(INTENT), false)?;
+        write_record(&operation.journal, INTENT, &stale)?;
+        let error = fixture.store.recover(&lock, &fixture.paths).unwrap_err();
+        assert_eq!(issue(&error), SaveIssue::RecoveryNeeded);
+        assert_eq!(
+            fs::read(fixture.paths.game.join("savedata/第一章"))?,
+            b"old portable"
+        );
+        assert!(fixture.store.needs_recovery(&lock)?);
+        operation.journal.unlink(OsStr::new(INTENT), false)?;
+        write_record(&operation.journal, INTENT, &legacy)?;
+        assert!(matches!(
+            fixture.store.recover(&lock, &fixture.paths)?,
+            RestoreOutcome::RolledBack { .. }
+        ));
+        assert!(!fixture.paths.game.join("savedata/第一章").exists());
+        assert!(!parent.has_name(OsStr::new(&scratch_name(
+            operation.intent.operation,
+            0,
+            true
+        )))?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Linux loop devices, mkfs.ext4 and a private mount namespace"]
+    fn ext4_remount_with_another_device_number_recovers_owned_restore() -> Result<()> {
+        if let Some(phase) = std::env::var_os("WD_SAVE_REMOUNT_PHASE") {
+            let root = PathBuf::from(std::env::var_os("WD_SAVE_REMOUNT_FIXTURE").unwrap());
+            assert!(root
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("wdeck-remount-fixture-"));
+            return remount_phase(&root, phase.to_str().unwrap());
+        }
+        let fixture = tempfile::Builder::new()
+            .prefix("wdeck-remount-fixture-")
+            .tempdir()?;
+        let status = Command::new("unshare")
+            .args(["--mount", "--propagation", "private", "sh", "-ec", r#"
+                fixture=$1; test_binary=$2
+                original=; replacement=; reattached=
+                clean() {
+                    if mountpoint -q "$fixture/game"; then umount "$fixture/game"; fi
+                    for device in "$original" "$replacement" "$reattached"; do
+                        if [ -n "$device" ]; then losetup -d "$device"; fi
+                    done
+                }
+                trap clean EXIT
+                mkdir "$fixture/game"
+                for image in "$fixture/original.ext4" "$fixture/replacement.ext4"; do
+                    truncate -s 32M "$image"
+                    mkfs.ext4 -q -F "$image"
+                done
+                run_phase() {
+                    WD_SAVE_REMOUNT_FIXTURE="$fixture" WD_SAVE_REMOUNT_PHASE="$1" \
+                        "$test_binary" --exact restore::tests::ext4_remount_with_another_device_number_recovers_owned_restore --ignored --nocapture
+                }
+                original=$(losetup --find --show "$fixture/original.ext4")
+                mount -t ext4 "$original" "$fixture/game"
+                run_phase prepare
+                umount "$fixture/game"
+                replacement=$(losetup --find --show "$fixture/replacement.ext4")
+                mount -t ext4 "$replacement" "$fixture/game"
+                run_phase wrong-volume
+                umount "$fixture/game"
+                reattached=$(losetup --find --show "$fixture/original.ext4")
+                test "$original" != "$reattached"
+                mount -t ext4 "$reattached" "$fixture/game"
+                run_phase recover
+            "#, "wdeck-save-remount"])
+            .arg(fixture.path())
+            .arg(std::env::current_exe()?)
+            .status()?;
+        assert!(
+            status.success(),
+            "loop-mounted restore fixture failed: {status}"
+        );
+        Ok(())
+    }
+
+    fn remount_phase(root: &Path, phase: &str) -> Result<()> {
+        let paths = paths(root);
+        let store = SaveStore::open(&root.join("store"))?;
+        let evidence = root.join("identities.json");
+        let directory = Dir::open(&paths.game)?;
+        let origin = RootIdentity::from_dir(&directory)?;
+        let save_dir = paths.game.join("savedata");
+        if phase == "prepare" {
+            let id = Uuid::new_v4();
+            let lock = store.lock_for(id, &paths, Some(&origin))?;
+            fs::create_dir(&save_dir)?;
+            for name in ["first.dat", "second.dat"] {
+                fs::write(save_dir.join(name), b"snapshot save")?;
+            }
+            let cancel = Cancellation::default();
+            let snapshot = store
+                .snapshot(
+                    &lock,
+                    &paths,
+                    &selections()[..1],
+                    SnapshotKind::Manual,
+                    3,
+                    &cancel,
+                )?
+                .id;
+            for name in ["first.dat", "second.dat"] {
+                fs::write(save_dir.join(name), b"before restore")?;
+            }
+            let operation = begin(&store, &lock, &paths, snapshot, &cancel)?;
+            for index in 0..operation.next.entries.len() {
+                install(&operation, index, true, store.limits.max_bytes, &cancel)?;
+            }
+            write_record(&operation.journal, DONE, &Done::Restored)?;
+            // Stop after removing one owner, while the other still needs its
+            // owner marker verified after the remount.
+            let parent = Dir::open(&save_dir)?;
+            let operation_id = operation.intent.operation;
+            let scratch = parent.child(OsStr::new(&scratch_name(operation_id, 0, true)))?;
+            write_record(
+                &operation.journal,
+                "scratch-cleanup-0-1.json",
+                &Cleanup {
+                    operation: operation_id,
+                    parent: DirectoryIdentity::capture(&parent)?,
+                    directory: DirectoryIdentity::capture(&scratch)?,
+                },
+            )?;
+            scratch.unlink(OsStr::new(SWAP), false)?;
+            scratch.sync()?;
+            scratch.unlink(OsStr::new(SCRATCH_OWNER), false)?;
+            scratch.sync()?;
+            fs::write(
+                evidence,
+                serde_json::to_vec(&(id, operation_id, origin, directory.identity()?))?,
+            )?;
+        } else {
+            let (id, operation, original, prior_session): (Uuid, Uuid, RootIdentity, Identity) =
+                serde_json::from_slice(&fs::read(evidence)?)?;
+            assert_ne!(prior_session, directory.identity()?);
+            if phase == "wrong-volume" {
+                assert_ne!(original, origin);
+                // Even without the caller's origin guard, the intent independently
+                // refuses to touch saves or same-named scratch on another volume.
+                let lock = store.lock(id)?;
+                let foreign = save_dir.join(scratch_name(operation, 0, true));
+                fs::create_dir_all(&foreign)?;
+                fs::write(foreign.join("unrelated"), b"leave on replacement volume")?;
+                let error = store.recover(&lock, &paths).unwrap_err();
+                assert_eq!(issue(&error), SaveIssue::RecoveryNeeded);
+                assert_eq!(
+                    fs::read(foreign.join("unrelated"))?,
+                    b"leave on replacement volume"
+                );
+                assert!(store.needs_recovery(&lock)?);
+            } else {
+                assert_eq!(phase, "recover");
+                assert_eq!(original, origin);
+                let lock = store.lock_for(id, &paths, Some(&original))?;
+                assert!(matches!(
+                    store.recover(&lock, &paths)?,
+                    RestoreOutcome::Restored { .. }
+                ));
+                assert_eq!(fs::read(save_dir.join("first.dat"))?, b"snapshot save");
+                assert_eq!(fs::read(save_dir.join("second.dat"))?, b"snapshot save");
+                for index in 0..2 {
+                    assert!(!save_dir.join(scratch_name(operation, index, true)).exists());
+                }
+                assert!(!store.needs_recovery(&lock)?);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_unproven_scratch_during_recovery() -> Result<()> {
+        use std::io::Write;
+        let fixture = Fixture::new()?;
+        let snapshot = fixture.old_snapshot()?;
+        fixture.change_live()?;
+        let lock = fixture.store.lock(fixture.id)?;
+        let cancel = Cancellation::default();
+        let operation = begin(&fixture.store, &lock, &fixture.paths, snapshot, &cancel)?;
+        let parent = Dir::open(&fixture.paths.game.join("savedata"))?;
+        let legacy = scratch_name(operation.intent.operation, 0, false);
+        let scratch = parent.mkdir(OsStr::new(&legacy), 0o700)?;
+        scratch
+            .create_file(OsStr::new(SCRATCH_OWNER), 0o600)?
+            .write_all(b"{")?;
+        install(&operation, 0, true, fixture.store.limits.max_bytes, &cancel)?;
+        scratch
+            .create_file(OsStr::new(SWAP), 0o600)?
+            .write_all(b"unknown displaced data")?;
+        let rejected = fixture.store.recover(&lock, &fixture.paths).unwrap_err();
+        assert_eq!(issue(&rejected), SaveIssue::RecoveryNeeded);
+        assert_eq!(
+            small_file(&scratch, SWAP)?.as_deref(),
+            Some(b"unknown displaced data".as_slice())
+        );
+        assert!(fixture.store.needs_recovery(&lock)?);
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_legacy_owner_does_not_block_recovery_or_get_deleted() -> Result<()> {
+        use std::io::Write;
+        let fixture = Fixture::new()?;
+        let snapshot = fixture.old_snapshot()?;
+        fixture.change_live()?;
+        let lock = fixture.store.lock(fixture.id)?;
+        let cancel = Cancellation::default();
+        let operation = begin(&fixture.store, &lock, &fixture.paths, snapshot, &cancel)?;
+        let parent = Dir::open(&fixture.paths.game.join("savedata"))?;
+        let legacy = scratch_name(operation.intent.operation, 0, false);
+        let scratch = parent.mkdir(OsStr::new(&legacy), 0o700)?;
+        scratch
+            .create_file(OsStr::new(SCRATCH_OWNER), 0o600)?
+            .write_all(b"{")?;
+        install(&operation, 0, true, fixture.store.limits.max_bytes, &cancel)?;
+        assert!(parent.has_name(OsStr::new(&scratch_name(
+            operation.intent.operation,
+            0,
+            true
+        )))?);
+        assert!(matches!(
+            fixture.store.recover(&lock, &fixture.paths)?,
+            RestoreOutcome::RolledBack { .. }
+        ));
+        assert_eq!(
+            small_file(&scratch, SCRATCH_OWNER)?.as_deref(),
+            Some(b"{".as_slice())
+        );
+        assert!(!fixture.store.needs_recovery(&lock)?);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_record_write_never_publishes_partial_json() -> Result<()> {
+        use std::io::Write;
+        let fixture = Fixture::new()?;
+        let dir = Dir::open(fixture.directory.path())?;
+        let error = publish_file(&dir, DONE, |out| {
+            out.write_all(b"\"Rest")?;
+            Err(io::Error::from_raw_os_error(libc::ENOSPC).into())
+        })
+        .unwrap_err();
+        assert_eq!(issue(&error), SaveIssue::NoSpace);
+        assert!(!dir.has_name(OsStr::new(DONE))?);
+        write_record(&dir, DONE, &Done::Restored)?;
+        assert!(write_record(&dir, DONE, &Done::RolledBack).is_err());
+        assert!(matches!(
+            done_record(&dir)?,
+            DoneRecord::Complete(Done::Restored)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn physical_root_lock_is_shared_across_ids_and_rejects_replaced_directories() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let expected = crate::RootIdentity::capture(&fixture.paths.game)?;
+        let guard = fixture
+            .store
+            .lock_for(fixture.id, &fixture.paths, Some(&expected))?;
+        assert!(
+            matches!(fixture.store.lock_for(Uuid::new_v4(), &fixture.paths, Some(&expected)),
+            Err(error) if issue(&error) == SaveIssue::Busy)
+        );
+        fs::rename(
+            &fixture.paths.game,
+            fixture.directory.path().join("disconnected"),
+        )?;
+        fs::create_dir_all(fixture.paths.game.join("save"))?;
+        assert!(
+            matches!(fixture.store.discover_guarded(&guard, &fixture.paths),
+            Err(error) if issue(&error) == SaveIssue::Changed)
+        );
+        assert!(
+            matches!(fixture.store.discover_with_origin(&fixture.paths, Some(&expected)),
+            Err(error) if issue(&error) == SaveIssue::Changed)
         );
         Ok(())
     }

@@ -89,7 +89,7 @@ impl Core {
                 "size",
                 "渲染比例",
                 "原生",
-                &PERCENT[..],
+                PERCENT,
                 options.graphics.render_percent,
                 |v| format!("{v}%"),
             ));
@@ -298,6 +298,17 @@ impl Core {
                     g.hidden = true;
                     db::save(&self.db, &g)?;
                 } else {
+                    if self.pending_backups.contains(id) || self.archives.busy_for(g.install.id) {
+                        self.inform("请等待此游戏的存档操作完成");
+                        return Ok(());
+                    }
+                    let _guard = match self.archives.removal_guard(g.install.id) {
+                        Ok(guard) => guard,
+                        Err(_) => {
+                            self.inform("无法确认存档可安全移除，请先在存档页处理未完成的操作");
+                            return Ok(());
+                        }
+                    };
                     self.db
                         .execute("DELETE FROM library WHERE id=? AND steam IS NULL", [id])?;
                 }

@@ -7,15 +7,17 @@ use std::{
 use x11rb::{
     atom_manager,
     connection::Connection,
+    errors::ReplyError,
     protocol::{
         res,
         shape::{self, ConnectionExt as _},
         xproto::{
             Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ClipOrdering,
-            ConfigureWindowAux, ConnectionExt as _, EventMask, GetWindowAttributesReply,
-            InputFocus, MapState, PropMode, Property as PropertyState, Rectangle, StackMode,
-            Window, WindowClass,
+            ConfigureWindowAux, ConnectionExt as _, EventMask, GetPropertyReply,
+            GetWindowAttributesReply, InputFocus, MapState, PropMode, Property as PropertyState,
+            Rectangle, StackMode, Window, WindowClass,
         },
+        ErrorKind,
     },
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
@@ -35,8 +37,10 @@ atom_manager! {
 #[derive(Clone, Copy)]
 pub(crate) struct ExpectedFocus {
     pub keyboard: Window,
+    pub visibility_only: bool,
     base: Window,
     app_id: u32,
+    layer: Option<Window>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -61,6 +65,7 @@ struct Layer {
     original_mapped: bool,
     mapped: bool,
     shape: Option<Vec<Rectangle>>,
+    base: Option<Window>,
 }
 
 pub(crate) struct Display {
@@ -267,42 +272,63 @@ impl Display {
         attrs: GetWindowAttributesReply,
     ) -> Result<WindowInfo, String> {
         let a = &self.atoms;
-        let class = self
-            .text(window, a.WM_CLASS)?
+        let requests = [
+            (a.WM_CLASS, 1024),
+            (a._NET_WM_NAME, 1024),
+            (a.WM_NAME, 1024),
+            (a._NET_WM_PID, 1),
+            (a.STEAM_GAME, 1),
+            (a.WM_TRANSIENT_FOR, 1),
+            (a.WM_PROTOCOLS, 4096),
+            (a.STEAM_OVERLAY, 1),
+            (a.GAMESCOPE_EXTERNAL_OVERLAY, 1),
+        ]
+        .map(|(atom, limit)| {
+            self.connection
+                .get_property(false, window, atom, AtomEnum::ANY, 0, limit)
+        });
+        let local = self.local_pid(window);
+        let [class, title, alternate, pid, app_id, transient_for, protocols, overlay, external] =
+            requests.map(|request| {
+                request
+                    .map_err(xerror)
+                    .and_then(|cookie| cookie.reply().map_err(xerror))
+            });
+        let class = Self::text(class?)
             .rsplit('\0')
             .find(|segment| !segment.is_empty())
             .unwrap_or_default()
             .to_owned();
-        let title = self.text(window, a._NET_WM_NAME)?;
-        let (pid, pid_verified) = self.pid(window);
+        let title = Self::text(title?);
+        let (pid, pid_verified) = Self::merge_pid(Self::read_word(pid?), local);
         Ok(WindowInfo {
             window,
             pid,
             pid_verified,
             class,
             title: if title.is_empty() {
-                self.text(window, a.WM_NAME)?
+                Self::text(alternate?)
             } else {
                 title
             },
-            app_id: self.word(window, a.STEAM_GAME).unwrap_or(0),
-            transient_for: self
-                .word(window, a.WM_TRANSIENT_FOR)
-                .filter(|&parent| parent != 0),
+            app_id: Self::read_word(app_id?).unwrap_or(0),
+            transient_for: Self::read_word(transient_for?).filter(|&parent| parent != 0),
             mapped: attrs.map_state == MapState::VIEWABLE,
-            supports_delete: self.supports_delete(window),
+            supports_delete: Self::declares_delete(protocols?, a.WM_DELETE_WINDOW),
             start_time: process_start(pid),
             overlay: self.layers.contains_key(&window)
-                || self.word(window, a.STEAM_OVERLAY).unwrap_or(0) != 0
-                || self.word(window, a.GAMESCOPE_EXTERNAL_OVERLAY).unwrap_or(0) != 0,
+                || Self::read_word(overlay?).unwrap_or(0) != 0
+                || Self::read_word(external?).unwrap_or(0) != 0,
         })
     }
 
     fn pid(&self, window: Window) -> (u32, bool) {
-        let announced = self
-            .word(window, self.atoms._NET_WM_PID)
-            .filter(|&pid| pid != 0);
-        let local = if self.res_pid {
+        let announced = self.word(window, self.atoms._NET_WM_PID);
+        Self::merge_pid(announced, self.local_pid(window))
+    }
+
+    fn local_pid(&self, window: Window) -> Option<u32> {
+        if self.res_pid {
             res::query_client_ids(
                 &self.connection,
                 &[res::ClientIdSpec {
@@ -322,8 +348,11 @@ impl Display {
             })
         } else {
             None
-        };
-        match (announced, local) {
+        }
+    }
+
+    fn merge_pid(announced: Option<u32>, local: Option<u32>) -> (u32, bool) {
+        match (announced.filter(|&pid| pid != 0), local) {
             (Some(announced), Some(local)) if announced != local => (announced, false),
             (_, Some(local)) => (local, true),
             (announced, None) => (announced.unwrap_or(0), false),
@@ -331,13 +360,35 @@ impl Display {
     }
 
     fn supports_delete(&self, window: Window) -> bool {
-        self.property(window, self.atoms.WM_PROTOCOLS)
-            .is_ok_and(|protocols| {
-                protocols.is_some_and(|property| {
-                    property.kind == AtomEnum::ATOM.into()
-                        && property.values.contains(&self.atoms.WM_DELETE_WINDOW)
-                })
-            })
+        self.connection
+            .get_property(
+                false,
+                window,
+                self.atoms.WM_PROTOCOLS,
+                AtomEnum::ATOM,
+                0,
+                4096,
+            )
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|reply| Self::declares_delete(reply, self.atoms.WM_DELETE_WINDOW))
+    }
+
+    fn declares_delete(reply: GetPropertyReply, delete: Atom) -> bool {
+        reply.type_ == AtomEnum::ATOM.into()
+            && reply.bytes_after == 0
+            && reply
+                .value32()
+                .is_some_and(|mut atoms| atoms.any(|atom| atom == delete))
+    }
+
+    pub fn focus_windows(&self, expected: ExpectedFocus) -> Result<Vec<WindowInfo>, String> {
+        let mut result =
+            vec![self.window_info(expected.base, self.ensure_window(expected.base, true)?)?];
+        if let Some(layer) = expected.layer {
+            result.push(self.window_info(layer, self.ensure_window(layer, true)?)?);
+        }
+        Ok(result)
     }
 
     pub fn close(&self, window: Window, pid: u32) -> Result<(), String> {
@@ -381,15 +432,19 @@ impl Display {
             self.focus_base(window, app_id)?;
             Ok(ExpectedFocus {
                 keyboard: window,
+                visibility_only: false,
                 base: window,
                 app_id,
+                layer: None,
             })
         } else {
             self.focus_native(window, true)?;
             Ok(ExpectedFocus {
                 keyboard: window,
+                visibility_only: false,
                 base: window,
                 app_id: 0,
+                layer: None,
             })
         }
     }
@@ -472,6 +527,7 @@ impl Display {
             original_mapped: initial,
             mapped: initial,
             shape: None,
+            base: None,
         });
         let expected = if mode == LayerMode::Active {
             window
@@ -479,6 +535,11 @@ impl Display {
             base
         };
         let mapped = mode != LayerMode::Hidden;
+        let same_base = self.layers[&window].base == Some(base);
+        let restore_native = !self.gamescope
+            && mode == LayerMode::Hidden
+            && same_base
+            && self.keyboard_focus()? == Some(window);
         if !mapped {
             if self.gamescope {
                 // Gamescope stops watching properties on UnmapNotify, but may
@@ -494,13 +555,36 @@ impl Display {
             }
         }
         self.ensure_window(base, true)?;
+        let app_id = if self.gamescope {
+            if mode == LayerMode::Active {
+                let app_id = self.steam_identity(base, app_id)?;
+                self.focus_base(base, app_id)?;
+                app_id
+            } else {
+                self.word(base, self.atoms.STEAM_GAME)
+                    .filter(|&id| id != 0)
+                    .unwrap_or(app_id)
+            }
+        } else {
+            0
+        };
+        let pass_from_overlay = if mode == LayerMode::Passthrough {
+            let actual = self.focus_signature()?;
+            let owns_keyboard = same_base && actual.keyboard == Some(window);
+            let owns_base = !self.gamescope
+                || actual.base == Some(base) && (app_id == 0 || actual.app_id == Some(app_id));
+            if !owns_base || (!owns_keyboard && actual.keyboard != Some(base)) {
+                return Err("passive overlay's base is no longer focused".into());
+            }
+            owns_keyboard
+        } else {
+            false
+        };
         if mapped {
             // Core XTest buttons follow the pointer independently of Gamescope's focus.
             self.shape_layer(window, mode == LayerMode::Passthrough)?;
         }
-        let app_id = if self.gamescope {
-            let app_id = self.steam_identity(base, app_id)?;
-            self.focus_base(base, app_id)?;
+        if self.gamescope {
             if mapped {
                 self.write_leased(window, self.atoms.STEAM_INPUT_FOCUS, &[0])?;
                 self.write_leased(window, self.atoms.STEAM_OVERLAY, &[1])?;
@@ -514,19 +598,27 @@ impl Display {
                     self.write_leased(window, self.atoms.STEAM_INPUT_FOCUS, &[1])?;
                 }
             }
-            app_id
         } else {
             if mapped {
                 self.map_layer(window, true)?;
                 self.raise(window)?;
             }
-            self.focus_native(expected, false)?;
-            0
-        };
+            if mode == LayerMode::Active
+                || (pass_from_overlay && self.keyboard_focus()? == Some(window))
+                || (restore_native && self.keyboard_focus()?.is_none())
+            {
+                self.focus_native(expected, false)?;
+            }
+        }
+        if mapped {
+            self.layers.get_mut(&window).expect("known overlay").base = Some(base);
+        }
         Ok(ExpectedFocus {
             keyboard: expected,
+            visibility_only: mode != LayerMode::Active,
             base,
             app_id,
+            layer: mapped.then_some(window),
         })
     }
 
@@ -619,11 +711,18 @@ impl Display {
     }
 
     fn attributes(&self, window: Window) -> Result<GetWindowAttributesReply, String> {
-        self.connection
+        let attributes = self
+            .connection
             .get_window_attributes(window)
             .map_err(xerror)?
-            .reply()
-            .map_err(xerror)
+            .reply();
+        match attributes {
+            Ok(attributes) => Ok(attributes),
+            Err(ReplyError::X11Error(error)) if error.error_kind == ErrorKind::Window => {
+                Err(format!("window {window} no longer exists"))
+            }
+            Err(error) => Err(xerror(error)),
+        }
     }
 
     pub fn keyboard_focus(&self) -> Result<Option<Window>, String> {
@@ -642,13 +741,14 @@ impl Display {
             if self.selected.contains(&child) || self.layers.contains_key(&child) {
                 return Ok(Some(child));
             }
-            let parent = self
-                .connection
-                .query_tree(child)
-                .map_err(xerror)?
-                .reply()
-                .map_err(xerror)?
-                .parent;
+            let reply = self.connection.query_tree(child).map_err(xerror)?.reply();
+            let parent = match reply {
+                Ok(tree) => tree.parent,
+                Err(ReplyError::X11Error(error)) if error.error_kind == ErrorKind::Window => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(xerror(error)),
+            };
             if parent == self.root {
                 return Ok(Some(child));
             }
@@ -684,17 +784,15 @@ impl Display {
                     && (expected.app_id == 0 || actual.app_id == Some(expected.app_id)))
     }
 
-    fn text(&self, window: Window, atom: Atom) -> Result<String, String> {
-        let reply = self
-            .connection
-            .get_property(false, window, atom, AtomEnum::ANY, 0, 1024)
-            .map_err(xerror)?
-            .reply()
-            .map_err(xerror)?;
+    fn text(reply: GetPropertyReply) -> String {
         if reply.format != 8 {
-            return Ok(String::new());
+            return String::new();
         }
-        Ok(String::from_utf8_lossy(&reply.value).into_owned())
+        String::from_utf8_lossy(&reply.value).into_owned()
+    }
+
+    fn read_word(reply: GetPropertyReply) -> Option<u32> {
+        reply.value32()?.next()
     }
 
     fn property(&self, window: Window, atom: Atom) -> Result<Option<Property>, String> {

@@ -28,6 +28,9 @@ impl DesktopApp {
     pub fn launch(&self, run_id: Uuid) -> Result<()> {
         launch_app(self, run_id)
     }
+    pub fn launch_before(&self, run_id: Uuid, deadline: std::time::Instant) -> Result<()> {
+        launch_checked(self, run_id, Some(deadline))
+    }
 }
 
 struct Settings {
@@ -418,6 +421,13 @@ pub fn scan_apps() -> Vec<DesktopApp> {
 }
 
 pub fn launch_app(app: &DesktopApp, run_id: Uuid) -> Result<()> {
+    launch_checked(app, run_id, None)
+}
+fn launch_checked(
+    app: &DesktopApp,
+    run_id: Uuid,
+    deadline: Option<std::time::Instant>,
+) -> Result<()> {
     let current = scan_apps()
         .into_iter()
         .find(|current| current.id == app.id)
@@ -430,6 +440,10 @@ pub fn launch_app(app: &DesktopApp, run_id: Uuid) -> Result<()> {
     for (name, _) in std::env::vars_os().filter(|(name, _)| is_wdeck_variable(name)) {
         command.env_remove(name);
     }
+    ensure!(
+        deadline.is_none_or(|d| std::time::Instant::now() < d),
+        "desktop launch deadline expired"
+    );
     let status = command
         .arg("launch")
         .arg(&current.path)

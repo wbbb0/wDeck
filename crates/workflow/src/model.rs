@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 use wdeck_metadata::{ImageCandidate, PeEvidence, Release, WorkCandidate};
@@ -13,11 +13,26 @@ pub struct Installation {
     pub name: String,
     pub developer: String,
     pub root: PathBuf,
+    /// Captured from the open installation directory when the files are published.
+    /// Steam-managed roots are never used for local launches or save recovery.
+    #[serde(default)]
+    pub origin: Option<wdeck_storage::RootIdentity>,
     pub entry: PathBuf,
     pub runner: Runner,
     pub art: Artwork,
     pub vndb_work: Option<String>,
     pub vndb_release: Option<String>,
+}
+
+impl Installation {
+    pub fn verify_origin(&self) -> bool {
+        self.origin.as_ref().is_some_and(|expected| {
+            wdeck_storage::RootIdentity::capture(&self.root)
+                .as_ref()
+                .ok()
+                == Some(expected)
+        })
+    }
 }
 
 pub fn task_key(id: Uuid) -> String {
@@ -32,10 +47,19 @@ pub(crate) enum Step {
     Metadata,
     Artwork,
     Confirm,
+    MoveConfirm,
     Publishing,
     Done,
     Cancelling,
     Review,
+}
+
+fn persist_step<S: Serializer>(step: &Step, serializer: S) -> Result<S::Ok, S::Error> {
+    match step {
+        Step::MoveConfirm => Step::Confirm,
+        step => *step,
+    }
+    .serialize(serializer)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,10 +69,17 @@ pub(crate) enum Slot {
     Icon,
 }
 
+#[derive(Clone)]
+pub(crate) struct PeInspection {
+    pub evidence: PeEvidence,
+    pub stamp: wdeck_storage::fs::Stamp,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Task {
     pub id: Uuid,
     pub revision: u64,
+    #[serde(serialize_with = "persist_step")]
     pub step: Step,
     pub source: Option<PathBuf>,
     pub root: PathBuf,
@@ -84,11 +115,13 @@ pub(crate) struct Task {
     #[serde(skip)]
     pub releases_more: bool,
     #[serde(skip)]
-    pub pe: Option<PeEvidence>,
+    pub pe: Option<PeInspection>,
     #[serde(skip)]
     pub pending_meta: Option<u64>,
     #[serde(skip)]
     pub reveal: Option<(Slot, ImageCandidate)>,
+    #[serde(skip)]
+    pub preview: Option<Slot>,
     #[serde(skip)]
     pub remember_password: bool,
 }
@@ -126,6 +159,7 @@ impl Task {
             pe: None,
             pending_meta: None,
             reveal: None,
+            preview: None,
             remember_password: false,
         }
     }
@@ -186,6 +220,40 @@ impl Task {
         }
     }
 
+    pub fn can_inspect_pe(&self) -> bool {
+        if let Some(existing) = &self.existing {
+            existing.runner != Runner::Steam
+                && existing.origin.is_some()
+                && existing.root.is_absolute()
+                && existing.entry.is_absolute()
+                && existing.entry.starts_with(&existing.root)
+                && existing
+                    .entry
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        } else {
+            self.runner == Runner::Proton && self.entry.is_some() && self.prepared.is_some()
+        }
+    }
+
+    pub fn icon_choices(&self) -> Vec<(&wdeck_metadata::IconGroup, &wdeck_metadata::IconFrame)> {
+        let mut choices = Vec::new();
+        if let Some(pe) = &self.pe {
+            for group in pe.evidence.icon_groups.iter().take(12) {
+                let mut frames = group.frames.iter().collect::<Vec<_>>();
+                frames.sort_by_key(|frame| {
+                    (
+                        frame.id != group.preferred_frame,
+                        std::cmp::Reverse(frame.width),
+                    )
+                });
+                choices.extend(frames.into_iter().take(12).map(|frame| (group, frame)));
+            }
+        }
+        choices.truncate(48);
+        choices
+    }
+
     pub fn installation(
         &self,
         published: Option<&wdeck_storage::Published>,
@@ -237,6 +305,7 @@ impl Task {
             name: self.name.trim().into(),
             developer: self.maker.trim().into(),
             entry: root.join(relative),
+            origin: Some(published.origin.clone()),
             root,
             runner: self.runner,
             art: self.art.clone(),

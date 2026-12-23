@@ -1,6 +1,5 @@
 #!/usr/bin/bash
-# Request a single login from an idle, stock Pocket DS Steam session.
-# Refuse any other desktop, unverified Steam process, or active work.
+# Request a single login from stock game mode or standalone Armada Plasma.
 set -euo pipefail
 umask 077
 export PATH=/usr/bin:/bin
@@ -51,6 +50,100 @@ check_idle() {
 
 confirm_idle() {
     check_seat && [[ "$active_seat" == "$2" ]] && check_idle && [[ "$steam_identity" == "$1" ]]
+}
+
+check_controller() {
+    timeout 9 python3 -I -B "$armada_dir/controller.py" check
+}
+
+plasma_owner() {
+    # On the Pocket DS sddm-autologin can leave logind's Desktop field
+    # empty. Bind the live Wayland compositor to this specific local login.
+    local pid proc start
+    pid=$(timeout 3 systemctl --user show plasma-kwin_wayland.service -p MainPID --value) || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    proc=/proc/$pid
+    start=$(live_process_start "$pid") || return 1
+    [[ -O "$proc" && $(readlink -e -- "$proc/exe") == /usr/bin/kwin_wayland_wrapper ]] || return 1
+    grep -zxqF -- "XDG_SESSION_ID=$1" "$proc/environ" &&
+        grep -zxqF XDG_CURRENT_DESKTOP=KDE "$proc/environ" &&
+        grep -zxqF XDG_SESSION_TYPE=wayland "$proc/environ" &&
+        ! grep -zq '^ARMADA_PLASMA_NESTED=' "$proc/environ" &&
+        [[ $(live_process_start "$pid") == "$start" ]]
+}
+
+plasma_idle() {
+    local props state
+    [[ -z ${ARMADA_PLASMA_NESTED:-} ]] || return 1
+    check_seat && [[ "$active_seat" == "$1" ]] || return 1
+    props=$(timeout 3 loginctl show-session "$1" -p Type -p Desktop -p LockedHint) || return 1
+    grep -qxF 'Type=wayland' <<<"$props" || return 1
+    grep -qxF 'LockedHint=no' <<<"$props" || return 1
+    grep -Eiq '^Desktop=(kde|plasma|plasma-mobile|armada-plasma|armada-plasma-mobile)?$' <<<"$props" || return 1
+    plasma_owner "$1" || return 1
+    state=$(timeout 3 systemctl --user show "$stock_unit" -p ActiveState --value) || return 1
+    [[ $state == inactive ]] || return 1
+    timeout 3 systemctl --user is-active --quiet plasma-workspace.target || return 1
+    # The user must save any desktop work before requesting logout.
+    # Do not close a desktop Steam client or interrupt a game on their behalf.
+    local found=0
+    pgrep -u "$UID" -x 'steam|steamwebhelper|wdeck-session|wineserver|wine|wine64|wine-preloader|proton|java|javaw|pressure-vessel|reaper' >/dev/null || found=$?
+    [[ $found == 1 ]]
+}
+
+switch_from_plasma() {
+    unset ARMADA_PLASMA_NESTED ARMADA_STEAMOSCTL ARMADA_PLASMA_SESSION_LIB
+    timeout -k 1 15 /usr/bin/steamos-session-select gamescope
+}
+
+desktop_request() {
+    local original=$1
+    local +x id
+    plasma_idle "$original" || { log '请使用独立 Armada 桌面，先退出 Steam 和游戏'; return 1; }
+    check_controller || { log '无法确认手柄状态，请检查 InputPlumber'; return 1; }
+    [[ $2 != check ]] || { log '桌面可切换到 wDeck'; return 0; }
+    open_arm_lock 10 || return 1
+    begin_request || return 1
+    id=$(attempt_id "$arm_owned_token") || return 1
+    arm_once once "$arm_owned_token" || return 1
+    if ! run_interruptible plasma_idle "$original"; then
+        log '桌面状态已变化，已取消'
+        return 1
+    fi
+    if ! run_interruptible switch_from_plasma; then
+        log 'Armada 未接受返回游戏模式的请求'
+        return 1
+    fi
+    flock -u "$arm_lock" || return 1
+    wait_for_request "$id"
+}
+
+desktop_shortcut() {
+    command -v kdialog >/dev/null || { log '缺少 KDE 确认窗口'; return 1; }
+    if [[ -n ${ARMADA_PLASMA_NESTED:-} ]]; then
+        command kdialog --title wDeck --sorry '请先退出嵌套桌面，再从独立桌面进入 wDeck。'
+        return 1
+    fi
+    local seat
+    check_seat && seat=$active_seat && plasma_idle "$seat" || {
+        command kdialog --title wDeck --sorry '请在独立 Armada 桌面退出 Steam 和游戏后重试。'
+        return 1
+    }
+    check_controller || {
+        command kdialog --title wDeck --sorry '无法确认手柄状态，请检查 InputPlumber。'
+        return 1
+    }
+    command kdialog --title wDeck --yes-label '进入 wDeck' --no-label '取消' \
+        --yesno '将注销桌面并进入 wDeck。请保存工作并退出所有游戏，部分游戏无法自动识别。下次正常登录游戏模式仍进入 Steam。' || return 0
+    # Do not tie ticket cleanup to the Plasma process that requested logout.
+    if ! systemd-run --user --collect --quiet --wait --unit=wdeck-desktop-entry \
+        --property=RuntimeMaxSec=180 --property=TimeoutStopSec=18 \
+        "$armada_dir/enter" --from-plasma "$seat"; then
+        if check_seat && [[ $active_seat == "$seat" ]]; then
+            command kdialog --title wDeck --error '未能切换，原版游戏模式仍可用。请确认没有正在运行的游戏或启动任务。'
+        fi
+        return 1
+    fi
 }
 
 send_steam_exit() {
@@ -118,17 +211,27 @@ main() {
         0:) ;;
         1:--check) mode=check ;;
         1:--trial) mode=trial ;;
-        *) log 'usage: enter [--check | --trial]'; return 2 ;;
+        1:--desktop) mode=shortcut ;;
+        1:--check-desktop) mode=plasma-check ;;
+        2:--from-plasma) mode=plasma ;;
+        *) log 'usage: enter [--check | --trial | --desktop | --check-desktop]'; return 2 ;;
     esac
-    export DISPLAY=:0
     setup_paths
-    check_seat && verify_vendor || { log '需要已验证版本的 Armada 本地游戏会话'; return 1; }
+    check_seat && verify_vendor || { log '需要已验证版本的 Armada 本地会话'; return 1; }
     cd -- "$release"
     sha256sum --status --check SHA256SUMS || { log '版本文件校验失败'; return 1; }
+    case "$mode" in
+        shortcut) desktop_shortcut; return ;;
+        plasma-check) desktop_request "$active_seat" check; return ;;
+        plasma)
+            [[ "$active_seat" == "$2" && -z ${ARMADA_PLASMA_NESTED:-} ]] || return 1
+            desktop_request "$2" once; return ;;
+    esac
+    export DISPLAY=:0
     check_idle || { log '请先回到原版 Steam，等游戏、下载和云同步全部结束后重试'; return 1; }
     before=$steam_identity
     original_seat=$active_seat
-    timeout 9 python3 -I -B "$armada_dir/controller.py" check || return 1
+    check_controller || return 1
     [[ $mode != check ]] || { log '可以进入一次性会话'; return 0; }
     open_arm_lock 10 || return 1
     begin_request || return 1

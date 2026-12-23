@@ -63,6 +63,19 @@ heartbeat() {
     printf '%s\n' "$counter"
 }
 
+prepare_primary() {
+    # The stock launch-steam normally publishes this alias for Armada controls.
+    # A session entered from Plasma has neither the client nor a prior alias.
+    oled_alias="$XDG_RUNTIME_DIR/gamescope-primary"
+    if [[ ! -e "$oled_alias" && ! -L "$oled_alias" ]]; then
+        ln -s -- "$wayland_socket" "$oled_alias" || return 1
+        created_oled_alias=1
+    elif [[ ! -L "$oled_alias" || $(realpath -e -- "$oled_alias") != "$wayland_socket" ]]; then
+        say 'the primary display alias points to a different Gamescope socket'
+        return 1
+    fi
+}
+
 prepare_oled() {
     [[ -n "$oled_helper" ]] || return 0
     local status
@@ -71,14 +84,6 @@ prepare_oled() {
     if [[ ! "$status" =~ USB:\ 1([[:space:]]|$) ]]; then
         say 'left OLED developer protection off because USB power is disconnected'
         return 0
-    fi
-    oled_alias="$XDG_RUNTIME_DIR/gamescope-primary"
-    if [[ ! -e "$oled_alias" && ! -L "$oled_alias" ]]; then
-        ln -s -- "$wayland_socket" "$oled_alias" || return 1
-        created_oled_alias=1
-    elif [[ ! -L "$oled_alias" || $(realpath -e -- "$oled_alias") != "$wayland_socket" ]]; then
-        say 'the main OLED helper points to a different Gamescope socket'
-        return 1
     fi
     if [[ "$status" == *'mode: active '* ]]; then
         [[ "$status" == *'brightness: 0 actual: 0 '* ]] || return 1
@@ -91,31 +96,59 @@ prepare_oled() {
     fi
 }
 
+owns_current_seat() {
+    local seat props
+    seat=$(timeout 3 /usr/bin/loginctl show-seat seat0 --property=ActiveSession --value) || return 1
+    [[ $seat == "$WDECK_SESSION_ID" && $seat =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+    props=$(timeout 3 /usr/bin/loginctl show-session "$seat" -p User -p Seat -p Remote -p Active -p Desktop -p LockedHint) || return 1
+    grep -qxF "User=$UID" <<<"$props" && grep -qxF 'Seat=seat0' <<<"$props" &&
+        grep -qxF 'Active=yes' <<<"$props" && grep -qxF 'Remote=no' <<<"$props" &&
+        grep -qxF 'Desktop=gamescope' <<<"$props" && grep -qxF 'LockedHint=no' <<<"$props"
+}
+
+issue_system_action() {
+    unset ARMADA_PLASMA_NESTED ARMADA_STEAMOSCTL ARMADA_PLASMA_SESSION_LIB
+    case "$1" in
+        90) timeout -k 2 12 /usr/bin/steamos-session-select desktop ;;
+        91) timeout -k 2 12 /usr/bin/systemctl --no-ask-password poweroff ;;
+        92) timeout -k 2 12 /usr/bin/systemctl --no-ask-password reboot ;;
+        *) return 1 ;;
+    esac
+}
+
 cleanup_supervisor() {
-    local exit_code=$1
+    local exit_code=$1 clean=1
     trap - EXIT INT TERM HUP
     finish_controller_watch
     finish_child
-    recover_stock_power || say 'stock power handler recovery is pending'
+    recover_stock_power || { clean=0; say 'stock power handler recovery is pending'; }
     if [[ -f "$run_state/bottom.json" && ! -L "$run_state/bottom.json" ]]; then
-        timeout 8s "$core" --recover-bottom || say 'bottom backlight recovery pending'
+        timeout 8s "$core" --recover-bottom || { clean=0; say 'bottom backlight recovery pending'; }
     fi
     if [[ -f "$WDECK_PERF_JOURNAL" ]]; then
         if ! timeout 20s "$perf_recover" "$WDECK_PERF_JOURNAL" --exclusive-fps; then
+            clean=0
             say 'performance recovery left a pending journal'
         fi
     fi
     if (( controller_prepared )) && declare -F wdeck_restore >/dev/null; then
-        wdeck_restore || say 'controller cleanup did not complete'
+        wdeck_restore || { clean=0; say 'controller cleanup did not complete'; }
     fi
     if (( started_oled )); then
-        timeout 12s "$oled_helper" on >&2 || say 'OLED helper did not complete cleanup'
+        timeout 12s "$oled_helper" on >&2 || { clean=0; say 'OLED helper did not complete cleanup'; }
     fi
     if (( created_oled_alias )) && [[ -L "$oled_alias" && $(readlink -- "$oled_alias") == "$wayland_socket" ]]; then
         rm -- "$oled_alias" || true
     fi
     if [[ -f "$WDECK_HEARTBEAT" && -O "$WDECK_HEARTBEAT" && ! -L "$WDECK_HEARTBEAT" ]]; then
         rm -- "$WDECK_HEARTBEAT" || true
+    fi
+    if (( exit_code == 0 && transition != 0 )); then
+        if (( ! clean )) || ! owns_current_seat; then
+            say 'system request discarded because recovery or seat verification failed'
+        elif ! issue_system_action "$transition"; then
+            say 'system request declined; returning to the original session entry'
+        fi
     fi
     say "core result $exit_code; returning to the original session entry"
 }
@@ -141,7 +174,7 @@ supervise_with_lock() {
 }
 
 supervise_main() {
-    local startup=$1 stale=$2 resolved_release started now latest last_counter=-1 controller
+    local startup=$1 stale=$2 resolved_release started now latest last_counter=-1 controller transition=0
     local child_pid='' child_start='' oled_alias='' started_oled=0 created_oled_alias=0 controller_prepared=0
     local controller_pid='' controller_start=''
     local run_state core perf_recover wayland_socket oled_helper=${WDECK_OLED_HELPER:-}
@@ -176,6 +209,7 @@ supervise_main() {
     trap 'exit 130' INT
     trap 'exit 129' HUP
     recover_stock_power || { say 'previous power handoff has not recovered'; exit 1; }
+    prepare_primary || { say 'could not verify the primary Gamescope socket'; exit 1; }
     prepare_oled || { say 'could not resume recorded OLED protection'; exit 1; }
     controller="$resolved_release/platform/armada/controller.sh"
     if [[ -r "$controller" ]]; then
@@ -229,6 +263,18 @@ supervise_main() {
     done
     local status=0
     wait "$child_pid" || status=$?
+    # Only accept the dedicated result of our own ready client. No pending
+    # command file is left behind that could replay after a fault or reboot.
+    if (( status >= 90 && status <= 92 )); then
+        if counter=$(heartbeat) && (( counter > 0 && counter >= last_counter )); then
+            transition=$status
+            status=0
+            last_counter=$counter
+        else
+            say 'refused a system request without a matching readiness record'
+            status=1
+        fi
+    fi
     child_pid=''
     if (( status == 0 && last_counter < 0 )); then
         say 'core exited before signaling readiness'

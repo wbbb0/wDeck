@@ -94,6 +94,7 @@ export PATH="$WDECK_FIXTURE_PATH"
 verify_vendor() { return 0; }
 find_oled() { return 1; }
 check_seat() { active_seat=c7; }
+plasma_owner() { [[ "$1" == c7 ]]; }
 check_idle() { steam_identity='123 456'; }
 steam_process() { printf '%s\n' '123 456'; }
 send_steam_exit() { printf 'shutdown\n' >>"$WDECK_FIXTURE_LOG"; }
@@ -212,6 +213,121 @@ send_steam_exit() {{ printf 'shutdown\n' >>"$WDECK_FIXTURE_LOG"; }}
                 self.assertIn("请先回到原版", message)
                 self.assertFalse(self.ticket.exists())
                 self.assertFalse(self.sent_shutdown())
+
+    def plasma_fixture(self):
+        tools = Path(self.environment["PATH"].split(":", 1)[0])
+        self.make_executable(tools / "loginctl", '''#!/usr/bin/bash
+printf 'Desktop=KDE\nType=wayland\nLockedHint=no\n'
+''')
+        self.make_executable(tools / "pgrep", "#!/usr/bin/bash\nexit 1\n")
+        self.make_executable(tools / "systemctl", '''#!/usr/bin/bash
+case "$*" in
+    '--user show gamescope-session-plus@steam.service -p ActiveState --value') echo inactive ;;
+    '--user is-active --quiet plasma-workspace.target'|'--user daemon-reload') exit 0 ;;
+    *) exit 1 ;;
+esac
+''')
+        return tools
+
+    def test_plasma_preflight_rejects_wrong_session_or_running_game(self):
+        tools = self.plasma_fixture()
+        hooks = "switch_from_plasma() { exit 9; }"
+        self.finish_enter(self.start_enter(hooks, ("--check-desktop",)), 0)
+        for args, extra in [(("--from-plasma","old"),""),
+                            (("--from-plasma","c7"),"ARMADA_PLASMA_NESTED=123"),
+                            (("--check-desktop",),"ARMADA_PLASMA_NESTED=123")]:
+            self.finish_enter(self.start_enter(hooks + "\n" + extra, args), 1)
+            self.assertFalse(self.ticket.exists())
+        for status in (0,2):
+            self.make_executable(tools/"pgrep", f"#!/usr/bin/bash\nexit {status}\n")
+            self.finish_enter(self.start_enter(hooks, ("--from-plasma","c7")), 1)
+        self.make_executable(tools / "pgrep", "#!/usr/bin/bash\nexit 1\n")
+        self.make_executable(tools / "loginctl", "#!/usr/bin/bash\necho Desktop=gamescope\necho Type=wayland\n")
+        self.finish_enter(self.start_enter(hooks, ("--check-desktop",)), 1)
+        self.assertFalse(self.ticket.exists())
+        self.assertFalse(self.sent_shutdown())
+
+    def test_desktop_rejects_controller_failure_before_logout_or_ticket(self):
+        tools = self.plasma_fixture()
+        self.make_executable(tools / "kdialog", "#!/usr/bin/bash\necho \"$3\" >>\"$WDECK_FIXTURE_LOG\"\n")
+        source = self.scripts / "controller.py"
+        source.write_text("raise SystemExit(1)\n")
+        (self.release / "SHA256SUMS").write_text(
+            f"{hashlib.sha256(source.read_bytes()).hexdigest()}  platform/armada/controller.py\n"
+        )
+        for mode in (("--check-desktop",), ("--from-plasma", "c7"), ("--desktop",)):
+            hooks = r'''
+switch_from_plasma() { echo unexpected >>"$WDECK_FIXTURE_LOG"; }
+systemd-run() { echo unexpected >>"$WDECK_FIXTURE_LOG"; }
+'''
+            self.finish_enter(self.start_enter(hooks, mode), 1)
+            self.assertFalse(self.ticket.exists())
+            self.assertFalse(self.drop_in.exists())
+        self.assertEqual(self.log.read_text().splitlines(), ["--sorry"])
+
+    def test_anonymous_plasma_requires_unlocked_login_and_matching_compositor(self):
+        tools = self.plasma_fixture()
+        for desktop, locked, owner, expected in [
+            ("", "no", 0, 0), ("", "no", 1, 1), ("", "yes", 0, 1),
+            ("gamescope", "no", 0, 1), ("KDE", "no", 1, 1),
+        ]:
+            self.make_executable(tools / "loginctl",
+                f"#!/usr/bin/bash\nprintf 'Desktop={desktop}\\nType=wayland\\nLockedHint={locked}\\n'\n")
+            hook = f"plasma_owner() {{ return {owner}; }}"
+            self.finish_enter(self.start_enter(hook, ("--check-desktop",)), expected)
+        self.assertFalse(self.ticket.exists())
+
+    def test_desktop_shortcut_confirms_before_starting_a_detached_service(self):
+        tools = self.plasma_fixture()
+        self.make_executable(tools / "kdialog", r'''#!/usr/bin/bash
+printf 'prompt %s\n' "$*" >>"$WDECK_FIXTURE_LOG"
+exit "${ANSWER:-1}"
+''')
+        self.make_executable(tools / "systemd-run", r'''#!/usr/bin/bash
+printf 'service %s\n' "$*" >>"$WDECK_FIXTURE_LOG"
+exit "${SERVICE_STATUS:-0}"
+''')
+        self.finish_enter(self.start_enter("", ("--desktop",)), 0)
+        self.assertEqual(len(self.log.read_text().splitlines()), 1)
+        self.assertIn("--yesno", self.log.read_text())
+        self.finish_enter(self.start_enter("export ANSWER=0", ("--desktop",)), 0)
+        last = self.log.read_text().splitlines()[-1]
+        self.assertIn("service --user --collect --quiet --wait --unit=wdeck-desktop-entry", last)
+        self.assertTrue(last.endswith(f"{self.scripts}/enter --from-plasma c7"))
+        self.finish_enter(self.start_enter("export ANSWER=0 SERVICE_STATUS=1", ("--desktop",)), 1)
+        self.assertIn("--error", self.log.read_text().splitlines()[-1])
+        self.assertFalse(self.ticket.exists())
+
+    def test_desktop_switch_failure_or_changed_ownership_revokes_ticket(self):
+        self.plasma_fixture()
+        hooks = r'''
+switch_from_plasma() {
+    printf 'desktop request\n' >>"$WDECK_FIXTURE_LOG"
+    return 1
+}
+'''
+        self.finish_enter(self.start_enter(hooks, ("--from-plasma","c7")), 1)
+        self.assertEqual(self.log.read_text().splitlines(), ["desktop request"])
+        self.assertFalse(self.ticket.exists())
+        self.assertFalse(self.drop_in.exists())
+        hooks += 'plasma_idle() { [[ ! -e "$XDG_RUNTIME_DIR/wdeck/once" ]]; }\n'
+        self.finish_enter(self.start_enter(hooks, ("--from-plasma","c7")), 1)
+        self.assertEqual(self.log.read_text().splitlines(), ["desktop request"])
+        self.assertFalse(self.drop_in.exists())
+
+    def test_standalone_desktop_arms_a_normal_login_only_and_waits_for_receipt(self):
+        self.plasma_fixture()
+        hooks = r'''
+switch_from_plasma() { printf 'desktop request\n' >>"$WDECK_FIXTURE_LOG"; }
+'''
+        started = self.start_enter(hooks, ("--from-plasma","c7"))
+        self.wait_for(lambda: self.log.exists() and "desktop request" in self.log.read_text())
+        self.assertEqual(self.ticket.read_text().splitlines()[3:], ["once","2"])
+        self.assertFalse(self.sent_shutdown())
+        self.assert_command(self.arm("cancel"))
+        self.assertIn("已取消", self.finish_enter(started, 1))
+        self.assertFalse(self.ticket.exists())
+        self.assertFalse(self.drop_in.exists())
 
     def test_candidate_change_during_second_check_cancels_without_control(self):
         child = self.start_enter('''
@@ -506,6 +622,56 @@ exec /usr/bin/sleep 20
         self.assert_command(result, 124)
         self.assertIn("session ready", result.stderr)
         self.assertIn("heartbeat expired", result.stderr)
+
+    def test_supervisor_checks_active_seat_and_restores_before_system_action(self):
+        # The fixtures override every OS action and never invoke loginctl or systemctl.
+        controller = self.scripts / "controller.sh"
+        self.make_executable(controller, r'''
+wdeck_prepare() { echo prepare >>"$WDECK_FIXTURE_LOG"; }
+wdeck_restore() { echo restore >>"$WDECK_FIXTURE_LOG"; return "$RESTORE"; }
+owns_current_seat() { echo seat >>"$WDECK_FIXTURE_LOG"; return "$SEAT"; }
+issue_system_action() {
+    [[ ! -L "$XDG_RUNTIME_DIR/gamescope-primary" && ! -e "$WDECK_HEARTBEAT" ]] || return 1
+    echo "action $1" >>"$WDECK_FIXTURE_LOG"
+}
+''')
+        self.make_executable(self.release / "bin/wdeck-session", r'''#!/usr/bin/bash
+printf '%s 1\n' "${READY_PID:-$$}" >"$WDECK_HEARTBEAT"
+exit "$STATUS"
+''')
+        for status, restore, seat, pid, code, expected in [
+            (90, 0, 0, "", 0, ["seat", "action 90"]),
+            (91, 0, 0, "", 0, ["seat", "action 91"]),
+            (92, 0, 0, "", 0, ["seat", "action 92"]),
+            (90, 1, 0, "", 0, []),
+            (91, 0, 1, "", 0, ["seat"]),
+            (92, 0, 0, "1", 1, []),
+            (93, 0, 0, "", 93, []),
+        ]:
+            self.log.write_text("")
+            self.environment.update(RESTORE=str(restore), SEAT=str(seat), STATUS=str(status), READY_PID=pid)
+            self.assert_command(self.supervisor(), code)
+            self.assertEqual(self.log.read_text().splitlines(), ["prepare", "restore"] + expected)
+            (self.runtime / "fixture-wayland").unlink()
+
+    def test_primary_alias_is_available_without_oled_and_preserves_other_owners(self):
+        alias = self.runtime / "gamescope-primary"
+        socket = self.runtime / "fixture-wayland"
+        self.make_executable(self.release / "bin/wdeck-session", """#!/usr/bin/bash
+test "$XDG_RUNTIME_DIR/gamescope-primary" -ef "$XDG_RUNTIME_DIR/fixture-wayland" || exit 4
+exit 13
+""")
+        self.assert_command(self.supervisor(), 13)
+        self.assertFalse(alias.is_symlink())
+        socket.unlink()
+        alias.symlink_to(socket.name)
+        self.assert_command(self.supervisor(), 13)
+        self.assertEqual(alias.readlink(), Path(socket.name))
+        socket.unlink()
+        alias.unlink()
+        alias.symlink_to("foreign")
+        self.assert_command(self.supervisor(), 1)
+        self.assertEqual(alias.readlink(), Path("foreign"))
 
     def test_oled_requires_usb_and_restores_only_its_own_protection(self):
         helper = self.release / "bin/pds-oled"

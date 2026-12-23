@@ -394,12 +394,13 @@ mod tests {
         assert!(SystemAction::parse("/usr/bin/systemctl").is_none());
         assert!(!ctrl.request_exit(Role::Shell, SystemAction::Desktop, |_| false));
         assert!(ctrl.leaving.is_none());
-        for (key, action) in [
-            ("desktop", SystemAction::Desktop),
-            ("off", SystemAction::Shutdown),
-            ("restart", SystemAction::Restart),
+        for (key, action, status) in [
+            ("desktop", SystemAction::Desktop, 90),
+            ("off", SystemAction::Shutdown, 91),
+            ("restart", SystemAction::Restart, 92),
         ] {
             assert_eq!(SystemAction::parse(key), Some(action));
+            assert_eq!(action.exit_code(), status);
             assert!(ctrl.request_exit(
                 Role::Home,
                 action,

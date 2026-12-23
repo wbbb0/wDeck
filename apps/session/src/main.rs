@@ -234,6 +234,7 @@ mod monitoring_tests {
 struct Controls {
     power_menu: bool,
     leaving: Option<Role>,
+    transition: Option<workers::SystemAction>,
     suspended_at: Option<Instant>,
     close_after_focus: Option<(u64, library::CloseRequest)>,
     snapshot: wdeck_device::DeviceSnapshot,
@@ -620,7 +621,18 @@ fn clock() -> String {
         format!("{:02}:{:02}", t.tm_hour, t.tm_min)
     }
 }
-fn main() -> Result<()> {
+fn main() -> Result<std::process::ExitCode> {
+    let mut action = None;
+    run_session(&mut action)?;
+    let status = if STOP.load(Ordering::Acquire) {
+        0
+    } else {
+        action.map_or(0, workers::SystemAction::exit_code)
+    };
+    Ok(std::process::ExitCode::from(status))
+}
+
+fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--close-inner")) {
         return run::deliver_inner_close();
     }
@@ -649,5 +661,9 @@ fn main() -> Result<()> {
     let mut core = Core::create(paths, managed, tx, update)?;
     let result = core.serve(rx, clients);
     core.notices.shutdown();
-    result
+    result?;
+    if managed && core.monitor.sequence > 0 && !core.busy() {
+        *action = core.control.transition.take();
+    }
+    Ok(())
 }

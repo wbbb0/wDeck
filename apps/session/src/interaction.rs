@@ -313,11 +313,12 @@ impl Core {
                 }
                 self.workers.queue(Work::Status);
             }
-            Update::System { ok } => {
+            Update::System { ok, action } => {
                 let Some(role) = self.control.leaving.take() else {
                     return Ok(());
                 };
-                if ok {
+                if ok && self.managed && !self.busy() {
+                    self.control.transition = Some(action);
                     self.done = true;
                 } else {
                     if matches!(self.pages.view(role), Some(pages::View::Confirm(_))) {

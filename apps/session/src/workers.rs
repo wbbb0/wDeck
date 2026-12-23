@@ -25,19 +25,15 @@ impl SystemAction {
             _ => None,
         }
     }
-    fn execute(self, device: &Device) -> bool {
-        let (program, arg) = match self {
-            Self::Desktop => ("/usr/bin/steamos-session-select", "desktop"),
-            Self::Shutdown => ("/usr/bin/systemctl", "poweroff"),
-            Self::Restart => ("/usr/bin/systemctl", "reboot"),
-        };
-        device.active()
-            && std::process::Command::new("/usr/bin/timeout")
-                .args(["--kill-after=2", "12", program, arg])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
+    // Only the ready, supervised core can return these statuses. A session
+    // switch tears down the entire Gamescope service on Armada. The supervisor
+    // must release its devices before it calls the OS (platform/armada/supervise).
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Self::Desktop => 90,
+            Self::Shutdown => 91,
+            Self::Restart => 92,
+        }
     }
 }
 
@@ -98,6 +94,7 @@ pub enum Update {
     },
     System {
         ok: bool,
+        action: SystemAction,
     },
     Page {
         role: Role,
@@ -182,7 +179,8 @@ impl Workers {
             for button in buttons {
                 let result = match button {
                     Work::System(action) => Update::System {
-                        ok: action.execute(&device),
+                        ok: device.active(),
+                        action,
                     },
                     Work::VolumeStep(up) => match device.adjust_output(up) {
                         Ok(level) => Update::Volume(level),

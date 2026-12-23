@@ -13,6 +13,7 @@ import unittest
 
 INSTALL = Path(__file__).resolve().parents[2] / "tools/install-armada.py"
 SPEC = runpy.run_path(str(INSTALL))
+SHORTCUT = runpy.run_path(str(INSTALL.with_name("desktop-shortcut.py")))
 
 class Installer(unittest.TestCase):
     def setUp(self):
@@ -58,6 +59,70 @@ class Installer(unittest.TestCase):
         self.run_cli("two", sha)
         self.assertEqual(self.current.readlink(), Path("releases/two"))
         return self.root / "releases/one"
+
+    def test_desktop_shortcuts_are_repeatable_and_do_not_replace_user_files(self):
+        self.two_releases()
+        wrapper = self.current / "platform/armada/enter"
+        wrapper.write_text("#!/usr/bin/bash\n# --from-plasma --desktop\n")
+        wrapper.chmod(0o700)
+        desktop = self.home / "Desktop"
+        desktop.mkdir()
+        item = desktop / "wdeck-session.desktop"
+        app = self.home / ".local/share/applications/wdeck-session.desktop"
+        def run(remove=False):
+            before = os.umask(0o077)
+            try:
+                SHORTCUT["apply"](self.home,remove)
+            finally:
+                os.umask(before)
+        run()
+        run()
+        self.assertTrue(os.access(item,os.X_OK))
+        self.assertIn("/wdeck/start-desktop", item.read_text())
+        launcher = self.root / "start-desktop"
+        self.assertEqual(launcher.read_bytes(), SHORTCUT["LAUNCHER"])
+        self.assertEqual(item.read_bytes(),app.read_bytes())
+        item.write_text("unrelated")
+        with self.assertRaises(SystemExit):
+            run(True)
+        self.assertTrue(app.exists())
+        self.assertEqual(item.read_text(),"unrelated")
+        item.unlink()
+        item.symlink_to(app)
+        with self.assertRaises(SystemExit):
+            run()
+        item.unlink()
+        run(True)
+        self.assertFalse(app.exists())
+        self.assertFalse(item.exists())
+        self.assertFalse(launcher.exists())
+
+    def test_desktop_supports_localized_directory_and_rollback(self):
+        old = self.two_releases()
+        desktop = self.home / "我的 桌面"
+        desktop.mkdir()
+        (self.home / ".config").mkdir()
+        (self.home / ".config/user-dirs.dirs").write_text('XDG_DESKTOP_DIR="$HOME/我的 桌面"\n')
+        wrapper = self.current / "platform/armada/enter"
+        wrapper.write_text('#!/usr/bin/bash\n# --from-plasma --desktop\nprintf "launched %s" "$1"\n')
+        (self.current / "SHA256SUMS").write_text(
+            f"{hashlib.sha256(wrapper.read_bytes()).hexdigest()}  platform/armada/enter\n"
+        )
+        mask = os.umask(0o077)
+        try:
+            SHORTCUT["apply"](self.home, False)
+        finally:
+            os.umask(mask)
+        self.assertTrue((desktop / "wdeck-session.desktop").is_file())
+        launcher = self.root / "start-desktop"
+        # Use a local fake for the incompatible-version dialog.
+        launcher.write_text(launcher.read_text().replace("kdialog --title", "echo --title"))
+        result = subprocess.run([launcher], capture_output=True, text=True, timeout=3)
+        self.assertEqual(result.stdout, "launched --desktop")
+        self.run_cli(old.name)
+        result = subprocess.run([launcher], capture_output=True, text=True, timeout=3)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Desktop entry unavailable", result.stdout)
 
     def test_install_select_and_reselect_without_touching_user_data(self):
         old = self.two_releases()

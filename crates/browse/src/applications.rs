@@ -236,6 +236,7 @@ fn is_desktop_app(id: &str, values: &BTreeMap<String, String>, settings: &Settin
         .unwrap_or_default();
     let id = id.to_ascii_lowercase();
     if id == "steam.desktop"
+        || id == "wdeck-session.desktop"
         || id.contains("com.valvesoftware.steam")
         || exec.contains("steam://")
         || exec.split_ascii_whitespace().any(|token| {
@@ -528,6 +529,11 @@ mod tests {
             &system,
             "session.desktop",
             "Type=Application\nName=Session change\nExec=/usr/bin/steamos-session-select desktop",
+        );
+        write(
+            &system,
+            "wdeck-session.desktop",
+            "Type=Application\nName=wDeck\nExec=/fixture/enter --desktop",
         );
         write(
             &system,

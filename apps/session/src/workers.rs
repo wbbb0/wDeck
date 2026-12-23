@@ -1,6 +1,6 @@
 //! Bounded I/O lanes. A busy network mount must not delay input, device
 //! brightness changes or a separate local directory read.
-use crate::db::Paths;
+use crate::{brightness, db::Paths};
 use anyhow::{Context, Result};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::{fs, path::PathBuf, thread, time::Duration};
@@ -63,10 +63,8 @@ pub enum Work {
         lid: bool,
         menu: bool,
     },
-    Brightness {
-        main: bool,
-        level: u8,
-    },
+    Brightness(brightness::Write),
+    ReadMain,
     Scan,
     Apps,
     Status,
@@ -87,6 +85,8 @@ pub enum Update {
     Applications(Vec<DesktopApp>),
     Nested(wdeck_performance::NestedCapabilities),
     Status(DeviceSnapshot),
+    Brightness(brightness::Readback),
+    Main(Option<wdeck_device::Backlight>),
     Volume(wdeck_device::AudioLevel),
     Resumed {
         ok: bool,
@@ -199,7 +199,7 @@ impl Workers {
         });
         let (report, device_seat) = (tx.clone(), seat.clone());
         thread::spawn(move || {
-            let mut device = open_device(device_seat.clone());
+            let device = open_device(device_seat.clone());
             let mut home = open_device(device_seat.clone());
             let mut shell = open_device(device_seat);
             while let Ok(action) = actions.recv() {
@@ -231,39 +231,42 @@ impl Workers {
                         } else {
                             &mut home
                         };
-                        let result = panel
-                            .apply(revision, &key, &value)
-                            .map_err(|e| e.to_string());
+                        let start = std::time::Instant::now();
+                        let mut result = panel.apply(revision, &key, &value);
+                        if key == "device.display.main" {
+                            let light = panel.main_backlight();
+                            brightness::log(
+                                "settings",
+                                ticket,
+                                value.parse().unwrap_or(0),
+                                light.as_ref(),
+                                result.as_ref().err().copied(),
+                                start,
+                            );
+                            // A settings write outlives its page ticket. Publish its reading
+                            // even if the user has already returned to the sidebar.
+                            if report.send(Update::Main(light)).is_err() {
+                                break;
+                            }
+                            if let Err(error) = result {
+                                let mut current = panel.load("display");
+                                current.error = error.to_string();
+                                result = Ok(current);
+                            }
+                        }
                         Update::Page {
                             role,
                             ticket,
                             bottom_adjusted: key == "device.display.bottom" && result.is_ok(),
-                            result,
+                            result: result.map_err(|e| e.to_string()),
                         }
                     }
                     Work::Volume(v) => match device.set_output_volume(v) {
                         Ok(()) => Update::Status(device.snapshot()),
                         Err(e) => Update::Error(e.to_string()),
                     },
-                    Work::Brightness { main, level } => {
-                        let page = device.load("display");
-                        let Some(f) = page.fields.iter().find(|f| {
-                            f.key
-                                == if main {
-                                    "device.display.main"
-                                } else {
-                                    "device.display.bottom"
-                                }
-                        }) else {
-                            let _ = report.send(Update::Error("屏幕调光不可用".into()));
-                            continue;
-                        };
-                        match device.apply(page.revision, &f.key, &level.clamp(1, 100).to_string())
-                        {
-                            Ok(_) => Update::Status(device.snapshot()),
-                            Err(e) => Update::Error(e.to_string()),
-                        }
-                    }
+                    Work::Brightness(write) => Update::Brightness(write.apply(&device)),
+                    Work::ReadMain => Update::Main(device.main_backlight()),
                     _ => continue,
                 };
                 if report.send(result).is_err() {

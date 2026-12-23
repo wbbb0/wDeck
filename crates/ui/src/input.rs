@@ -140,6 +140,15 @@ impl Context {
         }
         self.submit(revision, key, value, remote)
     }
+    fn pointer_field(&mut self, id: &str, amount: Option<f32>, shell: bool) -> Option<Action> {
+        if !self.panel_mut()?.locate(id) {
+            return None;
+        }
+        if shell {
+            self.w.set_on_rail(false);
+        }
+        self.field(amount, 0)
+    }
     pub(crate) fn filter(&mut self, mut event: Action) -> Option<Action> {
         if matches!(
             event,
@@ -252,23 +261,8 @@ impl Context {
                     .step(if dy > 0. { Nav::Up } else { Nav::Down });
                 None
             }
-            Action::Click(id) => {
-                if self.panel_mut()?.locate(&id) {
-                    if shell {
-                        self.w.set_on_rail(false);
-                    }
-                    self.field(None, 0)
-                } else {
-                    None
-                }
-            }
-            Action::Change(id, q) => {
-                if self.panel_mut()?.locate(&id) {
-                    self.field(q.parse().ok(), 0)
-                } else {
-                    None
-                }
-            }
+            Action::Click(id) => self.pointer_field(&id, None, shell),
+            Action::Change(id, q) => self.pointer_field(&id, q.parse().ok(), shell),
             _ => None,
         }
     }

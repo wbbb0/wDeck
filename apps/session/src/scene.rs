@@ -679,6 +679,7 @@ impl Core {
         }
         match owner.role {
             Some(Role::Home) => {
+                self.refresh_display(Role::Home);
                 self.replay(Role::Home);
             }
             Some(Role::Import) => {

@@ -1,5 +1,6 @@
 //! The session actor owns SQLite, the navigation stacks and focus generations.
 //! Slow work reports back through private queues, never through a public socket.
+mod brightness;
 mod clients;
 mod db;
 mod focus;
@@ -238,6 +239,7 @@ struct Controls {
     suspended_at: Option<Instant>,
     close_after_focus: Option<(u64, library::CloseRequest)>,
     snapshot: wdeck_device::DeviceSnapshot,
+    brightness: brightness::Quick,
     capabilities: perf::Capabilities,
     nested: perf::NestedCapabilities,
     fingerprint: Option<wdeck_launcher::RuntimeFingerprint>,

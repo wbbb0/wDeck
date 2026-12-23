@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Drive the real UI over a private test socket. Run on an isolated X server."""
+import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -54,17 +56,35 @@ def fixtures(tmp):
                             art=dict(cover=str(file),hero=str(file))))
     return entries
 
-def exercise(app,dir,tmp):
+@contextmanager
+def client(app, role, tmp):
     link,child=socket.socketpair()
     link.settimeout(10)
     env=dict(os.environ,WDECK_PIPE="stdin")
     p=subprocess.Popen([app],env=env,stdin=child,cwd=tmp)
     child.close()
     try:
-        send(link,{"Hello":dict(role="home",theme={},status={"clock":"17:40","wifi":True,"battery":"78%","bluetooth":True})})
+        send(link,{"Hello":dict(role=role,theme={},status={"clock":"17:40","wifi":True,"battery":"78%","bluetooth":True})})
         win=read(link)["command"]["Online"]["window"]
+        if role == "shell":
+            # The real compositor maps the secondary layer after registration.
+            xd("windowmap", "--sync", win)
         xd("windowfocus","--sync",win)
-        send(link,{"Activation":{"generation":1,"active":True,"visible":True,"task":"home"}})
+        send(link,{"Activation":{"generation":1,"active":True,"visible":True,"task":role}})
+        yield link, win
+    finally:
+        try: send(link,"Exit")
+        except OSError:pass
+        link.close()
+        try: p.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            p.terminate()
+            p.wait()
+        if p.returncode: print("client status",p.returncode,file=sys.stderr)
+
+
+def exercise(app,dir,tmp):
+    with client(app, "home", tmp) as (link, _):
         send(link,{"Library":{"games":[],"apps":[]}})
         time.sleep(.4)
         screenshot(dir,"empty")
@@ -90,19 +110,81 @@ def exercise(app,dir,tmp):
         key("Escape","ctrl+f")
         screenshot(dir,"editor")
         key("Escape")
-        print("UI smoke passed")
-    finally:
-        try: send(link,"Exit")
-        except OSError:pass
-        link.close()
-        try: p.wait(timeout=4)
-        except subprocess.TimeoutExpired:
-            p.terminate()
-            p.wait()
-        if p.returncode: print("client status",p.returncode,file=sys.stderr)
+        print("Home UI smoke passed")
+
+
+def quick_page(revision, brightness, volume):
+    def field(key, label, icon="", value="", control="Link"):
+        return dict(key=key, label=label, detail="", value=value, icon=icon,
+                    control=control, disabled=False, primary=False)
+
+    def slider(key, label, icon, minimum, step, value):
+        return field(key, label, icon, control={"Range": {
+            "min": minimum, "max": 100, "step": step, "value": value,
+        }})
+
+    return {"Page": dict(
+        id="rail.quick", revision=revision, title="快速控制", note="", art="", style="Quick",
+        fields=[slider("volume", "音量", "volume", 0, 5, volume),
+                slider("brightness", "主屏亮度", "sun", 1, 1, brightness),
+                field("wifi", "Wi-Fi", "wifi", "开"), field("bluetooth", "蓝牙", "bluetooth", "关"),
+                field("quiet", "免打扰", control={"Toggle": False}),
+                field("display", "显示与亮度", "sun"), field("audio", "音频设备", "volume")],
+        cursor="", primary="", secondary="", steps=[], step=0, error="",
+    )}
+
+
+def exercise_shell(app, out, tmp):
+    with client(app, "shell", tmp) as (link, win):
+        link.settimeout(3)
+
+        def redraw(revision, brightness, volume=40):
+            send(link, quick_page(revision, brightness, volume))
+            send(link, {"Ping": revision})
+            assert read(link)["command"] == {"Pong": revision}, "quick page was not processed"
+
+        def expect_level(revision, control, level, action):
+            try:
+                request = read(link)
+            except TimeoutError as error:
+                raise AssertionError(f"{action}: no {control} field request for {level}%") from error
+            expected = {"Field": {"revision": revision, "key": control, "value": str(level)}}
+            assert request["generation"] == 1 and request["command"] == expected, (action, request)
+
+        redraw(1, 28)
+        # Verify the initial focus really belongs to the rail.
+        send(link, {"Navigate": "down"})
+        assert read(link)["command"] == {"Shelf": {"tab": 1}}
+        send(link, {"Navigate": "up"})
+        assert read(link)["command"] == {"Shelf": {"tab": 0}}
+        geometry = dict(line.split("=", 1) for line in xd("getwindowgeometry", "--shell", win).splitlines())
+        assert (geometry["WIDTH"], geometry["HEIGHT"]) == ("1280", "720"), geometry
+        time.sleep(0.4)
+        # At this screen size (1102, 195) is 62% along the second row's track.
+        xd("mousemove", "--sync", "--window", win, 1102, 195, "click", 1)
+        expect_level(1, "brightness", 62, "mouse click on the second slider")
+        # A brightness-only update keeps the same page capability.
+        redraw(1, 62)
+        key("Right")
+        expect_level(1, "brightness", 63, "first keyboard direction after clicking the slider")
+        redraw(1, 63)
+        send(link, {"Navigate": "left"})
+        expect_level(1, "brightness", 62, "controller direction after a page update")
+        redraw(2, 62, volume=45)
+        screenshot(out, "shell-brightness")
+        key("Up", "Right")
+        expect_level(2, "volume", 50, "keyboard navigation to the first row")
+        print("Shell slider focus smoke passed")
 
 if __name__=="__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("home", type=Path, help="wdeck-home with wdeck-shell in the same directory")
+    parser.add_argument("out", type=Path, help="screenshot directory")
+    parser.add_argument("--shell-only", action="store_true", help="run only the shell slider focus check")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="wdeck-ui-") as path:
-        out=Path(sys.argv[2])
-        out.mkdir(exist_ok=True,parents=True)
-        exercise(str(Path(sys.argv[1]).resolve()),out,Path(path))
+        args.out.mkdir(exist_ok=True, parents=True)
+        home = args.home.resolve()
+        if not args.shell_only:
+            exercise(home, args.out, Path(path))
+        exercise_shell(home.with_name("wdeck-shell"), args.out, Path(path))

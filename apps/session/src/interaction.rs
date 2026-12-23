@@ -280,6 +280,21 @@ impl Core {
                 self.status();
                 self.update_quick()?;
             }
+            Update::Main(light) => {
+                self.control.snapshot.main_backlight = light;
+                self.update_quick()?;
+            }
+            Update::Brightness(reply) => {
+                // The same FIFO delivers status samples, settings and writes.
+                // Only the final write may retire the selected value.
+                self.control.snapshot.main_backlight = reply.light;
+                if self.control.brightness.finish(reply.ticket) {
+                    if let Some(error) = reply.error {
+                        self.inform(format!("主屏亮度未调整，{error}"));
+                    }
+                    self.update_quick()?;
+                }
+            }
             Update::Page {
                 role,
                 ticket,

@@ -183,7 +183,7 @@ impl Core {
             None => "—",
         };
         let vol = s.output_volume.map_or(0, |v| v.percent.min(100));
-        let light = s.main_backlight.as_ref().map_or(0, |v| v.percent);
+        let light = self.control.brightness.displayed(s.main_backlight.as_ref());
         p.push(
             Field::new("volume", "音量")
                 .glyph("volume")
@@ -322,10 +322,12 @@ impl Core {
             }
             (View::Shelf(0), "brightness") => {
                 let level = value.parse::<u8>()?;
-                if self.workers.queue(Work::Brightness { main: true, level }) {
-                    if let Some(ref mut light) = self.control.snapshot.main_backlight {
-                        light.percent = level;
-                    }
+                let ticket = self.pages.next();
+                if !self.control.brightness.request(ticket, level, |write| {
+                    self.workers.queue(Work::Brightness(write))
+                }) {
+                    eprintln!("wDeck brightness source=quick ticket={ticket} target={level} result=queue-full");
+                    self.inform("亮度调节繁忙，请稍后重试");
                 }
             }
             (View::Shelf(0), "profile") => {

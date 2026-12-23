@@ -219,6 +219,22 @@ enum Action {
     Cancel,
 }
 
+struct BrightnessPercent(u8);
+
+impl BrightnessPercent {
+    fn new(percent: u8) -> Result<Self> {
+        if (1..=100).contains(&percent) {
+            Ok(Self(percent))
+        } else {
+            Err(DeviceError::Invalid)
+        }
+    }
+
+    fn raw(&self, max: u32) -> u32 {
+        (u64::from(self.0) * u64::from(max)).div_ceil(100) as u32
+    }
+}
+
 struct Pairing {
     process: PairProcess,
     name: String,
@@ -418,14 +434,9 @@ impl Device {
                 previous,
                 max,
             } => {
-                let percent = value
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|value| (1..=100).contains(value))
-                    .ok_or(DeviceError::Invalid)?;
-                let raw = u32::try_from((u64::from(percent) * u64::from(max)).div_ceil(100))
-                    .map_err(|_| DeviceError::Invalid)?;
-                self.set_backlight(node, previous, raw)?;
+                let percent =
+                    BrightnessPercent::new(value.parse().map_err(|_| DeviceError::Invalid)?)?;
+                self.set_backlight(node, previous, |_| percent.raw(max))?;
             }
             Action::Pair { id, name } => {
                 if self.pairing.is_some() {
@@ -466,7 +477,14 @@ impl Device {
 
     /// Use the last raw requested reading to avoid clobbering a change made by another controller.
     pub fn set_bottom_backlight(&self, expected: u32, level: u32) -> Result<Backlight> {
-        self.set_backlight(BOTTOM, expected, level)
+        self.set_backlight(BOTTOM, expected, |_| level)
+    }
+
+    /// Set the main display to 1–100% of its current maximum, rounding up.
+    /// Pass the last raw requested reading to detect another controller's change.
+    pub fn set_main_brightness_percent(&self, expected: u32, percent: u8) -> Result<Backlight> {
+        let percent = BrightnessPercent::new(percent)?;
+        self.set_backlight(MAIN, expected, |max| percent.raw(max))
     }
 
     pub fn set_output_volume(&self, percent: u8) -> Result<()> {
@@ -494,7 +512,12 @@ impl Device {
         self.ensure_active().is_ok()
     }
 
-    fn set_backlight(&self, node: &'static str, expected: u32, level: u32) -> Result<Backlight> {
+    fn set_backlight(
+        &self,
+        node: &'static str,
+        expected: u32,
+        level: impl FnOnce(u32) -> u32,
+    ) -> Result<Backlight> {
         self.ensure_active()?;
         let before = system::backlight(node).ok_or(DeviceError::Unavailable)?;
         if before.write_blocked {
@@ -503,6 +526,7 @@ impl Device {
         if before.requested != expected {
             return Err(DeviceError::Changed);
         }
+        let level = level(before.max);
         if level > before.max || level == 0 && node != BOTTOM {
             return Err(DeviceError::Invalid);
         }
@@ -1008,6 +1032,38 @@ fn clean(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn main_brightness_rejects_out_of_range_percent_and_requires_active_session() {
+        let device = Device::new();
+        for percent in [0, 101] {
+            assert_eq!(
+                device.set_main_brightness_percent(2048, percent),
+                Err(DeviceError::Invalid)
+            );
+        }
+        for percent in [1, 100] {
+            assert_eq!(
+                device.set_main_brightness_percent(2048, percent),
+                Err(DeviceError::Inactive)
+            );
+        }
+    }
+
+    #[test]
+    fn brightness_rounds_to_the_smallest_raw_level_that_displays_the_selected_percent() {
+        for percent in 1..=100 {
+            let level = BrightnessPercent::new(percent).unwrap().raw(4096);
+            assert_eq!(level * 100 / 4096, u32::from(percent));
+            assert!((level - 1) * 100 / 4096 < u32::from(percent));
+        }
+        for (percent, expected) in [(1, 42_949_673), (99, 4_252_017_623), (100, u32::MAX)] {
+            assert_eq!(
+                BrightnessPercent::new(percent).unwrap().raw(u32::MAX),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn password_page_codes_and_session_controls_are_scoped_to_current_page() {

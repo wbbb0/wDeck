@@ -73,12 +73,39 @@ struct Permit {
     wire: Page,
     original: u64,
 }
+impl Permit {
+    /// Only the current value of this absolute slider may change without
+    /// invalidating a second input already in transit from the same surface.
+    fn same_quick_controls(&self, next: &Page) -> bool {
+        if self.view != View::Shelf(0) || self.original != next.revision {
+            return false;
+        }
+        let mut old = self.wire.clone();
+        old.revision = self.original;
+        let Some((a, b)) = old
+            .fields
+            .iter_mut()
+            .zip(&next.fields)
+            .find(|(f, _)| f.key == "brightness")
+        else {
+            return false;
+        };
+        let (Control::Range { value: current, .. }, Control::Range { value, .. }) =
+            (&mut a.control, &b.control)
+        else {
+            return false;
+        };
+        *current = *value;
+        old == *next
+    }
+}
 #[derive(Default)]
 pub(super) struct Pages {
     stacks: HashMap<Role, Vec<View>>,
     permits: HashMap<Role, Permit>,
     serial: u64,
     device: HashMap<Role, u64>,
+    reread_display: HashSet<Role>,
     layout: Option<Role>,
     pub(super) shelf: u8,
     pub(super) detail: Option<String>,
@@ -95,7 +122,15 @@ impl Pages {
     }
     fn grant(&mut self, r: Role, view: View, mut p: Page) -> Page {
         let original = p.revision;
-        p.revision = self.next();
+        p.revision = if r == Role::Shell && view == View::Shelf(0) {
+            self.permits
+                .get(&r)
+                .filter(|old| old.same_quick_controls(&p))
+                .map(|old| old.wire.revision)
+                .unwrap_or_else(|| self.next())
+        } else {
+            self.next()
+        };
         self.permits.insert(
             r,
             Permit {
@@ -143,6 +178,7 @@ impl Core {
     }
     fn clear(&mut self, r: Role) {
         self.pages.device.remove(&r);
+        self.pages.reread_display.remove(&r);
         self.pages.permits.remove(&r);
         self.pages.stacks.remove(&r);
         self.ui.emit(r, Event::Page(None));
@@ -166,6 +202,7 @@ impl Core {
     }
     pub(super) fn pop(&mut self, role: Role) -> Result<()> {
         self.pages.device.remove(&role);
+        self.pages.reread_display.remove(&role);
         let stack = self.pages.stacks.entry(role).or_default();
         stack.pop();
         if stack.is_empty() {
@@ -235,6 +272,9 @@ impl Core {
         }
         self.clear(role);
         let tab = self.pages.shelf.min(3);
+        if tab == 0 {
+            self.workers.queue(Work::ReadMain);
+        }
         self.push(role, View::Shelf(tab))?;
         if let Some(id) = self.pages.detail.clone() {
             self.ui.emit(role, Event::Tabs { tab: 2 });
@@ -264,6 +304,9 @@ impl Core {
                     ticket,
                     section: section.clone(),
                 }) {
+                    if section == "display" {
+                        self.control.brightness.seal();
+                    }
                     self.pages.device.insert(r, ticket);
                     Page::new("loading", "正在读取设备…")
                 } else {
@@ -330,20 +373,29 @@ impl Core {
     }
     pub(super) fn refresh_backlights(&mut self) {
         for role in [Role::Home, Role::Shell] {
-            if !matches!(self.pages.view(role), Some(View::Device(ref section)) if section == "display")
-            {
-                continue;
-            }
-            // Re-read the actual level and the original value needed for
-            // compare-before-write. Keep the old view visible while reading.
-            let ticket = self.pages.next();
-            if self.workers.queue(Work::Devices {
-                role,
-                ticket,
-                section: "display".into(),
-            }) {
-                self.pages.device.insert(role, ticket);
-            }
+            self.refresh_display(role);
+        }
+    }
+    pub(super) fn refresh_display(&mut self, role: Role) {
+        if !matches!(self.pages.view(role), Some(View::Device(ref section)) if section == "display")
+        {
+            return;
+        }
+        // The other surface may have changed the level while this one was
+        // hidden. Renew its compare-before-write value without losing an
+        // in-flight device action or blanking the current page.
+        if self.pages.device.contains_key(&role) {
+            self.pages.reread_display.insert(role);
+            return;
+        }
+        let ticket = self.pages.next();
+        if self.workers.queue(Work::Devices {
+            role,
+            ticket,
+            section: "display".into(),
+        }) {
+            self.control.brightness.seal();
+            self.pages.device.insert(role, ticket);
         }
     }
     pub(super) fn device_page(&mut self, r: Role, ticket: u64, result: Result<Page, String>) {
@@ -351,7 +403,9 @@ impl Core {
             return;
         }
         self.pages.device.remove(&r);
+        let again = self.pages.reread_display.remove(&r);
         if let Some(view @ View::Device(_)) = self.pages.view(r) {
+            let display = matches!(&view, View::Device(section) if section == "display");
             match result {
                 Ok(mut page) => {
                     if page.id == "device.display"
@@ -389,7 +443,11 @@ impl Core {
                     }
                 }
             }
-            self.workers.queue(Work::Status);
+            if again && display {
+                self.refresh_display(r);
+            } else if !display {
+                self.workers.queue(Work::Status);
+            }
         }
     }
     pub(super) fn field(&mut self, r: Role, revision: u64, key: &str, value: String) -> Result<()> {
@@ -414,8 +472,11 @@ impl Core {
                 let outcome = self.archives.edit(&self.db, inner, key, value)?;
                 self.save_result(outcome)
             }
-            View::Device(_) => {
+            View::Device(section) => {
                 if self.pages.device.contains_key(&r) {
+                    if section == "display" && key == "device.display.main" {
+                        self.inform("正在同步亮度，请稍后重试");
+                    }
                     return Ok(());
                 }
                 if matches!(key, "bottom.timeout" | "bottom.seconds") {
@@ -461,6 +522,9 @@ impl Core {
                     "device queue full"
                 );
                 self.pages.device.insert(r, ticket);
+                if key == "device.display.main" {
+                    self.control.brightness.seal();
+                }
                 Ok(())
             }
             View::Shelf(2) | View::Notice(_) => {
@@ -574,6 +638,44 @@ mod tests {
                 Some(valid)
             );
         }
+    }
+    #[test]
+    fn only_a_live_quick_slider_retains_its_capability_across_value_changes() {
+        let mut pages = Pages::default();
+        let view = View::Shelf(0);
+        let slider = |level: i32| {
+            Page::new("rail.quick", "快速控制")
+                .style(Style::Quick)
+                .fields([
+                    Field::new("brightness", "主屏亮度").range(1, 100, 1, level),
+                    Field::new("quiet", "免打扰").toggle(false),
+                ])
+        };
+        pages.stacks.insert(Role::Shell, vec![view.clone()]);
+        let initial = pages.grant(Role::Shell, view.clone(), slider(20));
+        let renewed = pages.grant(Role::Shell, view.clone(), slider(63));
+        assert_eq!(renewed.revision, initial.revision);
+        assert_eq!(pages.permits[&Role::Shell].wire, renewed);
+        assert!(pages
+            .authorize(Role::Shell, initial.revision, "brightness", "64")
+            .is_some());
+        assert!(pages
+            .authorize(Role::Shell, initial.revision, "brightness", "0")
+            .is_none());
+        let mut disabled = slider(65);
+        disabled.fields[0].disabled = true;
+        let revoked = pages.grant(Role::Shell, view.clone(), disabled);
+        assert_ne!(revoked.revision, initial.revision);
+        assert!(pages
+            .authorize(Role::Shell, initial.revision, "brightness", "65")
+            .is_none());
+        let fresh = pages.grant(Role::Shell, view.clone(), slider(65));
+        let mut changed = slider(66);
+        changed.fields[1].control = Control::Toggle(true);
+        assert_ne!(
+            fresh.revision,
+            pages.grant(Role::Shell, view, changed).revision
+        );
     }
     #[test]
     fn cannot_replay_other_views_or_stale_revisions() {

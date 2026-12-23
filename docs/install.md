@@ -9,7 +9,7 @@
 ```sh
 cd /path/to/wDeck-M1
 sha256sum --check SHA256SUMS
-tag=wd-m1-19
+tag=wd-m1-20
 bundle="$tag.tar.xz"
 digest=$(sha256sum "$bundle" | cut -d' ' -f1)
 python3 -I -B install-armada.py "$tag" --archive "$bundle" --sha256 "$digest"
@@ -42,9 +42,9 @@ entry="$HOME/.local/share/wdeck/current/platform/armada/enter"
 
 ```sh
 ls "$HOME/.local/share/wdeck/releases"
-python3 -I -B install-armada.py wd-m1-15
-# 再次选择 M1
 python3 -I -B install-armada.py wd-m1-19
+# 再次选择亮度修复版
+python3 -I -B install-armada.py wd-m1-20
 ```
 
 `wd-m1-15` 是本次验证机保留的诊断版本。它只适合经原版 Steam 进入和退出，**不要从该旧版直接切到桌面**。该版没有注销前恢复手柄的修复。日常故障优先回原版 Steam。版本选择只改变下一次的程序，不会回退数据库或游戏。用 `python3 -I -B desktop-shortcut.py --remove` 移除本工具安装且未被修改的快捷方式，库和游戏继续保留。
@@ -60,6 +60,18 @@ python3 -I -B ~/.local/share/wdeck/current/platform/armada/controller.py check
 
 控制器检查面向原版空闲状态。wDeck 正在接管手柄时看到原版配置不匹配是预期结果。请勿同时运行恢复脚本或改 InputPlumber 的系统配置。
 
+### 主屏亮度
+
+从 `wd-m1-20` 起，在掌机终端或 SSH 会话中运行以下命令，随后调整主屏亮度。按 Ctrl+C 结束查看。会话核心使用独立的 systemd scope，只查 Gamescope 单元时可能漏掉这些行。
+
+```sh
+journalctl --user -b -o cat -g '^wDeck brightness ' -f
+```
+
+`source=quick` 表示侧边栏，`source=settings` 表示显示设置。`target` 是目标百分比，`requested` 和 `actual` 是驱动的原始请求值和实际值，`percent` 是按实际值换算的百分比。`result` 和 `elapsed_ms` 记录本次写入的结果和耗时。连续调整会合并尚未写出的中间值，一行对应一次写入尝试。若队列已满，会单独记录 `result=queue-full`。
+
+插电开发灭屏会主动把主屏压到 0。若使用了 `pds-oled`，先按一次音量键恢复屏幕，再核对调整效果。
+
 ## 从源码构建
 
 在 Linux 源码根目录使用 `rust-toolchain.toml` 指定的工具链与 `Cargo.lock`。本轮使用 x86_64 Linux 和 GNU AArch64 交叉工具链。安装 rustup、C/C++ 编译器、pkg-config、make、curl、tar、xz、binutils、aarch64-linux-gnu-gcc/g++ 与对应 sysroot。系统 Rust 目标为 `aarch64-unknown-linux-gnu`。首次打包会获取并核验 RARLAB UnRAR 7.3.3 源码。缓存可用 `WDECK_CACHE` 指定。产物带上游许可，分发前请自行核对限制。
@@ -67,7 +79,7 @@ python3 -I -B ~/.local/share/wdeck/current/platform/armada/controller.py check
 ```sh
 cargo fetch --locked
 bash tools/check-linux
-bash tools/package-arm64 "$PWD/dist/wd-m1-19.tar.xz"
+bash tools/package-arm64 "$PWD/dist/wd-m1-20.tar.xz"
 ```
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。

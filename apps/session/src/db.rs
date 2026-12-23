@@ -101,11 +101,17 @@ impl Paths {
     pub fn open() -> Result<Self> {
         let home =
             PathBuf::from(std::env::var_os("HOME").context("HOME required")?).canonicalize()?;
-        let data = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| home.join(".local/share"))
-            .join("wdeck");
+        let base = if crate::enabled("WDECK_TRIAL") {
+            let p = home.join(".local/share/wdeck-diagnostics");
+            private(&p)?;
+            p
+        } else {
+            std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .unwrap_or_else(|| home.join(".local/share"))
+        };
+        let data = base.join("wdeck");
         private(&data)?;
         let data = data.canonicalize()?;
         let runtime = std::env::var_os("XDG_RUNTIME_DIR")
@@ -212,7 +218,11 @@ pub fn library_root(db: &Connection, paths: &Paths) -> Result<PathBuf> {
         ensure!(path.is_absolute(), "invalid games root");
         Ok(path)
     } else {
-        let path = paths.home.join("Games");
+        let path = if crate::enabled("WDECK_TRIAL") {
+            paths.home.join(".local/share/wdeck-diagnostics/Games")
+        } else {
+            paths.home.join("Games")
+        };
         if !path.try_exists()? {
             fs::create_dir(&path)?;
         }

@@ -13,6 +13,8 @@ use std::{
 use x11rb::{connection::Connection, protocol::Event as XEvent};
 
 const FOCUS_TIMEOUT: Duration = Duration::from_millis(1400);
+const COMMAND_BATCH: usize = 16;
+const X11_EVENT_BATCH: usize = 64;
 
 struct Pending {
     generation: u64,
@@ -56,30 +58,29 @@ pub(crate) fn spawn(display: Option<String>) -> io::Result<Platform> {
                 generation: 0,
                 pending: None,
                 last_focus: FocusSignature::default(),
+                scan_requested: false,
             };
             actor.register_shortcuts();
             actor.scan();
-            actor.observe_focus(true);
+            actor.observe_focus();
             loop {
                 let mut handled = 0;
-                for command in bridge_rx.try_iter().take(128) {
+                for command in bridge_rx.try_iter().take(COMMAND_BATCH) {
                     if command == Command::Shutdown {
                         return;
                     }
                     actor.command(command);
                     handled += 1;
                 }
-                if let Some(pending) = &actor.pending {
-                    if Instant::now() >= pending.deadline {
-                        actor.observe_focus(true);
+                let more_x11 = match actor.receive_x11() {
+                    Ok(more) => more,
+                    Err(error) => {
+                        actor.report(Event::Error(error));
+                        actor.report(Event::ExternalFocus { window: None });
+                        return;
                     }
-                }
-                if let Err(error) = actor.receive_x11() {
-                    actor.report(Event::Error(error));
-                    actor.report(Event::ExternalFocus { window: None });
-                    return;
-                }
-                if handled == 128 {
+                };
+                if more_x11 || handled == COMMAND_BATCH {
                     continue;
                 }
                 let timeout = actor
@@ -91,15 +92,11 @@ pub(crate) fn spawn(display: Option<String>) -> io::Result<Platform> {
                     Ok((readable, closed)) => {
                         if readable {
                             let mut buffer = [0; 1024];
-                            loop {
-                                match wake_read.read(&mut buffer) {
-                                    Ok(0) => break,
-                                    Ok(_) => (),
-                                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                                        break
-                                    }
-                                    Err(_) => return,
-                                }
+                            match wake_read.read(&mut buffer) {
+                                Ok(0) => return,
+                                Ok(_) => (),
+                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => (),
+                                Err(_) => return,
                             }
                         }
                         if closed {
@@ -132,6 +129,7 @@ struct Actor {
     generation: u64,
     pending: Option<Pending>,
     last_focus: FocusSignature,
+    scan_requested: bool,
 }
 
 impl Actor {
@@ -180,8 +178,7 @@ impl Actor {
             }
             Command::Scan => {
                 self.display.force_scan();
-                self.scan();
-                self.observe_focus(true);
+                self.scan_requested = true;
                 return;
             }
             _ => return,
@@ -206,64 +203,76 @@ impl Actor {
                 message,
             }),
         }
-        self.observe_focus(true);
+        self.observe_focus();
     }
 
-    fn receive_x11(&mut self) -> Result<(), String> {
-        loop {
-            let mut inspect_focus = false;
-            let mut scan = false;
-            while let Some(event) = self
+    fn receive_x11(&mut self) -> Result<bool, String> {
+        let mut scan = std::mem::take(&mut self.scan_requested);
+        let mut inspect_focus = scan;
+        let mut keyboard_mapping = false;
+        let mut shortcuts = Vec::new();
+        let mut full_batch = true;
+        for _ in 0..X11_EVENT_BATCH {
+            let Some(event) = self
                 .display
                 .connection
                 .poll_for_event()
                 .map_err(|error| error.to_string())?
-            {
-                match &event {
-                    XEvent::FocusIn(_) | XEvent::FocusOut(_) => inspect_focus = true,
-                    XEvent::DestroyNotify(event) => {
-                        self.display.forget(event.window);
-                        scan = true;
-                        inspect_focus = true;
-                    }
-                    XEvent::CreateNotify(_)
-                    | XEvent::MapNotify(_)
-                    | XEvent::UnmapNotify(_)
-                    | XEvent::ReparentNotify(_) => {
-                        scan = true;
-                        inspect_focus = true;
-                    }
-                    XEvent::PropertyNotify(event) => {
-                        let (affects_windows, affects_focus) =
-                            self.display.property_interest(event.window, event.atom);
-                        scan |= affects_windows;
-                        inspect_focus |= affects_focus;
-                    }
-                    XEvent::MappingNotify(_) => self.register_shortcuts(),
-                    XEvent::Error(error) => {
-                        self.report(Event::Error(format!("X11 event error: {error:?}")))
-                    }
-                    _ => (),
+            else {
+                full_batch = false;
+                break;
+            };
+            match &event {
+                XEvent::FocusIn(_) | XEvent::FocusOut(_) => inspect_focus = true,
+                XEvent::DestroyNotify(event) => {
+                    self.display.forget(event.window);
+                    scan = true;
+                    inspect_focus = true;
                 }
-                if let Some(shortcut) = self.shortcuts.event(&event) {
-                    self.report(Event::Shortcut(shortcut));
+                XEvent::CreateNotify(_) => scan = true,
+                XEvent::MapNotify(_) | XEvent::UnmapNotify(_) | XEvent::ReparentNotify(_) => {
+                    scan = true;
+                    inspect_focus = true;
                 }
+                XEvent::PropertyNotify(event) => {
+                    let (affects_windows, affects_focus) =
+                        self.display
+                            .property_interest(event.window, event.atom, event.state);
+                    scan |= affects_windows;
+                    inspect_focus |= affects_focus;
+                }
+                XEvent::MappingNotify(_) => keyboard_mapping = true,
+                XEvent::Error(error) => {
+                    self.report(Event::Error(format!("X11 event error: {error:?}")))
+                }
+                _ => (),
             }
-            if !scan && !inspect_focus {
-                return Ok(());
+            if let Some(shortcut) = self.shortcuts.event(&event) {
+                shortcuts.push(shortcut);
             }
-            if scan {
-                self.scan();
-            }
-            if inspect_focus {
-                self.observe_focus(true);
-            }
-            // Synchronous queries may have read more events into x11rb's internal queue.
-            // Drain those before waiting on the socket descriptor again.
         }
+        inspect_focus |= self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| !shortcuts.is_empty() || Instant::now() >= pending.deadline);
+        if inspect_focus {
+            self.observe_focus();
+        }
+        for shortcut in shortcuts {
+            self.report(Event::Shortcut(shortcut));
+        }
+        if keyboard_mapping {
+            self.register_shortcuts();
+        }
+        if scan {
+            self.scan();
+        }
+        // Round trips can move new X11 events into x11rb's user-space queue.
+        // Give commands another turn and inspect that queue before polling the fd.
+        Ok(full_batch || inspect_focus || keyboard_mapping || scan)
     }
 
-    fn observe_focus(&mut self, allow_external: bool) {
+    fn observe_focus(&mut self) {
         let actual = match self.display.focus_signature() {
             Ok(window) => window,
             Err(message) => {
@@ -300,7 +309,7 @@ impl Actor {
                 ),
             });
         }
-        if allow_external && self.last_focus != actual {
+        if self.last_focus != actual {
             self.last_focus = actual;
             self.report(Event::ExternalFocus {
                 window: actual.keyboard,

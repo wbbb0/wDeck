@@ -13,7 +13,8 @@ use x11rb::{
         xproto::{
             Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ClipOrdering,
             ConfigureWindowAux, ConnectionExt as _, EventMask, GetWindowAttributesReply,
-            InputFocus, MapState, PropMode, Rectangle, StackMode, Window, WindowClass,
+            InputFocus, MapState, PropMode, Property as PropertyState, Rectangle, StackMode,
+            Window, WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -25,7 +26,7 @@ atom_manager! {
     pub(crate) Atoms: AtomCookies {
         _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST, _NET_SUPPORTING_WM_CHECK,
         _NET_WM_PID, _NET_WM_NAME, WM_CLASS, WM_NAME, WM_TRANSIENT_FOR, WM_PROTOCOLS, WM_DELETE_WINDOW,
-        STEAM_GAME, STEAM_OVERLAY, STEAM_INPUT_FOCUS, GAMESCOPE_EXTERNAL_OVERLAY,
+        STEAM_GAME, STEAM_OVERLAY, STEAM_INPUT_FOCUS, GAMESCOPE_EXTERNAL_OVERLAY, _NET_WM_WINDOW_OPACITY,
         GAMESCOPE_FOCUSED_WINDOW, GAMESCOPE_FOCUSED_APP_GFX, GAMESCOPE_FOCUSABLE_WINDOWS,
         GAMESCOPECTRL_BASELAYER_APPID, GAMESCOPECTRL_BASELAYER_WINDOW,
     }
@@ -71,6 +72,7 @@ pub(crate) struct Display {
     res_pid: bool,
     selected: BTreeSet<Window>,
     windows: Option<Vec<WindowInfo>>,
+    resend_windows: bool,
     leases: BTreeMap<(Window, Atom), Lease>,
     layers: BTreeMap<Window, Layer>,
 }
@@ -115,6 +117,7 @@ impl Display {
             res_pid,
             selected: BTreeSet::new(),
             windows: None,
+            resend_windows: false,
             leases: BTreeMap::new(),
             layers: BTreeMap::new(),
         };
@@ -128,16 +131,18 @@ impl Display {
 
     fn refresh_backend(&mut self) {
         let atoms = &self.atoms;
-        self.gamescope = [
-            atoms.GAMESCOPE_FOCUSABLE_WINDOWS,
-            atoms.GAMESCOPE_FOCUSED_WINDOW,
-            atoms.GAMESCOPE_FOCUSED_APP_GFX,
-        ]
-        .into_iter()
-        .any(|atom| {
-            self.property(self.root, atom)
-                .is_ok_and(|property| property.is_some())
-        });
+        if !self.gamescope {
+            self.gamescope = [
+                atoms.GAMESCOPE_FOCUSABLE_WINDOWS,
+                atoms.GAMESCOPE_FOCUSED_WINDOW,
+                atoms.GAMESCOPE_FOCUSED_APP_GFX,
+            ]
+            .into_iter()
+            .any(|atom| {
+                self.property(self.root, atom)
+                    .is_ok_and(|property| property.is_some())
+            });
+        }
         self.window_manager = self
             .word(self.root, atoms._NET_SUPPORTING_WM_CHECK)
             .is_some_and(|window| {
@@ -145,24 +150,37 @@ impl Display {
             });
     }
 
-    pub fn property_interest(&self, window: Window, atom: Atom) -> (bool, bool) {
+    pub fn property_interest(
+        &mut self,
+        window: Window,
+        atom: Atom,
+        state: PropertyState,
+    ) -> (bool, bool) {
         let a = &self.atoms;
         if window == self.root {
-            let config = [
-                a._NET_SUPPORTING_WM_CHECK,
-                a._NET_CLIENT_LIST,
+            let identifies_gamescope = [
                 a.GAMESCOPE_FOCUSABLE_WINDOWS,
+                a.GAMESCOPE_FOCUSED_WINDOW,
+                a.GAMESCOPE_FOCUSED_APP_GFX,
             ]
             .contains(&atom);
+            let new_backend = !self.gamescope
+                && identifies_gamescope
+                && state == PropertyState::NEW_VALUE
+                && self
+                    .property(window, atom)
+                    .is_ok_and(|property| property.is_some());
+            self.gamescope |= new_backend;
+            // Gamescope may republish the focusable list on every switch. Actual
+            // inventory membership is determined by _NET_CLIENT_LIST or QueryTree.
+            let config = [a._NET_SUPPORTING_WM_CHECK, a._NET_CLIENT_LIST].contains(&atom);
             let focus = [
                 a._NET_ACTIVE_WINDOW,
                 a.GAMESCOPE_FOCUSED_WINDOW,
                 a.GAMESCOPE_FOCUSED_APP_GFX,
-                a.GAMESCOPECTRL_BASELAYER_APPID,
-                a.GAMESCOPECTRL_BASELAYER_WINDOW,
             ]
             .contains(&atom);
-            (config, focus)
+            (config, focus || new_backend)
         } else {
             (
                 [
@@ -183,7 +201,7 @@ impl Display {
     }
 
     pub fn force_scan(&mut self) {
-        self.windows = None;
+        self.resend_windows = true;
     }
 
     pub fn forget(&mut self, window: Window) {
@@ -236,7 +254,7 @@ impl Display {
                 self.window_info(window, attrs).ok()
             })
             .collect();
-        if self.windows.as_ref() == Some(&observed) {
+        if !std::mem::take(&mut self.resend_windows) && self.windows.as_ref() == Some(&observed) {
             return Ok(None);
         }
         self.windows = Some(observed.clone());
@@ -462,15 +480,18 @@ impl Display {
         };
         let mapped = mode != LayerMode::Hidden;
         if !mapped {
-            // Unmap before making the layer an ordinary window again.
-            self.map_layer(window, false)?;
             if self.gamescope {
+                // Gamescope stops watching properties on UnmapNotify, but may
+                // still use the cached inputFocusMode and overlay commit.
+                // Keep our overlay mapped, fully transparent and non-interactive.
                 self.write_leased(window, self.atoms.STEAM_INPUT_FOCUS, &[0])?;
-                self.write_leased(window, self.atoms.STEAM_OVERLAY, &[0])?;
-                self.write_leased(window, self.atoms.GAMESCOPE_EXTERNAL_OVERLAY, &[0])?;
+                self.write_leased(window, self.atoms._NET_WM_WINDOW_OPACITY, &[0])?;
+                self.shape_layer(window, true)?;
                 self.restore_lease(window, self.atoms.STEAM_GAME)?;
+            } else {
+                self.map_layer(window, false)?;
+                self.shape_layer(window, false)?;
             }
-            self.shape_layer(window, false)?;
         }
         self.ensure_window(base, true)?;
         if mapped {
@@ -483,7 +504,8 @@ impl Display {
             if mapped {
                 self.write_leased(window, self.atoms.STEAM_INPUT_FOCUS, &[0])?;
                 self.write_leased(window, self.atoms.STEAM_OVERLAY, &[1])?;
-                self.write_leased(window, self.atoms.GAMESCOPE_EXTERNAL_OVERLAY, &[1])?;
+                self.write_leased(window, self.atoms.GAMESCOPE_EXTERNAL_OVERLAY, &[0])?;
+                self.write_leased(window, self.atoms._NET_WM_WINDOW_OPACITY, &[u32::MAX])?;
                 if app_id != 0 {
                     self.write_leased(window, self.atoms.STEAM_GAME, &[app_id])?;
                 }

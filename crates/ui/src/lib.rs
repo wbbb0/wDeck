@@ -220,6 +220,10 @@ impl Runtime {
                 return;
             }
             Action::Receive(Event::Hello { .. }) => return,
+            Action::Receive(Event::Ping(challenge)) => {
+                c.send(Command::Pong(challenge));
+                return;
+            }
             Action::Receive(Event::Theme(t)) => {
                 c.theme = t;
                 window::theme(&c.w, &c.theme);
@@ -244,6 +248,7 @@ impl Runtime {
             Action::Receive(Event::Activation {
                 generation,
                 active,
+                visible,
                 ref task,
             }) => {
                 let switched = c.task != *task;
@@ -260,6 +265,7 @@ impl Runtime {
                         c.set_page(None);
                     }
                     if !active
+                        && !visible
                         && matches!(
                             c.role,
                             Role::Home | Role::Switcher | Role::Import | Role::Files
@@ -362,7 +368,9 @@ impl Runtime {
                 .fields
                 .iter()
                 .find(|f| f.key == p.page.primary && !f.disabled);
-            let secondary = next.map_or(p.page.secondary.as_str(), |f| &f.label);
+            let secondary = next
+                .filter(|_| p.page.style != Style::Confirm)
+                .map_or("", |f| &f.label);
             if !compact || dialog {
                 hints(
                     &c.w,

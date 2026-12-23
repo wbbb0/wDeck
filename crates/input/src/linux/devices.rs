@@ -392,6 +392,12 @@ impl Devices {
             if self.opened.contains_key(&path) {
                 continue;
             }
+            // Opening unrelated evdev nodes can wake I2C sensors and block
+            // the output thread for hundreds of milliseconds. Use sysfs as
+            // a negative filter only. Always verify the opened fd again.
+            if !candidate(&path, &self.selectors, Path::new("/sys/class/input")) {
+                continue;
+            }
             let raw = match RawDevice::open(&path) {
                 Ok(raw) => raw,
                 Err(error) => {
@@ -436,6 +442,50 @@ impl Devices {
                 Err(_) => (),
             }
         }
+    }
+}
+
+fn candidate(path: &Path, selectors: &[DeviceSelector], sys: &Path) -> bool {
+    let Some(event) = path.file_name() else {
+        return false;
+    };
+    let device = sys.join(event).join("device");
+    let name = fs::read_to_string(device.join("name")).ok();
+    selectors.iter().any(|s| {
+        if let Some(expected) = &s.path {
+            if !path_matches(path, expected) {
+                return false;
+            }
+        }
+        if s.name.is_empty() {
+            return s.path.is_some();
+        }
+        name.as_deref()
+            .is_some_and(|n| n.trim_end_matches(['\r', '\n']) == s.name)
+    })
+}
+
+#[cfg(test)]
+mod filter_tests {
+    use super::*;
+    #[test]
+    fn polling_does_not_open_unrelated_devices() {
+        let sys = std::env::temp_dir().join(format!("wdeck-devices-{}", std::process::id()));
+        fs::create_dir(&sys).unwrap();
+        let dev = sys.join("event9/device");
+        fs::create_dir_all(&dev).unwrap();
+        let selectors = [DeviceSelector {
+            name: "InputPlumber Keyboard".into(),
+            ..Default::default()
+        }];
+        let path = Path::new("/dev/input/event9");
+        assert!(!candidate(path, &selectors, &sys));
+        fs::write(dev.join("name"), "pmic_pwrkey\n").unwrap();
+        assert!(!candidate(path, &selectors, &sys));
+        fs::write(dev.join("name"), "InputPlumber Keyboard\n").unwrap();
+        assert!(candidate(path, &selectors, &sys));
+        assert!(!candidate(path, &[DeviceSelector::default()], &sys));
+        fs::remove_dir_all(sys).unwrap();
     }
 }
 

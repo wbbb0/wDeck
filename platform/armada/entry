@@ -108,7 +108,7 @@ clean_launch_files() {
     local directory=$1
     [[ -n "$directory" && "$directory" == "$state"/session.* && -d "$directory" && ! -L "$directory" ]] || return 0
     rm -f -- "$directory/launcher" "$directory/steam" "$directory/modes.cfg" "$directory/edid.bin" \
-        "$directory/short-session-tracker"
+        "$directory/edid.bin.modes" "$directory/short-session-tracker"
     rmdir -- "$directory" 2>/dev/null || true
 }
 
@@ -151,6 +151,10 @@ entry_main() {
     export WDECK_RUN_DIR="$run_dir" WDECK_PATCHED_STEAM="$run_dir/steam"
     export WDECK_SUPERVISOR="$armada_dir/supervise" WDECK_OLED_HELPER="$ticket_oled"
     export WDECK_SESSION_ID="$session" WDECK_RELEASE_DIR="$release"
+    unset WDECK_TRIAL WDECK_TIMING
+    if [[ "$ticket_mode" == trial ]]; then
+        export WDECK_TRIAL=1 WDECK_TIMING=1
+    fi
     /usr/bin/bash "$run_dir/launcher" steam || exit_code=$?
     clean_launch_files "$run_dir"
     return "$exit_code"

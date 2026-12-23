@@ -53,7 +53,9 @@ impl Server {
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                panic!("Xvfb did not open a private display. Check that /tmp/.X11-unix allows sockets: {error}");
+                panic!(
+                    "Xvfb did not open a private display. Check that /tmp/.X11-unix allows sockets: {error}"
+                );
             }
         };
         Self {
@@ -176,7 +178,7 @@ fn window(connection: &RustConnection, root: Window, name: &[u8], mapped: bool) 
 }
 
 #[track_caller]
-fn wait_event(platform: &Platform, accept: impl Fn(&Event) -> bool) -> Event {
+fn wait_event(platform: &Platform, mut accept: impl FnMut(&Event) -> bool) -> Event {
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut history = Vec::new();
     loop {
@@ -490,14 +492,87 @@ fn gamescope_contract_checks_keyboard_base_and_graphics_identity() {
             }
         );
     }
-    set(&connection, root, b"GAMESCOPE_FOCUSED_WINDOW", &[second]);
-    set(&connection, root, b"GAMESCOPE_FOCUSED_APP_GFX", &[20]);
+    let control = keycode(&connection, 0xffe3);
+    let alt = keycode(&connection, 0xffe9);
+    let left = keycode(&connection, 0xff51);
+    let inventory = atom(&connection, b"GAMESCOPE_FOCUSABLE_WINDOWS");
+    let focused_window = atom(&connection, b"GAMESCOPE_FOCUSED_WINDOW");
+    let graphics = atom(&connection, b"GAMESCOPE_FOCUSED_APP_GFX");
+    connection.xtest_get_version(2, 2).unwrap().reply().unwrap();
+    for _ in 0..128 {
+        connection
+            .change_property32(
+                PropMode::REPLACE,
+                root,
+                inventory,
+                AtomEnum::CARDINAL,
+                &[first, second],
+            )
+            .unwrap()
+            .ignore_error();
+    }
+    // Submit the graphics identity, window dirtiness and next shortcut in one
+    // flush so the actor can receive the focus and shortcut together.
+    for (property, value) in [(focused_window, second), (graphics, 20)] {
+        connection
+            .change_property32(
+                PropMode::REPLACE,
+                root,
+                property,
+                AtomEnum::CARDINAL,
+                &[value],
+            )
+            .unwrap()
+            .ignore_error();
+    }
+    connection
+        .change_property8(
+            PropMode::REPLACE,
+            second,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"renamed",
+        )
+        .unwrap()
+        .ignore_error();
+    for (kind, code) in [
+        (2, control),
+        (2, alt),
+        (2, left),
+        (3, left),
+        (3, alt),
+        (3, control),
+    ] {
+        connection
+            .xtest_fake_input(kind, code, 0, 0, 0, 0, 0)
+            .unwrap()
+            .ignore_error();
+    }
+    connection.flush().unwrap();
+    let mut focus_seen = false;
+    let mut shortcut_seen = false;
+    let mut rename_seen = false;
     wait_event(&platform, |event| {
-        event
-            == &Event::Focused {
+        match event {
+            Event::Focused {
                 generation: 2,
-                window: second,
+                window,
+            } => {
+                assert_eq!(*window, second);
+                focus_seen = true;
             }
+            Event::Shortcut(Shortcut::Previous) => {
+                assert!(focus_seen, "shortcut seen before focus confirmation");
+                shortcut_seen = true;
+            }
+            Event::Windows(windows) => {
+                rename_seen |= windows
+                    .iter()
+                    .any(|window| window.window == second && window.title == "renamed")
+            }
+            _ => (),
+        }
+        focus_seen && shortcut_seen && rename_seen
     });
 
     platform
@@ -520,8 +595,13 @@ fn gamescope_contract_checks_keyboard_base_and_graphics_identity() {
     }
     assert_eq!(
         get(&connection, overlay, b"GAMESCOPE_EXTERNAL_OVERLAY"),
-        [1]
+        [0]
     );
+    assert_eq!(
+        get(&connection, overlay, b"_NET_WM_WINDOW_OPACITY"),
+        [u32::MAX]
+    );
+    assert_eq!(get(&connection, overlay, b"STEAM_OVERLAY"), [1]);
     focus(&connection, overlay);
     wait_event(&platform, |event| {
         event
@@ -582,14 +662,23 @@ fn gamescope_contract_checks_keyboard_base_and_graphics_identity() {
             .reply()
             .unwrap()
             .map_state,
-        MapState::UNMAPPED
+        MapState::VIEWABLE
     );
+    assert_eq!(get(&connection, overlay, b"_NET_WM_WINDOW_OPACITY"), [0]);
     assert_eq!(get(&connection, overlay, b"STEAM_INPUT_FOCUS"), [0]);
+    assert_eq!(get(&connection, overlay, b"STEAM_OVERLAY"), [1]);
     assert_eq!(
         get(&connection, overlay, b"GAMESCOPE_EXTERNAL_OVERLAY"),
         [0]
     );
     assert!(get(&connection, overlay, b"STEAM_GAME").is_empty());
+    assert!(connection
+        .shape_get_rectangles(overlay, SK::INPUT)
+        .unwrap()
+        .reply()
+        .unwrap()
+        .rectangles
+        .is_empty());
 
     platform.commands.send(Command::Shutdown).unwrap();
     platform.thread.join().unwrap();
@@ -602,6 +691,101 @@ fn gamescope_contract_checks_keyboard_base_and_graphics_identity() {
         [first]
     );
     assert!(get(&connection, overlay, b"STEAM_INPUT_FOCUS").is_empty());
+}
+
+#[test]
+#[ignore = "requires a local Xvfb executable; launches a private display"]
+fn gamescope_focus_confirmation_during_window_inventory_bursts() {
+    let server = Server::start();
+    let (connection, root) = server.connect();
+    let first = window(&connection, root, b"first", true);
+    let second = window(&connection, root, b"second", true);
+    let mut visible = vec![first, second];
+    for _ in 0..62 {
+        visible.push(window(&connection, root, b"catalog", true));
+    }
+    set(&connection, first, b"STEAM_GAME", &[10]);
+    set(&connection, second, b"STEAM_GAME", &[20]);
+    set(&connection, root, b"GAMESCOPE_FOCUSABLE_WINDOWS", &visible);
+    set(&connection, root, b"GAMESCOPE_FOCUSED_WINDOW", &[first]);
+    set(&connection, root, b"GAMESCOPE_FOCUSED_APP_GFX", &[10]);
+    focus(&connection, first);
+    let platform = spawn(Some(server.display.clone())).unwrap();
+    wait_event(
+        &platform,
+        |event| matches!(event, Event::Windows(windows) if windows.len() == visible.len()),
+    );
+
+    let inventory = atom(&connection, b"GAMESCOPE_FOCUSABLE_WINDOWS");
+    let base = atom(&connection, b"GAMESCOPECTRL_BASELAYER_WINDOW");
+    let active = atom(&connection, b"GAMESCOPE_FOCUSED_WINDOW");
+    let graphics = atom(&connection, b"GAMESCOPE_FOCUSED_APP_GFX");
+    let write = |property, data: &[u32]| {
+        connection
+            .change_property32(PropMode::REPLACE, root, property, AtomEnum::CARDINAL, data)
+            .unwrap()
+            .ignore_error();
+    };
+    let mut timings = Vec::new();
+    for generation in 1..=100 {
+        let (target, app_id) = if generation % 2 == 1 {
+            (second, 20)
+        } else {
+            (first, 10)
+        };
+        for _ in 0..24 {
+            write(inventory, &visible);
+        }
+        connection.flush().unwrap();
+        let start = Instant::now();
+        platform
+            .commands
+            .send(Command::Focus {
+                generation,
+                window: target,
+                app_id,
+            })
+            .unwrap();
+        let deadline = start + Duration::from_secs(2);
+        loop {
+            let value = connection
+                .get_property(false, root, base, AtomEnum::CARDINAL, 0, 1)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .value32()
+                .and_then(|mut words| words.next());
+            if value == Some(target) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "focus command stalled at generation {generation}"
+            );
+            thread::sleep(Duration::from_micros(250));
+        }
+        write(active, &[target]);
+        write(graphics, &[app_id]);
+        for _ in 0..24 {
+            write(inventory, &visible);
+        }
+        focus(&connection, target);
+        wait_event(&platform, |event| {
+            *event
+                == Event::Focused {
+                    generation,
+                    window: target,
+                }
+        });
+        timings.push(start.elapsed());
+    }
+    timings.sort_unstable();
+    eprintln!(
+        "100 focus exchanges with 48 inventory updates each: p50={:?} p95={:?} p99={:?}",
+        timings[49], timings[94], timings[98]
+    );
+    platform.commands.send(Command::Shutdown).unwrap();
+    platform.thread.join().unwrap();
 }
 
 fn pointer_click(connection: &RustConnection, root: Window) -> Window {

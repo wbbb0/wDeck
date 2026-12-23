@@ -329,6 +329,9 @@ impl Home {
                 Nav::Y if self.tab == 0 => self.tile(c, None, true),
                 Nav::X if self.tab == 0 => {
                     self.all = !self.all;
+                    if self.all {
+                        c.send(Command::Refresh);
+                    }
                     self.applications();
                 }
                 Nav::X if self.tab == 3 => c.send(Command::Open(Route::Power)),

@@ -28,6 +28,8 @@ struct Client {
     failed: Arc<AtomicBool>,
     window: u32,
     spawned: Instant,
+    probe: Option<(u64, Instant)>,
+    healthy: Instant,
 }
 pub struct Clients {
     next: u64,
@@ -131,6 +133,8 @@ impl Clients {
                 seq: 0,
                 failed,
                 spawned: Instant::now(),
+                probe: None,
+                healthy: Instant::now(),
             },
         );
         self.emit(
@@ -206,12 +210,35 @@ impl Clients {
             self.emit(*role, event.clone());
         }
     }
-    pub fn slow(&self) -> Vec<(Role, u64)> {
-        self.active
-            .iter()
-            .filter(|(_, c)| c.window == 0 && c.spawned.elapsed() > Duration::from_secs(14))
-            .map(|(r, c)| (*r, c.epoch))
-            .collect()
+    pub fn pong(&mut self, role: Role, challenge: u64) {
+        if let Some(c) = self.active.get_mut(&role) {
+            if c.probe.is_some_and(|(id, _)| id == challenge) {
+                c.probe = None;
+                c.healthy = Instant::now();
+            }
+        }
+    }
+    pub fn slow(&mut self) -> Vec<(Role, u64)> {
+        let mut stale = Vec::new();
+        for (&role, c) in &mut self.active {
+            if c.window == 0 {
+                if c.spawned.elapsed() > Duration::from_secs(14) {
+                    stale.push((role, c.epoch));
+                }
+            } else if let Some((_, at)) = c.probe {
+                if at.elapsed() > Duration::from_secs(8) {
+                    stale.push((role, c.epoch));
+                }
+            } else if c.healthy.elapsed() > Duration::from_secs(5) {
+                self.next += 1;
+                if c.tx.try_send(Event::Ping(self.next)).is_ok() {
+                    c.probe = Some((self.next, Instant::now()));
+                } else {
+                    stale.push((role, c.epoch));
+                }
+            }
+        }
+        stale
     }
     pub fn remove(&mut self, role: Role) {
         if let Some(mut c) = self.active.remove(&role) {

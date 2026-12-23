@@ -215,6 +215,9 @@ impl Context {
             }
             Action::Nav(Nav::A) => self.field(None, 0),
             Action::Nav(Nav::X) => {
+                if self.panel()?.page.style == Style::Confirm {
+                    return None;
+                }
                 let next = self.panel()?.page.primary.clone();
                 if !next.is_empty()
                     && self
@@ -225,13 +228,6 @@ impl Context {
                         .any(|f| f.key == next && !f.disabled)
                 {
                     self.panel_mut()?.locate(&next);
-                    return self.field(None, 0);
-                }
-                if self.panel().is_some_and(|p| {
-                    !p.page.secondary.is_empty()
-                        && p.page.fields.iter().any(|f| f.key == "secondary")
-                }) {
-                    self.panel_mut()?.locate("secondary");
                     return self.field(None, 0);
                 }
                 None

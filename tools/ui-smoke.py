@@ -64,7 +64,7 @@ def exercise(app,dir,tmp):
         send(link,{"Hello":dict(role="home",theme={},status={"clock":"17:40","wifi":True,"battery":"78%","bluetooth":True})})
         win=read(link)["command"]["Online"]["window"]
         xd("windowfocus","--sync",win)
-        send(link,{"Activation":{"generation":1,"active":True,"task":"home"}})
+        send(link,{"Activation":{"generation":1,"active":True,"visible":True,"task":"home"}})
         send(link,{"Library":{"games":[],"apps":[]}})
         time.sleep(.4)
         screenshot(dir,"empty")

@@ -30,6 +30,11 @@ pub enum Work {
         ticket: u64,
     },
     Volume(u8),
+    VolumeStep(bool),
+    Sleep {
+        lid: bool,
+        menu: bool,
+    },
     Brightness {
         main: bool,
         level: u8,
@@ -57,6 +62,11 @@ pub enum Update {
     Applications(Vec<DesktopApp>),
     Nested(wdeck_performance::NestedCapabilities),
     Status(DeviceSnapshot),
+    Volume(wdeck_device::AudioLevel),
+    Resumed {
+        ok: bool,
+        menu: bool,
+    },
     System {
         ok: bool,
         desktop: bool,
@@ -77,6 +87,7 @@ pub struct Workers {
     pub rx: Receiver<Update>,
     files: Sender<Work>,
     devices: Sender<Work>,
+    chassis: Sender<Work>,
     bottom: Sender<Work>,
     library: Sender<Work>,
     bottom_thread: Option<thread::JoinHandle<()>>,
@@ -118,6 +129,27 @@ impl Workers {
             });
         }
         let (devices, actions) = bounded(24);
+        let (chassis, buttons) = bounded(8);
+        let (report, seat_buttons, runtime) = (tx.clone(), seat.clone(), paths.runtime.clone());
+        thread::spawn(move || {
+            let device = open_device(seat_buttons);
+            for button in buttons {
+                let result = match button {
+                    Work::VolumeStep(up) => match device.adjust_output(up) {
+                        Ok(level) => Update::Volume(level),
+                        Err(e) => Update::Error(e.to_string()),
+                    },
+                    Work::Sleep { lid, menu } => Update::Resumed {
+                        ok: device.active() && suspend(&runtime, lid).unwrap_or(false),
+                        menu,
+                    },
+                    _ => continue,
+                };
+                if report.send(result).is_err() {
+                    break;
+                }
+            }
+        });
         let (report, device_seat) = (tx.clone(), seat.clone());
         thread::spawn(move || {
             let mut device = open_device(device_seat.clone());
@@ -282,6 +314,7 @@ impl Workers {
         });
         Self {
             rx,
+            chassis,
             files,
             devices,
             bottom,
@@ -291,6 +324,7 @@ impl Workers {
     }
     pub fn queue(&self, w: Work) -> bool {
         let tx = match &w {
+            Work::VolumeStep(_) | Work::Sleep { .. } => &self.chassis,
             Work::Directory { .. } => &self.files,
             Work::SleepBottom | Work::WakeBottom { .. } | Work::Shutdown => &self.bottom,
             Work::Scan | Work::Apps => &self.library,
@@ -312,4 +346,53 @@ impl Drop for Workers {
 fn open_device(seat: Option<String>) -> Device {
     seat.and_then(|s| Device::for_session(s).ok())
         .unwrap_or_default()
+}
+
+fn suspend(runtime: &std::path::Path, lid: bool) -> Result<bool> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::process::{Command, Stdio};
+    let directory = runtime
+        .parent()
+        .context("no runtime directory")?
+        .join("armada-powerbuttond");
+    let marker = directory.join("lid-close-ms");
+    if lid {
+        if !directory.exists() {
+            fs::DirBuilder::new().mode(0o700).create(&directory)?;
+        }
+        let m = fs::symlink_metadata(&directory)?;
+        anyhow::ensure!(
+            m.is_dir() && m.uid() == unsafe { libc::geteuid() },
+            "lid marker directory"
+        );
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis();
+        let temp = runtime.join("lid-close.tmp");
+        fs::write(&temp, format!("{now}\n"))?;
+        fs::rename(temp, &marker)?;
+    }
+    let status = Command::new("/usr/bin/timeout")
+        .args(["12", "/usr/bin/systemctl", "--no-ask-password", "suspend"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .status();
+    if lid {
+        let _ = fs::remove_file(marker);
+    }
+    Ok(status?.success())
+}
+
+pub fn recover_backlight(paths: &Paths, seat: String) -> Result<()> {
+    let device = wdeck_device::Device::for_session(seat)?;
+    let journal = paths.runtime.join("bottom.json");
+    let saved = fs::read_to_string(&journal)?.trim().parse::<u32>()?;
+    let current = device
+        .bottom_backlight()
+        .context("backlight not available")?;
+    if current.requested == 0 {
+        device.set_bottom_backlight(0, saved.min(current.max))?;
+    }
+    fs::remove_file(journal)?;
+    Ok(())
 }

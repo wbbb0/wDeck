@@ -52,14 +52,15 @@ write_drop_in() {
     escaped=${entry//\\/\\\\}
     escaped=${escaped//\"/\\\"}
     escaped=${escaped//%/%%}
-    printf '# wDeck one-shot %s\n[Service]\nDelegate=yes\nExecStart=\nExecStart=:/usr/bin/bash "%s" %s\n' "$token" "$escaped" "$token"
+    printf '# wDeck one-shot %s\n[Service]\nExecStart=\nExecStart=:/usr/bin/bash "%s" %s\n' "$token" "$escaped" "$token"
 }
 
 read_ticket() {
     [[ -f "$ticket" && -O "$ticket" && ! -L "$ticket" ]] || return 1
     local -a lines
     mapfile -t lines <"$ticket"
-    [[ ${#lines[@]} == 3 ]] || return 1
+    [[ ${#lines[@]} == 3 || ( ${#lines[@]} == 4 && ${lines[3]} == trial ) ]] || return 1
+    ticket_mode=${lines[3]:-once}
     ticket_token=${lines[0]}
     ticket_entry=${lines[1]}
     ticket_oled=${lines[2]}
@@ -94,7 +95,7 @@ find_oled() {
 }
 
 arm_once() {
-    local entry="$release/platform/armada/entry" token oled drop_temp ticket_temp
+    local entry="$release/platform/armada/entry" token oled drop_temp ticket_temp mode=${1:-once}
     valid_entry_path "$entry" || { log 'install this release before arming it'; return 1; }
     [[ -r "$entry" && -r "$armada_dir/supervise" && -x "$release/bin/wdeck-session" &&
        -x "$release/bin/wdeck-performance-recover" ]] || { log 'release files are missing'; return 1; }
@@ -113,7 +114,7 @@ arm_once() {
         rm -f -- "$ticket_temp"
         return 1
     fi
-    if ! printf '%s\n%s\n%s\n' "$token" "$entry" "$oled" >"$ticket_temp" ||
+    if ! { printf '%s\n%s\n%s\n' "$token" "$entry" "$oled" && { [[ "$mode" == once ]] || printf 'trial\n'; }; } >"$ticket_temp" ||
        ! write_drop_in "$entry" "$token" >"$drop_temp" ||
        ! ln -- "$ticket_temp" "$ticket" || ! ln -- "$drop_temp" "$drop_in"; then
         if [[ "$ticket_temp" -ef "$ticket" ]]; then rm -f -- "$ticket"; fi
@@ -148,12 +149,12 @@ arm_cancel() {
 }
 
 arm_main() {
-    [[ $# == 1 && ( "$1" == once || "$1" == cancel ) ]] || { log 'usage: arm once | cancel'; return 2; }
+    [[ $# == 1 && ( "$1" == once || "$1" == trial || "$1" == cancel ) ]] || { log 'usage: arm once | trial | cancel'; return 2; }
     setup_paths || { log 'cannot identify a private runtime directory'; return 1; }
     [[ ! -L "$state/arm.lock" ]] || return 1
     exec {arm_lock}>>"$state/arm.lock"
     flock -w 15 -x "$arm_lock"
-    if [[ "$1" == once ]]; then arm_once; else arm_cancel; fi
+    if [[ "$1" == cancel ]]; then arm_cancel; else arm_once "$1"; fi
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then arm_main "$@"; fi

@@ -263,6 +263,7 @@ fn steam_task(app: &str) -> String {
 struct Desktop {
     token: Uuid,
     start: Instant,
+    seen: bool,
     last: Vec<Process>,
 }
 impl Runtime {
@@ -324,6 +325,7 @@ impl Runtime {
                                 Desktop {
                                     token,
                                     start: Instant::now(),
+                                    seen: false,
                                     last: vec![],
                                 },
                             );
@@ -395,10 +397,15 @@ impl Runtime {
                         let _ = tx.send(Update::Processes(key.clone(), current));
                     }
                     if !app.last.is_empty() {
+                        app.seen = true;
                         app.start = Instant::now();
                     }
-                    let retain =
-                        app.start.elapsed() < Duration::from_secs(15) || !app.last.is_empty();
+                    let grace = if app.seen {
+                        Duration::from_secs(2)
+                    } else {
+                        Duration::from_secs(15)
+                    };
+                    let retain = app.start.elapsed() < grace || !app.last.is_empty();
                     if !retain {
                         let _ = tx.send(Update::Finished(key.clone()));
                     }

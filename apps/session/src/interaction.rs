@@ -8,6 +8,10 @@ impl Core {
             return Ok(());
         }
         let generation = msg.generation;
+        if let Command::Pong(challenge) = msg.command {
+            self.ui.pong(r, challenge);
+            return Ok(());
+        }
         if let Command::Online { window } = msg.command {
             if generation != 0 || !self.ui.online(r, window) {
                 return Ok(());
@@ -23,6 +27,7 @@ impl Core {
                     Event::Activation {
                         generation: self.focus.epoch,
                         active: true,
+                        visible: true,
                         task: "bottom".into(),
                     },
                 );
@@ -254,6 +259,24 @@ impl Core {
                 result,
             } => self.device_page(role, ticket, result),
             Update::Error(message) => self.inform(message),
+            Update::Volume(level) => {
+                self.control.snapshot.output_volume = Some(level);
+                self.update_quick()?;
+            }
+            Update::Resumed { ok, menu } => {
+                if !ok {
+                    self.inform("系统未接受休眠请求");
+                }
+                if ok && menu {
+                    if let Some(r) = self.focus.active().and_then(|t| t.role) {
+                        if matches!(self.pages.view(r),Some(pages::View::Confirm(ref key)) if key=="sleep")
+                        {
+                            self.back(r)?;
+                        }
+                    }
+                }
+                self.workers.queue(Work::Status);
+            }
             Update::System { ok, desktop } => {
                 if !ok {
                     self.inform("系统未接受请求");

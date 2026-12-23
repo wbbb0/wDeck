@@ -136,6 +136,7 @@ impl Core {
                     Event::Activation {
                         generation: self.focus.epoch,
                         active: false,
+                        visible: true,
                         task: "shell".into(),
                     },
                 );
@@ -157,6 +158,7 @@ impl Core {
         }
     }
     fn released(&mut self) -> Result<()> {
+        self.trace("output-stopped");
         if let Some((role, _, _, _)) = self.waiting.clone() {
             self.ui
                 .start(&self.paths.bin, role, &self.theme, &self.status)?;
@@ -266,6 +268,7 @@ impl Core {
                     return Ok(());
                 }
                 if let Some(w) = self.focus.ack_window(generation, window) {
+                    self.trace("compositor");
                     let target = if w.role.is_some() {
                         ReceiverTarget::Ui { window }
                     } else {
@@ -328,12 +331,12 @@ impl Core {
                 }
                 self.request_focus(scene)?;
             }
-            X::Shortcut(action) if self.focus.confirmed => match action {
-                Shortcut::Quick => self.toggle(Role::Shell)?,
-                Shortcut::Switcher => self.home_shortcut()?,
-                Shortcut::Home => self.go("home")?,
-                Shortcut::Previous => self.previous()?,
-            },
+            X::Shortcut(action) if self.focus.confirmed => self.shortcut(action)?,
+            X::Shortcut(action) => {
+                // X11 can report the new focus just before the output thread
+                // acknowledges it. Carry one global gesture over this gap.
+                self.monitor.pending_shortcut = Some((self.focus.epoch, action, Instant::now()));
+            }
             X::Error(message) => {
                 if self.monitor.errors.insert("x11") {
                     eprintln!("X11: {message}");
@@ -346,6 +349,14 @@ impl Core {
     fn previous(&mut self) -> Result<()> {
         let key = self.focus.last(|k| self.known_task(k));
         self.go(&key)
+    }
+    fn shortcut(&mut self, action: Shortcut) -> Result<()> {
+        match action {
+            Shortcut::Quick => self.toggle(Role::Shell),
+            Shortcut::Switcher => self.home_shortcut(),
+            Shortcut::Home => self.go("home"),
+            Shortcut::Previous => self.previous(),
+        }
     }
     pub(super) fn home_shortcut(&mut self) -> Result<()> {
         if let Some(n) = self
@@ -526,6 +537,7 @@ impl Core {
                 Event::Activation {
                     generation,
                     active,
+                    visible: active || Some(role) == s.base.role,
                     task,
                 },
             );
@@ -562,12 +574,30 @@ impl Core {
                     );
                 }
             }
-            Some(Role::Shell) => self.open_shelf()?,
+            Some(Role::Shell) => {
+                self.open_shelf()?;
+                if std::mem::take(&mut self.control.power_menu) {
+                    self.open(Role::Shell, Route::Power)?;
+                }
+            }
             Some(Role::Switcher) => self.cards(),
             None => self.mark_played(&owner.task)?,
             _ => {}
         }
         self.update_performance()?;
+        if let Some((epoch, close)) = self.control.close_after_focus.take() {
+            if epoch == generation && self.focus.epoch == generation {
+                self.send_x(close)?;
+            }
+        }
+        if let Some((epoch, action, at)) = self.monitor.pending_shortcut.take() {
+            if epoch == generation
+                && self.focus.epoch == generation
+                && at.elapsed() < Duration::from_millis(700)
+            {
+                self.shortcut(action)?;
+            }
+        }
         Ok(())
     }
     fn start_bottom(&mut self) {

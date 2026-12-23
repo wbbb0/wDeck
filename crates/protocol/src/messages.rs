@@ -10,6 +10,7 @@ pub struct Request {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Command {
+    Pong(u64),
     Online {
         window: u32,
     },
@@ -95,6 +96,7 @@ pub enum Route {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Event {
+    Ping(u64),
     Hello {
         role: Role,
         theme: Theme,
@@ -103,6 +105,8 @@ pub enum Event {
     Activation {
         generation: u64,
         active: bool,
+        #[serde(default)]
+        visible: bool,
         task: String,
     },
     Theme(Theme),

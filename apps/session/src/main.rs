@@ -3,6 +3,7 @@
 mod clients;
 mod db;
 mod focus;
+mod hardware;
 mod interaction;
 mod library;
 mod notices;
@@ -40,6 +41,7 @@ extern "C" fn terminate(_: i32) {
     STOP.store(true, Ordering::Release);
 }
 enum Signal {
+    Chassis(hardware::Button),
     Display(platform::Event),
     Controller(InputEvent),
     Power(perf::Event),
@@ -61,6 +63,7 @@ fn forward<T: Send + 'static>(
     });
 }
 struct Services {
+    _chassis: Option<hardware::Chassis>,
     display: mpsc::Sender<platform::Command>,
     input: mpsc::Sender<Input>,
     power: mpsc::Sender<perf::Command>,
@@ -118,12 +121,19 @@ impl Services {
         ))?;
         forward("display", x.events, tx.clone(), Signal::Display);
         forward("input", pad.events, tx.clone(), Signal::Controller);
-        forward("power", power.events, tx, Signal::Power);
+        forward("power", power.events, tx.clone(), Signal::Power);
         if managed {
             let _ = power.commands.send(perf::Command::Restore);
             let _ = power.commands.send(perf::Command::Probe);
         }
         Ok(Self {
+            _chassis: if managed {
+                hardware::Chassis::start(paths, tx)
+                    .map_err(|_| eprintln!("wDeck chassis unavailable"))
+                    .ok()
+            } else {
+                None
+            },
             display: x.commands,
             input: pad.commands,
             power: power.commands,
@@ -140,11 +150,15 @@ struct Monitoring {
     status: Option<Instant>,
     recently_failed: VecDeque<Instant>,
     last_scan: Option<Instant>,
+    pending_shortcut: Option<(u64, platform::Shortcut, Instant)>,
     errors: HashSet<&'static str>,
     low: bool,
 }
 #[derive(Default)]
 struct Controls {
+    power_menu: bool,
+    suspended_at: Option<Instant>,
+    close_after_focus: Option<(u64, platform::Command)>,
     snapshot: wdeck_device::DeviceSnapshot,
     capabilities: perf::Capabilities,
     nested: perf::NestedCapabilities,
@@ -411,6 +425,7 @@ impl Core {
                     }
                 },
                 recv(signals)->ev=>match ev?{
+                    Signal::Chassis(button) => self.chassis(button)?,
                     Signal::Ended(name)=>anyhow::bail!("required service stopped: {name}"),
                     Signal::Controller(msg)=>self.input(msg)?,
                     Signal::Power(msg)=>self.power(msg)?,
@@ -469,6 +484,9 @@ fn main() -> Result<()> {
     );
     let paths = Paths::open()?;
     let _lock = paths.lock()?;
+    if managed && std::env::args().nth(1).as_deref() == Some("--recover-bottom") {
+        return workers::recover_backlight(&paths, std::env::var("WDECK_SESSION_ID")?);
+    }
     let (tx, rx) = bounded(512);
     let (update, clients) = bounded(192);
     let mut core = Core::create(paths, managed, tx, update)?;

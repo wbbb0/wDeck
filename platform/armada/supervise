@@ -79,6 +79,16 @@ cleanup_supervisor() {
     local exit_code=$1
     trap - EXIT INT TERM HUP
     finish_child
+    if [[ -f "$run_state/power.lease" && ! -L "$run_state/power.lease" ]]; then
+        if timeout 8s systemctl --user start armada-powerbuttond.service; then
+            rm -f -- "$run_state/power.lease"
+        else
+            say 'stock power handler will be started by the next session'
+        fi
+    fi
+    if [[ -f "$run_state/bottom.json" && ! -L "$run_state/bottom.json" ]]; then
+        timeout 8s "$core" --recover-bottom || say 'bottom backlight recovery pending'
+    fi
     if [[ -f "$WDECK_PERF_JOURNAL" ]]; then
         if ! timeout 20s "$perf_recover" "$WDECK_PERF_JOURNAL" --exclusive-fps; then
             say 'performance recovery left a pending journal'
@@ -159,13 +169,25 @@ supervise_main() {
         fi
         wdeck_prepare || { say 'controller adapter failed to prepare'; exit 1; }
     fi
-    "$core" &
+    # The one-shot unit override has already expired. A child scope delegates
+    # only this incarnation. systemd-run --scope execs in place, preserving PID.
+    if [[ -n ${WDECK_RUN_DIR:-} && -x /usr/bin/systemd-run ]]; then
+        /usr/bin/systemd-run --user --scope --quiet --collect --unit="wdeck-core-$$" \
+            -p Delegate=yes -p PartOf=gamescope-session-plus@steam.service -- "$core" &
+    else
+        "$core" &
+    fi
     child_pid=$!
     child_start=$(process_start "$child_pid" 2>/dev/null || true)
     started=$(monotonic_seconds)
     latest=$started
+    local previous=$started
     while child_live; do
         now=$(monotonic_seconds)
+        # /proc/uptime includes time spent suspended. Let a resumed process
+        # publish a new heartbeat before interpreting the gap as a hang.
+        if (( now - previous > 5 )); then latest=$now; started=$now; fi
+        previous=$now
         local counter
         if counter=$(heartbeat) && (( counter > last_counter )); then
             if (( last_counter < 0 )); then say 'session ready'; fi

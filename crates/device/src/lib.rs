@@ -474,6 +474,26 @@ impl Device {
         system::set_volume(false, &percent.to_string(), false)
     }
 
+    pub fn adjust_output(&self, increase: bool) -> Result<AudioLevel> {
+        self.ensure_active()?;
+        let current = system::volume(false).ok_or(DeviceError::Unavailable)?;
+        let next = if increase {
+            current.percent.saturating_add(5)
+        } else {
+            current.percent.saturating_sub(5)
+        }
+        .min(100);
+        system::set_volume(false, &next.to_string(), false)?;
+        if current.muted && increase {
+            system::set_volume(false, "false", true)?;
+        }
+        system::volume(false).ok_or(DeviceError::Unavailable)
+    }
+
+    pub fn active(&self) -> bool {
+        self.ensure_active().is_ok()
+    }
+
     fn set_backlight(&self, node: &'static str, expected: u32, level: u32) -> Result<Backlight> {
         self.ensure_active()?;
         let before = system::backlight(node).ok_or(DeviceError::Unavailable)?;

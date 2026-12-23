@@ -338,7 +338,7 @@ impl Core {
         let (program, arg) = match key {
             "desktop" => ("/usr/bin/steamos-session-select", "desktop"),
             "off" => ("/usr/bin/systemctl", "poweroff"),
-            "sleep" => ("/usr/bin/systemctl", "suspend"),
+            "sleep" => return self.sleep_request(false, true),
             "restart" => ("/usr/bin/systemctl", "reboot"),
             _ => return Ok(()),
         };

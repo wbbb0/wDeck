@@ -140,11 +140,18 @@ impl Core {
             }
             _ => {
                 if let Some(w) = self.tasks.owned_window(task).filter(|w| w.supports_delete) {
-                    self.services.display.send(platform::Command::Close {
+                    let close = platform::Command::Close {
                         window: w.window,
                         pid: w.pid,
-                    })?;
-                    self.go(task)?;
+                    };
+                    // Keep an already foreground game visible for a save dialog.
+                    // Never refocus the window after asking it to disappear.
+                    if self.owner_task().as_deref() == Some(task) {
+                        self.resume()?;
+                        self.control.close_after_focus = Some((self.focus.epoch, close));
+                    } else {
+                        self.services.display.send(close)?;
+                    }
                 }
             }
         }

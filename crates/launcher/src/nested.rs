@@ -14,10 +14,14 @@ use wdeck_performance::{LaunchGraphics, NestedCapabilities};
 
 /// Probe by the same rules used at launch. Absence is an availability result.
 pub fn nested_capabilities() -> NestedCapabilities {
-    let Ok(path)=executable(Path::new("/usr/bin/gamescope")) else {return NestedCapabilities::default();};
-    let Ok(help)=read_help(&path) else {return NestedCapabilities::default();};
-    let available=Nested::from_help(path,&help,&LaunchGraphics::default(),1920,1080).is_ok();
-    NestedCapabilities::from_help(&help,available)
+    let Ok(path) = executable(Path::new("/usr/bin/gamescope")) else {
+        return NestedCapabilities::default();
+    };
+    let Ok(help) = read_help(&path) else {
+        return NestedCapabilities::default();
+    };
+    let available = Nested::from_help(path, &help, &LaunchGraphics::default(), 1920, 1080).is_ok();
+    NestedCapabilities::from_help(&help, available)
 }
 
 pub(crate) struct Nested {

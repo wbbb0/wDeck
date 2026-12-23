@@ -6,6 +6,7 @@ pub struct Bottom {
     seq: u64,
     hold: Option<Contact>,
     keyboard: bool,
+    functions: bool,
     pressed: Vec<String>,
     fingers: bool,
     sleeping: bool,
@@ -56,8 +57,26 @@ impl Bottom {
             self.end(c);
             return;
         }
-        let Some(code) = CODES.get(n) else {
+        let Some(&code) = CODES.get(n) else {
             return;
+        };
+        let function;
+        let code = if self.functions && n < 12 {
+            function = format!("f{}", n + 1);
+            function.as_str()
+        } else if self.functions && (12..20).contains(&n) {
+            [
+                "home",
+                "end",
+                "page_up",
+                "page_down",
+                "insert",
+                "delete",
+                "menu",
+                "backspace",
+            ][n - 12]
+        } else {
+            code
         };
         self.start(c);
         match n {
@@ -69,7 +88,7 @@ impl Bottom {
                     (c.keyboard.ctrl, "control"),
                     (c.keyboard.alt, "alt"),
                     (c.keyboard.shifted, "shift"),
-                    (true, *code),
+                    (true, code),
                 ] {
                     if on {
                         self.emit(
@@ -197,10 +216,11 @@ impl wdeck_ui::Application for Bottom {
                 self.sleeping = !lit || self.fingers;
                 c.w.set_awake(!self.sleeping);
             }
-            Action::Custom(t) if matches!(t.as_str(), "Keyboard" | "Pad") => {
+            Action::Custom(t) if matches!(t.as_str(), "Keyboard" | "Pad" | "Functions") => {
                 self.start(c);
                 self.end(c);
-                self.keyboard = t == "Keyboard";
+                self.keyboard = t != "Pad";
+                self.functions = t == "Functions";
                 c.keyboard = Default::default();
                 c.keyboard.show(&c.w, true);
             }
@@ -211,5 +231,22 @@ impl wdeck_ui::Application for Bottom {
     }
     fn render(&mut self, c: &mut Context) {
         c.w.set_keyboard(self.keyboard);
+        c.w.set_functions(self.functions);
+        if self.functions {
+            use wdeck_ui::slint::Model;
+            let mut labels: Vec<String> = c.w.get_keys().iter().map(|s| s.to_string()).collect();
+            if labels.len() >= 20 {
+                for (i, s) in labels[..12].iter_mut().enumerate() {
+                    *s = format!("F{}", i + 1);
+                }
+                for (s, v) in labels[12..20]
+                    .iter_mut()
+                    .zip(["Home", "End", "PgUp", "PgDn", "Ins", "Del", "菜单", "⌫"])
+                {
+                    *s = v.into();
+                }
+                c.w.set_keys(wdeck_ui::strings(&labels));
+            }
+        }
     }
 }

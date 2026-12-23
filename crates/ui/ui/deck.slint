@@ -58,6 +58,7 @@ export component Deck inherits Window {
     in property <int> key-index;
     in property <bool> shifted;
     in property <bool> keyboard;
+    in property <bool> functions;
     in property <bool> awake:true;
     property <bool> sheet-mode:role!="shell" && role!="bottom" && role!="switcher";
     property <length> head:sheet-mode ? 60*Palette.u : 0px;
@@ -132,7 +133,7 @@ export component Deck inherits Window {
         hit(id)=>{root.action(id);}wheel(n)=>{root.wheel(0,n);}
     }
     if role=="bottom" : TouchPanel {
-        keyboard:root.keyboard; keys:root.keys;shifted:root.shifted;
+        keyboard:root.keyboard; functions:root.functions; keys:root.keys;shifted:root.shifted;
         hit(i,b)=>{root.press(i,b);}touch(op,px,py)=>{root.touch(op,px,py);}action(n)=>{root.action(n);}
     }
     if role=="bottom" && !awake : Rectangle {

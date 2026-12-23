@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Run with the lockfile from this tree. Keep the build cache outside the checkout.
+set -euo pipefail
+umask 077
+root=$(cd "$(dirname -- "$0")/.." && pwd -P)
+cd "$root"
+out=$(realpath -m "${1:-dist/wdeck-arm64.tar.xz}")
+target=${CARGO_TARGET_DIR:-"$root/target"}
+cache=${WDECK_CACHE:-"${XDG_CACHE_HOME:-$HOME/.cache}/wdeck-build"}
+mkdir -p -- "$cache" "$(dirname "$out")"
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+triple=aarch64-unknown-linux-gnu
+if [[ ${WDECK_PREBUILT:-0} != 1 ]]; then
+    cargo build --locked --workspace --profile device --target "$triple"
+fi
+src="$cache/unrar-7.3.3.tar.gz"
+digest=d4221a218c58be33154e0aba4249b6f5eb022e9f72fa7ba3d61906f63be8c970
+if [[ ! -f "$src" ]]; then
+    curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 \
+       https://www.rarlab.com/rar/unrarsrc-7.3.3.tar.gz -o "$tmp/source"
+    printf '%s  %s\n' "$digest" "$tmp/source" | sha256sum -c -
+    install -m 600 "$tmp/source" "$src"
+fi
+printf '%s  %s\n' "$digest" "$src" | sha256sum -c -
+tar -xzf "$src" -C "$tmp" --no-same-owner
+cross=${WDECK_CROSS-aarch64-linux-gnu-}
+make -C "$tmp/unrar" -j "${CARGO_BUILD_JOBS:-4}" lib CXX="${cross}g++" >"$tmp/build.log" || { tail "$tmp/build.log"; exit 1; }
+"${cross}strip" -s "$tmp/unrar/libunrar.so"
+stage="$tmp/pack"
+mkdir -p "$stage"/{platform/armada,bin,licenses}
+for b in session home switcher shell import files metadata-worker workflow-metadata performance-recover rar-worker; do
+    install -m 755 "$target/$triple/device/wdeck-$b" "$stage/bin/"
+done
+install -m 644 "$tmp/unrar/license.txt" "$stage/licenses/UnRAR.txt"
+install -m 755 "$tmp/unrar/libunrar.so" "$stage/bin/"
+for binary in "$stage/bin/"*; do
+    LC_ALL=C readelf -h "$binary" | grep -Eq 'Machine: +AArch64$'
+done
+install -m 755 platform/armada/{arm,entry,supervise} "$stage/platform/armada/"
+install -m 644 platform/armada/{notifications.py,controller.py,controller.sh,devices.json} "$stage/platform/armada/"
+if [[ -e platform/armada/buttons.py ]]; then
+    install -m 644 platform/armada/buttons.py "$stage/platform/armada/"
+fi
+(
+    cd "$stage"
+    find bin licenses platform -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >SHA256SUMS
+    tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf - bin licenses platform SHA256SUMS |
+        xz -T4 -2 -c >"$tmp/package.tar.xz"
+)
+install -m 600 "$tmp/package.tar.xz" "$out"
+sha256sum -- "$out"

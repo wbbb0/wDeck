@@ -23,10 +23,12 @@ impl Core {
                 return Ok(());
             }
             if r == Role::Bottom {
+                // Start a new touch client with a closed gate until the
+                // backlight worker has confirmed the actual panel state.
+                self.control.bottom_lit = false;
+                self.control.bottom_requested = self.workers.queue(Work::WakeBottom { request: 0 });
                 self.send_input(Input::SetBottomState(if self.control.bottom_requested {
                     Light::Suspended
-                } else if self.control.bottom_lit {
-                    Light::On
                 } else {
                     Light::Off
                 }))?;
@@ -42,7 +44,7 @@ impl Core {
                 self.ui.emit(
                     r,
                     Event::Bottom {
-                        lit: self.control.bottom_lit && !self.control.bottom_requested,
+                        lit: false,
                         timeout: self.control.bottom_timeout,
                     },
                 );

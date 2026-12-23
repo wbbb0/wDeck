@@ -277,6 +277,10 @@ fn drain(
                 InputEvent::Navigate { pressed: false, .. }
                     | InputEvent::DeviceAdded(_)
                     | InputEvent::DeviceRemoved { .. }
+                    // The backlight handshake is independent of the current
+                    // game output lease. Dropping either edge strands touch.
+                    | InputEvent::BottomIdle
+                    | InputEvent::BottomWake { .. }
             )
         {
             let _ = events.send(event);
@@ -403,6 +407,55 @@ mod fault_tests {
             backend.sent.last(),
             Some(&OutputEvent::Button(OutputButton::Key(Key::Enter), false))
         );
+    }
+
+    #[test]
+    fn touch_handshake_survives_a_failed_game_output_batch() {
+        let now = Instant::now();
+        let (send, events) = mpsc::channel();
+        let (mut engine, mut backend) = held_button(now);
+        engine.configure(InputCommand::SetBottomState(BottomState::On), now);
+        let at = now + Duration::from_secs(60);
+        engine.tick(at);
+        backend.reject_next_flush = true;
+        let message = drain(&mut engine, &mut backend, &send).unwrap_err();
+        fault(&mut engine, &mut backend, &send, message);
+        assert_eq!(events.try_recv().unwrap(), InputEvent::BottomIdle);
+        assert_loss(&events, 7, "flush failed");
+        assert!(engine.begin_focus(8));
+        engine.confirm_focus(8, Target::Game { window: 46 }, Preset::desktop());
+        let contacts = |sequence, count| InputCommand::BottomContacts {
+            generation: 8,
+            sequence,
+            count,
+        };
+        engine.configure(InputCommand::SetBottomState(BottomState::Off), at);
+        engine.configure(contacts(1, 1), at);
+        engine.configure(contacts(1, 0), at);
+        drain(&mut engine, &mut backend, &send).unwrap();
+        let wake: Vec<_> = events
+            .try_iter()
+            .filter(|e| matches!(e, InputEvent::BottomWake { .. } | InputEvent::BottomIdle))
+            .collect();
+        assert_eq!(wake, [InputEvent::BottomWake { request: 1 }]);
+        engine.configure(
+            InputCommand::BottomBrightness {
+                request: 1,
+                restored: true,
+            },
+            at,
+        );
+        engine.configure(contacts(2, 1), at);
+        engine.configure(
+            InputCommand::BottomAction {
+                generation: 8,
+                sequence: 2,
+                action: BottomAction::Move { dx: 12, dy: 6 },
+            },
+            at,
+        );
+        drain(&mut engine, &mut backend, &send).unwrap();
+        assert_eq!(backend.sent.last(), Some(&OutputEvent::Move(12, 6)));
     }
 
     #[test]

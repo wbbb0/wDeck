@@ -366,7 +366,6 @@ impl Core {
             tasks: Default::default(),
             pages: Default::default(),
             control: Controls {
-                bottom_lit: true,
                 bottom_timeout,
                 ..Default::default()
             },

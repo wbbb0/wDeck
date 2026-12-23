@@ -544,7 +544,11 @@ impl Core {
                 }
             }
             InputEvent::BottomWake { request } => {
-                if !self.workers.queue(Work::WakeBottom { request }) {
+                if !self.control.bottom_requested
+                    && self.workers.queue(Work::WakeBottom { request })
+                {
+                    self.control.bottom_requested = true;
+                } else {
                     self.send_input(Input::BottomBrightness {
                         request,
                         restored: false,
@@ -740,7 +744,6 @@ impl Core {
         self.last_scene.remove(&role);
         if role == Role::Bottom {
             self.send_input(Input::SetBottomState(wdeck_input::BottomState::Suspended))?;
-            self.workers.queue(Work::WakeBottom { request: 0 });
             self.start_bottom();
             if self.focus.confirmed {
                 self.resume()?;

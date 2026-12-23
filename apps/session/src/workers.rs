@@ -8,6 +8,7 @@ use wdeck_browse::DesktopApp;
 use wdeck_device::{Device, DeviceSnapshot};
 use wdeck_launcher::{RuntimeFingerprint, SteamCatalog};
 use wdeck_protocol::*;
+mod backlight;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SystemAction {
@@ -273,58 +274,26 @@ impl Workers {
             }
         });
         let (bottom, commands) = bounded(8);
-        let journal = paths.runtime.join("bottom.json");
+        let runtime = paths.runtime.clone();
         let report = tx.clone();
         let bottom_thread = thread::spawn(move || {
-            let device = open_device(seat);
-            let mut prior = fs::read_to_string(&journal)
-                .ok()
-                .and_then(|s| s.trim().parse::<u32>().ok());
-            let restore = |prior: &mut Option<u32>| -> bool {
-                if let Some(saved) = *prior {
-                    if let Some(now) = device.bottom_backlight() {
-                        if now.requested != 0
-                            || device.set_bottom_backlight(0, saved.min(now.max)).is_ok()
-                        {
-                            *prior = None;
-                            let _ = fs::remove_file(&journal);
-                            return true;
-                        }
-                    }
-                    return false;
-                }
-                true
-            };
-            restore(&mut prior);
+            let mut lease = backlight::Lease::open(open_device(seat), &runtime);
+            lease.restore();
             for action in commands {
-                match action {
-                    Work::SleepBottom => {
-                        let attempt = (|| -> Result<bool> {
-                            let before = device.bottom_backlight().context("bottom unavailable")?;
-                            if before.requested == 0 || before.write_blocked {
-                                return Ok(false);
-                            }
-                            let tmp = journal.with_extension("tmp");
-                            fs::write(&tmp, before.requested.to_string())?;
-                            fs::rename(tmp, &journal)?;
-                            prior = Some(before.requested);
-                            Ok(device.set_bottom_backlight(before.requested, 0)?.actual == 0)
-                        })()
-                        .unwrap_or(false);
-                        if !attempt {
-                            restore(&mut prior);
-                        }
-                        let _ = report.send(Update::Sleeping(attempt));
-                    }
-                    Work::WakeBottom { request } => {
-                        let ok = restore(&mut prior);
-                        let _ = report.send(Update::Awakened { request, ok });
-                    }
+                let event = match action {
+                    Work::SleepBottom => Update::Sleeping(lease.dimmed()),
+                    Work::WakeBottom { request } => Update::Awakened {
+                        request,
+                        ok: lease.restore(),
+                    },
                     Work::Shutdown => break,
-                    _ => {}
+                    _ => continue,
+                };
+                if report.send(event).is_err() {
+                    break;
                 }
             }
-            restore(&mut prior);
+            lease.restore();
         });
         let (library, jobs) = bounded(3);
         thread::spawn(move || {
@@ -424,14 +393,10 @@ fn suspend(runtime: &std::path::Path, lid: bool) -> Result<bool> {
 
 pub fn recover_backlight(paths: &Paths, seat: String) -> Result<()> {
     let device = wdeck_device::Device::for_session(seat)?;
-    let journal = paths.runtime.join("bottom.json");
-    let saved = fs::read_to_string(&journal)?.trim().parse::<u32>()?;
-    let current = device
-        .bottom_backlight()
-        .context("backlight not available")?;
-    if current.requested == 0 {
-        device.set_bottom_backlight(0, saved.min(current.max))?;
-    }
-    fs::remove_file(journal)?;
+    let mut lease = backlight::Lease::open(device, &paths.runtime);
+    anyhow::ensure!(
+        lease.restore() && !paths.runtime.join("bottom.json").exists(),
+        "bottom backlight recovery not confirmed"
+    );
     Ok(())
 }

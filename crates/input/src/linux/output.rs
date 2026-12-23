@@ -1,0 +1,737 @@
+use super::devices::{default_axis, default_button, VIRTUAL_NAME};
+use crate::*;
+use evdev::{
+    uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, InputEvent, InputId,
+    KeyCode, UinputAbsSetup,
+};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+    io,
+};
+use x11rb::{
+    connection::Connection,
+    protocol::{
+        xproto::{self, ConnectionExt as _},
+        xtest::ConnectionExt as _,
+    },
+    rust_connection::RustConnection,
+};
+
+pub(super) struct Output {
+    display: Option<String>,
+    virtual_allowed: bool,
+    x11: Option<X11>,
+    gamepad: Option<Gamepad>,
+    window: Option<u32>,
+    game_target: bool,
+    gamescope_seen: Cell<bool>,
+    pending: Vec<OutputEvent>,
+}
+
+impl Output {
+    pub fn new(display: Option<String>, virtual_allowed: bool) -> Self {
+        Self {
+            display,
+            virtual_allowed,
+            x11: None,
+            gamepad: None,
+            window: None,
+            game_target: false,
+            gamescope_seen: Cell::new(false),
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), String> {
+        let window = match target {
+            Target::Disabled | Target::Ui { window: 0 } => {
+                self.window = None;
+                self.game_target = false;
+                return Ok(());
+            }
+            Target::Ui { window } | Target::Game { window } => window,
+        };
+        if self.x11.is_none() {
+            // Do not infer the main display from a bottom-panel subprocess.
+            let display = self
+                .display
+                .as_deref()
+                .ok_or("main Xwayland display was not configured")?;
+            self.x11 = Some(X11::connect(display)?);
+        }
+        let game_target = matches!(target, Target::Game { .. });
+        let x11 = self.x11.as_ref().expect("connected");
+        let check = if game_target {
+            x11.check_focus(window, Some(&self.gamescope_seen))
+        } else {
+            x11.observe_base(&self.gamescope_seen)
+                .and_then(|_| x11.check_focus(window, None))
+        };
+        if let Err(message) = check {
+            self.window = None;
+            return Err(message);
+        }
+        if matches!(target, Target::Game { .. })
+            && mode == OutputMode::Gamepad
+            && self.gamepad.is_none()
+        {
+            if !self.virtual_allowed {
+                return Err("virtual gamepad requires an isolated input view".into());
+            }
+            self.gamepad = Some(
+                Gamepad::create().map_err(|error| format!("create wDeck controller: {error}"))?,
+            );
+        }
+        self.window = Some(window);
+        self.game_target = game_target;
+        Ok(())
+    }
+
+    pub fn verify_navigation(&self) -> Result<(), String> {
+        if let Some(window) = self.window {
+            self.x11
+                .as_ref()
+                .ok_or("main Xwayland connection unavailable")?
+                .check_focus(window, None)?;
+        }
+        Ok(())
+    }
+
+    pub fn write(&mut self, event: OutputEvent) -> Result<(), String> {
+        if self.window.is_none() {
+            return Err("no confirmed main-screen output target".into());
+        }
+        self.pending.push(event);
+        Ok(())
+    }
+
+    pub fn flush(&mut self) -> Result<(), String> {
+        let window = self
+            .window
+            .ok_or("no confirmed main-screen output target")?;
+        let x11 = self
+            .x11
+            .as_mut()
+            .ok_or("main Xwayland connection unavailable")?;
+        let (gamepad, keyboard_mouse): (Vec<_>, Vec<_>) =
+            self.pending.drain(..).partition(|event| {
+                matches!(
+                    event,
+                    OutputEvent::Axis(..) | OutputEvent::Button(OutputButton::Gamepad(_), _)
+                )
+            });
+        let base_scope = self.game_target.then_some(&self.gamescope_seen);
+        if !gamepad.is_empty() {
+            x11.check_focus(window, base_scope)?;
+            self.gamepad
+                .as_mut()
+                .ok_or("virtual controller unavailable")?
+                .emit(gamepad)
+                .map_err(|error| format!("output to wDeck controller: {error}"))?;
+        }
+        if !keyboard_mouse.is_empty() {
+            x11.emit(window, base_scope, keyboard_mouse)?;
+        }
+        Ok(())
+    }
+
+    pub fn fence(&mut self) {
+        self.pending.clear();
+        self.window = None;
+        self.game_target = false;
+        if let Some(mut x11) = self.x11.take() {
+            x11.release_injected();
+        }
+        self.gamepad = None;
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        self.fence();
+    }
+}
+
+struct X11 {
+    connection: RustConnection,
+    root: u32,
+    gamescope_base: u32,
+    keys: BTreeMap<Key, u8>,
+    held: BTreeSet<(u8, u8)>,
+}
+
+impl X11 {
+    fn connect(display: &str) -> Result<Self, String> {
+        let (connection, screen) = x11rb::connect(Some(display))
+            .map_err(|error| format!("open main Xwayland: {error}"))?;
+        connection
+            .xtest_get_version(2, 2)
+            .map_err(xerror)?
+            .reply()
+            .map_err(xerror)?;
+        let setup = connection.setup();
+        let root = setup
+            .roots
+            .get(screen)
+            .ok_or("invalid main Xwayland screen")?
+            .root;
+        let min = setup.min_keycode;
+        let mapping = connection
+            .get_keyboard_mapping(min, setup.max_keycode - min + 1)
+            .map_err(xerror)?
+            .reply()
+            .map_err(xerror)?;
+        let width = usize::from(mapping.keysyms_per_keycode);
+        if width == 0 {
+            return Err("empty main Xwayland keyboard map".into());
+        }
+        let mut keys = BTreeMap::new();
+        for &key in Key::ALL {
+            let symbol = keysym(key);
+            if let Some(index) = mapping
+                .keysyms
+                .chunks_exact(width)
+                .position(|level| level[0] == symbol)
+            {
+                keys.insert(key, min + index as u8);
+            }
+        }
+        let gamescope_base = connection
+            .intern_atom(false, b"GAMESCOPE_FOCUSED_WINDOW")
+            .map_err(xerror)?
+            .reply()
+            .map_err(xerror)?
+            .atom;
+        Ok(Self {
+            gamescope_base,
+            connection,
+            root,
+            keys,
+            held: BTreeSet::new(),
+        })
+    }
+
+    fn observe_base(&self, seen: &Cell<bool>) -> Result<Option<u32>, String> {
+        let reply = self
+            .connection
+            .get_property(
+                false,
+                self.root,
+                self.gamescope_base,
+                xproto::AtomEnum::CARDINAL,
+                0,
+                1,
+            )
+            .map_err(xerror)?
+            .reply()
+            .map_err(xerror)?;
+        if reply.type_ != 0 {
+            // Interning an atom does not establish a Gamescope capability on plain X11.
+            seen.set(true);
+        }
+        Ok(reply.value32().and_then(|mut values| values.next()))
+    }
+
+    fn check_focus(&self, target: u32, base_scope: Option<&Cell<bool>>) -> Result<(), String> {
+        if let Some(seen) = base_scope {
+            let base = self.observe_base(seen)?;
+            if seen.get() && base != Some(target) {
+                return Err("Gamescope base window changed before game input delivery".into());
+            }
+        }
+        let mut focused = self
+            .connection
+            .get_input_focus()
+            .map_err(xerror)?
+            .reply()
+            .map_err(xerror)?
+            .focus;
+        if target <= 1 || target == self.root {
+            return Err("main output target is not an application window".into());
+        }
+        for _ in 0..16 {
+            if focused == target {
+                return Ok(());
+            }
+            if focused <= 1 || focused == self.root {
+                break;
+            }
+            focused = self
+                .connection
+                .query_tree(focused)
+                .map_err(xerror)?
+                .reply()
+                .map_err(xerror)?
+                .parent;
+        }
+        Err("main Xwayland focus changed before input delivery".into())
+    }
+
+    fn emit(
+        &mut self,
+        target: u32,
+        base_scope: Option<&Cell<bool>>,
+        events: Vec<OutputEvent>,
+    ) -> Result<(), String> {
+        // Keep a checked X11 focus stable through the short XTest batch.
+        self.connection
+            .grab_server()
+            .map_err(xerror)?
+            .check()
+            .map_err(xerror)?;
+        let result = self.emit_grabbed(target, base_scope, events);
+        let ungrab = self
+            .connection
+            .ungrab_server()
+            .map_err(xerror)
+            .and_then(|_| self.connection.flush().map_err(xerror));
+        result.and(ungrab)
+    }
+
+    fn emit_grabbed(
+        &mut self,
+        target: u32,
+        base_scope: Option<&Cell<bool>>,
+        events: Vec<OutputEvent>,
+    ) -> Result<(), String> {
+        self.check_focus(target, base_scope)?;
+        for event in events {
+            match event {
+                OutputEvent::Button(OutputButton::Key(key), pressed) => {
+                    let code = *self.keys.get(&key).ok_or_else(|| {
+                        format!("{key:?} has no keycode in the main display layout")
+                    })?;
+                    self.button(xproto::KEY_PRESS_EVENT, code, pressed)?;
+                }
+                OutputEvent::Button(OutputButton::Mouse(button), pressed) => {
+                    if pressed {
+                        self.check_pointer(target)?;
+                    }
+                    self.button(xproto::BUTTON_PRESS_EVENT, mouse_code(button), pressed)?;
+                }
+                OutputEvent::Move(dx, dy) => {
+                    if dx != 0 || dy != 0 {
+                        self.connection
+                            .xtest_fake_input(xproto::MOTION_NOTIFY_EVENT, 1, 0, 0, dx, dy, 0)
+                            .map_err(xerror)?
+                            .check()
+                            .map_err(xerror)?;
+                    }
+                }
+                OutputEvent::Scroll(horizontal, vertical) => {
+                    self.check_pointer(target)?;
+                    self.wheel(horizontal, 7, 6)?;
+                    self.wheel(vertical, 5, 4)?;
+                }
+                _ => return Err("native gamepad event entered XTest output".into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn check_pointer(&self, target: u32) -> Result<(), String> {
+        // X11 mouse buttons go to the pointer's window, not necessarily keyboard focus.
+        let geometry = self
+            .connection
+            .get_geometry(target)
+            .map_err(xerror)?
+            .reply()
+            .map_err(xerror)?;
+        let pointer = self
+            .connection
+            .query_pointer(target)
+            .map_err(xerror)?
+            .reply()
+            .map_err(xerror)?;
+        if !pointer.same_screen
+            || pointer.win_x < 0
+            || pointer.win_y < 0
+            || pointer.win_x as u16 >= geometry.width
+            || pointer.win_y as u16 >= geometry.height
+        {
+            return Err("pointer is outside the confirmed main-screen target".into());
+        }
+        let root_pointer = self
+            .connection
+            .query_pointer(self.root)
+            .map_err(xerror)?
+            .reply()
+            .map_err(xerror)?;
+        let mut top = target;
+        for _ in 0..16 {
+            let parent = self
+                .connection
+                .query_tree(top)
+                .map_err(xerror)?
+                .reply()
+                .map_err(xerror)?
+                .parent;
+            if parent == self.root {
+                return if root_pointer.child == top {
+                    Ok(())
+                } else {
+                    Err("pointer targets a different main-screen window".into())
+                };
+            }
+            if parent <= 1 {
+                break;
+            }
+            top = parent;
+        }
+        Err("cannot confirm pointer ownership".into())
+    }
+
+    fn button(&mut self, kind: u8, code: u8, pressed: bool) -> Result<(), String> {
+        if pressed {
+            self.held.insert((kind, code));
+        }
+        self.connection
+            .xtest_fake_input(kind + u8::from(!pressed), code, 0, 0, 0, 0, 0)
+            .map_err(xerror)?
+            .check()
+            .map_err(xerror)?;
+        if !pressed {
+            self.held.remove(&(kind, code));
+        }
+        Ok(())
+    }
+
+    fn wheel(&mut self, amount: i8, positive: u8, negative: u8) -> Result<(), String> {
+        let code = if amount > 0 { positive } else { negative };
+        for _ in 0..amount.unsigned_abs().min(32) {
+            self.button(xproto::BUTTON_PRESS_EVENT, code, true)?;
+            self.button(xproto::BUTTON_PRESS_EVENT, code, false)?;
+        }
+        Ok(())
+    }
+
+    fn release_injected(&mut self) {
+        // Emergency global release. XTest has no per-window key state. The route remains fenced.
+        for (kind, code) in std::mem::take(&mut self.held).into_iter().rev() {
+            let _ = self
+                .connection
+                .xtest_fake_input(kind + 1, code, 0, 0, 0, 0, 0);
+        }
+        let _ = self.connection.flush();
+    }
+}
+
+fn xerror(error: impl std::fmt::Display) -> String {
+    format!("main Xwayland input: {error}")
+}
+
+fn mouse_code(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 1,
+        MouseButton::Middle => 2,
+        MouseButton::Right => 3,
+        MouseButton::Back => 8,
+        MouseButton::Forward => 9,
+    }
+}
+
+fn keysym(key: Key) -> u32 {
+    if (Key::A..=Key::Z).contains(&key) {
+        return u32::from(b'a') + key as u32 - Key::A as u32;
+    }
+    if (Key::Num0..=Key::Num9).contains(&key) {
+        return u32::from(b'0') + key as u32 - Key::Num0 as u32;
+    }
+    if (Key::F1..=Key::F12).contains(&key) {
+        return 0xffbe + key as u32 - Key::F1 as u32;
+    }
+    match key {
+        Key::Enter => 0xff0d,
+        Key::Escape => 0xff1b,
+        Key::Space => 0x20,
+        Key::Menu => 0xff67,
+        Key::Backspace => 0xff08,
+        Key::Tab => 0xff09,
+        Key::Delete => 0xffff,
+        Key::Insert => 0xff63,
+        Key::Home => 0xff50,
+        Key::End => 0xff57,
+        Key::PageUp => 0xff55,
+        Key::PageDown => 0xff56,
+        Key::Up => 0xff52,
+        Key::Down => 0xff54,
+        Key::Left => 0xff51,
+        Key::Right => 0xff53,
+        Key::Shift => 0xffe1,
+        Key::Control => 0xffe3,
+        Key::Alt => 0xffe9,
+        Key::Super => 0xffeb,
+        Key::RightShift => 0xffe2,
+        Key::RightControl => 0xffe4,
+        Key::RightAlt => 0xffea,
+        Key::Minus => 0x2d,
+        Key::Equal => 0x3d,
+        Key::LeftBracket => 0x5b,
+        Key::RightBracket => 0x5d,
+        Key::Backslash => 0x5c,
+        Key::Semicolon => 0x3b,
+        Key::Apostrophe => 0x27,
+        Key::Grave => 0x60,
+        Key::Comma => 0x2c,
+        Key::Period => 0x2e,
+        Key::Slash => 0x2f,
+        _ => unreachable!("letter, digit, and function keys are contiguous"),
+    }
+}
+
+struct Gamepad {
+    device: VirtualDevice,
+    directions: BTreeSet<Button>,
+}
+
+impl Gamepad {
+    fn create() -> io::Result<Self> {
+        let mut keys = AttributeSet::new();
+        for &button in Button::ALL {
+            if let Some(code) = gamepad_button(button) {
+                keys.insert(KeyCode(code));
+            }
+        }
+        let name = VIRTUAL_NAME.as_bytes();
+        let mut builder = VirtualDevice::builder()?
+            .name(&name)
+            .input_id(InputId::new(BusType::BUS_USB, 0x045e, 0x028e, 0x0114))
+            .with_keys(&keys)?;
+        for &axis in Axis::ALL {
+            let (min, max) = if axis.trigger() {
+                (0, 255)
+            } else {
+                (-32768, 32767)
+            };
+            builder = builder.with_absolute_axis(&UinputAbsSetup::new(
+                AbsoluteAxisCode(default_axis(axis)),
+                AbsInfo::new(0, min, max, 0, 0, 0),
+            ))?;
+        }
+        for code in [0x10, 0x11] {
+            builder = builder.with_absolute_axis(&UinputAbsSetup::new(
+                AbsoluteAxisCode(code),
+                AbsInfo::new(0, -1, 1, 0, 0, 0),
+            ))?;
+        }
+        Ok(Self {
+            device: builder.build()?,
+            directions: BTreeSet::new(),
+        })
+    }
+
+    fn emit(&mut self, events: Vec<OutputEvent>) -> io::Result<()> {
+        let mut encoded = Vec::with_capacity(events.len());
+        for event in events {
+            match event {
+                OutputEvent::Axis(axis, value) => {
+                    let scale = if axis.trigger() { 255.0 } else { 32767.0 };
+                    encoded.push(InputEvent::new(
+                        3,
+                        default_axis(axis),
+                        (scale * value).round() as i32,
+                    ));
+                }
+                OutputEvent::Button(OutputButton::Gamepad(button), pressed) => {
+                    if let Some(code) = gamepad_button(button) {
+                        encoded.push(InputEvent::new(1, code, i32::from(pressed)));
+                    } else if matches!(
+                        button,
+                        Button::Up | Button::Down | Button::Left | Button::Right
+                    ) {
+                        if pressed {
+                            self.directions.insert(button);
+                        } else {
+                            self.directions.remove(&button);
+                        }
+                        let (code, positive, negative) =
+                            if matches!(button, Button::Left | Button::Right) {
+                                (0x10, Button::Right, Button::Left)
+                            } else {
+                                (0x11, Button::Down, Button::Up)
+                            };
+                        let value = i32::from(self.directions.contains(&positive))
+                            - i32::from(self.directions.contains(&negative));
+                        encoded.push(InputEvent::new(3, code, value));
+                    }
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "keyboard/mouse input entered gamepad output",
+                    ))
+                }
+            }
+        }
+        if !encoded.is_empty() {
+            self.device.emit(&encoded)?;
+        }
+        Ok(())
+    }
+}
+
+fn gamepad_button(button: Button) -> Option<u16> {
+    match button {
+        Button::Home
+        | Button::QuickAccess
+        | Button::Up
+        | Button::Down
+        | Button::Left
+        | Button::Right => None,
+        Button::BackLeft => Some(0x2c4),
+        Button::BackRight => Some(0x2c5),
+        _ => default_button(button),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Child, Command, Stdio},
+    };
+    use x11rb::{
+        protocol::{
+            xproto::{AtomEnum, CreateWindowAux, EventMask, InputFocus, PropMode, WindowClass},
+            Event,
+        },
+        wrapper::ConnectionExt as _,
+        COPY_DEPTH_FROM_PARENT, CURRENT_TIME,
+    };
+
+    struct TestDisplay(Child);
+
+    impl Drop for TestDisplay {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a private Xvfb display"]
+    fn fences_xtest_after_graphical_base_changes_but_allows_confirmed_ui_keyboard() {
+        let mut server = TestDisplay(
+            Command::new("Xvfb")
+                .args([
+                    "-displayfd",
+                    "1",
+                    "-nolisten",
+                    "tcp",
+                    "-screen",
+                    "0",
+                    "800x600x24",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut number = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut number)
+            .unwrap();
+        let number: u16 = number.trim().parse().expect("private Xvfb display number");
+        let display = format!(":{number}");
+        let (connection, screen) = x11rb::connect(Some(&display)).unwrap();
+        let root = connection.setup().roots[screen].root;
+        let window = connection.generate_id().unwrap();
+        connection
+            .create_window(
+                COPY_DEPTH_FROM_PARENT,
+                window,
+                root,
+                0,
+                0,
+                400,
+                300,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().event_mask(EventMask::KEY_PRESS | EventMask::KEY_RELEASE),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        connection.map_window(window).unwrap().check().unwrap();
+        connection
+            .set_input_focus(InputFocus::PARENT, window, CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        let base = connection
+            .intern_atom(false, b"GAMESCOPE_FOCUSED_WINDOW")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let set_base = |window| {
+            connection
+                .change_property32(PropMode::REPLACE, root, base, AtomEnum::CARDINAL, &[window])
+                .unwrap()
+                .check()
+                .unwrap()
+        };
+
+        let mut output = Output::new(Some(display), false);
+        // The platform interns this name on ordinary X11 without setting the root property.
+        output
+            .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+            .unwrap();
+        set_base(window);
+        output
+            .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+            .unwrap();
+        set_base(window + 1);
+        assert!(output
+            .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+            .is_err());
+        set_base(window);
+        output
+            .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+            .unwrap();
+        set_base(window + 1);
+        let down = OutputEvent::Button(OutputButton::Key(Key::Enter), true);
+        output.write(down).unwrap();
+        assert!(output.flush().is_err());
+        while let Some(event) = connection.poll_for_event().unwrap() {
+            assert!(!matches!(event, Event::KeyPress(_) | Event::KeyRelease(_)));
+        }
+        connection
+            .delete_property(root, base)
+            .unwrap()
+            .check()
+            .unwrap();
+        output.fence();
+        assert!(output
+            .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
+            .is_err());
+
+        output
+            .prepare(Target::Ui { window }, OutputMode::KeyboardMouse)
+            .unwrap();
+        output.verify_navigation().unwrap();
+        output.write(down).unwrap();
+        output
+            .write(OutputEvent::Button(OutputButton::Key(Key::Enter), false))
+            .unwrap();
+        output.flush().unwrap();
+        connection.get_input_focus().unwrap().reply().unwrap();
+        let received: Vec<_> = std::iter::from_fn(|| connection.poll_for_event().unwrap())
+            .filter_map(|event| match event {
+                Event::KeyPress(event) => Some((event.event, true)),
+                Event::KeyRelease(event) => Some((event.event, false)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(received, [(window, true), (window, false)]);
+        connection
+            .set_input_focus(InputFocus::NONE, 0u32, CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert!(output.verify_navigation().is_err());
+    }
+}

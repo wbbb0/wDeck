@@ -1,0 +1,17 @@
+# wDeck 单次启动与恢复
+
+发布目录为 `~/.local/share/wdeck/releases/<tag>`。`current` 可以指向该发布，票据始终固定到实际发布路径。使用 `bash ~/.local/share/wdeck/current/platform/armada/arm once` 预约下次启动原厂 Steam unit 时进入 wDeck，或把 `once` 换成 `cancel` 取消。两条命令都只管理当前用户运行目录中与票据匹配的临时 drop-in，不启动、停止或重启正在运行的会话。
+
+`entry` 校验并消费一次性票据，移除匹配的 override，重新加载用户 unit。在启动 wDeck 前核对两个厂商脚本的 SHA-256 及当前本地 `seat0` 会话。只解析与当前验证版本一致的厂商脚本。临时副本保留设备 quirks、显示启动及退出流程，隔离模式、EDID 与短期启动记录，省去 Steam 通知、Mangoapp、Steam 配置写入与旧 Steam 恢复钩子。任一步预检不满足即启动原厂入口。试验脚本和会话选择都留在当前用户的运行目录。原厂 Steam 的特定 client override 不会被加载进 wDeck。
+
+`supervise` 从同一发布执行核心并传入 `WDECK_MANAGED=1`、`WDECK_SESSION_ID`、`WDECK_FPS_EXCLUSIVE=1`、`WDECK_PERF_JOURNAL` 和 `WDECK_HEARTBEAT`。有 `platform/armada/controller.sh` 时调用其 `wdeck_prepare` 和 `wdeck_restore`，包括部分准备失败后的清理。独立 `flock` 父进程持有监督锁，子进程继承不到该文件描述符。
+
+核心将 `PID COUNTER` 以一行文字原子写进 `$XDG_RUNTIME_DIR/wdeck/heartbeat`。第一次有效记录表示 READY，随后每八秒增加计数。只接受本次核心的 PID，重复或倒退计数不延长租约。45 秒未收到首次有效记录或运行中 60 秒无新记录时，监督方结束自己创建的核心并执行清理。正常运行无总时限。核心结束后优先尝试同一合成器环境下的性能恢复，再释放本次设备保护。单次启动票据已经消耗，下一次正常登录使用原厂入口。
+
+若预约时接电无限期 OLED 保护已启用，记录同一 `pds-oled` 路径。进入时再由该工具确认接电状态，并在已确认的主 Gamescope 上恢复暗屏。监督方只清理自己新启用的模式及自己创建的主屏别名。整个过程不合成按键。
+
+从仓库根目录运行以下命令。测试使用临时用户目录、模拟控制器和电源工具。可设置 `WDECK_VENDOR_FIXTURES` 指向只读厂商脚本目录，以额外检查临时副本的真实语法。测试不启动厂商合成器、不改系统 unit，也不写设备。
+
+```sh
+python3 -I -B tests/session-launch/test_session_launch.py
+```

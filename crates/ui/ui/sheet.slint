@@ -1,0 +1,190 @@
+import {Palette,Label,Glyph,Line,SheetData} from "theme.slint";
+import {Pill} from "chrome.slint";
+
+component Toggle inherits Rectangle {
+    in property <bool> checked;
+    width:42*Palette.u; height:23*Palette.u; border-radius:self.height/2;
+    background: checked ? Palette.accent : Palette.low;
+    Rectangle { x:root.checked ? root.width - self.width - 3*Palette.u : 3*Palette.u; y:3*Palette.u;
+        width:parent.height - 6*Palette.u;height:self.width;border-radius:self.width/2;
+        background:root.checked ? Palette.on-accent : Palette.paper;
+        animate x {duration:Palette.fast;easing:ease-out;}
+    }
+}
+
+component ItemRow inherits Rectangle {
+    in property <Line> data;
+    in property <bool> selected;
+    in property <bool> compact;
+    in property <bool> dialog;
+    in property <bool> tile;
+    in property <bool> tile-color;
+    in property <bool> highlighted: selected || area.has-hover;
+    in property <bool> image: data.pix.width > 0;
+    in property <bool> icon: data.icon!="" || image;
+    in property <length> margin: (compact ? 12 : tile ? 23 : 18)*Palette.u;
+    in property <length> start: margin + (icon ? (tile ? 58 : compact ? 31 : 41) : 0)*Palette.u;
+    in property <bool> meter: data.kind=="range" || data.kind=="progress";
+    callback click(string);
+    callback amount(string,float);
+    callback menu(string);
+    callback wheel(float);
+    property <bool> hot: data.primary && !data.disabled;
+    background: hot ? Palette.accent : highlighted ? Palette.pick : dialog ? Palette.raised : Palette.paper;
+    border-width: selected ? 2*Palette.u : 1px;
+    border-color: selected ? Palette.accent : hot ? Palette.accent : Palette.line;
+    border-radius:(compact ? 9 : tile ? 16 : 12)*Palette.u;
+    opacity: area.pressed ? 0.75 : 1;
+    if selected && root.hot : Rectangle {
+        x:-3*Palette.u;y:self.x;width:parent.width - self.x*2;height:parent.height - self.x*2;
+        border-color:Palette.accent;border-width:1.5*Palette.u;border-radius:parent.border-radius + 3*Palette.u;
+    }
+    if root.icon && !root.image : Glyph { kind:root.data.icon; x:root.margin; y:(root.height - self.height)/2;
+        width:(root.tile ? 33 : root.compact ? 21 : 27)*Palette.u;ink:root.hot ? Palette.on-accent : Palette.accent; }
+    if root.image : Image { x:root.margin;y:(root.height - self.height)/2;
+        height:min(root.height - 10*Palette.u,(root.tile ? 46 : root.compact ? 26 : 36)*Palette.u);
+        width:self.height;image-fit:contain;source:root.data.pix; }
+    if !root.tile-color : Rectangle {
+        x:root.start;width:max(0px,root.width - self.x - root.margin - root.value-room);
+        y:root.meter ? -5*Palette.u : 0px;height:parent.height;
+        Label {
+            text:root.data.title; color:root.hot ? Palette.on-accent : root.data.disabled && root.data.kind!="read" ? Palette.low : Palette.ink;
+            font-weight:root.tile || root.data.primary ? 750 : 600;
+            font-size:(root.tile ? 20 : root.compact ? 13 : root.dialog ? 15 : 16)*Palette.u;
+            width:parent.width; height:parent.height;
+            y:root.data.note!="" ? (root.tile ? -13 : -10)*Palette.u : 0px;
+        }
+        if root.data.note!="" : Label { y:(root.tile ? 16 : 11)*Palette.u;
+            text:root.data.note; color:root.hot ? Palette.on-accent : Palette.subtle;
+            width:parent.width; height:parent.height; font-size:(root.compact ? 11 : 12.5)*Palette.u; }
+    }
+    if root.tile-color : Rectangle {
+        Rectangle { width:30*Palette.u;height:self.width;border-radius:self.width/2; x:(parent.width - self.width)/2;
+            y:parent.height/2 - 30*Palette.u; background:Palette.accents[root.data.shade];
+            Label { text:root.data.on ? "✓" : "";color:Palette.on-accent;horizontal-alignment:center; font-weight:850; font-size:17*Palette.u; }
+        }
+        Label { text:root.data.title; horizontal-alignment:center;y:parent.height/2 + 3*Palette.u;height:27*Palette.u; }
+    }
+    property <length> value-room: data.kind=="toggle" ? 57*Palette.u : data.value!="" ? min(trailing.preferred-width + 14*Palette.u, self.width*0.53) : data.kind=="link" && !tile ? 25*Palette.u : 0px;
+    trailing:=Label {
+        text:root.data.value!="" ? root.data.value : root.data.kind=="link" && !root.tile ? "›" : "";
+        x:parent.width - self.width - root.margin;
+        y:root.meter ? -6*Palette.u : 0px; width:root.value-room;height:parent.height;
+        font-size:root.data.value=="" ? 21*Palette.u : root.compact ? 12.5*Palette.u : 14*Palette.u;
+        color:root.hot ? Palette.on-accent : root.selected ? Palette.accent : Palette.subtle;
+        horizontal-alignment:right;
+    }
+    if data.kind=="toggle" : Toggle {checked:root.data.on;x:parent.width - root.margin - self.width;y:(parent.height - self.height)/2;}
+    if meter : Rectangle {
+        x:root.margin;y:parent.height - 13*Palette.u;width:root.width - 2*self.x;height:4*Palette.u;
+        background:Palette.line;border-radius:self.height/2;
+        Rectangle {x:0px;width:parent.width*root.data.fraction;background:Palette.accent;border-radius:parent.border-radius;}
+        if root.data.kind=="range" : Rectangle {x:parent.width*root.data.fraction - self.width/2; y:(parent.height - self.height)/2;
+            width:13*Palette.u; height:self.width;border-radius:self.width/2; background:Palette.accent;}
+    }
+    area:=TouchArea {
+        scroll-event(e)=>{root.wheel(e.delta-y/Palette.u);return accept;}
+        pointer-event(e)=>{
+            if e.kind==PointerEventKind.down && e.button==PointerEventButton.right {root.menu(root.data.id);}
+        }
+        clicked=>{
+            if root.data.kind=="range" && self.mouse-y > root.height*0.46 {
+                root.amount(root.data.id, clamp((self.mouse-x - root.margin)/(root.width - root.margin*2),0,1));
+            } else {root.click(root.data.id);}
+        }
+    }
+}
+
+component Steps inherits Rectangle {
+    in property <[string]> names;
+    in property <int> current;
+    for name[i] in names : Rectangle {
+        width:root.width/max(root.names.length,1); x:self.width*i;
+        if i<root.names.length - 1 : Rectangle { x:parent.width/2;y:13*Palette.u;height:2*Palette.u; width: parent.width;
+            background:i<root.current ? Palette.accent : Palette.line; }
+        Rectangle {
+            y:0px;width:27*Palette.u; height:self.width;x:(parent.width - self.width)/2;
+            background:i<=root.current ? Palette.accent : Palette.paper; border-radius:self.width/2;
+            border-width:1px; border-color:i<=root.current ? Palette.accent : Palette.line;
+            Label {font-size:13*Palette.u; font-weight:750;text:i<root.current ? "✓" : i + 1;
+                horizontal-alignment:center; color:i<=root.current ? Palette.on-accent : Palette.subtle;}
+        }
+        Label {y:29*Palette.u;height:21*Palette.u;text:name;font-size:12*Palette.u; color:i==root.current ? Palette.accent : Palette.subtle; horizontal-alignment:center;}
+    }
+}
+
+export component Sheet inherits Rectangle {
+    in property <SheetData> data;
+    in property <bool> compact;
+    in property <bool> modal: data.style=="dialog" || data.style=="confirm";
+    in property <bool> tile: data.style=="tiles" || data.style=="appearance";
+    in property <bool> appearance: data.style=="appearance";
+    in property <bool> steps: data.steps.length>0;
+    in property <bool> browser: data.style=="browser";
+    in property <bool> pictures: data.style=="preview";
+    in property <bool> has-art: data.image.width>0 && !root.compact && !root.modal;
+    in property <length> outer: (modal ? 0 : compact ? 12 : tile ? 39 : browser ? 34 : 48)*Palette.u;
+    in property <length> gap: (compact ? 6 : tile ? 16 : browser ? 5 : 9)*Palette.u;
+    in property <int> cols: tile ? (appearance ? 4 : 2) : 1;
+    in property <int> rows: max(1,ceil(data.lines.length/cols));
+    in property <length> row-height: (tile ? (appearance ? 76 : 116) : compact ? 53 : browser ? 47 : modal ? 49 : 60)*Palette.u;
+    in property <length> step-height: steps ? 62*Palette.u : 0px;
+    in property <length> note-height: data.note!="" ? (modal ? 44 : 25)*Palette.u : 0px;
+    in property <length> head-height:(compact ? 45 : modal ? 54 : 67)*Palette.u + note-height + step-height;
+    in property <length> list-height:(row-height + gap)*rows - gap;
+    in property <length> foot-height:data.footer!="" ? 36*Palette.u : 0px;
+    in property <length> extra:modal ? 30*Palette.u : 0px;
+    in property <length> ideal:head-height + list-height + foot-height + extra;
+    callback click(string);
+    callback menu(string);
+    callback amount(string,float);
+    callback outside();
+    callback wheel(float);
+    clip:true;
+    if modal : Rectangle {background:#0009; TouchArea {clicked=>{root.outside();}}}
+    canvas:=Rectangle {
+        width:root.modal ? min(root.width - 38*Palette.u,(root.compact ? 355 : 466)*Palette.u) : root.width;
+        height:root.modal ? min(root.height - 24*Palette.u,root.ideal) : root.height;
+        x:(root.width - self.width)/2;y:(root.height - self.height)/2;
+        border-radius:root.modal ? 19*Palette.u : 0px;
+        border-width:root.modal ? 1px : 0px; border-color:Palette.line;
+        background:root.modal || root.compact ? Palette.paper : Palette.bg;
+        if root.modal : TouchArea {}
+        property <length> pad:root.modal ? 20*Palette.u : root.outer;
+        property <length> start:root.tile ? max(0px,(self.height - root.ideal)/2) : root.modal ? 7*Palette.u : 0px;
+        if root.steps : Steps {x:canvas.pad;y:10*Palette.u;width:parent.width - 2*self.x;height:root.step-height;names:root.data.steps;current:root.data.step;}
+        title:=Label {x:canvas.pad;y:canvas.start + root.step-height;
+            width:parent.width - 2*self.x;height:(root.compact ? 43 : root.modal ? 49 : 64)*Palette.u;
+            font-size:(root.compact ? 18 : root.modal ? 19 : 22)*Palette.u;font-weight:750;text:root.data.title;}
+        if root.data.note!="" : Label {
+            y:title.y + title.height - (root.modal ? 4 : 11)*Palette.u; x:canvas.pad;width:parent.width - 2*self.x;
+            height: root.note-height; text:root.data.note; color:Palette.subtle; wrap:word-wrap; font-size:13*Palette.u;
+        }
+        if root.has-art : Rectangle {x:canvas.pad;y:canvas.start + root.head-height; width:parent.width*0.31;
+            height:parent.height - self.y - 22*Palette.u; border-radius:14*Palette.u;clip:true;background:Palette.paper;
+            Image {width:parent.width;height:parent.height;source:root.data.image;image-fit:contain;}}
+        list:=Rectangle {
+            x:canvas.pad + (root.has-art ? parent.width*0.31 + 24*Palette.u : 0px);
+            y:canvas.start + root.head-height; width:parent.width - self.x - canvas.pad;
+            height:max(1px, parent.height - self.y - root.foot-height - (root.modal ? 20 : 9)*Palette.u);
+            property <length> h:min(root.row-height,(self.height + root.gap)/root.rows - root.gap);
+            for entry[i] in root.data.lines : ItemRow {
+                width:(list.width + root.gap)/root.cols - root.gap; height:list.h;
+                x:mod(i,root.cols)*(self.width + root.gap); y:floor(i/root.cols)*(self.height + root.gap);
+                data:entry; selected:i + root.data.offset==root.data.focus; tile:root.tile;
+                tile-color:root.appearance && entry.kind=="color";
+                compact:root.compact; dialog:root.modal || root.compact;
+                wheel(amount)=>{root.wheel(amount);} click(key)=>{root.click(key);} menu(key)=>{root.menu(key);} amount(key,value)=>{root.amount(key,value);}
+            }
+            if root.data.total>root.data.lines.length : Rectangle {
+                x:parent.width + (root.compact ? 4 : 11)*Palette.u; width:3*Palette.u; background:Palette.line; border-radius:self.width;
+                Rectangle {y:parent.height*root.data.offset/max(1,root.data.total); width:parent.width; height:parent.height*root.data.lines.length/max(1,root.data.total);
+                    background:Palette.accent;border-radius:self.width;}
+            }
+        }
+        if root.data.footer!="" : Label {
+            x:canvas.pad;width:parent.width - 2*self.x; y:parent.height - root.foot-height - 6*Palette.u;
+            height:root.foot-height; text:root.data.footer; font-size:13*Palette.u; color:Palette.subtle; wrap:word-wrap;
+        }
+    }
+}

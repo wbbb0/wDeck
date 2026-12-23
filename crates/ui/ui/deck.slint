@@ -1,0 +1,167 @@
+import {Header, Banner, Footer} from "chrome.slint";
+import {Library} from "library.slint";
+import {Sheet} from "sheet.slint";
+import {Palette, Glyph, Label, Hint, Line, SheetData, Cover} from "theme.slint";
+import {Editor,TouchPanel} from "keyboard.slint";
+import {Sidebar,Switcher} from "layers.slint";
+export {Palette, Hint, Line, SheetData, Cover}
+
+export component Deck inherits Window {
+    preferred-width: 1920px;preferred-height: 1080px; no-frame:true;
+    default-font-family:"Noto Sans CJK SC"; default-font-size:14*Palette.u;
+    background:role=="shell" ? transparent : Palette.bg;
+    title:"wDeck · " + caption;
+    in property <string> role;
+    in property <string> caption;
+    in property <bool> active;
+    in property <string> status;
+    in property <bool> wifi;
+    in property <bool> bluetooth;
+    in property <bool> unread;
+    in property <[string]> tabs;
+    in property <int> tab;
+    in property <[Hint]> hints;
+    in property <bool> on-rail;
+    in property <bool> modal;
+    in property <bool> page;
+    in property <SheetData> data;
+    in property <SheetData> dialog-data;
+    in property <[Cover]> recent;
+    in property <[Cover]> grid;
+    in property <int> count;
+    in property <int> columns:7;
+    in property <int> current;
+    in property <int> last;
+    in property <bool> top;
+    in property <bool> have-recent;
+    in property <bool> dragging;
+    in property <float> scroll;
+    in property <float> shift;
+    in property <float> displacement:1;
+    in property <string> sort;
+    in property <string> filter;
+    in property <string> name;
+    in property <string> info;
+    in property <string> play;
+    in property <image> game-icon;
+    in property <image> hero;
+    in property <image> previous;
+    in property <bool> blend;
+    in property <string> message;
+    in property <string> toast;
+    in property <string> toast-body;
+    in property <bool> editing;
+    in-out property <string> value;
+    in property <string> editor-title;
+    in property <bool> secret;
+    in property <[string]> keys;
+    in property <int> key-index;
+    in property <bool> shifted;
+    in property <bool> keyboard;
+    in property <bool> awake:true;
+    property <bool> sheet-mode:role!="shell" && role!="bottom" && role!="switcher";
+    property <length> head:sheet-mode ? 60*Palette.u : 0px;
+    property <length> foot:role=="shell" || role=="bottom" ? 0px : 54*Palette.u;
+    property <length> content:self.height - head - foot;
+    out property <float> view-w:self.width/Palette.u;
+    out property <float> view-h:content/Palette.u;
+    callback action(string);
+    callback click(string);
+    callback context(string);
+    callback amount(string,float);
+    callback select(int);
+    callback gesture(string,float,float);
+    callback wheel(float,float);
+    callback press(int,bool);
+    callback touch(string,float,float);
+    callback resized();
+    private property <length> unit:min(self.width/960,self.height/536);
+    changed unit=>{if unit>0px {Palette.u=unit;root.resized();}}
+    init=>{Palette.u=max(0.25px,self.unit);}
+    forward-focus:focus;
+    changed editing=>{if !root.editing {focus.focus();}}
+    focus:=FocusScope {
+        key-pressed(e)=>{
+            if e.text==Key.Escape {root.action("B");return accept;}
+            if root.editing {return reject;}
+            if e.text==Key.Return {root.action("A");return accept;}
+            if e.text==" " {root.action("X");return accept;}
+            if e.text==Key.Menu || (e.modifiers.shift && e.text==Key.F10) {root.action("Y");return accept;}
+            if e.text==Key.UpArrow {root.action("Up");return accept;}
+            if e.text==Key.DownArrow {root.action("Down");return accept;}
+            if e.text==Key.LeftArrow {root.action("Left");return accept;}
+            if e.text==Key.RightArrow {root.action("Right");return accept;}
+            if e.text==Key.PageUp {root.action("LT");return accept;}
+            if e.text==Key.PageDown {root.action("RT");return accept;}
+            if e.text=="q" || (e.text==Key.Tab && e.modifiers.shift) {root.action("LB");return accept;}
+            if e.text=="e" || e.text==Key.Tab {root.action("RB");return accept;}
+            if e.text=="/" || (e.modifiers.control && e.text=="f") {root.action("Search");return accept;}
+            if e.modifiers.control && e.text=="t" {root.action("New");return accept;}
+            if e.modifiers.control && e.text=="w" {root.action("Close");return accept;}
+            if e.text==Key.F8 {root.action("Home");return accept;}
+            return reject;
+        }
+    }
+    if sheet-mode : Header {
+        x:0px;y:0px;width:parent.width;height:root.head; name:root.role=="home" ? "" : root.caption;
+        selected:root.tab; labels:root.tabs; wifi:root.wifi; bluetooth:root.bluetooth;
+        notice:root.unread;status:root.status;select(index)=>{root.select(index);}
+    }
+    if role=="home" && !page : Library {
+        x:0px;width:parent.width;y:root.head;height:root.content;
+        recent:root.recent;grid:root.grid;count:root.count;columns:root.columns;current:root.current;last:root.last;
+        top:root.top;favorites:root.tab==2;have-recent:root.have-recent;dragging:root.dragging;
+        scroll:root.scroll;shift:root.shift;displacement:root.displacement;sort:root.sort;filter:root.filter;
+        name:root.name;info:root.info;play:root.play;icon:root.game-icon;hero:root.hero;previous:root.previous;blend:root.blend;
+        action(name)=>{root.action(name);} gesture(op,px,py)=>{root.gesture(op,px,py);}
+        wheel(dx,dy)=>{root.wheel(dx,dy);}
+    }
+    if sheet-mode && page : Sheet {
+        x:0px;width:parent.width;y:root.head; height:root.content; data:root.data;
+        click(id)=>{root.click(id);} menu(id)=>{root.context(id);} amount(id,n)=>{root.amount(id,n);}
+        outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
+    }
+    if role=="switcher" : Switcher {
+        y:0px;width:root.width;height:root.content;data:root.data;opened:root.active;
+        click(id)=>{root.click(id);} menu(id)=>{root.context(id);} outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
+    }
+    if role=="shell" : Sidebar {
+        opened:root.active; tab:root.tab;on-rail:root.on-rail;data:root.data;hints:root.hints;
+        select(i)=>{root.select(i);} click(id)=>{root.click(id);} menu(id)=>{root.context(id);}
+        amount(id,n)=>{root.amount(id,n);} outside=>{root.action("B");} dismiss=>{root.action("Dismiss");}
+        hit(id)=>{root.action(id);}wheel(n)=>{root.wheel(0,n);}
+    }
+    if role=="bottom" : TouchPanel {
+        keyboard:root.keyboard; keys:root.keys;shifted:root.shifted;
+        hit(i,b)=>{root.press(i,b);}touch(op,px,py)=>{root.touch(op,px,py);}action(n)=>{root.action(n);}
+    }
+    if role=="bottom" && !awake : Rectangle {
+        background:#000;
+        TouchArea { pointer-event(e)=>{
+            if e.kind==PointerEventKind.down {root.touch("wake",0,0);}
+            if e.kind==PointerEventKind.up || e.kind==PointerEventKind.cancel {root.touch("up",0,0);}
+        } }
+    }
+    if modal : Sheet {
+        x:0px;y:0px;width:parent.width;height:parent.height - root.foot;data:root.dialog-data;modal:true;
+        click(id)=>{root.click(id);} menu(id)=>{root.context(id);}amount(id,n)=>{root.amount(id,n);}
+        outside=>{root.action("B");}wheel(n)=>{root.wheel(0,n);}
+    }
+    if editing : Editor {
+        x:0px;y:0px;width:parent.width;height:parent.height - root.foot;title:root.editor-title;secret:root.secret;value<=>root.value;
+        keys:root.keys;index:root.key-index;shifted:root.shifted;
+        init=>{self.take-focus();}
+        action(s)=>{root.action(s);}hit(i,b)=>{root.press(i,b);}
+    }
+    if foot>0px || (role=="shell" && (editing || modal)) : Footer {
+        y:parent.height - self.height;height:max(root.foot,53*Palette.u);actions:root.hints;
+        show-home:root.sheet-mode && !root.modal && !root.editing;
+        hit(id)=>{root.action(id);}
+    }
+    if (message!="" && active) || (toast!="" && !active && role=="shell") : Banner {
+        x:root.width - self.width - 18*Palette.u;y:root.active ? root.height - self.height - 63*Palette.u : 18*Palette.u;
+        heading:root.active ? "" : root.toast;
+        message:root.active ? root.message : root.toast-body;
+        hit=>{root.action(root.active ? "ClearMessage" : "Toast");}
+    }
+}

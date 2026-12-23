@@ -1,0 +1,493 @@
+use super::*;
+use wdeck_input::{BottomAction as B, BottomState as Light, MouseButton, Notice};
+use workers::Update;
+
+impl Core {
+    pub(super) fn request(&mut self, r: Role, epoch: u64, msg: Request) -> Result<()> {
+        if !self.ui.valid(r, epoch, msg.seq) {
+            return Ok(());
+        }
+        let generation = msg.generation;
+        if let Command::Online { window } = msg.command {
+            if generation != 0 || !self.ui.online(r, window) {
+                return Ok(());
+            }
+            if r == Role::Bottom {
+                self.send_input(Input::SetBottomState(if self.control.bottom_lit {
+                    Light::On
+                } else {
+                    Light::Off
+                }))?;
+                self.ui.emit(
+                    r,
+                    Event::Activation {
+                        generation: self.focus.epoch,
+                        active: true,
+                        task: "bottom".into(),
+                    },
+                );
+                self.ui.emit(
+                    r,
+                    Event::Bottom {
+                        lit: self.control.bottom_lit,
+                        timeout: 60,
+                    },
+                );
+            } else {
+                self.services.display.send(platform::Command::Scan)?;
+                self.ready_window()?;
+            }
+            return Ok(());
+        }
+        if r == Role::Bottom {
+            if self.focus.confirmed && self.focus.epoch == generation {
+                if let Command::Bottom { sequence, event } = msg.command {
+                    self.bottom(generation, sequence, event)?;
+                }
+            }
+            return Ok(());
+        }
+        if let Command::Notice { id, revision } = msg.command {
+            if r == Role::Shell
+                && generation == self.focus.epoch
+                && self
+                    .notice
+                    .as_ref()
+                    .is_some_and(|n| n.id == id && n.generation == revision)
+            {
+                self.open_notice(&id, revision)?;
+            }
+            return Ok(());
+        }
+        if !self.focus.valid(generation, r) {
+            return Ok(());
+        }
+        match msg.command {
+            Command::Home => self.home_shortcut()?,
+            Command::Quick if r == Role::Shell => self.resume()?,
+            Command::Back => self.back(r)?,
+            Command::Exit => match r {
+                Role::Files => self.close("files")?,
+                Role::Import => {
+                    if let Some(key) = self.owner_task() {
+                        self.close(&key)?;
+                    }
+                }
+                Role::Home => self.open(r, Route::Power)?,
+                _ => self.resume()?,
+            },
+            Command::Refresh if r == Role::Home => {
+                self.workers.queue(Work::Scan);
+                self.workers.queue(Work::Apps);
+            }
+            Command::Game { id, action } if r == Role::Home && self.pages.view(r).is_none() => {
+                self.game_action(&id, action)?
+            }
+            Command::Application { id, pin } if r == Role::Home && self.pages.view(r).is_none() => {
+                self.application(&id, pin)?
+            }
+            Command::Open(route)
+                if r == Role::Home
+                    || (r == Role::Shell && route == Route::Power)
+                    || (r == Role::Files && route == Route::Library) =>
+            {
+                self.open(r, route)?
+            }
+            Command::Switch { id } if r == Role::Switcher && self.known_task(&id) => {
+                self.go(&id)?
+            }
+            Command::Close { id } if r == Role::Switcher => self.close(&id)?,
+            Command::Shelf { tab } if r == Role::Shell && tab < 4 => {
+                self.pages.shelf = tab;
+                self.pages.detail = None;
+                self.open_shelf()?;
+            }
+            Command::Field {
+                revision,
+                key,
+                value,
+            } => self.field(r, revision, &key, value)?,
+            Command::Browse {
+                serial,
+                path,
+                hidden,
+            } if matches!(r, Role::Import | Role::Files) => {
+                if !self.workers.queue(Work::Directory {
+                    role: r,
+                    serial,
+                    path: path.clone(),
+                    hidden,
+                    epoch,
+                }) {
+                    self.ui.emit(
+                        r,
+                        Event::Browse(Listing {
+                            serial,
+                            path,
+                            entries: vec![],
+                            error: "已有多个目录正在读取".into(),
+                            truncated: false,
+                        }),
+                    );
+                }
+            }
+            Command::Select { purpose, path } if r == Role::Import => {
+                if let Some(key) = self.owner_task() {
+                    let result = self.workflow.select(&self.db, &key, purpose, path)?;
+                    self.import_result(result, true)?;
+                }
+            }
+            Command::Select {
+                purpose: Pick::Root,
+                path,
+            } if r == Role::Files && self.pages.root_picker => self.choose_root(path)?,
+            Command::Select {
+                purpose: Pick::Source,
+                path,
+            } if r == Role::Files => {
+                let result = self.workflow.add_from(&self.db, path)?;
+                self.import_result(result, true)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn bottom(&mut self, generation: u64, sequence: u64, event: Touch) -> Result<()> {
+        let origin = generation.saturating_mul(1 << 24);
+        if sequence <= origin || sequence >= origin + (1 << 24) || sequence < self.bottom_events {
+            return Ok(());
+        }
+        self.bottom_events = sequence;
+        let action = match event {
+            Touch::Contacts(n) if n <= 10 => {
+                return self.send_input(Input::BottomContacts {
+                    generation,
+                    sequence,
+                    count: n as usize,
+                })
+            }
+            Touch::Move(dx, dy) => B::Move {
+                dx: dx.clamp(-700, 700),
+                dy: dy.clamp(-700, 700),
+            },
+            Touch::Scroll(x, y) => B::Scroll {
+                horizontal: x.clamp(-8, 8),
+                vertical: y.clamp(-8, 8),
+            },
+            Touch::Mouse { button, down } => {
+                let button = match button {
+                    1 => MouseButton::Left,
+                    2 => MouseButton::Middle,
+                    3 => MouseButton::Right,
+                    _ => return Ok(()),
+                };
+                B::MouseButton {
+                    button,
+                    pressed: down,
+                }
+            }
+            Touch::Key { code, down } => {
+                let Ok(key) =
+                    serde_json::from_value::<wdeck_input::Key>(serde_json::Value::String(code))
+                else {
+                    return Ok(());
+                };
+                B::Key { key, pressed: down }
+            }
+            _ => return Ok(()),
+        };
+        self.send_input(Input::BottomAction {
+            generation,
+            sequence,
+            action,
+        })
+    }
+    pub(super) fn work(&mut self, event: Update) -> Result<()> {
+        match event {
+            Update::Listed { role, page, epoch } if self.ui.epoch(role) == Some(epoch) => {
+                self.ui.emit(role, Event::Browse(page))
+            }
+            Update::Listed { .. } => {}
+            Update::Catalog(catalog, fingerprint) => {
+                self.control.fingerprint = fingerprint;
+                if let Some(catalog) = catalog {
+                    self.steam_roots = catalog
+                        .libraries
+                        .iter()
+                        .map(|l| l.root.join("steamapps"))
+                        .collect();
+                    if db::reconcile(&self.db, &catalog)? {
+                        self.reload()?;
+                    } else {
+                        self.protect_roots()?;
+                    }
+                }
+            }
+            Update::Nested(n) => {
+                if self.managed {
+                    self.control.nested = n;
+                }
+            }
+            Update::Applications(apps) => {
+                self.apps = apps;
+                self.library();
+            }
+            Update::Status(status) => {
+                let low = status.power.plugged == Some(false)
+                    && status.power.battery_percent.is_some_and(|v| v <= 12);
+                if low && !self.monitor.low {
+                    self.banner(Toast {
+                        id: "home".into(),
+                        title: "电量较低".into(),
+                        body: "请接入电源或保存游戏".into(),
+                        ..Default::default()
+                    });
+                }
+                self.monitor.low = low;
+                self.control.snapshot = status;
+                self.status();
+                self.update_quick()?;
+            }
+            Update::Page {
+                role,
+                ticket,
+                result,
+            } => self.device_page(role, ticket, result),
+            Update::Error(message) => self.inform(message),
+            Update::System { ok, desktop } => {
+                if !ok {
+                    self.inform("系统未接受请求");
+                } else if desktop {
+                    self.done = true;
+                } else if let Some(r) = self.focus.active().and_then(|t| t.role) {
+                    self.back(r)?;
+                }
+            }
+            Update::Sleeping(slept) => {
+                self.control.bottom_requested = false;
+                self.control.bottom_lit = !slept;
+                self.send_input(Input::SetBottomState(if slept {
+                    Light::Off
+                } else {
+                    Light::On
+                }))?;
+                self.ui.emit(
+                    Role::Bottom,
+                    Event::Bottom {
+                        lit: !slept,
+                        timeout: 60,
+                    },
+                );
+            }
+            Update::Awakened { request, ok } => {
+                self.control.bottom_lit = ok;
+                if request == 0 {
+                    self.send_input(Input::SetBottomState(if ok {
+                        Light::On
+                    } else {
+                        Light::Off
+                    }))?;
+                } else {
+                    self.send_input(Input::BottomBrightness {
+                        request,
+                        restored: ok,
+                    })?;
+                }
+                self.ui.emit(
+                    Role::Bottom,
+                    Event::Bottom {
+                        lit: ok,
+                        timeout: 60,
+                    },
+                );
+                if !ok {
+                    self.inform("副屏背光暂时无法恢复");
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn restore_performance(&mut self) -> Result<()> {
+        if !self.control.restore_pending {
+            self.control.restore_pending = true;
+            self.services.power.send(perf::Command::Restore)?;
+        }
+        self.control.applying = None;
+        Ok(())
+    }
+    pub(super) fn update_performance(&mut self) -> Result<()> {
+        if !self.managed || !self.focus.confirmed {
+            return Ok(());
+        }
+        if self.control.restore_pending {
+            return Ok(());
+        }
+        let Some(target) = self.focus.base() else {
+            return Ok(());
+        };
+        let mut config = perf::Settings::default();
+        let mut game = None;
+        if target.role.is_none() && self.tasks.owned_window(&target.task).is_some() {
+            if let Ok(r) = self.game(&target.task) {
+                config = r.options.performance;
+                game = Some(perf::GameTarget {
+                    app_id: target.app_id,
+                });
+            }
+        }
+        if config.profile.is_none() {
+            config.profile = self.control.default_profile;
+        }
+        let expected = (target.task.clone(), target.app_id, config);
+        if self
+            .control
+            .applying
+            .as_ref()
+            .is_some_and(|(_, k, i, c)| k == &expected.0 && *i == expected.1 && *c == config)
+            || self.control.applying.is_none() && self.control.applied.as_ref() == Some(&expected)
+        {
+            return Ok(());
+        }
+        if config == Default::default() {
+            if self.control.applied.is_some() || self.control.applying.is_some() {
+                self.restore_performance()?;
+            }
+            return Ok(());
+        }
+        self.control.control_serial += 1;
+        let generation = self.control.control_serial;
+        self.services.power.send(perf::Command::Apply {
+            generation,
+            target: game,
+            settings: config,
+        })?;
+        self.control.applying = Some((generation, expected.0, expected.1, config));
+        Ok(())
+    }
+    pub(super) fn power(&mut self, event: perf::Event) -> Result<()> {
+        match event {
+            perf::Event::Capabilities(c) => {
+                self.control.capabilities = c;
+                self.update_quick()?;
+            }
+            perf::Event::Applied { generation, .. }
+                if self
+                    .control
+                    .applying
+                    .as_ref()
+                    .is_some_and(|t| t.0 == generation) =>
+            {
+                if let Some((_, id, app, config)) = self.control.applying.take() {
+                    self.control.applied = Some((id, app, config));
+                }
+            }
+            perf::Event::Restored => {
+                self.control.restore_pending = false;
+                self.control.applied = None;
+                if self.focus.phase == focus::Phase::Restore {
+                    self.map()?;
+                } else {
+                    self.update_performance()?;
+                }
+            }
+            perf::Event::Error {
+                generation,
+                message,
+            } => {
+                if self.monitor.errors.insert("perf") {
+                    eprintln!("Performance: {message}");
+                }
+                if generation.is_none() {
+                    self.control.restore_pending = false;
+                    self.control.applied = None;
+                    self.control.capabilities = Default::default();
+                    self.control.default_profile = None;
+                    if self.focus.phase == focus::Phase::Restore {
+                        self.map()?;
+                    }
+                    self.inform("性能恢复未完成，将在退出时重试");
+                } else if self
+                    .control
+                    .applying
+                    .as_ref()
+                    .is_some_and(|v| Some(v.0) == generation)
+                {
+                    self.control.applying = None;
+                    self.control.applied = None;
+                    self.inform("未能应用性能预设，请检查设备状态");
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    pub(super) fn banner(&mut self, t: Toast) {
+        let toast = self.notices.push(t);
+        self.toast(toast);
+    }
+    pub(super) fn toast(&mut self, t: Toast) {
+        self.status();
+        if self.theme.quiet
+            || !self.focus.confirmed
+            || self
+                .focus
+                .current
+                .as_ref()
+                .is_some_and(|s| s.layer.as_ref().is_some_and(|l| !l.passive))
+        {
+            return;
+        }
+        if self.notice.is_some() {
+            let _ = self.publish_toast(t);
+        } else {
+            self.deferred_toast = Some(t);
+            if self
+                .ui
+                .start(&self.paths.bin, Role::Shell, &self.theme, &self.status)
+                .is_err()
+            {
+                self.deferred_toast = None;
+                return;
+            }
+            let _ = self.ready_window();
+        }
+    }
+    pub(super) fn publish_toast(&mut self, mut t: Toast) -> Result<()> {
+        if self.theme.quiet || !self.notices.active(&t.id, t.generation) {
+            return self.hide_toast();
+        }
+        if self.theme.private {
+            t.title = "收到新通知".into();
+            t.body = "按 Home 查看".into();
+        }
+        let notice = Notice {
+            id: t.id.clone(),
+            generation: t.generation,
+            visible_until: Instant::now() + Duration::from_secs(5),
+        };
+        self.ui.emit(Role::Shell, Event::Toast(Some(t)));
+        self.send_input(Input::SetNotice(Some(notice.clone())))?;
+        self.notice = Some(notice);
+        Ok(())
+    }
+    pub(super) fn hide_toast(&mut self) -> Result<()> {
+        self.ui.emit(Role::Shell, Event::Toast(None));
+        self.notice = None;
+        self.deferred_toast = None;
+        self.send_input(Input::SetNotice(None))?;
+        if let Some(layer) = self.focus.overlay.as_ref().filter(|l| l.passive) {
+            if let Some(cmd) = self.focus.banner(layer.window, false) {
+                self.services.display.send(cmd)?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn open_notice(&mut self, id: &str, revision: u64) -> Result<()> {
+        if !self.notices.exists(id, revision) {
+            return Ok(());
+        }
+        self.pages.shelf = 2;
+        self.pages.detail = Some(id.into());
+        self.layer(Role::Shell, false)
+    }
+}

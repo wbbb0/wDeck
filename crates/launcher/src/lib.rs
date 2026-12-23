@@ -1,0 +1,142 @@
+mod appinfo;
+mod catalogue;
+#[cfg(target_os = "linux")]
+mod cgroup;
+mod game;
+mod kv;
+mod nested;
+mod process;
+mod steam;
+
+use serde::{Deserialize, Serialize};
+use std::{
+    fmt,
+    fs::{File, OpenOptions},
+    io::{self, Read},
+    path::Path,
+};
+
+pub use catalogue::{
+    default_steam_root, discover_steam, SteamArtwork, SteamCatalog, SteamGame, SteamInstallState,
+    SteamInstallation, SteamLibrary,
+};
+pub use game::{
+    launch, launch_nested, resolve_runtime, LaunchSpec, LaunchedGame, Runner, RuntimeFingerprint,
+};
+pub use nested::nested_capabilities;
+pub use process::{
+    inspect_process, ProcessEvidence, ProcessIdentity, ProcessMatch, ProcessSnapshot, RunIdentity,
+};
+pub use steam::{
+    SteamAppRun, SteamClient, SteamProcess, SteamSettings, SteamShutdown, SteamStatus,
+};
+
+pub type Result<T> = std::result::Result<T, LauncherError>;
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LauncherError {
+    InvalidInstall,
+    InvalidEntry,
+    InvalidWorkingDirectory,
+    InvalidArguments,
+    InvalidLocale,
+    RuntimeUnavailable,
+    RuntimeUpdating,
+    RuntimeChanged,
+    GraphicsUnavailable,
+    InvalidGraphics,
+    PrefixUnavailable,
+    InstallBusy,
+    CgroupUnavailable,
+    LaunchFailed,
+    ProcessUnavailable,
+    SteamUnavailable,
+    SteamExternalClient,
+    SteamNotReady,
+    SteamActiveGame,
+    SteamBusy,
+    SteamActivityUnknown,
+    InvalidAppId,
+}
+
+impl fmt::Display for LauncherError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            Self::InvalidInstall => "The game installation folder is unavailable",
+            Self::InvalidEntry => "The launch entry is unavailable or outside the installation",
+            Self::InvalidWorkingDirectory => {
+                "The working directory is unavailable or outside the installation"
+            }
+            Self::InvalidArguments => "The launch arguments are invalid or too long",
+            Self::InvalidLocale => "The requested game locale is invalid",
+            Self::RuntimeUnavailable => "The selected runtime is unavailable",
+            Self::RuntimeUpdating => "Steam is updating the Proton or Steam Linux Runtime files",
+            Self::RuntimeChanged => "The Proton or Steam Linux Runtime version changed",
+            Self::GraphicsUnavailable => "A dedicated X11 Gamescope backend is unavailable",
+            Self::InvalidGraphics => {
+                "The nested Gamescope does not support the requested graphics settings"
+            }
+            Self::PrefixUnavailable => {
+                "The installation's independent Proton prefix is unavailable"
+            }
+            Self::InstallBusy => "This installation is already using its Proton prefix",
+            Self::CgroupUnavailable => "The requested game process scope is unavailable",
+            Self::LaunchFailed => "The game launch process could not start",
+            Self::ProcessUnavailable => "The process identity could not be verified",
+            Self::SteamUnavailable => "The Steam installation or client wrapper is unavailable",
+            Self::SteamExternalClient => "A Steam client outside this wDeck session is active",
+            Self::SteamNotReady => "The wDeck Steam client is still starting or shutting down",
+            Self::SteamActiveGame => "A Steam game is still running",
+            Self::SteamBusy => "Steam is downloading, updating, or syncing",
+            Self::SteamActivityUnknown => {
+                "Steam activity could not be verified. Use Steam's exit menu"
+            }
+            Self::InvalidAppId => "Invalid Steam AppID",
+        };
+        f.write_str(message)
+    }
+}
+
+impl std::error::Error for LauncherError {}
+
+fn regular_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(io::ErrorKind::InvalidInput.into())
+    }
+}
+
+fn read_bounded(path: &Path, max: usize) -> io::Result<Vec<u8>> {
+    let file = regular_file(path)?;
+    if file.metadata()?.len() > max as u64 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+fn app_id(input: &str) -> Result<u32> {
+    if input.is_empty()
+        || input.starts_with('0')
+        || !input.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(LauncherError::InvalidAppId);
+    }
+    input
+        .parse::<u32>()
+        .map_err(|_| LauncherError::InvalidAppId)
+}

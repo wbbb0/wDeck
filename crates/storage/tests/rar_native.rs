@@ -1,0 +1,100 @@
+//! Requires real Bubblewrap, libunrar and the synthetic split fixture.
+
+use anyhow::Result;
+use rusqlite::Connection;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use wdeck_storage::*;
+
+fn path(name: &str) -> PathBuf {
+    std::env::var_os(name)
+        .unwrap_or_else(|| panic!("missing fixture variable {name}"))
+        .into()
+}
+
+#[test]
+#[ignore = "requires native UnRAR and Bubblewrap in the test environment"]
+fn encrypted_split_native_worker() -> Result<()> {
+    let fixture = path("WD_TEST_RAR_FIXTURE");
+    let temporary = tempfile::tempdir()?;
+    let archives = temporary.path().join("source");
+    let library = temporary.path().join("library");
+    fs::create_dir(&archives)?;
+    fs::create_dir(&library)?;
+    let mut volume_names = Vec::new();
+    for entry in fs::read_dir(&fixture)? {
+        let entry = entry?;
+        if entry
+            .path()
+            .extension()
+            .is_some_and(|suffix| suffix == "rar")
+        {
+            let name = entry.file_name();
+            fs::copy(entry.path(), archives.join(&name))?;
+            volume_names.push(name);
+        }
+    }
+    volume_names.sort();
+    assert_eq!(volume_names.len(), 4);
+    let db = Connection::open_in_memory()?;
+    install_schema(&db)?;
+    let job = create(
+        &db,
+        &ImportPlan {
+            source: archives.join(&volume_names[1]),
+            library_root: Some(library),
+            destination: Some(PathBuf::from("Game")),
+            mode: ImportMode::ExtractRar,
+        },
+    )?;
+    let mut options = WorkOptions {
+        rar: Some(RarBackend {
+            bubblewrap: path("WD_TEST_BWRAP"),
+            library: path("WD_TEST_LIBUNRAR"),
+            worker: PathBuf::from(env!("CARGO_BIN_EXE_wdeck-rar-worker")),
+        }),
+        ..WorkOptions::default()
+    };
+    let cancel = Cancellation::default();
+    assert_eq!(
+        issue(&prepare(&job, &options, &cancel).unwrap_err()),
+        Issue::NeedPassword
+    );
+    options.password = Some(Arc::new(SessionPassword::new(
+        "wrong-fixture-password".into(),
+    )?));
+    assert_eq!(
+        issue(&prepare(&job, &options, &cancel).unwrap_err()),
+        Issue::BadPassword
+    );
+    options.password = Some(Arc::new(SessionPassword::new(
+        "synthetic-wdeck-fixture".into(),
+    )?));
+    let prepared = prepare(&job, &options, &cancel)?;
+    assert_eq!(prepared.bytes, 930_000);
+    record_prepared(&db, job.id, &prepared)?;
+    let game = publish(&db, job.id, |_, _| Ok(()))?;
+    for file in ["fixture.bin", "日本語/セーブ.txt"] {
+        assert_eq!(
+            fs::read(game.path.join(file))?,
+            fs::read(fixture.join(file))?
+        );
+    }
+    let lost = archives.join(&volume_names[3]);
+    fs::rename(&lost, temporary.path().join("missing-volume"))?;
+    let other_job = create(
+        &db,
+        &ImportPlan {
+            destination: Some(PathBuf::from("OtherGame")),
+            ..job.plan
+        },
+    )?;
+    assert_eq!(
+        issue(&prepare(&other_job, &options, &cancel).unwrap_err()),
+        Issue::MissingVolume
+    );
+    assert_eq!(load(&db, other_job.id)?.unwrap().state, JobState::Pending);
+    assert!(Path::new(&game.path).exists());
+    Ok(())
+}

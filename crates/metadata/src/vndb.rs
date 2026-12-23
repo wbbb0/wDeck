@@ -1,0 +1,672 @@
+use crate::artwork::{ArtworkList, ImageCandidate, ImageKind, RawImage};
+use crate::query::{valid_id, ApprovedQuery, QueryKind};
+use crate::{display_text, optional_text, MetadataError, Result};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::VecDeque,
+    io::{Read, Write},
+    process::{Command, Stdio},
+    sync::Mutex,
+    thread,
+    time::{Duration, Instant},
+};
+
+const WORK_FIELDS: &str = "title,alttitle,titles{lang,title,latin,official,main},aliases,olang,released,platforms,developers{id,name,original},image{id,url,dims,sexual,violence,votecount},screenshots{id,url,dims,sexual,violence,votecount,release.id}";
+const RELEASE_FIELDS: &str = "title,alttitle,released,languages{lang,title,latin,mtl,main},platforms,official,patch,vns{id,rtype},producers{id,name,original,developer,publisher},images{id,url,dims,sexual,violence,votecount,type,vn,languages,photo}";
+const MAX_METADATA_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct LanguageTitle {
+    pub lang: String,
+    pub title: String,
+    pub latin: Option<String>,
+    pub official: bool,
+    pub main: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Developer {
+    pub id: String,
+    pub name: String,
+    pub original: Option<String>,
+    #[serde(default)]
+    pub developer: bool,
+    #[serde(default)]
+    pub publisher: bool,
+}
+
+impl Developer {
+    pub fn display_name(&self) -> &str {
+        self.original.as_deref().unwrap_or(&self.name)
+    }
+
+    fn cleaned(mut self) -> Option<Self> {
+        self.name = display_text(&self.name, 160);
+        self.original = optional_text(self.original, 160);
+        (valid_id(&self.id, 'p') && !self.display_name().is_empty()).then_some(self)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ReleaseTitle {
+    pub lang: String,
+    pub title: Option<String>,
+    pub latin: Option<String>,
+    pub mtl: bool,
+    pub main: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ReleaseWork {
+    pub id: String,
+    pub rtype: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Release {
+    pub id: String,
+    pub title: String,
+    pub alttitle: Option<String>,
+    pub released: String,
+    pub platforms: Vec<String>,
+    pub languages: Vec<ReleaseTitle>,
+    pub vns: Vec<ReleaseWork>,
+    pub official: bool,
+    pub patch: bool,
+    pub producers: Vec<Developer>,
+    pub images: Vec<ImageCandidate>,
+}
+
+impl Release {
+    pub fn display_title(&self) -> &str {
+        self.languages
+            .iter()
+            .find(|language| language.main)
+            .and_then(|language| language.title.as_deref())
+            .or(self.alttitle.as_deref())
+            .unwrap_or(&self.title)
+    }
+
+    pub fn contains_work(&self, work_id: &str) -> bool {
+        self.vns.iter().any(|work| work.id == work_id)
+    }
+
+    fn full_native_release(&self, work_id: &str, original_language: &str) -> bool {
+        self.official
+            && !self.patch
+            && self
+                .vns
+                .iter()
+                .any(|vn| vn.id == work_id && vn.rtype == "complete")
+            && self
+                .languages
+                .iter()
+                .any(|language| language.lang == original_language && !language.mtl)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ReleasePage {
+    pub releases: Vec<Release>,
+    pub more: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchBasis {
+    ExplicitWorkId,
+    ExplicitReleaseId,
+    Title,
+    Alias,
+    VndbSearch,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReleaseHints {
+    pub title: Option<String>,
+    pub platform: Option<String>,
+    pub language: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct WorkCandidate {
+    pub id: String,
+    pub title: String,
+    pub titles: Vec<LanguageTitle>,
+    pub aliases: Vec<String>,
+    pub original_language: String,
+    pub released: Option<String>,
+    pub platforms: Vec<String>,
+    pub developers: Vec<Developer>,
+    pub matched_by: MatchBasis,
+    pub selected_release: Option<Release>,
+    pub images: Vec<ImageCandidate>,
+}
+
+impl WorkCandidate {
+    pub fn artwork(&self, selected: Option<&Release>) -> ArtworkList {
+        ArtworkList::for_work(self, selected.or(self.selected_release.as_ref()))
+    }
+
+    /// The callers still place an explicit choice on the draft if there are several groups.
+    pub fn archive_developers(&self, selected: Option<&Release>) -> Vec<Developer> {
+        let release = selected
+            .or(self.selected_release.as_ref())
+            .filter(|release| {
+                release.contains_work(&self.id) && release.official && !release.patch
+            });
+        let developers: Vec<_> = release
+            .into_iter()
+            .flat_map(|release| &release.producers)
+            .filter(|producer| producer.developer)
+            .cloned()
+            .collect();
+        if developers.is_empty() {
+            self.developers.clone()
+        } else {
+            developers
+        }
+    }
+
+    /// Suggest a release only if local platform, language, or title evidence distinguishes it.
+    pub fn suggest_release<'a>(
+        &self,
+        releases: &'a [Release],
+        hints: &ReleaseHints,
+    ) -> Option<&'a Release> {
+        let title = hints
+            .title
+            .as_deref()
+            .map(match_text)
+            .filter(|text| !text.is_empty());
+        let mut ranked = releases
+            .iter()
+            .filter_map(|release| {
+                if !release.full_native_release(
+                    &self.id,
+                    hints.language.as_deref().unwrap_or(&self.original_language),
+                ) || hints
+                    .platform
+                    .as_ref()
+                    .is_some_and(|platform| !release.platforms.contains(platform))
+                {
+                    return None;
+                }
+                let title_match = title.as_ref().is_some_and(|expected| {
+                    [release.display_title(), &release.title]
+                        .iter()
+                        .any(|value| match_text(value) == *expected)
+                        || release.languages.iter().any(|language| {
+                            language
+                                .latin
+                                .as_deref()
+                                .is_some_and(|value| match_text(value) == *expected)
+                        })
+                });
+                let has_evidence =
+                    title_match || hints.platform.is_some() || hints.language.is_some();
+                has_evidence.then_some((u8::from(title_match), release))
+            })
+            .collect::<Vec<_>>();
+        ranked.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+        let (rank, release) = *ranked.first()?;
+        ranked
+            .get(1)
+            .is_none_or(|(second, _)| *second < rank)
+            .then_some(release)
+    }
+}
+
+#[derive(Deserialize)]
+struct ProviderPage<T> {
+    results: Vec<T>,
+    more: bool,
+}
+
+#[derive(Deserialize)]
+struct RawWork {
+    id: String,
+    title: String,
+    alttitle: Option<String>,
+    titles: Vec<LanguageTitle>,
+    aliases: Vec<String>,
+    olang: String,
+    released: Option<String>,
+    platforms: Vec<String>,
+    developers: Vec<Developer>,
+    image: Option<RawImage>,
+    screenshots: Vec<RawImage>,
+}
+
+impl RawWork {
+    fn into_candidate(
+        self,
+        query: &ApprovedQuery,
+        release: Option<&Release>,
+    ) -> Option<WorkCandidate> {
+        if !valid_id(&self.id, 'v')
+            || release.is_some_and(|release| !release.contains_work(&self.id))
+        {
+            return None;
+        }
+        let titles: Vec<_> = self
+            .titles
+            .into_iter()
+            .take(64)
+            .filter_map(|mut title| {
+                title.title = display_text(&title.title, 240);
+                title.latin = optional_text(title.latin, 240);
+                title.lang = display_text(&title.lang, 16);
+                (!title.title.is_empty()).then_some(title)
+            })
+            .collect();
+        let fallback = display_text(&self.title, 240);
+        let title = titles
+            .iter()
+            .find(|title| title.main)
+            .map(|title| title.title.clone())
+            .or(optional_text(self.alttitle, 240))
+            .unwrap_or(fallback.clone());
+        let aliases = self
+            .aliases
+            .into_iter()
+            .take(64)
+            .filter_map(|alias| optional_text(Some(alias), 240))
+            .collect::<Vec<_>>();
+        let matched_by = match query.kind() {
+            QueryKind::Work(_) => MatchBasis::ExplicitWorkId,
+            QueryKind::Release(_) => MatchBasis::ExplicitReleaseId,
+            QueryKind::Title(query) => {
+                let query = match_text(query);
+                if [title.as_str(), &fallback]
+                    .iter()
+                    .any(|text| match_text(text) == query)
+                    || titles.iter().any(|title| {
+                        match_text(&title.title) == query
+                            || title
+                                .latin
+                                .as_deref()
+                                .is_some_and(|name| match_text(name) == query)
+                    })
+                {
+                    MatchBasis::Title
+                } else if aliases.iter().any(|alias| match_text(alias) == query) {
+                    MatchBasis::Alias
+                } else {
+                    MatchBasis::VndbSearch
+                }
+            }
+        };
+        let images = self
+            .image
+            .into_iter()
+            .filter_map(|image| image.candidate(ImageKind::WorkCover, None, Some(&self.id)))
+            .chain(self.screenshots.into_iter().take(64).filter_map(|image| {
+                let release_id = image.release.as_ref().map(|release| release.id.clone());
+                image.candidate(ImageKind::Screenshot, release_id.as_deref(), Some(&self.id))
+            }))
+            .collect();
+        (!title.is_empty()).then(|| WorkCandidate {
+            id: self.id,
+            title,
+            titles,
+            aliases,
+            original_language: display_text(&self.olang, 16),
+            released: optional_text(self.released, 16),
+            platforms: clean_codes(self.platforms),
+            developers: self
+                .developers
+                .into_iter()
+                .take(64)
+                .filter_map(|mut producer| {
+                    producer.developer = true;
+                    producer.cleaned()
+                })
+                .collect(),
+            matched_by,
+            selected_release: release.cloned(),
+            images,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct RawRelease {
+    id: String,
+    title: String,
+    alttitle: Option<String>,
+    released: String,
+    platforms: Vec<String>,
+    languages: Vec<ReleaseTitle>,
+    vns: Vec<ReleaseWork>,
+    official: bool,
+    patch: bool,
+    producers: Vec<Developer>,
+    images: Vec<RawImage>,
+}
+
+impl RawRelease {
+    fn cleaned(self) -> Option<Release> {
+        let title = display_text(&self.title, 240);
+        if !valid_id(&self.id, 'r') || title.is_empty() || self.vns.len() > 100 {
+            return None;
+        }
+        let images = self
+            .images
+            .into_iter()
+            .take(100)
+            .filter_map(|image| {
+                let kind = match image.image_type.as_deref()? {
+                    "pkgfront" => ImageKind::PackageFront,
+                    "dig" => ImageKind::DigitalCover,
+                    _ => return None,
+                };
+                let work_id = image.vn.clone();
+                image.candidate(kind, Some(&self.id), work_id.as_deref())
+            })
+            .collect();
+        Some(Release {
+            id: self.id,
+            title,
+            alttitle: optional_text(self.alttitle, 240),
+            released: display_text(&self.released, 16),
+            platforms: clean_codes(self.platforms),
+            languages: self
+                .languages
+                .into_iter()
+                .take(64)
+                .map(|mut language| {
+                    language.lang = display_text(&language.lang, 16);
+                    language.title = optional_text(language.title, 240);
+                    language.latin = optional_text(language.latin, 240);
+                    language
+                })
+                .collect(),
+            vns: self
+                .vns
+                .into_iter()
+                .filter(|vn| valid_id(&vn.id, 'v'))
+                .collect(),
+            official: self.official,
+            patch: self.patch,
+            producers: self
+                .producers
+                .into_iter()
+                .take(64)
+                .filter_map(Developer::cleaned)
+                .collect(),
+            images,
+        })
+    }
+}
+
+pub(crate) fn clean_codes(values: Vec<String>) -> Vec<String> {
+    values
+        .into_iter()
+        .take(64)
+        .filter(|value| {
+            !value.is_empty()
+                && value.len() <= 16
+                && value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+        .collect()
+}
+
+fn match_text(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+type RequestCache = VecDeque<(String, Instant, Vec<u8>)>;
+
+#[derive(Default)]
+pub struct VndbClient {
+    cache: Mutex<RequestCache>,
+}
+
+impl VndbClient {
+    pub fn lookup(&self, query: &ApprovedQuery) -> Result<Vec<WorkCandidate>> {
+        let release = if let QueryKind::Release(id) = query.kind() {
+            let page: ProviderPage<RawRelease> = self.query(
+                Endpoint::Release,
+                json!({
+                    "filters": ["id", "=", id], "fields": RELEASE_FIELDS, "results": 1,
+                }),
+            )?;
+            let Some(release) = page
+                .results
+                .into_iter()
+                .next()
+                .and_then(RawRelease::cleaned)
+                .filter(|release| &release.id == id)
+            else {
+                return Ok(Vec::new());
+            };
+            Some(release)
+        } else {
+            None
+        };
+        let (filters, sort, limit) = match query.kind() {
+            QueryKind::Title(title) => (json!(["search", "=", title]), "searchrank", 3),
+            QueryKind::Work(id) => (json!(["id", "=", id]), "id", 1),
+            QueryKind::Release(id) => (json!(["release", "=", ["id", "=", id]]), "id", 3),
+        };
+        let page: ProviderPage<RawWork> = self.query(
+            Endpoint::Work,
+            json!({
+                "filters": filters, "fields": WORK_FIELDS, "sort": sort, "results": limit,
+            }),
+        )?;
+        Ok(page
+            .results
+            .into_iter()
+            .take(limit)
+            .filter(|work| !matches!(query.kind(), QueryKind::Work(id) if id != &work.id))
+            .filter_map(|work| work.into_candidate(query, release.as_ref()))
+            .collect())
+    }
+
+    pub fn releases(&self, work_id: &str, page: u16) -> Result<ReleasePage> {
+        if !valid_id(work_id, 'v') {
+            return Err(MetadataError::InvalidId);
+        }
+        if !(1..=100).contains(&page) {
+            return Err(MetadataError::InvalidPage);
+        }
+        const PAGE_SIZE: usize = 12;
+        let response: ProviderPage<RawRelease> = self.query(
+            Endpoint::Release,
+            json!({
+                "filters": ["vn", "=", ["id", "=", work_id]], "fields": RELEASE_FIELDS,
+                "sort": "released", "page": page, "results": PAGE_SIZE,
+            }),
+        )?;
+        Ok(ReleasePage {
+            releases: response
+                .results
+                .into_iter()
+                .take(PAGE_SIZE)
+                .filter_map(RawRelease::cleaned)
+                .filter(|release| release.contains_work(work_id))
+                .collect(),
+            more: response.more && page < 100,
+        })
+    }
+
+    fn query<T: DeserializeOwned>(&self, endpoint: Endpoint, body: Value) -> Result<T> {
+        let body = body.to_string();
+        let url = endpoint.url();
+        let key = format!("{url}\n{body}");
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.retain(|(_, time, _)| time.elapsed() < Duration::from_secs(600));
+            if let Some((_, _, cached)) = cache.iter().find(|(entry, _, _)| entry == &key) {
+                return serde_json::from_slice(cached)
+                    .map_err(|_| MetadataError::ProviderResponseInvalid);
+            }
+        }
+        let bytes = https_request(url, Some(body.as_bytes()), MAX_METADATA_BYTES)?;
+        let parsed =
+            serde_json::from_slice(&bytes).map_err(|_| MetadataError::ProviderResponseInvalid)?;
+        if let Ok(mut cache) = self.cache.lock() {
+            if cache.len() == 8 {
+                cache.pop_front();
+            }
+            cache.push_back((key, Instant::now(), bytes));
+        }
+        Ok(parsed)
+    }
+}
+
+enum Endpoint {
+    Work,
+    Release,
+}
+
+impl Endpoint {
+    fn url(self) -> &'static str {
+        match self {
+            Self::Work => "https://api.vndb.org/kana/vn",
+            Self::Release => "https://api.vndb.org/kana/release",
+        }
+    }
+}
+
+// Callers use fixed Kana endpoints or validated canonical VNDB CDN URLs.
+pub(crate) fn https_request(url: &str, body: Option<&[u8]>, limit: usize) -> Result<Vec<u8>> {
+    let first = curl_request(url, body, limit);
+    if matches!(
+        first,
+        Err(MetadataError::NetworkUnavailable
+            | MetadataError::TimedOut
+            | MetadataError::RateLimited
+            | MetadataError::ProviderUnavailable)
+    ) {
+        thread::sleep(Duration::from_millis(800));
+        return curl_request(url, body, limit);
+    }
+    first
+}
+
+fn curl() -> Result<Command> {
+    #[cfg(unix)]
+    let mut command = Command::new("/usr/bin/curl");
+    #[cfg(windows)]
+    let mut command = {
+        let windows = std::env::var_os("SystemRoot").ok_or(MetadataError::NetworkUnavailable)?;
+        let path = std::path::PathBuf::from(&windows)
+            .join("System32")
+            .join("curl.exe");
+        if !path.is_absolute() {
+            return Err(MetadataError::NetworkUnavailable);
+        }
+        let mut command = Command::new(path);
+        command.env("SystemRoot", windows);
+        command
+    };
+    command.env_clear();
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", root);
+    }
+    Ok(command)
+}
+
+fn curl_request(url: &str, body: Option<&[u8]>, limit: usize) -> Result<Vec<u8>> {
+    let mut command = curl()?;
+    command.args([
+        "--disable",
+        "--silent",
+        "--globoff",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--noproxy",
+        "*",
+        "--max-redirs",
+        "0",
+        "--connect-timeout",
+        "3",
+        "--max-time",
+        "7",
+        "--max-filesize",
+        &limit.to_string(),
+        "--write-out",
+        "\n%{http_code}",
+        "--user-agent",
+        "wDeck/0.1",
+    ]);
+    if body.is_some() {
+        command.args([
+            "--header",
+            "Content-Type: application/json",
+            "--data-binary",
+            "@-",
+        ]);
+    }
+    let mut child = command
+        .arg("--")
+        .arg(url)
+        .stdin(if body.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| MetadataError::NetworkUnavailable)?;
+    if let (Some(body), Some(mut stdin)) = (body, child.stdin.take()) {
+        if stdin.write_all(body).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(MetadataError::NetworkUnavailable);
+        }
+    }
+    let mut bytes = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .ok_or(MetadataError::NetworkUnavailable)?
+        .take((limit + 5) as u64)
+        .read_to_end(&mut bytes);
+    if read.is_err() || bytes.len() > limit + 4 {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(if read.is_err() {
+            MetadataError::NetworkUnavailable
+        } else {
+            MetadataError::TooLarge
+        });
+    }
+    match child
+        .wait()
+        .map_err(|_| MetadataError::NetworkUnavailable)?
+        .code()
+    {
+        Some(0) => {}
+        Some(28) => return Err(MetadataError::TimedOut),
+        Some(63) => return Err(MetadataError::TooLarge),
+        _ => return Err(MetadataError::NetworkUnavailable),
+    }
+    let cut = bytes
+        .len()
+        .checked_sub(4)
+        .ok_or(MetadataError::ProviderResponseInvalid)?;
+    let status = match &bytes[cut..] {
+        b"\n200" => Ok(()),
+        b"\n429" => Err(MetadataError::RateLimited),
+        [b'\n', b'5', _, _] => Err(MetadataError::ProviderUnavailable),
+        b"\n401" | b"\n403" => Err(MetadataError::AccessDenied),
+        _ => Err(MetadataError::ProviderResponseInvalid),
+    };
+    status?;
+    bytes.truncate(cut);
+    Ok(bytes)
+}

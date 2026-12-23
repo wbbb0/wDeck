@@ -1,0 +1,203 @@
+#!/usr/bin/bash
+# Own the lifetime of the wDeck core within this Gamescope invocation.
+set -euo pipefail
+
+say() { printf 'wDeck supervisor: %s\n' "$*" >&2; }
+
+monotonic_seconds() {
+    local uptime ignored
+    read -r uptime ignored </proc/uptime || return 1
+    printf '%s\n' "${uptime%.*}"
+}
+
+process_start() {
+    local stat rest
+    IFS= read -r stat <"/proc/$1/stat" || return 1
+    rest=${stat##*) }
+    local -a fields
+    read -ra fields <<<"$rest"
+    [[ "${fields[0]:-}" != Z && "${fields[19]:-}" =~ ^[0-9]+$ ]] || return 1
+    printf '%s\n' "${fields[19]}"
+}
+
+child_live() {
+    [[ -n "${child_pid:-}" && -n "${child_start:-}" &&
+       $(process_start "$child_pid" 2>/dev/null) == "$child_start" ]]
+}
+
+finish_child() {
+    if child_live; then
+        kill -TERM "$child_pid" 2>/dev/null || true
+        local allowance
+        for allowance in {1..20}; do
+            child_live || break
+            sleep 0.25
+        done
+        if child_live; then kill -KILL "$child_pid" 2>/dev/null || true; fi
+    fi
+    if [[ -n "${child_pid:-}" ]]; then wait "$child_pid" 2>/dev/null || true; fi
+}
+
+heartbeat() {
+    local pid counter trailing
+    [[ -f "$WDECK_HEARTBEAT" && -O "$WDECK_HEARTBEAT" && ! -L "$WDECK_HEARTBEAT" ]] || return 1
+    [[ $(stat -Lc %s -- "$WDECK_HEARTBEAT" 2>/dev/null) -le 64 ]] || return 1
+    read -r pid counter trailing <"$WDECK_HEARTBEAT" || return 1
+    [[ "$pid" == "$child_pid" && "$counter" =~ ^(0|[1-9][0-9]{0,17})$ && -z "$trailing" ]] || return 1
+    printf '%s\n' "$counter"
+}
+
+prepare_oled() {
+    [[ -n "$oled_helper" ]] || return 0
+    local status
+    [[ -x "$oled_helper" ]] || { say 'recorded OLED helper is unavailable'; return 1; }
+    status=$(timeout 5s "$oled_helper" status) || return 1
+    if [[ ! "$status" =~ USB:\ 1([[:space:]]|$) ]]; then
+        say 'left OLED developer protection off because USB power is disconnected'
+        return 0
+    fi
+    oled_alias="$XDG_RUNTIME_DIR/gamescope-primary"
+    if [[ ! -e "$oled_alias" && ! -L "$oled_alias" ]]; then
+        ln -s -- "$wayland_socket" "$oled_alias" || return 1
+        created_oled_alias=1
+    elif [[ ! -L "$oled_alias" || $(realpath -e -- "$oled_alias") != "$wayland_socket" ]]; then
+        say 'the main OLED helper points to a different Gamescope socket'
+        return 1
+    fi
+    if [[ "$status" == *'mode: active '* ]]; then
+        [[ "$status" == *'brightness: 0 actual: 0 '* ]] || return 1
+        return 0
+    fi
+    if timeout 12s "$oled_helper" off ac >&2; then
+        started_oled=1
+    else
+        return 1
+    fi
+}
+
+cleanup_supervisor() {
+    local exit_code=$1
+    trap - EXIT INT TERM HUP
+    finish_child
+    if [[ -f "$WDECK_PERF_JOURNAL" ]]; then
+        if ! timeout 20s "$perf_recover" "$WDECK_PERF_JOURNAL" --exclusive-fps; then
+            say 'performance recovery left a pending journal'
+        fi
+    fi
+    if (( controller_prepared )) && declare -F wdeck_restore >/dev/null; then
+        wdeck_restore || say 'controller cleanup did not complete'
+    fi
+    if (( started_oled )); then
+        timeout 12s "$oled_helper" on >&2 || say 'OLED helper did not complete cleanup'
+    fi
+    if (( created_oled_alias )) && [[ -L "$oled_alias" && $(readlink -- "$oled_alias") == "$wayland_socket" ]]; then
+        rm -- "$oled_alias" || true
+    fi
+    if [[ -f "$WDECK_HEARTBEAT" && -O "$WDECK_HEARTBEAT" && ! -L "$WDECK_HEARTBEAT" ]]; then
+        rm -- "$WDECK_HEARTBEAT" || true
+    fi
+    say "core result $exit_code; returning to the original session entry"
+}
+
+supervise_with_lock() {
+    local startup=$1 stale=$2 self run_state
+    [[ -n ${XDG_RUNTIME_DIR:-} && "$XDG_RUNTIME_DIR" == /* && -d "$XDG_RUNTIME_DIR" &&
+       -O "$XDG_RUNTIME_DIR" ]] || return 1
+    umask 077
+    run_state="$XDG_RUNTIME_DIR/wdeck"
+    mkdir -p -- "$run_state" || return 1
+    [[ -d "$run_state" && -O "$run_state" && ! -L "$run_state" && ! -L "$run_state/session.lock" ]] || return 1
+    self=$(realpath -e -- "${BASH_SOURCE[0]}") || return 1
+    # The flock parent retains the lease; --close keeps it out of the supervisor
+    # and every process the supervisor or core starts.
+    exec flock --nonblock --conflict-exit-code 75 --exclusive --close "$run_state/session.lock" \
+        /usr/bin/bash "$self" --with-lock "$startup" "$stale"
+}
+
+supervise_main() {
+    local startup=$1 stale=$2 resolved_release started now latest last_counter=-1 controller
+    local child_pid='' child_start='' oled_alias='' started_oled=0 created_oled_alias=0 controller_prepared=0
+    local run_state core perf_recover wayland_socket oled_helper=${WDECK_OLED_HELPER:-}
+    [[ -n ${WDECK_SESSION_ID:-} && -n ${WDECK_RELEASE_DIR:-} && -n ${DISPLAY:-} &&
+       -n ${GAMESCOPE_WAYLAND_DISPLAY:-} && -n ${XDG_RUNTIME_DIR:-} ]] || { say 'managed session environment is incomplete'; return 1; }
+    resolved_release=$(realpath -e -- "$WDECK_RELEASE_DIR") || return 1
+    [[ "$resolved_release" == "$WDECK_RELEASE_DIR" && "$XDG_RUNTIME_DIR" == /* &&
+       -d "$XDG_RUNTIME_DIR" && -O "$XDG_RUNTIME_DIR" ]] || return 1
+    core="$resolved_release/bin/wdeck-session"
+    perf_recover="$resolved_release/bin/wdeck-performance-recover"
+    [[ -x "$core" && -x "$perf_recover" ]] || return 1
+    if [[ "$GAMESCOPE_WAYLAND_DISPLAY" == /* ]]; then
+        wayland_socket="$GAMESCOPE_WAYLAND_DISPLAY"
+    else
+        wayland_socket="$XDG_RUNTIME_DIR/$GAMESCOPE_WAYLAND_DISPLAY"
+    fi
+    [[ -S "$wayland_socket" ]] || { say 'main Gamescope socket is unavailable'; return 1; }
+    wayland_socket=$(realpath -e -- "$wayland_socket") || return 1
+    run_state="$XDG_RUNTIME_DIR/wdeck"
+    export WDECK_MANAGED=1 WDECK_FPS_EXCLUSIVE=1 WAYLAND_DISPLAY="$GAMESCOPE_WAYLAND_DISPLAY"
+    export WDECK_PERF_JOURNAL="$run_state/performance.json" WDECK_HEARTBEAT="$run_state/heartbeat"
+    export XDG_CURRENT_DESKTOP=wDeck XDG_SESSION_DESKTOP=wdeck DESKTOP_SESSION=wdeck
+    [[ ${QT_IM_MODULE:-} != steam ]] || unset QT_IM_MODULE
+    [[ ${GTK_IM_MODULE:-} != Steam ]] || unset GTK_IM_MODULE
+    unset CLIENTCMD STEAMCMD STEAM_USE_MANGOAPP STEAM_MANGOAPP_PRESETS_SUPPORTED STEAM_ENABLE_VOLUME_HANDLER
+    if [[ -e "$WDECK_HEARTBEAT" || -L "$WDECK_HEARTBEAT" ]]; then
+        [[ -f "$WDECK_HEARTBEAT" && -O "$WDECK_HEARTBEAT" && ! -L "$WDECK_HEARTBEAT" ]] || return 1
+        rm -- "$WDECK_HEARTBEAT" || return 1
+    fi
+    trap 'cleanup_supervisor "$?"' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    trap 'exit 129' HUP
+    prepare_oled || { say 'could not resume recorded OLED protection'; exit 1; }
+    controller="$resolved_release/platform/armada/controller.sh"
+    if [[ -r "$controller" ]]; then
+        source "$controller"
+        controller_prepared=1
+        if ! declare -F wdeck_prepare >/dev/null || ! declare -F wdeck_restore >/dev/null; then
+            say 'controller adapter must provide wdeck_prepare and wdeck_restore'
+            exit 1
+        fi
+        wdeck_prepare || { say 'controller adapter failed to prepare'; exit 1; }
+    fi
+    "$core" &
+    child_pid=$!
+    child_start=$(process_start "$child_pid" 2>/dev/null || true)
+    started=$(monotonic_seconds)
+    latest=$started
+    while child_live; do
+        now=$(monotonic_seconds)
+        local counter
+        if counter=$(heartbeat) && (( counter > last_counter )); then
+            if (( last_counter < 0 )); then say 'session ready'; fi
+            latest=$now
+            last_counter=$counter
+        fi
+        if (( last_counter < 0 && now - started >= startup )); then
+            say 'core did not signal readiness'
+            exit 124
+        fi
+        if (( last_counter >= 0 && now - latest >= stale )); then
+            say 'core heartbeat expired'
+            exit 124
+        fi
+        sleep 1
+    done
+    local status=0
+    wait "$child_pid" || status=$?
+    child_pid=''
+    if (( status == 0 && last_counter < 0 )); then
+        say 'core exited before signaling readiness'
+        exit 1
+    fi
+    exit "$status"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    if [[ $# == 3 && "$1" == --with-lock && "$2" =~ ^[1-9][0-9]{0,2}$ && "$3" =~ ^[1-9][0-9]{0,2}$ ]]; then
+        supervise_main "$2" "$3"
+    elif [[ $# == 0 ]]; then
+        supervise_with_lock 45 60
+    else
+        exit 2
+    fi
+fi

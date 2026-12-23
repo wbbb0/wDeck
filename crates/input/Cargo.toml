@@ -1,0 +1,18 @@
+[package]
+name = "wdeck-input"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+evdev = "0.13.2"
+libc.workspace = true
+x11rb.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

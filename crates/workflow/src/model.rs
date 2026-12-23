@@ -1,0 +1,247 @@
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+use wdeck_metadata::{ImageCandidate, PeEvidence, Release, WorkCandidate};
+use wdeck_protocol::{Artwork, Runner};
+use wdeck_storage::{ImportMode, Issue, Job, Progress};
+
+pub const DRAFT_TASK: &str = "import:draft";
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Installation {
+    pub id: Uuid,
+    pub name: String,
+    pub developer: String,
+    pub root: PathBuf,
+    pub entry: PathBuf,
+    pub runner: Runner,
+    pub art: Artwork,
+    pub vndb_work: Option<String>,
+    pub vndb_release: Option<String>,
+}
+
+pub fn task_key(id: Uuid) -> String {
+    format!("import:{id}")
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(crate) enum Step {
+    Source,
+    Preparing,
+    Entry,
+    Metadata,
+    Artwork,
+    Confirm,
+    Publishing,
+    Done,
+    Cancelling,
+    Review,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Slot {
+    Cover,
+    Hero,
+    Icon,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct Task {
+    pub id: Uuid,
+    pub revision: u64,
+    pub step: Step,
+    pub source: Option<PathBuf>,
+    pub root: PathBuf,
+    #[serde(default)]
+    pub root_custom: bool,
+    pub mode: ImportMode,
+    pub vn_folder: bool,
+    pub existing: Option<Installation>,
+    pub entry: Option<PathBuf>,
+    pub runner: Runner,
+    pub name: String,
+    pub maker: String,
+    pub destination_name: String,
+    pub art: Artwork,
+    pub query: String,
+    pub work: Option<WorkCandidate>,
+    pub release: Option<Release>,
+    pub hidden: bool,
+    #[serde(skip)]
+    pub prepared: Option<Job>,
+    #[serde(skip)]
+    pub progress: Option<Progress>,
+    #[serde(skip)]
+    pub issue: Option<Issue>,
+    #[serde(skip)]
+    pub message: String,
+    #[serde(skip)]
+    pub works: Vec<WorkCandidate>,
+    #[serde(skip)]
+    pub releases: Vec<Release>,
+    #[serde(skip)]
+    pub releases_page: u16,
+    #[serde(skip)]
+    pub releases_more: bool,
+    #[serde(skip)]
+    pub pe: Option<PeEvidence>,
+    #[serde(skip)]
+    pub pending_meta: Option<u64>,
+    #[serde(skip)]
+    pub reveal: Option<(Slot, ImageCandidate)>,
+    #[serde(skip)]
+    pub remember_password: bool,
+}
+
+impl Task {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            revision: 1,
+            step: Step::Source,
+            source: None,
+            root,
+            root_custom: false,
+            mode: ImportMode::Reference,
+            vn_folder: false,
+            existing: None,
+            entry: None,
+            runner: Runner::Proton,
+            name: String::new(),
+            maker: String::new(),
+            destination_name: String::new(),
+            art: Artwork::default(),
+            query: String::new(),
+            work: None,
+            release: None,
+            hidden: false,
+            prepared: None,
+            progress: None,
+            issue: None,
+            message: String::new(),
+            works: Vec::new(),
+            releases: Vec::new(),
+            releases_page: 0,
+            releases_more: false,
+            pe: None,
+            pending_meta: None,
+            reveal: None,
+            remember_password: false,
+        }
+    }
+
+    pub fn edit(installation: Installation, root: PathBuf) -> Self {
+        Self {
+            source: Some(installation.root.clone()),
+            name: installation.name.clone(),
+            maker: installation.developer.clone(),
+            art: installation.art.clone(),
+            runner: installation.runner,
+            query: installation
+                .vndb_release
+                .as_ref()
+                .or(installation.vndb_work.as_ref())
+                .cloned()
+                .unwrap_or_default(),
+            existing: Some(installation),
+            ..Self::new(root)
+        }
+    }
+
+    pub fn bump(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    pub fn title(&self) -> String {
+        let source = self
+            .source
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .unwrap_or("游戏");
+        if self.existing.is_some() {
+            format!("补充资料 · {}", self.name)
+        } else {
+            format!("导入 {source}")
+        }
+    }
+
+    pub fn image_list(&self, slot: Slot) -> Vec<ImageCandidate> {
+        let Some(work) = &self.work else {
+            return Vec::new();
+        };
+        let list = work.artwork(self.release.as_ref());
+        match slot {
+            Slot::Cover => list.portrait,
+            Slot::Hero => list.landscape.into_iter().chain(list.screenshots).collect(),
+            Slot::Icon => Vec::new(),
+        }
+    }
+
+    pub fn art_mut(&mut self, slot: Slot) -> &mut String {
+        match slot {
+            Slot::Cover => &mut self.art.cover,
+            Slot::Hero => &mut self.art.hero,
+            Slot::Icon => &mut self.art.icon,
+        }
+    }
+
+    pub fn installation(
+        &self,
+        published: Option<&wdeck_storage::Published>,
+    ) -> anyhow::Result<Installation> {
+        let work = self.work.as_ref().map(|work| work.id.clone());
+        let release = self.release.as_ref().map(|release| release.id.clone());
+        if let Some(existing) = &self.existing {
+            return Ok(Installation {
+                name: self.name.trim().into(),
+                developer: self.maker.trim().into(),
+                art: self.art.clone(),
+                vndb_work: work.or_else(|| existing.vndb_work.clone()),
+                vndb_release: if self.work.is_some() {
+                    release
+                } else {
+                    existing.vndb_release.clone()
+                },
+                ..existing.clone()
+            });
+        }
+        let published = published.ok_or_else(|| anyhow::anyhow!("missing publication"))?;
+        let job = self
+            .prepared
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing prepared job"))?;
+        let prepared = job
+            .prepared
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing prepared files"))?;
+        let relative = self
+            .entry
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("select an entry point"))?;
+        anyhow::ensure!(
+            prepared.contains_file(relative),
+            "entry is absent from prepared file manifest"
+        );
+        let root = if job.plan.mode == ImportMode::Reference && !prepared.source_is_directory() {
+            published
+                .path
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("invalid source path"))?
+                .into()
+        } else {
+            published.path.clone()
+        };
+        Ok(Installation {
+            id: self.id,
+            name: self.name.trim().into(),
+            developer: self.maker.trim().into(),
+            entry: root.join(relative),
+            root,
+            runner: self.runner,
+            art: self.art.clone(),
+            vndb_work: work,
+            vndb_release: release,
+        })
+    }
+}

@@ -1,0 +1,241 @@
+use anyhow::{ensure, Result};
+use crossbeam_channel::{bounded, Sender};
+use std::{
+    collections::{HashMap, VecDeque},
+    io,
+    os::{fd::OwnedFd, unix::net::UnixStream},
+    path::Path,
+    process::{Child, Command as Process, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use wdeck_protocol::*;
+
+pub enum Update {
+    Request(Role, u64, Request),
+    Lost(Role, u64),
+}
+struct Client {
+    epoch: u64,
+    socket: UnixStream,
+    tx: Sender<Event>,
+    child: Child,
+    seq: u64,
+    failed: Arc<AtomicBool>,
+    window: u32,
+    spawned: Instant,
+}
+pub struct Clients {
+    next: u64,
+    active: HashMap<Role, Client>,
+    starts: HashMap<Role, VecDeque<Instant>>,
+    sink: Sender<Update>,
+}
+impl Clients {
+    pub fn new(sink: Sender<Update>) -> Self {
+        Self {
+            next: 0,
+            active: HashMap::new(),
+            starts: HashMap::new(),
+            sink,
+        }
+    }
+    pub fn start(&mut self, dir: &Path, role: Role, theme: &Theme, status: &Status) -> Result<()> {
+        if self.active.contains_key(&role) {
+            return Ok(());
+        }
+        let starts = self.starts.entry(role).or_default();
+        while starts
+            .front()
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(45))
+        {
+            starts.pop_front();
+        }
+        ensure!(starts.len() < 4, "UI restart limit reached");
+        starts.push_back(Instant::now());
+        let (input, peer) = UnixStream::pair()?;
+        let binary = dir.join(role.program());
+        let mut cmd = if role == Role::Bottom {
+            let mut cmd = Process::new("/usr/bin/armada-run-bottom");
+            cmd.arg("--").arg(&binary).arg("--bottom");
+            cmd
+        } else {
+            Process::new(&binary)
+        };
+        let fd: OwnedFd = peer.into();
+        cmd.env("WDECK_PIPE", "stdin")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("GAMESCOPE_WAYLAND_DISPLAY")
+            .env_remove("STEAM_GAME")
+            .env_remove("SDL_GAMECONTROLLERCONFIG")
+            .env_remove("WDECK_HEARTBEAT")
+            .env_remove("WDECK_PERF_JOURNAL")
+            .stdin(Stdio::from(fd))
+            .stdout(Stdio::null());
+        let parent = std::process::id();
+        // A UI may never outlive this incarnation of the session.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != parent {
+                    return Err(io::Error::from_raw_os_error(libc::EPIPE));
+                }
+                Ok(())
+            });
+        }
+        let output = input.try_clone()?;
+        let socket = input.try_clone()?;
+        output.set_write_timeout(Some(Duration::from_secs(3)))?;
+        let child = cmd.spawn()?;
+        self.next += 1;
+        let epoch = self.next;
+        let tx_sink = self.sink.clone();
+        let rx_sink = self.sink.clone();
+        let (tx, rx) = bounded(64);
+        let failed = Arc::new(AtomicBool::new(false));
+        let bad = failed.clone();
+        thread::spawn(move || {
+            for event in rx {
+                if send(&output, &event, EVENT_LIMIT).is_err() {
+                    break;
+                }
+            }
+            let _ = output.shutdown(std::net::Shutdown::Both);
+            let _ = tx_sink.send(Update::Lost(role, epoch));
+        });
+        thread::spawn(move || {
+            while let Ok(r) = receive::<_, Request>(&input, REQUEST_LIMIT) {
+                if bad.load(Ordering::Acquire)
+                    || rx_sink.send(Update::Request(role, epoch, r)).is_err()
+                {
+                    break;
+                }
+            }
+            let _ = rx_sink.send(Update::Lost(role, epoch));
+        });
+        self.active.insert(
+            role,
+            Client {
+                epoch,
+                child,
+                window: 0,
+                tx,
+                socket,
+                seq: 0,
+                failed,
+                spawned: Instant::now(),
+            },
+        );
+        self.emit(
+            role,
+            Event::Hello {
+                role,
+                theme: theme.clone(),
+                status: status.clone(),
+            },
+        );
+        Ok(())
+    }
+    pub fn alive(&self, role: Role) -> bool {
+        self.active.contains_key(&role)
+    }
+    pub fn epoch(&self, role: Role) -> Option<u64> {
+        self.active.get(&role).map(|c| c.epoch)
+    }
+    pub fn window(&self, role: Role) -> Option<u32> {
+        self.active
+            .get(&role)
+            .map(|c| c.window)
+            .filter(|id| *id != 0)
+    }
+    pub fn owns(&self, window: u32, pid: u32) -> bool {
+        self.active
+            .iter()
+            .any(|(r, c)| *r != Role::Bottom && (c.window == window || c.child.id() == pid))
+    }
+    pub fn pid(&self, role: Role) -> Option<u32> {
+        self.active.get(&role).map(|c| c.child.id())
+    }
+    pub fn online(&mut self, role: Role, window: u32) -> bool {
+        if window == 0 {
+            return false;
+        }
+        let Some(c) = self.active.get_mut(&role) else {
+            return false;
+        };
+        if c.window != 0 {
+            return false;
+        }
+        c.window = window;
+        true
+    }
+    pub fn valid(&mut self, role: Role, epoch: u64, serial: u64) -> bool {
+        let Some(c) = self.active.get_mut(&role) else {
+            return false;
+        };
+        if c.epoch != epoch || c.seq.checked_add(1) != Some(serial) {
+            return false;
+        }
+        c.seq = serial;
+        true
+    }
+    pub fn lost(&mut self, role: Role, epoch: u64) -> bool {
+        if self.active.get(&role).is_some_and(|c| c.epoch == epoch) {
+            self.remove(role);
+            true
+        } else {
+            false
+        }
+    }
+    pub fn emit(&self, role: Role, event: Event) {
+        if let Some(c) = self.active.get(&role) {
+            if c.tx.try_send(event).is_err() && !c.failed.swap(true, Ordering::AcqRel) {
+                let _ = c.socket.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+    pub fn broadcast(&self, event: Event) {
+        for role in self.active.keys() {
+            self.emit(*role, event.clone());
+        }
+    }
+    pub fn slow(&self) -> Vec<(Role, u64)> {
+        self.active
+            .iter()
+            .filter(|(_, c)| c.window == 0 && c.spawned.elapsed() > Duration::from_secs(14))
+            .map(|(r, c)| (*r, c.epoch))
+            .collect()
+    }
+    pub fn remove(&mut self, role: Role) {
+        if let Some(mut c) = self.active.remove(&role) {
+            let _ = c.tx.try_send(Event::Exit);
+            drop(c.tx);
+            let _ = c.socket.shutdown(std::net::Shutdown::Both);
+            thread::spawn(move || {
+                for _ in 0..25 {
+                    if c.child.try_wait().ok().flatten().is_some() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
+                // This handle belongs strictly to a wDeck child, never a game.
+                let _ = c.child.kill();
+                let _ = c.child.wait();
+            });
+        }
+    }
+}
+impl Drop for Clients {
+    fn drop(&mut self) {
+        for r in self.active.keys().copied().collect::<Vec<_>>() {
+            self.remove(r);
+        }
+    }
+}

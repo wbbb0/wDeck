@@ -1,0 +1,145 @@
+import {Palette, Label, Cover} from "theme.slint";
+import {Pill} from "chrome.slint";
+
+component Tile inherits Rectangle {
+    in property <Cover> data;
+    in property <bool> selected;
+    border-radius:11*Palette.u;
+    if selected : Rectangle {x:-4*Palette.u; y:self.x; width:parent.width - 2*self.x; height:parent.height - 2*self.y;
+        border-radius:14*Palette.u; border-width:2.4*Palette.u; border-color:Palette.accent; }
+    Rectangle {border-radius:parent.border-radius;clip:true;background:Palette.paper;
+        if root.data.pix.width > 0 : Image {x:0px;y:0px;width:parent.width;height:parent.height;source:root.data.pix;image-fit:cover;}
+        if root.data.pix.width == 0 : Rectangle {
+            background:@linear-gradient(138deg,Palette.raised 0%,Palette.paper 95%);
+            Label {x:12*Palette.u;width:parent.width - self.x*2; y:11*Palette.u;height:parent.height - 46*Palette.u;
+                wrap:word-wrap; font-size:16*Palette.u; font-weight:750; text:root.data.title;vertical-alignment:top;}
+            Label {x:12*Palette.u;width:parent.width - self.x*2; y:parent.height - 34*Palette.u;height:24*Palette.u;
+                font-size:12*Palette.u; color:Palette.subtle; text:root.data.detail;}
+        }
+        if root.data.favorite || root.data.running : Rectangle {
+            x:6*Palette.u; y:self.x; height:22*Palette.u; width:(root.data.favorite && root.data.running ? 49 : 24)*Palette.u;
+            background:#000b; border-radius:9*Palette.u;
+            Label {text:(root.data.favorite ? "★" : "") + (root.data.running ? " ▶" : ""); color:white;
+                font-size:13*Palette.u;horizontal-alignment:center;}
+        }
+    }
+}
+export component Library inherits Rectangle {
+    in property <[Cover]> recent;
+    in property <[Cover]> grid;
+    in property <int> count;
+    in property <int> columns;
+    in property <int> current;
+    in property <int> last;
+    in property <int> first-col;
+    in property <int> grid-first;
+    in property <bool> top;
+    in property <bool> favorites;
+    in property <bool> have-recent;
+    in property <bool> dragging;
+    in property <float> scroll;
+    in property <float> shift;
+    in property <float> displacement;
+    in property <string> sort;
+    in property <string> filter;
+    in property <string> name;
+    in property <string> info;
+    in property <string> play;
+    in property <image> icon;
+    in property <image> hero;
+    in property <image> previous;
+    in property <bool> blend;
+    callback action(string);
+    callback gesture(string,float,float);
+    callback wheel(float,float);
+    clip:true;background:Palette.bg;
+    property <length> side:36*Palette.u;
+    property <length> gap:16*Palette.u;
+    property <length> pitch:(self.width - side*2 + gap)/max(1,columns);
+    property <length> tw:pitch - gap;
+    property <length> th:min(tw*1.48,self.height*0.346);
+    property <length> line: th + gap;
+    property <length> travel: self.height;
+    property <length> y-offset: travel*displacement;
+    property <length> x-offset: pitch*shift;
+    property <length> grid-offset:line*scroll;
+    animate y-offset, x-offset, grid-offset {duration: root.dragging ? 0ms : Palette.smooth;easing:cubic-bezier(0.2,0.77,0.14,1);}
+    if have-recent : Rectangle {
+        y: -root.y-offset; width: root.width; height: root.height; clip:true;
+        stage:=Rectangle { x:0px;y:0px;
+            width:parent.width; height:parent.height - root.th - 99*Palette.u;
+            background:#191919;clip:true;
+            for layer[i] in [root.hero,root.previous] : Image {
+                x:0px;y:0px;width:parent.width;height:parent.height;source:layer; image-fit:cover; opacity: (i==0)==root.blend ? 1 : 0;
+                animate opacity {duration:Palette.smooth; easing:ease-out;}
+            }
+            Rectangle {background:@linear-gradient(90deg,#000d 0%,#0009 29%,#0003 61%,#0000 88%);}
+            Rectangle {background:@linear-gradient(0deg,#0005 0%,#0000 70%);}
+            property <length> left: root.side + 14*Palette.u;
+            property <length> mid: self.height/2;
+            if root.icon.width>0 : Rectangle { x:stage.left;y:stage.mid - 75*Palette.u;
+                width:27*Palette.u;height:27*Palette.u; border-radius:6*Palette.u;clip:true;
+                Image {width:parent.width;height:parent.height;source:root.icon;image-fit:contain;}
+            }
+            Label {x:stage.left + (root.icon.width>0 ? 36 : 0)*Palette.u; y:stage.mid - 75*Palette.u;
+                width:parent.width*0.73; height:27*Palette.u;color:#f6f6f6;font-size:14*Palette.u;font-weight:650; text:root.info; }
+            Label {x:stage.left;y:stage.mid - 47*Palette.u;width:parent.width*0.85;
+                height:66*Palette.u;text:root.name;font-size:(root.name.character-count > 32 ? 28 : 40)*Palette.u;color:white;font-weight:800;}
+            play-btn:=Pill {x:stage.left;y:stage.mid + 33*Palette.u;primary:true;icon:"play";label:root.play;hit=>{root.action("A");}}
+            more-btn:=Pill {x:play-btn.x + play-btn.width + 12*Palette.u;y:play-btn.y;over-art:true;label:"更多操作   ···";hit=>{root.action("Y");}}
+        }
+        Label {x:root.side; y:stage.height; height:71*Palette.u; text:"最近游玩";font-weight:700;width:260*Palette.u;}
+        Label {x:parent.width - root.side - self.width; width:140*Palette.u; y:stage.height; height:71*Palette.u;
+            font-size:13*Palette.u; text:"全部游戏  ﹀"; horizontal-alignment:right;color:Palette.subtle;}
+        for item in root.recent : Tile {
+            x:root.side + item.index*root.pitch - root.x-offset;
+            y:stage.height + 71*Palette.u; width:root.tw;height:root.th;
+            data:item;selected:item.index==root.last && root.top;
+        }
+    }
+    all:=Rectangle {
+        y:root.travel - root.y-offset; height:root.height; width:root.width;clip:true;
+        Rectangle {y:69*Palette.u;width:parent.width;height:parent.height - self.y;clip:true;
+            for item in root.grid : Tile {
+                x:root.side + mod(item.index,max(1,root.columns))*root.pitch;
+                y:5*Palette.u + floor(item.index/max(1,root.columns))*root.line - root.grid-offset;
+                width:root.tw; height:root.th;
+                data:item;selected:item.index==root.current && !root.top;
+            }
+        }
+        Label {x:root.side; y:0px;width:parent.width*0.42; height:68*Palette.u; font-weight:750;font-size:19*Palette.u;
+            text:(root.favorites ? "收藏" : "全部游戏") + "   " + root.count;}
+        row:=HorizontalLayout {x:parent.width - root.side - self.width; y:12*Palette.u;spacing:9*Palette.u;
+            width:self.preferred-width;height:43*Palette.u;
+            Pill {square:true; label:"搜索"; hit=>{root.action("Search");}}
+            Pill {square:true; label:"筛选 · "+root.filter; hit=>{root.action("Filter");}}
+            Pill {square:true; label:"排序 · "+root.sort; hit=>{root.action("Sort");}}
+            Pill {square:true; label:"添加"; icon:"add"; hit=>{root.action("Add");}}
+        }
+        if root.count==0 : VerticalLayout {
+            x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
+            height:116*Palette.u;width:400*Palette.u; spacing:14*Palette.u;
+            Label {text:root.favorites ? "还没有收藏" : "没有可显示的游戏"; font-weight:700; horizontal-alignment:center; font-size:21*Palette.u;}
+            HorizontalLayout {alignment:center; Pill {primary:true;label:root.favorites ? "浏览游戏库" : "添加游戏";hit=>{root.action(root.favorites ? "Library" : "Add");}} }
+        }
+    }
+    // One gesture area preserves the original target across scrolling and model updates.
+    surface:=TouchArea {
+        y:root.top && root.have-recent ? root.height - root.th - 86*Palette.u : 68*Palette.u;
+        width:root.width; height:root.height - self.y;
+        enabled:root.top || root.count > 0;
+        pointer-event(e)=>{
+            if e.kind==PointerEventKind.down {
+                root.gesture(e.button==PointerEventButton.right ? "context" : "down",self.mouse-x/Palette.u,(self.y + self.mouse-y)/Palette.u);
+            } else if e.kind==PointerEventKind.up {
+                root.gesture(e.button==PointerEventButton.right ? "context-up" : "up",self.mouse-x/Palette.u,(self.y + self.mouse-y)/Palette.u);
+            } else if e.kind==PointerEventKind.cancel {
+                root.gesture("cancel",0,0);
+            }
+        }
+        moved=>{if self.pressed {root.gesture("move",self.mouse-x/Palette.u,(self.y + self.mouse-y)/Palette.u);}}
+        scroll-event(e)=>{root.wheel(e.delta-x/Palette.u,e.delta-y/Palette.u);return accept;}
+    }
+    if top && have-recent : TouchArea {x:root.width - root.side - self.width;y:root.height - root.th - 99*Palette.u;
+        width:104*Palette.u;height:70*Palette.u;clicked=>{root.action("Down");}}
+}

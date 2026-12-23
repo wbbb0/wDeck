@@ -1,0 +1,591 @@
+use crate::{
+    app_id,
+    catalogue::{default_steam_root, scan_manifests, SteamLibrary},
+    game::{executable, sanitize_environment},
+    process::{
+        self, Process, ProcessEvidence, ProcessIdentity, ProcessMatch, GAME_TOKEN, STEAM_TOKEN,
+    },
+    LauncherError, Result,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const START_TIMEOUT: Duration = Duration::from_secs(180);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
+const IDLE_LOG_WINDOW: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SteamSettings {
+    pub steam_root: PathBuf,
+    pub wrapper: PathBuf,
+    pub display: String,
+}
+
+impl SteamSettings {
+    pub fn armada(steam_root: PathBuf, display: String) -> Self {
+        Self {
+            steam_root,
+            wrapper: PathBuf::from("/usr/libexec/armada/launch-steam"),
+            display,
+        }
+    }
+
+    pub fn for_current_session() -> Result<Self> {
+        let root = default_steam_root().ok_or(LauncherError::SteamUnavailable)?;
+        let display = std::env::var("DISPLAY").map_err(|_| LauncherError::SteamUnavailable)?;
+        Ok(Self::armada(root, display))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SteamStatus {
+    Stopped,
+    Starting,
+    Ready { client: ProcessIdentity },
+    External,
+    Stopping,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteamShutdown {
+    Requested,
+    Waiting,
+    Complete,
+    TimedOut,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SteamAppRun {
+    pub app_id: String,
+    pub client: ProcessIdentity,
+    pub request: ProcessIdentity,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SteamProcess {
+    pub evidence: ProcessEvidence,
+    pub app_id: Option<String>,
+    pub game_id: Option<String>,
+}
+
+pub struct SteamClient {
+    settings: SteamSettings,
+    token: String,
+    bootstrap: Option<Child>,
+    started: Option<Instant>,
+    relaunched: u8,
+    helpers: Vec<Child>,
+    stopping: Option<Instant>,
+}
+
+impl SteamClient {
+    pub fn new(mut settings: SteamSettings) -> Result<Self> {
+        settings.steam_root = settings
+            .steam_root
+            .canonicalize()
+            .map_err(|_| LauncherError::SteamUnavailable)?;
+        if !settings.steam_root.join("steamapps").is_dir() || !valid_display(&settings.display) {
+            return Err(LauncherError::SteamUnavailable);
+        }
+        settings.wrapper =
+            executable(&settings.wrapper).map_err(|_| LauncherError::SteamUnavailable)?;
+        Ok(Self {
+            settings,
+            token: Uuid::new_v4().to_string(),
+            bootstrap: None,
+            started: None,
+            relaunched: 0,
+            helpers: Vec::new(),
+            stopping: None,
+        })
+    }
+
+    pub fn status(&mut self) -> Result<SteamStatus> {
+        self.reap_helpers();
+        let processes = process::snapshot()?;
+        let state = self.status_in(&processes);
+        match state {
+            SteamStatus::External | SteamStatus::Ready { .. } | SteamStatus::Stopping => {
+                return Ok(state)
+            }
+            SteamStatus::Starting | SteamStatus::Stopped => {}
+        }
+        let bootstrap_status = self.reap_bootstrap()?;
+        if bootstrap_status.is_some_and(|status| status.code() == Some(42))
+            && self.relaunched < 2
+            && !self.has_steam_helpers(&processes)
+        {
+            self.relaunched += 1;
+            self.bootstrap = Some(self.spawn_control(&[])?);
+            return Ok(SteamStatus::Starting);
+        }
+        if self
+            .started
+            .is_some_and(|started| started.elapsed() >= START_TIMEOUT)
+        {
+            self.started = None;
+            if self.bootstrap.is_some() {
+                return Err(LauncherError::SteamNotReady);
+            }
+        }
+        if self.bootstrap.is_some() || self.has_steam_helpers(&processes) {
+            return Ok(SteamStatus::Starting);
+        }
+        self.started = None;
+        Ok(SteamStatus::Stopped)
+    }
+
+    pub fn start(&mut self) -> Result<SteamStatus> {
+        match self.status()? {
+            SteamStatus::External => Err(LauncherError::SteamExternalClient),
+            SteamStatus::Stopped => {
+                // Check again immediately before invoking a wrapper that may hand off to an
+                // existing client. Any remaining Steam helpers also make the instance ambiguous.
+                let processes = process::snapshot()?;
+                if self.status_in(&processes) != SteamStatus::Stopped
+                    || self.has_steam_helpers(&processes)
+                {
+                    return Err(LauncherError::SteamExternalClient);
+                }
+                self.token = Uuid::new_v4().to_string();
+                self.relaunched = 0;
+                self.bootstrap = Some(self.spawn_control(&[])?);
+                self.started = Some(Instant::now());
+                Ok(SteamStatus::Starting)
+            }
+            state => Ok(state),
+        }
+    }
+
+    pub fn manage(&mut self) -> Result<SteamStatus> {
+        let state = self.start()?;
+        if let SteamStatus::Ready { client } = state {
+            self.send(client, &["-ifrunning", "steam://open/library"])?;
+        }
+        Ok(state)
+    }
+
+    pub fn open_app(&mut self, id: &str) -> Result<SteamAppRun> {
+        let id = app_id(id)?.to_string();
+        let client = self.ready()?;
+        let uri = format!("steam://rungameid/{id}");
+        let request = self.send(client, &["-ifrunning", &uri])?;
+        Ok(SteamAppRun {
+            app_id: id,
+            client,
+            request,
+        })
+    }
+
+    pub fn show_install(&mut self, id: &str) -> Result<()> {
+        let id = app_id(id)?;
+        let client = self.ready()?;
+        self.send(client, &["-ifrunning", &format!("steam://install/{id}")])?;
+        Ok(())
+    }
+
+    /// Includes games started from the managed Steam window. Consumers also check window
+    /// provenance before applying any per-install routing or settings.
+    pub fn game_processes(&self, id: &str) -> Result<Vec<SteamProcess>> {
+        let id = app_id(id)?.to_string();
+        let processes = process::snapshot()?;
+        let owner = self.owner_from(&processes)?;
+        Ok(processes
+            .values()
+            .filter_map(|process| {
+                self.app_process(&processes, owner, process)
+                    .filter(|evidence| evidence.app_id.as_deref() == Some(&id))
+            })
+            .collect())
+    }
+
+    /// One /proc snapshot for the managed Steam client, its UI helpers, and its games.
+    /// The compositor still decides which of these PIDs actually owns a window.
+    pub fn owned_processes(&self) -> Result<Vec<SteamProcess>> {
+        let processes = process::snapshot()?;
+        let owner = if self.status_in(&processes) == SteamStatus::Stopping {
+            processes
+                .values()
+                .find(|process| main_candidate(process))
+                .map(|process| process.identity)
+                .ok_or(LauncherError::SteamNotReady)?
+        } else {
+            self.owner_from(&processes)?
+        };
+        Ok(processes
+            .values()
+            .filter_map(|process| {
+                if process.dead() || process.identity.start_ticks < owner.start_ticks {
+                    return None;
+                }
+                if process.identity == owner
+                    || steam_helper(process)
+                        && (process::is_descendant(&processes, process, owner)
+                            || process::environment(process)
+                                .is_some_and(|env| env.matches(STEAM_TOKEN, &self.token)))
+                {
+                    Some(SteamProcess {
+                        evidence: process.evidence(ProcessMatch::SteamClient),
+                        app_id: None,
+                        game_id: None,
+                    })
+                } else {
+                    self.app_process(&processes, owner, process)
+                }
+            })
+            .collect())
+    }
+
+    pub fn identify_app_process(&self, identity: ProcessIdentity) -> Result<Option<SteamProcess>> {
+        let processes = process::snapshot()?;
+        let owner = self.owner_from(&processes)?;
+        Ok(processes
+            .get(&identity.pid)
+            .filter(|process| process.identity == identity)
+            .and_then(|process| self.app_process(&processes, owner, process)))
+    }
+
+    pub fn processes_for_launch(&self, launch: &SteamAppRun) -> Result<Vec<SteamProcess>> {
+        let processes = process::snapshot()?;
+        let owner = self.owner_from(&processes)?;
+        if launch.client != owner {
+            return Err(LauncherError::SteamExternalClient);
+        }
+        Ok(processes
+            .values()
+            .filter(|process| process.identity.start_ticks >= launch.request.start_ticks)
+            .filter_map(|process| self.app_process(&processes, owner, process))
+            .filter(|process| process.app_id.as_deref() == Some(&launch.app_id))
+            .collect())
+    }
+
+    /// Additional activity known by the session core (such as an active routed Steam game)
+    /// keeps the instance running even when the local manifest or process evidence is incomplete.
+    pub fn shutdown(&mut self, active_game_known_to_session: bool) -> Result<SteamShutdown> {
+        if self.stopping.is_some() {
+            return self.poll_shutdown();
+        }
+        let state = self.status()?;
+        let SteamStatus::Ready { client } = state else {
+            return match state {
+                SteamStatus::Stopped => Ok(SteamShutdown::Complete),
+                SteamStatus::External => Err(LauncherError::SteamExternalClient),
+                _ => Err(LauncherError::SteamNotReady),
+            };
+        };
+        if active_game_known_to_session {
+            return Err(LauncherError::SteamActiveGame);
+        }
+        let processes = process::snapshot()?;
+        if self.owner_from(&processes)? != client {
+            return Err(LauncherError::SteamExternalClient);
+        }
+        if processes
+            .values()
+            .any(|process| self.app_process(&processes, client, process).is_some())
+        {
+            return Err(LauncherError::SteamActiveGame);
+        }
+        verify_idle(&self.settings.steam_root)?;
+        self.send(client, &["-ifrunning", "-shutdown"])?;
+        self.stopping = Some(Instant::now());
+        Ok(SteamShutdown::Requested)
+    }
+
+    pub fn poll_shutdown(&mut self) -> Result<SteamShutdown> {
+        self.reap_helpers();
+        let _ = self.reap_bootstrap()?;
+        let Some(since) = self.stopping else {
+            return if self.status()? == SteamStatus::Stopped {
+                Ok(SteamShutdown::Complete)
+            } else {
+                Err(LauncherError::SteamNotReady)
+            };
+        };
+        let processes = process::snapshot()?;
+        let main_exists = processes.values().any(main_candidate);
+        if self.status_in(&processes) == SteamStatus::External {
+            self.stopping = None;
+            return Err(LauncherError::SteamExternalClient);
+        }
+        if !main_exists && !self.has_steam_helpers(&processes) && self.bootstrap.is_none() {
+            self.stopping = None;
+            self.started = None;
+            return Ok(SteamShutdown::Complete);
+        }
+        if since.elapsed() >= SHUTDOWN_TIMEOUT {
+            self.stopping = None;
+            return Ok(SteamShutdown::TimedOut);
+        }
+        Ok(SteamShutdown::Waiting)
+    }
+
+    fn ready(&mut self) -> Result<ProcessIdentity> {
+        match self.status()? {
+            SteamStatus::Ready { client } => Ok(client),
+            SteamStatus::External => Err(LauncherError::SteamExternalClient),
+            _ => Err(LauncherError::SteamNotReady),
+        }
+    }
+
+    fn status_in(&self, processes: &BTreeMap<u32, Process>) -> SteamStatus {
+        let mut candidates = processes.values().filter(|process| main_candidate(process));
+        if let Some(client) = candidates.next() {
+            if candidates.next().is_some() || !self.owns(client) {
+                return SteamStatus::External;
+            }
+            return if self.stopping.is_some() {
+                SteamStatus::Stopping
+            } else {
+                SteamStatus::Ready {
+                    client: client.identity,
+                }
+            };
+        }
+        if self.stopping.is_some() {
+            SteamStatus::Stopping
+        } else if self.bootstrap.is_some() {
+            SteamStatus::Starting
+        } else {
+            SteamStatus::Stopped
+        }
+    }
+
+    fn owner_from(&self, processes: &BTreeMap<u32, Process>) -> Result<ProcessIdentity> {
+        match self.status_in(processes) {
+            SteamStatus::Ready { client } => Ok(client),
+            SteamStatus::External => Err(LauncherError::SteamExternalClient),
+            _ => Err(LauncherError::SteamNotReady),
+        }
+    }
+
+    fn owns(&self, client: &Process) -> bool {
+        client.exe().is_some_and(|binary| {
+            binary.starts_with(&self.settings.steam_root)
+                && binary.file_name().is_some_and(|name| name == "steam")
+        }) && client.has_args(&["-steamdeck", "-nojoy"])
+            && process::environment(client).is_some_and(|env| {
+                env.matches(STEAM_TOKEN, &self.token)
+                    && env.matches("DISPLAY", &self.settings.display)
+            })
+    }
+
+    fn has_steam_helpers(&self, processes: &BTreeMap<u32, Process>) -> bool {
+        processes.values().any(|process| {
+            !process.dead()
+                && steam_helper(process)
+                && !process::environment(process).is_some_and(|env| env.get(GAME_TOKEN).is_some())
+        })
+    }
+
+    fn app_process(
+        &self,
+        processes: &BTreeMap<u32, Process>,
+        owner: ProcessIdentity,
+        process: &Process,
+    ) -> Option<SteamProcess> {
+        if process.dead()
+            || process.identity.start_ticks < owner.start_ticks
+            || process.identity == owner
+            || main_candidate(process)
+            || steam_helper(process)
+        {
+            return None;
+        }
+        let env = process::environment(process)?;
+        if !env.matches(STEAM_TOKEN, &self.token)
+            && !process::is_descendant(processes, process, owner)
+        {
+            return None;
+        }
+        let app = env
+            .get("SteamAppId")
+            .filter(|value| app_id(value).is_ok())
+            .map(str::to_owned);
+        let game = env
+            .get("SteamGameId")
+            .filter(|value| decimal_game_id(value))
+            .map(str::to_owned);
+        if app.is_none() && game.is_none() {
+            return None;
+        }
+        if game
+            .as_ref()
+            .is_some_and(|game| app.as_ref().is_some_and(|app| app != game))
+        {
+            // Conflicting IDs do not establish a store-app association.
+            return Some(SteamProcess {
+                evidence: process.evidence(ProcessMatch::SteamApp),
+                app_id: None,
+                game_id: game,
+            });
+        }
+        Some(SteamProcess {
+            evidence: process.evidence(ProcessMatch::SteamApp),
+            app_id: app,
+            game_id: game,
+        })
+    }
+
+    fn send(&mut self, expected: ProcessIdentity, args: &[&str]) -> Result<ProcessIdentity> {
+        if self.helpers.len() >= 8 {
+            return Err(LauncherError::SteamNotReady);
+        }
+        let processes = process::snapshot()?;
+        if self.owner_from(&processes)? != expected {
+            return Err(LauncherError::SteamExternalClient);
+        }
+        let mut child = self.spawn_control(args)?;
+        let identity = process::inspect_process(child.id());
+        let _ = child.try_wait();
+        self.helpers.push(child);
+        identity
+    }
+
+    fn spawn_control(&self, args: &[&str]) -> Result<Child> {
+        let mut cmd = Command::new(&self.settings.wrapper);
+        sanitize_environment(&mut cmd);
+        for (key, _) in std::env::vars_os() {
+            if key.to_str().is_some_and(|key| {
+                key.starts_with("GAMESCOPE")
+                    || key.starts_with("MANGO")
+                    || matches!(
+                        key,
+                        "WAYLAND_DISPLAY"
+                            | "ENABLE_GAMESCOPE_WSI"
+                            | "CLIENTCMD"
+                            | "REBOOT_SENTINEL"
+                            | "SHUTDOWN_SENTINEL"
+                            | "XCURSOR_THEME"
+                            | "XCURSOR_SCALE"
+                    )
+            }) {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.args(["--desktop", "-nojoy"])
+            .args(args)
+            .env(STEAM_TOKEN, &self.token)
+            .env("STEAM_ROOT", &self.settings.steam_root)
+            .env("DISPLAY", &self.settings.display)
+            .env("XDG_CURRENT_DESKTOP", "wDeck")
+            .env("XDG_SESSION_DESKTOP", "wdeck")
+            .env("DESKTOP_SESSION", "wdeck")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        cmd.spawn().map_err(|_| LauncherError::SteamUnavailable)
+    }
+
+    fn reap_helpers(&mut self) {
+        self.helpers
+            .retain_mut(|child| child.try_wait().is_ok_and(|waited| waited.is_none()));
+    }
+
+    fn reap_bootstrap(&mut self) -> Result<Option<ExitStatus>> {
+        let Some(child) = self.bootstrap.as_mut() else {
+            return Ok(None);
+        };
+        let status = child
+            .try_wait()
+            .map_err(|_| LauncherError::SteamUnavailable)?;
+        if status.is_some() {
+            self.bootstrap = None;
+        }
+        Ok(status)
+    }
+}
+
+fn main_candidate(process: &Process) -> bool {
+    !process.dead() && process.comm == "steam"
+}
+
+fn steam_helper(process: &Process) -> bool {
+    matches!(
+        process.comm.as_str(),
+        "steamwebhelper"
+            | "steam-runtime-l"
+            | "steam-runtime-s"
+            | "steamservice"
+            | "steam_crash_upl"
+    )
+}
+
+fn valid_display(display: &str) -> bool {
+    let Some(number) = display.strip_prefix(':') else {
+        return false;
+    };
+    !number.is_empty()
+        && number.len() < 12
+        && number.split('.').count() <= 2
+        && number
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn decimal_game_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('0')
+        && id.bytes().all(|byte| byte.is_ascii_digit())
+        && id.parse::<u64>().is_ok()
+}
+
+fn verify_idle(steam_root: &Path) -> Result<()> {
+    let snapshot = scan_manifests(steam_root)?;
+    if snapshot
+        .entries
+        .iter()
+        .any(|manifest| manifest.app_running())
+    {
+        return Err(LauncherError::SteamActiveGame);
+    }
+    if snapshot
+        .entries
+        .iter()
+        .any(|manifest| manifest.update_activity())
+    {
+        return Err(LauncherError::SteamBusy);
+    }
+    if !snapshot.complete {
+        return Err(LauncherError::SteamActivityUnknown);
+    }
+    for SteamLibrary { root, available } in snapshot.libraries {
+        if !available {
+            return Err(LauncherError::SteamActivityUnknown);
+        }
+        match fs::read_dir(root.join("steamapps/downloading")) {
+            Ok(mut entries) => {
+                if entries.next().is_some() {
+                    return Err(LauncherError::SteamBusy);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(LauncherError::SteamActivityUnknown),
+        }
+    }
+    for file in ["cloud_log.txt", "content_log.txt"] {
+        let age = fs::metadata(steam_root.join("logs").join(file))
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|time| time.elapsed().ok())
+            .ok_or(LauncherError::SteamActivityUnknown)?;
+        if age < IDLE_LOG_WINDOW {
+            return Err(LauncherError::SteamBusy);
+        }
+    }
+    Ok(())
+}

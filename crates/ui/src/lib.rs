@@ -1,0 +1,374 @@
+//! Shared display, input semantics and UI primitives. Application state stays in
+//! the four front ends, persistent state belongs to the session.
+pub mod browser;
+mod images;
+mod input;
+pub mod keyboard;
+mod panel;
+mod transport;
+pub mod uri;
+mod window;
+pub use images::Size;
+pub use panel::Panel;
+pub use slint;
+pub use wdeck_protocol as protocol;
+pub use window::run;
+slint::include_modules!();
+
+use images::Cache;
+use keyboard::Keyboard;
+use slint::{ComponentHandle, ModelRc, SharedString};
+use std::{cell::RefCell, collections::HashMap, time::Duration};
+use transport::Link;
+use wdeck_protocol::*;
+
+pub fn model<T: Clone + 'static>(data: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(slint::VecModel::from(data))
+}
+pub fn strings(items: impl IntoIterator<Item = impl AsRef<str>>) -> ModelRc<SharedString> {
+    model(items.into_iter().map(|s| s.as_ref().into()).collect())
+}
+pub fn hints(w: &Deck, items: &[(Nav, &str)]) {
+    w.set_hints(model(
+        items
+            .iter()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(n, s)| Hint {
+                key: n.name().into(),
+                label: (*s).into(),
+                action: format!("{n:?}").into(),
+            })
+            .collect(),
+    ));
+}
+
+pub trait Application: 'static {
+    fn handle(&mut self, c: &mut Context, event: Action);
+    fn render(&mut self, c: &mut Context);
+}
+pub enum Action {
+    Receive(Event),
+    Nav(Nav),
+    Tab(usize),
+    Click(String),
+    Context(String),
+    Change(String, String),
+    Custom(String),
+    Gesture(String, f32, f32),
+    Wheel(f32, f32),
+    Key(usize, bool),
+    Touch(String, f32, f32),
+    Resize,
+    Render,
+    Dismiss,
+}
+pub enum Edit {
+    Field {
+        revision: u64,
+        key: String,
+        remote: bool,
+    },
+    Custom(String),
+}
+pub struct Context {
+    pub w: Deck,
+    pub role: Role,
+    pub active: bool,
+    pub task: String,
+    pub keyboard: Keyboard,
+    pub remote: Option<Panel>,
+    pub local: Option<Panel>,
+    link: Link,
+    art: Cache,
+    edit: Option<Edit>,
+    editor_limit: usize,
+    memory: HashMap<String, String>,
+    msg_timer: slint::Timer,
+    pub current_toast: Option<Toast>,
+    pub theme: Theme,
+    pub status: Status,
+}
+impl Context {
+    pub fn send(&mut self, cmd: Command) {
+        self.link.send(cmd);
+    }
+    pub fn image(&mut self, path: &str, size: Size) -> slint::Image {
+        self.art.get(path, size)
+    }
+    pub fn dimensions(&self) -> (f32, f32) {
+        (self.w.get_view_w().max(600.), self.w.get_view_h().max(300.))
+    }
+    pub fn message(&self, s: &str) {
+        self.w.set_message(s.into());
+        let weak = self.w.as_weak();
+        self.msg_timer.start(
+            slint::TimerMode::SingleShot,
+            Duration::from_millis(3400),
+            move || {
+                if let Some(w) = weak.upgrade() {
+                    w.set_message("".into());
+                }
+            },
+        );
+    }
+    pub fn show(&mut self, page: Page) {
+        self.local = Some(Panel::new(page));
+    }
+    pub fn clear(&mut self) {
+        self.local = None;
+        self.end_edit();
+    }
+    pub fn busy(&self) -> bool {
+        self.local.is_some() || self.remote.is_some() || self.edit.is_some()
+    }
+    pub fn edit(&mut self, key: &str, title: &str, initial: &str, limit: usize, secret: bool) {
+        self.editor(title, initial, limit, secret, Edit::Custom(key.into()));
+    }
+    fn editor(&mut self, title: &str, initial: &str, limit: usize, secret: bool, edit: Edit) {
+        self.edit = Some(edit);
+        self.editor_limit = limit;
+        self.keyboard = Keyboard::default();
+        self.keyboard.show(&self.w, false);
+        self.w.set_editor_title(title.into());
+        self.w.set_secret(secret);
+        self.w
+            .set_value(if secret { "".into() } else { initial.into() });
+        self.w.set_editing(true);
+    }
+    fn end_edit(&mut self) {
+        self.edit = None;
+        self.w.set_value("".into());
+        self.w.set_secret(false);
+        self.w.set_editing(false);
+    }
+    pub fn set_page(&mut self, p: Option<Page>) {
+        if let Some(old) = self.remote.as_ref() {
+            if let Some(f) = old.field() {
+                if self.memory.len() > 128 {
+                    self.memory.clear();
+                }
+                self.memory.insert(old.page.id.clone(), f.key.clone());
+            }
+            if p.as_ref()
+                .is_none_or(|new| new.id != old.page.id || new.revision != old.page.revision)
+            {
+                if matches!(self.edit, Some(Edit::Field { remote: true, .. })) {
+                    self.end_edit();
+                }
+                if self.local.as_ref().is_some_and(|p| p.choice.is_some()) {
+                    self.local = None;
+                }
+            }
+        }
+        if let Some(mut p) = p {
+            if p.cursor.is_empty() && self.remote.as_ref().is_none_or(|v| v.page.id != p.id) {
+                if let Some(f) = self.memory.get(&p.id) {
+                    p.cursor = f.clone();
+                }
+            }
+            self.remote.get_or_insert_with(Panel::default).replace(p);
+        } else {
+            self.remote = None;
+        }
+    }
+    pub fn panel(&self) -> Option<&Panel> {
+        self.local.as_ref().or(self.remote.as_ref())
+    }
+    pub fn panel_mut(&mut self) -> Option<&mut Panel> {
+        self.local.as_mut().or(self.remote.as_mut())
+    }
+    pub fn render_panel(&mut self, p: &mut Panel, focused: bool) -> SheetData {
+        let h = self.w.get_view_h();
+        p.render(&mut self.art, h, self.role == Role::Shell, focused)
+    }
+}
+
+struct Runtime {
+    app: Box<dyn Application>,
+    c: Context,
+}
+thread_local! { static RT:RefCell<Option<Runtime>>=const { RefCell::new(None) }; }
+
+fn dispatch(action: Action) {
+    RT.with(|slot| {
+        let Ok(mut guard) = slot.try_borrow_mut() else {
+            // Slint may emit another callback during focus or layout. Queue
+            // the callback instead of taking a recursive mutable borrow.
+            slint::Timer::single_shot(Duration::ZERO, move || dispatch(action));
+            return;
+        };
+        if let Some(rt) = guard.as_mut() {
+            rt.handle(action);
+        }
+    });
+}
+fn images_ready() {
+    RT.with(|slot| {
+        if let Some(rt) = slot.borrow_mut().as_mut() {
+            if rt.c.art.step() && rt.c.active {
+                rt.render();
+            }
+        }
+    });
+}
+impl Runtime {
+    fn handle(&mut self, mut event: Action) {
+        let c = &mut self.c;
+        match event {
+            Action::Receive(Event::Exit) => {
+                let _ = slint::quit_event_loop();
+                return;
+            }
+            Action::Receive(Event::Hello { .. }) => return,
+            Action::Receive(Event::Theme(t)) => {
+                c.theme = t;
+                window::theme(&c.w, &c.theme);
+                event = Action::Render;
+            }
+            Action::Receive(Event::Status(status)) => {
+                c.status = status;
+                window::status(&c.w, &c.status);
+                return;
+            }
+            Action::Receive(Event::Message(s)) => {
+                c.message(&s);
+                return;
+            }
+            Action::Receive(Event::Toast(t)) => {
+                c.w.set_toast(t.as_ref().map_or("", |x| &x.title).into());
+                c.w.set_toast_body(t.as_ref().map_or("", |x| &x.body).into());
+                c.current_toast = t;
+                return;
+            }
+            Action::Receive(Event::Navigate(n)) => event = Action::Nav(n),
+            Action::Receive(Event::Activation {
+                generation,
+                active,
+                ref task,
+            }) => {
+                let switched = c.task != *task;
+                c.link.generation = generation;
+                c.active = active;
+                c.task = task.clone();
+                c.w.set_active(active);
+                if !active || switched {
+                    if c.w.get_secret() || switched {
+                        c.end_edit();
+                    }
+                    if switched {
+                        c.local = None;
+                        c.set_page(None);
+                    }
+                    if !active
+                        && matches!(
+                            c.role,
+                            Role::Home | Role::Switcher | Role::Import | Role::Files
+                        )
+                    {
+                        let generation = c.link.generation;
+                        slint::Timer::single_shot(Duration::from_secs(8), move || {
+                            RT.with(|rt| {
+                                if let Some(rt) = rt.borrow_mut().as_mut() {
+                                    if !rt.c.active && rt.c.link.generation == generation {
+                                        let c = &mut rt.c;
+                                        c.art.clear();
+                                        c.w.set_hero(Default::default());
+                                        c.w.set_previous(Default::default());
+                                        c.w.set_grid(Default::default());
+                                        c.w.set_recent(Default::default());
+                                        c.w.set_data(Default::default());
+                                        c.w.set_dialog_data(Default::default());
+                                    }
+                                }
+                            });
+                        });
+                    }
+                }
+            }
+            Action::Receive(Event::Page(ref mut page)) => {
+                c.set_page(page.take());
+                // The application can reconcile navigation such as the shell tab.
+            }
+            Action::Receive(Event::Bottom { lit, .. }) => {
+                c.w.set_awake(lit);
+            }
+            Action::Custom(ref s) if s == "ClearMessage" => {
+                c.w.set_message("".into());
+                return;
+            }
+            Action::Custom(ref s) if s == "Toast" => {
+                if let Some(t) = &c.current_toast {
+                    c.send(Command::Notice {
+                        id: t.id.clone(),
+                        revision: t.generation,
+                    })
+                }
+                return;
+            }
+            _ => {}
+        }
+        if !c.active && !matches!(event, Action::Receive(_) | Action::Render | Action::Resize) {
+            return;
+        }
+        if let Some(ev) = c.filter(event) {
+            self.app.handle(c, ev);
+        }
+        if c.active || c.role == Role::Bottom || c.role == Role::Shell {
+            self.render();
+        }
+    }
+    fn render(&mut self) {
+        let c = &mut self.c;
+        let remote_modal = c.remote.as_ref().is_some_and(|p| p.page.dialog());
+        let full = c.remote.as_ref().is_some_and(|p| !p.page.dialog());
+        if !full || c.role == Role::Shell {
+            self.app.render(c);
+        }
+        let compact = c.role == Role::Shell;
+        let mut dialog = remote_modal;
+        let h = c.w.get_view_h() - if compact { 53. } else { 0. };
+        if let Some(p) = &mut c.remote {
+            if p.page.dialog() {
+                c.w.set_dialog_data(p.render(&mut c.art, h, false, true));
+            } else {
+                c.w.set_page(true);
+                c.w.set_data(p.render(&mut c.art, h, compact, !compact || !c.w.get_on_rail()));
+            }
+        }
+        if let Some(p) = &mut c.local {
+            dialog = true;
+            c.w.set_dialog_data(p.render(&mut c.art, h, false, true));
+        }
+        c.w.set_modal(dialog);
+        if c.edit.is_some() {
+            hints(
+                &c.w,
+                &[
+                    (Nav::B, "取消"),
+                    (Nav::A, "按键"),
+                    (Nav::X, "退格"),
+                    (Nav::Y, "切换大小写"),
+                    (Nav::Rb, "完成"),
+                ],
+            );
+        } else if let Some(p) = c.panel() {
+            let primary = if p.field().is_some_and(|f| f.disabled) {
+                ""
+            } else {
+                "选择"
+            };
+            let next = p
+                .page
+                .fields
+                .iter()
+                .find(|f| f.key == p.page.primary && !f.disabled);
+            let secondary = next.map_or(p.page.secondary.as_str(), |f| &f.label);
+            if !compact || dialog {
+                hints(
+                    &c.w,
+                    &[(Nav::B, "返回"), (Nav::A, primary), (Nav::X, secondary)],
+                );
+            }
+        }
+    }
+}

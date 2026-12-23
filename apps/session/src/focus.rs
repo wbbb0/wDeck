@@ -1,0 +1,282 @@
+//! Transitions are acknowledged by the input thread, then the compositor,
+//! then the output backend. Stale acks cannot complete a newer transition.
+use std::{collections::VecDeque, time::Instant};
+use wdeck_platform::{Command, LayerMode};
+use wdeck_protocol::Role;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub task: String,
+    pub role: Option<Role>,
+    pub window: u32,
+    pub app_id: u32,
+}
+impl Target {
+    pub fn ui(role: Role, window: u32, task: String) -> Self {
+        Self {
+            task,
+            role: Some(role),
+            window,
+            app_id: role.app_id(),
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Layer {
+    pub role: Role,
+    pub window: u32,
+    pub passive: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scene {
+    pub base: Target,
+    pub layer: Option<Layer>,
+}
+impl Scene {
+    pub fn owner(&self) -> Target {
+        match &self.layer {
+            Some(l) if !l.passive => Target::ui(l.role, l.window, l.role.task().into()),
+            _ => self.base.clone(),
+        }
+    }
+    pub fn command(&self, generation: u64) -> Command {
+        if let Some(layer) = &self.layer {
+            Command::Layer {
+                generation,
+                window: layer.window,
+                base: self.base.window,
+                app_id: self.base.app_id,
+                mode: if layer.passive {
+                    LayerMode::Passthrough
+                } else {
+                    LayerMode::Active
+                },
+            }
+        } else {
+            Command::Focus {
+                generation,
+                window: self.base.window,
+                app_id: self.base.app_id,
+            }
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Phase {
+    #[default]
+    Idle,
+    Release,
+    Restore,
+    Compositor,
+    Output,
+}
+#[derive(Default)]
+pub struct Focus {
+    pub epoch: u64,
+    pub current: Option<Scene>,
+    pub target: Option<Scene>,
+    pub phase: Phase,
+    pub compositor: u64,
+    passive_request: Option<(u64, Option<Layer>)>,
+    pub overlay: Option<Layer>,
+    pub history: VecDeque<String>,
+    pub since: Option<Instant>,
+    pub confirmed: bool,
+}
+impl Focus {
+    pub fn active(&self) -> Option<Target> {
+        if self.confirmed {
+            self.current.as_ref().map(Scene::owner)
+        } else {
+            None
+        }
+    }
+    pub fn base(&self) -> Option<&Target> {
+        self.current.as_ref().map(|s| &s.base)
+    }
+    pub fn valid(&self, epoch: u64, role: Role) -> bool {
+        self.epoch == epoch && self.active().is_some_and(|t| t.role == Some(role))
+    }
+    pub fn request(&mut self, target: Scene) -> u64 {
+        self.passive_request = None;
+        self.epoch += 1;
+        self.confirmed = false;
+        self.target = Some(target);
+        self.since = Some(Instant::now());
+        self.phase = Phase::Release;
+        self.epoch
+    }
+    pub fn commands(&mut self) -> Vec<Command> {
+        let Some(target) = &self.target else {
+            return vec![];
+        };
+        let mut out = vec![];
+        self.compositor += 2;
+        if let Some(old) = &self.overlay {
+            if target
+                .layer
+                .as_ref()
+                .is_none_or(|new| old.window != new.window)
+            {
+                out.push(Command::Layer {
+                    generation: self.compositor - 1,
+                    window: old.window,
+                    base: target.base.window,
+                    app_id: target.base.app_id,
+                    mode: LayerMode::Hidden,
+                });
+            }
+        }
+        self.overlay = target.layer.clone();
+        out.push(target.command(self.compositor));
+        self.phase = Phase::Compositor;
+        out
+    }
+    /// A banner must never release a held button or cancel a Home gesture.
+    pub fn banner(&mut self, window: u32, show: bool) -> Option<Command> {
+        let scene = self.current.as_ref()?;
+        if !self.confirmed
+            || self.phase != Phase::Idle
+            || scene.layer.as_ref().is_some_and(|l| !l.passive)
+        {
+            return None;
+        }
+        self.compositor += 1;
+        let layer = show.then_some(Layer {
+            role: Role::Shell,
+            window,
+            passive: true,
+        });
+        self.passive_request = Some((self.compositor, layer.clone()));
+        self.overlay = layer;
+        Some(Command::Layer {
+            generation: self.compositor,
+            window,
+            base: scene.base.window,
+            app_id: scene.base.app_id,
+            mode: if show {
+                LayerMode::Passthrough
+            } else {
+                LayerMode::Hidden
+            },
+        })
+    }
+    pub fn ack_banner(&mut self, generation: u64, window: u32) -> Option<bool> {
+        let s = self.current.as_mut()?;
+        if !self.confirmed
+            || !self
+                .passive_request
+                .as_ref()
+                .is_some_and(|a| a.0 == generation)
+            || s.base.window != window
+        {
+            return None;
+        }
+        s.layer = self.passive_request.take()?.1;
+        Some(s.layer.is_some())
+    }
+    pub fn ack_window(&mut self, generation: u64, window: u32) -> Option<Target> {
+        if generation != self.compositor || self.phase != Phase::Compositor {
+            return None;
+        }
+        let owner = self.target.as_ref()?.owner();
+        if window != owner.window {
+            return None;
+        }
+        self.phase = Phase::Output;
+        Some(owner)
+    }
+    pub fn commit(&mut self, generation: u64) -> Option<Scene> {
+        if generation != self.epoch || self.phase != Phase::Output {
+            return None;
+        }
+        let scene = self.target.take()?;
+        if scene.base.task != "home" && scene.layer.is_none() {
+            self.history.retain(|k| *k != scene.base.task);
+            self.history.push_front(scene.base.task.clone());
+            self.history.truncate(64);
+        }
+        self.current = Some(scene.clone());
+        self.confirmed = true;
+        self.phase = Phase::Idle;
+        self.since = None;
+        Some(scene)
+    }
+    pub fn last(&self, exists: impl Fn(&str) -> bool) -> String {
+        let now = self.base().map(|t| t.task.as_str()).unwrap_or("home");
+        self.history
+            .iter()
+            .find(|k| k.as_str() != now && exists(k))
+            .cloned()
+            .unwrap_or_else(|| "home".into())
+    }
+    pub fn forget(&mut self, task: &str) {
+        self.history.retain(|s| s != task);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn scene(name: &str, w: u32) -> Scene {
+        Scene {
+            base: Target::ui(Role::Home, w, name.into()),
+            layer: None,
+        }
+    }
+    fn focus(f: &mut Focus, s: Scene) {
+        let w = s.owner().window;
+        let id = f.request(s);
+        f.commands();
+        assert!(f.ack_window(f.compositor, w).is_some());
+        assert!(f.commit(id).is_some());
+    }
+    #[test]
+    fn toast_does_not_own_input_or_advance_epoch() {
+        let mut f = Focus::default();
+        focus(&mut f, scene("home", 42));
+        let epoch = f.epoch;
+        assert!(matches!(
+            f.banner(50, true),
+            Some(Command::Layer {
+                mode: LayerMode::Passthrough,
+                ..
+            })
+        ));
+        let show = f.compositor;
+        assert_eq!(f.ack_banner(show, 42), Some(true));
+        assert!(f.valid(epoch, Role::Home));
+        f.banner(50, false);
+        assert_eq!(f.ack_banner(show, 42), None);
+        assert_eq!(f.ack_banner(f.compositor, 42), Some(false));
+        assert!(f.valid(epoch, Role::Home));
+        f.banner(50, true);
+        let stale = f.compositor;
+        f.request(scene("files", 43));
+        assert!(f.ack_banner(stale, 42).is_none());
+        assert_eq!(f.commands().len(), 2);
+    }
+    #[test]
+    fn stale_generation_and_history() {
+        let mut f = Focus::default();
+        focus(&mut f, scene("a", 20));
+        let a = f.epoch;
+        focus(&mut f, scene("b", 21));
+        assert_eq!(f.last(|_| true), "a");
+        focus(&mut f, scene("home", 1));
+        assert_eq!(f.last(|_| true), "b");
+        let mut s = scene("home", 1);
+        s.layer = Some(Layer {
+            role: Role::Shell,
+            window: 91,
+            passive: false,
+        });
+        focus(&mut f, s);
+        assert!(!f.valid(a, Role::Home));
+        assert!(f.valid(f.epoch, Role::Shell));
+        assert_eq!(f.last(|_| true), "b");
+        f.request(scene("a", 20));
+        assert_eq!(f.commands().len(), 2);
+        assert!(f.ack_window(a * 2, 20).is_none());
+        assert!(f.commit(a).is_none());
+    }
+}

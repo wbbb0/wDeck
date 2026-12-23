@@ -1,0 +1,92 @@
+import {Palette,Glyph,Label,Line,SheetData,Hint} from "theme.slint";
+import {Footer} from "chrome.slint";
+import {Sheet} from "sheet.slint";
+
+export component Sidebar inherits Rectangle {
+    in property <int> tab;
+    in property <bool> on-rail;
+    in property <bool> opened;
+    in property <SheetData> data;
+    in property <[Hint]> hints;
+    in property <bool> modal;
+    callback select(int);
+    callback click(string);
+    callback menu(string);
+    callback hit(string);
+    callback amount(string,float);
+    callback wheel(float);
+    callback outside();
+    callback dismiss();
+    clip:true;
+    TouchArea {clicked=>{root.dismiss();}}
+    panel:=Rectangle {
+        width:402*Palette.u;
+        x:root.width - (root.opened ? self.width : 0px);
+        animate x {duration:Palette.smooth;easing:cubic-bezier(0.17,0.84,0.26,1);}
+        background:Palette.paper;
+        Rectangle {x:0px;width:65*Palette.u;background:Palette.bg;
+            Rectangle {x:parent.width - 1px;width:1px;background:Palette.line;}
+            for title[i] in ["快速","游戏","通知","电源"] : Rectangle {
+                x:7*Palette.u; y:i==3 ? parent.height - self.height - 10*Palette.u : (12 + i*76)*Palette.u;
+                width:parent.width - 2*self.x; height:66*Palette.u;border-radius:10*Palette.u;
+                property <bool> here:i==root.tab;
+                background:here && root.on-rail ? Palette.accent : here || area.has-hover ? Palette.pick : transparent;
+                border-color:here ? Palette.accent : transparent;border-width:1px;
+                Glyph {ink:lab.color; x:(parent.width - self.width)/2;y:10*Palette.u; width:20*Palette.u;
+                    kind:i==0?"settings":i==1?"gamepad":i==2?"bell":"power";}
+                lab:=Label {text:title;y:31*Palette.u;height:27*Palette.u;font-size:12*Palette.u;font-weight:650;
+                    horizontal-alignment:center;color:parent.here ? root.on-rail ? Palette.on-accent : Palette.accent : Palette.ink;}
+                area:=TouchArea {clicked=>{root.select(i);}}
+            }
+        }
+        if !root.modal : Sheet {x:65*Palette.u;y:0px;width:parent.width - self.x; height:parent.height - 53*Palette.u;
+            compact:true; data:root.data; click(id)=>{root.click(id);} menu(id)=>{root.menu(id);}
+            amount(id,n)=>{root.amount(id,n);} outside=>{root.outside();} wheel(n)=>{root.wheel(n);}}
+        if root.modal : Rectangle {x:65*Palette.u;width:parent.width - self.x;}
+        Footer {x:65*Palette.u; width:parent.width - self.x; height:53*Palette.u; y:parent.height - self.height;
+            actions:root.hints;compact:true;hit(action)=>{root.hit(action);}}
+    }
+}
+export component Switcher inherits Rectangle {
+    in property <SheetData> data;
+    in property <bool> opened;
+    callback click(string);
+    callback menu(string);
+    callback outside();
+    callback wheel(float);
+    background:Palette.bg;
+    property <float> progress:opened ? 1 : 0;
+    animate progress { duration:Palette.smooth;easing:cubic-bezier(0.2,0.78,0.23,1); }
+    TouchArea { clicked=>{root.outside();} scroll-event(e)=>{root.wheel(e.delta-y/Palette.u);return accept;} }
+    Label {x:39*Palette.u;y:24*Palette.u;height:56*Palette.u; font-size:24*Palette.u; font-weight:750;text:"正在运行"; }
+    Label {x:parent.width - 238*Palette.u; width:200*Palette.u;y:24*Palette.u;height:56*Palette.u;
+        horizontal-alignment:right;font-size:14*Palette.u;color:Palette.subtle;text:root.data.total + " 项";}
+    property <length> pitch:(self.width - 54*Palette.u)/3;
+    property <length> line:(self.height - 108*Palette.u)/2;
+    for task[i] in data.lines : Rectangle {
+        x:38*Palette.u + mod(i,3)*root.pitch;
+        y:86*Palette.u + floor(i/3)*root.line + (1 - root.progress)*38*Palette.u;
+        width:root.pitch - 22*Palette.u; height:root.line - 20*Palette.u;
+        property <bool> selected:i + root.data.offset==root.data.focus;
+        border-radius:17*Palette.u;clip:true;
+        background:Palette.paper;
+        Rectangle {y:0px;height:parent.height - 53*Palette.u; background:Palette.raised;
+            if task.pix.width>0 : Image {width:parent.width;height:parent.height;source:task.pix;image-fit:cover;}
+            if task.pix.width==0 && task.id!="home" : Glyph {kind:task.icon=="" ? "gamepad" : task.icon;
+                x:(parent.width - self.width)/2; y:(parent.height - self.height)/2;width:43*Palette.u;}
+            if task.id=="home" : Path {width:45*Palette.u;height:44*Palette.u;x:(parent.width - self.width)/2;
+                y:(parent.height - self.height)/2;stroke:Palette.accent;stroke-width:3*Palette.u;fill:transparent;
+                commands:"M 2 17 L 20 1 L 38 17 V 38 H 26 V 24 H 14 V 38 H 2 Z";}
+        }
+        Label {x:15*Palette.u;y:parent.height - 49*Palette.u;height:24*Palette.u;width:parent.width - 30*Palette.u;
+            font-size:15*Palette.u; font-weight:700; text:task.title;}
+        Label {x:15*Palette.u;y:parent.height - 27*Palette.u;height:21*Palette.u;width:parent.width - 30*Palette.u;
+            font-size:12*Palette.u;color:task.on ? Palette.accent : Palette.subtle;text:task.note;}
+        Rectangle {border-width:parent.selected ? 2.5*Palette.u : 1px;
+            border-color:parent.selected ? Palette.accent : Palette.line;border-radius:parent.border-radius;}
+        TouchArea { clicked=>{root.click(task.id);}
+            pointer-event(e)=>{if e.kind==PointerEventKind.down && e.button==PointerEventButton.right {root.menu(task.id);}}
+            scroll-event(e)=>{root.wheel(e.delta-y/Palette.u);return accept;}
+        }
+    }
+}

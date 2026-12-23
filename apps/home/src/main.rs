@@ -1,0 +1,542 @@
+mod library;
+use library::{Library, FILTERS, SORTS};
+use wdeck_protocol::*;
+use wdeck_ui::slint::{Image, SharedString};
+use wdeck_ui::{hints, model, strings, Action, Context, Cover, Panel, Size};
+
+fn main() -> anyhow::Result<()> {
+    wdeck_ui::run(Role::Home, Home::default())
+}
+
+struct Home {
+    lib: Library,
+    favorites: Library,
+    apps: Vec<Application>,
+    tab: usize,
+    system: Panel,
+    app_panel: Panel,
+    all: bool,
+    pending: String,
+    layout: String,
+    hero_path: String,
+    previous_tab: usize,
+}
+impl Default for Home {
+    fn default() -> Self {
+        let system = Panel::new(
+            Page::new("system", "系统").style(Style::Tiles).fields([
+                Field::new("layouts", "按键布局管理")
+                    .note("默认布局、游戏绑定与按键测试")
+                    .glyph("gamepad"),
+                Field::new("updates", "更新")
+                    .note("Armada、驱动与运行器")
+                    .glyph("update"),
+                Field::new("files", "文件管理")
+                    .note("本地文件、移动设备与网络存储")
+                    .glyph("folder"),
+                Field::new("system", "系统设置")
+                    .note("网络、显示、声音与电源")
+                    .glyph("settings"),
+            ]),
+        );
+        let mut favorites = Library::default();
+        favorites.favorite = true;
+        Self {
+            lib: Library::default(),
+            favorites,
+            apps: vec![],
+            tab: 1,
+            system,
+            app_panel: Panel::default(),
+            all: false,
+            pending: String::new(),
+            layout: String::new(),
+            hero_path: String::new(),
+            previous_tab: 1,
+        }
+    }
+}
+impl Home {
+    fn current(&mut self) -> &mut Library {
+        if self.tab == 2 {
+            &mut self.favorites
+        } else {
+            &mut self.lib
+        }
+    }
+    fn go(&mut self, tab: usize) {
+        self.tab = tab.min(3);
+        self.current().cancel();
+        self.layout.clear();
+        if self.tab == 0 {
+            self.applications();
+        }
+    }
+    fn applications(&mut self) {
+        let mut items = vec![
+            Field::new(":files", "文件管理")
+                .note("打开本地与网络存储")
+                .glyph("folder"),
+            Field::new(":steam", "Steam")
+                .note("管理游戏、下载和账号")
+                .glyph("steam"),
+        ];
+        for app in self.apps.iter().filter(|a| self.all || a.pinned) {
+            items.push(
+                Field::new(&app.id, &app.title)
+                    .note(&app.summary)
+                    .image(&app.icon),
+            );
+        }
+        self.app_panel.replace(
+            Page::new(
+                "apps",
+                if self.all {
+                    "所有应用"
+                } else {
+                    "常用应用"
+                },
+            )
+            .style(Style::Tiles)
+            .fields(items),
+        );
+    }
+    fn library_menu(&mut self, c: &mut Context) {
+        let l = self.current();
+        l.cancel();
+        self.layout = "library".into();
+        c.show(Page::new("library", "游戏库").style(Style::Dialog).fields([
+            Field::new("add", "添加游戏").glyph("add").action(),
+            Field::new("sort", "排序"),
+            Field::new("filter", "筛选"),
+            Field::new("search", "搜索游戏").action(),
+            Field::new("all", "显示全部游戏").action(),
+            Field::new("hidden", "已隐藏的游戏"),
+            Field::new("storage", "存储与游戏库").glyph("folder"),
+        ]));
+    }
+    fn options(&mut self, c: &mut Context) {
+        let l = self.current();
+        l.cancel();
+        let Some(g) = l.select().cloned() else {
+            return;
+        };
+        self.pending = g.id;
+        self.layout = "game".into();
+        c.show(
+            Page::new("game", g.name).style(Style::Dialog).fields([
+                Field::new(
+                    "favorite",
+                    if g.favorite {
+                        "取消收藏"
+                    } else {
+                        "加入收藏"
+                    },
+                )
+                .action(),
+                Field::new("details", "查看详情"),
+                Field::new("metadata", "编辑元数据"),
+                Field::new("profile", "选择输入布局").glyph("gamepad"),
+                Field::new("settings", "游戏设置").glyph("settings"),
+                Field::new(
+                    "remove",
+                    if g.runner == Runner::Steam {
+                        "隐藏游戏"
+                    } else {
+                        "移出游戏库"
+                    },
+                )
+                .action()
+                .off(g.running),
+            ]),
+        );
+    }
+    fn choose(&mut self, c: &mut Context, sort: bool) {
+        self.layout = if sort { "sort" } else { "filter" }.into();
+        let lib = self.current();
+        let (names, index) = if sort {
+            (SORTS, lib.sort)
+        } else {
+            (FILTERS, lib.filter)
+        };
+        let mut p = Page::new("order", if sort { "排序方式" } else { "筛选游戏" })
+            .style(Style::Dialog)
+            .fields(names.into_iter().enumerate().map(|(i, name)| {
+                Field::new(i.to_string(), name)
+                    .value(if i == index { "✓" } else { "" })
+                    .action()
+            }));
+        p.cursor = index.to_string();
+        c.show(p);
+    }
+    fn changed(&mut self, c: &mut Context, key: &str, value: String) {
+        if key == "query" {
+            let l = self.current();
+            l.query = value;
+            l.top = false;
+            l.index = 0;
+            l.reconcile(None);
+            return;
+        }
+        match self.layout.as_str() {
+            "sort" | "filter" => {
+                let sort = self.layout == "sort";
+                let l = self.current();
+                let index = key.parse::<usize>().unwrap_or(0).min(3);
+                if sort {
+                    l.sort = index;
+                } else {
+                    l.filter = index;
+                }
+                l.reconcile(None);
+                l.top = false;
+                l.reveal();
+            }
+            "library" => match key {
+                "add" => c.send(Command::Open(Route::Add)),
+                "search" => self.search(c),
+                "sort" => self.choose(c, true),
+                "filter" => self.choose(c, false),
+                "hidden" => c.send(Command::Open(Route::Hidden)),
+                "all" => {
+                    self.go(1);
+                    let l = self.current();
+                    l.filter = 0;
+                    l.query.clear();
+                    l.top = false;
+                    l.index = 0;
+                    l.scroll = 0.;
+                    l.reconcile(None);
+                }
+                "storage" => c.send(Command::Open(Route::Storage)),
+                _ => {}
+            },
+            "game" => {
+                let action = match key {
+                    "settings" => GameAction::Settings,
+                    "details" => GameAction::Details,
+                    "metadata" => GameAction::Metadata,
+                    "profile" => GameAction::Profile,
+                    "remove" => GameAction::Remove,
+                    "favorite" => GameAction::Favorite,
+                    _ => return,
+                };
+                c.send(Command::Game {
+                    id: self.pending.clone(),
+                    action,
+                });
+            }
+            "app" if key == "pin" => c.send(Command::Application {
+                id: self.pending.clone(),
+                pin: true,
+            }),
+            _ => {}
+        }
+    }
+    fn search(&mut self, c: &mut Context) {
+        let l = self.current();
+        l.cancel();
+        c.edit("query", "搜索游戏或制作组", &l.query, 120, false);
+    }
+    fn launch(&mut self, c: &mut Context) {
+        let l = self.current();
+        l.cancel();
+        if let Some(g) = l.select() {
+            c.send(Command::Game {
+                id: g.id.clone(),
+                action: GameAction::Play,
+            });
+        } else if self.tab == 2 {
+            self.go(1)
+        } else {
+            c.send(Command::Open(Route::Add));
+        }
+    }
+    fn tile(&mut self, c: &mut Context, key: Option<&str>, context: bool) {
+        let p = if self.tab == 0 {
+            &mut self.app_panel
+        } else {
+            &mut self.system
+        };
+        if let Some(key) = key {
+            if !p.locate(key) {
+                return;
+            }
+        }
+        let Some(row) = p.field() else {
+            return;
+        };
+        let key = row.key.as_str();
+        if self.tab == 0 {
+            if context {
+                let Some(app) = self.apps.iter().find(|a| a.id == key) else {
+                    return;
+                };
+                self.layout = "app".into();
+                self.pending = key.into();
+                c.show(
+                    Page::new("app", &app.title)
+                        .style(Style::Dialog)
+                        .fields([Field::new(
+                            "pin",
+                            if app.pinned {
+                                "取消固定"
+                            } else {
+                                "固定到常用应用"
+                            },
+                        )
+                        .action()]),
+                );
+            } else if key == ":files" {
+                c.send(Command::Open(Route::Files(None)));
+            } else if key == ":steam" {
+                c.send(Command::Open(Route::Steam));
+            } else {
+                c.send(Command::Application {
+                    id: key.into(),
+                    pin: false,
+                });
+            }
+        } else {
+            c.send(Command::Open(match key {
+                "layouts" => Route::Layouts,
+                "updates" => Route::Updates,
+                "system" => Route::System,
+                "files" => Route::Files(None),
+                _ => return,
+            }));
+        }
+    }
+    fn nav(&mut self, c: &mut Context, n: Nav) {
+        match n {
+            Nav::Lb => self.go(self.tab.saturating_sub(1)),
+            Nav::Rb => self.go(self.tab + 1),
+            Nav::B => {
+                if self.tab != 1 {
+                    self.go(1)
+                } else if !self.lib.query.is_empty() || self.lib.filter != 0 {
+                    self.lib.filter = 0;
+                    self.lib.query.clear();
+                    self.lib.reconcile(None);
+                } else if !self.lib.top && !self.lib.recent.is_empty() {
+                    self.lib.nav(Nav::Lt);
+                } else {
+                    c.send(Command::Open(Route::Power));
+                }
+            }
+            _ if self.tab == 0 || self.tab == 3 => match n {
+                Nav::A => self.tile(c, None, false),
+                Nav::Y if self.tab == 0 => self.tile(c, None, true),
+                Nav::X if self.tab == 0 => {
+                    self.all = !self.all;
+                    self.applications();
+                }
+                Nav::X if self.tab == 3 => c.send(Command::Open(Route::Power)),
+                _ => {
+                    if self.tab == 0 {
+                        self.app_panel.step(n);
+                    } else {
+                        self.system.step(n);
+                    }
+                }
+            },
+            Nav::A => self.launch(c),
+            Nav::X => self.library_menu(c),
+            Nav::Y => self.options(c),
+            Nav::Search => self.search(c),
+            _ => self.current().nav(n),
+        }
+    }
+    fn draw_library(&mut self, c: &mut Context) {
+        let n = self.tab;
+        let (width, height) = c.dimensions();
+        let l = if n == 2 {
+            &mut self.favorites
+        } else {
+            &mut self.lib
+        };
+        l.resize(width, height);
+        let w = c.w.clone_strong();
+        w.set_count(l.grid.len() as i32);
+        w.set_columns(l.columns as i32);
+        w.set_last(l.history as i32);
+        w.set_current(l.index as i32);
+        w.set_top(l.top);
+        w.set_have_recent(!l.recent.is_empty());
+        w.set_dragging(l.dragged);
+        w.set_displacement(l.snap);
+        w.set_scroll(l.scroll);
+        w.set_shift(l.shift);
+        w.set_sort(SORTS[l.sort].into());
+        w.set_filter(
+            if l.query.is_empty() {
+                FILTERS[l.filter]
+            } else {
+                "搜索结果"
+            }
+            .into(),
+        );
+        if let Some(i) = l.recent.get(l.history) {
+            let g = &l.games[*i];
+            w.set_name(g.name.as_str().into());
+            w.set_play(g.action().into());
+            w.set_info(if g.developer.is_empty() {
+                SharedString::from(g.origin())
+            } else {
+                format!("{}   ·   {}", g.developer, g.origin()).into()
+            });
+            w.set_game_icon(c.image(&g.art.icon, Size::Icon));
+            let path = if g.art.hero.is_empty() {
+                &g.art.cover
+            } else {
+                &g.art.hero
+            };
+            let img = c.image(path, Size::Wide);
+            if self.hero_path != *path
+                || (w.get_hero().size().width == 0 && w.get_previous().size().width == 0)
+            {
+                if img.size().width > 0 || path.is_empty() {
+                    self.hero_path = path.clone();
+                    let next = !w.get_blend();
+                    if next {
+                        w.set_hero(img);
+                    } else {
+                        w.set_previous(img);
+                    }
+                    w.set_blend(next);
+                } else if self.hero_path != *path {
+                    w.set_hero(Image::default());
+                    w.set_previous(Image::default());
+                }
+            }
+        }
+        let mut tile = |index, idx: usize| {
+            let game = &l.games[idx];
+            Cover {
+                index,
+                title: game.name.as_str().into(),
+                detail: game.origin().into(),
+                pix: c.image(&game.art.cover, Size::Cover),
+                favorite: game.favorite,
+                running: game.running,
+            }
+        };
+        let shift = l.shift.floor() as usize;
+        let a = shift.saturating_sub(4);
+        let b = (shift + l.columns + 5).min(l.recent.len());
+        w.set_recent(model((a..b).map(|i| tile(i as i32, l.recent[i])).collect()));
+        w.set_grid(model(
+            l.window().map(|i| tile(i as i32, l.grid[i])).collect(),
+        ));
+        let mut labels = vec![(Nav::Lb, if n == 2 { "游戏库" } else { "应用" })];
+        if !l.recent.is_empty() {
+            labels.push(if l.top {
+                (Nav::Down, "全部游戏")
+            } else {
+                (Nav::Lt, "回到最近")
+            });
+        }
+        labels.push((
+            Nav::A,
+            l.select()
+                .map_or(if n == 2 { "游戏库" } else { "添加游戏" }, |g| {
+                    if g.running {
+                        "切回"
+                    } else {
+                        "启动"
+                    }
+                }),
+        ));
+        labels.push((Nav::X, "游戏库菜单"));
+        if !l.grid.is_empty() {
+            labels.push((Nav::Y, "游戏菜单"));
+        }
+        labels.push((Nav::Rb, if n == 2 { "系统" } else { "收藏" }));
+        hints(&w, &labels);
+    }
+}
+use wdeck_ui::slint::ComponentHandle;
+impl wdeck_ui::Application for Home {
+    fn handle(&mut self, c: &mut Context, ev: Action) {
+        match ev {
+            Action::Receive(Event::Library { games, apps }) => {
+                self.lib.reconcile(Some(games.clone()));
+                self.favorites.reconcile(Some(games));
+                self.apps = apps;
+                self.applications();
+            }
+            Action::Receive(Event::Tabs { tab }) => self.go(tab as usize),
+            Action::Receive(Event::Activation { active: false, .. }) => {
+                self.current().cancel();
+            }
+            Action::Nav(n) => self.nav(c, n),
+            Action::Change(key, value) => self.changed(c, &key, value),
+            Action::Tab(i) => self.go(i),
+            Action::Click(id) => self.tile(c, Some(&id), false),
+            Action::Context(id) => self.tile(c, Some(&id), true),
+            Action::Gesture(op, x, y) => {
+                if let Some(nav) = self.current().gesture(&op, x, y) {
+                    self.nav(c, nav);
+                }
+            }
+            Action::Wheel(x, y) => {
+                if matches!(self.tab, 1 | 2) {
+                    self.current().wheel(x, y);
+                } else {
+                    self.nav(c, if y < 0. { Nav::Down } else { Nav::Up });
+                }
+            }
+            Action::Custom(s) => match s.as_str() {
+                "Add" => c.send(Command::Open(Route::Add)),
+                "Filter" => self.choose(c, false),
+                "Sort" => self.choose(c, true),
+                "Library" => self.go(1),
+                "Exit" => c.send(Command::Open(Route::Power)),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    fn render(&mut self, c: &mut Context) {
+        let w = c.w.clone_strong();
+        w.set_tabs(strings(["应用", "游戏库", "收藏", "系统"]));
+        w.set_tab(self.tab as i32);
+        w.set_page(self.tab == 0 || self.tab == 3);
+        match self.tab {
+            0 => {
+                w.set_data(c.render_panel(&mut self.app_panel, true));
+                hints(
+                    &w,
+                    &[
+                        (Nav::B, "返回"),
+                        (Nav::A, "打开"),
+                        (
+                            Nav::X,
+                            if self.all {
+                                "常用应用"
+                            } else {
+                                "所有应用"
+                            },
+                        ),
+                        (Nav::Y, "管理"),
+                        (Nav::Rb, "游戏库"),
+                    ],
+                );
+            }
+            3 => {
+                w.set_data(c.render_panel(&mut self.system, true));
+                hints(
+                    &w,
+                    &[
+                        (Nav::Lb, "收藏"),
+                        (Nav::B, "返回"),
+                        (Nav::A, "进入"),
+                        (Nav::X, "电源"),
+                    ],
+                );
+            }
+            _ => self.draw_library(c),
+        }
+        self.previous_tab = self.tab;
+    }
+}

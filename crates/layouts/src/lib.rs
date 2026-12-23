@@ -1,0 +1,55 @@
+mod store;
+mod ui;
+
+use std::fmt;
+pub use store::{
+    apply_saved_calibrations, associate, copy, delete, install_schema, list, name,
+    name_with_gamepad, preset, preset_with_gamepad, rename, LayoutInfo, LayoutPatch, DESKTOP_ID,
+    GAMEPAD_ID,
+};
+pub use ui::{LayoutEffect, Layouts};
+
+pub type Result<T> = std::result::Result<T, LayoutError>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LayoutError {
+    Database,
+    InvalidOwner,
+    InvalidName,
+    DuplicateName,
+    InvalidBinding,
+    GamepadUnavailable,
+    ReadOnly,
+    Changed,
+    Missing,
+    InUse,
+    TooMany,
+    Calibration,
+}
+
+impl fmt::Display for LayoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Database => "无法读取或保存布局",
+            Self::InvalidOwner => "安装标识无效",
+            Self::InvalidName => "请输入有效的布局名称",
+            Self::DuplicateName => "已有同名布局",
+            Self::InvalidBinding => "绑定或参数超出了当前布局的可用范围",
+            Self::GamepadUnavailable => "当前会话未启用独立虚拟手柄输出",
+            Self::ReadOnly => "内置布局可以复制后编辑",
+            Self::Changed => "页面或布局已变化，请重新打开",
+            Self::Missing => "布局或设备已经移除",
+            Self::InUse => "布局已被默认设置、游戏或其他布局引用",
+            Self::TooMany => "布局数量或继承层数已达上限",
+            Self::Calibration => "还没有采集到完整的轴范围",
+        })
+    }
+}
+
+impl std::error::Error for LayoutError {}
+
+impl From<rusqlite::Error> for LayoutError {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Database
+    }
+}

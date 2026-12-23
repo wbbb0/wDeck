@@ -1,0 +1,479 @@
+use crate::{
+    engine::{Effect, Engine},
+    *,
+};
+use std::time::{Duration, Instant};
+
+const GAME: Target = Target::Game { window: 11 };
+const UI: Target = Target::Ui { window: 22 };
+
+fn at(start: Instant, millis: u64) -> Instant {
+    start + Duration::from_millis(millis)
+}
+
+fn focus(engine: &mut Engine, target: Target, preset: Preset) {
+    let generation = engine.generation + 1;
+    assert!(engine.begin_focus(generation));
+    engine.confirm_focus(generation, target, preset);
+}
+
+fn attach(engine: &mut Engine, id: u64, buttons: Vec<Button>, axes: [f32; 6], now: Instant) {
+    let info = DeviceInfo {
+        id,
+        name: "fixture".into(),
+        path: "synthetic".into(),
+        buttons: Button::ALL.to_vec(),
+        axes: Axis::ALL.to_vec(),
+    };
+    engine.physical(
+        PhysicalEvent::Connect {
+            info,
+            held: buttons,
+            axes,
+        },
+        now,
+    );
+}
+
+fn button(engine: &mut Engine, device: u64, button: Button, pressed: bool, now: Instant) {
+    engine.physical(
+        PhysicalEvent::Button {
+            device,
+            button,
+            pressed,
+        },
+        now,
+    );
+}
+
+fn axis(engine: &mut Engine, device: u64, axis: Axis, normalized: f32, now: Instant) {
+    engine.physical(
+        PhysicalEvent::Axis {
+            device,
+            axis,
+            raw: 0,
+            normalized,
+        },
+        now,
+    );
+}
+
+fn take(engine: &mut Engine) -> (Vec<InputEvent>, Vec<OutputEvent>) {
+    let (mut events, mut output) = (Vec::new(), Vec::new());
+    for effect in engine.effects.drain(..) {
+        match effect {
+            Effect::Event(event) => events.push(event),
+            Effect::Output(event) => output.push(event),
+        }
+    }
+    (events, output)
+}
+
+fn home(engine: &mut Engine) -> Vec<HomeAction> {
+    take(engine)
+        .0
+        .into_iter()
+        .filter_map(|event| {
+            if let InputEvent::Home { action, .. } = event {
+                Some(action)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn mouse(pressed: bool) -> OutputEvent {
+    OutputEvent::Button(OutputButton::Mouse(MouseButton::Left), pressed)
+}
+fn key(key: Key, pressed: bool) -> OutputEvent {
+    OutputEvent::Button(OutputButton::Key(key), pressed)
+}
+
+#[test]
+fn serde_default_inheritance_and_preset_validation() {
+    let desktop: Preset =
+        serde_json::from_str(r#"{"bindings":{"south":{"kind":"disabled"}}}"#).unwrap();
+    assert_eq!(desktop.binding(Button::South), Binding::Disabled);
+    assert_eq!(
+        desktop.binding(Button::East),
+        Binding::Key { key: Key::Escape }
+    );
+    let gamepad = Preset::gamepad();
+    let json = serde_json::to_string(&gamepad).unwrap();
+    assert_eq!(serde_json::from_str::<Preset>(&json).unwrap(), gamepad);
+    assert!(gamepad.validate().is_ok());
+    let mut invalid = desktop;
+    invalid
+        .bindings
+        .insert(Button::Home, Binding::Key { key: Key::Enter });
+    assert!(invalid.validate().is_err());
+    invalid.bindings.remove(&Button::Home);
+    invalid.bindings.insert(
+        Button::South,
+        Binding::Chord {
+            keys: vec![Key::Alt, Key::Alt],
+        },
+    );
+    assert!(invalid.validate().is_err());
+    invalid.bindings.insert(Button::South, Binding::Disabled);
+    invalid.left_stick.deadzone = f32::NAN;
+    assert!(invalid.validate().is_err());
+}
+
+#[test]
+fn reserves_safety_keys_and_only_consumes_one_home_terminal_action() {
+    let base = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.0; 6], base);
+    attach(&mut engine, 2, vec![], [0.0; 6], base);
+    focus(&mut engine, GAME, Preset::default());
+    let notice = Notice {
+        id: "job".into(),
+        generation: 9,
+        visible_until: at(base, 15),
+    };
+    engine.configure(InputCommand::SetNotice(Some(notice.clone())), base);
+    button(&mut engine, 1, Button::Home, true, base);
+    button(&mut engine, 1, Button::Home, false, at(base, 25));
+    button(&mut engine, 2, Button::Home, true, at(base, 45));
+    button(&mut engine, 2, Button::Home, false, at(base, 60));
+    engine.tick(at(base, 255));
+    assert_eq!(
+        home(&mut engine),
+        [HomeAction::OpenNotice {
+            id: "job".into(),
+            generation: 9
+        }]
+    );
+
+    button(&mut engine, 1, Button::Home, true, at(base, 300));
+    button(&mut engine, 1, Button::Home, false, at(base, 320));
+    button(&mut engine, 1, Button::Home, true, at(base, 500));
+    button(&mut engine, 1, Button::Home, false, at(base, 540));
+    engine.tick(at(base, 550));
+    assert_eq!(home(&mut engine), [HomeAction::PreviousTask]);
+
+    button(&mut engine, 1, Button::Home, true, at(base, 600));
+    engine.tick(at(base, 1120));
+    button(&mut engine, 1, Button::Home, false, at(base, 1130));
+    assert_eq!(home(&mut engine), [HomeAction::ShowHome]);
+    button(&mut engine, 1, Button::QuickAccess, true, at(base, 1200));
+    button(&mut engine, 1, Button::QuickAccess, false, at(base, 1210));
+    assert_eq!(
+        take(&mut engine),
+        (vec![InputEvent::QuickAccess { generation: 1 }], vec![])
+    );
+}
+
+#[test]
+fn notification_replacement_and_device_loss_cancel_pending_tap() {
+    let base = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.0; 6], base);
+    focus(&mut engine, GAME, Preset::default());
+    let mut notice = Notice {
+        id: "job".into(),
+        generation: 1,
+        visible_until: at(base, 1000),
+    };
+    engine.configure(InputCommand::SetNotice(Some(notice.clone())), base);
+    button(&mut engine, 1, Button::Home, true, base);
+    notice.generation = 2;
+    engine.configure(InputCommand::SetNotice(Some(notice)), base);
+    button(&mut engine, 1, Button::Home, false, at(base, 25));
+    engine.tick(at(base, 255));
+    assert!(home(&mut engine).is_empty());
+    button(&mut engine, 1, Button::Home, true, at(base, 260));
+    button(&mut engine, 1, Button::Home, false, at(base, 270));
+    engine.physical(PhysicalEvent::Disconnect { device: 1 }, at(base, 500));
+    engine.tick(at(base, 500));
+    assert!(home(&mut engine).is_empty());
+}
+
+#[test]
+fn source_reference_counts_and_128_focus_handoffs_release_once() {
+    let base = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.0; 6], base);
+    attach(&mut engine, 2, vec![], [0.0; 6], base);
+    focus(&mut engine, GAME, Preset::default());
+    take(&mut engine);
+    for index in 0..128 {
+        let generation = engine.generation + 1;
+        button(&mut engine, 1, Button::LeftShoulder, true, base);
+        button(&mut engine, 1, Button::RightShoulder, true, base);
+        button(&mut engine, 2, Button::LeftShoulder, true, base);
+        assert_eq!(take(&mut engine).1, [mouse(true)], "switch {index}");
+        assert!(engine.begin_focus(generation));
+        button(&mut engine, 1, Button::South, true, base);
+        engine.confirm_focus(generation - 1, GAME, Preset::default());
+        assert_eq!(engine.target, Target::Disabled);
+        engine.confirm_focus(
+            generation,
+            Target::Game {
+                window: 11 + index % 2,
+            },
+            Preset::default(),
+        );
+        button(&mut engine, 1, Button::LeftShoulder, true, base);
+        button(&mut engine, 1, Button::LeftShoulder, false, base);
+        button(&mut engine, 1, Button::RightShoulder, false, base);
+        button(&mut engine, 2, Button::LeftShoulder, false, base);
+        button(&mut engine, 1, Button::South, false, base);
+        assert_eq!(take(&mut engine).1, [mouse(false)], "switch {index}");
+        button(&mut engine, 1, Button::South, true, base);
+        button(&mut engine, 1, Button::South, false, base);
+        assert_eq!(
+            take(&mut engine).1,
+            [key(Key::Enter, true), key(Key::Enter, false)]
+        );
+    }
+}
+
+#[test]
+fn held_axis_rearms_at_calibrated_deadzone_and_active_trigger_uses_hysteresis() {
+    let base = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.0; 6], base);
+    focus(&mut engine, GAME, Preset::default());
+    axis(&mut engine, 1, Axis::LeftX, 0.8, base);
+    focus(&mut engine, GAME, Preset::default());
+    engine.tick(base);
+    axis(&mut engine, 1, Axis::LeftX, 0.6, at(base, 5));
+    engine.tick(at(base, 25));
+    assert!(take(&mut engine).1.is_empty());
+    axis(&mut engine, 1, Axis::LeftX, 0.1, at(base, 30));
+    axis(&mut engine, 1, Axis::LeftX, 0.16, at(base, 35));
+    engine.tick(at(base, 50));
+    assert!(take(&mut engine).1.is_empty());
+    axis(&mut engine, 1, Axis::LeftX, 0.7, at(base, 55));
+    engine.tick(at(base, 75));
+    assert!(matches!(take(&mut engine).1.as_slice(), [OutputEvent::Move(x, 0)] if *x > 0));
+
+    for value in [0.54, 0.56, 0.50, 0.36, 0.35, 0.4] {
+        axis(&mut engine, 1, Axis::LeftTrigger, value, at(base, 80));
+    }
+    assert_eq!(
+        take(&mut engine).1,
+        [
+            OutputEvent::Button(OutputButton::Mouse(MouseButton::Right), true),
+            OutputEvent::Button(OutputButton::Mouse(MouseButton::Right), false)
+        ]
+    );
+}
+
+#[test]
+fn one_virtual_gamepad_owner_and_disconnect_releases() {
+    let base = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.0; 6], base);
+    attach(&mut engine, 2, vec![], [0.0; 6], base);
+    focus(&mut engine, GAME, Preset::gamepad());
+    button(&mut engine, 1, Button::South, true, base);
+    button(&mut engine, 2, Button::East, true, base);
+    let south = OutputButton::Gamepad(Button::South);
+    let east = OutputButton::Gamepad(Button::East);
+    assert_eq!(take(&mut engine).1, [OutputEvent::Button(south, true)]);
+    engine.physical(PhysicalEvent::Disconnect { device: 1 }, base);
+    button(&mut engine, 1, Button::South, true, base);
+    button(&mut engine, 2, Button::East, false, base);
+    button(&mut engine, 2, Button::East, true, base);
+    assert_eq!(
+        take(&mut engine).1,
+        [
+            OutputEvent::Button(south, false),
+            OutputEvent::Button(east, true)
+        ]
+    );
+}
+
+#[test]
+fn reconnect_snapshot_requires_release_and_chord_releases_in_reverse_order() {
+    let base = Instant::now();
+    let mut engine = Engine::default();
+    let mut preset = Preset::default();
+    preset.bindings.insert(
+        Button::South,
+        Binding::Chord {
+            keys: vec![Key::Control, Key::A],
+        },
+    );
+    preset.bindings.insert(
+        Button::RightShoulder,
+        Binding::Scroll {
+            horizontal: 0,
+            vertical: 1,
+        },
+    );
+    focus(&mut engine, GAME, preset);
+    attach(&mut engine, 9, vec![Button::South], [0.0; 6], base);
+    button(&mut engine, 9, Button::South, true, base);
+    button(&mut engine, 9, Button::South, false, base);
+    assert!(take(&mut engine).1.is_empty());
+    button(&mut engine, 9, Button::South, true, base);
+    button(&mut engine, 9, Button::RightShoulder, true, base);
+    engine.physical(PhysicalEvent::Disconnect { device: 9 }, base);
+    assert_eq!(
+        take(&mut engine).1,
+        [
+            key(Key::Control, true),
+            key(Key::A, true),
+            OutputEvent::Scroll(0, 1),
+            key(Key::A, false),
+            key(Key::Control, false)
+        ]
+    );
+}
+
+#[test]
+fn ui_receives_fixed_navigational_actions_independent_of_game_preset() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.0; 6], now);
+    focus(&mut engine, UI, Preset::gamepad());
+    take(&mut engine);
+    let controls = [
+        (Button::South, Navigation::Confirm),
+        (Button::East, Navigation::Back),
+        (Button::North, Navigation::Menu),
+        (Button::West, Navigation::Options),
+        (Button::LeftShoulder, Navigation::PreviousTab),
+        (Button::RightShoulder, Navigation::NextTab),
+        (Button::LeftTrigger, Navigation::Top),
+    ];
+    for (button_code, action) in controls {
+        button(&mut engine, 1, button_code, true, now);
+        button(&mut engine, 1, button_code, false, now);
+        assert_eq!(
+            take(&mut engine),
+            (
+                vec![
+                    InputEvent::Navigate {
+                        generation: 1,
+                        action,
+                        pressed: true
+                    },
+                    InputEvent::Navigate {
+                        generation: 1,
+                        action,
+                        pressed: false
+                    }
+                ],
+                vec![]
+            )
+        );
+    }
+}
+
+#[test]
+fn bottom_wake_consumes_all_first_group_and_ui_accepts_next_group() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    focus(&mut engine, UI, Preset::default());
+    take(&mut engine);
+    let contacts = |sequence, count| InputCommand::BottomContacts {
+        generation: 1,
+        sequence,
+        count,
+    };
+    let shift = |generation, sequence, pressed| InputCommand::BottomAction {
+        generation,
+        sequence,
+        action: BottomAction::Key {
+            key: Key::Shift,
+            pressed,
+        },
+    };
+    engine.configure(InputCommand::SetBottomState(BottomState::Off), now);
+    engine.configure(contacts(1, 1), now);
+    assert_eq!(take(&mut engine).0, [InputEvent::BottomWake { request: 1 }]);
+    engine.configure(contacts(1, 2), now);
+    engine.configure(
+        InputCommand::BottomBrightness {
+            request: 1,
+            restored: true,
+        },
+        now,
+    );
+    engine.configure(shift(1, 1, true), now);
+    engine.configure(contacts(1, 1), now);
+    engine.configure(contacts(1, 0), now);
+    engine.configure(shift(1, 1, false), now);
+    assert!(take(&mut engine).1.is_empty());
+    engine.configure(contacts(2, 1), now);
+    engine.configure(shift(1, 2, true), now);
+    assert_eq!(take(&mut engine).1, [key(Key::Shift, true)]);
+    focus(&mut engine, GAME, Preset::default());
+    assert_eq!(take(&mut engine).1, [key(Key::Shift, false)]);
+    engine.configure(shift(1, 2, true), now);
+    engine.configure(shift(2, 2, true), now);
+    assert!(take(&mut engine).1.is_empty());
+}
+
+#[test]
+fn calibration_handles_extreme_ranges_and_trigger_polarity() {
+    let calibration = AxisCalibration {
+        minimum: i32::MIN,
+        maximum: i32::MAX,
+        center: 0,
+        invert: true,
+    };
+    assert_eq!(calibration.normalize(Axis::LeftX, i32::MIN), 1.0);
+    assert_eq!(calibration.normalize(Axis::LeftX, i32::MAX), -1.0);
+    assert_eq!(calibration.normalize(Axis::LeftTrigger, i32::MIN), 1.0);
+    assert_eq!(calibration.normalize(Axis::LeftTrigger, i32::MAX), 0.0);
+}
+
+#[test]
+fn worker_acknowledges_stop_after_releasing_output() {
+    let (worker, physical, output) = spawn_simulated().unwrap();
+    let timeout = Duration::from_secs(2);
+    let read = |wanted: &InputEvent| loop {
+        if &worker.events.recv_timeout(timeout).unwrap() == wanted {
+            break;
+        }
+    };
+    worker
+        .send(InputCommand::BeginFocus { generation: 1 })
+        .unwrap();
+    read(&InputEvent::Stopped { generation: 1 });
+    worker
+        .send(InputCommand::ConfirmFocus {
+            generation: 1,
+            target: GAME,
+            preset: Preset::default(),
+        })
+        .unwrap();
+    read(&InputEvent::FocusReady { generation: 1 });
+    let info = DeviceInfo {
+        id: 1,
+        name: "fixture".into(),
+        path: "fixture".into(),
+        buttons: vec![Button::South],
+        axes: vec![],
+    };
+    physical
+        .send(PhysicalEvent::Connect {
+            info: info.clone(),
+            held: vec![],
+            axes: [0.0; 6],
+        })
+        .unwrap();
+    read(&InputEvent::DeviceAdded(info));
+    physical
+        .send(PhysicalEvent::Button {
+            device: 1,
+            button: Button::South,
+            pressed: true,
+        })
+        .unwrap();
+    assert_eq!(output.recv_timeout(timeout).unwrap(), key(Key::Enter, true));
+    worker
+        .send(InputCommand::BeginFocus { generation: 2 })
+        .unwrap();
+    read(&InputEvent::Stopped { generation: 2 });
+    assert_eq!(output.try_recv().unwrap(), key(Key::Enter, false));
+    worker.send(InputCommand::Shutdown).unwrap();
+    worker.thread.join().unwrap();
+}

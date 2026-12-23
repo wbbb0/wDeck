@@ -1,0 +1,20 @@
+[package]
+name = "wdeck-ui"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+# Resolve fontconfig at runtime on the target, independently of the build sysroot.
+fontique = { version = "0.12", features = ["fontconfig-dlopen"] }
+slint.workspace = true
+image.workspace = true
+anyhow.workspace = true
+libc.workspace = true
+crossbeam-channel.workspace = true
+raw-window-handle = "0.6"
+wdeck-protocol.workspace = true
+x11rb.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true

@@ -1,0 +1,283 @@
+//! The wDeck seat input thread. Session state enters by command, and UI actions are events.
+
+mod bottom;
+mod engine;
+#[cfg(target_os = "linux")]
+mod linux;
+mod preset;
+#[cfg(test)]
+mod tests;
+mod worker;
+
+pub use preset::*;
+use serde::{Deserialize, Serialize};
+pub use worker::{spawn, spawn_simulated, InputWorker};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Target {
+    Disabled,
+    Ui { window: u32 },
+    Game { window: u32 },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Notice {
+    pub id: String,
+    pub generation: u64,
+    pub visible_until: std::time::Instant,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct AxisCalibration {
+    pub minimum: i32,
+    pub center: i32,
+    pub maximum: i32,
+    pub invert: bool,
+}
+
+impl Default for AxisCalibration {
+    fn default() -> Self {
+        Self {
+            minimum: -32768,
+            center: 0,
+            maximum: 32767,
+            invert: false,
+        }
+    }
+}
+
+impl AxisCalibration {
+    pub fn valid(self, axis: Axis) -> bool {
+        self.minimum < self.maximum
+            && (axis.trigger() || self.minimum < self.center && self.center < self.maximum)
+    }
+
+    pub fn normalize(self, axis: Axis, value: i32) -> f32 {
+        if !self.valid(axis) {
+            return 0.0;
+        }
+        let value = i64::from(value.clamp(self.minimum, self.maximum));
+        let minimum = i64::from(self.minimum);
+        let maximum = i64::from(self.maximum);
+        let center = i64::from(self.center);
+        if axis.trigger() {
+            let normalized = (value - minimum) as f32 / (maximum - minimum) as f32;
+            if self.invert {
+                1.0 - normalized
+            } else {
+                normalized
+            }
+        } else {
+            let scale = if value < center {
+                center - minimum
+            } else {
+                maximum - center
+            };
+            let normalized = (value - center) as f32 / scale as f32;
+            if self.invert {
+                -normalized
+            } else {
+                normalized
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct DeviceSelector {
+    /// Exact name. Configure only devices belonging to this session's input path.
+    pub name: String,
+    pub vendor: Option<u16>,
+    pub product: Option<u16>,
+    /// Stable symlink or sysfs prefix. Useful when two real devices share a name.
+    pub path: Option<String>,
+    /// Override Linux EV_KEY codes by normalized button. `None` disables a code.
+    pub buttons: std::collections::BTreeMap<Button, Option<u16>>,
+    /// Override Linux EV_ABS codes by normalized axis. `None` disables a code.
+    pub axes: std::collections::BTreeMap<Axis, Option<u16>>,
+    /// Per-axis raw ranges reused when this selected device reconnects.
+    pub calibration: std::collections::BTreeMap<Axis, AxisCalibration>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct InputOptions {
+    pub devices: Vec<DeviceSelector>,
+    /// Supply the main session Xwayland display explicitly. Retains its original value.
+    pub display: Option<String>,
+    /// Enable only when the runtime isolates clients from raw and intermediate controllers.
+    pub allow_virtual_gamepad: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceInfo {
+    pub id: u64,
+    pub name: String,
+    pub path: String,
+    pub buttons: Vec<Button>,
+    pub axes: Vec<Axis>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Navigation {
+    Confirm,
+    Back,
+    Menu,
+    Options,
+    Up,
+    Down,
+    Left,
+    Right,
+    PreviousTab,
+    NextTab,
+    Top,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HomeAction {
+    ToggleSwitcher,
+    OpenNotice { id: String, generation: u64 },
+    PreviousTask,
+    ShowHome,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BottomState {
+    On,
+    Off,
+    Suspended,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BottomAction {
+    Key { key: Key, pressed: bool },
+    MouseButton { button: MouseButton, pressed: bool },
+    Move { dx: i16, dy: i16 },
+    Scroll { horizontal: i8, vertical: i8 },
+}
+
+#[derive(Clone, Debug)]
+pub enum InputCommand {
+    BeginFocus {
+        generation: u64,
+    },
+    ConfirmFocus {
+        generation: u64,
+        target: Target,
+        preset: Preset,
+    },
+    SetPreset(Preset),
+    SetNotice(Option<Notice>),
+    SetQuiet(bool),
+    SetDoubleClick(bool),
+    ConfigureDevices(Vec<DeviceSelector>),
+    SetCalibration {
+        device: u64,
+        axis: Axis,
+        calibration: AxisCalibration,
+    },
+    ObserveDevice(Option<u64>),
+    SetBottomState(BottomState),
+    BottomContacts {
+        generation: u64,
+        sequence: u64,
+        count: usize,
+    },
+    BottomBrightness {
+        request: u64,
+        restored: bool,
+    },
+    BottomAction {
+        generation: u64,
+        sequence: u64,
+        action: BottomAction,
+    },
+    Shutdown,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum InputEvent {
+    Stopped {
+        generation: u64,
+    },
+    FocusReady {
+        generation: u64,
+    },
+    OutputLost {
+        generation: u64,
+    },
+    Navigate {
+        generation: u64,
+        action: Navigation,
+        pressed: bool,
+    },
+    Home {
+        generation: u64,
+        action: HomeAction,
+    },
+    QuickAccess {
+        generation: u64,
+    },
+    DeviceAdded(DeviceInfo),
+    DeviceRemoved {
+        device: u64,
+    },
+    PhysicalButton {
+        device: u64,
+        button: Button,
+        pressed: bool,
+    },
+    PhysicalAxis {
+        device: u64,
+        axis: Axis,
+        raw: i32,
+        normalized: f32,
+    },
+    BottomWake {
+        request: u64,
+    },
+    BottomIdle,
+    Error {
+        message: String,
+    },
+}
+
+/// Synthetic events are available through `spawn_simulated`, without Linux devices.
+#[derive(Clone, Debug)]
+pub enum PhysicalEvent {
+    Connect {
+        info: DeviceInfo,
+        held: Vec<Button>,
+        axes: [f32; 6],
+    },
+    Disconnect {
+        device: u64,
+    },
+    Button {
+        device: u64,
+        button: Button,
+        pressed: bool,
+    },
+    Axis {
+        device: u64,
+        axis: Axis,
+        raw: i32,
+        normalized: f32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum OutputButton {
+    Key(Key),
+    Mouse(MouseButton),
+    Gamepad(Button),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OutputEvent {
+    Button(OutputButton, bool),
+    Move(i16, i16),
+    Scroll(i8, i8),
+    Axis(Axis, f32),
+}

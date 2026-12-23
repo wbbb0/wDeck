@@ -1,0 +1,11 @@
+[package]
+name = "wdeck-import"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+wdeck-protocol.workspace = true
+wdeck-ui.workspace = true

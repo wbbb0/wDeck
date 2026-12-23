@@ -1,0 +1,410 @@
+use anyhow::{ensure, Context, Result};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+use wdeck_launcher::{RuntimeFingerprint, SteamCatalog};
+use wdeck_performance::{LaunchGraphics, Settings};
+use wdeck_protocol::{Artwork, Game, Runner, Theme};
+use wdeck_workflow::Installation;
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(default)]
+pub struct Options {
+    pub performance: Settings,
+    pub graphics: LaunchGraphics,
+    pub args: String,
+    pub locale: String,
+    pub working_dir: String,
+    pub java: String,
+    pub runtime: Option<RuntimeFingerprint>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Record {
+    pub install: Installation,
+    #[serde(default)]
+    pub steam: Option<String>,
+    #[serde(default)]
+    pub options: Options,
+    #[serde(default)]
+    pub title_override: bool,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub last_played: i64,
+    pub added: i64,
+    pub available: bool,
+}
+impl Record {
+    pub fn id(&self) -> String {
+        self.install.id.to_string()
+    }
+    pub fn game(&self, running: bool) -> Game {
+        Game {
+            id: self.id(),
+            name: self.install.name.clone(),
+            developer: self.install.developer.clone(),
+            runner: self.install.runner,
+            art: self.install.art.clone(),
+            favorite: self.favorite,
+            hidden: self.hidden,
+            available: self.available,
+            last_played: self.last_played,
+            added: self.added,
+            running,
+            profile: String::new(),
+        }
+    }
+    pub fn roots(&self, paths: &Paths) -> wdeck_saves::SaveRoots {
+        wdeck_saves::SaveRoots {
+            game: self.install.root.clone(),
+            prefix: (self.install.runner == Runner::Proton)
+                .then(|| paths.prefixes.join(self.id()).join("pfx")),
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Paths {
+    pub home: PathBuf,
+    pub data: PathBuf,
+    pub prefixes: PathBuf,
+    pub saves: PathBuf,
+    pub art: PathBuf,
+    pub runtime: PathBuf,
+    pub bin: PathBuf,
+    pub platform: PathBuf,
+}
+fn private(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    let m = fs::symlink_metadata(path)?;
+    ensure!(
+        m.is_dir() && m.uid() == unsafe { libc::geteuid() },
+        "unsafe private directory"
+    );
+    if m.mode() & 0o077 != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+impl Paths {
+    pub fn open() -> Result<Self> {
+        let home =
+            PathBuf::from(std::env::var_os("HOME").context("HOME required")?).canonicalize()?;
+        let data = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".local/share"))
+            .join("wdeck");
+        private(&data)?;
+        let data = data.canonicalize()?;
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .context("private runtime directory required")?
+            .join("wdeck");
+        let prefixes = data.join("prefixes");
+        let saves = data.join("saves");
+        let art = data.join("art");
+        for dir in [&runtime, &prefixes, &saves, &art] {
+            private(dir)?;
+        }
+        let bin = std::env::current_exe()?
+            .parent()
+            .context("missing program directory")?
+            .to_owned();
+        let platform = bin
+            .parent()
+            .context("missing install root")?
+            .join("platform/armada");
+        Ok(Self {
+            home,
+            data,
+            prefixes,
+            saves,
+            art,
+            runtime,
+            bin,
+            platform,
+        })
+    }
+    pub fn database(&self) -> Result<Connection> {
+        let path = self.data.join("library.sqlite");
+        ensure!(!path.is_symlink(), "invalid database path");
+        let db = Connection::open(&path)?;
+        configure(&db)?;
+        Ok(db)
+    }
+    pub fn lock(&self) -> Result<std::fs::File> {
+        use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.runtime.join("core.lock"))?;
+        ensure!(
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            "wDeck already running"
+        );
+        Ok(f)
+    }
+}
+fn configure(db: &Connection) -> Result<()> {
+    let v: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    ensure!(v <= 1, "database requires a newer wDeck version");
+    db.busy_timeout(std::time::Duration::from_millis(300))?;
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
+        PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;",
+    )?;
+    let tx = db.unchecked_transaction()?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS library(
+        id TEXT PRIMARY KEY NOT NULL,
+        steam TEXT UNIQUE,
+        record TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS preferences (name TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
+        PRAGMA user_version=1;")?;
+    tx.commit()?;
+    wdeck_layouts::install_schema(db)?;
+    Ok(())
+}
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+pub fn preference<T: DeserializeOwned>(db: &Connection, key: &str) -> Result<Option<T>> {
+    let s: Option<String> = db
+        .query_row("SELECT value FROM preferences WHERE name=?1", [key], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(s.map(|s| serde_json::from_str(&s)).transpose()?)
+}
+pub fn set<T: Serialize>(db: &Connection, key: &str, v: &T) -> Result<()> {
+    db.execute("INSERT INTO preferences VALUES (?1,?2) ON CONFLICT(name) DO UPDATE SET value=excluded.value",
+        params![key,serde_json::to_string(v)?])?;
+    Ok(())
+}
+pub fn theme(db: &Connection) -> Result<Theme> {
+    Ok(preference(db, "theme")?.unwrap_or_else(|| Theme {
+        private: true,
+        ..Theme::default()
+    }))
+}
+pub fn library_root(db: &Connection, paths: &Paths) -> Result<PathBuf> {
+    let v: Option<PathBuf> = preference(db, "games")?;
+    if let Some(path) = v {
+        ensure!(path.is_absolute(), "invalid games root");
+        Ok(path)
+    } else {
+        let path = paths.home.join("Games");
+        if !path.try_exists()? {
+            fs::create_dir(&path)?;
+        }
+        Ok(path.canonicalize().unwrap_or(path))
+    }
+}
+pub fn list(db: &Connection) -> Result<Vec<Record>> {
+    let mut q = db.prepare("SELECT record FROM library ORDER BY id")?;
+    let mut out = vec![];
+    for s in q.query_map([], |r| r.get::<_, String>(0))? {
+        out.push(serde_json::from_str(&s?)?);
+    }
+    Ok(out)
+}
+pub fn get(db: &Connection, id: &str) -> Result<Option<Record>> {
+    let s: Option<String> = db
+        .query_row("SELECT record FROM library WHERE id=?1", [id], |r| r.get(0))
+        .optional()?;
+    Ok(s.map(|s| serde_json::from_str(&s)).transpose()?)
+}
+pub fn save(db: &Connection, v: &Record) -> Result<()> {
+    ensure!(
+        !v.install.id.is_nil() && v.install.name.chars().any(|c| !c.is_whitespace()),
+        "empty installation"
+    );
+    db.execute(
+        "INSERT INTO library(id,steam,record) VALUES(?1,?2,?3)
+        ON CONFLICT(id) DO UPDATE SET steam=excluded.steam,record=excluded.record",
+        params![v.id(), v.steam, serde_json::to_string(v)?],
+    )?;
+    Ok(())
+}
+pub fn register(tx: &Transaction<'_>, install: &Installation) -> Result<()> {
+    let id = install.id.to_string();
+    let record = if let Some(mut r) = get(tx, &id)? {
+        ensure!(
+            r.install.runner == install.runner,
+            "cannot reassign a runner during metadata update"
+        );
+        let mut next = install.clone();
+        if r.steam.is_some() {
+            next.root = r.install.root.clone();
+            next.entry = r.install.entry.clone();
+        }
+        r.install = next;
+        r.title_override = true;
+        r
+    } else {
+        ensure!(
+            install.runner != Runner::Steam,
+            "cannot create a synthetic Steam installation"
+        );
+        for other in list(tx)? {
+            let old = &other.install.root;
+            ensure!(
+                !install.root.starts_with(old) && !old.starts_with(&install.root),
+                "game tree already registered"
+            );
+        }
+        Record {
+            install: install.clone(),
+            steam: None,
+            options: Options::default(),
+            title_override: false,
+            favorite: false,
+            hidden: false,
+            last_played: 0,
+            added: now(),
+            available: true,
+        }
+    };
+    save(tx, &record)
+}
+pub fn steam_id(app: &str) -> Option<Uuid> {
+    let app = app.parse::<u32>().ok().filter(|x| *x > 0)?;
+    Some(Uuid::from_u128(
+        0x77646563_6b00_4000_8000_000000000000 | app as u128,
+    ))
+}
+pub fn reconcile(db: &Connection, catalog: &SteamCatalog) -> Result<bool> {
+    let tx = db.unchecked_transaction()?;
+    let mut live = HashSet::new();
+    let mut changed = false;
+    for game in &catalog.games {
+        let Some(first) = game.installations.first() else {
+            continue;
+        };
+        let Some(id) = steam_id(&game.app_id) else {
+            continue;
+        };
+        live.insert(id);
+        let mut r = get(&tx, &id.to_string())?.unwrap_or_else(|| Record {
+            install: Installation {
+                id,
+                name: game.title.clone(),
+                developer: String::new(),
+                root: first.path.clone(),
+                entry: PathBuf::new(),
+                runner: Runner::Steam,
+                art: Artwork::default(),
+                vndb_work: None,
+                vndb_release: None,
+            },
+            steam: Some(game.app_id.clone()),
+            options: Options::default(),
+            title_override: false,
+            favorite: false,
+            hidden: false,
+            last_played: 0,
+            added: now(),
+            available: false,
+        });
+        let before = serde_json::to_string(&r)?;
+        r.install.root = first.path.clone();
+        r.available = true;
+        let file = |p: &Option<PathBuf>| {
+            p.as_ref()
+                .map_or_else(String::new, |p| p.to_string_lossy().into_owned())
+        };
+        if !r.title_override {
+            r.install.name = game.title.clone();
+            r.install.art = Artwork {
+                cover: file(&game.artwork.portrait),
+                hero: file(&game.artwork.landscape),
+                icon: file(&game.artwork.icon),
+            };
+        }
+        if before != serde_json::to_string(&r)? {
+            save(&tx, &r)?;
+            changed = true;
+        }
+    }
+    if catalog.complete {
+        for mut r in list(&tx)? {
+            if r.steam.is_some() && r.available && !live.contains(&r.install.id) {
+                r.available = false;
+                save(&tx, &r)?;
+                changed = true;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(changed)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn record() -> Installation {
+        Installation {
+            id: Uuid::new_v4(),
+            name: "日本語".into(),
+            developer: "テスト".into(),
+            runner: Runner::Proton,
+            art: Artwork::default(),
+            root: "/ゲーム".into(),
+            entry: "/ゲーム/test.exe".into(),
+            vndb_work: None,
+            vndb_release: None,
+        }
+    }
+    #[test]
+    fn metadata_preserves_installed_state() {
+        let db = Connection::open_in_memory().unwrap();
+        configure(&db).unwrap();
+        let mut i = record();
+        let tx = db.unchecked_transaction().unwrap();
+        register(&tx, &i).unwrap();
+        tx.commit().unwrap();
+        let mut original = list(&db).unwrap().pop().unwrap();
+        original.favorite = true;
+        original.options.locale = "ja_JP.UTF-8".into();
+        original.last_played = 123;
+        save(&db, &original).unwrap();
+        i.name = "変更".into();
+        let tx = db.unchecked_transaction().unwrap();
+        register(&tx, &i).unwrap();
+        tx.commit().unwrap();
+        let updated = get(&db, &i.id.to_string()).unwrap().unwrap();
+        assert!(updated.favorite);
+        assert_eq!(updated.options, original.options);
+        assert_eq!(updated.last_played, 123);
+        assert_eq!(updated.install.name, "変更");
+    }
+    #[test]
+    fn incompatible_database_is_read_only() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("PRAGMA user_version=4;").unwrap();
+        assert!(configure(&db).is_err());
+        assert_eq!(
+            db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
+                .unwrap(),
+            4
+        );
+    }
+}

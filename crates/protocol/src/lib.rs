@@ -1,0 +1,60 @@
+//! Typed messages shared by the session and its children.
+//! One socketpair per spawned UI. There is no public listener.
+mod messages;
+mod model;
+use anyhow::{ensure, Result};
+pub use messages::*;
+pub use model::*;
+use serde::{de::DeserializeOwned, Serialize};
+use std::io::{Read, Write};
+
+pub const VERSION: u16 = 1;
+pub const REQUEST_LIMIT: usize = 128 * 1024;
+pub const EVENT_LIMIT: usize = 16 * 1024 * 1024;
+
+pub fn send<W: Write, T: Serialize>(mut out: W, msg: &T, limit: usize) -> Result<()> {
+    let data = serde_json::to_vec(msg)?;
+    ensure!(data.len() <= limit, "message over limit");
+    out.write_all(&VERSION.to_le_bytes())?;
+    out.write_all(&(data.len() as u32).to_le_bytes())?;
+    out.write_all(&data)?;
+    Ok(())
+}
+
+pub fn receive<R: Read, T: DeserializeOwned>(mut input: R, limit: usize) -> Result<T> {
+    let mut header = [0; 6];
+    input.read_exact(&mut header)?;
+    ensure!(
+        header[..2] == VERSION.to_le_bytes(),
+        "incompatible protocol"
+    );
+    let len = u32::from_le_bytes(header[2..].try_into().unwrap()) as usize;
+    ensure!(len > 0 && len <= limit, "invalid header");
+    let mut data = vec![0; len];
+    input.read_exact(&mut data)?;
+    // Never include a failed request (it may contain a password) in diagnostics.
+    serde_json::from_slice(&data).map_err(|_| anyhow::anyhow!("malformed message"))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn framing_and_limits() {
+        let mut buf = vec![];
+        for n in [true, false] {
+            send(&mut buf, &n, REQUEST_LIMIT).unwrap();
+        }
+        let mut stream = buf.as_slice();
+        assert!(receive::<_, bool>(&mut stream, REQUEST_LIMIT).unwrap());
+        assert!(!receive::<_, bool>(&mut stream, REQUEST_LIMIT).unwrap());
+        for invalid in [
+            &[1, 0, 255, 255, 255, 255][..],
+            &[2, 0, 1, 0, 0, 0, b'1'],
+            &[1, 0, 0, 0, 0, 0],
+            &[1, 0, 1, 0, 0, 0],
+        ] {
+            assert!(receive::<_, u64>(invalid, REQUEST_LIMIT).is_err());
+        }
+        assert!(send(&mut vec![], &"very long", 1).is_err());
+    }
+}

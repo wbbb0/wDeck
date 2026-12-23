@@ -1,0 +1,833 @@
+use crate::{LayerMode, WindowInfo};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    os::fd::{AsRawFd, RawFd},
+};
+use x11rb::{
+    atom_manager,
+    connection::Connection,
+    protocol::{
+        res,
+        shape::{self, ConnectionExt as _},
+        xproto::{
+            Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ClipOrdering,
+            ConfigureWindowAux, ConnectionExt as _, EventMask, GetWindowAttributesReply,
+            InputFocus, MapState, PropMode, Rectangle, StackMode, Window, WindowClass,
+        },
+    },
+    rust_connection::RustConnection,
+    wrapper::ConnectionExt as _,
+    CURRENT_TIME,
+};
+
+atom_manager! {
+    pub(crate) Atoms: AtomCookies {
+        _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST, _NET_SUPPORTING_WM_CHECK,
+        _NET_WM_PID, _NET_WM_NAME, WM_CLASS, WM_NAME, WM_TRANSIENT_FOR, WM_PROTOCOLS, WM_DELETE_WINDOW,
+        STEAM_GAME, STEAM_OVERLAY, STEAM_INPUT_FOCUS, GAMESCOPE_EXTERNAL_OVERLAY,
+        GAMESCOPE_FOCUSED_WINDOW, GAMESCOPE_FOCUSED_APP_GFX, GAMESCOPE_FOCUSABLE_WINDOWS,
+        GAMESCOPECTRL_BASELAYER_APPID, GAMESCOPECTRL_BASELAYER_WINDOW,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ExpectedFocus {
+    pub keyboard: Window,
+    base: Window,
+    app_id: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct FocusSignature {
+    pub keyboard: Option<Window>,
+    base: Option<Window>,
+    app_id: Option<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Property {
+    kind: Atom,
+    values: Vec<u32>,
+}
+
+struct Lease {
+    original: Option<Property>,
+    written: Property,
+}
+
+struct Layer {
+    original_mapped: bool,
+    mapped: bool,
+    shape: Option<Vec<Rectangle>>,
+}
+
+pub(crate) struct Display {
+    pub connection: RustConnection,
+    pub root: Window,
+    atoms: Atoms,
+    gamescope: bool,
+    window_manager: bool,
+    res_pid: bool,
+    selected: BTreeSet<Window>,
+    windows: Option<Vec<WindowInfo>>,
+    leases: BTreeMap<(Window, Atom), Lease>,
+    layers: BTreeMap<Window, Layer>,
+}
+
+impl Display {
+    pub fn connect(display: Option<&str>) -> Result<Self, String> {
+        let (connection, index) = x11rb::connect(display).map_err(xerror)?;
+        let root = connection
+            .setup()
+            .roots
+            .get(index)
+            .ok_or("invalid X11 screen")?
+            .root;
+        let atoms = Atoms::new(&connection)
+            .map_err(xerror)?
+            .reply()
+            .map_err(xerror)?;
+        connection
+            .change_window_attributes(
+                root,
+                &ChangeWindowAttributesAux::new().event_mask(
+                    EventMask::SUBSTRUCTURE_NOTIFY
+                        | EventMask::PROPERTY_CHANGE
+                        | EventMask::FOCUS_CHANGE,
+                ),
+            )
+            .map_err(xerror)?
+            .check()
+            .map_err(xerror)?;
+        let res_pid = res::query_version(&connection, 1, 2)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .is_some_and(|version| {
+                version.server_major > 1 || version.server_major == 1 && version.server_minor >= 2
+            });
+        let mut display = Self {
+            connection,
+            root,
+            atoms,
+            gamescope: false,
+            window_manager: false,
+            res_pid,
+            selected: BTreeSet::new(),
+            windows: None,
+            leases: BTreeMap::new(),
+            layers: BTreeMap::new(),
+        };
+        display.refresh_backend();
+        Ok(display)
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.connection.stream().as_raw_fd()
+    }
+
+    fn refresh_backend(&mut self) {
+        let atoms = &self.atoms;
+        self.gamescope = [
+            atoms.GAMESCOPE_FOCUSABLE_WINDOWS,
+            atoms.GAMESCOPE_FOCUSED_WINDOW,
+            atoms.GAMESCOPE_FOCUSED_APP_GFX,
+        ]
+        .into_iter()
+        .any(|atom| {
+            self.property(self.root, atom)
+                .is_ok_and(|property| property.is_some())
+        });
+        self.window_manager = self
+            .word(self.root, atoms._NET_SUPPORTING_WM_CHECK)
+            .is_some_and(|window| {
+                self.word(window, atoms._NET_SUPPORTING_WM_CHECK) == Some(window)
+            });
+    }
+
+    pub fn property_interest(&self, window: Window, atom: Atom) -> (bool, bool) {
+        let a = &self.atoms;
+        if window == self.root {
+            let config = [
+                a._NET_SUPPORTING_WM_CHECK,
+                a._NET_CLIENT_LIST,
+                a.GAMESCOPE_FOCUSABLE_WINDOWS,
+            ]
+            .contains(&atom);
+            let focus = [
+                a._NET_ACTIVE_WINDOW,
+                a.GAMESCOPE_FOCUSED_WINDOW,
+                a.GAMESCOPE_FOCUSED_APP_GFX,
+                a.GAMESCOPECTRL_BASELAYER_APPID,
+                a.GAMESCOPECTRL_BASELAYER_WINDOW,
+            ]
+            .contains(&atom);
+            (config, focus)
+        } else {
+            (
+                [
+                    a._NET_WM_PID,
+                    a._NET_WM_NAME,
+                    a.WM_NAME,
+                    a.WM_CLASS,
+                    a.WM_TRANSIENT_FOR,
+                    a.STEAM_GAME,
+                    a.WM_PROTOCOLS,
+                    a.STEAM_OVERLAY,
+                    a.GAMESCOPE_EXTERNAL_OVERLAY,
+                ]
+                .contains(&atom),
+                false,
+            )
+        }
+    }
+
+    pub fn force_scan(&mut self) {
+        self.windows = None;
+    }
+
+    pub fn forget(&mut self, window: Window) {
+        self.selected.remove(&window);
+        self.layers.remove(&window);
+        self.leases.retain(|(candidate, _), _| *candidate != window);
+    }
+
+    pub fn scan(&mut self) -> Result<Option<Vec<WindowInfo>>, String> {
+        self.refresh_backend();
+        let windows: BTreeSet<_> =
+            if let Some(client_list) = self.property(self.root, self.atoms._NET_CLIENT_LIST)? {
+                client_list
+                    .values
+                    .into_iter()
+                    .chain(self.layers.keys().copied())
+                    .collect()
+            } else {
+                self.connection
+                    .query_tree(self.root)
+                    .map_err(xerror)?
+                    .reply()
+                    .map_err(xerror)?
+                    .children
+                    .into_iter()
+                    .collect()
+            };
+        self.selected.retain(|window| windows.contains(window));
+        let observed: Vec<_> = windows
+            .into_iter()
+            .filter_map(|window| {
+                let attrs = self.attributes(window).ok()?;
+                if attrs.class != WindowClass::INPUT_OUTPUT {
+                    return None;
+                }
+                if !self.selected.contains(&window) {
+                    let select = self.connection.change_window_attributes(
+                        window,
+                        &ChangeWindowAttributesAux::new().event_mask(
+                            EventMask::STRUCTURE_NOTIFY
+                                | EventMask::PROPERTY_CHANGE
+                                | EventMask::FOCUS_CHANGE,
+                        ),
+                    );
+                    if !select.is_ok_and(|cookie| cookie.check().is_ok()) {
+                        return None;
+                    }
+                    self.selected.insert(window);
+                }
+                self.window_info(window, attrs).ok()
+            })
+            .collect();
+        if self.windows.as_ref() == Some(&observed) {
+            return Ok(None);
+        }
+        self.windows = Some(observed.clone());
+        Ok(Some(observed))
+    }
+
+    fn window_info(
+        &self,
+        window: Window,
+        attrs: GetWindowAttributesReply,
+    ) -> Result<WindowInfo, String> {
+        let a = &self.atoms;
+        let class = self
+            .text(window, a.WM_CLASS)?
+            .rsplit('\0')
+            .find(|segment| !segment.is_empty())
+            .unwrap_or_default()
+            .to_owned();
+        let title = self.text(window, a._NET_WM_NAME)?;
+        let (pid, pid_verified) = self.pid(window);
+        Ok(WindowInfo {
+            window,
+            pid,
+            pid_verified,
+            class,
+            title: if title.is_empty() {
+                self.text(window, a.WM_NAME)?
+            } else {
+                title
+            },
+            app_id: self.word(window, a.STEAM_GAME).unwrap_or(0),
+            transient_for: self
+                .word(window, a.WM_TRANSIENT_FOR)
+                .filter(|&parent| parent != 0),
+            mapped: attrs.map_state == MapState::VIEWABLE,
+            supports_delete: self.supports_delete(window),
+            start_time: process_start(pid),
+            overlay: self.layers.contains_key(&window)
+                || self.word(window, a.STEAM_OVERLAY).unwrap_or(0) != 0
+                || self.word(window, a.GAMESCOPE_EXTERNAL_OVERLAY).unwrap_or(0) != 0,
+        })
+    }
+
+    fn pid(&self, window: Window) -> (u32, bool) {
+        let announced = self
+            .word(window, self.atoms._NET_WM_PID)
+            .filter(|&pid| pid != 0);
+        let local = if self.res_pid {
+            res::query_client_ids(
+                &self.connection,
+                &[res::ClientIdSpec {
+                    client: window,
+                    mask: res::ClientIdMask::LOCAL_CLIENT_PID,
+                }],
+            )
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| {
+                reply.ids.into_iter().find_map(|id| {
+                    id.value
+                        .first()
+                        .copied()
+                        .filter(|&pid| pid != 0 && pid != u32::MAX)
+                })
+            })
+        } else {
+            None
+        };
+        match (announced, local) {
+            (Some(announced), Some(local)) if announced != local => (announced, false),
+            (_, Some(local)) => (local, true),
+            (announced, None) => (announced.unwrap_or(0), false),
+        }
+    }
+
+    fn supports_delete(&self, window: Window) -> bool {
+        self.property(window, self.atoms.WM_PROTOCOLS)
+            .is_ok_and(|protocols| {
+                protocols.is_some_and(|property| {
+                    property.kind == AtomEnum::ATOM.into()
+                        && property.values.contains(&self.atoms.WM_DELETE_WINDOW)
+                })
+            })
+    }
+
+    pub fn close(&self, window: Window, pid: u32) -> Result<(), String> {
+        let (current, verified) = self.pid(window);
+        let cached = self
+            .windows
+            .as_ref()
+            .and_then(|windows| windows.iter().find(|info| info.window == window));
+        let start = process_start(pid);
+        if pid == 0
+            || current != pid
+            || start.is_none()
+            || !cached.is_some_and(|info| {
+                info.pid == current && info.start_time == start && (!info.pid_verified || verified)
+            })
+        {
+            return Err(format!(
+                "window {window} no longer matches its recorded process"
+            ));
+        }
+        if !self.supports_delete(window) {
+            return Err(format!("window {window} does not support WM_DELETE_WINDOW"));
+        }
+        let event = ClientMessageEvent::new(
+            32,
+            window,
+            self.atoms.WM_PROTOCOLS,
+            [self.atoms.WM_DELETE_WINDOW, CURRENT_TIME, 0, 0, 0],
+        );
+        self.connection
+            .send_event(false, window, EventMask::NO_EVENT, event)
+            .map_err(xerror)?
+            .check()
+            .map_err(xerror)
+    }
+
+    pub fn focus(&mut self, window: Window, app_id: u32) -> Result<ExpectedFocus, String> {
+        self.ensure_window(window, true)?;
+        if self.gamescope {
+            let app_id = self.steam_identity(window, app_id)?;
+            self.focus_base(window, app_id)?;
+            Ok(ExpectedFocus {
+                keyboard: window,
+                base: window,
+                app_id,
+            })
+        } else {
+            self.focus_native(window, true)?;
+            Ok(ExpectedFocus {
+                keyboard: window,
+                base: window,
+                app_id: 0,
+            })
+        }
+    }
+
+    fn steam_identity(&mut self, window: Window, requested: u32) -> Result<u32, String> {
+        let existing = self.word(window, self.atoms.STEAM_GAME).unwrap_or(0);
+        match (requested, existing) {
+            (0, _) => Ok(existing),
+            (requested, 0) => {
+                self.write_leased(window, self.atoms.STEAM_GAME, &[requested])?;
+                Ok(requested)
+            }
+            (requested, existing) if requested == existing => Ok(existing),
+            (_, existing) => Err(format!(
+                "window {window} already belongs to Gamescope app {existing}"
+            )),
+        }
+    }
+
+    fn focus_base(&mut self, window: Window, app_id: u32) -> Result<(), String> {
+        self.check_lease(self.root, self.atoms.GAMESCOPECTRL_BASELAYER_WINDOW)?;
+        self.check_lease(self.root, self.atoms.GAMESCOPECTRL_BASELAYER_APPID)?;
+        if app_id != 0 {
+            self.write_leased(
+                self.root,
+                self.atoms.GAMESCOPECTRL_BASELAYER_APPID,
+                &[app_id],
+            )?;
+        }
+        self.write_leased(
+            self.root,
+            self.atoms.GAMESCOPECTRL_BASELAYER_WINDOW,
+            &[window],
+        )
+    }
+
+    fn focus_native(&self, window: Window, raise: bool) -> Result<(), String> {
+        if self.window_manager {
+            let event = ClientMessageEvent::new(
+                32,
+                window,
+                self.atoms._NET_ACTIVE_WINDOW,
+                [2, CURRENT_TIME, 0, 0, 0],
+            );
+            self.connection
+                .send_event(
+                    false,
+                    self.root,
+                    EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT,
+                    event,
+                )
+                .map_err(xerror)?
+                .check()
+                .map_err(xerror)
+        } else {
+            if raise {
+                self.raise(window)?;
+            }
+            self.connection
+                .set_input_focus(InputFocus::PARENT, window, CURRENT_TIME)
+                .map_err(xerror)?
+                .check()
+                .map_err(xerror)
+        }
+    }
+
+    pub fn layer(
+        &mut self,
+        window: Window,
+        base: Window,
+        app_id: u32,
+        mode: LayerMode,
+    ) -> Result<ExpectedFocus, String> {
+        if window == base {
+            return Err("overlay and base windows must be distinct".into());
+        }
+        let attrs = self.ensure_window(window, false)?;
+        let initial = attrs.map_state != MapState::UNMAPPED;
+        self.layers.entry(window).or_insert(Layer {
+            original_mapped: initial,
+            mapped: initial,
+            shape: None,
+        });
+        let expected = if mode == LayerMode::Active {
+            window
+        } else {
+            base
+        };
+        let mapped = mode != LayerMode::Hidden;
+        if !mapped {
+            // Unmap before making the layer an ordinary window again.
+            self.map_layer(window, false)?;
+            if self.gamescope {
+                self.write_leased(window, self.atoms.STEAM_INPUT_FOCUS, &[0])?;
+                self.write_leased(window, self.atoms.STEAM_OVERLAY, &[0])?;
+                self.write_leased(window, self.atoms.GAMESCOPE_EXTERNAL_OVERLAY, &[0])?;
+                self.restore_lease(window, self.atoms.STEAM_GAME)?;
+            }
+            self.shape_layer(window, false)?;
+        }
+        self.ensure_window(base, true)?;
+        if mapped {
+            // Core XTest buttons follow the pointer independently of Gamescope's focus.
+            self.shape_layer(window, mode == LayerMode::Passthrough)?;
+        }
+        let app_id = if self.gamescope {
+            let app_id = self.steam_identity(base, app_id)?;
+            self.focus_base(base, app_id)?;
+            if mapped {
+                self.write_leased(window, self.atoms.STEAM_INPUT_FOCUS, &[0])?;
+                self.write_leased(window, self.atoms.STEAM_OVERLAY, &[1])?;
+                self.write_leased(window, self.atoms.GAMESCOPE_EXTERNAL_OVERLAY, &[1])?;
+                if app_id != 0 {
+                    self.write_leased(window, self.atoms.STEAM_GAME, &[app_id])?;
+                }
+                self.map_layer(window, true)?;
+                if mode == LayerMode::Active {
+                    self.write_leased(window, self.atoms.STEAM_INPUT_FOCUS, &[1])?;
+                }
+            }
+            app_id
+        } else {
+            if mapped {
+                self.map_layer(window, true)?;
+                self.raise(window)?;
+            }
+            self.focus_native(expected, false)?;
+            0
+        };
+        Ok(ExpectedFocus {
+            keyboard: expected,
+            base,
+            app_id,
+        })
+    }
+
+    fn shape_layer(&mut self, window: Window, transparent: bool) -> Result<(), String> {
+        let layer = self.layers.get_mut(&window).expect("known overlay");
+        match (transparent, layer.shape.as_ref()) {
+            (true, None) => {
+                let original = self
+                    .connection
+                    .shape_get_rectangles(window, shape::SK::INPUT)
+                    .map_err(xerror)?
+                    .reply()
+                    .map_err(xerror)?
+                    .rectangles;
+                self.connection
+                    .shape_rectangles(
+                        shape::SO::SET,
+                        shape::SK::INPUT,
+                        ClipOrdering::UNSORTED,
+                        window,
+                        0,
+                        0,
+                        &[],
+                    )
+                    .map_err(xerror)?
+                    .check()
+                    .map_err(xerror)?;
+                layer.shape = Some(original);
+            }
+            (false, Some(original)) => {
+                self.connection
+                    .shape_rectangles(
+                        shape::SO::SET,
+                        shape::SK::INPUT,
+                        ClipOrdering::UNSORTED,
+                        window,
+                        0,
+                        0,
+                        original,
+                    )
+                    .map_err(xerror)?
+                    .check()
+                    .map_err(xerror)?;
+                layer.shape = None;
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+
+    fn map_layer(&mut self, window: Window, mapped: bool) -> Result<(), String> {
+        if mapped {
+            self.connection.map_window(window)
+        } else {
+            self.connection.unmap_window(window)
+        }
+        .map_err(xerror)?
+        .check()
+        .map_err(xerror)?;
+        self.layers.get_mut(&window).expect("known overlay").mapped = mapped;
+        Ok(())
+    }
+
+    fn raise(&self, window: Window) -> Result<(), String> {
+        self.connection
+            .configure_window(
+                window,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            )
+            .map_err(xerror)?
+            .check()
+            .map_err(xerror)
+    }
+
+    fn ensure_window(
+        &self,
+        window: Window,
+        mapped: bool,
+    ) -> Result<GetWindowAttributesReply, String> {
+        if window <= 1 || window == self.root {
+            return Err("expected a window on the main display".into());
+        }
+        let attrs = self.attributes(window)?;
+        if attrs.class != WindowClass::INPUT_OUTPUT
+            || mapped && attrs.map_state != MapState::VIEWABLE
+        {
+            return Err(format!("window {window} cannot receive main display focus"));
+        }
+        Ok(attrs)
+    }
+
+    fn attributes(&self, window: Window) -> Result<GetWindowAttributesReply, String> {
+        self.connection
+            .get_window_attributes(window)
+            .map_err(xerror)?
+            .reply()
+            .map_err(xerror)
+    }
+
+    pub fn keyboard_focus(&self) -> Result<Option<Window>, String> {
+        let focus = self
+            .connection
+            .get_input_focus()
+            .map_err(xerror)?
+            .reply()
+            .map_err(xerror)?
+            .focus;
+        if focus <= 1 || focus == self.root {
+            return Ok(None);
+        }
+        let mut child = focus;
+        for _ in 0..32 {
+            if self.selected.contains(&child) || self.layers.contains_key(&child) {
+                return Ok(Some(child));
+            }
+            let parent = self
+                .connection
+                .query_tree(child)
+                .map_err(xerror)?
+                .reply()
+                .map_err(xerror)?
+                .parent;
+            if parent == self.root {
+                return Ok(Some(child));
+            }
+            if parent <= 1 {
+                break;
+            }
+            child = parent;
+        }
+        Ok(Some(focus))
+    }
+
+    pub fn focus_signature(&self) -> Result<FocusSignature, String> {
+        let keyboard = self.keyboard_focus()?;
+        let (base, app_id) = if self.gamescope {
+            (
+                self.word(self.root, self.atoms.GAMESCOPE_FOCUSED_WINDOW),
+                self.word(self.root, self.atoms.GAMESCOPE_FOCUSED_APP_GFX),
+            )
+        } else {
+            (None, None)
+        };
+        Ok(FocusSignature {
+            keyboard,
+            base,
+            app_id,
+        })
+    }
+
+    pub fn matches_focus(&self, actual: FocusSignature, expected: ExpectedFocus) -> bool {
+        actual.keyboard == Some(expected.keyboard)
+            && (!self.gamescope
+                || actual.base == Some(expected.base)
+                    && (expected.app_id == 0 || actual.app_id == Some(expected.app_id)))
+    }
+
+    fn text(&self, window: Window, atom: Atom) -> Result<String, String> {
+        let reply = self
+            .connection
+            .get_property(false, window, atom, AtomEnum::ANY, 0, 1024)
+            .map_err(xerror)?
+            .reply()
+            .map_err(xerror)?;
+        if reply.format != 8 {
+            return Ok(String::new());
+        }
+        Ok(String::from_utf8_lossy(&reply.value).into_owned())
+    }
+
+    fn property(&self, window: Window, atom: Atom) -> Result<Option<Property>, String> {
+        let reply = self
+            .connection
+            .get_property(false, window, atom, AtomEnum::ANY, 0, 4096)
+            .map_err(xerror)?
+            .reply()
+            .map_err(xerror)?;
+        if reply.type_ == 0 {
+            return Ok(None);
+        }
+        let values = reply
+            .value32()
+            .ok_or("X11 property has unexpected format")?
+            .collect();
+        if reply.bytes_after != 0 {
+            return Err("X11 property exceeds the supported size".into());
+        }
+        Ok(Some(Property {
+            kind: reply.type_,
+            values,
+        }))
+    }
+
+    fn word(&self, window: Window, atom: Atom) -> Option<u32> {
+        self.property(window, atom)
+            .ok()
+            .flatten()?
+            .values
+            .first()
+            .copied()
+    }
+
+    fn write_leased(&mut self, window: Window, atom: Atom, values: &[u32]) -> Result<(), String> {
+        let current = self.property(window, atom)?;
+        let kind = AtomEnum::CARDINAL.into();
+        let written = Property {
+            kind,
+            values: values.to_vec(),
+        };
+        if let Some(lease) = self.leases.get(&(window, atom)) {
+            if current.as_ref() != Some(&lease.written) {
+                return Err("another X11 client changed a managed window property".into());
+            }
+        }
+        if current.as_ref() == Some(&written) {
+            return Ok(());
+        }
+        self.connection
+            .change_property32(PropMode::REPLACE, window, atom, kind, values)
+            .map_err(xerror)?
+            .check()
+            .map_err(xerror)?;
+        self.leases
+            .entry((window, atom))
+            .and_modify(|lease| lease.written = written.clone())
+            .or_insert(Lease {
+                original: current,
+                written,
+            });
+        Ok(())
+    }
+
+    fn check_lease(&self, window: Window, atom: Atom) -> Result<(), String> {
+        if let Some(lease) = self.leases.get(&(window, atom)) {
+            if self.property(window, atom)?.as_ref() != Some(&lease.written) {
+                return Err("another X11 client changed a managed window property".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_lease(&mut self, window: Window, atom: Atom) -> Result<(), String> {
+        self.check_lease(window, atom)?;
+        if let Some(lease) = self.leases.get(&(window, atom)) {
+            match &lease.original {
+                Some(original) => self.connection.change_property32(
+                    PropMode::REPLACE,
+                    window,
+                    atom,
+                    original.kind,
+                    &original.values,
+                ),
+                None => self.connection.delete_property(window, atom),
+            }
+            .map_err(xerror)?
+            .check()
+            .map_err(xerror)?;
+            self.leases.remove(&(window, atom));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Display {
+    fn drop(&mut self) {
+        for (window, layer) in std::mem::take(&mut self.layers) {
+            let Ok(attrs) = self.attributes(window) else {
+                continue;
+            };
+            if let Some(shape) = layer.shape {
+                let _ = self.connection.shape_rectangles(
+                    shape::SO::SET,
+                    shape::SK::INPUT,
+                    ClipOrdering::UNSORTED,
+                    window,
+                    0,
+                    0,
+                    &shape,
+                );
+            }
+            let mapped = attrs.map_state != MapState::UNMAPPED;
+            if mapped == layer.mapped && mapped != layer.original_mapped {
+                let _ = if layer.original_mapped {
+                    self.connection.map_window(window)
+                } else {
+                    self.connection.unmap_window(window)
+                };
+            }
+        }
+        for ((window, atom), lease) in std::mem::take(&mut self.leases) {
+            if self.property(window, atom).ok().flatten().as_ref() != Some(&lease.written) {
+                continue;
+            }
+            if let Some(original) = lease.original {
+                let _ = self.connection.change_property32(
+                    PropMode::REPLACE,
+                    window,
+                    atom,
+                    original.kind,
+                    &original.values,
+                );
+            } else {
+                let _ = self.connection.delete_property(window, atom);
+            }
+        }
+        let _ = self.connection.flush();
+    }
+}
+
+fn process_start(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `comm` can contain spaces and right parentheses. Fields after its closing delimiter are fixed.
+    stat.rsplit_once(')')?
+        .1
+        .split_ascii_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+fn xerror(error: impl std::fmt::Display) -> String {
+    format!("main X11 display: {error}")
+}

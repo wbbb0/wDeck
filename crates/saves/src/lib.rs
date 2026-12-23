@@ -1,0 +1,294 @@
+//! Per-install save discovery, immutable snapshots and logged restoration.
+//! All APIs that touch the filesystem are intended for worker threads.
+
+#![cfg(target_os = "linux")]
+
+mod restore;
+mod snapshot;
+
+use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
+use std::fmt;
+use std::fs::File;
+use std::io;
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+use wdeck_storage::fs::{Dir, Identity};
+pub use wdeck_storage::Cancellation;
+
+pub type Result<T> = anyhow::Result<T>;
+pub type SnapshotId = Uuid;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SaveIssue {
+    Busy,
+    UnsafePath,
+    Unavailable,
+    Changed,
+    InvalidSnapshot,
+    Limit,
+    NoSpace,
+    Cancelled,
+    RecoveryNeeded,
+    Io,
+}
+
+#[derive(Debug)]
+struct Failure(SaveIssue, &'static str);
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.1)
+    }
+}
+
+impl std::error::Error for Failure {}
+
+fn fail(issue: SaveIssue, message: &'static str) -> anyhow::Error {
+    Failure(issue, message).into()
+}
+
+pub fn issue(error: &anyhow::Error) -> SaveIssue {
+    if let Some(error) = error.downcast_ref::<Failure>() {
+        return error.0;
+    }
+    if let Some(error) = error.downcast_ref::<io::Error>() {
+        return match error.raw_os_error() {
+            Some(libc::ENOSPC | libc::EDQUOT) => SaveIssue::NoSpace,
+            Some(libc::ELOOP | libc::ENOTDIR | libc::EXDEV) => SaveIssue::UnsafePath,
+            Some(libc::ENOENT | libc::ENODEV | libc::ESTALE) => SaveIssue::Unavailable,
+            _ if error.kind() == io::ErrorKind::InvalidData => SaveIssue::UnsafePath,
+            _ => SaveIssue::Io,
+        };
+    }
+    SaveIssue::Io
+}
+
+fn check_cancel(cancel: &Cancellation) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(fail(SaveIssue::Cancelled, "save operation cancelled"));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SaveRoots {
+    pub game: PathBuf,
+    /// An app-owned Proton pfx directory, if used by this installation.
+    pub prefix: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveBase {
+    Game,
+    Prefix,
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct SaveSelection {
+    pub base: SaveBase,
+    pub relative: PathBuf,
+}
+
+impl SaveSelection {
+    pub fn validate(&self) -> Result<()> {
+        snapshot::validate_target(self)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SaveCandidate {
+    pub selection: SaveSelection,
+    pub recommended: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotKind {
+    Manual,
+    Automatic,
+    BeforeRestore,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub id: SnapshotId,
+    pub install: Uuid,
+    pub created_unix_millis: u64,
+    pub kind: SnapshotKind,
+    pub files: usize,
+    pub bytes: u64,
+    pub skipped_entries: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RestoreOutcome {
+    Clean,
+    Restored {
+        snapshot: SnapshotId,
+        before: SnapshotId,
+    },
+    RolledBack {
+        before: SnapshotId,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SaveLimits {
+    pub max_files: usize,
+    pub max_bytes: u64,
+    pub max_depth: usize,
+}
+
+impl Default for SaveLimits {
+    fn default() -> Self {
+        Self {
+            max_files: 100_000,
+            max_bytes: 32 * 1024 * 1024 * 1024,
+            max_depth: 48,
+        }
+    }
+}
+
+pub struct SaveStore {
+    root: Dir,
+    limits: SaveLimits,
+}
+
+/// Holds an exclusive nonblocking lock for one install. The session retains
+/// this handle until the game's last save writer has exited.
+pub struct InstallGuard {
+    install: Uuid,
+    room: Dir,
+    store_identity: Identity,
+    _lock: File,
+}
+
+impl SaveStore {
+    pub fn open(root: &Path) -> Result<Self> {
+        Self::open_with_limits(root, SaveLimits::default())
+    }
+
+    pub fn open_with_limits(root: &Path, limits: SaveLimits) -> Result<Self> {
+        if !root.is_absolute() || root.file_name().is_none() {
+            return Err(fail(SaveIssue::UnsafePath, "invalid save store directory"));
+        }
+        if limits.max_files == 0
+            || limits.max_files > 100_000
+            || limits.max_bytes == 0
+            || limits.max_depth == 0
+            || limits.max_depth > 64
+        {
+            return Err(fail(SaveIssue::Limit, "invalid save store limits"));
+        }
+        let dir = match Dir::open(root) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let (parent, name) = Dir::follow_parent(root)?;
+                let dir = parent.ensure_child(&name, 0o700)?;
+                parent.sync()?;
+                dir
+            }
+            Err(error) => return Err(error.into()),
+        };
+        dir.check_private()?;
+        Ok(Self { root: dir, limits })
+    }
+
+    pub fn lock(&self, install: Uuid) -> Result<InstallGuard> {
+        let name = install.to_string();
+        let room = self.root.ensure_child(OsStr::new(&name), 0o700)?;
+        room.check_private()?;
+        self.root.sync()?;
+        let lock = match room.create_file(OsStr::new("install-lock"), 0o600) {
+            Ok(lock) => {
+                lock.sync_all()?;
+                room.sync()?;
+                lock
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                room.read(OsStr::new("install-lock"))?
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !lock.metadata()?.is_file() {
+            return Err(fail(SaveIssue::UnsafePath, "invalid install lock"));
+        }
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::WouldBlock {
+                return Err(fail(SaveIssue::Busy, "installation is in use"));
+            }
+            return Err(error.into());
+        }
+        Ok(InstallGuard {
+            install,
+            room,
+            store_identity: self.root.identity()?,
+            _lock: lock,
+        })
+    }
+
+    fn check_guard(&self, lock: &InstallGuard) -> Result<()> {
+        if self.root.identity()? != lock.store_identity {
+            return Err(fail(
+                SaveIssue::UnsafePath,
+                "installation lock belongs to a different store",
+            ));
+        }
+        let name = lock.install.to_string();
+        if self.root.child(OsStr::new(&name))?.identity()? != lock.room.identity()? {
+            return Err(fail(SaveIssue::Changed, "install store directory changed"));
+        }
+        Ok(())
+    }
+
+    pub fn discover(&self, roots: &SaveRoots) -> Result<Vec<SaveCandidate>> {
+        snapshot::discover(roots)
+    }
+
+    pub fn snapshot(
+        &self,
+        lock: &InstallGuard,
+        roots: &SaveRoots,
+        selected: &[SaveSelection],
+        kind: SnapshotKind,
+        retain: usize,
+        cancel: &Cancellation,
+    ) -> Result<Snapshot> {
+        self.check_guard(lock)?;
+        restore::require_clean(lock)?;
+        if kind == SnapshotKind::BeforeRestore {
+            return Err(fail(SaveIssue::UnsafePath, "reserved snapshot kind"));
+        }
+        snapshot::capture(self, lock, roots, selected, kind, retain, cancel)
+    }
+
+    pub fn list(&self, lock: &InstallGuard) -> Result<Vec<Snapshot>> {
+        self.check_guard(lock)?;
+        snapshot::list(self, lock)
+    }
+
+    pub fn needs_recovery(&self, lock: &InstallGuard) -> Result<bool> {
+        self.check_guard(lock)?;
+        restore::needs_recovery(lock)
+    }
+
+    pub fn restore(
+        &self,
+        lock: &InstallGuard,
+        roots: &SaveRoots,
+        snapshot: SnapshotId,
+        cancel: &Cancellation,
+    ) -> Result<RestoreOutcome> {
+        self.check_guard(lock)?;
+        restore::restore(self, lock, roots, snapshot, cancel)
+    }
+
+    pub fn recover(&self, lock: &InstallGuard, roots: &SaveRoots) -> Result<RestoreOutcome> {
+        self.check_guard(lock)?;
+        restore::recover(self, lock, roots)
+    }
+}

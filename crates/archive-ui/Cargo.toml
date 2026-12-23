@@ -1,0 +1,18 @@
+[package]
+name = "wdeck-archive-ui"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+wdeck-protocol.workspace = true
+wdeck-saves.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

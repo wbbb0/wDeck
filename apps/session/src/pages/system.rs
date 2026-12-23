@@ -1,0 +1,349 @@
+use super::*;
+use crate::pages::game::selected;
+
+fn power_label(key: &str) -> &'static str {
+    match key {
+        "return" => "返回原版 Steam",
+        "desktop" => "进入桌面",
+        "restart" => "重新启动",
+        "off" => "关机",
+        "sleep" => "睡眠",
+        "exit" => "退出预览",
+        _ => "取消",
+    }
+}
+impl Core {
+    pub(super) fn system_page(&self) -> Result<Page> {
+        let b = |v: Option<bool>| match v {
+            Some(true) => "已开启",
+            Some(false) => "已关闭",
+            None => "未连接",
+        };
+        Ok(Page::new("system", "系统设置").fields([
+            Field::new("wifi", "Wi-Fi").glyph("wifi").value(
+                self.control
+                    .snapshot
+                    .wifi_name
+                    .as_deref()
+                    .unwrap_or(b(self.status.wifi)),
+            ),
+            Field::new("bluetooth", "蓝牙")
+                .glyph("bluetooth")
+                .value(b(self.status.bluetooth)),
+            Field::new("audio", "声音").glyph("volume"),
+            Field::new("display", "显示与亮度").glyph("sun"),
+            Field::new("theme", "外观")
+                .value(if self.theme.light { "浅色" } else { "深色" })
+                .glyph("palette"),
+            Field::new("storage", "游戏与存储").glyph("folder"),
+            Field::new("battery", "电池与供电")
+                .value(&self.status.battery)
+                .glyph("power"),
+            Field::new("quiet", "免打扰").toggle(self.theme.quiet),
+            Field::new("private", "隐藏通知内容").toggle(self.theme.private),
+            Field::new("double", "双击 Home 切换应用")
+                .toggle(db::preference(&self.db, "double_home")?.unwrap_or(true)),
+            Field::new("notify", "系统通知")
+                .value(if self.notices.owned() {
+                    "已接管"
+                } else {
+                    "仅任务通知"
+                })
+                .readonly(),
+            Field::new("power", "电源选项").glyph("power"),
+        ]))
+    }
+    pub(super) fn theme_page(&self) -> Page {
+        let mut p = Page::new("appearance", "外观").style(Style::Appearance);
+        for (n, label) in [
+            "青柠", "薄荷", "天蓝", "蓝色", "紫色", "玫红", "珊瑚", "琥珀",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut f = Field::new(format!("tint:{n}"), *label);
+            f.control = Control::Color(n as u8);
+            if self.theme.accent == n as u8 {
+                f.value = "selected".into();
+            }
+            p.push(f);
+        }
+        for (light, label) in [(false, "深色"), (true, "浅色")] {
+            p.push(
+                Field::new(if light { "light" } else { "dark" }, label)
+                    .value(if self.theme.light == light { "✓" } else { "" })
+                    .action(),
+            );
+        }
+        p.push(Field::new("reduced", "减少动画").toggle(self.theme.reduced));
+        p
+    }
+    pub(super) fn storage_page(&self) -> Result<Page> {
+        let root = db::library_root(&self.db, &self.paths)?;
+        Ok(Page::new("storage", "游戏与存储").fields([
+            Field::new("root", "游戏根目录")
+                .note(root.to_string_lossy().as_ref())
+                .glyph("folder"),
+            Field::new("open_root", "浏览游戏目录").glyph("folder"),
+            Field::new("backup", "本地存档备份")
+                .note(self.paths.saves.to_string_lossy().as_ref())
+                .glyph("folder"),
+            Field::new("prefixes", "独立前缀")
+                .note(self.paths.prefixes.to_string_lossy().as_ref())
+                .glyph("folder"),
+            Field::new("scan", "重新检查 Steam 安装").glyph("steam"),
+            Field::new("hidden", "已隐藏的游戏")
+                .value(self.games.iter().filter(|g| g.hidden).count().to_string()),
+        ]))
+    }
+    pub(super) fn hidden_page(&self) -> Page {
+        let mut p = Page::new("hidden", "已隐藏的游戏");
+        for g in self.games.iter().filter(|r| r.hidden) {
+            p.push(
+                Field::new(format!("unhide:{}", g.id()), &g.install.name)
+                    .value("恢复")
+                    .action(),
+            );
+        }
+        if p.fields.is_empty() {
+            p.note = "暂无已隐藏的游戏".into();
+        }
+        p
+    }
+    fn busy(&self) -> bool {
+        !self.tasks.groups.is_empty()
+            || !self.pending_backups.is_empty()
+            || !self.pending_launch.is_empty()
+            || self.workflow.busy()
+            || self.archives.busy()
+    }
+    pub(super) fn power_page(&self) -> Page {
+        let mut p = Page::new("power", "电源选项").style(Style::Dialog);
+        if self.managed {
+            for k in ["sleep", "return", "desktop", "restart", "off"] {
+                p.push(Field::new(k, power_label(k)).action());
+            }
+        } else {
+            p.push(Field::new("exit", power_label("exit")).action());
+        }
+        p.push(Field::new("cancel", "取消").action());
+        p
+    }
+    pub(super) fn confirm_page(&self, key: &str) -> Page {
+        let blocked = self.busy() && key != "sleep";
+        let message = if blocked {
+            let items = self
+                .card_list()
+                .into_iter()
+                .filter(|c| c.id != "home" && c.id != "files")
+                .map(|c| c.title)
+                .take(3)
+                .collect::<Vec<_>>()
+                .join("、");
+            if items.is_empty() {
+                "请等待存档或后台任务完成".into()
+            } else {
+                format!("请先关闭正在运行的任务 · {items}")
+            }
+        } else if key == "sleep" {
+            "按电源键唤醒".into()
+        } else {
+            "将结束当前 wDeck 会话".into()
+        };
+        Page::new(format!("confirm.{key}"), format!("{}？", power_label(key)))
+            .style(Style::Confirm)
+            .note(message)
+            .fields([
+                Field::new("cancel", "取消").action(),
+                Field::new("yes", power_label(key)).off(blocked).action(),
+            ])
+    }
+    pub(super) fn quick_page(&self) -> Page {
+        let mut p = Page::new("quick", "快速控制").style(Style::Quick);
+        let s = &self.control.snapshot;
+        let state = |v: Option<bool>| match v {
+            Some(true) => "开",
+            Some(false) => "关",
+            None => "—",
+        };
+        let vol = s.output_volume.map_or(0, |v| v.percent.min(100));
+        let light = s.main_backlight.as_ref().map_or(0, |v| v.percent);
+        p.push(
+            Field::new("volume", "音量")
+                .glyph("volume")
+                .range(0, 100, 5, vol as i32)
+                .off(!self.managed || s.output_volume.is_none()),
+        );
+        p.push(
+            Field::new("brightness", "主屏亮度")
+                .glyph("sun")
+                .range(1, 100, 1, light.max(1) as i32)
+                .off(!self.managed || s.main_backlight.as_ref().is_none_or(|v| v.write_blocked)),
+        );
+        p.push(
+            Field::new("wifi", "Wi-Fi")
+                .glyph("wifi")
+                .value(s.wifi_name.as_deref().unwrap_or(state(s.wifi))),
+        );
+        p.push(
+            Field::new("bluetooth", "蓝牙")
+                .glyph("bluetooth")
+                .value(state(s.bluetooth)),
+        );
+        if !self.control.capabilities.profiles.is_empty() {
+            p.push(self.profile_field(self.control.default_profile));
+        }
+        p.push(Field::new("quiet", "免打扰").toggle(self.theme.quiet));
+        p.push(Field::new("display", "显示与亮度").glyph("sun"));
+        p.push(Field::new("audio", "音频设备").glyph("volume"));
+        p
+    }
+    pub(super) fn playing_page(&self) -> Page {
+        let g = self.owner_task().and_then(|id| self.game(&id).ok());
+        let mut p = Page::new("game", g.as_ref().map_or("输入与性能", |r| &r.install.name))
+            .style(Style::Quick);
+        let id = g.as_ref().map(db::Record::id);
+        p.push(
+            Field::new("layout", "按键布局")
+                .value(
+                    self.layouts
+                        .name(&self.db, id.as_deref())
+                        .unwrap_or_default(),
+                )
+                .glyph("gamepad"),
+        );
+        if let Some(r) = g {
+            if !self.control.capabilities.profiles.is_empty() {
+                p.push(self.profile_field(r.options.performance.profile));
+            }
+            if !self.control.capabilities.frame_limits.is_empty() {
+                p.push(self.fps_field(r.options.performance.frame_limit));
+            }
+            p.push(Field::new("settings", "游戏设置"));
+        } else {
+            p.push(Field::new("tips", "游戏启动后可单独调整性能").readonly());
+        }
+        p
+    }
+    pub(super) fn system_field(
+        &mut self,
+        r: Role,
+        v: View,
+        key: &str,
+        value: String,
+    ) -> Result<()> {
+        match (&v, key) {
+            (_, "wifi" | "bluetooth" | "audio" | "display") => {
+                return self.push(r, View::Device(key.into()))
+            }
+            (_, "battery") => return self.push(r, View::Device("power".into())),
+            (_, "theme") => return self.push(r, View::Theme),
+            (_, "storage") => return self.push(r, View::Storage),
+            (_, "hidden") => return self.push(r, View::Hidden),
+            (_, "power") => return self.push(r, View::Power),
+            (_, "cancel") => return self.pop(r),
+            (_, "double") => {
+                let on = value == "true";
+                db::set(&self.db, "double_home", &on)?;
+                self.send_input(Input::SetDoubleClick(on))?;
+            }
+            _ if key.starts_with("tint:")
+                || matches!(key, "quiet" | "private" | "light" | "dark" | "reduced") =>
+            {
+                match key {
+                    "quiet" => self.theme.quiet = value == "true",
+                    "private" => self.theme.private = value == "true",
+                    "reduced" => self.theme.reduced = value == "true",
+                    "light" | "dark" => self.theme.light = key == "light",
+                    _ => self.theme.accent = key[5..].parse::<u8>()?.min(7),
+                }
+                db::set(&self.db, "theme", &self.theme)?;
+                self.ui.broadcast(Event::Theme(self.theme.clone()));
+                self.send_input(Input::SetQuiet(self.theme.quiet))?;
+                if self.theme.quiet {
+                    self.hide_toast()?;
+                }
+            }
+            (View::Storage, "root") => {
+                self.pages.root_picker = true;
+                self.pending_files =
+                    Some((Some(Pick::Root), db::library_root(&self.db, &self.paths)?));
+                return self.go("files");
+            }
+            (View::Storage, "open_root") => {
+                return self.open(
+                    r,
+                    Route::Files(Some(db::library_root(&self.db, &self.paths)?)),
+                )
+            }
+            (View::Storage, "prefixes") => {
+                return self.open(r, Route::Files(Some(self.paths.prefixes.clone())))
+            }
+            (View::Storage, "backup") => {
+                return self.open(r, Route::Files(Some(self.paths.saves.clone())))
+            }
+            (View::Storage, "scan") => {
+                self.workers.queue(Work::Scan);
+                self.inform("正在检查已安装游戏");
+            }
+            (View::Hidden, k) if k.starts_with("unhide:") => {
+                self.game_action(&k[7..], GameAction::Restore)?
+            }
+            (View::Power, _) => return self.push(r, View::Confirm(key.into())),
+            (View::Confirm(action), "yes") => return self.execute(action),
+            (View::Shelf(0), "volume") => {
+                let level = value.parse::<u8>()?;
+                if self.workers.queue(Work::Volume(level)) {
+                    if let Some(ref mut audio) = self.control.snapshot.output_volume {
+                        audio.percent = level.into();
+                    }
+                }
+            }
+            (View::Shelf(0), "brightness") => {
+                let level = value.parse::<u8>()?;
+                if self.workers.queue(Work::Brightness { main: true, level }) {
+                    if let Some(ref mut light) = self.control.snapshot.main_backlight {
+                        light.percent = level;
+                    }
+                }
+            }
+            (View::Shelf(0), "profile") => {
+                self.control.default_profile =
+                    selected(&self.control.capabilities.profiles, &value)?;
+                self.update_performance()?;
+            }
+            (View::Shelf(1), "layout") => {
+                let owner = self.owner_task().filter(|id| self.game(id).is_ok());
+                return self.push(r, View::Layout(owner));
+            }
+            (View::Shelf(1), "settings" | "fps" | "profile") => {
+                if let Some(id) = self.owner_task() {
+                    return self.game_field(r, &id, key, value);
+                }
+            }
+            _ => return Ok(()),
+        }
+        self.render_page(r)
+    }
+    fn execute(&mut self, key: &str) -> Result<()> {
+        if self.busy() && key != "sleep" {
+            self.inform("请先结束正在运行的任务");
+            return Ok(());
+        }
+        if (key == "exit" && !self.managed) || (key == "return" && self.managed) {
+            self.done = true;
+            return Ok(());
+        }
+        ensure!(self.managed, "no managed seat");
+        let (program, arg) = match key {
+            "desktop" => ("/usr/bin/steamos-session-select", "desktop"),
+            "off" => ("/usr/bin/systemctl", "poweroff"),
+            "sleep" => ("/usr/bin/systemctl", "suspend"),
+            "restart" => ("/usr/bin/systemctl", "reboot"),
+            _ => return Ok(()),
+        };
+        self.workers.queue(Work::System { program, arg });
+        self.inform("已请求系统执行");
+        Ok(())
+    }
+}

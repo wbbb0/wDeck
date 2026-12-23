@@ -1,0 +1,461 @@
+use crate::{
+    engine::{Effect, Engine},
+    *,
+};
+use std::{
+    io,
+    sync::mpsc::{self, Receiver, Sender},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+pub struct InputWorker {
+    pub commands: Sender<InputCommand>,
+    pub events: Receiver<InputEvent>,
+    pub thread: JoinHandle<()>,
+}
+
+impl InputWorker {
+    pub fn send(&self, command: InputCommand) -> Result<(), mpsc::SendError<InputCommand>> {
+        self.commands.send(command)
+    }
+}
+
+pub fn spawn(options: InputOptions) -> io::Result<InputWorker> {
+    #[cfg(target_os = "linux")]
+    {
+        start(crate::linux::LinuxBackend::new(options))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = options;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native input requires Linux",
+        ))
+    }
+}
+
+pub fn spawn_simulated() -> io::Result<(InputWorker, Sender<PhysicalEvent>, Receiver<OutputEvent>)>
+{
+    let (physical_tx, physical_rx) = mpsc::channel();
+    let (output_tx, output_rx) = mpsc::channel();
+    let worker = start(FakeBackend {
+        physical: physical_rx,
+        output: output_tx,
+    })?;
+    Ok((worker, physical_tx, output_rx))
+}
+
+pub(crate) trait Backend: Send + 'static {
+    fn poll(&mut self, now: Instant) -> Vec<Result<PhysicalEvent, String>>;
+    fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), String>;
+    fn output(&mut self, event: OutputEvent) -> Result<(), String>;
+    fn flush(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn before_navigation(&self) -> Result<(), String> {
+        Ok(())
+    }
+    fn fence(&mut self) {}
+    fn devices(&mut self, _selectors: Vec<DeviceSelector>) -> Vec<PhysicalEvent> {
+        Vec::new()
+    }
+    fn calibrate(
+        &mut self,
+        _device: u64,
+        _axis: Axis,
+        _calibration: AxisCalibration,
+    ) -> Result<Vec<PhysicalEvent>, String> {
+        Err("calibration requires an attached Linux device".into())
+    }
+    fn poll_interval(&self) -> Duration {
+        Duration::from_millis(8)
+    }
+}
+
+struct FakeBackend {
+    physical: Receiver<PhysicalEvent>,
+    output: Sender<OutputEvent>,
+}
+
+impl Backend for FakeBackend {
+    fn poll(&mut self, _: Instant) -> Vec<Result<PhysicalEvent, String>> {
+        self.physical.try_iter().take(512).map(Ok).collect()
+    }
+    fn prepare(&mut self, _: Target, _: OutputMode) -> Result<(), String> {
+        Ok(())
+    }
+    fn output(&mut self, event: OutputEvent) -> Result<(), String> {
+        self.output.send(event).map_err(|error| error.to_string())
+    }
+}
+
+fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
+    let (commands, command_rx) = mpsc::channel();
+    let (event_tx, events) = mpsc::channel();
+    let thread = thread::Builder::new()
+        .name("wdeck-input".into())
+        .spawn(move || {
+            let mut engine = Engine::default();
+            let mut next_command = None;
+            loop {
+                let now = Instant::now();
+                let mut commands = next_command
+                    .take()
+                    .into_iter()
+                    .chain(command_rx.try_iter())
+                    .take(128);
+                let stop = commands.any(|command| {
+                    if matches!(command, InputCommand::Shutdown) {
+                        return true;
+                    }
+                    handle(&mut engine, &mut backend, &event_tx, command, now);
+                    false
+                });
+                if stop {
+                    break;
+                }
+                let batch = backend.poll(now);
+                let disconnected: std::collections::BTreeSet<_> = batch
+                    .iter()
+                    .filter_map(|event| {
+                        if let Ok(PhysicalEvent::Disconnect { device }) = event {
+                            Some(*device)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for &device in &disconnected {
+                    engine.physical(PhysicalEvent::Disconnect { device }, now);
+                }
+                engine.tick(now);
+                for event in batch {
+                    match event {
+                        Ok(PhysicalEvent::Disconnect { .. }) => (),
+                        Ok(PhysicalEvent::Connect { ref info, .. })
+                            if disconnected.contains(&info.id) =>
+                        {
+                            ()
+                        }
+                        Ok(
+                            PhysicalEvent::Button { device, .. }
+                            | PhysicalEvent::Axis { device, .. },
+                        ) if disconnected.contains(&device) => (),
+                        Ok(event) => engine.physical(event, now),
+                        Err(message) => engine.event(InputEvent::Error { message }),
+                    }
+                }
+                if let Err(message) = drain(&mut engine, &mut backend, &event_tx) {
+                    fault(&mut engine, &mut backend, &event_tx, message);
+                }
+                match command_rx.recv_timeout(backend.poll_interval()) {
+                    Ok(command) => next_command = Some(command),
+                    Err(mpsc::RecvTimeoutError::Timeout) => (),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            engine.close_gate();
+            let _ = drain(&mut engine, &mut backend, &event_tx);
+            backend.fence();
+        })?;
+    Ok(InputWorker {
+        commands,
+        events,
+        thread,
+    })
+}
+
+fn handle(
+    engine: &mut Engine,
+    backend: &mut impl Backend,
+    events: &Sender<InputEvent>,
+    command: InputCommand,
+    now: Instant,
+) {
+    let result = match command {
+        InputCommand::BeginFocus { generation } if engine.begin_focus(generation) => {
+            let result = drain(engine, backend, events);
+            if result.is_ok() {
+                engine.event(InputEvent::Stopped { generation });
+            }
+            result
+        }
+        InputCommand::ConfirmFocus {
+            generation,
+            target,
+            preset,
+        } if engine.pending && generation == engine.generation => {
+            match preset
+                .validate()
+                .map_err(|error| error.to_string())
+                .and_then(|()| backend.prepare(target, preset.mode))
+            {
+                Ok(()) => {
+                    engine.confirm_focus(generation, target, preset);
+                    Ok(())
+                }
+                Err(message) => Err(message),
+            }
+        }
+        InputCommand::SetPreset(preset) => {
+            if let Err(error) = preset.validate() {
+                engine.event(InputEvent::Error {
+                    message: error.to_string(),
+                });
+                return;
+            }
+            let target = engine.target;
+            engine.close_gate();
+            drain(engine, backend, events)
+                .and_then(|()| backend.prepare(target, preset.mode))
+                .map(|()| {
+                    engine.apply_preset(preset, target);
+                })
+        }
+        InputCommand::ConfigureDevices(selectors) => {
+            for event in backend.devices(selectors) {
+                engine.physical(event, now);
+            }
+            Ok(())
+        }
+        InputCommand::SetCalibration {
+            device,
+            axis,
+            calibration,
+        } => {
+            match backend.calibrate(device, axis, calibration) {
+                Ok(physical) => {
+                    for event in physical {
+                        engine.physical(event, now);
+                    }
+                }
+                Err(message) => engine.event(InputEvent::Error { message }),
+            }
+            Ok(())
+        }
+        other => {
+            engine.configure(other, now);
+            Ok(())
+        }
+    };
+    if let Err(message) = result.and_then(|()| drain(engine, backend, events)) {
+        fault(engine, backend, events, message);
+    }
+}
+
+fn drain(
+    engine: &mut Engine,
+    backend: &mut impl Backend,
+    events: &Sender<InputEvent>,
+) -> Result<(), String> {
+    let mut outgoing = Vec::new();
+    let mut wrote = false;
+    let mut result = Ok(());
+    for effect in engine.effects.drain(..) {
+        match effect {
+            Effect::Event(event) => outgoing.push(event),
+            Effect::Output(event) if result.is_ok() => {
+                result = backend.output(event);
+                wrote = true;
+            }
+            Effect::Output(_) => (),
+        }
+    }
+    if wrote && result.is_ok() {
+        result = backend.flush();
+    }
+    if result.is_ok()
+        && outgoing
+            .iter()
+            .any(|event| matches!(event, InputEvent::Navigate { pressed: true, .. }))
+    {
+        result = backend.before_navigation();
+    }
+    for event in outgoing {
+        if result.is_ok()
+            || matches!(
+                event,
+                InputEvent::Navigate { pressed: false, .. }
+                    | InputEvent::DeviceAdded(_)
+                    | InputEvent::DeviceRemoved { .. }
+            )
+        {
+            let _ = events.send(event);
+        }
+    }
+    result
+}
+
+fn fault(
+    engine: &mut Engine,
+    backend: &mut impl Backend,
+    events: &Sender<InputEvent>,
+    message: String,
+) {
+    engine.close_gate();
+    engine.pending = false;
+    // Try to neutralize the previously owned output before closing the lease.
+    let _ = drain(engine, backend, events);
+    backend.fence();
+    let _ = events.send(InputEvent::OutputLost {
+        generation: engine.generation,
+    });
+    let _ = events.send(InputEvent::Error { message });
+}
+
+#[cfg(test)]
+mod fault_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct FailingOutput {
+        reject_prepare: bool,
+        reject_next_flush: bool,
+        fences: usize,
+        sent: Vec<OutputEvent>,
+    }
+
+    impl Backend for FailingOutput {
+        fn poll(&mut self, _: Instant) -> Vec<Result<PhysicalEvent, String>> {
+            Vec::new()
+        }
+
+        fn prepare(&mut self, _: Target, _: OutputMode) -> Result<(), String> {
+            if self.reject_prepare {
+                Err("prepare failed".into())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn output(&mut self, event: OutputEvent) -> Result<(), String> {
+            self.sent.push(event);
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), String> {
+            if std::mem::take(&mut self.reject_next_flush) {
+                Err("flush failed".into())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn fence(&mut self) {
+            self.fences += 1;
+        }
+    }
+
+    fn assert_loss(events: &Receiver<InputEvent>, generation: u64, diagnostic: &str) {
+        let events: Vec<_> = events.try_iter().collect();
+        assert!(events.contains(&InputEvent::OutputLost { generation }));
+        assert!(events.contains(&InputEvent::Error {
+            message: diagnostic.into()
+        }));
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            InputEvent::Stopped { .. } | InputEvent::FocusReady { .. }
+        )));
+    }
+
+    #[test]
+    fn rejected_confirmation_revokes_lease_and_reports_generation() {
+        let now = Instant::now();
+        let (send, events) = mpsc::channel();
+        let mut engine = Engine::default();
+        let mut backend = FailingOutput {
+            reject_prepare: true,
+            ..FailingOutput::default()
+        };
+        assert!(engine.begin_focus(7));
+        handle(
+            &mut engine,
+            &mut backend,
+            &send,
+            InputCommand::ConfirmFocus {
+                generation: 7,
+                target: Target::Game { window: 46 },
+                preset: Preset::desktop(),
+            },
+            now,
+        );
+        assert_loss(&events, 7, "prepare failed");
+        assert_eq!(backend.fences, 1);
+        assert_eq!(engine.target, Target::Disabled);
+        assert!(!engine.pending);
+    }
+
+    #[test]
+    fn neutralization_failure_during_begin_focus_never_acknowledges_stopped() {
+        let now = Instant::now();
+        let (send, events) = mpsc::channel();
+        let (mut engine, mut backend) = held_button(now);
+        backend.reject_next_flush = true;
+        handle(
+            &mut engine,
+            &mut backend,
+            &send,
+            InputCommand::BeginFocus { generation: 8 },
+            now,
+        );
+        assert_loss(&events, 8, "flush failed");
+        assert_eq!(backend.fences, 1);
+        assert_eq!(
+            backend.sent.last(),
+            Some(&OutputEvent::Button(OutputButton::Key(Key::Enter), false))
+        );
+    }
+
+    #[test]
+    fn stable_flush_failure_tries_to_release_held_output_before_fencing() {
+        let now = Instant::now();
+        let (send, events) = mpsc::channel();
+        let (mut engine, mut backend) = held_button(now);
+        backend.reject_next_flush = true;
+        let message = drain(&mut engine, &mut backend, &send).unwrap_err();
+        fault(&mut engine, &mut backend, &send, message);
+        assert_loss(&events, 7, "flush failed");
+        let target = OutputButton::Key(Key::Enter);
+        assert_eq!(
+            backend.sent,
+            [
+                OutputEvent::Button(target, true),
+                OutputEvent::Button(target, false)
+            ]
+        );
+        assert_eq!(backend.fences, 1);
+        assert_eq!(engine.target, Target::Disabled);
+    }
+
+    fn held_button(now: Instant) -> (Engine, FailingOutput) {
+        let mut engine = Engine::default();
+        assert!(engine.begin_focus(7));
+        engine.confirm_focus(7, Target::Game { window: 46 }, Preset::desktop());
+        engine.physical(
+            PhysicalEvent::Connect {
+                info: DeviceInfo {
+                    id: 1,
+                    name: "fixture".into(),
+                    path: "test".into(),
+                    buttons: vec![Button::South],
+                    axes: vec![],
+                },
+                held: vec![],
+                axes: [0.0; 6],
+            },
+            now,
+        );
+        engine.effects.clear();
+        engine.physical(
+            PhysicalEvent::Button {
+                device: 1,
+                button: Button::South,
+                pressed: true,
+            },
+            now,
+        );
+        (engine, FailingOutput::default())
+    }
+}

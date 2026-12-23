@@ -1,0 +1,634 @@
+//! Minimal Linux bindings for the public UnRAR DLL API. Loaded in the worker
+//! only, after Bubblewrap has isolated input from writable output.
+
+use crate::fs::Dir;
+use crate::names::{archive_path, path_key};
+use crate::tree::check_space;
+use crate::{issue, problem, Issue, Limits, Result, SessionPassword};
+use libc::{c_char, c_int, c_long, c_uint, c_void, wchar_t};
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::{mem, ptr, slice};
+
+const DLL_VERSION_MIN: i32 = 8;
+const DLL_VERSION_MAX: i32 = 11;
+const END_ARCHIVE: i32 = 10;
+const RAR_OPEN_EXTRACT: u32 = 1;
+const RAR_TEST: i32 = 1;
+const DIRECTORY: u32 = 0x20;
+const SPLIT_BEFORE: u32 = 1;
+const DICTIONARY_MAX_KIB: u32 = 256 * 1024;
+const CHANGE_VOLUME: u32 = 0;
+const PROCESS_DATA: u32 = 1;
+const NEED_PASSWORD: u32 = 2;
+const CHANGE_VOLUME_WIDE: u32 = 3;
+const NEED_PASSWORD_WIDE: u32 = 4;
+const LARGE_DICTIONARY: u32 = 5;
+
+type Handle = *mut c_void;
+type Callback = unsafe extern "C" fn(c_uint, c_long, c_long, c_long) -> c_int;
+
+// RAROpenArchiveDataEx and RARHeaderDataEx in the RARLAB public dll.hpp use
+// pack(1) and reserve storage for extensions. Keep sizes/order ABI exact.
+#[repr(C, packed)]
+struct OpenData {
+    archive: *mut c_char,
+    archive_wide: *mut wchar_t,
+    mode: c_uint,
+    result: c_uint,
+    comment: *mut c_char,
+    comment_buffer_size: c_uint,
+    comment_size: c_uint,
+    comment_state: c_uint,
+    flags: c_uint,
+    callback: Option<Callback>,
+    user_data: c_long,
+    op_flags: c_uint,
+    comment_wide: *mut wchar_t,
+    mark_of_web: *mut wchar_t,
+    max_disk_write: c_uint,
+    max_allocate: c_uint,
+    max_runtime: c_uint,
+    reserved: [c_uint; 20],
+}
+
+#[repr(C, packed)]
+struct HeaderData {
+    archive: [c_char; 1024],
+    archive_wide: [wchar_t; 1024],
+    name: [c_char; 1024],
+    name_wide: [wchar_t; 1024],
+    flags: c_uint,
+    packed_size: c_uint,
+    packed_high: c_uint,
+    unpacked_size: c_uint,
+    unpacked_high: c_uint,
+    host: c_uint,
+    crc: c_uint,
+    time: c_uint,
+    version: c_uint,
+    method: c_uint,
+    attributes: c_uint,
+    comment: *mut c_char,
+    comment_buffer_size: c_uint,
+    comment_size: c_uint,
+    comment_state: c_uint,
+    dictionary_size: c_uint,
+    hash_type: c_uint,
+    hash: [c_char; 32],
+    redirect: c_uint,
+    redirect_name: *mut wchar_t,
+    redirect_size: c_uint,
+    target_directory: c_uint,
+    modification_low: c_uint,
+    modification_high: c_uint,
+    creation_low: c_uint,
+    creation_high: c_uint,
+    access_low: c_uint,
+    access_high: c_uint,
+    expanded_archive: *mut wchar_t,
+    expanded_archive_size: c_uint,
+    expanded_name: *mut wchar_t,
+    expanded_name_size: c_uint,
+    reserved: [c_uint; 982],
+}
+
+struct Library(*mut c_void);
+
+impl Library {
+    fn open() -> Result<Self> {
+        let handle = unsafe {
+            libc::dlopen(
+                c"/native-unrar.so".as_ptr(),
+                libc::RTLD_NOW | libc::RTLD_LOCAL,
+            )
+        };
+        if handle.is_null() {
+            return Err(problem(
+                Issue::BackendUnavailable,
+                "native UnRAR library cannot be loaded",
+            ));
+        }
+        Ok(Self(handle))
+    }
+
+    fn lookup(&self, symbol: &std::ffi::CStr) -> Result<*mut c_void> {
+        let address = unsafe { libc::dlsym(self.0, symbol.as_ptr()) };
+        if address.is_null() {
+            return Err(problem(
+                Issue::BackendUnavailable,
+                "native UnRAR symbol unavailable",
+            ));
+        }
+        Ok(address)
+    }
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        unsafe { libc::dlclose(self.0) };
+    }
+}
+
+type GetVersion = unsafe extern "C" fn() -> c_int;
+type Open = unsafe extern "C" fn(*mut OpenData) -> Handle;
+type Close = unsafe extern "C" fn(Handle) -> c_int;
+type ReadHeader = unsafe extern "C" fn(Handle, *mut HeaderData) -> c_int;
+type Process = unsafe extern "C" fn(Handle, c_int, *mut wchar_t, *mut wchar_t) -> c_int;
+
+struct Archive {
+    handle: Handle,
+    close: Close,
+    header: ReadHeader,
+    process: Process,
+}
+
+impl Archive {
+    fn open(library: &Library, first: &str, context: &mut Context) -> Result<Self> {
+        // The loaded symbols have these exact public C signatures on Linux.
+        let version = unsafe {
+            mem::transmute::<*mut c_void, GetVersion>(library.lookup(c"RARGetDllVersion")?)
+        };
+        if !(DLL_VERSION_MIN..=DLL_VERSION_MAX).contains(&unsafe { version() }) {
+            return Err(problem(
+                Issue::BackendUnavailable,
+                "unsupported UnRAR ABI version",
+            ));
+        }
+        let open =
+            unsafe { mem::transmute::<*mut c_void, Open>(library.lookup(c"RAROpenArchiveEx")?) };
+        let close =
+            unsafe { mem::transmute::<*mut c_void, Close>(library.lookup(c"RARCloseArchive")?) };
+        let header = unsafe {
+            mem::transmute::<*mut c_void, ReadHeader>(library.lookup(c"RARReadHeaderEx")?)
+        };
+        let process =
+            unsafe { mem::transmute::<*mut c_void, Process>(library.lookup(c"RARProcessFileW")?) };
+        let name = CString::new(format!("/input/{first}"))?;
+        // All-zero is the documented initialization. A null function pointer
+        // is represented by None and all integer/pointer fields accept zero.
+        let mut options: OpenData = unsafe { mem::zeroed() };
+        options.archive = name.as_ptr().cast_mut();
+        options.mode = RAR_OPEN_EXTRACT;
+        options.callback = Some(callback);
+        options.user_data = (context as *mut Context) as c_long;
+        options.max_allocate = 512;
+        options.max_runtime = 3600;
+        let handle = unsafe { open(&mut options) };
+        if handle.is_null() {
+            return Err(context.decode_error(options.result as i32));
+        }
+        Ok(Self {
+            handle,
+            close,
+            header,
+            process,
+        })
+    }
+
+    fn header(&self, context: &mut Context) -> Result<Option<(HeaderData, String)>> {
+        let mut header: HeaderData = unsafe { mem::zeroed() };
+        let mut expanded = [0; 4096];
+        header.expanded_name = expanded.as_mut_ptr();
+        header.expanded_name_size = expanded.len() as c_uint;
+        let status = unsafe { (self.header)(self.handle, &mut header) };
+        context.check_callback()?;
+        if status == END_ARCHIVE {
+            return Ok(None);
+        }
+        if status != 0 {
+            return Err(context.decode_error(status));
+        }
+        let fallback = header.name_wide;
+        let name = if expanded[0] != 0 {
+            &expanded[..]
+        } else {
+            &fallback[..]
+        };
+        let length = name
+            .iter()
+            .position(|value| *value == 0)
+            .filter(|length| *length < name.len() - 1)
+            .ok_or_else(|| problem(Issue::UnsafePath, "RAR entry path is truncated"))?;
+        let path = name[..length]
+            .iter()
+            .map(|value| {
+                char::from_u32(*value as u32)
+                    .ok_or_else(|| problem(Issue::UnsafePath, "invalid Unicode in RAR entry"))
+            })
+            .collect::<Result<String>>()?;
+        Ok(Some((header, path)))
+    }
+
+    fn read_contents(&self, context: &mut Context) -> Result<()> {
+        // TEST validates the decoder's CRC and exposes decompressed bytes in
+        // PROCESS_DATA. Only Rust opens output paths; no native extract mode.
+        let status =
+            unsafe { (self.process)(self.handle, RAR_TEST, ptr::null_mut(), ptr::null_mut()) };
+        context.check_callback()?;
+        if status != 0 {
+            return Err(context.decode_error(status));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Archive {
+    fn drop(&mut self) {
+        unsafe { (self.close)(self.handle) };
+    }
+}
+
+struct Context {
+    password: Option<SessionPassword>,
+    root: Dir,
+    limits: Limits,
+    file: Option<File>,
+    left: u64,
+    output_bytes: u64,
+    checked_space_at: u64,
+    failure: Option<anyhow::Error>,
+}
+
+impl Context {
+    fn check_callback(&mut self) -> Result<()> {
+        self.failure.take().map_or(Ok(()), Err)
+    }
+
+    fn decode_error(&mut self, status: i32) -> anyhow::Error {
+        if let Some(error) = self.failure.take() {
+            return error;
+        }
+        match status {
+            15 => problem(Issue::MissingVolume, "RAR volume could not be opened"),
+            22 => problem(Issue::NeedPassword, "RAR password required"),
+            24 => problem(Issue::BadPassword, "RAR password did not match"),
+            11 | 25 | 26 => problem(Issue::Limit, "RAR decoder exceeded a resource limit"),
+            _ => problem(Issue::InvalidArchive, "RAR archive could not be verified"),
+        }
+    }
+
+    fn data(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let count = bytes.len() as u64;
+        self.left = self.left.checked_sub(count).ok_or_else(|| {
+            problem(
+                Issue::InvalidArchive,
+                "RAR entry exceeded its declared size",
+            )
+        })?;
+        self.output_bytes = self
+            .output_bytes
+            .checked_add(count)
+            .filter(|written| *written <= self.limits.bytes)
+            .ok_or_else(|| problem(Issue::Limit, "RAR output exceeds byte limit"))?;
+        if self.output_bytes - self.checked_space_at >= 4 * 1024 * 1024 {
+            check_space(&self.root, count, self.limits.keep_free_bytes)?;
+            self.checked_space_at = self.output_bytes;
+        }
+        self.file
+            .as_mut()
+            .ok_or_else(|| problem(Issue::InvalidArchive, "unexpected data in RAR entry"))?
+            .write_all(bytes)?;
+        Ok(())
+    }
+}
+
+unsafe extern "C" fn callback(
+    message: c_uint,
+    data: c_long,
+    first: c_long,
+    second: c_long,
+) -> c_int {
+    // UnRAR invokes callbacks synchronously for this archive. It supplies
+    // valid buffers for the byte count/capacity associated with each message.
+    let context = unsafe { &mut *(data as *mut Context) };
+    if context.failure.is_some() {
+        return -1;
+    }
+    let result = match message {
+        PROCESS_DATA if second == 0 => Ok(()),
+        PROCESS_DATA if first != 0 && second > 0 => {
+            let bytes = unsafe { slice::from_raw_parts(first as *const u8, second as usize) };
+            context.data(bytes)
+        }
+        CHANGE_VOLUME | CHANGE_VOLUME_WIDE if second == 0 => Err(problem(
+            Issue::MissingVolume,
+            "RAR requested an unavailable next volume",
+        )),
+        CHANGE_VOLUME | CHANGE_VOLUME_WIDE => Ok(()),
+        NEED_PASSWORD | NEED_PASSWORD_WIDE => password(context, message, first, second),
+        LARGE_DICTIONARY => Err(problem(Issue::Limit, "RAR dictionary exceeds worker limit")),
+        _ => Err(problem(Issue::InvalidArchive, "unexpected RAR callback")),
+    };
+    match result {
+        Ok(()) => 1,
+        Err(error) => {
+            context.failure = Some(error);
+            -1
+        }
+    }
+}
+
+fn password(context: &Context, message: c_uint, first: c_long, second: c_long) -> Result<()> {
+    let password = context
+        .password
+        .as_ref()
+        .ok_or_else(|| problem(Issue::NeedPassword, "RAR password required"))?;
+    if first == 0 || second <= 0 {
+        return Err(problem(
+            Issue::InvalidArchive,
+            "invalid RAR password buffer",
+        ));
+    }
+    let capacity = second as usize;
+    if message == NEED_PASSWORD_WIDE {
+        let text = std::str::from_utf8(&password.0)?;
+        if text.chars().count() >= capacity {
+            return Err(problem(
+                Issue::BadPassword,
+                "password exceeds decoder capacity",
+            ));
+        }
+        let buffer = first as *mut wchar_t;
+        let mut length = 0;
+        for character in text.chars() {
+            unsafe { buffer.add(length).write(character as wchar_t) };
+            length += 1;
+        }
+        unsafe { buffer.add(length).write(0) };
+    } else {
+        if password.0.len() >= capacity {
+            return Err(problem(
+                Issue::BadPassword,
+                "password exceeds decoder capacity",
+            ));
+        }
+        let buffer = first as *mut u8;
+        unsafe {
+            ptr::copy_nonoverlapping(password.0.as_ptr(), buffer, password.0.len());
+            buffer.add(password.0.len()).write(0);
+        };
+    }
+    Ok(())
+}
+
+struct Item {
+    path: PathBuf,
+    directory: bool,
+    explicit: bool,
+}
+
+fn reserve_path(
+    known: &mut HashMap<String, Item>,
+    path: &Path,
+    directory: bool,
+    limits: Limits,
+) -> Result<()> {
+    let mut parts: Vec<_> = path
+        .ancestors()
+        .filter(|part| !part.as_os_str().is_empty())
+        .collect();
+    parts.reverse();
+    for part in parts {
+        let explicit = part == path;
+        let directory = !explicit || directory;
+        let key = path_key(part, limits.depth)?;
+        if let Some(item) = known.get_mut(&key) {
+            if item.path != part || item.directory != directory || explicit && item.explicit {
+                return Err(problem(Issue::Conflict, "conflicting RAR entry paths"));
+            }
+            item.explicit |= explicit;
+        } else {
+            if known.len() >= limits.entries {
+                return Err(problem(Issue::Limit, "RAR contains too many entries"));
+            }
+            known.insert(
+                key,
+                Item {
+                    path: part.into(),
+                    directory,
+                    explicit,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+fn extract(first: &str, context: &mut Context) -> Result<()> {
+    let library = Library::open()?;
+    let archive = Archive::open(&library, first, context)?;
+    let mut paths = HashMap::new();
+    while let Some((header, name)) = archive.header(context)? {
+        if header.flags & SPLIT_BEFORE != 0 {
+            return Err(problem(
+                Issue::MissingVolume,
+                "RAR data begins in an earlier volume",
+            ));
+        }
+        let directory = header.flags & DIRECTORY != 0;
+        let unix = header.host == 3;
+        let attributes = header.attributes;
+        let kind = attributes & libc::S_IFMT;
+        if header.redirect != 0
+            || unix
+                && kind != 0
+                && kind
+                    != if directory {
+                        libc::S_IFDIR
+                    } else {
+                        libc::S_IFREG
+                    }
+            || !unix && attributes & 0x400 != 0
+        {
+            return Err(problem(
+                Issue::UnsafePath,
+                "RAR contains a link or special file",
+            ));
+        }
+        if header.dictionary_size > DICTIONARY_MAX_KIB {
+            return Err(problem(Issue::Limit, "RAR dictionary exceeds worker limit"));
+        }
+        let path = archive_path(&name, directory, context.limits.depth)?;
+        reserve_path(&mut paths, &path, directory, context.limits)?;
+        let (parent, name) = context.root.path_parent(&path, true)?;
+        let length = (u64::from(header.unpacked_high) << 32) | u64::from(header.unpacked_size);
+        if directory {
+            if length != 0 {
+                return Err(problem(
+                    Issue::InvalidArchive,
+                    "directory entry declares file contents",
+                ));
+            }
+            parent.ensure_child(&name, 0o755)?.sync()?;
+        } else {
+            let remaining = context
+                .limits
+                .bytes
+                .checked_sub(context.output_bytes)
+                .unwrap_or(0);
+            if length > remaining {
+                return Err(problem(Issue::Limit, "RAR output exceeds byte limit"));
+            }
+            check_space(&context.root, length, context.limits.keep_free_bytes)?;
+            let mode = 0o644 | if unix { attributes & 0o111 } else { 0 };
+            context.file = Some(parent.create_file(&name, mode)?);
+        }
+        context.left = length;
+        archive.read_contents(context)?;
+        if context.left != 0 {
+            return Err(problem(
+                Issue::InvalidArchive,
+                "RAR entry yielded incomplete data",
+            ));
+        }
+        if let Some(file) = context.file.take() {
+            file.sync_all()?;
+        }
+        parent.sync()?;
+    }
+    if paths.is_empty() {
+        return Err(problem(Issue::InvalidArchive, "RAR archive has no entries"));
+    }
+    context.root.sync()?;
+    Ok(())
+}
+
+fn limits() -> Result<(String, Limits)> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let [first, bytes, entries, depth, reserve] = args.as_slice() else {
+        return Err(problem(
+            Issue::BackendUnavailable,
+            "invalid RAR worker invocation",
+        ));
+    };
+    if !first.starts_with("archive.")
+        || !first.ends_with(".rar")
+        || !first
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.')
+    {
+        return Err(problem(Issue::UnsafePath, "invalid first volume name"));
+    }
+    let limits = Limits {
+        bytes: bytes.parse()?,
+        entries: entries.parse()?,
+        depth: depth.parse()?,
+        keep_free_bytes: reserve.parse()?,
+    };
+    limits.validate()?;
+    Ok((first.clone(), limits))
+}
+
+fn read_password() -> Result<Option<SessionPassword>> {
+    let mut input = std::io::stdin().lock();
+    let mut length = [0; 2];
+    input.read_exact(&mut length)?;
+    let length = u16::from_le_bytes(length) as usize;
+    if length == 0 {
+        return Ok(None);
+    }
+    if length > 508 {
+        return Err(problem(
+            Issue::BadPassword,
+            "credential input exceeds maximum",
+        ));
+    }
+    let mut password = SessionPassword(vec![0; length]);
+    input.read_exact(&mut password.0)?;
+    let text = std::str::from_utf8(&password.0)
+        .map_err(|_| problem(Issue::BadPassword, "invalid credential input"))?;
+    if text.chars().count() > 127 || password.0.contains(&0) {
+        return Err(problem(
+            Issue::BadPassword,
+            "credential input exceeds maximum",
+        ));
+    }
+    Ok(Some(password))
+}
+
+fn limit(resource: libc::__rlimit_resource_t, cap: libc::rlim_t) -> Result<()> {
+    let mut current = mem::MaybeUninit::<libc::rlimit>::uninit();
+    if unsafe { libc::getrlimit(resource, current.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let mut current = unsafe { current.assume_init() };
+    current.rlim_cur = current.rlim_cur.min(cap);
+    current.rlim_max = current.rlim_max.min(cap);
+    if unsafe { libc::setrlimit(resource, &current) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+fn run() -> Result<()> {
+    limit(libc::RLIMIT_CORE, 0)?;
+    limit(libc::RLIMIT_AS, 1536 * 1024 * 1024)?;
+    limit(libc::RLIMIT_NOFILE, 256)?;
+    if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        return Err(problem(
+            Issue::BackendUnavailable,
+            "cannot protect worker credential memory",
+        ));
+    }
+    unsafe { libc::setlocale(libc::LC_CTYPE, c"C.UTF-8".as_ptr()) };
+    let (first, limits) = limits()?;
+    let mut context = Context {
+        password: read_password()?,
+        root: Dir::open(Path::new("/output"))?,
+        limits,
+        file: None,
+        left: 0,
+        output_bytes: 0,
+        checked_space_at: 0,
+        failure: None,
+    };
+    extract(&first, &mut context)
+}
+
+pub(super) fn main() -> i32 {
+    match run() {
+        Ok(()) => 0,
+        Err(error) => match issue(&error) {
+            Issue::NeedPassword => 40,
+            Issue::BadPassword => 41,
+            Issue::MissingVolume => 42,
+            Issue::InvalidArchive => 43,
+            Issue::NoSpace => 44,
+            Issue::UnsafePath => 45,
+            Issue::Limit => 46,
+            Issue::Conflict => 47,
+            Issue::BackendUnavailable => 48,
+            _ => 49,
+        },
+    }
+}
+
+pub(super) fn worker_status(status: Option<i32>) -> Result<()> {
+    let (issue, display) = match status {
+        Some(0) => return Ok(()),
+        Some(40) => (Issue::NeedPassword, "RAR password required"),
+        Some(41) => (Issue::BadPassword, "RAR password did not match"),
+        Some(42) => (Issue::MissingVolume, "RAR volume sequence is incomplete"),
+        Some(43) => (Issue::InvalidArchive, "RAR archive failed verification"),
+        Some(44) => (Issue::NoSpace, "not enough space to unpack RAR archive"),
+        Some(45) => (
+            Issue::UnsafePath,
+            "RAR archive contains an unsafe path or entry type",
+        ),
+        Some(46) => (Issue::Limit, "RAR archive exceeds resource limits"),
+        Some(47) => (Issue::Conflict, "RAR archive contains colliding paths"),
+        Some(49) => (Issue::Io, "RAR worker failed to complete local I/O"),
+        _ => (
+            Issue::BackendUnavailable,
+            "native UnRAR worker or sandbox failed to start",
+        ),
+    };
+    Err(problem(issue, display))
+}

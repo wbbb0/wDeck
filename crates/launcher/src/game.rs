@@ -1,0 +1,662 @@
+use crate::{
+    catalogue::{self, Manifest},
+    process::{self, ProcessEvidence, ProcessSnapshot, RunIdentity, GAME_TOKEN},
+    read_bounded, regular_file, LauncherError, Result,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{Read, Seek, SeekFrom},
+    path::{Component, Path, PathBuf},
+    process::{Child, Command, ExitStatus, Stdio},
+};
+use uuid::Uuid;
+
+const INSTALL_TOKEN: &str = "WDECK_INSTALL_ID";
+const PROTON: &str = "Proton 11.0 (ARM64)";
+const SLR4: &str = "SteamLinuxRuntime_4-arm64";
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Runner {
+    Native,
+    Java { executable: PathBuf },
+    ProtonArm64 { steam_root: PathBuf },
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub struct LaunchSpec {
+    pub install_id: Uuid,
+    pub install_root: PathBuf,
+    pub working_dir: Option<PathBuf>,
+    pub entry: PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub locale: Option<String>,
+    pub prefix_root: PathBuf,
+    pub runner: Runner,
+    pub expected_runtime: Option<RuntimeFingerprint>,
+    /// A previously created, writable, empty cgroup-v2 leaf under /sys/fs/cgroup.
+    pub cgroup: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RuntimeFingerprint {
+    pub proton_build: String,
+    pub runtime_build: String,
+    pub digest: String,
+}
+
+pub struct LaunchedGame {
+    identity: RunIdentity,
+    child: Child,
+    prefix: Option<PathBuf>,
+    _lock: Option<File>,
+    #[cfg(target_os = "linux")]
+    _scope: Option<crate::cgroup::OwnedScope>,
+}
+
+impl LaunchedGame {
+    pub fn identity(&self) -> &RunIdentity {
+        &self.identity
+    }
+
+    pub fn processes(&self) -> Result<Vec<ProcessEvidence>> {
+        self.identity.processes()
+    }
+
+    pub fn processes_in(&self, snapshot: &ProcessSnapshot) -> Vec<ProcessEvidence> {
+        snapshot.processes(&self.identity)
+    }
+
+    pub fn prefix(&self) -> Option<&Path> {
+        self.prefix.as_deref()
+    }
+
+    pub fn try_wait(&mut self) -> Result<Option<ExitStatus>> {
+        self.child
+            .try_wait()
+            .map_err(|_| LauncherError::ProcessUnavailable)
+    }
+
+    pub fn wait(&mut self) -> Result<ExitStatus> {
+        self.child
+            .wait()
+            .map_err(|_| LauncherError::ProcessUnavailable)
+    }
+}
+
+struct ToolPaths {
+    steam_root: PathBuf,
+    proton: PathBuf,
+    slr: PathBuf,
+    fingerprint: RuntimeFingerprint,
+}
+
+pub fn resolve_runtime(steam_root: &Path) -> Result<RuntimeFingerprint> {
+    resolve_tools(steam_root).map(|paths| paths.fingerprint)
+}
+
+fn resolve_tools(steam_root: &Path) -> Result<ToolPaths> {
+    let snapshot =
+        catalogue::scan_manifests(steam_root).map_err(|_| LauncherError::RuntimeUnavailable)?;
+    let select = |tool| {
+        let mut candidates = snapshot
+            .entries
+            .iter()
+            .filter(|manifest| manifest.directory == tool);
+        let first = candidates.next().ok_or(LauncherError::RuntimeUnavailable)?;
+        if candidates.next().is_some() {
+            return Err(LauncherError::RuntimeUnavailable);
+        }
+        tool_installation(first)
+    };
+    let (proton_install, proton_build) = select(PROTON)?;
+    let (slr_install, runtime_build) = select(SLR4)?;
+    let proton = executable(&proton_install.join("proton"))?;
+    let slr = executable(&slr_install.join("_v2-entry-point"))?;
+    if !proton.starts_with(&proton_install) || !slr.starts_with(&slr_install) {
+        return Err(LauncherError::RuntimeUnavailable);
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"wdeck-proton11-arm64-slr4\0");
+    for build in [&proton_build, &runtime_build] {
+        digest.update((build.len() as u32).to_le_bytes());
+        digest.update(build);
+    }
+    for path in [
+        &proton,
+        &slr,
+        &proton_install.join("version"),
+        &slr_install.join("VERSIONS.txt"),
+    ] {
+        match read_bounded(path, 1024 * 1024) {
+            Ok(data) => {
+                digest.update((data.len() as u32).to_le_bytes());
+                digest.update(data);
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && path != &proton
+                    && path != &slr =>
+            {
+                digest.update(0u32.to_le_bytes());
+            }
+            Err(_) => return Err(LauncherError::RuntimeUnavailable),
+        }
+    }
+    let fingerprint = RuntimeFingerprint {
+        proton_build,
+        runtime_build,
+        digest: format!("{:x}", digest.finalize()),
+    };
+    Ok(ToolPaths {
+        steam_root: snapshot.root,
+        proton,
+        slr,
+        fingerprint,
+    })
+}
+
+fn tool_installation(manifest: &Manifest) -> Result<(PathBuf, String)> {
+    if manifest.update_activity() || manifest.update_required() {
+        return Err(LauncherError::RuntimeUpdating);
+    }
+    let install = manifest.ready().ok_or(LauncherError::RuntimeUnavailable)?;
+    let build = install
+        .build_id
+        .filter(|id| id != "0")
+        .ok_or(LauncherError::RuntimeUnavailable)?;
+    Ok((install.path, build))
+}
+
+pub fn launch(spec: &LaunchSpec) -> Result<LaunchedGame> {
+    launch_with(spec, None)
+}
+
+pub fn launch_nested(
+    spec: &LaunchSpec,
+    graphics: &wdeck_performance::LaunchGraphics,
+    width: u32,
+    height: u32,
+) -> Result<LaunchedGame> {
+    launch_with(
+        spec,
+        Some(crate::nested::Nested::probe(graphics, width, height)?),
+    )
+}
+
+fn launch_with(spec: &LaunchSpec, nested: Option<crate::nested::Nested>) -> Result<LaunchedGame> {
+    if spec.install_id.is_nil() || !spec.install_root.is_absolute() {
+        return Err(LauncherError::InvalidInstall);
+    }
+    let run_id = Uuid::new_v4();
+    let root = spec
+        .install_root
+        .canonicalize()
+        .ok()
+        .filter(|path| path.is_dir())
+        .ok_or(LauncherError::InvalidInstall)?;
+    let entry = inside_install(&root, &spec.entry, LauncherError::InvalidEntry)?;
+    if !entry.is_file() {
+        return Err(LauncherError::InvalidEntry);
+    }
+    let working_dir = match &spec.working_dir {
+        Some(dir) => inside_install(&root, dir, LauncherError::InvalidWorkingDirectory)?,
+        None => entry
+            .parent()
+            .ok_or(LauncherError::InvalidWorkingDirectory)?
+            .to_owned(),
+    };
+    if !working_dir.is_dir() {
+        return Err(LauncherError::InvalidWorkingDirectory);
+    }
+    if spec.args.len() > 256
+        || spec
+            .args
+            .iter()
+            .any(|arg| arg.contains('\0') || arg.len() > 8192)
+        || spec.args.iter().map(String::len).sum::<usize>() > 64 * 1024
+    {
+        return Err(LauncherError::InvalidArguments);
+    }
+    if let Some(locale) = spec.locale.as_deref() {
+        if locale.is_empty()
+            || locale.len() > 32
+            || !locale.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'@')
+            })
+        {
+            return Err(LauncherError::InvalidLocale);
+        }
+    }
+    let mut prefix = None;
+    let mut lock = None;
+    let mut runtime = None;
+    let mut command = match &spec.runner {
+        Runner::Native => {
+            let executable = executable(&entry).map_err(|_| LauncherError::InvalidEntry)?;
+            Command::new(executable)
+        }
+        Runner::Java { executable: java } => {
+            // The JAR's absolute path follows -jar as a single argument.
+            if !entry
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+            {
+                return Err(LauncherError::InvalidEntry);
+            }
+            let mut command = Command::new(executable(java)?);
+            command.arg("-jar").arg(&entry);
+            command
+        }
+        Runner::ProtonArm64 { steam_root } => {
+            #[cfg(not(target_arch = "aarch64"))]
+            if !cfg!(test) {
+                return Err(LauncherError::RuntimeUnavailable);
+            }
+            if !windows_executable(&entry) {
+                return Err(LauncherError::InvalidEntry);
+            }
+            let tools = resolve_tools(steam_root)?;
+            if spec
+                .expected_runtime
+                .as_ref()
+                .is_some_and(|expected| *expected != tools.fingerprint)
+            {
+                return Err(LauncherError::RuntimeChanged);
+            }
+            let (directory, prefix_lock) = prepare_prefix(&spec.prefix_root, spec.install_id)?;
+            let tool_paths = std::env::join_paths([
+                tools
+                    .proton
+                    .parent()
+                    .ok_or(LauncherError::RuntimeUnavailable)?,
+                tools
+                    .slr
+                    .parent()
+                    .ok_or(LauncherError::RuntimeUnavailable)?,
+            ])
+            .map_err(|_| LauncherError::RuntimeUnavailable)?;
+            let cache = private_subdirectory(&directory, ".cache")?;
+            let mut command = Command::new(&tools.slr);
+            command
+                .arg("--verb=waitforexitandrun")
+                .arg("--")
+                .arg(&tools.proton)
+                .arg("waitforexitandrun")
+                .arg(&entry)
+                .env("STEAM_COMPAT_TOOL_PATHS", tool_paths)
+                .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", &tools.steam_root)
+                .env("STEAM_COMPAT_INSTALL_PATH", &root)
+                .env("STEAM_COMPAT_DATA_PATH", &directory)
+                .env("XDG_CACHE_HOME", cache);
+            prefix = Some(directory);
+            lock = Some(prefix_lock);
+            runtime = Some(tools.fingerprint);
+            command
+        }
+    };
+    command.args(&spec.args);
+    if let Some(nested) = nested {
+        command = nested.wrap(command);
+    }
+    sanitize_environment(&mut command);
+    command
+        .current_dir(working_dir)
+        .env(GAME_TOKEN, run_id.to_string())
+        .env(INSTALL_TOKEN, spec.install_id.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(locale) = &spec.locale {
+        command
+            .env("LANG", locale)
+            .env("LC_ALL", locale)
+            .env_remove("LANGUAGE");
+    }
+    #[cfg(target_os = "linux")]
+    let scope = crate::cgroup::configure_scope(
+        &mut command,
+        spec.cgroup.as_deref(),
+        std::env::var_os("WDECK_MANAGED").as_deref() == Some(std::ffi::OsStr::new("1")),
+        run_id,
+    )?;
+    #[cfg(not(target_os = "linux"))]
+    if spec.cgroup.is_some() {
+        return Err(LauncherError::CgroupUnavailable);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|_| LauncherError::LaunchFailed)?;
+    drop(command);
+    #[cfg(target_os = "linux")]
+    let (delegated, owned_scope) = scope.map_or((None, None), |scope| scope.finish());
+    #[cfg(not(target_os = "linux"))]
+    let delegated = None;
+    let Some(initial) = process::info(child.id()) else {
+        let _ = child.try_wait();
+        return Err(LauncherError::ProcessUnavailable);
+    };
+    let identity = RunIdentity {
+        run_id,
+        install_id: spec.install_id,
+        root: initial.identity,
+        process_group: initial.pgrp,
+        cgroup: initial.cgroup,
+        dedicated_cgroup: delegated,
+        runtime,
+    };
+    Ok(LaunchedGame {
+        identity,
+        child,
+        prefix,
+        _lock: lock,
+        #[cfg(target_os = "linux")]
+        _scope: owned_scope,
+    })
+}
+
+fn inside_install(root: &Path, relative: &Path, error: LauncherError) -> Result<PathBuf> {
+    if relative
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(error);
+    }
+    root.join(relative)
+        .canonicalize()
+        .ok()
+        .filter(|path| path.starts_with(root))
+        .ok_or(error)
+}
+
+pub(crate) fn executable(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(LauncherError::RuntimeUnavailable);
+    }
+    let path = path
+        .canonicalize()
+        .map_err(|_| LauncherError::RuntimeUnavailable)?;
+    let metadata = path
+        .metadata()
+        .map_err(|_| LauncherError::RuntimeUnavailable)?;
+    if !metadata.is_file() {
+        return Err(LauncherError::RuntimeUnavailable);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(LauncherError::RuntimeUnavailable);
+        }
+    }
+    Ok(path)
+}
+
+fn windows_executable(path: &Path) -> bool {
+    let check = || -> Option<bool> {
+        let mut file = regular_file(path).ok()?;
+        let mut dos = [0; 64];
+        file.read_exact(&mut dos).ok()?;
+        if &dos[..2] != b"MZ" {
+            return Some(false);
+        }
+        let pe = u32::from_le_bytes(dos[60..].try_into().ok()?);
+        if pe < 64 || pe > 16 * 1024 * 1024 {
+            return Some(false);
+        }
+        file.seek(SeekFrom::Start(u64::from(pe))).ok()?;
+        let mut header = [0; 24];
+        file.read_exact(&mut header).ok()?;
+        let machine = u16::from_le_bytes(header[4..6].try_into().ok()?);
+        let flags = u16::from_le_bytes(header[22..24].try_into().ok()?);
+        Some(
+            &header[..4] == b"PE\0\0"
+                && matches!(machine, 0x14c | 0x8664)
+                && flags & 2 != 0
+                && flags & 0x2000 == 0,
+        )
+    };
+    check().unwrap_or(false)
+}
+
+fn prepare_prefix(root: &Path, id: Uuid) -> Result<(PathBuf, File)> {
+    if !root.is_absolute() {
+        return Err(LauncherError::PrefixUnavailable);
+    }
+    let mut create = fs::DirBuilder::new();
+    create.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        create.mode(0o700);
+    }
+    create
+        .create(root)
+        .map_err(|_| LauncherError::PrefixUnavailable)?;
+    let root = root
+        .canonicalize()
+        .map_err(|_| LauncherError::PrefixUnavailable)?;
+    let id = id.to_string();
+    let directory = private_subdirectory(&root, &id)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let lock = options
+        .open(directory.join(".wdeck-use"))
+        .map_err(|_| LauncherError::PrefixUnavailable)?;
+    if !lock.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(LauncherError::PrefixUnavailable);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
+                return Err(LauncherError::InstallBusy);
+            }
+            return Err(LauncherError::PrefixUnavailable);
+        }
+    }
+    if process::snapshot()?.values().any(|process| {
+        !process.dead()
+            && process::environment(process).is_some_and(|env| env.matches(INSTALL_TOKEN, &id))
+    }) {
+        return Err(LauncherError::InstallBusy);
+    }
+    Ok((directory, lock))
+}
+
+fn private_subdirectory(root: &Path, name: &str) -> Result<PathBuf> {
+    let directory = root.join(name);
+    let mut create = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        create.mode(0o700);
+    }
+    if let Err(error) = create.create(&directory) {
+        if error.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(LauncherError::PrefixUnavailable);
+        }
+    }
+    if !fs::symlink_metadata(&directory).is_ok_and(|meta| meta.is_dir()) {
+        return Err(LauncherError::PrefixUnavailable);
+    }
+    Ok(directory)
+}
+
+pub(crate) fn sanitize_environment(command: &mut Command) {
+    let keys: Vec<_> = std::env::vars_os()
+        .map(|(key, _)| key)
+        .chain(command.get_envs().map(|(key, _)| key.to_owned()))
+        .collect();
+    for key in keys {
+        let Some(name) = key.to_str() else {
+            continue;
+        };
+        if name.starts_with("WAYLAND_")
+            || name.starts_with("GAMESCOPE_")
+            || name.starts_with("gamescope_")
+            || matches!(
+                name,
+                "ENABLE_GAMESCOPE_WSI"
+                    | "SWAYSOCK"
+                    | "MIR_SOCKET"
+                    | "HYPRLAND_INSTANCE_SIGNATURE"
+                    | "I3SOCK"
+                    | "GNOME_SHELL_SESSION_MODE"
+            )
+        {
+            command.env_remove(key);
+        } else if name.starts_with("STEAM")
+            || name.starts_with("Steam")
+            || name.starts_with("WDECK_")
+            || name.starts_with("PROTON_")
+            || name.starts_with("PRESSURE_VESSEL_")
+            || matches!(
+                name,
+                "WINEPREFIX" | "WINESERVER" | "WINELOADER" | "LD_PRELOAD" | "LD_AUDIT"
+            )
+        {
+            // Preserve only the Proton paths explicitly set on this launch command.
+            let explicitly_set = command
+                .get_envs()
+                .any(|(existing, value)| existing == key && value.is_some());
+            if !explicitly_set {
+                command.env_remove(key);
+            }
+        }
+    }
+    command
+        .env("SDL_VIDEODRIVER", "x11")
+        .env("GDK_BACKEND", "x11")
+        .env("QT_QPA_PLATFORM", "xcb")
+        .env("CLUTTER_BACKEND", "x11")
+        .env("MOZ_ENABLE_WAYLAND", "0")
+        .env("ELECTRON_OZONE_PLATFORM_HINT", "x11")
+        .env("XDG_SESSION_TYPE", "x11");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn tracked_children_keep_x11_and_drop_other_display_sockets() {
+        let mut command = Command::new("/bin/true");
+        command
+            .env("DISPLAY", ":19")
+            .env("XAUTHORITY", "/run/xauth")
+            .env("WAYLAND_DISPLAY", "wayland-4")
+            .env("WAYLAND_SOCKET", "12")
+            .env("GAMESCOPE_WAYLAND_DISPLAY", "gamescope-primary")
+            .env("QT_QPA_PLATFORM", "wayland")
+            .env("STEAM_COMPAT_DATA_PATH", "/prefix");
+        sanitize_environment(&mut command);
+        let env = |key: &str| {
+            command
+                .get_envs()
+                .find(|(value, _)| *value == key)
+                .map(|(_, value)| value)
+        };
+        assert_eq!(env("WAYLAND_DISPLAY"), Some(None));
+        assert_eq!(env("WAYLAND_SOCKET"), Some(None));
+        assert_eq!(env("GAMESCOPE_WAYLAND_DISPLAY"), Some(None));
+        assert_eq!(
+            env("QT_QPA_PLATFORM").flatten(),
+            Some(std::ffi::OsStr::new("xcb"))
+        );
+        assert_eq!(env("DISPLAY").flatten(), Some(std::ffi::OsStr::new(":19")));
+        assert_eq!(
+            env("XAUTHORITY").flatten(),
+            Some(std::ffi::OsStr::new("/run/xauth"))
+        );
+        assert_eq!(
+            env("STEAM_COMPAT_DATA_PATH").flatten(),
+            Some(std::ffi::OsStr::new("/prefix"))
+        );
+    }
+
+    #[test]
+    fn proton_uses_the_slr_entry_with_an_install_scoped_prefix_and_preserves_it() {
+        let fixture = tempfile::tempdir().unwrap();
+        let steam = fixture.path().join("Steam");
+        for (id, name) in [(700, PROTON), (800, SLR4)] {
+            fs::create_dir_all(steam.join("steamapps/common").join(name)).unwrap();
+            fs::write(steam.join(format!("steamapps/appmanifest_{id}.acf")), format!(
+                "\"AppState\" {{ \"appid\" \"{id}\" \"installdir\" \"{name}\" \"StateFlags\" \"4\" \"buildid\" \"99\" }}"
+            )).unwrap();
+        }
+        let proton = steam.join("steamapps/common").join(PROTON).join("proton");
+        let entrypoint = steam
+            .join("steamapps/common")
+            .join(SLR4)
+            .join("_v2-entry-point");
+        for (path, script) in [
+            (&proton, "#!/bin/sh\nexit 1\n"),
+            (&entrypoint, "#!/bin/sh\nprintf '%s\\n' \"$@\" \"$STEAM_COMPAT_DATA_PATH\" \"$STEAM_COMPAT_TOOL_PATHS\" > report\nif [ ! -e \"$STEAM_COMPAT_DATA_PATH/保存.sav\" ]; then echo save > \"$STEAM_COMPAT_DATA_PATH/保存.sav\"; fi\n"),
+        ] {
+            fs::write(path, script).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let root = fixture.path().join("日本語 directory");
+        fs::create_dir(&root).unwrap();
+        let mut exe = [0; 88];
+        exe[..2].copy_from_slice(b"MZ");
+        exe[60] = 64;
+        exe[64..68].copy_from_slice(b"PE\0\0");
+        exe[68..70].copy_from_slice(&0x14c_u16.to_le_bytes());
+        exe[86] = 2;
+        let game = root.join("Entry Game.exe");
+        fs::write(&game, exe).unwrap();
+        let mut spec = LaunchSpec {
+            install_id: Uuid::new_v4(),
+            install_root: root.clone(),
+            working_dir: None,
+            entry: "Entry Game.exe".into(),
+            args: vec!["two words".into()],
+            locale: Some("ja_JP.UTF-8".into()),
+            prefix_root: fixture.path().join("prefixes"),
+            runner: Runner::ProtonArm64 {
+                steam_root: steam.clone(),
+            },
+            expected_runtime: Some(resolve_runtime(&steam).unwrap()),
+            cgroup: None,
+        };
+        let prefix = {
+            let mut first = launch(&spec).unwrap();
+            assert!(first.wait().unwrap().success());
+            assert!(matches!(launch(&spec), Err(LauncherError::InstallBusy)));
+            first.prefix().unwrap().to_owned()
+        };
+        let report = fs::read_to_string(root.join("report")).unwrap();
+        let argv = report.lines().collect::<Vec<_>>();
+        assert_eq!(&argv[..2], &["--verb=waitforexitandrun", "--"]);
+        assert_eq!(argv[2], proton.to_str().unwrap());
+        assert_eq!(argv[3], "waitforexitandrun");
+        assert_eq!(argv[4], game.to_str().unwrap());
+        assert_eq!(argv[5], "two words");
+        assert_eq!(argv[6], prefix.to_str().unwrap());
+        assert!(argv[7].contains(":"));
+        assert_eq!(
+            fs::read_to_string(prefix.join("保存.sav")).unwrap(),
+            "save\n"
+        );
+        assert!(launch(&spec).unwrap().wait().unwrap().success());
+        spec.install_id = Uuid::new_v4();
+        assert_ne!(launch(&spec).unwrap().prefix(), Some(prefix.as_path()));
+    }
+}

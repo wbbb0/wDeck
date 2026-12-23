@@ -1,0 +1,203 @@
+use super::*;
+use anyhow::{ensure, Context as _, Result};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use x11rb::{
+    connection::Connection,
+    protocol::xproto::{AtomEnum, ConnectionExt, PropMode},
+    wrapper::ConnectionExt as _,
+};
+
+pub fn run(role: Role, app: impl Application) -> Result<()> {
+    // A given process uses one display. Never inherit the compositor backend
+    // socket as the UI connection on a secondary screen.
+    std::env::remove_var("WAYLAND_DISPLAY");
+    std::env::set_var("WINIT_UNIX_BACKEND", "x11");
+    if std::env::var_os("SLINT_BACKEND").is_none() {
+        std::env::set_var("SLINT_BACKEND", "winit-femtovg");
+    }
+    let (mut link, hello) = Link::open()?;
+    let Event::Hello {
+        role: expected,
+        theme: appearance,
+        status: indicators,
+    } = hello
+    else {
+        anyhow::bail!("missing handshake")
+    };
+    ensure!(role == expected, "wrong UI role");
+    let w = Deck::new()?;
+    w.set_role(role.task().into());
+    w.set_caption(
+        match role {
+            Role::Home => "主页",
+            Role::Files => "文件管理",
+            Role::Import => "导入游戏",
+            Role::Shell => "全局侧边栏",
+            Role::Switcher => "后台",
+            Role::Bottom => "副屏",
+        }
+        .into(),
+    );
+    theme(&w, &appearance);
+    status(&w, &indicators);
+    w.on_action(|s| dispatch(Action::Custom(s.to_string())));
+    w.on_select(|i| dispatch(Action::Tab(i.max(0) as usize)));
+    w.on_click(|s| dispatch(Action::Click(s.to_string())));
+    w.on_context(|s| dispatch(Action::Context(s.to_string())));
+    w.on_amount(|s, q| dispatch(Action::Change(s.to_string(), q.to_string())));
+    w.on_gesture(|op, x, y| dispatch(Action::Gesture(op.to_string(), x, y)));
+    w.on_press(|n, b| dispatch(Action::Key(n as usize, b)));
+    w.on_touch(|op, x, y| dispatch(Action::Touch(op.to_string(), x, y)));
+    w.on_wheel(|x, y| dispatch(Action::Wheel(x, y)));
+    w.on_resized(|| dispatch(Action::Resize));
+    w.window().on_close_requested(|| {
+        dispatch(Action::Custom("Exit".into()));
+        slint::CloseRequestResponse::KeepWindowShown
+    });
+    if std::env::var_os("WDECK_TIMING").is_some() {
+        w.window()
+            .set_rendering_notifier(move |state, _| {
+                if matches!(state, slint::RenderingState::AfterRendering) {
+                    timing(role, "render");
+                }
+            })
+            .ok();
+    }
+    let (conn, n) = x11rb::connect(None)?;
+    let screen = &conn.setup().roots[n];
+    w.window().set_size(slint::PhysicalSize::new(
+        screen.width_in_pixels.into(),
+        screen.height_in_pixels.into(),
+    ));
+    w.window().set_position(slint::PhysicalPosition::new(0, 0));
+    w.show()?;
+    link.listen();
+    let c = Context {
+        w,
+        role,
+        task: role.task().into(),
+        active: false,
+        link,
+        remote: None,
+        local: None,
+        art: Cache::new(),
+        edit: None,
+        editor_limit: 0,
+        memory: HashMap::new(),
+        keyboard: Keyboard::default(),
+        status: indicators,
+        theme: appearance,
+        msg_timer: slint::Timer::default(),
+        current_toast: None,
+    };
+    RT.with(|r| {
+        *r.borrow_mut() = Some(Runtime {
+            app: Box::new(app),
+            c,
+        })
+    });
+    let open = std::rc::Rc::new(slint::Timer::default());
+    let weak = std::rc::Rc::downgrade(&open);
+    let mut tries = 0;
+    open.start(
+        slint::TimerMode::Repeated,
+        Duration::from_millis(8),
+        move || {
+            RT.with(|slot| {
+                let mut runtime = slot.borrow_mut();
+                let Some(rt) = runtime.as_mut() else {
+                    return;
+                };
+                if rt.c.link.serial != 0 {
+                    return;
+                }
+                match mark_window(&rt.c.w, role, &conn) {
+                    Ok(key) => {
+                        if let Some(timer) = weak.upgrade() {
+                            timer.stop();
+                        }
+                        rt.c.send(Command::Online { window: key });
+                    }
+                    Err(e) if tries < 100 => {
+                        let _ = e;
+                        tries += 1;
+                    }
+                    Err(e) => {
+                        eprintln!("UI window: {e}");
+                        let _ = slint::quit_event_loop();
+                    }
+                }
+            });
+        },
+    );
+    slint::run_event_loop_until_quit()?;
+    RT.with(|r| r.borrow_mut().take());
+    Ok(())
+}
+pub(crate) fn theme(w: &Deck, t: &Theme) {
+    let p = w.global::<Palette>();
+    p.set_light(t.light);
+    p.set_tint(t.accent.min(7).into());
+    p.set_reduced(t.reduced);
+}
+pub(crate) fn status(w: &Deck, s: &Status) {
+    w.set_bluetooth(s.bluetooth == Some(true));
+    w.set_wifi(s.wifi == Some(true));
+    w.set_unread(s.unread != 0);
+    w.set_status(
+        format!(
+            "{}{}   {}",
+            if s.plugged { "⚡ " } else { "" },
+            s.battery,
+            s.clock
+        )
+        .trim()
+        .into(),
+    );
+}
+pub fn timing(role: Role, event: &str) {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // CLOCK_MONOTONIC is shared by all processes in the local session.
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+    }
+    eprintln!(
+        "timing {} {} {}",
+        role.task(),
+        event,
+        ts.tv_sec * 1_000_000 + ts.tv_nsec / 1000
+    );
+}
+
+fn mark_window(w: &Deck, role: Role, conn: &x11rb::rust_connection::RustConnection) -> Result<u32> {
+    let handle = w.window().window_handle();
+    let key = match handle
+        .window_handle()
+        .map_err(|_| anyhow::anyhow!("X11 handle unavailable"))?
+        .as_raw()
+    {
+        RawWindowHandle::Xlib(h) => h.window as u32,
+        RawWindowHandle::Xcb(h) => h.window.get(),
+        _ => anyhow::bail!("requires X11"),
+    };
+    let property = |name: &[u8], value: u32| -> Result<()> {
+        let atom = conn.intern_atom(false, name)?.reply()?.atom;
+        conn.change_property32(PropMode::REPLACE, key, atom, AtomEnum::CARDINAL, &[value])?
+            .check()?;
+        Ok(())
+    };
+    if !role.is_layer() {
+        property(b"STEAM_GAME", role.app_id())?;
+    } else {
+        // Keep a newly registered secondary layer hidden until the compositor
+        // adapter has installed its shape and input policy.
+        conn.unmap_window(key)?.check()?;
+    }
+    property(b"_WDECK_CLIENT", role.app_id())?;
+    property(b"_NET_WM_PID", std::process::id())?;
+    conn.flush().context("mark client")?;
+    Ok(key)
+}

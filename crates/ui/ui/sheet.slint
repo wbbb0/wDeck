@@ -120,7 +120,7 @@ component ItemRow inherits Rectangle {
             font-family:"Noto Sans Mono"; font-size:12*Palette.u; font-weight:400; }
     }
     if !root.tile-color && root.data.kind!="path" : Rectangle {
-        x:root.start;width:max(0px,root.width - self.x - root.margin - root.value-room);
+        x:root.start;width:max(0px,root.width - self.x - root.margin - root.value-room - root.menu-room);
         y:root.meter ? -5*Palette.u : 0px;height:parent.height;
         Label {
             text:root.data.title; color:root.hot ? Palette.on-accent : root.data.disabled && root.data.kind!="read" ? Palette.low : Palette.ink;
@@ -140,19 +140,20 @@ component ItemRow inherits Rectangle {
         }
         Label { text:root.data.title; horizontal-alignment:center;y:parent.height/2 + 3*Palette.u;height:27*Palette.u; }
     }
+    property <length> menu-room: data.kind=="menu" ? 26*Palette.u : 0px;
     property <length> value-room: data.kind=="toggle" ? 57*Palette.u : data.value!="" ? min(trailing.preferred-width + 14*Palette.u, self.width*0.53) : data.kind=="link" && !tile ? 25*Palette.u : 0px;
     trailing:=Label {
         visible:root.data.kind!="path";
         text:root.data.value!="" ? root.data.value : "";
-        x:parent.width - self.width - root.margin;
+        x:parent.width - self.width - root.margin - root.menu-room;
         y:root.meter ? -6*Palette.u : 0px; width:root.value-room;height:parent.height;
         font-size:root.data.value=="" ? 21*Palette.u : root.compact ? 12.5*Palette.u : 14*Palette.u;
         color:root.hot ? Palette.on-accent : root.selected ? Palette.accent : Palette.subtle;
         horizontal-alignment:right;
     }
-    if data.kind=="link" && !tile && data.value=="" : Glyph {
+    if data.kind=="menu" || (data.kind=="link" && !tile && data.value=="") : Glyph {
         x:parent.width - root.margin - self.width;y:(parent.height - self.height)/2;
-        width:17*Palette.u;kind:"forward";ink:trailing.color;
+        width:17*Palette.u;kind:root.data.kind=="menu" ? "more" : "forward";ink:trailing.color;
     }
     if data.kind=="toggle" : Toggle {checked:root.data.on;x:parent.width - root.margin - self.width;y:(parent.height - self.height)/2;}
     if meter : Rectangle {
@@ -220,7 +221,7 @@ component DialogButton inherits Rectangle {
 export component Sheet inherits Rectangle {
     in property <SheetData> data;
     in property <bool> compact;
-    in property <bool> modal: data.style=="dialog" || data.style=="confirm";
+    in property <bool> modal: data.style=="dialog" || data.style=="menu" || data.style=="confirm";
     in property <bool> tile: data.style=="tiles" || data.style=="appearance";
     in property <bool> reader: data.style=="reader";
     in property <bool> feed: data.style=="feed";

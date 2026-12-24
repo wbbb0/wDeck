@@ -121,7 +121,9 @@ impl Panel {
         }
     }
     pub(crate) fn has_buttons(&self) -> bool {
-        self.page.dialog() && (self.footer(Nav::Y).is_some() || self.footer(Nav::B).is_some())
+        self.page.dialog()
+            && self.page.style != Style::Menu
+            && (self.footer(Nav::Y).is_some() || self.footer(Nav::B).is_some())
     }
     fn buttons(&self) -> Vec<crate::Hint> {
         if !self.has_buttons() {
@@ -342,6 +344,7 @@ pub(crate) fn line(f: &Field, cache: &mut Cache) -> Line {
     let ty = match &f.control {
         Control::Action => "action",
         Control::Link => "link",
+        Control::Menu => "menu",
         Control::Read => "read",
         Control::Path => "path",
         Control::Toggle(x) => {
@@ -350,7 +353,7 @@ pub(crate) fn line(f: &Field, cache: &mut Cache) -> Line {
         }
         Control::Text { secret, .. } => {
             if *secret {
-                out.value = "输入密码".into()
+                out.value = "输入".into();
             } else if f.value.is_empty() {
                 out.value = "编辑".into()
             };

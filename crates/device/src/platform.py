@@ -115,6 +115,8 @@ def saved_wifi():
                 "path": str(path),
                 "raw_ssid": bytes(wifi["ssid"]),
                 "mode": str(wifi.get("mode", "infrastructure")),
+                "security": str(info.get("802-11-wireless-security", {}).get("key-mgmt", "open")),
+                "bssid": bytes(wifi.get("bssid", [])).hex(),
             })
     return result
 
@@ -152,11 +154,37 @@ def wifi_points(only_active=False):
                 "bssid": str(props.get("HwAddress", "")),
                 "strength": min(100, int(props.get("Strength", 0))),
                 "security": wifi_security(props),
+                "sae": bool(int(props.get("RsnFlags", 0)) & 0x400),
                 "connected": str(point) == active,
                 "device": device,
                 "raw_ssid": ssid,
             })
     return sorted(result, key=lambda point: (not point["connected"], -point["strength"], point["name"]))[:64]
+
+
+def matches_profile(point, profile):
+    return (profile["mode"] == "infrastructure" and profile["raw_ssid"] == point["raw_ssid"]
+            and (not profile["bssid"] or profile["bssid"] == point["bssid"].replace(":", "").lower())
+            and (profile["security"] == point["security"]
+                 or point["security"] == "other" and profile["security"] not in ("open", "owe", "sae", "wpa-psk")
+                 or point["security"] == "wpa-psk" and point.get("sae") and profile["security"] == "sae"))
+
+
+def network_key(point):
+    # Never merge different SSID byte sequences, security modes or wireless adapters.
+    return f'{point["device"]}:{point["raw_ssid"].hex()}:{point["security"]}'
+
+
+def network_rows(points, profiles):
+    # wifi_points orders active access points first, then strongest signal.
+    seen = set()
+    for point in points:
+        key = network_key(point)
+        if key in seen:
+            continue
+        seen.add(key)
+        yield {k: point[k] for k in ("id", "name", "bssid", "strength", "security", "connected")} | {
+            "network": key, "profiles": [p["id"] for p in profiles if matches_profile(point, p)]}
 
 
 def wifi_snapshot(quick=False):
@@ -167,10 +195,7 @@ def wifi_snapshot(quick=False):
     return {
         "enabled": enabled,
         "hardware": hardware,
-        "points": [{key: point[key] for key in
-                    ("id", "name", "bssid", "strength", "security", "connected")}
-                   | {"saved": any(profile["raw_ssid"] == point["raw_ssid"] for profile in profiles)}
-                   for point in points],
+        "points": list(network_rows(points, profiles)),
         "profiles": [{key: profile[key] for key in ("id", "name", "ssid")} for profile in profiles],
     }
 
@@ -190,13 +215,14 @@ def wifi_scan():
         time.sleep(0.25)
 
 
-def wifi_connect(target, secret):
+def wifi_connect(target, secret, network, profile_id):
     point = next((point for point in wifi_points() if point["id"] == target), None)
-    if point is None:
+    if point is None or point["connected"] or network_key(point) != network:
         fail("changed")
-    profile = next((profile for profile in saved_wifi() if profile["raw_ssid"] == point["raw_ssid"]
-                    and profile["mode"] == "infrastructure"), None)
-    if profile and not secret:
+    if profile_id:
+        profile = next((p for p in saved_wifi() if p["id"] == profile_id and matches_profile(point, p)), None)
+        if profile is None or secret:
+            fail("changed")
         active = nm().ActivateConnection(dbus.ObjectPath(profile["path"]), point["device"],
                                          dbus.ObjectPath(target), timeout=DBUS_TIMEOUT)
     else:
@@ -259,7 +285,7 @@ def bt_snapshot(quick=False):
                 for path, interfaces in objects.items() if (props := interfaces.get(BLUEZ + ".Adapter1")) is not None]
     if quick:
         return {"adapters": adapters[:8], "devices": []}
-    devices = [{"id": str(path), "address": str(props.get("Address", "")),
+    devices = [{"id": str(path), "adapter": str(props["Adapter"]), "address": str(props.get("Address", "")),
                 "name": clean(props.get("Alias", props.get("Address", ""))), "kind": bt_kind(props),
                 "paired": bool(props.get("Paired")), "connected": bool(props.get("Connected"))}
                for path, interfaces in objects.items() if (props := interfaces.get(BLUEZ + ".Device1")) is not None]
@@ -419,7 +445,7 @@ def dispatch(request):
     elif command == "wifi.scan":
         wifi_scan()
     elif command == "wifi.connect":
-        wifi_connect(target, request.get("secret"))
+        wifi_connect(target, request.get("secret"), request.get("network"), request.get("profile"))
     elif command == "wifi.forget":
         profile = next((profile for profile in saved_wifi() if profile["id"] == target), None)
         if profile is None:
@@ -445,12 +471,16 @@ def dispatch(request):
         props = bt_target(target, "Device1")
         device = interface(BLUEZ, target, BLUEZ + ".Device1")
         if command == "bt.connect":
-            if not props.get("Paired"):
+            if not props.get("Paired") or props.get("Connected"):
                 fail("changed")
             device.Connect(timeout=10)
         elif command == "bt.disconnect":
+            if not props.get("Connected"):
+                fail("changed")
             device.Disconnect(timeout=DBUS_TIMEOUT)
         else:
+            if not props.get("Paired"):
+                fail("changed")
             interface(BLUEZ, props["Adapter"], BLUEZ + ".Adapter1").RemoveDevice(
                 dbus.ObjectPath(target), timeout=DBUS_TIMEOUT)
     elif command == "bt.pair":

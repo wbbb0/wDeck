@@ -1,5 +1,6 @@
 mod command;
 mod system;
+mod wireless;
 
 use command::PairProcess;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -140,7 +141,8 @@ struct AccessPoint {
     strength: u8,
     security: String,
     connected: bool,
-    saved: bool,
+    network: String,
+    profiles: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -174,6 +176,7 @@ struct Bluetooth {
 
 #[derive(Deserialize)]
 struct BluetoothDevice {
+    adapter: String,
     id: String,
     address: String,
     name: String,
@@ -189,7 +192,11 @@ enum Action {
         id: String,
         toggle: bool,
     },
-    Join(AccessPoint, bool),
+    Open(Box<DevicePage>),
+    Join {
+        point: AccessPoint,
+        profile: Option<String>,
+    },
     Confirm {
         operation: &'static str,
         id: String,
@@ -242,6 +249,7 @@ struct Pairing {
     code: String,
 }
 
+#[derive(Clone)]
 struct DevicePage {
     page: Page,
     actions: BTreeMap<String, Action>,
@@ -269,6 +277,7 @@ pub struct Device {
     revision: u64,
     current_section: Section,
     active: Option<DevicePage>,
+    parents: Vec<DevicePage>,
     pairing: Option<Pairing>,
 }
 
@@ -285,6 +294,7 @@ impl Device {
             revision: 0,
             current_section: Section::Network,
             active: None,
+            parents: Vec::new(),
             pairing: None,
         }
     }
@@ -335,6 +345,7 @@ impl Device {
     }
 
     pub fn load(&mut self, section: &str) -> Page {
+        self.parents.clear();
         let Some(section) = Section::parse(section) else {
             return self.publish(DevicePage::new(
                 Page::new("device.invalid", "设备设置").note(DeviceError::Invalid.to_string()),
@@ -356,7 +367,15 @@ impl Device {
         result
     }
 
+    fn enter(&mut self, page: DevicePage) -> Page {
+        if let Some(parent) = self.active.take() {
+            self.parents.push(parent);
+        }
+        self.publish(page)
+    }
+
     fn reload(&mut self) -> Page {
+        self.parents.clear();
         let page = match self.current_section {
             Section::Network => self.wifi_page(),
             Section::Bluetooth => self.bluetooth_page(),
@@ -379,20 +398,19 @@ impl Device {
             .cloned()
             .ok_or(DeviceError::Invalid)?;
         match action {
+            Action::Open(menu) => return Ok(self.enter(*menu)),
             Action::Cancel => {
                 if let Some(mut pairing) = self.pairing.take() {
                     let _ = pairing.process.send(json!({"action":"cancel"}));
+                } else if let Some(parent) = self.parents.pop() {
+                    return Ok(self.publish(parent));
                 }
             }
-            Action::Join(point, true) => {
-                self.ensure_active()?;
-                return Ok(self.wifi_prompt(point));
-            }
-            Action::Join(point, false) => {
+            Action::Join { point, profile } => {
                 self.backend_write::<Value>(
                     "wifi.connect",
                     &point.id,
-                    json!({"secret":value}),
+                    json!({"secret":value, "network":point.network, "profile":profile}),
                     26,
                 )?;
             }
@@ -401,7 +419,6 @@ impl Device {
                 id,
                 description,
             } => {
-                self.ensure_active()?;
                 return Ok(self.confirm_page(operation, id, description));
             }
             Action::Backend {
@@ -445,6 +462,7 @@ impl Device {
                 self.ensure_active()?;
                 let process =
                     PairProcess::start(json!({"op":"bt.pair","id":id,"session":self.session}))?;
+                self.parents.clear();
                 self.pairing = Some(Pairing {
                     process,
                     name,
@@ -564,197 +582,35 @@ impl Device {
         command::backend(extra, Duration::from_secs(timeout))
     }
 
-    fn wifi_page(&self) -> DevicePage {
-        let mut page = DevicePage::new(Section::Network.page());
-        let Ok(wifi) = command::backend::<Wifi>(json!({"op":"wifi"}), Duration::from_secs(8))
-        else {
-            page.unavailable("无法读取 NetworkManager");
-            return page;
-        };
-        let read_only = self.session.is_none();
-        page.add(
-            Field::new("device.wifi.power", "Wi-Fi")
-                .toggle(wifi.enabled)
-                .off(read_only || !wifi.hardware),
-            backend_action("wifi.power", "", true),
-        );
-        if wifi.enabled && wifi.hardware {
-            page.add(
-                Field::new("device.wifi.scan", "扫描网络")
-                    .action()
-                    .off(read_only),
-                backend_action("wifi.scan", "", false),
-            );
-            for (index, point) in wifi.points.into_iter().take(28).enumerate() {
-                let name = clean(&point.name, 64);
-                let security = match point.security.as_str() {
-                    "open" => "开放网络",
-                    "owe" => "增强开放",
-                    "wpa-psk" => "WPA",
-                    "sae" => "WPA3",
-                    _ => "其他验证",
-                };
-                let detail = format!(
-                    "{} · {}% · {}",
-                    security,
-                    point.strength,
-                    clean(&point.bssid, 32)
-                );
-                let field = Field::new(format!("device.wifi.join.{index}"), &name).note(detail);
-                if point.connected {
-                    page.add(
-                        field.value("断开").action().off(read_only),
-                        Action::Confirm {
-                            operation: "wifi.disconnect",
-                            id: point.id,
-                            description: format!("断开 {name}？"),
-                        },
-                    );
-                } else {
-                    let prompt = matches!(point.security.as_str(), "wpa-psk" | "sae");
-                    let unsupported = !point.saved && point.security == "other";
-                    page.add(
-                        field.value("连接").action().off(read_only || unsupported),
-                        Action::Join(point, prompt),
-                    );
-                }
-            }
-        }
-        for (index, profile) in wifi.profiles.into_iter().take(32).enumerate() {
-            let name = clean(&profile.name, 64);
-            page.add(
-                Field::new(
-                    format!("device.wifi.forget.{index}"),
-                    format!("忘记 {name}"),
-                )
-                .note(clean(&profile.ssid, 64))
-                .action()
-                .off(read_only),
-                Action::Confirm {
-                    operation: "wifi.forget",
-                    id: profile.id,
-                    description: format!("忘记 {name}？"),
-                },
-            );
-        }
-        page
-    }
-
-    fn wifi_prompt(&mut self, point: AccessPoint) -> Page {
-        let mut page = DevicePage::new(
-            Page::new(
-                "device.wifi.password",
-                format!("连接 {}", clean(&point.name, 64)),
-            )
-            .style(Style::Dialog),
-        );
-        let mut password = Field::new("device.wifi.password", "Wi-Fi 密码")
-            .password()
-            .primary();
-        password.control = Control::Text {
-            secret: true,
-            limit: 63 + usize::from(point.security == "wpa-psk"),
-        };
-        page.add(password, Action::Join(point.clone(), false));
-        if point.saved {
-            page.add(
-                Field::new("device.wifi.saved", "使用已保存连接").action(),
-                Action::Join(point, false),
-            );
-        }
-        page.add(Field::new("device.cancel", "取消").cancel(), Action::Cancel);
-        self.publish(page)
-    }
-
-    fn bluetooth_page(&self) -> DevicePage {
-        let mut page = DevicePage::new(Section::Bluetooth.page());
-        let Ok(bluetooth) =
-            command::backend::<Bluetooth>(json!({"op":"bluetooth"}), Duration::from_secs(5))
-        else {
-            page.unavailable("无法读取 BlueZ");
-            return page;
-        };
-        if bluetooth.adapters.is_empty() {
-            page.unavailable("找不到蓝牙适配器");
-            return page;
-        }
-        let read_only = self.session.is_none();
-        for (index, adapter) in bluetooth.adapters.into_iter().enumerate() {
-            page.add(
-                Field::new(format!("device.bt.power.{index}"), "蓝牙")
-                    .note(clean(&adapter.name, 64))
-                    .toggle(adapter.powered)
-                    .off(read_only),
-                backend_action("bt.power", &adapter.id, true),
-            );
-            if adapter.powered {
-                page.add(
-                    Field::new(format!("device.bt.scan.{index}"), "搜索设备")
-                        .action()
-                        .off(read_only || adapter.discovering),
-                    backend_action("bt.scan", &adapter.id, false),
-                );
-            }
-        }
-        for (index, device) in bluetooth.devices.into_iter().take(32).enumerate() {
-            let name = clean(&device.name, 64);
-            let kind = match device.kind.as_str() {
-                "controller" => "手柄",
-                "audio" => "音频设备",
-                _ => "蓝牙设备",
-            };
-            let detail = format!("{kind} · {}", clean(&device.address, 32));
-            let field = Field::new(format!("device.bt.device.{index}"), &name)
-                .note(detail)
-                .action()
-                .off(read_only);
-            if device.connected {
-                page.add(
-                    field.value("断开"),
-                    Action::Confirm {
-                        operation: "bt.disconnect",
-                        id: device.id.clone(),
-                        description: format!("断开 {name}？如果这是唯一的手柄，可用触摸屏返回。"),
-                    },
-                );
-            } else if device.paired {
-                page.add(
-                    field.value("连接"),
-                    backend_action("bt.connect", &device.id, false),
-                );
-            } else {
-                page.add(
-                    field.value("配对"),
-                    Action::Pair {
-                        id: device.id.clone(),
-                        name: name.clone(),
-                    },
-                );
-            }
-            if device.paired {
-                page.add(
-                    Field::new(format!("device.bt.remove.{index}"), format!("移除 {name}"))
-                        .action()
-                        .off(read_only),
-                    Action::Confirm {
-                        operation: "bt.remove",
-                        id: device.id,
-                        description: format!("移除 {name} 的配对？"),
-                    },
-                );
-            }
-        }
-        page
-    }
-
     fn confirm_page(&mut self, op: &'static str, id: String, description: String) -> Page {
         let mut page = DevicePage::new(
-            Page::new("device.confirm", "确认设备操作")
-                .style(Style::Confirm)
-                .note(description),
+            Page::new(
+                "device.confirm",
+                match op {
+                    "wifi.disconnect" => "断开 Wi-Fi",
+                    "wifi.forget" => "忘记网络",
+                    "bt.disconnect" => "断开蓝牙设备",
+                    "bt.remove" => "取消配对",
+                    _ => "确认设备操作",
+                },
+            )
+            .style(Style::Confirm)
+            .note(description),
         );
         page.add(
-            Field::new("device.confirm.apply", "确认").confirm(Emphasis::Warning),
+            Field::new(
+                "device.confirm.apply",
+                match op {
+                    "wifi.forget" => "忘记网络",
+                    "bt.remove" => "取消配对",
+                    _ => "断开连接",
+                },
+            )
+            .confirm(if matches!(op, "wifi.forget" | "bt.remove") {
+                Emphasis::Danger
+            } else {
+                Emphasis::Warning
+            }),
             Action::Backend {
                 operation: op,
                 id,
@@ -762,7 +618,7 @@ impl Device {
             },
         );
         page.add(Field::new("device.cancel", "取消").cancel(), Action::Cancel);
-        self.publish(page)
+        self.enter(page)
     }
 
     fn pairing_page(&mut self) -> Page {
@@ -1073,9 +929,10 @@ mod tests {
             strength: 80,
             security: "wpa-psk".into(),
             connected: false,
-            saved: true,
+            network: "test".into(),
+            profiles: Vec::new(),
         };
-        let password = device.wifi_prompt(point);
+        let password = device.publish(wireless::wifi_menu(&point, &[], false));
         let field = &password.fields[0];
         assert!(matches!(
             field.control,

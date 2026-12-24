@@ -308,6 +308,32 @@ impl Context {
             self.adjusting = None;
             return Some(event);
         }
+        // Context requests only open declared menus. Never translate a
+        // right click into activation of an arbitrary control or operation.
+        match &event {
+            Action::Context(id) => {
+                if self
+                    .panel()?
+                    .page
+                    .fields
+                    .iter()
+                    .any(|f| f.key == *id && matches!(f.control, Control::Menu))
+                {
+                    return self.pointer_field(id, None, shell);
+                }
+                return None;
+            }
+            Action::Nav(Nav::Y)
+                if self.panel()?.footer(Nav::Y).is_none()
+                    && self
+                        .panel()?
+                        .field()
+                        .is_some_and(|f| matches!(f.control, Control::Menu)) =>
+            {
+                return self.field(None, 0)
+            }
+            _ => {}
+        }
         if self.adjusted_control().is_some() {
             match event {
                 Action::Nav(Nav::A | Nav::B | Nav::Y) => {

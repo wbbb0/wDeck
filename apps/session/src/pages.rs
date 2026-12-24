@@ -149,6 +149,17 @@ impl Pages {
         Some((p.view.clone(), p.original))
     }
 }
+fn wireless_progress(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "device.wifi.scan" => "正在扫描网络…",
+        k if k.starts_with("device.bt.scan.") => "正在搜索蓝牙设备…",
+        "device.wifi.connect" | "device.wifi.password" | "device.bt.connect" => "正在连接…",
+        k if k.starts_with("device.wifi.saved.") => "正在连接…",
+        "device.confirm.apply" => "正在应用…",
+        _ => return None,
+    })
+}
+
 impl Core {
     pub(super) fn present(&mut self, r: Role, view: View, mut page: Page) {
         if r == Role::Import {
@@ -457,7 +468,7 @@ impl Core {
             }
             if again && display {
                 self.refresh_display(r);
-            } else if !display {
+            } else if !display && !self.pages.permits.get(&r).is_some_and(|p| p.wire.dialog()) {
                 self.workers.queue(Work::Status);
             }
         }
@@ -540,6 +551,11 @@ impl Core {
                 self.pages.device.insert(r, ticket);
                 if key == "device.display.main" {
                     self.control.brightness.seal();
+                } else if let Some(message) = wireless_progress(key) {
+                    let mut pending = self.pages.permits[&r].wire.clone();
+                    pending.revision = inner;
+                    pending.error = message.into();
+                    self.present(r, view, pending);
                 }
                 Ok(())
             }

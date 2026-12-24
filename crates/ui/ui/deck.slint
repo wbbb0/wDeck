@@ -24,6 +24,7 @@ export component Deck inherits Window {
     in property <[Hint]> hints;
     in property <bool> on-rail;
     in property <bool> modal;
+    in property <bool> backed-dialog;
     in property <bool> page;
     in property <bool> subpage;
     in property <SheetData> data;
@@ -97,7 +98,8 @@ export component Deck inherits Window {
     out property <float> view-w:self.width/Palette.u;
     private property <bool> dialog-buttons:modal && dialog-data.buttons.length>0;
     out property <float> full-h:self.height/Palette.u;
-    out property <float> dialog-h:(self.height - foot)/Palette.u;
+    private property <length> dialog-foot:role=="shell" ? 53*Palette.u : foot;
+    out property <float> dialog-h:(self.height - dialog-foot)/Palette.u;
     out property <float> view-h:content/Palette.u;
     callback action(string);
     callback click(string);
@@ -192,7 +194,7 @@ export component Deck inherits Window {
     }
     if role=="shell" : Sidebar {
         pan(dy)=>{root.gesture("sheet-pan",0,dy);}
-        opened:root.active;modal:root.modal; tab:root.tab;on-rail:root.on-rail;data:root.data;hints:root.hints;
+        opened:root.active;modal:root.modal;backed-dialog:root.backed-dialog; tab:root.tab;on-rail:root.on-rail;data:root.data;hints:root.hints;
         select(i)=>{root.select(i);} click(id)=>{root.click(id);} menu(id)=>{root.context(id);}
         amount(id,n)=>{root.amount(id,n);} outside=>{root.action("B");} dismiss=>{root.action("Dismiss");}
         hit(id)=>{root.action(id);}wheel(n)=>{root.wheel(0,n);}
@@ -209,7 +211,7 @@ export component Deck inherits Window {
         } }
     }
     if modal : Sheet {
-        x:0px;y:0px;width:parent.width;height:root.dialog-buttons ? root.height : root.height - root.foot;data:root.dialog-data;modal:true;
+        x:0px;y:0px;width:parent.width;height:root.dialog-buttons ? root.height : root.height - root.dialog-foot;data:root.dialog-data;modal:true;
         hit(key)=>{root.action(key);}
         pan(dy)=>{root.gesture("sheet-pan",0,dy);}
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);}amount(id,n)=>{root.amount(id,n);}

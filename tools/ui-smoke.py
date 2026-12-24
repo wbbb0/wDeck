@@ -13,12 +13,20 @@ import tempfile
 import time
 from PIL import ImageGrab, Image, ImageDraw
 
+def read_exact(link, size):
+    # Timeout-mode sockets may return just the version before the length arrives.
+    data = bytearray()
+    while len(data) < size:
+        chunk = link.recv(size - len(data))
+        assert chunk, f"client closed after {len(data)} of {size} bytes"
+        data.extend(chunk)
+    return data
+
 def read(link):
-    header = link.recv(6, socket.MSG_WAITALL)
-    assert len(header)==6, "client closed unexpectedly"
+    header = read_exact(link, 6)
     version, size = struct.unpack("<HI", header)
     assert version==1 and 0<size<131072
-    return json.loads(link.recv(size,socket.MSG_WAITALL))
+    return json.loads(read_exact(link, size))
 
 def send(link, obj):
     data = json.dumps(obj).encode()
@@ -454,6 +462,95 @@ def exercise_shell(app, out, tmp):
         expect_field(16,"item3","","sidebar focus follows drag")
         print("Shell control adjustment smoke passed")
 
+def exercise_wireless(app, out, tmp, role="shell"):
+    with client(app, role, tmp) as (link, _):
+        link.settimeout(4)
+        def expect(command):
+            actual = read(link)["command"]
+            assert actual == command, (role, actual, command)
+        def fence():
+            send(link, {"Ping":32})
+            expect({"Pong":32})
+        def trigger(revision, field, *keys):
+            for key in keys:
+                send(link, {"Navigate":key})
+            expect({"Field":dict(revision=revision, key=field["key"], value="")})
+        def show(page, name=""):
+            send(link, {"Page":page})
+            fence()
+            if name:
+                time.sleep(.25)
+                screenshot(out, ("radio-" if role == "shell" else "radio-home-")+name)
+        def row(key, label, icon="", detail="", value="", section="", control="Action"):
+            return dict(key=key, label=label, icon=icon, detail=detail, value=value,
+                        section=section, control=control, disabled=False, primary=False)
+        def item(key, label, icon, detail, value, section=""):
+            return row(key,label,icon,detail,value,section,"Menu")
+        cancel = dict(row("device.cancel","返回"),footer=dict(nav="b",emphasis="Normal"))
+        page = quick_page(41,40,40,0,"device.network","")["Page"]
+        active = item("device.wifi.network.1","Studio 5G","wifi","88% · WPA3 个人","已连接","当前网络")
+        saved = item("device.wifi.network.2","Library","wifi","79% · WPA 个人","已保存","附近的网络")
+        page.update(title="Wi-Fi",style="List",fields=[
+            row("device.wifi.power","Wi-Fi","wifi",control={"Toggle":True}),
+            row("device.wifi.scan","扫描网络","update"), active, saved,
+            item("device.wifi.network.3","Guest","wifi","68% · 开放网络",""),
+            item("device.wifi.profile.a","Office","wifi","","已保存","其他已保存网络")])
+        show(page,"wifi")
+        trigger(41,active,"down","down","y")
+        disconnect = row("device.wifi.disconnect","断开连接","wifi")
+        forget = row("device.wifi.forget.1","忘记此网络","remove")
+        menu = dict(page,id=active["key"]+".actions",style="Menu",revision=42,title="Studio 5G",
+                    note="WPA3 个人 · 信号 88% · 02:00:12:34:56:78",fields=[disconnect,forget,cancel])
+        show(menu,"wifi-menu")
+        trigger(42,forget,"down","a")
+        confirm = dict(page,id="device.confirm",style="Confirm",revision=43,title="忘记网络",
+                       note="删除「Studio 5G」的已保存配置？再次连接可能需要输入密码。",
+                       fields=[dict(row("device.confirm.apply","忘记网络"),footer=dict(nav="y",emphasis="Danger")),
+                               dict(cancel,label="取消")])
+        show(confirm)
+        send(link,{"Navigate":"y"})
+        fence()
+        time.sleep(.5)
+        screenshot(out,("radio-" if role=="shell" else "radio-home-")+"confirm")
+        trigger(43,cancel,"b")
+        show(dict(menu,revision=44))
+        trigger(44,cancel,"b")
+        show(dict(page,revision=45))
+        if role == "shell":
+            time.sleep(.3)
+            xd("mousemove",1080,283,"click",3)
+            trigger(45,active)
+        else:
+            trigger(45,active,"a")
+        show(dict(menu,revision=46))
+        trigger(46,cancel,"b")
+        show(dict(page,revision=47))
+        trigger(47,saved,"down","a")
+        password=row("device.wifi.password","使用其他密码连接","edit","仅本次连接，不保存密码",
+                     control={"Text":dict(secret=True,limit=64)})
+        show(dict(menu,id=saved["key"]+".actions",revision=48,title="Library",
+                  note="WPA 个人 · 信号 79% · 02:00:12:34:56:79",
+                  fields=[row("device.wifi.saved.2","使用已保存的配置连接","wifi"),password,forget,cancel]),"saved")
+        trigger(48,cancel,"b")
+        pad=item("device.bt.device.1","Wireless Controller","gamepad","手柄 · 02:00:11:22:33:44","已连接","当前连接")
+        bt=dict(page,id="device.bluetooth",revision=49,title="蓝牙",fields=[
+            row("device.bt.power.a","蓝牙","bluetooth",control={"Toggle":True}),
+            row("device.bt.scan.a","搜索设备","search"),pad,
+            item("device.bt.device.2","Headphones","volume","音频设备 · 02:00:11:22:33:45","未连接","已配对设备"),
+            item("device.bt.device.3","Keyboard","bluetooth","蓝牙设备 · 02:00:11:22:33:46","可配对","附近的设备")])
+        show(bt,"bt")
+        if role == "shell":
+            xd("mousemove",1080,283,"click",1)
+            trigger(49,pad)
+        else:
+            trigger(49,pad,"down","down","a")
+        remove=row("device.bt.remove","取消配对","remove")
+        show(dict(menu,id=pad["key"]+".actions",title=pad["label"],note="手柄 · 已连接 · 02:00:11:22:33:44",
+                  revision=50,fields=[row("device.bt.disconnect","断开连接","bluetooth"),remove,cancel]),"bt-menu")
+        trigger(50,remove,"down","a")
+        print(f"Wireless menu actions and back navigation passed ({role})")
+
+
 def exercise_notices(app, out, tmp):
     with client(app, "shell", tmp) as (link, _):
         link.settimeout(3)
@@ -595,4 +692,7 @@ if __name__=="__main__":
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
             exercise_import(home.with_name("wdeck-import"), args.out, Path(path), brand)
         exercise_shell(home.with_name("wdeck-shell"), args.out, Path(path))
+        exercise_wireless(home.with_name("wdeck-shell"), args.out, Path(path))
+        if not args.shell_only:
+            exercise_wireless(home, args.out, Path(path), "home")
         exercise_notices(home.with_name("wdeck-shell"), args.out, Path(path))

@@ -9,6 +9,7 @@ export component Sidebar inherits Rectangle {
     in property <SheetData> data;
     in property <[Hint]> hints;
     in property <bool> modal;
+    in property <bool> backed-dialog;
     callback select(int);
     callback pan(float);
     callback click(string);
@@ -40,11 +41,11 @@ export component Sidebar inherits Rectangle {
                 area:=TouchArea {clicked=>{root.select(i);}}
             }
         }
-        if !root.modal : Sheet {x:65*Palette.u;y:0px;width:parent.width - self.x; height:parent.height - 53*Palette.u;
+        if !root.modal || root.backed-dialog : Sheet {x:65*Palette.u;y:0px;width:parent.width - self.x; height:parent.height - 53*Palette.u;
             compact:true; data:root.data;pan(dy)=>{root.pan(dy);} click(id)=>{root.click(id);} menu(id)=>{root.menu(id);}
             amount(id,n)=>{root.amount(id,n);} outside=>{root.outside();} wheel(n)=>{root.wheel(n);}}
-        if root.modal : Rectangle {x:65*Palette.u;width:parent.width - self.x;}
-        Footer {x:65*Palette.u; width:parent.width - self.x; height:53*Palette.u; y:parent.height - self.height;
+        if root.modal && !root.backed-dialog : Rectangle {x:65*Palette.u;width:parent.width - self.x;}
+        if !root.modal : Footer {x:65*Palette.u; width:parent.width - self.x; height:53*Palette.u; y:parent.height - self.height;
             actions:root.hints;compact:true;hit(action)=>{root.hit(action);}}
     }
 }

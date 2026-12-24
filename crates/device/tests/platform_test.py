@@ -18,20 +18,50 @@ spec.loader.exec_module(platform)
 class PlatformTests(unittest.TestCase):
     def test_volatile_wifi_keeps_password_in_the_dbus_request(self):
         point = {"id": "/test/ap", "device": "/test/adapter", "raw_ssid": b"Test",
-                 "security": "wpa-psk"}
+                 "security": "wpa-psk", "connected": False}
         manager = Mock()
         manager.AddAndActivateConnection2.return_value = ("/test/profile", "/test/active", {})
         with patch.object(platform, "wifi_points", return_value=[point]), \
                 patch.object(platform, "saved_wifi", return_value=[]), \
                 patch.object(platform, "prop", return_value=2), \
                 patch.object(platform, "nm", return_value=manager):
-            platform.wifi_connect("/test/ap", "test12345")
+            platform.wifi_connect("/test/ap", "test12345", platform.network_key(point), None)
         profile, adapter, source, options = manager.AddAndActivateConnection2.call_args.args
         self.assertEqual((adapter, source), ("/test/adapter", "/test/ap"))
         self.assertEqual(options["persist"], "volatile")
         self.assertEqual(profile["802-11-wireless-security"]["psk-flags"], 2)
         self.assertEqual(profile["802-11-wireless-security"]["psk"], "test12345")
         manager.ActivateConnection.assert_not_called()
+
+    def test_grouping_keeps_active_network_and_distinguishes_auth_adapter_and_raw_ssid(self):
+        active = dict(id="active", device="a", raw_ssid=b"Test", name="Test", bssid="11:22",
+                      strength=42, connected=True, security="wpa-psk")
+        other = dict(active, id="other", strength=90, connected=False, bssid="33:44")
+        profile = dict(id="saved", mode="infrastructure", security="wpa-psk", raw_ssid=b"Test", bssid="1122")
+        rows = list(platform.network_rows([active, other, dict(other, security="open"),
+                                           dict(other, device="b"), dict(other, raw_ssid=b"test")], [profile]))
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows[0]["id"], "active")
+        self.assertEqual([r["profiles"] for r in rows], [["saved"], [], [], []])
+
+    def test_join_uses_selected_profile_and_rejects_changed_targets_without_fallback(self):
+        point = dict(id="/test/ap", device="/test/adapter", raw_ssid=b"Test", bssid="11:22",
+                     security="wpa-psk", connected=False)
+        profile = dict(id="a", mode="infrastructure", security="wpa-psk",
+                       raw_ssid=b"Test", bssid="", path="/test/a")
+        manager = Mock()
+        manager.ActivateConnection.return_value = "/test/active"
+        network = platform.network_key(point)
+        with patch.object(platform, "wifi_points", return_value=[point]), \
+                patch.object(platform, "saved_wifi", return_value=[profile, dict(profile, id="b", path="/test/b")]), \
+                patch.object(platform, "prop", return_value=2), patch.object(platform, "nm", return_value=manager):
+            platform.wifi_connect(point["id"], None, network, "b")
+            for key, selected in [(network, "missing"), ("changed", "a")]:
+                with self.assertRaises(platform.DeviceError):
+                    platform.wifi_connect(point["id"], None, key, selected)
+        manager.ActivateConnection.assert_called_once()
+        self.assertEqual(manager.ActivateConnection.call_args.args[0], "/test/b")
+        manager.AddAndActivateConnection2.assert_not_called()
 
     def test_session_guard_rejects_remote_inactive_and_locked_sessions(self):
         session = {"Id": "25", "User": (os.geteuid(), "/user"), "Type": "wayland",

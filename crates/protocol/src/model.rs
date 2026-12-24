@@ -194,6 +194,7 @@ pub enum Style {
     #[default]
     List,
     Dialog,
+    Menu,
     Confirm,
     Tiles,
     Appearance,
@@ -211,6 +212,7 @@ pub enum Style {
 pub enum Control {
     #[default]
     Link,
+    Menu,
     Action,
     Read,
     Path,
@@ -484,7 +486,7 @@ impl Page {
         }
     }
     pub fn dialog(&self) -> bool {
-        matches!(self.style, Style::Dialog | Style::Confirm)
+        matches!(self.style, Style::Dialog | Style::Menu | Style::Confirm)
     }
     pub fn accepts(&self, revision: u64, key: &str, value: &str) -> bool {
         self.revision == revision && self.fields.iter().any(|f| f.key == key && f.checked(value))

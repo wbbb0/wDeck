@@ -22,7 +22,7 @@ impl Metrics {
             Style::Feed => (86., 8., 12.),
             Style::Reader => (46., 8., 18.),
             Style::Browser => (47., 5., 34.),
-            Style::Dialog | Style::Confirm => (49., 7., 20.),
+            Style::Dialog | Style::Menu | Style::Confirm => (49., 7., 20.),
             _ if compact => (53., 6., 12.),
             _ => (54., 8., 36.),
         };

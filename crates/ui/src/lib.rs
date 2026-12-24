@@ -147,7 +147,7 @@ struct Bookmark {
 }
 impl Bookmark {
     fn capture(panel: &Panel) -> Option<Self> {
-        if panel.page.style == Style::Reader {
+        if matches!(panel.page.style, Style::Reader | Style::Menu) {
             return None;
         }
         let current = panel.field()?.key.clone();
@@ -180,6 +180,7 @@ pub struct Context {
     pub task: String,
     pub keyboard: Keyboard,
     pub remote: Option<Panel>,
+    underlay: Option<Panel>,
     pub local: Option<Panel>,
     link: Link,
     art: Cache,
@@ -276,6 +277,19 @@ impl Context {
                     } else {
                         self.end_edit();
                     }
+                }
+            }
+        }
+        // Item menus and nested confirmations keep the parent sheet visible,
+        // but only the top page owns a live input capability.
+        if p.as_ref().is_some_and(|p| p.style == Style::Menu)
+            && self.remote.as_ref().is_some_and(|v| !v.page.dialog())
+        {
+            self.underlay = self.remote.take();
+        } else if p.as_ref().is_none_or(|p| !p.dialog()) {
+            if let Some(parent) = self.underlay.take() {
+                if p.as_ref().is_some_and(|p| p.id == parent.page.id) {
+                    self.remote = Some(parent);
                 }
             }
         }
@@ -457,7 +471,7 @@ impl Runtime {
     fn render(&mut self) {
         let c = &mut self.c;
         let remote_modal = c.remote.as_ref().is_some_and(|p| p.page.dialog());
-        let full = c.remote.as_ref().is_some_and(|p| !p.page.dialog());
+        let full = c.underlay.is_some() || c.remote.as_ref().is_some_and(|p| !p.page.dialog());
         c.w.set_subpage(full && c.role == Role::Home);
         if !full || c.role == Role::Shell {
             self.app.render(c);
@@ -465,6 +479,11 @@ impl Runtime {
         let compact = c.role == Role::Shell;
         let mut dialog = remote_modal;
         let adjusting = c.adjusted_control().is_some();
+        c.w.set_backed_dialog(c.underlay.is_some());
+        if let Some(parent) = &mut c.underlay {
+            c.w.set_page(true);
+            c.w.set_data(parent.render(&mut c.art, &c.w, compact, false));
+        }
         if let Some(p) = &mut c.remote {
             if p.page.dialog() {
                 c.w.set_dialog_data(p.render(&mut c.art, &c.w, false, true));
@@ -494,6 +513,11 @@ impl Runtime {
         } else if let Some(p) = c.panel() {
             let primary = if p.field().is_none_or(|f| f.disabled) {
                 ""
+            } else if p
+                .field()
+                .is_some_and(|f| matches!(f.control, Control::Menu))
+            {
+                "操作"
             } else if p.page.style == Style::Feed {
                 "查看"
             } else {
@@ -505,7 +529,10 @@ impl Runtime {
                 || dialog
                 || (!adjusting
                     && !c.w.get_on_rail()
-                    && (matches!(p.page.style, Style::Feed | Style::Reader)
+                    && (p
+                        .field()
+                        .is_some_and(|f| matches!(f.control, Control::Menu))
+                        || matches!(p.page.style, Style::Feed | Style::Reader)
                         || [Nav::B, Nav::X, Nav::Y]
                             .into_iter()
                             .any(|nav| p.footer(nav).is_some())))

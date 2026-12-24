@@ -79,6 +79,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         active: false,
         link,
         remote: None,
+        underlay: None,
         adjusting: None,
         local: None,
         art: Cache::new(),

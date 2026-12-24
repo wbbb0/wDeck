@@ -1,3 +1,4 @@
+mod migration;
 use anyhow::{ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -24,7 +25,7 @@ pub struct Options {
     pub java: String,
     pub runtime: Option<RuntimeFingerprint>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Record {
     pub install: Installation,
     #[serde(default)]
@@ -153,10 +154,30 @@ impl Paths {
             platform,
         })
     }
+    /// A launch ticket names a concrete release. It may have been superseded
+    /// while this process was waiting for the session lock during a downgrade.
+    pub fn verify_selection(&self) -> Result<()> {
+        let base = self.home.join(".local/share/wdeck");
+        let Some(release) = self.bin.parent() else {
+            anyhow::bail!("missing release")
+        };
+        if release.parent() == Some(base.join("releases").as_path()) {
+            ensure!(
+                base.join("current").canonicalize()? == release,
+                "release selection changed before session startup"
+            );
+        }
+        Ok(())
+    }
     pub fn database(&self) -> Result<Connection> {
         let path = self.data.join("library.sqlite");
         ensure!(!path.is_symlink(), "invalid database path");
-        let db = Connection::open(&path)?;
+        let db = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
         configure(&db)?;
         Ok(db)
     }
@@ -177,24 +198,9 @@ impl Paths {
         Ok(f)
     }
 }
-fn configure(db: &Connection) -> Result<()> {
-    let v: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    ensure!(v <= 1, "database requires a newer wDeck version");
-    db.busy_timeout(std::time::Duration::from_millis(300))?;
-    db.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;
-        PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;",
-    )?;
-    let tx = db.unchecked_transaction()?;
-    tx.execute_batch("CREATE TABLE IF NOT EXISTS library(
-        id TEXT PRIMARY KEY NOT NULL,
-        steam TEXT UNIQUE,
-        record TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS preferences (name TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
-        PRAGMA user_version=1;")?;
-    tx.commit()?;
-    wdeck_layouts::install_schema(db)?;
-    Ok(())
+pub(super) fn configure(db: &Connection) -> Result<()> {
+    migration::configure(db)?;
+    wdeck_archive_ui::install_schema(db)
 }
 pub fn now() -> i64 {
     SystemTime::now()
@@ -245,6 +251,20 @@ pub fn library_root(db: &Connection, paths: &Paths) -> Result<PathBuf> {
         Ok(path.canonicalize().unwrap_or(path))
     }
 }
+pub(super) fn workflow_roots(
+    db: &Connection,
+    paths: &Paths,
+) -> Result<(PathBuf, wdeck_storage::MoveRoots)> {
+    // MoveRoots captures identities of *existing* directories. The first
+    // invocation can also be the one that creates Games.
+    let library = library_root(db, paths)?;
+    let movable = move_roots(&paths.home, crate::enabled("WDECK_TRIAL"));
+    let grant = wdeck_storage::MoveRoots::new(movable).unwrap_or_else(|_| {
+        eprintln!("wDeck: local folder moves unavailable");
+        wdeck_storage::MoveRoots::default()
+    });
+    Ok((library, grant))
+}
 pub fn list(db: &Connection) -> Result<Vec<Record>> {
     let mut q = db.prepare("SELECT record FROM library ORDER BY id")?;
     let mut out = vec![];
@@ -271,10 +291,34 @@ pub fn save(db: &Connection, v: &Record) -> Result<()> {
     )?;
     Ok(())
 }
-pub fn register(tx: &Transaction<'_>, install: &Installation) -> Result<()> {
+/// Hiding and restoring must preserve the current record, including changes
+/// made by a completed background task since the dialog opened.
+pub fn set_hidden(db: &Connection, id: &str, hidden: bool) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    let mut record = get(&tx, id)?.context("unknown installation")?;
+    record.hidden = hidden;
+    save(&tx, &record)?;
+    tx.commit()?;
+    Ok(())
+}
+/// The workflow supplies the old installation only after a completed
+/// filesystem operation or a verified recovery. The SQLite actor checks the
+/// entire prior record and permits only a same-object root change.
+pub(super) fn register_workflow(
+    tx: &Transaction<'_>,
+    install: &Installation,
+    previous: Option<&Installation>,
+) -> Result<()> {
     let id = install.id.to_string();
     let record = if let Some(mut r) = get(tx, &id)? {
-        if r.steam.is_none() && r.install.root != install.root {
+        if let Some(previous) = previous {
+            ensure!(
+                r.steam.is_none()
+                    && !r.hidden
+                    && &r.install == previous
+                    && r.install.root != install.root,
+                "stale relocation"
+            );
             // Only a same-directory rename may retarget an existing installation.
             let mut expected = r.install.clone();
             let relative = expected.entry.strip_prefix(&expected.root)?;
@@ -283,8 +327,8 @@ pub fn register(tx: &Transaction<'_>, install: &Installation) -> Result<()> {
             ensure!(
                 expected == *install
                     && install.origin.is_some()
-                    && !r.install.root.try_exists()?
-                    && install.verify_origin(),
+                    && !install.root.starts_with(&r.install.root)
+                    && !r.install.root.starts_with(&install.root),
                 "installation relocation mismatch"
             );
             for other in list(tx)?
@@ -319,8 +363,8 @@ pub fn register(tx: &Transaction<'_>, install: &Installation) -> Result<()> {
         r
     } else {
         ensure!(
-            install.runner != Runner::Steam,
-            "cannot create a synthetic Steam installation"
+            install.runner != Runner::Steam && previous.is_none(),
+            "missing original record or synthetic Steam installation"
         );
         for other in list(tx)? {
             let old = &other.install.root;
@@ -351,8 +395,15 @@ pub fn steam_id(app: &str) -> Option<Uuid> {
         0x77646563_6b00_4000_8000_000000000000 | app as u128,
     ))
 }
-pub fn reconcile(db: &Connection, catalog: &SteamCatalog) -> Result<bool> {
+pub fn reconcile_roots(
+    db: &Connection,
+    catalog: &SteamCatalog,
+    roots: Option<&Vec<PathBuf>>,
+) -> Result<bool> {
     let tx = db.unchecked_transaction()?;
+    if let Some(roots) = roots {
+        set(&tx, "steam_roots", roots)?;
+    }
     let mut live = HashSet::new();
     let mut changed = false;
     for game in &catalog.games {
@@ -420,6 +471,9 @@ pub fn reconcile(db: &Connection, catalog: &SteamCatalog) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn register(tx: &Transaction<'_>, install: &Installation) -> Result<()> {
+        register_workflow(tx, install, None)
+    }
     #[test]
     fn notification_defaults_and_legacy_theme() {
         let db = Connection::open_in_memory().unwrap();
@@ -451,6 +505,40 @@ mod tests {
                 .any(|t| path.starts_with(t) || t.starts_with(path)));
         }
     }
+    #[test]
+    fn first_session_sees_its_new_games_directory_and_obsolete_ticket_is_rejected() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir()?;
+        let home = tmp.path().canonicalize()?;
+        let data = home.join(".local/share/wdeck");
+        let bin = data.join("releases/current-test/bin");
+        fs::create_dir_all(&bin)?;
+        fs::create_dir_all(home.join(".local/share/wdeck-diagnostics"))?;
+        let paths = Paths {
+            home,
+            data: data.clone(),
+            bin,
+            prefixes: Default::default(),
+            saves: Default::default(),
+            art: Default::default(),
+            runtime: Default::default(),
+            platform: Default::default(),
+        };
+        assert!(paths.verify_selection().is_err());
+        let link = data.join("current");
+        symlink("releases/current-test", &link)?;
+        paths.verify_selection()?;
+        let db = Connection::open_in_memory()?;
+        configure(&db)?;
+        let (root, grant) = workflow_roots(&db, &paths)?;
+        assert!(root.is_dir());
+        assert!(grant.allows_library(&root));
+        fs::create_dir_all(data.join("releases/previous"))?;
+        symlink("releases/previous", data.join("pending"))?;
+        fs::rename(data.join("pending"), link)?;
+        assert!(paths.verify_selection().is_err());
+        Ok(())
+    }
     fn record() -> Installation {
         Installation {
             origin: None,
@@ -465,6 +553,44 @@ mod tests {
             vndb_release: None,
         }
     }
+    #[test]
+    fn hiding_in_place_survives_restart_and_keeps_the_installation_reserved() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("library.sqlite");
+        let db = Connection::open(&path)?;
+        configure(&db)?;
+        let i = record();
+        let tx = db.unchecked_transaction()?;
+        register(&tx, &i)?;
+        tx.commit()?;
+        let id = i.id.to_string();
+        let mut original = get(&db, &id)?.unwrap();
+        original.options.args = "--locale ja".into();
+        original.last_played = 123;
+        original.favorite = true;
+        save(&db, &original)?;
+        set_hidden(&db, &id, true)?;
+        drop(db);
+        let db = Connection::open(&path)?;
+        configure(&db)?;
+        let hidden = get(&db, &id)?.unwrap();
+        assert!(hidden.hidden);
+        assert_eq!(hidden.install.id, i.id);
+        let mut duplicate = i.clone();
+        duplicate.id = Uuid::new_v4();
+        {
+            let tx = db.unchecked_transaction()?;
+            assert!(register(&tx, &duplicate).is_err());
+        }
+        set_hidden(&db, &id, false)?;
+        assert_eq!(
+            serde_json::to_value(get(&db, &id)?.unwrap())?,
+            serde_json::to_value(original)?
+        );
+        assert_eq!(list(&db)?.len(), 1);
+        Ok(())
+    }
+
     #[test]
     fn metadata_preserves_installed_state() {
         let db = Connection::open_in_memory().unwrap();
@@ -509,11 +635,16 @@ mod tests {
         record.options.working_dir = "bin".into();
         save(&db, &record)?;
         let next = temp.path().join("new");
+        let original = game.clone();
         fs::rename(&game.root, &next)?;
         game.root = next.clone();
         game.entry = next.join("test.exe");
         let tx = db.unchecked_transaction()?;
-        register(&tx, &game)?;
+        assert!(register(&tx, &game).is_err());
+        let mut stale = original.clone();
+        stale.name.push('!');
+        assert!(register_workflow(&tx, &game, Some(&stale)).is_err());
+        register_workflow(&tx, &game, Some(&original))?;
         tx.commit()?;
         let updated = list(&db)?.pop().unwrap();
         assert_eq!(updated.install, game);
@@ -525,6 +656,8 @@ mod tests {
         game.entry = game.root.join("test.exe");
         let tx = db.unchecked_transaction()?;
         assert!(register(&tx, &game).is_err());
+        game.origin = Some(wdeck_storage::RootIdentity::capture(&game.root)?);
+        assert!(register_workflow(&tx, &game, Some(&updated.install)).is_err());
         Ok(())
     }
     #[test]

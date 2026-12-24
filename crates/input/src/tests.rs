@@ -4,6 +4,48 @@ use crate::{
 };
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod x11 {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Child, Command, Stdio},
+    };
+
+    pub(crate) struct PrivateDisplay(Child);
+
+    impl Drop for PrivateDisplay {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    pub(crate) fn start() -> (PrivateDisplay, String) {
+        let mut server = PrivateDisplay(
+            Command::new("Xvfb")
+                .args([
+                    "-displayfd",
+                    "1",
+                    "-nolisten",
+                    "tcp",
+                    "-screen",
+                    "0",
+                    "800x600x24",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut number = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut number)
+            .unwrap();
+        let number: u16 = number.trim().parse().expect("private Xvfb display number");
+        (server, format!(":{number}"))
+    }
+}
+
 const GAME: Target = Target::Game { window: 11 };
 const UI: Target = Target::Ui { window: 22 };
 

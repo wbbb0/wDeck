@@ -1,8 +1,8 @@
 use crate::fs::{Dir, RootIdentity, Stamp};
 use crate::tree::Tree;
 use crate::{problem, Cancellation, Issue, Result};
-use std::collections::HashSet;
-use std::ffi::{CString, OsStr};
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -361,6 +361,10 @@ impl Changes {
     }
 
     fn watch(&self, directory: &Path) -> Result<()> {
+        self.watch_id(directory).map(|_| ())
+    }
+
+    fn watch_id(&self, directory: &Path) -> Result<i32> {
         const EVENTS: u32 = libc::IN_ONLYDIR
             | libc::IN_MODIFY
             | libc::IN_ATTRIB
@@ -372,10 +376,11 @@ impl Changes {
             | libc::IN_DELETE_SELF
             | libc::IN_MOVE_SELF;
         let path = CString::new(directory.as_os_str().as_bytes())?;
-        if unsafe { libc::inotify_add_watch(self.0.as_raw_fd(), path.as_ptr(), EVENTS) } < 0 {
+        let watch = unsafe { libc::inotify_add_watch(self.0.as_raw_fd(), path.as_ptr(), EVENTS) };
+        if watch < 0 {
             return Err(watch_unavailable());
         }
-        Ok(())
+        Ok(watch)
     }
 
     fn check(&self) -> Result<()> {
@@ -386,6 +391,70 @@ impl Changes {
             Ok(count) if count > 0 => Err(problem(Issue::SourceChanged, "move source changed")),
             _ => Err(watch_unavailable()),
         }
+    }
+}
+
+/// Short-lived guard for the named components of paths verified on a worker.
+/// Unrelated children in shared ancestors do not invalidate the proof.
+pub struct PathWatch {
+    changes: Changes,
+    names: HashMap<i32, HashSet<OsString>>,
+}
+
+impl PathWatch {
+    pub fn new(paths: &[&Path]) -> Result<Self> {
+        let mut watch = Self {
+            changes: Changes::new()?,
+            names: HashMap::new(),
+        };
+        for path in paths {
+            crate::names::absolute_path(path)?;
+            let ancestors: Vec<_> = path.ancestors().collect();
+            for child in ancestors.into_iter().rev() {
+                let (Some(parent), Some(name)) = (child.parent(), child.file_name()) else {
+                    continue;
+                };
+                let directory = match RootIdentity::open_local_dir(parent) {
+                    Ok(directory) => directory,
+                    // The original path may be absent after an external move.
+                    // Its nearest existing ancestor is already covered.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+                    Err(error) => return Err(error.into()),
+                };
+                let id = watch.changes.watch_id(&directory.descriptor_location())?;
+                watch.names.entry(id).or_default().insert(name.to_owned());
+            }
+        }
+        Ok(watch)
+    }
+
+    /// Nonblocking. A full queue or a lost watch also invalidates the proof.
+    pub fn check(&self) -> Result<()> {
+        let changed = || problem(Issue::SourceChanged, "a verified path changed");
+        let mut bytes = [0; 4096];
+        let mut queue = &self.changes.0;
+        for _ in 0..8 {
+            let count = match queue.read(&mut bytes) {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Ok(count) if count != 0 => count,
+                _ => return Err(changed()),
+            };
+            let mut events = &bytes[..count];
+            while !events.is_empty() {
+                // Linux inotify places a 16-byte header before the padded name.
+                let header = events.get(..16).ok_or_else(changed)?;
+                let id = i32::from_ne_bytes(header[..4].try_into()?);
+                let length = u32::from_ne_bytes(header[12..16].try_into()?) as usize;
+                let (name, tail) = events[16..].split_at_checked(length).ok_or_else(changed)?;
+                let names = self.names.get(&id).ok_or_else(changed)?;
+                let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
+                if name.is_empty() || names.contains(OsStr::from_bytes(name)) {
+                    return Err(changed());
+                }
+                events = tail;
+            }
+        }
+        Err(changed())
     }
 }
 

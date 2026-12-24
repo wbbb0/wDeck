@@ -65,6 +65,8 @@ export component Library inherits Rectangle {
     in property <float> displacement;
     in property <string> sort;
     in property <string> filter;
+    in property <string> query;
+    in property <bool> condition;
     in property <string> name;
     in property <string> info;
     in property <string> play;
@@ -142,8 +144,8 @@ export component Library inherits Rectangle {
                 width:root.tw + 8*Palette.u; height:root.th + 8*Palette.u;
             }
         }
-        Label {x:root.side; y:0px;width:parent.width*0.42; height:68*Palette.u; font-weight:750;font-size:19*Palette.u;
-            text:(root.favorites ? "收藏" : "全部游戏") + "   " + root.count;}
+        Label {x:root.side; y:0px;width:max(0px,row.x - root.side - 8*Palette.u); height:68*Palette.u; font-weight:750;font-size:19*Palette.u;
+            text:(root.favorites ? "收藏" : "全部游戏") + "   " + root.count + (root.query=="" ? "" : "    “" + root.query + "”");}
         row:=HorizontalLayout {x:parent.width - root.side - self.width; y:12*Palette.u;spacing:9*Palette.u;
             width:self.preferred-width;height:43*Palette.u;
             Pill {square:true; icon:"search";label:"搜索"; hit=>{root.action("Search");}}
@@ -154,8 +156,8 @@ export component Library inherits Rectangle {
         if root.count==0 : VerticalLayout {
             x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
             height:116*Palette.u;width:400*Palette.u; spacing:14*Palette.u;
-            Label {text:root.favorites ? "还没有收藏" : "没有可显示的游戏"; font-weight:700; horizontal-alignment:center; font-size:21*Palette.u;}
-            HorizontalLayout {alignment:center; Pill {primary:true;label:root.favorites ? "浏览游戏库" : "添加游戏";hit=>{root.action(root.favorites ? "Library" : "Add");}} }
+            Label {text:root.condition ? "没有符合条件的游戏" : root.favorites ? "还没有收藏" : "没有可显示的游戏"; font-weight:700; horizontal-alignment:center; font-size:21*Palette.u;}
+            HorizontalLayout {alignment:center; Pill {primary:true;label:root.condition ? "清除搜索与筛选" : root.favorites ? "浏览游戏库" : "添加游戏";hit=>{root.action(root.condition ? "ClearConditions" : root.favorites ? "Library" : "Add");}} }
         }
     }
     ScrollSurface {

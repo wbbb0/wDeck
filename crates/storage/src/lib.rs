@@ -9,6 +9,8 @@ pub mod fs;
 pub use fs::RootIdentity;
 mod jobs;
 mod names;
+mod operations;
+mod preview;
 mod protection;
 mod rar;
 mod relocation;
@@ -17,17 +19,28 @@ mod tree;
 mod work;
 
 pub use jobs::{
-    abandon_unmoved, begin_attempt, create, create_idempotent, create_move_idempotent,
-    finish_cleanup, finish_recovery, install_schema, list, load, publish, publish_verified,
-    recheck_move, record_failure, record_prepared, recover, request_cancel, set_destination,
-    Recovery, RecoveryCheck,
+    abandon_unmoved, begin_attempt, bind_source_kind, check_abandon_unmoved, check_legacy_recovery,
+    create, create_idempotent, create_move_idempotent, create_prepared_idempotent,
+    directory_registration, finish_abandon_unmoved, finish_cleanup, finish_legacy_recovery,
+    finish_recovery, install_schema, list, load, prepare_job_creation,
+    prepare_job_creation_with_source_kind, publish, publish_verified, recheck_move, record_failure,
+    record_prepared, recover, request_cancel, set_destination, AbandonProof, LegacyRecovery,
+    PreparedJobCreation, Recovery, RecoveryCheck,
 };
 pub use names::vn_destination;
-pub use protection::{check_disjoint, lexical_overlap, source_scope};
+pub use operations::{
+    begin_operation, begin_restore, execute_operation, execute_restore, finish_operation,
+    inspect_operation, pending_operations, prepare_publication, prepare_publication_protected,
+    prepare_restore, prepare_retirement, AuthorizedOperation, AuthorizedRestore, LocationReport,
+    LocationState, OperationIntent, OperationKind, OperationOutcome, OperationReport,
+    PreparedOperation, PreparedRestore,
+};
+pub use preview::{preview_import, preview_import_with_source_kind, ImportPreview, PlanBlock};
+pub use protection::{check_disjoint, lexical_overlap, source_scope, source_scope_with_kind};
 #[doc(hidden)]
 pub use rar::worker_entry;
 pub use rar::{source_volume_group, RarBackend};
-pub use relocation::MoveRoots;
+pub use relocation::{MoveRoots, PathWatch};
 pub use trash::{
     cleanup_sources, replacement_candidate, trash_sources, verify_replacement, Replacement,
 };
@@ -55,6 +68,34 @@ pub enum ImportMode {
     Copy,
     Move,
     ExtractRar,
+}
+
+/// The source scope explicitly selected before a job's first filesystem scan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceKind {
+    File,
+    Directory,
+}
+
+impl SourceKind {
+    pub fn from_directory(directory: bool) -> Self {
+        if directory {
+            Self::Directory
+        } else {
+            Self::File
+        }
+    }
+
+    fn check(self, directory: bool) -> Result<()> {
+        if self != Self::from_directory(directory) {
+            return Err(problem(
+                Issue::SourceChanged,
+                "source type differs from the selected file or directory",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -86,6 +127,8 @@ pub struct Job {
     pub generation: u64,
     pub state: JobState,
     pub plan: ImportPlan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<SourceKind>,
     pub prepared: Option<Prepared>,
     pub published: Option<Published>,
     pub issue: Option<Issue>,

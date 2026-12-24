@@ -113,9 +113,7 @@ impl Core {
             {
                 self.open(r, route)?
             }
-            Command::Switch { id } if r == Role::Switcher && self.known_task(&id) => {
-                self.go(&id)?
-            }
+            Command::Switch { id } if r == Role::Switcher => self.visit_task(&id)?,
             Command::Close { id } if r == Role::Switcher => self.close(&id)?,
             Command::Terminate { id, run } if r == Role::Switcher => {
                 self.terminate_run(&id, &run)?
@@ -130,29 +128,37 @@ impl Core {
                 key,
                 value,
             } => self.field(r, revision, &key, value)?,
-            Command::Browse {
-                serial,
-                path,
-                hidden,
-            } if matches!(r, Role::Import | Role::Files) => {
-                if !self.workers.queue(Work::Directory {
-                    role: r,
-                    serial,
-                    path: path.clone(),
-                    hidden,
-                    epoch,
-                }) {
+            Command::Adjust {
+                revision,
+                control_generation,
+                key,
+                value,
+            } => {
+                let result = self.adjust_range(r, revision, control_generation, &key, value);
+                self.ui.emit(r, Event::Adjusted(msg.seq));
+                result?;
+            }
+            Command::Browse(request) if matches!(r, Role::Import | Role::Files) => {
+                if !self
+                    .workers
+                    .browse(r, epoch, request.clone(), self.workflow.root().into())
+                {
                     self.ui.emit(
                         r,
-                        Event::Browse(Listing {
-                            serial,
-                            path,
-                            entries: vec![],
-                            error: "已有多个目录正在读取".into(),
-                            truncated: false,
-                        }),
+                        Event::Browse(Listing::failure(&request, "已有多个目录正在读取，请重试")),
                     );
                 }
+            }
+            Command::CancelBrowse { browser, serial }
+                if matches!(r, Role::Import | Role::Files) =>
+            {
+                self.workers.cancel_browse(r, epoch, browser, serial);
+            }
+            Command::Select { purpose, selection } if r == Role::Files && purpose.is_repair() => {
+                self.repair_selection(purpose, Some(selection))?;
+            }
+            Command::CancelRepairPick(purpose) if r == Role::Files && purpose.is_repair() => {
+                self.repair_selection(purpose, None)?;
             }
             Command::Select { purpose, selection } if r == Role::Import => {
                 if let Some(key) = self.owner_task() {
@@ -231,30 +237,18 @@ impl Core {
                 self.ui.emit(role, Event::Browse(page))
             }
             Update::Listed { .. } => {}
-            Update::Catalog(catalog, fingerprint) => {
+            Update::Catalog(catalog, fingerprint, user) => {
+                let changed = self.control.fingerprint != fingerprint;
                 self.control.fingerprint = fingerprint;
-                if let Some(catalog) = catalog {
-                    let mut roots: Vec<_> = catalog
-                        .libraries
-                        .iter()
-                        .map(|l| l.root.join("steamapps"))
-                        .collect();
-                    if !catalog.complete {
-                        roots.extend(self.steam_roots.iter().cloned());
-                    }
-                    roots.sort();
-                    roots.dedup();
-                    if roots != self.steam_roots {
-                        db::set(&self.db, "steam_roots", &roots)?;
-                        self.steam_roots = roots;
-                    }
-                    if db::reconcile(&self.db, &catalog)? {
-                        self.reload()?;
-                    } else {
-                        self.protect_roots()?;
-                    }
+                self.apply_catalog(catalog, user)?;
+                if user || changed {
+                    self.refresh_updates()?;
                 }
             }
+            Update::RuntimeChecked(role, ticket, fingerprint) => {
+                self.adoption_checked(role, ticket, fingerprint)?
+            }
+            Update::Legacy(ticket, data) => self.legacy_complete(ticket, data)?,
             Update::Nested(n) => {
                 if self.managed {
                     self.control.nested = n;
@@ -264,21 +258,22 @@ impl Core {
                 self.apps = apps;
                 self.library();
             }
-            Update::Status(status) => {
-                let low = status.power.plugged == Some(false)
-                    && status.power.battery_percent.is_some_and(|v| v <= 12);
-                if low && !self.monitor.low {
-                    self.banner(Toast {
-                        id: "home".into(),
-                        title: "电量较低".into(),
-                        body: "请接入电源或保存游戏".into(),
-                        ..Default::default()
-                    });
+            Update::Local(status) => {
+                if self.monitor.entered_low_battery(&status.power) {
+                    self.local_banner("电量较低", "请接入电源或保存游戏");
                 }
-                self.monitor.low = low;
-                self.control.snapshot = status;
+                self.control.snapshot.merge_local(status);
                 self.status();
                 self.update_quick()?;
+            }
+            Update::Radio(status) => {
+                self.control.snapshot.merge_radio(status);
+                self.status();
+                self.update_quick()?;
+            }
+            Update::Audio(status) => {
+                self.control.snapshot.merge_audio(status);
+                self.update_audio_views()?;
             }
             Update::Main(light) => {
                 self.control.snapshot.main_backlight = light;
@@ -300,6 +295,7 @@ impl Core {
                 ticket,
                 result,
                 bottom_adjusted,
+                audio,
             } => {
                 // A deliberate backlight write applies even if the settings
                 // page was dismissed while the system processed the request.
@@ -307,12 +303,30 @@ impl Core {
                     self.control.bottom_requested =
                         self.workers.queue(Work::WakeBottom { request: 0 });
                 }
-                self.device_page(role, ticket, result);
+                if let Some(status) = audio.clone() {
+                    self.control.snapshot.merge_audio(status);
+                }
+                self.device_page(role, ticket, result.map(|p| *p), audio.clone());
+                if audio.is_some() {
+                    self.update_audio_views()?;
+                }
             }
-            Update::Error(message) => self.inform(message),
-            Update::Volume(level) => {
-                self.control.snapshot.output_volume = Some(level);
-                self.update_quick()?;
+            Update::Pairing { role, view, page } => self.pairing_page(role, view, *page),
+            Update::Volume(reply) => {
+                if reply.input {
+                    self.control.snapshot.input_volume = reply.reading;
+                } else {
+                    self.control.snapshot.output_volume = reply.reading;
+                }
+                let latest = reply
+                    .ticket
+                    .is_none_or(|ticket| self.control.audio.finish(reply.input, ticket));
+                if latest && reply.scope.as_ref().is_none_or(|scope| scope.live()) {
+                    if let Some(error) = reply.error {
+                        self.inform(format!("音量未调整，{error}"));
+                    }
+                }
+                self.update_audio_views()?;
             }
             Update::Resumed { ok, menu } => {
                 if !ok {
@@ -328,18 +342,18 @@ impl Core {
                 }
                 self.workers.queue(Work::Status);
             }
-            Update::System { ok, action } => {
+            Update::System { result, action } => {
                 let Some(role) = self.control.leaving.take() else {
                     return Ok(());
                 };
-                if ok && self.managed && !self.busy() {
+                if result.is_ok() && self.managed && !self.busy() {
                     self.control.transition = Some(action);
                     self.done = true;
                 } else {
                     if matches!(self.pages.view(role), Some(pages::View::Confirm(_))) {
                         self.pop(role)?;
                     }
-                    self.inform("系统未接受请求");
+                    self.inform(result.err().unwrap_or("系统未接受请求"));
                 }
             }
             Update::Sleeping(slept) => {
@@ -510,6 +524,13 @@ impl Core {
     }
     pub(super) fn banner(&mut self, t: Toast) {
         let toast = self.notices.push(t);
+        self.show_banner(toast);
+    }
+    pub(super) fn local_banner(&mut self, title: &str, body: &str) {
+        let toast = self.notices.push_local(title, body);
+        self.show_banner(toast);
+    }
+    fn show_banner(&mut self, toast: Toast) {
         self.toast(toast);
         if let Err(error) = self.update_notices() {
             eprintln!("notification refresh: {error}");

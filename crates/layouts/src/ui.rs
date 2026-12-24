@@ -22,10 +22,16 @@ pub struct LayoutEffect {
     pub changed: bool,
 }
 
+pub struct LayoutSummary {
+    pub name: String,
+    pub detail: String,
+}
+
 #[derive(Clone, Debug)]
 enum View {
     Closed,
     Main,
+    Effective,
     Library,
     Preset(String),
     Copy(String),
@@ -106,6 +112,7 @@ struct Live {
     buttons: BTreeMap<Button, bool>,
     axes: BTreeMap<Axis, (i32, f32)>,
     last_publish: Option<Instant>,
+    preset: Option<Preset>,
 }
 
 #[derive(Default)]
@@ -189,13 +196,27 @@ impl Layouts {
     }
 
     pub fn preset(&self, db: &Connection, owner: Option<&str>) -> Result<Preset> {
+        Ok(self.resolved(db, owner)?.1.preset)
+    }
+
+    pub fn summary(&self, db: &Connection, owner: Option<&str>) -> Result<LayoutSummary> {
+        let (selection, layout) = self.resolved(db, owner)?;
+        Ok(views::summary(selection, &layout))
+    }
+
+    fn resolved(
+        &self,
+        db: &Connection,
+        owner: Option<&str>,
+    ) -> Result<(store::Selection, store::ResolvedLayout)> {
         let owner = owner.map(store::owner_id).transpose()?;
-        let preset = store::preset_with_gamepad(db, owner.as_deref(), self.allow_virtual_gamepad)?;
-        if let Some(patch) = self.temporary.get(&owner) {
-            patch.for_mode(preset.mode).apply(preset)
-        } else {
-            Ok(preset)
+        let (selection, mut layout) =
+            store::configured(db, owner.as_deref(), self.allow_virtual_gamepad)?;
+        if let Some(patches) = self.temporary.get(&owner) {
+            layout.temporary_patch = patches.for_mode(layout.preset.mode).clone();
+            layout.preset = layout.temporary_patch.apply(layout.preset)?;
         }
+        Ok((selection, layout))
     }
 
     pub fn name(&self, db: &Connection, owner: Option<&str>) -> Result<String> {
@@ -336,8 +357,12 @@ impl Layouts {
                 if !self.devices.contains_key(&device) {
                     return Err(LayoutError::Missing);
                 }
+                let preset = self.preset(db, self.owner.as_deref())?;
                 self.observed = Some(device);
-                self.live = Live::default();
+                self.live = Live {
+                    preset: Some(preset),
+                    ..Live::default()
+                };
                 self.view = View::Test(device);
                 effect
                     .commands
@@ -402,7 +427,7 @@ impl Layouts {
                 effect.back = true;
                 return Ok(effect);
             }
-            View::Library | View::Devices => View::Main,
+            View::Effective | View::Library | View::Devices => View::Main,
             View::Preset(_) => View::Library,
             View::Copy(id) | View::Rename(id) | View::Delete(id) => View::Preset(id.clone()),
             View::Editor => self.draft.take().map_or(View::Main, |draft| {

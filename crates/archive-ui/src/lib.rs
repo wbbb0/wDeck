@@ -1,20 +1,30 @@
 //! Actor-facing local save settings, snapshot browser, and restore actions.
 
+mod status;
+
 use anyhow::{ensure, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+pub use status::{record_backup, BackupReport};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 use wdeck_protocol::{Emphasis, Field, Page, Style, Toast};
 use wdeck_saves::{
     issue, Cancellation, InstallGuard, RestoreOutcome, SaveCandidate, SaveIssue, SaveStore,
-    Snapshot, SnapshotId, SnapshotKind,
+    Snapshot, SnapshotId, SnapshotKind, SnapshotReview,
 };
 pub use wdeck_saves::{RootIdentity, SaveBase, SaveRoots, SaveSelection};
 
 const SNAPSHOTS_PER_PAGE: usize = 40;
+const HISTORY_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_secs(1),
+    Duration::from_secs(30),
+];
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
@@ -36,14 +46,14 @@ impl Default for Policy {
     }
 }
 
-fn install_schema(db: &Connection) -> Result<()> {
+pub fn install_schema(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS archive_policy (
         installation TEXT PRIMARY KEY NOT NULL,
         policy       TEXT NOT NULL
     );",
     )?;
-    Ok(())
+    status::install_schema(db)
 }
 
 pub fn policy(db: &Connection, install: Uuid) -> Result<Policy> {
@@ -106,7 +116,10 @@ pub fn after_exit(
     roots: &SaveRoots,
     policy: Policy,
 ) -> Result<Option<Snapshot>> {
-    after_run(save_root, guard, roots, policy, SnapshotKind::Automatic)
+    Ok(
+        after_run(save_root, guard, roots, policy, SnapshotKind::Automatic)?
+            .map(|saved| saved.snapshot),
+    )
 }
 
 pub fn after_uncertain_exit(
@@ -115,7 +128,26 @@ pub fn after_uncertain_exit(
     roots: &SaveRoots,
     policy: Policy,
 ) -> Result<Option<Snapshot>> {
-    after_run(save_root, guard, roots, policy, SnapshotKind::UncertainExit)
+    Ok(
+        after_run(save_root, guard, roots, policy, SnapshotKind::UncertainExit)?
+            .map(|saved| saved.snapshot),
+    )
+}
+
+pub fn report_after_exit(
+    save_root: &Path,
+    guard: InstallGuard,
+    roots: &SaveRoots,
+    policy: Policy,
+    successful_exit: bool,
+) -> BackupReport {
+    let kind = if successful_exit {
+        SnapshotKind::Automatic
+    } else {
+        SnapshotKind::UncertainExit
+    };
+    let disabled = !policy.automatic;
+    BackupReport::new(after_run(save_root, guard, roots, policy, kind), disabled)
 }
 
 fn after_run(
@@ -124,7 +156,7 @@ fn after_run(
     roots: &SaveRoots,
     policy: Policy,
     kind: SnapshotKind,
-) -> Result<Option<Snapshot>> {
+) -> Result<Option<status::Success>> {
     if !policy.automatic {
         return Ok(None);
     }
@@ -134,14 +166,16 @@ fn after_run(
     if selected.is_empty() {
         return Ok(None);
     }
-    Ok(Some(store.snapshot(
+    let snapshot = store.snapshot(
         &guard,
         roots,
         &selected,
         kind,
         policy.retain,
         &Cancellation::default(),
-    )?))
+    )?;
+    let review = store.review_snapshot(&guard, snapshot.id).ok();
+    Ok(Some(status::Success::new(snapshot, review.as_ref())))
 }
 
 fn effective(
@@ -174,6 +208,7 @@ pub enum Outcome {
     Page(Box<Page>),
     Notify(Toast),
     Close,
+    SummaryChanged(Uuid),
 }
 
 pub struct Archives {
@@ -181,9 +216,32 @@ pub struct Archives {
     active: Option<View>,
     send: Sender<WorkerEvent>,
     receive: Receiver<WorkerEvent>,
-    mutating_workers: BTreeMap<u64, Uuid>,
+    workers: BTreeMap<u64, (Uuid, bool)>,
     revision: u64,
     serial: u64,
+    history_pending: BTreeSet<Uuid>,
+    history_checked: BTreeMap<Uuid, HistoryCheck>,
+}
+
+enum HistoryCheck {
+    Complete,
+    Failed { retry: Option<(Instant, usize)> },
+}
+
+impl HistoryCheck {
+    fn after_error(error: SaveIssue, attempt: usize, now: Instant) -> Self {
+        let retry = matches!(
+            error,
+            SaveIssue::Busy | SaveIssue::Changed | SaveIssue::Unavailable | SaveIssue::Io
+        )
+        .then(|| {
+            (
+                now + HISTORY_RETRY_DELAYS[attempt],
+                (attempt + 1) % HISTORY_RETRY_DELAYS.len(),
+            )
+        });
+        Self::Failed { retry }
+    }
 }
 
 struct View {
@@ -197,7 +255,9 @@ struct View {
     snapshots: Vec<Snapshot>,
     snapshot_page: usize,
     unavailable: Vec<SnapshotId>,
-    confirm: Option<SnapshotId>,
+    confirm: Option<Arc<SnapshotReview>>,
+    checking_restore: bool,
+    restore_page: usize,
     manual_base: SaveBase,
     manual_path: String,
     status: String,
@@ -222,16 +282,23 @@ pub struct WorkerEvent {
     serial: u64,
     result: Result<WorkResult>,
     operation: Operation,
+    backup: Option<BackupReport>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Operation {
     Inspect,
+    History {
+        attempt: usize,
+        previous: Option<SnapshotId>,
+    },
+    ReviewRestore(SnapshotId),
     Snapshot,
-    Restore(SnapshotId),
+    Restore(Arc<SnapshotReview>),
     Recover,
 }
 
+#[derive(Default)]
 struct WorkResult {
     candidates: Vec<SaveCandidate>,
     snapshots: Vec<Snapshot>,
@@ -240,6 +307,8 @@ struct WorkResult {
     recover_pending: bool,
     status: Option<&'static str>,
     notice: Option<&'static str>,
+    review: Option<Arc<SnapshotReview>>,
+    history: Option<status::Success>,
 }
 
 impl Archives {
@@ -254,9 +323,11 @@ impl Archives {
             active: None,
             send,
             receive,
-            mutating_workers: BTreeMap::new(),
+            workers: BTreeMap::new(),
             revision: 0,
             serial: 0,
+            history_pending: BTreeSet::new(),
+            history_checked: BTreeMap::new(),
         })
     }
 
@@ -264,12 +335,69 @@ impl Archives {
         &self.receive
     }
 
+    pub fn details(&mut self, db: &Connection, id: Uuid, page: &mut Page) -> Result<()> {
+        let history = status::read(db, id)?;
+        let attempt = match self.history_checked.get(&id) {
+            None => Some(0),
+            Some(HistoryCheck::Failed {
+                retry: Some((when, attempt)),
+            }) if *when <= Instant::now() => Some(*attempt),
+            Some(_) => None,
+        };
+        if let Some(attempt) = attempt
+            .filter(|_| self.history_pending.len() < 2 && !self.history_pending.contains(&id))
+        {
+            self.history_pending.insert(id);
+            self.serial = self.serial.saturating_add(1);
+            let serial = self.serial;
+            let root = self.root.clone();
+            let send = self.send.clone();
+            let previous = history.success.as_ref().map(|saved| saved.snapshot.id);
+            std::thread::spawn(move || {
+                let result = SaveStore::latest_backup(&root, id).map(|review| WorkResult {
+                    history: review.as_ref().map(|review| {
+                        status::Success::new(review.snapshot().clone(), Some(review))
+                    }),
+                    ..Default::default()
+                });
+                let _ = send.send(WorkerEvent {
+                    install: id,
+                    serial,
+                    result,
+                    operation: Operation::History { attempt, previous },
+                    backup: None,
+                });
+            });
+        }
+        let checking = self.history_pending.contains(&id);
+        status::render(page, &history, checking);
+        if !checking
+            && matches!(
+                self.history_checked.get(&id),
+                Some(HistoryCheck::Failed { .. })
+            )
+        {
+            page.push(Field::new("save-history-unavailable", "暂时无法核对备份历史").readonly());
+        }
+        Ok(())
+    }
+
     pub fn busy(&self) -> bool {
-        !self.mutating_workers.is_empty()
+        self.workers.values().any(|(_, mutates)| *mutates)
     }
 
     pub fn busy_for(&self, id: Uuid) -> bool {
-        self.mutating_workers.values().any(|install| *install == id)
+        self.workers
+            .values()
+            .any(|&(install, mutates)| install == id && mutates)
+    }
+
+    pub fn busy_for_repair(&self, id: Uuid) -> bool {
+        self.workers.values().any(|&(install, _)| install == id)
+            || self
+                .active
+                .as_ref()
+                .is_some_and(|view| view.install == id && view.confirm.is_some())
     }
 
     /// Keep this guard until the original installation row has been removed.
@@ -310,6 +438,8 @@ impl Archives {
             snapshot_page: 0,
             unavailable: Vec::new(),
             confirm: None,
+            checking_restore: false,
+            restore_page: 0,
             manual_base: SaveBase::Game,
             manual_path: String::new(),
             status: String::new(),
@@ -393,19 +523,21 @@ impl Archives {
             }
             "snapshots-previous" => current.snapshot_page -= 1,
             "snapshots-next" => current.snapshot_page += 1,
+            "restore-previous" => current.restore_page -= 1,
+            "restore-next" => current.restore_page += 1,
             "restore-confirm" => {
-                if let Some(id) = current.confirm.take() {
+                if let Some(review) = current.confirm.take() {
                     if current
                         .visible_snapshots()
                         .iter()
-                        .any(|snapshot| snapshot.id == id)
+                        .any(|snapshot| snapshot.id == review.snapshot().id)
                     {
-                        self.start(Operation::Restore(id));
+                        self.start(Operation::Restore(review));
                     }
                 }
                 return Ok(self.updated());
             }
-            "restore-cancel" => current.confirm = None,
+            "restore-cancel" => return Ok(self.back()),
             "back" => return Ok(self.back()),
             _ => {
                 if let Some(index) = index(key, "candidate-") {
@@ -438,8 +570,8 @@ impl Archives {
                         .iter()
                         .any(|snapshot| snapshot.id == id)
                     {
-                        current.confirm = Some(id);
-                        current.status.clear();
+                        self.start(Operation::ReviewRestore(id));
+                        return Ok(self.updated());
                     }
                 }
             }
@@ -454,34 +586,77 @@ impl Archives {
     }
 
     pub fn back(&mut self) -> Vec<Outcome> {
-        if self
-            .active
-            .as_mut()
-            .is_some_and(|view| view.confirm.take().is_some())
-        {
-            return self.updated();
+        if let Some(view) = &mut self.active {
+            if view.checking_restore {
+                view.running = None;
+                view.checking_restore = false;
+                return self.updated();
+            }
+            if view.confirm.take().is_some() {
+                return self.updated();
+            }
         }
         self.active = None;
         vec![Outcome::Close]
     }
 
-    pub fn handle(&mut self, _db: &Connection, event: WorkerEvent) -> Result<Vec<Outcome>> {
-        self.mutating_workers.remove(&event.serial);
+    pub fn handle(&mut self, db: &Connection, event: WorkerEvent) -> Result<Vec<Outcome>> {
+        self.workers.remove(&event.serial);
+        if let Operation::History { attempt, previous } = event.operation {
+            self.history_pending.remove(&event.install);
+            if self.history_checked.len() >= 256
+                && !self.history_checked.contains_key(&event.install)
+            {
+                self.history_checked.clear();
+            }
+            let saved = event.result.and_then(|loaded| {
+                if let Some(history) = loaded.history {
+                    status::record_history(db, event.install, previous, history)?;
+                }
+                Ok(())
+            });
+            let result = match saved {
+                Ok(()) => HistoryCheck::Complete,
+                Err(error) => HistoryCheck::after_error(issue(&error), attempt, Instant::now()),
+            };
+            self.history_checked.insert(event.install, result);
+            return Ok(vec![Outcome::SummaryChanged(event.install)]);
+        }
         let matching_view = self.active.as_ref().is_some_and(|view| {
             view.install == event.install && view.running == Some(event.serial)
         });
-        let notify = !matches!(event.operation, Operation::Inspect);
+        let review_only = matches!(event.operation, Operation::ReviewRestore(_));
+        let notify = !matches!(
+            event.operation,
+            Operation::Inspect | Operation::ReviewRestore(_)
+        );
         let mut outputs = Vec::new();
+        if let Some(report) = event.backup {
+            if record_backup(db, event.install, &report).is_ok() {
+                outputs.push(Outcome::SummaryChanged(event.install));
+            } else {
+                outputs.push(notice_for(
+                    event.install,
+                    event.serial,
+                    "无法保存备份结果摘要",
+                ));
+            }
+        }
         match event.result {
             Ok(loaded) => {
                 if matching_view {
                     let view = self.active.as_mut().unwrap();
-                    view.candidates = loaded.candidates;
-                    view.snapshots = loaded.snapshots;
-                    view.unavailable = loaded.unavailable;
+                    if review_only {
+                        view.confirm = loaded.review;
+                        view.checking_restore = false;
+                    } else {
+                        view.candidates = loaded.candidates;
+                        view.snapshots = loaded.snapshots;
+                        view.unavailable = loaded.unavailable;
+                        view.locked = loaded.locked;
+                        view.recover_pending = loaded.recover_pending;
+                    }
                     view.status = loaded.status.unwrap_or_default().into();
-                    view.locked = loaded.locked;
-                    view.recover_pending = loaded.recover_pending;
                     view.running = None;
                     outputs.extend(self.updated());
                 }
@@ -498,6 +673,7 @@ impl Archives {
                     view.status = message.into();
                     view.recover_pending |= issue(&error) == SaveIssue::RecoveryNeeded;
                     view.running = None;
+                    view.checking_restore = false;
                     outputs.extend(self.updated());
                 }
                 if notify {
@@ -530,12 +706,23 @@ impl Archives {
         let serial = self.serial;
         view.revision = self.revision;
         view.running = Some(serial);
-        view.snapshot_page = 0;
+        view.checking_restore = matches!(operation, Operation::ReviewRestore(_));
+        if !view.checking_restore {
+            view.snapshot_page = 0;
+        }
+        view.restore_page = 0;
         view.confirm = None;
         view.status = String::new();
-        if !matches!(operation, Operation::Inspect) {
-            self.mutating_workers.insert(serial, view.install);
-        }
+        self.workers.insert(
+            serial,
+            (
+                view.install,
+                matches!(
+                    operation,
+                    Operation::Snapshot | Operation::Restore(_) | Operation::Recover
+                ),
+            ),
+        );
         let id = view.install;
         let root = self.root.clone();
         let roots = view.roots.clone();
@@ -543,12 +730,25 @@ impl Archives {
         let policy = view.policy.clone();
         let send = self.send.clone();
         std::thread::spawn(move || {
-            let result = run(&root, id, &roots, origin.as_ref(), &policy, operation);
+            let mut backup = None;
+            let result = run(
+                &root,
+                id,
+                &roots,
+                origin.as_ref(),
+                &policy,
+                &operation,
+                &mut backup,
+            );
+            if matches!(operation, Operation::Snapshot) && backup.is_none() {
+                backup = result.as_ref().err().map(BackupReport::failure);
+            }
             let _ = send.send(WorkerEvent {
                 install: id,
                 serial,
                 result,
                 operation,
+                backup,
             });
         });
     }
@@ -564,9 +764,18 @@ fn run(
     roots: &SaveRoots,
     origin: Option<&RootIdentity>,
     policy: &Policy,
-    operation: Operation,
+    operation: &Operation,
+    backup: &mut Option<BackupReport>,
 ) -> Result<WorkResult> {
     let store = SaveStore::open(root)?;
+    if let Operation::ReviewRestore(snapshot) = operation {
+        let lock = store.lock_for(id, roots, origin)?;
+        let review = store.review_snapshot(&lock, *snapshot)?;
+        return Ok(WorkResult {
+            review: Some(Arc::new(review)),
+            ..Default::default()
+        });
+    }
     let mutating_guard = (!matches!(operation, Operation::Inspect))
         .then(|| store.lock_for(id, roots, origin))
         .transpose()?;
@@ -596,12 +805,13 @@ fn run(
                 notice: None,
                 recover_pending: false,
                 status: Some(problem(SaveIssue::Busy)),
+                ..Default::default()
             });
         }
         Err(error) => return Err(error),
     };
     let notice = match operation {
-        Operation::Inspect => None,
+        Operation::Inspect | Operation::History { .. } | Operation::ReviewRestore(_) => None,
         Operation::Recover => match store.recover(&guard, roots)? {
             RestoreOutcome::Clean => None,
             RestoreOutcome::Restored { .. } => Some("存档恢复已完成"),
@@ -610,9 +820,10 @@ fn run(
         Operation::Snapshot => {
             let selected = effective(&store, &guard, roots, policy)?;
             if selected.is_empty() {
+                *backup = Some(BackupReport::new(Ok(None), false));
                 Some("先选择要备份的存档路径")
             } else {
-                store.snapshot(
+                let snapshot = store.snapshot(
                     &guard,
                     roots,
                     &selected,
@@ -620,11 +831,16 @@ fn run(
                     policy.retain,
                     &Cancellation::default(),
                 )?;
+                let review = store.review_snapshot(&guard, snapshot.id).ok();
+                *backup = Some(BackupReport::new(
+                    Ok(Some(status::Success::new(snapshot, review.as_ref()))),
+                    false,
+                ));
                 Some("存档快照已创建")
             }
         }
-        Operation::Restore(id) => {
-            store.restore(&guard, roots, id, &Cancellation::default())?;
+        Operation::Restore(review) => {
+            store.restore_reviewed(&guard, roots, review, &Cancellation::default())?;
             Some("已恢复所选快照，恢复前存档已备份")
         }
     };
@@ -643,6 +859,7 @@ fn run(
         notice,
         recover_pending,
         status,
+        ..Default::default()
     })
 }
 
@@ -675,10 +892,7 @@ fn button(key: impl Into<String>, label: impl Into<String>) -> Field {
 }
 
 fn label(selection: &SaveSelection) -> String {
-    let base = match selection.base {
-        SaveBase::Game => "游戏目录",
-        SaveBase::Prefix => "Proton 前缀",
-    };
+    let base = status::base_name(selection.base);
     format!("{base} / {}", selection.relative.to_string_lossy())
 }
 
@@ -690,18 +904,57 @@ fn render(view: &View) -> Page {
     if busy {
         page.note = "正在处理存档".into();
     }
-    if let Some(snapshot) = view.confirm.and_then(|id| {
-        view.visible_snapshots()
-            .iter()
-            .find(|snapshot| snapshot.id == id)
-    }) {
+    if view.checking_restore {
         page.style = Style::Confirm;
-        page.note = "应用所选快照前会保存一份现用存档。".into();
+        page.note = "正在核对所选快照的写入范围".into();
+        page.push(button("restore-cancel", "取消").cancel());
+        page.secondary = "restore-cancel".into();
+        return page;
+    }
+    if let Some(review) = &view.confirm {
+        const TARGETS_PER_PAGE: usize = 16;
+        let snapshot = review.snapshot();
+        page.style = Style::Confirm;
+        page.note = "恢复前会保留现用版本。清单外的文件会原样保留。".into();
         page.push(
             Field::new("selected", "已选快照")
                 .value(summary(snapshot))
                 .readonly(),
         );
+        let target_count = review.targets().len();
+        page.push(
+            Field::new("restore-size", "写入范围")
+                .value(format!(
+                    "{} 个文件，{}，{} 项恢复为不存在",
+                    snapshot.files,
+                    status::size_text(snapshot.bytes),
+                    target_count - snapshot.files,
+                ))
+                .readonly(),
+        );
+        for (index, (location, present)) in review
+            .targets()
+            .skip(view.restore_page * TARGETS_PER_PAGE)
+            .take(TARGETS_PER_PAGE)
+            .enumerate()
+        {
+            let action = if present { "写入" } else { "移除" };
+            page.path(
+                &format!("restore-target-{index}"),
+                &format!("{action} · {}", status::base_name(location.base)),
+                &location.relative,
+            );
+        }
+        let pages = target_count.div_ceil(TARGETS_PER_PAGE).max(1);
+        if pages > 1 {
+            page.push(
+                Field::new("restore-page", "目标文件")
+                    .value(format!("第 {} 页，共 {pages} 页", view.restore_page + 1))
+                    .readonly(),
+            );
+            page.push(button("restore-previous", "上一页").off(view.restore_page == 0));
+            page.push(button("restore-next", "下一页").off(view.restore_page + 1 >= pages));
+        }
         page.push(
             button("restore-confirm", "确认恢复")
                 .confirm(Emphasis::Warning)
@@ -729,9 +982,15 @@ fn render(view: &View) -> Page {
     );
     for (index, candidate) in view.candidates.iter().take(60).enumerate() {
         let automatic = view.policy.discover_portable && candidate.recommended;
+        let selected = view.policy.selected.contains(&candidate.selection);
         page.push(
             Field::new(format!("candidate-{index}"), label(&candidate.selection))
-                .toggle(automatic || view.policy.selected.contains(&candidate.selection))
+                .note(if automatic || selected {
+                    "参与下次备份核对"
+                } else {
+                    "尚未选择备份"
+                })
+                .toggle(automatic || selected)
                 .off(automatic),
         );
     }
@@ -815,16 +1074,21 @@ fn summary(snapshot: &Snapshot) -> String {
         SnapshotKind::BeforeRestore => "恢复前副本",
         SnapshotKind::UncertainExit => "退出状态未确认",
     };
-    let timestamp = snapshot.created_unix_millis / 1000;
+    format!(
+        "{kind} · {} · {} 项",
+        date_time(snapshot.created_unix_millis),
+        snapshot.files
+    )
+}
+
+fn date_time(millis: u64) -> String {
+    let timestamp = millis / 1000;
     let day = timestamp / 86_400;
     let seconds = timestamp % 86_400;
     let minute = seconds % 3600 / 60;
     let hour = seconds / 3600;
     let date = unix_day(day);
-    format!(
-        "{kind} · {date} {hour:02}:{minute:02} UTC · {} 项",
-        snapshot.files
-    )
+    format!("{date} {hour:02}:{minute:02} UTC")
 }
 
 fn unix_day(day: u64) -> String {
@@ -851,6 +1115,57 @@ fn unix_day(day: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_io_failure_retries_after_cooldown_without_refresh_loop() -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("saves");
+        fs::create_dir(&root)?;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755))?;
+        let db = Connection::open_in_memory()?;
+        install_schema(&db)?;
+        let id = Uuid::new_v4();
+        let mut archives = Archives::open(root.clone())?;
+        let mut page = Page::new("test", "test");
+        archives.details(&db, id, &mut page)?;
+        let first = archives.events().recv_timeout(Duration::from_secs(5))?;
+        archives.handle(&db, first)?;
+        if let Some(HistoryCheck::Failed {
+            retry: Some((when, next)),
+        }) = archives.history_checked.get_mut(&id)
+        {
+            assert_eq!(*next, 1);
+            *when = Instant::now() + Duration::from_secs(60);
+        } else {
+            panic!("failed history lookup should be retryable");
+        }
+        archives.details(&db, id, &mut page)?;
+        assert!(!archives.history_pending.contains(&id));
+        assert!(page
+            .fields
+            .iter()
+            .any(|field| field.key == "save-history-unavailable"));
+
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700))?;
+        archives.history_checked.insert(
+            id,
+            HistoryCheck::Failed {
+                retry: Some((Instant::now(), 1)),
+            },
+        );
+        archives.details(&db, id, &mut page)?;
+        assert!(archives.history_pending.contains(&id));
+        let second = archives.events().recv_timeout(Duration::from_secs(5))?;
+        archives.handle(&db, second)?;
+        assert!(matches!(
+            archives.history_checked.get(&id),
+            Some(HistoryCheck::Complete)
+        ));
+        assert!(!root.join(id.to_string()).exists());
+        Ok(())
+    }
 
     #[test]
     fn snapshot_pagination_fits_the_page_with_other_controls_at_capacity() -> Result<()> {
@@ -897,6 +1212,8 @@ mod tests {
             snapshot_page: 0,
             unavailable: (0..11).map(|_| Uuid::new_v4()).collect(),
             confirm: None,
+            checking_restore: false,
+            restore_page: 0,
             manual_base: SaveBase::Game,
             manual_path: String::new(),
             status: String::new(),

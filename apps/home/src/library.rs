@@ -21,6 +21,15 @@ struct Press {
     scroll: f32,
     target: Option<Target>,
 }
+struct Bookmark {
+    recent: Option<String>,
+    grid: Option<String>,
+    history: usize,
+    index: usize,
+    scroll: f32,
+    top: bool,
+}
+
 #[derive(Default)]
 pub struct Library {
     pub games: Vec<Game>,
@@ -46,6 +55,7 @@ pub struct Library {
     pub dragged: bool,
     lock: Option<(Nav, Instant)>,
     pub initial: bool,
+    unfiltered: Option<Bookmark>,
 }
 pub const SORTS: [&str; 4] = ["游戏名称", "最近游玩", "最近添加", "制作组"];
 pub const FILTERS: [&str; 4] = ["全部", "已安装", "本地游戏", "Steam"];
@@ -62,6 +72,53 @@ impl Library {
         }?;
         self.games.get(*i)
     }
+    pub fn filtered(&self) -> bool {
+        !self.query.is_empty() || self.filter != 0
+    }
+
+    pub fn clear_conditions(&mut self) {
+        self.conditions(String::new(), 0);
+    }
+
+    pub fn conditions(&mut self, query: String, filter: usize) {
+        let query = query.trim();
+        let active = !query.is_empty() || filter != 0;
+        self.cancel();
+        if !self.filtered() && active {
+            self.unfiltered = Some(Bookmark {
+                recent: self
+                    .recent
+                    .get(self.history)
+                    .map(|&i| self.games[i].id.clone()),
+                grid: self.grid.get(self.index).map(|&i| self.games[i].id.clone()),
+                history: self.history,
+                index: self.index,
+                scroll: self.scroll,
+                top: self.top,
+            });
+        }
+        self.query = query.to_owned();
+        self.filter = filter;
+        self.reconcile(None);
+        if active {
+            self.top = false;
+            self.index = 0;
+            self.scroll = 0.;
+        } else if let Some(saved) = self.unfiltered.take() {
+            self.history = self.anchor(&self.recent, saved.recent.as_deref(), saved.history);
+            self.index = self.anchor(&self.grid, saved.grid.as_deref(), saved.index);
+            self.scroll = saved.scroll;
+            self.top = saved.top && !self.recent.is_empty();
+        }
+        self.column = self.index % self.cols();
+        self.reveal();
+    }
+
+    fn anchor(&self, list: &[usize], id: Option<&str>, old: usize) -> usize {
+        id.and_then(|id| list.iter().position(|&i| self.games[i].id == id))
+            .unwrap_or(old.min(list.len().saturating_sub(1)))
+    }
+
     pub fn reconcile(&mut self, games: Option<Vec<Game>>) {
         let old_recent = self
             .recent
@@ -121,12 +178,8 @@ impl Library {
         self.recent
             .sort_by_key(|i| std::cmp::Reverse(games[*i].last_played));
         self.recent.truncate(32);
-        let find = |list: &[usize], id: Option<String>, old: usize| {
-            id.and_then(|id| list.iter().position(|&i| games[i].id == id))
-                .unwrap_or(old.min(list.len().saturating_sub(1)))
-        };
-        self.index = find(&self.grid, old_grid, self.index);
-        self.history = find(&self.recent, old_recent.clone(), self.history);
+        self.index = self.anchor(&self.grid, old_grid.as_deref(), self.index);
+        self.history = self.anchor(&self.recent, old_recent.as_deref(), self.history);
         if self.recent.get(self.history).map(|&i| &games[i].id) != old_recent.as_ref() {
             self.hero = None;
         }
@@ -434,6 +487,48 @@ mod tests {
         ));
         l
     }
+    #[test]
+    fn clear_conditions_recovers_position_across_empty_and_changed_results() {
+        let mut l = lib(150);
+        l.nav(Nav::Down);
+        l.cancel();
+        for _ in 0..10 {
+            l.nav(Nav::Down);
+        }
+        l.nav(Nav::Right);
+        let id = l.select().unwrap().id.clone();
+        let scroll = l.scroll;
+        assert!(scroll > 0.);
+        l.conditions("  item 000  ".into(), 0);
+        assert_eq!(l.grid.len(), 10);
+        l.conditions("missing".into(), 3);
+        assert!(l.select().is_none());
+        l.reconcile(Some(l.games.iter().rev().cloned().collect()));
+        l.clear_conditions();
+        assert_eq!(l.select().unwrap().id, id);
+        assert_eq!(l.scroll, scroll);
+        let old = l.index;
+        l.conditions("absent".into(), 1);
+        l.reconcile(Some(
+            l.games.iter().filter(|g| g.id != id).cloned().collect(),
+        ));
+        l.clear_conditions();
+        assert_eq!(l.index, old);
+        assert!(l.select().is_some());
+    }
+
+    #[test]
+    fn blank_search_restores_recent_anchor() {
+        let mut l = lib(20);
+        l.nav(Nav::Right);
+        l.conditions("missing".into(), 0);
+        assert!(!l.top);
+        l.conditions("　 ".into(), 0);
+        assert!(l.top);
+        assert_eq!(l.select().unwrap().id, "1");
+        assert!(!l.filtered());
+    }
+
     #[test]
     fn hero_buttons_keep_game_anchor_and_return_to_recent() {
         let mut l = lib(15);

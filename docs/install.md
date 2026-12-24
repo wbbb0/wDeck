@@ -7,9 +7,9 @@
 使用设备的普通登录用户执行。安装包包含按版本隔离的二进制、平台脚本、UnRAR 共享库、许可和内部校验清单。包外的安装器及快捷方式工具需来自同一份可信交付。先对照可信来源提供的 SHA-256，不能单靠同时收到的文件和清单判定来源可靠。
 
 ```sh
-cd /path/to/wDeck-M1
+cd /path/to/wDeck-M1.5/arm64
 sha256sum --check SHA256SUMS
-tag=wd-m1-26
+tag=wd-m15-09
 bundle="$tag.tar.xz"
 digest=$(sha256sum "$bundle" | cut -d' ' -f1)
 python3 -I -B install-armada.py "$tag" --archive "$bundle" --sha256 "$digest"
@@ -20,9 +20,15 @@ python3 -I -B desktop-shortcut.py
 
 快捷方式工具写入用户应用目录和已存在的 XDG 桌面目录，入口为 `~/.local/share/wdeck/start-desktop`。它拒绝替换不属于自己的同名文件。旧版不支持桌面入口时会显示提示。桌面目录不在本机主目录内或是链接时，只安装应用菜单入口。
 
+### 首次打开 M1 的游戏库
+
+M1.5 的库版本为 2。首次读取版本 1 时，核心先在数据库同目录写出独立副本 `library-v1-<UUID>.sqlite`，核对版本和完整性，保存 SHA-256 后在事务中升级。备份失败或存储空间不足会阻止升级。全新空库直接创建为版本 2。此前未写入来源类型的导入任务若没有准备记录或原安装身份可供核实，需要重选文件或目录。
+
+请保留这个副本和上一版的安装目录。副本只包含当时的库数据，游戏、图片、前缀和存档需要单独备份。迁移和回退演练见[M1.5 验收记录](validation/m1.5.md)。
+
 ## 从原版模式进入
 
-先退出游戏，等下载、云同步和客户端更新完成。确认手柄为原版配置。在掌机上或通过 SSH 运行以下命令。
+先退出游戏，等下载、云同步、客户端和系统更新完成。确认手柄为原版配置。在掌机上或通过 SSH 运行以下命令。
 
 ```sh
 entry="$HOME/.local/share/wdeck/current/platform/armada/enter"
@@ -30,7 +36,9 @@ entry="$HOME/.local/share/wdeck/current/platform/armada/enter"
 "$entry"
 ```
 
-入口会核对前台应用、本地登录、发布文件及 Steam 身份，切换前再检查一次。中途状态改变会取消对应票据。若原版客户端有待确认的弹窗，先在原版客户端处理。成功以本次核心进程、运行目录、活动座席和就绪心跳为准。
+入口会核对前台应用、未锁定的本地登录、发布文件及 Steam 身份，切换前再检查一次。主副屏占用的 X 显示编号可能随开机顺序互换，入口只使用原版 Steam 进程实际连接的本地显示。中途状态改变会取消对应票据。若原版客户端有待确认的弹窗，先在原版客户端处理。成功以本次核心进程、运行目录、活动座席和就绪心跳为准。
+
+可以单独运行 `~/.local/share/wdeck/current/bin/wdeck-session --check-system-idle` 检查更新状态。它只读当前进程信息，不打开游戏库。厂商正在检查或安装系统更新、或状态无法确认时，切换、关闭受管 Steam 以及交给系统的桌面切换、重启和关机请求会被拒绝。预检只能确认采样时的状态。若退出时 Steam 正在等待自己的系统更新，请等上游结束，切勿强行结束更新进程。
 
 从独立 KDE 桌面使用 **进入 wDeck**，也可以运行 `"$entry" --check-desktop` 预检，再运行 `"$entry" --desktop` 显示注销确认。必须先保存工作并手动关闭游戏。进程检查只能识别一部分常见运行器。确认后由用户级临时服务调用 Armada 返回游戏模式。嵌套桌面、锁定会话、其他显示或无法确认身份的合成器不能在此切换。
 
@@ -38,18 +46,21 @@ entry="$HOME/.local/share/wdeck/current/platform/armada/enter"
 
 1. 在 wDeck 的后台页退出游戏和 Steam，完成或取消导入。主页按 B 或 Esc，在 **电源选项** 选择 **返回原版 Steam**。也可选择 **进入桌面**。
 2. wDeck 只为本次启动创建临时 systemd 用户配置，启动时已消费。正常重启仍进入系统的原游戏模式。若正在准备切换时中断，可用 `bash ~/.local/share/wdeck/current/platform/armada/arm cancel` 撤销仍未消费的预约。它不会结束已在运行的应用。
-3. 回退前关闭 wDeck。备份完整数据目录与游戏目录，确认目标版本能读当前库。在安装器所在目录运行以下命令。只使用已存在且验证过的版本标签。
+3. 关闭 wDeck 后，在安装器所在目录运行 `ls "$HOME/.local/share/wdeck/releases"` 查看已有版本。使用本次交付的安装器重新选择同一库版本的程序，例如 `python3 -I -B install-armada.py wd-m15-09`。它会重新校验已安装的版本。不同版本的程序不能混用数据库。
+
+### 从版本 2 回到版本 1
+
+**只在需要回到升级前的库时使用。** 先退出 wDeck，在同一用户会话中备份完整数据目录和游戏目录，保留原有的 `XDG_DATA_HOME`。普通诊断库和正式库分开。下面的命令只处理正式库。检查旧发布包仍然存在，使用**新版**安装器执行。
 
 ```sh
-ls "$HOME/.local/share/wdeck/releases"
-python3 -I -B install-armada.py wd-m1-25
-# 再次选择新版
-python3 -I -B install-armada.py wd-m1-26
+python3 -I -B install-armada.py wd-m1-26 --restore-v1
 ```
 
-`wd-m1-15` 是本次验证机保留的诊断版本。它只适合经原版 Steam 进入和退出，**不要从该旧版直接切到桌面**。该版没有注销前恢复手柄的修复。日常故障优先回原版 Steam。版本选择只改变下一次的程序，不会回退数据库或游戏。用 `python3 -I -B desktop-shortcut.py --remove` 移除本工具安装且未被修改的快捷方式，库和游戏继续保留。
+安装器要求核心已退出、没有未完成的任务或恢复操作、新旧库中的本地安装 ID、路径、入口和目录身份相符。它会校验迁移前副本，并在库目录另存 `library-v2-<UUID>.sqlite`。切回后看到的是备份时的记录。游戏文件和实际存档不会随数据库回退。之后直接再选 M1.5 会从当时正在使用的版本 1 库重新升级，不会自动合并保留的版本 2 数据。
 
-若系统升级或设备配置变更导致预检失败，继续用原版会话，核对变更后再更新适配代码。不要跳过厂商脚本、控制器身份和活动登录检查。诊断日志可在本机查看，转发前检查个人路径与应用信息。
+条件不满足时保留当前版本和全部副本，在新版内检查未决任务。请勿手工替换正在使用的数据库、删除 WAL 或通过旧安装器绕过检查。日常故障优先回到原版 Steam。仅移除快捷方式可运行 `python3 -I -B desktop-shortcut.py --remove`，已经手工改过的快捷方式和用户数据会保留。
+
+Armada `20261109.dfed5d6` 的启动脚本和副屏锁定协议已经变化，未在本版本中放行。若系统升级或设备配置变更导致预检失败，继续用原版会话，核对变更后再更新适配代码。不要跳过厂商脚本、控制器身份和活动登录检查。诊断日志可在本机查看，转发前检查个人路径与应用信息。
 
 ```sh
 journalctl --user -u gamescope-session-plus@steam.service -b --no-pager -n 100
@@ -79,11 +90,11 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 ```sh
 cargo fetch --locked
 bash tools/check-linux
-bash tools/package-arm64 "$PWD/dist/wd-m1-26.tar.xz"
+bash tools/package-arm64 "$PWD/dist/wd-m15-09.tar.xz"
 ```
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。
 
-在隔离 Linux 构建环境可用 `bash tools/check-linux --ui` 追加断网集成和双显示测试。需要能创建私有网络命名空间、Python Pillow、Xvfb、xauth、xdotool、D-Bus、X11/XTest、Mesa 软件渲染和中日韩字体。仅在自己的测试显示上运行。WSLg 若共享只读 X11 套接字目录，先在专用挂载命名空间为 Xvfb 准备可写的 `/tmp/.X11-unix`。同一检查不会自动请求特权。
+在隔离 Linux 构建环境可用 `bash tools/check-linux --ui` 追加断网集成和双显示测试。需要能创建私有网络命名空间、Python Pillow、Xvfb、xauth、xdotool、setxkbmap、C 编译器、X11 开发头文件、D-Bus、X11/XTest、Mesa 软件渲染和中日韩字体。仅在自己的测试显示上运行。WSLg 若共享只读 X11 套接字目录，先在专用挂载命名空间为 Xvfb 准备可写的 `/tmp/.X11-unix`。同一检查不会自动请求特权。
 
-扩展测试依赖合成文件、联网查公开条目、委派的 cgroup 或临时 ext4，按[实机记录](validation/README.md)分组运行。`enter --trial` 启动隔离诊断库，使用 `~/.local/share/wdeck-diagnostics`。诊断库仍然能操作真实设备和用户选择的文件，必须只选可丢弃的测试目录。代码、合成夹具源码、匿名计数可以入库，账户、游戏、截图、凭据、诊断数据库和发布二进制保留在仓库外。
+扩展测试依赖合成文件、联网查公开条目、委派的 cgroup 或临时 ext4，按 [M1.5 验收记录](validation/m1.5.md)分组运行。`enter --trial` 启动隔离诊断库，使用 `~/.local/share/wdeck-diagnostics`。诊断库仍然能操作真实设备和用户选择的文件，必须只选可丢弃的测试目录。代码、合成夹具源码、匿名计数可以入库，账户、游戏、截图、凭据、诊断数据库和发布二进制保留在仓库外。

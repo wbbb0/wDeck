@@ -195,7 +195,22 @@ impl Core {
                 self.inform("机身按键接管已停止，原厂电源服务恢复待确认");
             }
             Button::Up | Button::Down => {
-                if !self.workers.queue(Work::VolumeStep(button == Button::Up)) {
+                let target = self
+                    .control
+                    .snapshot
+                    .output_volume
+                    .as_ref()
+                    .map(|reading| reading.target.clone());
+                if target.is_some_and(|target| {
+                    self.workers.queue(Work::VolumeStep {
+                        target,
+                        up: button == Button::Up,
+                    })
+                }) {
+                    self.control.audio.seal();
+                } else {
+                    self.workers
+                        .queue(Work::Refresh(crate::workers::DeviceLane::Audio));
                     self.inform("音量调节暂不可用");
                 }
             }

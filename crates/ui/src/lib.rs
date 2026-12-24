@@ -122,6 +122,7 @@ pub enum Action {
     Click(String),
     Context(String),
     Change(String, String),
+    Range(String, f32),
     Custom(String),
     Gesture(String, f32, f32),
     Wheel(f32, f32),
@@ -177,6 +178,7 @@ pub struct Context {
     pub role: Role,
     pub active: bool,
     adjusting: Option<input::Adjustment>,
+    input_epoch: u64,
     pub task: String,
     pub keyboard: Keyboard,
     pub remote: Option<Panel>,
@@ -231,10 +233,10 @@ impl Context {
     fn editor(&mut self, title: &str, initial: &str, limit: usize, secret: bool, edit: Edit) {
         self.edit = Some(edit);
         self.editor_limit = limit;
-        self.keyboard = Keyboard::default();
-        self.keyboard.show(&self.w, false);
-        self.w.set_editor_title(title.into());
         self.w.set_secret(secret);
+        self.keyboard = Keyboard::default();
+        self.keyboard.show(&self.w);
+        self.w.set_editor_title(title.into());
         self.w
             .set_value(if secret { "".into() } else { initial.into() });
         self.w.set_editing(true);
@@ -321,7 +323,13 @@ impl Context {
         );
     }
     pub fn render_panel(&mut self, p: &mut Panel, focused: bool) -> SheetData {
-        p.render(&mut self.art, &self.w, self.role == Role::Shell, focused)
+        p.render(
+            &mut self.art,
+            &self.w,
+            self.role == Role::Shell,
+            focused,
+            self.input_epoch,
+        )
     }
 }
 
@@ -387,6 +395,12 @@ impl Runtime {
                 return;
             }
             Action::Receive(Event::Navigate(n)) => event = Action::Nav(n),
+            Action::Receive(Event::Adjusted(sequence)) => {
+                if let Some(p) = &mut c.remote {
+                    p.acknowledge_range(sequence);
+                }
+                event = Action::Render;
+            }
             Action::Receive(Event::Activation {
                 generation,
                 active,
@@ -394,6 +408,16 @@ impl Runtime {
                 ref task,
             }) => {
                 let switched = c.task != *task;
+                if generation != c.link.generation || active != c.active || switched {
+                    c.input_epoch = c.input_epoch.saturating_add(1);
+                    c.adjusting = None;
+                    if let Some(p) = &mut c.remote {
+                        p.reset_range();
+                    }
+                    if let Some(p) = &mut c.local {
+                        p.reset_range();
+                    }
+                }
                 c.link.generation = generation;
                 c.active = active;
                 c.task = task.clone();
@@ -440,9 +464,6 @@ impl Runtime {
                 c.set_page(page.take().map(|p| *p));
                 // The application can reconcile navigation such as the shell tab.
             }
-            Action::Receive(Event::Bottom { lit, .. }) => {
-                c.w.set_awake(lit);
-            }
             Action::Custom(ref s) if s == "ClearMessage" => {
                 c.w.set_message("".into());
                 return;
@@ -482,34 +503,41 @@ impl Runtime {
         c.w.set_backed_dialog(c.underlay.is_some());
         if let Some(parent) = &mut c.underlay {
             c.w.set_page(true);
-            c.w.set_data(parent.render(&mut c.art, &c.w, compact, false));
+            c.w.set_data(parent.render(&mut c.art, &c.w, compact, false, c.input_epoch));
         }
         if let Some(p) = &mut c.remote {
             if p.page.dialog() {
-                c.w.set_dialog_data(p.render(&mut c.art, &c.w, false, true));
+                c.w.set_dialog_data(p.render(&mut c.art, &c.w, false, true, c.input_epoch));
             } else {
                 c.w.set_page(true);
-                let mut data = p.render(&mut c.art, &c.w, compact, !compact || !c.w.get_on_rail());
+                let mut data = p.render(
+                    &mut c.art,
+                    &c.w,
+                    compact,
+                    !compact || !c.w.get_on_rail(),
+                    c.input_epoch,
+                );
                 data.editing = adjusting;
                 c.w.set_data(data);
             }
         }
         if let Some(p) = &mut c.local {
             dialog = true;
-            c.w.set_dialog_data(p.render(&mut c.art, &c.w, false, true));
+            c.w.set_dialog_data(p.render(&mut c.art, &c.w, false, true, c.input_epoch));
         }
         c.w.set_modal(dialog);
         if c.edit.is_some() {
-            hints(
-                &c.w,
-                &[
-                    (Nav::B, "取消"),
-                    (Nav::A, "按键"),
-                    (Nav::X, "退格"),
-                    (Nav::Rb, "切换大小写"),
-                    (Nav::Y, "确定"),
-                ],
-            );
+            let mut actions = vec![
+                (Nav::B, "取消"),
+                (Nav::A, "按键"),
+                (Nav::X, "退格"),
+                (Nav::Rb, "切换大小写"),
+                (Nav::Y, "确定"),
+            ];
+            if !c.w.get_secret() {
+                actions.insert(3, (Nav::Lt, "粘贴"));
+            }
+            hints(&c.w, &actions);
         } else if let Some(p) = c.panel() {
             let primary = if p.field().is_none_or(|f| f.disabled) {
                 ""

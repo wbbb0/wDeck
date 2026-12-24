@@ -40,7 +40,7 @@ impl Workflow {
                 .is_some_and(|p| p.source_is_directory())
         {
             return Ok(vec![Outcome::Inform(
-                "仅登记了单个文件。请移出库后选择完整游戏目录重新添加。",
+                "仅登记了单个文件，不能移动它所在的整个目录。",
             )]);
         }
         ensure!(
@@ -66,7 +66,7 @@ impl Workflow {
             .and_then(|p| p.to_str())
             .unwrap_or_default()
             .into();
-        task.step = Step::Preparing;
+        task.step = Step::Creating;
         let plan = ImportPlan {
             source: game.root.clone(),
             library_root: Some(task.root.clone()),
@@ -83,13 +83,9 @@ impl Workflow {
                     || self.root.starts_with(path)),
             "游戏目录与受保护的位置重叠"
         );
-        let tx = db.unchecked_transaction()?;
-        let job = storage::create_move_idempotent(&tx, task.id, &plan, &self.move_roots)?;
-        task.prepared = Some(job.clone());
-        save(&tx, &key, &task)?;
-        tx.commit()?;
+        save(db, &key, &task)?;
         self.tasks.insert(key.clone(), task);
-        self.queue(&key, Work::Prepare(job, Vec::new()));
+        self.queue_creation(&key)?;
         Ok(vec![Outcome::Show(key)])
     }
 

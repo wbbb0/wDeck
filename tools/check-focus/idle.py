@@ -18,7 +18,7 @@ def snapshot():
             fields=(p/'stat').read_text().rsplit(')',1)[1].split()
             name=(p/'comm').read_text().strip()
             if name=='wdeck-shell':
-                name+='-bottom' if b'DISPLAY=:2' in (p/'environ').read_bytes().split(b'\0') else '-primary'
+                name+='-bottom' if b'--bottom' in (p/'cmdline').read_bytes().split(b'\0')[1:] else '-primary'
             if name=='python3':
                 script=next((os.path.basename(s.decode()) for s in (p/'cmdline').read_bytes().split(b'\0') if s.endswith(b'.py')),None)
                 name=script if script in ('buttons.py','notifications.py') else name

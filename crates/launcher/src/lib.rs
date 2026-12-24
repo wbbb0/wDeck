@@ -22,8 +22,8 @@ pub use catalogue::{
     SteamInstallation, SteamLibrary,
 };
 pub use game::{
-    launch, launch_checked, launch_nested, resolve_runtime, LaunchSpec, LaunchedGame, Runner,
-    RuntimeFingerprint,
+    launch, launch_checked, launch_nested, resolve_runtime, windows_executable, LaunchSpec,
+    LaunchedGame, Runner, RuntimeFingerprint,
 };
 pub use nested::{nested_capabilities, NestedWindows};
 pub use process::{
@@ -31,7 +31,7 @@ pub use process::{
 };
 pub use steam::{
     verify_idle as verify_steam_idle, SteamAppRun, SteamClient, SteamProcess, SteamSettings,
-    SteamShutdown, SteamStatus,
+    SteamShutdown, SteamStatus, STEAM_SHUTDOWN_TIMEOUT,
 };
 
 pub type Result<T> = std::result::Result<T, LauncherError>;
@@ -60,6 +60,8 @@ pub enum LauncherError {
     SteamActiveGame,
     SteamBusy,
     SteamActivityUnknown,
+    SystemUpdating,
+    SystemActivityUnknown,
     InvalidAppId,
 }
 
@@ -91,6 +93,8 @@ impl fmt::Display for LauncherError {
             Self::SteamExternalClient => "A Steam client outside this wDeck session is active",
             Self::SteamNotReady => "The wDeck Steam client is still starting or shutting down",
             Self::SteamActiveGame => "A Steam game is still running",
+            Self::SystemUpdating => "The operating system is checking or installing updates",
+            Self::SystemActivityUnknown => "Cannot verify the system update state",
             Self::SteamBusy => "Steam is downloading, updating, or syncing",
             Self::SteamActivityUnknown => {
                 "Steam activity could not be verified. Use Steam's exit menu"

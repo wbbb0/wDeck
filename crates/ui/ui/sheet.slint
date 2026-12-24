@@ -90,6 +90,8 @@ component ItemRow inherits Rectangle {
     in property <length> margin: (compact ? 12 : tile ? 23 : 18)*Palette.u;
     in property <length> start: margin + (icon ? (tile ? 58 : compact ? 31 : 41) : 0)*Palette.u;
     in property <bool> meter: data.kind=="range" || data.kind=="progress";
+    property <float> pointer-fraction: clamp((area.mouse-x - root.margin)/max(1px,root.width - root.margin*2),0,1);
+    property <float> fraction: area.sliding && !root.data.live-range ? root.pointer-fraction : root.data.fraction;
     callback click(string);
     callback amount(string,float);
     callback menu(string);
@@ -123,7 +125,7 @@ component ItemRow inherits Rectangle {
         x:root.start;width:max(0px,root.width - self.x - root.margin - root.value-room - root.menu-room);
         y:root.meter ? -5*Palette.u : 0px;height:parent.height;
         Label {
-            text:root.data.title; color:root.hot ? Palette.on-accent : root.data.disabled && root.data.kind!="read" ? Palette.low : Palette.ink;
+            text:root.data.title + (root.data.deferred ? "   · 下次启动" : ""); color:root.hot ? Palette.on-accent : root.data.disabled && root.data.kind!="read" ? Palette.low : Palette.ink;
             font-weight:root.tile || root.data.primary ? 750 : 600;
             font-size:(root.tile ? 20 : root.compact ? 13 : root.dialog ? 15 : 16)*Palette.u;
             width:parent.width; height:parent.height;
@@ -159,20 +161,19 @@ component ItemRow inherits Rectangle {
     if meter : Rectangle {
         x:root.margin;y:parent.height - 13*Palette.u;width:root.width - 2*self.x;height:4*Palette.u;
         background:Palette.line;border-radius:self.height/2;
-        Rectangle {x:0px;width:parent.width*root.data.fraction;background:root.hot ? Palette.on-accent : Palette.accent;border-radius:parent.border-radius;}
-        if root.data.kind=="range" : Rectangle {x:parent.width*root.data.fraction - self.width/2; y:(parent.height - self.height)/2;
+        Rectangle {x:0px;width:parent.width*root.fraction;background:root.hot ? Palette.on-accent : Palette.accent;border-radius:parent.border-radius;}
+        if root.data.kind=="range" : Rectangle {x:parent.width*root.fraction - self.width/2; y:(parent.height - self.height)/2;
             width:13*Palette.u; height:self.width;border-radius:self.width/2; background:root.hot ? Palette.on-accent : Palette.accent;}
     }
     area:=ScrollSurface {
         pan(dy)=>{root.pan(dy);}
         wheel(dx,dy)=>{root.wheel(dy);}
         menu=>{root.menu(root.data.id);}
-        identity:root.data.id;
-        tap=>{
-            if root.data.kind=="range" && self.mouse-y > root.height*0.46 {
-                root.amount(root.data.id, clamp((self.mouse-x - root.margin)/(root.width - root.margin*2),0,1));
-            } else {root.click(root.data.id);}
-        }
+        identity:root.data.range-token!="" ? root.data.range-token : root.data.id;
+        can-slide:root.data.range-token!="" && self.mouse-y > root.height*0.46;
+        live-slide:root.data.live-range;
+        slide(token)=>{root.amount(token, root.pointer-fraction);}
+        tap=>{root.click(root.data.id);}
     }
 }
 
@@ -332,7 +333,7 @@ export component Sheet inherits Rectangle {
         }
         if root.data.footer!="" : Label {
             x:root.pad;width:parent.width - 2*self.x; y:viewport.height;
-            height:root.data.foot*Palette.u; text:root.data.footer; font-size:13*Palette.u; color:Palette.subtle; wrap:word-wrap;
+            height:root.data.foot*Palette.u; text:root.data.footer; font-size:13*Palette.u; color:root.data.waiting ? Palette.accent : Palette.subtle; wrap:word-wrap;
         }
     }
 }

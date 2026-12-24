@@ -4,7 +4,10 @@ use serde_json::Value;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{channel, Receiver, TryRecvError},
+    sync::{
+        mpsc::{channel, Receiver, TryRecvError},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -120,27 +123,88 @@ fn terminate(child: &mut Child) {
     let _ = child.wait();
 }
 
+/// Revoking the view closes the agent's control pipe immediately, independently
+/// of the device worker and any other command it is servicing.
+#[derive(Clone, Default)]
+pub struct PairingScope {
+    state: Arc<Mutex<PairingScopeState>>,
+}
+
+#[derive(Default)]
+struct PairingScopeState {
+    revoked: bool,
+    input: Option<(u64, ChildStdin)>,
+}
+
+impl PairingScope {
+    pub fn revoke(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.revoked = true;
+        state.input.take();
+    }
+
+    pub(crate) fn revoked(&self) -> bool {
+        self.state.lock().unwrap().revoked
+    }
+
+    fn begin(&self, id: u64, mut input: ChildStdin, request: Value) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.revoked {
+            return Err(DeviceError::Changed);
+        }
+        if state.input.is_some() {
+            return Err(DeviceError::Busy);
+        }
+        write_request(&mut input, request)?;
+        state.input = Some((id, input));
+        Ok(())
+    }
+
+    fn send(&self, id: u64, request: Value) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        match state.input.as_mut() {
+            Some((current, input)) if *current == id => write_request(input, request),
+            _ => Err(DeviceError::Changed),
+        }
+    }
+
+    fn close_request(&self, id: u64) {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .input
+            .as_ref()
+            .is_some_and(|(current, _)| *current == id)
+        {
+            state.input.take();
+        }
+    }
+}
+
 pub(crate) struct PairProcess {
-    child: Child,
-    input: Option<ChildStdin>,
+    child: Option<Child>,
+    scope: PairingScope,
+    id: u64,
     events: Receiver<Value>,
     started: Instant,
 }
 
 impl PairProcess {
-    pub(crate) fn start(request: Value) -> Result<Self> {
+    pub(crate) fn start(id: u64, scope: PairingScope, request: Value) -> Result<Self> {
+        if scope.revoked() {
+            return Err(DeviceError::Changed);
+        }
         let mut cmd = command("python3", &["-I", "-c", ADAPTER]);
         let mut child = cmd
             .stdin(Stdio::piped())
             .spawn()
             .map_err(|_| DeviceError::Unavailable)?;
-        let (Some(mut input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+        let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
             terminate(&mut child);
             return Err(DeviceError::Unavailable);
         };
-        if write_request(&mut input, request).is_err() {
+        if let Err(error) = scope.begin(id, input, request) {
             terminate(&mut child);
-            return Err(DeviceError::Unavailable);
+            return Err(error);
         }
         let (sender, events) = channel();
         thread::spawn(move || {
@@ -160,38 +224,59 @@ impl PairProcess {
             }
         });
         Ok(Self {
-            child,
-            input: Some(input),
+            child: Some(child),
+            scope,
+            id,
             events,
             started: Instant::now(),
         })
     }
 
-    pub(crate) fn send(&mut self, request: Value) -> Result<()> {
-        write_request(self.input.as_mut().ok_or(DeviceError::Changed)?, request)
+    pub(crate) fn send(&self, request: Value) -> Result<()> {
+        self.scope.send(self.id, request)
     }
 
-    pub(crate) fn event(&mut self) -> Result<Option<Value>> {
+    pub(crate) fn event(&self) -> Result<Option<Value>> {
+        if self.scope.revoked() {
+            return Err(DeviceError::Rejected);
+        }
+        if self.started.elapsed() >= Duration::from_secs(65) {
+            return Err(DeviceError::Timeout);
+        }
         match self.events.try_recv() {
             Ok(value) => Ok(Some(value)),
-            Err(TryRecvError::Empty) if self.started.elapsed() < Duration::from_secs(65) => {
-                Ok(None)
-            }
-            Err(TryRecvError::Empty) => Err(DeviceError::Timeout),
+            Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => Err(DeviceError::Unavailable),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(scope: PairingScope, events: Receiver<Value>) -> Self {
+        Self {
+            child: None,
+            scope,
+            id: 1,
+            events,
+            started: Instant::now(),
         }
     }
 }
 
 impl Drop for PairProcess {
     fn drop(&mut self) {
-        self.input.take();
-        for _ in 0..10 {
-            if self.child.try_wait().is_ok_and(|status| status.is_some()) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(25));
+        self.scope.close_request(self.id);
+        if let Some(mut child) = self.child.take() {
+            thread::spawn(move || {
+                let end = Instant::now() + Duration::from_secs(7);
+                while Instant::now() < end {
+                    match child.try_wait() {
+                        Ok(Some(_)) => return,
+                        Ok(None) => thread::sleep(Duration::from_millis(50)),
+                        Err(_) => break,
+                    }
+                }
+                terminate(&mut child);
+            });
         }
-        terminate(&mut self.child);
     }
 }

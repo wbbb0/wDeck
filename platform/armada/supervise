@@ -146,6 +146,8 @@ cleanup_supervisor() {
     if (( exit_code == 0 && transition != 0 )); then
         if (( ! clean )) || ! owns_current_seat; then
             say 'system request discarded because recovery or seat verification failed'
+        elif ! /usr/bin/timeout -k 1 3 "$core" --check-system-idle; then
+            say '系统正在更新或无法确认更新状态，已取消系统操作，将返回原版入口'
         elif ! issue_system_action "$transition"; then
             say 'system request declined; returning to the original session entry'
         fi

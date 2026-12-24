@@ -3,9 +3,9 @@ import {Library, LibraryBackdrop} from "library.slint";
 import {AppGrid} from "appgrid.slint";
 import {Sheet,Document} from "sheet.slint";
 import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, Cover} from "theme.slint";
-import {Editor,TouchPanel} from "keyboard.slint";
+import {BottomKeycap, Editor, TouchPanel} from "keyboard.slint";
 import {Sidebar,Switcher} from "layers.slint";
-export {Palette, Hint, HintTone, Line, SheetData, Cover}
+export {Palette, Hint, HintTone, Line, SheetData, Cover, BottomKeycap}
 
 export component Deck inherits Window {
     preferred-width: 1920px;preferred-height: 1080px; no-frame:true;
@@ -52,6 +52,8 @@ export component Deck inherits Window {
     in property <float> displacement:1;
     in property <string> sort;
     in property <string> filter;
+    in property <string> query;
+    in property <bool> condition;
     in property <string> name;
     in property <string> info;
     in property <string> play;
@@ -68,6 +70,8 @@ export component Deck inherits Window {
     in property <float> favorite-scroll;
     in property <string> favorite-sort;
     in property <string> favorite-filter;
+    in property <string> favorite-query;
+    in property <bool> favorite-condition;
     in property <bool> application-ease;
     in property <[Line]> application-items;
     in property <string> application-title;
@@ -85,11 +89,17 @@ export component Deck inherits Window {
     in-out property <string> value;
     in property <string> editor-title;
     in property <bool> secret;
+    in property <bool> paste-request;
     in property <[string]> keys;
     in property <int> key-index;
     in property <bool> shifted;
     in property <bool> keyboard;
     in property <bool> functions;
+    in property <[BottomKeycap]> bottom-keys;
+    in property <int> bottom-key-down:-1;
+    in property <bool> bottom-shift;
+    in property <bool> bottom-ctrl;
+    in property <bool> bottom-alt;
     in property <bool> awake:true;
     property <bool> sheet-mode:role!="shell" && role!="bottom" && role!="switcher";
     property <length> head:sheet-mode ? 60*Palette.u : 0px;
@@ -159,6 +169,7 @@ export component Deck inherits Window {
         recent:root.recent;grid:root.grid;count:root.count;columns:root.columns;current:root.current;last:root.last;
         top:root.top;have-recent:root.have-recent;dragging:root.dragging;
         scroll:root.scroll;shift:root.shift;displacement:root.displacement;sort:root.sort;filter:root.filter;
+        query:root.query;condition:root.condition;
         name:root.name;info:root.info;play:root.play;icon:root.game-icon;
         hero-focus:root.hero-focus;
         action(name)=>{root.action(name);} gesture(op,px,py)=>{root.gesture(op,px,py);}
@@ -169,6 +180,7 @@ export component Deck inherits Window {
         x:0px;width:parent.width;y:root.head;height:root.content;favorites:true;
         grid:root.favorite-grid;count:root.favorite-count;columns:root.favorite-columns;current:root.favorite-current;
         dragging:root.favorite-dragging;scroll:root.favorite-scroll;sort:root.favorite-sort;filter:root.favorite-filter;
+        query:root.favorite-query;condition:root.favorite-condition;
         action(name)=>{root.action(name);} gesture(op,px,py)=>{root.gesture(op,px,py);}
         wheel(dx,dy)=>{root.wheel(dx,dy);}
     }
@@ -200,14 +212,17 @@ export component Deck inherits Window {
         hit(id)=>{root.action(id);}wheel(n)=>{root.wheel(0,n);}
     }
     if role=="bottom" : TouchPanel {
-        keyboard:root.keyboard; functions:root.functions; keys:root.keys;shifted:root.shifted;
-        hit(i,b)=>{root.press(i,b);}touch(op,px,py)=>{root.touch(op,px,py);}action(n)=>{root.action(n);}
+        keyboard:root.keyboard;functions:root.functions;keys:root.bottom-keys;
+        key-down:root.bottom-key-down;shift:root.bottom-shift;ctrl:root.bottom-ctrl;alt:root.bottom-alt;
+        touch(op,px,py)=>{root.touch(op,px,py);}action(n)=>{root.action(n);}
     }
     if role=="bottom" && !awake : Rectangle {
         background:#000;
         TouchArea { pointer-event(e)=>{
-            if e.kind==PointerEventKind.down {root.touch("wake",0,0);}
-            if e.kind==PointerEventKind.up || e.kind==PointerEventKind.cancel {root.touch("up",0,0);}
+            if e.kind==PointerEventKind.down && e.button==PointerEventButton.left {root.touch("wake",0,0);}
+            if (e.kind==PointerEventKind.up && e.button==PointerEventButton.left) || e.kind==PointerEventKind.cancel {
+                root.touch("wake-end",0,0);
+            }
         } }
     }
     if modal : Sheet {
@@ -219,7 +234,7 @@ export component Deck inherits Window {
     }
     if editing : Editor {
         x:0px;y:0px;width:parent.width;height:parent.height - root.foot;title:root.editor-title;secret:root.secret;value<=>root.value;
-        keys:root.keys;index:root.key-index;shifted:root.shifted;
+        keys:root.keys;index:root.key-index;shifted:root.shifted;paste-request:root.paste-request;
         init=>{self.take-focus();}
         action(s)=>{root.action(s);}hit(i,b)=>{root.press(i,b);}
     }

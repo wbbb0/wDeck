@@ -4,12 +4,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 use wdeck_input::{
-    Axis, AxisCalibration, Binding, Button, DeviceInfo, DeviceSelector, OutputMode, Preset,
-    StickConfig, TriggerConfig,
+    Axis, AxisCalibration, Binding, Button, DeviceInfo, DeviceSelector, MouseButton, OutputMode,
+    Preset, StickConfig, StickMode, TriggerConfig,
 };
 
 pub const DESKTOP_ID: &str = "desktop";
 pub const GAMEPAD_ID: &str = "gamepad";
+pub(crate) const VN_EXAMPLE_ID: &str = "example-vn";
+pub(crate) const VN_EXAMPLE_NAME: &str = "VN 阅读示例";
 const MAX_CUSTOM: i64 = 96;
 const MAX_ANCESTORS: usize = 16;
 
@@ -36,6 +38,50 @@ impl LayoutPatch {
         }
         base.validate().map_err(|_| LayoutError::InvalidBinding)?;
         Ok(base)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.bindings.len()
+            + usize::from(self.left_stick.is_some())
+            + usize::from(self.right_stick.is_some())
+            + usize::from(self.triggers.is_some())
+    }
+}
+
+pub(crate) fn vn_example() -> LayoutPatch {
+    LayoutPatch {
+        bindings: BTreeMap::from([
+            (
+                Button::West,
+                Binding::Scroll {
+                    horizontal: 0,
+                    vertical: 1,
+                },
+            ),
+            (
+                Button::North,
+                Binding::Scroll {
+                    horizontal: 0,
+                    vertical: -1,
+                },
+            ),
+            (
+                Button::RightShoulder,
+                Binding::MouseButton {
+                    button: MouseButton::Right,
+                },
+            ),
+        ]),
+        left_stick: Some(StickConfig {
+            speed: 400.0,
+            exponent: 2.5,
+            ..StickConfig::for_mode(StickMode::Mouse)
+        }),
+        right_stick: Some(StickConfig {
+            speed: 12.0,
+            ..StickConfig::for_mode(StickMode::Scroll)
+        }),
+        ..LayoutPatch::default()
     }
 }
 
@@ -112,12 +158,7 @@ pub fn preset_with_gamepad(
     owner: Option<&str>,
     allow_virtual_gamepad: bool,
 ) -> Result<Preset> {
-    let base = effective_base(db, owner, allow_virtual_gamepad)?;
-    let overlays = owner
-        .map(|owner| owner_row(db, owner))
-        .transpose()?
-        .unwrap_or_default();
-    overlays.patches.for_mode(base.mode).apply(base)
+    Ok(configured(db, owner, allow_virtual_gamepad)?.1.preset)
 }
 
 pub fn name(db: &Connection, owner: Option<&str>) -> Result<String> {
@@ -129,27 +170,69 @@ pub fn name_with_gamepad(
     owner: Option<&str>,
     allow_virtual_gamepad: bool,
 ) -> Result<String> {
-    let (_, resolved) = effective_named(db, owner, allow_virtual_gamepad)?;
-    Ok(resolved)
+    let owner = load_owner(db, owner)?;
+    effective_named(db, &owner, allow_virtual_gamepad).map(|(_, layout)| layout.name)
 }
 
 pub(crate) fn effective_base(db: &Connection, owner: Option<&str>, allow: bool) -> Result<Preset> {
-    effective_named(db, owner, allow).map(|(preset, _)| preset)
+    let owner = load_owner(db, owner)?;
+    effective_named(db, &owner, allow).map(|(_, layout)| layout.preset)
 }
 
-fn effective_named(db: &Connection, owner: Option<&str>, allow: bool) -> Result<(Preset, String)> {
-    let default = default_id(db)?;
-    let assigned = owner
+#[derive(Clone, Copy)]
+pub(crate) enum Selection {
+    Installation,
+    Default,
+    Fallback,
+}
+
+pub(crate) struct ResolvedLayout {
+    pub(crate) name: String,
+    pub(crate) preset: Preset,
+    pub(crate) builtin: &'static str,
+    pub(crate) layers: Vec<(String, LayoutPatch)>,
+    pub(crate) owner_patch: LayoutPatch,
+    pub(crate) temporary_patch: LayoutPatch,
+}
+
+fn load_owner(db: &Connection, owner: Option<&str>) -> Result<OwnerRow> {
+    Ok(owner
         .map(|owner| owner_row(db, owner))
         .transpose()?
-        .and_then(|owner| owner.preset);
-    for id in assigned.iter().chain(std::iter::once(&default)) {
-        let (preset, name) = resolve(db, id)?;
-        if allow || preset.mode == OutputMode::KeyboardMouse {
-            return Ok((preset, name));
+        .unwrap_or_default())
+}
+
+pub(crate) fn configured(
+    db: &Connection,
+    owner: Option<&str>,
+    allow: bool,
+) -> Result<(Selection, ResolvedLayout)> {
+    let owner = load_owner(db, owner)?;
+    let (selection, mut layout) = effective_named(db, &owner, allow)?;
+    layout.owner_patch = owner.patches.for_mode(layout.preset.mode).clone();
+    layout.preset = layout.owner_patch.apply(layout.preset)?;
+    Ok((selection, layout))
+}
+
+fn effective_named(
+    db: &Connection,
+    owner: &OwnerRow,
+    allow: bool,
+) -> Result<(Selection, ResolvedLayout)> {
+    let default = default_id(db)?;
+    let mut default_selection = Selection::Default;
+    if let Some(id) = owner.preset.as_deref() {
+        let layout = resolve_layout(db, id)?;
+        if allow || layout.preset.mode == OutputMode::KeyboardMouse {
+            return Ok((Selection::Installation, layout));
         }
+        default_selection = Selection::Fallback;
     }
-    Ok((Preset::desktop(), builtin_name(DESKTOP_ID).to_owned()))
+    let layout = resolve_layout(db, &default)?;
+    if allow || layout.preset.mode == OutputMode::KeyboardMouse {
+        return Ok((default_selection, layout));
+    }
+    Ok((Selection::Fallback, resolve_layout(db, DESKTOP_ID)?))
 }
 
 pub fn list(db: &Connection, allow_virtual_gamepad: bool) -> Result<Vec<LayoutInfo>> {
@@ -198,6 +281,12 @@ pub fn copy(
     allow_virtual_gamepad: bool,
 ) -> Result<String> {
     let tx = db.unchecked_transaction()?;
+    // A regular desktop parent keeps the copied row readable by older versions.
+    let (source, patch) = if source == VN_EXAMPLE_ID {
+        (DESKTOP_ID, vn_example())
+    } else {
+        (source, LayoutPatch::default())
+    };
     let mode = validate_mode(db, source, allow_virtual_gamepad)?;
     let mut ancestor = source.to_owned();
     for _ in 0..MAX_ANCESTORS {
@@ -219,8 +308,8 @@ pub fn copy(
     let key = name.to_lowercase();
     let preset_id = Uuid::new_v4().to_string();
     let result = db.execute(
-        "INSERT INTO wdeck_layout_presets(id,name,name_key,base,patch) VALUES(?1,?2,?3,?4,'{}')",
-        params![preset_id, name, key, source],
+        "INSERT INTO wdeck_layout_presets(id,name,name_key,base,patch) VALUES(?1,?2,?3,?4,?5)",
+        params![preset_id, name, key, source, encode(&patch)?],
     );
     result.map_err(constraint_error)?;
     if resolve(db, &preset_id)?.0.mode != mode {
@@ -420,10 +509,14 @@ pub(crate) fn put_preset_patch(
 }
 
 pub(crate) fn resolve(db: &Connection, id: &str) -> Result<(Preset, String)> {
+    let layout = resolve_layout(db, id)?;
+    Ok((layout.preset, layout.name))
+}
+
+fn resolve_layout(db: &Connection, id: &str) -> Result<ResolvedLayout> {
     let mut current = id.to_owned();
     let mut visited = BTreeSet::new();
-    let mut patches = Vec::new();
-    let mut name = None;
+    let mut layers = Vec::new();
     for _ in 0..=MAX_ANCESTORS {
         let mut preset = match current.as_str() {
             DESKTOP_ID => Preset::desktop(),
@@ -433,19 +526,26 @@ pub(crate) fn resolve(db: &Connection, id: &str) -> Result<(Preset, String)> {
                     return Err(LayoutError::Database);
                 }
                 let row = row(db, &current)?;
-                name.get_or_insert(row.name);
-                patches.push(row.patch);
+                layers.push((row.name, row.patch));
                 current = row.base;
                 continue;
             }
         };
-        for patch in patches.iter().rev() {
+        for (_, patch) in layers.iter().rev() {
             preset = patch.apply(preset)?;
         }
-        return Ok((
+        let builtin = builtin_name(&current);
+        let name = layers
+            .first()
+            .map_or_else(|| builtin.to_owned(), |(name, _)| name.clone());
+        return Ok(ResolvedLayout {
             preset,
-            name.unwrap_or_else(|| builtin_name(&current).to_owned()),
-        ));
+            name,
+            builtin,
+            layers,
+            owner_patch: LayoutPatch::default(),
+            temporary_patch: LayoutPatch::default(),
+        });
     }
     Err(LayoutError::TooMany)
 }

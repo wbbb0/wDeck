@@ -102,6 +102,39 @@ fn bundle_artwork_filters_other_works_and_keeps_screenshots_folded() {
 }
 
 #[test]
+fn duplicate_artwork_keeps_the_stricter_rating_from_either_record() {
+    let temporary = tempfile::tempdir().unwrap();
+    let client = VndbClient::default();
+    for (release_votes, release_sexual, work_votes, work_sexual, expected) in [
+        (Some(3), 0.0, None, 0.0, Visibility::Unknown),
+        (Some(3), 0.0, Some(3), 0.4, Visibility::Sensitive),
+        (None, 0.0, Some(3), 0.0, Visibility::Unknown),
+        (Some(3), 0.4, None, 0.0, Visibility::Sensitive),
+    ] {
+        let mut release_image = candidate(103, ImageKind::PackageFront, Some("v1"), 640, 900);
+        release_image.votes = release_votes;
+        release_image.sexual = Some(release_sexual);
+        release_image.release_id = Some("r10".into());
+        let mut work_image = candidate(103, ImageKind::WorkCover, Some("v1"), 640, 900);
+        work_image.votes = work_votes;
+        work_image.sexual = Some(work_sexual);
+        let mut work = sample_work();
+        work.images = vec![work_image];
+        let mut release = sample_release();
+        release.images = vec![release_image];
+        let portrait = work.artwork(Some(&release)).portrait;
+        assert_eq!(portrait.len(), 1);
+        assert_eq!(portrait[0].visibility(), expected);
+        assert_eq!(portrait[0].kind, ImageKind::PackageFront);
+        assert_eq!(portrait[0].release_id.as_deref(), Some("r10"));
+        assert_eq!(
+            cache_vndb_image(&client, &portrait[0], false, temporary.path()).unwrap_err(),
+            MetadataError::ImageHidden,
+        );
+    }
+}
+
+#[test]
 fn developer_evidence_and_release_inference_require_matching_roles() {
     let work = sample_work();
     let mut release = sample_release();
@@ -160,6 +193,43 @@ fn cover_urls_and_confirmation_are_validated_before_network_or_cache_writes() {
         );
     }
     assert!(!cache.exists());
+}
+
+#[test]
+fn hidden_image_cache_is_gated_by_consent() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source = temporary.path().join("synthetic.png");
+    let cache = temporary.path().join("cache");
+    RgbaImage::from_pixel(400, 500, Rgba([100, 200, 50, 255]))
+        .save(&source)
+        .unwrap();
+    let cached = cache_local_image(&source, &cache).unwrap();
+    let client = VndbClient::default();
+    for (id, kind, votes, sexual) in [
+        (100, ImageKind::WorkCover, Some(12), Some(0.5)),
+        (101, ImageKind::WorkCover, None, Some(0.0)),
+        (102, ImageKind::Screenshot, Some(12), Some(0.0)),
+    ] {
+        let mut image = candidate(id, kind, Some("v1"), 400, 500);
+        image.votes = votes;
+        image.sexual = sexual;
+        let record = serde_json::json!({
+            "url": image.url,
+            "digest": cached.digest,
+            "extension": "png",
+            "width": image.width,
+            "height": image.height,
+        });
+        fs::write(
+            cache.join(format!("vndb-{}", image.id)),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cache_vndb_image(&client, &image, false, &cache).unwrap_err(),
+            MetadataError::ImageHidden,
+        );
+    }
 }
 
 #[test]
@@ -230,10 +300,17 @@ fn live_public_vndb_search_ids_releases_and_artwork_catalogue() {
     assert!(!work.developers.is_empty());
     assert!(!work.artwork(None).portrait.is_empty());
     assert!(!work.artwork(None).screenshots.is_empty());
-    let results = client
-        .lookup(&ApprovedQuery::new("STEINS;GATE").unwrap())
-        .unwrap();
-    assert!(results.len() <= 3 && results.iter().any(|work| work.id == "v2002"));
+    let title = ApprovedQuery::new("STEINS;GATE").unwrap();
+    let first_page = client.lookup_page(&title, 1).unwrap();
+    assert!((4..=6).contains(&first_page.works.len()));
+    assert!(first_page.works.iter().any(|work| work.id == "v2002"));
+    assert!(first_page.more);
+    let second_page = client.lookup_page(&title, 2).unwrap();
+    assert!((1..=6).contains(&second_page.works.len()));
+    assert!(second_page
+        .works
+        .iter()
+        .any(|candidate| { first_page.works.iter().all(|item| item.id != candidate.id) }));
     let release = client
         .lookup(&ApprovedQuery::new("https://vndb.org/r3930").unwrap())
         .unwrap();

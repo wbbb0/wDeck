@@ -1,12 +1,17 @@
 mod command;
+mod pairing;
 mod system;
 mod wireless;
 
-use command::PairProcess;
+pub use command::PairingScope;
+use pairing::Pairing;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fmt, thread, time::Duration};
-pub use system::{AudioLevel, Backlight, PowerState, UpdateState};
+pub use system::{
+    AudioCommand, AudioLevel, AudioReading, AudioStatus, AudioTarget, Backlight, PowerState,
+    UpdateState,
+};
 use system::{BOTTOM, MAIN};
 use wdeck_protocol::{Control, Emphasis, Field, Page, Status, Style};
 
@@ -75,13 +80,46 @@ pub struct DeviceSnapshot {
     pub wifi_name: Option<String>,
     pub wifi_signal: Option<u8>,
     pub bluetooth: Option<bool>,
-    pub output_volume: Option<AudioLevel>,
-    pub input_volume: Option<AudioLevel>,
+    pub output_volume: Option<AudioReading>,
+    pub input_volume: Option<AudioReading>,
     pub main_backlight: Option<Backlight>,
     pub bottom_backlight: Option<Backlight>,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LocalStatus {
+    pub power: PowerState,
+    pub main_backlight: Option<Backlight>,
+    pub bottom_backlight: Option<Backlight>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RadioStatus {
+    pub wifi: Option<bool>,
+    pub wifi_name: Option<String>,
+    pub wifi_signal: Option<u8>,
+    pub bluetooth: Option<bool>,
+}
+
 impl DeviceSnapshot {
+    pub fn merge_local(&mut self, status: LocalStatus) {
+        self.power = status.power;
+        self.main_backlight = status.main_backlight;
+        self.bottom_backlight = status.bottom_backlight;
+    }
+
+    pub fn merge_radio(&mut self, status: RadioStatus) {
+        self.wifi = status.wifi;
+        self.wifi_name = status.wifi_name;
+        self.wifi_signal = status.wifi_signal;
+        self.bluetooth = status.bluetooth;
+    }
+
+    pub fn merge_audio(&mut self, status: AudioStatus) {
+        self.output_volume = status.output;
+        self.input_volume = status.input;
+    }
+
     pub fn status(&self) -> Status {
         Status {
             battery: self
@@ -135,19 +173,42 @@ impl Section {
 
 #[derive(Clone, Deserialize)]
 struct AccessPoint {
-    id: String,
+    #[serde(flatten)]
+    target: WifiTarget,
     name: String,
-    bssid: String,
     strength: u8,
     security: String,
     connected: bool,
+    #[serde(default)]
+    activating: bool,
+    profiles: Vec<BoundProfile>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct WifiTarget {
+    id: String,
     network: String,
-    profiles: Vec<String>,
+    bssid: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ProfileTarget {
+    id: String,
+    path: String,
+    binding: String,
+}
+
+#[derive(Clone, Deserialize)]
+struct BoundProfile {
+    profile: String,
+    target: WifiTarget,
+    active: bool,
 }
 
 #[derive(Deserialize)]
 struct WifiProfile {
-    id: String,
+    #[serde(flatten)]
+    target: ProfileTarget,
     name: String,
     ssid: String,
 }
@@ -156,8 +217,31 @@ struct WifiProfile {
 struct Wifi {
     enabled: bool,
     hardware: bool,
+    #[serde(default)]
+    activating: bool,
+    attempt: Option<WifiAttemptStatus>,
     points: Vec<AccessPoint>,
     profiles: Vec<WifiProfile>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct WifiAttempt {
+    owner: String,
+    active: String,
+    device: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WifiAttemptStatus {
+    Pending,
+    Connected,
+    Failed,
+}
+
+#[derive(Deserialize)]
+struct WifiConnectResult {
+    pending: Option<WifiAttempt>,
 }
 
 #[derive(Deserialize)]
@@ -191,23 +275,25 @@ enum Action {
         operation: &'static str,
         id: String,
         toggle: bool,
+        args: Value,
     },
     Open(Box<DevicePage>),
     Join {
-        point: AccessPoint,
-        profile: Option<String>,
+        point: WifiTarget,
+        profile: Option<ProfileTarget>,
     },
     Confirm {
         operation: &'static str,
         id: String,
         description: String,
+        args: Value,
     },
     AudioNode {
-        input: bool,
-        choices: Vec<String>,
+        current: Option<AudioTarget>,
+        choices: Vec<AudioTarget>,
     },
     AudioLevel {
-        input: bool,
+        target: AudioTarget,
         mute: bool,
     },
     Brightness {
@@ -217,9 +303,12 @@ enum Action {
     },
     Pair {
         id: String,
+        adapter: String,
+        address: String,
         name: String,
     },
     PairProgress,
+    WifiRefresh,
     PairAnswer {
         action: &'static str,
     },
@@ -242,17 +331,11 @@ impl BrightnessPercent {
     }
 }
 
-struct Pairing {
-    process: PairProcess,
-    name: String,
-    event: String,
-    code: String,
-}
-
 #[derive(Clone)]
 struct DevicePage {
     page: Page,
     actions: BTreeMap<String, Action>,
+    audio: AudioStatus,
 }
 
 impl DevicePage {
@@ -260,9 +343,35 @@ impl DevicePage {
         Self {
             page,
             actions: BTreeMap::new(),
+            audio: AudioStatus::default(),
         }
     }
     fn add(&mut self, field: Field, action: Action) {
+        use wdeck_protocol::PendingAction as Pending;
+        let field = match &action {
+            Action::Join { .. }
+            | Action::Backend {
+                operation: "bt.connect",
+                ..
+            } => field.while_running(Pending::Connect),
+            Action::Backend {
+                operation: "wifi.scan",
+                ..
+            } => field.while_running(Pending::ScanNetworks),
+            Action::Backend {
+                operation: "bt.scan",
+                ..
+            } => field.while_running(Pending::ScanDevices),
+            Action::Backend {
+                operation: "wifi.disconnect" | "bt.disconnect",
+                ..
+            } => field.while_running(Pending::Disconnect),
+            Action::Backend { .. } => field.while_running(Pending::Apply),
+            Action::Pair { .. } => field.while_running(Pending::Pair),
+            Action::AudioNode { .. } => field.while_running(Pending::SwitchAudio),
+            Action::AudioLevel { mute: true, .. } => field.while_running(Pending::MuteAudio),
+            _ => field,
+        };
         self.actions.insert(field.key.clone(), action);
         self.page.push(field);
     }
@@ -278,7 +387,9 @@ pub struct Device {
     current_section: Section,
     active: Option<DevicePage>,
     parents: Vec<DevicePage>,
+    wifi_attempt: Option<WifiAttempt>,
     pairing: Option<Pairing>,
+    pairing_scope: PairingScope,
 }
 
 impl Default for Device {
@@ -295,7 +406,9 @@ impl Device {
             current_section: Section::Network,
             active: None,
             parents: Vec::new(),
+            wifi_attempt: None,
             pairing: None,
+            pairing_scope: PairingScope::default(),
         }
     }
 
@@ -314,6 +427,37 @@ impl Device {
     }
 
     pub fn snapshot(&self) -> DeviceSnapshot {
+        let mut status = DeviceSnapshot::default();
+        status.merge_local(self.local_status());
+        status.merge_radio(self.radio_status());
+        status.merge_audio(self.audio_status());
+        status
+    }
+
+    pub fn local_status(&self) -> LocalStatus {
+        LocalStatus {
+            power: system::power(),
+            main_backlight: system::backlight(MAIN),
+            bottom_backlight: system::backlight(BOTTOM),
+        }
+    }
+
+    pub fn audio_status(&self) -> AudioStatus {
+        system::audio_status()
+    }
+
+    pub fn audio_reading(&self, input: bool) -> Option<AudioReading> {
+        system::audio_reading(input).ok()
+    }
+
+    pub fn active_audio(&self) -> AudioStatus {
+        self.active
+            .as_ref()
+            .map(|page| page.audio.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn radio_status(&self) -> RadioStatus {
         let wifi =
             command::backend::<Wifi>(json!({"op":"wifi","quick":true}), Duration::from_secs(4))
                 .ok();
@@ -325,18 +469,13 @@ impl Device {
         let current = wifi
             .as_ref()
             .and_then(|wifi| wifi.points.iter().find(|point| point.connected));
-        DeviceSnapshot {
-            power: system::power(),
+        RadioStatus {
             wifi: wifi.as_ref().map(|wifi| wifi.enabled && wifi.hardware),
             wifi_name: current.map(|point| clean(&point.name, 64)),
             wifi_signal: current.map(|point| point.strength),
             bluetooth: bluetooth
                 .filter(|bt| !bt.adapters.is_empty())
                 .map(|bt| bt.adapters.iter().any(|adapter| adapter.powered)),
-            output_volume: system::volume(false),
-            input_volume: system::volume(true),
-            main_backlight: system::backlight(MAIN),
-            bottom_backlight: system::backlight(BOTTOM),
         }
     }
 
@@ -345,17 +484,19 @@ impl Device {
     }
 
     pub fn load(&mut self, section: &str) -> Page {
+        self.load_with_pairing_scope(section, PairingScope::default())
+    }
+
+    pub fn load_with_pairing_scope(&mut self, section: &str, scope: PairingScope) -> Page {
         self.parents.clear();
+        self.pairing = None;
+        self.pairing_scope = scope;
         let Some(section) = Section::parse(section) else {
             return self.publish(DevicePage::new(
                 Page::new("device.invalid", "设备设置").note(DeviceError::Invalid.to_string()),
             ));
         };
         self.current_section = section;
-        if section == Section::Bluetooth && self.pairing.is_some() {
-            return self.pairing_page();
-        }
-        self.pairing = None;
         self.reload()
     }
 
@@ -388,8 +529,18 @@ impl Device {
     }
 
     pub fn apply(&mut self, revision: u64, key: &str, value: &str) -> Result<Page> {
+        self.apply_scoped(revision, key, value, || true)
+    }
+
+    pub fn apply_scoped(
+        &mut self,
+        revision: u64,
+        key: &str,
+        value: &str,
+        live: impl Fn() -> bool,
+    ) -> Result<Page> {
         let current = self.active.as_ref().ok_or(DeviceError::Changed)?;
-        if !current.page.accepts(revision, key, value) {
+        if !live() || !current.page.accepts(revision, key, value) {
             return Err(DeviceError::Changed);
         }
         let action = current
@@ -400,51 +551,71 @@ impl Device {
         match action {
             Action::Open(menu) => return Ok(self.enter(*menu)),
             Action::Cancel => {
-                if let Some(mut pairing) = self.pairing.take() {
-                    let _ = pairing.process.send(json!({"action":"cancel"}));
-                } else if let Some(parent) = self.parents.pop() {
+                if self.pairing.take().is_some() {
+                    let mut page = self.bluetooth_page();
+                    page.page.note = "已取消配对".into();
+                    return Ok(self.publish(page));
+                }
+                if let Some(parent) = self.parents.pop() {
                     return Ok(self.publish(parent));
                 }
             }
             Action::Join { point, profile } => {
-                self.backend_write::<Value>(
+                let result: Result<WifiConnectResult> = self.backend_write(
                     "wifi.connect",
                     &point.id,
-                    json!({"secret":value, "network":point.network, "profile":profile}),
+                    json!({"secret":value, "point":point, "profile":profile}),
                     26,
-                )?;
+                );
+                return match result {
+                    Ok(result) => {
+                        self.wifi_attempt = result.pending;
+                        Ok(self.reload())
+                    }
+                    Err(error) => self.wifi_write_result(Err(error)),
+                };
             }
+            Action::WifiRefresh => return Ok(self.reload()),
             Action::Confirm {
                 operation,
                 id,
                 description,
+                args,
             } => {
-                return Ok(self.confirm_page(operation, id, description));
+                return Ok(self.confirm_page(operation, id, description, args));
             }
             Action::Backend {
                 operation,
                 id,
                 toggle,
+                mut args,
             } => {
-                let args = if toggle {
-                    json!({"value": value == "true"})
-                } else {
-                    json!({})
-                };
-                self.backend_write::<Value>(operation, &id, args, 16)?;
+                if toggle {
+                    args["value"] = json!(value == "true");
+                }
+                let result = self.backend_write::<Value>(operation, &id, args, 16);
+                if matches!(operation, "wifi.disconnect" | "wifi.forget") {
+                    return self.wifi_write_result(result);
+                }
+                result?;
             }
-            Action::AudioNode { input, choices } => {
+            Action::AudioNode { current, choices } => {
                 self.ensure_active()?;
                 let node = value
                     .parse::<usize>()
                     .ok()
+                    .and_then(|index| index.checked_sub(1))
                     .and_then(|index| choices.get(index))
                     .ok_or(DeviceError::Invalid)?;
-                system::set_audio_node(input, node)?;
+                system::set_audio_node(current.as_ref(), node, live)?;
             }
-            Action::AudioLevel { input, mute } => {
-                self.ensure_active()?;
-                system::set_volume(input, value, mute)?;
+            Action::AudioLevel { target, mute } => {
+                let change = if mute {
+                    AudioCommand::Mute(value.parse().map_err(|_| DeviceError::Invalid)?)
+                } else {
+                    AudioCommand::Absolute(value.parse().map_err(|_| DeviceError::Invalid)?)
+                };
+                self.change_audio(&target, change, live)?;
             }
             Action::Brightness {
                 node,
@@ -455,32 +626,49 @@ impl Device {
                     BrightnessPercent::new(value.parse().map_err(|_| DeviceError::Invalid)?)?;
                 self.set_backlight(node, previous, |_| percent.raw(max))?;
             }
-            Action::Pair { id, name } => {
+            Action::Pair {
+                id,
+                adapter,
+                address,
+                name,
+            } => {
                 if self.pairing.is_some() {
                     return Err(DeviceError::Busy);
                 }
-                self.ensure_active()?;
-                let process =
-                    PairProcess::start(json!({"op":"bt.pair","id":id,"session":self.session}))?;
-                self.parents.clear();
-                self.pairing = Some(Pairing {
-                    process,
+                let session = self.session.as_ref().ok_or(DeviceError::Inactive)?;
+                let request = self.revision;
+                let pairing = Pairing::start(
+                    request,
+                    self.pairing_scope.clone(),
+                    id,
                     name,
-                    event: "working".into(),
-                    code: String::new(),
-                });
-                return Ok(self.pairing_page());
+                    json!({
+                        "op":"bt.pair", "adapter":adapter, "address":address, "session":session,
+                    }),
+                )?;
+                let page = pairing.page();
+                self.parents.clear();
+                self.pairing = Some(pairing);
+                return Ok(self.publish(page));
             }
-            Action::PairProgress => return Ok(self.pairing_page()),
+            Action::PairProgress => {
+                if let Some(page) = self.poll_pairing() {
+                    return Ok(page);
+                }
+                return self
+                    .active
+                    .as_ref()
+                    .map(|page| page.page.clone())
+                    .ok_or(DeviceError::Changed);
+            }
             Action::PairAnswer { action } => {
-                self.ensure_active()?;
+                if let Some(page) = self.poll_pairing() {
+                    return Ok(page);
+                }
                 let pairing = self.pairing.as_mut().ok_or(DeviceError::Changed)?;
-                pairing
-                    .process
-                    .send(json!({"action":action,"value":value}))?;
-                pairing.event = "working".into();
-                pairing.code.clear();
-                return Ok(self.pairing_page());
+                pairing.answer(action, value)?;
+                let page = pairing.page();
+                return Ok(self.publish(page));
             }
         }
         Ok(self.reload())
@@ -505,25 +693,14 @@ impl Device {
         self.set_backlight(MAIN, expected, |max| percent.raw(max))
     }
 
-    pub fn set_output_volume(&self, percent: u8) -> Result<()> {
+    pub fn change_audio(
+        &self,
+        target: &AudioTarget,
+        change: AudioCommand<'_>,
+        live: impl Fn() -> bool,
+    ) -> Result<AudioReading> {
         self.ensure_active()?;
-        system::set_volume(false, &percent.to_string(), false)
-    }
-
-    pub fn adjust_output(&self, increase: bool) -> Result<AudioLevel> {
-        self.ensure_active()?;
-        let current = system::volume(false).ok_or(DeviceError::Unavailable)?;
-        let next = if increase {
-            current.percent.saturating_add(5)
-        } else {
-            current.percent.saturating_sub(5)
-        }
-        .min(100);
-        system::set_volume(false, &next.to_string(), false)?;
-        if current.muted && increase {
-            system::set_volume(false, "false", true)?;
-        }
-        system::volume(false).ok_or(DeviceError::Unavailable)
+        system::change_audio(target, change, live)
     }
 
     pub fn active(&self) -> bool {
@@ -582,7 +759,13 @@ impl Device {
         command::backend(extra, Duration::from_secs(timeout))
     }
 
-    fn confirm_page(&mut self, op: &'static str, id: String, description: String) -> Page {
+    fn confirm_page(
+        &mut self,
+        op: &'static str,
+        id: String,
+        description: String,
+        args: Value,
+    ) -> Page {
         let mut page = DevicePage::new(
             Page::new(
                 "device.confirm",
@@ -615,93 +798,30 @@ impl Device {
                 operation: op,
                 id,
                 toggle: false,
+                args,
             },
         );
         page.add(Field::new("device.cancel", "取消").cancel(), Action::Cancel);
         self.enter(page)
     }
 
-    fn pairing_page(&mut self) -> Page {
-        let Some(pairing) = self.pairing.as_mut() else {
-            return self.reload();
-        };
-        let mut finished = None;
-        for _ in 0..64 {
-            match pairing.process.event() {
-                Ok(Some(value)) => {
-                    let error = value["error"].as_str().map(DeviceError::from_backend);
-                    if let Some(error) = error {
-                        finished = Some(Err(error));
-                        break;
-                    }
-                    let event = value["event"].as_str().unwrap_or_default();
-                    match event {
-                        "ok" => {
-                            finished = Some(Ok(()));
-                            break;
-                        }
-                        "rejected" | "timeout" => {
-                            finished = Some(Err(DeviceError::from_backend(event)));
-                            break;
-                        }
-                        "working" | "confirm" | "display" | "pin" | "passkey" => {
-                            pairing.event = event.into();
-                            pairing.code = clean(value["code"].as_str().unwrap_or_default(), 16);
-                        }
-                        _ => {
-                            finished = Some(Err(DeviceError::Unavailable));
-                            break;
-                        }
-                    }
+    fn wifi_write_result(&mut self, result: Result<Value>) -> Result<Page> {
+        match result {
+            Ok(_) => Ok(self.reload()),
+            Err(
+                error @ (DeviceError::Changed
+                | DeviceError::ConnectPending
+                | DeviceError::ConnectFailed),
+            ) => {
+                self.parents.clear();
+                let mut fresh = self.wifi_page();
+                if error != DeviceError::ConnectPending {
+                    fresh.page.error = error.to_string();
                 }
-                Ok(None) => break,
-                Err(error) => {
-                    finished = Some(Err(error));
-                    break;
-                }
+                Ok(self.publish(fresh))
             }
+            Err(error) => Err(error),
         }
-        if let Some(result) = finished {
-            self.pairing = None;
-            let mut page = self.bluetooth_page();
-            match result {
-                Ok(()) => page.page.note = "配对完成".into(),
-                Err(error) => page.page.error = error.to_string(),
-            }
-            return self.publish(page);
-        }
-        let mut page = DevicePage::new(
-            Page::new("device.bt.pairing", format!("配对 {}", pairing.name)).style(Style::Dialog),
-        );
-        match pairing.event.as_str() {
-            "confirm" => {
-                page.page.note = if pairing.code.is_empty() {
-                    "确认这是你正在配对的设备。".into()
-                } else {
-                    format!("检查两台设备显示的配对码是否一致。{}", pairing.code)
-                };
-                page.add(
-                    Field::new("device.bt.confirm", "确认配对").confirm(Emphasis::Primary),
-                    Action::PairAnswer { action: "confirm" },
-                );
-            }
-            "pin" | "passkey" => {
-                let mut field = Field::new("device.bt.pin", "输入配对码").password();
-                field.control = Control::Text {
-                    secret: true,
-                    limit: if pairing.event == "pin" { 16 } else { 6 },
-                };
-                page.add(field, Action::PairAnswer { action: "pin" });
-            }
-            "display" => page.page.note = format!("在蓝牙设备上输入 {}。", pairing.code),
-            _ => page.page.note = "等待设备响应。".into(),
-        }
-        page.add(
-            Field::new("device.bt.progress", "检查配对进度").action(),
-            Action::PairProgress,
-        );
-        page.add(Field::new("device.cancel", "取消").cancel(), Action::Cancel);
-        self.publish(page)
     }
 
     fn audio_page(&self) -> DevicePage {
@@ -709,31 +829,24 @@ impl Device {
         let read_only = self.session.is_none();
         for (input, kind, label) in [(false, "output", "声音输出"), (true, "input", "声音输入")]
         {
-            if let Ok((nodes, current)) = system::audio_nodes(input) {
-                if !nodes.is_empty() {
-                    let mut labels = vec!["选择设备".to_owned()];
-                    labels.extend(nodes.iter().map(|node| {
-                        if node.description.is_empty() {
-                            node.name.clone()
-                        } else {
-                            node.description.clone()
-                        }
-                    }));
-                    let index = nodes
-                        .iter()
-                        .position(|node| Some(&node.name) == current.as_ref())
-                        .map_or(0, |index| index + 1);
-                    let mut choices = vec![String::new()];
-                    choices.extend(nodes.into_iter().map(|node| node.name));
-                    page.add(
-                        Field::new(format!("device.audio.{kind}.device"), label)
-                            .choice(labels, index)
-                            .off(read_only),
-                        Action::AudioNode { input, choices },
-                    );
-                }
+            let Ok(nodes) = system::audio_nodes(input) else {
+                continue;
+            };
+            if !nodes.nodes.is_empty() {
+                let mut labels = vec!["选择设备".to_owned()];
+                labels.extend(nodes.nodes.iter().map(|node| node.label()));
+                let current = nodes.current.map(|i| nodes.nodes[i].target.clone());
+                let choices = nodes.nodes.iter().map(|node| node.target.clone()).collect();
+                page.add(
+                    Field::new(format!("device.audio.{kind}.device"), label)
+                        .choice(labels, nodes.current.map_or(0, |i| i + 1))
+                        .off(read_only),
+                    Action::AudioNode { current, choices },
+                );
             }
-            if let Some(volume) = system::volume(input) {
+            if let Some(reading) = nodes.reading() {
+                let volume = reading.level;
+                let target = reading.target.clone();
                 page.add(
                     Field::new(
                         format!("device.audio.{kind}.volume"),
@@ -741,14 +854,22 @@ impl Device {
                     )
                     .range(0, 100, 1, i32::from(volume.percent.min(100)))
                     .off(read_only),
-                    Action::AudioLevel { input, mute: false },
+                    Action::AudioLevel {
+                        target: target.clone(),
+                        mute: false,
+                    },
                 );
                 page.add(
                     Field::new(format!("device.audio.{kind}.mute"), format!("{label}静音"))
                         .toggle(volume.muted)
                         .off(read_only),
-                    Action::AudioLevel { input, mute: true },
+                    Action::AudioLevel { target, mute: true },
                 );
+                if input {
+                    page.audio.input = Some(reading);
+                } else {
+                    page.audio.output = Some(reading);
+                }
             }
         }
         if page.page.fields.is_empty() {
@@ -793,6 +914,7 @@ fn backend_action(operation: &'static str, id: &str, toggle: bool) -> Action {
         operation,
         id: id.to_owned(),
         toggle,
+        args: json!({}),
     }
 }
 
@@ -923,13 +1045,16 @@ mod tests {
     fn password_page_codes_and_session_controls_are_scoped_to_current_page() {
         let mut device = Device::new();
         let point = AccessPoint {
-            id: "/test/ap".into(),
+            target: WifiTarget {
+                id: "/test/ap".into(),
+                bssid: "".into(),
+                network: "test".into(),
+            },
             name: "Wi-Fi".into(),
-            bssid: "".into(),
             strength: 80,
             security: "wpa-psk".into(),
             connected: false,
-            network: "test".into(),
+            activating: false,
             profiles: Vec::new(),
         };
         let password = device.publish(wireless::wifi_menu(&point, &[], false));

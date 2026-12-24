@@ -31,7 +31,7 @@ fn unsafe_path() -> anyhow::Error {
     )
 }
 
-fn trash_path(home: &Path) -> PathBuf {
+pub(crate) fn trash_path(home: &Path) -> PathBuf {
     home.join(".local/share/Trash")
 }
 
@@ -50,7 +50,7 @@ fn unique_name(path: &Path, token: Uuid) -> Result<OsString> {
     Ok(name.into())
 }
 
-fn trash_info(path: &Path) -> Result<String> {
+pub(crate) fn trash_info(path: &Path) -> Result<String> {
     let mut escaped = String::new();
     for &b in path.as_os_str().as_bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) {
@@ -77,17 +77,49 @@ fn trash_info(path: &Path) -> Result<String> {
     ))
 }
 
-struct Trash {
-    path: PathBuf,
-    files: Dir,
-    info: Dir,
+pub(crate) struct Trash {
+    pub(crate) path: PathBuf,
+    pub(crate) files: Dir,
+    pub(crate) info: Dir,
 }
 
 impl Trash {
-    fn open(home: &Path, parent: &Dir) -> Result<Self> {
+    fn open<'a>(
+        home: &Path,
+        parent: &Dir,
+        names: impl IntoIterator<Item = &'a OsStr>,
+        protected: &[PathBuf],
+        cancel: &Cancellation,
+    ) -> Result<Self> {
         let mut at = RootIdentity::open_local_dir(home)?;
         same_mount(&at, parent)?;
         owned(&at.metadata()?)?;
+        let path = trash_path(home);
+        let files_path = path.join("files");
+        let info_path = path.join("info");
+        let absent = |path: &Path| match RootIdentity::open_local_dir(path) {
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
+        };
+        let create_files = absent(&files_path)?;
+        let create_info = absent(&info_path)?;
+        if !protected.is_empty() {
+            let mut writes = Vec::new();
+            // An existing container only needs its planned leaves checked.
+            for name in names {
+                writes.push(files_path.join(name));
+                writes.push(info_path.join(info_name(name)));
+            }
+            if create_files {
+                writes.push(files_path);
+            }
+            if create_info {
+                writes.push(info_path);
+            }
+            check_disjoint(&writes, protected, cancel)?;
+        }
+        cancel.check()?;
         for component in [".local", "share", "Trash"] {
             let next = at.ensure_child(OsStr::new(component), 0o700)?;
             owned(&next.metadata()?)?;
@@ -96,19 +128,22 @@ impl Trash {
         }
         // Desktop-created Trash folders may be 0755. Never change their
         // permissions. Require ownership and reject group or public writes.
-        let files = at.ensure_child(OsStr::new("files"), 0o700)?;
-        let info = at.ensure_child(OsStr::new("info"), 0o700)?;
+        let open = |name: &str, create| {
+            if create {
+                at.ensure_child(OsStr::new(name), 0o700)
+            } else {
+                at.child(OsStr::new(name))
+            }
+        };
+        let files = open("files", create_files)?;
+        let info = open("info", create_info)?;
         owned(&files.metadata()?)?;
         owned(&info.metadata()?)?;
         at.sync()?;
-        Ok(Self {
-            path: trash_path(home),
-            files,
-            info,
-        })
+        Ok(Self { path, files, info })
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         let root = RootIdentity::open_local_dir(&self.path)?;
         owned(&root.metadata()?)?;
         for (name, opened) in [("files", &self.files), ("info", &self.info)] {
@@ -151,24 +186,29 @@ impl Trash {
     }
 }
 
-struct Removal {
-    path: PathBuf,
-    name: OsString,
-    binding: Binding,
+pub(crate) struct Removal {
+    pub(crate) path: PathBuf,
+    pub(crate) name: OsString,
+    pub(crate) binding: Binding,
+    pub(crate) digest: [u8; 32],
+}
+
+fn info_name(name: &OsStr) -> OsString {
+    let mut info = name.to_owned();
+    info.push(".trashinfo");
+    info
 }
 
 impl Removal {
-    fn info_name(&self) -> OsString {
-        let mut info = self.name.clone();
-        info.push(".trashinfo");
-        info
+    pub(crate) fn info_name(&self) -> OsString {
+        info_name(&self.name)
     }
 
-    fn leaf(&self) -> Result<&OsStr> {
+    pub(crate) fn leaf(&self) -> Result<&OsStr> {
         self.path.file_name().ok_or_else(unsafe_path)
     }
 
-    fn preflight(&self, parent: &Dir) -> Result<()> {
+    pub(crate) fn preflight(&self, parent: &Dir) -> Result<()> {
         if Binding::of(&parent.read(self.leaf()?)?)? != self.binding {
             return Err(changed());
         }
@@ -203,10 +243,10 @@ pub struct Replacement {
 }
 
 pub(crate) struct Retirement {
-    trash: Trash,
-    parent: Identity,
-    actions: Vec<Removal>,
-    guard: Option<DirectoryGuard>,
+    pub(crate) trash: Trash,
+    pub(crate) parent: Identity,
+    pub(crate) actions: Vec<Removal>,
+    pub(crate) guard: Option<DirectoryGuard>,
 }
 
 impl Retirement {
@@ -372,15 +412,25 @@ pub fn verify_replacement(
         return Err(changed());
     }
     let (parent, _) = Dir::follow_parent(&candidate.path)?;
-    let trash = Trash::open(roots.home_for(&candidate.path)?, &parent)?;
     let name = candidate
         .backup
         .file_name()
         .ok_or_else(unsafe_path)?
         .to_owned();
-    // Watch the old tree while the incoming payload is verified. The clock
+    let trash = Trash::open(
+        roots.home_for(&candidate.path)?,
+        &parent,
+        [name.as_os_str()],
+        protected,
+        cancel,
+    )?;
+    // Watch the old tree while its recovery digest and the incoming payload
+    // are verified. The clock
     // on the incoming MoveGuard only starts at the end of this long pass.
     let policy = (job.plan.mode == ImportMode::Move).then_some((roots, protected));
+    let old = parent.child(candidate.path.file_name().ok_or_else(unsafe_path)?)?;
+    let digest = scan_dir(&old, need_prepared(job)?.limits, cancel)?.content_digest();
+    drop(old);
     let mut verified = verify_with_move(job, cancel, policy, true)?;
     roots.check_parent(&candidate.path, &parent)?;
     guard.recheck_activity(&candidate.path, cancel)?;
@@ -391,6 +441,7 @@ pub fn verify_replacement(
             path: candidate.path,
             name,
             binding: candidate.binding,
+            digest,
         }],
         guard: Some(guard),
     }));
@@ -452,6 +503,41 @@ pub fn trash_sources(
     protected: &[PathBuf],
     roots: &MoveRoots,
 ) -> Result<PathBuf> {
+    let prepared = prepare_trash(job, cancel, protected, roots)?;
+    let check_copy = || {
+        cancel.check()?;
+        prepared.check_installed()
+    };
+    prepared
+        .retirement
+        .apply(&prepared.parent, check_copy, check_copy)?;
+    Ok(prepared.retirement.trash.path.join("files"))
+}
+
+pub(crate) struct PreparedTrash {
+    pub(crate) retirement: Retirement,
+    pub(crate) parent: Dir,
+    pub(crate) installed_path: PathBuf,
+    pub(crate) installed_origin: RootIdentity,
+    pub(crate) installed_digest: [u8; 32],
+    installed_guard: DirectoryGuard,
+}
+
+impl PreparedTrash {
+    pub(crate) fn check_installed(&self) -> Result<()> {
+        if RootIdentity::capture(&self.installed_path)? != self.installed_origin {
+            return Err(changed());
+        }
+        self.installed_guard.unchanged()
+    }
+}
+
+pub(crate) fn prepare_trash(
+    job: &Job,
+    cancel: &Cancellation,
+    protected: &[PathBuf],
+    roots: &MoveRoots,
+) -> Result<PreparedTrash> {
     let sources = cleanup_sources(job, roots);
     if sources.is_empty() {
         return Err(unsafe_path());
@@ -479,7 +565,9 @@ pub fn trash_sources(
     let mut directory_guard = None;
     if let Some(archive) = &prepared.archive {
         archive.verify(&parent, prepared.limits, cancel)?;
-        expected.extend(archive.consumed().map(|(_, stamp)| stamp));
+        for (name, stamp) in archive.consumed() {
+            expected.push((stamp, archive.content_digest(name).ok_or_else(changed)?));
+        }
     } else {
         let options = WorkOptions {
             limits: prepared.limits,
@@ -508,14 +596,22 @@ pub fn trash_sources(
                 cancel,
             )?);
         }
-        expected.push(source.stamp);
+        let digest = if source.directory {
+            tree.content_digest()
+        } else {
+            tree.items
+                .first()
+                .and_then(|item| item.digest)
+                .ok_or_else(changed)?
+        };
+        expected.push((source.stamp, digest));
     }
     let mut files = Vec::new();
     let mut actions = Vec::new();
     if expected.len() != sources.len() {
         return Err(unsafe_path());
     }
-    for (path, stamp) in sources.into_iter().zip(expected) {
+    for (path, (stamp, digest)) in sources.into_iter().zip(expected) {
         cancel.check()?;
         let file = parent.read(path.file_name().ok_or_else(unsafe_path)?)?;
         let binding = Binding::of(&file)?;
@@ -535,12 +631,19 @@ pub fn trash_sources(
             path,
             name,
             binding,
+            digest,
         });
     }
     if !files.is_empty() {
         check_files(&files, cancel)?;
     }
-    let trash = Trash::open(home, &parent)?;
+    let trash = Trash::open(
+        home,
+        &parent,
+        actions.iter().map(|action| action.name.as_os_str()),
+        protected,
+        cancel,
+    )?;
     roots.check_parent(&job.plan.source, &parent)?;
     cancel.check()?;
     let batch = Retirement {
@@ -549,21 +652,14 @@ pub fn trash_sources(
         actions,
         guard: directory_guard,
     };
-    let check_copy = || {
-        cancel.check()?;
-        if RootIdentity::capture(&published.path)? != published.origin {
-            return Err(changed());
-        }
-        installed_guard.unchanged()
+    let prepared = PreparedTrash {
+        retirement: batch,
+        parent,
+        installed_path: published.path.clone(),
+        installed_origin: published.origin.clone(),
+        installed_digest: contents.content_digest(),
+        installed_guard,
     };
-    check_copy()?;
-    batch.apply(
-        &parent,
-        || {
-            cancel.check()?;
-            installed_guard.unchanged()
-        },
-        check_copy,
-    )?;
-    Ok(batch.trash.path.join("files"))
+    prepared.check_installed()?;
+    Ok(prepared)
 }

@@ -64,7 +64,7 @@ impl Core {
                 .value(if self.notices.owned() {
                     "已接管"
                 } else {
-                    "仅任务通知"
+                    "仅 wDeck 通知"
                 })
                 .readonly(),
             Field::new("power", "电源选项").glyph("power"),
@@ -108,9 +108,13 @@ impl Core {
             Field::new("prefixes", "独立前缀")
                 .note(self.paths.prefixes.to_string_lossy().as_ref())
                 .glyph("folder"),
-            Field::new("scan", "重新检查 Steam 安装").glyph("steam"),
+            Field::new("scan", "重新检查 Steam 安装")
+                .glyph("steam")
+                .note(self.monitor.catalog.status())
+                .off(self.monitor.catalog.busy()),
             Field::new("hidden", "已隐藏的游戏")
                 .value(self.games.iter().filter(|g| g.hidden).count().to_string()),
+            Field::new("legacy", "未关联的本地数据").glyph("storage"),
         ]))
     }
     pub(super) fn hidden_page(&self) -> Page {
@@ -118,6 +122,10 @@ impl Core {
         for g in self.games.iter().filter(|r| r.hidden) {
             p.push(
                 Field::new(format!("unhide:{}", g.id()), &g.install.name)
+                    .note(g.steam.as_ref().map_or_else(
+                        || g.install.root.to_string_lossy().into_owned(),
+                        |app| format!("Steam · {app}"),
+                    ))
                     .value("恢复")
                     .action(),
             );
@@ -130,6 +138,7 @@ impl Core {
     pub(crate) fn busy(&self) -> bool {
         !self.tasks.groups.is_empty()
             || !self.pending_backups.is_empty()
+            || self.monitor.install_pending
             || !self.pending_launch.is_empty()
             || self.workflow.busy()
             || self.archives.busy()
@@ -189,13 +198,20 @@ impl Core {
             Some(false) => "关",
             None => "—",
         };
-        let vol = s.output_volume.map_or(0, |v| v.percent.min(100));
+        let vol = s
+            .output_volume
+            .as_ref()
+            .zip(self.pages.scope(Role::Shell))
+            .map_or(0, |(reading, scope)| {
+                self.control.audio.displayed(reading, scope)
+            });
         let light = self.control.brightness.displayed(s.main_backlight.as_ref());
         p.push(
             Field::new("volume", "音量")
                 .glyph("volume")
                 .range(0, 100, 5, vol as i32)
-                .off(!self.managed || s.output_volume.is_none()),
+                .unavailable_if(!self.managed, "预览模式只读")
+                .unavailable_if(s.output_volume.is_none(), "未找到当前声音输出"),
         );
         p.push(
             Field::new("brightness", "主屏亮度")
@@ -206,7 +222,12 @@ impl Core {
                     ""
                 })
                 .range(1, 100, 1, light.max(1) as i32)
-                .off(!self.managed || s.main_backlight.as_ref().is_none_or(|v| v.write_blocked)),
+                .unavailable_if(!self.managed, "预览模式只读")
+                .unavailable_if(s.main_backlight.is_none(), "未检测到主屏背光")
+                .unavailable_if(
+                    s.main_backlight.as_ref().is_some_and(|v| v.write_blocked),
+                    "背光由系统控制",
+                ),
         );
         p.push(
             Field::new("wifi", "Wi-Fi")
@@ -227,19 +248,22 @@ impl Core {
         p
     }
     pub(super) fn playing_page(&self) -> Page {
-        let g = self.owner_task().and_then(|id| self.game(&id).ok());
+        let task = self.owner_task();
+        let owner = task.as_deref().and_then(|id| self.tasks.install(id));
+        let g = owner.and_then(|id| self.game(id).ok());
         let mut p = Page::new("game", g.as_ref().map_or("输入与性能", |r| &r.install.name))
             .style(Style::Quick);
-        let id = g.as_ref().map(db::Record::id);
-        p.push(
-            Field::new("layout", "按键布局")
-                .value(
-                    self.layouts
-                        .name(&self.db, id.as_deref())
-                        .unwrap_or_default(),
-                )
-                .glyph("gamepad"),
-        );
+        p.note = "侧栏使用系统导航。".into();
+        let label = if self.focus.base().is_some_and(|base| base.role.is_none()) {
+            "返回窗口后的按键布局"
+        } else {
+            "外部窗口默认布局"
+        };
+        let mut layout = Field::new("layout", label).glyph("gamepad");
+        if let Ok(summary) = self.layouts.summary(&self.db, owner) {
+            layout = layout.value(summary.name).note(summary.detail);
+        }
+        p.push(layout);
         if let Some(r) = g {
             if !self.control.capabilities.profiles.is_empty() {
                 p.push(self.profile_field(r.options.performance.profile));
@@ -310,21 +334,26 @@ impl Core {
                 return self.open(r, Route::Files(Some(self.paths.saves.clone())))
             }
             (View::Storage, "scan") => {
-                self.workers.queue(Work::Scan);
-                self.inform("正在检查已安装游戏");
+                if !self
+                    .monitor
+                    .catalog
+                    .start(|| self.workers.queue(Work::ManualScan))
+                {
+                    self.inform("检查队列繁忙，请稍后再试");
+                }
             }
+            (View::Storage, "legacy") => {
+                self.legacy_request("refresh");
+                return self.push(r, View::Legacy);
+            }
+            (View::Legacy, k) => self.legacy_request(k),
             (View::Hidden, k) if k.starts_with("unhide:") => {
                 self.game_action(&k[7..], GameAction::Restore)?
             }
             (View::Power, _) => return self.push(r, View::Confirm(key.into())),
             (View::Confirm(action), "yes") => return self.execute(r, action),
             (View::Shelf(0), "volume") => {
-                let level = value.parse::<u8>()?;
-                if self.workers.queue(Work::Volume(level)) {
-                    if let Some(ref mut audio) = self.control.snapshot.output_volume {
-                        audio.percent = level.into();
-                    }
-                }
+                return self.set_volume(r, false, value.parse()?);
             }
             (View::Shelf(0), "brightness") => {
                 let level = value.parse::<u8>()?;
@@ -335,6 +364,7 @@ impl Core {
                     eprintln!("wDeck brightness source=quick ticket={ticket} target={level} result=queue-full");
                     self.inform("亮度调节繁忙，请稍后重试");
                 }
+                return self.update_quick();
             }
             (View::Shelf(0), "profile") => {
                 self.control.default_profile =
@@ -342,7 +372,9 @@ impl Core {
                 self.update_performance()?;
             }
             (View::Shelf(1), "layout") => {
-                let owner = self.owner_task().filter(|id| self.game(id).is_ok());
+                let owner = self
+                    .owner_task()
+                    .filter(|id| self.tasks.install(id).is_some());
                 return self.push(r, View::Layout(owner));
             }
             (View::Shelf(1), "settings" | "fps" | "profile") => {

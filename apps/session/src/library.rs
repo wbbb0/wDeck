@@ -3,6 +3,32 @@ use crate::pages::View;
 use run::{Start, Update};
 use wdeck_workflow::Outcome;
 
+pub(super) fn same_published_root(
+    game: &db::Record,
+    publication: &wdeck_storage::Published,
+) -> bool {
+    game.steam.is_none()
+        && game.install.id == publication.job_id
+        && game.install.root == publication.path
+        && game.install.origin.as_ref() == Some(&publication.origin)
+}
+
+/// Do not let an early Play arrive at the launcher without a version pin.
+/// Existing pins remain authoritative even while the catalog is refreshing.
+pub(super) fn pin_for_launch(
+    record: &mut db::Record,
+    current: Option<&wdeck_launcher::RuntimeFingerprint>,
+) -> Option<bool> {
+    if record.steam.is_some()
+        || record.install.runner != Runner::Proton
+        || record.options.runtime.is_some()
+    {
+        return Some(false);
+    }
+    record.options.runtime = Some(current?.clone());
+    Some(true)
+}
+
 pub(super) enum CloseRequest {
     Window { task: String, window: u32, pid: u32 },
     Nested { task: String, run: uuid::Uuid },
@@ -87,6 +113,9 @@ impl Core {
             .iter()
             .map(|r| {
                 let mut game = r.game(self.tasks.present(&r.id()));
+                if r.steam.is_some() {
+                    game.available = self.monitor.catalog.ready(r);
+                }
                 game.outside_library =
                     r.steam.is_none() && self.workflow.outside_library(&r.install);
                 game
@@ -157,6 +186,7 @@ impl Core {
                     self.ui.owns(w, p)
                 }),
         );
+        self.activity_cards(&mut list);
         let task = self.owner_task();
         for c in &mut list {
             c.foreground = Some(&c.id) == task.as_ref();
@@ -193,6 +223,8 @@ impl Core {
                 run,
             })
             .map_err(|_| anyhow::anyhow!("launch queue full"))?;
+        self.activity.requested_exit(task);
+        self.cards();
         self.inform("已请求应用退出");
         Ok(())
     }
@@ -202,6 +234,7 @@ impl Core {
                 self.services
                     .display
                     .send(platform::Command::Close { window, pid })?;
+                self.activity.requested_exit(&task);
                 let _ = self.run.requests.try_send(Start::RequestedClose(task));
                 if foreground {
                     self.focus.closing = Some(window);
@@ -211,8 +244,12 @@ impl Core {
                 if self.tasks.nested.get(&task) == Some(&run) {
                     self.run
                         .requests
-                        .try_send(Start::CloseNested { task, run })
+                        .try_send(Start::CloseNested {
+                            task: task.clone(),
+                            run,
+                        })
                         .map_err(|_| anyhow::anyhow!("launch queue full"))?;
+                    self.activity.requested_exit(&task);
                 }
             }
         }
@@ -231,10 +268,12 @@ impl Core {
                 self.run
                     .requests
                     .try_send(Start::ShutdownSteam {
-                        busy: self.tasks.steam_busy(&self.games, &self.pending_launch),
+                        busy: self.monitor.install_pending
+                            || self.tasks.steam_busy(&self.games, &self.pending_launch),
                     })
                     .map_err(|_| anyhow::anyhow!("launch queue full"))?;
-                self.inform("已请求正常退出 Steam");
+                self.activity.requested_exit("steam");
+                self.inform("正在检查 Steam 能否退出");
             }
             "files" => {
                 self.focus.forget(task);
@@ -301,10 +340,11 @@ impl Core {
             self.inform("正在备份存档，完成后即可再次启动");
             return Ok(());
         }
-        if self
-            .pending_launch
-            .keys()
-            .any(|id| id == "steam" || self.game(id).is_ok_and(|r| r.steam.is_some()))
+        if (self.monitor.install_pending
+            || self
+                .pending_launch
+                .keys()
+                .any(|id| id == "steam" || self.game(id).is_ok_and(|r| r.steam.is_some())))
             && matches!(&action, Start::Steam { .. } | Start::Client)
         {
             self.inform("请等待当前启动任务完成");
@@ -314,8 +354,16 @@ impl Core {
             .requests
             .try_send(action)
             .map_err(|_| anyhow::anyhow!("launch queue full"))?;
+        self.activity.begin(id);
+        self.refresh_task_notice(id)?;
+        // Focusing an existing Steam window may finish the UI launch before
+        // the runtime submits the URI. Only its acknowledgement releases this guard.
+        self.monitor.install_pending |= install_request;
         self.tasks.bind(id, app);
         self.tasks.groups.entry(id.into()).or_default();
+        if install_request {
+            self.refresh_steam_details()?;
+        }
         if already_open {
             return self.go(id);
         }
@@ -326,6 +374,29 @@ impl Core {
         self.cards();
         self.inform("正在启动…");
         Ok(())
+    }
+    pub(super) fn can_install(&self, game: &db::Record) -> bool {
+        game.steam.is_some()
+            && !game.hidden
+            && !self.tasks.present(&game.id())
+            && !self.monitor.install_pending
+            && self.monitor.catalog.state(game) == catalog::State::Absent
+    }
+    pub(super) fn install_steam(&mut self, game: &db::Record) -> Result<()> {
+        let Some(app) = game.steam.clone().filter(|_| self.can_install(game)) else {
+            self.inform("安装状态已变化，请重新检查");
+            return Ok(());
+        };
+        self.launch(
+            "steam",
+            Start::Steam {
+                task: "steam".into(),
+                deadline: Instant::now() + run::LAUNCH_TIMEOUT,
+                app,
+                installed: false,
+            },
+            Some(769),
+        )
     }
     pub(super) fn steam(&mut self) -> Result<()> {
         self.launch("steam", Start::Client, Some(769))
@@ -355,13 +426,21 @@ impl Core {
     pub(super) fn game_action(&mut self, id: &str, action: GameAction) -> Result<()> {
         let mut r = self.game(id)?;
         let home = Role::Home;
-        if self.workflow.relocating(&r.install.id)
-            && !matches!(
-                action,
-                GameAction::Details | GameAction::Favorite | GameAction::Relocate
-            )
+        if r.hidden && !matches!(action, GameAction::Restore) {
+            self.inform("请先从已隐藏的游戏中恢复");
+            return Ok(());
+        }
+        if self.repairing(r.install.id) && !matches!(action, GameAction::Details) {
+            self.inform("请先完成此游戏的修复");
+            return Ok(());
+        }
+        let resuming_move =
+            action == GameAction::Relocate && self.workflow.relocating(&r.install.id);
+        if !resuming_move
+            && !matches!(action, GameAction::Details | GameAction::Favorite)
+            && self.workflow.reserves_install(&r.install)
         {
-            self.inform("请先完成或取消移动");
+            self.inform("请先在导入器中处理此游戏的文件操作");
             return Ok(());
         }
         match action {
@@ -394,17 +473,8 @@ impl Core {
                     return self.go(id);
                 }
                 if let Some(app) = r.steam.clone() {
-                    if !r.available {
-                        self.launch(
-                            "steam",
-                            Start::Steam {
-                                task: "steam".into(),
-                                deadline: Instant::now() + run::LAUNCH_TIMEOUT,
-                                app,
-                                installed: false,
-                            },
-                            Some(769),
-                        )?;
+                    if !self.monitor.catalog.ready(&r) {
+                        self.push(home, View::Details(id.into()))?;
                     } else {
                         self.launch(
                             id,
@@ -418,10 +488,15 @@ impl Core {
                         )?;
                     }
                 } else {
-                    if r.install.runner == Runner::Proton && r.options.runtime.is_none() {
-                        if let Some(f) = &self.control.fingerprint {
-                            r.options.runtime = Some(f.clone());
-                            self.save_game(&r)?;
+                    match pin_for_launch(&mut r, self.control.fingerprint.as_ref()) {
+                        Some(true) => self.save_game(&r)?,
+                        Some(false) => {}
+                        None => {
+                            self.monitor
+                                .catalog
+                                .start(|| self.workers.queue(Work::ManualScan));
+                            self.inform("尚未检测到 Proton，请在「系统 → 更新」中检查后重试");
+                            return Ok(());
                         }
                     }
                     let policy = wdeck_archive_ui::policy(&self.db, r.install.id)?;
@@ -445,14 +520,20 @@ impl Core {
                 self.import_result(out, true)?;
             }
             GameAction::Settings => self.push(home, View::Game(id.into()))?,
-            GameAction::Remove if self.tasks.present(id) => self.inform("请先退出游戏"),
+            GameAction::Remove
+                if self.tasks.present(id) || self.pending_launch.contains_key(id) =>
+            {
+                self.inform("请先退出游戏")
+            }
             GameAction::Remove if self.workflow.editing(&r.install.id) => {
                 self.inform("请先结束资料编辑")
             }
             GameAction::Remove => self.push(home, View::Remove(id.into()))?,
             GameAction::Restore => {
-                r.hidden = false;
-                self.save_game(&r)?;
+                if r.hidden {
+                    db::set_hidden(&self.db, id, false)?;
+                    self.reload()?;
+                }
             }
         }
         Ok(())
@@ -533,7 +614,10 @@ impl Core {
                 && !self.tasks.steam_games.contains(&id)
             {
                 self.forget_run(&id)?;
-                self.inform("启动超时，未发现正在运行的应用");
+                self.record_failure(
+                    &id,
+                    activity::Failure::Launch("启动超时，未发现正在运行的应用"),
+                )?;
             } else if self.tasks.groups.get(&id).is_some_and(|g| !g.is_empty()) {
                 self.pending_launch.remove(&id);
                 self.inform("应用仍在运行，尚未发现窗口");
@@ -553,9 +637,9 @@ impl Core {
         self.launch_focused(id);
         self.focus.forget(id);
         self.tasks.remove(id);
+        self.activity.clear_exit(id);
         self.refresh_task_notice(id)?;
         self.played.remove(id);
-        self.pages.changed_launch.remove(id);
         if self.tasks.install(id).is_some() {
             let _ = self.layouts.clear_temporary(Some(id));
         }
@@ -573,6 +657,13 @@ impl Core {
         Ok(())
     }
     pub(super) fn runtime(&mut self, event: Update) -> Result<()> {
+        let steam_refresh = match &event {
+            Update::Steam { .. } | Update::InstallSubmitted(_) => true,
+            Update::Error(task, _) | Update::Dispatched(task) | Update::Finished(task) => {
+                task == "steam" || self.tasks.steam_games.contains(task)
+            }
+            _ => false,
+        };
         match event {
             Update::Nested(task, run) => {
                 if self.tasks.present(&task) {
@@ -590,6 +681,18 @@ impl Core {
                 }
             }
             Update::Warning(message) => self.inform(message),
+            Update::SteamCloseFailed(message) => {
+                self.activity.clear_exit("steam");
+                self.cards();
+                self.inform(message);
+            }
+            Update::InstallSubmitted(error) => {
+                self.monitor.install_pending = false;
+                match error {
+                    Some(reason) => self.runtime(Update::Error("steam".into(), reason))?,
+                    None => self.runtime(Update::Dispatched("steam".into()))?,
+                }
+            }
             Update::Dispatched(task) => {
                 if self.pending_launch.contains_key(&task) {
                     self.dispatched.insert(task);
@@ -601,7 +704,10 @@ impl Core {
                 self.cards();
             }
             Update::Finished(id) => {
+                let missed =
+                    self.pending_launch.contains_key(&id) && id != "steam" && !self.known_task(&id);
                 if id == "steam" {
+                    self.activity.clear_exit("steam");
                     self.tasks.steam_ready = false;
                     // The runtime's event queue is ordered. An unacknowledged
                     // launch can already belong to the next Steam instance.
@@ -625,6 +731,12 @@ impl Core {
                     self.pending_backups.insert(id.clone());
                 }
                 self.forget_run(&id)?;
+                if missed {
+                    self.record_failure(
+                        &id,
+                        activity::Failure::Launch("程序已退出，没有找到可切换的窗口"),
+                    )?;
+                }
             }
             Update::Steam {
                 ready,
@@ -661,16 +773,15 @@ impl Core {
                     self.library();
                 }
             }
-            Update::Backup { task, failed } => {
+            Update::Backup { task, status } => {
                 self.pending_backups.remove(&task);
-                if failed {
-                    self.banner(Toast {
-                        id: task,
-                        title: "存档备份未完成".into(),
-                        body: "请检查游戏的存档目录和可用空间".into(),
-                        ..Default::default()
-                    });
+                if let Ok(install) = uuid::Uuid::parse_str(&task) {
+                    if wdeck_archive_ui::record_backup(&self.db, install, &status).is_err() {
+                        self.inform("无法保存备份结果摘要");
+                    }
+                    self.refresh_save_summary(install)?;
                 }
+                self.backup_complete(&task, &status)?;
             }
             Update::Error(task, message) => {
                 if self.pending_launch.contains_key(&task)
@@ -678,8 +789,16 @@ impl Core {
                 {
                     self.forget_run(&task)?;
                 }
-                self.inform(message);
+                if self.tasks.present(&task) {
+                    self.inform(message);
+                } else {
+                    self.record_failure(&task, activity::Failure::Launch(message))?;
+                }
             }
+        }
+        self.refresh_activity()?;
+        if steam_refresh {
+            self.refresh_steam_details()?;
         }
         Ok(())
     }
@@ -694,6 +813,10 @@ impl Core {
         Ok(())
     }
     pub(super) fn import_result(&mut self, items: Vec<Outcome>, requested: bool) -> Result<()> {
+        let draft = self.workflow.draft_id();
+        let mut refresh_notices =
+            self.notice_draft != draft && self.notices.retire_task(wdeck_workflow::DRAFT_TASK);
+        self.notice_draft = draft;
         for item in items {
             match item {
                 Outcome::Inform(message) => self.inform(message),
@@ -709,29 +832,32 @@ impl Core {
                     }
                 }
                 Outcome::Notify(t) => {
-                    if self.focus.active().is_none_or(|a| a.task != t.id) {
-                        self.banner(t);
+                    let popup = self.focus.active().is_none_or(|a| a.task != t.id);
+                    if let Some(toast) = self.notices.push_workflow(t) {
+                        refresh_notices = true;
+                        if popup {
+                            self.toast(toast);
+                        } else if self
+                            .notice
+                            .as_ref()
+                            .is_some_and(|notice| notice.id == toast.id)
+                            || self
+                                .deferred_toast
+                                .as_ref()
+                                .is_some_and(|deferred| deferred.id == toast.id)
+                        {
+                            self.hide_toast()?;
+                        }
                     }
                 }
                 Outcome::OpenPicker(purpose, path) => {
                     self.ui.emit(Role::Import, Event::Pick { purpose, path })
                 }
-                Outcome::Published(install) => {
-                    self.reload()?;
-                    if self
-                        .focus
-                        .active()
-                        .is_none_or(|t| t.role != Some(Role::Import))
-                    {
-                        self.banner(Toast {
-                            id: "home".into(),
-                            title: "游戏已加入库".into(),
-                            body: install.name,
-                            ..Default::default()
-                        });
-                    }
-                }
+                Outcome::Published(_) => self.reload()?,
             }
+        }
+        if refresh_notices {
+            self.update_notices()?;
         }
         self.cards();
         self.refresh_import()
@@ -751,6 +877,17 @@ impl Core {
                     }
                 }
                 S::Notify(t) => self.banner(t),
+                S::SummaryChanged(install) => self.refresh_save_summary(install)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_save_summary(&mut self, install: uuid::Uuid) -> Result<()> {
+        let id = install.to_string();
+        for role in [Role::Home, Role::Shell] {
+            if self.pages.view(role) == Some(View::Details(id.clone())) {
+                self.render_page(role)?;
             }
         }
         Ok(())

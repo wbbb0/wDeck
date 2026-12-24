@@ -183,6 +183,7 @@ impl Core {
         }
     }
     fn wait_for(&mut self, role: Role, task: &str, passive: bool) -> Result<()> {
+        self.device_surface(None)?;
         self.waiting = Some((role, task.into(), passive, Instant::now()));
         self.focus.confirmed = false;
         self.focus.target = None;
@@ -229,6 +230,7 @@ impl Core {
         self.layer(role, false)
     }
     fn request_focus(&mut self, scene: Scene) -> Result<()> {
+        self.device_surface(scene.owner().role)?;
         self.trace("request");
         self.waiting = None;
         let generation = self.focus.request(scene);
@@ -345,6 +347,7 @@ impl Core {
                     }
                 }
                 self.cards();
+                self.refresh_activity()?;
             }
             X::Focused { generation, window } => {
                 if let Some(show) = self.focus.ack_banner(generation, window) {
@@ -654,6 +657,15 @@ impl Core {
                     .map(|p| p.1.clone())
                     .unwrap_or_else(|| role.task().into())
             };
+            // Keep the stable route inside the session and scope the UI's
+            // transient navigation, edits and picker to the actual draft.
+            let task = if role == Role::Import && task == wdeck_workflow::DRAFT_TASK {
+                self.workflow
+                    .draft_id()
+                    .map_or(task, |id| format!("import:{id}:draft"))
+            } else {
+                task
+            };
             self.last_scene.insert(role, (active, task.clone()));
             self.ui.emit(
                 role,
@@ -741,6 +753,7 @@ impl Core {
         if !self.ui.lost(role, epoch) {
             return Ok(());
         }
+        self.revoke_device_view(role);
         eprintln!("wDeck: lost {role:?} UI");
         self.last_scene.remove(&role);
         if role == Role::Bottom {

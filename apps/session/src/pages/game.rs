@@ -68,11 +68,11 @@ impl Core {
         let game = &r.install;
         let key = r.id();
         let mut p = Page::new(format!("settings.{key}"), "游戏设置").note(&game.name);
-        p.push(
-            Field::new("layout", "按键布局")
-                .value(self.layouts.name(&self.db, Some(&key)).unwrap_or_default())
-                .glyph("gamepad"),
-        );
+        let mut layout = Field::new("layout", "游戏内按键布局").glyph("gamepad");
+        if let Ok(summary) = self.layouts.summary(&self.db, Some(&key)) {
+            layout = layout.value(summary.name).note(summary.detail);
+        }
+        p.push(layout);
         if !self.control.capabilities.profiles.is_empty() {
             p.push(self.profile_field(options.performance.profile));
         }
@@ -80,9 +80,10 @@ impl Core {
             p.push(self.fps_field(options.performance.frame_limit));
         }
         if game.runner == Runner::Steam {
-            p.push(Field::new("steam", "在 Steam 中管理").glyph("steam"));
+            p.push(Field::new("steam", "打开 Steam").glyph("steam"));
             return Ok(p);
         }
+        let deferred = p.fields.len();
         let n = &self.control.nested;
         if n.render_size {
             p.push(select(
@@ -177,16 +178,22 @@ impl Core {
                     },
                 )
                 .value(runtime.map_or("未找到", |v| v.proton_build.as_str()))
-                .off(runtime.is_none() || runtime == options.runtime.as_ref()),
+                .unavailable_if(runtime.is_none(), "请在 Steam 检查运行器")
+                .unavailable_if(
+                    runtime.is_some() && runtime == options.runtime.as_ref(),
+                    "已使用当前版本",
+                ),
             );
         }
-        p.push(Field::new("saves", "存档与备份").glyph("folder"));
-        if self.tasks.present(&key) && self.pages.changed_launch.contains(&key) {
-            p.title.push_str(" · 下次启动");
+        if self.tasks.present(&key) {
+            for f in &mut p.fields[deferred..] {
+                f.effect = EffectTime::NextLaunch;
+            }
         }
+        p.push(Field::new("saves", "存档与备份").glyph("folder"));
         Ok(p)
     }
-    pub(super) fn details(&self, g: &Record) -> Page {
+    pub(super) fn details(&mut self, g: &Record) -> Page {
         let i = &g.install;
         let mut p = Page::new(format!("details.{}", i.id), &i.name)
             .style(Style::Detail)
@@ -199,12 +206,26 @@ impl Core {
         );
         if let Some(s) = &g.steam {
             p.push(Field::new("appid", "Steam AppID").value(s).readonly());
+            let state = self.monitor.catalog.state(g);
+            p.push(
+                Field::new("steam-state", "安装状态")
+                    .value(state.label())
+                    .readonly(),
+            );
+            if state == catalog::State::Absent {
+                p.push(
+                    Field::new("install", "在 Steam 中安装")
+                        .glyph("steam")
+                        .off(!self.can_install(g)),
+                );
+            }
+            p.push(Field::new("steam", "打开 Steam").glyph("steam"));
         }
         p.push(
             Field::new("folder", "游戏目录")
                 .note(i.root.to_string_lossy().as_ref())
                 .glyph("folder")
-                .off(!g.available),
+                .off(!g.available || (g.steam.is_some() && !self.monitor.catalog.ready(g))),
         );
         if !i.entry.as_os_str().is_empty() {
             p.push(
@@ -212,6 +233,10 @@ impl Core {
                     .note(i.entry.to_string_lossy().as_ref())
                     .readonly(),
             );
+        }
+        if g.steam.is_none() && !g.hidden {
+            p.push(Field::new("repair-entry", "更换启动程序").action());
+            p.push(Field::new("repair-relocate", "重新定位游戏目录").action());
         }
         if i.runner == Runner::Proton {
             p.push(
@@ -221,32 +246,41 @@ impl Core {
             );
         }
         p.push(Field::new("settings", "游戏设置"));
+        if g.steam.is_none() {
+            p.push(Field::new("saves", "存档与备份").glyph("folder"));
+            if self
+                .archives
+                .details(&self.db, g.install.id, &mut p)
+                .is_err()
+            {
+                p.push(Field::new("save-unavailable", "无法读取备份摘要").readonly());
+            }
+        }
         p
     }
+    pub(super) fn steam_install_page(&self, game: &Record) -> Page {
+        Page::new(format!("install.{}", game.id()), "用 Steam 安装游戏？")
+            .style(Style::Confirm)
+            .note(format!("{} · 将打开 Steam 安装向导", game.install.name))
+            .fields([
+                Field::new("back", "取消").cancel(),
+                Field::new("steam.install", "打开安装向导")
+                    .confirm(Emphasis::Primary)
+                    .off(!self.can_install(game)),
+            ])
+    }
+
     pub(super) fn remove_page(&self, g: &Record) -> Page {
-        let steam = g.steam.is_some();
-        Page::new(
-            "remove",
-            if steam {
-                "从游戏库隐藏？"
-            } else {
-                "从游戏库移除？"
-            },
-        )
-        .note(format!("{} · 保留游戏文件、前缀和存档", g.install.name))
-        .style(Style::Confirm)
-        .fields([
-            Field::new("back", "取消").cancel(),
-            Field::new(
-                "remove",
-                if steam {
-                    "隐藏游戏"
-                } else {
-                    "移除记录"
-                },
-            )
-            .confirm(Emphasis::Danger),
-        ])
+        Page::new(format!("hide.{}", g.id()), "从游戏库隐藏？")
+            .note(format!(
+                "{} · 保留游戏、布局和存档，可在“已隐藏的游戏”中恢复",
+                g.install.name
+            ))
+            .style(Style::Confirm)
+            .fields([
+                Field::new("back", "取消").cancel(),
+                Field::new("remove", "隐藏游戏").confirm(Emphasis::Warning),
+            ])
     }
     pub(super) fn game_field(
         &mut self,
@@ -256,10 +290,20 @@ impl Core {
         value: String,
     ) -> Result<()> {
         let mut g = self.game(id)?;
-        if self.workflow.relocating(&g.install.id) {
-            self.inform("请先完成或取消移动");
+        match key {
+            "repair-entry" => return self.start_repair(role, g, repair::Kind::Entry),
+            "repair-relocate" => return self.start_repair(role, g, repair::Kind::Relocate),
+            _ => {}
+        }
+        if self.repairing(g.install.id) && key != "back" {
+            self.inform("请先完成此游戏的修复");
             return Ok(());
         }
+        if self.workflow.reserves_install(&g.install) && key != "back" {
+            self.inform("请先在导入器中处理此游戏的文件操作");
+            return Ok(());
+        }
+        let offer_install = key == "install" && self.can_install(&g);
         let settings = &mut g.options;
         let caps = &self.control.capabilities;
         let nested = &self.control.nested;
@@ -288,9 +332,18 @@ impl Core {
             }
             "settings" => return self.push(role, View::Game(id.into())),
             "steam" => return self.steam(),
+            "install" if offer_install => return self.push(role, View::SteamInstall(id.into())),
+            "steam.install" if self.pages.view(role) == Some(View::SteamInstall(id.into())) => {
+                self.pop(role)?;
+                return self.install_steam(&g);
+            }
+            "install" | "steam.install" => {
+                self.inform("安装状态已变化，请重新检查");
+                return self.render_page(role);
+            }
             "back" => return self.pop(role),
             "remove" => {
-                if self.tasks.present(id) {
+                if self.tasks.present(id) || self.pending_launch.contains_key(id) {
                     self.inform("请先退出游戏");
                     return Ok(());
                 }
@@ -298,24 +351,22 @@ impl Core {
                     self.inform("请先结束资料编辑");
                     return Ok(());
                 }
-                if g.steam.is_some() {
-                    g.hidden = true;
-                    db::save(&self.db, &g)?;
-                } else {
+                let _guard = if g.steam.is_none() {
                     if self.pending_backups.contains(id) || self.archives.busy_for(g.install.id) {
                         self.inform("请等待此游戏的存档操作完成");
                         return Ok(());
                     }
-                    let _guard = match self.archives.removal_guard(g.install.id) {
-                        Ok(guard) => guard,
+                    match self.archives.removal_guard(g.install.id) {
+                        Ok(guard) => Some(guard),
                         Err(_) => {
-                            self.inform("无法确认存档可安全移除，请先在存档页处理未完成的操作");
+                            self.inform("无法确认存档状态，请先在存档页处理未完成的操作");
                             return Ok(());
                         }
-                    };
-                    self.db
-                        .execute("DELETE FROM library WHERE id=? AND steam IS NULL", [id])?;
-                }
+                    }
+                } else {
+                    None
+                };
+                db::set_hidden(&self.db, id, true)?;
                 self.reload()?;
                 return self.pop(role);
             }
@@ -325,7 +376,7 @@ impl Core {
             "scaler" => settings.graphics.scaler = selected(&nested.scalers, &value)?,
             "filter" => settings.graphics.filter = selected(&nested.filters, &value)?,
             "reset" => settings.graphics = Default::default(),
-            "runtime" => settings.runtime = self.control.fingerprint.clone(),
+            "runtime" => return self.start_review(role, &g),
             "locale" => {
                 settings.locale = LOCALES
                     .get(value.parse::<usize>()?)
@@ -360,9 +411,6 @@ impl Core {
                 settings.java = value;
             }
             _ => return Ok(()),
-        }
-        if self.tasks.present(id) && !matches!(key, "fps" | "profile") {
-            self.pages.changed_launch.insert(id.into());
         }
         self.save_game(&g)?;
         if matches!(key, "fps" | "profile") {

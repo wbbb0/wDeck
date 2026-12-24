@@ -1,0 +1,421 @@
+use super::*;
+use rusqlite::Connection;
+use std::os::unix::fs::{symlink, PermissionsExt};
+use tempfile::TempDir;
+use wdeck_archive_ui::{SaveBase, SaveSelection};
+use wdeck_storage::{ImportMode, ImportPlan, WorkOptions};
+use wdeck_workflow::Installation;
+
+fn pe(machine: u16, flags: u16) -> [u8; 88] {
+    let mut image = [0; 88];
+    image[..2].copy_from_slice(b"MZ");
+    image[60..64].copy_from_slice(&64_u32.to_le_bytes());
+    image[64..68].copy_from_slice(b"PE\0\0");
+    image[68..70].copy_from_slice(&machine.to_le_bytes());
+    image[86..88].copy_from_slice(&flags.to_le_bytes());
+    image
+}
+
+struct Fixture {
+    _temp: TempDir,
+    paths: Paths,
+    db: Connection,
+    record: Record,
+    scope: Scope,
+}
+
+impl Fixture {
+    fn new(directory: bool) -> Result<Self> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().to_owned();
+        let data = home.join("data");
+        let paths = Paths {
+            prefixes: data.join("prefixes"),
+            saves: data.join("saves"),
+            art: data.join("art"),
+            runtime: home.join("run"),
+            bin: home.join("bin"),
+            platform: home.join("platform"),
+            data,
+            home: home.clone(),
+        };
+        fs::create_dir_all(&paths.saves)?;
+        fs::set_permissions(&paths.saves, fs::Permissions::from_mode(0o700))?;
+        let root = home.join("game");
+        fs::create_dir_all(root.join("bin"))?;
+        fs::create_dir(root.join("save"))?;
+        fs::write(root.join("save/data"), b"game save")?;
+        let entry = root.join("launcher.exe");
+        fs::write(&entry, pe(0x14c, 2))?;
+        fs::write(root.join("bin/game.exe"), pe(0x8664, 2))?;
+        let db = paths.database()?;
+        wdeck_storage::install_schema(&db)?;
+        let plan = ImportPlan {
+            source: if directory {
+                root.clone()
+            } else {
+                entry.clone()
+            },
+            library_root: None,
+            destination: None,
+            mode: ImportMode::Reference,
+        };
+        let job = wdeck_storage::create(&db, &plan)?;
+        let prepared =
+            wdeck_storage::prepare(&job, &WorkOptions::default(), &Cancellation::default())?;
+        wdeck_storage::record_prepared(&db, job.id, &prepared)?;
+        wdeck_storage::publish(&db, job.id, |tx, published| {
+            db::register_workflow(
+                tx,
+                &Installation {
+                    id: job.id,
+                    name: "架空游戏".into(),
+                    developer: "Fixture".into(),
+                    root: root.clone(),
+                    origin: Some(published.origin.clone()),
+                    entry: entry.clone(),
+                    runner: Runner::Proton,
+                    art: Default::default(),
+                    vndb_work: None,
+                    vndb_release: None,
+                },
+                None,
+            )
+        })?;
+        let mut record = db::get(&db, &job.id.to_string())?.unwrap();
+        record.favorite = true;
+        record.last_played = 1618;
+        record.options.args = "--test-fixture".into();
+        record.options.locale = "ja_JP.UTF-8".into();
+        db::save(&db, &record)?;
+        let prefix = record.roots(&paths).prefix.unwrap();
+        fs::create_dir_all(&prefix)?;
+        fs::write(prefix.join("settings"), b"prefix settings")?;
+        wdeck_archive_ui::policy(&db, job.id)?;
+        let policy = Policy {
+            automatic: false,
+            selected: vec![SaveSelection {
+                base: SaveBase::Game,
+                relative: "save".into(),
+            }],
+            ..Default::default()
+        };
+        db.execute(
+            "INSERT INTO archive_policy VALUES (?1, ?2)",
+            rusqlite::params![record.id(), serde_json::to_string(&policy)?,],
+        )?;
+        let scope = Scope {
+            protected: vec![paths.data.clone()],
+            policy,
+            directory_install: directory_install(&db, &record)?,
+        };
+        assert_eq!(scope.directory_install, directory);
+        Ok(Self {
+            _temp: temp,
+            paths,
+            db,
+            record,
+            scope,
+        })
+    }
+
+    fn change(&self, kind: Kind, path: PathBuf) -> Result<Change> {
+        Change::from_selection(
+            &self.record,
+            kind,
+            PickedPath {
+                path,
+                directory: kind == Kind::Relocate,
+            },
+        )
+    }
+
+    fn verify(&self, change: &Change) -> Result<Verified> {
+        verify(
+            &self.paths,
+            &self.record,
+            change,
+            &self.scope,
+            &Cancellation::default(),
+        )
+    }
+
+    fn commit(&self, change: &Change, shown: Evidence, verified: Verified) -> Result<()> {
+        commit(&self.db, &self.record, change, &self.scope, shown, verified)
+    }
+
+    fn remains(&self) -> Result<()> {
+        assert_eq!(
+            db::get(&self.db, &self.record.id())?.as_ref(),
+            Some(&self.record)
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn covering_a_confirmation_revokes_it_even_if_the_user_returns_before_completion() -> Result<()> {
+    let f = Fixture::new(true)?;
+    let id = Uuid::new_v4();
+    let mut state = State {
+        draft: Some(Draft {
+            id,
+            home: Some(1),
+            kind: Kind::Entry,
+            record: f.record.clone(),
+            picker: None,
+            stage: Stage::Applying,
+        }),
+        worker: Some((id, Cancellation::default())),
+        ..Default::default()
+    };
+    state.covered(Uuid::new_v4());
+    assert!(!state.worker.as_ref().unwrap().1.is_cancelled());
+    state.covered(id);
+    assert!(matches!(
+        state.draft.as_ref().unwrap().stage,
+        Stage::Error(_)
+    ));
+    assert!(!state.accept_completion(id));
+    assert!(state.worker.is_none());
+    f.remains()
+}
+
+#[test]
+fn replacement_entry_requires_directory_scope_and_preserves_record_options() -> Result<()> {
+    let fixture = Fixture::new(true)?;
+    let change = fixture.change(
+        Kind::Entry,
+        fixture.record.install.root.join("bin/game.exe"),
+    )?;
+    let shown = fixture.verify(&change)?.evidence;
+    fixture.commit(&change, shown, fixture.verify(&change)?)?;
+    let mut expected = fixture.record.clone();
+    expected.install.entry = change.entry;
+    let reopened = fixture.paths.database()?;
+    assert_eq!(
+        db::get(&reopened, &expected.id())?.as_ref(),
+        Some(&expected)
+    );
+    assert_eq!(
+        wdeck_archive_ui::policy(&reopened, expected.install.id)?,
+        fixture.scope.policy
+    );
+    let prefix = expected.roots(&fixture.paths).prefix.unwrap();
+    assert_eq!(fs::read(prefix.join("settings"))?, b"prefix settings");
+    assert_eq!(
+        fs::read(expected.install.root.join("save/data"))?,
+        b"game save"
+    );
+    Ok(())
+}
+
+#[test]
+fn single_file_registration_can_rebind_same_directory_and_entry_only() -> Result<()> {
+    let fixture = Fixture::new(false)?;
+    let original = &fixture.record.install;
+    assert!(fixture
+        .verify(&fixture.change(Kind::Entry, original.root.join("bin/game.exe"))?)
+        .is_err());
+    fixture.remains()?;
+    let relocated = fixture.paths.home.join("renamed");
+    fs::rename(&original.root, &relocated)?;
+    let change = fixture.change(Kind::Relocate, relocated.clone())?;
+    let shown = fixture.verify(&change)?.evidence;
+    fixture.commit(&change, shown, fixture.verify(&change)?)?;
+    let current = db::get(&fixture.db, &fixture.record.id())?.unwrap();
+    assert_eq!(current.install.root, relocated);
+    assert_eq!(current.install.entry, relocated.join("launcher.exe"));
+    assert_eq!(current.install.origin, original.origin);
+    let tx = fixture.db.unchecked_transaction()?;
+    let mut metadata = current.install.clone();
+    metadata.name = "改名后仍可编辑".into();
+    db::register_workflow(&tx, &metadata, None)?;
+    tx.commit()?;
+    assert_eq!(
+        db::get(&fixture.db, &fixture.record.id())?.unwrap().install,
+        metadata
+    );
+    Ok(())
+}
+
+#[test]
+fn relocated_native_install_launches_with_its_recorded_working_directory() -> Result<()> {
+    let mut fixture = Fixture::new(true)?;
+    let original = &mut fixture.record.install;
+    original.runner = Runner::Native;
+    original.entry = original.root.join("bin/start.sh");
+    fs::write(
+        &original.entry,
+        b"#!/bin/sh\nprintf launched > launch-marker\n",
+    )?;
+    fs::set_permissions(&original.entry, fs::Permissions::from_mode(0o700))?;
+    let old_root = original.root.clone();
+    fixture.record.options.working_dir = "save".into();
+    db::save(&fixture.db, &fixture.record)?;
+    let relocated = fixture.paths.home.join("new-location");
+    fs::rename(old_root, &relocated)?;
+    let change = fixture.change(Kind::Relocate, relocated.clone())?;
+    let shown = fixture.verify(&change)?.evidence;
+    fixture.commit(&change, shown, fixture.verify(&change)?)?;
+    let current = db::get(&fixture.db, &fixture.record.id())?.unwrap();
+    let install = &current.install;
+    let spec = wdeck_launcher::LaunchSpec {
+        install_id: install.id,
+        install_root: install.root.clone(),
+        working_dir: Some(current.options.working_dir.into()),
+        entry: install.entry.strip_prefix(&install.root)?.into(),
+        args: Vec::new(),
+        locale: None,
+        prefix_root: fixture.paths.prefixes.clone(),
+        runner: wdeck_launcher::Runner::Native,
+        expected_runtime: None,
+        cgroup: None,
+    };
+    let mut launched =
+        wdeck_launcher::launch_checked(&spec, &Default::default(), 1920, 1080, || {
+            install
+                .verify_origin()
+                .then_some(())
+                .ok_or(wdeck_launcher::LauncherError::InvalidInstall)
+        })?;
+    assert!(launched.wait()?.success());
+    assert_eq!(fs::read(relocated.join("save/launch-marker"))?, b"launched");
+    Ok(())
+}
+
+#[test]
+fn same_name_copy_and_occupied_old_location_do_not_rebind() -> Result<()> {
+    let fixture = Fixture::new(true)?;
+    let original = &fixture.record.install;
+    let parked = fixture.paths.home.join("parked");
+    fs::rename(&original.root, &parked)?;
+    let copy = fixture.paths.home.join("outside/game");
+    fs::create_dir_all(&copy)?;
+    fs::write(
+        copy.join("launcher.exe"),
+        fs::read(parked.join("launcher.exe"))?,
+    )?;
+    assert!(fixture
+        .verify(&fixture.change(Kind::Relocate, copy)?)
+        .is_err());
+    fs::create_dir(&original.root)?;
+    assert!(fixture
+        .verify(&fixture.change(Kind::Relocate, parked)?)
+        .is_err());
+    fixture.remains()
+}
+
+#[test]
+fn conflicts_busy_store_and_pending_restore_reject_repair() -> Result<()> {
+    let mut fixture = Fixture::new(true)?;
+    let change = fixture.change(
+        Kind::Entry,
+        fixture.record.install.root.join("bin/game.exe"),
+    )?;
+    fixture
+        .scope
+        .protected
+        .push(fixture.record.install.root.join("other-library"));
+    assert!(fixture.verify(&change).is_err());
+    fixture.scope.protected.pop();
+    let store = SaveStore::open(&fixture.paths.saves)?;
+    let lock = store.lock(fixture.record.install.id)?;
+    assert!(fixture.verify(&change).is_err());
+    drop(lock);
+    let journal = fixture
+        .paths
+        .saves
+        .join(fixture.record.id())
+        .join("restore-active");
+    fs::create_dir(&journal)?;
+    assert!(fixture.verify(&change).is_err());
+    assert!(journal.exists());
+    fixture.remains()
+}
+
+#[test]
+fn changed_file_or_record_invalidates_confirmation() -> Result<()> {
+    let fixture = Fixture::new(true)?;
+    let change = fixture.change(
+        Kind::Entry,
+        fixture.record.install.root.join("bin/game.exe"),
+    )?;
+    let shown = fixture.verify(&change)?.evidence;
+    let mut changed = pe(0x8664, 2).to_vec();
+    changed.extend_from_slice(b"another build during confirmation");
+    fs::write(&change.entry, changed)?;
+    assert!(fixture
+        .commit(&change, shown, fixture.verify(&change)?)
+        .is_err());
+    fixture.remains()?;
+    let mut edited = fixture.record.clone();
+    edited.options.args = "--different".into();
+    db::save(&fixture.db, &edited)?;
+    let verified = fixture.verify(&change)?;
+    assert!(fixture
+        .commit(&change, verified.evidence, verified)
+        .is_err());
+    assert_eq!(db::get(&fixture.db, &edited.id())?.as_ref(), Some(&edited));
+    Ok(())
+}
+
+#[test]
+fn entry_or_ancestor_renamed_after_worker_proof_rolls_back_the_record() -> Result<()> {
+    let fixture = Fixture::new(true)?;
+    let change = fixture.change(
+        Kind::Entry,
+        fixture.record.install.root.join("bin/game.exe"),
+    )?;
+    let verified = fixture.verify(&change)?;
+    fs::rename(&change.entry, change.entry.with_file_name("moved.exe"))?;
+    assert!(fixture
+        .commit(&change, verified.evidence, verified)
+        .is_err());
+    fixture.remains()?;
+    fs::rename(change.entry.with_file_name("moved.exe"), &change.entry)?;
+    let verified = fixture.verify(&change)?;
+    fs::rename(
+        change.entry.parent().unwrap(),
+        fixture.record.install.root.join("moved-bin"),
+    )?;
+    assert!(fixture
+        .commit(&change, verified.evidence, verified)
+        .is_err());
+    fixture.remains()
+}
+
+#[test]
+fn incompatible_or_linked_entries_and_invalid_working_path_fail_safely() -> Result<()> {
+    let mut fixture = Fixture::new(true)?;
+    let invalid = fixture.record.install.root.join("other.jar");
+    fs::write(&invalid, b"PK\x03\x04")?;
+    assert!(fixture
+        .verify(&fixture.change(Kind::Entry, invalid)?)
+        .is_err());
+    let linked = fixture.record.install.root.join("link.exe");
+    let unlaunchable = fixture.record.install.root.join("unlaunchable.exe");
+    for image in [
+        b"MZ truncated".as_slice(),
+        &pe(0x8664, 0x2002),
+        &pe(0xaa64, 2),
+        &pe(0x8664, 0),
+    ] {
+        fs::write(&unlaunchable, image)?;
+        assert!(fixture
+            .verify(&fixture.change(Kind::Entry, unlaunchable.clone())?)
+            .is_err());
+        fixture.remains()?;
+    }
+    symlink("bin/game.exe", &linked)?;
+    assert!(fixture
+        .verify(&fixture.change(Kind::Entry, linked)?)
+        .is_err());
+    let change = fixture.change(
+        Kind::Entry,
+        fixture.record.install.root.join("bin/game.exe"),
+    )?;
+    fixture.record.options.working_dir = "missing".into();
+    assert!(fixture.verify(&change).is_err());
+    Ok(())
+}

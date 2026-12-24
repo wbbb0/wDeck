@@ -90,7 +90,11 @@ pub fn discover_steam(steam_root: &Path) -> Result<SteamCatalog> {
     let mut complete = manifests.complete && missing == 0;
     for manifest in &manifests.entries {
         let Some(installation) = manifest.installation() else {
-            if manifest.flags & FULLY_INSTALLED != 0 {
+            if manifest.flags & FULLY_INSTALLED != 0
+                || manifest.update_activity()
+                || manifest.app_running()
+                || manifest.update_required()
+            {
                 complete = false;
             }
             continue;
@@ -240,7 +244,6 @@ fn library_roots(root: &Path) -> (Vec<SteamLibrary>, bool) {
     };
     let bytes = match bytes {
         Ok(value) => value,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return (vec![primary], true),
         Err(_) => return (vec![primary], false),
     };
     let Some(data) = kv::parse(&bytes) else {
@@ -252,7 +255,11 @@ fn library_roots(root: &Path) -> (Vec<SteamLibrary>, bool) {
     let paths = libraries
         .iter()
         .filter(|(key, _)| key.bytes().all(|byte| byte.is_ascii_digit()));
-    let mut complete = true;
+    // An empty or partially rewritten index cannot prove that another
+    // library was removed. Keep the primary readable without retiring games.
+    let mut complete = libraries
+        .keys()
+        .any(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()));
     let mut seen = BTreeSet::from([root.to_owned()]);
     let mut result = vec![primary];
     for (index, (_, entry)) in paths.enumerate() {
@@ -265,6 +272,11 @@ fn library_roots(root: &Path) -> (Vec<SteamLibrary>, bool) {
             complete = false;
             continue;
         };
+        // Invalid paths must never enter the session's protected root set.
+        if path.components().any(|c| c == Component::ParentDir) {
+            complete = false;
+            continue;
+        }
         let path = path.canonicalize().unwrap_or(path);
         if !seen.insert(path.clone()) {
             continue;

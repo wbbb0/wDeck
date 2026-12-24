@@ -430,8 +430,21 @@ pub struct VndbClient {
     cache: Mutex<RequestCache>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct WorkPage {
+    pub works: Vec<WorkCandidate>,
+    pub more: bool,
+}
+
 impl VndbClient {
     pub fn lookup(&self, query: &ApprovedQuery) -> Result<Vec<WorkCandidate>> {
+        Ok(self.lookup_page(query, 1)?.works)
+    }
+
+    pub fn lookup_page(&self, query: &ApprovedQuery, number: u16) -> Result<WorkPage> {
+        if !(1..=20).contains(&number) {
+            return Err(MetadataError::InvalidPage);
+        }
         let release = if let QueryKind::Release(id) = query.kind() {
             let page: ProviderPage<RawRelease> = self.query(
                 Endpoint::Release,
@@ -446,30 +459,34 @@ impl VndbClient {
                 .and_then(RawRelease::cleaned)
                 .filter(|release| &release.id == id)
             else {
-                return Ok(Vec::new());
+                return Ok(WorkPage::default());
             };
             Some(release)
         } else {
             None
         };
         let (filters, sort, limit) = match query.kind() {
-            QueryKind::Title(title) => (json!(["search", "=", title]), "searchrank", 3),
+            QueryKind::Title(title) => (json!(["search", "=", title]), "searchrank", 6),
             QueryKind::Work(id) => (json!(["id", "=", id]), "id", 1),
-            QueryKind::Release(id) => (json!(["release", "=", ["id", "=", id]]), "id", 3),
+            QueryKind::Release(id) => (json!(["release", "=", ["id", "=", id]]), "id", 6),
         };
         let page: ProviderPage<RawWork> = self.query(
             Endpoint::Work,
             json!({
-                "filters": filters, "fields": WORK_FIELDS, "sort": sort, "results": limit,
+                "filters": filters, "fields": WORK_FIELDS, "sort": sort,
+                "page": number, "results": limit,
             }),
         )?;
-        Ok(page
-            .results
-            .into_iter()
-            .take(limit)
-            .filter(|work| !matches!(query.kind(), QueryKind::Work(id) if id != &work.id))
-            .filter_map(|work| work.into_candidate(query, release.as_ref()))
-            .collect())
+        Ok(WorkPage {
+            works: page
+                .results
+                .into_iter()
+                .take(limit)
+                .filter(|work| !matches!(query.kind(), QueryKind::Work(id) if id != &work.id))
+                .filter_map(|work| work.into_candidate(query, release.as_ref()))
+                .collect(),
+            more: page.more && number < 20 && !matches!(query.kind(), QueryKind::Work(_)),
+        })
     }
 
     pub fn releases(&self, work_id: &str, page: u16) -> Result<ReleasePage> {

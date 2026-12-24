@@ -96,6 +96,63 @@ def exercise(app, out, tmp):
         print("Recent game buttons and static backdrop smoke passed")
 
 
+def grid_reuse(app, out, tmp):
+    # The smoke display is 1280x720. Each of the seven columns has a
+    # distinct center. Moving up to reveal a row aligns it at the top.
+    games = []
+    colors = {}
+    for i in range(196):
+        cover = tmp / f"grid-{i}.png"
+        rgb = (32 + 29 * (i % 7), 36 + 29 * (i // 7 % 7), 48 + 44 * (i // 49))
+        Image.new("RGB", (56, 82), rgb).save(cover)
+        ident = f"slot-{i:03}"
+        colors[ident] = rgb
+        games.append(dict(id=ident, name=f"{i:03}", developer="Fixture", runner="native",
+                          favorite=i % 2 == 1, available=True, last_played=0, art=dict(cover=str(cover))))
+
+    with ui["client"](app, "home", tmp) as (link, _):
+        def publish():
+            send(link, {"Library": {"games": games, "apps": []}})
+            time.sleep(.45)
+
+        def move(direction, steps):
+            for _ in range(steps):
+                send(link, {"Navigate": direction})
+                time.sleep(.06)
+            time.sleep(.38)
+
+        def row(name, entries, col):
+            frame = ui["screenshot"](out, name)
+            points = [ui["header_coordinates"](frame, (92 + x * 904 / 7, 206)) for x in range(7)]
+            for game, point in zip(entries, points, strict=True):
+                expected = colors[game["id"]]
+                actual = frame.getpixel(point)
+                assert max(abs(u - v) for u, v in zip(actual, expected)) <= 4, (
+                    name, point, game["id"], expected, actual)
+            # A click selects only. Check which game Return would launch.
+            xd("mousemove", *points[col], "click", 1)
+            key("Return")
+            assert read(link)["command"] == {"Game": {"id": entries[col]["id"], "action": "Play"}}
+
+        publish()
+        move("down", 16)
+        move("up", 4)
+        row("grid-return", games[84:91], 3)
+        send(link, {"Tabs": {"tab": 2}})
+        time.sleep(.4)
+        move("down", 11)
+        move("up", 3)
+        favorites = games[1::2]
+        row("grid-favorites", favorites[56:63], 2)
+        # Keep the selected ID but change ordering while the tab is visible.
+        for i, game in enumerate(games):
+            game["name"] = f"{len(games) - i:03}"
+        publish()
+        move("up", 3)
+        row("grid-reordered", favorites[::-1][14:21], 5)
+        print("Grid reuse, reverse, favorites and pointer identity checks passed")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("home", type=Path)
@@ -104,3 +161,4 @@ if __name__ == "__main__":
     args.out.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(prefix="wdeck-hero-") as directory:
         exercise(args.home.resolve(), args.out, Path(directory))
+        grid_reuse(args.home.resolve(), args.out, Path(directory))

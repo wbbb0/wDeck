@@ -88,7 +88,19 @@ fn start_edit(wizard: &mut Workflow, fixture: &Fixture, existing: Installation) 
     Ok(key.clone())
 }
 
-fn register(db: &Transaction<'_>, installation: &Installation) -> Result<()> {
+fn register(
+    db: &Transaction<'_>,
+    installation: &Installation,
+    previous: Option<&Installation>,
+) -> Result<()> {
+    if let Some(previous) = previous {
+        let data: String = db.query_row(
+            "SELECT data FROM installations WHERE id=?",
+            [previous.id.to_string()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(serde_json::from_str::<Installation>(&data)?, *previous);
+    }
     db.execute(
         "INSERT INTO installations VALUES (?1, ?2)
         ON CONFLICT(id) DO UPDATE SET data=excluded.data",
@@ -113,7 +125,7 @@ fn field(
 
 fn event<F>(wizard: &mut Workflow, fixture: &Fixture, register: F) -> Result<Vec<Outcome>>
 where
-    F: FnOnce(&Transaction<'_>, &Installation) -> Result<()>,
+    F: FnOnce(&Transaction<'_>, &Installation, Option<&Installation>) -> Result<()>,
 {
     let event = wizard.events().recv_timeout(Duration::from_secs(5))?;
     wizard.handle(&fixture.db, event, register)
@@ -186,7 +198,7 @@ fn shared_path_names_do_not_override_mode_and_explicit_copy_survives_reselection
         Pick::Source,
         file(nas.join("archive.part2.RAR")),
     )?;
-    assert_eq!(draft_mode(&wizard), 2);
+    assert_eq!(draft_mode(&wizard), 1);
     field(&mut wizard, &fixture, DRAFT_TASK, "mode", "1")?;
     field(&mut wizard, &fixture, DRAFT_TASK, "pick-source", "")?;
     wizard.select(
@@ -197,6 +209,29 @@ fn shared_path_names_do_not_override_mode_and_explicit_copy_survives_reselection
     )?;
     assert_eq!(draft_mode(&wizard), 1);
     assert!(wdeck_storage::list(&fixture.db)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn explicit_reference_and_extraction_survive_source_reselection() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let archive = file(fixture.source.with_file_name("game.part02.rar"));
+    let directory = folder(fixture.source.clone());
+    for (initial, mode, replacement) in [
+        (directory.clone(), "0", archive.clone()),
+        (archive, "2", directory),
+    ] {
+        let mut wizard = fixture.open()?;
+        wizard.add_from(&fixture.db, initial)?;
+        field(&mut wizard, &fixture, DRAFT_TASK, "mode", mode)?;
+        drop(wizard);
+
+        let mut wizard = fixture.open()?;
+        field(&mut wizard, &fixture, DRAFT_TASK, "pick-source", "")?;
+        wizard.select(&fixture.db, DRAFT_TASK, Pick::Source, replacement)?;
+        assert_eq!(draft_mode(&wizard), mode.parse::<usize>()?);
+        wizard.cancel(&fixture.db, DRAFT_TASK)?;
+    }
     Ok(())
 }
 
@@ -225,6 +260,472 @@ fn directory_hint_prevents_archive_detection_and_files_cannot_move() -> Result<(
 }
 
 #[test]
+fn a_selected_exe_cannot_turn_into_a_directory_during_preparation_or_retry() -> Result<()> {
+    use wdeck_storage::{Issue, JobState, SourceKind};
+
+    let fixture = Fixture::new()?;
+    let path = fixture.source.join("起動.exe");
+    let mut wizard = fixture.open()?;
+    wizard.add_from(&fixture.db, file(path.clone()))?;
+    field(&mut wizard, &fixture, DRAFT_TASK, "mode", "1")?;
+    let out = field(&mut wizard, &fixture, DRAFT_TASK, "start", "")?;
+    let [Outcome::Show(key)] = out.as_slice() else {
+        panic!("expected import task");
+    };
+    let created = wizard.events().recv_timeout(Duration::from_secs(5))?;
+    let original = path.with_extension("backup");
+    fs::rename(&path, &original)?;
+    fs::create_dir(&path)?;
+    fs::write(path.join("extra.exe"), b"outside the chosen file scope")?;
+    wizard.handle(&fixture.db, created, register)?;
+
+    for attempt in 0..2 {
+        if attempt != 0 {
+            drop(wizard);
+            // Older storage rows had no source kind, while the workflow
+            // already preserved the caller's file-versus-directory choice.
+            fixture.db.execute(
+                "UPDATE storage_jobs SET plan = json_remove(plan, '$.source_kind')",
+                [],
+            )?;
+            wizard = fixture.open()?;
+            assert_eq!(
+                wdeck_storage::list(&fixture.db)?.pop().unwrap().source_kind,
+                Some(SourceKind::File)
+            );
+            field(&mut wizard, &fixture, key, "retry", "")?;
+        }
+        while wizard.busy() {
+            event(&mut wizard, &fixture, register)?;
+        }
+        let job = wdeck_storage::list(&fixture.db)?.pop().unwrap();
+        assert_eq!(job.source_kind, Some(SourceKind::File));
+        assert_eq!(job.generation, attempt + 1);
+        assert_eq!(job.state, JobState::Waiting);
+        assert_eq!(job.issue, Some(Issue::SourceChanged));
+        assert!(job.prepared.is_none());
+        let page = wizard.page(key).unwrap();
+        assert!(page.accepts(page.revision, "retry", ""));
+        assert!(page.field("confirm").is_none());
+        assert_eq!(fs::read_dir(&fixture.library)?.count(), 0);
+        assert_eq!(fixture.count()?, 0);
+    }
+    assert_eq!(fs::read(original)?, b"synthetic fixture");
+    assert!(path.join("extra.exe").exists());
+    Ok(())
+}
+
+#[test]
+fn an_old_draft_cannot_probe_or_start_until_the_source_scope_is_selected_again() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let source = fixture.source.join("起動.exe");
+    let mut wizard = fixture.open()?;
+    wizard.add_from(&fixture.db, file(source.clone()))?;
+    field(&mut wizard, &fixture, DRAFT_TASK, "mode", "1")?;
+    drop(wizard);
+    fixture.db.execute(
+        "UPDATE workflow_tasks SET data = json_remove(data, '$.source_directory')",
+        [],
+    )?;
+    fs::remove_file(&source)?;
+    fs::create_dir(&source)?;
+    fs::write(
+        source.join("another.exe"),
+        b"outside the old file selection",
+    )?;
+    let mut wizard = fixture.open()?;
+    let page = wizard.page(DRAFT_TASK).unwrap();
+    for action in ["plan-check", "start"] {
+        assert!(!page.accepts(page.revision, action, ""));
+        assert!(page
+            .field(action)
+            .unwrap()
+            .unavailable
+            .contains("重新选择来源"));
+        assert!(field(&mut wizard, &fixture, DRAFT_TASK, action, "")?.is_empty());
+    }
+    assert!(wizard.events().is_empty() && !wizard.busy());
+    assert!(wdeck_storage::list(&fixture.db)?.is_empty());
+    assert_eq!(fs::read_dir(&fixture.library)?.count(), 0);
+    wizard.add_from(&fixture.db, folder(source))?;
+    let selected = wizard.page(DRAFT_TASK).unwrap();
+    assert!(selected.accepts(selected.revision, "plan-check", ""));
+    assert!(selected.accepts(selected.revision, "start", ""));
+    Ok(())
+}
+
+#[test]
+fn rejected_prepare_result_stays_actionable_until_sqlite_recovers() -> Result<()> {
+    use wdeck_storage::JobState;
+
+    for missing_source in [false, true] {
+        let fixture = Fixture::new()?;
+        let mut wizard = fixture.open()?;
+        let key = start_copy(&mut wizard, &fixture)?;
+        let created = wizard.events().recv_timeout(Duration::from_secs(5))?;
+        let parked = fixture.source.with_extension("parked");
+        if missing_source {
+            fs::rename(&fixture.source, &parked)?;
+        }
+        wizard.handle(&fixture.db, created, register)?;
+        fixture.db.execute_batch(
+            "CREATE TRIGGER reject_prepare BEFORE UPDATE ON storage_jobs BEGIN
+                 SELECT RAISE(ABORT, 'synthetic prepare recording failure');
+             END;",
+        )?;
+
+        let mut outcomes = Vec::new();
+        while wizard.busy() {
+            outcomes.extend(event(&mut wizard, &fixture, register)?);
+        }
+        assert!(outcomes.iter().any(|outcome| matches!(
+            outcome,
+            Outcome::Notify(toast) if toast.id == key && toast.body.contains("准备结果暂未保存")
+        )));
+        let pending = wdeck_storage::list(&fixture.db)?.pop().unwrap();
+        assert_eq!(pending.state, JobState::Pending);
+        assert!(pending.prepared.is_none());
+        let blocked = wizard.page(&key).unwrap();
+        assert!(!blocked.error.is_empty());
+        assert!(blocked.accepts(blocked.revision, "retry", ""));
+        assert!(blocked.accepts(blocked.revision, "reopen-plan", ""));
+        field(&mut wizard, &fixture, &key, "retry", "")?;
+        assert!(!wizard.busy());
+        assert_eq!(
+            wdeck_storage::load(&fixture.db, pending.id)?
+                .unwrap()
+                .generation,
+            pending.generation
+        );
+        let blocked = wizard.page(&key).unwrap();
+        assert!(blocked.accepts(blocked.revision, "retry", ""));
+
+        fixture.db.execute_batch("DROP TRIGGER reject_prepare")?;
+        if missing_source {
+            fs::rename(parked, &fixture.source)?;
+        }
+        field(&mut wizard, &fixture, &key, "retry", "")?;
+        while wizard.busy() {
+            event(&mut wizard, &fixture, register)?;
+        }
+        let ready = wdeck_storage::load(&fixture.db, pending.id)?.unwrap();
+        assert_eq!(ready.state, JobState::Ready);
+        assert_eq!(ready.generation, pending.generation + 1);
+        let ready = wizard.page(&key).unwrap();
+        assert!(ready.field("metadata-next").is_some());
+        assert!(ready.error.is_empty());
+        assert_eq!(fixture.count()?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_cleanup_write_keeps_the_cancelled_task_actionable() -> Result<()> {
+    use wdeck_storage::JobState;
+
+    for (action, remaining) in [
+        ("UPDATE ON storage_jobs", JobState::CancelPending),
+        ("DELETE ON workflow_tasks", JobState::Cancelled),
+    ] {
+        let fixture = Fixture::new()?;
+        let mut wizard = fixture.open()?;
+        let key = start_copy(&mut wizard, &fixture)?;
+        reach_confirm(&mut wizard, &fixture, &key)?;
+        wizard.cancel(&fixture.db, &key)?;
+        fixture.db.execute_batch(&format!(
+            "CREATE TRIGGER reject_cleanup BEFORE {action} BEGIN
+                 SELECT RAISE(ABORT, 'synthetic cleanup recording failure');
+             END;"
+        ))?;
+        while wizard.busy() {
+            event(&mut wizard, &fixture, register)?;
+        }
+        let stored = wdeck_storage::list(&fixture.db)?.pop().unwrap();
+        assert_eq!(stored.state, remaining);
+        let waiting = wizard.page(&key).unwrap();
+        assert!(!waiting.error.is_empty());
+        assert!(waiting.accepts(waiting.revision, "retry-cleanup", ""));
+
+        fixture.db.execute_batch("DROP TRIGGER reject_cleanup")?;
+        field(&mut wizard, &fixture, &key, "retry-cleanup", "")?;
+        if remaining == JobState::Cancelled {
+            assert!(!wizard.busy());
+        }
+        while wizard.busy() {
+            event(&mut wizard, &fixture, register)?;
+        }
+        assert!(wizard.page(&key).is_none());
+        assert_eq!(
+            wdeck_storage::load(&fixture.db, stored.id)?.unwrap().state,
+            JobState::Cancelled
+        );
+        assert_eq!(
+            fs::read(fixture.source.join("起動.exe"))?,
+            b"synthetic fixture"
+        );
+        assert_eq!(fixture.count()?, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_cancel_and_confirm_writes_leave_the_prepared_task_intact() -> Result<()> {
+    use wdeck_storage::JobState;
+
+    let fixture = Fixture::new()?;
+    let mut wizard = fixture.open()?;
+    let key = start_copy(&mut wizard, &fixture)?;
+    reach_confirm(&mut wizard, &fixture, &key)?;
+    let ready = wdeck_storage::list(&fixture.db)?.pop().unwrap();
+    let original = wizard.page(&key).unwrap();
+    fixture.db.execute_batch(
+        "CREATE TRIGGER reject_transition BEFORE UPDATE ON workflow_tasks BEGIN
+             SELECT RAISE(ABORT, 'synthetic task transition failure');
+         END;",
+    )?;
+    assert!(wizard.cancel(&fixture.db, &key).is_err());
+    assert!(field(&mut wizard, &fixture, &key, "confirm", "").is_err());
+    assert!(!wizard.busy());
+    assert_eq!(wizard.page(&key).unwrap(), original);
+    assert_eq!(
+        wdeck_storage::load(&fixture.db, ready.id)?,
+        Some(ready.clone())
+    );
+    assert_eq!(fixture.count()?, 0);
+
+    fixture.db.execute_batch("DROP TRIGGER reject_transition")?;
+    wizard.cancel(&fixture.db, &key)?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    assert!(wizard.page(&key).is_none());
+    assert_eq!(
+        wdeck_storage::load(&fixture.db, ready.id)?.unwrap().state,
+        JobState::Cancelled
+    );
+    assert!(fixture.source.join("起動.exe").is_file());
+    Ok(())
+}
+
+#[test]
+fn unavailable_storage_state_during_publication_can_be_rechecked_without_a_publish() -> Result<()> {
+    use wdeck_storage::JobState;
+
+    let fixture = Fixture::new()?;
+    let mut wizard = fixture.open()?;
+    let key = start_copy(&mut wizard, &fixture)?;
+    reach_confirm(&mut wizard, &fixture, &key)?;
+    let ready = wdeck_storage::list(&fixture.db)?.pop().unwrap();
+    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    fixture
+        .db
+        .execute_batch("ALTER TABLE storage_jobs RENAME TO unavailable_storage_jobs")?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, |_, _, _| {
+            panic!("publication was not authorized")
+        })?;
+    }
+    let blocked = wizard.page(&key).unwrap();
+    assert!(!blocked.error.is_empty());
+    assert!(blocked.accepts(blocked.revision, "reconcile", ""));
+    assert_eq!(fixture.count()?, 0);
+
+    fixture
+        .db
+        .execute_batch("ALTER TABLE unavailable_storage_jobs RENAME TO storage_jobs")?;
+    assert_eq!(
+        wdeck_storage::load(&fixture.db, ready.id)?.unwrap().state,
+        JobState::Ready
+    );
+    assert!(wdeck_storage::pending_operations(&fixture.db)?.is_empty());
+    field(&mut wizard, &fixture, &key, "reconcile", "")?;
+    assert!(!wizard.busy());
+    assert_eq!(fixture.count()?, 0);
+    let confirm = wizard.page(&key).unwrap();
+    assert!(confirm.accepts(confirm.revision, "confirm", ""));
+    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    assert_eq!(fixture.count()?, 1);
+    Ok(())
+}
+
+#[test]
+fn plan_shows_real_space_and_refuses_a_sparse_file_larger_than_available_space() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let huge = fixture.source.join("large.exe");
+    let free = wdeck_storage::fs::Dir::open(&fixture.library)?.available()?;
+    fs::File::create(&huge)?.set_len(free + 1_048_576)?;
+    let mut wizard = fixture.open()?;
+    wizard.add_from(&fixture.db, file(huge.clone()))?;
+    field(&mut wizard, &fixture, DRAFT_TASK, "mode", "1")?;
+    field(&mut wizard, &fixture, DRAFT_TASK, "plan-check", "")?;
+    assert!(!wizard.page(DRAFT_TASK).unwrap().progress.is_empty());
+    event(&mut wizard, &fixture, register)?;
+    let page = wizard.page(DRAFT_TASK).unwrap();
+    assert_ne!(page.field("plan-space").unwrap().value, "待确定");
+    assert_ne!(page.field("plan-write").unwrap().value, "待确定");
+    assert!(!page.accepts(page.revision, "start", ""));
+    assert!(page
+        .field("plan-mode-1")
+        .unwrap()
+        .detail
+        .contains("可用空间"));
+    assert_eq!(draft_mode(&wizard), 1);
+    assert!(wdeck_storage::list(&fixture.db)?.is_empty());
+    assert!(!fixture.library.join(".wdeck-staging").exists());
+    field(&mut wizard, &fixture, DRAFT_TASK, "mode", "0")?;
+    let page = wizard.page(DRAFT_TASK).unwrap();
+    assert!(page.accepts(page.revision, "start", ""));
+    assert_eq!(page.field("plan-write").unwrap().value, "0 B");
+    Ok(())
+}
+
+#[test]
+fn queued_cancel_creates_no_job_and_preparing_cancel_reports_safe_cleanup() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut wizard = fixture.open()?;
+    let archive = fixture._temp.path().join("waiting.rar");
+    fs::write(&archive, b"fixture for an injected password requirement")?;
+    wizard.add_from(&fixture.db, file(archive))?;
+    let waiting = field(&mut wizard, &fixture, DRAFT_TASK, "start", "")?;
+    let [Outcome::Show(waiting)] = waiting.as_slice() else {
+        panic!("missing archive task");
+    };
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    let stored = wdeck_storage::list(&fixture.db)?.pop().unwrap();
+    wdeck_storage::record_failure(
+        &fixture.db,
+        stored.id,
+        stored.generation,
+        wdeck_storage::Issue::NeedPassword,
+    )?;
+    drop(wizard);
+
+    let mut wizard = fixture.open()?;
+    let first = start_copy(&mut wizard, &fixture)?;
+    let first_created = wizard.events().recv_timeout(Duration::from_secs(5))?;
+    let next = fixture._temp.path().join("another game");
+    fs::create_dir(&next)?;
+    fs::write(next.join("entry.exe"), b"separate source")?;
+    wizard.add_from(&fixture.db, folder(next.clone()))?;
+    field(&mut wizard, &fixture, DRAFT_TASK, "mode", "1")?;
+    let out = field(&mut wizard, &fixture, DRAFT_TASK, "start", "")?;
+    let [Outcome::Show(queued)] = out.as_slice() else {
+        panic!("missing queued task");
+    };
+    assert!(wizard
+        .cards()
+        .iter()
+        .any(|card| &card.id == queued && card.subtitle == "等待存储任务"));
+    assert!(wizard
+        .cards()
+        .iter()
+        .any(|card| &card.id == waiting && card.subtitle == "等待密码"));
+    wizard.cancel(&fixture.db, queued)?;
+    assert!(wizard.page(queued).is_none());
+    wizard.handle(&fixture.db, first_created, register)?;
+    wizard.cancel(&fixture.db, &first)?;
+    assert!(wizard
+        .cards()
+        .iter()
+        .any(|card| card.id == first && card.subtitle.contains("取消")));
+    let mut outcomes = Vec::new();
+    while wizard.busy() {
+        outcomes.extend(event(&mut wizard, &fixture, register)?);
+    }
+    assert!(outcomes.iter().any(|outcome| matches!(outcome, Outcome::Notify(toast) if toast.id == first && toast.body.contains("暂存清理完成"))));
+    assert!(wizard.page(&first).is_none());
+    assert!(next.join("entry.exe").is_file());
+    assert!(fixture.source.join("起動.exe").is_file());
+    let jobs = wdeck_storage::list(&fixture.db)?;
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs
+        .iter()
+        .any(|job| job.id == stored.id && job.issue == Some(wdeck_storage::Issue::NeedPassword)));
+    Ok(())
+}
+
+#[test]
+fn reopen_failed_file_handling_preserves_metadata_and_respects_an_existing_draft() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.source.join("other.exe"), b"another old executable")?;
+    let mut wizard = fixture.open()?;
+    let key = start_copy(&mut wizard, &fixture)?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    field(&mut wizard, &fixture, &key, "entry-path", "起動.exe")?;
+    field(&mut wizard, &fixture, &key, "runner", "2")?;
+    field(&mut wizard, &fixture, &key, "entry-next", "")?;
+    reach_confirm(&mut wizard, &fixture, &key)?;
+    field(&mut wizard, &fixture, &key, "back", "")?;
+    wizard.back(&fixture.db, &key)?;
+    field(&mut wizard, &fixture, &key, "name", "保留标题")?;
+    field(&mut wizard, &fixture, &key, "maker", "保留作者")?;
+    field(&mut wizard, &fixture, &key, "metadata-next", "")?;
+    field(&mut wizard, &fixture, &key, "art-next", "")?;
+    fs::create_dir(fixture.library.join("保留标题"))?;
+    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    let other = fixture._temp.path().join("other");
+    fs::create_dir(&other)?;
+    wizard.add_from(&fixture.db, folder(other.clone()))?;
+    let draft_before = wizard.page(DRAFT_TASK).unwrap().revision;
+    field(&mut wizard, &fixture, &key, "reopen-plan", "")?;
+    assert_eq!(wizard.page(DRAFT_TASK).unwrap().revision, draft_before);
+    wizard.cancel(&fixture.db, DRAFT_TASK)?;
+    field(&mut wizard, &fixture, &key, "reopen-plan", "")?;
+    let draft: String = fixture.db.query_row(
+        "SELECT data FROM workflow_tasks WHERE task_key=?",
+        [DRAFT_TASK],
+        |row| row.get(0),
+    )?;
+    let draft: serde_json::Value = serde_json::from_str(&draft)?;
+    assert_eq!(draft["name"], "保留标题");
+    assert_eq!(draft["maker"], "保留作者");
+    assert_eq!(draft["entry"], "起動.exe");
+    assert_eq!(draft["runner"], "java");
+    assert_eq!(draft_mode(&wizard), 1);
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    assert!(wizard.page(DRAFT_TASK).is_some());
+    assert_eq!(fixture.count()?, 0);
+
+    fs::write(other.join("起動.exe"), b"new game with same entry name")?;
+    fs::write(other.join("new.exe"), b"another new entry")?;
+    field(&mut wizard, &fixture, DRAFT_TASK, "pick-source", "")?;
+    wizard.select(&fixture.db, DRAFT_TASK, Pick::Source, folder(other))?;
+    let out = field(&mut wizard, &fixture, DRAFT_TASK, "start", "")?;
+    let [Outcome::Show(new_key)] = out.as_slice() else {
+        panic!("missing replacement source task");
+    };
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    let page = wizard.page(new_key).unwrap();
+    assert_eq!(page.primary, "entry-next");
+    assert!(!page.accepts(page.revision, "entry-next", ""));
+    assert!(page.field("entry-path").unwrap().value.is_empty());
+    assert!(matches!(
+        page.field("runner").unwrap().control,
+        wdeck_protocol::Control::Choice { index: 0, .. }
+    ));
+    field(&mut wizard, &fixture, new_key, "entry-path", "new.exe")?;
+    field(&mut wizard, &fixture, new_key, "entry-next", "")?;
+    let page = wizard.page(new_key).unwrap();
+    assert_eq!(page.field("name").unwrap().value, "保留标题");
+    assert_eq!(page.field("maker").unwrap().value, "保留作者");
+    Ok(())
+}
+
+#[test]
 fn local_reference_scans_and_registers_original_tree_without_staging() -> Result<()> {
     let fixture = Fixture::new()?;
     let source = fixture._temp.path().join("NasRoot/LocalGame");
@@ -238,6 +739,8 @@ fn local_reference_scans_and_registers_original_tree_without_staging() -> Result
     let [Outcome::Show(key)] = out.as_slice() else {
         panic!("expected reference task");
     };
+    assert!(wdeck_storage::list(&fixture.db)?.is_empty());
+    event(&mut wizard, &fixture, register)?;
     let jobs = wdeck_storage::list(&fixture.db)?;
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].plan.mode, wdeck_storage::ImportMode::Reference);
@@ -491,7 +994,7 @@ fn cancelling_before_worker_completion_does_not_publish() -> Result<()> {
     wizard.cancel(&fixture.db, &key)?;
     assert!(wizard.busy());
     for _ in 0..10 {
-        if wizard.page(&key).is_none() {
+        if !wizard.busy() {
             break;
         }
         event(&mut wizard, &fixture, register)?;
@@ -646,9 +1149,11 @@ fn relocation_never_expands_a_single_file_or_uses_an_unapproved_root() -> Result
 #[test]
 #[ignore = "uses isolated Linux PID namespace for occupancy checks"]
 fn relocate_preserves_installation_id_and_can_cancel_before_move() -> Result<()> {
+    use wdeck_storage::{ImportMode, JobState, SourceKind};
+
     let (fixture, roots) = move_fixture()?;
     let mut wizard = fixture.open()?;
-    wizard.set_move_roots(roots)?;
+    wizard.set_move_roots(roots.clone())?;
     let game = register_original(&mut wizard, &fixture, false)?;
     for cancel in [true, false] {
         let out = wizard.relocate(&fixture.db, game.clone())?;
@@ -656,6 +1161,35 @@ fn relocate_preserves_installation_id_and_can_cancel_before_move() -> Result<()>
             panic!("missing relocation")
         };
         assert!(wizard.relocating(&game.id));
+        if cancel {
+            let created = wizard.events().recv_timeout(Duration::from_secs(5))?;
+            wizard.handle(&fixture.db, created, register)?;
+            drop(wizard);
+            let pending = wdeck_storage::list(&fixture.db)?
+                .into_iter()
+                .find(|job| job.plan.mode == ImportMode::Move && job.state == JobState::Pending)
+                .unwrap();
+            fixture.db.execute(
+                "UPDATE workflow_tasks SET data = json_remove(data, '$.source_directory')
+                 WHERE task_key = ?1",
+                [key],
+            )?;
+            fixture.db.execute(
+                "UPDATE storage_jobs SET plan = json_remove(plan, '$.source_kind') WHERE id = ?1",
+                [pending.id.to_string()],
+            )?;
+            wizard = fixture.open()?;
+            wizard.set_move_roots(roots.clone())?;
+            wizard.set_protected_roots(vec![game.root.clone()])?;
+            assert!(!wizard.busy());
+            assert_eq!(
+                wdeck_storage::load(&fixture.db, pending.id)?
+                    .unwrap()
+                    .source_kind,
+                Some(SourceKind::Directory)
+            );
+            field(&mut wizard, &fixture, key, "retry", "")?;
+        }
         while wizard.busy() {
             event(&mut wizard, &fixture, register)?;
         }
@@ -724,6 +1258,18 @@ fn replacement_requires_new_consent_and_source_removal_is_separate() -> Result<(
     while wizard.busy() {
         event(&mut wizard, &fixture, register)?;
     }
+    fixture.db.execute_batch(
+        "CREATE TRIGGER reject_transition BEFORE UPDATE ON workflow_tasks BEGIN
+             SELECT RAISE(ABORT, 'synthetic replacement or retirement transition failure');
+         END;",
+    )?;
+    let replace = wizard.page(&key).unwrap();
+    assert!(replace.accepts(replace.revision, "replace", ""));
+    assert!(field(&mut wizard, &fixture, &key, "replace", "").is_err());
+    assert!(!wizard.busy());
+    assert_eq!(wizard.page(&key).unwrap(), replace);
+    assert!(fixture.source.exists() && target.join("old").exists());
+    fixture.db.execute_batch("DROP TRIGGER reject_transition")?;
     field(&mut wizard, &fixture, &key, "replace", "")?;
     while wizard.busy() {
         event(&mut wizard, &fixture, register)?;
@@ -746,6 +1292,18 @@ fn replacement_requires_new_consent_and_source_removal_is_separate() -> Result<(
     )?;
     assert!(fixture.source.exists() && !wizard.busy());
     field(&mut wizard, &fixture, &key, "review-trash", "")?;
+    fixture.db.execute_batch(
+        "CREATE TRIGGER reject_transition BEFORE UPDATE ON workflow_tasks BEGIN
+             SELECT RAISE(ABORT, 'synthetic retirement transition failure');
+         END;",
+    )?;
+    let trash = wizard.page(&key).unwrap();
+    assert!(trash.accepts(trash.revision, "trash", ""));
+    assert!(field(&mut wizard, &fixture, &key, "trash", "").is_err());
+    assert!(!wizard.busy());
+    assert_eq!(wizard.page(&key).unwrap(), trash);
+    assert!(fixture.source.exists() && target.join("起動.exe").exists());
+    fixture.db.execute_batch("DROP TRIGGER reject_transition")?;
     field(&mut wizard, &fixture, &key, "trash", "")?;
     while wizard.busy() {
         event(&mut wizard, &fixture, register)?;
@@ -755,6 +1313,158 @@ fn replacement_requires_new_consent_and_source_removal_is_separate() -> Result<(
         fs::read_dir(fixture._temp.path().join(".local/share/Trash/files"))?.count(),
         2
     );
+    Ok(())
+}
+
+#[test]
+fn replacement_interruption_is_reviewable_and_restorable_without_the_workflow_row() -> Result<()> {
+    use wdeck_storage as storage;
+
+    const CRASH_ROOT: &str = "WDECK_FLOW_TEST_CRASH_ROOT";
+    const CRASH_JOB: &str = "WDECK_FLOW_TEST_CRASH_JOB";
+    if let Some(root) = std::env::var_os(CRASH_ROOT).map(PathBuf::from) {
+        assert!(root.starts_with(std::env::temp_dir()));
+        let db = Connection::open(root.join("core.sqlite"))?;
+        db.execute_batch("PRAGMA synchronous=FULL")?;
+        let job = storage::load(&db, Uuid::parse_str(&std::env::var(CRASH_JOB)?)?)?.unwrap();
+        let roots = storage::MoveRoots::new(vec![root.join("Downloads"), root.join("Games")])?;
+        let cancel = storage::Cancellation::default();
+        let approved = storage::replacement_candidate(&job, &cancel, &[], &roots)?;
+        let verified = storage::verify_replacement(&job, &cancel, &[], &roots, &approved)?;
+        let prepared = storage::prepare_publication(&job, verified, &cancel)?;
+        let authorized = storage::begin_operation(&db, prepared)?;
+        let target = job
+            .plan
+            .library_root
+            .as_ref()
+            .unwrap()
+            .join(job.plan.destination.as_ref().unwrap());
+        let _ = storage::execute_operation(authorized, || {
+            if !target.try_exists()? {
+                // The old directory has moved. The new one has not been published.
+                std::process::exit(86);
+            }
+            Ok(())
+        });
+        panic!("the child did not reach the interruption point");
+    }
+
+    let (fixture, roots) = move_fixture()?;
+    let open = || {
+        Workflow::open_with_roots(
+            &fixture.db,
+            fixture.library.clone(),
+            fixture.art.clone(),
+            Vec::new(),
+            storage::MoveRoots::new(roots.clone())?,
+        )
+    };
+    let mut wizard = open()?;
+    let key = start_copy(&mut wizard, &fixture)?;
+    reach_confirm(&mut wizard, &fixture, &key)?;
+    let target = fixture.library.join("作品");
+    fs::create_dir(&target)?;
+    fs::write(target.join("previous"), b"existing directory")?;
+    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    let job = storage::list(&fixture.db)?.pop().unwrap();
+    drop(wizard);
+    let status = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "replacement_interruption_is_reviewable_and_restorable_without_the_workflow_row",
+        ])
+        .env(CRASH_ROOT, fixture._temp.path())
+        .env(CRASH_JOB, job.id.to_string())
+        .status()?;
+    assert_eq!(status.code(), Some(86));
+    assert!(!target.exists());
+    let intents = storage::pending_operations(&fixture.db)?;
+    assert_eq!(intents.len(), 1);
+    let trash = fixture._temp.path().join(".local/share/Trash/files");
+    let backup = fs::read_dir(&trash)?.next().unwrap()?.path();
+    assert_eq!(fs::read(backup.join("previous"))?, b"existing directory");
+    fixture
+        .db
+        .execute("DELETE FROM workflow_tasks WHERE task_key=?", [&key])?;
+
+    let mut wizard = open()?;
+    event(&mut wizard, &fixture, |_, _, _| {
+        panic!("orphan was registered")
+    })?;
+    assert!(wizard
+        .cards()
+        .iter()
+        .any(|card| card.id == key && card.attention));
+    let mut overlapping = fixture.installation()?;
+    overlapping.root = target.clone();
+    assert!(wizard.reserves_install(&overlapping));
+    wizard.cancel(&fixture.db, &key)?;
+    assert!(wizard.page(&key).is_some());
+    field(&mut wizard, &fixture, &key, "operation-check", "")?;
+    event(&mut wizard, &fixture, |_, _, _| {
+        panic!("orphan was registered")
+    })?;
+    assert_eq!(storage::pending_operations(&fixture.db)?, intents);
+    fixture
+        .db
+        .execute("DELETE FROM storage_jobs WHERE id=?", [job.id.to_string()])?;
+
+    fs::write(&target, b"new unrelated occupant")?;
+    field(&mut wizard, &fixture, &key, "operation-check", "")?;
+    event(&mut wizard, &fixture, register)?;
+    let conflict = wizard.page(&key).unwrap();
+    assert!(!conflict.accepts(conflict.revision, "operation-review-restore", ""));
+    assert_eq!(fs::read(&target)?, b"new unrelated occupant");
+    assert_eq!(fs::read(backup.join("previous"))?, b"existing directory");
+    fs::remove_file(&target)?;
+    drop(wizard);
+
+    let mut wizard = open()?;
+    event(&mut wizard, &fixture, register)?;
+    field(&mut wizard, &fixture, &key, "operation-review-restore", "")?;
+    let confirm = wizard.page(&key).unwrap();
+    assert!(confirm.accepts(confirm.revision, "operation-restore", ""));
+    field(&mut wizard, &fixture, &key, "operation-restore", "")?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, |_, _, _| {
+            panic!("restore registered a game")
+        })?;
+    }
+    assert_eq!(fs::read(target.join("previous"))?, b"existing directory");
+    assert!(!target.join("起動.exe").exists());
+    assert!(storage::pending_operations(&fixture.db)?.is_empty());
+    assert!(wizard.page(&key).is_none());
+    assert_eq!(fixture.count()?, 0);
+    assert!(!open()?.reserves_install(&overlapping));
+    Ok(())
+}
+
+#[test]
+fn completed_rename_with_stale_protection_remains_reviewable_until_rechecked() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut wizard = fixture.open()?;
+    let key = start_copy(&mut wizard, &fixture)?;
+    reach_confirm(&mut wizard, &fixture, &key)?;
+    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    event(&mut wizard, &fixture, register)?;
+    let completed = wizard.events().recv_timeout(Duration::from_secs(5))?;
+    assert!(fixture.library.join("作品/起動.exe").is_file());
+    wizard.set_protected_roots(vec![fixture._temp.path().join("another-installation")])?;
+    wizard.handle(&fixture.db, completed, |_, _, _| {
+        panic!("stale report registered a game")
+    })?;
+    assert!(wizard.events().is_empty() && !wizard.busy());
+    assert_eq!(fixture.count()?, 0);
+    assert_eq!(wdeck_storage::pending_operations(&fixture.db)?.len(), 1);
+    field(&mut wizard, &fixture, &key, "operation-check", "")?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    assert_eq!(fixture.count()?, 1);
+    assert!(wdeck_storage::pending_operations(&fixture.db)?.is_empty());
     Ok(())
 }
 
@@ -831,9 +1541,13 @@ fn explicit_move_requires_two_fresh_confirmations_and_preserves_inode() -> Resul
     assert_eq!(wizard.page(&key).unwrap().primary, "confirm");
     field(&mut wizard, &fixture, &key, "confirm", "")?;
     field(&mut wizard, &fixture, &key, "confirm-move", "")?;
+    let mut outcomes = Vec::new();
+    while wizard.busy() {
+        outcomes.extend(event(&mut wizard, &fixture, register)?);
+    }
     assert!(matches!(
-        event(&mut wizard, &fixture, register)?.as_slice(),
-        [Outcome::Published(_)]
+        outcomes.as_slice(),
+        [Outcome::Published(_), Outcome::Notify(_)]
     ));
     let moved = fs::metadata(target.join("起動.exe"))?;
     assert_eq!(
@@ -862,7 +1576,7 @@ fn move_refuses_a_working_directory_and_watched_changes_after_verification() -> 
         .spawn()?;
     field(&mut wizard, &fixture, &key, "confirm", "")?;
     field(&mut wizard, &fixture, &key, "confirm-move", "")?;
-    event(&mut wizard, &fixture, |_, _| {
+    event(&mut wizard, &fixture, |_, _, _| {
         panic!("occupied source moved")
     })?;
     assert!(wizard.page(&key).unwrap().error.contains("请先关闭"));
@@ -874,7 +1588,14 @@ fn move_refuses_a_working_directory_and_watched_changes_after_verification() -> 
     field(&mut wizard, &fixture, &key, "confirm-move", "")?;
     let verified = wizard.events().recv_timeout(Duration::from_secs(5))?;
     fs::write(nested, b"changed after the worker returned")?;
-    wizard.handle(&fixture.db, verified, |_, _| panic!("changed source moved"))?;
+    wizard.handle(&fixture.db, verified, |_, _, _| {
+        panic!("changed source moved")
+    })?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, |_, _, _| {
+            panic!("changed source moved")
+        })?;
+    }
     assert!(fixture.source.is_dir());
     assert_eq!(fixture.count()?, 0);
     assert!(!fixture.library.join("作品").exists());
@@ -898,7 +1619,7 @@ fn move_reserves_source_paths_on_the_same_disk_and_can_cancel() -> Result<()> {
         if wizard.page(&key).is_none() {
             break;
         }
-        event(&mut wizard, &fixture, |_, _| {
+        event(&mut wizard, &fixture, |_, _, _| {
             panic!("cancelled move published")
         })?;
     }
@@ -918,7 +1639,7 @@ fn review_card_can_be_parked_until_next_session_without_deleting_evidence() -> R
         reach_confirm(&mut wizard, &fixture, &key)?;
         field(&mut wizard, &fixture, &key, "confirm", "")?;
         for _ in 0..10 {
-            if event(&mut wizard, &fixture, |_, _| {
+            if event(&mut wizard, &fixture, |_, _, _| {
                 anyhow::bail!("fixture index failure")
             })?
             .iter()
@@ -1010,6 +1731,50 @@ fn closing_done_keeps_the_cleanup_record_until_the_worker_replies() -> Result<()
 }
 
 #[test]
+fn published_result_keeps_its_cleanup_when_the_task_snapshot_update_is_rejected() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut wizard = fixture.open()?;
+    let key = start_copy(&mut wizard, &fixture)?;
+    reach_confirm(&mut wizard, &fixture, &key)?;
+    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    let outcomes = loop {
+        let outcomes = event(&mut wizard, &fixture, |tx, installation, previous| {
+            register(tx, installation, previous)?;
+            tx.execute_batch(
+                "CREATE TRIGGER reject_published_snapshot BEFORE UPDATE ON workflow_tasks BEGIN
+                     SELECT RAISE(ABORT, 'synthetic published snapshot failure');
+                 END;",
+            )?;
+            Ok(())
+        })?;
+        if outcomes
+            .iter()
+            .any(|outcome| matches!(outcome, Outcome::Published(_)))
+        {
+            break outcomes;
+        }
+        assert!(wizard.busy());
+    };
+    assert!(outcomes.iter().any(|outcome| matches!(
+        outcome,
+        Outcome::Notify(toast) if toast.id == key && toast.body.contains("已加入游戏库")
+    )));
+    assert!(wizard.busy());
+    wizard.cancel(&fixture.db, &key)?;
+    assert!(wizard.page(&key).is_some());
+    while wizard.busy() {
+        event(&mut wizard, &fixture, |_, _, _| {
+            panic!("cleanup registered a game")
+        })?;
+    }
+    assert!(wizard.page(&key).is_none());
+    assert_eq!(fixture.count()?, 1);
+    assert!(fixture.library.join("作品/起動.exe").is_file());
+    assert!(fixture.source.join("起動.exe").is_file());
+    Ok(())
+}
+
+#[test]
 fn reopening_workflow_reconciles_visible_directory_after_registration_rollback() -> Result<()> {
     let fixture = Fixture::new()?;
     let key;
@@ -1019,8 +1784,8 @@ fn reopening_workflow_reconciles_visible_directory_after_registration_rollback()
         reach_confirm(&mut wizard, &fixture, &key)?;
         field(&mut wizard, &fixture, &key, "confirm", "")?;
         for _ in 0..10 {
-            let outputs = event(&mut wizard, &fixture, |tx, installation| {
-                register(tx, installation)?;
+            let outputs = event(&mut wizard, &fixture, |tx, installation, previous| {
+                register(tx, installation, previous)?;
                 anyhow::bail!("injected actor transaction failure");
             })?;
             if outputs
@@ -1035,7 +1800,10 @@ fn reopening_workflow_reconciles_visible_directory_after_registration_rollback()
     }
     let mut wizard = fixture.open()?;
     let outputs = event(&mut wizard, &fixture, register)?;
-    assert!(matches!(outputs.as_slice(), [Outcome::Published(_)]));
+    assert!(matches!(
+        outputs.as_slice(),
+        [Outcome::Published(_), Outcome::Notify(_)]
+    ));
     assert_eq!(fixture.count()?, 1);
     assert!(wizard.page(&key).is_some());
     Ok(())
@@ -1180,6 +1948,13 @@ fn sandbox_reads_real_pe_and_caches_png_without_exposing_source_directory() -> R
         .unwrap()
         .fields
         .iter()
+        .any(|field| field.key == "adopt-preview"));
+    field(&mut wizard, &fixture, &key, "adopt-preview", "")?;
+    assert!(wizard
+        .page(&key)
+        .unwrap()
+        .fields
+        .iter()
         .any(|field| field.key == "chosen-icon"));
     assert_eq!(fs::read_dir(&fixture.art)?.count(), 2);
     Ok(())
@@ -1196,7 +1971,7 @@ fn installed_editor_reads_pe_and_applies_multiple_sizes_without_reimporting() ->
     fs::copy(&pe, &entry)?;
     let existing = fixture.installation()?;
     let tx = fixture.db.unchecked_transaction()?;
-    register(&tx, &existing)?;
+    register(&tx, &existing, None)?;
     tx.commit()?;
     let mut wizard = fixture.open()?;
     wizard.set_local_backend(Some(wdeck_workflow::LocalBackend {
@@ -1244,6 +2019,7 @@ fn installed_editor_reads_pe_and_applies_multiple_sizes_without_reimporting() ->
     assert!(Path::new(&selected).is_file());
     assert!(Path::new(&small_preview).is_file());
     assert_ne!(selected, small_preview);
+    field(&mut wizard, &fixture, &key, "adopt-preview", "")?;
 
     let replaced = fixture.source.join("new-entry.exe");
     fs::copy(&pe, &replaced)?;

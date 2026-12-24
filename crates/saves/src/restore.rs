@@ -80,10 +80,17 @@ fn begin(
     lock: &InstallGuard,
     paths: &SaveRoots,
     next_id: SnapshotId,
+    reviewed: Option<&Manifest>,
     cancel: &Cancellation,
 ) -> Result<Operation> {
     require_clean(lock)?;
     let (next_dir, next) = open_snapshot(store, lock, next_id)?;
+    if reviewed.is_some_and(|reviewed| reviewed != &next) {
+        return Err(fail(
+            SaveIssue::Changed,
+            "reviewed snapshot manifest changed",
+        ));
+    }
     let roots = Roots::open(paths, next.entries.iter().map(|entry| &entry.target), lock)?;
     let identities = roots.identity()?;
     let durable_roots = roots.durable_identity()?;
@@ -652,9 +659,10 @@ pub(crate) fn restore(
     lock: &InstallGuard,
     paths: &SaveRoots,
     next: SnapshotId,
+    reviewed: Option<&Manifest>,
     cancel: &Cancellation,
 ) -> Result<RestoreOutcome> {
-    let operation = begin(store, lock, paths, next, cancel)?;
+    let operation = begin(store, lock, paths, next, reviewed, cancel)?;
     let result = (|| -> Result<()> {
         for index in 0..operation.next.entries.len() {
             install(&operation, index, true, store.limits.max_bytes, cancel)?;
@@ -818,6 +826,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn replaced_manifest_after_review_cannot_write_live_saves() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let id = fixture.old_snapshot()?;
+        fixture.change_live()?;
+        let lock = fixture.store.lock(fixture.id)?;
+        let preview = fixture.store.review_snapshot(&lock, id)?;
+        let (dir, mut changed) = open_snapshot(&fixture.store, &lock, id)?;
+        changed.summary.created_unix_millis += 1;
+        let original = fixture
+            .directory
+            .path()
+            .join("store")
+            .join(fixture.id.to_string())
+            .join("snapshots")
+            .join(id.to_string())
+            .join("manifest.json");
+        fs::write(original, serde_json::to_vec(&changed)?)?;
+        drop(dir);
+        let error = fixture
+            .store
+            .restore_reviewed(&lock, &fixture.paths, &preview, &Cancellation::default())
+            .unwrap_err();
+        assert_eq!(issue(&error), SaveIssue::Changed);
+        assert_eq!(fs::read(fixture.prefix_file())?, b"new prefix");
+        assert!(!fixture.paths.game.join("savedata/第一章").exists());
+        assert_eq!(fixture.store.list(&lock)?.len(), 1);
+        Ok(())
+    }
+
     fn selections() -> [SaveSelection; 2] {
         [
             SaveSelection {
@@ -848,7 +886,7 @@ mod tests {
         let store = SaveStore::open(&directory.join("store"))?;
         let lock = store.lock(id)?;
         let cancel = Cancellation::default();
-        let operation = begin(&store, &lock, &paths(&directory), snapshot, &cancel)?;
+        let operation = begin(&store, &lock, &paths(&directory), snapshot, None, &cancel)?;
         for index in 0..operation.next.entries.len() {
             install(&operation, index, true, store.limits.max_bytes, &cancel)?;
             if point == "partial-first" {
@@ -1035,7 +1073,14 @@ mod tests {
         fixture.change_live()?;
         let lock = fixture.store.lock(fixture.id)?;
         let cancel = Cancellation::default();
-        let operation = begin(&fixture.store, &lock, &fixture.paths, snapshot, &cancel)?;
+        let operation = begin(
+            &fixture.store,
+            &lock,
+            &fixture.paths,
+            snapshot,
+            None,
+            &cancel,
+        )?;
         for index in 0..operation.next.entries.len() {
             install(
                 &operation,
@@ -1065,7 +1110,14 @@ mod tests {
         fixture.change_live()?;
         let lock = fixture.store.lock(fixture.id)?;
         let cancel = Cancellation::default();
-        let operation = begin(&fixture.store, &lock, &fixture.paths, snapshot, &cancel)?;
+        let operation = begin(
+            &fixture.store,
+            &lock,
+            &fixture.paths,
+            snapshot,
+            None,
+            &cancel,
+        )?;
         for index in 0..operation.next.entries.len() {
             install(
                 &operation,
@@ -1107,7 +1159,14 @@ mod tests {
         fixture.change_live()?;
         let lock = fixture.store.lock(fixture.id)?;
         let cancel = Cancellation::default();
-        let operation = begin(&fixture.store, &lock, &fixture.paths, snapshot, &cancel)?;
+        let operation = begin(
+            &fixture.store,
+            &lock,
+            &fixture.paths,
+            snapshot,
+            None,
+            &cancel,
+        )?;
         install(&operation, 0, true, fixture.store.limits.max_bytes, &cancel)?;
         let parent = Dir::open(&fixture.paths.game.join("savedata"))?;
         let scratch = parent.child(OsStr::new(&scratch_name(
@@ -1242,7 +1301,7 @@ mod tests {
             for name in ["first.dat", "second.dat"] {
                 fs::write(save_dir.join(name), b"before restore")?;
             }
-            let operation = begin(&store, &lock, &paths, snapshot, &cancel)?;
+            let operation = begin(&store, &lock, &paths, snapshot, None, &cancel)?;
             for index in 0..operation.next.entries.len() {
                 install(&operation, index, true, store.limits.max_bytes, &cancel)?;
             }
@@ -1315,7 +1374,14 @@ mod tests {
         fixture.change_live()?;
         let lock = fixture.store.lock(fixture.id)?;
         let cancel = Cancellation::default();
-        let operation = begin(&fixture.store, &lock, &fixture.paths, snapshot, &cancel)?;
+        let operation = begin(
+            &fixture.store,
+            &lock,
+            &fixture.paths,
+            snapshot,
+            None,
+            &cancel,
+        )?;
         let parent = Dir::open(&fixture.paths.game.join("savedata"))?;
         let legacy = scratch_name(operation.intent.operation, 0, false);
         let scratch = parent.mkdir(OsStr::new(&legacy), 0o700)?;
@@ -1344,7 +1410,14 @@ mod tests {
         fixture.change_live()?;
         let lock = fixture.store.lock(fixture.id)?;
         let cancel = Cancellation::default();
-        let operation = begin(&fixture.store, &lock, &fixture.paths, snapshot, &cancel)?;
+        let operation = begin(
+            &fixture.store,
+            &lock,
+            &fixture.paths,
+            snapshot,
+            None,
+            &cancel,
+        )?;
         let parent = Dir::open(&fixture.paths.game.join("savedata"))?;
         let legacy = scratch_name(operation.intent.operation, 0, false);
         let scratch = parent.mkdir(OsStr::new(&legacy), 0o700)?;

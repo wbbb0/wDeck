@@ -1,17 +1,24 @@
 //! The session actor owns SQLite, the navigation stacks and focus generations.
 //! Slow work reports back through private queues, never through a public socket.
+mod absolute;
+mod activity;
+mod audio;
 mod brightness;
+mod catalog;
 mod clients;
 mod db;
 mod focus;
 mod hardware;
 mod interaction;
+mod legacy;
 mod library;
 mod notices;
 mod pages;
+mod repair;
 mod run;
 mod scene;
 mod tasks;
+mod update_guard;
 mod workers;
 
 use anyhow::{ensure, Context as _, Result};
@@ -153,6 +160,9 @@ struct Monitoring {
     home_failures: VecDeque<Instant>,
     launch_gate: library::LaunchGate,
     last_scan: Option<Instant>,
+    catalog: catalog::ScanState,
+    legacy: legacy::LegacyView,
+    install_pending: bool,
     pending_shortcut: Option<(u64, platform::Shortcut, Instant)>,
     errors: HashSet<&'static str>,
     low: bool,
@@ -162,6 +172,12 @@ struct Monitoring {
     power_failed: bool,
 }
 impl Monitoring {
+    fn entered_low_battery(&mut self, power: &wdeck_device::PowerState) -> bool {
+        let was_low = self.low;
+        self.low = power.plugged == Some(false) && power.battery_percent.is_some_and(|v| v <= 12);
+        self.low && !was_low
+    }
+
     fn interactive(&self, managed: bool) -> bool {
         !managed || self.sequence != 0
     }
@@ -187,6 +203,25 @@ impl Monitoring {
 #[cfg(test)]
 mod monitoring_tests {
     use super::*;
+    #[test]
+    fn low_battery_warns_once_until_charging_or_recovery() {
+        let mut monitor = Monitoring::default();
+        let mut sample = |percent, plugged| {
+            monitor.entered_low_battery(&wdeck_device::PowerState {
+                battery_percent: Some(percent),
+                plugged: Some(plugged),
+                ..Default::default()
+            })
+        };
+        assert!(!sample(13, false));
+        assert!(sample(12, false));
+        assert!(!sample(8, false));
+        assert!(!sample(8, true));
+        assert!(sample(8, false));
+        assert!(!sample(13, false));
+        assert!(sample(12, false));
+    }
+
     #[test]
     fn no_launch_or_import_while_the_first_heartbeat_is_pending() {
         let mut m = Monitoring {
@@ -240,6 +275,7 @@ struct Controls {
     close_after_focus: Option<(u64, library::CloseRequest)>,
     snapshot: wdeck_device::DeviceSnapshot,
     brightness: brightness::Quick,
+    audio: audio::Controls,
     capabilities: perf::Capabilities,
     nested: perf::NestedCapabilities,
     fingerprint: Option<wdeck_launcher::RuntimeFingerprint>,
@@ -264,6 +300,7 @@ struct Core {
     workers: workers::Workers,
     run: run::Runtime,
     workflow: wdeck_workflow::Workflow,
+    repair: repair::State,
     archives: wdeck_archive_ui::Archives,
     layouts: wdeck_layouts::Layouts,
     notices: notices::Notices,
@@ -279,6 +316,7 @@ struct Core {
     pending_launch: HashMap<String, Instant>,
     dispatched: HashSet<String>,
     pending_backups: HashSet<String>,
+    activity: activity::History,
     played: HashSet<String>,
     steam_roots: Vec<PathBuf>,
     pending_files: Option<(Option<Pick>, PathBuf)>,
@@ -287,6 +325,7 @@ struct Core {
     waiting: Option<(Role, String, bool, Instant)>,
     remove_after: HashSet<Role>,
     last_scene: HashMap<Role, (bool, String)>,
+    notice_draft: Option<uuid::Uuid>,
     bottom_events: u64,
     done: bool,
 }
@@ -333,16 +372,14 @@ impl Core {
         let games = db::list(&db)?;
         let pins = db::preference(&db, "pins")?.unwrap_or_default();
         let steam_roots: Vec<PathBuf> = db::preference(&db, "steam_roots")?.unwrap_or_default();
-        let mut workflow = wdeck_workflow::Workflow::open_protected(
+        let (library_root, move_roots) = db::workflow_roots(&db, &paths)?;
+        let workflow = wdeck_workflow::Workflow::open_with_roots(
             &db,
-            db::library_root(&db, &paths)?,
+            library_root,
             paths.art.clone(),
             library::protected_roots(&paths, &games, &steam_roots),
+            move_roots,
         )?;
-        let movable = db::move_roots(&paths.home, enabled("WDECK_TRIAL"));
-        if workflow.set_move_roots(movable).is_err() {
-            eprintln!("wDeck: local folder moves unavailable");
-        }
         let archives = wdeck_archive_ui::Archives::open(paths.saves.clone())?;
         let run = run::Runtime::spawn(paths.clone());
         let workers = workers::Workers::new(&paths, seat);
@@ -386,13 +423,16 @@ impl Core {
             dispatched: HashSet::new(),
             steam_roots,
             pending_backups: HashSet::new(),
+            activity: Default::default(),
             played: HashSet::new(),
             pending_files: None,
+            repair: repair::State::default(),
             notice: None,
             deferred_toast: None,
             waiting: None,
             remove_after: HashSet::new(),
             last_scene: HashMap::new(),
+            notice_draft: None,
             bottom_events: 0,
             done: false,
         };
@@ -420,15 +460,11 @@ impl Core {
         );
     }
     fn inform(&mut self, text: impl Into<String>) {
+        let text = text.into();
         if let Some(role) = self.focus.active().and_then(|t| t.role) {
-            self.ui.emit(role, Event::Message(text.into()));
+            self.ui.emit(role, Event::Message(text));
         } else {
-            self.banner(Toast {
-                id: "home".into(),
-                title: "wDeck".into(),
-                body: text.into(),
-                ..Default::default()
-            });
+            self.local_banner("wDeck", &text);
         }
     }
     fn checkpoint(&mut self) -> Result<()> {
@@ -436,6 +472,7 @@ impl Core {
             && self.monitor.next.is_none_or(|t| t <= Instant::now())
         {
             self.monitor.sequence += 1;
+            self.trace("heartbeat");
             if let Some(path) = &self.monitor.heartbeat {
                 let tmp = path.with_extension("part");
                 fs::write(
@@ -500,6 +537,10 @@ impl Core {
             self.monitor.last_scan = Some(Instant::now());
         }
         self.expire_launches()?;
+        if self.activity.expire() {
+            self.cards();
+            self.refresh_activity()?;
+        }
         if self.notice.as_ref().is_some_and(|n| {
             n.visible_until <= Instant::now() || !self.notices.active(&n.id, n.generation)
         }) {
@@ -540,6 +581,7 @@ impl Core {
     ) -> Result<()> {
         let ticker = crossbeam_channel::tick(Duration::from_millis(350));
         let jobs = self.workflow.events().clone();
+        let repairs = self.repair.receive.clone();
         let saves = self.archives.events().clone();
         let system = self.notices.events().clone();
         let never = crossbeam_channel::never();
@@ -586,8 +628,9 @@ impl Core {
                 },
                 recv(self.run.messages)->ev=>self.runtime(ev?)?,
                 recv(self.workers.rx)->ev=>self.work(ev?)?,
+                recv(repairs)->ev=>self.repair_complete(ev?)?,
                 recv(jobs)->ev=>{
-                    match self.workflow.handle(&self.db,ev?,db::register){
+                    match self.workflow.handle(&self.db,ev?,db::register_workflow){
                         Ok(out)=>self.import_result(out,false)?,
                         Err(_)=>self.inform("导入未完成，已保留任务记录"),
                     }
@@ -644,6 +687,9 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
         libc::signal(libc::SIGINT, terminate as *const () as libc::sighandler_t);
         libc::signal(libc::SIGHUP, terminate as *const () as libc::sighandler_t);
     }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-system-idle")) {
+        return update_guard::check().map_err(|e| anyhow::anyhow!("{}", run::reason(e)));
+    }
     if std::env::args().nth(1).as_deref() == Some("--check-steam-idle") {
         let root = wdeck_launcher::default_steam_root().context("未找到 Steam 库")?;
         return Ok(wdeck_launcher::verify_steam_idle(&root)?);
@@ -658,6 +704,7 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
     if managed && std::env::args().nth(1).as_deref() == Some("--recover-bottom") {
         return workers::recover_backlight(&paths, std::env::var("WDECK_SESSION_ID")?);
     }
+    paths.verify_selection()?;
     let (tx, rx) = bounded(512);
     let (update, clients) = bounded(192);
     let mut core = Core::create(paths, managed, tx, update)?;

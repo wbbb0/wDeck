@@ -223,6 +223,21 @@ def quick_page(revision, brightness, volume, profile, page_id, cursor):
     )}
 
 
+def browse_reply(link, request, entries=(), **fields):
+    page = dict(serial=request["serial"], browser=request["browser"],
+                path=request["path"], entries=list(entries), error="", truncated=False)
+    page.update(fields)
+    send(link, {"Browse":page})
+
+
+def browse_applied(link):
+    # The X11 key queue can beat a page update from the IPC reader.
+    # Require the client's receipt before acting on a synthetic listing.
+    send(link, {"Ping":90})
+    event = read(link)["command"]
+    assert event == {"Pong":90}, event
+
+
 def exercise_files(app, out, tmp, brand):
     with client(app, "files", tmp) as (link, win):
         assert xd("getwindowname", win).strip()=="wDeck · 文件管理"
@@ -230,8 +245,7 @@ def exercise_files(app, out, tmp, brand):
         for name in ["first", "second", "third", "fourth"]:
             request=read(link)["command"]["Browse"]
             entry=dict(path="/"+name, name=name, directory=True, size=None, detail="", icon="")
-            send(link,{"Browse":dict(serial=request["serial"], path=request["path"],
-                                     entries=[entry], error="", truncated=False)})
+            browse_reply(link, request, [entry])
             time.sleep(.26)
             if name!="fourth":
                 key("ctrl+t")
@@ -241,8 +255,7 @@ def exercise_files(app, out, tmp, brand):
         request=read(link)["command"]["Browse"]
         assert request["path"]=="/first", request
         entries=[dict(entry, name=f"测试目录 {i:03}", path=f"/first/{i}") for i in range(60)]
-        send(link, {"Browse":dict(serial=request["serial"], path=request["path"],
-             entries=entries, error="", truncated=False)})
+        browse_reply(link, request, entries)
         time.sleep(.4)
         xd("mousemove", 340, 547, "mousedown", 1, "mousemove", 340, 390, "sleep", .08,
            "mousemove", 340, 220, "mouseup", 1)
@@ -253,7 +266,56 @@ def exercise_files(app, out, tmp, brand):
         key("Return")
         request=read(link)["command"]["Browse"]
         assert request["path"]=="/first/4", request
-        print("File tab pointer smoke passed")
+        browse_reply(link, request, path="", error="无法浏览该位置")
+        browse_applied(link)
+        key("Escape")
+        restored=read(link)["command"]["Browse"]
+        assert restored["path"]=="/first" and restored["focus"]["path"]=="/first/4", restored
+        # An error from the old page must leave the restored focus actionable.
+        browse_reply(link, restored, entries[:8], start=96, total=104, focus=100)
+        browse_reply(link, request, path="", error="迟到的结果")
+        browse_applied(link)
+        key("Return")
+        request=read(link)["command"]["Browse"]
+        assert request["path"]=="/first/4", request
+        exe=dict(entry, path="/first/4/Test.EXE", name="Test.EXE", directory=False)
+        browse_reply(link, request, [exe])
+        browse_applied(link)
+        key("Return", "Return", "Escape")
+        send(link, {"Ping":4})
+        assert read(link)["command"] == {"Pong":4}, "cancelled scope selection sent an import"
+        key("Return", "Return", "Return")
+        selected=read(link)["command"]
+        assert selected == {"Select":dict(purpose="Source", path="/first/4", directory=True)}, selected
+        key("Return", "Down", "Return")
+        request=read(link)["command"]["Browse"]
+        assert request["file"]=="Test.EXE" and request["path"]=="/first/4", request
+        browse_reply(link, request, [dict(exe, path="Test.EXE", size=4096)], parent="/first/4")
+        browse_applied(link)
+        key("Escape")
+        send(link, {"Ping":5})
+        assert read(link)["command"]=={"Pong":5}, "closing file properties changed the browser"
+        # A root change invalidates synthetic locations in background tabs.
+        # It must not restart a regular directory, touch NAS or accept stale replies.
+        send(link, "LocationsChanged")
+        send(link, {"Ping":6})
+        assert read(link)["command"] == {"Pong":6}
+        for generation in [7, 8]:
+            send(link, {"Navigate":"rb"})
+            pending = read(link)["command"]["Browse"]
+            assert pending["path"] == ""
+            send(link, "LocationsChanged")
+            latest = read(link)["command"]["Browse"]
+            assert latest["browser"] == pending["browser"] and latest["serial"] > pending["serial"]
+            browse_reply(link, latest, [dict(entry, name="游戏", path=f"/new/{generation}")])
+            browse_reply(link, pending, [dict(entry, name="游戏", path="/stale")])
+            send(link, {"Ping":generation})
+            assert read(link)["command"] == {"Pong":generation}
+            send(link, {"Navigate":"a"})
+            request = read(link)["command"]["Browse"]
+            assert request["path"] == f"/new/{generation}", request
+            browse_reply(link, request)
+        print("File tabs, location refresh, return focus, and EXE source scope passed")
 
 def exercise_import(app, out, tmp, brand):
     with client(app, "import", tmp) as (link, win):
@@ -269,7 +331,44 @@ def exercise_import(app, out, tmp, brand):
         assert all(lo==hi for lo,hi in left.getextrema()), "import header still shows a caption"
         status=frame.crop(header_coordinates(frame, (825, 12, 944, 48)))
         assert any(lo!=hi for lo,hi in status.getextrema()), "missing import system status"
-        print("Import header smoke passed")
+        parent="/fixture/one/two/three/four/five"
+        entry=dict(path="Test.EXE", name="Test.EXE", directory=False, size=None, detail="", icon="")
+        send(link, {"Pick":dict(purpose="Source", path=parent)})
+        request=read(link)["command"]["Browse"]
+        assert request["path"]==parent
+        browse_reply(link, request, [entry], parent=parent)
+        browse_applied(link)
+        key("Return", "Escape")
+        send(link, {"Ping":2})
+        result=read(link)["command"]
+        assert result=={"Pong":2}, ("cancelled picker changed the draft",result)
+        key("Return", "Down", "Down", "Down", "Return")
+        selected=read(link)["command"]
+        assert selected=={"Select":dict(purpose="Source", path="/fixture/one/two", directory=True)}, selected
+        send(link, {"Pick":dict(purpose="Entry", path=parent)})
+        request=read(link)["command"]["Browse"]
+        browse_reply(link, request, [entry], parent=parent)
+        browse_applied(link)
+        key("Return")
+        selected=read(link)["command"]
+        assert selected=={"Select":dict(purpose="Entry", path=parent+"/Test.EXE", directory=False)}, selected
+        # The reusable draft route must not resurrect draft A's picker or
+        # scope dialog after it was closed through the switcher.
+        for gen, task in [(2, "import:old:draft"), (3, "import:new:draft")]:
+            send(link, {"Activation":dict(generation=gen, active=True,visible=True,task=task)})
+            send(link, {"Page":dict(page, id=task + "/source",revision=gen)})
+            if gen==2:
+                send(link, {"Pick":dict(purpose="Source",path=parent)})
+                request=read(link)["command"]["Browse"]
+                assert request["path"]==""
+                browse_reply(link, request,[dict(entry,path=parent+"/Test.EXE")])
+                send(link, {"Navigate":"a"})
+                send(link, {"Ping":gen})
+                assert read(link)["command"] == {"Pong":gen}
+            else:
+                send(link, {"Navigate":"b"})
+                assert read(link)["command"]=="Back", "old picker consumed new draft navigation"
+        print("Import header, EXE scope, isolated draft picker and direct launch entry passed")
 
 
 def exercise_dialog(app, out, tmp):
@@ -461,6 +560,169 @@ def exercise_shell(app, out, tmp):
         nav("a")
         expect_field(16,"item3","","sidebar focus follows drag")
         print("Shell control adjustment smoke passed")
+
+def exercise_range_bursts(app, tmp, role):
+    with client(app, role, tmp) as (link, win):
+        link.settimeout(3)
+        ping = 0
+        key = "volume" if role == "shell" else "device.audio.output.volume"
+
+        def fence():
+            nonlocal ping
+            ping += 1
+            send(link, {"Ping":ping})
+            assert read(link)["command"] == {"Pong":ping}
+
+        def page(revision, volume, generation=42):
+            ident = "rail.quick" if role == "shell" else "device.audio"
+            fixture = quick_page(revision, 40, volume, 0, ident, key)["Page"]
+            field = fixture["fields"][0]
+            field.update(key=key, control_generation=generation, live_range=True)
+            if role == "home":
+                fixture.update(style="List", fields=[field])
+            send(link, {"Page":fixture})
+            fence()
+
+        def nav(*directions):
+            for direction in directions:
+                send(link, {"Navigate":direction})
+
+        def adjustment(revision, value=None, generation=42):
+            frame = read(link)
+            actual = frame["command"]["Adjust"]
+            assert (actual["key"], actual["revision"], actual["control_generation"]) == (key, revision, generation), frame
+            if value is not None:
+                assert actual["value"] == str(value), frame
+            return frame["seq"], int(actual["value"])
+
+        page(21, 40)
+        if role == "shell":
+            nav("right", "a")
+        nav("right", "right")
+        first, _ = adjustment(21, 45)
+        second, _ = adjustment(21, 50)
+        page(22, 45)
+        send(link, {"Adjusted":first})
+        nav("right")
+        third, _ = adjustment(22, 55)
+        send(link, {"Adjusted":second})
+        page(23, 55)
+        send(link, {"Adjusted":third})
+        fence()
+        # Readback after a refused write restores the authoritative zero.
+        nav("right")
+        refused, _ = adjustment(23, 60)
+        page(24, 0)
+        send(link, {"Adjusted":refused})
+        nav("right")
+        restored, _ = adjustment(24, 5)
+        page(25, 5)
+        send(link, {"Adjusted":restored})
+
+        if role == "shell":
+            nav("b")
+            fence()
+            time.sleep(.15)
+            xd("mousemove", "--sync", "--window", win, 1010, 113, "mousedown", 1,
+               "mousemove", "--sync", "--window", win, 1075, 113)
+            drag_first, first_amount = adjustment(25)
+            xd("mousemove", "--sync", "--window", win, 1170, 113, "mouseup", 1)
+            drag_last, last_amount = adjustment(25)
+            assert first_amount >= 40 and last_amount > first_amount, (first_amount, last_amount)
+            send(link, {"Adjusted":drag_first})
+            page(26, last_amount)
+            send(link, {"Adjusted":drag_last})
+            xd("mousemove", "--sync", "--window", win, 1030, 113, "mousedown", 1)
+            page(27, 40, generation=43)
+            xd("mousemove", "--sync", "--window", win, 1180, 113, "mouseup", 1)
+            fence()  # A captured drag belongs to its original audio output.
+            xd("mousemove", "--sync", "--window", win, 1030, 113, "mousedown", 1,
+               "mousemove", "--sync", "--window", win, 1040, 179, "mouseup", 1)
+            fence()  # A vertical swipe beginning on the slider stays a scroll.
+            xd("mousemove", "--sync", "--window", win, 1030, 113, "mousedown", 1)
+            for active in (False, True):
+                send(link, {"Activation":{"generation":1,"active":active,"visible":True,"task":"shell"}})
+                fence()
+            xd("mousemove", "--sync", "--window", win, 1180, 113, "mouseup", 1)
+            fence()  # Reacquiring focus does not revive an old mouse capture.
+        print(f"{role} range gestures, delayed readbacks and control identity passed")
+
+def exercise_deferred_range(app, tmp, role):
+    with client(app, role, tmp) as (link, win):
+        key, ident, maximum, start, middle, end, row = (
+            ("device.display.main", "device.display", 100, 1005, 1090, 1170, 113)
+            if role == "shell" else
+            ("layout.stick.speed", "layout.stick", 4000, 280, 600, 1020, 399))
+        link.settimeout(3)
+        ping = 0
+
+        def fence():
+            nonlocal ping
+            ping += 1
+            send(link, {"Ping":ping})
+            assert read(link)["command"] == {"Pong":ping}, (key, "submitted before release")
+
+        def page(revision, value):
+            fixture = quick_page(revision, 40, 40, 0, ident, key)["Page"]
+            fixture["style"] = "List"
+            slider = dict(fixture["fields"][0], key=key, control_generation=64,
+                          label="主屏亮度" if role == "shell" else "移动速度",
+                          control={"Range":{"min":1,"max":maximum,"step":1,"value":value}})
+            if role == "home":
+                rows = [
+                    dict(fixture["fields"][4], key="layout.stick.mode"),
+                    dict(fixture["fields"][0], key="layout.stick.deadzone"),
+                    dict(fixture["fields"][0], key="layout.stick.hysteresis"),
+                ]
+            else:
+                rows = []
+            send(link, {"Page":dict(fixture, fields=rows+[slider])})
+            fence()
+            time.sleep(.15)
+
+        def move(x, y=row, *action):
+            xd("mousemove", "--sync", "--window", win, x, y, *action)
+            time.sleep(.07)
+
+        page(21, maximum // 5)
+        move(start, row, "mousedown", 1)
+        fence()
+        before = ImageGrab.grab().convert("RGB").crop((start, row-15, end, row+15))
+        move(middle)
+        fence()
+        preview = ImageGrab.grab().convert("RGB").crop((start, row-15, end, row+15))
+        assert preview.tobytes() != before.tobytes(), (key, "missing preview")
+        move(end)
+        fence()
+        xd("mouseup", 1)
+        request = read(link)
+        actual = request["command"]["Adjust"]
+        assert (actual["revision"], actual["key"], actual["control_generation"]) == (21, key, 64), request
+        result = int(actual["value"])
+        assert maximum*.72 < result < maximum*.96, request
+        fence()  # Exactly one commit, from the release position.
+        page(22, result)
+        send(link, {"Adjusted":request["seq"]})
+
+        move(start, row, "mousedown", 1)
+        move(middle)
+        fence()
+        page(23, maximum // 3)  # Even the same field and generation have a new revision.
+        move(end, row, "mouseup", 1)
+        fence()
+        move(start, row, "mousedown", 1)
+        move(start+4, row+60, "mouseup", 1)
+        fence()
+
+        move(start, row, "mousedown", 1)
+        move(middle)
+        fence()
+        for active in (False, True):
+            send(link, {"Activation":{"generation":1,"active":active,"visible":True,"task":role}})
+            fence()
+        move(end, row, "mouseup", 1)
+        fence()
+        print(f"{key} preview, single release, vertical swipe and stale capture passed")
 
 def exercise_wireless(app, out, tmp, role="shell"):
     with client(app, role, tmp) as (link, _):
@@ -692,7 +954,11 @@ if __name__=="__main__":
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
             exercise_import(home.with_name("wdeck-import"), args.out, Path(path), brand)
         exercise_shell(home.with_name("wdeck-shell"), args.out, Path(path))
+        exercise_range_bursts(home.with_name("wdeck-shell"), Path(path), "shell")
+        exercise_deferred_range(home.with_name("wdeck-shell"), Path(path), "shell")
         exercise_wireless(home.with_name("wdeck-shell"), args.out, Path(path))
         if not args.shell_only:
+            exercise_range_bursts(home, Path(path), "home")
+            exercise_deferred_range(home, Path(path), "home")
             exercise_wireless(home, args.out, Path(path), "home")
         exercise_notices(home.with_name("wdeck-shell"), args.out, Path(path))

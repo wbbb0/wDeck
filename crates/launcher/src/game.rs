@@ -351,7 +351,7 @@ fn launch_with(
             if !cfg!(test) {
                 return Err(LauncherError::RuntimeUnavailable);
             }
-            if !windows_executable(&entry) {
+            if !regular_file(&entry).is_ok_and(|file| windows_executable(&file)) {
                 return Err(LauncherError::InvalidEntry);
             }
             let tools = resolve_tools(steam_root)?;
@@ -506,9 +506,10 @@ pub(crate) fn executable(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn windows_executable(path: &Path) -> bool {
-    let check = || -> Option<bool> {
-        let mut file = regular_file(path).ok()?;
+/// Validate the image in an already opened file using the Proton launch rules.
+pub fn windows_executable(mut file: &File) -> bool {
+    let mut check = || -> Option<bool> {
+        file.rewind().ok()?;
         let mut dos = [0; 64];
         file.read_exact(&mut dos).ok()?;
         if &dos[..2] != b"MZ" {

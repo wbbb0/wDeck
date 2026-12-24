@@ -1,0 +1,494 @@
+use super::*;
+use crossbeam_channel::RecvTimeoutError;
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use wdeck_device::{AudioCommand, DeviceError};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DeviceLane {
+    Local,
+    Audio,
+    Wireless,
+    Information,
+    RadioStatus,
+}
+
+impl DeviceLane {
+    const ALL: [Self; 5] = [
+        Self::Local,
+        Self::Audio,
+        Self::Wireless,
+        Self::Information,
+        Self::RadioStatus,
+    ];
+    const STATUS: [Self; 3] = [Self::Local, Self::Audio, Self::RadioStatus];
+
+    pub fn for_section(section: &str) -> Self {
+        match section {
+            "wifi" | "network" | "bluetooth" => Self::Wireless,
+            "audio" => Self::Audio,
+            "update" | "updates" => Self::Information,
+            _ => Self::Local,
+        }
+    }
+
+    fn for_work(work: &Work) -> Self {
+        match work {
+            Work::Devices { section, .. } => Self::for_section(section),
+            Work::Apply { lane, .. } => *lane,
+            Work::Volume(_) | Work::VolumeStep { .. } => Self::Audio,
+            _ => Self::Local,
+        }
+    }
+}
+
+struct Lane {
+    jobs: Sender<Work>,
+    status_queued: Arc<AtomicBool>,
+}
+
+impl Lane {
+    fn queue_status(&self) -> bool {
+        if self.status_queued.swap(true, Ordering::AcqRel) {
+            return true;
+        }
+        if self.jobs.try_send(Work::ReadStatus).is_ok() {
+            true
+        } else {
+            self.status_queued.store(false, Ordering::Release);
+            false
+        }
+    }
+}
+
+pub(super) struct DeviceWorkers {
+    lanes: [Lane; DeviceLane::ALL.len()],
+}
+
+impl DeviceWorkers {
+    pub fn new(report: Sender<Update>, seat: Option<String>) -> Self {
+        Self::start(|lane, incoming, pending| {
+            let (report, seat) = (report.clone(), seat.clone());
+            thread::spawn(move || Worker::new(lane, seat, report, pending).run(incoming));
+        })
+    }
+
+    fn start(mut launch: impl FnMut(DeviceLane, Receiver<Work>, Arc<AtomicBool>)) -> Self {
+        let lanes = DeviceLane::ALL.map(|lane| {
+            let (jobs, incoming) = bounded(if lane == DeviceLane::Audio { 64 } else { 32 });
+            let status_queued = Arc::new(AtomicBool::new(false));
+            launch(lane, incoming, status_queued.clone());
+            Lane {
+                jobs,
+                status_queued,
+            }
+        });
+        Self { lanes }
+    }
+
+    pub fn queue(&self, job: Work) -> bool {
+        if matches!(job, Work::Status) {
+            let mut accepted = true;
+            for lane in DeviceLane::STATUS {
+                accepted &= self.lanes[lane as usize].queue_status();
+            }
+            return accepted;
+        }
+        if let Work::Refresh(lane) = job {
+            return DeviceLane::STATUS.contains(&lane) && self.lanes[lane as usize].queue_status();
+        }
+        self.lanes[DeviceLane::for_work(&job) as usize]
+            .jobs
+            .try_send(job)
+            .is_ok()
+    }
+}
+
+struct Panel {
+    device: Device,
+    scope: audio::Scope,
+    pairing_view: Option<u64>,
+}
+
+struct Worker {
+    lane: DeviceLane,
+    seat: Option<String>,
+    device: Device,
+    panels: HashMap<Role, Panel>,
+    report: Sender<Update>,
+    status_queued: Arc<AtomicBool>,
+}
+
+impl Worker {
+    fn new(
+        lane: DeviceLane,
+        seat: Option<String>,
+        report: Sender<Update>,
+        status_queued: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            lane,
+            device: open_device(seat.clone()),
+            seat,
+            panels: HashMap::new(),
+            report,
+            status_queued,
+        }
+    }
+
+    fn run(mut self, jobs: Receiver<Work>) {
+        let mut next_poll = Instant::now();
+        let mut next_job = None;
+        loop {
+            let pairing = self.panels.values().any(|panel| panel.device.is_pairing());
+            if pairing && Instant::now() >= next_poll {
+                for (&role, panel) in &mut self.panels {
+                    let page = panel.device.poll_pairing();
+                    if let (Some(view), Some(page)) = (panel.pairing_view, page) {
+                        if panel.scope.live()
+                            && self
+                                .report
+                                .send(Update::Pairing {
+                                    role,
+                                    view,
+                                    page: Box::new(page),
+                                })
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                next_poll = Instant::now() + Duration::from_millis(200);
+            }
+            let action = if let Some(action) = next_job.take() {
+                action
+            } else if pairing {
+                match jobs.recv_timeout(next_poll.saturating_duration_since(Instant::now())) {
+                    Ok(action) => action,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            } else {
+                let Ok(action) = jobs.recv() else { return };
+                action
+            };
+            // Queue the result before releasing the lease gate, preserving
+            // the order observed by the session even at an idle timeout.
+            let _bottom = matches!(&action,Work::Apply{key,..} if key=="device.display.bottom")
+                .then(super::backlight::transaction);
+            let update = if let Work::VolumeStep { target, up } = action {
+                let mut steps = vec![up];
+                while steps.len() < 32 {
+                    match jobs.try_recv() {
+                        Ok(Work::VolumeStep {
+                            target: following,
+                            up,
+                        }) if following == target => steps.push(up),
+                        Ok(other) => {
+                            next_job = Some(other);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                Some(self.volume(target, AudioCommand::Steps(&steps), None))
+            } else {
+                self.apply(action)
+            };
+            if let Some(update) = update {
+                if self.report.send(update).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    fn apply(&mut self, action: Work) -> Option<Update> {
+        Some(match action {
+            Work::ReadStatus => {
+                self.status_queued.store(false, Ordering::Release);
+                match self.lane {
+                    DeviceLane::Local => Update::Local(self.device.local_status()),
+                    DeviceLane::Audio => Update::Audio(self.device.audio_status()),
+                    DeviceLane::RadioStatus => Update::Radio(self.device.radio_status()),
+                    DeviceLane::Wireless | DeviceLane::Information => return None,
+                }
+            }
+            Work::Devices {
+                role,
+                ticket,
+                section,
+                pairing,
+                scope,
+            } => {
+                if !scope.live() {
+                    return None;
+                }
+                let mut device = self
+                    .panels
+                    .remove(&role)
+                    .map(|p| p.device)
+                    .unwrap_or_else(|| open_device(self.seat.clone()));
+                let pairing_view = pairing.as_ref().map(|_| ticket);
+                let page = device.load_with_pairing_scope(&section, pairing.unwrap_or_default());
+                let audio = (self.lane == DeviceLane::Audio).then(|| device.active_audio());
+                self.panels.insert(
+                    role,
+                    Panel {
+                        device,
+                        scope,
+                        pairing_view,
+                    },
+                );
+                Update::Page {
+                    role,
+                    ticket,
+                    bottom_adjusted: false,
+                    audio,
+                    result: Ok(Box::new(page)),
+                }
+            }
+            Work::Apply {
+                role,
+                revision,
+                key,
+                value,
+                ticket,
+                scope,
+                ..
+            } => {
+                let panel = self.panels.get_mut(&role)?;
+                if panel.scope != scope || !scope.live() {
+                    return None;
+                }
+                let start = Instant::now();
+                let result = panel
+                    .device
+                    .apply_scoped(revision, &key, &value, || scope.live());
+                let result = if key == "device.display.main" {
+                    let light = panel.device.main_backlight();
+                    brightness::log(
+                        "settings",
+                        ticket,
+                        value.parse().unwrap_or(0),
+                        light.as_ref(),
+                        result.as_ref().err().copied(),
+                        start,
+                    );
+                    self.report.send(Update::Main(light)).ok()?;
+                    result.or_else(|error| Ok(reload_failed(&mut panel.device, "display", error)))
+                } else if self.lane == DeviceLane::Audio {
+                    result.or_else(|error| Ok(reload_failed(&mut panel.device, "audio", error)))
+                } else {
+                    result
+                };
+                let audio = (self.lane == DeviceLane::Audio).then(|| panel.device.active_audio());
+                Update::Page {
+                    role,
+                    ticket,
+                    audio,
+                    bottom_adjusted: key == "device.display.bottom" && result.is_ok(),
+                    result: result.map(Box::new).map_err(|e| e.to_string()),
+                }
+            }
+            Work::Volume(write) => {
+                let (ticket, target, level) = write.take();
+                if !target.scope.live() {
+                    return None;
+                }
+                self.volume(
+                    target.device,
+                    AudioCommand::Absolute(level),
+                    Some((ticket, target.scope)),
+                )
+            }
+            Work::Brightness(write) => Update::Brightness(write.apply(&self.device)),
+            Work::ReadMain => Update::Main(self.device.main_backlight()),
+            _ => return None,
+        })
+    }
+
+    fn volume(
+        &self,
+        target: AudioTarget,
+        change: AudioCommand<'_>,
+        origin: Option<(u64, audio::Scope)>,
+    ) -> Update {
+        let input = target.input();
+        let result = self.device.change_audio(&target, change, || {
+            origin.as_ref().is_none_or(|(_, scope)| scope.live())
+        });
+        let (reading, error) = match result {
+            Ok(reading) => (Some(reading), None),
+            Err(error) => (self.device.audio_reading(input), Some(error)),
+        };
+        let (ticket, scope) =
+            origin.map_or((None, None), |(ticket, scope)| (Some(ticket), Some(scope)));
+        Update::Volume(audio::Readback {
+            input,
+            ticket,
+            scope,
+            reading,
+            error,
+        })
+    }
+}
+
+fn reload_failed(device: &mut Device, section: &str, error: DeviceError) -> Page {
+    let mut page = device.load(section);
+    page.error = error.to_string();
+    page
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocked_wireless_lane_does_not_delay_short_controls_and_combines_status_requests() {
+        use crossbeam_channel::unbounded;
+        let (events, observed) = unbounded::<(DeviceLane, &'static str)>();
+        let (release, wire_block) = bounded(0);
+        let mut threads = Vec::new();
+        let workers = DeviceWorkers::start(|lane, incoming, pending| {
+            let (wire_block, events) = (wire_block.clone(), events.clone());
+            threads.push(thread::spawn(move || {
+                for work in incoming {
+                    let name = match work {
+                        Work::Devices { .. } => {
+                            events.send((lane, "scan-started")).unwrap();
+                            wire_block.recv().unwrap();
+                            "scan-ended"
+                        }
+                        Work::Apply { key, .. } if key == "device.cancel" => "cancel",
+                        Work::Apply { key, .. } if key == "device.confirm.apply" => "confirm",
+                        Work::VolumeStep { .. } => "volume-step",
+                        Work::ReadMain => "brightness",
+                        Work::ReadStatus => {
+                            pending.store(false, Ordering::Release);
+                            "status"
+                        }
+                        _ => panic!("unexpected control job"),
+                    };
+                    events.send((lane, name)).unwrap();
+                }
+            }));
+        });
+        let scope = audio::Scope::default();
+        let apply = |key: &str| Work::Apply {
+            role: Role::Home,
+            key: key.into(),
+            value: String::new(),
+            ticket: 2,
+            revision: 1,
+            lane: DeviceLane::Wireless,
+            scope: scope.clone(),
+        };
+        let expect = || observed.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(workers.queue(Work::Devices {
+            role: Role::Home,
+            ticket: 1,
+            section: "wifi".into(),
+            pairing: None,
+            scope: scope.clone(),
+        }));
+        assert_eq!(expect(), (DeviceLane::Wireless, "scan-started"));
+        assert!(workers.queue(apply("device.cancel")));
+        assert!(workers.queue(apply("device.confirm.apply")));
+        for _ in 0..30 {
+            assert!(workers.queue(Work::Status));
+        }
+        assert!(workers.queue(Work::ReadMain));
+        assert!(workers.queue(Work::VolumeStep {
+            target: audio::tests::target(47),
+            up: true
+        }));
+        let mut lanes = std::collections::HashSet::new();
+        while lanes.len() < 2 {
+            match expect() {
+                (_, "status") => {}
+                (DeviceLane::Audio, "volume-step") => {
+                    lanes.insert("volume");
+                }
+                (DeviceLane::Local, "brightness") => {
+                    lanes.insert("brightness");
+                }
+                event => panic!("unexpected event from blocked lane: {event:?}"),
+            }
+        }
+        release.send(()).unwrap();
+        let mut wireless = Vec::new();
+        while wireless.len() < 3 {
+            if let (DeviceLane::Wireless, event) = expect() {
+                wireless.push(event);
+            }
+        }
+        assert_eq!(wireless, ["scan-ended", "cancel", "confirm"]);
+        drop(workers);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert!(observed
+            .try_iter()
+            .all(|(lane, _)| lane != DeviceLane::Wireless));
+    }
+
+    #[test]
+    fn blocked_radio_status_cannot_hold_pairing_confirm_or_cancel() {
+        let (started, status) = crossbeam_channel::unbounded();
+        let (release, blocked) = bounded(0);
+        let (seen, pairing) = bounded(2);
+        let mut threads = Vec::new();
+        let workers = DeviceWorkers::start(|lane, incoming, pending| {
+            let (started, blocked, seen) = (started.clone(), blocked.clone(), seen.clone());
+            threads.push(thread::spawn(move || {
+                let mut first_status = true;
+                for work in incoming {
+                    match (lane, work) {
+                        (DeviceLane::RadioStatus, Work::ReadStatus) => {
+                            pending.store(false, Ordering::Release);
+                            started.send(()).unwrap();
+                            if std::mem::take(&mut first_status) {
+                                blocked.recv().unwrap();
+                            }
+                        }
+                        (DeviceLane::Wireless, Work::Apply { key, .. }) => seen.send(key).unwrap(),
+                        work => panic!("unexpected work: {:?}", work.0),
+                    }
+                }
+            }));
+        });
+        let scope = audio::Scope::default();
+        assert!(workers.queue(Work::Refresh(DeviceLane::RadioStatus)));
+        status.recv_timeout(Duration::from_secs(2)).unwrap();
+        for _ in 0..30 {
+            assert!(workers.queue(Work::Refresh(DeviceLane::RadioStatus)));
+        }
+        for key in ["device.bt.confirm", "device.cancel"] {
+            assert!(workers.queue(Work::Apply {
+                role: Role::Home,
+                key: key.into(),
+                value: String::new(),
+                ticket: 2,
+                revision: 1,
+                lane: DeviceLane::Wireless,
+                scope: scope.clone(),
+            }));
+            assert_eq!(pairing.recv_timeout(Duration::from_secs(2)).unwrap(), key);
+        }
+        release.send(()).unwrap();
+        drop(release);
+        drop(workers);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(status.try_iter().count(), 1);
+    }
+}

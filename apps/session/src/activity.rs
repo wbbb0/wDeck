@@ -1,0 +1,374 @@
+//! The switcher and notification reader navigate the same session-owned state.
+//! Status never confers window ownership or permission to signal a process.
+use super::*;
+use crate::pages::View;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Failure {
+    Launch(&'static str),
+    Backup(&'static str),
+}
+impl Failure {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Launch(_) => "启动未完成",
+            Self::Backup(_) => "备份未完成",
+        }
+    }
+    fn message(self) -> &'static str {
+        match self {
+            Self::Launch(reason) | Self::Backup(reason) => reason,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Stage {
+    Preparing,
+    Waiting,
+    Running,
+    Closing,
+    Backup,
+    Failed(Failure),
+    Finished,
+}
+impl Stage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Preparing => "准备启动",
+            Self::Waiting => "等待窗口",
+            Self::Running => "运行中",
+            Self::Closing => "已请求退出",
+            Self::Backup => "检查并备份存档",
+            Self::Failed(reason) => reason.label(),
+            Self::Finished => "任务已结束",
+        }
+    }
+    fn detail(self) -> &'static str {
+        match self {
+            Self::Preparing => "正在准备启动环境，请稍候",
+            Self::Waiting => "还没有可切换的窗口。可以返回主页，窗口就绪后再切换。",
+            Self::Running => "窗口已就绪",
+            Self::Closing => "应用尚未退出。如有保存提示，请切回应用处理。",
+            Self::Backup => "完成后可以再次启动",
+            Self::Failed(reason) => reason.message(),
+            Self::Finished => "可以返回主页",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct History {
+    // Bounded session history. A failed task is not a live process.
+    issues: VecDeque<(String, Failure)>,
+    closing: HashMap<String, Instant>,
+    attempts_failed: u32,
+}
+impl History {
+    fn failure(&self, id: &str) -> Option<Failure> {
+        self.issues
+            .iter()
+            .find_map(|(key, reason)| (key == id).then_some(*reason))
+    }
+    pub(super) fn len(&self) -> u32 {
+        self.attempts_failed
+    }
+    pub(super) fn dismiss(&mut self, id: &str) -> bool {
+        let n = self.issues.len();
+        self.issues.retain(|(key, _)| key != id);
+        self.issues.len() != n
+    }
+    pub(super) fn begin(&mut self, id: &str) {
+        self.dismiss(id);
+        self.clear_exit(id);
+    }
+    pub(super) fn clear_exit(&mut self, id: &str) {
+        self.closing.remove(id);
+    }
+    pub(super) fn requested_exit(&mut self, id: &str) {
+        // Steam reports a terminal outcome. Leave a short grace period for
+        // its worker to deliver it before falling back to a UI timeout.
+        let timeout = if id == "steam" {
+            wdeck_launcher::STEAM_SHUTDOWN_TIMEOUT + Duration::from_secs(5)
+        } else {
+            Duration::from_secs(12)
+        };
+        self.closing.insert(id.into(), Instant::now() + timeout);
+    }
+    fn record(&mut self, id: &str, failure: Failure) {
+        self.attempts_failed = self.attempts_failed.saturating_add(1);
+        self.dismiss(id);
+        self.issues.push_front((id.into(), failure));
+        self.issues.truncate(16);
+    }
+    pub(super) fn expire(&mut self) -> bool {
+        self.expire_at(Instant::now())
+    }
+    fn expire_at(&mut self, now: Instant) -> bool {
+        let n = self.closing.len();
+        self.closing.retain(|_, deadline| *deadline > now);
+        self.closing.len() != n
+    }
+    fn stage(&self, id: &str, present: bool, preparing: bool, window: bool, backup: bool) -> Stage {
+        if present {
+            if self.closing.contains_key(id) {
+                Stage::Closing
+            } else if window {
+                Stage::Running
+            } else if preparing {
+                Stage::Preparing
+            } else {
+                Stage::Waiting
+            }
+        } else if backup {
+            Stage::Backup
+        } else if let Some(reason) = self.failure(id) {
+            Stage::Failed(reason)
+        } else {
+            Stage::Finished
+        }
+    }
+}
+
+impl Core {
+    fn stage(&self, id: &str) -> Stage {
+        let present = self.tasks.present(id);
+        let preparing = present
+            && self.pending_launch.contains_key(id)
+            && !self.dispatched.contains(id)
+            && !self.tasks.nested.contains_key(id)
+            && self.tasks.groups.get(id).is_some_and(Vec::is_empty);
+        self.activity.stage(
+            id,
+            present,
+            preparing,
+            present && self.tasks.owned_window(id).is_some(),
+            self.pending_backups.contains(id),
+        )
+    }
+    fn task_identity(&self, id: &str) -> (String, String) {
+        if let Some(game) = self.games.iter().find(|r| r.id() == id) {
+            return (game.install.name.clone(), game.install.art.cover.clone());
+        }
+        if let Some(app) = self
+            .apps
+            .iter()
+            .find(|app| Some(app.id.as_str()) == id.strip_prefix("app:"))
+        {
+            return (app.title.clone(), app.icon.clone());
+        }
+        (
+            if id == "steam" { "Steam" } else { "应用" }.into(),
+            String::new(),
+        )
+    }
+    pub(super) fn activity_cards(&self, list: &mut Vec<Card>) {
+        for card in list.iter_mut().filter(|c| self.tasks.present(&c.id)) {
+            let stage = self.stage(&card.id);
+            card.inspect = self.tasks.owned_window(&card.id).is_none();
+            if stage != Stage::Running {
+                card.subtitle = stage.label().into();
+                if stage == Stage::Closing {
+                    card.close_label.clear();
+                }
+            }
+        }
+        let failures = self
+            .activity
+            .issues
+            .iter()
+            .map(|(id, _)| id)
+            .filter(|id| !self.pending_backups.contains(*id));
+        for id in self.pending_backups.iter().chain(failures) {
+            if self.tasks.present(id) {
+                continue;
+            }
+            let stage = self.stage(id);
+            let (title, art) = self.task_identity(id);
+            list.push(Card {
+                id: id.clone(),
+                title,
+                art,
+                inspect: true,
+                subtitle: stage.label().into(),
+                attention: matches!(stage, Stage::Failed(_)),
+                ..Default::default()
+            });
+        }
+    }
+    pub(super) fn record_failure(&mut self, id: &str, failure: Failure) -> Result<()> {
+        self.activity.record(id, failure);
+        let (name, _) = self.task_identity(id);
+        self.banner(Toast {
+            id: id.into(),
+            title: format!("{name} · {}", failure.label()),
+            body: failure.message().into(),
+            ..Default::default()
+        });
+        self.cards();
+        self.refresh_activity()
+    }
+    pub(super) fn backup_complete(
+        &mut self,
+        id: &str,
+        status: &wdeck_archive_ui::BackupReport,
+    ) -> Result<()> {
+        if status.failed() {
+            self.record_failure(id, Failure::Backup(status.message()))?;
+        }
+        self.cards();
+        self.update_notices()
+    }
+    pub(super) fn openable_task(&self, id: &str) -> bool {
+        self.known_task(id)
+            || self.tasks.present(id)
+            || self.pending_backups.contains(id)
+            || self.activity.failure(id).is_some()
+    }
+    pub(super) fn visit_task(&mut self, id: &str) -> Result<()> {
+        if self.known_task(id) {
+            return self.go(id);
+        }
+        if self.openable_task(id) {
+            self.push(Role::Home, View::Activity(id.into()))?;
+            return self.go("home");
+        }
+        self.update_notices()?;
+        self.inform("该任务已经结束");
+        Ok(())
+    }
+    pub(super) fn refresh_activity(&mut self) -> Result<()> {
+        if matches!(self.pages.view(Role::Home), Some(View::Activity(_))) {
+            self.render_page(Role::Home)?;
+        }
+        Ok(())
+    }
+    pub(super) fn activity_page(&self, id: &str) -> Page {
+        let (name, art) = self.task_identity(id);
+        let stage = self.stage(id);
+        let mut page = Page::new(format!("task.{id}"), name).note(stage.label());
+        page.art = art;
+        page.push(Field::new("status", stage.detail()).readonly());
+        if self.known_task(id) {
+            page.push(Field::new("visit", "切换到窗口").action());
+        }
+        let game = self.games.iter().find(|g| g.id() == id && !g.hidden);
+        if let Stage::Failed(failure) = stage {
+            let retry = matches!(failure, Failure::Launch(_))
+                && (game.is_some()
+                    || id == "steam"
+                    || self
+                        .apps
+                        .iter()
+                        .any(|a| Some(a.id.as_str()) == id.strip_prefix("app:")));
+            if retry {
+                page.push(Field::new("retry", "重新启动").action());
+            }
+            if let Some(game) = game {
+                if matches!(failure, Failure::Backup(_)) && game.steam.is_none() {
+                    page.push(Field::new("saves", "查看存档与备份").action());
+                }
+                page.push(
+                    Field::new(
+                        "details",
+                        if game.steam.is_some() {
+                            "查看游戏详情"
+                        } else {
+                            "游戏详情与修复"
+                        },
+                    )
+                    .action(),
+                );
+                page.push(Field::new("options", "游戏设置").action());
+            }
+            page.push(Field::new("dismiss", "从后台移除这条记录").action());
+        }
+        page
+    }
+    pub(super) fn activity_action(&mut self, id: &str, action: &str) -> Result<()> {
+        if action == "visit" && self.known_task(id) {
+            self.pop(Role::Home)?;
+            return self.go(id);
+        }
+        if !matches!(self.stage(id), Stage::Failed(_)) {
+            return self.refresh_activity();
+        }
+        match action {
+            "dismiss" => {
+                self.activity.dismiss(id);
+                self.cards();
+                self.update_notices()?;
+                self.pop(Role::Home)
+            }
+            "saves" => self.game_action(id, GameAction::Saves),
+            "details" => self.game_action(id, GameAction::Details),
+            "options" => self.game_action(id, GameAction::Settings),
+            "retry" if matches!(self.stage(id), Stage::Failed(Failure::Launch(_))) => {
+                self.pop(Role::Home)?;
+                if id == "steam" {
+                    self.steam()
+                } else if let Some(app) = id.strip_prefix("app:") {
+                    self.application(app, false)
+                } else {
+                    self.game_action(id, GameAction::Play)
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn live_work_precedes_failures_and_retry_clears_history() {
+        let mut h = History::default();
+        h.record("a", Failure::Launch("缺少文件"));
+        assert_eq!(h.stage("a", false, false, false, true), Stage::Backup);
+        assert_eq!(h.stage("a", true, true, false, false), Stage::Preparing);
+        assert_eq!(
+            h.stage("a", false, false, false, false),
+            Stage::Failed(Failure::Launch("缺少文件"))
+        );
+        h.begin("a");
+        assert_eq!(h.stage("a", true, false, false, false), Stage::Waiting);
+        assert_eq!(h.stage("a", true, false, true, false), Stage::Running);
+        h.requested_exit("a");
+        assert_eq!(h.stage("a", true, false, true, false), Stage::Closing);
+        h.clear_exit("a");
+        assert_eq!(h.stage("a", true, false, true, false), Stage::Running);
+        assert_eq!(h.stage("a", false, false, false, false), Stage::Finished);
+    }
+    #[test]
+    fn steam_exit_stays_pending_until_a_reply_or_the_worker_deadline() {
+        let mut h = History::default();
+        h.requested_exit("steam");
+        h.requested_exit("other");
+        let start = Instant::now();
+        assert!(h.expire_at(start + Duration::from_secs(14)));
+        assert_eq!(h.stage("other", true, false, true, false), Stage::Running);
+        assert_eq!(h.stage("steam", true, false, true, false), Stage::Closing);
+        assert!(!h.expire_at(start + wdeck_launcher::STEAM_SHUTDOWN_TIMEOUT));
+        assert!(
+            h.expire_at(start + wdeck_launcher::STEAM_SHUTDOWN_TIMEOUT + Duration::from_secs(6))
+        );
+        h.requested_exit("steam");
+        h.clear_exit("steam");
+        assert_eq!(h.stage("steam", true, false, true, false), Stage::Running);
+    }
+    #[test]
+    fn history_is_bounded_and_superseded_by_one_failure_per_installation() {
+        let mut h = History::default();
+        for i in 0..40 {
+            h.record(&i.to_string(), Failure::Launch("无窗口"));
+        }
+        h.record("39", Failure::Backup("不可用"));
+        assert!(h.failure("0").is_none());
+        assert_eq!(h.issues.len(), 16);
+        assert_eq!(h.failure("39"), Some(Failure::Backup("不可用")));
+        assert!(h.dismiss("39"));
+        assert!(!h.dismiss("39"));
+        assert_eq!(h.len(), 41);
+    }
+}

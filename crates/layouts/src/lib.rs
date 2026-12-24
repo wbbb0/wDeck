@@ -7,7 +7,7 @@ pub use store::{
     name_with_gamepad, preset, preset_with_gamepad, rename, LayoutInfo, LayoutPatch, DESKTOP_ID,
     GAMEPAD_ID,
 };
-pub use ui::{LayoutEffect, Layouts};
+pub use ui::{LayoutEffect, LayoutSummary, Layouts};
 
 pub type Result<T> = std::result::Result<T, LayoutError>;
 

@@ -2,10 +2,11 @@ use crate::names::target_key;
 use crate::work::{publication, recovered_publication, validate_plan, Prepared, Verified};
 use crate::{
     inspect_recovery, problem, verify_for_publish, Cancellation, ImportMode, ImportPlan, Issue,
-    Job, JobId, JobState, Published, Result, RootIdentity,
+    Job, JobId, JobState, Published, Result, RootIdentity, SourceKind,
 };
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use uuid::Uuid;
 
@@ -33,6 +34,7 @@ pub fn install_schema(db: &Connection) -> Result<()> {
     if !columns_have_root {
         db.execute("ALTER TABLE storage_jobs ADD COLUMN target_root TEXT", [])?;
     }
+    crate::operations::install_schema(db)?;
     Ok(())
 }
 
@@ -72,21 +74,134 @@ fn create_with_move(
         }
         return Ok(job);
     }
+    create_prepared_idempotent(db, id, capture_creation(plan.clone(), None)?)
+}
+
+/// Preserve the existing plan JSON layout while binding newer selections.
+#[derive(Serialize, Deserialize)]
+struct StoredPlan {
+    #[serde(flatten)]
+    plan: ImportPlan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_kind: Option<SourceKind>,
+}
+
+pub struct PreparedJobCreation {
+    plan: ImportPlan,
+    target_root: Option<RootIdentity>,
+    source_kind: Option<SourceKind>,
+}
+
+impl PreparedJobCreation {
+    pub fn source_kind(&self) -> Option<SourceKind> {
+        self.source_kind
+    }
+}
+
+/// Resolve the target root on the storage worker before handing the plan to SQLite.
+pub fn prepare_job_creation(
+    plan: ImportPlan,
+    roots: Option<&crate::MoveRoots>,
+) -> Result<PreparedJobCreation> {
+    prepare_job_creation_with_source_kind(plan, roots, None)
+}
+
+pub fn prepare_job_creation_with_source_kind(
+    plan: ImportPlan,
+    roots: Option<&crate::MoveRoots>,
+    expected: Option<SourceKind>,
+) -> Result<PreparedJobCreation> {
+    let approved = roots.is_some_and(|roots| roots.allows(&plan.source));
+    validate_plan(&plan, approved)?;
+    capture_creation(plan, expected)
+}
+
+fn capture_creation(
+    plan: ImportPlan,
+    source_kind: Option<SourceKind>,
+) -> Result<PreparedJobCreation> {
     let target_root = plan
         .library_root
         .as_deref()
         .map(RootIdentity::capture)
         .transpose()?;
+    Ok(PreparedJobCreation {
+        plan,
+        target_root,
+        source_kind,
+    })
+}
+
+pub fn create_prepared_idempotent(
+    db: &Connection,
+    id: JobId,
+    value: PreparedJobCreation,
+) -> Result<Job> {
+    let PreparedJobCreation {
+        plan,
+        target_root,
+        source_kind,
+    } = value;
+    if let Some(job) = load(db, id)? {
+        if job.plan != plan {
+            return Err(problem(
+                Issue::Conflict,
+                "job identity already belongs to another plan",
+            ));
+        }
+        return match source_kind {
+            Some(expected) => bind_source_kind(db, id, expected),
+            None => Ok(job),
+        };
+    }
     db.execute(
         "INSERT INTO storage_jobs (id, generation, state, plan, target_root) VALUES (?1, 1, ?2, ?3, ?4)",
         params![
             id.to_string(),
             serde_json::to_string(&JobState::Pending)?,
-            serde_json::to_string(plan)?,
+            serde_json::to_string(&StoredPlan { plan, source_kind })?,
             target_root.as_ref().map(serde_json::to_string).transpose()?,
         ],
     )?;
     require_job(db, id)
+}
+
+/// Apply a source choice still present in a legacy draft before retrying I/O.
+/// A recorded choice and a prepared source are immutable for this job identity.
+pub fn bind_source_kind(db: &Connection, id: JobId, expected: SourceKind) -> Result<Job> {
+    let mut job = require_job(db, id)?;
+    if let Some(kind) = job.source_kind {
+        kind.check(expected == SourceKind::Directory)?;
+        return Ok(job);
+    }
+    if let Some(prepared) = &job.prepared {
+        expected.check(prepared.source_is_directory())?;
+    }
+    if !matches!(
+        job.state,
+        JobState::Pending | JobState::Waiting | JobState::Ready
+    ) || crate::operations::has_pending(db, id)?
+    {
+        return Err(problem(
+            Issue::Busy,
+            "source scope cannot change in this job state",
+        ));
+    }
+    job.source_kind = Some(expected);
+    store_plan(db, &job)?;
+    Ok(job)
+}
+
+fn store_plan(db: &Connection, job: &Job) -> Result<()> {
+    let plan = StoredPlan {
+        plan: job.plan.clone(),
+        source_kind: job.source_kind,
+    };
+    db.execute(
+        "UPDATE storage_jobs SET plan = ?2 WHERE id = ?1",
+        params![job.id.to_string(), serde_json::to_string(&plan)?],
+    )?;
+    Ok(())
 }
 
 fn decode<T: DeserializeOwned>(index: usize, value: &str) -> rusqlite::Result<T> {
@@ -103,12 +218,14 @@ fn job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
     let id = Uuid::parse_str(&row.get::<_, String>(0)?).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
     })?;
+    let StoredPlan { plan, source_kind } = decode(3, &row.get::<_, String>(3)?)?;
     Ok(Job {
         id,
         generation: u64::try_from(row.get::<_, i64>(1)?)
             .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(1, -1))?,
         state: decode(2, &row.get::<_, String>(2)?)?,
-        plan: decode(3, &row.get::<_, String>(3)?)?,
+        plan,
+        source_kind,
         prepared: row
             .get::<_, Option<String>>(4)?
             .map(|data| decode(4, &data))
@@ -136,6 +253,30 @@ pub fn load(db: &Connection, id: JobId) -> Result<Option<Job>> {
     ).optional()?)
 }
 
+/// Read registration scope without deserializing a large prepared manifest on
+/// the session actor. Old records without publication evidence stay restricted.
+pub fn directory_registration(db: &Connection, id: JobId, origin: &RootIdentity) -> Result<bool> {
+    let state = serde_json::to_string(&JobState::Published)?;
+    let published_origin: Option<String> = db
+        .query_row(
+            "SELECT json_extract(published,'$.origin') FROM storage_jobs
+             WHERE id=?1 AND state=?2 AND prepared IS NOT NULL
+               AND (json_extract(plan,'$.mode') IN ('copy','move','extract_rar')
+                    OR (json_extract(plan,'$.mode')='reference'
+                        AND json_extract(prepared,'$.source.directory')=1))",
+            params![id.to_string(), state],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(published_origin
+        .as_deref()
+        .map(serde_json::from_str::<RootIdentity>)
+        .transpose()?
+        .as_ref()
+        == Some(origin))
+}
+
 pub fn list(db: &Connection) -> Result<Vec<Job>> {
     let mut statement = db.prepare(
         "SELECT id, generation, state, plan, prepared, published, issue, target_root FROM storage_jobs ORDER BY rowid",
@@ -148,16 +289,15 @@ fn require_job(db: &Connection, id: JobId) -> Result<Job> {
     load(db, id)?.ok_or_else(|| problem(Issue::Review, "unknown import job"))
 }
 
-fn reviewed_move(db: &Connection, id: JobId) -> Result<Job> {
-    let job = require_job(db, id)?;
+fn reviewed_move(job: &Job) -> Result<()> {
     validate_plan(&job.plan, true)?;
-    let prepared = crate::work::need_prepared(&job)?;
+    let prepared = crate::work::need_prepared(job)?;
     if job.state != JobState::Review
         || job.plan.mode != ImportMode::Move
         || job.plan.destination.is_none()
         || job.published.is_some()
         || !crate::work::approved_move(prepared)
-        || prepared.job_id != id
+        || prepared.job_id != job.id
         || prepared.generation != job.generation
         || prepared.origin == RootIdentity::default()
         || !prepared.source_is_directory()
@@ -168,12 +308,19 @@ fn reviewed_move(db: &Connection, id: JobId) -> Result<Job> {
             "expected an approved move under review",
         ));
     }
-    Ok(job)
+    Ok(())
 }
 
 /// Resume reconciliation only. Never executes or authorizes another rename.
 pub fn recheck_move(db: &Connection, id: JobId) -> Result<Job> {
-    let mut job = reviewed_move(db, id)?;
+    let mut job = require_job(db, id)?;
+    reviewed_move(&job)?;
+    if crate::operations::has_pending(db, id)? {
+        return Err(problem(
+            Issue::Busy,
+            "operation already has a recovery intent",
+        ));
+    }
     set_state(db, id, JobState::Publishing, None)?;
     job.state = JobState::Publishing;
     job.issue = None;
@@ -183,8 +330,15 @@ pub fn recheck_move(db: &Connection, id: JobId) -> Result<Job> {
 /// Dismiss a review only when the approved original is still at its old
 /// location and the target is provably absent or unrelated. No cleanup.
 pub fn abandon_unmoved(db: &Connection, id: JobId) -> Result<()> {
-    let job = reviewed_move(db, id)?;
-    let prepared = crate::work::need_prepared(&job)?;
+    let job = require_job(db, id)?;
+    finish_abandon_unmoved(db, check_abandon_unmoved(&job)?)
+}
+
+pub struct AbandonProof(Job);
+
+pub fn check_abandon_unmoved(job: &Job) -> Result<AbandonProof> {
+    reviewed_move(job)?;
+    let prepared = crate::work::need_prepared(job)?;
     let original = &prepared.origin;
     let uncertain = || {
         problem(
@@ -195,7 +349,7 @@ pub fn abandon_unmoved(db: &Connection, id: JobId) -> Result<()> {
     if RootIdentity::capture(&job.plan.source)? != *original {
         return Err(uncertain());
     }
-    let library = crate::work::open_library(&job)?;
+    let library = crate::work::open_library(job)?;
     let target = job.plan.destination.as_deref().ok_or_else(uncertain)?;
     match library.read_path(target) {
         Ok(file) if file.metadata()?.is_dir() => {
@@ -210,10 +364,26 @@ pub fn abandon_unmoved(db: &Connection, id: JobId) -> Result<()> {
     if RootIdentity::capture(&job.plan.source)? != *original {
         return Err(uncertain());
     }
-    set_state(db, id, JobState::Cancelled, Some(Issue::Cancelled))
+    Ok(AbandonProof(job.clone()))
 }
 
-fn set_state(db: &Connection, id: JobId, state: JobState, issue: Option<Issue>) -> Result<()> {
+pub fn finish_abandon_unmoved(db: &Connection, proof: AbandonProof) -> Result<()> {
+    let job = require_job(db, proof.0.id)?;
+    if job != proof.0 || crate::operations::has_pending(db, job.id)? {
+        return Err(problem(
+            Issue::Busy,
+            "move review changed during verification",
+        ));
+    }
+    set_state(db, job.id, JobState::Cancelled, Some(Issue::Cancelled))
+}
+
+pub(crate) fn set_state(
+    db: &Connection,
+    id: JobId,
+    state: JobState,
+    issue: Option<Issue>,
+) -> Result<()> {
     db.execute(
         "UPDATE storage_jobs SET state = ?2, issue = ?3 WHERE id = ?1",
         params![
@@ -237,10 +407,7 @@ pub fn set_destination(db: &Connection, id: JobId, relative: &Path) -> Result<Jo
         return Err(problem(Issue::Busy, "job cannot change its destination"));
     }
     job.plan.destination = Some(relative.into());
-    db.execute(
-        "UPDATE storage_jobs SET plan = ?2 WHERE id = ?1",
-        params![id.to_string(), serde_json::to_string(&job.plan)?],
-    )?;
+    store_plan(db, &job)?;
     Ok(job)
 }
 
@@ -277,6 +444,9 @@ pub fn record_prepared(db: &Connection, id: JobId, prepared: &Prepared) -> Resul
         || !matches!(job.state, JobState::Pending | JobState::Waiting)
     {
         return Err(problem(Issue::Busy, "prepared result is stale"));
+    }
+    if let Some(expected) = job.source_kind {
+        expected.check(prepared.source_is_directory())?;
     }
     job.state = JobState::Ready;
     job.issue = None;
@@ -350,7 +520,13 @@ where
 {
     let transaction = db.unchecked_transaction()?;
     register_installation(&transaction, published)?;
-    transaction.execute(
+    set_published(&transaction, published)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+pub(crate) fn set_published(db: &Connection, published: &Published) -> Result<()> {
+    db.execute(
         "UPDATE storage_jobs SET state = ?2, published = ?3, issue = NULL WHERE id = ?1",
         params![
             published.job_id.to_string(),
@@ -358,7 +534,6 @@ where
             serde_json::to_string(published)?
         ],
     )?;
-    transaction.commit()?;
     Ok(())
 }
 
@@ -385,6 +560,12 @@ pub fn publish_verified<F>(
 where
     F: FnOnce(&Transaction<'_>, &Published) -> Result<()>,
 {
+    if crate::operations::has_pending(db, id)? {
+        return Err(problem(
+            Issue::Busy,
+            "publication already has a recovery intent",
+        ));
+    }
     let job = require_job(db, id)?;
     if let Some(published) = job.published {
         return Ok(published);
@@ -426,10 +607,76 @@ pub enum Recovery {
     Review,
 }
 
+/// Read-only proof for the old job format. Only the worker can construct it.
+pub struct LegacyRecovery {
+    previous: Job,
+    check: RecoveryCheck,
+    published: Option<Published>,
+}
+
+pub fn check_legacy_recovery(job: &Job, cancel: &Cancellation) -> Result<LegacyRecovery> {
+    let mut check = inspect_recovery(job, cancel)?;
+    let published = if check == RecoveryCheck::Register {
+        let published = recovered_publication(job, cancel)?;
+        if published.is_none() {
+            check = RecoveryCheck::Review;
+        }
+        published
+    } else {
+        None
+    };
+    Ok(LegacyRecovery {
+        previous: job.clone(),
+        check,
+        published,
+    })
+}
+
+pub fn finish_legacy_recovery<F>(
+    db: &Connection,
+    proof: LegacyRecovery,
+    register_installation: F,
+) -> Result<Recovery>
+where
+    F: FnOnce(&Transaction<'_>, &Published) -> Result<()>,
+{
+    let job = require_job(db, proof.previous.id)?;
+    if let Some(published) = &job.published {
+        return Ok(Recovery::Published(published.clone()));
+    }
+    if job != proof.previous || crate::operations::has_pending(db, job.id)? {
+        return Err(problem(Issue::Busy, "legacy recovery result is stale"));
+    }
+    match proof.check {
+        RecoveryCheck::Register => {
+            let published = proof
+                .published
+                .ok_or_else(|| problem(Issue::Review, "publication proof missing"))?;
+            register(db, &published, register_installation)?;
+            Ok(Recovery::Published(published))
+        }
+        RecoveryCheck::Retry => {
+            set_state(db, job.id, JobState::Ready, None)?;
+            Ok(Recovery::Ready)
+        }
+        RecoveryCheck::Review => {
+            set_state(db, job.id, JobState::Review, Some(Issue::Review))?;
+            Ok(Recovery::Review)
+        }
+        RecoveryCheck::Unchanged => Ok(Recovery::Unchanged(job.state)),
+    }
+}
+
 pub fn recover<F>(db: &Connection, id: JobId, register_installation: F) -> Result<Recovery>
 where
     F: FnOnce(&Transaction<'_>, &Published) -> Result<()>,
 {
+    if crate::operations::has_pending(db, id)? {
+        return Err(problem(
+            Issue::Busy,
+            "publication requires its operation proof",
+        ));
+    }
     let job = require_job(db, id)?;
     let check = inspect_recovery(&job, &Cancellation::default())?;
     finish_recovery(db, &job, check, register_installation)
@@ -444,6 +691,12 @@ pub fn finish_recovery<F>(
 where
     F: FnOnce(&Transaction<'_>, &Published) -> Result<()>,
 {
+    if crate::operations::has_pending(db, previous.id)? {
+        return Err(problem(
+            Issue::Busy,
+            "publication requires its operation proof",
+        ));
+    }
     let job = require_job(db, previous.id)?;
     if let Some(published) = job.published {
         return Ok(Recovery::Published(published));
@@ -459,7 +712,10 @@ where
     }
     match check {
         RecoveryCheck::Register => {
-            let published = recovered_publication(&job)?;
+            let Some(published) = recovered_publication(&job, &Cancellation::default())? else {
+                set_state(db, job.id, JobState::Review, Some(Issue::Review))?;
+                return Ok(Recovery::Review);
+            };
             register(db, &published, register_installation)?;
             Ok(Recovery::Published(published))
         }

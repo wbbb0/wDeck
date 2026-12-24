@@ -142,11 +142,20 @@ pub struct Game {
     pub profile: String,
 }
 impl Game {
+    /// Keep the command paired with the label even if a background scan
+    /// finishes between selecting the tile and handling its request.
+    pub fn primary_action(&self) -> crate::GameAction {
+        if !self.running && !self.available && self.runner == Runner::Steam {
+            crate::GameAction::Details
+        } else {
+            crate::GameAction::Play
+        }
+    }
     pub fn action(&self) -> &'static str {
         if self.running {
             "切回"
-        } else if !self.available && self.runner == Runner::Steam {
-            "在 Steam 中查看"
+        } else if self.primary_action() == crate::GameAction::Details {
+            "查看详情"
         } else {
             "启动游戏"
         }
@@ -178,6 +187,8 @@ pub struct Card {
     pub subtitle: String,
     pub art: String,
     pub close_label: String,
+    #[serde(default)]
+    pub inspect: bool,
     pub foreground: bool,
     pub attention: bool,
 }
@@ -251,6 +262,45 @@ pub struct FooterAction {
     pub nav: Nav,
     pub emphasis: Emphasis,
 }
+/// Optional behavior shared by all renderers. These annotations never grant
+/// permission to invoke an action. That still requires a fresh page revision.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum EffectTime {
+    #[default]
+    Immediate,
+    NextLaunch,
+}
+impl EffectTime {
+    fn immediate(&self) -> bool {
+        *self == Self::Immediate
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum PendingAction {
+    ScanNetworks,
+    ScanDevices,
+    Connect,
+    Pair,
+    Apply,
+    Disconnect,
+    MuteAudio,
+    SwitchAudio,
+}
+impl PendingAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ScanNetworks => "正在扫描网络…",
+            Self::ScanDevices => "正在搜索蓝牙设备…",
+            Self::Connect => "正在连接…",
+            Self::Disconnect => "正在断开连接…",
+            Self::Pair => "正在请求配对…",
+            Self::Apply => "正在应用…",
+            Self::MuteAudio => "正在调整静音…",
+            Self::SwitchAudio => "正在切换音频设备…",
+        }
+    }
+}
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Field {
     pub key: String,
@@ -260,6 +310,18 @@ pub struct Field {
     pub icon: String,
     pub control: Control,
     pub disabled: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unavailable: String,
+    #[serde(default, skip_serializing_if = "EffectTime::immediate")]
+    pub effect: EffectTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<PendingAction>,
+    /// Identity of a live range, independent of its latest displayed value.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub control_generation: u64,
+    /// Allow pointer motion to submit intermediate range values when the writer can merge them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live_range: bool,
     pub primary: bool,
     /// The value has a stable meaning across live refreshes of this page.
     /// Leave off for accounts, indexed resources and destructive actions.
@@ -277,6 +339,9 @@ pub struct Field {
     /// Bind an action to the footer without changing its server-side authorization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub footer: Option<FooterAction>,
+}
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 impl Field {
     pub fn new(key: impl Into<String>, label: impl Into<String>) -> Self {
@@ -302,7 +367,30 @@ impl Field {
         self.icon = icon.into();
         self
     }
+    pub fn while_running(mut self, action: PendingAction) -> Self {
+        self.pending = Some(action);
+        self
+    }
+    pub fn next_launch(mut self) -> Self {
+        self.effect = EffectTime::NextLaunch;
+        self
+    }
+    pub fn unavailable(mut self, why: impl Into<String>) -> Self {
+        self.disabled = true;
+        self.unavailable = why.into();
+        self
+    }
+    pub fn unavailable_if(self, disabled: bool, why: impl Into<String>) -> Self {
+        if disabled {
+            self.unavailable(why)
+        } else {
+            self
+        }
+    }
     pub fn off(mut self, disabled: bool) -> Self {
+        if !disabled {
+            self.unavailable.clear();
+        }
         self.disabled = disabled;
         self
     }
@@ -418,8 +506,54 @@ pub struct Page {
     pub steps: Vec<String>,
     pub step: usize,
     pub error: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub progress: String,
 }
 impl Page {
+    /// On return the original operation may still complete. Keep a back
+    /// action, disallow duplicate submissions, and never imply cancellation.
+    pub fn waiting(mut self, message: impl Into<String>) -> Self {
+        self.progress = message.into();
+        self.error.clear();
+        for f in &mut self.fields {
+            if f.footer.is_some_and(|a| a.nav == Nav::B) {
+                f.label = "返回".into();
+            } else {
+                f.disabled = true;
+            }
+        }
+        self
+    }
+    /// Both endpoints renew the very same edit contract. Presentation
+    /// changes are harmless. Secrets and changed originals never carry over.
+    pub fn preserves_edit(&self, next: &Page, key: &str) -> bool {
+        if self.id != next.id || self.style != next.style {
+            return false;
+        }
+        let (Some(original), Some(fresh)) = (self.field(key), next.field(key)) else {
+            return false;
+        };
+        if original.disabled
+            || !original.keep_edit
+            || !matches!(
+                original.control,
+                Control::Text { secret: false, .. } | Control::Choice { .. }
+            )
+        {
+            return false;
+        }
+        let mut display = original.clone();
+        display.detail.clone_from(&fresh.detail);
+        display.timestamp.clone_from(&fresh.timestamp);
+        display.unread = fresh.unread;
+        display.effect = fresh.effect;
+        display == *fresh
+    }
+    pub fn field(&self, key: &str) -> Option<&Field> {
+        let mut matching = self.fields.iter().filter(|f| f.key == key);
+        let f = matching.next()?;
+        matching.next().is_none().then_some(f)
+    }
     pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -489,7 +623,7 @@ impl Page {
         matches!(self.style, Style::Dialog | Style::Menu | Style::Confirm)
     }
     pub fn accepts(&self, revision: u64, key: &str, value: &str) -> bool {
-        self.revision == revision && self.fields.iter().any(|f| f.key == key && f.checked(value))
+        self.revision == revision && self.field(key).is_some_and(|f| f.checked(value))
     }
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -509,13 +643,63 @@ pub struct PickedPath {
     pub directory: bool,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BrowseRequest {
+    pub serial: u64,
+    #[serde(default)]
+    pub browser: u64,
+    pub path: PathBuf,
+    pub hidden: bool,
+    #[serde(default)]
+    pub query: String,
+    /// The first request serial identifies the snapshot for subsequent pages.
+    #[serde(default)]
+    pub snapshot: u64,
+    #[serde(default)]
+    pub start: usize,
+    #[serde(default)]
+    pub focus: Option<BrowseFocus>,
+    #[serde(default)]
+    pub file: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BrowseFocus {
+    pub path: PathBuf,
+    pub index: usize,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Listing {
     pub serial: u64,
+    #[serde(default)]
+    pub browser: u64,
     pub path: PathBuf,
+    /// A resolved directory. Child paths are relative to it.
+    #[serde(default)]
+    pub parent: Option<PathBuf>,
+    #[serde(default)]
+    pub snapshot: u64,
+    #[serde(default)]
+    pub start: usize,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub focus: Option<usize>,
     pub entries: Vec<Item>,
     pub error: String,
     pub truncated: bool,
+}
+
+impl Listing {
+    pub fn failure(request: &BrowseRequest, error: impl Into<String>) -> Self {
+        Self {
+            serial: request.serial,
+            browser: request.browser,
+            error: error.into(),
+            ..Self::default()
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Pick {
@@ -528,11 +712,43 @@ pub enum Pick {
     Entry,
     Save,
     Directory,
+    RepairEntry(u64),
+    RepairDirectory(u64),
+}
+
+impl Pick {
+    pub fn is_repair(self) -> bool {
+        matches!(self, Self::RepairEntry(_) | Self::RepairDirectory(_))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_is_serializable_and_cannot_grant_or_replay_a_command() {
+        let mut source = Page::new("wifi", "无线").fields([
+            Field::new("back", "取消").cancel(),
+            Field::new("do", "确认")
+                .confirm(Emphasis::Danger)
+                .while_running(PendingAction::Apply),
+            Field::new("retry", "重试").unavailable("需要连接"),
+        ]);
+        source.revision = 2;
+        let wire = serde_json::to_vec(&source).unwrap();
+        assert!(!String::from_utf8_lossy(&wire).contains("progress"));
+        let before: Page = serde_json::from_slice(&wire).unwrap();
+        assert!(before.accepts(2, "do", ""));
+        assert!(!before.accepts(1, "do", "") && !before.accepts(2, "retry", ""));
+        let waiting = before.waiting(PendingAction::Apply.label());
+        assert!(waiting.error.is_empty() && !waiting.progress.is_empty());
+        assert!(!waiting.accepts(2, "do", ""));
+        assert_eq!(waiting.field("back").unwrap().label, "返回");
+        assert!(waiting.accepts(2, "back", ""));
+        source.push(Field::new("do", "another command"));
+        assert!(!source.accepts(2, "do", ""));
+    }
 
     #[test]
     fn read_only_path_rows_keep_every_character_in_order() {

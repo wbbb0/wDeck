@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize, Serializer};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-use wdeck_metadata::{ImageCandidate, PeEvidence, Release, WorkCandidate};
+use wdeck_metadata::{
+    local_search_terms_with_entry, ImageCandidate, ImageSource, PeEvidence, Release, SearchTerm,
+    WorkCandidate,
+};
 use wdeck_protocol::{Artwork, Runner};
 use wdeck_storage::{ImportMode, Issue, Job, Progress};
 
@@ -42,6 +45,7 @@ pub fn task_key(id: Uuid) -> String {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) enum Step {
     Source,
+    Creating,
     Preparing,
     Entry,
     Metadata,
@@ -73,6 +77,29 @@ pub(crate) enum Slot {
     Icon,
 }
 
+pub(crate) const IMAGE_PAGE_SIZE: usize = 9;
+
+#[derive(Clone)]
+pub(crate) struct ArtworkRequest {
+    pub slot: Slot,
+    pub source: ImageSource,
+    pub selection: Option<(String, Option<String>)>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PendingMetadata {
+    pub token: u64,
+    pub artwork: Option<ArtworkRequest>,
+}
+
+#[derive(Clone)]
+pub(crate) struct MetadataSelection {
+    name: String,
+    maker: String,
+    work: Option<WorkCandidate>,
+    release: Option<Release>,
+}
+
 #[derive(Clone)]
 pub(crate) struct PeInspection {
     pub evidence: PeEvidence,
@@ -92,6 +119,12 @@ pub(crate) struct Task {
     #[serde(default)]
     pub root_custom: bool,
     pub mode: ImportMode,
+    #[serde(default)]
+    pub mode_explicit: bool,
+    #[serde(skip)]
+    pub preview_plan: Option<wdeck_storage::ImportPreview>,
+    #[serde(skip)]
+    pub plan_check: Option<u64>,
     pub vn_folder: bool,
     pub existing: Option<Installation>,
     /// A relocation uses its own storage job but retains the library identity.
@@ -122,6 +155,14 @@ pub(crate) struct Task {
     #[serde(skip)]
     pub works: Vec<WorkCandidate>,
     #[serde(skip)]
+    pub works_page: u16,
+    #[serde(skip)]
+    pub works_more: bool,
+    #[serde(skip)]
+    pub recent_queries: Vec<String>,
+    #[serde(skip)]
+    pub metadata_undo: Option<MetadataSelection>,
+    #[serde(skip)]
     pub releases: Vec<Release>,
     #[serde(skip)]
     pub releases_page: u16,
@@ -130,11 +171,17 @@ pub(crate) struct Task {
     #[serde(skip)]
     pub pe: Option<PeInspection>,
     #[serde(skip)]
-    pub pending_meta: Option<u64>,
+    pub pending_meta: Option<PendingMetadata>,
     #[serde(skip)]
     pub reveal: Option<(Slot, ImageCandidate)>,
     #[serde(skip)]
-    pub preview: Option<Slot>,
+    pub preview: Option<(Slot, String)>,
+    #[serde(skip)]
+    pub art_undo: Option<(Slot, String)>,
+    #[serde(skip)]
+    pub cover_page: usize,
+    #[serde(skip)]
+    pub hero_page: usize,
     #[serde(skip)]
     pub remember_password: bool,
 }
@@ -150,6 +197,9 @@ impl Task {
             root,
             root_custom: false,
             mode: ImportMode::Reference,
+            mode_explicit: false,
+            preview_plan: None,
+            plan_check: None,
             vn_folder: false,
             existing: None,
             relocation: None,
@@ -170,6 +220,10 @@ impl Task {
             issue: None,
             message: String::new(),
             works: Vec::new(),
+            works_page: 0,
+            works_more: false,
+            recent_queries: Vec::new(),
+            metadata_undo: None,
             releases: Vec::new(),
             releases_page: 0,
             releases_more: false,
@@ -177,6 +231,9 @@ impl Task {
             pending_meta: None,
             reveal: None,
             preview: None,
+            art_undo: None,
+            cover_page: 0,
+            hero_page: 0,
             remember_password: false,
         }
     }
@@ -228,6 +285,88 @@ impl Task {
             Slot::Cover => list.portrait,
             Slot::Hero => list.landscape.into_iter().chain(list.screenshots).collect(),
             Slot::Icon => Vec::new(),
+        }
+    }
+
+    pub fn artwork_selection(&self) -> Option<(String, Option<String>)> {
+        self.work.as_ref().map(|work| {
+            (
+                work.id.clone(),
+                self.release.as_ref().map(|release| release.id.clone()),
+            )
+        })
+    }
+
+    pub fn clear_lookup(&mut self) {
+        self.works.clear();
+        self.works_page = 0;
+        self.works_more = false;
+        self.pending_meta = None;
+    }
+
+    pub fn search_terms(&self) -> Vec<SearchTerm> {
+        fn file_name(path: &Path) -> Option<&str> {
+            path.file_name()?.to_str()
+        }
+        let source = self.source.as_deref();
+        let is_dir = self.existing.is_some() || self.source_directory == Some(true);
+        let directory = source.and_then(|path| if is_dir { Some(path) } else { path.parent() });
+        let executable = self
+            .entry
+            .as_deref()
+            .or_else(|| {
+                self.existing
+                    .as_ref()
+                    .map(|existing| existing.entry.as_path())
+            })
+            .and_then(file_name);
+        local_search_terms_with_entry(
+            source.filter(|_| !is_dir).and_then(file_name),
+            directory.and_then(file_name),
+            executable,
+            self.pe.as_ref().map(|pe| &pe.evidence),
+        )
+    }
+
+    pub fn reset_artwork_candidates(&mut self) {
+        self.pending_meta = None;
+        self.preview = None;
+        self.reveal = None;
+        self.cover_page = 0;
+        self.hero_page = 0;
+    }
+
+    pub fn remember_metadata_selection(&mut self) {
+        self.metadata_undo = Some(MetadataSelection {
+            name: self.name.clone(),
+            maker: self.maker.clone(),
+            work: self.work.clone(),
+            release: self.release.clone(),
+        });
+    }
+
+    pub fn clear_release_results(&mut self) {
+        self.releases.clear();
+        self.releases_page = 0;
+        self.releases_more = false;
+    }
+
+    pub fn undo_metadata_selection(&mut self) {
+        if let Some(previous) = self.metadata_undo.take() {
+            self.name = previous.name;
+            self.maker = previous.maker;
+            self.work = previous.work;
+            self.release = previous.release;
+            self.clear_release_results();
+            self.reset_artwork_candidates();
+        }
+    }
+
+    pub fn replace_art(&mut self, slot: Slot, path: String) {
+        let current = self.art_mut(slot);
+        if *current != path {
+            self.art_undo = Some((slot, std::mem::replace(current, path)));
+            self.metadata_undo = None;
         }
     }
 

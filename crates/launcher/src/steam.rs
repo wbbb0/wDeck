@@ -18,7 +18,7 @@ use std::{
 use uuid::Uuid;
 
 const START_TIMEOUT: Duration = Duration::from_secs(180);
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
+pub const STEAM_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_LOG_WINDOW: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -285,6 +285,16 @@ impl SteamClient {
     /// Additional activity known by the session core (such as an active routed Steam game)
     /// keeps the instance running even when the local manifest or process evidence is incomplete.
     pub fn shutdown(&mut self, active_game_known_to_session: bool) -> Result<SteamShutdown> {
+        self.shutdown_checked(active_game_known_to_session, || Ok(()))
+    }
+
+    /// Allow the session to veto shutdown after the final ownership check.
+    /// A rejected request must not enter the stopping state.
+    pub fn shutdown_checked(
+        &mut self,
+        active_game_known_to_session: bool,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<SteamShutdown> {
         if self.stopping.is_some() {
             return self.poll_shutdown();
         }
@@ -310,7 +320,7 @@ impl SteamClient {
             return Err(LauncherError::SteamActiveGame);
         }
         verify_idle(&self.settings.steam_root)?;
-        self.send(client, &["-ifrunning", "-shutdown"])?;
+        self.send_checked(client, &["-ifrunning", "-shutdown"], None, check)?;
         self.stopping = Some(Instant::now());
         Ok(SteamShutdown::Requested)
     }
@@ -345,7 +355,7 @@ impl SteamClient {
             self.started = None;
             return Ok(SteamShutdown::Complete);
         }
-        if since.elapsed() >= SHUTDOWN_TIMEOUT {
+        if since.elapsed() >= STEAM_SHUTDOWN_TIMEOUT {
             self.stopping = None;
             return Ok(SteamShutdown::TimedOut);
         }
@@ -516,6 +526,15 @@ impl SteamClient {
         args: &[&str],
         deadline: Option<Instant>,
     ) -> Result<ProcessIdentity> {
+        self.send_checked(expected, args, deadline, || Ok(()))
+    }
+    fn send_checked(
+        &mut self,
+        expected: ProcessIdentity,
+        args: &[&str],
+        deadline: Option<Instant>,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<ProcessIdentity> {
         if self.helpers.len() >= 8 {
             return Err(LauncherError::SteamNotReady);
         }
@@ -526,6 +545,7 @@ impl SteamClient {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(LauncherError::SteamNotReady);
         }
+        check()?;
         let mut child = self.spawn_control(args)?;
         let identity = process::inspect_process(child.id());
         let _ = child.try_wait();

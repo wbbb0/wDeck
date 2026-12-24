@@ -1,24 +1,13 @@
 //! Quick controls and settings share the device FIFO. Keep the latest selected
 //! level separate from hardware readings until its own write has completed.
-use std::{
-    sync::{
-        atomic::{AtomicU8, Ordering},
-        Arc,
-    },
-    time::Instant,
-};
+use crate::absolute;
+use std::time::Instant;
 use wdeck_device::{Backlight, Device, DeviceError};
 
 #[derive(Default)]
-pub(super) struct Quick {
-    pending: Option<(u64, u8)>,
-    slot: Option<Arc<AtomicU8>>,
-}
+pub(super) struct Quick(absolute::Pending<()>);
 
-pub(super) struct Write {
-    ticket: u64,
-    level: Arc<AtomicU8>,
-}
+pub(super) struct Write(absolute::Write<()>);
 
 pub(super) struct Readback {
     pub ticket: u64,
@@ -28,59 +17,32 @@ pub(super) struct Readback {
 
 impl Quick {
     pub fn displayed(&self, confirmed: Option<&Backlight>) -> u8 {
-        self.pending
-            .map(|(_, level)| level)
+        self.0
+            .displayed(&())
             .or_else(|| confirmed.map(|v| v.percent))
             .unwrap_or(0)
     }
 
     pub fn request(&mut self, ticket: u64, level: u8, enqueue: impl FnOnce(Write) -> bool) -> bool {
-        // Zero marks a consumed slot. Never resurrect one already taken by
-        // the worker, or merge a later gesture across a display settings job.
-        if !(1..=100).contains(&level) {
-            return false;
-        }
-        if let (Some(slot), Some((_, target))) = (&self.slot, &mut self.pending) {
-            let before = slot.load(Ordering::Relaxed);
-            if before != 0
-                && slot
-                    .compare_exchange(before, level, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-            {
-                *target = level;
-                return true;
-            }
-        }
-        let slot = Arc::new(AtomicU8::new(level));
-        if !enqueue(Write {
-            ticket,
-            level: slot.clone(),
-        }) {
-            return false;
-        }
-        self.pending = Some((ticket, level));
-        self.slot = Some(slot);
-        true
+        level != 0
+            && self
+                .0
+                .request(ticket, (), level, |write| enqueue(Write(write)))
     }
 
     pub fn seal(&mut self) {
-        self.slot = None;
+        self.0.seal();
     }
 
     pub fn finish(&mut self, ticket: u64) -> bool {
-        if self.pending.is_some_and(|(id, _)| id == ticket) {
-            self.pending = None;
-            self.seal();
-            true
-        } else {
-            false
-        }
+        self.0.finish(ticket)
     }
 }
 
 impl Write {
     fn take(self) -> (u64, u8) {
-        (self.ticket, self.level.swap(0, Ordering::Relaxed))
+        let (ticket, (), level) = self.0.take();
+        (ticket, level)
     }
 
     pub fn apply(self, device: &Device) -> Readback {

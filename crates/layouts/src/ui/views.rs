@@ -1,4 +1,5 @@
 use super::*;
+use wdeck_input::TriggerConfig;
 use wdeck_protocol::Emphasis;
 
 impl Layouts {
@@ -6,10 +7,15 @@ impl Layouts {
         let mut model = match &self.view {
             View::Closed => return Ok(LayoutEffect::default()),
             View::Main => self.main_page(db)?,
+            View::Effective => self.effective_page(db)?,
             View::Library => self.library_page(db)?,
             View::Preset(id) => self.preset_page(db, id)?,
             View::Copy(id) | View::Rename(id) => {
-                let (_, name) = store::resolve(db, id)?;
+                let name = if id == store::VN_EXAMPLE_ID {
+                    store::VN_EXAMPLE_NAME.to_owned()
+                } else {
+                    store::resolve(db, id)?.1
+                };
                 let copy = matches!(self.view, View::Copy(_));
                 let mut model = Model::page(
                     "layout.name",
@@ -21,7 +27,11 @@ impl Layouts {
                 );
                 model.page.style = Style::Dialog;
                 if copy {
-                    model.page.note = format!("从 {name} 继承。保留未修改项目与来源一致。");
+                    model.page.note = if id == store::VN_EXAMPLE_ID {
+                        "创建可编辑副本，继承桌面键鼠并预填阅读映射。".into()
+                    } else {
+                        format!("从 {name} 继承。未修改的项目会随来源布局更新。")
+                    };
                     model.add(
                         Field::new("layout.name", "新布局名称").edit(64).primary(),
                         Action::Copy(id.clone()),
@@ -77,7 +87,7 @@ impl Layouts {
         };
         let mut model = Model::page("layout.main", title);
         let current = store::assigned_id(db, self.owner.as_deref())?;
-        let effective = self.name(db, self.owner.as_deref())?;
+        let effective = self.summary(db, self.owner.as_deref())?;
         let available = store::list(db, self.allow_virtual_gamepad)?;
         let mut names = Vec::new();
         let mut ids = Vec::new();
@@ -99,9 +109,22 @@ impl Layouts {
         };
         model.add(
             Field::new("layout.assign", if game { "关联布局" } else { "默认布局" })
-                .choice(names, selected)
-                .note(format!("当前生效：{effective}")),
+                .choice(names, selected),
             Action::Association(ids),
+        );
+        model.add(
+            Field::new(
+                "layout.effective",
+                if game {
+                    "游戏内映射"
+                } else {
+                    "外部窗口默认映射"
+                },
+            )
+            .value(effective.name)
+            .note(effective.detail)
+            .action(),
+            Action::Open(View::Effective),
         );
         if let Some(owner) = self.owner.clone() {
             model.button(
@@ -131,6 +154,51 @@ impl Layouts {
         Ok(model)
     }
 
+    fn effective_page(&self, db: &Connection) -> Result<Model> {
+        let (selection, layout) = self.resolved(db, self.owner.as_deref())?;
+        let summary = summary(selection, &layout);
+        let mut model = Model::page("layout.effective", summary.name);
+        model.page.note = summary.detail;
+        for &button in Button::ALL.iter().filter(|button| !button.reserved()) {
+            model.page.push(
+                Field::new(format!("layout.effective.{button:?}"), button_name(button))
+                    .value(binding_name(&layout.preset.binding(button)))
+                    .note(source(&layout, |patch| {
+                        patch.bindings.contains_key(&button)
+                    }))
+                    .readonly(),
+            );
+        }
+        for (key, label, value, origin) in [
+            (
+                "left",
+                "左摇杆",
+                stick_value(layout.preset.left_stick),
+                source(&layout, |patch| patch.left_stick.is_some()),
+            ),
+            (
+                "right",
+                "右摇杆",
+                stick_value(layout.preset.right_stick),
+                source(&layout, |patch| patch.right_stick.is_some()),
+            ),
+            (
+                "triggers",
+                "扳机阈值",
+                trigger_value(layout.preset.triggers),
+                source(&layout, |patch| patch.triggers.is_some()),
+            ),
+        ] {
+            model.page.push(
+                Field::new(format!("layout.effective.{key}"), label)
+                    .value(value)
+                    .note(origin)
+                    .readonly(),
+            );
+        }
+        Ok(model)
+    }
+
     fn library_page(&self, db: &Connection) -> Result<Model> {
         let mut model = Model::page("layout.library", "预设库");
         let layouts = store::list(db, self.allow_virtual_gamepad)?;
@@ -138,6 +206,15 @@ impl Layouts {
             .iter()
             .map(|layout| (layout.id.clone(), layout.name.clone()))
             .collect();
+        model.add(
+            Field::new(
+                format!("layout.preset.{}", store::VN_EXAMPLE_ID),
+                store::VN_EXAMPLE_NAME,
+            )
+            .note("复制后可编辑 · X/Y 滚轮 · 左摇杆精细移动")
+            .action(),
+            Action::Open(View::Preset(store::VN_EXAMPLE_ID.into())),
+        );
         for layout in layouts {
             let detail = if let Some(base) = layout.base.as_ref() {
                 format!("继承自 {}", names.get(base).map_or(base, |name| name))
@@ -157,22 +234,48 @@ impl Layouts {
     }
 
     fn preset_page(&self, db: &Connection, id: &str) -> Result<Model> {
-        let (preset, name) = store::resolve(db, id)?;
-        let mut model = Model::page("layout.preset", name);
-        let mode = if preset.mode == OutputMode::Gamepad {
-            "手柄输出"
+        let example = id == store::VN_EXAMPLE_ID;
+        let builtin = matches!(id, store::DESKTOP_ID | store::GAMEPAD_ID);
+        let (preset, name, comparison) = if builtin {
+            let (preset, name) = store::resolve(db, id)?;
+            (preset, name, None)
         } else {
-            "键鼠输出"
+            let (name, base, patch) = if example {
+                (
+                    store::VN_EXAMPLE_NAME.into(),
+                    store::DESKTOP_ID.into(),
+                    store::vn_example(),
+                )
+            } else {
+                let row = store::row(db, id)?;
+                (row.name, row.base, row.patch)
+            };
+            let (lower, base) = store::resolve(db, &base)?;
+            (
+                patch.apply(lower.clone())?,
+                name,
+                Some((lower, base, patch)),
+            )
         };
-        model
-            .page
-            .push(Field::new("layout.mode", "输出方式").value(mode).readonly());
+        let mut model = Model::page("layout.preset", name);
+        if let Some((_, base, patch)) = &comparison {
+            model.page.note = format!("继承 {base} · {} 项覆盖", patch.len());
+        }
+        model.page.push(
+            Field::new("layout.mode", "输出方式")
+                .value(mode_name(preset.mode))
+                .readonly(),
+        );
         model.button(
             "layout.copy",
-            "复制并继承",
+            if example {
+                "复制为我的布局"
+            } else {
+                "复制并继承"
+            },
             Action::Open(View::Copy(id.to_owned())),
         );
-        if !matches!(id, store::DESKTOP_ID | store::GAMEPAD_ID) {
+        if !example && !builtin {
             if preset.mode == OutputMode::KeyboardMouse || self.allow_virtual_gamepad {
                 model.button(
                     "layout.edit",
@@ -191,18 +294,58 @@ impl Layouts {
                 Action::Open(View::Delete(id.to_owned())),
             );
         }
-        let bindings = [
+        let defaults = [
             Button::South,
             Button::East,
             Button::LeftShoulder,
             Button::LeftTrigger,
         ];
-        for button in bindings {
-            model.page.push(
-                Field::new(format!("layout.preview.{button:?}"), button_name(button))
-                    .value(binding_name(&preset.binding(button)))
-                    .readonly(),
-            );
+        for &button in Button::ALL {
+            let mut field = Field::new(format!("layout.preview.{button:?}"), button_name(button))
+                .value(binding_name(&preset.binding(button)))
+                .readonly();
+            if let Some((lower, _, patch)) = &comparison {
+                let patched = patch.bindings.contains_key(&button);
+                if !patched && !defaults.contains(&button) {
+                    continue;
+                }
+                field = field.note(difference(patched, || binding_name(&lower.binding(button))));
+            } else if !defaults.contains(&button) {
+                continue;
+            }
+            model.page.push(field);
+        }
+        if let Some((lower, _, patch)) = comparison {
+            for (key, label, value, inherited, patched) in [
+                (
+                    "left",
+                    "左摇杆",
+                    stick_value(preset.left_stick),
+                    stick_value(lower.left_stick),
+                    patch.left_stick.is_some(),
+                ),
+                (
+                    "right",
+                    "右摇杆",
+                    stick_value(preset.right_stick),
+                    stick_value(lower.right_stick),
+                    patch.right_stick.is_some(),
+                ),
+                (
+                    "triggers",
+                    "扳机阈值",
+                    trigger_value(preset.triggers),
+                    trigger_value(lower.triggers),
+                    patch.triggers.is_some(),
+                ),
+            ] {
+                model.page.push(
+                    Field::new(format!("layout.preview.{key}"), label)
+                        .value(value)
+                        .note(difference(patched, || inherited))
+                        .readonly(),
+                );
+            }
         }
         Ok(model)
     }
@@ -217,12 +360,13 @@ impl Layouts {
             Action::Save,
         );
         for &button in Button::ALL.iter().filter(|button| !button.reserved()) {
-            let mut field = Field::new(format!("layout.button.{button:?}"), button_name(button))
+            let field = Field::new(format!("layout.button.{button:?}"), button_name(button))
                 .value(binding_name(&preset.binding(button)))
+                .note(difference(
+                    draft.patch.bindings.contains_key(&button),
+                    || binding_name(&draft.lower.binding(button)),
+                ))
                 .action();
-            if !draft.patch.bindings.contains_key(&button) {
-                field.detail = "继承".into();
-            }
             model.add(field, Action::Open(View::Button(button)));
         }
         for (right, name, stick, patched) in [
@@ -248,29 +392,43 @@ impl Layouts {
                     },
                     name,
                 )
-                .value(stick_name(stick.mode))
-                .note(if patched { "已覆盖" } else { "继承" })
+                .value(stick_value(stick))
+                .note(difference(patched, || {
+                    stick_value(if right {
+                        draft.lower.right_stick
+                    } else {
+                        draft.lower.left_stick
+                    })
+                }))
                 .action(),
                 Action::Open(View::Stick(right)),
             );
         }
         let position = |level: f32| (level * 100.0).round() as i32;
         model.add(
-            Field::new("layout.trigger.press", "扳机按下阈值 %").range(
-                position(preset.triggers.release) + 1,
-                100,
-                1,
-                position(preset.triggers.press),
-            ),
+            Field::new("layout.trigger.press", "扳机按下阈值 %")
+                .note(difference(draft.patch.triggers.is_some(), || {
+                    format!("{}%", position(draft.lower.triggers.press))
+                }))
+                .range(
+                    position(preset.triggers.release) + 1,
+                    100,
+                    1,
+                    position(preset.triggers.press),
+                ),
             Action::TriggerValue(true),
         );
         model.add(
-            Field::new("layout.trigger.release", "扳机释放阈值 %").range(
-                0,
-                position(preset.triggers.press) - 1,
-                1,
-                position(preset.triggers.release),
-            ),
+            Field::new("layout.trigger.release", "扳机释放阈值 %")
+                .note(difference(draft.patch.triggers.is_some(), || {
+                    format!("{}%", position(draft.lower.triggers.release))
+                }))
+                .range(
+                    0,
+                    position(preset.triggers.press) - 1,
+                    1,
+                    position(preset.triggers.release),
+                ),
             Action::TriggerValue(false),
         );
         if draft.patch.triggers.is_some() {
@@ -323,8 +481,8 @@ impl Layouts {
                 );
             }
             for (key, title, horizontal, vertical) in [
-                ("up", "滚轮上", 0, 1),
-                ("down", "滚轮下", 0, -1),
+                ("up", "滚轮上", 0, -1),
+                ("down", "滚轮下", 0, 1),
                 ("left", "滚轮左", -1, 0),
                 ("right", "滚轮右", 1, 0),
             ] {
@@ -457,21 +615,30 @@ impl Layouts {
     fn test_page(&self, id: u64) -> Result<Model> {
         let device = self.devices.get(&id).ok_or(LayoutError::Missing)?;
         let mut model = Model::page("layout.test", clean_name(&device.name));
-        model.page.note = "测试消耗普通手柄输入。用触摸、鼠标或键盘返回。系统快捷键仍可用。".into();
+        model.page.note =
+            "此处显示实际输入和所选布局的映射。测试期间拦截普通手柄输入。用触摸、鼠标或键盘返回。"
+                .into();
         for &button in &device.buttons {
             let state = match self.live.buttons.get(&button) {
                 Some(true) => "按下",
                 Some(false) => "已松开",
                 None => "等待输入",
             };
-            model.page.push(
-                Field::new(
-                    format!("layout.test.button.{button:?}"),
-                    button_name(button),
-                )
-                .value(state)
-                .readonly(),
-            );
+            let mut field = Field::new(
+                format!("layout.test.button.{button:?}"),
+                button_name(button),
+            )
+            .value(state)
+            .readonly();
+            if button.reserved() {
+                field = field.note("系统快捷键仍可用");
+            } else if let Some(preset) = &self.live.preset {
+                field = field.note(format!(
+                    "布局输出：{}",
+                    binding_name(&preset.binding(button))
+                ));
+            }
+            model.page.push(field);
         }
         for &axis in &device.axes {
             let value = self
@@ -542,6 +709,81 @@ impl Layouts {
         );
         Ok(model)
     }
+}
+
+pub(super) fn summary(
+    selection: store::Selection,
+    layout: &store::ResolvedLayout,
+) -> LayoutSummary {
+    let selection = match selection {
+        store::Selection::Installation => "游戏专用布局",
+        store::Selection::Default => "默认布局",
+        store::Selection::Fallback => "所选布局不可用，已回退",
+    };
+    let mut detail = format!("{selection} · {}", mode_name(layout.preset.mode));
+    for (scope, patch) in [
+        ("游戏覆盖", &layout.owner_patch),
+        ("本次覆盖", &layout.temporary_patch),
+    ] {
+        let count = patch.len();
+        if count != 0 {
+            detail.push_str(&format!(" · {scope} {count} 项"));
+        }
+    }
+    LayoutSummary {
+        name: layout.name.clone(),
+        detail,
+    }
+}
+
+fn source(layout: &store::ResolvedLayout, defines: impl Fn(&LayoutPatch) -> bool) -> &str {
+    if defines(&layout.temporary_patch) {
+        "本次覆盖"
+    } else if defines(&layout.owner_patch) {
+        "游戏覆盖"
+    } else {
+        layout
+            .layers
+            .iter()
+            .find_map(|(name, patch)| defines(patch).then_some(name.as_str()))
+            .unwrap_or(layout.builtin)
+    }
+}
+
+fn difference(patched: bool, inherited: impl FnOnce() -> String) -> String {
+    if patched {
+        format!("已覆盖 · 继承值 {}", inherited())
+    } else {
+        "继承".into()
+    }
+}
+
+fn mode_name(mode: OutputMode) -> &'static str {
+    match mode {
+        OutputMode::Gamepad => "手柄输出",
+        OutputMode::KeyboardMouse => "键鼠输出",
+    }
+}
+
+fn stick_value(stick: StickConfig) -> String {
+    let mode = stick_name(stick.mode);
+    let mut value = match stick.mode {
+        StickMode::Mouse => format!("{mode} · {} px/s", stick.speed),
+        StickMode::Scroll => format!("{mode} · {} 格/秒", stick.speed),
+        _ => mode.into(),
+    };
+    if stick.mode != StickMode::Disabled {
+        value.push_str(&format!(" · 曲线 {}", stick.exponent));
+    }
+    value
+}
+
+fn trigger_value(triggers: TriggerConfig) -> String {
+    format!(
+        "按下 {:.0}% · 释放 {:.0}%",
+        100.0 * triggers.press,
+        100.0 * triggers.release
+    )
 }
 
 fn clean_name(name: &str) -> String {
@@ -621,7 +863,17 @@ fn binding_name(binding: &Binding) -> String {
         Binding::Scroll {
             horizontal,
             vertical,
-        } => format!("滚轮 {horizontal:+}/{vertical:+}"),
+        } => {
+            let directions = [(*horizontal, "左", "右"), (*vertical, "上", "下")]
+                .into_iter()
+                .filter(|(amount, _, _)| *amount != 0)
+                .map(|(amount, negative, positive)| {
+                    let direction = if amount < 0 { negative } else { positive };
+                    format!("{direction} {}", amount.unsigned_abs())
+                })
+                .collect::<Vec<_>>();
+            format!("滚轮{}", directions.join(" · "))
+        }
         Binding::GamepadButton { button } => format!("手柄 {}", button_name(*button)),
     }
 }

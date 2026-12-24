@@ -1,14 +1,17 @@
 //! Bounded I/O lanes. A busy network mount must not delay input, device
 //! brightness changes or a separate local directory read.
-use crate::{brightness, db::Paths};
+use crate::{audio, brightness, db::Paths};
 use anyhow::{Context, Result};
 use crossbeam_channel::{bounded, Receiver, Sender};
-use std::{fs, path::PathBuf, thread, time::Duration};
+use std::{fs, path::PathBuf, thread};
 use wdeck_browse::DesktopApp;
-use wdeck_device::{Device, DeviceSnapshot};
+use wdeck_device::{AudioStatus, AudioTarget, Device, LocalStatus, PairingScope, RadioStatus};
 use wdeck_launcher::{RuntimeFingerprint, SteamCatalog};
 use wdeck_protocol::*;
 mod backlight;
+mod device;
+mod directory;
+pub(super) use device::DeviceLane;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SystemAction {
@@ -38,17 +41,12 @@ impl SystemAction {
 }
 
 pub enum Work {
-    Directory {
-        role: Role,
-        serial: u64,
-        path: PathBuf,
-        hidden: bool,
-        epoch: u64,
-    },
     Devices {
         role: Role,
         section: String,
         ticket: u64,
+        pairing: Option<PairingScope>,
+        scope: audio::Scope,
     },
     Apply {
         role: Role,
@@ -56,9 +54,14 @@ pub enum Work {
         key: String,
         value: String,
         ticket: u64,
+        lane: DeviceLane,
+        scope: audio::Scope,
     },
-    Volume(u8),
-    VolumeStep(bool),
+    Volume(audio::Write),
+    VolumeStep {
+        target: AudioTarget,
+        up: bool,
+    },
     Sleep {
         lid: bool,
         menu: bool,
@@ -66,14 +69,18 @@ pub enum Work {
     Brightness(brightness::Write),
     ReadMain,
     Scan,
+    ManualScan,
+    RuntimeCheck(Role, u64),
+    Legacy(u64),
     Apps,
     Status,
+    Refresh(DeviceLane),
+    ReadStatus,
     System(SystemAction),
     SleepBottom,
     WakeBottom {
         request: u64,
     },
-    Shutdown,
 }
 pub enum Update {
     Listed {
@@ -81,28 +88,37 @@ pub enum Update {
         page: Listing,
         epoch: u64,
     },
-    Catalog(Option<SteamCatalog>, Option<RuntimeFingerprint>),
+    Catalog(Option<SteamCatalog>, Option<RuntimeFingerprint>, bool),
+    RuntimeChecked(Role, u64, Option<RuntimeFingerprint>),
     Applications(Vec<DesktopApp>),
+    Legacy(u64, crate::legacy::Inventory),
     Nested(wdeck_performance::NestedCapabilities),
-    Status(DeviceSnapshot),
+    Local(LocalStatus),
+    Radio(RadioStatus),
+    Audio(AudioStatus),
     Brightness(brightness::Readback),
     Main(Option<wdeck_device::Backlight>),
-    Volume(wdeck_device::AudioLevel),
+    Volume(audio::Readback),
     Resumed {
         ok: bool,
         menu: bool,
     },
     System {
-        ok: bool,
+        result: Result<(), &'static str>,
         action: SystemAction,
     },
     Page {
         role: Role,
         ticket: u64,
         bottom_adjusted: bool,
-        result: Result<Page, String>,
+        audio: Option<AudioStatus>,
+        result: Result<Box<Page>, String>,
     },
-    Error(String),
+    Pairing {
+        role: Role,
+        view: u64,
+        page: Box<Page>,
+    },
     Sleeping(bool),
     Awakened {
         request: u64,
@@ -111,8 +127,8 @@ pub enum Update {
 }
 pub struct Workers {
     pub rx: Receiver<Update>,
-    files: Sender<Work>,
-    devices: Sender<Work>,
+    directories: directory::DirectoryWorkers,
+    devices: device::DeviceWorkers,
     chassis: Sender<Work>,
     bottom: Sender<Work>,
     library: Sender<Work>,
@@ -121,57 +137,8 @@ pub struct Workers {
 impl Workers {
     pub fn new(paths: &Paths, seat: Option<String>) -> Self {
         let (tx, rx) = bounded(100);
-        let (files, dirs) = bounded(16);
-        for _ in 0..3 {
-            let (dirs, tx) = (dirs.clone(), tx.clone());
-            let diagnostic = crate::enabled("WDECK_TRIAL")
-                .then(|| paths.home.join(".local/share/wdeck-diagnostics/Games"));
-            thread::spawn(move || {
-                while let Ok(Work::Directory {
-                    role,
-                    serial,
-                    path,
-                    hidden,
-                    epoch,
-                }) = dirs.recv()
-                {
-                    let mut page = if path == std::path::Path::new(":nas") {
-                        let locations = wdeck_browse::list(serial, std::path::Path::new(""), false);
-                        let actual = locations
-                            .entries
-                            .iter()
-                            .find(|i| i.name == "NAS")
-                            .map(|e| e.path.clone());
-                        if let Some(dir) = actual {
-                            wdeck_browse::list(serial, &dir, hidden)
-                        } else {
-                            locations
-                        }
-                    } else {
-                        wdeck_browse::list(serial, &path, hidden)
-                    };
-                    if path.as_os_str().is_empty() {
-                        if let Some(test_dir) = &diagnostic {
-                            page.entries.insert(
-                                0,
-                                Item {
-                                    name: "测试游戏目录".into(),
-                                    path: test_dir.clone(),
-                                    directory: true,
-                                    detail: "仅诊断会话".into(),
-                                    icon: "folder".into(),
-                                    ..Default::default()
-                                },
-                            );
-                        }
-                    }
-                    if tx.send(Update::Listed { role, page, epoch }).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        let (devices, actions) = bounded(24);
+        let directories = directory::DirectoryWorkers::new(paths.home.clone(), tx.clone());
+        let devices = device::DeviceWorkers::new(tx.clone(), seat.clone());
         let (chassis, buttons) = bounded(8);
         let (report, seat_buttons, runtime) = (tx.clone(), seat.clone(), paths.runtime.clone());
         thread::spawn(move || {
@@ -179,12 +146,12 @@ impl Workers {
             for button in buttons {
                 let result = match button {
                     Work::System(action) => Update::System {
-                        ok: device.active(),
+                        result: if device.active() {
+                            crate::update_guard::check().map_err(crate::run::reason)
+                        } else {
+                            Err("系统未接受请求")
+                        },
                         action,
-                    },
-                    Work::VolumeStep(up) => match device.adjust_output(up) {
-                        Ok(level) => Update::Volume(level),
-                        Err(e) => Update::Error(e.to_string()),
                     },
                     Work::Sleep { lid, menu } => Update::Resumed {
                         ok: device.active() && suspend(&runtime, lid).unwrap_or(false),
@@ -197,110 +164,39 @@ impl Workers {
                 }
             }
         });
-        let (report, device_seat) = (tx.clone(), seat.clone());
-        thread::spawn(move || {
-            let device = open_device(device_seat.clone());
-            let mut home = open_device(device_seat.clone());
-            let mut shell = open_device(device_seat);
-            while let Ok(action) = actions.recv() {
-                let result = match action {
-                    Work::Status => Update::Status(device.snapshot()),
-                    Work::Devices {
-                        role,
-                        ticket,
-                        section,
-                    } => Update::Page {
-                        role,
-                        ticket,
-                        bottom_adjusted: false,
-                        result: Ok(if role == Role::Shell {
-                            shell.load(&section)
-                        } else {
-                            home.load(&section)
-                        }),
-                    },
-                    Work::Apply {
-                        role,
-                        ticket,
-                        revision,
-                        key,
-                        value,
-                    } => {
-                        let panel = if role == Role::Shell {
-                            &mut shell
-                        } else {
-                            &mut home
-                        };
-                        let start = std::time::Instant::now();
-                        let mut result = panel.apply(revision, &key, &value);
-                        if key == "device.display.main" {
-                            let light = panel.main_backlight();
-                            brightness::log(
-                                "settings",
-                                ticket,
-                                value.parse().unwrap_or(0),
-                                light.as_ref(),
-                                result.as_ref().err().copied(),
-                                start,
-                            );
-                            // A settings write outlives its page ticket. Publish its reading
-                            // even if the user has already returned to the sidebar.
-                            if report.send(Update::Main(light)).is_err() {
-                                break;
-                            }
-                            if let Err(error) = result {
-                                let mut current = panel.load("display");
-                                current.error = error.to_string();
-                                result = Ok(current);
-                            }
-                        }
-                        Update::Page {
-                            role,
-                            ticket,
-                            bottom_adjusted: key == "device.display.bottom" && result.is_ok(),
-                            result: result.map_err(|e| e.to_string()),
-                        }
-                    }
-                    Work::Volume(v) => match device.set_output_volume(v) {
-                        Ok(()) => Update::Status(device.snapshot()),
-                        Err(e) => Update::Error(e.to_string()),
-                    },
-                    Work::Brightness(write) => Update::Brightness(write.apply(&device)),
-                    Work::ReadMain => Update::Main(device.main_backlight()),
-                    _ => continue,
-                };
-                if report.send(result).is_err() {
-                    break;
-                }
-            }
-        });
         let (bottom, commands) = bounded(8);
         let runtime = paths.runtime.clone();
         let report = tx.clone();
         let bottom_thread = thread::spawn(move || {
             let mut lease = backlight::Lease::open(open_device(seat), &runtime);
-            lease.restore();
+            {
+                let _guard = backlight::transaction();
+                lease.restore();
+            }
             for action in commands {
+                let _guard = backlight::transaction();
                 let event = match action {
                     Work::SleepBottom => Update::Sleeping(lease.dimmed()),
                     Work::WakeBottom { request } => Update::Awakened {
                         request,
                         ok: lease.restore(),
                     },
-                    Work::Shutdown => break,
                     _ => continue,
                 };
                 if report.send(event).is_err() {
                     break;
                 }
             }
+            let _guard = backlight::transaction();
             lease.restore();
         });
         let (library, jobs) = bounded(3);
+        let (prefixes, saves) = (paths.prefixes.clone(), paths.saves.clone());
         thread::spawn(move || {
             for job in jobs {
                 let ev = match job {
-                    Work::Scan => {
+                    Work::Scan | Work::ManualScan => {
+                        let user = matches!(job, Work::ManualScan);
                         let steam = wdeck_launcher::default_steam_root();
                         let rt = steam
                             .as_deref()
@@ -308,7 +204,16 @@ impl Workers {
                         let catalog = steam
                             .as_deref()
                             .and_then(|p| wdeck_launcher::discover_steam(p).ok());
-                        Update::Catalog(catalog, rt)
+                        Update::Catalog(catalog, rt, user)
+                    }
+                    Work::RuntimeCheck(role, ticket) => {
+                        let fingerprint = wdeck_launcher::default_steam_root()
+                            .as_deref()
+                            .and_then(|root| wdeck_launcher::resolve_runtime(root).ok());
+                        Update::RuntimeChecked(role, ticket, fingerprint)
+                    }
+                    Work::Legacy(ticket) => {
+                        Update::Legacy(ticket, crate::legacy::Inventory::scan(&prefixes, &saves))
                     }
                     Work::Apps => {
                         let _ = tx.send(Update::Nested(wdeck_launcher::nested_capabilities()));
@@ -324,7 +229,7 @@ impl Workers {
         Self {
             rx,
             chassis,
-            files,
+            directories,
             devices,
             bottom,
             library,
@@ -333,25 +238,42 @@ impl Workers {
     }
     pub fn queue(&self, w: Work) -> bool {
         let tx = match &w {
-            Work::VolumeStep(_) | Work::Sleep { .. } | Work::System(_) => &self.chassis,
-            Work::Directory { .. } => &self.files,
-            Work::SleepBottom | Work::WakeBottom { .. } | Work::Shutdown => &self.bottom,
-            Work::Scan | Work::Apps => &self.library,
-            _ => &self.devices,
+            Work::Sleep { .. } | Work::System(_) => &self.chassis,
+            Work::SleepBottom | Work::WakeBottom { .. } => &self.bottom,
+            Work::Scan
+            | Work::ManualScan
+            | Work::RuntimeCheck(_, _)
+            | Work::Legacy(_)
+            | Work::Apps => &self.library,
+            _ => return self.devices.queue(w),
         };
         tx.try_send(w).is_ok()
+    }
+
+    pub fn browse(&self, role: Role, epoch: u64, request: BrowseRequest, root: PathBuf) -> bool {
+        self.directories.visit(role, epoch, request, root)
+    }
+
+    pub fn cancel_browse(&self, role: Role, epoch: u64, browser: u64, serial: u64) {
+        self.directories.cancel(role, epoch, browser, serial);
     }
 }
 impl Drop for Workers {
     fn drop(&mut self) {
-        let _ = self
-            .bottom
-            .send_timeout(Work::Shutdown, Duration::from_millis(300));
+        // The event loop has stopped draining replies. Disconnect both ends
+        // before joining, even if a blocked settings write owns the panel lock
+        // or both bounded queues are full. The lease restores on every exit.
+        disconnect_panel(&mut self.rx, &mut self.bottom);
         if let Some(t) = self.bottom_thread.take() {
             let _ = t.join();
         }
     }
 }
+fn disconnect_panel(rx: &mut Receiver<Update>, tx: &mut Sender<Work>) {
+    *rx = crossbeam_channel::never();
+    *tx = bounded(0).0;
+}
+
 fn open_device(seat: Option<String>) -> Device {
     seat.and_then(|s| Device::for_session(s).ok())
         .unwrap_or_default()
@@ -400,4 +322,35 @@ pub fn recover_backlight(paths: &Paths, seat: String) -> Result<()> {
         "bottom backlight recovery not confirmed"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod shutdown_tests {
+    use super::*;
+    #[test]
+    fn exit_breaks_backpressure_in_both_directions_before_join() {
+        use std::time::Duration;
+        for stalled in [false, true] {
+            let (response, mut rx) = bounded(1);
+            let (mut tx, work) = bounded(1);
+            tx.send(Work::SleepBottom).unwrap();
+            response.send(Update::Sleeping(true)).unwrap();
+            let (done, wait) = bounded(1);
+            let (go, ready) = bounded(1);
+            let worker = thread::spawn(move || {
+                ready.recv().unwrap();
+                for _ in work {
+                    let _guard = backlight::transaction();
+                    if stalled && response.send(Update::Sleeping(false)).is_err() {
+                        break;
+                    }
+                }
+                done.send(()).unwrap();
+            });
+            disconnect_panel(&mut rx, &mut tx);
+            go.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(2)).unwrap();
+            worker.join().unwrap();
+        }
+    }
 }

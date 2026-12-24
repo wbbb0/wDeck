@@ -545,8 +545,13 @@ pub(crate) fn read_record<T: serde::de::DeserializeOwned>(
         return Err(fail(SaveIssue::InvalidSnapshot, "invalid snapshot record"));
     }
     let mut input = io::BufReader::new(file.take(MAX_RECORD + 1));
-    let value = serde_json::from_reader(&mut input)
-        .map_err(|_| fail(SaveIssue::InvalidSnapshot, "snapshot record is unreadable"))?;
+    let value = serde_json::from_reader(&mut input).map_err(|error| {
+        if error.is_io() {
+            fail(SaveIssue::Io, "cannot read snapshot record")
+        } else {
+            fail(SaveIssue::InvalidSnapshot, "snapshot record is unreadable")
+        }
+    })?;
     if input.get_ref().limit() == 0 {
         return Err(fail(
             SaveIssue::InvalidSnapshot,
@@ -572,12 +577,12 @@ pub(crate) fn open_snapshot(
     lock: &InstallGuard,
     id: SnapshotId,
 ) -> Result<(Dir, Manifest)> {
-    open_snapshot_at(store, lock, &store_dir(lock)?, id)
+    open_snapshot_at(store, lock.install, &store_dir(lock)?, id)
 }
 
 fn open_snapshot_at(
     store: &SaveStore,
-    lock: &InstallGuard,
+    install: Uuid,
     root: &Dir,
     id: SnapshotId,
 ) -> Result<(Dir, Manifest)> {
@@ -586,7 +591,7 @@ fn open_snapshot_at(
     let manifest: Manifest = read_record(&directory, MANIFEST)?;
     if manifest.version != 1
         || id != manifest.summary.id
-        || lock.install != manifest.summary.install
+        || install != manifest.summary.install
         || manifest.entries.len() > store.limits.max_files
     {
         return Err(fail(
@@ -709,7 +714,7 @@ fn reclaim_retired(root: &Dir, lock: &InstallGuard, id: SnapshotId) -> Result<()
 }
 
 fn retire(store: &SaveStore, lock: &InstallGuard, root: &Dir, snapshot: &Snapshot) -> Result<()> {
-    let (dir, manifest) = open_snapshot_at(store, lock, root, snapshot.id)?;
+    let (dir, manifest) = open_snapshot_at(store, lock.install, root, snapshot.id)?;
     if manifest.summary != *snapshot {
         return Err(fail(
             SaveIssue::Changed,
@@ -934,14 +939,8 @@ pub(crate) fn capture(
 
 pub(crate) fn list(store: &SaveStore, lock: &InstallGuard, root: &Dir) -> Result<SnapshotListing> {
     let mut entries = SnapshotListing::default();
-    for name in root.entries(MAX_CATALOG)? {
-        let Some(id) = name.to_str().and_then(|name| Uuid::parse_str(name).ok()) else {
-            continue;
-        };
-        if name != id.to_string().as_str() {
-            continue;
-        }
-        match open_snapshot_at(store, lock, root, id) {
+    for id in published_ids(root)? {
+        match open_snapshot_at(store, lock.install, root, id) {
             Ok((_, manifest)) => entries.snapshots.push(manifest.summary),
             Err(_) => entries.unavailable.push(id),
         }
@@ -950,6 +949,64 @@ pub(crate) fn list(store: &SaveStore, lock: &InstallGuard, root: &Dir) -> Result
         (right.created_unix_millis, right.id).cmp(&(left.created_unix_millis, left.id))
     });
     Ok(entries)
+}
+
+fn published_ids(root: &Dir) -> Result<impl Iterator<Item = SnapshotId>> {
+    Ok(root.entries(MAX_CATALOG)?.into_iter().filter_map(|name| {
+        let id = Uuid::parse_str(name.to_str()?).ok()?;
+        (name == id.to_string().as_str()).then_some(id)
+    }))
+}
+
+fn private_child(parent: &Dir, name: &OsStr) -> Result<Option<Dir>> {
+    let directory = match parent.child(name) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    directory.check_private()?;
+    Ok(Some(directory))
+}
+
+pub(crate) fn latest_backup(store: &SaveStore, install: Uuid) -> Result<Option<Manifest>> {
+    let Some(room) = private_child(&store.root, OsStr::new(&install.to_string()))? else {
+        return Ok(None);
+    };
+    let Some(root) = private_child(&room, OsStr::new(SNAPSHOTS))? else {
+        return Ok(None);
+    };
+    let mut latest: Option<Manifest> = None;
+    for id in published_ids(&root)? {
+        let manifest = match open_snapshot_at(store, install, &root, id) {
+            Ok((_, manifest)) => manifest,
+            // Retention can remove a published entry during this unlocked read.
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                continue
+            }
+            Err(error)
+                if matches!(
+                    crate::issue(&error),
+                    SaveIssue::InvalidSnapshot | SaveIssue::UnsafePath | SaveIssue::Limit
+                ) =>
+            {
+                continue
+            }
+            Err(error) => return Err(error),
+        };
+        if manifest.summary.kind != SnapshotKind::BeforeRestore
+            && latest.as_ref().is_none_or(|previous| {
+                (previous.summary.created_unix_millis, previous.summary.id)
+                    < (manifest.summary.created_unix_millis, manifest.summary.id)
+            })
+        {
+            latest = Some(manifest);
+        }
+    }
+    Ok(latest)
 }
 
 pub(crate) fn ensure_content(

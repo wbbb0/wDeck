@@ -1,7 +1,8 @@
-use crate::model::{Slot, Step, Task, DRAFT_TASK};
+use crate::model::{Slot, Step, Task, DRAFT_TASK, IMAGE_PAGE_SIZE};
+use crate::{job_source_kind, selected_source_kind, RESELECT_SOURCE};
 use anyhow::{anyhow, Result};
 use std::path::PathBuf;
-use wdeck_metadata::Visibility;
+use wdeck_metadata::{ImageKind, SearchSource, Visibility};
 use wdeck_protocol::{Emphasis, Field, Nav, Page, Runner, Style};
 use wdeck_storage::{vn_destination, ImportMode, Issue, JobState, MoveRoots, WorkPhase};
 
@@ -12,6 +13,14 @@ fn button(key: &str, label: &str) -> Field {
 pub(crate) fn status(task: &Task) -> &'static str {
     match task.step {
         Step::Source => "来源与方案",
+        Step::Creating if task.issue.is_some() => "等待创建任务",
+        Step::Creating => "正在核对导入位置",
+        Step::Preparing if matches!(task.issue, Some(Issue::NeedPassword | Issue::BadPassword)) => {
+            "等待密码"
+        }
+        Step::Preparing if task.issue == Some(Issue::MissingVolume) => "等待补齐分卷",
+        Step::Preparing if task.issue == Some(Issue::NoSpace) => "等待腾出空间",
+        Step::Preparing if task.issue == Some(Issue::SourceUnavailable) => "等待来源可访问",
         Step::Preparing if task.issue.is_some() => "等待处理",
         Step::Preparing => preparing(task.mode, task.progress.map(|progress| progress.phase)),
         Step::Entry => "条目与入口",
@@ -34,10 +43,11 @@ pub(crate) fn status(task: &Task) -> &'static str {
             ImportMode::Move => "正在核对并移动目录",
             ImportMode::Copy | ImportMode::ExtractRar => "正在校验并入库",
         },
+        Step::Done if task.cleanup_message.is_some() => "原件处理完成",
         Step::Done if task.existing.is_none() && task.mode == ImportMode::Reference => "已登记",
         Step::Done => "已入库",
         Step::Cancelling if matches!(task.mode, ImportMode::Copy | ImportMode::ExtractRar) => {
-            "正在清理暂存"
+            "取消中 · 清理暂存"
         }
         Step::Cancelling => "正在取消任务",
         Step::Review => "等待核对入库结果",
@@ -77,6 +87,35 @@ fn source_mode(mode: ImportMode) -> (&'static str, &'static str) {
         ImportMode::Copy => ("复制到暂存", "先复制到目标库的暂存区，确认后入库"),
         ImportMode::ExtractRar => ("解包到暂存", "先解包到目标库的暂存区，确认后入库"),
         ImportMode::Move => ("检查待移动目录", "核对新旧路径并确认后才移动"),
+    }
+}
+
+fn blocked_reason(block: wdeck_storage::PlanBlock) -> &'static str {
+    use wdeck_storage::PlanBlock;
+    match block {
+        PlanBlock::Source(Issue::Unsupported) => "来源不支持原地登记，可选择复制或解包",
+        PlanBlock::Source(issue) => self::issue(issue),
+        PlanBlock::Target(Issue::Unsupported | Issue::UnsafePath) => {
+            "目标需为受支持且与来源独立的本地库"
+        }
+        PlanBlock::Target(_) => "目标库不可访问，请重新选择",
+        PlanBlock::ArchiveSource => "压缩包需先解包才有可用入口",
+        PlanBlock::NotArchive => "解包需要选择 RAR 文件或分卷",
+        PlanBlock::NoDecoder => "RAR 后端不可用，可先解包后再导入",
+        PlanBlock::MoveRoots => "移动需符合 Downloads 或 Games 的本地目录范围",
+        PlanBlock::MoveVolume => "来源和目标不在同一合规本地挂载",
+        PlanBlock::NoSpace => "目标可用空间小于预计写入量",
+    }
+}
+
+fn byte_label(bytes: Option<u64>) -> String {
+    match bytes {
+        None => "待确定".into(),
+        Some(0) => "0 B".into(),
+        Some(bytes @ 1..=1023) => format!("{bytes} B"),
+        Some(bytes @ 1024..=1_048_575) => format!("{:.1} KiB", bytes as f64 / 1024.),
+        Some(bytes @ 1_048_576..=1_073_741_823) => format!("{:.1} MiB", bytes as f64 / 1_048_576.),
+        Some(bytes) => format!("{:.1} GiB", bytes as f64 / 1_073_741_824.),
     }
 }
 
@@ -129,15 +168,48 @@ pub(crate) fn destination(task: &Task) -> Result<PathBuf> {
     }
 }
 
-fn search(page: &mut Page, task: &Task) {
+fn search(page: &mut Page, task: &Task, metadata_running: bool) {
     page.row([
         Field::new("query", "VNDB 查询词或 ID")
             .section("VNDB")
             .edit(240)
+            .keep_edit()
             .value(&task.query),
-        button("lookup", "向 VNDB 查询")
-            .off(task.query.trim().is_empty() || task.pending_meta.is_some()),
+        button("lookup", "向 VNDB 查询").off(task.query.trim().is_empty() || metadata_running),
+        Field::new("query-id", "按 VNDB 编号直达")
+            .edit(240)
+            .keep_edit()
+            .note("v123、r123 或作品链接 · 确定后查询")
+            .off(metadata_running),
     ]);
+    rows(
+        page,
+        task.search_terms()
+            .into_iter()
+            .enumerate()
+            .map(|(index, term)| {
+                let source = match term.source {
+                    SearchSource::Package => "包名",
+                    SearchSource::Directory => "目录名",
+                    SearchSource::Executable => "入口文件名",
+                    SearchSource::ProductName => "EXE 产品名",
+                    SearchSource::FileDescription => "EXE 文件描述",
+                    SearchSource::CompanyName => "EXE 公司名",
+                };
+                button(&format!("term-{index}"), &term.text).note(source)
+            }),
+        2,
+        Some("本地候选词 · 选中后可查询"),
+    );
+    rows(
+        page,
+        task.recent_queries
+            .iter()
+            .enumerate()
+            .map(|(index, term)| button(&format!("recent-query-{index}"), term)),
+        2,
+        Some("本次编辑最近查询"),
+    );
 }
 
 fn rows(
@@ -159,7 +231,7 @@ fn rows(
     }
 }
 
-pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
+pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_running: bool) -> Page {
     let move_available = task.source_directory != Some(false)
         && task
             .source
@@ -211,6 +283,7 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
     };
     page.step = match task.step {
         Step::Source => 0,
+        Step::Creating => 0,
         Step::Preparing => {
             if task.relocation.is_some() {
                 0
@@ -227,10 +300,8 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
         }
         Step::Artwork => {
             let art = &task.art;
-            page.art = match task.preview {
-                Some(Slot::Cover) => art.cover.clone(),
-                Some(Slot::Hero) => art.hero.clone(),
-                Some(Slot::Icon) => art.icon.clone(),
+            page.art = match task.preview.as_ref() {
+                Some((_, path)) => path.clone(),
                 None => [&art.cover, &art.hero, &art.icon]
                     .into_iter()
                     .find(|p| !p.is_empty())
@@ -249,6 +320,7 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
     match task.step {
         Step::Source => {
             let (start_label, mode_note) = source_mode(task.mode);
+            let known_kind = selected_source_kind(task).is_some();
             if task.existing.is_some() {
                 page.push(
                     Field::new("editing-game", "游戏")
@@ -261,22 +333,34 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                     .as_ref()
                     .and_then(|source| source.file_name())
                     .and_then(|name| name.to_str());
-                let mut modes = vec!["原地登记", "复制到库", "解包 RAR"];
-                if move_available {
-                    modes.push("移动到库");
-                }
+                let choices = [
+                    (ImportMode::Reference, "原地登记"),
+                    (ImportMode::Copy, "复制到库"),
+                    (ImportMode::ExtractRar, "解包 RAR"),
+                    (ImportMode::Move, "移动到库"),
+                ];
+                let show_move = move_available || task.mode == ImportMode::Move;
+                let modes = choices
+                    .iter()
+                    .take(if show_move { 4 } else { 3 })
+                    .map(|(mode, label)| {
+                        if task
+                            .preview_plan
+                            .is_some_and(|plan| plan.blocked(*mode).is_some())
+                        {
+                            format!("{label} · 不可用")
+                        } else {
+                            (*label).into()
+                        }
+                    })
+                    .collect::<Vec<String>>();
                 page.row([
                     button("pick-source", "选择来源")
                         .section("文件来源")
                         .value(source.unwrap_or("尚未选择")),
-                    Field::new("mode", "文件处理").note(mode_note).choice(
-                        modes,
-                        if !move_available && task.mode == ImportMode::Move {
-                            0
-                        } else {
-                            mode_index(task.mode)
-                        },
-                    ),
+                    Field::new("mode", "文件处理")
+                        .note(mode_note)
+                        .choice(modes, mode_index(task.mode)),
                 ]);
                 if task.mode != ImportMode::Reference {
                     page.row([
@@ -286,10 +370,72 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                         Field::new("vn-folder", "按 VN 目录整理").toggle(task.vn_folder),
                     ]);
                 }
-                if task.mode == ImportMode::Move && !move_library {
-                    page.error = "请在 Downloads 或 Games 中选择目标库".into();
+                if task.source.is_some() {
+                    let check_unavailable = if !known_kind {
+                        Some(RESELECT_SOURCE)
+                    } else {
+                        task.plan_check.is_some().then_some("正在核对来源与目标")
+                    };
+                    let preview = task.preview_plan;
+                    let estimate = preview
+                        .and_then(|plan| plan.write_bytes(task.mode))
+                        .or_else(|| {
+                            matches!(task.mode, ImportMode::Reference | ImportMode::Move)
+                                .then_some(0)
+                        });
+                    page.row([
+                        Field::new("plan-write", "预计写入文件")
+                            .value(byte_label(estimate))
+                            .readonly(),
+                        Field::new("plan-space", "目标库可用空间")
+                            .value(byte_label(preview.and_then(|plan| plan.available)))
+                            .readonly(),
+                    ]);
+                    page.push(
+                        button(
+                            "plan-check",
+                            if preview.is_some() {
+                                "刷新来源与空间"
+                            } else {
+                                "核对来源与空间"
+                            },
+                        )
+                        .unavailable_if(
+                            check_unavailable.is_some(),
+                            check_unavailable.unwrap_or_default(),
+                        ),
+                    );
+                    if task.plan_check.is_some() {
+                        page.progress = "正在核对来源与空间".into();
+                    }
+                    if let Some(preview) = preview {
+                        for (index, (mode, label)) in choices.into_iter().enumerate() {
+                            if let Some(reason) = preview.blocked(mode) {
+                                page.push(
+                                    Field::new(format!("plan-mode-{index}"), label)
+                                        .note(blocked_reason(reason))
+                                        .readonly(),
+                                );
+                            }
+                        }
+                    }
                 }
             }
+            let unavailable = if task.existing.is_some() {
+                None
+            } else if task.source.is_none() {
+                Some("请选择来源")
+            } else if !known_kind {
+                Some(RESELECT_SOURCE)
+            } else if task.plan_check.is_some() {
+                Some("正在核对导入位置")
+            } else if task.mode == ImportMode::Move && !(move_available && move_library) {
+                Some("移动需符合 Downloads 或 Games 的本地目录范围")
+            } else {
+                task.preview_plan
+                    .and_then(|plan| plan.blocked(task.mode))
+                    .map(blocked_reason)
+            };
             footer.push(
                 button(
                     "start",
@@ -300,12 +446,22 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                     },
                 )
                 .primary()
-                .off(
-                    task.source.is_none()
-                        || task.mode == ImportMode::Move && !(move_available && move_library),
-                ),
+                .unavailable_if(unavailable.is_some(), unavailable.unwrap_or_default()),
             );
             page.primary = "start".into();
+        }
+        Step::Creating => {
+            if let Some(source) = &task.source {
+                page.path("create-source", "来源", source);
+            }
+            if task.issue.is_some() {
+                page.push(
+                    button("retry-create", "重新核对并创建任务")
+                        .unavailable_if(selected_source_kind(task).is_none(), RESELECT_SOURCE),
+                );
+            } else {
+                page.note = "正在核对导入位置。".into();
+            }
         }
         Step::Preparing => {
             if let Some(progress) = task
@@ -320,14 +476,10 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                     WorkPhase::Extract => "已解包",
                     WorkPhase::Verify => "已校验",
                 };
-                page.push(
-                    Field::new("processed", label)
-                        .value(format!(
-                            "{} KiB · {} 项",
-                            progress.bytes / 1024,
-                            progress.entries
-                        ))
-                        .readonly(),
+                page.progress = format!(
+                    "{label} {} · {} 项",
+                    byte_label(Some(progress.bytes)),
+                    progress.entries
                 );
             }
             if matches!(task.issue, Some(Issue::NeedPassword | Issue::BadPassword)) {
@@ -341,15 +493,20 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                 );
                 page.cursor = "password".into();
             } else if task.issue.is_some() {
+                let missing_scope = task
+                    .prepared
+                    .as_ref()
+                    .is_some_and(|job| job_source_kind(task, job).is_none());
                 page.push(
                     button("retry", "重新准备文件")
                         .primary()
+                        .unavailable_if(missing_scope, RESELECT_SOURCE)
                         .footer(Nav::Y, Emphasis::Primary),
                 );
                 page.primary = "retry".into();
             }
             if task.relocation.is_none() {
-                search(&mut page, task);
+                search(&mut page, task, metadata_running);
             }
         }
         Step::Entry => {
@@ -382,6 +539,7 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
             page.push(
                 Field::new("entry-path", "输入相对入口路径")
                     .edit(1024)
+                    .keep_edit()
                     .value(
                         task.entry
                             .as_ref()
@@ -401,8 +559,12 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                 Field::new("name", "游戏名")
                     .section("基础资料")
                     .edit(240)
+                    .keep_edit()
                     .value(&task.name),
-                Field::new("maker", "制作组").edit(240).value(&task.maker),
+                Field::new("maker", "制作组")
+                    .edit(240)
+                    .keep_edit()
+                    .value(&task.maker),
             ]);
             let mut executable = Vec::new();
             if let Some(pe) = &task.pe {
@@ -414,30 +576,42 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                 }
             }
             if task.can_inspect_pe() {
-                executable.push(
-                    button("inspect-pe", "读取入口的本地资料").off(task.pending_meta.is_some()),
-                );
+                executable.push(button("inspect-pe", "读取入口的本地资料").off(metadata_running));
             }
             rows(&mut page, executable, 2, Some("入口资料"));
-            search(&mut page, task);
+            search(&mut page, task, metadata_running);
             rows(
                 &mut page,
                 task.works.iter().enumerate().map(|(index, work)| {
-                    button(&format!("work-{index}"), &work.title).note(format!(
-                        "{} · {}",
-                        work.id,
-                        work.released.as_deref().unwrap_or("发行日未知")
-                    ))
+                    button(&format!("work-{index}"), &work.title)
+                        .note(format!(
+                            "{} · {}",
+                            work.id,
+                            work.released.as_deref().unwrap_or("发行日未知")
+                        ))
+                        .off(metadata_running)
                 }),
                 2,
                 None,
             );
+            if task.works_page > 0 {
+                let mut controls = Vec::new();
+                if task.works_page > 1 {
+                    controls.push(button("works-prev", "上一页作品").off(metadata_running));
+                }
+                if task.works_more {
+                    controls.push(button("works-next", "更多作品").off(metadata_running));
+                }
+                if !controls.is_empty() {
+                    page.row(controls);
+                }
+            }
             if let Some(work) = &task.work {
                 page.row([
                     Field::new("chosen-work", "已选作品")
                         .readonly()
                         .value(&work.title),
-                    button("releases", "查询发行版").off(task.pending_meta.is_some()),
+                    button("releases", "查询发行版").off(metadata_running),
                 ]);
                 let makers = work.archive_developers(task.release.as_ref());
                 if makers.len() > 1 {
@@ -454,21 +628,26 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
             rows(
                 &mut page,
                 task.releases.iter().enumerate().map(|(index, release)| {
-                    button(&format!("release-{index}"), release.display_title()).note(&release.id)
+                    button(&format!("release-{index}"), release.display_title())
+                        .note(&release.id)
+                        .off(metadata_running)
                 }),
                 2,
                 Some("发行版本"),
             );
             if task.releases_more {
-                page.push(
-                    button("more-releases", "加载更多发行版").off(task.pending_meta.is_some()),
-                );
+                page.push(button("more-releases", "加载更多发行版").off(metadata_running));
             }
             if let Some(release) = &task.release {
                 page.push(
                     Field::new("chosen-release", "已选发行版")
                         .readonly()
                         .value(release.display_title()),
+                );
+            }
+            if task.metadata_undo.is_some() {
+                page.push(
+                    button("undo-metadata", "撤销上次采用的 VNDB 资料").off(metadata_running),
                 );
             }
             footer.push(
@@ -482,6 +661,7 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
             if let Some((_, image)) = &task.reveal {
                 page.style = Style::Confirm;
                 page.id.push_str("/reveal");
+                page.art.clear();
                 page.title = match image.visibility() {
                     Visibility::Spoiler => "显示可能剧透的截图？",
                     Visibility::Sensitive => "显示可能含敏感内容的图片？",
@@ -489,17 +669,20 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                 }
                 .into();
                 page.steps.clear();
-                page.note = format!("{} × {} · 将从 VNDB 下载", image.width, image.height);
+                page.note = format!(
+                    "{} × {} · 允许读取这张图片并预览",
+                    image.width, image.height
+                );
                 page.push(button("reveal-cancel", "保持隐藏").cancel());
                 page.push(
-                    button("reveal-use", "显示并采用这张图片")
+                    button("reveal-preview", "预览这张图片")
                         .confirm(Emphasis::Warning)
-                        .off(task.pending_meta.is_some()),
+                        .off(metadata_running),
                 );
                 page.cursor = "reveal-cancel".into();
                 return page;
             }
-            let pending = task.pending_meta.is_some();
+            let pending = metadata_running;
             page.row([
                 button("local-cover", "选择本地竖图")
                     .section("本地素材")
@@ -541,26 +724,53 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                 3,
                 (!can_inspect).then_some("EXE 图标"),
             );
-            for (slot, title, prefix) in [
-                (Slot::Cover, "VNDB 竖图", "art-cover-"),
-                (Slot::Hero, "VNDB 横图", "art-hero-"),
+            if let Some((slot, path)) = &task.preview {
+                let label = match slot {
+                    Slot::Cover => "预览竖图",
+                    Slot::Hero => "预览横图",
+                    Slot::Icon => "预览图标",
+                };
+                page.row([
+                    Field::new("art-preview", label).image(path).off(true),
+                    button("adopt-preview", "采用这张图片"),
+                    button("discard-preview", "丢弃预览"),
+                ]);
+                page.cursor = "adopt-preview".into();
+            }
+            for (slot, title, stem, current) in [
+                (Slot::Cover, "VNDB 竖图", "cover", task.cover_page),
+                (Slot::Hero, "VNDB 横图", "hero", task.hero_page),
             ] {
+                let images = task.image_list(slot);
+                let start = current * IMAGE_PAGE_SIZE;
+                let more = images.len() > start + IMAGE_PAGE_SIZE;
                 rows(
                     &mut page,
-                    task.image_list(slot)
+                    images
                         .into_iter()
-                        .take(9)
+                        .skip(start)
+                        .take(IMAGE_PAGE_SIZE)
                         .enumerate()
                         .map(|(index, image)| {
                             let visibility = match image.visibility() {
-                                Visibility::Visible => "",
+                                Visibility::Visible => match image.kind {
+                                    ImageKind::WorkCover => "作品封面",
+                                    ImageKind::PackageFront => "包装封面",
+                                    ImageKind::DigitalCover => "数字版封面",
+                                    ImageKind::Screenshot => "截图",
+                                },
                                 Visibility::Sensitive => "敏感内容",
                                 Visibility::Unknown => "未评级",
                                 Visibility::Spoiler => "可能剧透",
                             };
                             button(
-                                &format!("{prefix}{index}"),
-                                &format!("{} × {}", image.width, image.height),
+                                &format!("art-{stem}-{index}"),
+                                &format!(
+                                    "{} · {} × {}",
+                                    start + index + 1,
+                                    image.width,
+                                    image.height
+                                ),
                             )
                             .note(visibility)
                             .off(pending)
@@ -568,6 +778,16 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                     3,
                     Some(title),
                 );
+                let mut controls = Vec::new();
+                if current > 0 {
+                    controls.push(button(&format!("{stem}-prev"), "上一页图片").off(pending));
+                }
+                if more {
+                    controls.push(button(&format!("{stem}-next"), "更多图片").off(pending));
+                }
+                if !controls.is_empty() {
+                    page.row(controls);
+                }
             }
             let chosen = [
                 ("chosen-cover", "已选竖图", &task.art.cover),
@@ -591,7 +811,14 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                     .off(pending),
                 ]);
             }
-            footer.push(button("art-next", "下一步").primary().off(pending));
+            if task.art_undo.is_some() {
+                page.push(button("undo-art", "撤销上次素材更改").off(pending));
+            }
+            footer.push(
+                button("art-next", "下一步")
+                    .primary()
+                    .off(task.pending_meta.is_some() || task.preview.is_some()),
+            );
             page.primary = "art-next".into();
         }
         Step::Confirm => {
@@ -618,6 +845,7 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                     page.push(
                         Field::new("destination", "目标目录名")
                             .edit(240)
+                            .keep_edit()
                             .value(&task.destination_name),
                     );
                 }
@@ -762,6 +990,13 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
         }
         Step::Publishing | Step::Cancelling | Step::Review | Step::Trashing => {}
     }
+    if task.issue.is_some()
+        && task.relocation.is_none()
+        && task.existing.is_none()
+        && matches!(task.step, Step::Creating | Step::Preparing | Step::Confirm)
+    {
+        page.push(button("reopen-plan", "保留资料并重选处理方式"));
+    }
     if matches!(
         task.step,
         Step::Artwork | Step::MoveConfirm | Step::ReplaceConfirm | Step::TrashConfirm
@@ -875,9 +1110,10 @@ mod tests {
     fn source_and_artwork_pair_related_controls_and_keep_permissions() {
         let mut task = Task::new("/library".into());
         task.source = Some("/download/Game".into());
+        task.source_directory = Some(true);
         task.mode = ImportMode::Copy;
         let roots = MoveRoots::default();
-        let source = page(DRAFT_TASK, &task, &roots);
+        let source = page(DRAFT_TASK, &task, &roots, false);
         assert_eq!(field(&source, "pick-source").section, "文件来源");
         assert_eq!(field(&source, "pick-root").section, "存放位置");
         for key in ["mode", "vn-folder", "close"] {
@@ -889,7 +1125,7 @@ mod tests {
 
         task.step = Step::Artwork;
         task.art.icon = "/artwork/icon.png".into();
-        let artwork = page("import:test", &task, &roots);
+        let artwork = page("import:test", &task, &roots, false);
         assert_eq!(field(&artwork, "local-cover").section, "本地素材");
         assert!(field(&artwork, "local-hero").inline);
         assert!(field(&artwork, "local-icon").inline);
@@ -900,6 +1136,45 @@ mod tests {
         assert_eq!(field(&artwork, "art-next").footer.unwrap().nav, Nav::Y);
         assert!(field(&artwork, "close").inline);
         assert_eq!(artwork.primary, "art-next");
+    }
+
+    #[test]
+    fn blocked_preparation_distinguishes_waiting_credentials_and_volumes() {
+        let mut task = Task::new("/games".into());
+        task.step = Step::Preparing;
+        task.issue = Some(Issue::NeedPassword);
+        assert_eq!(status(&task), "等待密码");
+        let password = page("import:test", &task, &MoveRoots::default(), false);
+        assert!(!field(&password, "password").keep_edit);
+        assert!(field(&password, "query").keep_edit);
+        task.issue = Some(Issue::MissingVolume);
+        assert_eq!(status(&task), "等待补齐分卷");
+        let volume = page("import:test", &task, &MoveRoots::default(), false);
+        assert!(volume.field("retry").is_some() && volume.field("password").is_none());
+    }
+
+    #[test]
+    fn metadata_fields_opt_into_renewal_for_the_same_task_and_value() {
+        let roots = MoveRoots::default();
+        let mut task = Task::new("/library".into());
+        task.step = Step::Metadata;
+        task.query = "original query".into();
+        let initial = page(DRAFT_TASK, &task, &roots, false);
+        for key in ["query", "query-id", "name", "maker"] {
+            assert!(field(&initial, key).keep_edit);
+        }
+        task.bump();
+        task.message = "fixture read finished".into();
+        let refreshed = page(DRAFT_TASK, &task, &roots, false);
+        assert_eq!(initial.id, refreshed.id);
+        assert_ne!(initial.revision, refreshed.revision);
+        for key in ["query", "query-id", "name", "maker"] {
+            assert_eq!(field(&initial, key), field(&refreshed, key));
+        }
+        let mut other = Task::new("/library".into());
+        other.step = Step::Metadata;
+        let replaced = page(DRAFT_TASK, &other, &roots, false);
+        assert_ne!(initial.id, replaced.id);
     }
 
     #[test]
@@ -945,11 +1220,9 @@ mod tests {
                 bytes: 4096,
                 entries: 2,
             });
-            let rendered = page("import:test", &task, &roots);
+            let rendered = page("import:test", &task, &roots, false);
             assert_eq!(rendered.note, note);
-            let progress = field(&rendered, "processed");
-            assert_eq!(progress.label, counter);
-            assert_eq!(progress.value, "4 KiB · 2 项");
+            assert_eq!(rendered.progress, format!("{counter} 4.0 KiB · 2 项"));
         }
         assert_eq!(
             source_mode(ImportMode::Move),
@@ -976,7 +1249,7 @@ mod tests {
                 images: Vec::new(),
             })
             .collect();
-        let rendered = page("import:test", &task, &MoveRoots::default());
+        let rendered = page("import:test", &task, &MoveRoots::default(), false);
         assert_eq!(field(&rendered, "name").section, "基础资料");
         assert!(field(&rendered, "maker").inline);
         assert_eq!(field(&rendered, "query").section, "VNDB");
@@ -1006,7 +1279,7 @@ mod tests {
             (Step::MoveConfirm, "move-source-0", "confirm-move"),
         ] {
             task.step = step;
-            let rendered = page("import:test", &task, &roots);
+            let rendered = page("import:test", &task, &roots, false);
             assert_eq!(rendered.style, Style::Confirm);
             assert_eq!(rendered.primary, primary);
             assert_eq!(
@@ -1039,7 +1312,7 @@ mod tests {
                 votes: None,
             },
         ));
-        let reveal = page("import:test", &task, &roots);
+        let reveal = page("import:test", &task, &roots, false);
         assert_eq!(reveal.style, Style::Confirm);
         assert_eq!(reveal.cursor, "reveal-cancel");
         assert_eq!(
@@ -1048,7 +1321,7 @@ mod tests {
                 .iter()
                 .map(|field| field.key.as_str())
                 .collect::<Vec<_>>(),
-            ["reveal-cancel", "reveal-use"]
+            ["reveal-cancel", "reveal-preview"]
         );
         assert!(reveal
             .fields

@@ -60,6 +60,32 @@ fn spec(root: &Path, entry: &str) -> LaunchSpec {
 }
 
 #[test]
+fn a_missing_or_empty_library_index_does_not_prove_other_games_absent() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let apps = root.join("steamapps");
+    std::fs::create_dir(&apps).unwrap();
+    assert!(!discover_steam(root).unwrap().complete);
+    std::fs::write(
+        apps.join("libraryfolders.vdf"),
+        r#""libraryfolders" { "nonlibrary" "0" }"#,
+    )
+    .unwrap();
+    assert!(!discover_steam(root).unwrap().complete);
+    std::fs::write(
+        apps.join("libraryfolders.vdf"),
+        format!(
+            r#""libraryfolders" {{ "0" {{ "path" "{}" }} }}"#,
+            root.display()
+        ),
+    )
+    .unwrap();
+    assert!(discover_steam(root).unwrap().complete);
+    manifest(root, 42, "Download", 256, 100);
+    assert!(!discover_steam(root).unwrap().complete);
+}
+
+#[test]
 fn launches_native_and_java_with_exact_argument_boundaries_and_work_directory() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("日文 directory");
@@ -508,6 +534,18 @@ for i in {{1..140}}; do [ -e \"$2\" ] && wait && exit 0; /bin/sleep .05; done' w
         Err(LauncherError::SteamExternalClient)
     );
     assert!(!commands.exists());
+    assert_eq!(
+        steam.shutdown(false),
+        Err(LauncherError::SteamActivityUnknown)
+    );
+    fs::write(
+        root.join("steamapps/libraryfolders.vdf"),
+        format!(
+            r#""libraryfolders" {{ "0" {{ "path" "{}" }} }}"#,
+            root.display()
+        ),
+    )
+    .unwrap();
     assert_eq!(steam.shutdown(true), Err(LauncherError::SteamActiveGame));
     fs::write(root.join("steamapps/downloading/active"), "busy").unwrap();
     assert_eq!(steam.shutdown(false), Err(LauncherError::SteamBusy));
@@ -541,7 +579,21 @@ for i in {{1..140}}; do [ -e \"$2\" ] && wait && exit 0; /bin/sleep .05; done' w
             .ok()
             .filter(Vec::is_empty)
     });
-    assert_eq!(steam.shutdown(false).unwrap(), SteamShutdown::Requested);
+    for reason in [
+        LauncherError::SystemUpdating,
+        LauncherError::SystemActivityUnknown,
+    ] {
+        assert_eq!(
+            steam.shutdown_checked(false, || Err(reason.clone())),
+            Err(reason)
+        );
+        assert!(!closed.exists());
+        assert!(matches!(steam.status().unwrap(), SteamStatus::Ready { .. }));
+    }
+    assert_eq!(
+        steam.shutdown_checked(false, || Ok(())).unwrap(),
+        SteamShutdown::Requested
+    );
     wait_for(|| (steam.poll_shutdown().unwrap() == SteamShutdown::Complete).then_some(()));
     assert!(closed.is_file());
 }

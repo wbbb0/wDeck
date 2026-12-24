@@ -162,6 +162,26 @@ fn run() -> Result<()> {
             |event| matches!(event, Event::Focused { generation: 1, window } if *window == xid),
         )
     })?;
+    secondary.commands.send(PlatformCommand::Focus {
+        generation: 1,
+        window: bottom_xid,
+        app_id: BOTTOM_APP_ID,
+    })?;
+    until("bottom focus receipt on the separate display", || {
+        secondary.events.try_iter().find(|event| {
+            matches!(event, Event::Focused { generation: 1, window } if *window == bottom_xid)
+        })
+    })?;
+    let focus_events = |value: &Value| (count(value, "focus_in"), count(value, "focus_out"));
+    let (main_start, bottom_start) = until("focus events on both displays", || {
+        let main = report(&game)?;
+        let secondary = report(&bottom)?;
+        (main["keyboard_focused"] == true && secondary["keyboard_focused"] == true)
+            .then_some((main, secondary))
+    })?;
+    let original_focus = (focus_events(&main_start), focus_events(&bottom_start));
+    let main_motion = count(&main_start, "motion");
+    let bottom_motion = count(&bottom_start, "motion");
     // Private Xvfb has no compositor. Supply the base-window acknowledgement
     // that the production input worker expects in a Gamescope game session.
     let synthetic_focus = std::env::var_os("WD_FIXTURE_BARE_X11").is_none();
@@ -231,18 +251,27 @@ fn run() -> Result<()> {
         request,
         restored: true,
     })?;
+    for pressed in [true, false] {
+        input.send(action(
+            1,
+            BottomAction::Key {
+                key: Key::F7,
+                pressed,
+            },
+        ))?;
+        input.send(action(
+            1,
+            BottomAction::MouseButton {
+                button: MouseButton::Right,
+                pressed,
+            },
+        ))?;
+    }
     input.send(action(
         1,
-        BottomAction::Key {
-            key: Key::F7,
-            pressed: true,
-        },
-    ))?;
-    input.send(action(
-        1,
-        BottomAction::MouseButton {
-            button: MouseButton::Left,
-            pressed: true,
+        BottomAction::Scroll {
+            horizontal: 0,
+            vertical: -1,
         },
     ))?;
     input.send(contact(1, 0))?;
@@ -281,35 +310,55 @@ fn run() -> Result<()> {
         let value = report(&game)?;
         (count(&value, "f6_up") >= 1
             && count(&value, "left_up") >= 1
-            && count(&value, "motion") >= 1)
+            && count(&value, "motion") > main_motion)
             .then_some(value)
     })?;
-    for field in ["f6_down", "f6_up", "left_down", "left_up"] {
+    let verify_touch = |main: &Value, secondary: &Value| -> Result<()> {
+        let next_touch = ["f6_down", "f6_up", "left_down", "left_up"];
+        let first_touch = [
+            "f7_down",
+            "f7_up",
+            "right_down",
+            "right_up",
+            "wheel_up",
+            "wheel_down",
+        ];
+        for field in next_touch {
+            ensure!(
+                count(main, field) == 1,
+                "expected exactly one routed input for {field}"
+            );
+        }
+        for field in first_touch {
+            ensure!(
+                count(main, field) == 0,
+                "first touch leaked input for {field}"
+            );
+        }
+        for field in next_touch.into_iter().chain(first_touch) {
+            ensure!(
+                count(secondary, field) == 0,
+                "unexpected input on bottom display for {field}"
+            );
+        }
         ensure!(
-            count(&delivered, field) == 1,
-            "duplicate routed input for {field}"
+            count(main, "motion") > main_motion,
+            "main display missed pointer motion"
         );
-    }
-    for field in ["f7_down", "f7_up"] {
         ensure!(
-            count(&delivered, field) == 0,
-            "first touch leaked a key for {field}"
+            count(secondary, "motion") == bottom_motion,
+            "pointer moved on bottom display"
         );
-    }
+        ensure!(
+            main["keyboard_focused"] == true
+                && secondary["keyboard_focused"] == true
+                && (focus_events(main), focus_events(secondary)) == original_focus,
+            "bottom input changed keyboard focus on either display"
+        );
+        Ok(())
+    };
     let secondary_report = report(&bottom).context("bottom report")?;
-    for field in [
-        "f6_down",
-        "f6_up",
-        "f7_down",
-        "f7_up",
-        "left_down",
-        "left_up",
-    ] {
-        ensure!(
-            count(&secondary_report, field) == 0,
-            "unexpected input on bottom display for {field}"
-        );
-    }
+    verify_touch(&delivered, &secondary_report)?;
     input.send(InputCommand::Shutdown)?;
     input.thread.join().expect("input thread completes");
     platform
@@ -321,12 +370,14 @@ fn run() -> Result<()> {
     })?;
     let closed = until("WM_DELETE_WINDOW closes the detached main window", || {
         let value = report(&game)?;
-        (value["normal_close"] == true).then_some(value)
+        (value["normal_close"] == true && value["phase"] == "closed").then_some(value)
     })?;
     let bottom_close = until("bottom WM_DELETE_WINDOW", || {
         let value = report(&bottom)?;
-        (value["normal_close"] == true).then_some(value)
+        (value["normal_close"] == true && value["phase"] == "closed").then_some(value)
     })?;
+    verify_touch(&closed, &bottom_close)
+        .context("final touch and focus reports before window destruction")?;
     ensure!(
         bottom_child.0.wait()?.success(),
         "bottom fixture failed to exit normally"
@@ -348,10 +399,11 @@ fn run() -> Result<()> {
         serde_json::to_vec_pretty(&serde_json::json!({
             "wrapper_exited_before_child": true, "process_match": evidence.matched_by,
             "first_touch_consumed": true, "synthetic_gamescope_focus_property": synthetic_focus,
+            "main_and_bottom_focus_preserved_during_touch": true,
             "main": closed, "bottom": bottom_close,
         }))?,
     )?;
-    println!("PASS: detached token, first-touch wake, main-display keyboard and mouse, and WM_DELETE_WINDOW");
+    println!("PASS: detached token, first-touch wake, next-touch main-display input, focus preserved on both displays, and WM_DELETE_WINDOW");
     Ok(())
 }
 

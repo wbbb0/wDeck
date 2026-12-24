@@ -8,6 +8,13 @@ use std::{
 use wdeck_protocol::*;
 
 static SERIAL: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
+struct Bookmark {
+    focus: BrowseFocus,
+    offset: usize,
+}
+
 #[derive(Default)]
 pub struct Browser {
     pub path: PathBuf,
@@ -15,9 +22,19 @@ pub struct Browser {
     pub panel: Panel,
     pub hidden: bool,
     pub loading: bool,
+    locations_dirty: bool,
     stack: Vec<PathBuf>,
-    memory: HashMap<PathBuf, (PathBuf, usize)>,
+    memory: HashMap<PathBuf, Bookmark>,
+    before_search: Option<Bookmark>,
+    restoring: Option<Bookmark>,
+    actual: Option<PathBuf>,
+    id: u64,
     serial: u64,
+    inspection: Option<(u64, PathBuf)>,
+    snapshot: u64,
+    start: usize,
+    total: usize,
+    truncated: bool,
     pub error: String,
     pub filter: String,
     pub picker: Option<Pick>,
@@ -33,8 +50,12 @@ impl Browser {
     pub fn name(&self) -> String {
         if self.path.as_os_str().is_empty() {
             "位置".into()
+        } else if self.path == Path::new(":nas") && self.actual.is_none() {
+            "NAS".into()
         } else {
-            self.path
+            self.actual
+                .as_ref()
+                .unwrap_or(&self.path)
                 .file_name()
                 .and_then(|p| p.to_str())
                 .unwrap_or("文件系统")
@@ -45,70 +66,246 @@ impl Browser {
         let key = &self.panel.field()?.key;
         self.entries.get(key.parse::<usize>().ok()?)
     }
+    fn bookmark(&self) -> Option<Bookmark> {
+        let key = &self.panel.field()?.key;
+        let position = key.parse::<usize>().ok()?;
+        let item = self.entries.get(position)?;
+        Some(Bookmark {
+            focus: BrowseFocus {
+                path: item.path.clone(),
+                index: self.start + position,
+            },
+            offset: self.panel.offset,
+        })
+    }
     fn remember(&mut self) {
-        if let Some(item) = self.selected() {
-            let path = item.path.clone();
+        if let Some(bookmark) = self.bookmark() {
             if self.memory.len() >= 100 {
                 self.memory.clear();
             }
-            self.memory
-                .insert(self.path.clone(), (path, self.panel.offset));
+            self.memory.insert(self.path.clone(), bookmark);
         }
     }
     pub fn go(&mut self, c: &mut Context, path: PathBuf) {
-        self.remember();
-        if self.path != path {
-            if self.stack.len() >= 64 {
-                self.stack.remove(0);
-            }
-            self.stack.push(self.path.clone());
-            self.filter.clear();
-        }
-        self.path = path;
-        self.refresh(c);
-    }
-    pub fn refresh(&mut self, c: &mut Context) {
-        self.remember();
-        self.serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        self.loading = true;
-        self.error.clear();
-        self.entries.clear();
-        self.rebuild();
-        c.send(Command::Browse {
-            serial: self.serial,
-            path: self.path.clone(),
-            hidden: self.hidden,
-        });
-    }
-    pub fn receive(&mut self, result: Listing) {
-        if self.serial == result.serial && self.path == Path::new(":nas") {
-            self.path = result.path.clone();
-        }
-        if result.serial != self.serial || result.path != self.path {
+        if self.path == path {
+            self.refresh(c);
             return;
         }
-        self.ready = true;
+        if self.stack.len() >= 64 {
+            self.stack.remove(0);
+        }
+        self.stack.push(self.path.clone());
+        self.navigate(c, path);
+    }
+
+    fn navigate(&mut self, c: &mut Context, path: PathBuf) {
+        self.remember();
+        self.path = path;
+        self.actual = None;
+        self.filter.clear();
+        self.before_search = None;
+        let bookmark = self.memory.get(&self.path).cloned();
+        c.send(self.request(0, 0, bookmark));
+    }
+    /// Discard only the synthetic locations page. Inactive tabs cannot
+    /// dispatch requests until their client owns the focus generation.
+    pub fn invalidate_locations(&mut self) {
+        if !self.path.as_os_str().is_empty() {
+            return;
+        }
+        if self.restoring.is_none() {
+            self.restoring = self.bookmark();
+        }
         self.loading = false;
-        self.error = if result.truncated {
-            "当前目录仅显示前 5000 项".into()
-        } else {
-            result.error
-        };
-        self.entries = result.entries;
+        self.ready = false;
+        self.inspection = None;
+        self.locations_dirty = true;
+        self.entries.clear();
+        self.error.clear();
         self.rebuild();
-        if let Some((path, offset)) = self.memory.get(&self.path) {
-            if let Some(i) = self.entries.iter().position(|e| e.path == *path) {
+    }
+    pub fn refresh(&mut self, c: &mut Context) {
+        let bookmark = self.bookmark().or_else(|| self.restoring.clone());
+        c.send(self.request(0, 0, bookmark));
+    }
+    fn request(&mut self, snapshot: u64, start: usize, bookmark: Option<Bookmark>) -> Command {
+        if self.id == 0 {
+            self.id = SERIAL.fetch_add(1, Ordering::Relaxed);
+        }
+        self.serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        self.inspection = None;
+        self.loading = true;
+        self.locations_dirty = false;
+        self.ready = false;
+        self.error.clear();
+        self.entries.clear();
+        self.truncated = false;
+        self.restoring = bookmark;
+        self.rebuild();
+        Command::Browse(BrowseRequest {
+            serial: self.serial,
+            browser: self.id,
+            path: self.path.clone(),
+            hidden: self.hidden,
+            query: self.filter.clone(),
+            snapshot,
+            start,
+            focus: self
+                .restoring
+                .as_ref()
+                .map(|bookmark| bookmark.focus.clone()),
+            file: None,
+        })
+    }
+    pub fn receive(&mut self, result: Listing) {
+        if !self.loading || self.serial != result.serial || self.id != result.browser {
+            return;
+        }
+        if !result.error.is_empty() {
+            self.loading = false;
+            self.error = result.error;
+            self.rebuild();
+            return;
+        }
+        if result.path != self.path {
+            return;
+        }
+        self.loading = false;
+        self.ready = true;
+        self.snapshot = result.snapshot;
+        self.start = result.start;
+        self.total = result
+            .total
+            .max(result.start.saturating_add(result.entries.len()));
+        self.truncated = result.truncated;
+        self.actual = result
+            .parent
+            .or_else(|| self.path.is_absolute().then(|| self.path.clone()));
+        self.entries = result.entries;
+        if let Some(parent) = self.actual.as_ref() {
+            for item in &mut self.entries {
+                if !item.path.is_absolute() {
+                    item.path = parent.join(&item.path);
+                }
+            }
+        }
+        self.rebuild();
+        if let Some(bookmark) = self.restoring.take() {
+            let index = result
+                .focus
+                .and_then(|index| index.checked_sub(self.start))
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .position(|item| item.path == bookmark.focus.path)
+                });
+            if let Some(i) = index {
                 self.panel.locate(&i.to_string());
-                self.panel.offset = *offset;
+                self.panel.offset = bookmark.offset.min(i);
             }
         }
     }
-    pub fn waiting_for(&self, serial: u64) -> bool {
-        self.serial == serial
+    pub fn waiting_for(&self, result: &Listing) -> bool {
+        self.id == result.browser
+            && (self.inspecting(result.serial) || self.loading && self.serial == result.serial)
     }
-    pub fn search(&mut self, q: String) {
+    fn inspecting(&self, serial: u64) -> bool {
+        self.inspection
+            .as_ref()
+            .is_some_and(|(current, _)| *current == serial)
+    }
+    fn inspect(&mut self, c: &mut Context) {
+        let Some(item) = self.selected().filter(|item| !item.directory) else {
+            return;
+        };
+        let request = BrowseRequest {
+            serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+            browser: self.id,
+            path: self.path.clone(),
+            file: item
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned),
+            ..BrowseRequest::default()
+        };
+        if request.file.is_some() {
+            self.inspection = Some((request.serial, item.path.clone()));
+            c.send(Command::Browse(request));
+            c.message("正在读取文件属性…");
+        }
+    }
+    pub fn receive_inspection(&mut self, c: &mut Context, result: &Listing, visible: bool) -> bool {
+        if self.id != result.browser || !self.inspecting(result.serial) {
+            return false;
+        }
+        let (_, path) = self.inspection.take().unwrap();
+        if !visible || c.local.is_some() || self.selected().is_none_or(|item| item.path != path) {
+            return true;
+        }
+        if !result.error.is_empty() {
+            c.message(&result.error);
+        } else if let (Some(parent), [file]) = (&result.parent, result.entries.as_slice()) {
+            let label = if file.detail.is_empty() {
+                "文件"
+            } else {
+                &file.detail
+            };
+            let size = file.size.map(crate::uri::bytes).unwrap_or_default();
+            let mut page = Page::new("file-properties", "文件属性").style(Style::Dialog);
+            page.path("path", "路径", parent.join(&file.path).as_path());
+            page.push(Field::new("type", "类型").value(label).readonly());
+            page.push(Field::new("size", "大小").value(size).readonly());
+            page.push(Field::new("leave-properties", "关闭").cancel());
+            c.show(page);
+        }
+        true
+    }
+    pub fn cancel(&mut self, c: &mut Context) {
+        if let Some(serial) = self
+            .inspection
+            .take()
+            .map(|(serial, _)| serial)
+            .or_else(|| self.loading.then_some(self.serial))
+        {
+            c.send(Command::CancelBrowse {
+                browser: self.id,
+                serial,
+            });
+        }
+        self.loading = false;
+    }
+    fn search(&mut self, c: &mut Context, q: String) {
+        if q == self.filter {
+            return;
+        }
+        if self.filter.is_empty() {
+            self.before_search = self.bookmark();
+        }
+        let bookmark = if q.is_empty() {
+            self.before_search.take()
+        } else {
+            None
+        };
         self.filter = q;
-        self.rebuild();
+        c.send(self.request(0, 0, bookmark));
+    }
+    fn turn_page(&mut self, c: &mut Context, forward: bool) {
+        if !self.ready || self.snapshot == 0 {
+            return;
+        }
+        let start = if forward {
+            let next = self.start + self.entries.len();
+            if next >= self.total {
+                return;
+            }
+            next
+        } else if let Some(previous) = self.start.checked_sub(1) {
+            previous
+        } else {
+            return;
+        };
+        c.send(self.request(self.snapshot, start, None));
     }
     fn rebuild(&mut self) {
         let title = match self.picker {
@@ -117,6 +314,8 @@ impl Browser {
             Some(Pick::Hero) => "选择横向背景",
             Some(Pick::Cover) => "选择竖版封面",
             Some(Pick::Entry) => "选择启动程序",
+            Some(Pick::RepairEntry(_)) => "选择新的启动程序",
+            Some(Pick::RepairDirectory(_)) => "选择原游戏的新位置",
             Some(Pick::Save) => "选择存档目录",
             Some(Pick::Root) | Some(Pick::Directory) => "选择文件夹",
             None if self.path.as_os_str().is_empty() => "位置",
@@ -130,16 +329,18 @@ impl Browser {
         } else if self.path.as_os_str().is_empty() {
             "本机与已挂载的存储".into()
         } else {
-            self.path.to_string_lossy().into()
+            self.actual
+                .as_ref()
+                .unwrap_or(&self.path)
+                .to_string_lossy()
+                .into()
         };
-        page.error = self.error.clone();
-        let q = self.filter.to_lowercase();
-        for (i, item) in self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| q.is_empty() || e.name.to_lowercase().contains(&q))
-        {
+        page.error = if self.truncated {
+            "已达到目录读取上限，结果可能不完整".into()
+        } else {
+            self.error.clone()
+        };
+        for (i, item) in self.entries.iter().enumerate() {
             let info = if !item.detail.is_empty() {
                 item.detail.clone()
             } else if item.directory {
@@ -154,55 +355,57 @@ impl Browser {
                     .action(),
             );
         }
+        if self.ready && self.start > 0 {
+            page.push(Field::new("previous-page", "上一页").action());
+        }
+        if self.ready && self.start + self.entries.len() < self.total {
+            page.push(Field::new("next-page", "下一页").action());
+        }
         if page.fields.is_empty() && !self.loading {
-            page.push(
-                Field::new(
-                    "empty",
-                    if self.error.is_empty() {
-                        "这里没有可显示的文件"
-                    } else {
-                        "无法列出文件"
-                    },
-                )
-                .readonly(),
-            );
+            page.push(if self.error.is_empty() {
+                Field::new("empty", "这里没有可显示的文件").readonly()
+            } else {
+                Field::new("retry", "重新读取").action()
+            });
         }
         self.panel = Panel::new(page);
     }
     pub fn up(&mut self, c: &mut Context) -> bool {
         if !self.filter.is_empty() {
-            self.filter.clear();
-            self.rebuild();
+            self.search(c, String::new());
             return true;
         }
         if let Some(p) = self.stack.pop() {
-            self.remember();
-            self.path = p;
-            self.refresh(c);
+            self.navigate(c, p);
             true
         } else if !self.path.as_os_str().is_empty() {
-            self.remember();
-            self.path = PathBuf::new();
-            self.refresh(c);
+            self.navigate(c, PathBuf::new());
             true
         } else {
             false
         }
     }
     pub fn select(&self, current: bool) -> Option<PickedPath> {
-        if self.loading {
+        if !self.ready {
             return None;
         }
         if current {
-            return (!self.path.as_os_str().is_empty()).then(|| PickedPath {
-                path: self.path.clone(),
+            if matches!(self.picker, Some(Pick::RepairEntry(_))) {
+                return None;
+            }
+            return self.actual.as_ref().map(|path| PickedPath {
+                path: path.clone(),
                 directory: true,
             });
         }
         let item = self.selected()?;
         let allowed = match self.picker {
-            Some(Pick::Directory | Pick::Root | Pick::Save) => item.directory,
-            Some(Pick::Icon | Pick::Cover | Pick::Hero | Pick::Entry) => !item.directory,
+            Some(Pick::Directory | Pick::Root | Pick::Save | Pick::RepairDirectory(_)) => {
+                item.directory
+            }
+            Some(Pick::Icon | Pick::Cover | Pick::Hero | Pick::Entry | Pick::RepairEntry(_)) => {
+                !item.directory
+            }
             _ => true,
         };
         allowed.then(|| PickedPath {
@@ -235,7 +438,7 @@ impl Browser {
                 return Menu;
             }
             Action::Change(key, value) if key == "files.search" => {
-                self.search(value);
+                self.search(c, value);
                 return None;
             }
             Action::Receive(Event::Browse(result)) => {
@@ -260,7 +463,10 @@ impl Browser {
                 }
             }
             Nav::A => {
-                if let Some(item) = self.selected() {
+                let key = self.panel.field().map(|field| field.key.as_str());
+                if matches!(key, Some("previous-page" | "next-page")) {
+                    self.turn_page(c, key == Some("next-page"));
+                } else if let Some(item) = self.selected() {
                     if item.directory {
                         self.go(c, item.path.clone());
                     } else if self.picker.is_none() {
@@ -297,18 +503,35 @@ impl Browser {
                     .off(self.selected().is_none())
                     .action(),
             );
+            p.push(
+                Field::new("inspect-file", "文件属性")
+                    .off(self.selected().is_none_or(|item| item.directory))
+                    .action(),
+            );
         }
         if !files
             && matches!(
                 self.picker,
-                Some(Pick::Source | Pick::Root | Pick::Directory | Pick::Save)
+                Some(
+                    Pick::Source
+                        | Pick::Root
+                        | Pick::Directory
+                        | Pick::Save
+                        | Pick::RepairDirectory(_)
+                )
             )
         {
             p.push(
                 Field::new("current", "选择当前目录")
-                    .off(self.path.as_os_str().is_empty())
+                    .off(!self.ready || self.actual.is_none())
                     .action(),
             );
+        }
+        if self.ready && self.start > 0 {
+            p.push(Field::new("previous-page", "上一页").action());
+        }
+        if self.ready && self.start + self.entries.len() < self.total {
+            p.push(Field::new("next-page", "下一页").action());
         }
         p.push(Field::new("roots", "所有位置").glyph("folder").action());
         p.push(Field::new("search", "搜索当前目录").action());
@@ -337,10 +560,13 @@ impl Browser {
             "roots" => self.go(c, PathBuf::new()),
             "search" => c.edit("files.search", "搜索当前目录", &self.filter, 180, false),
             "refresh" => self.refresh(c),
+            "previous-page" => self.turn_page(c, false),
+            "next-page" => self.turn_page(c, true),
             "hidden" => {
                 self.hidden = !self.hidden;
                 self.refresh(c);
             }
+            "inspect-file" => self.inspect(c),
             "send" | "current" => {
                 if let Some(p) = self.select(key == "current") {
                     return Operation::Select(p);
@@ -352,6 +578,9 @@ impl Browser {
         Operation::None
     }
     pub fn render(&mut self, c: &mut Context) {
+        if c.active && self.locations_dirty {
+            self.refresh(c);
+        }
         c.w.set_page(true);
         let content = c.render_panel(&mut self.panel, true);
         c.w.set_data(content);
@@ -385,49 +614,245 @@ pub fn is_root(path: &Path) -> bool {
     path.as_os_str().is_empty()
 }
 
+#[derive(Default)]
+pub struct SourceScope {
+    choices: Vec<PickedPath>,
+}
+
+fn scope_choices(file: PickedPath) -> Vec<PickedPath> {
+    let mut choices: Vec<_> = file
+        .path
+        .ancestors()
+        .skip(1)
+        .take(4)
+        .take_while(|path| path.file_name().is_some())
+        .map(|path| PickedPath {
+            path: path.into(),
+            directory: true,
+        })
+        .collect();
+    choices.push(file);
+    choices
+}
+
+impl SourceScope {
+    pub fn offer(&mut self, c: &mut Context, selection: PickedPath) -> Option<PickedPath> {
+        if selection.directory
+            || !selection
+                .path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        {
+            return Some(selection);
+        }
+        self.choices = scope_choices(selection);
+        let mut page = Page::new("source-scope", "选择导入范围")
+            .style(Style::Dialog)
+            .note("只选 EXE 不会导入其他文件。多文件游戏可选择游戏目录。");
+        for (index, choice) in self.choices.iter().enumerate() {
+            let name = choice
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            let label = if choice.directory {
+                format!("目录  {name}")
+            } else {
+                format!("仅此文件  {name}")
+            };
+            page.push(
+                Field::new(format!("scope-{index}"), label)
+                    .note(choice.path.to_string_lossy())
+                    .action(),
+            );
+        }
+        page.push(Field::new("scope-cancel", "取消").cancel());
+        c.show(page);
+        None
+    }
+
+    pub fn accept(&mut self, key: &str) -> Option<PickedPath> {
+        if key == "scope-cancel" {
+            self.dismiss();
+            return None;
+        }
+        let index = key.strip_prefix("scope-")?.parse::<usize>().ok()?;
+        std::mem::take(&mut self.choices).into_iter().nth(index)
+    }
+
+    pub fn dismiss(&mut self) -> bool {
+        !std::mem::take(&mut self.choices).is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn late_result_and_visible_selection() {
+    fn changed_library_retires_the_old_locations_request_in_every_tab() {
+        let mut tabs = [
+            Browser::default(),
+            Browser::default(),
+            Browser {
+                path: "/Downloads".into(),
+                ..Default::default()
+            },
+        ];
+        for (i, b) in tabs.iter_mut().enumerate() {
+            let Command::Browse(request) = b.request(0, 0, None) else {
+                unreachable!()
+            };
+            b.invalidate_locations();
+            let mut old = Listing {
+                browser: request.browser,
+                serial: request.serial,
+                path: request.path,
+                ..Default::default()
+            };
+            if i < 2 {
+                assert!(!b.ready && !b.waiting_for(&old) && b.locations_dirty);
+                let Command::Browse(new) = b.request(0, 0, None) else {
+                    unreachable!()
+                };
+                assert!(!b.locations_dirty);
+                b.receive(old.clone());
+                assert!(!b.ready && b.loading);
+                old.serial = new.serial;
+            } else {
+                assert!(!b.locations_dirty && b.waiting_for(&old));
+            }
+            b.receive(old);
+            assert!(b.ready);
+        }
+    }
+    #[test]
+    fn late_result_and_error_with_empty_path_cannot_select_current_directory() {
         let mut b = Browser {
             serial: 19,
-            picker: Some(Pick::Cover),
+            id: 3,
+            loading: true,
+            path: "/game".into(),
+            picker: Some(Pick::Source),
             ..Default::default()
         };
         let mut r = Listing {
             serial: 18,
-            path: PathBuf::new(),
+            browser: 3,
+            error: "无法浏览该位置".into(),
+            ..Default::default()
+        };
+        b.receive(r.clone());
+        assert!(b.loading);
+        r.serial = 19;
+        r.browser = 4;
+        b.receive(r.clone());
+        assert!(b.loading);
+        r.browser = 3;
+        b.receive(r);
+        assert!(!b.loading);
+        assert_eq!(b.path, Path::new("/game"));
+        assert_eq!(b.select(false), None);
+        assert_eq!(b.select(true), None);
+    }
+
+    #[test]
+    fn cross_page_bookmark_reconstructs_selection_and_offset() {
+        let mut b = Browser {
+            path: "/game".into(),
+            ..Default::default()
+        };
+        let bookmark = Bookmark {
+            focus: BrowseFocus {
+                path: "/game/focus".into(),
+                index: 102,
+            },
+            offset: 4,
+        };
+        let Command::Browse(request) = b.request(0, 0, Some(bookmark)) else {
+            panic!()
+        };
+        assert_eq!(request.focus.unwrap().path, Path::new("/game/focus"));
+        b.receive(Listing {
+            browser: request.browser,
+            serial: request.serial,
+            path: b.path.clone(),
+            parent: Some(b.path.clone()),
+            start: 96,
+            focus: Some(102),
+            entries: (0..12)
+                .map(|i| Item {
+                    name: format!("item-{i}"),
+                    path: if i == 6 {
+                        "focus".into()
+                    } else {
+                        format!("item-{i}").into()
+                    },
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+        assert_eq!(b.select(false).unwrap().path, Path::new("/game/focus"));
+        assert_eq!(b.panel.offset, 4);
+        assert!(b.select(true).unwrap().directory);
+    }
+
+    #[test]
+    fn scope_choices_default_to_direct_parent_and_never_include_root() {
+        let file = |path: &str| PickedPath {
+            path: path.into(),
+            directory: false,
+        };
+        let choices = scope_choices(file("/one/two/three/four/five/Test.EXE"));
+        assert_eq!(choices.len(), 5);
+        assert_eq!(choices[0].path, Path::new("/one/two/three/four/five"));
+        assert_eq!(choices[3].path, Path::new("/one/two"));
+        assert!(choices[..4].iter().all(|it| it.directory));
+        assert!(!choices[4].directory);
+        assert_eq!(scope_choices(file("/test.exe")), vec![file("/test.exe")]);
+    }
+
+    #[test]
+    fn repair_pickers_keep_files_and_directories_separate() {
+        let mut browser = Browser {
+            path: "/game".into(),
+            picker: Some(Pick::RepairEntry(41)),
+            ..Default::default()
+        };
+        let Command::Browse(request) = browser.request(0, 0, None) else {
+            panic!()
+        };
+        browser.receive(Listing {
+            browser: request.browser,
+            serial: request.serial,
+            path: browser.path.clone(),
             entries: vec![
                 Item {
-                    name: "a".into(),
+                    name: "bin".into(),
+                    path: "bin".into(),
                     directory: true,
                     ..Default::default()
                 },
                 Item {
-                    name: "B.PNG".into(),
-                    path: "/b".into(),
+                    name: "game.exe".into(),
+                    path: "game.exe".into(),
                     ..Default::default()
                 },
             ],
-            error: String::new(),
-            truncated: false,
-        };
-        b.receive(r.clone());
-        assert!(b.entries.is_empty());
-        r.serial = 19;
-        b.receive(r);
-        assert_eq!(b.select(false), None);
-        b.search("png".into());
+            ..Default::default()
+        });
+        assert_eq!(browser.selected().unwrap().name, "bin");
+        assert!(browser.select(false).is_none());
+        assert!(browser.select(true).is_none());
+        browser.picker = Some(Pick::RepairDirectory(42));
+        assert_eq!(browser.select(false).unwrap().path, Path::new("/game/bin"));
+        assert_eq!(browser.select(true).unwrap().path, Path::new("/game"));
+        browser.panel.step(Nav::Down);
+        assert!(browser.select(false).is_none());
+        browser.picker = Some(Pick::RepairEntry(43));
         assert_eq!(
-            b.select(false),
-            Some(PickedPath {
-                path: "/b".into(),
-                directory: false,
-            })
+            browser.select(false).unwrap().path,
+            Path::new("/game/game.exe")
         );
-        b.path = "/folder.rar".into();
-        b.picker = Some(Pick::Source);
-        assert!(b.select(true).unwrap().directory);
     }
 }

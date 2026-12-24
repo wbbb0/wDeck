@@ -73,6 +73,15 @@ impl Stamp {
                 ..previous
             }
     }
+
+    pub(crate) fn same_after_rename(&self, previous: Self) -> bool {
+        *self
+            == Self {
+                device: self.device,
+                changed: self.changed,
+                ..previous
+            }
+    }
 }
 
 pub struct Dir(File);
@@ -238,13 +247,33 @@ impl RootIdentity {
         Self::from_dir(&Dir::open_flags(path, libc::O_PATH, true)?)
     }
 
+    /// Birth time distinguishes an inode from a replacement that reused it.
+    pub fn supports_relocation(&self) -> bool {
+        self.birth_time.is_some()
+    }
+
+    pub fn open_verified(&self, path: &Path) -> io::Result<Dir> {
+        let directory = Self::open_local_dir(path)?;
+        if Self::from_dir(&directory)? != *self {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "installation directory or volume changed",
+            ));
+        }
+        Ok(directory)
+    }
+
     pub(crate) fn open_local_dir(path: &Path) -> io::Result<Dir> {
         let handle = Dir::open_flags(path, libc::O_PATH, true)?;
         Dir::from_file(File::open(Dir::descriptor_path(&handle.0))?)
     }
 
     pub fn from_dir(dir: &Dir) -> io::Result<Self> {
-        let volume_uuid = with_mount(&dir.0, |mount| {
+        Self::from_file(&dir.0)
+    }
+
+    pub(crate) fn from_file(file: &File) -> io::Result<Self> {
+        let volume_uuid = with_mount(file, |mount| {
             match classify_filesystem(mount.filesystem) {
                 MountClass::Local => {}
                 _ => {
@@ -266,9 +295,9 @@ impl RootIdentity {
                 }),
             }
         })?;
-        let metadata = dir.metadata()?;
+        let metadata = file.metadata()?;
         let mut stats = MaybeUninit::<libc::statfs>::uninit();
-        check(unsafe { libc::fstatfs(dir.0.as_raw_fd(), stats.as_mut_ptr()) })?;
+        check(unsafe { libc::fstatfs(file.as_raw_fd(), stats.as_mut_ptr()) })?;
         let stats = unsafe { stats.assume_init() };
         let filesystem_id = if volume_uuid.is_some() {
             [0; 8]
@@ -482,6 +511,34 @@ impl Dir {
             mode,
             true,
         )
+    }
+
+    pub(crate) fn create_unnamed_file(&self, mode: u32) -> io::Result<File> {
+        file_from_fd(
+            unsafe {
+                libc::openat(
+                    self.raw_fd(),
+                    c".".as_ptr(),
+                    libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+                    mode,
+                )
+            }
+            .into(),
+        )
+    }
+
+    pub(crate) fn link_unnamed_file(&self, file: &File, name: &OsStr) -> io::Result<()> {
+        let name = component(name)?;
+        let descriptor = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+        check(unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                descriptor.as_ptr(),
+                self.raw_fd(),
+                name.as_ptr(),
+                libc::AT_SYMLINK_FOLLOW,
+            )
+        })
     }
 
     pub fn mkdir(&self, name: &OsStr, mode: u32) -> io::Result<Self> {

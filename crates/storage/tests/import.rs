@@ -76,6 +76,128 @@ fn register(db: &Transaction<'_>, result: &Published) -> Result<()> {
 }
 
 #[test]
+fn single_file_selection_survives_reopen_and_retry_without_traversing_replacement_directory(
+) -> Result<()> {
+    let cancel = Cancellation::default();
+    for (mode, name) in [
+        (ImportMode::Copy, "selected.exe"),
+        (ImportMode::Reference, "selected.exe"),
+        (ImportMode::ExtractRar, "selected.part1.rar"),
+    ] {
+        let fixture = Fixture::new()?;
+        let selected = fixture.source.join(name);
+        let original = fixture.root.join("original-selected");
+        fs::write(&selected, b"selected data")?;
+        let plan = ImportPlan {
+            source: selected.clone(),
+            ..fixture.plan(mode)
+        };
+        let creation =
+            prepare_job_creation_with_source_kind(plan.clone(), None, Some(SourceKind::File))?;
+        assert_eq!(creation.source_kind(), Some(SourceKind::File));
+        let job = create_prepared_idempotent(&fixture.db, uuid::Uuid::new_v4(), creation)?;
+        if mode != ImportMode::Reference {
+            set_destination(&fixture.db, job.id, Path::new("new-target"))?;
+        }
+        fs::rename(&selected, &original)?;
+        fs::create_dir_all(selected.join("private"))?;
+        fs::write(
+            selected.join("private/unselected.exe"),
+            b"must never be traversed",
+        )?;
+        let db = Connection::open(fixture.root.join("jobs.sqlite"))?;
+        let mut job = load(&db, job.id)?.unwrap();
+        let options = WorkOptions {
+            progress: Some(std::sync::Arc::new(|_| {
+                panic!("preparation traversed the replacement")
+            })),
+            ..WorkOptions::default()
+        };
+        for _ in 0..2 {
+            assert_eq!(job.source_kind, Some(SourceKind::File));
+            assert_eq!(
+                issue(&prepare(&job, &options, &cancel).unwrap_err()),
+                Issue::SourceChanged
+            );
+            assert!(!fixture.library.join(".wdeck-staging").exists());
+            record_failure(&db, job.id, job.generation, Issue::SourceChanged)?;
+            job = begin_attempt(&db, job.id)?;
+        }
+        let plan = &job.plan;
+        let unscoped = prepare_job_creation(plan.clone(), None)?;
+        assert_eq!(
+            create_prepared_idempotent(&db, job.id, unscoped)?.source_kind,
+            Some(SourceKind::File)
+        );
+        let preview = preview_import_with_source_kind(
+            &selected,
+            &fixture.library,
+            &MoveRoots::default(),
+            true,
+            Some(SourceKind::File),
+            &cancel,
+        );
+        assert_eq!(
+            preview.blocked(mode),
+            Some(PlanBlock::Source(Issue::SourceChanged))
+        );
+        assert_eq!(preview.source_bytes, None);
+        if mode == ImportMode::Reference {
+            assert_eq!(
+                issue(&source_scope_with_kind(plan, job.source_kind).unwrap_err()),
+                Issue::SourceChanged
+            );
+        }
+        fs::rename(&selected, fixture.root.join("outside-selection"))?;
+        fs::rename(&original, &selected)?;
+        if mode != ImportMode::ExtractRar {
+            let prepared = prepare(&job, &WorkOptions::default(), &cancel)?;
+            assert!(!prepared.source_is_directory());
+            assert_eq!(
+                prepared
+                    .entries
+                    .iter()
+                    .map(|entry| entry.path.as_path())
+                    .collect::<Vec<_>>(),
+                [Path::new(name)]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_scope_binding_requires_compatible_evidence() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let job = fixture.prepare(ImportMode::Reference)?;
+    assert_eq!(job.source_kind, None);
+    assert_eq!(
+        issue(&bind_source_kind(&fixture.db, job.id, SourceKind::File).unwrap_err()),
+        Issue::SourceChanged
+    );
+    let job = bind_source_kind(&fixture.db, job.id, SourceKind::Directory)?;
+    assert_eq!(
+        load(&fixture.db, job.id)?.unwrap().source_kind,
+        Some(SourceKind::Directory)
+    );
+    assert_eq!(
+        issue(&bind_source_kind(&fixture.db, job.id, SourceKind::File).unwrap_err()),
+        Issue::SourceChanged
+    );
+    fs::rename(&job.plan.source, fixture.root.join("old-source"))?;
+    fs::write(&job.plan.source, b"same name, narrower type")?;
+    assert_eq!(
+        issue(
+            &verify_for_publish(&job, &Cancellation::default())
+                .err()
+                .unwrap()
+        ),
+        Issue::SourceChanged
+    );
+    Ok(())
+}
+
+#[test]
 fn staged_copy_can_choose_destination_later_and_preview_exact_manifest_file() -> Result<()> {
     let fixture = Fixture::new()?;
     let job = fixture.prepare(ImportMode::Copy)?;

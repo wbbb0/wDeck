@@ -1,0 +1,241 @@
+use super::*;
+use crate::linux::LinuxBackend;
+use x11rb::{
+    connection::Connection,
+    protocol::{
+        xproto::{
+            AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, InputFocus, PropMode,
+            WindowClass,
+        },
+        Event,
+    },
+    wrapper::ConnectionExt as _,
+    COPY_DEPTH_FROM_PARENT, CURRENT_TIME,
+};
+
+struct InputRoute {
+    engine: Engine,
+    backend: LinuxBackend,
+    events: Sender<InputEvent>,
+    observed: Receiver<InputEvent>,
+}
+
+impl InputRoute {
+    fn command(&mut self, command: InputCommand) {
+        handle(
+            &mut self.engine,
+            &mut self.backend,
+            &self.events,
+            command,
+            Instant::now(),
+        );
+    }
+
+    fn physical(&mut self, event: PhysicalEvent) {
+        self.engine.physical(event, Instant::now());
+        if let Err(error) = drain(&mut self.engine, &mut self.backend, &self.events) {
+            fault(&mut self.engine, &mut self.backend, &self.events, error);
+        }
+    }
+
+    fn button(&mut self, pressed: bool) {
+        self.physical(PhysicalEvent::Button {
+            device: 1,
+            button: Button::South,
+            pressed,
+        });
+    }
+
+    fn begin(&mut self, generation: u64) {
+        self.command(InputCommand::BeginFocus { generation });
+        assert_eq!(
+            self.observed.try_recv().unwrap(),
+            InputEvent::Stopped { generation },
+        );
+    }
+
+    fn confirm(&mut self, generation: u64, window: u32, preset: &Preset) {
+        self.command(InputCommand::ConfirmFocus {
+            generation,
+            target: Target::Game { window },
+            preset: preset.clone(),
+        });
+    }
+}
+
+#[test]
+#[ignore = "requires a private Xvfb display"]
+fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
+    let (_server, display) = crate::tests::x11::start();
+    let (connection, screen) = x11rb::connect(Some(&display)).unwrap();
+    let root = connection.setup().roots[screen].root;
+    let windows = [0, 400].map(|x| {
+        let window = connection.generate_id().unwrap();
+        connection
+            .create_window(
+                COPY_DEPTH_FROM_PARENT,
+                window,
+                root,
+                x,
+                0,
+                400,
+                300,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().event_mask(EventMask::KEY_PRESS | EventMask::KEY_RELEASE),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        connection.map_window(window).unwrap().check().unwrap();
+        window
+    });
+    let base = connection
+        .intern_atom(false, b"GAMESCOPE_FOCUSED_WINDOW")
+        .unwrap()
+        .reply()
+        .unwrap()
+        .atom;
+    let focus = |window| {
+        connection
+            .change_property32(PropMode::REPLACE, root, base, AtomEnum::CARDINAL, &[window])
+            .unwrap()
+            .check()
+            .unwrap();
+        connection
+            .set_input_focus(InputFocus::PARENT, window, CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(
+            connection.get_input_focus().unwrap().reply().unwrap().focus,
+            window
+        );
+    };
+    let keys = || {
+        connection.get_input_focus().unwrap().reply().unwrap();
+        std::iter::from_fn(|| connection.poll_for_event().unwrap())
+            .filter_map(|event| match event {
+                Event::KeyPress(event) => Some((event.event, event.detail, true)),
+                Event::KeyRelease(event) => Some((event.event, event.detail, false)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let min = connection.setup().min_keycode;
+    let keyboard = connection
+        .get_keyboard_mapping(min, connection.setup().max_keycode - min + 1)
+        .unwrap()
+        .reply()
+        .unwrap();
+    let code = |keysym| {
+        min + keyboard
+            .keysyms
+            .chunks_exact(usize::from(keyboard.keysyms_per_keycode))
+            .position(|level| level[0] == keysym)
+            .unwrap() as u8
+    };
+    let chord_codes = [(code(0xffe3), code(0x61)), (code(0xffe1), code(0x62))];
+    let presets = [[Key::Control, Key::A], [Key::Shift, Key::B]].map(|keys| {
+        let mut preset = Preset::desktop();
+        preset
+            .bindings
+            .insert(Button::South, Binding::Chord { keys: keys.into() });
+        preset
+    });
+    let (events, observed) = mpsc::channel();
+    let mut route = InputRoute {
+        engine: Engine::default(),
+        backend: LinuxBackend::new(InputOptions {
+            display: Some(display),
+            devices: Vec::new(),
+            allow_virtual_gamepad: false,
+        }),
+        events,
+        observed,
+    };
+    let info = DeviceInfo {
+        id: 1,
+        name: "fixture pad".into(),
+        path: "synthetic".into(),
+        buttons: vec![Button::South],
+        axes: Vec::new(),
+    };
+    route.physical(PhysicalEvent::Connect {
+        info: info.clone(),
+        held: Vec::new(),
+        axes: [0.0; 6],
+    });
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::DeviceAdded(info)
+    );
+    focus(windows[0]);
+    let mut generation = 1;
+    route.begin(generation);
+    route.confirm(generation, windows[0], &presets[0]);
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::FocusReady { generation }
+    );
+
+    for round in 0..100 {
+        for (from, to) in [(0, 1), (1, 0)] {
+            let (modifier, key) = chord_codes[from];
+            let source = windows[from];
+            route.button(true);
+            assert_eq!(
+                keys(),
+                [(source, modifier, true), (source, key, true)],
+                "chord press in round {round}, direction {from} to {to}"
+            );
+
+            generation += 1;
+            route.begin(generation);
+            assert_eq!(
+                keys(),
+                [(source, key, false), (source, modifier, false)],
+                "chord release in round {round}, direction {from} to {to}"
+            );
+            focus(windows[to]);
+            route.confirm(generation - 1, source, &presets[from]);
+            assert!(
+                route.observed.try_recv().is_err(),
+                "accepted stale focus in round {round}"
+            );
+            route.confirm(generation, windows[to], &presets[to]);
+            assert_eq!(
+                route.observed.try_recv().unwrap(),
+                InputEvent::FocusReady { generation }
+            );
+            route.button(false);
+            assert!(
+                keys().is_empty(),
+                "held button leaked on handoff in round {round}"
+            );
+        }
+    }
+
+    // The actual keyboard focus can move before the compositor updates its base property.
+    connection
+        .set_input_focus(InputFocus::PARENT, windows[1], CURRENT_TIME)
+        .unwrap()
+        .check()
+        .unwrap();
+    route.button(true);
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::OutputLost { generation }
+    );
+    assert!(matches!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::Error { .. }
+    ));
+    route.button(false);
+    assert!(keys().is_empty());
+    assert_eq!(
+        connection.query_keymap().unwrap().reply().unwrap().keys,
+        [0; 32]
+    );
+}

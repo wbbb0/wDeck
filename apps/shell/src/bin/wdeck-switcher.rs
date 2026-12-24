@@ -190,7 +190,14 @@ impl wdeck_ui::Application for Switcher {
             &c.w,
             &[
                 (Nav::B, "返回"),
-                (Nav::A, "切换"),
+                (
+                    Nav::A,
+                    if self.cards.get(self.index).is_some_and(|c| c.inspect) {
+                        "查看"
+                    } else {
+                        "切换"
+                    },
+                ),
                 (Nav::X, close),
                 (Nav::Y, extra),
                 (Nav::Lt, "主页"),

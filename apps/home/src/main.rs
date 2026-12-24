@@ -10,6 +10,19 @@ fn main() -> anyhow::Result<()> {
     wdeck_ui::run(Role::Home, Home::default())
 }
 
+/// Tiles are drawn and hit-tested by absolute index. Keep overlapping
+/// items in the same repeater slots on a scroll of a fixed-size window.
+/// Collect in logical order first so image requests retain their priority.
+fn grid_slots<T>(window: std::ops::Range<usize>, item: impl FnMut(usize) -> T) -> Vec<T> {
+    let start = window.start;
+    let mut slots: Vec<_> = window.map(item).collect();
+    let len = slots.len();
+    if len != 0 {
+        slots.rotate_right(start % len);
+    }
+    slots
+}
+
 struct Home {
     lib: Library,
     favorites: Library,
@@ -77,15 +90,20 @@ impl Home {
         let l = self.current();
         l.cancel();
         self.layout = "library".into();
-        c.show(Page::new("library", "游戏库").style(Style::Dialog).fields([
-            Field::new("add", "添加游戏").glyph("add").action(),
-            Field::new("sort", "排序").glyph("sort"),
-            Field::new("filter", "筛选").glyph("filter"),
-            Field::new("search", "搜索游戏").glyph("search").action(),
-            Field::new("all", "显示全部游戏").glyph("all").action(),
-            Field::new("hidden", "已隐藏的游戏").glyph("hidden"),
-            Field::new("storage", "存储与游戏库").glyph("storage"),
-        ]));
+        c.show(
+            Page::new("library", "游戏库").style(Style::Dialog).fields([
+                Field::new("add", "添加游戏").glyph("add").action(),
+                Field::new("sort", "排序").glyph("sort"),
+                Field::new("filter", "筛选").glyph("filter"),
+                Field::new("search", "搜索游戏").glyph("search").action(),
+                Field::new("clear", "清除搜索与筛选")
+                    .glyph("all")
+                    .action()
+                    .off(!self.current().filtered()),
+                Field::new("hidden", "已隐藏的游戏").glyph("hidden"),
+                Field::new("storage", "存储与游戏库").glyph("storage"),
+            ]),
+        );
     }
     fn options(&mut self, c: &mut Context) {
         let l = self.current();
@@ -119,21 +137,10 @@ impl Home {
             );
         }
         menu.push(
-            Field::new(
-                "remove",
-                if g.runner == Runner::Steam {
-                    "隐藏游戏"
-                } else {
-                    "移出游戏库"
-                },
-            )
-            .glyph(if g.runner == Runner::Steam {
-                "hidden"
-            } else {
-                "remove"
-            })
-            .action()
-            .off(g.running),
+            Field::new("remove", "隐藏游戏")
+                .glyph("hidden")
+                .action()
+                .off(g.running),
         );
         c.show(menu);
     }
@@ -158,10 +165,7 @@ impl Home {
     fn changed(&mut self, c: &mut Context, key: &str, value: String) {
         if key == "query" {
             let l = self.current();
-            l.query = value;
-            l.top = false;
-            l.index = 0;
-            l.reconcile(None);
+            l.conditions(value, l.filter);
             return;
         }
         match self.layout.as_str() {
@@ -171,12 +175,12 @@ impl Home {
                 let index = key.parse::<usize>().unwrap_or(0).min(3);
                 if sort {
                     l.sort = index;
+                    l.reconcile(None);
+                    l.top = false;
+                    l.reveal();
                 } else {
-                    l.filter = index;
+                    l.conditions(l.query.clone(), index);
                 }
-                l.reconcile(None);
-                l.top = false;
-                l.reveal();
             }
             "library" => match key {
                 "add" => c.send(Command::Open(Route::Add)),
@@ -184,16 +188,7 @@ impl Home {
                 "sort" => self.choose(c, true),
                 "filter" => self.choose(c, false),
                 "hidden" => c.send(Command::Open(Route::Hidden)),
-                "all" => {
-                    self.go(1);
-                    let l = self.current();
-                    l.filter = 0;
-                    l.query.clear();
-                    l.top = false;
-                    l.index = 0;
-                    l.scroll = 0.;
-                    l.reconcile(None);
-                }
+                "clear" => self.current().clear_conditions(),
                 "storage" => c.send(Command::Open(Route::Storage)),
                 _ => {}
             },
@@ -231,8 +226,10 @@ impl Home {
         if let Some(g) = l.select() {
             c.send(Command::Game {
                 id: g.id.clone(),
-                action: GameAction::Play,
+                action: g.primary_action(),
             });
+        } else if l.filtered() {
+            l.clear_conditions();
         } else if self.tab == 2 {
             self.go(1)
         } else {
@@ -293,21 +290,27 @@ impl Home {
             }));
         }
     }
+    fn go_back(&mut self) -> bool {
+        if matches!(self.tab, 1 | 2) && self.current().filtered() {
+            self.current().clear_conditions();
+        } else if self.tab != 1 {
+            self.go(1);
+        } else if self.lib.hero_action().is_some() {
+            self.lib.nav(Nav::B);
+        } else if !self.lib.top && !self.lib.recent.is_empty() {
+            self.lib.nav(Nav::Lt);
+        } else {
+            return false;
+        }
+        true
+    }
+
     fn nav(&mut self, c: &mut Context, n: Nav) {
         match n {
             Nav::Lb => self.go(self.tab.saturating_sub(1)),
             Nav::Rb => self.go(self.tab + 1),
-            Nav::B if self.tab == 1 && self.lib.hero_action().is_some() => self.lib.nav(n),
             Nav::B => {
-                if self.tab != 1 {
-                    self.go(1)
-                } else if !self.lib.query.is_empty() || self.lib.filter != 0 {
-                    self.lib.filter = 0;
-                    self.lib.query.clear();
-                    self.lib.reconcile(None);
-                } else if !self.lib.top && !self.lib.recent.is_empty() {
-                    self.lib.nav(Nav::Lt);
-                } else {
+                if !self.go_back() {
                     c.send(Command::Open(Route::Power));
                 }
             }
@@ -348,11 +351,7 @@ impl Home {
         };
         l.resize(width, height);
         let w = c.w.clone_strong();
-        let filter = if l.query.is_empty() {
-            FILTERS[l.filter]
-        } else {
-            "搜索结果"
-        };
+        let filter = FILTERS[l.filter];
         if n == 2 {
             w.set_favorite_count(l.grid.len() as i32);
             w.set_favorite_columns(l.columns as i32);
@@ -361,6 +360,8 @@ impl Home {
             w.set_favorite_scroll(l.scroll);
             w.set_favorite_sort(SORTS[l.sort].into());
             w.set_favorite_filter(filter.into());
+            w.set_favorite_condition(l.filtered());
+            w.set_favorite_query(l.query.as_str().into());
         } else {
             w.set_count(l.grid.len() as i32);
             w.set_columns(l.columns as i32);
@@ -382,6 +383,8 @@ impl Home {
             w.set_shift(l.shift);
             w.set_sort(SORTS[l.sort].into());
             w.set_filter(filter.into());
+            w.set_condition(l.filtered());
+            w.set_query(l.query.as_str().into());
         }
         if let Some(i) = l.recent.get(l.history) {
             let g = &l.games[*i];
@@ -441,7 +444,7 @@ impl Home {
                 |rows| w.set_recent(rows),
             );
         }
-        let rows = l.window().map(|i| tile(i as i32, l.grid[i])).collect();
+        let rows = grid_slots(l.window(), |i| tile(i as i32, l.grid[i]));
         if n == 2 {
             sync_rows(w.get_favorite_grid(), rows, |rows| {
                 w.set_favorite_grid(rows)
@@ -459,18 +462,27 @@ impl Home {
                 (Nav::Lt, "回到最近")
             });
         }
+        if l.filtered() && !l.grid.is_empty() {
+            labels.push((Nav::B, "清除条件"));
+        }
         labels.push((
             Nav::A,
-            l.select()
-                .map_or(if n == 2 { "游戏库" } else { "添加游戏" }, |g| {
+            l.select().map_or(
+                if l.filtered() {
+                    "清除条件"
+                } else if n == 2 {
+                    "游戏库"
+                } else {
+                    "添加游戏"
+                },
+                |g| {
                     if l.hero_action() == Some(HeroAction::Options) {
                         "更多操作"
-                    } else if g.running {
-                        "切回"
                     } else {
-                        "启动"
+                        g.action()
                     }
-                }),
+                },
+            ),
         ));
         labels.push((Nav::X, "游戏库菜单"));
         if !l.grid.is_empty() {
@@ -568,6 +580,7 @@ impl wdeck_ui::Application for Home {
                 "Filter" => self.choose(c, false),
                 "Sort" => self.choose(c, true),
                 "Library" => self.go(1),
+                "ClearConditions" if matches!(self.tab, 1 | 2) => self.current().clear_conditions(),
                 "Exit" => c.send(Command::Open(Route::Power)),
                 _ => {}
             },
@@ -624,6 +637,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grid_reuses_overlap_without_reusing_the_wrong_cover() {
+        use std::ops::Range;
+        // One of seven visible rows changes. Reversing keeps the same six.
+        let render = |range: Range<usize>| grid_slots(range, |i| i);
+        let a = render(21..70);
+        let b = render(28..77);
+        assert_eq!(a.iter().zip(&b).filter(|(a, b)| a != b).count(), 7);
+        assert_eq!(render(21..70), a);
+
+        for range in [0..0, 0..21, 4..24, 7..56, 14..70, 21..70, 98..101, 98..99] {
+            let expected: Vec<_> = range.clone().collect();
+            let mut got = render(range.clone());
+            for (slot, i) in got.iter().enumerate() {
+                assert_eq!(*i % got.len(), slot);
+            }
+            got.sort_unstable();
+            assert_eq!(got, expected);
+
+            // The slot is only a position. Reordering, filtering or an
+            // asynchronously decoded cover still supplies the new payload.
+            let updated = grid_slots(range, |i| (i, 101 - i, true));
+            for (index, value, loaded) in updated {
+                assert_eq!(value, 101 - index);
+                assert!(loaded);
+            }
+        }
+    }
+
+    #[test]
+    fn detail_command_cannot_turn_into_a_launch_when_the_scan_finishes() {
+        let mut g = Game {
+            runner: Runner::Steam,
+            ..Default::default()
+        };
+        assert_eq!(g.action(), "查看详情");
+        let command = g.primary_action();
+        g.available = true;
+        assert_eq!(command, GameAction::Details);
+        assert_eq!(g.primary_action(), GameAction::Play);
+        g.running = true;
+        g.available = false;
+        assert_eq!(g.action(), "切回");
+        assert_eq!(g.primary_action(), GameAction::Play);
+    }
+
+    #[test]
     fn library_and_favorites_restore_their_own_navigation_state() {
         let mut home = Home::default();
         let games = (0..60)
@@ -656,5 +715,21 @@ mod tests {
         home.go(2);
         assert_eq!(home.current().select().unwrap().id, id);
         assert_eq!(home.favorites.scroll, scroll);
+        home.current().conditions("missing".into(), 2);
+        assert!(home.favorites.select().is_none());
+        home.go(1);
+        home.current().conditions("Game 04".into(), 0);
+        home.go(2);
+        assert!(home.go_back());
+        assert_eq!(home.tab, 2);
+        assert_eq!(home.current().select().unwrap().id, id);
+        assert_eq!(home.favorites.scroll, scroll);
+        assert!(home.go_back());
+        assert_eq!(home.tab, 1);
+        assert_eq!(home.lib.query, "Game 04");
+        assert_eq!(home.current().select().unwrap().id, "4");
+        assert!(home.go_back());
+        assert!(home.lib.top);
+        assert_eq!(home.current().select().unwrap().id, "0");
     }
 }

@@ -17,6 +17,14 @@ pub(crate) enum QueryKind {
 }
 
 impl ApprovedQuery {
+    pub fn identifier(input: &str) -> Result<Self> {
+        let query = Self::new(input)?;
+        match query.kind() {
+            QueryKind::Work(_) | QueryKind::Release(_) => Ok(query),
+            QueryKind::Title(_) => Err(MetadataError::InvalidId),
+        }
+    }
+
     pub fn new(text: &str) -> Result<Self> {
         if text.len() > MAX_QUERY_BYTES || text.chars().any(hidden_character) {
             return Err(MetadataError::InvalidQuery);
@@ -122,6 +130,7 @@ pub(crate) fn valid_id(id: &str, prefix: char) -> bool {
 pub enum SearchSource {
     Package,
     Directory,
+    Executable,
     ProductName,
     FileDescription,
     CompanyName,
@@ -137,6 +146,15 @@ pub struct SearchTerm {
 pub fn local_search_terms(
     archive_name: Option<&str>,
     directory_name: Option<&str>,
+    pe: Option<&PeEvidence>,
+) -> Vec<SearchTerm> {
+    local_search_terms_with_entry(archive_name, directory_name, None, pe)
+}
+
+pub fn local_search_terms_with_entry(
+    archive_name: Option<&str>,
+    directory_name: Option<&str>,
+    executable_name: Option<&str>,
     pe: Option<&PeEvidence>,
 ) -> Vec<SearchTerm> {
     let mut seen = HashSet::new();
@@ -188,6 +206,9 @@ pub fn local_search_terms(
         if let Some(text) = &pe.company_name {
             add(text, SearchSource::CompanyName);
         }
+    }
+    if let Some(name) = executable_name {
+        add(archive_stem(basename(name)), SearchSource::Executable);
     }
     terms
 }

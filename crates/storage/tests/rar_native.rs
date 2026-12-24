@@ -90,7 +90,21 @@ fn encrypted_split_native_worker() -> Result<()> {
             .map(|name| archives.join(name))
             .collect::<Vec<_>>()
     );
-    let output = trash_sources(&published, &cancel, &[], &roots)?;
+    let retirement = prepare_retirement(
+        &published,
+        &cancel,
+        std::slice::from_ref(&game.path),
+        &roots,
+    )?;
+    let committed = begin_operation(&db, retirement)?;
+    let result = execute_operation(committed, || Ok(()));
+    let OperationOutcome::Retired(output) = finish_operation(&db, &result, |_, _| {
+        panic!("retirement must not register the installation again")
+    })?
+    else {
+        anyhow::bail!("retirement requires review: {:?}", result.issue());
+    };
+    assert!(pending_operations(&db)?.is_empty());
     assert!(extra.is_file());
     assert_eq!(fs::read_dir(output)?.count(), 4);
     for name in &volume_names {

@@ -1,15 +1,17 @@
 use rusqlite::Connection;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 use wdeck_input::{
-    Axis, AxisCalibration, Binding, Button, DeviceInfo, DeviceSelector, InputCommand, InputEvent,
-    Key, OutputMode, Preset,
+    spawn_simulated, Axis, AxisCalibration, Binding, Button, DeviceInfo, DeviceSelector,
+    InputCommand, InputEvent, Key, MouseButton, Navigation, OutputButton, OutputEvent, OutputMode,
+    PhysicalEvent, Preset, StickMode, Target,
 };
 use wdeck_layouts::{
     apply_saved_calibrations, associate, copy, delete, install_schema, list, name, preset,
     preset_with_gamepad, rename, LayoutEffect, LayoutError, LayoutPatch, Layouts, DESKTOP_ID,
     GAMEPAD_ID,
 };
-use wdeck_protocol::Page;
+use wdeck_protocol::{Field, Page};
 
 fn db() -> Connection {
     let db = Connection::open_in_memory().unwrap();
@@ -32,6 +34,10 @@ fn edit(
         *page = updated;
     }
     effect
+}
+
+fn field<'a>(page: &'a Page, key: &str) -> &'a Field {
+    page.fields.iter().find(|field| field.key == key).unwrap()
 }
 
 #[test]
@@ -78,7 +84,15 @@ fn editing_a_parent_updates_inherited_fields_but_not_explicit_child_disables() {
     );
     edit(&mut ui, &db, &mut page, "layout.button.East", "");
     edit(&mut ui, &db, &mut page, "layout.binding.keys", "Space");
+    assert_eq!(
+        field(&page, "layout.button.East").detail,
+        "已覆盖 · 继承值 Escape"
+    );
     edit(&mut ui, &db, &mut page, "layout.save", "");
+    assert_eq!(
+        field(&page, "layout.preview.East").detail,
+        "已覆盖 · 继承值 Escape"
+    );
     let resolved = preset(&db, Some(&install)).unwrap();
     assert_eq!(resolved.binding(Button::South), Binding::Disabled);
     assert_eq!(
@@ -87,6 +101,19 @@ fn editing_a_parent_updates_inherited_fields_but_not_explicit_child_disables() {
     );
     assert_eq!(resolved.binding(Button::Home), Binding::Disabled);
     assert_eq!(name(&db, Some(&install)).unwrap(), "子布局");
+    page = ui.open(&db, Some(&install)).unwrap().page.unwrap();
+    let summary = ui.summary(&db, Some(&install)).unwrap();
+    assert_eq!(summary.name, "子布局");
+    assert!(summary.detail.contains("游戏专用布局"));
+    edit(&mut ui, &db, &mut page, "layout.effective", "");
+    assert_eq!(field(&page, "layout.effective.South").detail, "子布局");
+    assert_eq!(field(&page, "layout.effective.South").value, "禁用");
+    assert_eq!(field(&page, "layout.effective.East").detail, "父布局");
+    assert_eq!(field(&page, "layout.effective.East").value, "Space");
+    assert_eq!(
+        field(&page, "layout.effective.LeftShoulder").detail,
+        "桌面键鼠"
+    );
     assert_eq!(delete(&db, &parent), Err(LayoutError::InUse));
     assert_eq!(delete(&db, &child), Err(LayoutError::InUse));
     associate(&db, Some(&install), None, false).unwrap();
@@ -128,7 +155,22 @@ fn temporary_overrides_are_scoped_and_can_be_cleared_without_touching_sqlite() {
         ui.preset(&db, Some(&other)).unwrap().binding(Button::South),
         Binding::Key { key: Key::Enter }
     );
-    assert!(ui.clear_temporary(Some(&id)).unwrap());
+    let summary = ui.summary(&db, Some(&id)).unwrap();
+    assert!(summary.detail.contains("游戏覆盖 1 项"));
+    assert!(summary.detail.contains("本次覆盖 1 项"));
+    assert!(!ui
+        .summary(&db, Some(&other))
+        .unwrap()
+        .detail
+        .contains("本次覆盖"));
+    edit(&mut ui, &db, &mut page, "layout.effective", "");
+    assert_eq!(field(&page, "layout.effective.South").detail, "本次覆盖");
+    assert_eq!(field(&page, "layout.effective.South").value, "Control+S");
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    assert!(edit(&mut ui, &db, &mut page, "layout.temporary_clear", "").changed);
+    edit(&mut ui, &db, &mut page, "layout.effective", "");
+    assert_eq!(field(&page, "layout.effective.South").detail, "游戏覆盖");
+    assert_eq!(field(&page, "layout.effective.South").value, "禁用");
     assert_eq!(
         ui.preset(&db, Some(&id)).unwrap().binding(Button::South),
         Binding::Disabled
@@ -163,6 +205,9 @@ fn layout_names_default_associations_and_gamepad_permissions_are_protected() {
     let pad = copy(&db, GAMEPAD_ID, "Custom Pad", true).unwrap();
     associate(&db, None, Some(&pad), true).unwrap();
     assert_eq!(preset(&db, None).unwrap().mode, OutputMode::KeyboardMouse);
+    let fallback = Layouts::default().summary(&db, None).unwrap();
+    assert_eq!(fallback.name, "桌面键鼠");
+    assert!(fallback.detail.contains("已回退"));
     assert_eq!(
         preset_with_gamepad(&db, None, true).unwrap(),
         Preset::gamepad()
@@ -176,6 +221,182 @@ fn layout_names_default_associations_and_gamepad_permissions_are_protected() {
         impossible.apply(Preset::desktop()),
         Err(LayoutError::InvalidBinding)
     );
+}
+
+#[test]
+fn vn_example_copies_into_the_existing_layout_format() {
+    let db = db();
+    let install = Uuid::new_v4().to_string();
+    let mut ui = Layouts::default();
+    let mut page = ui.open(&db, Some(&install)).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.library", "");
+    edit(&mut ui, &db, &mut page, "layout.preset.example-vn", "");
+    assert_eq!(field(&page, "layout.preview.North").value, "滚轮上 1");
+    assert_eq!(
+        field(&page, "layout.preview.North").detail,
+        "已覆盖 · 继承值 PageUp"
+    );
+    edit(&mut ui, &db, &mut page, "layout.copy", "");
+    edit(&mut ui, &db, &mut page, "layout.name", "我的阅读布局");
+    let layout = list(&db, false)
+        .unwrap()
+        .into_iter()
+        .find(|layout| layout.name == "我的阅读布局")
+        .unwrap();
+    assert_eq!(layout.base.as_deref(), Some(DESKTOP_ID));
+    associate(&db, Some(&install), Some(&layout.id), false).unwrap();
+    assert_eq!(ui.preset(&db, None).unwrap(), Preset::desktop());
+
+    edit(&mut ui, &db, &mut page, "layout.edit", "");
+    edit(&mut ui, &db, &mut page, "layout.stick.left", "");
+    edit(&mut ui, &db, &mut page, "layout.stick.speed", "250");
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    let second = copy(&db, "example-vn", "另一份阅读布局", false).unwrap();
+    let other = Uuid::new_v4().to_string();
+    associate(&db, Some(&other), Some(&second), false).unwrap();
+    assert_eq!(
+        ui.preset(&db, Some(&other)).unwrap().left_stick.speed,
+        400.0
+    );
+    let game = ui.preset(&db, Some(&install)).unwrap();
+    assert_eq!(game.left_stick.speed, 250.0);
+    assert_eq!(game.right_stick.mode, StickMode::Scroll);
+}
+
+#[test]
+fn vn_keys_pointer_and_scroll_follow_the_focused_receiver() {
+    let db = db();
+    let install = Uuid::new_v4().to_string();
+    let layout = copy(&db, "example-vn", "阅读布局", false).unwrap();
+    associate(&db, Some(&install), Some(&layout), false).unwrap();
+    let ui = Layouts::default();
+    let (worker, physical, output) = spawn_simulated().unwrap();
+    let timeout = Duration::from_secs(2);
+    let event =
+        |expected: InputEvent| assert_eq!(worker.events.recv_timeout(timeout).unwrap(), expected);
+    let begin = |generation| {
+        worker
+            .send(InputCommand::BeginFocus { generation })
+            .unwrap();
+        event(InputEvent::Stopped { generation });
+    };
+    let confirm = |generation, target, owner| {
+        worker
+            .send(InputCommand::ConfirmFocus {
+                generation,
+                target,
+                preset: ui.preset(&db, owner).unwrap(),
+            })
+            .unwrap();
+        event(InputEvent::FocusReady { generation });
+    };
+    let info = DeviceInfo {
+        id: 1,
+        name: "fixture".into(),
+        path: "fixture".into(),
+        buttons: vec![
+            Button::South,
+            Button::RightShoulder,
+            Button::North,
+            Button::West,
+        ],
+        axes: vec![Axis::LeftX, Axis::RightY],
+    };
+    physical
+        .send(PhysicalEvent::Connect {
+            info: info.clone(),
+            held: vec![],
+            axes: [0.0; 6],
+        })
+        .unwrap();
+    event(InputEvent::DeviceAdded(info));
+    let button = |button, pressed| {
+        physical
+            .send(PhysicalEvent::Button {
+                device: 1,
+                button,
+                pressed,
+            })
+            .unwrap()
+    };
+    let next = || output.recv_timeout(timeout).unwrap();
+    let enter = |pressed| OutputEvent::Button(OutputButton::Key(Key::Enter), pressed);
+    let right_click =
+        |pressed| OutputEvent::Button(OutputButton::Mouse(MouseButton::Right), pressed);
+
+    begin(1);
+    confirm(1, Target::Game { window: 10 }, Some(&install));
+    button(Button::South, true);
+    button(Button::RightShoulder, true);
+    button(Button::North, true);
+    button(Button::North, false);
+    assert_eq!(next(), enter(true));
+    assert_eq!(next(), right_click(true));
+    assert_eq!(next(), OutputEvent::Scroll(0, -1));
+
+    begin(2);
+    assert_eq!(next(), right_click(false));
+    assert_eq!(next(), enter(false));
+    confirm(2, Target::Ui { window: 20 }, None);
+    button(Button::South, false);
+    button(Button::RightShoulder, false);
+    button(Button::North, true);
+    button(Button::North, false);
+    for pressed in [true, false] {
+        event(InputEvent::Navigate {
+            generation: 2,
+            action: Navigation::Menu,
+            pressed,
+        });
+    }
+    assert!(output.try_recv().is_err());
+
+    begin(3);
+    confirm(3, Target::Game { window: 11 }, Some(&install));
+    button(Button::West, true);
+    button(Button::West, false);
+    assert_eq!(next(), OutputEvent::Scroll(0, 1));
+    physical
+        .send(PhysicalEvent::Axis {
+            device: 1,
+            axis: Axis::LeftX,
+            raw: 512,
+            normalized: 0.5,
+        })
+        .unwrap();
+    physical
+        .send(PhysicalEvent::Axis {
+            device: 1,
+            axis: Axis::RightY,
+            raw: -1024,
+            normalized: -1.0,
+        })
+        .unwrap();
+    let mut moved = false;
+    let mut scrolled = false;
+    let deadline = Instant::now() + timeout;
+    while !moved || !scrolled {
+        match output
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+        {
+            OutputEvent::Move(1..=2, 0) => moved = true,
+            OutputEvent::Scroll(0, -1) => scrolled = true,
+            other => panic!("unexpected stick output: {other:?}"),
+        }
+    }
+
+    begin(4);
+    while output.try_recv().is_ok() {}
+    confirm(4, Target::Game { window: 12 }, None);
+    button(Button::North, true);
+    assert_eq!(
+        next(),
+        OutputEvent::Button(OutputButton::Key(Key::PageUp), true)
+    );
+    worker.send(InputCommand::Shutdown).unwrap();
+    worker.thread.join().unwrap();
 }
 
 #[test]
@@ -220,6 +441,10 @@ fn exercise_calibration(path: &str) {
         .page
         .unwrap();
     assert_eq!(changed.revision, page.revision);
+    assert_eq!(
+        field(&changed, "layout.test.button.South").detail,
+        "布局输出：Enter"
+    );
     assert_eq!(
         changed
             .fields

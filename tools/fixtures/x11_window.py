@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A disposable X11 test window. It counts only F6/F7 and selected mouse events."""
+"""A disposable X11 window that records focus, F6/F7, and selected mouse events."""
 
 import argparse
 import ctypes as c
@@ -71,6 +71,7 @@ class Display:
         self.pending = self.bind("Pending", I, PTR)
         self.next = self.bind("NextEvent", I, PTR, c.POINTER(Event))
         self.flush = self.bind("Flush", I, PTR)
+        self.get_focus = self.bind("GetInputFocus", I, PTR, c.POINTER(XID), c.POINTER(I))
         self.fd = self.bind("ConnectionNumber", I, PTR)(self.display)
 
     def bind(self, name, result, *args):
@@ -83,6 +84,11 @@ class Display:
         return self.bind("InternAtom", XID, PTR, c.c_char_p, I)(
             self.display, name.encode("ascii"), 0,
         )
+
+    def focused(self, window):
+        focus, revert = XID(), I()
+        self.get_focus(self.display, c.byref(focus), c.byref(revert))
+        return focus.value == window
 
     def change(self, window, name, kind, width, data, count):
         self.bind("ChangeProperty", I, PTR, XID, XID, XID, I, I, PTR, I)(
@@ -109,7 +115,7 @@ class Display:
         self.bind("SetWMProtocols", I, PTR, XID, c.POINTER(XID), I)(
             self.display, w, (XID * 1)(self.delete), 1,
         )
-        mask = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6) | (1 << 15)
+        mask = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 6) | (1 << 15) | (1 << 21)
         self.bind("SelectInput", I, PTR, XID, c.c_long)(self.display, w, mask)
         self.bind("MapRaised", I, PTR, XID)(self.display, w)
         self.bind("Sync", I, PTR, I)(self.display, 0)
@@ -138,8 +144,10 @@ def window(root, role, app_id, lifetime):
         "phase": "ready", "role": role, "pid": os.getpid(), "pgid": os.getpgrp(),
         "session": os.getsid(0), "xid": xid, "app_id": app_id,
         "run_token_sha256": hashlib.sha256(token.encode()).hexdigest() if token else None,
-        "f6_down": 0, "f6_up": 0, "f7_down": 0, "f7_up": 0, "left_down": 0, "left_up": 0,
+        "f6_down": 0, "f6_up": 0, "f7_down": 0, "f7_up": 0,
+        "left_down": 0, "left_up": 0, "right_down": 0, "right_up": 0,
         "motion": 0, "wheel_up": 0, "wheel_down": 0, "normal_close": False,
+        "focus_in": 0, "focus_out": 0, "keyboard_focused": display.focused(xid),
     }
     record(root, result)
     deadline = time.monotonic() + lifetime
@@ -155,12 +163,15 @@ def window(root, role, app_id, lifetime):
             field = None
             if event.type in (2, 3) and event.input.code in allowed:
                 field = allowed[event.input.code] + ("_down" if event.type == 2 else "_up")
-            elif event.type in (4, 5) and event.input.code == 1:
-                field = "left_down" if event.type == 4 else "left_up"
+            elif event.type in (4, 5) and event.input.code in (1, 3):
+                button = "left" if event.input.code == 1 else "right"
+                field = button + ("_down" if event.type == 4 else "_up")
             elif event.type == 4 and event.input.code in (4, 5):
                 field = "wheel_up" if event.input.code == 4 else "wheel_down"
             elif event.type == 6:
                 field = "motion"
+            elif event.type in (9, 10):
+                field = "focus_in" if event.type == 9 else "focus_out"
             elif event.type == 12:
                 display.draw(xid, role)
             elif (event.type == 33 and event.message.window == xid and event.message.format == 32
@@ -171,8 +182,10 @@ def window(root, role, app_id, lifetime):
             if field:
                 result[field] += 1
                 changed = True
-        if changed:
+        if changed and not result["normal_close"]:
+            result["keyboard_focused"] = display.focused(xid)
             record(root, result)
+    result["keyboard_focused"] = display.focused(xid)
     result["phase"] = "closed" if result["normal_close"] else "timeout"
     record(root, result)
     display.bind("DestroyWindow", I, PTR, XID)(display.display, xid)

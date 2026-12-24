@@ -1,6 +1,6 @@
 use wdeck_protocol::*;
 use wdeck_ui::{
-    browser::{Browser, Operation},
+    browser::{Browser, Operation, SourceScope},
     Action, Context,
 };
 
@@ -13,11 +13,22 @@ struct Wizard {
     browser: Option<Browser>,
     task: String,
     page: Option<Page>,
+    source_scope: SourceScope,
 }
 impl Wizard {
     fn dismiss(&mut self, c: &mut Context) {
-        self.browser = None;
+        if let Some(mut browser) = self.browser.take() {
+            browser.cancel(c);
+        }
+        if self.source_scope.dismiss() {
+            c.clear();
+        }
         c.set_page(self.page.take());
+    }
+
+    fn select(&mut self, c: &mut Context, purpose: Pick, selection: PickedPath) {
+        self.dismiss(c);
+        c.send(Command::Select { purpose, selection });
     }
 }
 impl wdeck_ui::Application for Wizard {
@@ -28,11 +39,19 @@ impl wdeck_ui::Application for Wizard {
             }) => {
                 if task != self.task {
                     self.task = task;
-                    self.browser = None;
                     self.page = None;
+                    self.dismiss(c);
+                }
+            }
+            Action::Receive(Event::LocationsChanged) => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.invalidate_locations();
                 }
             }
             Action::Receive(Event::Pick { purpose, path }) => {
+                if self.browser.is_some() {
+                    self.dismiss(c);
+                }
                 self.page = c.remote.take().map(|p| p.into_page());
                 let mut b = Browser::default();
                 b.picker = Some(purpose);
@@ -43,6 +62,14 @@ impl wdeck_ui::Application for Wizard {
                 };
                 b.refresh(c);
                 self.browser = Some(b);
+            }
+            Action::Change(key, _) if key.starts_with("scope-") => {
+                if let Some(selection) = self.source_scope.accept(&key) {
+                    self.select(c, Pick::Source, selection);
+                }
+            }
+            Action::Dismiss => {
+                self.source_scope.dismiss();
             }
             Action::Receive(Event::Page(_)) if self.browser.is_some() => {
                 if let Some(p) = c.remote.take() {
@@ -60,8 +87,14 @@ impl wdeck_ui::Application for Wizard {
                     Operation::Menu => b.menu(c, false),
                     Operation::Select(selection) => {
                         let purpose = b.picker.unwrap_or_default();
-                        self.dismiss(c);
-                        c.send(Command::Select { purpose, selection });
+                        let selection = if purpose == Pick::Source {
+                            self.source_scope.offer(c, selection)
+                        } else {
+                            Some(selection)
+                        };
+                        if let Some(selection) = selection {
+                            self.select(c, purpose, selection);
+                        }
                     }
                     Operation::Back => self.dismiss(c),
                     Operation::None => {}

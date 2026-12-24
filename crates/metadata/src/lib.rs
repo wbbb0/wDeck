@@ -15,10 +15,12 @@ pub use pe::{
     cache_pe_icon, cache_pe_icon_file, inspect_pe, inspect_pe_file, IconFrame, IconGroup,
     PeEvidence, VersionEvidence,
 };
-pub use query::{local_search_terms, ApprovedQuery, SearchSource, SearchTerm};
+pub use query::{
+    local_search_terms, local_search_terms_with_entry, ApprovedQuery, SearchSource, SearchTerm,
+};
 pub use vndb::{
     Developer, LanguageTitle, MatchBasis, Release, ReleaseHints, ReleasePage, ReleaseTitle,
-    ReleaseWork, VndbClient, WorkCandidate,
+    ReleaseWork, VndbClient, WorkCandidate, WorkPage,
 };
 pub use worker::{handle_request, WorkerRequest, WorkerResponse};
 

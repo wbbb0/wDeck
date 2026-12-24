@@ -5,7 +5,7 @@ use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     fs::{self, File},
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
@@ -70,6 +70,16 @@ impl ImageCandidate {
         }
     }
 
+    pub fn source(&self) -> ImageSource {
+        ImageSource::Vndb {
+            id: self.id.clone(),
+            url: self.url.clone(),
+            work_id: self.work_id.clone(),
+            release_id: self.release_id.clone(),
+            visibility: self.visibility(),
+        }
+    }
+
     fn valid_reference(&self) -> bool {
         valid_dimensions(self.width, self.height)
             && self.work_id.as_deref().is_none_or(|id| valid_id(id, 'v'))
@@ -99,18 +109,31 @@ impl ArtworkList {
                     .map_or(release.vns.len() == 1, |id| id == &work.id)
             })
         });
-        let mut images = Self::default();
-        let mut seen = HashSet::new();
+        let mut candidates: Vec<ImageCandidate> = Vec::new();
+        let mut by_id = HashMap::new();
         for image in release_images.chain(&work.images) {
-            if !image.valid_reference() || !seen.insert(&image.id) {
+            if !image.valid_reference() {
                 continue;
             }
-            if image.kind == ImageKind::Screenshot {
-                images.screenshots.push(image.clone());
-            } else if image.width > image.height {
-                images.landscape.push(image.clone());
+            let index = *by_id.entry(&image.id).or_insert(candidates.len());
+            if let Some(first) = candidates.get_mut(index) {
+                if rating_strictness(image) > rating_strictness(first) {
+                    first.votes = image.votes;
+                    first.sexual = image.sexual;
+                    first.violence = image.violence;
+                }
             } else {
-                images.portrait.push(image.clone());
+                candidates.push(image.clone());
+            }
+        }
+        let mut images = Self::default();
+        for image in candidates {
+            if image.kind == ImageKind::Screenshot {
+                images.screenshots.push(image);
+            } else if image.width > image.height {
+                images.landscape.push(image);
+            } else {
+                images.portrait.push(image);
             }
         }
         images.landscape.sort_by_key(|image| {
@@ -136,6 +159,15 @@ impl ArtworkList {
             )
         });
         images
+    }
+}
+
+fn rating_strictness(image: &ImageCandidate) -> u8 {
+    match image.visibility() {
+        Visibility::Visible => 0,
+        Visibility::Spoiler => 1,
+        Visibility::Unknown => 2,
+        Visibility::Sensitive => 3,
     }
 }
 
@@ -257,13 +289,7 @@ pub fn cache_vndb_image(
     if !reveal && candidate.visibility() != Visibility::Visible {
         return Err(MetadataError::ImageHidden);
     }
-    let source = ImageSource::Vndb {
-        id: candidate.id.clone(),
-        url: candidate.url.clone(),
-        work_id: candidate.work_id.clone(),
-        release_id: candidate.release_id.clone(),
-        visibility: candidate.visibility(),
-    };
+    let source = candidate.source();
     // Persist the cache key only once the original and thumbnail both exist.
     let key = cache_dir.join(format!("vndb-{}", candidate.id));
     let max_record_bytes = 1024;

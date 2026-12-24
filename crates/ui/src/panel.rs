@@ -17,6 +17,12 @@ pub struct Panel {
     flow: Flow,
     viewport: Option<(f32, bool, bool)>,
     pub choice: Option<Choice>,
+    range: Option<RangeIntent>,
+}
+struct RangeIntent {
+    token: String,
+    value: i32,
+    sequence: Option<u64>,
 }
 pub struct Choice {
     pub field: String,
@@ -25,29 +31,68 @@ pub struct Choice {
 }
 
 impl Panel {
+    pub(crate) fn range_token(&self, field: &Field, focus: u64) -> Option<String> {
+        let Control::Range { min, max, step, .. } = field.control else {
+            return None;
+        };
+        (!field.disabled && step > 0 && min < max).then(|| {
+            format!(
+                "{}:{}:{}:{}:{}:{}:{}:{:?}:{}:{}:{}",
+                focus,
+                field.control_generation,
+                field.live_range,
+                if field.live_range {
+                    0
+                } else {
+                    self.page.revision
+                },
+                min,
+                max,
+                step,
+                self.page.style,
+                self.page.id.len(),
+                self.page.id,
+                field.key
+            )
+        })
+    }
+
+    pub(crate) fn range_intent(&self, token: &str) -> Option<i32> {
+        self.range
+            .as_ref()
+            .filter(|range| range.token == token)
+            .map(|range| range.value)
+    }
+
+    pub(crate) fn set_range_intent(&mut self, token: String, value: i32, sequence: Option<u64>) {
+        self.range = Some(RangeIntent {
+            token,
+            value,
+            sequence,
+        });
+    }
+
+    pub(crate) fn acknowledge_range(&mut self, sequence: u64) {
+        if self
+            .range
+            .as_ref()
+            .is_some_and(|range| range.sequence == Some(sequence))
+        {
+            self.range = None;
+        }
+    }
+
+    pub(crate) fn reset_range(&mut self) {
+        self.range = None;
+    }
+
     /// Keep the input buffer only for the same opted-in, non-sensitive
     /// control and the same original value. A refreshed capability is
     /// still needed for submission.
     pub fn renewed_edit(&self, next: Option<&Page>, key: &str, revision: u64) -> Option<u64> {
         let next = next?;
-        if next.id != self.page.id
-            || self.page.revision != revision
-            || next.style != self.page.style
-        {
-            return None;
-        }
-        let original = self.page.fields.iter().find(|f| f.key == key)?;
-        if original.disabled
-            || !original.keep_edit
-            || !matches!(
-                original.control,
-                Control::Text { secret: false, .. } | Control::Choice { .. }
-            )
-        {
-            return None;
-        }
-        let mut fields = next.fields.iter().filter(|f| f.key == key);
-        (fields.next() == Some(original) && fields.next().is_none()).then_some(next.revision)
+        (self.page.revision == revision && self.page.preserves_edit(next, key))
+            .then_some(next.revision)
     }
     pub fn new(page: Page) -> Self {
         let mut v = Self::default();
@@ -61,6 +106,13 @@ impl Panel {
         self.page
     }
     pub fn replace(&mut self, mut page: Page) {
+        if self
+            .range
+            .as_ref()
+            .is_some_and(|range| range.sequence.is_none())
+        {
+            self.range = None;
+        }
         let same = page.id == self.page.id && page.style == self.page.style;
         let mut start_row = false;
         let footer: Vec<_> = page
@@ -226,6 +278,7 @@ impl Panel {
         w: &Deck,
         compact: bool,
         focus: bool,
+        input_epoch: u64,
     ) -> SheetData {
         let p = &self.page;
         let width = if compact {
@@ -258,7 +311,12 @@ impl Panel {
         };
         let buttons = self.buttons();
         let button_height = if buttons.is_empty() { 0. } else { 70. };
-        let footer = if p.error.is_empty() { 0. } else { 36. };
+        let message = if p.error.is_empty() {
+            &p.progress
+        } else {
+            &p.error
+        };
+        let footer = if message.is_empty() { 0. } else { 36. };
         let (window, ease) = self.flow.reveal(
             self.index,
             &mut self.offset,
@@ -270,7 +328,22 @@ impl Panel {
         for row in rows {
             for (column, i) in row.fields.clone().enumerate() {
                 let field = &p.fields[i];
-                let mut item = line(field, cache);
+                let mut item = if let Some(token) = self.range_token(field, input_epoch) {
+                    let mut item = if let Some(intent) = self.range_intent(&token) {
+                        let mut field = field.clone();
+                        if let Control::Range { value, .. } = &mut field.control {
+                            *value = intent;
+                        }
+                        line(&field, cache)
+                    } else {
+                        line(field, cache)
+                    };
+                    item.range_token = token.into();
+                    item.live_range = field.live_range;
+                    item
+                } else {
+                    line(field, cache)
+                };
                 item.section = field.section.as_str().into();
                 item.column = column as i32;
                 item.columns = if matches!(p.style, Style::Tiles | Style::Appearance) {
@@ -320,7 +393,8 @@ impl Panel {
             },
             offset: offset as i32,
             style: format!("{:?}", p.style).to_lowercase().into(),
-            footer: p.error.as_str().into(),
+            footer: message.as_str().into(),
+            waiting: !p.progress.is_empty() && p.error.is_empty(),
             steps: strings(p.steps.iter().map(String::as_str)),
             step: p.step as i32,
             ..Default::default()
@@ -332,7 +406,12 @@ pub(crate) fn line(f: &Field, cache: &mut Cache) -> Line {
     let mut out = Line {
         id: f.key.as_str().into(),
         title: f.label.as_str().into(),
-        note: f.detail.as_str().into(),
+        note: if f.disabled && !f.unavailable.is_empty() {
+            f.unavailable.as_str().into()
+        } else {
+            f.detail.as_str().into()
+        },
+        deferred: f.effect == wdeck_protocol::EffectTime::NextLaunch,
         timestamp: f.timestamp.as_str().into(),
         unread: f.unread,
         icon: f.icon.as_str().into(),
@@ -502,6 +581,12 @@ mod tests {
             next.push(Field::new("brightness", "亮度").value("0"));
             assert_eq!(p.renewed_edit(Some(&next), &f.key, 0), Some(4));
             assert_eq!(p.renewed_edit(Some(&next), &f.key, 3), None);
+            next.fields[0].detail = "已更新".into();
+            next.progress = "主页只读状态更新".into();
+            assert_eq!(p.renewed_edit(Some(&next), &f.key, 0), Some(4));
+            next.fields[0].disabled = true;
+            assert_eq!(p.renewed_edit(Some(&next), &f.key, 0), None);
+            next.fields[0].disabled = false;
             next.fields[0].value.push('1');
             assert_eq!(p.renewed_edit(Some(&next), &f.key, 0), None);
             next.fields[0] = f.clone();

@@ -22,7 +22,7 @@ pub use wdeck_storage::RootIdentity;
 pub type Result<T> = anyhow::Result<T>;
 pub type SnapshotId = Uuid;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SaveIssue {
     Busy,
     UnsafePath,
@@ -132,6 +132,23 @@ pub struct Snapshot {
 pub struct SnapshotListing {
     pub snapshots: Vec<Snapshot>,
     pub unavailable: Vec<SnapshotId>,
+}
+
+/// Reviewed manifest, kept intact until a restore confirmation is applied.
+#[derive(Debug)]
+pub struct SnapshotReview(snapshot::Manifest);
+
+impl SnapshotReview {
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.0.summary
+    }
+
+    pub fn targets(&self) -> impl ExactSizeIterator<Item = (&SaveSelection, bool)> {
+        self.0
+            .entries
+            .iter()
+            .map(|entry| (&entry.target, entry.content.is_some()))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -315,6 +332,31 @@ impl SaveStore {
         snapshot::list(self, lock, &snapshot::store_dir(lock)?)
     }
 
+    pub fn review_snapshot(&self, lock: &InstallGuard, id: SnapshotId) -> Result<SnapshotReview> {
+        self.check_guard(lock)?;
+        let (_, manifest) = snapshot::open_snapshot(self, lock, id)?;
+        Ok(SnapshotReview(manifest))
+    }
+
+    /// Read already published manifests without acquiring the installation
+    /// lock. History may omit a concurrent publication or retirement.
+    pub fn latest_backup(root: &Path, install: Uuid) -> Result<Option<SnapshotReview>> {
+        if !root.is_absolute() || root.file_name().is_none() {
+            return Err(fail(SaveIssue::UnsafePath, "invalid save store directory"));
+        }
+        let directory = match Dir::open(root) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        directory.check_private()?;
+        let store = Self {
+            root: directory,
+            limits: SaveLimits::default(),
+        };
+        Ok(snapshot::latest_backup(&store, install)?.map(SnapshotReview))
+    }
+
     pub fn needs_recovery(&self, lock: &InstallGuard) -> Result<bool> {
         self.check_guard(lock)?;
         restore::needs_recovery(lock)
@@ -328,7 +370,25 @@ impl SaveStore {
         cancel: &Cancellation,
     ) -> Result<RestoreOutcome> {
         self.check_guard(lock)?;
-        restore::restore(self, lock, roots, snapshot, cancel)
+        restore::restore(self, lock, roots, snapshot, None, cancel)
+    }
+
+    pub fn restore_reviewed(
+        &self,
+        lock: &InstallGuard,
+        roots: &SaveRoots,
+        review: &SnapshotReview,
+        cancel: &Cancellation,
+    ) -> Result<RestoreOutcome> {
+        self.check_guard(lock)?;
+        restore::restore(
+            self,
+            lock,
+            roots,
+            review.snapshot().id,
+            Some(&review.0),
+            cancel,
+        )
     }
 
     pub fn recover(&self, lock: &InstallGuard, roots: &SaveRoots) -> Result<RestoreOutcome> {

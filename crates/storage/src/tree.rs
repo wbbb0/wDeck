@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -116,6 +117,24 @@ impl Tree {
                     && left.digest == right.digest
                     && left.mode & 0o111 == right.mode & 0o111
             })
+    }
+
+    /// Compact recovery evidence. A rename changes the root ctime, while the
+    /// digest still covers the complete directory contents and entry names.
+    pub(crate) fn content_digest(&self) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        for item in &self.items {
+            let path = item.path.as_os_str().as_bytes();
+            digest.update((path.len() as u64).to_le_bytes());
+            digest.update(path);
+            digest.update(item.bytes.to_le_bytes());
+            digest.update((item.mode & 0o111).to_le_bytes());
+            digest.update([u8::from(item.is_file())]);
+            if let Some(content) = item.digest {
+                digest.update(content);
+            }
+        }
+        digest.finalize().into()
     }
 }
 

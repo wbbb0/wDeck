@@ -41,16 +41,23 @@ pub enum Command {
         key: String,
         value: String,
     },
-    Browse {
+    Adjust {
+        revision: u64,
+        control_generation: u64,
+        key: String,
+        value: String,
+    },
+    Browse(BrowseRequest),
+    CancelBrowse {
+        browser: u64,
         serial: u64,
-        path: PathBuf,
-        hidden: bool,
     },
     Select {
         purpose: Pick,
         #[serde(flatten)]
         selection: PickedPath,
     },
+    CancelRepairPick(Pick),
     Shelf {
         tab: u8,
     },
@@ -123,6 +130,7 @@ pub enum Event {
     },
     Tasks(Vec<Card>),
     Page(Option<Box<Page>>),
+    Adjusted(u64),
     Navigate(Nav),
     Browse(Listing),
     Pick {
@@ -133,6 +141,7 @@ pub enum Event {
         tab: u8,
     },
     OpenPath(PathBuf),
+    LocationsChanged,
     Toast(Option<Toast>),
     Message(String),
     Bottom {

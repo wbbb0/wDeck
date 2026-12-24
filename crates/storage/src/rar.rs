@@ -84,6 +84,14 @@ impl ArchiveSource {
             .map(|v| (v.original.as_path(), v.stamp))
     }
 
+    pub(crate) fn content_digest(&self, name: &Path) -> Option<[u8; 32]> {
+        self.tree
+            .items
+            .iter()
+            .find(|item| item.path == name)?
+            .digest
+    }
+
     pub(crate) fn verify(&self, source: &Dir, limits: Limits, cancel: &Cancellation) -> Result<()> {
         let options = WorkOptions {
             limits,
@@ -112,6 +120,30 @@ impl ArchiveSource {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(crate) fn synthetic_archive(parent: &Dir, leaves: &[PathBuf]) -> Result<ArchiveSource> {
+    // The decoder's accessed-volume manifest is the boundary under test. The
+    // archive extraction path itself is covered by the native decoder test.
+    let options = WorkOptions::default();
+    let cancel = Cancellation::default();
+    let mut walk = TreeWalk::new(&options, &cancel, WorkPhase::Verify);
+    let mut volumes = Vec::new();
+    for name in leaves {
+        let file = parent.read_path(name)?;
+        volumes.push(Volume {
+            original: name.clone(),
+            staged: name.to_string_lossy().into_owned(),
+            stamp: Stamp::of(&file.metadata()?),
+            accessed: true,
+        });
+        walk.visit_file(file, name, None)?;
+    }
+    Ok(ArchiveSource {
+        tree: walk.finish(),
+        volumes,
+    })
 }
 
 enum Numbering {

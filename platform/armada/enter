@@ -10,14 +10,36 @@ check_seat() {
     local seat props
     seat=$(timeout 3 loginctl show-seat seat0 --property=ActiveSession --value) || return 1
     [[ $seat =~ ^[A-Za-z0-9_-]+$ ]] || return 1
-    props=$(timeout 3 loginctl show-session "$seat" -p User -p Seat -p Active -p Remote) || return 1
+    props=$(timeout 3 loginctl show-session "$seat" -p User -p Seat -p Active -p Remote -p LockedHint) || return 1
     grep -qxF "User=$UID" <<<"$props" && grep -qxF Seat=seat0 <<<"$props" &&
-        grep -qxF Active=yes <<<"$props" && grep -qxF Remote=no <<<"$props" || return 1
+        grep -qxF Active=yes <<<"$props" && grep -qxF Remote=no <<<"$props" &&
+        [[ $(grep '^LockedHint=' <<<"$props") == LockedHint=no ]] || return 1
     active_seat=$seat
 }
 
+steam_display() {
+    # Keep the NUL-separated environment out of shell variables and logs.
+    /usr/bin/python3 -I -B - "$1" <<'PY'
+import re
+import sys
+
+limit = 1024 * 1024
+try:
+    with open(sys.argv[1], "rb") as stream:
+        data = stream.read(limit + 1)
+except OSError:
+    sys.exit(1)
+if len(data) > limit or not data.endswith(b"\0"):
+    sys.exit(1)
+values = [item.removeprefix(b"DISPLAY=") for item in data.split(b"\0") if item.startswith(b"DISPLAY=")]
+if len(values) != 1 or not re.fullmatch(rb":[0-9]{1,5}", values[0]):
+    sys.exit(1)
+print(values[0].decode("ascii"))
+PY
+}
+
 steam_process() {
-    local steam proc group unit_group root start executable
+    local steam proc group unit_group root start executable display current
     timeout 3s systemctl --user is-active --quiet "$stock_unit" || return 1
     steam=$(pgrep -u "$UID" -x steam) || return 1
     start=$(live_process_start "$steam") || return 1
@@ -26,21 +48,24 @@ steam_process() {
     executable=$(readlink -e "$proc/exe") || return 1
     [[ "$executable" == "$root"/*/steam && "${executable#"$root/"}" =~ ^[A-Za-z0-9_.-]+/steam$ ]] || return 1
     grep -zxq -- '-gamepadui' "$proc/cmdline" || return 1
-    grep -zxq -- 'DISPLAY=:0' "$proc/environ" || return 1
+    display=$(steam_display "$proc/environ") || return 1
     group=$(sed -n 's/^0:://p' "$proc/cgroup") || return 1
     unit_group=$(timeout 3s systemctl --user show "$stock_unit" -p ControlGroup --value) || return 1
     [[ "$unit_group" == /* && "$unit_group" != / &&
         ( "$group" == "$unit_group" || "$group" == "$unit_group"/* ) ]] || return 1
-    [[ $(pgrep -u "$UID" -x steam) == "$steam" && $(live_process_start "$steam") == "$start" ]] || return 1
-    printf '%s %s\n' "$steam" "$start"
+    current=$(pgrep -u "$UID" -x steam) || return 1
+    [[ "$current" == "$steam" ]] || return 1
+    current=$(live_process_start "$steam") || return 1
+    [[ "$current" == "$start" ]] || return 1
+    printf '%s %s %s\n' "$steam" "$start" "$display"
 }
 
 check_idle() {
-    local initial apps
+    local initial apps found=0
     initial=$(steam_process) || return 1
-    if pgrep -u "$UID" -x 'wdeck-session|wineserver|wine|wine64|wine-preloader|proton|java|javaw|pressure-vessel|reaper' >/dev/null; then
-        return 1
-    fi
+    local -x DISPLAY="${initial##* }"
+    pgrep -u "$UID" -x 'wdeck-session|wineserver|wine|wine64|wine-preloader|proton|java|javaw|pressure-vessel|reaper' >/dev/null || found=$?
+    [[ $found == 1 ]] || return 1
     apps=$(timeout 3 xprop -root GAMESCOPE_FOCUSABLE_APPS | cut -d= -f2 | tr -d ' ') || return 1
     case "$apps" in 769|902611,769|769,902611) ;; *) return 1 ;; esac
     timeout 6 "$release/bin/wdeck-session" --check-steam-idle || return 1
@@ -101,6 +126,7 @@ desktop_request() {
     local +x id
     plasma_idle "$original" || { log '请使用独立 Armada 桌面，先退出 Steam 和游戏'; return 1; }
     check_controller || { log '无法确认手柄状态，请检查 InputPlumber'; return 1; }
+    check_system_idle || return 1
     [[ $2 != check ]] || { log '桌面可切换到 wDeck'; return 0; }
     open_arm_lock 10 || return 1
     begin_request || return 1
@@ -110,6 +136,7 @@ desktop_request() {
         log '桌面状态已变化，已取消'
         return 1
     fi
+    run_interruptible check_system_idle || return 1
     if ! run_interruptible switch_from_plasma; then
         log 'Armada 未接受返回游戏模式的请求'
         return 1
@@ -133,6 +160,10 @@ desktop_shortcut() {
         command kdialog --title wDeck --sorry '无法确认手柄状态，请检查 InputPlumber。'
         return 1
     }
+    check_system_idle || {
+        command kdialog --title wDeck --sorry "$update_warning"
+        return 1
+    }
     command kdialog --title wDeck --yes-label '进入 wDeck' --no-label '取消' \
         --yesno '将注销桌面并进入 wDeck。请保存工作并退出所有游戏，部分游戏无法自动识别。下次正常登录游戏模式仍进入 Steam。' || return 0
     # Do not tie ticket cleanup to the Plasma process that requested logout.
@@ -140,7 +171,7 @@ desktop_shortcut() {
         --property=RuntimeMaxSec=180 --property=TimeoutStopSec=18 \
         "$armada_dir/enter" --from-plasma "$seat"; then
         if check_seat && [[ $active_seat == "$seat" ]]; then
-            command kdialog --title wDeck --error '未能切换，原版游戏模式仍可用。请确认没有正在运行的游戏或启动任务。'
+            command kdialog --title wDeck --error '未能切换，原版游戏模式仍可用。请检查系统更新、游戏和启动任务。'
         fi
         return 1
     fi
@@ -151,8 +182,12 @@ send_steam_exit() {
 }
 
 shutdown_original() {
-    check_seat && [[ "$active_seat" == "$2" ]] && [[ $(steam_process) == "$1" ]] || return 1
-    send_steam_exit
+    local current
+    check_seat && [[ "$active_seat" == "$2" ]] || return 1
+    current=$(steam_process) || return 1
+    [[ "$current" == "$1" ]] || return 1
+    check_system_idle || return 1
+    DISPLAY="${current##* }" send_steam_exit
 }
 
 run_interruptible() {
@@ -227,11 +262,11 @@ main() {
             [[ "$active_seat" == "$2" && -z ${ARMADA_PLASMA_NESTED:-} ]] || return 1
             desktop_request "$2" once; return ;;
     esac
-    export DISPLAY=:0
     check_idle || { log '请先回到原版 Steam，等游戏、下载和云同步全部结束后重试'; return 1; }
     before=$steam_identity
     original_seat=$active_seat
     check_controller || return 1
+    check_system_idle || return 1
     [[ $mode != check ]] || { log '可以进入一次性会话'; return 0; }
     open_arm_lock 10 || return 1
     begin_request || return 1
@@ -242,7 +277,7 @@ main() {
         return 1
     fi
     if ! run_interruptible shutdown_original "$before" "$original_seat"; then
-        log '原版客户端未接受退出请求，已取消'
+        log '未能确认原版 Steam 的退出请求，已取消本次预约'
         return 1
     fi
     flock -u "$arm_lock" || return 1

@@ -12,6 +12,9 @@ import subprocess
 import tarfile
 import tempfile
 import uuid
+import sqlite3
+import json
+from contextlib import closing, contextmanager, nullcontext
 
 FILES = {
     "bin/wdeck-" + n for n in
@@ -19,7 +22,7 @@ FILES = {
 }
 FILES |= {"platform/armada/" + f for f in "arm entry supervise controller.sh controller.py notifications.py devices.json".split()}
 FILES |= {"bin/libunrar.so", "licenses/UnRAR.txt", "SHA256SUMS"}
-OPTIONAL = {"licenses/Tabler.txt", "platform/armada/buttons.py", "platform/armada/enter", "bin/wdeck-game-host"}
+OPTIONAL = {"platform/armada/library-version", "licenses/Tabler.txt", "platform/armada/buttons.py", "platform/armada/enter", "bin/wdeck-game-host"}
 DIRS = {"bin", "licenses", "platform", "platform/armada"}
 EXECUTABLES = {name for name in FILES | OPTIONAL if name.startswith("bin/") or
                Path(name).name in ("arm", "entry", "enter", "supervise")}
@@ -91,13 +94,173 @@ def verify(root):
             continue
         subprocess.run(["/usr/bin/bash", "-n", root/"platform/armada"/name], check=True, timeout=8)
 
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def owned_file(path):
+    info = path.lstat()
+    check(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+          info.st_nlink == 1 and info.st_mode & 0o077 == 0, "unsafe database file")
+
+
+def version(db):
+    return db.execute("PRAGMA user_version").fetchone()[0]
+
+
+def check_idle(db, expected):
+    check(version(db) == expected and db.execute("PRAGMA integrity_check").fetchall() == [("ok",)],
+          "wrong or damaged library version")
+    tables = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    check({"library", "preferences"} <= tables, "not a wDeck library")
+    if expected == 2:
+        check({"storage_operation_intents","library_upgrades"} <= tables, "missing upgrade information")
+    for table in ("workflow_tasks", "storage_operation_intents"):
+        if table in tables:
+            check(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is None,
+                  "pending tasks or file operations need review")
+    if "storage_jobs" in tables:
+        for state, in db.execute("SELECT state FROM storage_jobs"):
+            check(json.loads(state) in ("published", "cancelled"), "unfinished storage task")
+
+
+def independent(path, expected):
+    owned_file(path)
+    for suffix in ("-wal", "-shm", "-journal"):
+        check(not os.path.lexists(str(path) + suffix), "unexpected sidecar for a standalone copy")
+    db = sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=0.3)
+    try:
+        db.execute("PRAGMA trusted_schema=OFF")
+        check_idle(db, expected)
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+@contextmanager
+def session_lock():
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
+    check(runtime.is_absolute() and runtime.resolve() == runtime and runtime.is_dir(),
+          "the session runtime directory is required for a legacy release")
+    private(runtime)
+    state = runtime / "wdeck"
+    private(state)
+    with os.fdopen(os.open(state/"core.lock", os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW, 0o600), "r+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
+        yield
+
+
+def restore_previous(library, pending, selected, undo):
+    with closing(sqlite3.connect(library.as_uri()+"?mode=rw", uri=True, timeout=0.3)) as current:
+        current.execute("PRAGMA trusted_schema=OFF")
+        current.execute("PRAGMA synchronous=FULL")
+        # SQLite owns WAL and SHM throughout both backup operations and
+        # release selection. Never move a live database or its sidecars.
+        check(current.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone()==("exclusive",),
+              "exclusive SQLite lock unavailable")
+        current.execute("BEGIN EXCLUSIVE")
+        current.execute("COMMIT")
+        check_idle(current, 2)
+        saves = library.parent / "saves"
+        if os.path.lexists(saves):
+            private(saves)
+            for room in saves.iterdir():
+                check(not room.is_symlink() and not os.path.lexists(room/"restore-active"),
+                      "an interrupted save restore needs review")
+        row = current.execute("SELECT backup,sha256 FROM library_upgrades WHERE previous=1").fetchone()
+        check(row and re.fullmatch(r"library-v1-[0-9a-f-]{36}\.sqlite", row[0]),
+              "matching pre-upgrade database unavailable")
+        previous = library.parent/row[0]
+        with closing(independent(previous, 1)) as old:
+            with previous.open("rb") as f:
+                check(hashlib.file_digest(f, "sha256").hexdigest()==row[1],
+                      "pre-upgrade database checksum mismatch")
+            # A v1 copy might otherwise point to a different installation
+            # after a v2 move or to new data under a reused path.
+            def installs(db):
+                for key, record in db.execute("SELECT id, record FROM library WHERE steam IS NULL"):
+                    obj = json.loads(record)["install"]
+                    yield key, (obj["root"],obj["entry"],obj.get("origin"))
+            check(dict(installs(old)) == dict(installs(current)),
+                  "local installation paths or identities changed since migration")
+            retained = library.parent/f"library-v2-{uuid.uuid4()}.sqlite"
+            with retained.open("xb") as keep:
+                with closing(sqlite3.connect(retained)) as copy:
+                    current.backup(copy)
+                    check(copy.execute("PRAGMA journal_mode=DELETE").fetchone()==("delete",),
+                          "backup is not standalone")
+                os.fsync(keep.fileno())
+            with closing(independent(retained, 2)):
+                pass
+            sync_dir(library.parent)
+            # A crash between the two commits leaves a v1 executable refusing
+            # v2 data. The reverse order would silently re-upgrade stale data.
+            pending.replace(selected)
+            try:
+                sync_dir(selected.parent)
+                old.backup(current)
+                check_idle(current, 1)
+                sync_dir(library.parent)
+            except BaseException:
+                if version(current) == 2:
+                    undo.replace(selected)
+                    sync_dir(selected.parent)
+                raise
+            print("Preserved the newer database as", retained.name)
+
+
+def select_release(release, base, restore):
+    marker = release/"platform/armada/library-version"
+    supported = 1
+    if marker.exists():
+        check(marker.read_bytes() == b"2\n", "unsupported database version marker")
+        supported = 2
+    data = os.environ.get("XDG_DATA_HOME","")
+    library = ((Path(data)/"wdeck") if os.path.isabs(data) else base) / "library.sqlite"
+    current = base / "current"
+    pending = base / (".current-" + uuid.uuid4().hex)
+    undo = base / (".current-" + uuid.uuid4().hex)
+    pending.symlink_to(release.relative_to(base))
+    try:
+        # New candidates can be selected while v1 is still running. A legacy
+        # candidate must exclude a concurrent first-time v2 migration.
+        with session_lock() if supported == 1 else nullcontext():
+            if os.path.lexists(library):
+                check(library.parent.resolve()==library.parent, "unexpected data directory")
+                private(library.parent)
+                owned_file(library)
+                with closing(sqlite3.connect(library.as_uri()+"?mode=ro", uri=True, timeout=0.3)) as db:
+                    found = version(db)
+                if restore:
+                    check(found==2 and supported==1, "restore requires a v2 database and a v1 release")
+                    undo.symlink_to(current.readlink())
+                    restore_previous(library, pending, current, undo)
+                    return
+                check(0 <= found <= supported, "release cannot open this database, see the rollback guide")
+            else:
+                check(not restore,"no database to restore")
+            pending.replace(current)
+            sync_dir(base)
+    finally:
+        pending.unlink(missing_ok=True)
+        undo.unlink(missing_ok=True)
+
+
 def main():
     os.umask(0o077)
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("tag")
     cli.add_argument("--archive", type=Path)
     cli.add_argument("--sha256")
+    cli.add_argument("--restore-v1", action="store_true",
+                     help="restore the verified pre-migration copy and keep a separate v2 database")
     opt = cli.parse_args()
+    check(not (opt.archive and opt.restore_v1), "rollback requires a previously verified local release")
     check(bool(opt.archive) == bool(opt.sha256), "provide both archive and SHA256, or neither for rollback")
     check(re.fullmatch("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}", opt.tag), "invalid tag")
     base = Path.home().resolve()/".local/share/wdeck"
@@ -121,16 +284,12 @@ def main():
                     extract(stream, fresh)
                     verify(fresh)
                     fresh.rename(final)
+                    sync_dir(releases)
         else:
             check(final.resolve() == final and final.is_dir(), "unknown version")
             private(final)
             verify(final)
-        pending = base / (".current-" + uuid.uuid4().hex)
-        pending.symlink_to(final.relative_to(base))
-        try:
-            pending.replace(current)
-        finally:
-            pending.unlink(missing_ok=True)
+        select_release(final, base, opt.restore_v1)
         print("Selected", final.name, "for the next manual start")
 
 if __name__ == "__main__":

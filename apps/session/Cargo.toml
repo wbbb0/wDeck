@@ -22,10 +22,12 @@ libc.workspace = true
 crossbeam-channel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 rusqlite.workspace = true
 uuid.workspace = true
 shlex = "1.3"
 
-[dev-dependencies]
 wdeck-storage.workspace = true
+
+[dev-dependencies]
 tempfile.workspace = true

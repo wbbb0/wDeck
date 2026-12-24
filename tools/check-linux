@@ -25,7 +25,7 @@ fi
 cargo build --workspace --locked
 target=$(cargo metadata --format-version 1 --locked --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 bin="$target/debug"
-for tool in Xvfb xauth xdotool xvfb-run dbus-run-session unshare; do
+for tool in Xvfb xauth xdotool xvfb-run dbus-run-session unshare setxkbmap cc; do
     command -v "$tool" >/dev/null || { echo "required: $tool" >&2; exit 1; }
 done
 ns=(unshare --net)
@@ -44,6 +44,16 @@ x=(xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp +extension RANDR +extensi
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/session"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/ui-smoke.py "$bin/wdeck-home" "$scratch/out/home"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/home-hero-smoke.py "$bin/wdeck-home" "$scratch/out/hero"
+for size in 1024x768 1280x720; do
+    "${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp +extension RANDR +extension GLX" \
+        python3 -B tools/test-bottom-keyboard.py "$bin/wdeck-shell"
+done
+cc -Wall -Wextra -Werror tests/fixtures/editor-clipboard.c -o "$scratch/clipboard" -lX11
+"${ns[@]}" dbus-run-session -- "${x[@]}" env XMODIFIERS=@im=none LC_ALL=C.UTF-8 \
+    XCOMPOSEFILE="$root/tests/fixtures/editor-compose" bash -ec \
+    'setxkbmap -option compose:ralt; exec python3 -B tools/test-editor.py tools/ui-smoke.py "$1" "$2"' \
+    editor "$bin/wdeck-import" "$scratch/clipboard"
 "${ns[@]}" python3 -B tools/check-focus/focus_check.py self-test
+"${ns[@]}" cargo test --locked -p wdeck-input -- --ignored
 "${ns[@]}" bash tests/fixtures/run-headless.sh
 echo "Offline X11 checks passed"

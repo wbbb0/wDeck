@@ -6,6 +6,13 @@ use std::{
 };
 use wdeck_device::{Backlight, Device};
 
+/// The lease and the settings panel live on independent workers. Serialize
+/// each complete compare/write/readback transaction for this physical panel.
+pub(super) fn transaction() -> std::sync::MutexGuard<'static, ()> {
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GATE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 pub(super) trait Panel {
     fn read(&self) -> Option<Backlight>;
     fn write(&self, expected: u32, level: u32) -> Option<Backlight>;
@@ -141,6 +148,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn dim_cannot_interleave_with_user_readback_and_restores_the_last_setting() {
+        use std::{
+            sync::{mpsc, Arc, Mutex},
+            thread,
+            time::Duration,
+        };
+        #[derive(Clone)]
+        struct Shared(Arc<Mutex<Fake>>);
+        impl Panel for Shared {
+            fn read(&self) -> Option<Backlight> {
+                self.0.lock().unwrap().read()
+            }
+            fn write(&self, expected: u32, level: u32) -> Option<Backlight> {
+                self.0.lock().unwrap().write(expected, level)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let panel = Shared(Arc::new(Mutex::new(Fake::new(900, 900))));
+        let reader = panel.clone();
+        let settings = transaction();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (ready, started) = mpsc::sync_channel(1);
+        let thread = thread::spawn(move || {
+            let mut lease = Lease::open(reader, temp.path());
+            ready.send(()).unwrap();
+            let _guard = transaction();
+            assert!(lease.dimmed());
+            assert_eq!(lease.panel.read().unwrap().actual, 0);
+            assert!(lease.restore());
+            tx.send(lease.panel.read().unwrap().actual).unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        panel.write(900, 1200).unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(30)).is_err());
+        assert_eq!(panel.read().unwrap().actual, 1200);
+        drop(settings);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1200);
+        thread.join().unwrap();
+    }
     #[test]
     fn failed_readback_after_zero_keeps_touch_blocked_and_recovery_durable() {
         let dir = tempfile::tempdir().unwrap();

@@ -110,122 +110,332 @@ pub struct AudioLevel {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct AudioNode {
-    pub(crate) name: String,
-    pub(crate) description: String,
+pub struct AudioTarget {
+    input: bool,
+    index: u32,
+    name: String,
+    port: Option<String>,
+    server: String,
+    cookie: String,
 }
 
-pub(crate) fn audio_nodes(is_input: bool) -> Result<(Vec<AudioNode>, Option<String>)> {
-    let (role, get_default) = if is_input {
-        ("sources", "get-default-source")
+impl AudioTarget {
+    pub fn input(&self) -> bool {
+        self.input
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct AudioReading {
+    pub target: AudioTarget,
+    pub level: AudioLevel,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AudioStatus {
+    pub output: Option<AudioReading>,
+    pub input: Option<AudioReading>,
+}
+
+impl AudioStatus {
+    pub fn reading(&self, input: bool) -> Option<&AudioReading> {
+        if input {
+            self.input.as_ref()
+        } else {
+            self.output.as_ref()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AudioCommand<'a> {
+    Absolute(u8),
+    Mute(bool),
+    Steps(&'a [bool]),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AudioWrite {
+    Volume(u8),
+    Mute(bool),
+}
+
+#[derive(Deserialize)]
+struct AudioServer {
+    is_local: String,
+    server_string: String,
+    cookie: String,
+    default_sink_name: String,
+    default_source_name: String,
+}
+
+#[derive(Deserialize)]
+struct PulseNode {
+    name: String,
+    description: Option<String>,
+    index: u32,
+    active_port: Option<String>,
+    mute: bool,
+    volume: Option<std::collections::BTreeMap<String, PulseChannel>>,
+}
+
+#[derive(Deserialize)]
+struct PulseChannel {
+    value: u32,
+}
+
+pub(crate) struct AudioNode {
+    pub(crate) target: AudioTarget,
+    pub(crate) description: String,
+    level: Option<AudioLevel>,
+}
+
+impl AudioNode {
+    pub(crate) fn label(&self) -> String {
+        if self.description.is_empty() {
+            self.target.name.clone()
+        } else {
+            self.description.clone()
+        }
+    }
+}
+
+pub(crate) struct AudioNodes {
+    pub(crate) nodes: Vec<AudioNode>,
+    pub(crate) current: Option<usize>,
+}
+
+impl AudioNodes {
+    pub(crate) fn reading(&self) -> Option<AudioReading> {
+        let current = self.nodes.get(self.current?)?;
+        Some(AudioReading {
+            target: current.target.clone(),
+            level: current.level?,
+        })
+    }
+
+    fn target(&self) -> Option<&AudioTarget> {
+        self.nodes.get(self.current?).map(|node| &node.target)
+    }
+}
+
+fn pactl_json<T: serde::de::DeserializeOwned>(args: &[&str]) -> Result<T> {
+    let bytes = command::run("pactl", args, QUERY_TIMEOUT)?;
+    serde_json::from_slice(&bytes).map_err(|_| DeviceError::Unavailable)
+}
+
+fn audio_server() -> Result<AudioServer> {
+    let server: AudioServer = pactl_json(&["--format=json", "info"])?;
+    if server.is_local != "yes" || server.cookie.is_empty() || server.server_string.is_empty() {
+        return Err(DeviceError::Unavailable);
+    }
+    Ok(server)
+}
+
+fn list_audio_nodes(server: &AudioServer, input: bool) -> Result<AudioNodes> {
+    let role = if input { "sources" } else { "sinks" };
+    let current = if input {
+        &server.default_source_name
     } else {
-        ("sinks", "get-default-sink")
+        &server.default_sink_name
     };
-    let bytes = command::run("pactl", &["--format=json", "list", role], QUERY_TIMEOUT)?;
-    let nodes: Vec<AudioNode> =
-        serde_json::from_slice(&bytes).map_err(|_| DeviceError::Unavailable)?;
-    let current = command::run("pactl", &[get_default], QUERY_TIMEOUT)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .map(|name| name.trim().to_owned());
-    let nodes = nodes
+    let nodes: Vec<PulseNode> = pactl_json(&[
+        "--server",
+        &server.server_string,
+        "--format=json",
+        "list",
+        role,
+    ])?;
+    let nodes: Vec<_> = nodes
         .into_iter()
+        .filter(|node| {
+            node.index != 0
+                && node.index != u32::MAX
+                && valid_node(&node.name)
+                && (!input || !node.name.ends_with(".monitor"))
+        })
         .take(64)
-        .filter(|node| valid_node(&node.name) && (!is_input || !node.name.ends_with(".monitor")))
         .map(|node| AudioNode {
-            description: clean(&node.description, 100),
-            ..node
+            target: AudioTarget {
+                input,
+                index: node.index,
+                name: node.name,
+                port: node.active_port,
+                server: server.server_string.clone(),
+                cookie: server.cookie.clone(),
+            },
+            description: clean(node.description.as_deref().unwrap_or_default(), 100),
+            level: node
+                .volume
+                .as_ref()
+                .and_then(|channels| pulse_level(channels, node.mute)),
         })
         .collect();
-    Ok((nodes, current))
+    let current = nodes.iter().position(|node| &node.target.name == current);
+    Ok(AudioNodes { nodes, current })
 }
 
-pub(crate) fn set_audio_node(is_input: bool, node: &str) -> Result<()> {
-    if !valid_node(node)
-        || !audio_nodes(is_input)?
-            .0
-            .iter()
-            .any(|entry| entry.name == node)
+pub(crate) fn audio_nodes(input: bool) -> Result<AudioNodes> {
+    list_audio_nodes(&audio_server()?, input)
+}
+
+pub(crate) fn audio_status() -> AudioStatus {
+    let Ok(server) = audio_server() else {
+        return AudioStatus::default();
+    };
+    let read = |input| {
+        list_audio_nodes(&server, input)
+            .ok()
+            .and_then(|nodes| nodes.reading())
+    };
+    AudioStatus {
+        output: read(false),
+        input: read(true),
+    }
+}
+
+pub(crate) fn audio_reading(input: bool) -> Result<AudioReading> {
+    audio_nodes(input)?
+        .reading()
+        .ok_or(DeviceError::Unavailable)
+}
+
+pub(crate) fn set_audio_node(
+    expected: Option<&AudioTarget>,
+    selected: &AudioTarget,
+    live: impl Fn() -> bool,
+) -> Result<()> {
+    let nodes = audio_nodes(selected.input)?;
+    if nodes.target() != expected
+        || !nodes.nodes.iter().any(|node| &node.target == selected)
+        || !live()
     {
         return Err(DeviceError::Changed);
     }
-    let action = if is_input {
+    if expected == Some(selected) {
+        return Ok(());
+    }
+    let action = if selected.input {
         "set-default-source"
     } else {
         "set-default-sink"
     };
-    command::run("pactl", &[action, node], QUERY_TIMEOUT)?;
-    Ok(())
+    command::run(
+        "pactl",
+        &["--server", &selected.server, action, &selected.name],
+        QUERY_TIMEOUT,
+    )?;
+    for _ in 0..3 {
+        if audio_nodes(selected.input)?.target() == Some(selected) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(35));
+    }
+    Err(DeviceError::Changed)
 }
 
 fn valid_node(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 240
         && !name.starts_with('-')
+        && name.parse::<u32>().is_err()
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':'))
 }
 
-fn wp_node(is_input: bool) -> &'static str {
-    if is_input {
-        "@DEFAULT_AUDIO_SOURCE@"
+fn pulse_level(
+    channels: &std::collections::BTreeMap<String, PulseChannel>,
+    muted: bool,
+) -> Option<AudioLevel> {
+    let max = u64::from(channels.values().map(|channel| channel.value).max()?);
+    let percent = u16::try_from((max * 100 + 32768) / 65536).ok()?;
+    Some(AudioLevel { percent, muted })
+}
+
+pub(crate) fn change_audio(
+    target: &AudioTarget,
+    change: AudioCommand<'_>,
+    live: impl Fn() -> bool,
+) -> Result<AudioReading> {
+    change_audio_with(
+        target,
+        change,
+        live,
+        || audio_reading(target.input),
+        write_audio,
+    )
+}
+
+fn change_audio_with(
+    target: &AudioTarget,
+    change: AudioCommand<'_>,
+    live: impl Fn() -> bool,
+    mut read: impl FnMut() -> Result<AudioReading>,
+    mut write: impl FnMut(&AudioTarget, AudioWrite) -> Result<()>,
+) -> Result<AudioReading> {
+    let before = read()?;
+    if &before.target != target || !live() {
+        return Err(DeviceError::Changed);
+    }
+    let unmute = matches!(change, AudioCommand::Steps(steps) if steps.contains(&true));
+    let command = match change {
+        AudioCommand::Absolute(level) if level <= 100 => AudioWrite::Volume(level),
+        AudioCommand::Absolute(_) => return Err(DeviceError::Invalid),
+        AudioCommand::Mute(mute) => AudioWrite::Mute(mute),
+        AudioCommand::Steps(steps) if !steps.is_empty() => {
+            AudioWrite::Volume(steps.iter().fold(before.level.percent, |level, &up| {
+                if up {
+                    level.saturating_add(5)
+                } else {
+                    level.saturating_sub(5)
+                }
+                .min(100)
+            }) as u8)
+        }
+        AudioCommand::Steps(_) => return Err(DeviceError::Invalid),
+    };
+    write(target, command)?;
+    if unmute && before.level.muted {
+        if &read()?.target != target || !live() {
+            return Err(DeviceError::Changed);
+        }
+        write(target, AudioWrite::Mute(false))?;
+    }
+    let after = read()?;
+    let matched = match command {
+        AudioWrite::Mute(mute) => after.level.muted == mute,
+        AudioWrite::Volume(level) => {
+            after.level.percent == u16::from(level) && (!unmute || !after.level.muted)
+        }
+    };
+    if &after.target == target && matched {
+        Ok(after)
     } else {
-        "@DEFAULT_AUDIO_SINK@"
+        Err(DeviceError::Changed)
     }
 }
 
-pub(crate) fn volume(is_input: bool) -> Option<AudioLevel> {
-    let bytes = command::run("wpctl", &["get-volume", wp_node(is_input)], QUERY_TIMEOUT).ok()?;
-    parse_volume(&String::from_utf8_lossy(&bytes))
-}
-
-fn parse_volume(output: &str) -> Option<AudioLevel> {
-    let value = output
-        .strip_prefix("Volume: ")?
-        .split_whitespace()
-        .next()?
-        .parse::<f32>()
-        .ok()?;
-    if !value.is_finite() || !(0.0..=10.0).contains(&value) {
-        return None;
-    }
-    Some(AudioLevel {
-        percent: (value * 100.0).round() as u16,
-        muted: output.contains("[MUTED]"),
-    })
-}
-
-pub(crate) fn set_volume(is_input: bool, value: &str, mute: bool) -> Result<()> {
-    if mute {
-        let mute = match value {
-            "true" => "1",
-            "false" => "0",
-            _ => return Err(DeviceError::Invalid),
-        };
-        command::run(
-            "wpctl",
-            &["set-mute", wp_node(is_input), mute],
-            QUERY_TIMEOUT,
-        )?;
-    } else {
-        let level = value
-            .parse::<u8>()
-            .ok()
-            .filter(|level| *level <= 100)
-            .ok_or(DeviceError::Invalid)?;
-        command::run(
-            "wpctl",
-            &[
-                "set-volume",
-                "-l",
-                "1.0",
-                wp_node(is_input),
-                &format!("{level}%"),
-            ],
-            QUERY_TIMEOUT,
-        )?;
-    }
+fn write_audio(target: &AudioTarget, change: AudioWrite) -> Result<()> {
+    let (command, value) = match (target.input, change) {
+        (true, AudioWrite::Volume(level)) => ("set-source-volume", format!("{level}%")),
+        (false, AudioWrite::Volume(level)) => ("set-sink-volume", format!("{level}%")),
+        (true, AudioWrite::Mute(mute)) => ("set-source-mute", u8::from(mute).to_string()),
+        (false, AudioWrite::Mute(mute)) => ("set-sink-mute", u8::from(mute).to_string()),
+    };
+    // PipeWire-Pulse indexes identify the object's serial for this server, not its
+    // reusable registry ID. In particular a removed target cannot resolve to a default.
+    command::run(
+        "pactl",
+        &[
+            "--server",
+            &target.server,
+            command,
+            &target.index.to_string(),
+            &value,
+        ],
+        QUERY_TIMEOUT,
+    )?;
     Ok(())
 }
 
@@ -342,7 +552,7 @@ mod tests {
     }
 
     #[test]
-    fn aggregates_power_supplies_and_wireplumber_volume() {
+    fn aggregates_power_supplies() {
         let path = tempfile::tempdir().unwrap();
         for (directory, attributes) in [
             (
@@ -367,13 +577,192 @@ mod tests {
         }
         assert_eq!(read_power(path.path()).battery_percent, Some(75));
         assert_eq!(read_power(path.path()).plugged, Some(true));
+    }
+
+    fn audio_fixture(index: u32, percent: u16, muted: bool) -> AudioReading {
+        AudioReading {
+            target: AudioTarget {
+                input: false,
+                index,
+                name: format!("fixture_{index}"),
+                port: Some("speaker".into()),
+                server: "/test/pulse/native".into(),
+                cookie: "abcd:1234".into(),
+            },
+            level: AudioLevel { percent, muted },
+        }
+    }
+
+    #[test]
+    fn pulse_decodes_zero_and_unbalanced_channels() {
+        let json = r#"{"name":"speakers","description":"Fixture","index":47,"active_port":"speaker",
+            "mute":true,"volume":{"front-left":{"value":0,"value_percent":"0%"},
+            "front-right":{"value":81920,"value_percent":"125%"}}}"#;
+        let node: PulseNode = serde_json::from_str(json).unwrap();
+        assert_eq!(node.index, 47);
         assert_eq!(
-            parse_volume("Volume: 1.25 [MUTED]").unwrap(),
-            AudioLevel {
+            pulse_level(&node.volume.unwrap(), node.mute),
+            Some(AudioLevel {
                 percent: 125,
                 muted: true
-            }
+            })
         );
-        assert!(parse_volume("Volume: NaN").is_none());
+        let channels = [("front-left".into(), PulseChannel { value: 0 })].into();
+        assert_eq!(
+            pulse_level(&channels, false),
+            Some(AudioLevel {
+                percent: 0,
+                muted: false
+            })
+        );
+    }
+
+    #[test]
+    fn audio_writes_verify_exact_endpoint_and_keep_mute_and_relative_step_order() {
+        use std::cell::RefCell;
+        let audio = RefCell::new(audio_fixture(47, 40, true));
+        let target = audio.borrow().target.clone();
+        let mut calls = Vec::new();
+        let mut write = |target: &AudioTarget, change| {
+            let mut audio = audio.borrow_mut();
+            assert_eq!(&audio.target, target);
+            calls.push(change);
+            match change {
+                AudioWrite::Volume(level) => audio.level.percent = level.into(),
+                AudioWrite::Mute(muted) => audio.level.muted = muted,
+            }
+            Ok(())
+        };
+        for (change, expected) in [
+            (
+                AudioCommand::Absolute(0),
+                AudioLevel {
+                    percent: 0,
+                    muted: true,
+                },
+            ),
+            (
+                AudioCommand::Steps(&[true]),
+                AudioLevel {
+                    percent: 5,
+                    muted: false,
+                },
+            ),
+            (
+                AudioCommand::Mute(true),
+                AudioLevel {
+                    percent: 5,
+                    muted: true,
+                },
+            ),
+            (
+                AudioCommand::Steps(&[false]),
+                AudioLevel {
+                    percent: 0,
+                    muted: true,
+                },
+            ),
+        ] {
+            let reading = change_audio_with(
+                &target,
+                change,
+                || true,
+                || Ok(audio.borrow().clone()),
+                &mut write,
+            )
+            .unwrap();
+            assert_eq!(reading.level, expected);
+        }
+        assert_eq!(
+            calls,
+            [
+                AudioWrite::Volume(0),
+                AudioWrite::Volume(5),
+                AudioWrite::Mute(false),
+                AudioWrite::Mute(true),
+                AudioWrite::Volume(0)
+            ]
+        );
+    }
+
+    #[test]
+    fn audio_target_disappearance_port_change_and_refusal_do_not_retarget() {
+        let old = audio_fixture(47, 40, true);
+        let mut replacement = old.clone();
+        replacement.target.port = Some("headphones".into());
+        for current in [replacement, audio_fixture(51, 50, false)] {
+            assert_eq!(
+                change_audio_with(
+                    &old.target,
+                    AudioCommand::Absolute(73),
+                    || true,
+                    || Ok(current.clone()),
+                    |_, _| panic!("operation retargeted to current device")
+                ),
+                Err(DeviceError::Changed)
+            );
+        }
+        assert_eq!(
+            change_audio_with(
+                &old.target,
+                AudioCommand::Mute(false),
+                || false,
+                || Ok(old.clone()),
+                |_, _| panic!("retired scope can write")
+            ),
+            Err(DeviceError::Changed)
+        );
+        assert_eq!(
+            change_audio_with(
+                &old.target,
+                AudioCommand::Steps(&[true]),
+                || true,
+                || Ok(old.clone()),
+                |_, _| Err(DeviceError::Denied)
+            ),
+            Err(DeviceError::Denied)
+        );
+        let mut samples = [old.clone(), audio_fixture(51, 66, true)].into_iter();
+        let mut writes = Vec::new();
+        assert_eq!(
+            change_audio_with(
+                &old.target,
+                AudioCommand::Steps(&[true]),
+                || true,
+                || Ok(samples.next().unwrap()),
+                |_, command| {
+                    writes.push(command);
+                    Ok(())
+                }
+            ),
+            Err(DeviceError::Changed)
+        );
+        assert_eq!(writes, [AudioWrite::Volume(45)]);
+    }
+
+    #[test]
+    fn thirty_contiguous_steps_keep_the_order_of_saturation() {
+        let before = audio_fixture(47, 3, false);
+        let mut after = before.clone();
+        after.level.percent = 65;
+        let mut samples = [before.clone(), after].into_iter();
+        let mut steps = [false; 30];
+        steps[12..].fill(true);
+        steps[25..].fill(false);
+        let mut writes = Vec::new();
+        let reply = change_audio_with(
+            &before.target,
+            AudioCommand::Steps(&steps),
+            || true,
+            || Ok(samples.next().unwrap()),
+            |_, command| {
+                writes.push(command);
+                Ok(())
+            },
+        );
+        // The initial decreases hit 0, the next 13 increases reach 65,
+        // and the remaining 5 decreases end at 40.
+        assert_eq!(writes, [AudioWrite::Volume(40)]);
+        assert_eq!(reply, Err(DeviceError::Changed));
     }
 }

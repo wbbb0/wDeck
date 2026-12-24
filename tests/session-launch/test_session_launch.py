@@ -38,6 +38,7 @@ class SessionLaunch(unittest.TestCase):
             "DISPLAY": ":88", "GAMESCOPE_WAYLAND_DISPLAY": "fixture-wayland",
         }
         self.environment.pop("WDECK_OLED_HELPER", None)
+        self.environment.pop("WDECK_RUN_DIR", None)
         for name in ("arm", "enter", "entry", "supervise", "buttons.py"):
             shutil.copyfile(SCRIPTS / name, self.scripts / name)
         self.make_executable(base / "tools/systemctl", '''#!/usr/bin/bash
@@ -48,7 +49,19 @@ printf 'reload\n' >>"$WDECK_FIXTURE_LOG"
 printf 'recover:%s:%s\n' "$1" "$2" >>"$WDECK_FIXTURE_LOG"
 rm -- "$1"
 ''')
-        self.make_executable(self.release / "bin/wdeck-session", "#!/usr/bin/bash\nexit 13\n")
+        self.updating = self.runtime / "updating"
+        self.make_executable(self.release / "bin/wdeck-session", r'''#!/usr/bin/bash
+if [[ "$*" == --check-steam-idle ]]; then
+    echo "core $DISPLAY" >>"$WDECK_FIXTURE_LOG"
+    exit 0
+fi
+[[ "$*" == --check-system-idle ]] || exit 13
+[[ -e "$XDG_RUNTIME_DIR/updating" ]] || exit 0
+echo blocked >>"$WDECK_FIXTURE_LOG"
+echo '系统正在更新' >&2
+exit 1
+''')
+        self.make_executable(self.release / "bin/stock", '#!/usr/bin/bash\necho "stock:$1"\n')
         self.make_executable(self.scripts / "controller.py", "raise SystemExit(0)\n")
         source = self.scripts / "controller.py"
         (self.release / "SHA256SUMS").write_text(
@@ -78,7 +91,7 @@ arm_main "$@"
     def entry(self, token):
         return self.shell(self.scripts / "entry", '''
 verify_vendor() { return 0; }
-stock_fallback() { printf 'stock:%s\n' "$1"; exit 0; }
+stock_launcher="$WDECK_RELEASE_DIR/bin/stock"
 local_session() { printf 'c7\n'; }
 prepare_vendor() {
     printf '%s\n' 'printf "launch:%s:%s\\n" "$WDECK_SESSION_ID" "$WDECK_SUPERVISOR"' >"$3/launcher"
@@ -87,7 +100,7 @@ prepare_vendor() {
 entry_main "$@"
 ''', token)
 
-    def start_enter(self, hooks="", mode=()):
+    def start_enter(self, hooks="", mode=(), *, real_idle=False):
         body = r'''
 source "$1"; shift
 export PATH="$WDECK_FIXTURE_PATH"
@@ -95,10 +108,12 @@ verify_vendor() { return 0; }
 find_oled() { return 1; }
 check_seat() { active_seat=c7; }
 plasma_owner() { [[ "$1" == c7 ]]; }
-check_idle() { steam_identity='123 456'; }
-steam_process() { printf '%s\n' '123 456'; }
+steam_process() { printf '%s\n' '123 456 :0'; }
 send_steam_exit() { printf 'shutdown\n' >>"$WDECK_FIXTURE_LOG"; }
-''' + hooks + '\nmain "$@"\n'
+'''
+        if not real_idle:
+            body += "check_idle() { steam_identity='123 456 :0'; }\n"
+        body += hooks + '\nmain "$@"\n'
         child = subprocess.Popen(
             ["/usr/bin/bash", "-c", body, "test", str(self.scripts / "enter"), *mode],
             env={**self.environment, "WDECK_FIXTURE_PATH": self.environment["PATH"]},
@@ -138,6 +153,47 @@ send_steam_exit() { printf 'shutdown\n' >>"$WDECK_FIXTURE_LOG"; }
 
     def assert_command(self, result, code=0):
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+
+    def test_update_blocks_arming_but_never_cancel(self):
+        self.updating.touch()
+        result = self.arm("once")
+        self.assert_command(result, 1)
+        self.assertIn("系统正在更新", result.stderr)
+        self.assertFalse(self.ticket.exists())
+        self.assertFalse(self.drop_in.exists())
+        self.updating.unlink()
+        self.assert_command(self.arm("trial"))
+        _, identifier = self.attempt()
+        self.updating.touch()
+        self.assert_command(self.arm("cancel"))
+        self.assertEqual((self.results / identifier).read_text(), "cancelled\n")
+        self.assertFalse(self.ticket.exists())
+        self.assertFalse(self.drop_in.exists())
+        self.assertEqual(self.log.read_text().splitlines(), ["blocked", "reload", "reload"])
+
+    def test_failed_or_stalled_update_probe_cannot_arm(self):
+        for action in ("exit 2", "exec /usr/bin/sleep 20"):
+            with self.subTest(action=action):
+                self.make_executable(self.release / "bin/wdeck-session",
+                                     "#!/usr/bin/bash\n" + action + "\n")
+                result = self.arm("once")
+                self.assert_command(result, 1)
+                self.assertIn("无法确认更新状态", result.stderr)
+                self.assertFalse(self.ticket.exists())
+                self.assertFalse(self.drop_in.exists())
+
+    def test_update_after_claim_restores_stock_and_fails_receipt(self):
+        self.assert_command(self.arm("once"))
+        _, identifier = self.attempt()
+        self.updating.touch()
+        result = self.entry(identifier)
+        self.assert_command(result)
+        self.assertEqual(result.stdout.strip(), "stock:steam")
+        self.assertEqual((self.results / identifier).read_text(), "failed\n")
+        self.assertFalse(self.ticket.exists())
+        self.assertFalse(self.drop_in.exists())
+        self.assertFalse(list((self.runtime / "wdeck").glob("session.*")))
+        self.assertEqual(self.log.read_text().splitlines(), ["reload", "reload", "blocked"])
 
     def test_arm_cancel_and_duplicate_ticket(self):
         self.assert_command(self.arm("once"))
@@ -194,6 +250,89 @@ send_steam_exit() { printf 'shutdown\n' >>"$WDECK_FIXTURE_LOG"; }
         self.assertFalse(self.drop_in.exists())
         self.assertEqual((self.results / identifier).read_text(), "failed\n")
 
+    def test_steam_display_accepts_only_one_complete_local_display(self):
+        path = self.runtime / "environ"
+        def parse(data):
+            path.write_bytes(data)
+            return self.shell(self.scripts / "enter", 'steam_display "$1"', str(path))
+
+        for value in (b":0", b":1", b":12345"):
+            result = parse(b"OTHER=private\0DISPLAY=" + value + b"\0BINARY=\xff\0")
+            self.assert_command(result)
+            self.assertEqual(result.stdout, value.decode("ascii") + "\n")
+            self.assertEqual(result.stderr, "")
+        for data in (b"", b"XDISPLAY=:0\0", b"OTHER=private\nDISPLAY=:0\0", b"DISPLAY=\0",
+                     b"DISPLAY=:1", b"DISPLAY=:1\0OTHER=truncated", b"DISPLAY=:1\n\0",
+                     b"DISPLAY=host:0\0", b"DISPLAY=:1.0\0", b"DISPLAY=:123456\0",
+                     b"DISPLAY=:1;echo private\0", b"DISPLAY=:\xff\0", b"DISPLAY=:\xd9\xa1\0",
+                     b"DISPLAY=:1\0DISPLAY=:1\0", b"DISPLAY=:1\0DISPLAY=bad\0",
+                     b"DISPLAY=bad\0DISPLAY=:1\0", b"DISPLAY=:0\0" + b"\0" * (1024 * 1024)):
+            with self.subTest(size=len(data), prefix=data[:32]):
+                result = parse(data)
+                self.assert_command(result, 1)
+                self.assertEqual((result.stdout, result.stderr), ("", ""))
+
+    def run_display_check(self, display, change=0, fail=0, scan=1, status=1):
+        tools = Path(self.environment["PATH"].split(":", 1)[0])
+        self.make_executable(tools / "xprop", r'''#!/usr/bin/bash
+[[ "$*" == "-root GAMESCOPE_FOCUSABLE_APPS" ]] || exit 1
+echo "xprop $DISPLAY" >>"$WDECK_FIXTURE_LOG"
+echo 'GAMESCOPE_FOCUSABLE_APPS(CARDINAL) = 769'
+''')
+        # Each identity read runs in a command substitution, including the
+        # reads in the two interruptible subprocesses. Share a file counter.
+        self.environment.update(STEAM_DISPLAY=display, CHANGE_AT=str(change),
+                                FAIL_AT=str(fail), GAME_SCAN=str(scan))
+        counter = self.runtime / "identity-reads"
+        counter.write_text("0\n")
+        self.log.write_text("")
+        hooks = r'''
+pgrep() { return "$GAME_SCAN"; }
+steam_process() {
+    local reads path="$XDG_RUNTIME_DIR/identity-reads" display="$STEAM_DISPLAY"
+    read -r reads <"$path" || return 1
+    reads=$((reads + 1))
+    echo "$reads" >"$path"
+    if (( CHANGE_AT && reads >= CHANGE_AT )); then display=:0; fi
+    printf '123 456 %s\n' "$display"
+    [[ "$reads" != "$FAIL_AT" ]]
+}
+send_steam_exit() { echo "shutdown $DISPLAY" >>"$WDECK_FIXTURE_LOG"; }
+wait_for_request() { echo "caller $DISPLAY" >>"$WDECK_FIXTURE_LOG"; }
+'''
+        self.finish_enter(self.start_enter(hooks, real_idle=True), status)
+        self.assertFalse(self.ticket.exists())
+        self.assertFalse(self.drop_in.exists())
+        return int(counter.read_text()), self.log.read_text().splitlines()
+
+    def test_both_idle_checks_and_shutdown_use_the_verified_steam_display(self):
+        for display in (":0", ":1"):
+            with self.subTest(display=display):
+                reads, log = self.run_display_check(display, status=0)
+                self.assertEqual(reads, 5)
+                checks = [f"xprop {display}", f"core {display}"]
+                self.assertEqual(log, checks + ["reload"] + checks +
+                                 [f"shutdown {display}", "caller :88", "reload"])
+
+    def test_changed_display_or_failed_identity_read_never_exits_steam(self):
+        for change, fail, expected in [(2, 0, 2), (3, 0, 4), (4, 0, 4), (5, 0, 5), (0, 5, 5)]:
+            with self.subTest(change=change, fail=fail):
+                before = set(self.results.glob("*"))
+                reads, log = self.run_display_check(":1", change=change, fail=fail)
+                self.assertEqual(reads, expected)
+                self.assertFalse(any(event.startswith("shutdown") for event in log))
+                self.assertEqual([e for e in log if e.startswith("xprop")],
+                                 ["xprop :1"] + ([] if change == 2 else
+                                    ["xprop :0" if change == 3 else "xprop :1"]))
+                receipts = set(self.results.glob("*")) - before
+                self.assertEqual([r.read_text() for r in receipts],
+                                 [] if change == 2 else ["cancelled\n"])
+
+    def test_game_scan_requires_explicit_no_match(self):
+        for status in (0, 2, 3):
+            with self.subTest(status=status):
+                self.assertEqual(self.run_display_check(":1", scan=status), (1, []))
+
     def test_enter_rejects_unknown_candidates_without_control(self):
         for candidate in ('printf "%s\n%s\n" "$$" 1', 'printf "%s\n" "$$"'):
             with self.subTest(candidate=candidate):
@@ -246,6 +385,49 @@ esac
         self.finish_enter(self.start_enter(hooks, ("--check-desktop",)), 1)
         self.assertFalse(self.ticket.exists())
         self.assertFalse(self.sent_shutdown())
+
+    def test_update_during_controller_check_blocks_every_preflight(self):
+        tools = self.plasma_fixture()
+        self.make_executable(tools / "kdialog", '#!/usr/bin/bash\necho "$3" >>"$WDECK_FIXTURE_LOG"\n')
+        hooks = r'''
+check_controller() { touch "$XDG_RUNTIME_DIR/updating"; }
+arm_once() { echo unexpected-arm >>"$WDECK_FIXTURE_LOG"; return 1; }
+switch_from_plasma() { echo unexpected-switch >>"$WDECK_FIXTURE_LOG"; return 1; }
+systemd-run() { echo unexpected-service >>"$WDECK_FIXTURE_LOG"; return 1; }
+'''
+        for mode in ((), ("--check",), ("--trial",), ("--check-desktop",),
+                     ("--from-plasma", "c7"), ("--desktop",)):
+            with self.subTest(mode=mode):
+                self.updating.unlink(missing_ok=True)
+                self.log.write_text("")
+                message = self.finish_enter(self.start_enter(hooks, mode), 1)
+                self.assertIn("系统正在更新", message)
+                self.assertFalse(self.ticket.exists())
+                self.assertFalse(self.drop_in.exists())
+                expected = ["blocked", "--sorry"] if mode == ("--desktop",) else ["blocked"]
+                self.assertEqual(self.log.read_text().splitlines(), expected)
+
+    def test_update_after_arming_revokes_both_requests_before_exit(self):
+        self.plasma_fixture()
+        hooks = r'''
+steam_process() { touch "$XDG_RUNTIME_DIR/updating"; echo '123 456 :0'; }
+plasma_idle() {
+    if [[ -f "$XDG_RUNTIME_DIR/wdeck/once" ]]; then touch "$XDG_RUNTIME_DIR/updating"; fi
+}
+switch_from_plasma() { echo unexpected-switch >>"$WDECK_FIXTURE_LOG"; return 1; }
+'''
+        for mode in ((), ("--from-plasma", "c7")):
+            with self.subTest(mode=mode):
+                self.updating.unlink(missing_ok=True)
+                self.log.write_text("")
+                before = set(self.results.glob("*"))
+                message = self.finish_enter(self.start_enter(hooks, mode), 1)
+                self.assertIn("系统正在更新", message)
+                self.assertEqual(self.log.read_text().splitlines(), ["blocked"])
+                receipt, = set(self.results.glob("*")) - before
+                self.assertEqual(receipt.read_text(), "cancelled\n")
+                self.assertFalse(self.ticket.exists())
+                self.assertFalse(self.drop_in.exists())
 
     def test_desktop_rejects_controller_failure_before_logout_or_ticket(self):
         tools = self.plasma_fixture()
@@ -332,8 +514,8 @@ switch_from_plasma() { printf 'desktop request\n' >>"$WDECK_FIXTURE_LOG"; }
     def test_candidate_change_during_second_check_cancels_without_control(self):
         child = self.start_enter('''
 check_idle() {
-    if [[ -f "$XDG_RUNTIME_DIR/wdeck/once" ]]; then steam_identity='789 012'
-    else steam_identity='123 456'; fi
+    if [[ -f "$XDG_RUNTIME_DIR/wdeck/once" ]]; then steam_identity='789 012 :0'
+    else steam_identity='123 456 :0'; fi
 }
 ''')
         self.assertIn("Steam 状态变化", self.finish_enter(child, 1))
@@ -428,7 +610,8 @@ wait_for_request() { fixture_wait "$1" 2; }
             "WDECK_MANAGED": "1",
         })
         self.addCleanup(lambda: (stale.terminate(), stale.wait(timeout=3)))
-        child = self.start_enter(mode=("--trial",))
+        # Keep a real executable at the checked /proc/<pid>/exe path.
+        child = self.start_enter("check_system_idle() { return 0; }", mode=("--trial",))
         self.wait_for(self.sent_shutdown)
         token, identifier = self.attempt()
         self.make_executable(self.release / "bin/fake-launcher", r'''#!/usr/bin/bash
@@ -444,6 +627,7 @@ wait "$pid"
             "/usr/bin/bash", "-c", r'''
 source "$1"; shift
 verify_vendor() { return 0; }
+check_system_idle() { return 0; }
 local_session() { printf 'c7\n'; }
 prepare_vendor() {
     cp -- "$WDECK_RELEASE_DIR/bin/fake-launcher" "$3/launcher"
@@ -496,19 +680,27 @@ entry_main "$@"
         self.assert_command(self.arm("once"), 1)
         self.assertFalse(self.ticket.exists())
 
-    def test_local_session_uses_current_seat_instead_of_stale_manager_environment(self):
+    def test_enter_and_entry_require_current_unlocked_seat_despite_stale_environment(self):
         self.environment["XDG_SESSION_ID"] = "old"
+        self.environment["WDECK_FIXTURE_PATH"] = self.environment["PATH"]
         fixture = Path(self.environment["PATH"].split(":", 1)[0]) / "loginctl"
-        self.make_executable(fixture, '''#!/usr/bin/bash
+        self.make_executable(fixture, r'''#!/usr/bin/bash
 case "$1 $2" in
     'show-seat seat0') printf 'c7\n';;
-    'show-session c7') printf 'User=%s\nSeat=seat0\nRemote=no\nActive=yes\n' "$UID";;
+    'show-session c7')
+        [[ "$*" == *LockedHint* ]] || exit 1
+        printf 'User=%s\nSeat=seat0\nRemote=no\nActive=yes\n%s\n' "$UID" "$LOCK_STATUS";;
     *) exit 1;;
 esac
 ''')
-        current = self.shell(self.scripts / "entry", "local_session")
-        self.assert_command(current)
-        self.assertEqual(current.stdout.strip(), "c7")
+        for script, body in [("entry", "local_session"), ("enter", 'check_seat && echo "$active_seat"')]:
+            for locked in ("LockedHint=no", "LockedHint=yes", "", "LockedHint=no\nLockedHint=yes"):
+                with self.subTest(script=script, locked=locked):
+                    self.environment["LOCK_STATUS"] = locked
+                    current = self.shell(self.scripts / script, 'export PATH="$WDECK_FIXTURE_PATH"\n' + body)
+                    allowed = locked == "LockedHint=no"
+                    self.assert_command(current, 0 if allowed else 1)
+                    self.assertEqual(current.stdout.strip(), "c7" if allowed else "")
 
     def test_patches_verified_vendor_scripts_without_running_them(self):
         configured = os.environ.get("WDECK_VENDOR_FIXTURES")
@@ -638,21 +830,32 @@ issue_system_action() {
 }
 ''')
         self.make_executable(self.release / "bin/wdeck-session", r'''#!/usr/bin/bash
+if [[ "$*" == --check-system-idle ]]; then
+    echo probe >>"$WDECK_FIXTURE_LOG"
+    exit "$PROBE"
+fi
 printf '%s 1\n' "${READY_PID:-$$}" >"$WDECK_HEARTBEAT"
 exit "$STATUS"
 ''')
-        for status, restore, seat, pid, code, expected in [
-            (90, 0, 0, "", 0, ["seat", "action 90"]),
-            (91, 0, 0, "", 0, ["seat", "action 91"]),
-            (92, 0, 0, "", 0, ["seat", "action 92"]),
-            (90, 1, 0, "", 0, []),
-            (91, 0, 1, "", 0, ["seat"]),
-            (92, 0, 0, "1", 1, []),
-            (93, 0, 0, "", 93, []),
+        for status, restore, seat, pid, probe, code, expected in [
+            (90, 0, 0, "", 0, 0, ["seat", "probe", "action 90"]),
+            (91, 0, 0, "", 0, 0, ["seat", "probe", "action 91"]),
+            (92, 0, 0, "", 0, 0, ["seat", "probe", "action 92"]),
+            (90, 0, 0, "", 1, 0, ["seat", "probe"]),
+            (91, 0, 0, "", 2, 0, ["seat", "probe"]),
+            (92, 0, 0, "", 1, 0, ["seat", "probe"]),
+            (90, 1, 0, "", 0, 0, []),
+            (91, 0, 1, "", 0, 0, ["seat"]),
+            (92, 0, 0, "1", 0, 1, []),
+            (93, 0, 0, "", 0, 93, []),
         ]:
             self.log.write_text("")
-            self.environment.update(RESTORE=str(restore), SEAT=str(seat), STATUS=str(status), READY_PID=pid)
-            self.assert_command(self.supervisor(), code)
+            self.environment.update(RESTORE=str(restore), SEAT=str(seat), STATUS=str(status),
+                                    READY_PID=pid, PROBE=str(probe))
+            result = self.supervisor()
+            self.assert_command(result, code)
+            if probe:
+                self.assertIn("已取消系统操作", result.stderr)
             self.assertEqual(self.log.read_text().splitlines(), ["prepare", "restore"] + expected)
             (self.runtime / "fixture-wayland").unlink()
 

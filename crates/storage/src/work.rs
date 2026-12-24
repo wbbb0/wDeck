@@ -7,7 +7,7 @@ use crate::trash::Retirement;
 use crate::tree::{scan_dir, Binding, Tree, TreeWalk};
 use crate::{
     problem, Cancellation, EntryCandidate, ImportMode, ImportPlan, Issue, Job, JobId, JobState,
-    Limits, Published, Result, RootIdentity, WorkOptions, WorkPhase,
+    Limits, Published, Result, RootIdentity, SourceKind, WorkOptions, WorkPhase,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
@@ -67,7 +67,7 @@ pub struct Verified {
     pub(crate) job_id: JobId,
     pub(crate) generation: u64,
     pub(crate) destination: Option<PathBuf>,
-    artifact: Binding,
+    pub(crate) artifact: Binding,
     origin: RootIdentity,
     destination_parents: Vec<Stamp>,
     move_guard: Option<MoveGuard>,
@@ -92,6 +92,19 @@ struct Owner {
 
 impl Stage {
     fn open(library: &Dir, job: JobId, create: bool) -> Result<Self> {
+        Self::open_with_lock(library, job, create, true)
+    }
+
+    fn open_recovery(library: &Dir, job: JobId) -> Result<Self> {
+        Self::open_with_lock(library, job, false, false)
+    }
+
+    fn open_with_lock(
+        library: &Dir,
+        job: JobId,
+        create: bool,
+        create_missing_lock: bool,
+    ) -> Result<Self> {
         let parent = if create {
             library.ensure_child(OsStr::new(STAGING), 0o700)?
         } else {
@@ -142,7 +155,7 @@ impl Stage {
         } else {
             match room.read(OsStr::new(LOCK)) {
                 Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                Err(error) if create_missing_lock && error.kind() == io::ErrorKind::NotFound => {
                     room.create_file(OsStr::new(LOCK), 0o600)?
                 }
                 Err(error) => return Err(error.into()),
@@ -272,7 +285,10 @@ pub(crate) fn validate_plan(plan: &ImportPlan, allow_move: bool) -> Result<()> {
     }
 }
 
-fn open_source(plan: &ImportPlan) -> Result<(Dir, OsString, File, Binding)> {
+pub(crate) fn open_source(
+    plan: &ImportPlan,
+    expected: Option<SourceKind>,
+) -> Result<(Dir, OsString, File, Binding)> {
     let result = (|| -> io::Result<_> {
         if matches!(plan.mode, ImportMode::Reference | ImportMode::Move) {
             let parent_path = plan
@@ -308,6 +324,9 @@ fn open_source(plan: &ImportPlan) -> Result<(Dir, OsString, File, Binding)> {
         result => result?,
     };
     let binding = Binding::of(&file)?;
+    if let Some(expected) = expected {
+        expected.check(binding.directory)?;
+    }
     Ok((parent, name, file, binding))
 }
 
@@ -412,7 +431,7 @@ fn prepare_with_move(
     options.limits.validate()?;
     cancel.check()?;
     validate_plan(&job.plan, roots.is_some())?;
-    let (source_parent, source_name, file, source) = open_source(&job.plan)?;
+    let (source_parent, source_name, file, source) = open_source(&job.plan, job.source_kind)?;
     let mut archive = None;
     let mut library_identity = None;
     let (strategy, mut tree, artifact, origin) = if job.plan.mode == ImportMode::Reference {
@@ -533,7 +552,7 @@ fn prepare_with_move(
         }
     };
     cancel.check()?;
-    if open_source(&job.plan)?.3 != source {
+    if open_source(&job.plan, job.source_kind)?.3 != source {
         return Err(problem(
             Issue::SourceChanged,
             "source changed during preparation",
@@ -562,9 +581,14 @@ fn prepare_with_move(
 }
 
 pub(crate) fn need_prepared(job: &Job) -> Result<&Prepared> {
-    job.prepared
+    let prepared = job
+        .prepared
         .as_ref()
-        .ok_or_else(|| problem(Issue::Review, "job has no verified contents"))
+        .ok_or_else(|| problem(Issue::Review, "job has no verified contents"))?;
+    if let Some(expected) = job.source_kind {
+        expected.check(prepared.source_is_directory())?;
+    }
+    Ok(prepared)
 }
 
 fn matches_prepared_directory(dir: &Dir, prepared: &Prepared) -> Result<bool> {
@@ -607,7 +631,7 @@ pub(crate) fn check_source(
     job: &Job,
     prepared: &Prepared,
 ) -> Result<(Dir, OsString, File, Binding)> {
-    let source = open_source(&job.plan)?;
+    let source = open_source(&job.plan, job.source_kind)?;
     if source.3 != prepared.source {
         return Err(problem(
             Issue::SourceChanged,
@@ -816,18 +840,19 @@ pub(crate) fn verify_with_move(
 }
 
 pub(crate) struct Rename {
-    source: Dir,
-    source_name: OsString,
-    destination: Dir,
-    destination_name: OsString,
+    pub(crate) source: Dir,
+    pub(crate) source_path: PathBuf,
+    pub(crate) source_name: OsString,
+    pub(crate) destination: Dir,
+    pub(crate) destination_name: OsString,
     expected: Identity,
     _stage: Option<Stage>,
     move_guard: Option<(MoveGuard, Stamp)>,
-    replacement: Option<Box<Retirement>>,
+    pub(crate) replacement: Option<Box<Retirement>>,
 }
 
 impl Rename {
-    pub(crate) fn apply(&self) -> Result<()> {
+    pub(crate) fn validate_initial(&self) -> Result<()> {
         let file = self.source.read(&self.source_name)?;
         if Identity::of(&file)? != self.expected {
             return Err(problem(Issue::Review, "rename source was replaced"));
@@ -843,13 +868,24 @@ impl Rename {
             }
             guard.check_changes()?;
         }
-        let publish = || -> Result<()> {
+        Ok(())
+    }
+
+    pub(crate) fn check_move_fresh(&self) -> Result<()> {
+        if let Some((guard, _)) = &self.move_guard {
+            guard.check_fresh()?;
+            guard.check_changes()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply(&self) -> Result<()> {
+        self.validate_initial()?;
+        let publish = || {
             if Identity::of(&self.source.read(&self.source_name)?)? != self.expected {
                 return Err(problem(Issue::SourceChanged, "publication source changed"));
             }
-            if let Some((guard, _)) = &self.move_guard {
-                guard.check_changes()?;
-            }
+            self.check_move_fresh()?;
             self.source.rename_noreplace(
                 &self.source_name,
                 &self.destination,
@@ -931,7 +967,7 @@ fn destination_parent(library: &Dir, path: &Path, expected: &[Stamp]) -> Result<
     Ok((destination, leaf))
 }
 
-fn protect_name(
+pub(crate) fn protect_name(
     parent: &Dir,
     chosen: &OsStr,
     exact_directory_allowed: bool,
@@ -1040,6 +1076,17 @@ pub(crate) fn publication(job: &Job, verified: Verified) -> Result<(Published, O
         published,
         Some(Rename {
             source,
+            source_path: if prepared.strategy == Strategy::Move {
+                job.plan.source.clone()
+            } else {
+                job.plan
+                    .library_root
+                    .as_ref()
+                    .unwrap()
+                    .join(STAGING)
+                    .join(job.id.to_string())
+                    .join(PAYLOAD)
+            },
             source_name,
             destination,
             destination_name,
@@ -1075,7 +1122,7 @@ pub fn inspect_recovery(job: &Job, cancel: &Cancellation) -> Result<RecoveryChec
         let (parent, name) = Dir::follow_parent(&job.plan.source)?;
         parent.has_name(&name)?
     } else {
-        let stage = Stage::open(&library, job.id, false)?;
+        let stage = Stage::open_recovery(&library, job.id)?;
         stage.room.has_name(OsStr::new(PAYLOAD))?
     };
     if let Some(file) = target {
@@ -1098,7 +1145,7 @@ pub fn inspect_recovery(job: &Job, cancel: &Cancellation) -> Result<RecoveryChec
     let matches = if prepared.strategy == Strategy::Move {
         check_source(job, prepared)?.3 == prepared.artifact
     } else {
-        let stage = Stage::open(&library, job.id, false)?;
+        let stage = Stage::open_recovery(&library, job.id)?;
         let (payload, _) = stage.payload()?;
         matches_prepared_directory(&payload, prepared)?
     };
@@ -1108,7 +1155,15 @@ pub fn inspect_recovery(job: &Job, cancel: &Cancellation) -> Result<RecoveryChec
     Ok(RecoveryCheck::Retry)
 }
 
-pub(crate) fn recovered_publication(job: &Job) -> Result<Published> {
+pub(crate) fn recovered_publication(job: &Job, cancel: &Cancellation) -> Result<Option<Published>> {
+    recovered_publication_with_sync(job, cancel, Dir::sync)
+}
+
+fn recovered_publication_with_sync(
+    job: &Job,
+    cancel: &Cancellation,
+    mut sync: impl FnMut(&Dir) -> io::Result<()>,
+) -> Result<Option<Published>> {
     let prepared = need_prepared(job)?;
     if job.plan.mode == ImportMode::Move && !approved_move(prepared) {
         return Err(problem(
@@ -1134,25 +1189,30 @@ pub(crate) fn recovered_publication(job: &Job) -> Result<Published> {
                 "move source reappeared during recovery",
             ));
         }
-        source.sync()?;
+        sync(&source)?;
     } else {
-        let stage = Stage::open(&library, job.id, false)?;
+        let stage = Stage::open_recovery(&library, job.id)?;
         if stage.room.has_name(OsStr::new(PAYLOAD))? {
             return Err(problem(
                 Issue::Review,
                 "staging payload reappeared during recovery",
             ));
         }
-        stage.room.sync()?;
+        sync(&stage.room)?;
     }
-    target.sync()?;
-    Ok(Published {
+    sync(&target)?;
+    // Legacy jobs use the original prepared manifest as their content proof.
+    // Recheck it after both syncs so a slow parent cannot stale the proof.
+    if inspect_recovery(job, cancel)? != RecoveryCheck::Register {
+        return Ok(None);
+    }
+    Ok(Some(Published {
         job_id: job.id,
         path: job.plan.library_root.as_ref().unwrap().join(relative),
         source_retained: prepared.strategy != Strategy::Move,
         entries: prepared.entries.clone(),
         origin: RootIdentity::from_dir(&directory)?,
-    })
+    }))
 }
 
 pub(crate) fn approved_move(prepared: &Prepared) -> bool {
@@ -1224,6 +1284,48 @@ pub fn cleanup_protected(job: &Job, protected: &[PathBuf], cancel: &Cancellation
 mod staging_tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn legacy_recovery_checks_the_manifest_after_sync() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source");
+        let library = temp.path().join("library");
+        fs::create_dir(&source)?;
+        fs::create_dir(&library)?;
+        fs::write(source.join("entry.exe"), b"original")?;
+        let db = rusqlite::Connection::open_in_memory()?;
+        crate::install_schema(&db)?;
+        let job = crate::create(
+            &db,
+            &ImportPlan {
+                source,
+                library_root: Some(library.clone()),
+                destination: Some("installed".into()),
+                mode: ImportMode::Copy,
+            },
+        )?;
+        let cancel = Cancellation::default();
+        let prepared = prepare(&job, &WorkOptions::default(), &cancel)?;
+        crate::record_prepared(&db, job.id, &prepared)?;
+        assert!(crate::publish(&db, job.id, |_, _| anyhow::bail!(
+            "registration interrupted"
+        ))
+        .is_err());
+        let job = crate::load(&db, job.id)?.unwrap();
+        assert_eq!(inspect_recovery(&job, &cancel)?, RecoveryCheck::Register);
+        let mut synced = 0;
+        let published = recovered_publication_with_sync(&job, &cancel, |parent| {
+            parent.sync()?;
+            synced += 1;
+            if synced == 2 {
+                fs::write(library.join("installed/entry.exe"), b"modified")?;
+            }
+            Ok(())
+        })?;
+        assert_eq!(synced, 2);
+        assert!(published.is_none());
+        Ok(())
+    }
 
     #[test]
     fn interrupted_initialization_keeps_unknown_directories_and_allows_retry() -> Result<()> {

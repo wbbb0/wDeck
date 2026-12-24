@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Install or roll back in a private HOME using synthetic package contents."""
 import hashlib
+import fcntl
+import sqlite3
+from contextlib import closing
 import io
 import os
 from pathlib import Path
@@ -10,6 +13,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 INSTALL = Path(__file__).resolve().parents[2] / "tools/install-armada.py"
 SPEC = runpy.run_path(str(INSTALL))
@@ -23,9 +27,13 @@ class Installer(unittest.TestCase):
         self.root = self.home / ".local/share/wdeck"
         self.current = self.root / "current"
         self.bundle = self.home / "fixture.tar.xz"
+        self.runtime = self.home / "runtime"
+        self.runtime.mkdir(mode=0o700)
 
-    def pack(self, omit=None, extra=None, forged=False):
-        names = (SPEC["FILES"] | SPEC["OPTIONAL"]) - {"SHA256SUMS", omit}
+    def pack(self, omit=None, extra=None, forged=False, v2=False):
+        names = (SPEC["FILES"] | SPEC["OPTIONAL"]) - {"SHA256SUMS", "platform/armada/library-version", omit}
+        if v2:
+            names.add("platform/armada/library-version")
         binary = Path("/usr/bin/true").read_bytes()
         manifest = []
         with tarfile.open(self.bundle, "w:xz", preset=1) as archive:
@@ -35,6 +43,8 @@ class Installer(unittest.TestCase):
                 archive.addfile(info, io.BytesIO(data))
             for name in sorted(names):
                 data = binary if name.startswith("bin/") else b"#!/bin/sh\nexit 0\n"
+                if name=="platform/armada/library-version":
+                    data=b"2\n"
                 add(name, data)
                 manifest.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
             if forged:
@@ -48,7 +58,7 @@ class Installer(unittest.TestCase):
         cmd = [sys.executable, "-I", "-B", str(INSTALL), tag]
         if sha is not None:
             cmd += ["--archive", str(self.bundle), "--sha256", sha]
-        result = subprocess.run(cmd, env={**os.environ, "HOME": str(self.home)},
+        result = subprocess.run(cmd, env={**os.environ, "HOME": str(self.home), "XDG_RUNTIME_DIR":str(self.runtime), "XDG_DATA_HOME":str(self.home/".local/share")},
                                 text=True, capture_output=True, timeout=30)
         self.assertEqual(success, result.returncode == 0, result.stderr[-500:])
         return result
@@ -56,7 +66,7 @@ class Installer(unittest.TestCase):
     def two_releases(self):
         sha = self.pack()
         self.run_cli("one", sha)
-        self.run_cli("two", sha)
+        self.run_cli("two", self.pack(v2=True))
         self.assertEqual(self.current.readlink(), Path("releases/two"))
         return self.root / "releases/one"
 
@@ -128,6 +138,14 @@ class Installer(unittest.TestCase):
         old = self.two_releases()
         db = self.root / "library.sqlite"
         db.write_bytes(b"independent")
+        self.run_cli("one",success=False)
+        self.assertEqual(db.read_bytes(),b"independent")
+        self.assertEqual(self.current.readlink(), Path("releases/two"))
+        db.unlink()
+        with closing(sqlite3.connect(db)) as conn:
+            conn.executescript("CREATE TABLE probe(value TEXT); INSERT INTO probe VALUES('independent'); PRAGMA user_version=1;")
+        db.chmod(0o600)
+        before=db.read_bytes()
         self.run_cli("one")
         self.assertTrue((old / "bin/wdeck-home").stat().st_mode & 0o100)
         self.assertEqual(self.current.resolve(), old)
@@ -135,7 +153,7 @@ class Installer(unittest.TestCase):
         self.run_cli("missing", success=False)
         self.run_cli("../elsewhere", success=False)
         self.assertEqual(self.current.resolve(), old)
-        self.assertEqual(db.read_bytes(), b"independent")
+        self.assertEqual(db.read_bytes(), before)
         self.assertEqual(list(self.root.glob(".current-*")), [])
 
     def test_failed_install_leaves_old_version_and_no_staging(self):
@@ -185,6 +203,168 @@ class Installer(unittest.TestCase):
         (old / "bin/wdeck-home").write_bytes(b"changed")
         self.run_cli("one", success=False)
         self.assertEqual(self.current.readlink(), Path("releases/two"))
+
+    def migration_fixture(self):
+        self.two_releases()
+        self.library=self.root/"library.sqlite"
+        self.copy=self.root/"library-v1-00000000-0000-4000-8000-000000000001.sqlite"
+        for path in (self.copy,self.library):
+            with closing(sqlite3.connect(path)) as db:
+                db.executescript("""
+                    CREATE TABLE preferences (name TEXT PRIMARY KEY,value TEXT);
+                    CREATE TABLE library (id TEXT PRIMARY KEY,steam TEXT,record TEXT);
+                    CREATE TABLE workflow_tasks (task_key TEXT PRIMARY KEY, data TEXT);
+                    CREATE TABLE storage_jobs (state TEXT);
+                    PRAGMA user_version=1;
+                    INSERT INTO preferences VALUES('theme','one');
+                """)
+            path.chmod(0o600)
+        with closing(sqlite3.connect(self.library)) as db:
+            db.executescript("""
+                PRAGMA user_version=2;
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE storage_operation_intents (id TEXT PRIMARY KEY, record TEXT);
+                CREATE TABLE library_upgrades (previous INTEGER PRIMARY KEY, backup TEXT,sha256 TEXT);
+                UPDATE preferences SET value='two';
+            """)
+            db.execute("INSERT INTO library_upgrades VALUES(1,?,?)",
+                       (self.copy.name,hashlib.sha256(self.copy.read_bytes()).hexdigest()))
+            db.commit()
+
+    def rollback(self, ok=False):
+        result=subprocess.run([sys.executable,"-I","-B",str(INSTALL),"one","--restore-v1"],
+                env={**os.environ,"HOME":str(self.home),"XDG_DATA_HOME":str(self.home/".local/share"),
+                     "XDG_RUNTIME_DIR":str(self.runtime)},text=True,capture_output=True,timeout=8)
+        self.assertEqual(ok,result.returncode==0,result.stderr[-800:])
+        self.assertEqual(self.current.readlink(),Path("releases/one" if ok else "releases/two"))
+        with closing(sqlite3.connect(self.library)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],1 if ok else 2)
+            self.assertEqual(db.execute("SELECT value FROM preferences").fetchone()[0],"one" if ok else "two")
+
+    def test_cannot_switch_to_old_program_without_its_verified_database(self):
+        self.migration_fixture()
+        self.run_cli("one",success=False)
+        self.assertEqual(self.current.readlink(),Path("releases/two"))
+        self.rollback(ok=True)
+        newer,=self.root.glob("library-v2-*.sqlite")
+        with closing(sqlite3.connect(newer)) as db:
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(),[("ok",)])
+            self.assertEqual(db.execute("SELECT value FROM preferences").fetchone()[0],"two")
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],2)
+
+    def test_release_link_and_restore_share_session_lock_and_rollback_faults(self):
+        self.migration_fixture()
+        state=self.runtime/"wdeck"
+        previous=self.root/"releases/one"
+        replace=Path.replace
+        observed=[]
+        def fault(path, other):
+            if other==self.current:
+                with (state/"core.lock").open("rb") as attempt:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(attempt,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                observed.append(path.readlink())
+                if len(observed)==1:
+                    raise OSError("selection failed")
+            return replace(path,other)
+        base_env={"HOME":str(self.home),"XDG_DATA_HOME":str(self.home/".local/share"),
+                  "XDG_RUNTIME_DIR":str(self.runtime)}
+        def unchanged():
+            self.assertEqual(self.current.readlink(),Path("releases/two"))
+            self.assertEqual(list(self.root.glob(".current-*")),[])
+            with closing(sqlite3.connect(self.library)) as db:
+                self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],2)
+                self.assertEqual(db.execute("SELECT value FROM preferences").fetchone()[0],"two")
+        installer=SPEC["select_release"]
+        mask=os.umask(0o077)
+        try:
+            with mock.patch.dict(os.environ,base_env):
+                with mock.patch.object(Path,"symlink_to",side_effect=OSError("disk full")):
+                    with self.assertRaisesRegex(OSError,"disk full"):
+                        installer(previous,self.root,True)
+                unchanged()
+                self.assertEqual(list(self.root.glob("library-v2-*.sqlite")),[])
+                with mock.patch.object(Path,"replace",fault):
+                    with self.assertRaisesRegex(OSError,"selection failed"):
+                        installer(previous,self.root,True)
+                    unchanged()
+                    sync=SPEC["sync_dir"]
+                    def sync_fault(folder):
+                        if self.current.readlink()==Path("releases/one"):
+                            raise OSError("selection sync failed")
+                        sync(folder)
+                    with mock.patch.dict(installer.__globals__,{"sync_dir":sync_fault}):
+                        with self.assertRaisesRegex(OSError,"selection sync failed"):
+                            installer(previous,self.root,True)
+                unchanged()
+                self.assertEqual(observed,[Path("releases/one"),Path("releases/one"),Path("releases/two")])
+            self.rollback(ok=True)
+        finally:
+            os.umask(mask)
+
+    def test_legacy_select_excludes_a_migration_even_without_restore(self):
+        self.two_releases()
+        state=self.runtime/"wdeck"
+        state.mkdir(mode=0o700,exist_ok=True)
+        with (state/"core.lock").open("wb") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            self.run_cli("one", success=False)
+        self.assertEqual(self.current.readlink(),Path("releases/two"))
+
+    def test_v2_can_be_staged_while_core_is_active_without_touching_the_library(self):
+        self.migration_fixture()
+        with (self.runtime/"wdeck/core.lock").open("rb") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            self.run_cli("next",self.pack(v2=True))
+            self.assertEqual(self.current.readlink(),Path("releases/next"))
+            self.run_cli("two")
+            self.run_cli("one",success=False)
+            self.assertEqual(self.current.readlink(),Path("releases/two"))
+        with closing(sqlite3.connect(self.library)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],2)
+            self.assertEqual(db.execute("SELECT value FROM preferences").fetchone()[0],"two")
+
+    def test_reject_active_session_changed_install_and_damaged_backup(self):
+        self.migration_fixture()
+        state=self.runtime/"wdeck"
+        state.mkdir(mode=0o700,exist_ok=True)
+        with (state/"core.lock").open("wb") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            self.rollback()
+        with closing(sqlite3.connect(self.library)) as db:
+            for table in ("storage_operation_intents","workflow_tasks"):
+                db.execute(f"INSERT INTO {table} VALUES('x','x')")
+                db.commit()
+                self.rollback()
+                db.execute(f"DELETE FROM {table}")
+                db.commit()
+            db.execute("INSERT INTO library VALUES('a',null,?)",('{"install":{"root":"/changed","entry":"/changed/a"}}',))
+            db.commit()
+        self.rollback()
+        with closing(sqlite3.connect(self.library)) as db:
+            db.execute("DELETE FROM library")
+            db.commit()
+        with closing(sqlite3.connect(self.copy)) as db:
+            db.execute("INSERT INTO preferences VALUES('other','mismatch')")
+            db.commit()
+        self.rollback()
+        self.assertFalse(list(self.root.glob("library-v2-*.sqlite")))
+
+    def test_reject_previous_unfinished_cleanup_and_unrelated_wal(self):
+        self.migration_fixture()
+        foreign=self.copy.with_name(self.copy.name+"-wal")
+        foreign.write_bytes(b"preserve")
+        self.rollback()
+        self.assertEqual(foreign.read_bytes(),b"preserve")
+        foreign.unlink()
+        with closing(sqlite3.connect(self.copy)) as old:
+            old.execute("INSERT INTO storage_jobs VALUES(?)",('"cancel_pending"',))
+            old.commit()
+        with closing(sqlite3.connect(self.library)) as db:
+            db.execute("UPDATE library_upgrades SET sha256=?",(hashlib.sha256(self.copy.read_bytes()).hexdigest(),))
+            db.commit()
+        self.rollback()
+        self.assertFalse(list(self.root.glob("library-v2-*.sqlite")))
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Build two isolated checkout versions and run actual sessions against disposable data.
+set -euo pipefail
+umask 077
+root=$(cd "$(dirname -- "$0")/.." && pwd -P)
+cd "$root"
+if (( $# < 1 )); then
+    echo "usage: bash tools/check-reliability NEW-REPORT-DIR [--checks old slow cycle upgrade crash migrate race]" >&2
+    exit 2
+fi
+out=$(realpath -m -- "$1")
+shift
+[[ ! -e $out ]] || { echo "report directory already exists" >&2; exit 2; }
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+export CARGO_NET_OFFLINE=true
+export CARGO_TARGET_DIR=$(realpath -m "${CARGO_TARGET_DIR:-$root/target}")
+mkdir -m 700 "$tmp"/{old,new,runtime}
+if [[ -n ${WDECK_M1_CHECKOUT:-} ]]; then
+    # Linux build mirrors may not contain .git. The caller supplies a
+    # disposable, exact export of the revision used below.
+    cp -a "$WDECK_M1_CHECKOUT/." "$tmp/old/"
+else
+    git archive 84d3412 | tar xf - -C "$tmp/old"
+fi
+# Exclude arbitrary local build caches. A current dev checkout may be uncommitted.
+cp -a Cargo.lock Cargo.toml .cargo rust-toolchain.toml apps crates platform tests tools "$tmp/new/"
+for side in old new; do
+    src="$tmp/$side"
+    mkdir -m 700 "$src/bin" "$src/fixture" "$src/fixture/src"
+    # Both trees use the same package names. The second build must not reuse
+    # the first tree's outputs just because its source has older timestamps.
+    find "$src"/{apps,crates} -type f \( -name '*.rs' -o -name '*.slint' \) -exec touch {} +
+    (cd "$src"; cargo build --workspace --locked)
+    for program in session home shell switcher files import workflow-metadata metadata-worker rar-worker game-host performance-recover; do
+        cp "$CARGO_TARGET_DIR/debug/wdeck-$program" "$src/bin/"
+    done
+    cp tests/fixtures/seed-import.rs "$src/fixture/src/main.rs"
+    if [[ $side == old ]]; then
+        sed -E -i 's/\|_, *_, *_\|/|_, _|/g' "$src/fixture/src/main.rs"
+    fi
+    sqlite=$(awk -F '"' '/^rusqlite = / {print $2}' "$src/Cargo.toml")
+    cat > "$src/fixture/Cargo.toml" <<EOF
+[package]
+name="seed-$side"
+edition="2021"
+version="0.1.0"
+[workspace]
+[dependencies]
+anyhow="1"
+rusqlite={version="$sqlite",features=["bundled"]}
+wdeck-workflow={path="../crates/workflow"}
+wdeck-protocol={path="../crates/protocol"}
+EOF
+    cargo build --offline --manifest-path "$src/fixture/Cargo.toml"
+    cp "$CARGO_TARGET_DIR/debug/seed-$side" "$src/bin/seed"
+done
+unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS XAUTHORITY
+export WD_ISOLATED=1 XDG_RUNTIME_DIR="$tmp/runtime" TMPDIR="$tmp" SLINT_BACKEND=winit-femtovg
+ns=(unshare --net)
+if ! "${ns[@]}" true 2>/dev/null; then
+    ns=(unshare --user --map-root-user --net)
+fi
+"${ns[@]}" dbus-run-session -- xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp +extension GLX +extension RANDR' \
+    python3 -Bu tools/session-reliability.py "$tmp/old/bin" "$tmp/new/bin" "$out" "$@"

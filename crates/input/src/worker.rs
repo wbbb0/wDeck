@@ -9,6 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(all(test, target_os = "linux"))]
+mod x11_tests;
+
 pub struct InputWorker {
     pub commands: Sender<InputCommand>,
     pub events: Receiver<InputEvent>,

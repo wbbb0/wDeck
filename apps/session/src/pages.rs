@@ -2,7 +2,9 @@
 //! capability scoped to its UI, route, owner and the module's own revision.
 mod game;
 mod system;
+mod updates;
 use super::*;
+use wdeck_device::{AudioStatus, PairingScope};
 use wdeck_layouts::LayoutEffect;
 
 const BOTTOM_PRESETS: &[u32] = &[0, 30, 60, 120];
@@ -56,62 +58,213 @@ pub(super) enum View {
     Device(String),
     Storage,
     Hidden,
+    Legacy,
     Power,
     Confirm(String),
     Game(String),
     Details(String),
+    Repair(uuid::Uuid),
     Remove(String),
+    SteamInstall(String),
     Saves(String),
     Layout(Option<String>),
     Import(String),
     Shelf(u8),
     Notice(String),
+    Activity(String),
+    Runtime(Box<updates::Review>),
+    Runtimes(usize),
+    Diagnostics,
 }
 #[derive(Clone)]
 struct Permit {
     view: View,
     wire: Page,
     original: u64,
+    scope: Option<audio::Scope>,
+    audio: AudioStatus,
+    volume_revisions: HashMap<&'static str, VecDeque<u64>>,
+    edit_revisions: HashMap<String, VecDeque<u64>>,
 }
 impl Permit {
-    /// Only the current value of this absolute slider may change without
-    /// invalidating a second input already in transit from the same surface.
-    fn same_quick_controls(&self, next: &Page) -> bool {
-        if self.view != View::Shelf(0) || self.original != next.revision {
+    /// Keep the selected controls authorized during changes to their values only.
+    fn same_adjustments(
+        &self,
+        next: &Page,
+        scope: &Option<audio::Scope>,
+        audio: &AudioStatus,
+    ) -> bool {
+        let quick = self.view == View::Shelf(0);
+        if !(quick || self.view == View::Device("audio".into()))
+            || self.original != next.revision
+            || &self.scope != scope
+            || !same_audio_targets(&self.audio, audio)
+        {
             return false;
         }
         let mut old = self.wire.clone();
         old.revision = self.original;
-        let Some((a, b)) = old
-            .fields
-            .iter_mut()
-            .zip(&next.fields)
-            .find(|(f, _)| f.key == "brightness")
-        else {
-            return false;
-        };
-        let (Control::Range { value: current, .. }, Control::Range { value, .. }) =
-            (&mut a.control, &b.control)
-        else {
-            return false;
-        };
-        *current = *value;
+        for (a, b) in old.fields.iter_mut().zip(&next.fields) {
+            if (quick && matches!(a.key.as_str(), "brightness" | "volume"))
+                || (!quick && volume_direction(&a.key).is_some())
+            {
+                if let (Control::Range { value: current, .. }, Control::Range { value, .. }) =
+                    (&mut a.control, &b.control)
+                {
+                    *current = *value;
+                }
+            }
+        }
         old == *next
     }
+
+    // A progress event can be in flight when the user presses Confirm.
+    // Retain only recent text capabilities with unchanged original values.
+    fn retained_edits(&self, next: &Page) -> HashMap<String, VecDeque<u64>> {
+        next.fields
+            .iter()
+            .filter(|field| {
+                field.keep_edit
+                    && matches!(field.control, Control::Text { secret: false, .. })
+                    && self.wire.preserves_edit(next, &field.key)
+            })
+            .map(|field| {
+                let mut issued = self
+                    .edit_revisions
+                    .get(&field.key)
+                    .cloned()
+                    .unwrap_or_default();
+                issued.push_front(self.wire.revision);
+                issued.truncate(8);
+                (field.key.clone(), issued)
+            })
+            .collect()
+    }
+    fn retained_volume_revisions(
+        &self,
+        next: &Page,
+        scope: &audio::Scope,
+        audio: &AudioStatus,
+    ) -> HashMap<&'static str, VecDeque<u64>> {
+        if self.scope.as_ref() != Some(scope)
+            || self.wire.id != next.id
+            || self.wire.style != next.style
+        {
+            return HashMap::new();
+        }
+        let controls: &[(&str, bool)] = match &self.view {
+            View::Shelf(0) => &[("volume", false)],
+            View::Device(section) if section == "audio" => &[
+                ("device.audio.output.volume", false),
+                ("device.audio.input.volume", true),
+            ],
+            _ => &[],
+        };
+        controls
+            .iter()
+            .filter_map(|&(key, input)| {
+                let target = audio.reading(input).map(|v| &v.target)?;
+                if self.audio.reading(input).map(|v| &v.target) != Some(target) {
+                    return None;
+                }
+                let old = volume_contract(&self.wire, key)?;
+                if volume_contract(next, key).as_ref() != Some(&old) {
+                    return None;
+                }
+                let mut revisions = self.volume_revisions.get(key).cloned().unwrap_or_default();
+                if revisions.back() != Some(&self.wire.revision) {
+                    if revisions.len() == 8 {
+                        revisions.pop_front();
+                    }
+                    revisions.push_back(self.wire.revision);
+                }
+                Some((key, revisions))
+            })
+            .collect()
+    }
 }
+
+fn volume_contract(page: &Page, key: &str) -> Option<Field> {
+    range_contract(page.field(key)?)
+}
+
+fn range_contract(field: &Field) -> Option<Field> {
+    if field.disabled {
+        return None;
+    }
+    let mut field = field.clone();
+    let Control::Range { value, .. } = &mut field.control else {
+        return None;
+    };
+    *value = 0;
+    field.control_generation = 0;
+    Some(field)
+}
+
+fn same_audio_targets(a: &AudioStatus, b: &AudioStatus) -> bool {
+    [false, true]
+        .into_iter()
+        .all(|input| a.reading(input).map(|v| &v.target) == b.reading(input).map(|v| &v.target))
+}
+
+fn volume_direction(key: &str) -> Option<bool> {
+    match key {
+        "device.audio.output.volume" => Some(false),
+        "device.audio.input.volume" => Some(true),
+        _ => None,
+    }
+}
+
+fn device_waiting(page: Page, action: PendingAction) -> Page {
+    let mut pending = page.clone().waiting(action.label());
+    if action == PendingAction::MuteAudio {
+        for (next, previous) in pending.fields.iter_mut().zip(page.fields) {
+            if volume_direction(&next.key).is_some() {
+                *next = previous;
+            }
+        }
+    }
+    pending
+}
+
 #[derive(Default)]
 pub(super) struct Pages {
     stacks: HashMap<Role, Vec<View>>,
     permits: HashMap<Role, Permit>,
     serial: u64,
     device: HashMap<Role, u64>,
+    scopes: HashMap<Role, DeviceViewScope>,
+    audio: HashMap<Role, AudioStatus>,
+    busy: HashMap<Role, (PendingAction, Page)>,
+    pairing: HashMap<Role, PairingView>,
     reread_display: HashSet<Role>,
     layout: Option<Role>,
     pub(super) shelf: u8,
     pub(super) detail: Option<String>,
     pub(super) root_picker: bool,
-    pub(super) changed_launch: HashSet<String>,
 }
+
+#[derive(Default)]
+struct DeviceViewScope(audio::Scope);
+
+impl Drop for DeviceViewScope {
+    fn drop(&mut self) {
+        self.0.revoke();
+    }
+}
+
+struct PairingView {
+    ticket: u64,
+    scope: PairingScope,
+    update: Option<Page>,
+}
+
+impl Drop for PairingView {
+    fn drop(&mut self) {
+        self.scope.revoke();
+    }
+}
+
 impl Pages {
     pub(super) fn view(&self, r: Role) -> Option<View> {
         self.stacks.get(&r)?.last().cloned()
@@ -120,46 +273,131 @@ impl Pages {
         self.serial += 1;
         self.serial
     }
+    pub(super) fn scope(&self, role: Role) -> Option<&audio::Scope> {
+        self.scopes.get(&role).map(|scope| &scope.0)
+    }
+
+    fn retire_device(&mut self, role: Role) {
+        self.scopes.remove(&role);
+        self.pairing.remove(&role);
+        self.device.remove(&role);
+        self.audio.remove(&role);
+        self.busy.remove(&role);
+        self.reread_display.remove(&role);
+    }
+
     fn grant(&mut self, r: Role, view: View, mut p: Page) -> Page {
+        self.range_generations(r, &view, &mut p);
         let original = p.revision;
-        p.revision = if r == Role::Shell && view == View::Shelf(0) {
-            self.permits
-                .get(&r)
-                .filter(|old| old.same_quick_controls(&p))
-                .map(|old| old.wire.revision)
-                .unwrap_or_else(|| self.next())
-        } else {
-            self.next()
-        };
+        let scope = self.scope(r).cloned();
+        let audio = self.audio.get(&r).cloned().unwrap_or_default();
+        let edit_revisions = self
+            .permits
+            .get(&r)
+            .filter(|old| r == Role::Import && old.view == view)
+            .map(|old| old.retained_edits(&p))
+            .unwrap_or_default();
+        let volume_revisions = self
+            .permits
+            .get(&r)
+            .filter(|old| old.view == view)
+            .zip(scope.as_ref())
+            .map(|(old, scope)| old.retained_volume_revisions(&p, scope, &audio))
+            .unwrap_or_default();
+        p.revision = self
+            .permits
+            .get(&r)
+            .filter(|old| old.view == view && old.same_adjustments(&p, &scope, &audio))
+            .map(|old| old.wire.revision)
+            .unwrap_or_else(|| self.next());
         self.permits.insert(
             r,
             Permit {
                 view,
                 original,
                 wire: p.clone(),
+                scope,
+                audio,
+                volume_revisions,
+                edit_revisions,
             },
         );
         p
     }
+    fn range_generations(&self, role: Role, view: &View, page: &mut Page) {
+        let prior = self.permits.get(&role).filter(|p| {
+            &p.view == view
+                && p.scope.as_ref() == self.scope(role)
+                && p.wire.id == page.id
+                && p.wire.style == page.style
+        });
+        for field in &mut page.fields {
+            field.live_range = !field.disabled
+                && matches!(field.control, Control::Range { .. })
+                && match view {
+                    View::Shelf(0) => matches!(field.key.as_str(), "brightness" | "volume"),
+                    View::Device(section) if section == "audio" => {
+                        volume_direction(&field.key).is_some()
+                    }
+                    _ => false,
+                };
+            let Some(contract) = range_contract(field) else {
+                field.control_generation = 0;
+                continue;
+            };
+            let retained = prior.and_then(|p| {
+                let input = (matches!(view, View::Shelf(0)) && field.key == "volume")
+                    .then_some(false)
+                    .or_else(|| volume_direction(&field.key));
+                if let Some(input) = input {
+                    let before = p.audio.reading(input).map(|v| &v.target)?;
+                    let current = self.audio.get(&role)?.reading(input).map(|v| &v.target)?;
+                    if before != current {
+                        return None;
+                    }
+                } else if p.original != page.revision {
+                    return None;
+                }
+                let previous = p.wire.field(&field.key)?;
+                (range_contract(previous).as_ref() == Some(&contract))
+                    .then_some(previous.control_generation)
+            });
+            field.control_generation = retained.unwrap_or(self.serial.saturating_add(1));
+        }
+    }
+
+    fn preserves_volume_while_busy(&self, role: Role) -> bool {
+        self.busy
+            .get(&role)
+            .is_some_and(|(action, _)| *action == PendingAction::MuteAudio)
+    }
+
+    fn volume_action(&self, role: Role, key: &str) -> Option<bool> {
+        if self.device.contains_key(&role) && !self.preserves_volume_while_busy(role) {
+            return None;
+        }
+        volume_direction(key)
+    }
     fn authorize(&self, r: Role, revision: u64, key: &str, value: &str) -> Option<(View, u64)> {
         let p = self.permits.get(&r)?;
-        if !p.wire.accepts(revision, key, value) || self.view(r).as_ref() != Some(&p.view) {
+        if p.scope.as_ref().is_some_and(|scope| !scope.live())
+            || self.view(r).as_ref() != Some(&p.view)
+        {
+            return None;
+        }
+        let issued = p.wire.revision == revision
+            || p.edit_revisions
+                .get(key)
+                .is_some_and(|old| old.contains(&revision))
+            || p.volume_revisions
+                .get(key)
+                .is_some_and(|revisions| revisions.contains(&revision));
+        if !issued || !p.wire.accepts(p.wire.revision, key, value) {
             return None;
         }
         Some((p.view.clone(), p.original))
     }
 }
-fn wireless_progress(key: &str) -> Option<&'static str> {
-    Some(match key {
-        "device.wifi.scan" => "正在扫描网络…",
-        k if k.starts_with("device.bt.scan.") => "正在搜索蓝牙设备…",
-        "device.wifi.connect" | "device.wifi.password" | "device.bt.connect" => "正在连接…",
-        k if k.starts_with("device.wifi.saved.") => "正在连接…",
-        "device.confirm.apply" => "正在应用…",
-        _ => return None,
-    })
-}
-
 impl Core {
     pub(super) fn present(&mut self, r: Role, view: View, mut page: Page) {
         if r == Role::Import {
@@ -171,10 +409,22 @@ impl Core {
         if r == Role::Shell && matches!(view, View::Shelf(_)) {
             page.id = format!("rail.{}", page.id);
         }
+        if view == View::Shelf(0) {
+            self.pages.audio.insert(r, self.audio_snapshot());
+        }
+        self.pages.range_generations(r, &view, &mut page);
         if let Some(old) = self.pages.permits.get(&r) {
             let original = page.revision;
             page.revision = old.wire.revision;
-            let same = old.view == view && old.original == original && old.wire == page;
+            let same = old.view == view
+                && old.original == original
+                && old.wire == page
+                && old.scope.as_ref() == self.pages.scope(r)
+                && self
+                    .pages
+                    .audio
+                    .get(&r)
+                    .is_none_or(|audio| same_audio_targets(&old.audio, audio));
             page.revision = original;
             if same {
                 return;
@@ -188,8 +438,7 @@ impl Core {
         self.ui.emit(r, Event::Page(p.map(Box::new)));
     }
     fn clear(&mut self, r: Role) {
-        self.pages.device.remove(&r);
-        self.pages.reread_display.remove(&r);
+        self.pages.retire_device(r);
         self.pages.permits.remove(&r);
         self.pages.stacks.remove(&r);
         self.ui.emit(r, Event::Page(None));
@@ -200,6 +449,7 @@ impl Core {
         if added {
             ensure!(stack.len() < 12, "too many views");
             stack.push(view);
+            self.pages.retire_device(role);
         }
         let prior = self.pages.layout;
         if let Err(error) = self.render_page(role) {
@@ -209,11 +459,20 @@ impl Core {
             }
             return Err(error);
         }
+        if added {
+            let stack = self.pages.stacks.get_mut(&role).expect("pushed view");
+            if let Some((_, covered)) = stack.split_last_mut() {
+                match covered.last_mut() {
+                    Some(View::Runtime(review)) => review.covered(),
+                    Some(View::Repair(id)) => self.repair.covered(*id),
+                    _ => {}
+                }
+            }
+        }
         Ok(())
     }
     pub(super) fn pop(&mut self, role: Role) -> Result<()> {
-        self.pages.device.remove(&role);
-        self.pages.reread_display.remove(&role);
+        self.pages.retire_device(role);
         let stack = self.pages.stacks.entry(role).or_default();
         stack.pop();
         if stack.is_empty() {
@@ -236,6 +495,7 @@ impl Core {
                 let out = self.archives.back();
                 self.save_result(out)
             }
+            Some(View::Repair(id)) => self.repair_back(id),
             Some(View::Import(ref id)) => {
                 let out = self.workflow.back(&self.db, id)?;
                 self.import_result(out, true)
@@ -285,6 +545,8 @@ impl Core {
         let tab = self.pages.shelf.min(3);
         if tab == 0 {
             self.workers.queue(Work::ReadMain);
+            self.workers
+                .queue(Work::Refresh(workers::DeviceLane::Audio));
         }
         self.push(role, View::Shelf(tab))?;
         if let Some(id) = self.pages.detail.clone() {
@@ -293,28 +555,51 @@ impl Core {
         }
         Ok(())
     }
-    fn render_page(&mut self, r: Role) -> Result<()> {
+    pub(super) fn render_page(&mut self, r: Role) -> Result<()> {
         let Some(view) = self.pages.view(r) else {
             self.clear(r);
             return Ok(());
         };
         let p = match &view {
             View::System => self.system_page()?,
+            View::Runtime(review) => self.review_page(review),
+            View::Runtimes(n) => self.runtime_list(*n),
+            View::Diagnostics => self.diagnostics(),
+            View::Activity(id) => self.activity_page(id),
             View::Theme => self.theme_page(),
             View::Storage => self.storage_page()?,
             View::Hidden => self.hidden_page(),
+            View::Legacy => self.legacy_page(),
             View::Power => self.power_page(),
             View::Confirm(key) => self.confirm_page(key),
             View::Game(id) => self.game_page(&self.game(id)?)?,
             View::Details(id) => self.details(&self.game(id)?),
+            View::Repair(id) => self.repair_page(*id),
             View::Remove(id) => self.remove_page(&self.game(id)?),
+            View::SteamInstall(id) => self.steam_install_page(&self.game(id)?),
             View::Device(section) => {
                 let ticket = self.pages.next();
+                self.pages.retire_device(r);
+                let view_scope = DeviceViewScope::default();
+                let pairing = (section == "bluetooth").then(PairingScope::default);
                 if self.workers.queue(Work::Devices {
                     role: r,
                     ticket,
                     section: section.clone(),
+                    pairing: pairing.clone(),
+                    scope: view_scope.0.clone(),
                 }) {
+                    self.pages.scopes.insert(r, view_scope);
+                    if let Some(scope) = pairing {
+                        self.pages.pairing.insert(
+                            r,
+                            PairingView {
+                                ticket,
+                                scope,
+                                update: None,
+                            },
+                        );
+                    }
                     if section == "display" {
                         self.control.brightness.seal();
                     }
@@ -344,7 +629,10 @@ impl Core {
             }
             View::Import(id) => self.workflow.page(id).context("missing import")?,
             View::Shelf(tab) => match tab {
-                0 => self.quick_page(),
+                0 => {
+                    self.pages.scopes.entry(r).or_default();
+                    self.quick_page()
+                }
                 1 => self.playing_page(),
                 2 => self.notices.page(None, false),
                 _ => Page::new("power", "电源")
@@ -354,7 +642,7 @@ impl Core {
                 let live = self
                     .notices
                     .task(id)
-                    .is_some_and(|task| self.known_task(&task));
+                    .is_some_and(|task| self.openable_task(&task));
                 self.notices.page(Some(id), live)
             }
         };
@@ -411,26 +699,42 @@ impl Core {
             self.pages.reread_display.insert(role);
             return;
         }
+        let Some(scope) = self.pages.scope(role).cloned() else {
+            return;
+        };
         let ticket = self.pages.next();
         if self.workers.queue(Work::Devices {
             role,
             ticket,
             section: "display".into(),
+            pairing: None,
+            scope,
         }) {
             self.control.brightness.seal();
             self.pages.device.insert(role, ticket);
         }
     }
-    pub(super) fn device_page(&mut self, r: Role, ticket: u64, result: Result<Page, String>) {
+    pub(super) fn device_page(
+        &mut self,
+        r: Role,
+        ticket: u64,
+        result: Result<Page, String>,
+        audio: Option<AudioStatus>,
+    ) {
         if self.pages.device.get(&r) != Some(&ticket) {
             return;
         }
         self.pages.device.remove(&r);
+        let previous = self.pages.busy.remove(&r);
         let again = self.pages.reread_display.remove(&r);
         if let Some(view @ View::Device(_)) = self.pages.view(r) {
             let display = matches!(&view, View::Device(section) if section == "display");
             match result {
                 Ok(mut page) => {
+                    if let Some(audio) = audio {
+                        self.pages.audio.insert(r, audio);
+                        self.apply_audio_values(r, &mut page);
+                    }
                     if page.id == "device.display"
                         && self.ui.alive(Role::Bottom)
                         && page
@@ -441,25 +745,13 @@ impl Core {
                         bottom_time_fields(&mut page, self.control.bottom_timeout);
                     }
                     if page.id == "device.update" {
-                        let version = self
-                            .paths
-                            .bin
-                            .parent()
-                            .filter(|p| p.parent().is_some_and(|d| d.ends_with("releases")))
-                            .and_then(|p| p.file_name())
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(env!("CARGO_PKG_VERSION"));
-                        page.fields.insert(
-                            0,
-                            Field::new("version.wdeck", "wDeck")
-                                .value(version)
-                                .readonly(),
-                        );
+                        self.updates_fields(&mut page);
                     }
                     self.present(r, view, page);
                 }
                 Err(message) => {
                     if let Some(mut prior) = self.pages.permits.get(&r).cloned() {
+                        prior.wire = previous.map_or(prior.wire, |(_, page)| page);
                         prior.wire.revision = prior.original;
                         prior.wire.error = message;
                         self.present(r, view, prior.wire);
@@ -468,23 +760,116 @@ impl Core {
             }
             if again && display {
                 self.refresh_display(r);
-            } else if !display && !self.pages.permits.get(&r).is_some_and(|p| p.wire.dialog()) {
-                self.workers.queue(Work::Status);
+            } else if matches!(&self.pages.view(r), Some(View::Device(section))
+                if workers::DeviceLane::for_section(section) == workers::DeviceLane::Wireless)
+                && !self.pages.permits.get(&r).is_some_and(|p| p.wire.dialog())
+            {
+                self.workers
+                    .queue(Work::Refresh(workers::DeviceLane::RadioStatus));
+            }
+            if let Some(view) = self.pages.pairing.get_mut(&r) {
+                if let Some(page) = view.update.take() {
+                    let ticket = view.ticket;
+                    self.pairing_page(r, ticket, page);
+                }
             }
         }
     }
+
+    pub(super) fn pairing_page(&mut self, role: Role, ticket: u64, page: Page) {
+        let Some(view) = self
+            .pages
+            .pairing
+            .get_mut(&role)
+            .filter(|view| view.ticket == ticket)
+        else {
+            return;
+        };
+        if self.pages.device.contains_key(&role) {
+            view.update = Some(page);
+            return;
+        }
+        if self
+            .pages
+            .permits
+            .get(&role)
+            .is_some_and(|permit| permit.original >= page.revision)
+        {
+            return;
+        }
+        if page.id != "device.bt.pairing" {
+            self.workers
+                .queue(Work::Refresh(workers::DeviceLane::RadioStatus));
+        }
+        self.present(role, View::Device("bluetooth".into()), page);
+    }
+
+    pub(super) fn revoke_device_view(&mut self, role: Role) {
+        if self.pages.scope(role).is_some() {
+            self.pages.retire_device(role);
+            self.pages.permits.remove(&role);
+            self.ui.emit(role, Event::Page(None));
+        }
+    }
+
+    pub(super) fn device_surface(&mut self, visible: Option<Role>) -> Result<()> {
+        for role in [Role::Home, Role::Shell] {
+            if Some(role) != visible {
+                self.revoke_device_view(role);
+            } else if matches!(
+                self.pages.view(role),
+                Some(View::Device(_) | View::Shelf(0))
+            ) && !self.pages.permits.contains_key(&role)
+            {
+                self.render_page(role)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn field(&mut self, r: Role, revision: u64, key: &str, value: String) -> Result<()> {
         let Some((view, inner)) = self.pages.authorize(r, revision, key, &value) else {
             return Ok(());
         };
         match &view {
+            View::Runtime(review) => self.review_action(r, review, key),
+            View::Runtimes(n) => self.runtime_list_action(r, *n, key),
+            View::Device(section) if section == "updates" => self.update_action(r, key),
+            View::Activity(id) => self.activity_action(id, key),
             View::Import(id) => {
                 if self.owner_task().as_ref() != Some(id) {
                     return Ok(());
                 }
-                let out = self
-                    .workflow
-                    .field(&self.db, id, inner, key, value, db::register)?;
+                if let Some(publication) = self.workflow.cleanup_target(id, key)? {
+                    let row = self
+                        .games
+                        .iter()
+                        .find(|r| r.install.id == publication.job_id);
+                    // A recovery may have lost both its job and registration.
+                    // Restoring only the original files is still safe when the
+                    // complete path reservation and protection pass succeeds.
+                    let blocked = match row {
+                        Some(game) => {
+                            let game_id = game.id();
+                            !super::library::same_published_root(game, publication)
+                                || self.tasks.present(&game_id)
+                                || self.pending_launch.contains_key(&game_id)
+                                || self.pending_backups.contains(&game_id)
+                                || self.archives.busy_for_repair(game.install.id)
+                                || matches!(self.pages.view(Role::Home), Some(View::Saves(ref id)) if id==&game_id)
+                                || self.workflow.editing(&game.install.id)
+                                || self.repairing(game.install.id)
+                        }
+                        None => key != "operation-restore",
+                    };
+                    if blocked {
+                        self.inform("游戏目录已变化或正在使用，请先完成游戏、存档和编辑操作");
+                        return Ok(());
+                    }
+                }
+                let out =
+                    self.workflow
+                        .field(&self.db, id, inner, key, value, db::register_workflow)?;
                 self.import_result(out, true)
             }
             View::Layout(_) => {
@@ -492,20 +877,38 @@ impl Core {
                 self.layout_result(effect)
             }
             View::Saves(id) => {
-                if self.workflow.relocating(&self.game(id)?.install.id) {
-                    self.inform("请先完成或取消移动");
+                let game = self.game(id)?;
+                if self.workflow.reserves_install(&game.install) || self.repairing(game.install.id)
+                {
+                    self.inform("请先完成此游戏的文件操作");
                     return Ok(());
                 }
                 let outcome = self.archives.edit(&self.db, inner, key, value)?;
                 self.save_result(outcome)
             }
             View::Device(section) => {
+                let Some(action) = self.pages.permits.get(&r).and_then(|p| p.wire.field(key))
+                else {
+                    return Ok(());
+                };
+                let progress = action.pending;
+                if let Some(input) = self.pages.volume_action(r, key) {
+                    return self.set_volume(r, input, value.parse()?);
+                }
                 if self.pages.device.contains_key(&r) {
+                    if self.pages.busy.contains_key(&r)
+                        && action.footer.is_some_and(|f| f.nav == Nav::B)
+                    {
+                        return self.pop(r);
+                    }
                     if section == "display" && key == "device.display.main" {
                         self.inform("正在同步亮度，请稍后重试");
                     }
                     return Ok(());
                 }
+                let Some(scope) = self.pages.scope(r).cloned() else {
+                    return Ok(());
+                };
                 if matches!(key, "bottom.timeout" | "bottom.seconds") {
                     let Some(timeout) = bottom_seconds(key, &value, self.control.bottom_timeout)
                     else {
@@ -538,23 +941,30 @@ impl Core {
                     return Ok(());
                 }
                 let ticket = self.pages.next();
-                ensure!(
-                    self.workers.queue(Work::Apply {
-                        role: r,
-                        ticket,
-                        revision: inner,
-                        key: key.into(),
-                        value
-                    }),
-                    "device queue full"
-                );
+                let lane = workers::DeviceLane::for_section(section);
+                if !self.workers.queue(Work::Apply {
+                    role: r,
+                    ticket,
+                    revision: inner,
+                    key: key.into(),
+                    value,
+                    lane,
+                    scope,
+                }) {
+                    self.inform("设备正忙，请稍后重试");
+                    return Ok(());
+                }
                 self.pages.device.insert(r, ticket);
+                if lane == workers::DeviceLane::Audio {
+                    self.control.audio.seal();
+                }
                 if key == "device.display.main" {
                     self.control.brightness.seal();
-                } else if let Some(message) = wireless_progress(key) {
+                } else if let Some(operation) = progress {
                     let mut pending = self.pages.permits[&r].wire.clone();
+                    self.pages.busy.insert(r, (operation, pending.clone()));
                     pending.revision = inner;
-                    pending.error = message.into();
+                    pending = device_waiting(pending, operation);
                     self.present(r, view, pending);
                 }
                 Ok(())
@@ -578,22 +988,132 @@ impl Core {
                         self.pages.detail = Some(id.clone());
                         self.push(r, View::Notice(id))?;
                     }
-                    notices::Effect::Task(id) => {
-                        if self.known_task(&id) {
-                            self.go(&id)?;
-                        } else {
-                            self.update_notices()?;
-                            self.inform("该任务已经结束");
-                        }
-                    }
+                    notices::Effect::Task(id) => self.visit_task(&id)?,
                 }
                 Ok(())
             }
-            View::Game(id) | View::Details(id) | View::Remove(id) => {
+            View::Game(id) | View::Details(id) | View::Remove(id) | View::SteamInstall(id) => {
                 self.game_field(r, id, key, value)
             }
+            View::Repair(id) => self.repair_field(*id, key),
             _ => self.system_field(r, view, key, value),
         }
+    }
+    pub(super) fn adjust_range(
+        &mut self,
+        role: Role,
+        revision: u64,
+        generation: u64,
+        key: &str,
+        value: String,
+    ) -> Result<()> {
+        let valid = self
+            .pages
+            .permits
+            .get(&role)
+            .and_then(|permit| permit.wire.field(key))
+            .is_some_and(|field| {
+                generation != 0
+                    && field.control_generation == generation
+                    && matches!(field.control, Control::Range { .. })
+            });
+        if valid {
+            self.field(role, revision, key, value)?;
+        }
+        Ok(())
+    }
+    pub(super) fn audio_snapshot(&self) -> AudioStatus {
+        AudioStatus {
+            output: self.control.snapshot.output_volume.clone(),
+            input: self.control.snapshot.input_volume.clone(),
+        }
+    }
+
+    pub(super) fn set_volume(&mut self, role: Role, input: bool, level: u8) -> Result<()> {
+        let Some(permit) = self.pages.permits.get(&role) else {
+            return Ok(());
+        };
+        let (Some(scope), Some(reading)) = (&permit.scope, permit.audio.reading(input)) else {
+            return Ok(());
+        };
+        let target = audio::Target {
+            device: reading.target.clone(),
+            scope: scope.clone(),
+        };
+        let ticket = self.pages.next();
+        if self.control.audio.request(ticket, target, level, |write| {
+            self.workers.queue(Work::Volume(write))
+        }) {
+            self.update_audio_views()
+        } else {
+            self.inform("音量调节暂不可用");
+            Ok(())
+        }
+    }
+
+    fn apply_audio_values(&self, r: Role, page: &mut Page) {
+        let Some(scope) = self.pages.scope(r) else {
+            return;
+        };
+        for field in &mut page.fields {
+            let reading = match field.key.as_str() {
+                "device.audio.output.volume" | "device.audio.output.mute" => {
+                    self.control.snapshot.output_volume.as_ref()
+                }
+                "device.audio.input.volume" | "device.audio.input.mute" => {
+                    self.control.snapshot.input_volume.as_ref()
+                }
+                _ => continue,
+            };
+            if let Some(reading) = reading {
+                match &mut field.control {
+                    Control::Range { value, .. } => {
+                        *value = i32::from(self.control.audio.displayed(reading, scope))
+                    }
+                    Control::Toggle(muted) => *muted = reading.level.muted,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub(super) fn update_audio_views(&mut self) -> Result<()> {
+        let current = self.audio_snapshot();
+        for role in [Role::Home, Role::Shell] {
+            let Some(view) = self.pages.view(role) else {
+                continue;
+            };
+            if view == View::Shelf(0)
+                && self.pages.permits.get(&role).is_some_and(|p| {
+                    p.audio.output.as_ref().map(|v| &v.target)
+                        != current.output.as_ref().map(|v| &v.target)
+                })
+            {
+                self.pages.retire_device(role);
+            }
+            if !matches!(&view, View::Device(section) if section == "audio")
+                || self.pages.device.contains_key(&role)
+                    && !self.pages.preserves_volume_while_busy(role)
+                || self.pages.scope(role).is_none()
+            {
+                continue;
+            }
+            let Some(permit) = self.pages.permits.get(&role) else {
+                continue;
+            };
+            if !same_audio_targets(&permit.audio, &current) {
+                if self.pages.device.contains_key(&role) {
+                    continue;
+                }
+                self.render_page(role)?;
+                continue;
+            }
+            let mut page = permit.wire.clone();
+            page.revision = permit.original;
+            self.apply_audio_values(role, &mut page);
+            self.present(role, view, page);
+        }
+        self.update_quick()
     }
     pub(super) fn layout_result(&mut self, effect: LayoutEffect) -> Result<()> {
         for cmd in effect.commands {
@@ -642,8 +1162,11 @@ impl Core {
             )),
             "nonlocal root"
         );
-        self.workflow.set_root(path.clone())?;
-        db::set(&self.db, "games", &path)?;
+        self.workflow
+            .save_root(path, |root| db::set(&self.db, "games", &root))?;
+        for role in [Role::Import, Role::Files] {
+            self.ui.emit(role, Event::LocationsChanged);
+        }
         self.library();
         self.pages.root_picker = false;
         self.render_page(Role::Home)?;
@@ -653,6 +1176,54 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn import_text_can_cross_a_progress_event_but_never_an_edit_or_a_new_draft() {
+        let mut pages = Pages::default();
+        let role = Role::Import;
+        let view = View::Import("import:draft".into());
+        pages.stacks.insert(role, vec![view.clone()]);
+        let screen = |id: &str, rev: u64, original: &str| {
+            let mut p = Page::new(id, "任务").fields([
+                Field::new("name", "游戏名")
+                    .keep_edit()
+                    .edit(64)
+                    .value(original),
+                Field::new("secret", "密码").keep_edit().password(),
+                Field::new("submit", "入库").action(),
+            ]);
+            p.revision = rev;
+            p.progress = format!("{rev} %");
+            p
+        };
+        let before = pages.grant(role, view.clone(), screen("a", 1, ""));
+        let next = pages.grant(role, view.clone(), screen("a", 2, ""));
+        assert_eq!(
+            pages.authorize(role, before.revision, "name", "新名字"),
+            Some((view.clone(), 2))
+        );
+        assert!(pages
+            .authorize(role, before.revision, "submit", "")
+            .is_none());
+        assert!(pages
+            .authorize(role, before.revision, "secret", "口令")
+            .is_none());
+        let changed = pages.grant(role, view.clone(), screen("a", 3, "new"));
+        assert!(pages
+            .authorize(role, next.revision, "name", "过时")
+            .is_none());
+        pages.grant(role, view.clone(), screen("b", 4, "new"));
+        assert!(pages
+            .authorize(role, changed.revision, "name", "其他草稿")
+            .is_none());
+        let oldest = pages.grant(role, view.clone(), screen("b", 5, "new"));
+        for i in 6..=14 {
+            pages.grant(role, view.clone(), screen("b", i, "new"));
+        }
+        assert!(pages
+            .authorize(role, oldest.revision, "name", "超时")
+            .is_none());
+    }
+
     #[test]
     fn display_timeout_accepts_only_the_shown_values() {
         let mut page = Page::new("device.display", "显示");
@@ -711,6 +1282,171 @@ mod tests {
             pages.grant(Role::Shell, view, changed).revision
         );
     }
+
+    #[test]
+    fn older_volume_input_requires_its_own_unchanged_control_and_device_scope() {
+        use wdeck_device::{AudioLevel, AudioReading};
+        let role = Role::Shell;
+        let view = View::Device("audio".into());
+        let mut pages = Pages::default();
+        pages.stacks.insert(role, vec![view.clone()]);
+        pages.scopes.entry(role).or_default();
+        let reading = |index| AudioReading {
+            target: audio::tests::target(index),
+            level: AudioLevel {
+                percent: 40,
+                muted: false,
+            },
+        };
+        let audio = AudioStatus {
+            output: Some(reading(47)),
+            input: Some(reading(48)),
+        };
+        pages.audio.insert(role, audio.clone());
+        let page = |min, muted| {
+            Page::new("device.audio", "音频").fields([
+                Field::new("device.audio.output.volume", "输出").range(0, 100, 1, 40),
+                Field::new("device.audio.input.volume", "输入").range(min, 100, 1, 40),
+                Field::new("device.audio.output.mute", "静音").toggle(muted),
+            ])
+        };
+        let output = "device.audio.output.volume";
+        let input = "device.audio.input.volume";
+        let mute = "device.audio.output.mute";
+        let first = pages.grant(role, view.clone(), page(0, false));
+        let second = pages.grant(role, view.clone(), page(0, true));
+        assert_ne!(first.revision, second.revision);
+        assert!(pages
+            .authorize(role, first.revision, output, "93")
+            .is_some());
+        assert!(pages.authorize(role, first.revision, input, "16").is_some());
+        assert!(pages
+            .authorize(role, first.revision, mute, "false")
+            .is_none());
+        let third = pages.grant(role, view.clone(), page(10, true));
+        assert!(pages
+            .authorize(role, second.revision, input, "16")
+            .is_none());
+        assert!(pages
+            .authorize(role, second.revision, output, "16")
+            .is_some());
+        pages.audio.insert(
+            role,
+            AudioStatus {
+                output: Some(reading(49)),
+                ..audio
+            },
+        );
+        let current = pages.grant(role, view, page(10, true));
+        assert!(pages
+            .authorize(role, third.revision, output, "16")
+            .is_none());
+        assert!(pages
+            .authorize(role, current.revision, output, "0")
+            .is_some());
+        pages.retire_device(role);
+        assert!(pages
+            .authorize(role, current.revision, output, "0")
+            .is_none());
+    }
+
+    #[test]
+    fn mute_wait_keeps_the_existing_volume_target_while_output_switch_revokes_it() {
+        use wdeck_device::{AudioLevel, AudioReading};
+        let role = Role::Home;
+        let view = View::Device("audio".into());
+        let volume = "device.audio.output.volume";
+        let mute = "device.audio.output.mute";
+        let node = "device.audio.output.device";
+        let mut pages = Pages::default();
+        pages.stacks.insert(role, vec![view.clone()]);
+        pages.scopes.entry(role).or_default();
+        let scope = pages.scope(role).unwrap().clone();
+        let reading = AudioReading {
+            target: audio::tests::target(47),
+            level: AudioLevel {
+                percent: 40,
+                muted: false,
+            },
+        };
+        pages.audio.insert(
+            role,
+            AudioStatus {
+                output: Some(reading.clone()),
+                input: None,
+            },
+        );
+        let original = Page::new("device.audio", "声音").fields([
+            Field::new(volume, "音量").range(0, 100, 1, 40),
+            Field::new(mute, "静音").toggle(false),
+            Field::new(node, "输出").choice(["扬声器", "耳机"], 0),
+        ]);
+        let before = pages.grant(role, view.clone(), original.clone());
+        let generation = before.field(volume).unwrap().control_generation;
+        let mut audio = audio::Controls::default();
+        let target = audio::Target {
+            device: reading.target,
+            scope,
+        };
+        let mut jobs = Vec::new();
+        assert!(audio.request(1, target.clone(), 45, |write| {
+            jobs.push(Some(write));
+            true
+        }));
+        jobs.push(None); // Pending mute owns this position in the same audio FIFO.
+        audio.seal();
+        pages.device.insert(role, 1);
+        pages
+            .busy
+            .insert(role, (PendingAction::MuteAudio, original.clone()));
+        let pending = pages.grant(
+            role,
+            view.clone(),
+            device_waiting(original.clone(), PendingAction::MuteAudio),
+        );
+        assert_eq!(
+            pending.field(volume).unwrap().control_generation,
+            generation
+        );
+        assert!(pages
+            .authorize(role, before.revision, volume, "50")
+            .is_some());
+        assert_eq!(pages.volume_action(role, volume), Some(false));
+        assert!(pages
+            .authorize(role, pending.revision, mute, "true")
+            .is_none());
+        assert!(audio.request(2, target, 50, |write| {
+            jobs.push(Some(write));
+            true
+        }));
+        let order: Vec<_> = jobs
+            .into_iter()
+            .map(|write| write.map(|write| write.take().2))
+            .collect();
+        assert_eq!(order, [Some(45), None, Some(50)]);
+
+        pages
+            .busy
+            .insert(role, (PendingAction::SwitchAudio, original.clone()));
+        let switching = pages.grant(
+            role,
+            view.clone(),
+            device_waiting(original.clone(), PendingAction::SwitchAudio),
+        );
+        assert!(switching.field(volume).unwrap().disabled);
+        assert!(pages.volume_action(role, volume).is_none());
+        assert!(pages
+            .authorize(role, pending.revision, volume, "50")
+            .is_none());
+        pages.device.remove(&role);
+        pages.busy.remove(&role);
+        let settled = pages.grant(role, view, original);
+        assert_ne!(
+            settled.field(volume).unwrap().control_generation,
+            generation
+        );
+    }
+
     #[test]
     fn cannot_replay_other_views_or_stale_revisions() {
         let mut p = Pages::default();

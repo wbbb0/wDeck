@@ -11,7 +11,7 @@ fn range_value(
     amount: Option<f32>,
     delta: i32,
 ) -> Option<i32> {
-    if step <= 0 || min >= max {
+    if step <= 0 || min >= max || amount.is_some_and(|q| !q.is_finite()) {
         return None;
     }
     let base = i64::from(min);
@@ -35,6 +35,7 @@ enum Scale {
 pub(crate) struct Adjustment {
     page: String,
     field: String,
+    generation: u64,
     scale: Scale,
 }
 impl Adjustment {
@@ -47,12 +48,14 @@ impl Adjustment {
         Some(Self {
             page: page.id.clone(),
             field: field.key.clone(),
+            generation: field.control_generation,
             scale,
         })
     }
     fn matches(&self, page: &Page, field: &Field) -> bool {
         self.page == page.id
             && self.field == field.key
+            && self.generation == field.control_generation
             && match (&self.scale, &field.control) {
                 (Scale::Range(a, b, c), Control::Range { min, max, step, .. }) => {
                     (a, b, c) == (min, max, step)
@@ -118,13 +121,15 @@ impl Context {
     }
     fn field(&mut self, amount: Option<f32>, delta: i32) -> Option<Action> {
         let remote = self.local.is_none();
+        let sequence = self.link.serial.saturating_add(1);
+        let input_epoch = self.input_epoch;
         let p = self.panel_mut()?;
         let revision = p.page.revision;
         let field = p.field()?.clone();
         if field.disabled {
             return None;
         }
-        let key = field.key;
+        let key = field.key.clone();
         if let Some(choice) = p.choice.take() {
             let value = p.index.to_string();
             self.local = None;
@@ -152,7 +157,28 @@ impl Context {
                 max,
                 step,
                 value,
-            } => range_value(min, max, step, value, amount, delta)?.to_string(),
+            } => {
+                let token = p.range_token(&field, input_epoch)?;
+                let shown = p.range_intent(&token).unwrap_or(value);
+                let next = range_value(min, max, step, shown, amount, delta)?;
+                if next == shown {
+                    return None;
+                }
+                let generation = field.control_generation;
+                let tracked = remote && generation != 0;
+                p.set_range_intent(token, next, tracked.then_some(sequence));
+                let value = next.to_string();
+                if tracked {
+                    self.send(Command::Adjust {
+                        revision,
+                        control_generation: generation,
+                        key,
+                        value,
+                    });
+                    return None;
+                }
+                value
+            }
             Control::Choice { items, index } => {
                 if items.is_empty() {
                     return None;
@@ -196,16 +222,33 @@ impl Context {
         }
         if shell {
             self.w.set_on_rail(false);
-            if amount.is_none()
-                && self
-                    .panel()?
-                    .field()
-                    .is_some_and(|field| matches!(field.control, Control::Range { .. }))
-            {
-                return None;
-            }
+        }
+        if amount.is_none()
+            && self
+                .panel()?
+                .field()
+                .is_some_and(|field| matches!(field.control, Control::Range { .. }))
+        {
+            return None;
         }
         self.field(amount, 0)
+    }
+
+    fn pointer_range(&mut self, token: &str, amount: f32, shell: bool) -> Option<Action> {
+        if !self.active {
+            return None;
+        }
+        let panel = self.panel()?;
+        let mut fields =
+            panel.page.fields.iter().filter(|field| {
+                panel.range_token(field, self.input_epoch).as_deref() == Some(token)
+            });
+        let field = fields.next()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        let key = field.key.clone();
+        self.pointer_field(&key, Some(amount), shell)
     }
 
     fn shell_panel(&self) -> bool {
@@ -419,6 +462,7 @@ impl Context {
                 None
             }
             Action::Click(id) => self.pointer_field(&id, None, shell),
+            Action::Range(token, amount) => self.pointer_range(&token, amount, shell),
             Action::Change(id, q) => self.pointer_field(&id, q.parse().ok(), shell),
             _ => None,
         }

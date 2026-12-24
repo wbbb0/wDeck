@@ -588,10 +588,6 @@ fn gamepad_button(button: Button) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        io::{BufRead, BufReader},
-        process::{Child, Command, Stdio},
-    };
     use x11rb::{
         protocol::{
             xproto::{AtomEnum, CreateWindowAux, EventMask, InputFocus, PropMode, WindowClass},
@@ -601,40 +597,10 @@ mod tests {
         COPY_DEPTH_FROM_PARENT, CURRENT_TIME,
     };
 
-    struct TestDisplay(Child);
-
-    impl Drop for TestDisplay {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     #[test]
     #[ignore = "requires a private Xvfb display"]
     fn fences_xtest_after_graphical_base_changes_but_allows_confirmed_ui_keyboard() {
-        let mut server = TestDisplay(
-            Command::new("Xvfb")
-                .args([
-                    "-displayfd",
-                    "1",
-                    "-nolisten",
-                    "tcp",
-                    "-screen",
-                    "0",
-                    "800x600x24",
-                ])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
-        let mut number = String::new();
-        BufReader::new(server.0.stdout.take().unwrap())
-            .read_line(&mut number)
-            .unwrap();
-        let number: u16 = number.trim().parse().expect("private Xvfb display number");
-        let display = format!(":{number}");
+        let (_server, display) = crate::tests::x11::start();
         let (connection, screen) = x11rb::connect(Some(&display)).unwrap();
         let root = connection.setup().roots[screen].root;
         let window = connection.generate_id().unwrap();

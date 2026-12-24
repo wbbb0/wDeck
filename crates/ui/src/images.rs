@@ -22,6 +22,8 @@ pub enum Size {
 }
 
 type Key = (String, Size);
+type Decoded = SharedPixelBuffer<Rgba8Pixel>;
+type Job = (u64, Key);
 struct Pixels {
     w: u32,
     h: u32,
@@ -35,10 +37,12 @@ struct Entry {
 pub(crate) struct Cache {
     ready: HashMap<Key, Entry>,
     pending: HashSet<Key>,
-    work: Sender<Key>,
+    work: Sender<Job>,
+    epoch: u64,
+    backpressured: bool,
     index: u64,
     bytes: usize,
-    completed: crossbeam_channel::Receiver<(Key, Option<Pixels>)>,
+    completed: crossbeam_channel::Receiver<(Job, Option<Decoded>)>,
 }
 const MAX_BYTES: usize = 60 * 1024 * 1024;
 
@@ -58,15 +62,18 @@ impl super::Context {
 
 impl Cache {
     pub(crate) fn new() -> Self {
-        let (work, rx) = bounded::<Key>(52);
+        let (work, rx) = bounded::<Job>(52);
         let (writer, completed) = bounded(5);
         let rx = Arc::new(rx);
         for _ in 0..2 {
             let (rx, writer) = (rx.clone(), writer.clone());
             std::thread::spawn(move || {
-                while let Ok(key) = rx.recv() {
-                    let result = decode(Path::new(&key.0), key.1);
-                    if writer.send((key, result)).is_err() {
+                while let Ok(job) = rx.recv() {
+                    let (_, key) = &job;
+                    let result = decode(Path::new(&key.0), key.1).map(|pixels| {
+                        Decoded::clone_from_slice(pixels.rgba.as_slice(), pixels.w, pixels.h)
+                    });
+                    if writer.send((job, result)).is_err() {
                         break;
                     }
                     if slint::invoke_from_event_loop(super::images_ready).is_err() {
@@ -79,6 +86,8 @@ impl Cache {
             ready: HashMap::new(),
             pending: HashSet::new(),
             work,
+            epoch: 0,
+            backpressured: false,
             completed,
             index: 0,
             bytes: 0,
@@ -86,18 +95,15 @@ impl Cache {
     }
     pub(crate) fn step(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((key, image)) = self.completed.try_recv() {
-            if !self.pending.remove(&key) {
+        while let Ok(((epoch, key), image)) = self.completed.try_recv() {
+            // A full queue may contain only expired work when Home reopens.
+            // In that case its next completion must also unblock visible requests.
+            changed |= std::mem::take(&mut self.backpressured);
+            if epoch != self.epoch || !self.pending.remove(&key) {
                 continue;
             }
             let (bytes, image) = if let Some(buf) = image {
-                let bytes = buf.rgba.len();
-                let data = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-                    buf.rgba.as_slice(),
-                    buf.w,
-                    buf.h,
-                );
-                (bytes, Image::from_rgba8(data))
+                (buf.as_bytes().len(), Image::from_rgba8(buf))
             } else {
                 (0, Image::default())
             };
@@ -126,6 +132,8 @@ impl Cache {
         changed
     }
     pub(crate) fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.backpressured = false;
         self.pending.clear();
         self.ready.clear();
         self.bytes = 0;
@@ -143,8 +151,12 @@ impl Cache {
             item.used = self.index;
             return Some(item.image.clone());
         }
-        if !self.pending.contains(&key) && self.work.try_send(key.clone()).is_ok() {
-            self.pending.insert(key);
+        if !self.pending.contains(&key) {
+            if self.work.try_send((self.epoch, key.clone())).is_ok() {
+                self.pending.insert(key);
+            } else {
+                self.backpressured = true;
+            }
         }
         None
     }
@@ -199,4 +211,48 @@ fn decode(p: &Path, size: Size) -> Option<Pixels> {
         h,
         rgba: scaled.into_rgba8().into_raw(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_completion_cannot_replace_a_fresh_request_or_stall_a_full_queue() {
+        let (work, rx) = bounded(1);
+        let (tx, completed) = bounded(2);
+        let mut cache = Cache {
+            ready: HashMap::new(),
+            pending: HashSet::new(),
+            work,
+            epoch: 0,
+            backpressured: false,
+            completed,
+            index: 0,
+            bytes: 0,
+        };
+        let get = |cache: &mut Cache| cache.request("/cover", Size::Cover);
+        assert!(get(&mut cache).is_none());
+        cache.clear();
+        assert!(get(&mut cache).is_none());
+        assert!(cache.pending.is_empty());
+        tx.send((rx.try_recv().unwrap(), None)).unwrap();
+        assert!(cache.step());
+        assert!(get(&mut cache).is_none());
+        let old = rx.try_recv().unwrap();
+        cache.clear();
+        assert!(get(&mut cache).is_none());
+        tx.send((old, None)).unwrap();
+        assert!(!cache.step());
+        assert_eq!(cache.pending.len(), 1);
+        assert!(get(&mut cache).is_none());
+        tx.send((rx.try_recv().unwrap(), Some(Decoded::new(3, 5))))
+            .unwrap();
+        assert!(cache.step());
+        assert_eq!(cache.bytes, 3 * 5 * 4);
+        assert_eq!(get(&mut cache).unwrap().size().width, 3);
+        assert!(cache.pending.is_empty());
+        cache.clear();
+        assert_eq!(cache.bytes, 0);
+    }
 }

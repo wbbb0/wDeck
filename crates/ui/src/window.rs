@@ -27,6 +27,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     ensure!(role == expected, "wrong UI role");
     let w = Deck::new()?;
     w.set_role(role.task().into());
+    w.set_awake(role != Role::Bottom);
     w.set_caption(
         match role {
             Role::Home => "主页",
@@ -44,7 +45,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     w.on_select(|i| dispatch(Action::Tab(i.max(0) as usize)));
     w.on_click(|s| dispatch(Action::Click(s.to_string())));
     w.on_context(|s| dispatch(Action::Context(s.to_string())));
-    w.on_amount(|s, q| dispatch(Action::Change(s.to_string(), q.to_string())));
+    w.on_amount(|s, q| dispatch(Action::Range(s.to_string(), q)));
     w.on_gesture(|op, x, y| dispatch(Action::Gesture(op.to_string(), x, y)));
     w.on_press(|n, b| dispatch(Action::Key(n as usize, b)));
     w.on_touch(|op, x, y| dispatch(Action::Touch(op.to_string(), x, y)));
@@ -73,6 +74,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     w.show()?;
     link.listen();
     let c = Context {
+        input_epoch: 0,
         w,
         role,
         task: role.task().into(),

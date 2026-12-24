@@ -6,9 +6,10 @@ use std::time::Duration;
 use tempfile::TempDir;
 use uuid::Uuid;
 use wdeck_archive_ui::{
-    after_exit, after_uncertain_exit, before_launch, policy, Archives, Outcome, Policy, SaveBase,
-    SaveRoots, SaveSelection,
+    after_exit, after_uncertain_exit, before_launch, policy, record_backup, report_after_exit,
+    Archives, Outcome, Policy, SaveBase, SaveRoots, SaveSelection,
 };
+use wdeck_protocol::Page;
 use wdeck_saves::{SaveStore, SnapshotKind};
 
 struct Fixture {
@@ -184,6 +185,7 @@ fn unavailable_snapshot_is_reported_beside_the_usable_one() -> Result<()> {
         .iter()
         .any(|field| field.key == format!("restore-{}", damaged.id)));
     edit(&mut archives, &fixture, &format!("restore-{}", good.id), "")?;
+    finish(&mut archives, &fixture)?;
     edit(&mut archives, &fixture, "restore-confirm", "")?;
     finish(&mut archives, &fixture)?;
     assert!(archives.page().unwrap().error.is_empty());
@@ -238,6 +240,7 @@ fn restore_requires_selection_and_confirmation_and_keeps_current_backup() -> Res
         "",
     )?;
     assert_eq!(fs::read(&path)?, b"portable after");
+    finish(&mut archives, &fixture)?;
     edit(&mut archives, &fixture, "restore-confirm", "")?;
     let outcomes = finish(&mut archives, &fixture)?;
     assert!(outcomes
@@ -336,6 +339,7 @@ fn later_history_can_restore_an_older_snapshot_and_revokes_previous_page_actions
     edit(&mut archives, &fixture, "snapshots-next", "")?;
 
     edit(&mut archives, &fixture, &older_key, "")?;
+    finish(&mut archives, &fixture)?;
     let confirm = archives.page().unwrap();
     assert!(confirm.accepts(confirm.revision, "restore-confirm", ""));
     edit(&mut archives, &fixture, "restore-cancel", "")?;
@@ -365,6 +369,7 @@ fn later_history_can_restore_an_older_snapshot_and_revokes_previous_page_actions
     assert!(!refreshed.accepts(refreshed.revision, &older_key, ""));
     edit(&mut archives, &fixture, "snapshots-next", "")?;
     edit(&mut archives, &fixture, &older_key, "")?;
+    finish(&mut archives, &fixture)?;
     edit(&mut archives, &fixture, "restore-confirm", "")?;
     finish(&mut archives, &fixture)?;
     assert_eq!(fs::read(&game_file)?, by_id[&older]);
@@ -378,17 +383,174 @@ fn later_history_can_restore_an_older_snapshot_and_revokes_previous_page_actions
 }
 
 #[test]
+fn backup_report_and_restore_show_only_manifest_paths_and_keep_unselected_files() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let game = fixture.roots.game.join("save/記録");
+    let prefix_relative = "drive_c/users/steamuser/AppData/Roaming/作品/config.dat";
+    let prefix = fixture.roots.prefix.as_ref().unwrap().join(prefix_relative);
+    let unselected = fixture.roots.game.join("unselected.dat");
+    fs::write(&unselected, b"outside")?;
+    std::os::unix::fs::symlink(&unselected, fixture.roots.game.join("save/unselected-link"))?;
+    let mut configured = Policy::default();
+    configured.selected.push(SaveSelection {
+        base: SaveBase::Prefix,
+        relative: prefix_relative.into(),
+    });
+    let report = report_after_exit(
+        &fixture.store,
+        before_launch(&fixture.store, fixture.install, &fixture.roots)?,
+        &fixture.roots,
+        configured.clone(),
+        true,
+    );
+    assert!(!report.failed());
+    record_backup(&fixture.db, fixture.install, &report)?;
+    let mut archives = fixture.open()?;
+    let mut detail = Page::new("details", "details");
+    archives.details(&fixture.db, fixture.install, &mut detail)?;
+    assert!(detail
+        .fields
+        .iter()
+        .any(|f| f.key == "save-skipped" && f.value == "1 项"));
+    assert!(detail.fields.iter().any(|f| f.label == "Proton 前缀"));
+    assert!(!detail.fields.iter().any(|f| f.value.contains("unselected")));
+    finish(&mut archives, &fixture)?;
+    let store = SaveStore::open(&fixture.store)?;
+    let snapshot = store.list(&store.lock(fixture.install)?)?[0].id;
+    fs::write(&game, b"game changed")?;
+    fs::write(&prefix, b"prefix changed")?;
+    fs::write(&unselected, b"outside changed")?;
+    archives.view(&fixture.db, fixture.install, fixture.roots.clone())?;
+    finish(&mut archives, &fixture)?;
+    edit(&mut archives, &fixture, &format!("restore-{snapshot}"), "")?;
+    let loading = archives.page().unwrap();
+    assert!(!loading.accepts(loading.revision, "restore-confirm", ""));
+    finish(&mut archives, &fixture)?;
+    let confirm = archives.page().unwrap();
+    assert!(confirm
+        .fields
+        .iter()
+        .any(|f| f.label == "写入 · Proton 前缀"));
+    assert!(confirm.fields.iter().any(|f| f.label == "写入 · 游戏目录"));
+    assert!(confirm
+        .fields
+        .iter()
+        .any(|f| f.key == "restore-size" && f.value.contains("28 字节")));
+    assert!(!confirm
+        .fields
+        .iter()
+        .any(|f| f.detail.contains("unselected") || f.value.contains("unselected")));
+    edit(&mut archives, &fixture, "restore-confirm", "")?;
+    finish(&mut archives, &fixture)?;
+    assert_eq!(fs::read(&game)?, b"portable before");
+    assert_eq!(fs::read(&prefix)?, b"prefix before");
+
+    let rollback = store
+        .list(&store.lock(fixture.install)?)?
+        .into_iter()
+        .find(|snapshot| snapshot.kind == SnapshotKind::BeforeRestore)
+        .unwrap();
+    edit(
+        &mut archives,
+        &fixture,
+        &format!("restore-{}", rollback.id),
+        "",
+    )?;
+    finish(&mut archives, &fixture)?;
+    edit(&mut archives, &fixture, "restore-confirm", "")?;
+    finish(&mut archives, &fixture)?;
+    assert_eq!(fs::read(&game)?, b"game changed");
+    assert_eq!(fs::read(&prefix)?, b"prefix changed");
+    assert_eq!(fs::read(&unselected)?, b"outside changed");
+
+    let guard = before_launch(&fixture.store, fixture.install, &fixture.roots)?;
+    fs::remove_file(&prefix)?;
+    let failure = report_after_exit(&fixture.store, guard, &fixture.roots, configured, true);
+    assert!(failure.failed());
+    record_backup(&fixture.db, fixture.install, &failure)?;
+    let mut detail = Page::new("details", "details");
+    archives.details(&fixture.db, fixture.install, &mut detail)?;
+    assert!(detail
+        .fields
+        .iter()
+        .any(|f| f.key == "save-attempt" && f.value == failure.message()));
+    assert!(detail
+        .fields
+        .iter()
+        .any(|f| f.key == "last-save" && f.value.contains("2 项")));
+    Ok(())
+}
+
+#[test]
+fn older_snapshot_summary_is_loaded_in_the_background() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let guard = before_launch(&fixture.store, fixture.install, &fixture.roots)?;
+    after_exit(&fixture.store, guard, &fixture.roots, Policy::default())?.unwrap();
+    wdeck_archive_ui::install_schema(&fixture.db)?;
+    let running = before_launch(&fixture.store, fixture.install, &fixture.roots)?;
+    let mut archives = fixture.open()?;
+    let mut pending = Page::new("details", "details");
+    archives.details(&fixture.db, fixture.install, &mut pending)?;
+    assert!(!archives.busy_for_repair(fixture.install));
+    assert!(pending
+        .fields
+        .iter()
+        .any(|f| f.key == "last-save" && f.value == "正在核对历史"));
+    assert!(
+        matches!(finish(&mut archives, &fixture)?.as_slice(), [Outcome::SummaryChanged(id)] if *id == fixture.install)
+    );
+    let mut detail = Page::new("details", "details");
+    let mut reopened = fixture.open()?;
+    reopened.details(&fixture.db, fixture.install, &mut detail)?;
+    assert!(detail
+        .fields
+        .iter()
+        .any(|f| f.key == "last-save" && f.value.contains("1 项")));
+    assert!(detail
+        .fields
+        .iter()
+        .any(|f| f.label == "游戏目录" && f.detail == "save"));
+    finish(&mut reopened, &fixture)?;
+    drop(running);
+    Ok(())
+}
+
+#[test]
+fn history_does_not_create_archive_directories_or_install_locks() -> Result<()> {
+    let fixture = Fixture::new()?;
+    assert!(SaveStore::latest_backup(&fixture.store, fixture.install)?.is_none());
+    assert!(!fixture.store.exists());
+
+    let store = SaveStore::open(&fixture.store)?;
+    let room = fixture.store.join(fixture.install.to_string());
+    assert!(SaveStore::latest_backup(&fixture.store, fixture.install)?.is_none());
+    assert!(!room.exists());
+
+    drop(store.lock(fixture.install)?);
+    let lock = room.join("install-lock");
+    fs::remove_file(&lock)?;
+    assert!(SaveStore::latest_backup(&fixture.store, fixture.install)?.is_none());
+    assert!(!room.join("snapshots").exists());
+    assert!(!lock.exists());
+    Ok(())
+}
+
+#[test]
 fn stale_page_worker_never_replaces_another_install_page() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut archives = fixture.open()?;
     let first = archives.view(&fixture.db, fixture.install, fixture.roots.clone())?;
     let other = Uuid::new_v4();
     archives.view(&fixture.db, other, fixture.roots.clone())?;
+    assert!(archives.busy_for_repair(fixture.install));
+    assert!(archives.busy_for_repair(other));
     assert!(archives
         .edit(&fixture.db, first.revision, "automatic", "false".into())?
         .is_empty());
     finish(&mut archives, &fixture)?;
     finish(&mut archives, &fixture)?;
+    assert!(!archives.busy_for_repair(fixture.install));
+    assert!(!archives.busy_for_repair(other));
     assert_eq!(archives.page().unwrap().id, format!("saves:{other}"));
     assert!(policy(&fixture.db, other)?.automatic);
     Ok(())

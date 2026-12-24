@@ -40,6 +40,8 @@ def timing(info, home, since):
 def main():
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument('mode', choices=['snap','rapid','shift','first','grid'])
+    cli.add_argument('--cycles',type=int,choices=range(1,51),metavar='1..50',
+                     help='repeat full navigation cycles, overriding the default event count')
     args=cli.parse_args()
     info=diagnostic()
     x=X11(info['display'])
@@ -57,6 +59,8 @@ def main():
         'first':(('right','left','down','up'),32,.465),
         'grid':(('down',)*22+('up',)*22,88,.083),
     }[mode]
+    if args.cycles is not None:
+        count=len(directions)*args.cycles
     since=int(time.time())-1
     feedback=[]
     sent=[]

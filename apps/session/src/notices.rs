@@ -97,6 +97,7 @@ impl NativeNotice {
 }
 
 enum Source {
+    Local,
     Task(Option<String>),
     System(NativeNotice),
 }
@@ -288,7 +289,13 @@ impl Notices {
         self.history.remove(index);
     }
 
-    /// An internal toast uses its input ID only as the task backlink.
+    pub fn push_local(&mut self, title: &str, body: &str) -> Toast {
+        let title = title_or_fallback(title, "wDeck");
+        let body = bounded_text(body, MAX_BODY_BYTES, true);
+        self.store(title, body, Source::Local)
+    }
+
+    /// A task toast uses its input ID only as the task backlink.
     pub fn push(&mut self, toast: Toast) -> Toast {
         let task =
             (!toast.id.is_empty() && toast.id.len() <= 4096 && !toast.id.chars().any(hidden))
@@ -298,10 +305,52 @@ impl Notices {
         self.store(title, body, Source::Task(task))
     }
 
+    /// A historical notice may outlive its draft, but its action must not
+    /// follow the next job that happens to occupy the same route.
+    pub fn retire_task(&mut self, route: &str) -> bool {
+        let mut changed = false;
+        for item in &mut self.history {
+            if matches!(&item.source,Source::Task(Some(task)) if task==route) {
+                item.source = Source::Task(None);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn push_workflow(&mut self, toast: Toast) -> Option<Toast> {
+        let index = self.history.iter().position(
+            |entry| matches!(&entry.source, Source::Task(Some(task)) if task == &toast.id),
+        );
+        let Some(index) = index else {
+            return Some(self.push(toast));
+        };
+        let title = title_or_fallback(&toast.title, "任务通知");
+        let body = bounded_text(&toast.body, MAX_BODY_BYTES, true);
+        let prior = &self.history[index];
+        if prior.toast.title == title && prior.toast.body == body {
+            return None;
+        }
+        self.serial = self.serial.wrapping_add(1).max(1);
+        let mut entry = self.history.remove(index).unwrap();
+        entry.toast.title = title;
+        entry.toast.body = body;
+        entry.toast.generation = self.serial;
+        entry.received = super::clock();
+        entry.read = false;
+        let popup = Toast {
+            title: concise_text(&entry.toast.title, 100),
+            body: concise_text(&entry.toast.body, 240),
+            ..entry.toast.clone()
+        };
+        self.history.push_back(entry);
+        Some(popup)
+    }
+
     pub fn task(&self, id: &str) -> Option<String> {
         self.get(id).and_then(|notice| match &notice.source {
             Source::Task(task) => task.clone(),
-            Source::System(_) => None,
+            Source::Local | Source::System(_) => None,
         })
     }
 
@@ -320,7 +369,7 @@ impl Notices {
             notice.toast.generation == generation
                 && !notice.closed
                 && match &notice.source {
-                    Source::Task(_) => true,
+                    Source::Local | Source::Task(_) => true,
                     Source::System(native) => self.owned() && native.active(),
                 }
         })
@@ -520,11 +569,11 @@ impl Notices {
                     "home" => "查看游戏库",
                     "files" => "打开文件管理",
                     id if id.starts_with("import:") => "查看导入任务",
-                    _ => "切换到应用",
+                    _ => "查看任务",
                 };
                 page.push(Field::new("notices.task", label).action());
             }
-            Source::Task(_) => {}
+            Source::Local | Source::Task(_) => {}
             Source::System(native) => {
                 pending = native.pending.is_some();
                 if let Some(error) = native.error {
@@ -558,6 +607,7 @@ impl Notice {
 
     fn source_label(&self) -> &str {
         match &self.source {
+            Source::Local => "wDeck",
             Source::Task(_) => "任务通知",
             Source::System(native) if !native.app.is_empty() => &native.app,
             Source::System(_) => "系统通知",
@@ -882,6 +932,71 @@ mod tests {
     }
 
     #[test]
+    fn local_notice_has_no_task_or_native_actions_even_with_same_title() {
+        let mut notices = isolated();
+        let title = "电量较低";
+        let local = notices.push_local(title, "请接入电源或保存游戏");
+        assert!(notices.active(&local.id, local.generation));
+        assert_eq!(notices.task(&local.id), None);
+        let home = notices.push(Toast {
+            title: title.into(),
+            ..task_notice("home")
+        });
+        notices.live.store(true, Ordering::Release);
+        notices.handle(Wire::Ready {
+            instance: INSTANCE.into(),
+            owned: true,
+        });
+        let native = notices.handle(wire(1, title)).unwrap();
+        assert!(!notices.active(&local.id, native.generation));
+        assert_eq!(notices.unread(), 3);
+        let feed = notices.page(None, false);
+        assert_eq!(feed.fields[2].value, "wDeck");
+        assert!(feed.fields[2].unread);
+        let reader = notices.page(Some(&local.id), true);
+        assert_eq!(reader.title, title);
+        assert_eq!(reader.body, "请接入电源或保存游戏");
+        assert_eq!(reader.fields.len(), 1);
+        assert_eq!(reader.fields[0].key, "notices.close");
+        assert!(notices.action(Some(&local.id), "notices.task").is_err());
+        assert!(notices.action(Some(&local.id), "notices.action.0").is_err());
+        assert_eq!(notices.unread(), 2);
+        assert!(!notices.page(None, false).fields[2].unread);
+        assert_eq!(
+            notices.action(Some(&local.id), "notices.close").unwrap(),
+            Effect::List
+        );
+        assert!(!notices.exists(&local.id, local.generation));
+        assert_eq!(notices.unread(), 2);
+        assert_eq!(
+            notices.action(Some(&home.id), "notices.task").unwrap(),
+            Effect::Task("home".into())
+        );
+        assert!(notices.active(&native.id, native.generation));
+        let system = notices.page(Some(&native.id), true);
+        assert_eq!(system.fields[0].key, "notices.action.0");
+    }
+
+    #[test]
+    fn local_history_keeps_sanitized_text_when_native_notifications_stop() {
+        let mut notices = isolated();
+        notices.live.store(true, Ordering::Release);
+        notices.handle(Wire::Ready {
+            instance: INSTANCE.into(),
+            owned: true,
+        });
+        assert!(notices.owned());
+        let local = notices.push_local("\u{202e}", "  一行\n\u{202e}第二行  ");
+        notices.shutdown();
+        assert!(!notices.owned());
+        assert!(notices.active(&local.id, local.generation));
+        let page = notices.page(Some(&local.id), false);
+        assert_eq!(page.title, "wDeck");
+        assert_eq!(page.body, "一行\n第二行");
+        assert_eq!(notices.unread(), 0);
+    }
+
+    #[test]
     fn feed_shows_title_and_preview_and_opening_marks_it_read() {
         let mut notices = isolated();
         let toast = notices.push(task_notice("import:fixture"));
@@ -910,6 +1025,40 @@ mod tests {
         let list = notices.page(None, false);
         assert_eq!(list.fields.len(), 1);
         assert!(!list.fields[0].unread);
+    }
+
+    #[test]
+    fn a_reused_draft_slot_does_not_retarget_old_notifications() {
+        let mut n = isolated();
+        let draft = wdeck_workflow::DRAFT_TASK;
+        let first = n.push_workflow(task_notice(draft)).unwrap();
+        assert!(n.retire_task(draft));
+        assert!(!n.retire_task(draft));
+        let second = n.push_workflow(task_notice(draft)).unwrap();
+        assert_ne!(first.id, second.id);
+        assert!(n.task(&first.id).is_none());
+        assert!(n.action(Some(&first.id), "notices.task").is_err());
+        assert_eq!(n.task(&second.id).as_deref(), Some(draft));
+    }
+
+    #[test]
+    fn workflow_status_reuses_the_open_reader_and_silences_duplicates() {
+        let mut notices = isolated();
+        let initial = task_notice("import:fixture");
+        let first = notices.push_workflow(initial.clone()).unwrap();
+        notices.page(Some(&first.id), true);
+        assert!(notices.push_workflow(initial.clone()).is_none());
+        let waiting = notices
+            .push_workflow(Toast {
+                body: "等待密码".into(),
+                ..initial
+            })
+            .unwrap();
+        assert_eq!(waiting.id, first.id);
+        assert!(!notices.exists(&first.id, first.generation));
+        assert_eq!(notices.task(&waiting.id).as_deref(), Some("import:fixture"));
+        assert_eq!(notices.page(Some(&first.id), true).body, "等待密码");
+        assert_eq!(notices.page(None, true).fields.len(), 1);
     }
 
     #[test]

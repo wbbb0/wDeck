@@ -22,10 +22,15 @@ export component ScrollViewport inherits Rectangle {
 export component ScrollSurface inherits TouchArea {
     in property <string> identity;
     in property <bool> raw;
+    in property <bool> can-slide;
+    in property <bool> live-slide;
     out property <bool> dragged;
     private property <bool> tracking;
     private property <bool> horizontal;
+    private property <bool> captured-slider;
     private property <string> captured;
+    out property <bool> sliding: self.tracking && self.dragged && self.horizontal
+        && self.captured-slider && self.captured==self.identity;
     private property <length> anchor-x;
     private property <length> anchor-y;
     private property <length> previous-y;
@@ -35,18 +40,21 @@ export component ScrollSurface inherits TouchArea {
     callback tap();
     callback menu();
     callback pan(float);
+    callback slide(string);
     callback gesture(string,float,float);
     callback wheel(float,float);
     in property <length> origin-y;
     property <float> px:self.mouse-x/Palette.u;
     property <float> py:(self.origin-y + self.mouse-y)/Palette.u;
-    function update-drag(){
+    function update-drag(commit: bool){
         if !self.dragged {
             if (abs(self.absolute-x - self.anchor-x) < 7*Palette.u && abs(self.absolute-y - self.anchor-y) < 7*Palette.u) {return;}
             self.horizontal=abs(self.absolute-x - self.anchor-x)>abs(self.absolute-y - self.anchor-y);
             self.dragged=true;
         }
-        if !self.horizontal && self.previous-y!=self.absolute-y {
+        if self.horizontal && self.captured-slider && self.captured==self.identity && (self.live-slide || commit) {
+            self.slide(self.captured);
+        } else if !self.horizontal && self.previous-y!=self.absolute-y {
             self.delta=self.previous-y - self.absolute-y;
             self.previous-y=self.absolute-y;
             self.pan(self.delta/Palette.u);
@@ -59,6 +67,7 @@ export component ScrollSurface inherits TouchArea {
             self.tracking=true;
             self.dragged=false;
             self.captured=self.identity;
+            self.captured-slider=self.can-slide;
             self.anchor-x=self.absolute-x;
             self.anchor-y=self.absolute-y;
             self.previous-y=self.anchor-y;
@@ -67,8 +76,11 @@ export component ScrollSurface inherits TouchArea {
             self.tracking=false;
             if self.raw {self.gesture("up",self.px,self.py);}
             else {
-                self.update-drag();
-                if !self.dragged && self.captured==self.identity && self.mouse-x>=0px && self.mouse-x<self.width && self.mouse-y>=0px && self.mouse-y<self.height {self.tap();}
+                self.update-drag(true);
+                if !self.dragged && self.captured==self.identity && self.mouse-x>=0px && self.mouse-x<self.width && self.mouse-y>=0px && self.mouse-y<self.height {
+                    if self.captured-slider && self.can-slide {self.slide(self.captured);}
+                    else {self.tap();}
+                }
             }
             self.dragged=false;
         } else if e.kind==PointerEventKind.cancel {
@@ -80,7 +92,7 @@ export component ScrollSurface inherits TouchArea {
     moved=>{
         if self.tracking {
             if self.raw {self.gesture("move",self.px,self.py);}
-            else {self.update-drag();}
+            else {self.update-drag(false);}
         }
     }
     scroll-event(e)=>{self.wheel(e.delta-x/Palette.u,e.delta-y/Palette.u);return accept;}

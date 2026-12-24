@@ -1,19 +1,55 @@
+mod keyboard;
+
+use keyboard::{Keyboard, Layout};
 use std::time::{Duration, Instant};
 use wdeck_protocol::*;
-use wdeck_ui::{keyboard::CODES, Action, Context};
+use wdeck_ui::{Action, Context};
+
 #[derive(Default)]
+enum Surface {
+    #[default]
+    Pad,
+    Keyboard,
+    Functions,
+}
+
 pub struct Bottom {
     seq: u64,
-    hold: Option<Contact>,
-    keyboard: bool,
-    functions: bool,
-    pressed: Vec<String>,
-    fingers: bool,
-    sleeping: bool,
-    ready: bool,
+    contact: Option<Contact>,
+    surface: Surface,
+    keys: Keyboard,
+    layouts: [Layout; 2],
+    lit: bool,
 }
-struct Contact {
-    kind: String,
+
+impl Default for Bottom {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            contact: None,
+            surface: Surface::default(),
+            keys: Keyboard::default(),
+            layouts: [Layout::new(false), Layout::new(true)],
+            lit: false,
+        }
+    }
+}
+
+enum Contact {
+    Pad(Pad),
+    Key,
+    Wake,
+}
+
+#[derive(Clone, Copy)]
+enum PadKind {
+    Move,
+    Mouse(u8),
+    Scroll,
+}
+
+struct Pad {
+    kind: PadKind,
     x: f32,
     y: f32,
     distance: f32,
@@ -28,175 +64,153 @@ impl Bottom {
         });
     }
     fn start(&mut self, c: &mut Context) {
-        if self.fingers {
-            self.end(c);
-        }
         self.seq = self.seq.saturating_add(1);
-        self.fingers = true;
         self.emit(c, Touch::Contacts(1));
     }
-    fn end(&mut self, c: &mut Context) {
-        if !self.fingers {
+    fn end(&mut self, c: &mut Context, release: bool) {
+        let Some(contact) = self.contact.take() else {
             return;
+        };
+        self.keys.pressed = None;
+        if let Contact::Pad(pad) = contact {
+            match pad.kind {
+                PadKind::Mouse(button) => self.mouse(c, button, false),
+                PadKind::Move
+                    if release
+                        && pad.distance < 7.
+                        && pad.began.elapsed() < Duration::from_millis(330) =>
+                {
+                    self.mouse(c, 1, true);
+                    self.mouse(c, 1, false);
+                }
+                _ => {}
+            }
         }
-        for key in self.pressed.iter().rev() {
-            self.emit(
-                c,
-                Touch::Key {
-                    code: key.clone(),
-                    down: false,
-                },
-            );
-        }
-        self.pressed.clear();
         self.emit(c, Touch::Contacts(0));
-        self.fingers = false;
     }
-    fn key(&mut self, c: &mut Context, n: usize, down: bool) {
-        if !down {
-            self.end(c);
+
+    fn mouse(&self, c: &mut Context, button: u8, down: bool) {
+        self.emit(c, Touch::Mouse { button, down });
+    }
+
+    fn tap(&mut self, c: &mut Context, event: Option<Touch>) {
+        self.start(c);
+        if let Some(event) = event {
+            self.emit(c, event);
+        }
+        self.emit(c, Touch::Contacts(0));
+    }
+
+    fn keyboard(&mut self, c: &mut Context, kind: &str, x: f32, y: f32) {
+        if !self.lit || matches!(self.surface, Surface::Pad) {
             return;
         }
-        let Some(&code) = CODES.get(n) else {
-            return;
-        };
-        let function;
-        let code = if self.functions && n < 12 {
-            function = format!("f{}", n + 1);
-            function.as_str()
-        } else if self.functions && (12..20).contains(&n) {
-            [
-                "home",
-                "end",
-                "page_up",
-                "page_down",
-                "insert",
-                "delete",
-                "menu",
-                "backspace",
-            ][n - 12]
-        } else {
-            code
-        };
-        self.start(c);
-        match n {
-            36 => c.keyboard.shifted = !c.keyboard.shifted,
-            49 => c.keyboard.ctrl = !c.keyboard.ctrl,
-            50 => c.keyboard.alt = !c.keyboard.alt,
-            _ => {
-                for (on, key) in [
-                    (c.keyboard.ctrl, "control"),
-                    (c.keyboard.alt, "alt"),
-                    (c.keyboard.shifted, "shift"),
-                    (true, code),
-                ] {
-                    if on {
+        let layer = usize::from(matches!(self.surface, Surface::Functions));
+        let layout = &self.layouts[layer];
+        match kind {
+            "key-down" if self.contact.is_none() => {
+                self.keys.down(layout, x, y);
+                self.contact = Some(Contact::Key);
+                self.start(c);
+            }
+            "key-move" if matches!(self.contact, Some(Contact::Key)) => {
+                self.keys.moved(layout, x, y);
+            }
+            "key-up" if matches!(self.contact, Some(Contact::Key)) => {
+                if let Some(chord) = self.keys.up(layout, x, y) {
+                    for (code, down) in chord.events() {
                         self.emit(
                             c,
                             Touch::Key {
-                                code: key.into(),
-                                down: true,
+                                code: code.into(),
+                                down,
                             },
                         );
-                        self.pressed.push(key.into());
                     }
                 }
-                c.keyboard.ctrl = false;
-                c.keyboard.alt = false;
-                c.keyboard.shifted = false;
+                self.end(c, true);
             }
+            "key-cancel" if matches!(self.contact, Some(Contact::Key)) => self.end(c, false),
+            _ => {}
         }
-        c.keyboard.show(&c.w, true);
     }
+
     fn touch(&mut self, c: &mut Context, kind: &str, x: f32, y: f32) {
         match kind {
-            "pad" | "left" | "right" | "scroll" | "wake" => {
+            "wake" if self.contact.is_none() && !self.lit => {
+                self.contact = Some(Contact::Wake);
                 self.start(c);
-                self.hold = Some(Contact {
-                    kind: kind.into(),
+            }
+            "wake-end" if matches!(self.contact, Some(Contact::Wake)) => self.end(c, false),
+            "key-down" | "key-move" | "key-up" | "key-cancel" => {
+                self.keyboard(c, kind, x, y);
+            }
+            _ if self.lit && matches!(self.surface, Surface::Pad) => self.pad(c, kind, x, y),
+            _ => {}
+        }
+    }
+
+    fn pad(&mut self, c: &mut Context, kind: &str, x: f32, y: f32) {
+        match kind {
+            "pad" | "left" | "right" | "scroll" if self.contact.is_none() => {
+                let kind = match kind {
+                    "left" => PadKind::Mouse(1),
+                    "right" => PadKind::Mouse(3),
+                    "scroll" => PadKind::Scroll,
+                    _ => PadKind::Move,
+                };
+                self.contact = Some(Contact::Pad(Pad {
+                    kind,
                     x,
                     y,
                     distance: 0.,
                     remainder: 0.,
                     began: Instant::now(),
-                });
-                if matches!(kind, "left" | "right") {
-                    self.emit(
-                        c,
-                        Touch::Mouse {
-                            button: if kind == "left" { 1 } else { 3 },
-                            down: true,
-                        },
-                    );
+                }));
+                self.start(c);
+                if let PadKind::Mouse(button) = kind {
+                    self.mouse(c, button, true);
                 }
             }
             "move" => {
-                let Some(t) = &mut self.hold else {
-                    return;
-                };
-                let dx = x - t.x;
-                let dy = y - t.y;
-                t.x = x;
-                t.y = y;
-                t.distance += dx.hypot(dy);
-                if t.kind == "pad" {
-                    let speed = (1.25 + dx.hypot(dy) / 8.).clamp(1.25, 3.75);
-                    let (x, y) = ((dx * speed).round() as i16, (dy * speed).round() as i16);
-                    if x != 0 || y != 0 {
-                        self.emit(c, Touch::Move(x, y));
-                    }
-                } else if t.kind == "scroll" {
-                    t.remainder -= dy;
-                    let amount = (t.remainder / 17.).trunc().clamp(-6., 6.) as i8;
-                    t.remainder -= amount as f32 * 17.;
-                    if amount != 0 {
-                        self.emit(c, Touch::Scroll(0, amount));
+                if let Some(Contact::Pad(pad)) = &mut self.contact {
+                    if let Some(event) = pad.moved(x, y) {
+                        self.emit(c, event);
                     }
                 }
             }
-            "wheel" => {
-                self.start(c);
-                self.emit(c, Touch::Scroll(x.signum() as i8, y.signum() as i8));
-                self.end(c);
+            "wheel" if self.contact.is_none() => {
+                self.tap(c, Some(Touch::Scroll(x.signum() as i8, y.signum() as i8)));
             }
-            "up" | "cancel" => {
-                if let Some(t) = self.hold.take() {
-                    if matches!(t.kind.as_str(), "left" | "right") {
-                        self.emit(
-                            c,
-                            Touch::Mouse {
-                                button: if t.kind == "left" { 1 } else { 3 },
-                                down: false,
-                            },
-                        );
-                    } else if t.kind == "pad"
-                        && kind == "up"
-                        && t.distance < 7.
-                        && t.began.elapsed() < Duration::from_millis(330)
-                    {
-                        self.emit(
-                            c,
-                            Touch::Mouse {
-                                button: 1,
-                                down: true,
-                            },
-                        );
-                        self.emit(
-                            c,
-                            Touch::Mouse {
-                                button: 1,
-                                down: false,
-                            },
-                        );
-                    }
-                }
-                self.end(c);
-                if self.sleeping && self.ready {
-                    self.sleeping = false;
-                    c.w.set_awake(true);
-                }
+            "up" | "cancel" if matches!(self.contact, Some(Contact::Pad(_))) => {
+                self.end(c, kind == "up");
             }
             _ => {}
+        }
+    }
+}
+
+impl Pad {
+    fn moved(&mut self, x: f32, y: f32) -> Option<Touch> {
+        let dx = x - self.x;
+        let dy = y - self.y;
+        self.x = x;
+        self.y = y;
+        let distance = dx.hypot(dy);
+        self.distance += distance;
+        match self.kind {
+            PadKind::Move => {
+                let speed = (1.25 + distance / 8.).clamp(1.25, 3.75);
+                let (x, y) = ((dx * speed).round() as i16, (dy * speed).round() as i16);
+                (x != 0 || y != 0).then_some(Touch::Move(x, y))
+            }
+            PadKind::Scroll => {
+                self.remainder -= dy;
+                let amount = (self.remainder / 17.).trunc().clamp(-6., 6.) as i8;
+                self.remainder -= amount as f32 * 17.;
+                (amount != 0).then_some(Touch::Scroll(0, amount))
+            }
+            PadKind::Mouse(_) => None,
         }
     }
 }
@@ -204,49 +218,59 @@ impl wdeck_ui::Application for Bottom {
     fn handle(&mut self, c: &mut Context, event: Action) {
         match event {
             Action::Receive(Event::Activation { generation, .. }) => {
-                self.fingers = false;
-                self.pressed.clear();
-                self.hold = None;
+                // The session releases the previous generation before announcing this one.
+                self.contact = None;
                 self.seq = self.seq.max(generation.saturating_mul(1 << 24));
-                c.keyboard = Default::default();
-                c.keyboard.show(&c.w, true);
+                self.keys = Keyboard::default();
             }
             Action::Receive(Event::Bottom { lit, .. }) => {
-                self.ready = lit;
-                self.sleeping = !lit || self.fingers;
-                c.w.set_awake(!self.sleeping);
+                self.lit = lit;
+                if !lit {
+                    if !matches!(self.contact, Some(Contact::Wake)) {
+                        self.end(c, false);
+                    }
+                    self.keys = Keyboard::default();
+                }
             }
-            Action::Custom(t) if matches!(t.as_str(), "Keyboard" | "Pad" | "Functions") => {
-                self.start(c);
-                self.end(c);
-                self.keyboard = t != "Pad";
-                self.functions = t == "Functions";
-                c.keyboard = Default::default();
-                c.keyboard.show(&c.w, true);
+            Action::Custom(t)
+                if self.lit
+                    && matches!(
+                        t.as_str(),
+                        "Keyboard" | "Pad" | "Functions" | "ReleaseModifiers"
+                    ) =>
+            {
+                self.end(c, false);
+                self.keys = Keyboard::default();
+                self.surface = match t.as_str() {
+                    "Keyboard" => Surface::Keyboard,
+                    "Pad" => Surface::Pad,
+                    "Functions" => Surface::Functions,
+                    _ => {
+                        self.tap(c, None);
+                        return;
+                    }
+                };
+                self.tap(c, None);
             }
-            Action::Key(i, down) => self.key(c, i, down),
+            Action::Resize if matches!(self.contact, Some(Contact::Key)) => self.end(c, false),
             Action::Touch(kind, x, y) => self.touch(c, &kind, x, y),
             _ => {}
         }
     }
     fn render(&mut self, c: &mut Context) {
-        c.w.set_keyboard(self.keyboard);
-        c.w.set_functions(self.functions);
-        if self.functions {
-            use wdeck_ui::slint::Model;
-            let mut labels: Vec<String> = c.w.get_keys().iter().map(|s| s.to_string()).collect();
-            if labels.len() >= 20 {
-                for (i, s) in labels[..12].iter_mut().enumerate() {
-                    *s = format!("F{}", i + 1);
-                }
-                for (s, v) in labels[12..20]
-                    .iter_mut()
-                    .zip(["Home", "End", "PgUp", "PgDn", "Ins", "Del", "菜单", "⌫"])
-                {
-                    *s = v.into();
-                }
-                c.w.set_keys(wdeck_ui::strings(&labels));
-            }
+        use wdeck_ui::slint::Model;
+        let keyboard = !matches!(self.surface, Surface::Pad);
+        let functions = matches!(self.surface, Surface::Functions);
+        if keyboard && (c.w.get_functions() != functions || c.w.get_bottom_keys().row_count() == 0)
+        {
+            c.w.set_bottom_keys(wdeck_ui::model(self.layouts[usize::from(functions)].caps()));
         }
+        c.w.set_keyboard(keyboard);
+        c.w.set_functions(functions);
+        c.w.set_bottom_key_down(self.keys.pressed.map_or(-1, |key| key as i32));
+        c.w.set_bottom_shift(self.keys.modifiers.shift);
+        c.w.set_bottom_ctrl(self.keys.modifiers.ctrl);
+        c.w.set_bottom_alt(self.keys.modifiers.alt);
+        c.w.set_awake(self.lit && !matches!(self.contact, Some(Contact::Wake)));
     }
 }

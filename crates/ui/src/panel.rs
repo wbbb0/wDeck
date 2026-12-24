@@ -1,6 +1,7 @@
 use crate::{
     images::{Cache, Size},
-    model, strings, Line, SheetData,
+    layout::{Flow, Metrics},
+    strings, sync_rows, Deck, Line, SheetData,
 };
 use wdeck_protocol::{Control, Field, Nav, Page, Style};
 
@@ -9,6 +10,8 @@ pub struct Panel {
     pub page: Page,
     pub index: usize,
     pub offset: usize,
+    flow: Flow,
+    viewport: Option<(f32, bool, bool)>,
     pub choice: Option<Choice>,
 }
 pub struct Choice {
@@ -48,7 +51,7 @@ impl Panel {
         v
     }
     pub fn replace(&mut self, page: Page) {
-        let same = page.id == self.page.id;
+        let same = page.id == self.page.id && page.style == self.page.style;
         let key = if same && page.cursor.is_empty() {
             self.field().map(|f| f.key.as_str()).unwrap_or_default()
         } else {
@@ -67,7 +70,11 @@ impl Panel {
             });
         if !same {
             self.offset = 0;
+            self.flow = Flow::default();
         }
+        let (width, compact, hide_title) = self.viewport.unwrap_or((960., false, false));
+        self.flow
+            .build(&page, Metrics::new(&page, width, compact, hide_title));
         self.page = page;
     }
     pub fn field(&self) -> Option<&Field> {
@@ -75,107 +82,98 @@ impl Panel {
     }
     pub fn locate(&mut self, key: &str) -> bool {
         if let Some(i) = self.page.fields.iter().position(|f| f.key == key) {
+            self.flow.follow_focus();
             self.index = i;
             true
         } else {
             false
         }
     }
-    pub fn cols(&self) -> usize {
-        match self.page.style {
-            Style::Tiles => 2,
-            Style::Appearance => 4,
-            _ => 1,
-        }
+    pub fn has_siblings(&self) -> bool {
+        self.flow.siblings(self.index)
+    }
+    pub fn pan(&mut self, dy: f32, dragging: bool) {
+        self.index = self.flow.pan(self.index, dy, dragging);
     }
     pub fn step(&mut self, nav: Nav) -> bool {
-        let end = self.page.fields.len().saturating_sub(1);
-        let w = self.cols();
-        let i = self.index;
-        self.index = match nav {
-            Nav::Up => i.saturating_sub(w),
-            Nav::Down if i / w < end / w => (i + w).min(end),
-            Nav::Left if !i.is_multiple_of(w) => i - 1,
-            Nav::Right if i % w + 1 < w => (i + 1).min(end),
-            Nav::Lt => 0,
-            Nav::Rt => (i + 6 * w).min(end),
-            _ => i,
-        };
-        self.index != i
+        self.flow.follow_focus();
+        let old = self.index;
+        self.index = self.flow.target(old, nav);
+        self.index != old
     }
     pub(crate) fn render(
         &mut self,
         cache: &mut Cache,
-        height: f32,
+        w: &Deck,
         compact: bool,
         focus: bool,
     ) -> SheetData {
         let p = &self.page;
-        let modal = p.dialog();
-        let reserved = if compact { 58.0 } else { 84.0 }
-            + if !p.steps.is_empty() { 62.0 } else { 0.0 }
-            + if !p.note.is_empty() {
-                if modal {
-                    48.0
+        let width = w.get_view_w();
+        let hide_title = w.get_subpage() && !p.dialog();
+        self.viewport = Some((width, compact, hide_title));
+        let metrics = Metrics::new(p, width, compact, hide_title);
+        if self.flow.metrics != metrics {
+            self.flow.build(p, metrics);
+        }
+        let height = if p.dialog() {
+            w.get_dialog_h() - 24.
+        } else if compact {
+            w.get_view_h() - 53.
+        } else {
+            w.get_view_h()
+        };
+        let footer = if p.error.is_empty() { 0. } else { 36. };
+        let (window, ease) = self
+            .flow
+            .reveal(self.index, &mut self.offset, height - footer);
+        let rows = &self.flow.rows[window];
+        let offset = rows.first().map_or(0, |r| r.fields.start);
+        let mut items = Vec::new();
+        for row in rows {
+            for (column, i) in row.fields.clone().enumerate() {
+                let field = &p.fields[i];
+                let mut item = line(field, cache);
+                item.section = field.section.as_str().into();
+                item.column = column as i32;
+                item.columns = if matches!(p.style, Style::Tiles | Style::Appearance) {
+                    metrics.columns
                 } else {
-                    25.0
-                }
-            } else {
-                0.0
+                    row.fields.len()
+                } as i32;
+                item.top = row.y;
+                items.push(item);
             }
-            + if !p.error.is_empty() { 36.0 } else { 0.0 };
-        let pitch = match p.style {
-            Style::Browser => 51.,
-            Style::Confirm | Style::Dialog => 56.,
-            _ if compact => 57.,
-            _ => 66.,
+        }
+        // Keep pointer capture when a field refresh or a scroll changes rows.
+        let mut lines = if p.dialog() {
+            w.get_dialog_data().lines
+        } else {
+            w.get_data().lines
         };
-        let rows = (((height - reserved) / pitch).floor() as usize).clamp(1, 15);
-        let slots = match p.style {
-            Style::Tiles => 6,
-            Style::Appearance => 12,
-            _ => rows,
-        };
-        self.reveal(slots, self.cols());
-        let p = &self.page;
-        let lines = model(
-            p.fields
-                .iter()
-                .skip(self.offset)
-                .take(slots)
-                .map(|f| line(f, cache))
-                .collect(),
-        );
+        sync_rows(lines.clone(), items, |updated| lines = updated);
         SheetData {
+            lines,
+            gap: metrics.gap,
+            pad: metrics.pad,
+            head: metrics.head,
+            row_height: metrics.height,
+            foot: footer,
+            extent: self.flow.extent,
+            scroll: self.flow.scroll,
+            ease,
             title: p.title.as_str().into(),
             note: p.note.as_str().into(),
             image: cache.get(&p.art, Size::Detail),
-            lines,
             total: p.fields.len() as i32,
             focus: if focus { self.index as i32 } else { -1 },
-            offset: self.offset as i32,
+            offset: offset as i32,
             style: format!("{:?}", p.style).to_lowercase().into(),
             footer: p.error.as_str().into(),
             steps: strings(p.steps.iter().map(String::as_str)),
             step: p.step as i32,
             ..Default::default()
         }
-    }
-    pub fn reveal(&mut self, count: usize, columns: usize) {
-        if self.index < self.offset {
-            self.offset = self.index / columns * columns;
-        }
-        if self.index >= self.offset + count {
-            self.offset = (self.index + 1 - count).div_ceil(columns) * columns;
-        }
-        let max = self
-            .page
-            .fields
-            .len()
-            .saturating_sub(count)
-            .div_ceil(columns)
-            * columns;
-        self.offset = self.offset.min(max);
     }
 }
 
@@ -287,13 +285,13 @@ mod tests {
             p.step(key);
         }
         assert_eq!(p.index, 6);
-        p.reveal(6, 2);
+        p.flow.reveal(p.index, &mut p.offset, 396.);
         assert_eq!(p.offset, 2);
         let mut next = p.page.clone();
         next.fields.reverse();
         p.replace(next);
         assert_eq!(p.index, 0);
-        p.reveal(6, 2);
+        p.flow.reveal(p.index, &mut p.offset, 396.);
         assert_eq!(p.offset, 0);
     }
 }

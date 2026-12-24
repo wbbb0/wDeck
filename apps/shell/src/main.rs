@@ -14,11 +14,13 @@ fn main() -> anyhow::Result<()> {
 struct Sidebar {
     tab: usize,
     rail: bool,
+    page: Option<String>,
 }
 impl Sidebar {
     fn select(&mut self, c: &mut Context, tab: usize, focus: bool) {
         self.tab = tab.min(3);
         self.rail = !focus;
+        c.end_adjustment();
         c.w.set_on_rail(self.rail);
         c.send(Command::Shelf {
             tab: self.tab as u8,
@@ -31,17 +33,20 @@ impl wdeck_ui::Application for Sidebar {
             Action::Receive(Event::Activation { active: true, .. }) => {
                 self.rail = true;
                 self.tab = 0;
+                self.page = None;
             }
             Action::Receive(Event::Tabs { tab }) => {
                 self.tab = (tab as usize).min(3);
                 self.rail = false;
+                c.end_adjustment();
             }
             Action::Receive(Event::Page(_)) => {
-                if c.remote
-                    .as_ref()
-                    .is_some_and(|p| !p.page.id.starts_with("rail."))
-                {
-                    self.rail = false;
+                let next = c.remote.as_ref().map(|panel| panel.page.id.as_str());
+                if next != self.page.as_deref() {
+                    if next.is_some_and(|id| !id.starts_with("rail.")) {
+                        self.rail = false;
+                    }
+                    self.page = next.map(str::to_owned);
                 }
             }
             Action::Tab(i) => self.select(c, i, true),
@@ -77,6 +82,26 @@ impl wdeck_ui::Application for Sidebar {
                     (Nav::A, "进入"),
                     (Nav::B, "收起"),
                 ],
+            );
+        } else if let Some(field) = c.adjusted_control() {
+            let (prev, next) = if matches!(field.control, Control::Choice { .. }) {
+                ("上一项", "下一项")
+            } else {
+                ("减小", "增大")
+            };
+            hints(
+                &c.w,
+                &[
+                    (Nav::Left, prev),
+                    (Nav::Right, next),
+                    (Nav::A, "完成"),
+                    (Nav::B, "退出调整"),
+                ],
+            );
+        } else if c.adjustable_control().is_some() {
+            hints(
+                &c.w,
+                &[(Nav::A, "调整"), (Nav::Left, "侧栏"), (Nav::B, "返回")],
             );
         } else {
             hints(

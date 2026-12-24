@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use wdeck_protocol::*;
 use wdeck_ui::{
     browser::{Browser, Operation},
-    hints, strings, Action, Context,
+    hints, Action, Context,
 };
 
 fn main() -> anyhow::Result<()> {
@@ -138,7 +138,7 @@ impl wdeck_ui::Application for Files {
             }
         }
         c.w.set_tab(self.index as i32);
-        c.w.set_tabs(strings(&names));
+        c.tabs(&names);
         let tab = &mut self.tabs[self.index];
         tab.render(c);
         if tab.picker.is_none() {

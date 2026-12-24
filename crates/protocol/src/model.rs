@@ -246,6 +246,11 @@ pub struct Field {
     /// Leave off for accounts, indexed resources and destructive actions.
     #[serde(default)]
     pub keep_edit: bool,
+    /// Presentation only. A section starts a row and never becomes a focus target.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub section: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inline: bool,
 }
 impl Field {
     pub fn new(key: impl Into<String>, label: impl Into<String>) -> Self {
@@ -257,6 +262,10 @@ impl Field {
     }
     pub fn note(mut self, detail: impl Into<String>) -> Self {
         self.detail = detail.into();
+        self
+    }
+    pub fn section(mut self, title: impl Into<String>) -> Self {
+        self.section = title.into();
         self
     }
     pub fn value(mut self, value: impl Into<String>) -> Self {
@@ -390,6 +399,14 @@ impl Page {
     }
     pub fn push(&mut self, field: Field) {
         self.fields.push(field);
+    }
+    /// Place related controls together. Clients may wrap them at narrow widths.
+    pub fn row(&mut self, fields: impl IntoIterator<Item = Field>) {
+        self.fields
+            .extend(fields.into_iter().enumerate().map(|(i, mut f)| {
+                f.inline = i != 0 && f.section.is_empty();
+                f
+            }));
     }
     /// Two monospace lines per dialog row. Preserve every separator and
     /// prefer wrapping at directory boundaries to splitting a filename.

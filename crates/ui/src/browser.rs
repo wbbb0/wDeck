@@ -209,11 +209,12 @@ impl Browser {
         let mut nav = match event {
             Action::Nav(nav) => nav,
             Action::Wheel(_, dy) => {
-                if dy > 0. {
-                    Nav::Up
-                } else {
-                    Nav::Down
-                }
+                self.panel.pan(-dy, false);
+                return None;
+            }
+            Action::Gesture(op, _, dy) if op == "sheet-pan" => {
+                self.panel.pan(dy, true);
+                return None;
             }
             Action::Click(id) => {
                 if !self.panel.locate(&id) {

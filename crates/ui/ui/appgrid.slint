@@ -1,0 +1,119 @@
+import {Palette, Glyph, Label, Line} from "theme.slint";
+
+component IconTile inherits Rectangle {
+    in property <Line> item;
+    in property <bool> current;
+    in property <bool> hovered;
+
+    icon-box:=Rectangle {
+        x:(parent.width - self.width)/2;
+        y:5*Palette.u;
+        width:62*Palette.u; height:self.width;
+        border-radius:14*Palette.u;
+        border-width:root.current ? 2*Palette.u : 0px;
+        border-color:Palette.accent;
+        background:root.hovered || root.current ? Palette.raised : transparent;
+        if root.item.pix.width > 0 : Image {
+            x:7*Palette.u;y:self.x;
+            width:parent.width - 2*self.x;height:self.width;
+            source:root.item.pix;image-fit:contain;
+        }
+        if root.item.pix.width == 0 : Glyph {
+            x:(parent.width - self.width)/2;y:self.x;width:29*Palette.u;
+            ink:root.current ? Palette.accent : Palette.subtle;kind:root.item.icon;
+        }
+    }
+    Label {
+        x:3*Palette.u;y:icon-box.y+icon-box.height;
+        width:parent.width - 2*self.x;height:parent.height - self.y;
+        text:root.item.title;horizontal-alignment:center;
+        color:root.current ? Palette.accent : Palette.ink;
+        font-size:12.5*Palette.u;font-weight:root.current ? 700 : 500;
+    }
+}
+
+export component AppGrid inherits Rectangle {
+    in property <[Line]> items;
+    in property <string> heading;
+    in property <int> first;
+    in property <int> columns;
+    in property <int> current;
+    in property <float> scroll;
+    in property <bool> ease;
+    in property <length> cell-width;
+    in property <length> row-height;
+    in property <length> heading-height;
+    callback click(string);
+    callback menu(string);
+    callback drag(float);
+    callback wheel(float);
+
+    clip:true;background:Palette.bg;
+    private property <int> cols:max(1,self.columns);
+    private property <length> inset:(self.width - self.cols*self.cell-width)/2;
+    private property <length> offset:self.scroll*self.row-height;
+    animate offset {duration:surface.dragged || !root.ease ? 0ms : Palette.fast;easing:cubic-bezier(0.2,0.77,0.14,1);}
+
+    Label {
+        x:max(root.inset,18*Palette.u);y:0px;
+        width:parent.width - 2*self.x;height:root.heading-height;
+        text:root.heading;font-size:19*Palette.u;font-weight:750;
+    }
+    Rectangle {
+        x:0px;y:root.heading-height;width:parent.width;height:max(0px,parent.height - self.y);
+        clip:true;
+        for app[i] in root.items : IconTile {
+            property <int> index:root.first+i;
+            x:root.inset + mod(self.index,root.cols)*root.cell-width;
+            y:floor(self.index/root.cols)*root.row-height - root.offset;
+            width:root.cell-width;height:root.row-height;
+            item:app;current:self.index==root.current;hovered:surface.has-hover && surface.target==app.id;
+        }
+        surface:=TouchArea {
+            x:0px;y:0px;width:parent.width;height:parent.height;
+            property <length> content-x:self.mouse-x - root.inset;
+            property <length> content-y:self.mouse-y + root.offset;
+            property <int> index:floor(self.content-y/root.row-height)*root.cols + floor(self.content-x/root.cell-width) - root.first;
+            property <string> target:self.content-x>=0px && self.content-x<root.cols*root.cell-width && self.content-y>=0px
+                && self.mouse-y>=0px && self.mouse-y<self.height && self.index>=0 && self.index<root.items.length ? root.items[self.index].id : "";
+            property <bool> tracking;
+            property <bool> dragged;
+            property <length> start-x;
+            property <length> start-y;
+            property <length> previous-y;
+            property <string> start-id;
+            property <float> moved-x:abs((self.start-x - self.mouse-x)/Palette.u);
+            property <float> moved-y:abs((self.start-y - self.mouse-y)/Palette.u);
+            pointer-event(e)=>{
+                if e.kind==PointerEventKind.down && e.button==PointerEventButton.right {
+                    if self.target!="" {root.menu(self.target);}
+                } else if e.kind==PointerEventKind.down {
+                    self.tracking=true;
+                    self.dragged=false;
+                    self.start-x=self.mouse-x;
+                    self.start-y=self.mouse-y;
+                    self.previous-y=self.mouse-y;
+                    self.start-id=self.target;
+                } else if e.kind==PointerEventKind.up && self.tracking && e.button!=PointerEventButton.right {
+                    self.tracking=false;
+                    if !self.dragged && self.start-id!="" && self.target==self.start-id
+                        && self.moved-x<9 && self.moved-y<9 {
+                        root.click(self.start-id);
+                    }
+                    self.dragged=false;
+                } else if e.kind==PointerEventKind.cancel {
+                    self.tracking=false;
+                    self.dragged=false;
+                }
+            }
+            moved=>{
+                if self.tracking && (self.dragged || self.moved-y>7) {
+                    self.dragged=true;
+                    root.drag((self.previous-y - self.mouse-y)/Palette.u);
+                    self.previous-y=self.mouse-y;
+                }
+            }
+            scroll-event(e)=>{root.wheel(e.delta-y/Palette.u);return accept;}
+        }
+    }
+}

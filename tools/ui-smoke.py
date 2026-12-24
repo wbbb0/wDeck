@@ -88,9 +88,52 @@ def exercise(app,dir,tmp):
         send(link,{"Library":{"games":[],"apps":[]}})
         time.sleep(.4)
         screenshot(dir,"empty")
-        send(link,{"Library":{"games":fixtures(tmp),"apps":[]}})
+        games = fixtures(tmp)
+        apps = [dict(id=f"app-{i}", title=f"应用 {i}", icon=games[i%9]["art"]["cover"],
+                     summary="", pinned=True, running=False) for i in range(42)]
+        send(link,{"Library":{"games":games,"apps":apps}})
         time.sleep(.55)
         screenshot(dir,"home")
+        def click(x, y=40):
+            xd("mousemove", x, y, "click", 1)
+            time.sleep(.22)
+
+        link.settimeout(3)
+        click(430)
+        screenshot(dir,"favorites")
+        click(240)
+        screenshot(dir,"applications")
+        key("Return")
+        assert read(link)["command"] == {"Open": {"Files": None}}
+        click(520)
+        key("Return")
+        assert read(link)["command"] == {"Open": "Layouts"}
+        page = quick_page(22, 42, 40, 0, "settings", "")["Page"]
+        page.update(title="系统设置", style="List")
+        page["fields"] = [dict(page["fields"][2], key=f"f{i}", label=f"设置 {i+1}", icon="")
+                          for i in range(30)]
+        send(link, {"Page":page})
+        time.sleep(.2)
+        key(*(["Down"]*10))
+        screenshot(dir, "settings-scroll")
+        click(420, 604)
+        assert read(link)["command"] == {"Field":{"revision":22,"key":"f10","value":""}}
+        key("Page_Up")
+        xd("mousemove", 260, 535, "mousedown", 1, "mousemove", 260, 404,
+           "sleep", .06, "mousemove", 260, 269, "mouseup", 1)
+        time.sleep(.3)
+        screenshot(dir, "settings-drag")
+        key("Return")
+        request = read(link)["command"]
+        assert request == {"Field":{"revision":22,"key":"f4","value":""}}, request
+        send(link, {"Ping":1})
+        assert read(link)["command"] == {"Pong":1}
+        click(80)
+        assert read(link)["command"] == "Back"
+        send(link,{"Page":None})
+        time.sleep(.2)
+        click(330)
+        screenshot(dir,"library-return")
         key("Down")
         screenshot(dir,"grid")
         key("Menu")
@@ -113,7 +156,7 @@ def exercise(app,dir,tmp):
         print("Home UI smoke passed")
 
 
-def quick_page(revision, brightness, volume):
+def quick_page(revision, brightness, volume, profile, page_id, cursor):
     def field(key, label, icon="", value="", control="Link"):
         return dict(key=key, label=label, detail="", value=value, icon=icon,
                     control=control, disabled=False, primary=False)
@@ -124,57 +167,160 @@ def quick_page(revision, brightness, volume):
         }})
 
     return {"Page": dict(
-        id="rail.quick", revision=revision, title="快速控制", note="", art="", style="Quick",
+        id=page_id, revision=revision, title="快速控制", note="", art="", style="Quick",
         fields=[slider("volume", "音量", "volume", 0, 5, volume),
                 slider("brightness", "主屏亮度", "sun", 1, 1, brightness),
                 field("wifi", "Wi-Fi", "wifi", "开"), field("bluetooth", "蓝牙", "bluetooth", "关"),
+                field("profile", "性能档位", control={"Choice": {
+                    "items": ["均衡", "性能", "节能"], "index": profile,
+                }}),
                 field("quiet", "免打扰", control={"Toggle": False}),
                 field("display", "显示与亮度", "sun"), field("audio", "音频设备", "volume")],
-        cursor="", primary="", secondary="", steps=[], step=0, error="",
+        cursor=cursor, primary="", secondary="", steps=[], step=0, error="",
     )}
+
+
+def exercise_files(app, out, tmp):
+    with client(app, "files", tmp) as (link, _):
+        link.settimeout(3)
+        for name in ["first", "second"]:
+            request=read(link)["command"]["Browse"]
+            entry=dict(path="/"+name, name=name, directory=True, size=None, detail="", icon="")
+            send(link,{"Browse":dict(serial=request["serial"], path=request["path"],
+                                     entries=[entry], error="", truncated=False)})
+            time.sleep(.26)
+            if name=="first":
+                key("ctrl+t")
+        screenshot(out,"file-tabs")
+        xd("mousemove", 352, 40, "click", 1)
+        key("Return")
+        request=read(link)["command"]["Browse"]
+        assert request["path"]=="/first", request
+        print("File tab pointer smoke passed")
 
 
 def exercise_shell(app, out, tmp):
     with client(app, "shell", tmp) as (link, win):
         link.settimeout(3)
 
-        def redraw(revision, brightness, volume=40):
-            send(link, quick_page(revision, brightness, volume))
-            send(link, {"Ping": revision})
-            assert read(link)["command"] == {"Pong": revision}, "quick page was not processed"
-
-        def expect_level(revision, control, level, action):
+        def expect(command, action):
             try:
                 request = read(link)
             except TimeoutError as error:
-                raise AssertionError(f"{action}: no {control} field request for {level}%") from error
-            expected = {"Field": {"revision": revision, "key": control, "value": str(level)}}
-            assert request["generation"] == 1 and request["command"] == expected, (action, request)
+                raise AssertionError(f"{action}: no request for {command}") from error
+            assert request["generation"] == 1 and request["command"] == command, (action, request)
+
+        next_ping = 0
+
+        def fence(action):
+            nonlocal next_ping
+            next_ping += 1
+            send(link, {"Ping": next_ping})
+            expect({"Pong": next_ping}, action)
+
+        def redraw(revision, brightness, volume=40, profile=0, page="rail.quick", cursor=""):
+            send(link, quick_page(revision, brightness, volume, profile, page, cursor))
+            fence(f"redraw {page} r{revision}")
+
+        def nav(direction):
+            send(link, {"Navigate": direction})
+
+        def expect_field(revision, name, value, action):
+            expect({"Field": {"revision": revision, "key": name, "value": str(value)}}, action)
 
         redraw(1, 28)
         # Verify the initial focus really belongs to the rail.
-        send(link, {"Navigate": "down"})
-        assert read(link)["command"] == {"Shelf": {"tab": 1}}
-        send(link, {"Navigate": "up"})
-        assert read(link)["command"] == {"Shelf": {"tab": 0}}
+        nav("down")
+        expect({"Shelf": {"tab": 1}}, "verify initial rail focus")
+        nav("up")
+        expect({"Shelf": {"tab": 0}}, "return to quick controls")
         geometry = dict(line.split("=", 1) for line in xd("getwindowgeometry", "--shell", win).splitlines())
         assert (geometry["WIDTH"], geometry["HEIGHT"]) == ("1280", "720"), geometry
         time.sleep(0.4)
         # At this screen size (1102, 195) is 62% along the second row's track.
         xd("mousemove", "--sync", "--window", win, 1102, 195, "click", 1)
-        expect_level(1, "brightness", 62, "mouse click on the second slider")
-        # A brightness-only update keeps the same page capability.
+        expect_field(1, "brightness", 62, "mouse click on the second slider")
         redraw(1, 62)
         key("Right")
-        expect_level(1, "brightness", 63, "first keyboard direction after clicking the slider")
-        redraw(1, 63)
-        send(link, {"Navigate": "left"})
-        expect_level(1, "brightness", 62, "controller direction after a page update")
-        redraw(2, 62, volume=45)
+        fence("Right while focused without entering adjustment")
+        key("Return")
+        fence("A enters slider adjustment without changing its value")
+        key("Right")
+        expect_field(1, "brightness", 63, "keyboard direction after A")
+        redraw(2, 63)
         screenshot(out, "shell-brightness")
-        key("Up", "Right")
-        expect_level(2, "volume", 50, "keyboard navigation to the first row")
-        print("Shell slider focus smoke passed")
+        nav("left")
+        expect_field(2, "brightness", 62, "controller direction after a new revision")
+        redraw(2, 62)
+        key("Escape")
+        fence("B exits adjustment without rolling back brightness")
+        key("Right")
+        fence("Right after leaving adjustment")
+        key("Left")
+        nav("down")
+        expect({"Shelf": {"tab": 1}}, "Left returns to the rail outside adjustment")
+        nav("up")
+        expect({"Shelf": {"tab": 0}}, "return to quick controls")
+        redraw(3, 62)
+        nav("right")  # Enter the rail's selected page; brightness is still highlighted.
+        nav("a")
+        fence("re-enter brightness adjustment")
+        xd("mousemove", "--sync", "--window", win, 1075, 113, "click", 1)
+        expect_field(3, "volume", 55, "point at a different slider during adjustment")
+        redraw(4, 62, volume=55)
+        nav("right")
+        fence("mouse switches to volume with adjustment off")
+        nav("a")
+        nav("right")
+        expect_field(4, "volume", 60, "volume adjusts only after another A")
+
+        redraw(5, 62, volume=60, page="display-settings", cursor="volume")
+        nav("right")
+        fence("changing page clears adjustment even with the same field key")
+        redraw(6, 62, volume=60, page="display-settings", cursor="profile")
+        nav("a")
+        fence("A enters Choice adjustment on a child page")
+        nav("right")
+        expect_field(6, "profile", 1, "Right advances the current Choice")
+        redraw(7, 62, volume=60, profile=1, page="display-settings")
+        nav("left")
+        expect_field(7, "profile", 0, "Left changes the Choice after acknowledgement")
+        redraw(8, 62, volume=60, page="display-settings")
+        nav("a")
+        nav("right")
+        fence("second A leaves Choice adjustment and keeps its value")
+        nav("left")
+        redraw(9, 62, volume=60, page="display-settings")
+        nav("down")
+        expect({"Shelf": {"tab": 1}}, "same child-page update keeps rail focus after Left")
+
+        redraw(10, 62, volume=60, page="display-settings", cursor="volume")
+        nav("right")
+        nav("a")
+        nav("right")
+        expect_field(10, "volume", 65, "confirm adjustment before losing focus")
+        redraw(11, 62, volume=65, page="display-settings")
+        for active in [False, True]:
+            send(link, {"Activation": {
+                "generation": 1, "active": active, "visible": True, "task": "shell",
+            }})
+            fence("change shell activation")
+        redraw(12, 62, volume=65, page="display-settings", cursor="volume")
+        nav("right")
+        fence("focus recovery does not restore adjustment")
+        redraw(13, 62, volume=37, cursor="volume")
+        nav("a")
+        nav("right")
+        expect_field(13,"volume",40,"snap to the next valid volume tick")
+        redraw(14, 62, volume=37)
+        nav("left")
+        expect_field(14,"volume",35,"snap to the previous valid volume tick")
+        changed=quick_page(15,62,37,0,"rail.quick","volume")
+        changed["Page"]["fields"][0]["control"]["Range"]["step"]=1
+        send(link,changed)
+        nav("right")
+        fence("replacing the slider scale clears adjustment")
+        print("Shell control adjustment smoke passed")
 
 if __name__=="__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -187,4 +333,5 @@ if __name__=="__main__":
         home = args.home.resolve()
         if not args.shell_only:
             exercise(home, args.out, Path(path))
+            exercise_files(home.with_name("wdeck-files"), args.out, Path(path))
         exercise_shell(home.with_name("wdeck-shell"), args.out, Path(path))

@@ -10,6 +10,7 @@ export component Sidebar inherits Rectangle {
     in property <[Hint]> hints;
     in property <bool> modal;
     callback select(int);
+    callback pan(float);
     callback click(string);
     callback menu(string);
     callback hit(string);
@@ -40,7 +41,7 @@ export component Sidebar inherits Rectangle {
             }
         }
         if !root.modal : Sheet {x:65*Palette.u;y:0px;width:parent.width - self.x; height:parent.height - 53*Palette.u;
-            compact:true; data:root.data; click(id)=>{root.click(id);} menu(id)=>{root.menu(id);}
+            compact:true; data:root.data;pan(dy)=>{root.pan(dy);} click(id)=>{root.click(id);} menu(id)=>{root.menu(id);}
             amount(id,n)=>{root.amount(id,n);} outside=>{root.outside();} wheel(n)=>{root.wheel(n);}}
         if root.modal : Rectangle {x:65*Palette.u;width:parent.width - self.x;}
         Footer {x:65*Palette.u; width:parent.width - self.x; height:53*Palette.u; y:parent.height - self.height;

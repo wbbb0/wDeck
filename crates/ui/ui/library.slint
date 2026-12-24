@@ -110,7 +110,7 @@ export component Library inherits Rectangle {
         }
     }
     all:=Rectangle {
-        y:root.travel - root.y-offset; height:root.height; width:root.width;clip:true;
+        y:root.have-recent ? root.travel - root.y-offset : 0px; height:root.height; width:root.width;clip:true;
         Rectangle {y:69*Palette.u;width:parent.width;height:parent.height - self.y;clip:true;
             for item in root.grid : Tile {
                 x:root.side + mod(item.index,max(1,root.columns))*root.pitch;

@@ -1,7 +1,72 @@
 use super::{panel::Choice, Action, Context, Edit, Panel};
 use wdeck_protocol::*;
 
+// System values may originate from a finer-grained control. Always send a
+// legal neighboring tick, even when the maximum isn't a multiple of step.
+fn range_value(
+    min: i32,
+    max: i32,
+    step: i32,
+    value: i32,
+    amount: Option<f32>,
+    delta: i32,
+) -> Option<i32> {
+    if step <= 0 || min >= max {
+        return None;
+    }
+    let base = i64::from(min);
+    let span = i64::from(max) - base;
+    let step = i64::from(step);
+    let current = i64::from(value.clamp(min, max)) - base;
+    let position = match amount {
+        Some(q) if q >= 0.999 => span,
+        Some(q) => (span as f64 * f64::from(q.clamp(0., 1.)) / step as f64).round() as i64 * step,
+        None if delta < 0 => (current - 1).max(0) / step * step,
+        None => (current / step + 1) * step,
+    };
+    Some((base + position.min(span)) as i32)
+}
+
+#[derive(PartialEq)]
+enum Scale {
+    Range(i32, i32, i32),
+    Choice(Vec<String>),
+}
+pub(crate) struct Adjustment {
+    page: String,
+    field: String,
+    scale: Scale,
+}
+impl Adjustment {
+    fn start(page: &Page, field: &Field) -> Option<Self> {
+        let scale = match &field.control {
+            Control::Range { min, max, step, .. } => Scale::Range(*min, *max, *step),
+            Control::Choice { items, .. } => Scale::Choice(items.clone()),
+            _ => return None,
+        };
+        Some(Self {
+            page: page.id.clone(),
+            field: field.key.clone(),
+            scale,
+        })
+    }
+    fn matches(&self, page: &Page, field: &Field) -> bool {
+        self.page == page.id
+            && self.field == field.key
+            && match (&self.scale, &field.control) {
+                (Scale::Range(a, b, c), Control::Range { min, max, step, .. }) => {
+                    (a, b, c) == (min, max, step)
+                }
+                (Scale::Choice(old), Control::Choice { items, .. }) => old == items,
+                _ => false,
+            }
+    }
+}
 impl Context {
+    pub fn end_adjustment(&mut self) {
+        self.adjusting = None;
+    }
+
     fn submit(
         &mut self,
         revision: u64,
@@ -87,23 +152,7 @@ impl Context {
                 max,
                 step,
                 value,
-            } => {
-                if min >= max || step <= 0 {
-                    return None;
-                }
-                let x = if let Some(q) = amount {
-                    let n = ((max - min) as f32 * q.clamp(0., 1.) / step as f32).round() as i32;
-                    if q >= 0.999 {
-                        max
-                    } else {
-                        min + n * step
-                    }
-                } else {
-                    let d = if delta == 0 { 1 } else { delta };
-                    value.saturating_add(d * step)
-                };
-                x.clamp(min, max).to_string()
-            }
+            } => range_value(min, max, step, value, amount, delta)?.to_string(),
             Control::Choice { items, index } => {
                 if items.is_empty() {
                     return None;
@@ -141,15 +190,64 @@ impl Context {
         self.submit(revision, key, value, remote)
     }
     fn pointer_field(&mut self, id: &str, amount: Option<f32>, shell: bool) -> Option<Action> {
+        self.adjusting = None;
         if !self.panel_mut()?.locate(id) {
             return None;
         }
         if shell {
             self.w.set_on_rail(false);
+            if amount.is_none()
+                && self
+                    .panel()?
+                    .field()
+                    .is_some_and(|field| matches!(field.control, Control::Range { .. }))
+            {
+                return None;
+            }
         }
         self.field(amount, 0)
     }
+
+    fn shell_panel(&self) -> bool {
+        self.role == Role::Shell
+            && self.local.is_none()
+            && self
+                .remote
+                .as_ref()
+                .is_some_and(|panel| !panel.page.dialog())
+    }
+
+    pub fn is_adjustable(field: &Field) -> bool {
+        !field.disabled
+            && match &field.control {
+                Control::Range { min, max, step, .. } => min < max && *step > 0,
+                Control::Choice { items, .. } => !items.is_empty(),
+                _ => false,
+            }
+    }
+
+    pub fn adjustable_control(&self) -> Option<&Field> {
+        if !self.shell_panel() || self.w.get_on_rail() {
+            return None;
+        }
+        self.remote
+            .as_ref()?
+            .field()
+            .filter(|field| Self::is_adjustable(field))
+    }
+
+    pub fn adjusted_control(&self) -> Option<&Field> {
+        let current = self.adjusting.as_ref()?;
+        let field = self.adjustable_control()?;
+        current
+            .matches(&self.remote.as_ref()?.page, field)
+            .then_some(field)
+    }
+
     pub(crate) fn filter(&mut self, mut event: Action) -> Option<Action> {
+        if matches!(event, Action::Dismiss | Action::Context(_)) {
+            self.adjusting = None;
+        }
         if matches!(
             event,
             Action::Receive(_) | Action::Render | Action::Resize | Action::Dismiss
@@ -159,8 +257,12 @@ impl Context {
         if let Action::Custom(text) = &event {
             event = match text.as_str() {
                 "Accept" if self.edit.is_some() => return self.edit_key(35),
-                "Exit" => return Some(event),
+                "Exit" => {
+                    self.adjusting = None;
+                    return Some(event);
+                }
                 "Dismiss" => {
+                    self.adjusting = None;
                     self.end_edit();
                     self.local = None;
                     self.send(if self.role == Role::Shell {
@@ -190,21 +292,36 @@ impl Context {
             }
         }
         if let Action::Nav(Nav::Home) = event {
+            self.adjusting = None;
             self.send(Command::Home);
             return None;
         }
         if self.panel().is_none() {
             return Some(event);
         }
-        let shell = self.role == Role::Shell
-            && self.local.is_none()
-            && !self.remote.as_ref().is_some_and(|p| p.page.dialog());
+        let shell = self.shell_panel();
         let rail = shell && self.w.get_on_rail();
         if shell
             && (matches!(event, Action::Tab(_) | Action::Nav(Nav::Lb | Nav::Rb))
                 || (rail && matches!(event, Action::Nav(_))))
         {
+            self.adjusting = None;
             return Some(event);
+        }
+        if self.adjusted_control().is_some() {
+            match event {
+                Action::Nav(Nav::A | Nav::B) => {
+                    self.adjusting = None;
+                    return None;
+                }
+                Action::Nav(n @ (Nav::Left | Nav::Right)) => {
+                    return self.field(None, if n == Nav::Right { 1 } else { -1 });
+                }
+                Action::Nav(_) => return None,
+                _ => {}
+            }
+        } else {
+            self.adjusting = None;
         }
         match event {
             Action::Nav(Nav::B) => {
@@ -222,19 +339,23 @@ impl Context {
                 self.send(Command::Back);
                 None
             }
-            Action::Nav(Nav::A) => self.field(None, 0),
+            Action::Nav(Nav::A) => {
+                if let Some(field) = self.adjustable_control() {
+                    let page = self.remote.as_ref()?;
+                    self.adjusting = Adjustment::start(&page.page, field);
+                    return None;
+                }
+                self.field(None, 0)
+            }
             Action::Nav(Nav::X) => {
                 if self.panel()?.page.style == Style::Confirm {
                     return None;
                 }
                 let next = self.panel()?.page.primary.clone();
                 if !next.is_empty()
-                    && self
-                        .panel()?
-                        .page
-                        .fields
-                        .iter()
-                        .any(|f| f.key == next && !f.disabled)
+                    && self.panel()?.page.fields.iter().any(|f| {
+                        f.key == next && !f.disabled && (!shell || !Self::is_adjustable(f))
+                    })
                 {
                     self.panel_mut()?.locate(&next);
                     return self.field(None, 0);
@@ -242,14 +363,22 @@ impl Context {
                 None
             }
             Action::Nav(n @ (Nav::Left | Nav::Right)) => {
+                if shell && n == Nav::Left {
+                    return Some(Action::Nav(n));
+                }
+                if !shell && self.panel()?.has_siblings() {
+                    self.panel_mut()?.step(n);
+                    return None;
+                }
                 if self.panel()?.field().is_some_and(|f| {
                     matches!(f.control, Control::Choice { .. } | Control::Range { .. })
                 }) {
+                    if shell {
+                        return None;
+                    }
                     return self.field(None, if n == Nav::Right { 1 } else { -1 });
                 }
-                if !self.panel_mut()?.step(n) && shell && n == Nav::Left {
-                    return Some(Action::Nav(n));
-                }
+                self.panel_mut()?.step(n);
                 None
             }
             Action::Nav(n) => {
@@ -257,8 +386,13 @@ impl Context {
                 None
             }
             Action::Wheel(_, dy) => {
-                self.panel_mut()?
-                    .step(if dy > 0. { Nav::Up } else { Nav::Down });
+                self.adjusting = None;
+                self.panel_mut()?.pan(-dy, false);
+                None
+            }
+            Action::Gesture(op, _, dy) if op == "sheet-pan" => {
+                self.adjusting = None;
+                self.panel_mut()?.pan(dy, true);
                 None
             }
             Action::Click(id) => self.pointer_field(&id, None, shell),
@@ -289,4 +423,29 @@ pub fn navigation(name: &str) -> Option<Nav> {
         "Close" => Close,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn adjustments_align_to_the_declared_scale() {
+        for (min, max, step, start, left, right) in [
+            (0, 100, 5, 37, 35, 40),
+            (0, 100, 5, 1, 0, 5),
+            (0, 100, 5, 99, 95, 100),
+            (2, 10, 3, 10, 8, 10),
+            (2, 10, 3, 2, 2, 5),
+            (2, 10, 3, 5, 2, 8),
+            (i32::MIN, i32::MAX, 1, i32::MAX, i32::MAX - 1, i32::MAX),
+        ] {
+            for (dir, expected) in [(-1, left), (1, right)] {
+                let n = range_value(min, max, step, start, None, dir).unwrap();
+                assert_eq!(n, expected);
+                assert!(Field::new("range", "")
+                    .range(min, max, step, start)
+                    .checked(&n.to_string()));
+            }
+        }
+    }
 }

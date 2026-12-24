@@ -1,5 +1,6 @@
 import {Header, Banner, Footer} from "chrome.slint";
 import {Library} from "library.slint";
+import {AppGrid} from "appgrid.slint";
 import {Sheet} from "sheet.slint";
 import {Palette, Glyph, Label, Hint, Line, SheetData, Cover} from "theme.slint";
 import {Editor,TouchPanel} from "keyboard.slint";
@@ -24,6 +25,7 @@ export component Deck inherits Window {
     in property <bool> on-rail;
     in property <bool> modal;
     in property <bool> page;
+    in property <bool> subpage;
     in property <SheetData> data;
     in property <SheetData> dialog-data;
     in property <[Cover]> recent;
@@ -47,6 +49,24 @@ export component Deck inherits Window {
     in property <image> hero;
     in property <image> previous;
     in property <bool> blend;
+    in property <[Cover]> favorite-grid;
+    in property <int> favorite-count;
+    in property <int> favorite-columns:7;
+    in property <int> favorite-current;
+    in property <bool> favorite-dragging;
+    in property <float> favorite-scroll;
+    in property <string> favorite-sort;
+    in property <string> favorite-filter;
+    in property <bool> application-ease;
+    in property <[Line]> application-items;
+    in property <string> application-title;
+    in property <int> application-first;
+    in property <int> application-columns:9;
+    in property <int> application-current;
+    in property <float> application-scroll;
+    in property <float> application-cell-width:100;
+    in property <float> application-row-height:92;
+    in property <float> application-heading-height:49;
     in property <string> message;
     in property <string> toast;
     in property <string> toast-body;
@@ -65,6 +85,7 @@ export component Deck inherits Window {
     property <length> foot:role=="shell" || role=="bottom" ? 0px : 54*Palette.u;
     property <length> content:self.height - head - foot;
     out property <float> view-w:self.width/Palette.u;
+    out property <float> dialog-h:(self.height - foot)/Palette.u;
     out property <float> view-h:content/Palette.u;
     callback action(string);
     callback click(string);
@@ -105,28 +126,50 @@ export component Deck inherits Window {
     }
     if sheet-mode : Header {
         x:0px;y:0px;width:parent.width;height:root.head; name:root.role=="home" ? "" : root.caption;
+        subpage:root.subpage; page-title:root.data.title; back=>{root.action("B");}
         selected:root.tab; labels:root.tabs; wifi:root.wifi; bluetooth:root.bluetooth;
         notice:root.unread;status:root.status;select(index)=>{root.select(index);}
     }
-    if role=="home" && !page : Library {
+    if role=="home" : Library {
+        visible:!root.page && root.tab==1;
         x:0px;width:parent.width;y:root.head;height:root.content;
         recent:root.recent;grid:root.grid;count:root.count;columns:root.columns;current:root.current;last:root.last;
-        top:root.top;favorites:root.tab==2;have-recent:root.have-recent;dragging:root.dragging;
+        top:root.top;have-recent:root.have-recent;dragging:root.dragging;
         scroll:root.scroll;shift:root.shift;displacement:root.displacement;sort:root.sort;filter:root.filter;
         name:root.name;info:root.info;play:root.play;icon:root.game-icon;hero:root.hero;previous:root.previous;blend:root.blend;
         action(name)=>{root.action(name);} gesture(op,px,py)=>{root.gesture(op,px,py);}
         wheel(dx,dy)=>{root.wheel(dx,dy);}
     }
+    if role=="home" : Library {
+        visible:!root.page && root.tab==2;
+        x:0px;width:parent.width;y:root.head;height:root.content;favorites:true;
+        grid:root.favorite-grid;count:root.favorite-count;columns:root.favorite-columns;current:root.favorite-current;
+        dragging:root.favorite-dragging;scroll:root.favorite-scroll;sort:root.favorite-sort;filter:root.favorite-filter;
+        action(name)=>{root.action(name);} gesture(op,px,py)=>{root.gesture(op,px,py);}
+        wheel(dx,dy)=>{root.wheel(dx,dy);}
+    }
+    if role=="home" && tab==0 && !page : AppGrid {
+        x:0px;y:root.head;width:root.width;height:root.content;
+        ease:root.application-ease;items:root.application-items; heading:root.application-title; first:root.application-first;
+        columns:root.application-columns; current:root.application-current; scroll:root.application-scroll;
+        cell-width:root.application-cell-width*Palette.u;
+        row-height:root.application-row-height*Palette.u;
+        heading-height:root.application-heading-height*Palette.u;
+        click(id)=>{root.click(id);} menu(id)=>{root.context(id);}
+        drag(dy)=>{root.gesture("apps-drag",0,dy);} wheel(dy)=>{root.wheel(0,dy);}
+    }
     if sheet-mode && page : Sheet {
-        x:0px;width:parent.width;y:root.head; height:root.content; data:root.data;
+        x:0px;width:parent.width;y:root.head; height:root.content; data:root.data;hide-title:root.subpage;
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);} amount(id,n)=>{root.amount(id,n);}
         outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
+        pan(dy)=>{root.gesture("sheet-pan",0,dy);}
     }
     if role=="switcher" : Switcher {
         y:0px;width:root.width;height:root.content;data:root.data;opened:root.active;
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);} outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
     }
     if role=="shell" : Sidebar {
+        pan(dy)=>{root.gesture("sheet-pan",0,dy);}
         opened:root.active; tab:root.tab;on-rail:root.on-rail;data:root.data;hints:root.hints;
         select(i)=>{root.select(i);} click(id)=>{root.click(id);} menu(id)=>{root.context(id);}
         amount(id,n)=>{root.amount(id,n);} outside=>{root.action("B");} dismiss=>{root.action("Dismiss");}
@@ -145,6 +188,7 @@ export component Deck inherits Window {
     }
     if modal : Sheet {
         x:0px;y:0px;width:parent.width;height:parent.height - root.foot;data:root.dialog-data;modal:true;
+        pan(dy)=>{root.gesture("sheet-pan",0,dy);}
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);}amount(id,n)=>{root.amount(id,n);}
         outside=>{root.action("B");}wheel(n)=>{root.wheel(0,n);}
     }

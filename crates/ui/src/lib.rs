@@ -4,6 +4,7 @@ pub mod browser;
 mod images;
 mod input;
 pub mod keyboard;
+mod layout;
 mod panel;
 mod transport;
 pub mod uri;
@@ -119,6 +120,7 @@ pub struct Context {
     pub w: Deck,
     pub role: Role,
     pub active: bool,
+    adjusting: Option<input::Adjustment>,
     pub task: String,
     pub keyboard: Keyboard,
     pub remote: Option<Panel>,
@@ -231,6 +233,9 @@ impl Context {
         } else {
             self.remote = None;
         }
+        if self.adjusted_control().is_none() {
+            self.adjusting = None;
+        }
     }
     pub fn panel(&self) -> Option<&Panel> {
         self.local.as_ref().or(self.remote.as_ref())
@@ -238,9 +243,15 @@ impl Context {
     pub fn panel_mut(&mut self) -> Option<&mut Panel> {
         self.local.as_mut().or(self.remote.as_mut())
     }
+    pub fn tabs(&self, labels: impl IntoIterator<Item = impl AsRef<str>>) {
+        sync_rows(
+            self.w.get_tabs(),
+            labels.into_iter().map(|s| s.as_ref().into()).collect(),
+            |rows| self.w.set_tabs(rows),
+        );
+    }
     pub fn render_panel(&mut self, p: &mut Panel, focused: bool) -> SheetData {
-        let h = self.w.get_view_h();
-        p.render(&mut self.art, h, self.role == Role::Shell, focused)
+        p.render(&mut self.art, &self.w, self.role == Role::Shell, focused)
     }
 }
 
@@ -318,6 +329,7 @@ impl Runtime {
                 c.task = task.clone();
                 c.w.set_active(active);
                 if !active || switched {
+                    c.adjusting = None;
                     if c.w.get_secret() || switched {
                         c.end_edit();
                     }
@@ -342,6 +354,8 @@ impl Runtime {
                                         c.w.set_hero(Default::default());
                                         c.w.set_previous(Default::default());
                                         c.w.set_grid(Default::default());
+                                        c.w.set_favorite_grid(Default::default());
+                                        c.w.set_application_items(Default::default());
                                         c.w.set_recent(Default::default());
                                         c.w.set_data(Default::default());
                                         c.w.set_dialog_data(Default::default());
@@ -388,23 +402,26 @@ impl Runtime {
         let c = &mut self.c;
         let remote_modal = c.remote.as_ref().is_some_and(|p| p.page.dialog());
         let full = c.remote.as_ref().is_some_and(|p| !p.page.dialog());
+        c.w.set_subpage(full && c.role == Role::Home);
         if !full || c.role == Role::Shell {
             self.app.render(c);
         }
         let compact = c.role == Role::Shell;
         let mut dialog = remote_modal;
-        let h = c.w.get_view_h() - if compact { 53. } else { 0. };
+        let adjusting = c.adjusted_control().is_some();
         if let Some(p) = &mut c.remote {
             if p.page.dialog() {
-                c.w.set_dialog_data(p.render(&mut c.art, h, false, true));
+                c.w.set_dialog_data(p.render(&mut c.art, &c.w, false, true));
             } else {
                 c.w.set_page(true);
-                c.w.set_data(p.render(&mut c.art, h, compact, !compact || !c.w.get_on_rail()));
+                let mut data = p.render(&mut c.art, &c.w, compact, !compact || !c.w.get_on_rail());
+                data.editing = adjusting;
+                c.w.set_data(data);
             }
         }
         if let Some(p) = &mut c.local {
             dialog = true;
-            c.w.set_dialog_data(p.render(&mut c.art, h, false, true));
+            c.w.set_dialog_data(p.render(&mut c.art, &c.w, false, true));
         }
         c.w.set_modal(dialog);
         if c.edit.is_some() {

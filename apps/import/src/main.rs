@@ -1,7 +1,7 @@
 use wdeck_protocol::*;
 use wdeck_ui::{
     browser::{Browser, Operation},
-    strings, Action, Context,
+    Action, Context,
 };
 
 fn main() -> anyhow::Result<()> {
@@ -72,8 +72,6 @@ impl wdeck_ui::Application for Wizard {
         }
     }
     fn render(&mut self, c: &mut Context) {
-        c.w.set_tabs(strings(["添加游戏"]));
-        c.w.set_tab(0);
         if let Some(b) = &mut self.browser {
             b.render(c);
         } else {

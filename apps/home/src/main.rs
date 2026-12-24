@@ -1,8 +1,10 @@
+mod applications;
 mod library;
+use applications::{AppGrid, CELL_WIDTH, HEADING_HEIGHT, ROW_HEIGHT};
 use library::{Library, FILTERS, SORTS};
 use wdeck_protocol::*;
 use wdeck_ui::slint::{Model, SharedString};
-use wdeck_ui::{hints, strings, sync_rows, Action, Context, Cover, Panel, Size};
+use wdeck_ui::{hints, sync_rows, Action, Context, Cover, Line, Panel, Size};
 
 fn main() -> anyhow::Result<()> {
     wdeck_ui::run(Role::Home, Home::default())
@@ -14,7 +16,7 @@ struct Home {
     apps: Vec<Application>,
     tab: usize,
     system: Panel,
-    app_panel: Panel,
+    app_grid: AppGrid,
     all: bool,
     pending: String,
     layout: String,
@@ -46,7 +48,7 @@ impl Default for Home {
             apps: vec![],
             tab: 1,
             system,
-            app_panel: Panel::default(),
+            app_grid: AppGrid::default(),
             all: false,
             pending: String::new(),
             layout: String::new(),
@@ -63,41 +65,15 @@ impl Home {
         }
     }
     fn go(&mut self, tab: usize) {
-        self.tab = tab.min(3);
         self.current().cancel();
+        self.tab = tab.min(3);
         self.layout.clear();
         if self.tab == 0 {
             self.applications();
         }
     }
     fn applications(&mut self) {
-        let mut items = vec![
-            Field::new(":files", "文件管理")
-                .note("打开本地与网络存储")
-                .glyph("folder"),
-            Field::new(":steam", "Steam")
-                .note("管理游戏、下载和账号")
-                .glyph("steam"),
-        ];
-        for app in self.apps.iter().filter(|a| self.all || a.pinned) {
-            items.push(
-                Field::new(&app.id, &app.title)
-                    .note(&app.summary)
-                    .image(&app.icon),
-            );
-        }
-        self.app_panel.replace(
-            Page::new(
-                "apps",
-                if self.all {
-                    "所有应用"
-                } else {
-                    "常用应用"
-                },
-            )
-            .style(Style::Tiles)
-            .fields(items),
-        );
+        self.app_grid.replace(&self.apps, self.all);
     }
     fn library_menu(&mut self, c: &mut Context) {
         let l = self.current();
@@ -251,21 +227,14 @@ impl Home {
         }
     }
     fn tile(&mut self, c: &mut Context, key: Option<&str>, context: bool) {
-        let p = if self.tab == 0 {
-            &mut self.app_panel
-        } else {
-            &mut self.system
-        };
-        if let Some(key) = key {
-            if !p.locate(key) {
+        if self.tab == 0 {
+            if key.is_some_and(|id| !self.app_grid.locate(id)) {
                 return;
             }
-        }
-        let Some(row) = p.field() else {
-            return;
-        };
-        let key = row.key.as_str();
-        if self.tab == 0 {
+            let Some(tile) = self.app_grid.tile() else {
+                return;
+            };
+            let key = tile.id.as_str();
             if context {
                 let Some(app) = self.apps.iter().find(|a| a.id == key) else {
                     return;
@@ -295,8 +264,14 @@ impl Home {
                     pin: false,
                 });
             }
-        } else {
-            c.send(Command::Open(match key {
+        } else if self.tab == 3 {
+            if key.is_some_and(|id| !self.system.locate(id)) {
+                return;
+            }
+            let Some(row) = self.system.field() else {
+                return;
+            };
+            c.send(Command::Open(match row.key.as_str() {
                 "layouts" => Route::Layouts,
                 "updates" => Route::Updates,
                 "system" => Route::System,
@@ -335,7 +310,7 @@ impl Home {
                 Nav::X if self.tab == 3 => c.send(Command::Open(Route::Power)),
                 _ => {
                     if self.tab == 0 {
-                        self.app_panel.step(n);
+                        self.app_grid.nav(n);
                     } else {
                         self.system.step(n);
                     }
@@ -358,25 +333,33 @@ impl Home {
         };
         l.resize(width, height);
         let w = c.w.clone_strong();
-        w.set_count(l.grid.len() as i32);
-        w.set_columns(l.columns as i32);
-        w.set_last(l.history as i32);
-        w.set_current(l.index as i32);
-        w.set_top(l.top);
-        w.set_have_recent(!l.recent.is_empty());
-        w.set_dragging(l.dragged);
-        w.set_displacement(l.snap);
-        w.set_scroll(l.scroll);
-        w.set_shift(l.shift);
-        w.set_sort(SORTS[l.sort].into());
-        w.set_filter(
-            if l.query.is_empty() {
-                FILTERS[l.filter]
-            } else {
-                "搜索结果"
-            }
-            .into(),
-        );
+        let filter = if l.query.is_empty() {
+            FILTERS[l.filter]
+        } else {
+            "搜索结果"
+        };
+        if n == 2 {
+            w.set_favorite_count(l.grid.len() as i32);
+            w.set_favorite_columns(l.columns as i32);
+            w.set_favorite_current(l.index as i32);
+            w.set_favorite_dragging(l.dragged);
+            w.set_favorite_scroll(l.scroll);
+            w.set_favorite_sort(SORTS[l.sort].into());
+            w.set_favorite_filter(filter.into());
+        } else {
+            w.set_count(l.grid.len() as i32);
+            w.set_columns(l.columns as i32);
+            w.set_last(l.history as i32);
+            w.set_current(l.index as i32);
+            w.set_top(l.top);
+            w.set_have_recent(!l.recent.is_empty());
+            w.set_dragging(l.dragged);
+            w.set_displacement(l.snap);
+            w.set_scroll(l.scroll);
+            w.set_shift(l.shift);
+            w.set_sort(SORTS[l.sort].into());
+            w.set_filter(filter.into());
+        }
         if let Some(i) = l.recent.get(l.history) {
             let g = &l.games[*i];
             w.set_name(g.name.as_str().into());
@@ -439,19 +422,24 @@ impl Home {
                 running: game.running,
             }
         };
-        let shift = l.shift.floor() as usize;
-        let a = shift.saturating_sub(4);
-        let b = (shift + l.columns + 5).min(l.recent.len());
-        sync_rows(
-            w.get_recent(),
-            (a..b).map(|i| tile(i as i32, l.recent[i])).collect(),
-            |rows| w.set_recent(rows),
-        );
-        sync_rows(
-            w.get_grid(),
-            l.window().map(|i| tile(i as i32, l.grid[i])).collect(),
-            |rows| w.set_grid(rows),
-        );
+        if n != 2 {
+            let shift = l.shift.floor() as usize;
+            let a = shift.saturating_sub(4);
+            let b = (shift + l.columns + 5).min(l.recent.len());
+            sync_rows(
+                w.get_recent(),
+                (a..b).map(|i| tile(i as i32, l.recent[i])).collect(),
+                |rows| w.set_recent(rows),
+            );
+        }
+        let rows = l.window().map(|i| tile(i as i32, l.grid[i])).collect();
+        if n == 2 {
+            sync_rows(w.get_favorite_grid(), rows, |rows| {
+                w.set_favorite_grid(rows)
+            });
+        } else {
+            sync_rows(w.get_grid(), rows, |rows| w.set_grid(rows));
+        }
         let mut labels = vec![(Nav::Lb, if n == 2 { "游戏库" } else { "应用" })];
         if !l.recent.is_empty() {
             labels.push(if l.top {
@@ -478,6 +466,48 @@ impl Home {
         labels.push((Nav::Rb, if n == 2 { "系统" } else { "收藏" }));
         hints(&w, &labels);
     }
+
+    fn draw_apps(&mut self, c: &mut Context) {
+        let (width, height) = c.dimensions();
+        self.app_grid.resize(width, height);
+        let w = c.w.clone_strong();
+        w.set_application_ease(
+            w.get_application_columns() == self.app_grid.columns as i32
+                && (w.get_application_scroll() - self.app_grid.scroll).abs() <= 2.,
+        );
+        w.set_application_title(
+            if self.all {
+                "所有应用"
+            } else {
+                "常用应用"
+            }
+            .into(),
+        );
+        w.set_application_columns(self.app_grid.columns as i32);
+        w.set_application_current(self.app_grid.selected as i32);
+        w.set_application_scroll(self.app_grid.scroll);
+        w.set_application_cell_width(CELL_WIDTH);
+        w.set_application_row_height(ROW_HEIGHT);
+        w.set_application_heading_height(HEADING_HEIGHT);
+        let window = self.app_grid.window();
+        w.set_application_first(window.start as i32);
+        sync_rows(
+            w.get_application_items(),
+            window
+                .map(|i| {
+                    let tile = &self.app_grid.tiles[i];
+                    Line {
+                        id: tile.id.as_str().into(),
+                        title: tile.title.as_str().into(),
+                        icon: tile.glyph.into(),
+                        pix: c.image(&tile.icon, Size::Icon),
+                        ..Default::default()
+                    }
+                })
+                .collect(),
+            |rows| w.set_application_items(rows),
+        );
+    }
 }
 use wdeck_ui::slint::ComponentHandle;
 impl wdeck_ui::Application for Home {
@@ -498,16 +528,24 @@ impl wdeck_ui::Application for Home {
             Action::Tab(i) => self.go(i),
             Action::Click(id) => self.tile(c, Some(&id), false),
             Action::Context(id) => self.tile(c, Some(&id), true),
-            Action::Gesture(op, x, y) => {
+            Action::Gesture(op, _, y) if self.tab == 0 && op == "apps-drag" => {
+                self.app_grid.scroll_by(y);
+            }
+            Action::Gesture(op, x, y) if matches!(self.tab, 1 | 2) => {
                 if let Some(nav) = self.current().gesture(&op, x, y) {
                     self.nav(c, nav);
                 }
             }
+            Action::Gesture(op, _, dy) if self.tab == 3 && op == "sheet-pan" => {
+                self.system.pan(dy, true)
+            }
             Action::Wheel(x, y) => {
                 if matches!(self.tab, 1 | 2) {
                     self.current().wheel(x, y);
-                } else {
-                    self.nav(c, if y < 0. { Nav::Down } else { Nav::Up });
+                } else if self.tab == 0 {
+                    self.app_grid.scroll_by(-y);
+                } else if y != 0. {
+                    self.system.pan(-y, false);
                 }
             }
             Action::Custom(s) => match s.as_str() {
@@ -524,13 +562,13 @@ impl wdeck_ui::Application for Home {
     fn render(&mut self, c: &mut Context) {
         let w = c.w.clone_strong();
         if w.get_tabs().row_count() == 0 {
-            w.set_tabs(strings(["应用", "游戏库", "收藏", "系统"]));
+            c.tabs(["应用", "游戏库", "收藏", "系统"]);
         }
         w.set_tab(self.tab as i32);
-        w.set_page(self.tab == 0 || self.tab == 3);
+        w.set_page(self.tab == 3);
         match self.tab {
             0 => {
-                w.set_data(c.render_panel(&mut self.app_panel, true));
+                self.draw_apps(c);
                 hints(
                     &w,
                     &[
@@ -563,5 +601,45 @@ impl wdeck_ui::Application for Home {
             }
             _ => self.draw_library(c),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_and_favorites_restore_their_own_navigation_state() {
+        let mut home = Home::default();
+        let games = (0..60)
+            .map(|index| Game {
+                id: index.to_string(),
+                name: format!("Game {index:02}"),
+                favorite: true,
+                last_played: if index == 0 { 10 } else { 0 },
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        home.lib.reconcile(Some(games.clone()));
+        home.favorites.reconcile(Some(games));
+        home.lib.resize(960., 426.);
+        home.favorites.resize(960., 426.);
+        assert!(home.lib.top);
+
+        home.go(2);
+        for _ in 0..5 {
+            home.current().nav(Nav::Down);
+        }
+        let id = home.current().select().unwrap().id.clone();
+        let scroll = home.favorites.scroll;
+        assert!(scroll > 0.);
+        assert!(!home.favorites.top);
+
+        home.go(1);
+        assert!(home.lib.top);
+        assert_eq!(home.lib.select().unwrap().id, "0");
+        home.go(2);
+        assert_eq!(home.current().select().unwrap().id, id);
+        assert_eq!(home.favorites.scroll, scroll);
     }
 }

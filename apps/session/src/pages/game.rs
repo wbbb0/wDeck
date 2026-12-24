@@ -236,7 +236,7 @@ impl Core {
         .note(format!("{} · 保留游戏文件、前缀和存档", g.install.name))
         .style(Style::Confirm)
         .fields([
-            Field::new("back", "取消").action(),
+            Field::new("back", "取消").cancel(),
             Field::new(
                 "remove",
                 if steam {
@@ -245,7 +245,7 @@ impl Core {
                     "移除记录"
                 },
             )
-            .action(),
+            .confirm(Emphasis::Danger),
         ])
     }
     pub(super) fn game_field(

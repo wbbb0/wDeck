@@ -12,6 +12,7 @@ pub struct Panel {
     pub index: usize,
     pub offset: usize,
     footer: Vec<Field>,
+    button: Option<Nav>,
     guard_until: Option<Instant>,
     flow: Flow,
     viewport: Option<(f32, bool, bool)>,
@@ -80,7 +81,14 @@ impl Panel {
         // A double click or second button press must not approve a newly
         // presented destructive action. Refreshes of the same action keep
         // the existing deadline.
-        if !same || self.footer != footer {
+        if !same
+            || self.footer != footer
+            || (page.dialog()
+                && (page.title != self.page.title
+                    || page.note != self.page.note
+                    || page.fields != self.page.fields))
+        {
+            self.button = None;
             self.guard_until = Some(Instant::now() + Duration::from_millis(450));
         }
         self.footer = footer;
@@ -108,6 +116,29 @@ impl Panel {
         self.flow
             .build(&page, Metrics::new(&page, width, compact, hide_title));
         self.page = page;
+        if self.has_buttons() && self.button.is_none() && self.page.fields.is_empty() {
+            self.button = Some(Nav::B);
+        }
+    }
+    pub(crate) fn has_buttons(&self) -> bool {
+        self.page.dialog() && (self.footer(Nav::Y).is_some() || self.footer(Nav::B).is_some())
+    }
+    fn buttons(&self) -> Vec<crate::Hint> {
+        if !self.has_buttons() {
+            return vec![];
+        }
+        let mut items = vec![];
+        for nav in [Nav::B, Nav::Y] {
+            if let Some((f, tone)) = self.footer(nav) {
+                items.push(crate::hint(nav, &f.label, tone, f.disabled));
+            } else if nav == Nav::B {
+                items.push(crate::hint(nav, "取消", Emphasis::Normal, false));
+            }
+        }
+        items
+    }
+    pub(crate) fn focused_button(&self) -> Option<Nav> {
+        self.button
     }
     pub(crate) fn footer(&self, nav: Nav) -> Option<(&Field, Emphasis)> {
         let mut fields = self.footer.iter().filter_map(|field| {
@@ -129,11 +160,15 @@ impl Panel {
         Some((self.page.revision, field.key.clone()))
     }
     pub fn field(&self) -> Option<&Field> {
+        if self.button.is_some() {
+            return None;
+        }
         self.page.fields.get(self.index)
     }
     pub fn locate(&mut self, key: &str) -> bool {
         if let Some(i) = self.page.fields.iter().position(|f| f.key == key) {
             self.flow.follow_focus();
+            self.button = None;
             self.index = i;
             true
         } else {
@@ -144,10 +179,35 @@ impl Panel {
         self.flow.siblings(self.index)
     }
     pub fn pan(&mut self, dy: f32, dragging: bool) {
-        self.index = self.flow.pan(self.index, dy, dragging);
+        if !self.page.fields.is_empty() {
+            self.button = None;
+            self.index = self.flow.pan(self.index, dy, dragging);
+        }
     }
     pub fn step(&mut self, nav: Nav) -> bool {
         self.flow.follow_focus();
+        if self.has_buttons() {
+            if let Some(old) = self.button {
+                match nav {
+                    Nav::Up | Nav::Lt if !self.page.fields.is_empty() => {
+                        self.button = None;
+                        if nav == Nav::Lt {
+                            self.index = 0;
+                        }
+                    }
+                    Nav::Left => self.button = Some(Nav::B),
+                    Nav::Right if self.footer(Nav::Y).is_some_and(|(f, _)| !f.disabled) => {
+                        self.button = Some(Nav::Y)
+                    }
+                    _ => {}
+                }
+                return self.button != Some(old);
+            }
+            if nav == Nav::Down && self.flow.target(self.index, nav) == self.index {
+                self.button = Some(Nav::B);
+                return true;
+            }
+        }
         let old = self.index;
         self.index = self.flow.target(old, nav);
         self.index != old
@@ -168,16 +228,24 @@ impl Panel {
             self.flow.build(p, metrics);
         }
         let height = if p.dialog() {
-            w.get_dialog_h() - 24.
+            (if self.has_buttons() {
+                w.get_full_h()
+            } else {
+                w.get_dialog_h()
+            }) - 24.
         } else if compact {
             w.get_view_h() - 53.
         } else {
             w.get_view_h()
         };
+        let buttons = self.buttons();
+        let button_height = if buttons.is_empty() { 0. } else { 70. };
         let footer = if p.error.is_empty() { 0. } else { 36. };
-        let (window, ease) = self
-            .flow
-            .reveal(self.index, &mut self.offset, height - footer);
+        let (window, ease) = self.flow.reveal(
+            self.index,
+            &mut self.offset,
+            height - footer - button_height,
+        );
         let rows = &self.flow.rows[window];
         let offset = rows.first().map_or(0, |r| r.fields.start);
         let mut items = Vec::new();
@@ -197,11 +265,17 @@ impl Panel {
             }
         }
         // Keep pointer capture when a field refresh or a scroll changes rows.
-        let mut lines = if p.dialog() {
-            w.get_dialog_data().lines
+        let previous = if p.dialog() {
+            w.get_dialog_data()
         } else {
-            w.get_data().lines
+            w.get_data()
         };
+        let mut lines = previous.lines;
+        use slint::Model as _;
+        let mut actions = previous.buttons;
+        if !buttons.is_empty() || actions.row_count() > 0 {
+            sync_rows(actions.clone(), buttons, |updated| actions = updated);
+        }
         sync_rows(lines.clone(), items, |updated| lines = updated);
         SheetData {
             lines,
@@ -209,6 +283,9 @@ impl Panel {
             pad: metrics.pad,
             head: metrics.head,
             row_height: metrics.height,
+            buttons: actions,
+            button_height,
+            selected_button: self.button.map_or("", |n| n.name()).into(),
             foot: footer,
             extent: self.flow.extent,
             scroll: self.flow.scroll,
@@ -217,7 +294,11 @@ impl Panel {
             note: p.note.as_str().into(),
             image: cache.get(&p.art, Size::Detail),
             total: p.fields.len() as i32,
-            focus: if focus { self.index as i32 } else { -1 },
+            focus: if focus && self.button.is_none() {
+                self.index as i32
+            } else {
+                -1
+            },
             offset: offset as i32,
             style: format!("{:?}", p.style).to_lowercase().into(),
             footer: p.error.as_str().into(),
@@ -333,6 +414,35 @@ mod tests {
         assert_eq!(p.footer_command(Nav::Y, Instant::now()), None);
         p.replace(Page::new("draft", "").fields([next, side("other", Nav::Y, Emphasis::Danger)]));
         assert!(p.footer(Nav::Y).is_none());
+    }
+
+    #[test]
+    fn confirmation_button_focus_is_separate_from_scroll_and_resets_on_change() {
+        let mut page = Page::new("test", "").style(Style::Confirm).fields([
+            Field::new("what", "").readonly(),
+            Field::new("do", "确认").confirm(Emphasis::Danger),
+        ]);
+        let mut p = Panel::new(page.clone());
+        assert_eq!(p.buttons().len(), 2);
+        assert!(p.step(Nav::Down));
+        assert_eq!(p.focused_button(), Some(Nav::B));
+        assert!(p.step(Nav::Right));
+        assert_eq!(p.focused_button(), Some(Nav::Y));
+        assert!(p.field().is_none());
+        assert!(p.step(Nav::Up));
+        assert_eq!(p.field().unwrap().key, "what");
+        p.step(Nav::Down);
+        p.step(Nav::Right);
+        page.fields[0].label = "different path".into();
+        p.replace(page);
+        assert_eq!(p.focused_button(), None);
+        assert_eq!(p.footer_command(Nav::Y, Instant::now()), None);
+        let only = Panel::new(
+            Page::new("test", "")
+                .style(Style::Confirm)
+                .fields([Field::new("do", "").confirm(Emphasis::Primary)]),
+        );
+        assert_eq!(only.focused_button(), Some(Nav::B));
     }
 
     #[test]

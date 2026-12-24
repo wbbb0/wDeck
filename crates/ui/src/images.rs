@@ -183,7 +183,7 @@ fn decode(p: &Path, size: Size) -> Option<Pixels> {
         Size::Cover => (288, 424),
         Size::Wide if source.width() <= source.height() => return backdrop::render(&source),
         Size::Backdrop => return backdrop::render(&source),
-        Size::Wide => (1920, 760),
+        Size::Wide => (1920, 1080),
         Size::Icon => (112, 112),
         Size::Detail => (720, 850),
     };

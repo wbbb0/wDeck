@@ -232,7 +232,7 @@ impl Browser {
                 if !self.panel.locate(&id) {
                     return None;
                 }
-                Nav::Y
+                return Menu;
             }
             Action::Change(key, value) if key == "files.search" => {
                 self.search(value);
@@ -272,14 +272,14 @@ impl Browser {
                     self.refresh(c);
                 }
             }
-            Nav::X => {
+            Nav::Y if self.picker.is_some() => {
                 if let Some(p) = self.select(false) {
                     return Select(p);
                 } else {
                     c.message("请选择可用项目");
                 }
             }
-            Nav::Y => return Menu,
+            Nav::X | Nav::Y => return Menu,
             Nav::Search => c.edit("files.search", "搜索当前目录", &self.filter, 180, false),
             _ => {}
         }
@@ -373,8 +373,8 @@ impl Browser {
                         "进入"
                     },
                 ),
-                (Nav::X, if picker { "选择" } else { "新建标签" }),
-                (Nav::Y, "菜单"),
+                (Nav::X, if picker { "菜单" } else { "新建标签" }),
+                (Nav::Y, if picker { "选择" } else { "菜单" }),
                 (Nav::Lt, "回到顶部"),
                 (Nav::Rt, "下翻"),
             ],

@@ -1,0 +1,87 @@
+import {Palette} from "theme.slint";
+
+// The viewport owns clipping and easing. Its caller supplies only the visible
+// items and a logical position, so a long list never needs a full-size texture.
+export component ScrollViewport inherits Rectangle {
+    in property <length> left;
+    in property <length> top;
+    in property <bool> direct;
+    in property <duration> duration:Palette.smooth;
+    out property <length> offset-x:track.x * -1;
+    out property <length> offset-y:track.y * -1;
+    clip:true;
+    track:=Rectangle {
+        x:-root.left;y:-root.top;width:root.width;height:root.height;
+        animate x,y {duration:root.direct ? 0ms : root.duration;easing:cubic-bezier(0.2,0.77,0.14,1);}
+        @children
+    }
+}
+
+// Capture the pressed identity before recycling. Absolute coordinates keep
+// movement stable when the hit area itself is inside a scrolling row.
+export component ScrollSurface inherits TouchArea {
+    in property <string> identity;
+    in property <bool> raw;
+    out property <bool> dragged;
+    private property <bool> tracking;
+    private property <bool> horizontal;
+    private property <string> captured;
+    private property <length> anchor-x;
+    private property <length> anchor-y;
+    private property <length> previous-y;
+    private property <length> delta;
+    private property <length> absolute-x:self.absolute-position.x + self.mouse-x;
+    private property <length> absolute-y:self.absolute-position.y + self.mouse-y;
+    callback tap();
+    callback menu();
+    callback pan(float);
+    callback gesture(string,float,float);
+    callback wheel(float,float);
+    in property <length> origin-y;
+    property <float> px:self.mouse-x/Palette.u;
+    property <float> py:(self.origin-y + self.mouse-y)/Palette.u;
+    function update-drag(){
+        if !self.dragged {
+            if (abs(self.absolute-x - self.anchor-x) < 7*Palette.u && abs(self.absolute-y - self.anchor-y) < 7*Palette.u) {return;}
+            self.horizontal=abs(self.absolute-x - self.anchor-x)>abs(self.absolute-y - self.anchor-y);
+            self.dragged=true;
+        }
+        if !self.horizontal && self.previous-y!=self.absolute-y {
+            self.delta=self.previous-y - self.absolute-y;
+            self.previous-y=self.absolute-y;
+            self.pan(self.delta/Palette.u);
+        }
+    }
+    pointer-event(e)=>{
+        if e.kind==PointerEventKind.down && e.button==PointerEventButton.right {
+            if self.raw {self.gesture("context",self.px,self.py);} else {self.menu();}
+        } else if e.kind==PointerEventKind.down {
+            self.tracking=true;
+            self.dragged=false;
+            self.captured=self.identity;
+            self.anchor-x=self.absolute-x;
+            self.anchor-y=self.absolute-y;
+            self.previous-y=self.anchor-y;
+            if self.raw {self.gesture("down",self.px,self.py);}
+        } else if e.kind==PointerEventKind.up && self.tracking && e.button!=PointerEventButton.right {
+            self.tracking=false;
+            if self.raw {self.gesture("up",self.px,self.py);}
+            else {
+                self.update-drag();
+                if !self.dragged && self.captured==self.identity && self.mouse-x>=0px && self.mouse-x<self.width && self.mouse-y>=0px && self.mouse-y<self.height {self.tap();}
+            }
+            self.dragged=false;
+        } else if e.kind==PointerEventKind.cancel {
+            self.tracking=false;
+            self.dragged=false;
+            if self.raw {self.gesture("cancel",0,0);}
+        }
+    }
+    moved=>{
+        if self.tracking {
+            if self.raw {self.gesture("move",self.px,self.py);}
+            else {self.update-drag();}
+        }
+    }
+    scroll-event(e)=>{self.wheel(e.delta-x/Palette.u,e.delta-y/Palette.u);return accept;}
+}

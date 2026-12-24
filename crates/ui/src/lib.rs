@@ -6,6 +6,7 @@ mod input;
 pub mod keyboard;
 mod layout;
 mod panel;
+pub mod scroll;
 mod transport;
 pub mod uri;
 mod window;
@@ -89,21 +90,25 @@ pub fn styled_hints<'a>(w: &Deck, items: impl IntoIterator<Item = (Nav, &'a str,
         items
             .into_iter()
             .filter(|(_, s, _, _)| !s.is_empty())
-            .map(|(n, s, emphasis, disabled)| Hint {
-                key: n.name().into(),
-                label: s.into(),
-                action: format!("{n:?}").into(),
-                tone: match emphasis {
-                    Emphasis::Normal => HintTone::Normal,
-                    Emphasis::Primary => HintTone::Primary,
-                    Emphasis::Warning => HintTone::Warning,
-                    Emphasis::Danger => HintTone::Danger,
-                },
-                disabled,
-            })
+            .map(|(n, s, tone, disabled)| hint(n, s, tone, disabled))
             .collect(),
         |rows| w.set_hints(rows),
     );
+}
+
+fn hint(nav: Nav, label: &str, tone: Emphasis, disabled: bool) -> Hint {
+    Hint {
+        key: nav.name().into(),
+        label: label.into(),
+        action: format!("{nav:?}").into(),
+        disabled,
+        tone: match tone {
+            Emphasis::Normal => HintTone::Normal,
+            Emphasis::Primary => HintTone::Primary,
+            Emphasis::Warning => HintTone::Warning,
+            Emphasis::Danger => HintTone::Danger,
+        },
+    }
 }
 
 pub trait Application: 'static {
@@ -449,8 +454,8 @@ impl Runtime {
                     (Nav::B, "取消"),
                     (Nav::A, "按键"),
                     (Nav::X, "退格"),
-                    (Nav::Y, "切换大小写"),
-                    (Nav::Rb, "完成"),
+                    (Nav::Rb, "切换大小写"),
+                    (Nav::Y, "确定"),
                 ],
             );
         } else if let Some(p) = c.panel() {
@@ -459,15 +464,12 @@ impl Runtime {
             } else {
                 "选择"
             };
-            let next = p
-                .page
-                .fields
-                .iter()
-                .find(|f| f.key == p.page.primary && !f.disabled);
-            let secondary = next
-                .filter(|_| p.page.style != Style::Confirm)
-                .map_or("", |f| &f.label);
-            if !compact || dialog {
+            if p.has_buttons() {
+                hints(&c.w, &[]);
+            } else if !compact
+                || dialog
+                || (p.footer(Nav::Y).is_some() && !adjusting && !c.w.get_on_rail())
+            {
                 let command = |nav, fallback| {
                     p.footer(nav)
                         .map_or((nav, fallback, Emphasis::Normal, false), |(f, tone)| {
@@ -477,9 +479,10 @@ impl Runtime {
                 styled_hints(
                     &c.w,
                     [
-                        (Nav::B, "返回", Emphasis::Normal, false),
+                        command(Nav::B, "返回"),
                         (Nav::A, primary, Emphasis::Normal, false),
-                        command(Nav::X, secondary),
+                        command(Nav::Lb, ""),
+                        command(Nav::X, ""),
                         command(Nav::Y, ""),
                     ],
                 );

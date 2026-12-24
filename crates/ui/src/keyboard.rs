@@ -120,8 +120,8 @@ impl Keyboard {
             Nav::A => return Some(i),
             Nav::B => return Some(48),
             Nav::X => return Some(11),
-            Nav::Y => return Some(36),
-            Nav::Rb => return Some(35),
+            Nav::Y => return Some(35),
+            Nav::Rb => return Some(36),
             Nav::Lb => return Some(52),
             _ => return None,
         };

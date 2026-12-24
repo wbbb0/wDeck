@@ -32,6 +32,7 @@ mkdir -p "$stage"/{platform/armada,bin,licenses}
 for b in session home switcher shell import files metadata-worker workflow-metadata performance-recover rar-worker game-host; do
     install -m 755 "$target/$triple/device/wdeck-$b" "$stage/bin/"
 done
+install -m 644 crates/ui/ui/tabler/LICENSE.txt "$stage/licenses/Tabler.txt"
 install -m 644 "$tmp/unrar/license.txt" "$stage/licenses/UnRAR.txt"
 install -m 755 "$tmp/unrar/libunrar.so" "$stage/bin/"
 for binary in "$stage/bin/"*; do

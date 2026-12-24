@@ -1,5 +1,6 @@
 //! Sheet geometry in logical units. Layout, directional focus, clipping and
 //! rendering share the same rows. No pixel coordinates travel over IPC.
+use crate::scroll::Bounds;
 use std::ops::Range;
 use wdeck_protocol::{Nav, Page, Style};
 
@@ -151,24 +152,22 @@ impl Flow {
     /// Pan the viewport first. When focus leaves the visible rows, move it
     /// to the nearest complete row so the next controller press is visible.
     pub fn pan(&mut self, index: usize, dy: f32, dragging: bool) -> usize {
-        let max = (self.extent - self.viewport).max(0.);
-        if self.rows.is_empty() || max == 0. || self.viewport == 0. {
+        let bounds = Bounds::new(self.extent, self.viewport);
+        if self.rows.is_empty() || self.extent <= self.viewport || self.viewport == 0. {
             return index;
         }
         self.manual = true;
         self.dragging = dragging;
-        self.scroll = (self.scroll + dy).clamp(0., max);
+        self.scroll = bounds.clamp(self.scroll + dy);
         let first = self
             .rows
             .partition_point(|r| r.y < self.scroll)
             .min(self.rows.len() - 1);
-        let last = self
+        let end = self
             .rows
-            .partition_point(|r| r.y + self.metrics.height <= self.scroll + self.viewport)
-            .saturating_sub(1)
-            .max(first);
+            .partition_point(|r| r.y + self.metrics.height <= self.scroll + self.viewport);
         let row = self.row(index);
-        let dest = &self.rows[row.clamp(first, last)];
+        let dest = &self.rows[Bounds::follow(row, first, end)];
         let col = index - self.rows[row].fields.start;
         dest.fields.start + col.min(dest.fields.len() - 1)
     }
@@ -181,7 +180,7 @@ impl Flow {
         viewport: f32,
     ) -> (Range<usize>, bool) {
         let view = viewport.max(self.metrics.height + 16.);
-        let max = (self.extent - view).max(0.);
+        let bounds = Bounds::new(self.extent, view);
         let old = self.scroll;
         if !self.initialized && *offset > 0 {
             self.scroll = self.rows.get(self.row(*offset)).map_or(0., |r| r.top - 8.);
@@ -196,18 +195,13 @@ impl Flow {
             self.manual &= r.y >= self.scroll && r.y + self.metrics.height <= self.scroll + view;
             if !self.manual {
                 let bottom = r.y + self.metrics.height + 8.;
-                if i == 0 && bottom <= view {
-                    self.scroll = 0.;
-                } else if bottom > self.scroll + view {
-                    self.scroll = bottom - view;
-                } else if r.top < self.scroll + 8. {
-                    self.scroll = r.top - 8.;
-                }
+                self.scroll =
+                    bounds.reveal(self.scroll, (if i == 0 { 0. } else { r.top - 8. })..bottom);
             }
         } else {
             self.scroll = 0.;
         }
-        self.scroll = self.scroll.clamp(0., max);
+        self.scroll = bounds.clamp(self.scroll);
         let animate = !self.dragging && self.initialized && (old - self.scroll).abs() <= view;
         self.initialized = true;
         self.dragging = false;

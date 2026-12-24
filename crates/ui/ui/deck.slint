@@ -1,5 +1,5 @@
 import {Header, Banner, Footer} from "chrome.slint";
-import {Library} from "library.slint";
+import {Library, LibraryBackdrop} from "library.slint";
 import {AppGrid} from "appgrid.slint";
 import {Sheet} from "sheet.slint";
 import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, Cover} from "theme.slint";
@@ -86,6 +86,8 @@ export component Deck inherits Window {
     property <length> foot:role=="shell" || role=="bottom" ? 0px : 54*Palette.u;
     property <length> content:self.height - head - foot;
     out property <float> view-w:self.width/Palette.u;
+    private property <bool> dialog-buttons:modal && dialog-data.buttons.length>0;
+    out property <float> full-h:self.height/Palette.u;
     out property <float> dialog-h:(self.height - foot)/Palette.u;
     out property <float> view-h:content/Palette.u;
     callback action(string);
@@ -107,7 +109,7 @@ export component Deck inherits Window {
         key-pressed(e)=>{
             if e.text==Key.Escape {root.action("B");return accept;}
             if root.editing {return reject;}
-            if e.repeat && (e.text==" " || e.text==Key.Menu || (e.modifiers.shift && e.text==Key.F10)) {return accept;}
+            if e.repeat && (e.text==Key.Return || e.text==" " || e.text==Key.Menu || (e.modifiers.shift && e.text==Key.F10)) {return accept;}
             if e.text==Key.Return {root.action("A");return accept;}
             if e.text==" " {root.action("X");return accept;}
             if e.text==Key.Menu || (e.modifiers.shift && e.text==Key.F10) {root.action("Y");return accept;}
@@ -126,7 +128,14 @@ export component Deck inherits Window {
             return reject;
         }
     }
+    private property <bool> artwork:role=="home" && tab==1 && !page && have-recent;
+    if artwork : LibraryBackdrop {
+        width:root.width;height:root.height;
+        hero:root.hero;previous:root.previous;blend:root.blend;
+        displacement:root.displacement;dragging:root.dragging;
+    }
     if sheet-mode : Header {
+        over-art:root.artwork;
         x:0px;y:0px;width:parent.width;height:root.head;
         show-brand:root.role=="home" && !root.subpage && root.tabs.length>0;
         subpage:root.subpage; page-title:root.data.title; back=>{root.action("B");}
@@ -139,7 +148,7 @@ export component Deck inherits Window {
         recent:root.recent;grid:root.grid;count:root.count;columns:root.columns;current:root.current;last:root.last;
         top:root.top;have-recent:root.have-recent;dragging:root.dragging;
         scroll:root.scroll;shift:root.shift;displacement:root.displacement;sort:root.sort;filter:root.filter;
-        name:root.name;info:root.info;play:root.play;icon:root.game-icon;hero:root.hero;previous:root.previous;blend:root.blend;
+        name:root.name;info:root.info;play:root.play;icon:root.game-icon;
         hero-focus:root.hero-focus;
         action(name)=>{root.action(name);} gesture(op,px,py)=>{root.gesture(op,px,py);}
         wheel(dx,dy)=>{root.wheel(dx,dy);}
@@ -174,7 +183,7 @@ export component Deck inherits Window {
     }
     if role=="shell" : Sidebar {
         pan(dy)=>{root.gesture("sheet-pan",0,dy);}
-        opened:root.active; tab:root.tab;on-rail:root.on-rail;data:root.data;hints:root.hints;
+        opened:root.active;modal:root.modal; tab:root.tab;on-rail:root.on-rail;data:root.data;hints:root.hints;
         select(i)=>{root.select(i);} click(id)=>{root.click(id);} menu(id)=>{root.context(id);}
         amount(id,n)=>{root.amount(id,n);} outside=>{root.action("B");} dismiss=>{root.action("Dismiss");}
         hit(id)=>{root.action(id);}wheel(n)=>{root.wheel(0,n);}
@@ -191,7 +200,8 @@ export component Deck inherits Window {
         } }
     }
     if modal : Sheet {
-        x:0px;y:0px;width:parent.width;height:parent.height - root.foot;data:root.dialog-data;modal:true;
+        x:0px;y:0px;width:parent.width;height:root.dialog-buttons ? root.height : root.height - root.foot;data:root.dialog-data;modal:true;
+        hit(key)=>{root.action(key);}
         pan(dy)=>{root.gesture("sheet-pan",0,dy);}
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);}amount(id,n)=>{root.amount(id,n);}
         outside=>{root.action("B");}wheel(n)=>{root.wheel(0,n);}
@@ -202,8 +212,9 @@ export component Deck inherits Window {
         init=>{self.take-focus();}
         action(s)=>{root.action(s);}hit(i,b)=>{root.press(i,b);}
     }
-    if active && (foot>0px || (role=="shell" && (editing || modal))) : Footer {
+    if active && (!dialog-buttons || editing) && (foot>0px || (role=="shell" && (editing || modal))) : Footer {
         y:parent.height - self.height;height:max(root.foot,53*Palette.u);actions:root.hints;
+        over-art:root.artwork && !root.editing && !root.modal;
         show-home:root.sheet-mode && !root.modal && !root.editing;
         hit(id)=>{root.action(id);}
     }

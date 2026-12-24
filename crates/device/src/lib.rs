@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, fmt, thread, time::Duration};
 pub use system::{AudioLevel, Backlight, PowerState, UpdateState};
 use system::{BOTTOM, MAIN};
-use wdeck_protocol::{Control, Field, Page, Status, Style};
+use wdeck_protocol::{Control, Emphasis, Field, Page, Status, Style};
 
 pub type Result<T> = std::result::Result<T, DeviceError>;
 
@@ -662,7 +662,7 @@ impl Device {
                 Action::Join(point, false),
             );
         }
-        page.add(Field::new("device.cancel", "取消").action(), Action::Cancel);
+        page.add(Field::new("device.cancel", "取消").cancel(), Action::Cancel);
         self.publish(page)
     }
 
@@ -754,16 +754,14 @@ impl Device {
                 .note(description),
         );
         page.add(
-            Field::new("device.confirm.apply", "确认")
-                .action()
-                .primary(),
+            Field::new("device.confirm.apply", "确认").confirm(Emphasis::Warning),
             Action::Backend {
                 operation: op,
                 id,
                 toggle: false,
             },
         );
-        page.add(Field::new("device.cancel", "取消").action(), Action::Cancel);
+        page.add(Field::new("device.cancel", "取消").cancel(), Action::Cancel);
         self.publish(page)
     }
 
@@ -827,7 +825,7 @@ impl Device {
                     format!("检查两台设备显示的配对码是否一致。{}", pairing.code)
                 };
                 page.add(
-                    Field::new("device.bt.confirm", "确认配对").action(),
+                    Field::new("device.bt.confirm", "确认配对").confirm(Emphasis::Primary),
                     Action::PairAnswer { action: "confirm" },
                 );
             }
@@ -846,7 +844,7 @@ impl Device {
             Field::new("device.bt.progress", "检查配对进度").action(),
             Action::PairProgress,
         );
-        page.add(Field::new("device.cancel", "取消").action(), Action::Cancel);
+        page.add(Field::new("device.cancel", "取消").cancel(), Action::Cancel);
         self.publish(page)
     }
 

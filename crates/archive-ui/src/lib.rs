@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-use wdeck_protocol::{Field, Page, Style, Toast};
+use wdeck_protocol::{Emphasis, Field, Page, Style, Toast};
 use wdeck_saves::{
     issue, Cancellation, InstallGuard, RestoreOutcome, SaveCandidate, SaveIssue, SaveStore,
     Snapshot, SnapshotId, SnapshotKind,
@@ -704,10 +704,10 @@ fn render(view: &View) -> Page {
         );
         page.push(
             button("restore-confirm", "确认恢复")
-                .primary()
+                .confirm(Emphasis::Warning)
                 .off(busy || view.locked || view.recover_pending),
         );
-        page.push(button("restore-cancel", "返回"));
+        page.push(button("restore-cancel", "取消").cancel());
         page.primary = "restore-confirm".into();
         page.secondary = "restore-cancel".into();
         return page;
@@ -755,15 +755,17 @@ fn render(view: &View) -> Page {
     if view.recover_pending {
         page.push(
             button("recover", "处理上次中断")
-                .primary()
+                .confirm(Emphasis::Warning)
                 .off(busy || view.locked),
         );
     }
-    page.push(
-        button("snapshot", "立即备份")
-            .primary()
-            .off(busy || view.locked || view.recover_pending),
-    );
+    if !view.recover_pending {
+        page.push(
+            button("snapshot", "立即备份")
+                .confirm(Emphasis::Primary)
+                .off(busy || view.locked),
+        );
+    }
     page.push(button("refresh", "刷新").off(busy));
     let pages = view.snapshot_pages();
     if pages > 1 {
@@ -795,7 +797,7 @@ fn render(view: &View) -> Page {
                 .readonly(),
         );
     }
-    page.push(button("back", "返回"));
+    page.push(button("back", "返回").cancel());
     page.primary = if view.recover_pending {
         "recover"
     } else {

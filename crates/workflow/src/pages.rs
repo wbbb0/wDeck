@@ -490,9 +490,11 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                 .into();
                 page.steps.clear();
                 page.note = format!("{} × {} · 将从 VNDB 下载", image.width, image.height);
-                page.push(button("reveal-cancel", "保持隐藏"));
+                page.push(button("reveal-cancel", "保持隐藏").cancel());
                 page.push(
-                    button("reveal-use", "显示并采用这张图片").off(task.pending_meta.is_some()),
+                    button("reveal-use", "显示并采用这张图片")
+                        .confirm(Emphasis::Warning)
+                        .off(task.pending_meta.is_some()),
                 );
                 page.cursor = "reveal-cancel".into();
                 return page;
@@ -729,10 +731,13 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                         "已入库。是否清理原压缩分卷？"
                     }
                     .into();
-                    page.push(button("close", "保留原件并关闭").primary());
+                    page.push(button("close", "保留原件并关闭").confirm(Emphasis::Primary));
                     page.push(
-                        button("review-trash", "清理原件…")
-                            .note(format!("共 {} 项，移至回收站前可核对路径", sources.len())),
+                        button(
+                            "review-trash",
+                            &format!("清理原件…（{} 项）", sources.len()),
+                        )
+                        .footer(Nav::X, Emphasis::Warning),
                     );
                     page.cursor = "close".into();
                     return page;
@@ -765,26 +770,41 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
     {
         footer.push(button("back", "上一步").footer(Nav::X, Emphasis::Normal));
     }
-    if !matches!(
-        task.step,
-        Step::Cancelling | Step::Trashing | Step::TrashConfirm
-    ) && !task
-        .prepared
-        .as_ref()
-        .is_some_and(|job| job.state == JobState::Publishing)
+    let can_close = (page.style != Style::Confirm
+        && !matches!(
+            task.step,
+            Step::Cancelling | Step::Trashing | Step::TrashConfirm
+        ))
+        || (task.step == Step::Confirm && task.relocation.is_some());
+    if can_close
+        && !task
+            .prepared
+            .as_ref()
+            .is_some_and(|job| job.state == JobState::Publishing)
     {
-        footer.push(button(
-            "close",
-            if matches!(task.step, Step::Done | Step::Review) {
-                "关闭"
-            } else if task.relocation.is_some() {
-                "取消移动"
-            } else if task.mode == ImportMode::Reference && task.issue == Some(Issue::Unsupported) {
-                "取消原地登记"
-            } else {
-                "取消导入"
-            },
-        ));
+        let (nav, tone) = match task.step {
+            Step::Done => (Nav::Y, Emphasis::Primary),
+            Step::Review => (Nav::Lb, Emphasis::Normal),
+            _ if page.dialog() => (Nav::B, Emphasis::Normal),
+            _ => (Nav::Lb, Emphasis::Warning),
+        };
+        footer.push(
+            button(
+                "close",
+                if matches!(task.step, Step::Done | Step::Review) {
+                    "关闭"
+                } else if task.relocation.is_some() {
+                    "取消移动"
+                } else if task.mode == ImportMode::Reference
+                    && task.issue == Some(Issue::Unsupported)
+                {
+                    "取消原地登记"
+                } else {
+                    "取消导入"
+                },
+            )
+            .footer(nav, tone),
+        );
     }
     if page.style == Style::Wizard {
         page.row(footer);
@@ -989,6 +1009,11 @@ mod tests {
             let rendered = page("import:test", &task, &roots);
             assert_eq!(rendered.style, Style::Confirm);
             assert_eq!(rendered.primary, primary);
+            assert_eq!(
+                field(&rendered, primary).footer.as_ref().unwrap().nav,
+                Nav::Y
+            );
+            assert!(!rendered.fields.iter().any(|f| f.key == "close"));
             assert_eq!(field(&rendered, path).detail, "/download/Game");
             assert!(rendered
                 .fields

@@ -1,5 +1,6 @@
 use std::ops::Range;
 use wdeck_protocol::{Application, Nav};
+use wdeck_ui::scroll::Axis;
 
 pub const CELL_WIDTH: f32 = 100.;
 pub const ROW_HEIGHT: f32 = 92.;
@@ -98,25 +99,18 @@ impl AppGrid {
         ((self.height - HEADING_HEIGHT) / ROW_HEIGHT).max(1.)
     }
 
-    fn max_scroll(&self) -> f32 {
-        (self.tiles.len().div_ceil(self.columns) as f32 - self.visible_rows()).max(0.)
+    fn rows(&self) -> Axis {
+        Axis::new(self.tiles.len().div_ceil(self.columns), self.visible_rows())
     }
-
     fn reveal(&mut self) {
-        let row = (self.selected / self.columns) as f32;
         self.scroll = self
-            .scroll
-            .min(row)
-            .max(row + 1. - self.visible_rows())
-            .clamp(0., self.max_scroll());
+            .rows()
+            .reveal(self.scroll, self.selected / self.columns);
     }
-
     pub fn window(&self) -> Range<usize> {
-        let first = (self.scroll.floor() as usize).saturating_sub(2) * self.columns;
-        let end = ((self.scroll + self.visible_rows()).ceil() as usize + 2) * self.columns;
-        first.min(self.tiles.len())..end.min(self.tiles.len())
+        let rows = self.rows().window(self.scroll, 2);
+        rows.start * self.columns..(rows.end * self.columns).min(self.tiles.len())
     }
-
     pub fn nav(&mut self, nav: Nav) {
         let Some(last) = self.tiles.len().checked_sub(1) else {
             return;
@@ -153,12 +147,10 @@ impl AppGrid {
         if self.tiles.is_empty() || pixels == 0. {
             return;
         }
-        self.scroll = (self.scroll + pixels / ROW_HEIGHT).clamp(0., self.max_scroll());
-        let first = self.scroll.ceil() as usize;
-        let last = ((self.scroll + self.visible_rows()).floor() as usize)
-            .saturating_sub(1)
-            .max(first);
-        let row = (self.selected / self.columns).clamp(first, last);
+        self.scroll = self.rows().clamp(self.scroll + pixels / ROW_HEIGHT);
+        let row = self
+            .rows()
+            .follow(self.scroll, self.selected / self.columns);
         if row != self.selected / self.columns {
             self.select_row(row);
         }

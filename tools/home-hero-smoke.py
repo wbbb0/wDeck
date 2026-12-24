@@ -45,7 +45,8 @@ def exercise(app, out, tmp):
 
         send(link, {"Library": {"games": games, "apps": []}})
         time.sleep(1)
-        original = banner(snap("cover-backdrop"))
+        full = snap("cover-backdrop")
+        original = banner(full)
         assert max(hi - lo for lo, hi in original.getextrema()) > 40
         send(link, {"Navigate": "up"})
         time.sleep(.3)
@@ -66,7 +67,11 @@ def exercise(app, out, tmp):
         failed = banner(snap("broken-hero"))
         assert failed.tobytes() == original.tobytes()
         key("Right")
-        blank = banner(snap("no-art"))
+        neutral = snap("no-art")
+        blank = banner(neutral)
+        for rect in [(596, 7, 768, 46), (522, 250, 736, 290), (541, 467, 755, 482), (652, 500, 790, 531)]:
+            box = ui["header_coordinates"](full, rect)
+            assert full.crop(box).tobytes() != neutral.crop(box).tobytes(), rect
         assert max(hi - lo for lo, hi in blank.getextrema()) < 24
         key("Right")
         wide = banner(snap("wide-art"))
@@ -74,6 +79,19 @@ def exercise(app, out, tmp):
         key("Left", "Left", "Left")
         assert banner(snap("backdrop-return")).tobytes() == original.tobytes()
         key("Up", "Down", "Down", "Menu", "Return")
+        assert read(link)["command"] == {"Game": {"id": "fixture-4", "action": "Favorite"}}
+        key("Page_Up")
+        xd("mousemove", 980, 513, "mousedown", 1, "mousemove", 810, 520,
+           "sleep", .08, "mousemove", 633, 549, "mouseup", 1)
+        time.sleep(.45)
+        snap("recent-drag")
+        key("Return")
+        assert read(link)["command"] == {"Game": {"id": "fixture-2", "action": "Play"}}
+        xd("mousemove", 748, 520, "mousedown", 1, "mousemove", 725, 392,
+           "sleep", .08, "mousemove", 700, 129, "mouseup", 1)
+        time.sleep(.38)
+        snap("grid-drag")
+        key("Menu", "Return")
         assert read(link)["command"] == {"Game": {"id": "fixture-4", "action": "Favorite"}}
         print("Recent game buttons and static backdrop smoke passed")
 

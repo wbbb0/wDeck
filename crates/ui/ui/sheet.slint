@@ -1,37 +1,6 @@
-import {Palette,Label,Glyph,Line,SheetData} from "theme.slint";
+import {Palette,Label,Glyph,Line,SheetData,HintTone,Hint,ButtonPrompt} from "theme.slint";
 
-component PanArea inherits TouchArea {
-    callback pan(float);
-    callback wheel(float);
-    property <length> start;
-    property <length> previous;
-    property <length> change;
-    in property <string> identity;
-    property <string> captured;
-    property <bool> dragged;
-    callback tap();
-    clicked=>{if !self.dragged && self.identity==self.captured {self.tap();}}
-    property <length> position-y:self.absolute-position.y + self.mouse-y;
-    pointer-event(e)=>{
-        if e.kind==PointerEventKind.down {
-            self.captured=self.identity;
-            self.start=self.position-y;
-            self.previous=self.start;
-            self.dragged=false;
-            if e.button==PointerEventButton.right {self.menu();}
-        }
-    }
-    callback menu();
-    moved=>{
-        if self.pressed && (self.dragged || abs(self.position-y - self.start)>7*Palette.u) {
-            self.dragged=true;
-            self.change=self.previous - self.position-y;
-            self.previous=self.position-y;
-            self.pan(self.change/Palette.u);
-        }
-    }
-    scroll-event(e)=>{self.wheel(e.delta-y/Palette.u);return accept;}
-}
+import {ScrollViewport, ScrollSurface} from "scroll.slint";
 
 component Toggle inherits Rectangle {
     in property <bool> checked;
@@ -110,12 +79,16 @@ component ItemRow inherits Rectangle {
     property <length> value-room: data.kind=="toggle" ? 57*Palette.u : data.value!="" ? min(trailing.preferred-width + 14*Palette.u, self.width*0.53) : data.kind=="link" && !tile ? 25*Palette.u : 0px;
     trailing:=Label {
         visible:root.data.kind!="path";
-        text:root.data.value!="" ? root.data.value : root.data.kind=="link" && !root.tile ? "›" : "";
+        text:root.data.value!="" ? root.data.value : "";
         x:parent.width - self.width - root.margin;
         y:root.meter ? -6*Palette.u : 0px; width:root.value-room;height:parent.height;
         font-size:root.data.value=="" ? 21*Palette.u : root.compact ? 12.5*Palette.u : 14*Palette.u;
         color:root.hot ? Palette.on-accent : root.selected ? Palette.accent : Palette.subtle;
         horizontal-alignment:right;
+    }
+    if data.kind=="link" && !tile && data.value=="" : Glyph {
+        x:parent.width - root.margin - self.width;y:(parent.height - self.height)/2;
+        width:17*Palette.u;kind:"forward";ink:trailing.color;
     }
     if data.kind=="toggle" : Toggle {checked:root.data.on;x:parent.width - root.margin - self.width;y:(parent.height - self.height)/2;}
     if meter : Rectangle {
@@ -125,9 +98,9 @@ component ItemRow inherits Rectangle {
         if root.data.kind=="range" : Rectangle {x:parent.width*root.data.fraction - self.width/2; y:(parent.height - self.height)/2;
             width:13*Palette.u; height:self.width;border-radius:self.width/2; background:root.hot ? Palette.on-accent : Palette.accent;}
     }
-    area:=PanArea {
+    area:=ScrollSurface {
         pan(dy)=>{root.pan(dy);}
-        wheel(dy)=>{root.wheel(dy);}
+        wheel(dx,dy)=>{root.wheel(dy);}
         menu=>{root.menu(root.data.id);}
         identity:root.data.id;
         tap=>{
@@ -156,6 +129,30 @@ component Steps inherits Rectangle {
     }
 }
 
+component DialogButton inherits Rectangle {
+    in property <Hint> button;
+    in property <string> focus-key;
+    callback invoke(string);
+    horizontal-stretch:1;min-width:0px;preferred-width:1px;border-radius:11*Palette.u;
+    property <bool> selected:button.key==focus-key;
+    property <color> tint:button.tone==HintTone.danger ? Palette.danger :
+        button.tone==HintTone.warning ? Palette.warning : Palette.accent;
+    property <bool> filled:button.tone!=HintTone.normal && !button.disabled;
+    property <color> ink:button.disabled ? Palette.low : filled ? Palette.on-accent : Palette.ink;
+    background:filled ? tint : click.has-hover ? Palette.pick : Palette.raised;
+    opacity:click.pressed ? 0.72 : 1;
+    if selected : Rectangle {
+        x:-3*Palette.u;y:self.x;width:parent.width - 2*self.x;height:parent.height - 2*self.y;
+        border-radius:14*Palette.u;border-width:2*Palette.u;border-color:Palette.ink;
+    }
+    HorizontalLayout {
+        alignment:center;spacing:8*Palette.u;
+        ButtonPrompt {y:(parent.height - self.height)/2;ink:root.ink;code:root.button.key;}
+        Label {text:button.label; color:root.ink; font-weight:700; font-size:14*Palette.u;}
+    }
+    click:=TouchArea {clicked=>{if !button.disabled {root.invoke(button.action);}}}
+}
+
 export component Sheet inherits Rectangle {
     in property <SheetData> data;
     in property <bool> compact;
@@ -168,7 +165,9 @@ export component Sheet inherits Rectangle {
     property <bool> has-art: data.image.width>0 && !compact && !modal;
     property <length> pad:data.pad*Palette.u;
     property <length> gap:data.gap*Palette.u;
-    property <length> foot:data.foot*Palette.u;
+    callback hit(string);
+    property <length> action-height:data.button-height*Palette.u;
+    property <length> foot:data.foot*Palette.u + action-height;
     property <length> extent:data.extent*Palette.u;
     property <length> step-height: steps ? 56*Palette.u : 0px;
     callback click(string);
@@ -185,49 +184,53 @@ export component Sheet inherits Rectangle {
         border-radius:root.modal ? 19*Palette.u : 0px;
         border-width:root.modal ? 1px : 0px; border-color:Palette.line;
         background:root.modal || root.compact ? Palette.paper : Palette.bg;
+        // Padding and disabled controls belong to the dialog, not the dismiss layer.
+        if root.modal : TouchArea {}
         viewport:=Rectangle {
             x:0px;y:0px;width:parent.width;height:parent.height - root.foot;clip:true;
-            property <length> shift:root.data.scroll*Palette.u;
-            animate shift {duration:root.data.ease ? Palette.fast : 0ms;easing:ease-out;}
-            PanArea {pan(dy)=>{root.pan(dy);} wheel(dy)=>{root.wheel(dy);}}
-            body:=Rectangle {
-                x:root.pad;y:-viewport.shift;width:parent.width - 2*self.x;height:root.extent;
-                if root.steps : Steps {x:0px;y:6*Palette.u;width:parent.width;height:root.step-height;names:root.data.steps;current:root.data.step;}
-                if !root.hide-title : Label {
-                    x:0px;y:root.step-height;
-                    width:parent.width;height:(root.compact ? 43 : root.modal ? 59 : 48)*Palette.u;
-                    font-size:(root.compact ? 18 : root.modal ? 19 : 22)*Palette.u;font-weight:750;text:root.data.title;
-                }
-                if root.data.note!="" : Label {
-                    x:0px;width:parent.width;height:(root.modal ? 44 : 26)*Palette.u;
-                    y:root.data.head*Palette.u - self.height - 5*Palette.u;
-                    text:root.data.note; color:Palette.subtle; wrap:word-wrap; font-size:13*Palette.u;
-                }
-                if root.has-art : Rectangle {
-                    x:0px;y:max(root.data.head*Palette.u,viewport.shift + 8*Palette.u);width:canvas.width*0.31;
-                    height:viewport.height - root.data.head*Palette.u - 12*Palette.u; border-radius:14*Palette.u;clip:true;background:Palette.paper;
-                    Image {width:parent.width;height:parent.height;source:root.data.image;image-fit:contain;}
-                }
-                list:=Rectangle {
-                    x:root.has-art ? canvas.width*0.31 + 24*Palette.u : 0px;
-                    y:0px;width:parent.width - self.x;height:parent.height;
-                    for entry[i] in root.data.lines : Rectangle {
-                        x:entry.column*(self.width + root.gap);y:entry.top*Palette.u;
-                        width:(list.width + root.gap)/max(1,entry.columns) - root.gap;
-                        height:root.data.row-height*Palette.u;
-                        if entry.section!="" : Label {
-                            x:2*Palette.u;y:-26*Palette.u;height:24*Palette.u;width:list.width;
-                            text:entry.section;color:Palette.subtle;font-size:13*Palette.u;font-weight:650;
-                        }
-                        ItemRow {
-                            width:parent.width;height:parent.height;
-                            data:entry; selected:i + root.data.offset==root.data.focus;
-                            adjusting:self.selected && root.data.editing;
-                            tile:root.tile;tile-color:root.appearance && entry.kind=="color";
-                            compact:root.compact; dialog:root.modal || root.compact;
-                            pan(dy)=>{root.pan(dy);}
-                            wheel(amount)=>{root.wheel(amount);} click(key)=>{root.click(key);}
-                            menu(key)=>{root.menu(key);} amount(key,value)=>{root.amount(key,value);}
+            ScrollSurface {pan(dy)=>{root.pan(dy);} wheel(dx,dy)=>{root.wheel(dy);}}
+            scroll:=ScrollViewport {
+                width:parent.width;height:parent.height;
+                top:root.data.scroll*Palette.u;direct:!root.data.ease;duration:Palette.fast;
+                body:=Rectangle {
+                    x:root.pad;y:0px;width:parent.width - 2*self.x;height:root.extent;
+                    if root.steps : Steps {x:0px;y:6*Palette.u;width:parent.width;height:root.step-height;names:root.data.steps;current:root.data.step;}
+                    if !root.hide-title : Label {
+                        x:0px;y:root.step-height;
+                        width:parent.width;height:(root.compact ? 43 : root.modal ? 59 : 48)*Palette.u;
+                        font-size:(root.compact ? 18 : root.modal ? 19 : 22)*Palette.u;font-weight:750;text:root.data.title;
+                    }
+                    if root.data.note!="" : Label {
+                        x:0px;width:parent.width;height:(root.modal ? 44 : 26)*Palette.u;
+                        y:root.data.head*Palette.u - self.height - 5*Palette.u;
+                        text:root.data.note; color:Palette.subtle; wrap:word-wrap; font-size:13*Palette.u;
+                    }
+                    if root.has-art : Rectangle {
+                        x:0px;y:max(root.data.head*Palette.u,scroll.offset-y + 8*Palette.u);width:canvas.width*0.31;
+                        height:viewport.height - root.data.head*Palette.u - 12*Palette.u; border-radius:14*Palette.u;clip:true;background:Palette.paper;
+                        Image {width:parent.width;height:parent.height;source:root.data.image;image-fit:contain;}
+                    }
+                    list:=Rectangle {
+                        x:root.has-art ? canvas.width*0.31 + 24*Palette.u : 0px;
+                        y:0px;width:parent.width - self.x;height:parent.height;
+                        for entry[i] in root.data.lines : Rectangle {
+                            x:entry.column*(self.width + root.gap);y:entry.top*Palette.u;
+                            width:(list.width + root.gap)/max(1,entry.columns) - root.gap;
+                            height:root.data.row-height*Palette.u;
+                            if entry.section!="" : Label {
+                                x:2*Palette.u;y:-26*Palette.u;height:24*Palette.u;width:list.width;
+                                text:entry.section;color:Palette.subtle;font-size:13*Palette.u;font-weight:650;
+                            }
+                            ItemRow {
+                                width:parent.width;height:parent.height;
+                                data:entry; selected:i + root.data.offset==root.data.focus;
+                                adjusting:self.selected && root.data.editing;
+                                tile:root.tile;tile-color:root.appearance && entry.kind=="color";
+                                compact:root.compact; dialog:root.modal || root.compact;
+                                pan(dy)=>{root.pan(dy);}
+                                wheel(amount)=>{root.wheel(amount);} click(key)=>{root.click(key);}
+                                menu(key)=>{root.menu(key);} amount(key,value)=>{root.amount(key,value);}
+                            }
                         }
                     }
                 }
@@ -237,14 +240,22 @@ export component Sheet inherits Rectangle {
                 width:3*Palette.u;height:parent.height - 2*self.y;background:Palette.line; border-radius:self.width;
                 Rectangle {
                     height:max(14*Palette.u,parent.height*viewport.height/max(1px,root.extent));width:parent.width;
-                    y:(parent.height - self.height)*viewport.shift/max(1px,root.extent - viewport.height);
+                    y:(parent.height - self.height)*scroll.offset-y/max(1px,root.extent - viewport.height);
                     background:Palette.accent;border-radius:self.width;
                 }
             }
         }
+        if root.data.buttons.length>0 : HorizontalLayout {
+            x:root.pad;y:parent.height - root.action-height + 6*Palette.u;
+            width:parent.width - 2*self.x;height:46*Palette.u;spacing:12*Palette.u;
+            for button in root.data.buttons : DialogButton {
+                button:button;focus-key:root.data.selected-button;
+                invoke(key)=>{root.hit(key);}
+            }
+        }
         if root.data.footer!="" : Label {
             x:root.pad;width:parent.width - 2*self.x; y:viewport.height;
-            height:root.foot; text:root.data.footer; font-size:13*Palette.u; color:Palette.subtle; wrap:word-wrap;
+            height:root.data.foot*Palette.u; text:root.data.footer; font-size:13*Palette.u; color:Palette.subtle; wrap:word-wrap;
         }
     }
 }

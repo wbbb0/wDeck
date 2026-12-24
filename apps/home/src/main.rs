@@ -79,12 +79,12 @@ impl Home {
         self.layout = "library".into();
         c.show(Page::new("library", "游戏库").style(Style::Dialog).fields([
             Field::new("add", "添加游戏").glyph("add").action(),
-            Field::new("sort", "排序"),
-            Field::new("filter", "筛选"),
-            Field::new("search", "搜索游戏").action(),
-            Field::new("all", "显示全部游戏").action(),
-            Field::new("hidden", "已隐藏的游戏"),
-            Field::new("storage", "存储与游戏库").glyph("folder"),
+            Field::new("sort", "排序").glyph("sort"),
+            Field::new("filter", "筛选").glyph("filter"),
+            Field::new("search", "搜索游戏").glyph("search").action(),
+            Field::new("all", "显示全部游戏").glyph("all").action(),
+            Field::new("hidden", "已隐藏的游戏").glyph("hidden"),
+            Field::new("storage", "存储与游戏库").glyph("storage"),
         ]));
     }
     fn options(&mut self, c: &mut Context) {
@@ -104,16 +104,17 @@ impl Home {
                     "加入收藏"
                 },
             )
+            .glyph(if g.favorite { "unfavorite" } else { "favorite" })
             .action(),
-            Field::new("details", "查看详情"),
-            Field::new("metadata", "编辑元数据"),
+            Field::new("details", "查看详情").glyph("details"),
+            Field::new("metadata", "编辑元数据").glyph("edit"),
             Field::new("profile", "选择输入布局").glyph("gamepad"),
             Field::new("settings", "游戏设置").glyph("settings"),
         ]);
         if g.outside_library && g.runner != Runner::Steam {
             menu.push(
                 Field::new("relocate", "移动到库")
-                    .glyph("folder")
+                    .glyph("move")
                     .off(g.running),
             );
         }
@@ -126,6 +127,11 @@ impl Home {
                     "移出游戏库"
                 },
             )
+            .glyph(if g.runner == Runner::Steam {
+                "hidden"
+            } else {
+                "remove"
+            })
             .action()
             .off(g.running),
         );
@@ -427,12 +433,11 @@ impl Home {
             }
         };
         if n != 2 {
-            let shift = l.shift.floor() as usize;
-            let a = shift.saturating_sub(4);
-            let b = (shift + l.columns + 5).min(l.recent.len());
             sync_rows(
                 w.get_recent(),
-                (a..b).map(|i| tile(i as i32, l.recent[i])).collect(),
+                l.recent_window()
+                    .map(|i| tile(i as i32, l.recent[i]))
+                    .collect(),
                 |rows| w.set_recent(rows),
             );
         }

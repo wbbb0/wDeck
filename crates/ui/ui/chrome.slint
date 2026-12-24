@@ -1,4 +1,4 @@
-import { Palette, Glyph, Label, Hint, HintTone } from "theme.slint";
+import { Palette, Glyph, Label, Hint, HintTone, ButtonPrompt } from "theme.slint";
 
 export component Pill inherits Rectangle {
     in property <string> label;
@@ -33,14 +33,15 @@ export component Header inherits Rectangle {
     in property <string> page-title;
     callback select(int);
     callback back();
-    background: Palette.paper;
-    Rectangle { y: parent.height - 1px; height: 1px; background: Palette.line; }
+    in property <bool> over-art;
+    background:over-art ? Palette.paper.with-alpha(Palette.light ? 0.86 : 0.67) : Palette.paper;
+    Rectangle { y: parent.height - 1px; height: 1px; background: root.over-art ? transparent : Palette.line; }
     if show-brand : Path { x:27*Palette.u; y:parent.height/2 - 8*Palette.u; width:26*Palette.u; height:16*Palette.u;
         fill:Palette.accent; commands:"M 6 0 L 11 0 L 5 16 L 0 16 Z M 14 0 H 19 L 13 16 H 8 Z M 22 0 H 27 L 21 16 H 16 Z"; }
     if show-brand : Label { x:58*Palette.u; width:90*Palette.u; height:parent.height; font-weight:900; font-size:20*Palette.u; text:"wDeck"; }
     if subpage : Pill {
         x:26*Palette.u; y:(parent.height - self.height)/2;
-        width:82*Palette.u; height:38*Palette.u; square:true; label:"‹  返回";
+        width:82*Palette.u; height:38*Palette.u; square:true; icon:"back";label:"返回";
         hit=>{root.back();}
     }
     if subpage : Label {
@@ -86,10 +87,9 @@ component Action inherits Rectangle {
     width:badge.width + label.preferred-width + 22*Palette.u;
     background: tap.pressed ? Palette.pick : tap.has-hover ? Palette.raised : transparent;
     border-radius:9*Palette.u;
-    badge:=Rectangle {
-        x:7*Palette.u;y:(parent.height - self.height)/2;height:22*Palette.u;
-        width:max(self.height, code.preferred-width + 10*Palette.u);border-radius:8*Palette.u;background:root.ink;
-        code:=Label {text:root.hint.key;font-weight:850; font-size:11*Palette.u; horizontal-alignment:center; color:Palette.bg; }
+    badge:=ButtonPrompt {
+        x:6*Palette.u;y:(parent.height - self.height)/2;
+        ink:root.ink;code:root.hint.key;
     }
     label:=Label {x:badge.width + 13*Palette.u; width:self.preferred-width; text:root.hint.label;
         color:root.ink; font-size:13*Palette.u; font-weight:root.hint.tone==HintTone.normal ? 600 : 750;}
@@ -100,8 +100,9 @@ export component Footer inherits Rectangle {
     in property <bool> show-home;
     in property <bool> compact;
     callback hit(string);
-    background: Palette.paper;
-    Rectangle {y:0px;height:1px;background:Palette.line;}
+    in property <bool> over-art;
+    background:over-art ? Palette.paper.with-alpha(Palette.light ? 0.86 : 0.67) : Palette.paper;
+    Rectangle {y:0px;height:1px;background:root.over-art ? transparent : Palette.line;}
     HorizontalLayout {
         x: root.compact ? 4*Palette.u : 19*Palette.u; width:self.preferred-width; y:5*Palette.u; height:parent.height - 10*Palette.u;
         for hint in root.actions : Action { hint:hint;hit(action)=>{root.hit(action);} }

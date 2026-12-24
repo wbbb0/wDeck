@@ -1,5 +1,7 @@
 import {Palette, Glyph, Label, Line} from "theme.slint";
 
+import {ScrollViewport, ScrollSurface} from "scroll.slint";
+
 component IconTile inherits Rectangle {
     in property <Line> item;
     in property <bool> current;
@@ -51,9 +53,6 @@ export component AppGrid inherits Rectangle {
     clip:true;background:Palette.bg;
     private property <int> cols:max(1,self.columns);
     private property <length> inset:(self.width - self.cols*self.cell-width)/2;
-    private property <length> offset:self.scroll*self.row-height;
-    animate offset {duration:surface.dragged || !root.ease ? 0ms : Palette.fast;easing:cubic-bezier(0.2,0.77,0.14,1);}
-
     Label {
         x:max(root.inset,18*Palette.u);y:0px;
         width:parent.width - 2*self.x;height:root.heading-height;
@@ -61,59 +60,29 @@ export component AppGrid inherits Rectangle {
     }
     Rectangle {
         x:0px;y:root.heading-height;width:parent.width;height:max(0px,parent.height - self.y);
-        clip:true;
-        for app[i] in root.items : IconTile {
-            property <int> index:root.first+i;
-            x:root.inset + mod(self.index,root.cols)*root.cell-width;
-            y:floor(self.index/root.cols)*root.row-height - root.offset;
-            width:root.cell-width;height:root.row-height;
-            item:app;current:self.index==root.current;hovered:surface.has-hover && surface.target==app.id;
+        viewport:=ScrollViewport {
+            width:parent.width;height:parent.height;
+            top:root.scroll*root.row-height;direct:surface.dragged || !root.ease;duration:Palette.fast;
+            for app[i] in root.items : IconTile {
+                property <int> index:root.first+i;
+                x:root.inset + mod(self.index,root.cols)*root.cell-width;
+                y:floor(self.index/root.cols)*root.row-height;
+                width:root.cell-width;height:root.row-height;
+                item:app;current:self.index==root.current;hovered:surface.has-hover && surface.target==app.id;
+            }
         }
-        surface:=TouchArea {
+        surface:=ScrollSurface {
             x:0px;y:0px;width:parent.width;height:parent.height;
             property <length> content-x:self.mouse-x - root.inset;
-            property <length> content-y:self.mouse-y + root.offset;
+            property <length> content-y:self.mouse-y + viewport.offset-y;
             property <int> index:floor(self.content-y/root.row-height)*root.cols + floor(self.content-x/root.cell-width) - root.first;
             property <string> target:self.content-x>=0px && self.content-x<root.cols*root.cell-width && self.content-y>=0px
                 && self.mouse-y>=0px && self.mouse-y<self.height && self.index>=0 && self.index<root.items.length ? root.items[self.index].id : "";
-            property <bool> tracking;
-            property <bool> dragged;
-            property <length> start-x;
-            property <length> start-y;
-            property <length> previous-y;
-            property <string> start-id;
-            property <float> moved-x:abs((self.start-x - self.mouse-x)/Palette.u);
-            property <float> moved-y:abs((self.start-y - self.mouse-y)/Palette.u);
-            pointer-event(e)=>{
-                if e.kind==PointerEventKind.down && e.button==PointerEventButton.right {
-                    if self.target!="" {root.menu(self.target);}
-                } else if e.kind==PointerEventKind.down {
-                    self.tracking=true;
-                    self.dragged=false;
-                    self.start-x=self.mouse-x;
-                    self.start-y=self.mouse-y;
-                    self.previous-y=self.mouse-y;
-                    self.start-id=self.target;
-                } else if e.kind==PointerEventKind.up && self.tracking && e.button!=PointerEventButton.right {
-                    self.tracking=false;
-                    if !self.dragged && self.start-id!="" && self.target==self.start-id
-                        && self.moved-x<9 && self.moved-y<9 {
-                        root.click(self.start-id);
-                    }
-                    self.dragged=false;
-                } else if e.kind==PointerEventKind.cancel {
-                    self.tracking=false;
-                    self.dragged=false;
-                }
-            }
-            moved=>{
-                if self.tracking && (self.dragged || self.moved-y>7) {
-                    self.dragged=true;
-                    root.drag((self.previous-y - self.mouse-y)/Palette.u);
-                    self.previous-y=self.mouse-y;
-                }
-            }
-            scroll-event(e)=>{root.wheel(e.delta-y/Palette.u);return accept;}
+            identity:self.target;
+            pan(dy)=>{root.drag(dy);}
+            tap=>{if self.target!="" {root.click(self.target);}}
+            menu=>{if self.target!="" {root.menu(self.target);}}
+            wheel(dx,dy)=>{root.wheel(dy);}
         }
     }
 }

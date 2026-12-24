@@ -30,6 +30,7 @@ export struct Line {
 export struct Cover { index: int, title: string, detail: string, pix: image, favorite: bool, running: bool, }
 export struct SheetData {
     style: string, title: string, note: string, footer: string,
+    buttons: [Hint], selected-button:string, button-height:float,
     scroll: float, extent: float, ease: bool, row-height: float, gap: float, pad: float, head: float, foot: float,
     image: image, lines: [Line], focus: int, offset: int, total: int, steps: [string], step: int, editing: bool,
 }
@@ -42,31 +43,69 @@ export component Glyph inherits Rectangle {
     in property <string> kind;
     in property <color> ink: Palette.accent;
     width: 24*Palette.u; height: self.width;
-    if kind == "volume" : Path { width:parent.width;height:parent.height;viewbox-width:24;viewbox-height:24;fill:transparent;stroke:root.ink;stroke-width:1.7*root.width/24;
-        commands:"M 3 9 H 7 L 12 5 V 19 L 7 15 H 3 Z M 15 8 Q 19 12 15 16 M 18 5 Q 25 12 18 19"; }
-    if kind == "sun" : Path { width:parent.width;height:parent.height;viewbox-width:24;viewbox-height:24;fill:transparent;stroke:root.ink;stroke-width:1.7*root.width/24;
-        commands:"M 7 12 A 5 5 0 1 1 17 12 A 5 5 0 1 1 7 12 M 12 1 V 4 M 12 20 V 23 M 1 12 H 4 M 20 12 H 23 M 4 4 L 6 6 M 18 18 L 20 20 M 20 4 L 18 6 M 6 18 L 4 20"; }
-    if kind == "palette" : Path { width:parent.width;height:parent.height;viewbox-width:24;viewbox-height:24;fill:transparent;stroke:root.ink;stroke-width:1.7*root.width/24;
-        commands:"M 12 22 A 10 10 0 1 1 22 12 Q 22 16 18 16 H 15 Q 13 16 14 18 Q 16 22 12 22 Z M 6 12 H 8 M 9 7 H 11 M 14 7 H 16 M 17 11 H 19"; }
-    if kind == "gamepad" : Path { width:parent.width; height:parent.height; viewbox-width:24; viewbox-height:24; fill:transparent; stroke:root.ink; stroke-width:1.8*root.width/24;
-        commands:"M 8 5 H 16 Q 20 5 21 10 L 23 17 Q 23 22 19 19 L 15 15 H 9 L 5 19 Q 1 22 1 17 L 3 10 Q 4 5 8 5 Z M 6 10 H 10 M 8 8 V 12 M 15 11 H 16 M 18 9 H 19"; }
-    if kind == "folder" : Path { width:parent.width; height:parent.height; viewbox-width:24; viewbox-height:24; fill:transparent; stroke:root.ink; stroke-width:1.7*root.width/24;
-        commands:"M 2 6 Q 2 4 4 4 H 9 L 12 7 H 20 Q 22 7 22 9 V 18 Q 22 20 20 20 H 4 Q 2 20 2 18 Z M 2 10 H 22"; }
-    if kind == "update" : Path { width:parent.width; height:parent.height; viewbox-width:24; viewbox-height:24; fill:transparent; stroke:root.ink; stroke-width:1.8*root.width/24;
-        commands:"M 2 3 V 9 H 8 M 3 9 A 9 9 0 1 1 3 14 M 12 6 V 12 L 16 14"; }
-    if kind == "settings" : Path { width:parent.width; height:parent.height; viewbox-width:24; viewbox-height:24; fill:transparent; stroke:root.ink; stroke-width:1.8*root.width/24;
-        commands:"M 2 5 H 22 M 2 12 H 22 M 2 19 H 22 M 7 2 V 8 M 16 9 V 15 M 9 16 V 22"; }
-    if kind == "wifi" : Path { width:parent.width; height:parent.height; viewbox-width:24; viewbox-height:24; fill:transparent; stroke:root.ink; stroke-width:1.7*root.width/24;
-        commands:"M 1 8 Q 12 -1 23 8 M 4 12 Q 12 5 20 12 M 8 16 Q 12 12 16 16 M 11 20 H 13"; }
-    if kind == "bluetooth" : Path { width:parent.width; height:parent.height; viewbox-width:24; viewbox-height:24; fill:transparent; stroke:root.ink; stroke-width:1.8*root.width/24;
-        commands:"M 5 6 L 18 17 L 11 22 V 2 L 18 7 L 5 18"; }
-    if kind == "bell" : Path { width:parent.width; height:parent.height; viewbox-width:24; viewbox-height:24; fill:transparent; stroke:root.ink; stroke-width:1.7*root.width/24;
-        commands:"M 3 18 H 21 L 19 15 V 10 A 7 7 0 0 0 5 10 V 15 Z M 10 21 Q 12 23 14 21"; }
-    if kind == "power" : Path { width:parent.width; height:parent.height; viewbox-width:24; viewbox-height:24; fill:transparent; stroke:root.ink; stroke-width:1.8*root.width/24;
-        commands:"M 12 1 V 12 M 7 4 A 9 9 0 1 0 17 4"; }
-    if kind == "file" : Path { width:parent.width; height:parent.height; viewbox-width:24; viewbox-height:24; fill:transparent; stroke:root.ink; stroke-width:1.7*root.width/24;
-        commands:"M 5 2 H 14 L 20 8 V 22 H 5 Z M 14 2 V 8 H 20 M 8 13 H 17 M 8 17 H 15"; }
-    if kind == "play" : Path { width:parent.width; height:parent.height; viewbox-width:24; viewbox-height:24; fill:root.ink;commands:"M 5 2 L 22 12 L 5 22 Z"; }
-    if kind == "add" : Path { width:parent.width; height:parent.height; viewbox-width:24; viewbox-height:24; stroke:root.ink; stroke-width:2*root.width/24;commands:"M 3 12 H 21 M 12 3 V 21"; }
-    if kind == "steam" : Path { width:parent.width; height:parent.height; viewbox-width:24; viewbox-height:24; fill:transparent;stroke:root.ink;stroke-width:1.7*root.width/24;commands:"M 22 8 A 6 6 0 1 1 10 8 A 6 6 0 1 1 22 8 Z M 11 17 A 4 4 0 1 1 3 17 A 4 4 0 1 1 11 17 Z M 1 12 L 8 17 M 7 13 L 10 7 M 11 17 L 17 14"; }
+    Image {
+        width:parent.width;height:parent.height;
+        colorize:root.ink;image-fit:contain;
+        source:
+        root.kind=="volume" ? @image-url("tabler/volume.svg") :
+        root.kind=="sun" ? @image-url("tabler/sun.svg") :
+        root.kind=="palette" ? @image-url("tabler/palette.svg") :
+        root.kind=="gamepad" ? @image-url("tabler/device-gamepad-2.svg") :
+        root.kind=="folder" ? @image-url("tabler/folder.svg") :
+        root.kind=="update" ? @image-url("tabler/refresh.svg") :
+        root.kind=="settings" ? @image-url("tabler/settings.svg") :
+        root.kind=="wifi" ? @image-url("tabler/wifi.svg") :
+        root.kind=="bluetooth" ? @image-url("tabler/bluetooth.svg") :
+        root.kind=="bell" ? @image-url("tabler/bell.svg") :
+        root.kind=="power" ? @image-url("tabler/power.svg") :
+        root.kind=="file" ? @image-url("tabler/file.svg") :
+        root.kind=="play" ? @image-url("tabler/player-play.svg") :
+        root.kind=="add" ? @image-url("tabler/plus.svg") :
+        root.kind=="steam" ? @image-url("tabler/brand-steam.svg") :
+        root.kind=="home" ? @image-url("tabler/home.svg") :
+        root.kind=="search" ? @image-url("tabler/search.svg") :
+        root.kind=="filter" ? @image-url("tabler/filter.svg") :
+        root.kind=="sort" ? @image-url("tabler/arrows-sort.svg") :
+        root.kind=="more" ? @image-url("tabler/dots.svg") :
+        root.kind=="back" ? @image-url("tabler/chevron-left.svg") :
+        root.kind=="forward" ? @image-url("tabler/chevron-right.svg") :
+        root.kind=="down" ? @image-url("tabler/chevron-down.svg") :
+        root.kind=="details" ? @image-url("tabler/info-circle.svg") :
+        root.kind=="edit" ? @image-url("tabler/pencil.svg") :
+        root.kind=="remove" ? @image-url("tabler/trash.svg") :
+        root.kind=="hidden" ? @image-url("tabler/eye-off.svg") :
+        root.kind=="all" ? @image-url("tabler/layout-grid.svg") :
+        root.kind=="move" ? @image-url("tabler/folder-symlink.svg") :
+        root.kind=="favorite" ? @image-url("tabler/heart.svg") :
+        root.kind=="unfavorite" ? @image-url("tabler/heart-off.svg") :
+        root.kind=="quick" ? @image-url("tabler/adjustments-horizontal.svg") :
+        root.kind=="storage" ? @image-url("tabler/database.svg") :
+        root.kind=="A" ? @image-url("tabler/xbox-a.svg") :
+        root.kind=="B" ? @image-url("tabler/xbox-b.svg") :
+        root.kind=="X" ? @image-url("tabler/xbox-x.svg") :
+        root.kind=="Y" ? @image-url("tabler/xbox-y.svg") :
+        root.kind=="dpad-left" ? @image-url("tabler/circle-arrow-left.svg") :
+        root.kind=="dpad-right" ? @image-url("tabler/circle-arrow-right.svg") :
+        root.kind=="dpad-up" ? @image-url("tabler/circle-arrow-up.svg") :
+        root.kind=="dpad-down" ? @image-url("tabler/circle-arrow-down.svg") :
+        @image-url("tabler/file.svg");
+    }
+}
+
+// The same prompts appear in the page footer and in modal actions.
+export component ButtonPrompt inherits Rectangle {
+    in property <string> code;
+    in property <color> ink;
+    private property <string> icon:code=="↑" ? "dpad-up" : code=="↓" ? "dpad-down" :
+        code=="←" ? "dpad-left" : code=="→" ? "dpad-right" :
+        code=="A" || code=="B" || code=="X" || code=="Y" ? code : "";
+    height:26*Palette.u;
+    width:icon!="" ? self.height : max(25*Palette.u,label.preferred-width + 12*Palette.u);
+    if icon!="" : Glyph {width:parent.width;height:parent.height;ink:root.ink;kind:root.icon;}
+    if icon=="" : Rectangle {
+        height:21*Palette.u;y:(parent.height - self.height)/2;
+        border-radius:6*Palette.u;border-width:1.5*Palette.u;border-color:root.ink;
+    }
+    label:=Label {text:root.icon=="" ? root.code : "";font-weight:800;font-size:11*Palette.u;
+        color:root.ink;horizontal-alignment:center;}
 }

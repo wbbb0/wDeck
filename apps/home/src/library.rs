@@ -1,5 +1,6 @@
 use std::time::{Duration, Instant};
 use wdeck_protocol::{Game, Nav, Runner};
+use wdeck_ui::scroll::{Axis, Drag, Pan};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HeroAction {
@@ -14,14 +15,10 @@ pub struct Target {
 }
 #[derive(Clone, Copy)]
 struct Press {
-    x: f32,
-    y: f32,
+    pan: Pan,
     offset: f32,
     shift: f32,
     scroll: f32,
-    stamp: Instant,
-    horizontal: bool,
-    dragged: bool,
     target: Option<Target>,
 }
 #[derive(Default)]
@@ -166,33 +163,34 @@ impl Library {
     fn visible(&self) -> f32 {
         ((self.height - 68.) / self.row()).max(1.)
     }
-    fn max_scroll(&self) -> f32 {
-        (self.grid.len().div_ceil(self.cols()) as f32 - self.visible()).max(0.)
+    fn rows(&self) -> Axis {
+        Axis::new(self.grid.len().div_ceil(self.cols()), self.visible())
     }
-    fn max_shift(&self) -> f32 {
-        self.recent.len().saturating_sub(self.cols()) as f32
+    fn strip(&self) -> Axis {
+        Axis::new(self.recent.len(), self.cols() as f32)
     }
     pub fn window(&self) -> std::ops::Range<usize> {
-        let a = (self.scroll.floor() as usize).saturating_sub(2) * self.cols();
-        let b = ((self.scroll + self.visible()).ceil() as usize + 2) * self.cols();
-        a.min(self.grid.len())..b.min(self.grid.len())
+        let rows = self.rows().window(self.scroll, 2);
+        rows.start * self.cols()..(rows.end * self.cols()).min(self.grid.len())
+    }
+    pub fn recent_window(&self) -> std::ops::Range<usize> {
+        self.strip().window(self.shift, 5)
     }
     pub fn reveal(&mut self) {
         if !self.top {
             self.hero = None;
         }
         self.snap = if self.top { 0. } else { 1. };
-        let row = (self.index / self.cols()) as f32;
-        self.scroll = self
-            .scroll
-            .min(row)
-            .max(row + 1. - self.visible())
-            .clamp(0., self.max_scroll());
-        self.shift = (self.history as f32 - (self.cols() / 2) as f32).clamp(0., self.max_shift());
+        self.scroll = self.rows().reveal(self.scroll, self.index / self.cols());
+        self.shift = self.strip().centered(self.history);
     }
     pub fn cancel(&mut self) {
         self.last = None;
-        self.pointer = None;
+        if let Some(p) = self.pointer.take() {
+            self.shift = p.shift;
+            self.snap = p.offset;
+            self.scroll = p.scroll;
+        }
         self.dragged = false;
         self.lock = None;
     }
@@ -313,9 +311,9 @@ impl Library {
             if self.top || (self.scroll == 0. && dy > 0.) {
                 self.nav(if dy < 0. { Nav::Down } else { Nav::Up });
             } else {
-                self.scroll = (self.scroll
-                    - dy.signum() * (dy.abs() / self.row()).clamp(0.24, 1.45))
-                .clamp(0., self.max_scroll());
+                self.scroll = self
+                    .rows()
+                    .clamp(self.scroll - dy.signum() * (dy.abs() / self.row()).clamp(0.24, 1.45));
                 self.follow();
             }
         }
@@ -324,11 +322,7 @@ impl Library {
         if self.grid.is_empty() {
             return;
         }
-        let first = self.scroll.ceil() as usize;
-        let last = ((self.scroll + self.visible()).floor() as usize)
-            .saturating_sub(1)
-            .max(first);
-        let row = (self.index / self.cols()).clamp(first, last);
+        let row = self.rows().follow(self.scroll, self.index / self.cols());
         self.index =
             (row * self.cols() + self.column.min(self.cols() - 1)).min(self.grid.len() - 1);
     }
@@ -344,78 +338,60 @@ impl Library {
             "down" => {
                 self.hero = None;
                 self.pointer = Some(Press {
-                    x,
-                    y,
+                    pan: Pan::new(x, y),
                     offset: self.snap,
                     shift: self.shift,
                     scroll: self.scroll,
-                    stamp: now,
-                    horizontal: false,
-                    dragged: false,
                     target: self.coord(x, y),
                 });
                 None
             }
-            "move" => {
-                let mut p = self.pointer?;
-                let dx = p.x - x;
-                let dy = p.y - y;
-                if !p.dragged {
-                    if dx.hypot(dy) < 7. {
-                        return None;
-                    }
-                    p.dragged = true;
-                    p.horizontal = self.top && dx.abs() > dy.abs();
+            "move" | "up" => {
+                let mut p = self.pointer.take()?;
+                let release = mode == "up";
+                let drag = p.pan.update(x, y);
+                if !release {
+                    self.pointer = Some(p);
+                }
+                self.dragged = !release && drag.is_some();
+                if let Some(drag) = drag {
                     self.last = None;
-                }
-                self.dragged = true;
-                if p.horizontal {
-                    self.shift = (p.shift + dx / self.step()).clamp(0., self.max_shift());
-                } else {
-                    let distance = p.offset * self.height + p.scroll * self.row() + dy;
-                    self.snap = (distance / self.height)
-                        .clamp(if self.recent.is_empty() { 1. } else { 0. }, 1.);
-                    self.scroll =
-                        ((distance - self.height) / self.row()).clamp(0., self.max_scroll());
-                }
-                self.pointer = Some(p);
-                None
-            }
-            "up" => {
-                let p = self.pointer.take()?;
-                self.dragged = false;
-                let elapsed = now.duration_since(p.stamp);
-                if p.dragged {
-                    let quick = elapsed.as_millis() < 260 && (y - p.y).abs() > 40.;
-                    if p.horizontal {
-                        self.shift = self.shift.round();
-                        let left = self.shift as usize;
-                        self.history = self
-                            .history
-                            .clamp(left, left + self.cols() - 1)
-                            .min(self.recent.len().saturating_sub(1));
-                    } else {
-                        self.top = !self.recent.is_empty()
-                            && self.scroll < 0.01
-                            && (if quick && p.scroll <= 0.1 {
-                                y > p.y
-                            } else {
-                                self.snap < 0.5
-                            });
-                        self.snap = if self.top { 0. } else { 1. };
-                        if self.top {
-                            self.scroll = 0.
-                        } else {
-                            self.follow();
+                    match drag {
+                        Drag::Horizontal(dx) if self.top => {
+                            let axis = self.strip();
+                            self.shift = axis.clamp(p.shift + dx / self.step());
+                            if release {
+                                self.shift = axis.snap(self.shift);
+                                self.history = axis.follow(self.shift, self.history);
+                            }
+                        }
+                        Drag::Horizontal(_) => {}
+                        Drag::Vertical(dy) => {
+                            let distance = p.offset * self.height + p.scroll * self.row() + dy;
+                            self.snap = (distance / self.height)
+                                .clamp(if self.recent.is_empty() { 1. } else { 0. }, 1.);
+                            self.scroll = self.rows().clamp((distance - self.height) / self.row());
+                            if release {
+                                let quick = p.pan.quick() && dy.abs() > 40. && p.scroll <= 0.1;
+                                self.top = !self.recent.is_empty()
+                                    && self.scroll < 0.01
+                                    && if quick { dy < 0. } else { self.snap < 0.5 };
+                                self.snap = if self.top { 0. } else { 1. };
+                                if self.top {
+                                    self.scroll = 0.;
+                                } else {
+                                    self.follow();
+                                }
+                            }
                         }
                     }
                     return None;
                 }
+                if !release {
+                    return None;
+                }
                 let t = p.target?;
-                if self.coord(x, y) != Some(t)
-                    || elapsed.as_millis() > 540
-                    || (x - p.x).hypot(y - p.y) > 9.
-                {
+                if !p.pan.tap() || self.coord(x, y) != Some(t) {
                     self.last = None;
                     return None;
                 }
@@ -493,6 +469,23 @@ mod tests {
         assert_eq!(l.hero_action(), None);
         l.wheel(0., 1.);
         assert_eq!(l.hero_action(), None);
+    }
+    #[test]
+    fn horizontal_drag_cancels_cleanly_and_snaps_without_page_change() {
+        let mut l = lib(18);
+        l.gesture("down", 630., 320.);
+        l.gesture("move", 423., 312.);
+        assert!(l.shift > 1. && l.shift < 2.);
+        l.gesture("cancel", 0., 0.);
+        assert_eq!(l.shift, 0.);
+        l.gesture("down", 630., 320.);
+        l.gesture("move", 423., 312.);
+        assert_eq!(l.gesture("up", 380., 60.), None);
+        assert!(l.top && !l.dragged);
+        assert_eq!((l.shift, l.history), (2., 2));
+        assert_eq!(l.gesture("down", 60., 310.), None);
+        assert_eq!(l.gesture("up", 60., 310.), None);
+        assert_eq!(l.history, 2);
     }
     #[test]
     fn selection_snap_and_anchor() {

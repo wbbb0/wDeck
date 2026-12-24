@@ -1,4 +1,5 @@
 use super::*;
+use wdeck_protocol::Emphasis;
 
 impl Layouts {
     pub(super) fn publish(&mut self, db: &Connection, live: bool) -> Result<LayoutEffect> {
@@ -42,7 +43,7 @@ impl Layouts {
                 model.page.style = Style::Confirm;
                 model.page.note = format!("删除 {name}？");
                 model.add(
-                    Field::new("layout.delete", "确认删除").action().primary(),
+                    Field::new("layout.delete", "确认删除").confirm(Emphasis::Danger),
                     Action::Delete(id.clone()),
                 );
                 model
@@ -212,7 +213,7 @@ impl Layouts {
         let mut model = Model::page("layout.editor", draft.title.clone());
         model.page.note = "保存后应用修改。继承项随来源布局更新。".into();
         model.add(
-            Field::new("layout.save", "保存布局").action().primary(),
+            Field::new("layout.save", "保存布局").confirm(Emphasis::Primary),
             Action::Save,
         );
         for &button in Button::ALL.iter().filter(|button| !button.reserved()) {
@@ -535,8 +536,7 @@ impl Layouts {
         }
         model.add(
             Field::new("layout.cal.apply", "应用校准")
-                .action()
-                .primary()
+                .confirm(Emphasis::Primary)
                 .off(self.sample.calibration(axis).is_err()),
             Action::ApplyCalibration,
         );

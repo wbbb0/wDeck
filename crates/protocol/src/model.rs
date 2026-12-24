@@ -309,13 +309,19 @@ impl Field {
         self.control = Control::Action;
         self
     }
-    /// X and Y are independent of the selected row. A and B stay reserved
-    /// for interacting with the focused control and backing out of the page.
+    /// B cancels, X goes back a step and Y submits. A activates focus.
+    /// An explicit shortcut has one presentation: dialog buttons or page footer.
     pub fn footer(mut self, nav: Nav, emphasis: Emphasis) -> Self {
-        debug_assert!(matches!(nav, Nav::X | Nav::Y));
+        debug_assert!(matches!(nav, Nav::B | Nav::X | Nav::Y | Nav::Lb));
         debug_assert!(matches!(self.control, Control::Action));
         self.footer = Some(FooterAction { nav, emphasis });
         self
+    }
+    pub fn confirm(self, tone: Emphasis) -> Self {
+        self.action().footer(Nav::Y, tone)
+    }
+    pub fn cancel(self) -> Self {
+        self.action().footer(Nav::B, Emphasis::Normal)
     }
     pub fn readonly(mut self) -> Self {
         self.control = Control::Read;

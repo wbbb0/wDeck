@@ -1,5 +1,26 @@
-import {Palette, Label, Cover} from "theme.slint";
+import {Palette, Label, Cover, Glyph} from "theme.slint";
+import {ScrollViewport, ScrollSurface} from "scroll.slint";
 import {Pill} from "chrome.slint";
+
+// One full-window canvas for artwork, including the area behind both bars.
+export component LibraryBackdrop inherits Rectangle {
+    in property <image> hero;
+    in property <image> previous;
+    in property <bool> blend;
+    in property <float> displacement;
+    in property <bool> dragging;
+    clip:true; background:#191919;
+    Image {width:parent.width;height:parent.height;source:root.hero;image-fit:cover;opacity:root.blend ? 1 : 0;
+        animate opacity {duration:Palette.smooth;easing:ease-out;}}
+    Image {width:parent.width;height:parent.height;source:root.previous;image-fit:cover;opacity:root.blend ? 0 : 1;
+        animate opacity {duration:Palette.smooth;easing:ease-out;}}
+    Rectangle {background:@linear-gradient(90deg,#000c 0%,#0008 29%,#0002 60%,#0000 86%);}
+    Rectangle {background:@linear-gradient(0deg,#000a 0%,#0007 43%,#0000 64%,#0000 100%);}
+    Rectangle {
+        background:Palette.bg; opacity:root.displacement*(Palette.light ? 0.89 : 0.74);
+        animate opacity {duration:root.dragging ? 0ms : Palette.smooth;easing:ease-out;}
+    }
+}
 
 component Tile inherits Rectangle {
     in property <Cover> data;
@@ -49,13 +70,10 @@ export component Library inherits Rectangle {
     in property <string> play;
     in property <string> hero-focus;
     in property <image> icon;
-    in property <image> hero;
-    in property <image> previous;
-    in property <bool> blend;
     callback action(string);
     callback gesture(string,float,float);
     callback wheel(float,float);
-    clip:true;background:Palette.bg;
+    clip:true;
     property <length> side:36*Palette.u;
     property <length> gap:16*Palette.u;
     property <length> pitch:(self.width - side*2 + gap)/max(1,columns);
@@ -64,24 +82,12 @@ export component Library inherits Rectangle {
     property <length> line: th + gap;
     property <length> travel: self.height;
     property <length> y-offset: travel*displacement;
-    property <length> x-offset: pitch*shift;
-    property <length> grid-offset:line*scroll;
-    animate y-offset, x-offset, grid-offset {duration: root.dragging ? 0ms : Palette.smooth;easing:cubic-bezier(0.2,0.77,0.14,1);}
+    animate y-offset {duration: root.dragging ? 0ms : Palette.smooth;easing:cubic-bezier(0.2,0.77,0.14,1);}
     if have-recent : Rectangle {
         y: -root.y-offset; width: root.width; height: root.height; clip:true;
         stage:=Rectangle { x:0px;y:0px;
             width:parent.width; height:parent.height - root.th - 99*Palette.u;
-            background:#191919;clip:true;
-            Image {
-                width:parent.width;height:parent.height;source:root.hero;image-fit:cover;opacity:root.blend ? 1 : 0;
-                animate opacity {duration:Palette.smooth; easing:ease-out;}
-            }
-            Image {
-                width:parent.width;height:parent.height;source:root.previous;image-fit:cover;opacity:root.blend ? 0 : 1;
-                animate opacity {duration:Palette.smooth; easing:ease-out;}
-            }
-            Rectangle {background:@linear-gradient(90deg,#000d 0%,#0009 29%,#0003 61%,#0000 88%);}
-            Rectangle {background:@linear-gradient(0deg,#0005 0%,#0000 70%);}
+            clip:true;
             property <length> left: root.side + 14*Palette.u;
             property <length> mid: self.height/2;
             if root.icon.width>0 : Rectangle { x:stage.left;y:stage.mid - 75*Palette.u;
@@ -100,36 +106,39 @@ export component Library inherits Rectangle {
                 animate width {duration:Palette.smooth; easing:cubic-bezier(0.2,0.77,0.14,1);}
             }
             play-btn:=Pill {x:stage.left;y:stage.mid + 33*Palette.u;primary:true;icon:"play";label:root.play;hit=>{root.action("HeroPlay");}}
-            more-btn:=Pill {x:play-btn.x + play-btn.width + 12*Palette.u;y:play-btn.y;over-art:true;label:"更多操作   ···";hit=>{root.action("HeroOptions");}}
+            more-btn:=Pill {x:play-btn.x + play-btn.width + 12*Palette.u;y:play-btn.y;over-art:true;icon:"more";label:"更多操作";hit=>{root.action("HeroOptions");}}
         }
-        Label {x:root.side; y:stage.height; height:71*Palette.u; text:"最近游玩";font-weight:700;width:260*Palette.u;}
-        Label {x:parent.width - root.side - self.width; width:140*Palette.u; y:stage.height; height:71*Palette.u;
-            font-size:13*Palette.u; text:"全部游戏  ﹀"; horizontal-alignment:right;color:Palette.subtle;}
-        for item in root.recent : Tile {
-            x:root.side + item.index*root.pitch - root.x-offset;
-            y:stage.height + 71*Palette.u; width:root.tw;height:root.th;
-            data:item;
-        }
-        if root.top && root.hero-focus=="" : Selection {
-            dragging:root.dragging;
-            x:root.side + (root.last - root.shift)*root.pitch - 4*Palette.u;
-            y:stage.height + 67*Palette.u;
-            width:root.tw + 8*Palette.u; height:root.th + 8*Palette.u;
+        Label {x:root.side; y:stage.height; height:71*Palette.u; color:white; text:"最近游玩";font-weight:700;width:260*Palette.u;}
+        Label {width:140*Palette.u; y:stage.height; height:71*Palette.u;
+            font-size:13*Palette.u; text:"全部游戏"; horizontal-alignment:right;color:#eee;x:parent.width - root.side - self.width - 20*Palette.u;}
+        Glyph {kind:"down";ink:#eee;width:15*Palette.u;x:parent.width - root.side - self.width;y:stage.height + 28*Palette.u;}
+        ScrollViewport {
+            x:0px;y:stage.height + 63*Palette.u;width:root.width;height:root.th + 16*Palette.u;
+            left:root.pitch*root.shift;direct:root.dragging;
+            for item in root.recent : Tile {
+                x:root.side + item.index*root.pitch;
+                y:8*Palette.u;width:root.tw;height:root.th;data:item;
+            }
+            if root.top && root.hero-focus=="" : Selection {
+                dragging:root.dragging;
+                x:root.side + root.last*root.pitch - 4*Palette.u;y:4*Palette.u;
+                width:root.tw + 8*Palette.u; height:root.th + 8*Palette.u;
+            }
         }
     }
     all:=Rectangle {
         y:root.have-recent ? root.travel - root.y-offset : 0px; height:root.height; width:root.width;clip:true;
-        Rectangle {y:69*Palette.u;width:parent.width;height:parent.height - self.y;clip:true;
+        ScrollViewport {y:69*Palette.u;width:parent.width;height:parent.height - self.y;top:root.line*root.scroll;direct:root.dragging;
             for item in root.grid : Tile {
                 x:root.side + mod(item.index,max(1,root.columns))*root.pitch;
-                y:5*Palette.u + floor(item.index/max(1,root.columns))*root.line - root.grid-offset;
+                y:5*Palette.u + floor(item.index/max(1,root.columns))*root.line;
                 width:root.tw; height:root.th;
                 data:item;
             }
             if !root.top && root.count>0 : Selection {
                 dragging:root.dragging;
                 x:root.side + mod(root.current,max(1,root.columns))*root.pitch - 4*Palette.u;
-                y:1*Palette.u + (floor(root.current/max(1,root.columns)) - root.scroll)*root.line;
+                y:1*Palette.u + floor(root.current/max(1,root.columns))*root.line;
                 width:root.tw + 8*Palette.u; height:root.th + 8*Palette.u;
             }
         }
@@ -137,9 +146,9 @@ export component Library inherits Rectangle {
             text:(root.favorites ? "收藏" : "全部游戏") + "   " + root.count;}
         row:=HorizontalLayout {x:parent.width - root.side - self.width; y:12*Palette.u;spacing:9*Palette.u;
             width:self.preferred-width;height:43*Palette.u;
-            Pill {square:true; label:"搜索"; hit=>{root.action("Search");}}
-            Pill {square:true; label:"筛选 · "+root.filter; hit=>{root.action("Filter");}}
-            Pill {square:true; label:"排序 · "+root.sort; hit=>{root.action("Sort");}}
+            Pill {square:true; icon:"search";label:"搜索"; hit=>{root.action("Search");}}
+            Pill {square:true; icon:"filter";label:"筛选 · "+root.filter; hit=>{root.action("Filter");}}
+            Pill {square:true; icon:"sort";label:"排序 · "+root.sort; hit=>{root.action("Sort");}}
             Pill {square:true; label:"添加"; icon:"add"; hit=>{root.action("Add");}}
         }
         if root.count==0 : VerticalLayout {
@@ -149,22 +158,12 @@ export component Library inherits Rectangle {
             HorizontalLayout {alignment:center; Pill {primary:true;label:root.favorites ? "浏览游戏库" : "添加游戏";hit=>{root.action(root.favorites ? "Library" : "Add");}} }
         }
     }
-    // One gesture area preserves the original target across scrolling and model updates.
-    surface:=TouchArea {
-        y:root.top && root.have-recent ? root.height - root.th - 86*Palette.u : 68*Palette.u;
-        width:root.width; height:root.height - self.y;
+    ScrollSurface {
+        y:root.top && root.have-recent ? root.height - root.th - 99*Palette.u : 68*Palette.u;
+        raw:true;origin-y:self.y;width:root.width;height:root.height - self.y;
         enabled:root.top || root.count > 0;
-        pointer-event(e)=>{
-            if e.kind==PointerEventKind.down {
-                root.gesture(e.button==PointerEventButton.right ? "context" : "down",self.mouse-x/Palette.u,(self.y + self.mouse-y)/Palette.u);
-            } else if e.kind==PointerEventKind.up {
-                root.gesture(e.button==PointerEventButton.right ? "context-up" : "up",self.mouse-x/Palette.u,(self.y + self.mouse-y)/Palette.u);
-            } else if e.kind==PointerEventKind.cancel {
-                root.gesture("cancel",0,0);
-            }
-        }
-        moved=>{if self.pressed {root.gesture("move",self.mouse-x/Palette.u,(self.y + self.mouse-y)/Palette.u);}}
-        scroll-event(e)=>{root.wheel(e.delta-x/Palette.u,e.delta-y/Palette.u);return accept;}
+        gesture(op,px,py)=>{root.gesture(op,px,py);}
+        wheel(dx,dy)=>{root.wheel(dx,dy);}
     }
     if top && have-recent : TouchArea {x:root.width - root.side - self.width;y:root.height - root.th - 99*Palette.u;
         width:104*Palette.u;height:70*Palette.u;clicked=>{root.action("Down");}}

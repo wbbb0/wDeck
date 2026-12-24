@@ -60,8 +60,12 @@ impl Switcher {
                 .note(note)
                 .style(Style::Confirm)
                 .fields([
-                    Field::new("cancel", "返回").action(),
-                    Field::new("confirm", label).action(),
+                    Field::new("cancel", "取消").cancel(),
+                    Field::new("confirm", label).confirm(if self.pending_run.is_some() {
+                        Emphasis::Danger
+                    } else {
+                        Emphasis::Warning
+                    }),
                 ]),
         );
     }

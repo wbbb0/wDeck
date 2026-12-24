@@ -232,6 +232,19 @@ def exercise_files(app, out, tmp, brand):
         key("Return")
         request=read(link)["command"]["Browse"]
         assert request["path"]=="/first", request
+        entries=[dict(entry, name=f"测试目录 {i:03}", path=f"/first/{i}") for i in range(60)]
+        send(link, {"Browse":dict(serial=request["serial"], path=request["path"],
+             entries=entries, error="", truncated=False)})
+        time.sleep(.4)
+        xd("mousemove", 340, 547, "mousedown", 1, "mousemove", 340, 390, "sleep", .08,
+           "mousemove", 340, 220, "mouseup", 1)
+        time.sleep(.3)
+        screenshot(out, "files-drag")
+        send(link, {"Ping":3})
+        assert read(link)["command"] == {"Pong":3}, "drag activated a file"
+        key("Return")
+        request=read(link)["command"]["Browse"]
+        assert request["path"]=="/first/4", request
         print("File tab pointer smoke passed")
 
 def exercise_import(app, out, tmp, brand):
@@ -249,6 +262,62 @@ def exercise_import(app, out, tmp, brand):
         status=frame.crop(header_coordinates(frame, (825, 12, 944, 48)))
         assert any(lo!=hi for lo,hi in status.getextrema()), "missing import system status"
         print("Import header smoke passed")
+
+
+def exercise_dialog(app, out, tmp):
+    with client(app, "home", tmp) as (link, _):
+        link.settimeout(3)
+        page=quick_page(37, 60, 40, 0, "test-confirm", "")["Page"]
+        page.update(title="替换整个目标目录？", style="Confirm", note="旧目录及全部内容将移至回收站。")
+        row=dict(page["fields"][2], icon="", value="", control="Action")
+        cancel=dict(row, key="back", label="取消", footer=dict(nav="b", emphasis="Normal"))
+        accept=dict(row, key="commit", label="确认替换", footer=dict(nav="y", emphasis="Danger"))
+        page["fields"]=[cancel,accept]
+        send(link, {"Page":page})
+        send(link, {"Navigate":"y"})
+        send(link, {"Ping":20})
+        assert read(link)["command"]=={"Pong":20}, "new dialog accepted held Y"
+        time.sleep(.5)
+        screenshot(out, "confirm-dialog")
+
+        def expect(name):
+            got=read(link)["command"]
+            assert got=={"Field":dict(revision=page["revision"],key=name,value="")},got
+
+        key("Return")
+        expect("back")
+        key("Right","Return")
+        expect("commit")
+        key("Escape")
+        expect("back")
+        key("Menu")
+        expect("commit")
+        for x,which in [(512,"back"),(777,"commit")]:
+            xd("mousemove",x,432,"click",1)
+            expect(which)
+        page.update(revision=38,fields=[cancel,dict(accept,disabled=True)])
+        send(link,{"Page":page})
+        time.sleep(.5)
+        key("Right","Menu")
+        xd("mousemove",777,432,"click",1)
+        send(link,{"Ping":21})
+        got=read(link)["command"]
+        assert got=={"Pong":21},got
+        key("Return")
+        expect("back")
+        page.update(revision=39,fields=[
+            dict(row,key=f"row{i}",label=f"目录 {i}",disabled=True,control="Read") for i in range(30)
+        ]+[cancel,accept])
+        send(link,{"Page":page})
+        time.sleep(.5)
+        frame=screenshot(out, "dialog-start")
+        key(*(["Down"]*12))
+        end=screenshot(out,"dialog-scroll")
+        assert frame.crop((360,620,918,679)).tobytes()==end.crop((360,620,918,679)).tobytes()
+        assert frame.crop((370,140,900,560)).tobytes()!=end.crop((370,140,900,560)).tobytes()
+        xd("mousemove",777,645,"click",1)
+        expect("commit")
+        print("Dialog shortcuts, disabled state and fixed buttons passed")
 
 
 def exercise_shell(app, out, tmp):
@@ -372,6 +441,17 @@ def exercise_shell(app, out, tmp):
         send(link,changed)
         nav("right")
         fence("replacing the slider scale clears adjustment")
+        long_page=quick_page(16,62,37,0,"rail.long","item0")["Page"]
+        long_page["fields"]=[dict(long_page["fields"][2],key=f"item{i}",label=f"控件 {i+1}") for i in range(36)]
+        send(link, {"Page":long_page})
+        time.sleep(.32)
+        xd("mousemove", 1000, 525, "mousedown", 1, "mousemove", 1000, 375,
+           "sleep", .07, "mousemove", 1000, 231, "mouseup", 1)
+        time.sleep(.26)
+        screenshot(out,"sidebar-drag")
+        fence("drag over a sidebar control does not submit it")
+        nav("a")
+        expect_field(16,"item3","","sidebar focus follows drag")
         print("Shell control adjustment smoke passed")
 
 if __name__=="__main__":
@@ -385,6 +465,7 @@ if __name__=="__main__":
         home = args.home.resolve()
         if not args.shell_only:
             brand=exercise(home, args.out, Path(path))
+            exercise_dialog(home,args.out,Path(path))
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
             exercise_import(home.with_name("wdeck-import"), args.out, Path(path), brand)
         exercise_shell(home.with_name("wdeck-shell"), args.out, Path(path))

@@ -70,7 +70,7 @@ fn palette(art: &DynamicImage) -> Option<[Color; 5]> {
 pub(super) fn render(art: &DynamicImage) -> Option<Pixels> {
     let colors = palette(art)?;
     const W: u32 = 448;
-    const H: u32 = 104;
+    const H: u32 = 252;
     // Overlapping lobes of different widths on a warped surface. Make the
     // edges quieter than the luminous region beside the left-aligned title.
     let lobes = [
@@ -117,7 +117,7 @@ mod tests {
         assert!(render(&DynamicImage::new_rgba8(3, 7)).is_none());
         let art = RgbaImage::from_pixel(1, 1, Rgba([196, 84, 29, 255]));
         let bg = render(&art.into()).unwrap();
-        assert!(bg.w > 4 * bg.h);
+        assert_eq!(bg.w * 9, bg.h * 16);
         let pixels = bg.rgba.as_chunks::<4>().0.iter();
         assert!(pixels
             .clone()

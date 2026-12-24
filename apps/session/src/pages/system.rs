@@ -142,7 +142,7 @@ impl Core {
         } else {
             p.push(Field::new("exit", power_label("exit")).action());
         }
-        p.push(Field::new("cancel", "取消").action());
+
         p
     }
     pub(super) fn confirm_page(&self, key: &str) -> Page {
@@ -170,8 +170,14 @@ impl Core {
             .style(Style::Confirm)
             .note(message)
             .fields([
-                Field::new("cancel", "取消").action(),
-                Field::new("yes", power_label(key)).off(blocked).action(),
+                Field::new("cancel", "取消").cancel(),
+                Field::new("yes", power_label(key))
+                    .off(blocked)
+                    .confirm(if key == "sleep" {
+                        Emphasis::Primary
+                    } else {
+                        Emphasis::Warning
+                    }),
             ])
     }
     pub(super) fn quick_page(&self) -> Page {

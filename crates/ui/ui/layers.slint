@@ -34,7 +34,7 @@ export component Sidebar inherits Rectangle {
                 background:here && root.on-rail ? Palette.accent : here || area.has-hover ? Palette.pick : transparent;
                 border-color:here ? Palette.accent : transparent;border-width:1px;
                 Glyph {ink:lab.color; x:(parent.width - self.width)/2;y:10*Palette.u; width:20*Palette.u;
-                    kind:i==0?"settings":i==1?"gamepad":i==2?"bell":"power";}
+                    kind:i==0?"quick":i==1?"gamepad":i==2?"bell":"power";}
                 lab:=Label {text:title;y:31*Palette.u;height:27*Palette.u;font-size:12*Palette.u;font-weight:650;
                     horizontal-alignment:center;color:parent.here ? root.on-rail ? Palette.on-accent : Palette.accent : Palette.ink;}
                 area:=TouchArea {clicked=>{root.select(i);}}
@@ -75,9 +75,8 @@ export component Switcher inherits Rectangle {
             if task.pix.width>0 : Image {width:parent.width;height:parent.height;source:task.pix;image-fit:cover;}
             if task.pix.width==0 && task.id!="home" : Glyph {kind:task.icon=="" ? "gamepad" : task.icon;
                 x:(parent.width - self.width)/2; y:(parent.height - self.height)/2;width:43*Palette.u;}
-            if task.id=="home" : Path {width:45*Palette.u;height:44*Palette.u;x:(parent.width - self.width)/2;
-                y:(parent.height - self.height)/2;stroke:Palette.accent;stroke-width:3*Palette.u;fill:transparent;
-                commands:"M 2 17 L 20 1 L 38 17 V 38 H 26 V 24 H 14 V 38 H 2 Z";}
+            if task.id=="home" : Glyph {kind:"home";width:45*Palette.u;x:(parent.width - self.width)/2;
+                y:(parent.height - self.height)/2;}
         }
         Label {x:15*Palette.u;y:parent.height - 49*Palette.u;height:24*Palette.u;width:parent.width - 30*Palette.u;
             font-size:15*Palette.u; font-weight:700; text:task.title;}

@@ -310,7 +310,7 @@ impl Context {
         }
         if self.adjusted_control().is_some() {
             match event {
-                Action::Nav(Nav::A | Nav::B) => {
+                Action::Nav(Nav::A | Nav::B | Nav::Y) => {
                     self.adjusting = None;
                     return None;
                 }
@@ -323,7 +323,19 @@ impl Context {
         } else {
             self.adjusting = None;
         }
+        if matches!(event, Action::Nav(Nav::A)) {
+            if let Some(n) = self.panel()?.focused_button() {
+                event = Action::Nav(n);
+            }
+        }
         match event {
+            Action::Nav(n @ (Nav::B | Nav::X | Nav::Y | Nav::Lb))
+                if self.panel()?.footer(n).is_some() =>
+            {
+                let (revision, key) = self.panel()?.footer_command(n, std::time::Instant::now())?;
+                let remote = self.local.take().is_none();
+                self.submit(revision, key, String::new(), remote)
+            }
             Action::Nav(Nav::B) => {
                 if self.local.take().is_some() {
                     return Some(Action::Dismiss);
@@ -346,26 +358,6 @@ impl Context {
                     return None;
                 }
                 self.field(None, 0)
-            }
-            Action::Nav(n @ (Nav::X | Nav::Y)) if self.panel()?.footer(n).is_some() => {
-                let (revision, key) = self.panel()?.footer_command(n, std::time::Instant::now())?;
-                let remote = self.local.take().is_none();
-                self.submit(revision, key, String::new(), remote)
-            }
-            Action::Nav(Nav::X) => {
-                if self.panel()?.page.style == Style::Confirm {
-                    return None;
-                }
-                let next = self.panel()?.page.primary.clone();
-                if !next.is_empty()
-                    && self.panel()?.page.fields.iter().any(|f| {
-                        f.key == next && !f.disabled && (!shell || !Self::is_adjustable(f))
-                    })
-                {
-                    self.panel_mut()?.locate(&next);
-                    return self.field(None, 0);
-                }
-                None
             }
             Action::Nav(n @ (Nav::Left | Nav::Right)) => {
                 if shell && n == Nav::Left {

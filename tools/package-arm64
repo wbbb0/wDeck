@@ -40,7 +40,7 @@ for binary in "$stage/bin/"*; do
 done
 install -m 755 platform/armada/{arm,entry,enter,supervise} "$stage/platform/armada/"
 printf '2\n' > "$stage/platform/armada/library-version"
-install -m 644 platform/armada/{notifications.py,controller.py,controller.sh,devices.json} "$stage/platform/armada/"
+install -m 644 platform/armada/{notifications.py,handheld.py,controller.py,controller.sh,devices.json} "$stage/platform/armada/"
 if [[ -e platform/armada/buttons.py ]]; then
     install -m 644 platform/armada/buttons.py "$stage/platform/armada/"
 fi

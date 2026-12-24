@@ -786,7 +786,7 @@ impl Core {
         Ok(())
     }
     fn start_bottom(&mut self) {
-        if self.control.bottom_disabled {
+        if self.control.bottom_disabled || !wdeck_device::has_bottom_panel() {
             return;
         }
         if self

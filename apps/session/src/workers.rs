@@ -167,28 +167,30 @@ impl Workers {
         let (bottom, commands) = bounded(8);
         let runtime = paths.runtime.clone();
         let report = tx.clone();
-        let bottom_thread = thread::spawn(move || {
-            let mut lease = backlight::Lease::open(open_device(seat), &runtime);
-            {
+        let bottom_thread = wdeck_device::has_bottom_panel().then(|| {
+            thread::spawn(move || {
+                let mut lease = backlight::Lease::open(open_device(seat), &runtime);
+                {
+                    let _guard = backlight::transaction();
+                    lease.restore();
+                }
+                for action in commands {
+                    let _guard = backlight::transaction();
+                    let event = match action {
+                        Work::SleepBottom => Update::Sleeping(lease.dimmed()),
+                        Work::WakeBottom { request } => Update::Awakened {
+                            request,
+                            ok: lease.restore(),
+                        },
+                        _ => continue,
+                    };
+                    if report.send(event).is_err() {
+                        break;
+                    }
+                }
                 let _guard = backlight::transaction();
                 lease.restore();
-            }
-            for action in commands {
-                let _guard = backlight::transaction();
-                let event = match action {
-                    Work::SleepBottom => Update::Sleeping(lease.dimmed()),
-                    Work::WakeBottom { request } => Update::Awakened {
-                        request,
-                        ok: lease.restore(),
-                    },
-                    _ => continue,
-                };
-                if report.send(event).is_err() {
-                    break;
-                }
-            }
-            let _guard = backlight::transaction();
-            lease.restore();
+            })
         });
         let (library, jobs) = bounded(3);
         let (prefixes, saves) = (paths.prefixes.clone(), paths.saves.clone());
@@ -233,7 +235,7 @@ impl Workers {
             devices,
             bottom,
             library,
-            bottom_thread: Some(bottom_thread),
+            bottom_thread,
         }
     }
     pub fn queue(&self, w: Work) -> bool {
@@ -315,6 +317,7 @@ fn suspend(runtime: &std::path::Path, lid: bool) -> Result<bool> {
 }
 
 pub fn recover_backlight(paths: &Paths, seat: String) -> Result<()> {
+    anyhow::ensure!(wdeck_device::has_bottom_panel(), "no secondary display");
     let device = wdeck_device::Device::for_session(seat)?;
     let mut lease = backlight::Lease::open(device, &paths.runtime);
     anyhow::ensure!(

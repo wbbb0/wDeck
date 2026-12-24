@@ -21,8 +21,14 @@ pub struct Backlight {
     pub write_blocked: bool,
 }
 
+/// Set by the temporary launcher after device-tree identification. Never
+/// infer a secondary panel from an installed helper or a stale state file.
+pub fn has_bottom_panel() -> bool {
+    std::env::var_os("WDECK_HAS_BOTTOM").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
 pub(crate) fn backlight(node: &str) -> Option<Backlight> {
-    if !matches!(node, MAIN | BOTTOM) {
+    if node != MAIN && (node != BOTTOM || !has_bottom_panel()) {
         return None;
     }
     read_backlight(
@@ -38,7 +44,9 @@ fn read_backlight(path: &Path, write_blocked: bool) -> Option<Backlight> {
     if max == 0 || requested > max || actual > max {
         return None;
     }
-    let percent = (u64::from(actual) * 100 / u64::from(max)) as u8;
+    // Firmware may leave the panel lit just below the first full percent.
+    // Zero is reserved for an actual backlight shutdown.
+    let percent = ((u64::from(actual) * 100 / u64::from(max)) as u8).max(u8::from(actual != 0));
     Some(Backlight {
         max,
         requested,
@@ -549,7 +557,13 @@ mod tests {
         let info = read_backlight(path.path(), true).unwrap();
         assert_eq!(info.requested, 1024);
         assert_eq!(info.actual, 0);
+        assert_eq!(info.percent, 0);
         assert!(info.write_blocked);
+        fs::write(path.path().join("max_brightness"), "4096").unwrap();
+        for (actual, percent) in [(1, 1), (40, 1), (41, 1), (82, 2), (4096, 100)] {
+            fs::write(path.path().join("actual_brightness"), actual.to_string()).unwrap();
+            assert_eq!(read_backlight(path.path(), false).unwrap().percent, percent);
+        }
     }
 
     #[test]

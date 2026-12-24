@@ -11,8 +11,10 @@
 
 默认空选择列表。先用实机只读枚举确认设备名、sysfs 路径及可见按键，再为独立 wDeck 会话配置精确选择器。指定 `name` 或稳定的 `path`，可再约束 `vendor`、`product`。同一物理设备只选择一个 InputPlumber 输出节点，wDeck 的自有虚拟手柄始终被排除。`buttons` 和 `axes` 允许以经校准的数字 Linux 事件码覆盖默认值，`null` 表示关闭该映射。
 
-Pocket DS 使用临时 `xb360`、`keyboard` 和 `mouse` 目标。`Guide`、`QuickAccess`、`LeftPaddle1` 和 `RightPaddle1` 在会话专属 InputPlumber 配置中分别映射到 F13 至 F16。核心只抓取核对过身份的虚拟手柄与键盘。输入线程不改系统配置。通常退出时由监督进程验证本次租约并恢复原始目标。实际掌机按压是否都对应相同机身标识仍需人工检查。见 [设备选择器](../../platform/armada/devices.json) 与 [按键和重连](../../tests/buttons/README.md)。
+Pocket DS 和 Odin 3 使用临时 `xb360`、`keyboard` 和 `mouse` 目标。`Guide`、`QuickAccess`、`LeftPaddle1` 和 `RightPaddle1` 在会话专属 InputPlumber 配置中分别映射到 F13 至 F16。核心只抓取核对过身份的虚拟手柄与键盘。输入线程不改系统配置。通常退出时由监督进程验证本次租约并恢复原始目标。实际掌机按压是否都对应相同机身标识仍需人工检查。见 [设备选择器](../../platform/armada/devices.json) 与 [按键和重连](../../tests/buttons/README.md)。
 
-Pocket DS 将 `allow_virtual_gamepad` 设为 `false`，保留键鼠映射和独立的 `Native` 直通模式。后者只为已确认焦点的单个游戏放开现有 InputPlumber Xbox 目标，保留键盘抓取。焦点变化和 Gamescope 属性事件触发复核，另有 50 毫秒兜底检查。切换前先等回中，超时会向已核对身份的可写虚拟节点发送中立报告。重新抓取失败时撤下节点并等待设备重新扫描。其他应用也可以观察放开期间的手柄事件。
+设备树决定使用哪组身份校验。Odin 3 的 InputPlumber 把合成设备路径当作持久标识，适配器还会核对内置串口手柄、GPIO 背键和 FastRPC 三个来源。仅验证来源，不直接打开 FastRPC。Pocket DS 继续使用原有硬件指纹。缺少来源时不接管其他手柄。
+
+两款设备都将 `allow_virtual_gamepad` 设为 `false`，保留键鼠映射和独立的 `Native` 直通模式。后者只为已确认焦点的单个游戏放开现有 InputPlumber Xbox 目标，保留键盘抓取。焦点变化和 Gamescope 属性事件触发复核，另有 50 毫秒兜底检查。切换前先等回中，超时会向已核对身份的可写虚拟节点发送中立报告。重新抓取失败时撤下节点并等待设备重新扫描。其他应用也可以观察放开期间的手柄事件。
 
 本模块使用支持标准手柄轴、按钮和十字键的 `/dev/uinput` 输出，排除 Home 和 QuickAccess。XTest 输出只连传入的主屏 `display`，在应用窗口或其子窗口实际拥有 X 焦点时发送。副屏亮度和屏幕接触采样由显示端完成。XTest 是全局输入，外部抢焦点导致路由失效时只尽力清理已经按下的输出并封闭旧上下文。进程被强制杀死、Gamescope 指针锁定、真机可见性、震动、SDL/Wine 和 Steam Input 互操作需另验收。

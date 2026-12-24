@@ -5,8 +5,9 @@ set +x
 
 stock_launcher=/usr/share/gamescope-session-plus/gamescope-session-plus
 stock_session=/usr/share/gamescope-session-plus/sessions.d/steam
-stock_launcher_hash=5293c06866e4fdc0231f59669b6f266b07e7030979f3bd93de4d04eac7b7ff11
-stock_session_hash=5769b231a7e51f831d8b0fffac288245741ac9c726cf52f707b54c3509de141c
+stock_launcher_hash=
+stock_session_hash=
+panel_layout=
 stock_unit=gamescope-session-plus@steam.service
 
 log() { printf 'wDeck: %s\n' "$*" >&2; }
@@ -56,10 +57,23 @@ valid_entry_path() {
     [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
 }
 
+# Accept complete reviewed pairs only. The verified bytes are rechecked by
+# prepare_vendor immediately before generating the temporary session.
 verify_vendor() {
-    [[ -r "$stock_launcher" && -r "$stock_session" ]] || return 1
-    printf '%s  %s\n%s  %s\n' "$stock_launcher_hash" "$stock_launcher" \
-        "$stock_session_hash" "$stock_session" | sha256sum --check --status
+    local launcher session
+    launcher=$(sha256sum -- "$stock_launcher") || return 1
+    session=$(sha256sum -- "$stock_session") || return 1
+    launcher=${launcher%% *}
+    session=${session%% *}
+    case "$launcher:$session" in
+        5293c06866e4fdc0231f59669b6f266b07e7030979f3bd93de4d04eac7b7ff11:5769b231a7e51f831d8b0fffac288245741ac9c726cf52f707b54c3509de141c|\
+        6854e3d21fd410fb65d884adae7157bb2a21844a0149b83f8012efa07300010e:fc74b27718e6e3405a80eea26c85ccd1cde4b89fd932af968ba347346b7192df) ;;
+        *) return 1 ;;
+    esac
+    stock_launcher_hash=$launcher
+    stock_session_hash=$session
+    panel_layout=$(/usr/bin/python3 -I -B "$armada_dir/handheld.py") || return 1
+    [[ $panel_layout == single || $panel_layout == dual ]]
 }
 
 attempt_id() {
@@ -214,7 +228,8 @@ arm_once() {
     id=$(attempt_id "$token") || return 1
     find "$results" -regextype posix-extended -mindepth 1 -maxdepth 1 -type f -mmin +15 \
         -regex '.*/([a-f0-9]{64}|\.status\.[A-Za-z0-9]{8})' -delete || true
-    oled=$(find_oled || true)
+    oled=
+    if [[ $panel_layout == dual ]]; then oled=$(find_oled || true); fi
     check_system_idle || return 1
     ticket_temp="$state/.ticket.$id"
     drop_temp="$drop_dir/.wdeck.$id"

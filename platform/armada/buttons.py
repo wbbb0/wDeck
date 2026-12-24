@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Translate verified Pocket DS chassis evdev events to wDeck requests."""
+"""Translate verified handheld chassis evdev events to wDeck requests."""
 
 import argparse
 import ctypes
@@ -17,6 +17,9 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+sys.path.append(str(Path(__file__).resolve().parent))
+import handheld
 
 
 EV_SYN, EV_KEY, EV_SW = 0, 1, 5
@@ -162,8 +165,9 @@ def suspend_delta():
 
 
 class Buttons:
-    def __init__(self, emit):
+    def __init__(self, emit, *, require_lid=True):
         self.emit = emit
+        self.require_lid = require_lid
         self.states = {}
         self.power_deadline = None
         self.repeat_at = {}
@@ -205,7 +209,8 @@ class Buttons:
             self.power_deadline = None
         elif source == POWER:
             if value:
-                if self.states.get(LID) is False and when >= max(self.resume_until, self.lid_changed_at):
+                lid_open = not self.require_lid or self.states.get(LID) is False
+                if lid_open and when >= max(self.resume_until, self.lid_changed_at):
                     self.power_deadline = when + LONG_SECONDS
             elif self.power_deadline is not None:
                 self.emit(b"power-menu\n" if when >= self.power_deadline else source.action)
@@ -278,21 +283,22 @@ def watch_invalid(fd):
 
 class Bridge:
     def __init__(self, devices, wanted, emit, clock=boottime, sleep_delta=suspend_delta,
-                 power_handoff=False):
+                 power_handoff=False, *, power_sources=(POWER, LID)):
         self.devices = devices
         self.wanted = wanted
-        self.buttons = Buttons(emit)
+        self.buttons = Buttons(emit, require_lid=LID in power_sources)
         self.clock = clock
         self.sleep_delta = sleep_delta
         self.delta = sleep_delta()
         self.streams = {}
         self.watch = None
         self.retry_at = None
-        self.power_handoff = power_handoff
+        self.handoff_sources = power_sources if power_handoff else ()
 
     def check_handoff(self):
-        if self.power_handoff and (POWER not in self.streams or LID not in self.streams):
-            raise HandoffLost("power or lid input disappeared")
+        for source in self.handoff_sources:
+            if source not in self.streams:
+                raise HandoffLost(f"{source.name} input disappeared")
 
     def close_stream(self, selector, source):
         stream = self.streams.pop(source)
@@ -426,10 +432,11 @@ class PowerLease:
     """Keep the low-level inhibitor across the entire hand-off."""
     unit = "armada-powerbuttond.service"
 
-    def __init__(self, root=None):
+    def __init__(self, root=None, *, require_lid=True):
         self.fd = None
         self.lock_fd = None
         self.record = None
+        self.require_lid = require_lid
         self.root = root if root is not None else Path(os.environ.get("XDG_RUNTIME_DIR", "/nonexistent")) / "wdeck"
         self.marker = self.root / "power.lease"
 
@@ -508,9 +515,13 @@ class PowerLease:
         import dbus
         bus = dbus.SystemBus()
         obj = bus.get_object("org.freedesktop.login1", "/org/freedesktop/login1", introspect=False)
+        inhibitors = "handle-power-key:handle-suspend-key"
+        reason = "Power button"
+        if self.require_lid:
+            inhibitors += ":handle-lid-switch"
+            reason = "Power button and lid switch"
         self.fd = dbus.Interface(obj, "org.freedesktop.login1.Manager").Inhibit(
-            "handle-power-key:handle-suspend-key:handle-lid-switch", "wDeck",
-            "Pocket DS power and lid buttons", "block", timeout=4).take()
+            inhibitors, "wDeck", reason, "block", timeout=4).take()
         if not owner_alive():
             return False
         self.write_marker()
@@ -521,7 +532,8 @@ class PowerLease:
         if (not owner_alive() or self.read_marker() is not None or self.state() != "active"
                 or not self.stop(owner_alive)):
             return False
-        print("wDeck: power and lid acquired", file=sys.stderr)
+        inputs = "power and lid" if self.require_lid else "power"
+        print(f"wDeck: {inputs} acquired", file=sys.stderr)
         return True
 
     def restore(self, record, legacy=False):
@@ -567,7 +579,7 @@ def process_start(pid):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, add_help=False)
     parser.add_argument("-h", "--help", action="store_true", help="show this help on stderr")
-    parser.add_argument("--power", action="store_true", help="listen for power and lid requests")
+    parser.add_argument("--power", action="store_true", help="listen for power and supported lid requests")
     parser.add_argument("--volume", action="store_true", help="listen for volume requests")
     parser.add_argument("--lease", action="store_true", help="hand over vendor events while running")
     parser.add_argument("--recover-lease", action="store_true", help="restore an abandoned power handoff")
@@ -586,22 +598,28 @@ def main():
             return 0 if lease.recover(args.legacy_lease) else 1
         finally:
             lease.close()
-    enabled = ((POWER, LID) if args.power else ()) + ((VOLUME_UP, VOLUME_DOWN) if args.volume else ())
-    if not enabled and not args.probe:
+    if not (args.power or args.volume or args.probe):
         return 0
-    if not enabled or os.environ.get("WDECK_MANAGED") != "1":
+    if not (args.power or args.volume) or os.environ.get("WDECK_MANAGED") != "1":
         return 2
+    if not args.probe:
+        if args.parent_pid is None or args.parent_pid <= 1 or os.getppid() != args.parent_pid:
+            return 2
+        if not all(stat.S_ISFIFO(os.fstat(stream.fileno()).st_mode) for stream in (sys.stdin, sys.stdout)):
+            return 2
+    try:
+        device = handheld.detect()
+    except (OSError, UnicodeError, RuntimeError) as error:
+        print(f"wDeck chassis buttons: cannot identify the handheld: {error}", file=sys.stderr)
+        return 2
+    power_sources = (POWER, LID) if device.lid else (POWER,)
+    volume_sources = (VOLUME_UP, VOLUME_DOWN) if args.volume else ()
+    enabled = (power_sources if args.power else ()) + volume_sources
     devices = LinuxDevices()
     if args.probe:
         return probe(devices, enabled)
-    if args.parent_pid is None or args.parent_pid <= 1 or os.getppid() != args.parent_pid:
-        return 2
-    if not stat.S_ISFIFO(os.fstat(sys.stdin.fileno()).st_mode):
-        return 2
-    if not stat.S_ISFIFO(os.fstat(sys.stdout.fileno()).st_mode):
-        return 2
     parent_fd = os.pidfd_open(args.parent_pid)
-    lease = PowerLease()
+    lease = PowerLease(require_lid=device.lid)
     def owner_alive():
         return os.getppid() == args.parent_pid
 
@@ -609,19 +627,20 @@ def main():
         handoff = False
         if args.lease and args.power:
             try:
-                handoff = probe(devices, (POWER, LID)) == 0 and lease.acquire(owner_alive)
+                handoff = probe(devices, power_sources) == 0 and lease.acquire(owner_alive)
             except Exception as error:
                 print("wDeck: power handoff failed", type(error).__name__, file=sys.stderr)
             if not handoff:
                 if not lease.close():
                     return 1
                 emit_request(b"stock-power\n")
-                enabled = tuple(s for s in enabled if s not in (POWER,LID))
+                enabled = volume_sources
                 if not enabled:
                     return 2
         if owner_alive():
             os.set_blocking(sys.stdout.fileno(), False)
-            Bridge(devices, enabled, emit_request, power_handoff=handoff).run(sys.stdin.fileno(), parent_fd)
+            Bridge(devices, enabled, emit_request, power_handoff=handoff,
+                   power_sources=power_sources).run(sys.stdin.fileno(), parent_fd)
     finally:
         os.close(parent_fd)
         restored = lease.close()

@@ -185,10 +185,10 @@ impl Core {
         match button {
             Button::Disconnected => {
                 eprintln!("wDeck: chassis input bridge stopped");
-                self.inform("机身按键接管已停止，电源键和上盖已恢复系统处理");
+                self.inform("机身按键接管已停止，已恢复系统电源控制");
             }
             Button::StockPower => {
-                self.inform("电源键和上盖由原厂服务处理");
+                self.inform("电源控制由原厂服务处理");
             }
             Button::RecoveryFailed => {
                 eprintln!("wDeck: stock power handler recovery pending");

@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Lease a known Pocket DS composite controller for one session, with rollback."""
+"""Lease a verified built-in composite controller for one session, with rollback."""
 import ctypes
 import fcntl
 import hashlib
@@ -16,6 +16,9 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parent))
+import handheld
+
 BUS = "org.shadowblip.InputPlumber"
 COMPOSITE = "org.shadowblip.Input.CompositeDevice"
 TARGET = "org.shadowblip.Input.Target"
@@ -25,18 +28,28 @@ DEFAULT = "/usr/share/inputplumber/profiles/default.yaml"
 ORIGINAL = ("deck-uhid", "keyboard", "mouse")
 LEASE = ("keyboard", "mouse", "xb360")
 PROFILE = "wDeck Pocket DS"
+POCKET_DS = "AYANEO Pocket DS"
+ODIN = "AYN Odin 3"
+PROFILES = {POCKET_DS: PROFILE, ODIN: "wDeck Odin 3"}
 SYS_INPUT = Path("/sys/class/input")
 DEV_INPUT = Path("/dev/input")
 SYS_VIRTUAL = Path("/sys/devices/virtual/input")
 SOURCE_NAMES = {"1C4F:0002": "AYANEO DEVICE", "4001:0428": "AYANEO Controller"}
+FASTRPC = "fastrpc-adsp-secure"
+ODIN_SOURCES = {
+    "gpio-keys-paddles": ("gpio-keys-paddles", "gpio-keys/input0", "0019", "0001", "0001"),
+    "soc@0/8c0000.geniqup/89c000.serial/89c000.serial:0/89c000.serial:0.0/serial1/serial1-0": (
+        "AYN Odin3 Gamepad", "rsinput-gamepad/input0", "0003", "2020", "3001",
+    ),
+}
 EVDEV_TARGETS = {
     "xb360": ("Microsoft X-Box 360 pad", 0x045e, 0x028e),
     "keyboard": ("InputPlumber Keyboard", 0x1234, 0x5678),
 }
 YAML = """version: 1
 kind: DeviceProfile
-name: wDeck Pocket DS
-description: wdeck-LEASE
+name: {profile}
+description: wdeck-{token}
 target_devices: [xb360, keyboard, mouse]
 mapping:
 """
@@ -51,6 +64,9 @@ for index, button in enumerate(["Guide", "QuickAccess", "LeftPaddle1", "RightPad
 
 class Adapter:
     def __init__(self):
+        self.model = handheld.detect().name
+        if self.model not in PROFILES:
+            raise RuntimeError("unsupported controller model")
         import dbus
         self.dbus = dbus
         self.bus = dbus.SystemBus(private=True)
@@ -93,66 +109,118 @@ class Adapter:
     def profile_yaml(self):
         return str(self.api.GetProfileYaml(timeout=2))
     def load(self, token):
-        self.api.LoadProfileFromYaml(self.dbus.String(YAML.replace("wdeck-LEASE", "wdeck-" + token)), timeout=4)
+        self.api.LoadProfileFromYaml(self.dbus.String(YAML.format(profile=PROFILES[self.model], token=token)), timeout=4)
     def revert(self):
         self.api.LoadProfilePath(self.dbus.String(DEFAULT), timeout=4)
     def set_targets(self, kinds):
         self.api.SetTargetDevices(self.dbus.Array(kinds, signature="s"), timeout=4)
 
-def trusted(device):
-    if str(device.read("Name")) != "AYANEO Pocket DS" or int(device.read("InterceptMode")) != 0:
-        raise RuntimeError("unexpected device or intercept mode")
-
 class OwnershipChanged(RuntimeError):
     pass
 
-def device_identity(device, values, sys_class=Path("/sys/class"),
-                    sys_platform=Path("/sys/devices/platform")):
-    if str(values["Name"]) != "AYANEO Pocket DS" or int(values["InterceptMode"]) != 0:
-        raise OwnershipChanged("Pocket DS composite or intercept mode changed")
-    persistent = str(values["PersistentId"])
-    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", persistent):
-        raise RuntimeError("missing Pocket DS persistent identity")
-    paths = tuple(map(str, values["SourceDevicePaths"]))
-    if len(paths) != 3 or len(set(paths)) != 3:
-        raise RuntimeError("unexpected Pocket DS sources")
-    evdev, hidraw = {}, []
+
+class SourcesIncomplete(RuntimeError):
+    pass
+
+
+def trusted_model(device, name, intercept_mode):
+    model = device.model
+    if model not in PROFILES or str(name) != model or int(intercept_mode) != 0:
+        raise OwnershipChanged("controller composite or intercept mode changed")
+    return model
+
+
+def trusted(device):
+    return trusted_model(device, device.read("Name"), device.read("InterceptMode"))
+
+
+def pocket_ds_sources(paths, sys_class, sys_platform):
+    evdev, hidraw = {}, None
     for path in paths:
         event = re.fullmatch(r"/dev/input/(event[0-9]+)", path)
         raw = re.fullmatch(r"/dev/(hidraw[0-9]+)", path)
         if event:
             node = (sys_class / "input" / event[1] / "device").resolve(strict=True)
             if not re.fullmatch(r"input[0-9]+", node.name) or node.parent.name != "input":
-                raise RuntimeError("unexpected Pocket DS evdev ancestry")
+                raise OwnershipChanged("unexpected Pocket DS evdev ancestry")
             hid = node.parent.parent
         elif raw:
             hid = (sys_class / "hidraw" / raw[1] / "device").resolve(strict=True)
         else:
-            raise RuntimeError("unexpected Pocket DS source path")
+            raise OwnershipChanged("unexpected Pocket DS source path")
         identifier = re.fullmatch(r"0003:([0-9A-F]{4}:[0-9A-F]{4})\.[0-9A-F]+", hid.name)
         if identifier is None or not hid.is_relative_to(sys_platform):
-            raise RuntimeError("unexpected Pocket DS USB source")
+            raise OwnershipChanged("unexpected Pocket DS USB source")
         hw = identifier[1]
         anchor = str(hid.with_name("0003:" + hw))
         if event:
             if hw not in SOURCE_NAMES or hw in evdev or (node / "name").read_text().rstrip("\r\n") != SOURCE_NAMES[hw]:
-                raise RuntimeError("unexpected Pocket DS source name")
+                raise OwnershipChanged("unexpected Pocket DS source name")
             evdev[hw] = anchor
         else:
-            hidraw.append(anchor)
-    if evdev.keys() != SOURCE_NAMES.keys() or hidraw != [evdev["4001:0428"]]:
-        raise RuntimeError("incomplete Pocket DS built-in sources")
-    sources = hashlib.sha256(json.dumps(evdev, sort_keys=True).encode()).hexdigest()
+            if hw != "4001:0428" or hidraw is not None:
+                raise OwnershipChanged("unexpected Pocket DS hidraw source")
+            hidraw = anchor
+    if hidraw is not None and "4001:0428" in evdev and hidraw != evdev["4001:0428"]:
+        raise OwnershipChanged("Pocket DS controller sources disagree")
+    if evdev.keys() != SOURCE_NAMES.keys() or hidraw is None:
+        raise SourcesIncomplete("incomplete Pocket DS built-in sources")
+    # Preserve the fingerprint for existing Pocket DS recovery journals.
+    return evdev
+
+
+def odin_sources(paths, sys_class, sys_platform):
+    fastrpc = None
+    sources = {}
+    for path in paths:
+        if path == "/dev/" + FASTRPC:
+            fastrpc = (sys_class / "misc" / FASTRPC).resolve(strict=True)
+            if fastrpc != sys_platform.parent / "virtual" / "misc" / FASTRPC:
+                raise OwnershipChanged("unexpected Odin 3 FastRPC source")
+            continue
+        event = re.fullmatch(r"/dev/input/(event[0-9]+)", path)
+        if event is None:
+            raise OwnershipChanged("unexpected Odin 3 source path")
+        node = (sys_class / "input" / event[1] / "device").resolve(strict=True)
+        anchor = node.parent.parent
+        if (not re.fullmatch(r"input[0-9]+", node.name) or node.parent.name != "input"
+                or not anchor.is_relative_to(sys_platform)):
+            raise OwnershipChanged("unexpected Odin 3 evdev ancestry")
+        relative_anchor = anchor.relative_to(sys_platform).as_posix()
+        if relative_anchor not in ODIN_SOURCES or relative_anchor in sources:
+            raise OwnershipChanged("unexpected Odin 3 input source")
+        identity = tuple((node / attr).read_text().strip() for attr in
+                         ("name", "phys", "id/bustype", "id/vendor", "id/product"))
+        if identity != ODIN_SOURCES[relative_anchor]:
+            raise OwnershipChanged("unexpected Odin 3 input identity")
+        sources[relative_anchor] = identity
+    if fastrpc is None or sources.keys() != ODIN_SOURCES.keys():
+        raise SourcesIncomplete("incomplete Odin 3 built-in sources")
+    return {"model": ODIN, "fastrpc": str(fastrpc), "evdev": sources}
+
+
+def device_identity(device, values, sys_class=Path("/sys/class"),
+                    sys_platform=Path("/sys/devices/platform")):
+    model = trusted_model(device, values["Name"], values["InterceptMode"])
+    persistent = str(values["PersistentId"])
+    # Stock Odin 3 reports the composite path instead of a hardware ID.
+    if not (re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", persistent) or (model == ODIN and persistent == PATH)):
+        raise RuntimeError(f"missing {model} persistent identity")
+    paths = tuple(map(str, values["SourceDevicePaths"]))
+    if len(paths) > 3 or len(set(paths)) != len(paths):
+        raise OwnershipChanged(f"unexpected {model} sources")
+    source_evidence = (pocket_ds_sources if model == POCKET_DS else odin_sources)(paths, sys_class, sys_platform)
+    sources = hashlib.sha256(json.dumps(source_evidence, sort_keys=True).encode()).hexdigest()
     return {"owner": str(device.owner), "bus": device.bus_id, "persistent": persistent, "sources": sources}
 
 def demand_identity(device, values, lease):
     if str(device.owner) != lease["owner"] or device.bus_id != lease["bus"]:
         raise OwnershipChanged("InputPlumber owner changed")
     if device_identity(device, values) != {key: lease[key] for key in ("owner", "bus", "persistent", "sources")}:
-        raise OwnershipChanged("Pocket DS source identity changed")
+        raise OwnershipChanged("controller source identity changed")
 
 def profile_digest(device, values, lease):
-    if str(values["ProfileName"]) != PROFILE or str(values["ProfilePath"]) != "":
+    if str(values["ProfileName"]) != PROFILES[device.model] or str(values["ProfilePath"]) != "":
         raise OwnershipChanged("controller profile changed")
     yaml = device.profile_yaml()
     if len(yaml) > 8_192 or f"description: wdeck-{lease['token']}" not in yaml.splitlines():
@@ -167,7 +235,7 @@ def await_profile(device, lease):
     while time.monotonic() < until:
         values = device.properties()
         demand_identity(device, values, lease)
-        if str(values["ProfileName"]) == PROFILE:
+        if str(values["ProfileName"]) == PROFILES[device.model]:
             return profile_digest(device, values, lease)
         if str(values["ProfileName"]) != "Default" or str(values["ProfilePath"]) != DEFAULT:
             raise OwnershipChanged("controller profile changed")
@@ -176,6 +244,15 @@ def await_profile(device, lease):
 
 def known(device):
     return str(device.read("ProfileName")) == "Default" and str(device.read("ProfilePath")) == DEFAULT
+
+def stock_identity(device):
+    values = device.properties()
+    if str(values["ProfileName"]) != "Default" or str(values["ProfilePath"]) != DEFAULT or device.targets() != ORIGINAL:
+        raise RuntimeError("stock target or profile mismatch")
+    identity = device_identity(device, values)
+    if not device.still_owns_bus():
+        raise OwnershipChanged("InputPlumber owner changed")
+    return identity
 
 def settle(device, profile, targets):
     until = time.monotonic()+4
@@ -235,13 +312,13 @@ def match_targets(device, before, scan=evdev_targets, wait=3):
     while time.monotonic() < until:
         found = scan()
         if unique_nodes(found) and found["xb360"][0] not in before["xb360"]:
-            trusted(device)
-            if (str(device.read("ProfileName")) == PROFILE
+            model = trusted(device)
+            if (str(device.read("ProfileName")) == PROFILES[model]
                     and expected_targets(device)
                     and found == scan()):
                 return format_targets(found)
         time.sleep(0.08)
-    raise RuntimeError("cannot identify unique Pocket DS controller targets")
+    raise RuntimeError("cannot identify unique controller targets")
 
 def publish(path, contents, *, replace=False):
     fd, stage = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
@@ -302,9 +379,7 @@ def controller_lock(root):
 
 def prepare(device, journal, targets):
     restore(device, journal)
-    if not known(device) or device.targets() != ORIGINAL:
-        raise RuntimeError("original controller settings changed")
-    lease = {"v": 2, **device_identity(device, device.properties()), "token": uuid.uuid4().hex,
+    lease = {"v": 2, **stock_identity(device), "token": uuid.uuid4().hex,
              "digest": None, "restoring": False}
     before = evdev_targets()
     publish(journal, json.dumps(lease))
@@ -314,7 +389,7 @@ def prepare(device, journal, targets):
     publish(journal, json.dumps(lease), replace=True)
     if device.targets() != LEASE:
         device.set_targets(LEASE)
-    settle(device, PROFILE, LEASE)
+    settle(device, PROFILES[device.model], LEASE)
     manifest = match_targets(device, before)
     values = device.properties()
     demand_identity(device, values, lease)
@@ -328,7 +403,7 @@ def restore(device, journal):
     lease = read_lease(journal)
     if lease is None:
         return
-    trusted(device)
+    model = trusted(device)
     if known(device) and device.targets() == ORIGINAL:
         journal.unlink()
         return
@@ -338,7 +413,7 @@ def restore(device, journal):
     demand_identity(device, values, lease)
     if not device.still_owns_bus():
         raise OwnershipChanged("InputPlumber owner changed")
-    if str(values["ProfileName"]) == PROFILE:
+    if str(values["ProfileName"]) == PROFILES[model]:
         profile_digest(device, values, lease)
         if device.targets() not in (ORIGINAL, LEASE):
             raise OwnershipChanged("composite targets changed")
@@ -404,6 +479,8 @@ def refresh_targets(journal, targets, lease, alive, adapter=Adapter, scan=evdev_
                 raise OwnershipChanged("InputPlumber owner changed")
             if found != scan() or paths != sorted(map(str, current["TargetDevices"])):
                 return False
+        except SourcesIncomplete:
+            return False
         except OwnershipChanged:
             if alive():
                 targets.unlink(missing_ok=True)
@@ -508,10 +585,11 @@ def main():
     mode = sys.argv[1]
     if mode == "check" and len(sys.argv) == 2:
         device = Adapter()
-        trusted(device)
-        if not known(device) or device.targets() != ORIGINAL:
-            raise RuntimeError("stock target or profile mismatch")
-        print("Pocket DS stock controller verified")
+        try:
+            stock_identity(device)
+            print(f"{'Pocket DS' if device.model == POCKET_DS else device.model} stock controller verified")
+        finally:
+            device.close()
         return
     root = Path(os.environ["XDG_RUNTIME_DIR"]) / "wdeck"
     meta = root.lstat()
@@ -538,5 +616,5 @@ if __name__=="__main__":
     try:
         main()
     except Exception as exc:
-        print("Controller setup:",str(exc) if type(exc) is RuntimeError else type(exc).__name__,file=sys.stderr)
+        print("Controller setup:", str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__, file=sys.stderr)
         sys.exit(1)

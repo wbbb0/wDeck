@@ -35,11 +35,11 @@ class SessionLaunch(unittest.TestCase):
             "PATH": f"{base / 'tools'}:/usr/bin:/bin", "WDECK_FIXTURE_LOG": str(self.log),
             "WDECK_FIXTURE_RELOAD_FAILS": str(self.reload_fails),
             "WDECK_SESSION_ID": "c7", "WDECK_RELEASE_DIR": str(self.release),
-            "DISPLAY": ":88", "GAMESCOPE_WAYLAND_DISPLAY": "fixture-wayland",
+            "WDECK_HAS_BOTTOM": "1", "DISPLAY": ":88", "GAMESCOPE_WAYLAND_DISPLAY": "fixture-wayland",
         }
         self.environment.pop("WDECK_OLED_HELPER", None)
         self.environment.pop("WDECK_RUN_DIR", None)
-        for name in ("arm", "enter", "entry", "supervise", "buttons.py"):
+        for name in ("arm", "enter", "entry", "supervise", "buttons.py", "handheld.py"):
             shutil.copyfile(SCRIPTS / name, self.scripts / name)
         self.make_executable(base / "tools/systemctl", '''#!/usr/bin/bash
 printf 'reload\n' >>"$WDECK_FIXTURE_LOG"
@@ -702,15 +702,46 @@ esac
                     self.assert_command(current, 0 if allowed else 1)
                     self.assertEqual(current.stdout.strip(), "c7" if allowed else "")
 
+    def test_handheld_board_and_name_must_match(self):
+        import runpy
+        api = runpy.run_path(str(self.scripts / "handheld.py"))
+        dt = self.runtime / "dt"
+        dt.mkdir()
+        for board in api["SUPPORTED"]:
+            (dt / "model").write_bytes(board.name.encode() + b"\0")
+            (dt / "compatible").write_bytes(board.compatible.encode() + b"\0qcom,other\0")
+            self.assertEqual(api["detect"](dt), board)
+            (dt / "compatible").write_bytes(b"unknown\0" + board.compatible.encode() + b"\0")
+            with self.assertRaises(RuntimeError):
+                api["detect"](dt)
+
     def test_patches_verified_vendor_scripts_without_running_them(self):
-        configured = os.environ.get("WDECK_VENDOR_FIXTURES")
-        if configured is None:
-            self.skipTest("set WDECK_VENDOR_FIXTURES to the read-only Armada launch scripts")
-        vendor = Path(configured)
-        run = self.runtime / "patch"
-        run.mkdir()
+        old = os.environ.get("WDECK_VENDOR_FIXTURES")
+        new = os.environ.get("WDECK_VENDOR_FIXTURES_BETA")
+        if not old and not new:
+            self.skipTest("provide the stock Armada scripts for either reviewed build")
+        for vendor in filter(None, (old, new)):
+            for layout in ("single", "dual"):
+                with self.subTest(vendor=vendor, layout=layout):
+                    self.check_patches(Path(vendor), layout)
+        if old and new:
+            for a, b in ((old, new), (new, old)):
+                self.assertNotEqual(self.shell(self.scripts / "entry", '''
+armada_dir="$WDECK_RELEASE_DIR/platform/armada"
+stock_launcher="$1/gamescope-session-plus"
+stock_session="$2/steam"
+verify_vendor
+''', a, b).returncode, 0)
+
+    def check_patches(self, vendor, layout):
+        self.make_executable(self.scripts / "handheld.py", f'print("{layout}")\n')
+        run = Path(tempfile.mkdtemp(dir=self.runtime))
         result = self.shell(self.scripts / "entry", '''
-prepare_vendor "$1/gamescope-session-plus" "$1/steam" "$2" "$stock_launcher_hash" "$stock_session_hash"
+armada_dir="$WDECK_RELEASE_DIR/platform/armada"
+stock_launcher="$1/gamescope-session-plus"
+stock_session="$1/steam"
+verify_vendor
+prepare_vendor "$stock_launcher" "$stock_session" "$2" "$stock_launcher_hash" "$stock_session_hash" "$panel_layout"
 /usr/bin/bash -n "$2/launcher"
 /usr/bin/bash -n "$2/steam"
 ''', str(vendor), str(run))
@@ -724,8 +755,13 @@ prepare_vendor "$1/gamescope-session-plus" "$1/steam" "$2" "$stock_launcher_hash
         self.assertIn('GAMESCOPE_MODE_SAVE_FILE="$WDECK_RUN_DIR/modes.cfg"', main)
         self.assertIn('/usr/bin/bash "$WDECK_SUPERVISOR"', main)
         self.assertIn("--lease-connector", main)
-        digest = subprocess.check_output(["sha256sum", str(vendor / "steam")], text=True).split()[0]
-        self.assertEqual(digest, "5769b231a7e51f831d8b0fffac288245741ac9c726cf52f707b54c3509de141c")
+        self.assertNotIn("gamescope-environment", steam)
+        self.assertIn("unset GAMESCOPE_COMPANION_WAIT_FOR_LOCK\n$GAMESCOPECMD &", main)
+        self.assertIn(f"export WDECK_HAS_BOTTOM={int(layout == 'dual')}", main)
+        self.assertEqual("unset ARMADA_SECONDARY_CONNECTOR ARMADA_SECONDARY_TOUCHSCREEN" in main,
+                         layout == "single")
+        self.assertLess(main.index("export WDECK_HAS_BOTTOM"), main.index("LEASE_CONNECTOR_OPTION="))
+        self.assertLess(main.index('"/.config/environment.d/'), main.index("export WDECK_HAS_BOTTOM"))
 
     def test_core_heartbeat_and_ordered_cleanup(self):
         self.make_executable(self.scripts / "controller.sh", '''
@@ -877,6 +913,20 @@ exit 13
         alias.symlink_to("foreign")
         self.assert_command(self.supervisor(), 1)
         self.assertEqual(alias.readlink(), Path("foreign"))
+
+    def test_single_panel_ignores_old_bottom_journal_and_oled_helper(self):
+        self.environment["WDECK_HAS_BOTTOM"] = "0"
+        self.environment["WDECK_OLED_HELPER"] = str(self.release / "bin/wrong-helper")
+        state = self.runtime / "wdeck"
+        state.mkdir(mode=0o700, exist_ok=True)
+        (state / "bottom.json").write_text("unrelated")
+        self.make_executable(self.release / "bin/wdeck-session", """#!/usr/bin/bash
+if [[ "$*" == --recover-bottom ]]; then echo touched >>"$WDECK_FIXTURE_LOG"; fi
+exit 13
+""")
+        self.assert_command(self.supervisor(), 13)
+        self.assertFalse(self.log.exists() and "touched" in self.log.read_text())
+        self.assertEqual((state / "bottom.json").read_text(), "unrelated")
 
     def test_oled_requires_usb_and_restores_only_its_own_protection(self):
         helper = self.release / "bin/pds-oled"

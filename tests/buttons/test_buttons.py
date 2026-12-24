@@ -345,10 +345,10 @@ class BridgeTest(unittest.TestCase):
         for source in list(self.devices.endpoints):
             self.devices.remove(source)
 
-    def start(self, wanted, power_handoff=False):
+    def start(self, wanted, power_handoff=False, *, power_sources=(POWER, LID)):
         self.bridge = buttons.Bridge(
             self.devices, wanted, self.actions.put,
-            sleep_delta=lambda: self.delta, power_handoff=power_handoff,
+            sleep_delta=lambda: self.delta, power_handoff=power_handoff, power_sources=power_sources,
         )
 
         def run():
@@ -430,6 +430,23 @@ class BridgeTest(unittest.TestCase):
         self.assert_stopped()
         self.assertTrue(self.actions.empty())
 
+    def test_odin_bridge_emits_short_and_long_press_and_stops_when_power_is_lost(self):
+        write = self.devices.insert(POWER, "event1", initial=True)
+        self.start((POWER,), power_handoff=True, power_sources=(POWER,))
+        self.assertIs(self.devices.opens.get(timeout=2), POWER)
+        os.write(write, record(POWER, 0) + record(POWER, 1) + record(POWER, 0))
+        self.assertEqual(self.actions.get(timeout=2), b"suspend\n")
+        os.write(write, record(POWER, 1))
+        self.assertEqual(self.actions.get(timeout=2), b"power-menu\n")
+        self.delta = 2.0
+        os.write(write, record(POWER, 0) + record(POWER, 1) + record(POWER, 0))
+        with self.assertRaises(queue.Empty):
+            self.actions.get(timeout=0.05)
+        self.devices.remove(POWER)
+        self.assertIsInstance(self.errors.get(timeout=2), buttons.HandoffLost)
+        self.assert_stopped()
+        self.assertTrue(self.actions.empty())
+
 
 class EntryTest(unittest.TestCase):
     def test_explicit_groups_require_managed_environment_and_direct_parent(self):
@@ -441,6 +458,74 @@ class EntryTest(unittest.TestCase):
         wrong_parent = subprocess.run(command + ["--volume", "--parent-pid", "1"], input=b"", capture_output=True, env=env, timeout=3)
         self.assertEqual((default.returncode, blocked.returncode, wrong_parent.returncode), (0, 2, 2))
         self.assertEqual(default.stdout + blocked.stdout + wrong_parent.stdout, b"")
+
+    def test_probe_requires_lid_only_for_pocket_ds_and_rejects_unknown_handheld(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        devices = PipeDevices(directory)
+        for index, source in enumerate((POWER, UP, DOWN), 1):
+            devices.insert(source, f"event{index}")
+            self.addCleanup(devices.remove, source)
+        self.enterContext(patch.dict(os.environ, WDECK_MANAGED="1"))
+        self.enterContext(patch.object(sys, "argv", [str(SCRIPT), "--probe", "--power", "--volume"]))
+        self.enterContext(patch.object(sys, "stdout", io.StringIO()))
+        self.enterContext(patch.object(buttons, "LinuxDevices", return_value=devices))
+        for device, status, diagnostic in (
+            (buttons.handheld.ODIN_3, 0, ""),
+            (buttons.handheld.POCKET_DS, 2, "gpio-keys-lid: discovery"),
+        ):
+            with (self.subTest(device=device.name),
+                  patch.object(buttons.handheld, "detect", return_value=device),
+                  patch.object(sys, "stderr", io.StringIO()) as stderr):
+                self.assertEqual(buttons.main(), status)
+                if diagnostic:
+                    self.assertIn(diagnostic, stderr.getvalue())
+                else:
+                    self.assertEqual(stderr.getvalue(), "")
+        with (patch.object(buttons.handheld, "detect", side_effect=RuntimeError("unrecognized board")),
+              patch.object(sys, "stderr", io.StringIO()) as stderr):
+            self.assertEqual(buttons.main(), 2)
+            self.assertIn("unrecognized board", stderr.getvalue())
+        self.assertEqual(devices.scans, 2)
+        self.assertEqual(sys.stdout.getvalue(), "")
+
+    def test_handoff_probes_required_power_sources_and_preserves_pocket_ds_volume_fallback(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        devices = PipeDevices(directory)
+        devices.insert(POWER, "event1")
+        self.addCleanup(devices.remove, POWER)
+        parent = os.getppid()
+        self.enterContext(patch.dict(os.environ, WDECK_MANAGED="1"))
+        self.enterContext(patch.object(sys, "argv", [
+            str(SCRIPT), "--power", "--volume", "--lease", "--parent-pid", str(parent),
+        ]))
+        read_fd, write_fd = os.pipe()
+        stdin = self.enterContext(os.fdopen(read_fd, "rb"))
+        stdout = self.enterContext(os.fdopen(write_fd, "wb"))
+        self.enterContext(patch.object(sys, "stdin", stdin))
+        self.enterContext(patch.object(sys, "stdout", stdout))
+        self.enterContext(patch.object(sys, "stderr", io.StringIO()))
+        self.enterContext(patch.object(buttons, "LinuxDevices", return_value=devices))
+        for device, power_sources, wanted, handoff in (
+            (buttons.handheld.ODIN_3, (POWER,), (POWER, UP, DOWN), True),
+            (buttons.handheld.POCKET_DS, (POWER, LID), (UP, DOWN), False),
+        ):
+            with self.subTest(device=device.name):
+                with (patch.object(buttons.handheld, "detect", return_value=device),
+                      patch.object(buttons, "PowerLease") as lease,
+                      patch.object(buttons, "Bridge") as bridge,
+                      patch.object(buttons, "emit_request") as emit):
+                    lease.return_value.acquire.return_value = True
+                    lease.return_value.close.return_value = True
+                    self.assertEqual(buttons.main(), 0)
+                    lease.assert_called_once_with(require_lid=device.lid)
+                    self.assertEqual(lease.return_value.acquire.call_count, int(handoff))
+                    self.assertTrue(lease.return_value.close.called)
+                    bridge.assert_called_once_with(devices, wanted, emit, power_handoff=handoff,
+                                                   power_sources=power_sources)
+                    if handoff:
+                        emit.assert_not_called()
+                    else:
+                        emit.assert_called_once_with(b"stock-power\n")
 
     def test_closed_or_full_output_pipe_fails_without_waiting(self):
         rfd, wfd = os.pipe2(os.O_NONBLOCK)
@@ -571,7 +656,7 @@ class ControllerEvidenceTest(unittest.TestCase):
         self.add(11, "xb360", self.root / "physical-usb")
         descriptions = [("keyboard", "InputPlumber Keyboard"), ("mouse", None),
                         ("xb360", "Microsoft X-Box 360 pad")]
-        device = SimpleNamespace(read=lambda key: {
+        device = SimpleNamespace(model="AYANEO Pocket DS", read=lambda key: {
             "Name": "AYANEO Pocket DS", "InterceptMode": 0, "ProfileName": controller.PROFILE,
         }[key], target_descriptions=lambda: descriptions)
         lstat = Path.lstat
@@ -612,7 +697,8 @@ class ControllerReconnectTest(unittest.TestCase):
                        "ProfilePath": "", "TargetDevices": ["keyboard0", "gamepad0", "mouse0"]}
         self.set_sources(1)
         self.device = SimpleNamespace(
-            owner=":1.2", bus_id="synthetic-bus", properties=lambda: dict(self.values), close=lambda: None,
+            model="AYANEO Pocket DS", owner=":1.2", bus_id="synthetic-bus",
+            properties=lambda: dict(self.values), close=lambda: None,
             profile_yaml=lambda: self.yaml, still_owns_bus=lambda: True,
             target_descriptions=lambda paths: [
                 ("keyboard", "InputPlumber Keyboard"), ("mouse", None),

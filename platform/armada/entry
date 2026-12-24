@@ -67,7 +67,7 @@ local_session() {
 
 prepare_vendor() {
     local launcher=$1 steam=$2 destination=$3 launcher_hash=$4 steam_hash=$5
-    /usr/bin/python3 -I - "$launcher" "$steam" "$destination" "$launcher_hash" "$steam_hash" <<'PY'
+    /usr/bin/python3 -I - "$launcher" "$steam" "$destination" "$launcher_hash" "$steam_hash" "$6" <<'PY'
 from hashlib import sha256
 from pathlib import Path
 import sys
@@ -95,6 +95,14 @@ def replace_block(text, first, following, content):
 
 
 def patch_main(text):
+    # Bind the physical layout after environment.d and before Gamescope chooses
+    # connectors. Only this private launch has no Steam lock-state publisher.
+    layout = "export WDECK_HAS_BOTTOM=" + ("1" if panels == "dual" else "0")
+    if panels == "single":
+        layout += "\nunset ARMADA_SECONDARY_CONNECTOR ARMADA_SECONDARY_TOUCHSCREEN"
+    text = replace(text, "# Setup socket for gamescope", layout + "\n# Setup socket for gamescope")
+    text = replace(text, "$GAMESCOPECMD &",
+                   "unset GAMESCOPE_COMPANION_WAIT_FOR_LOCK\n$GAMESCOPECMD &")
     text = replace(text, 'export GAMESCOPE_MODE_SAVE_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/gamescope/modes.cfg"',
                    'export GAMESCOPE_MODE_SAVE_FILE="$WDECK_RUN_DIR/modes.cfg"')
     text = replace(text, 'export GAMESCOPE_PATCHED_EDID_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/gamescope/edid.bin"',
@@ -129,7 +137,9 @@ fi''', '')
     return text
 
 
-launcher, session, destination, launcher_hash, session_hash = sys.argv[1:]
+launcher, session, destination, launcher_hash, session_hash, panels = sys.argv[1:]
+if panels not in ("single", "dual"):
+    raise SystemExit("wDeck: unknown panel configuration")
 try:
     main = patch_main(verified(launcher, launcher_hash))
     steam = patch_steam(verified(session, session_hash))
@@ -206,7 +216,7 @@ entry_main() {
     [[ -n "$session" ]] || stock_fallback 'no active local seat0 session'
     check_system_idle || stock_fallback '已取消本次 wDeck 启动'
     entry_run_dir=$(mktemp -d -- "$state/session.XXXXXXXX") || stock_fallback 'could not create the trial runtime directory'
-    if ! prepare_vendor "$stock_launcher" "$stock_session" "$entry_run_dir" "$stock_launcher_hash" "$stock_session_hash" ||
+    if ! prepare_vendor "$stock_launcher" "$stock_session" "$entry_run_dir" "$stock_launcher_hash" "$stock_session_hash" "$panel_layout" ||
        ! /usr/bin/bash -n "$entry_run_dir/launcher" || ! /usr/bin/bash -n "$entry_run_dir/steam"; then
         stock_fallback 'could not prepare the temporary Gamescope launcher'
     fi
@@ -216,6 +226,7 @@ entry_main() {
             stock_fallback 'could not publish the one-shot session'
     fi
     export WDECK_RUN_DIR="$entry_run_dir" WDECK_PATCHED_STEAM="$entry_run_dir/steam"
+    if [[ $panel_layout == single ]]; then ticket_oled=; fi
     export WDECK_SUPERVISOR="$armada_dir/supervise" WDECK_OLED_HELPER="$ticket_oled"
     export WDECK_SESSION_ID="$session" WDECK_RELEASE_DIR="$release"
     unset WDECK_TRIAL WDECK_TIMING

@@ -1,15 +1,15 @@
-# 在 Pocket DS 上安装与回退
+# 在 Pocket DS 和 Odin 3 上安装与回退
 
-当前入口只接受已验证的 Armada 厂商启动脚本。实测环境为 Armada `20261010.c3d178c`、Linux AArch64、主屏 Gamescope + Xwayland 和 InputPlumber 原始 Default 配置。原版 Steam 已初始化，系统提供用户 D-Bus、systemd、X11、KDE、Python 3、PyGObject、dbus-python、Bubblewrap 和显示控制工具。此版本不更改 OpenABL、分区、系统镜像或 SDDM 默认启动项。
+当前入口只接受已验证的 Armada 厂商启动脚本。设备树须匹配 AYANEO Pocket DS 或 AYN Odin 3。Pocket DS 原有会话验证使用 Armada `20261010.c3d178c`，Odin 3 实测使用 `20261109.dfed5d6`。两者都使用 Linux AArch64、主屏 Gamescope + Xwayland 和 InputPlumber 原始 Default 配置。各组合的实测范围见 [M1.7 验收](validation/m1.7.md)。原版 Steam 已初始化，系统提供用户 D-Bus、systemd、X11、KDE、Python 3、PyGObject、dbus-python、Bubblewrap 和显示控制工具。此版本不更改 OpenABL、分区、系统镜像或 SDDM 默认启动项。
 
 ## 安装
 
 使用设备的普通登录用户执行。安装包包含按版本隔离的二进制、平台脚本、UnRAR 共享库、许可和内部校验清单。包外的安装器及快捷方式工具需来自同一份可信交付。先对照可信来源提供的 SHA-256，不能单靠同时收到的文件和清单判定来源可靠。
 
 ```sh
-cd /path/to/wDeck-M1.6/arm64
+cd /path/to/wDeck-M1.7/arm64
 sha256sum --check SHA256SUMS
-tag=wd-m16-02
+tag=wd-m17-02
 bundle="$tag.tar.xz"
 digest=$(sha256sum "$bundle" | cut -d' ' -f1)
 python3 -I -B install-armada.py "$tag" --archive "$bundle" --sha256 "$digest"
@@ -22,7 +22,7 @@ python3 -I -B desktop-shortcut.py
 
 ### 首次打开 M1 的游戏库
 
-M1.6 沿用 M1.5 的库版本 2，新增每款游戏的首次布局选择记录。旧版不识别 Xbox 直通。若回退后改动游戏布局，重新使用 M1.6 时请复核关联。首次读取版本 1 时，核心先在数据库同目录写出独立副本 `library-v1-<UUID>.sqlite`，核对版本和完整性，保存 SHA-256 后在事务中升级。备份失败或存储空间不足会阻止升级。全新空库直接创建为版本 2。此前未写入来源类型的导入任务若没有准备记录或原安装身份可供核实，需要重选文件或目录。
+M1.7 沿用 M1.5 的库版本 2 和 M1.6 的首次布局选择记录。M1.5不识别 Xbox 直通。若回退后改动游戏布局，重新使用 M1.7 时请复核关联。首次读取版本 1 时，核心先在数据库同目录写出独立副本 `library-v1-<UUID>.sqlite`，核对版本和完整性，保存 SHA-256 后在事务中升级。备份失败或存储空间不足会阻止升级。全新空库直接创建为版本 2。此前未写入来源类型的导入任务若没有准备记录或原安装身份可供核实，需要重选文件或目录。
 
 请保留这个副本和上一版的安装目录。副本只包含当时的库数据，游戏、图片、前缀和存档需要单独备份。迁移和回退演练见[M1.5 验收记录](validation/m1.5.md)。
 
@@ -46,7 +46,7 @@ entry="$HOME/.local/share/wdeck/current/platform/armada/enter"
 
 1. 在 wDeck 的后台页退出游戏和 Steam，完成或取消导入。主页按 B 或 Esc，在 **电源选项** 选择 **返回原版 Steam**。也可选择 **进入桌面**。
 2. wDeck 只为本次启动创建临时 systemd 用户配置，启动时已消费。正常重启仍进入系统的原游戏模式。若正在准备切换时中断，可用 `bash ~/.local/share/wdeck/current/platform/armada/arm cancel` 撤销仍未消费的预约。它不会结束已在运行的应用。
-3. 关闭 wDeck 后，在安装器所在目录运行 `ls "$HOME/.local/share/wdeck/releases"` 查看已有版本。使用本次交付的安装器重新选择同一库版本的程序，例如 `python3 -I -B install-armada.py wd-m15-09`。它会重新校验已安装的版本。不同版本的程序不能混用数据库。
+3. 关闭 wDeck 后，在安装器所在目录运行 `ls "$HOME/.local/share/wdeck/releases"` 查看已有版本。使用本次交付的安装器重新选择同一库版本的程序，例如 `python3 -I -B install-armada.py wd-m16-02`。此示例仅适用于仍在原版旧系统上的 Pocket DS，Odin 3 和新版 Armada 需要支持其机型与启动脚本的版本。它会重新校验已安装的版本。不同版本的程序不能混用数据库。
 
 ### 从版本 2 回到版本 1
 
@@ -60,7 +60,7 @@ python3 -I -B install-armada.py wd-m1-26 --restore-v1
 
 条件不满足时保留当前版本和全部副本，在新版内检查未决任务。请勿手工替换正在使用的数据库、删除 WAL 或通过旧安装器绕过检查。日常故障优先回到原版 Steam。仅移除快捷方式可运行 `python3 -I -B desktop-shortcut.py --remove`，已经手工改过的快捷方式和用户数据会保留。
 
-Armada `20261109.dfed5d6` 的启动脚本和副屏锁定协议已经变化，未在本版本中放行。若系统升级或设备配置变更导致预检失败，继续用原版会话，核对变更后再更新适配代码。不要跳过厂商脚本、控制器身份和活动登录检查。诊断日志可在本机查看，转发前检查个人路径与应用信息。
+M1.7 分别核对两版 Armada 的完整启动脚本组合。未知组合或两版文件混用会阻止切换。若系统升级或设备配置变更导致预检失败，继续用原版会话，核对变更后再更新适配代码。不要跳过厂商脚本、控制器身份和活动登录检查。诊断日志可在本机查看，转发前检查个人路径与应用信息。
 
 ```sh
 journalctl --user -u gamescope-session-plus@steam.service -b --no-pager -n 100
@@ -90,7 +90,7 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 ```sh
 cargo fetch --locked
 bash tools/check-linux
-bash tools/package-arm64 "$PWD/dist/wd-m16-02.tar.xz"
+bash tools/package-arm64 "$PWD/dist/wd-m17-02.tar.xz"
 ```
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。

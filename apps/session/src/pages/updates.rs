@@ -189,7 +189,9 @@ impl Core {
                 self.monitor.input_failures.len().to_string(),
             ),
         ] {
-            p.push(Field::new(k, label).value(value).readonly());
+            if k != "touch" || wdeck_device::has_bottom_panel() {
+                p.push(Field::new(k, label).value(value).readonly());
+            }
         }
         p.push(Field::new("storage", "存储与游戏库").glyph("storage"));
         p.push(Field::new("display", "显示与亮度").glyph("sun"));

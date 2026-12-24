@@ -72,6 +72,10 @@ impl Targets {
         {
             return Self::default();
         }
+        Self::load_manifest()
+    }
+
+    fn load_manifest() -> Self {
         let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
             return Self::default();
         };
@@ -154,6 +158,21 @@ impl Targets {
     fn target(&self, selector: &DeviceSelector) -> Option<&Target> {
         managed_kind(selector).and_then(|kind| self.0.get(kind))
     }
+}
+
+/// The activity observer may rely on leased physical sources only while both
+/// destination nodes still have the supervisor's exact identities. The session
+/// separately requires the engine's successful exclusive grabs before idling.
+pub(super) fn activity_targets_current() -> bool {
+    if std::env::var("WDECK_MANAGED").as_deref() != Ok("1") {
+        return false;
+    }
+    let targets = Targets::load_manifest();
+    targets.0.len() == 2
+        && targets
+            .0
+            .values()
+            .all(|target| target.present(&target.node, Path::new(SYS_INPUT)))
 }
 
 fn managed_kind(selector: &DeviceSelector) -> Option<&str> {

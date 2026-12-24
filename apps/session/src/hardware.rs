@@ -182,6 +182,12 @@ impl Core {
         if self.control.leaving.is_some() {
             return Ok(());
         }
+        if matches!(
+            button,
+            Button::Up | Button::Down | Button::Power | Button::Sleep | Button::Lid
+        ) {
+            self.idle_activity()?;
+        }
         match button {
             Button::Disconnected => {
                 eprintln!("wDeck: chassis input bridge stopped");
@@ -233,6 +239,7 @@ impl Core {
 
     pub(super) fn sleep_request(&mut self, lid: bool, menu: bool) -> Result<()> {
         ensure!(self.managed, "requires managed seat");
+        self.idle_activity()?;
         if self
             .control
             .suspended_at

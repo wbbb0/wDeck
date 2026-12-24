@@ -159,7 +159,17 @@ pub enum BottomAction {
 
 #[derive(Clone, Debug)]
 pub enum InputCommand {
+    /// Physical activity reporting is opt-in, independently of output focus.
+    SetIdleTracking(bool),
+    /// Close intercepted input before dimming; reopen on positive readback.
+    SetMainAwake(bool),
     BeginFocus {
+        generation: u64,
+    },
+    /// Stop all output for a native menu or an unmanaged switch-only window.
+    /// Only global Home/QuickAccess gestures remain available. A ready event
+    /// acknowledges neutralization without preparing a target output lease.
+    SuspendFocus {
         generation: u64,
     },
     ConfirmFocus {
@@ -205,6 +215,13 @@ pub enum InputCommand {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
+    MainGate {
+        awake: bool,
+    },
+    Activity,
+    ActivityCoverage {
+        reliable: bool,
+    },
     Stopped {
         generation: u64,
     },
@@ -253,6 +270,11 @@ pub enum InputEvent {
 /// Synthetic events are available through `spawn_simulated`, without Linux devices.
 #[derive(Clone, Debug)]
 pub enum PhysicalEvent {
+    /// Physical evdev only; virtual/program-injected nodes excluded.
+    LocalActivity {
+        active: bool,
+        reliable: bool,
+    },
     Connect {
         info: DeviceInfo,
         held: Vec<Button>,

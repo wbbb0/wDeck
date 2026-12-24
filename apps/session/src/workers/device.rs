@@ -181,8 +181,16 @@ impl Worker {
             };
             // Queue the result before releasing the lease gate, preserving
             // the order observed by the session even at an idle timeout.
-            let _bottom = matches!(&action,Work::Apply{key,..} if key=="device.display.bottom")
-                .then(super::backlight::transaction);
+            let _panel = match &action {
+                Work::Apply { key, .. } if key == "device.display.bottom" => {
+                    Some(super::backlight::transaction())
+                }
+                Work::Apply { key, .. } if key == "device.display.main" => {
+                    Some(super::backlight::main_transaction())
+                }
+                Work::Brightness(_) => Some(super::backlight::main_transaction()),
+                _ => None,
+            };
             let update = if let Work::VolumeStep { target, up } = action {
                 let mut steps = vec![up];
                 while steps.len() < 32 {

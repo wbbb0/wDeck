@@ -6,6 +6,22 @@ use wdeck_launcher::ProcessIdentity as Process;
 use wdeck_platform::WindowInfo;
 use wdeck_protocol::{Card, Role};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct WindowIdentity {
+    pub window: u32,
+    pub pid: u32,
+    pub start_time: Option<u64>,
+}
+impl From<&WindowInfo> for WindowIdentity {
+    fn from(w: &WindowInfo) -> Self {
+        Self {
+            window: w.window,
+            pid: w.pid,
+            start_time: w.start_time,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Tasks {
     pub windows: Vec<WindowInfo>,
@@ -14,7 +30,8 @@ pub struct Tasks {
     pub nested: HashMap<String, uuid::Uuid>,
     pub steam_games: HashSet<String>,
     pub steam_ready: bool,
-    pub selected: HashMap<String, u32>,
+    selected: HashMap<String, WindowIdentity>,
+    ephemeral: HashSet<WindowIdentity>,
     ids: HashMap<String, u32>,
     serial: u32,
 }
@@ -111,16 +128,34 @@ impl Tasks {
         let selected = self.selected.get(task).copied();
         self.windows
             .iter()
-            .filter(|w| active(w) && self.owner(w) == Some(task))
+            .filter(|w| active(w) && !self.ephemeral(w) && self.owner(w) == Some(task))
             .max_by_key(|w| {
                 (
-                    w.transient_for.is_some(),
-                    Some(w.window) == selected,
+                    w.dialog(),
+                    Some(WindowIdentity::from(*w)) == selected,
                     !w.title.is_empty(),
                     w.supports_delete,
                     w.window,
                 )
             })
+    }
+    pub fn ephemeral(&self, window: &WindowInfo) -> bool {
+        window.ephemeral() || self.ephemeral.contains(&WindowIdentity::from(window))
+    }
+    pub fn remember_menu(&mut self, window: &WindowInfo) {
+        self.ephemeral.insert(WindowIdentity::from(window));
+    }
+    pub fn prune_windows(&mut self) {
+        let current: HashSet<_> = self.windows.iter().map(WindowIdentity::from).collect();
+        self.ephemeral.retain(|w| current.contains(w));
+        self.selected.retain(|_, w| current.contains(w));
+    }
+    pub fn select(&mut self, task: &str, window: u32) {
+        if let Some(w) = self.windows.iter().find(|w| {
+            w.window == window && !w.dialog() && !self.ephemeral(w) && self.owner(w) == Some(task)
+        }) {
+            self.selected.insert(task.into(), WindowIdentity::from(w));
+        }
     }
     pub fn foreign_id(w: &WindowInfo) -> String {
         format!(
@@ -136,6 +171,8 @@ impl Tasks {
     ) -> impl Iterator<Item = &'a WindowInfo> {
         self.windows.iter().filter(move |w| {
             active(w)
+                && !self.ephemeral(w)
+                && !w.dialog()
                 && !is_ui(w.window, w.pid)
                 && w.pid > 0
                 && !w.title.is_empty()
@@ -320,6 +357,9 @@ mod tests {
             pid_verified: true,
             start_time: Some(48),
             transient_for: None,
+            kind: wdeck_platform::WindowKind::Normal,
+            override_redirect: false,
+            modal: false,
             app_id: 0,
             class: "example".into(),
             title: "test".into(),
@@ -327,6 +367,51 @@ mod tests {
             overlay: false,
             supports_delete: true,
         }
+    }
+    #[test]
+    fn menus_never_replace_stable_selection_or_create_cards_and_dialogs_return_to_parent() {
+        let mut t = Tasks::default();
+        t.groups.insert(
+            "app".into(),
+            vec![Process {
+                pid: 12,
+                start_ticks: 48,
+            }],
+        );
+        let main = window();
+        let mut document = main.clone();
+        document.window += 1;
+        let mut menu = main.clone();
+        menu.window += 2;
+        menu.kind = wdeck_platform::WindowKind::Menu;
+        menu.override_redirect = true;
+        let mut dialog = main.clone();
+        dialog.window += 3;
+        dialog.kind = wdeck_platform::WindowKind::Dialog;
+        dialog.transient_for = Some(main.window);
+        t.windows = vec![main.clone(), document, menu.clone()];
+        t.select("app", main.window);
+        t.select("app", menu.window);
+        assert_eq!(t.owned_window("app").unwrap().window, main.window);
+        t.windows.push(dialog.clone());
+        assert_eq!(t.owned_window("app").unwrap().window, dialog.window);
+        t.select("app", dialog.window);
+        t.windows.retain(|w| w.window != dialog.window);
+        assert_eq!(t.owned_window("app").unwrap().window, main.window);
+        t.groups.clear();
+        assert!(t.external(|_, _| false).all(|w| w.window != menu.window));
+    }
+    #[test]
+    fn inferred_menu_identity_does_not_follow_reused_xid() {
+        let mut t = Tasks::default();
+        let mut w = window();
+        w.kind = wdeck_platform::WindowKind::Unknown;
+        t.remember_menu(&w);
+        assert!(t.ephemeral(&w));
+        w.start_time = Some(49);
+        t.windows.push(w.clone());
+        t.prune_windows();
+        assert!(!t.ephemeral(&w));
     }
     #[test]
     fn pid_reuse_ambiguity_and_untrusted_windows() {

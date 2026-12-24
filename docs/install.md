@@ -1,15 +1,15 @@
 # 在 Pocket DS 和 Odin 3 上安装与回退
 
-当前入口只接受已验证的 Armada 厂商启动脚本。设备树须匹配 AYANEO Pocket DS 或 AYN Odin 3。Pocket DS 已验证 Armada `20261010.c3d178c` 和 `20261109.dfed5d6`，后者需要 `wd-m17-03` 或具有相同输入适配的更新版本。Odin 3 实测使用 `20261109.dfed5d6`。两者都使用 Linux AArch64、主屏 Gamescope + Xwayland 和 InputPlumber 原始 Default 配置。各组合的实测范围见 [M1.7 验收](validation/m1.7.md)。原版 Steam 已初始化，系统提供用户 D-Bus、systemd、X11、KDE、Python 3、PyGObject、dbus-python、Bubblewrap 和显示控制工具。此版本不更改 OpenABL、分区、系统镜像或 SDDM 默认启动项。
+当前入口只接受已验证的 Armada 厂商启动脚本。设备树须匹配 AYANEO Pocket DS 或 AYN Odin 3。Pocket DS 已验证 Armada `20261010.c3d178c` 和 `20261109.dfed5d6`，后者需要 `wd-m17-03` 或具有相同输入适配的更新版本。Odin 3 实测使用 `20261109.dfed5d6`。两者都使用 Linux AArch64、主屏 Gamescope + Xwayland 和 InputPlumber 原始 Default 配置。机型与启动组合见 [M1.7 验收](validation/m1.7.md)，交互和待机策略见 [M1.8 验收](validation/m1.8.md)。原版 Steam 已初始化，系统提供用户 D-Bus、systemd、X11、KDE、Python 3、PyGObject、dbus-python、Bubblewrap 和显示控制工具。此版本不更改 OpenABL、分区、系统镜像或 SDDM 默认启动项。
 
 ## 安装
 
 使用设备的普通登录用户执行。安装包包含按版本隔离的二进制、平台脚本、UnRAR 共享库、许可和内部校验清单。包外的安装器及快捷方式工具需来自同一份可信交付。先对照可信来源提供的 SHA-256，不能单靠同时收到的文件和清单判定来源可靠。
 
 ```sh
-cd /path/to/wDeck-M1.7/arm64
+cd /path/to/wDeck-M1.8/arm64
 sha256sum --check SHA256SUMS
-tag=wd-m17-03
+tag=wd-m18-03
 bundle="$tag.tar.xz"
 digest=$(sha256sum "$bundle" | cut -d' ' -f1)
 python3 -I -B install-armada.py "$tag" --archive "$bundle" --sha256 "$digest"
@@ -22,7 +22,7 @@ python3 -I -B desktop-shortcut.py
 
 ### 首次打开 M1 的游戏库
 
-M1.7 沿用 M1.5 的库版本 2 和 M1.6 的首次布局选择记录。M1.5不识别 Xbox 直通。若回退后改动游戏布局，重新使用 M1.7 时请复核关联。首次读取版本 1 时，核心先在数据库同目录写出独立副本 `library-v1-<UUID>.sqlite`，核对版本和完整性，保存 SHA-256 后在事务中升级。备份失败或存储空间不足会阻止升级。全新空库直接创建为版本 2。此前未写入来源类型的导入任务若没有准备记录或原安装身份可供核实，需要重选文件或目录。
+M1.8 沿用 M1.5 的库版本 2 和 M1.6 的首次布局选择记录。M1.5不识别 Xbox 直通。若回退后改动游戏布局，重新使用 M1.8 时请复核关联。首次读取版本 1 时，核心先在数据库同目录写出独立副本 `library-v1-<UUID>.sqlite`，核对版本和完整性，保存 SHA-256 后在事务中升级。备份失败或存储空间不足会阻止升级。全新空库直接创建为版本 2。此前未写入来源类型的导入任务若没有准备记录或原安装身份可供核实，需要重选文件或目录。
 
 请保留这个副本和上一版的安装目录。副本只包含当时的库数据，游戏、图片、前缀和存档需要单独备份。迁移和回退演练见[M1.5 验收记录](validation/m1.5.md)。
 
@@ -81,7 +81,14 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 
 `source=quick` 表示侧边栏，`source=settings` 表示显示设置。`target` 是目标百分比，`requested` 和 `actual` 是驱动的原始请求值和实际值，`percent` 是按实际值换算的百分比。`result` 和 `elapsed_ms` 记录本次写入的结果和耗时。连续调整会合并尚未写出的中间值，一行对应一次写入尝试。若队列已满，会单独记录 `result=queue-full`。
 
-插电开发灭屏会主动把主屏压到 0。若使用了 `pds-oled`，先按一次音量键恢复屏幕，再核对调整效果。
+### 插电调试暗屏
+
+在游戏模式或 wDeck 中使用。Pocket DS 的命令是 `pds-oled`，Odin 3 用 `odin-oled`。两台已部署的掌机都可以直接运行自己的命令。新设备可将随包提供的 `armada-oled` 安装为对应的文件名，例如在 Odin 3 上运行 `install -Dm700 armada-oled ~/.local/bin/odin-oled`。
+
+- `odin-oled off ac` 在本次插电调试时保持主屏亮度为零。先保存实际使用的亮度，普通手柄操作不会点亮屏幕。只在游戏模式服务和 USB 电源都可用时启动。
+- `odin-oled status` 显示开关、亮度读数、保存值和供电状态。`odin-oled on` 手动恢复。按任一音量键或断开 USB 供电也会退出，音量键仍会调整音量。
+- 也可以指定分钟数，例如 `odin-oled off 15`。服务使用临时 systemd 用户单元，结束时恢复亮度。进入 wDeck 时只接续已开启的无限期插电保护。重启、拔电或按键退出后，再次插电不会自行开启。
+- 普通的闲置熄屏和调试暗屏各自保存亮度。屏幕已经因闲置熄灭时，先唤醒再进入调试暗屏。检查亮度设置之前先退出调试暗屏。
 
 ## 从源码构建
 
@@ -90,7 +97,7 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 ```sh
 cargo fetch --locked
 bash tools/check-linux
-bash tools/package-arm64 "$PWD/dist/wd-m17-03.tar.xz"
+bash tools/package-arm64 "$PWD/dist/wd-m18-03.tar.xz"
 ```
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。

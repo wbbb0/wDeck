@@ -65,6 +65,7 @@ struct HomePress {
 pub(crate) struct Engine {
     pub generation: u64,
     pub pending: bool,
+    suspended: bool,
     pub target: Target,
     preset: Preset,
     devices: BTreeMap<u64, Device>,
@@ -78,6 +79,9 @@ pub(crate) struct Engine {
     home: Option<HomePress>,
     observe: Option<u64>,
     bottom: BottomGate,
+    idle_tracking: bool,
+    main_awake: bool,
+    activity_at: Option<Instant>,
     last_tick: Option<Instant>,
     motion: (f32, f32),
     scroll: (f32, f32),
@@ -89,6 +93,7 @@ impl Default for Engine {
         Self {
             generation: 0,
             pending: false,
+            suspended: false,
             target: Target::Disabled,
             preset: Preset::desktop(),
             devices: BTreeMap::new(),
@@ -102,6 +107,9 @@ impl Default for Engine {
             home: None,
             observe: None,
             bottom: BottomGate::default(),
+            idle_tracking: false,
+            main_awake: true,
+            activity_at: None,
             last_tick: None,
             motion: (0.0, 0.0),
             scroll: (0.0, 0.0),
@@ -111,6 +119,16 @@ impl Default for Engine {
 }
 
 impl Engine {
+    fn activity(&mut self, now: Instant) {
+        if self.idle_tracking
+            && self
+                .activity_at
+                .is_none_or(|at| now.duration_since(at) >= Duration::from_millis(200))
+        {
+            self.activity_at = Some(now);
+            self.event(InputEvent::Activity);
+        }
+    }
     pub fn event(&mut self, event: InputEvent) {
         self.effects.push(Effect::Event(event));
     }
@@ -232,6 +250,7 @@ impl Engine {
     }
 
     pub fn close_gate(&mut self) {
+        self.suspended = false;
         self.repeat = None;
         self.release(|_| true);
         self.neutralize_gamepad();
@@ -267,6 +286,11 @@ impl Engine {
         self.target = target;
         self.pending = false;
         self.event(InputEvent::FocusReady { generation });
+    }
+
+    pub fn suspend_controls(&mut self) {
+        self.pending = false;
+        self.suspended = true;
     }
 
     pub fn apply_preset(&mut self, preset: Preset, target: Target) {
@@ -312,6 +336,22 @@ impl Engine {
                 }
             }
             InputCommand::SetBottomTimeout(seconds) => self.bottom.set_timeout(seconds, now),
+            InputCommand::SetIdleTracking(enabled) => {
+                self.idle_tracking = enabled;
+                self.activity_at = None;
+            }
+            InputCommand::SetMainAwake(awake) => {
+                self.main_awake = awake;
+                if !awake {
+                    self.release(|_| true);
+                    self.neutralize_gamepad();
+                    self.home = None;
+                    for device in self.devices.values_mut() {
+                        block_device(device, &self.preset);
+                    }
+                }
+                self.event(InputEvent::MainGate { awake });
+            }
             InputCommand::SetBottomState(state) => {
                 self.release(|source| matches!(source, Source::Bottom(_)));
                 if let Some(request) = self.bottom.set_state(state, now) {
@@ -323,7 +363,10 @@ impl Engine {
                 sequence,
                 count,
             } if generation == self.generation => {
-                let permitted = self.target != Target::Disabled;
+                if count > 0 {
+                    self.activity(now);
+                }
+                let permitted = self.target != Target::Disabled && self.main_awake;
                 if let Some(request) = self.bottom.contacts(sequence, count, permitted, now) {
                     self.event(InputEvent::BottomWake { request });
                 }
@@ -337,6 +380,7 @@ impl Engine {
                 action,
             } if generation == self.generation
                 && self.target != Target::Disabled
+                && self.main_awake
                 && self.bottom.accepts(sequence) =>
             {
                 self.bottom_action(action)
@@ -376,6 +420,14 @@ impl Engine {
 
     pub fn physical(&mut self, event: PhysicalEvent, now: Instant) {
         match event {
+            PhysicalEvent::LocalActivity { active, reliable } => {
+                if self.idle_tracking {
+                    self.event(InputEvent::ActivityCoverage { reliable });
+                    if active {
+                        self.activity(now);
+                    }
+                }
+            }
             PhysicalEvent::Connect {
                 info,
                 held,
@@ -444,9 +496,14 @@ impl Engine {
         if !changed {
             return;
         }
+        if self.idle_tracking {
+            self.activity_at = Some(now);
+            self.effects.push(Effect::Event(InputEvent::Activity));
+        }
         let blocked = if pressed {
-            let blocked =
-                self.target == Target::Disabled || self.observe == Some(id) && !button.reserved();
+            let blocked = !self.main_awake
+                || (self.target == Target::Disabled && !(self.suspended && button.reserved()))
+                || self.observe == Some(id) && !button.reserved();
             if blocked {
                 device.blocked.insert(button);
             }
@@ -588,6 +645,15 @@ impl Engine {
             return;
         };
         device.axes[axis.index()] = normalized;
+        if meaningful_axes(device, &self.preset) {
+            self.activity(now);
+        }
+        if !self.main_awake {
+            if let Some(device) = self.devices.get_mut(&id) {
+                block_device(device, &self.preset);
+            }
+            return;
+        }
         let observed = self.observe == Some(id);
         if observed {
             self.event(InputEvent::PhysicalAxis {
@@ -719,6 +785,13 @@ impl Engine {
     }
 
     pub fn tick(&mut self, now: Instant) {
+        if self
+            .devices
+            .values()
+            .any(|device| !device.held.is_empty() || meaningful_axes(device, &self.preset))
+        {
+            self.activity(now);
+        }
         if let Some(phase) = self
             .home
             .as_ref()
@@ -730,6 +803,9 @@ impl Engine {
         if self.bottom.idle(now) {
             self.release(|source| matches!(source, Source::Bottom(_)));
             self.event(InputEvent::BottomIdle);
+        }
+        if !self.main_awake {
+            return;
         }
         let elapsed = self
             .last_tick
@@ -814,6 +890,17 @@ fn trigger_button(axis: Axis) -> Button {
 
 fn vector(device: &Device, index: usize) -> (f32, f32) {
     (device.axes[index * 2], device.axes[index * 2 + 1])
+}
+
+fn meaningful_axes(device: &Device, preset: &Preset) -> bool {
+    [(0, preset.left_stick), (1, preset.right_stick)]
+        .iter()
+        .any(|(index, config)| {
+            let (x, y) = vector(device, *index);
+            x.hypot(y) > config.deadzone + config.hysteresis
+        })
+        || device.axes[Axis::LeftTrigger.index()] >= preset.triggers.press
+        || device.axes[Axis::RightTrigger.index()] >= preset.triggers.press
 }
 
 fn curved_vector(device: &Device, index: usize, config: StickConfig) -> (f32, f32) {

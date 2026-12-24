@@ -16,6 +16,24 @@ export component Deck inherits Window {
     in property <string> role;
     in property <string> caption;
     in property <bool> active;
+    in property <bool> closing;
+    in property <int> origin-index;
+    in property <int> direction;
+    in property <Line> origin-card;
+    property <float> layer-progress: active && !closing ? 1 : 0;
+    animate layer-progress {
+        duration: Palette.reduced || (root.role!="shell" && root.role!="switcher") ? 0ms
+            : root.role=="shell" ? root.closing ? 150ms : 195ms : root.closing ? 190ms : 215ms;
+        easing: cubic-bezier(0.2,0.78,0.23,1);
+    }
+    out property <float> slide-progress: direction!=0 && closing ? 1 : 0;
+    animate slide-progress {
+        duration:root.direction!=0 && !Palette.reduced ? 155ms : 0ms;
+        easing:cubic-bezier(0.2,0.78,0.23,1);
+    }
+    out property <bool> exit-painted: closing && (direction!=0 ? slide-progress>=1 : layer-progress<=0);
+    in property <bool> library-focus-direct;
+    in property <bool> favorite-focus-direct;
     in property <string> status;
     in property <bool> wifi;
     in property <bool> bluetooth;
@@ -62,6 +80,10 @@ export component Deck inherits Window {
     in property <image> game-icon;
     in property <image> hero;
     in property <image> previous;
+    in property <image> grid-hero;
+    in property <image> grid-previous;
+    in property <bool> grid-blend;
+    in property <bool> library-entry;
     in property <bool> blend;
     in property <[Cover]> favorite-grid;
     in property <int> favorite-count;
@@ -154,14 +176,15 @@ export component Deck inherits Window {
             return reject;
         }
     }
-    private property <bool> artwork:role=="home" && tab==1 && !page && have-recent;
+    private property <bool> artwork:role=="home" && tab==1 && !page;
     if artwork : LibraryBackdrop {
         width:root.width;height:root.height;
         hero:root.hero;previous:root.previous;blend:root.blend;
+        grid-hero:root.grid-hero;grid-previous:root.grid-previous;grid-blend:root.grid-blend;
         displacement:root.displacement;dragging:root.dragging;
     }
     if sheet-mode : Header {
-        over-art:root.artwork;
+        over-art:root.artwork;art-progress:root.have-recent ? root.displacement : 1;dragging:root.dragging;
         x:0px;y:0px;width:parent.width;height:root.head;
         show-brand:root.role=="home" && !root.subpage && root.tabs.length>0;
         subpage:root.subpage; page-title:root.data.title; back=>{root.action("B");}
@@ -176,13 +199,17 @@ export component Deck inherits Window {
         scroll:root.scroll;shift:root.shift;displacement:root.displacement;sort:root.sort;filter:root.filter;
         query:root.query;condition:root.condition;
         name:root.name;info:root.info;play:root.play;icon:root.game-icon;
-        hero-focus:root.hero-focus;
+        hero-focus:root.hero-focus;library-entry:root.library-entry;
+        focus-direct:root.library-focus-direct;
+        focus-active:root.active && !root.modal && !root.editing && !root.page && root.tab==1;
         action(name)=>{root.action(name);} gesture(op,px,py)=>{root.gesture(op,px,py);}
         wheel(dx,dy)=>{root.wheel(dx,dy);}
     }
     if role=="home" : Library {
         visible:!root.page && root.tab==2;
         x:0px;width:parent.width;y:root.head;height:root.content;favorites:true;
+        focus-direct:root.favorite-focus-direct;
+        focus-active:root.active && !root.modal && !root.editing && !root.page && root.tab==2;
         grid:root.favorite-grid;count:root.favorite-count;columns:root.favorite-columns;current:root.favorite-current;
         dragging:root.favorite-dragging;scroll:root.favorite-scroll;sort:root.favorite-sort;filter:root.favorite-filter;
         query:root.favorite-query;condition:root.favorite-condition;
@@ -190,6 +217,7 @@ export component Deck inherits Window {
         wheel(dx,dy)=>{root.wheel(dx,dy);}
     }
     if role=="home" && tab==0 && !page : AppGrid {
+        focus-active:root.active && !root.modal && !root.editing;
         x:0px;y:root.head;width:root.width;height:root.content;
         ease:root.application-ease;items:root.application-items; heading:root.application-title; first:root.application-first;
         columns:root.application-columns; current:root.application-current; scroll:root.application-scroll;
@@ -200,19 +228,24 @@ export component Deck inherits Window {
         pan(phase,dy)=>{root.scroll-input("applications",phase,dy);} wheel(dy)=>{root.wheel(0,dy);}
     }
     if sheet-mode && page : Sheet {
+        focus-active:root.active && !root.modal && !root.editing;
         x:0px;width:parent.width;y:root.head; height:root.content; data:root.data;hide-title:root.subpage;
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);} amount(id,n)=>{root.amount(id,n);}
         outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
     }
     if role=="switcher" : Switcher {
-        y:0px;width:root.width;height:root.content;data:root.data;opened:root.active;
+        y:0px;width:root.width;height:root.content;data:root.data;
+        opened:root.active && !root.closing;closing:root.closing;direction:root.direction;
+        progress:root.layer-progress;travel:root.slide-progress;origin-card:root.origin-card;
+        origin-index:root.origin-index;focus-active:root.active && !root.modal && !root.editing && !root.closing;
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);} outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
         pan(phase,dy)=>{root.scroll-input("switcher",phase,dy);}
     }
     if role=="shell" : Sidebar {
+        progress:root.layer-progress;
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
-        opened:root.active;modal:root.modal;backed-dialog:root.backed-dialog; tab:root.tab;on-rail:root.on-rail;data:root.data;hints:root.hints;
+        opened:root.active && !root.closing;modal:root.modal;backed-dialog:root.backed-dialog; tab:root.tab;on-rail:root.on-rail;data:root.data;hints:root.hints;
         select(i)=>{root.select(i);} click(id)=>{root.click(id);} menu(id)=>{root.context(id);}
         amount(id,n)=>{root.amount(id,n);} outside=>{root.action("B");} dismiss=>{root.action("Dismiss");}
         hit(id)=>{root.action(id);}wheel(n)=>{root.wheel(0,n);}
@@ -232,6 +265,7 @@ export component Deck inherits Window {
         } }
     }
     if modal : Sheet {
+        focus-active:root.active && !root.editing;
         x:0px;y:0px;width:parent.width;height:root.dialog-buttons ? root.height : root.height - root.dialog-foot;data:root.dialog-data;modal:true;
         hit(key)=>{root.action(key);}
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
@@ -244,9 +278,10 @@ export component Deck inherits Window {
         init=>{self.take-focus();}
         action(s)=>{root.action(s);}hit(i,b)=>{root.press(i,b);}
     }
-    if active && (!dialog-buttons || editing) && (foot>0px || (role=="shell" && (editing || modal))) : Footer {
+    if active && !closing && (!dialog-buttons || editing) && (foot>0px || (role=="shell" && (editing || modal))) : Footer {
         y:parent.height - self.height;height:max(root.foot,53*Palette.u);actions:root.hints;
         over-art:root.artwork && !root.editing && !root.modal;
+        art-progress:root.have-recent ? root.displacement : 1;dragging:root.dragging;
         show-home:root.sheet-mode && !root.modal && !root.editing;
         hit(id)=>{root.action(id);}
     }

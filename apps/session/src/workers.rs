@@ -3,6 +3,10 @@
 use crate::{audio, brightness, db::Paths};
 use anyhow::{Context, Result};
 use crossbeam_channel::{bounded, Receiver, Sender};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::{fs, path::PathBuf, thread};
 use wdeck_browse::DesktopApp;
 use wdeck_device::{AudioStatus, AudioTarget, Device, LocalStatus, PairingScope, RadioStatus};
@@ -66,6 +70,18 @@ pub enum Work {
         lid: bool,
         menu: bool,
     },
+    AutoSleep {
+        generation: Arc<AtomicU64>,
+        expected: u64,
+        plugged: bool,
+    },
+    IdleProbe,
+    SleepMain {
+        generation: Arc<AtomicU64>,
+        expected: u64,
+        plugged: bool,
+    },
+    WakeMain,
     Brightness(brightness::Write),
     ReadMain,
     Scan,
@@ -98,6 +114,9 @@ pub enum Update {
     Audio(AudioStatus),
     Brightness(brightness::Readback),
     Main(Option<wdeck_device::Backlight>),
+    MainIdle(bool),
+    IdleProbe(crate::idle::Probe),
+    AutoResumed(Option<bool>),
     Volume(audio::Readback),
     Resumed {
         ok: bool,
@@ -131,8 +150,11 @@ pub struct Workers {
     devices: device::DeviceWorkers,
     chassis: Sender<Work>,
     bottom: Sender<Work>,
+    main: Sender<Work>,
+    idle_probe: Sender<Work>,
     library: Sender<Work>,
     bottom_thread: Option<thread::JoinHandle<()>>,
+    main_thread: Option<thread::JoinHandle<()>>,
 }
 impl Workers {
     pub fn new(paths: &Paths, seat: Option<String>) -> Self {
@@ -157,12 +179,84 @@ impl Workers {
                         ok: device.active() && suspend(&runtime, lid).unwrap_or(false),
                         menu,
                     },
+                    Work::AutoSleep {
+                        generation,
+                        expected,
+                        plugged,
+                    } => {
+                        let ready = crate::idle::probe(&device);
+                        let allowed = ready.active
+                            && !ready.playing
+                            && ready.sleep_allowed
+                            && ready.power.plugged == Some(plugged)
+                            && crate::idle::sleep_allowed()
+                            && generation.load(Ordering::Acquire) == expected;
+                        Update::AutoResumed(
+                            allowed.then(|| suspend(&runtime, false).unwrap_or(false)),
+                        )
+                    }
                     _ => continue,
                 };
                 if report.send(result).is_err() {
                     break;
                 }
             }
+        });
+        let (idle_probe, probes) = bounded(1);
+        let (report, probe_seat) = (tx.clone(), seat.clone());
+        thread::spawn(move || {
+            let device = open_device(probe_seat);
+            for _ in probes {
+                if report
+                    .send(Update::IdleProbe(crate::idle::probe(&device)))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let (main, main_commands) = bounded(8);
+        let (runtime, main_seat, report) = (paths.runtime.clone(), seat.clone(), tx.clone());
+        let main_thread = thread::spawn(move || {
+            let mut lease = backlight::Lease::with_journal(
+                backlight::MainPanel(open_device(main_seat)),
+                runtime.join("main-idle.json"),
+            );
+            {
+                let _guard = backlight::main_transaction();
+                let restored = lease.restore();
+                let _ = report.send(Update::MainIdle(lease.owns_override() && !restored));
+            }
+            for action in main_commands {
+                let _guard = backlight::main_transaction();
+                let dark = match action {
+                    Work::SleepMain {
+                        generation,
+                        expected,
+                        plugged,
+                    } => {
+                        if lease.panel_active(plugged)
+                            && !crate::idle::developer_dark(&runtime)
+                            && generation.load(Ordering::Acquire) == expected
+                        {
+                            lease.dimmed() && lease.owns_override()
+                        } else {
+                            let restored = lease.restore();
+                            lease.owns_override() && !restored
+                        }
+                    }
+                    Work::WakeMain => {
+                        let restored = lease.restore();
+                        lease.owns_override() && !restored
+                    }
+                    _ => continue,
+                };
+                if report.send(Update::MainIdle(dark)).is_err() {
+                    break;
+                }
+            }
+            let _guard = backlight::main_transaction();
+            lease.restore();
         });
         let (bottom, commands) = bounded(8);
         let runtime = paths.runtime.clone();
@@ -234,13 +328,18 @@ impl Workers {
             directories,
             devices,
             bottom,
+            main,
+            idle_probe,
             library,
             bottom_thread,
+            main_thread: Some(main_thread),
         }
     }
     pub fn queue(&self, w: Work) -> bool {
         let tx = match &w {
-            Work::Sleep { .. } | Work::System(_) => &self.chassis,
+            Work::Sleep { .. } | Work::System(_) | Work::AutoSleep { .. } => &self.chassis,
+            Work::IdleProbe => &self.idle_probe,
+            Work::SleepMain { .. } | Work::WakeMain => &self.main,
             Work::SleepBottom | Work::WakeBottom { .. } => &self.bottom,
             Work::Scan
             | Work::ManualScan
@@ -266,7 +365,11 @@ impl Drop for Workers {
         // before joining, even if a blocked settings write owns the panel lock
         // or both bounded queues are full. The lease restores on every exit.
         disconnect_panel(&mut self.rx, &mut self.bottom);
+        self.main = bounded(0).0;
         if let Some(t) = self.bottom_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.main_thread.take() {
             let _ = t.join();
         }
     }
@@ -323,6 +426,18 @@ pub fn recover_backlight(paths: &Paths, seat: String) -> Result<()> {
     anyhow::ensure!(
         lease.restore() && !paths.runtime.join("bottom.json").exists(),
         "bottom backlight recovery not confirmed"
+    );
+    Ok(())
+}
+
+pub fn recover_main(paths: &Paths, seat: String) -> Result<()> {
+    let mut lease = backlight::Lease::with_journal(
+        backlight::MainPanel(Device::for_session(seat)?),
+        paths.runtime.join("main-idle.json"),
+    );
+    anyhow::ensure!(
+        lease.restore() && !paths.runtime.join("main-idle.json").exists(),
+        "main idle backlight recovery not confirmed"
     );
     Ok(())
 }

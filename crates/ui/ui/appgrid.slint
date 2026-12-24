@@ -1,5 +1,6 @@
 import {Palette, Glyph, Label, Line} from "theme.slint";
 
+import {FocusRing} from "focus.slint";
 import {ScrollViewport, ScrollSurface} from "scroll.slint";
 
 component IconTile inherits Rectangle {
@@ -12,8 +13,6 @@ component IconTile inherits Rectangle {
         y:5*Palette.u;
         width:62*Palette.u; height:self.width;
         border-radius:14*Palette.u;
-        border-width:root.current ? 2*Palette.u : 0px;
-        border-color:Palette.accent;
         background:root.hovered || root.current ? Palette.raised : transparent;
         if root.item.pix.width > 0 : Image {
             x:7*Palette.u;y:self.x;
@@ -35,6 +34,7 @@ component IconTile inherits Rectangle {
 }
 
 export component AppGrid inherits Rectangle {
+    in property <bool> focus-active;
     in property <[Line]> items;
     in property <string> heading;
     in property <int> first;
@@ -68,7 +68,13 @@ export component AppGrid inherits Rectangle {
                 x:root.inset + mod(self.index,root.cols)*root.cell-width;
                 y:floor(self.index/root.cols)*root.row-height;
                 width:root.cell-width;height:root.row-height;
-                item:app;current:self.index==root.current;hovered:surface.has-hover && surface.target==app.id;
+                item:app;current:root.focus-active && self.index==root.current;hovered:surface.has-hover && surface.target==app.id;
+            }
+            if root.focus-active && root.current>=root.first && root.current<root.first+root.items.length : FocusRing {
+                x:root.inset + (mod(root.current,root.cols)+0.5)*root.cell-width - self.width/2;
+                y:floor(root.current/root.cols)*root.row-height + 1*Palette.u;
+                width:70*Palette.u;height:self.width;radius:18*Palette.u;
+                direct:surface.dragged || !root.ease;
             }
         }
         surface:=ScrollSurface {

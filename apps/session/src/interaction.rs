@@ -82,9 +82,23 @@ impl Core {
         if !self.focus.valid(generation, r) {
             return Ok(());
         }
+        if let Command::TransitionDone(token) = msg.command {
+            if self.monitor.motion.accepts(generation, r, token) {
+                self.finish_motion()?;
+            }
+            return Ok(());
+        }
+        if self.monitor.motion.closing(generation) {
+            return Ok(());
+        }
+        // Commands already queued by the first wake gesture must not activate
+        // a control behind the dark main screen. Keep Bottom's own gate intact.
+        if self.control.idle.input_blocked() {
+            return Ok(());
+        }
         match msg.command {
             Command::Home => self.home_shortcut()?,
-            Command::Quick if r == Role::Shell => self.resume()?,
+            Command::Quick if r == Role::Shell => self.return_from_layer()?,
             Command::Back => self.back(r)?,
             Command::Exit => match r {
                 Role::Files => self.close("files")?,
@@ -112,6 +126,9 @@ impl Core {
                     || (r == Role::Files && route == Route::Library) =>
             {
                 self.open(r, route)?
+            }
+            Command::Switch { id } if r == Role::Switcher && self.known_task(&id) => {
+                self.depart(&id, 0)?
             }
             Command::Switch { id } if r == Role::Switcher => self.visit_task(&id)?,
             Command::Close { id } if r == Role::Switcher => self.close(&id)?,
@@ -279,6 +296,9 @@ impl Core {
                 self.control.snapshot.main_backlight = light;
                 self.update_quick()?;
             }
+            Update::MainIdle(dark) => self.idle_main(dark)?,
+            Update::IdleProbe(probe) => self.idle_probe(probe),
+            Update::AutoResumed(ok) => self.idle_resumed(ok)?,
             Update::Brightness(reply) => {
                 // The same FIFO delivers status samples, settings and writes.
                 // Only the final write may retire the selected value.
@@ -333,6 +353,7 @@ impl Core {
                 }
             }
             Update::Resumed { ok, menu } => {
+                self.idle_activity()?;
                 if !ok {
                     self.inform("系统未接受休眠请求");
                 }

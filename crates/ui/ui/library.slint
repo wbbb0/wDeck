@@ -1,25 +1,37 @@
 import {Palette, Label, Cover, Glyph} from "theme.slint";
 import {ScrollViewport, ScrollSurface} from "scroll.slint";
+import {FocusRing} from "focus.slint";
 import {Pill} from "chrome.slint";
 
 // One full-window canvas for artwork, including the area behind both bars.
 export component LibraryBackdrop inherits Rectangle {
     in property <image> hero;
     in property <image> previous;
+    in property <image> grid-hero;
+    in property <image> grid-previous;
+    in property <bool> grid-blend;
     in property <bool> blend;
     in property <float> displacement;
     in property <bool> dragging;
-    clip:true; background:#191919;
-    Image {width:parent.width;height:parent.height;source:root.hero;image-fit:cover;opacity:root.blend ? 1 : 0;
-        animate opacity {duration:Palette.smooth;easing:ease-out;}}
-    Image {width:parent.width;height:parent.height;source:root.previous;image-fit:cover;opacity:root.blend ? 0 : 1;
-        animate opacity {duration:Palette.smooth;easing:ease-out;}}
-    Rectangle {background:@linear-gradient(90deg,#000c 0%,#0008 29%,#0002 60%,#0000 86%);}
-    Rectangle {background:@linear-gradient(0deg,#000a 0%,#0007 43%,#0000 64%,#0000 100%);}
-    Rectangle {
-        background:Palette.bg; opacity:root.displacement*(Palette.light ? 0.89 : 0.74);
-        animate opacity {duration:root.dragging ? 0ms : Palette.smooth;easing:ease-out;}
+    private property <float> progress:root.displacement;
+    animate progress {duration:root.dragging ? 0ms : Palette.smooth;easing:cubic-bezier(0.2,0.77,0.14,1);}
+    clip:true; background:Palette.bg;
+    Rectangle {opacity:1 - root.progress;
+        Image {width:parent.width;height:parent.height;source:root.hero;image-fit:cover;opacity:root.blend ? 1 : 0;
+            animate opacity {duration:Palette.smooth;easing:ease-out;}}
+        Image {width:parent.width;height:parent.height;source:root.previous;image-fit:cover;opacity:root.blend ? 0 : 1;
+            animate opacity {duration:Palette.smooth;easing:ease-out;}}
     }
+    Rectangle {opacity:root.progress;
+        Image {width:parent.width;height:parent.height;source:root.grid-hero;image-fit:cover;opacity:root.grid-blend ? 1 : 0;
+            animate opacity {duration:Palette.smooth;easing:ease-out;}}
+        Image {width:parent.width;height:parent.height;source:root.grid-previous;image-fit:cover;opacity:root.grid-blend ? 0 : 1;
+            animate opacity {duration:Palette.smooth;easing:ease-out;}}
+    }
+    Rectangle {background:Palette.light ? @linear-gradient(90deg,#fffd 0%,#fffa 29%,#fff2 60%,#fff0 86%) : @linear-gradient(90deg,#000c 0%,#0008 29%,#0002 60%,#0000 86%);}
+    Rectangle {background:Palette.light ? @linear-gradient(0deg,#fffd 0%,#fff7 26%,#fff0 46%,#fff0 65%,#fff8 88%,#fffe 100%) : @linear-gradient(0deg,#000d 0%,#0007 26%,#0000 46%,#0000 65%,#0008 88%,#000e 100%);}
+    Rectangle {background:Palette.bg;opacity:root.progress*(Palette.light ? 0.89 : 0.74);}
+
 }
 
 component Tile inherits Rectangle {
@@ -37,15 +49,10 @@ component Tile inherits Rectangle {
         if root.data.favorite || root.data.running : Rectangle {
             x:6*Palette.u; y:self.x; height:22*Palette.u; width:(root.data.favorite && root.data.running ? 49 : 24)*Palette.u;
             background:#000b; border-radius:9*Palette.u;
-            Label {text:(root.data.favorite ? "★" : "") + (root.data.running ? " ▶" : ""); color:white;
+            Label {text:(root.data.favorite ? "★" : "") + (root.data.running ? " ▶" : ""); color:#fff;
                 font-size:13*Palette.u;horizontal-alignment:center;}
         }
     }
-}
-component Selection inherits Rectangle {
-    in property <bool> dragging;
-    border-radius:14*Palette.u; border-width:2.4*Palette.u; border-color:Palette.accent;
-    animate x, y {duration: root.dragging ? 0ms : Palette.smooth; easing:cubic-bezier(0.2,0.77,0.14,1);}
 }
 export component Library inherits Rectangle {
     in property <[Cover]> recent;
@@ -58,6 +65,9 @@ export component Library inherits Rectangle {
     in property <int> grid-first;
     in property <bool> top;
     in property <bool> favorites;
+    in property <bool> focus-active;
+    in property <bool> focus-direct;
+    in property <bool> library-entry;
     in property <bool> have-recent;
     in property <bool> dragging;
     in property <float> scroll;
@@ -84,8 +94,9 @@ export component Library inherits Rectangle {
     property <length> line: th + gap;
     property <length> travel: self.height;
     property <length> y-offset: travel*displacement;
-    animate y-offset {duration: root.dragging ? 0ms : Palette.smooth;easing:cubic-bezier(0.2,0.77,0.14,1);}
-    if have-recent : Rectangle {
+    animate y-offset {duration: root.dragging || !root.visible ? 0ms : Palette.smooth;easing:cubic-bezier(0.2,0.77,0.14,1);}
+    recent-pane:=Rectangle {
+        visible:root.have-recent;
         y: -root.y-offset; width: root.width; height: root.height; clip:true;
         stage:=Rectangle { x:0px;y:0px;
             width:parent.width; height:parent.height - root.th - 99*Palette.u;
@@ -97,52 +108,36 @@ export component Library inherits Rectangle {
                 Image {width:parent.width;height:parent.height;source:root.icon;image-fit:contain;}
             }
             Label {x:stage.left + (root.icon.width>0 ? 36 : 0)*Palette.u; y:stage.mid - 75*Palette.u;
-                width:parent.width*0.73; height:27*Palette.u;color:#f6f6f6;font-size:14*Palette.u;font-weight:650; text:root.info; }
+                width:parent.width*0.73; height:27*Palette.u;color:Palette.ink;font-size:14*Palette.u;font-weight:650; text:root.info; }
             Label {x:stage.left;y:stage.mid - 47*Palette.u;width:parent.width*0.85;
-                height:66*Palette.u;text:root.name;font-size:(root.name.character-count > 32 ? 28 : 40)*Palette.u;color:white;font-weight:800;}
-            if root.hero-focus!="" : Selection {
-                x:(root.hero-focus=="play" ? play-btn.x : more-btn.x) - 5*Palette.u;
-                width:(root.hero-focus=="play" ? play-btn.width : more-btn.width) + 10*Palette.u;
-                y:play-btn.y - 5*Palette.u; height:play-btn.height + 10*Palette.u;
-                border-radius:self.height/2; border-color:white;
-                animate width {duration:Palette.smooth; easing:cubic-bezier(0.2,0.77,0.14,1);}
-            }
-            play-btn:=Pill {x:stage.left;y:stage.mid + 33*Palette.u;primary:true;icon:"play";label:root.play;hit=>{root.action("HeroPlay");}}
-            more-btn:=Pill {x:play-btn.x + play-btn.width + 12*Palette.u;y:play-btn.y;over-art:true;icon:"more";label:"更多操作";hit=>{root.action("HeroOptions");}}
+                height:66*Palette.u;text:root.name;font-size:(root.name.character-count > 32 ? 28 : 40)*Palette.u;color:Palette.ink;font-weight:800;}
+            play-btn:=Pill {x:stage.left;y:stage.mid + 33*Palette.u;primary:true;prompt:"A";label:root.play;hit=>{root.action("HeroPlay");}}
+            more-btn:=Pill {visible:!root.library-entry;x:play-btn.x + play-btn.width + 12*Palette.u;y:play-btn.y;over-art:true;prompt:"Y";label:"更多操作";hit=>{root.action("HeroOptions");}}
         }
-        Label {x:root.side; y:stage.height; height:71*Palette.u; color:white; text:"最近游玩";font-weight:700;width:260*Palette.u;}
+        Label {x:root.side; y:stage.height; height:71*Palette.u; color:Palette.ink; text:"最近游玩";font-weight:700;width:260*Palette.u;}
         Label {width:140*Palette.u; y:stage.height; height:71*Palette.u;
-            font-size:13*Palette.u; text:"全部游戏"; horizontal-alignment:right;color:#eee;x:parent.width - root.side - self.width - 20*Palette.u;}
-        Glyph {kind:"down";ink:#eee;width:15*Palette.u;x:parent.width - root.side - self.width;y:stage.height + 28*Palette.u;}
-        ScrollViewport {
+            font-size:13*Palette.u; text:"全部游戏"; horizontal-alignment:right;color:Palette.ink;x:parent.width - root.side - self.width - 20*Palette.u;}
+        Glyph {kind:"down";ink:Palette.ink;width:15*Palette.u;x:parent.width - root.side - self.width;y:stage.height + 28*Palette.u;}
+        history-view:=ScrollViewport {
             x:0px;y:stage.height + 63*Palette.u;width:root.width;height:root.th + 16*Palette.u;
-            left:root.pitch*root.shift;direct:root.dragging;
+            left:root.pitch*root.shift;direct:root.dragging || !root.visible;
             for item in root.recent : Tile {
                 x:root.side + item.index*root.pitch;
                 y:8*Palette.u;width:root.tw;height:root.th;data:item;
             }
-            if root.top && root.hero-focus=="" : Selection {
-                dragging:root.dragging;
-                x:root.side + root.last*root.pitch - 4*Palette.u;y:4*Palette.u;
-                width:root.tw + 8*Palette.u; height:root.th + 8*Palette.u;
-            }
+
         }
     }
     all:=Rectangle {
         y:root.have-recent ? root.travel - root.y-offset : 0px; height:root.height; width:root.width;clip:true;
-        ScrollViewport {y:69*Palette.u;width:parent.width;height:parent.height - self.y;top:root.line*root.scroll;direct:root.dragging;
+        grid-view:=ScrollViewport {y:69*Palette.u;width:parent.width;height:parent.height - self.y;top:root.line*root.scroll;direct:root.dragging || !root.visible;
             for item in root.grid : Tile {
                 x:root.side + mod(item.index,max(1,root.columns))*root.pitch;
                 y:5*Palette.u + floor(item.index/max(1,root.columns))*root.line;
                 width:root.tw; height:root.th;
                 data:item;
             }
-            if !root.top && root.count>0 : Selection {
-                dragging:root.dragging;
-                x:root.side + mod(root.current,max(1,root.columns))*root.pitch - 4*Palette.u;
-                y:1*Palette.u + floor(root.current/max(1,root.columns))*root.line;
-                width:root.tw + 8*Palette.u; height:root.th + 8*Palette.u;
-            }
+
         }
         Label {x:root.side; y:0px;width:max(0px,row.x - root.side - 8*Palette.u); height:68*Palette.u; font-weight:750;font-size:19*Palette.u;
             text:(root.favorites ? "收藏" : "全部游戏") + "   " + root.count + (root.query=="" ? "" : "    “" + root.query + "”");}
@@ -158,6 +153,21 @@ export component Library inherits Rectangle {
             height:116*Palette.u;width:400*Palette.u; spacing:14*Palette.u;
             Label {text:root.condition ? "没有符合条件的游戏" : root.favorites ? "还没有收藏" : "没有可显示的游戏"; font-weight:700; horizontal-alignment:center; font-size:21*Palette.u;}
             HorizontalLayout {alignment:center; Pill {primary:true;label:root.condition ? "清除搜索与筛选" : root.favorites ? "浏览游戏库" : "添加游戏";hit=>{root.action(root.condition ? "ClearConditions" : root.favorites ? "Library" : "Add");}} }
+        }
+    }
+    // Animate the logical shape once; subtract the actual viewport transforms
+    // outside it so scrolling and dragging never add a second easing delay.
+    if root.focus-active && root.count>0 : Rectangle {
+        x:root.top ? -history-view.offset-x : 0px;
+        y:root.top ? -root.y-offset : all.y - grid-view.offset-y;
+        width:root.width;height:root.height;
+        FocusRing {
+            direct:root.dragging || root.focus-direct || root.y-offset!=root.travel*root.displacement;
+            x:(root.top ? root.hero-focus=="play" ? play-btn.x + history-view.offset-x : root.hero-focus=="options" ? more-btn.x + history-view.offset-x : root.side + root.last*root.pitch : root.side + mod(root.current,max(1,root.columns))*root.pitch) - 4*Palette.u;
+            y:(root.top ? root.hero-focus!="" ? play-btn.y : root.height - root.th - 28*Palette.u : 74*Palette.u + floor(root.current/max(1,root.columns))*root.line) - 4*Palette.u;
+            width:(root.top && root.hero-focus!="" ? root.hero-focus=="play" ? play-btn.width : more-btn.width : root.tw) + 8*Palette.u;
+            height:(root.top && root.hero-focus!="" ? play-btn.height : root.th) + 8*Palette.u;
+            radius:root.top && root.hero-focus!="" ? self.height/2 : 15*Palette.u;
         }
     }
     ScrollSurface {

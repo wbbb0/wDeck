@@ -54,6 +54,7 @@ fn bottom_seconds(key: &str, value: &str, current: u32) -> Option<u32> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum View {
     System,
+    Idle,
     Proxy,
     Theme,
     Device(String),
@@ -476,12 +477,13 @@ impl Core {
     pub(super) fn pop(&mut self, role: Role) -> Result<()> {
         self.pages.retire_device(role);
         let stack = self.pages.stacks.entry(role).or_default();
+        // Leave the root painted while sliding out. A reversal can reuse it.
+        if role == Role::Shell && stack.len() <= 1 {
+            return self.return_from_layer();
+        }
         stack.pop();
         if stack.is_empty() {
             self.clear(role);
-            if role == Role::Shell {
-                self.resume()?;
-            }
         } else {
             self.render_page(role)?;
         }
@@ -508,7 +510,7 @@ impl Core {
             }
             Some(_) => self.pop(role),
             None => match role {
-                Role::Shell | Role::Switcher => self.resume(),
+                Role::Shell | Role::Switcher => self.return_from_layer(),
                 Role::Files | Role::Import => {
                     self.pages.root_picker = false;
                     self.go("home")
@@ -564,6 +566,7 @@ impl Core {
         };
         let p = match &view {
             View::System => self.system_page()?,
+            View::Idle => self.idle_page(),
             View::Proxy => self.proxy_page(),
             View::Runtime(review) => self.review_page(review),
             View::Runtimes(n) => self.runtime_list(*n),

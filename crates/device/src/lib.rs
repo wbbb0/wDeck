@@ -686,6 +686,12 @@ impl Device {
         self.set_backlight(BOTTOM, expected, |_| level)
     }
 
+    /// Transient session override, including zero. The caller must retain a
+    /// durable recovery lease; ordinary brightness controls use percentages.
+    pub fn set_main_backlight(&self, expected: u32, level: u32) -> Result<Backlight> {
+        self.write_backlight(MAIN, expected, |_| level, true)
+    }
+
     /// Set the main display to 1–100% of its current maximum, rounding up.
     /// Pass the last raw requested reading to detect another controller's change.
     pub fn set_main_brightness_percent(&self, expected: u32, percent: u8) -> Result<Backlight> {
@@ -726,6 +732,15 @@ impl Device {
         expected: u32,
         level: impl FnOnce(u32) -> u32,
     ) -> Result<Backlight> {
+        self.write_backlight(node, expected, level, false)
+    }
+    fn write_backlight(
+        &self,
+        node: &'static str,
+        expected: u32,
+        level: impl FnOnce(u32) -> u32,
+        transient: bool,
+    ) -> Result<Backlight> {
         self.ensure_active()?;
         let before = system::backlight(node).ok_or(DeviceError::Unavailable)?;
         if before.write_blocked {
@@ -735,7 +750,7 @@ impl Device {
             return Err(DeviceError::Changed);
         }
         let level = level(before.max);
-        if level > before.max || level == 0 && node != BOTTOM {
+        if level > before.max || level == 0 && node != BOTTOM && !transient {
             return Err(DeviceError::Invalid);
         }
         self.backend_write::<Value>("brightness", node, json!({"value":level}), 5)?;

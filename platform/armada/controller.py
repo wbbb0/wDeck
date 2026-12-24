@@ -464,6 +464,42 @@ def manifest_current(targets, sys_input=SYS_INPUT, dev_input=DEV_INPUT, virtual_
     except (OSError, RuntimeError, ValueError):
         return False
 
+
+def idle_sources(device, journal, targets, sys_input=SYS_INPUT, dev_input=DEV_INPUT):
+    """Read-only proof for hidden physical nodes whose activity reaches our targets.
+
+    Reuse the controller lease's source, profile and target checks; neither a
+    matching name nor an unreadable device is enough to grant this exemption.
+    """
+    lease = read_lease(journal)
+    if lease is None or lease["v"] != 2 or lease["restoring"] or lease["digest"] is None:
+        raise OwnershipChanged("idle coverage requires a prepared controller lease")
+    manifest = read_private(targets, 512)
+    values = device.properties()
+    demand_identity(device, values, lease)
+    profile_digest(device, values, lease)
+    if not manifest_current(targets) or not expected_targets(device, values["TargetDevices"]):
+        raise OwnershipChanged("idle coverage controller targets changed")
+    lines = []
+    for source in sorted(map(str, values["SourceDevicePaths"])):
+        event = re.fullmatch(r"/dev/input/(event[0-9]+)", source)
+        if event is None:
+            continue
+        node = dev_input / event[1]
+        meta = node.lstat()
+        sys_event = (sys_input / event[1]).resolve(strict=True)
+        if not stat.S_ISCHR(meta.st_mode):
+            raise OwnershipChanged("idle coverage source is not an evdev node")
+        lines.append(f"source {event[1]} {sys_event} {meta.st_dev} {meta.st_ino} {meta.st_rdev}\n")
+    current = device.properties()
+    demand_identity(device, current, lease)
+    profile_digest(device, current, lease)
+    if (not lines or read_lease(journal) != lease or read_private(targets, 512) != manifest
+            or sorted(map(str, values["TargetDevices"])) != sorted(map(str, current["TargetDevices"]))
+            or not manifest_current(targets) or not device.still_owns_bus()):
+        raise OwnershipChanged("idle coverage lease changed during observation")
+    return "".join(lines)
+
 def refresh_targets(journal, targets, lease, alive, adapter=Adapter, scan=evdev_targets):
     with controller_lock(journal.parent):
         if not alive() or read_lease(journal) != lease:
@@ -534,18 +570,67 @@ def watch_lost(fd):
         offset += header.size + name_length
     return not events
 
-def watch_loop(parent_fd, input_fd, current, refresh):
+class IdleProof:
+    """Reuse this watcher's process and bus connection only for a live observer."""
+    def __init__(self, journal, targets, lease, adapter=Adapter):
+        self.journal, self.targets, self.lease = journal, targets, lease
+        self.adapter, self.device = adapter, None
+        self.request = journal.parent / "controller-idle-request"
+        self.proof = journal.parent / "controller-idle-proof"
+
+    def request_id(self):
+        try:
+            token, stamp = read_private(self.request, 128).split()
+            age = int(time.clock_gettime(time.CLOCK_BOOTTIME) * 1000) - int(stamp)
+            if re.fullmatch(r"[0-9]+-[0-9]+", token) and 0 <= age <= 12_000:
+                return token
+        except (OSError, RuntimeError, ValueError):
+            pass
+        return None
+
+    def refresh(self):
+        token = self.request_id()
+        if token is None:
+            self.close()
+            return
+        try:
+            if read_lease(self.journal) != self.lease:
+                raise OwnershipChanged("idle coverage lease changed")
+            if self.device is None:
+                self.device = self.adapter()
+            sources = idle_sources(self.device, self.journal, self.targets)
+            if self.request_id() != token:
+                raise OwnershipChanged("idle observer changed")
+            stamp = int(time.clock_gettime(time.CLOCK_BOOTTIME) * 1000)
+            publish(self.proof, f"proof {token} {stamp}\n" + sources, replace=True)
+        except Exception:
+            self.close()
+
+    def close(self):
+        self.proof.unlink(missing_ok=True)
+        if self.device is not None:
+            self.device.close()
+            self.device = None
+
+
+def watch_loop(parent_fd, input_fd, current, refresh, idle=None):
     retry = time.monotonic()
     expires = None
+    next_idle = time.monotonic() if idle is not None else None
     with selectors.DefaultSelector() as poll:
         poll.register(parent_fd, selectors.EVENT_READ, "parent")
         poll.register(input_fd, selectors.EVENT_READ, "input")
         while True:
-            interval = None if retry is None else max(0.0, retry - time.monotonic())
+            deadlines = [at for at in (retry, next_idle) if at is not None]
+            interval = max(0.0, min(deadlines) - time.monotonic()) if deadlines else None
             ready = {key.data for key, _ in poll.select(interval)}
             if "parent" in ready:
                 return
             now = time.monotonic()
+            if next_idle is not None and now >= next_idle:
+                idle()
+                next_idle = time.monotonic() + 5
+                now = time.monotonic()
             if "input" in ready:
                 if watch_lost(input_fd):
                     return
@@ -581,14 +666,16 @@ def watch(parent, journal, targets):
     if lease is None or lease["v"] != 2 or lease["restoring"] or lease["digest"] is None:
         raise RuntimeError("controller watch requires a prepared lease")
     parent_fd = os.pidfd_open(parent)
+    idle = IdleProof(journal, targets, lease)
     try:
         input_fd = input_watch(DEV_INPUT)
         try:
             watch_loop(parent_fd, input_fd, lambda: manifest_current(targets),
-                       lambda: refresh_targets(journal, targets, lease, alive))
+                       lambda: refresh_targets(journal, targets, lease, alive), idle.refresh)
         finally:
             os.close(input_fd)
     finally:
+        idle.close()
         os.close(parent_fd)
 
 def main():
@@ -608,6 +695,13 @@ def main():
     journal = root / "controller.json"
     targets = root / "controller-targets"
     managed = os.environ.get("WDECK_MANAGED") == "1"
+    if mode == "idle-sources" and managed and len(sys.argv) == 2:
+        device = Adapter()
+        try:
+            print(idle_sources(device, journal, targets), end="")
+        finally:
+            device.close()
+        return
     if mode == "watch" and managed and len(sys.argv) == 3:
         watch(int(sys.argv[2]), journal, targets)
         return

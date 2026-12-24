@@ -207,6 +207,7 @@ pub struct Context {
     edit: Option<Edit>,
     editor_limit: usize,
     memory: HashMap<String, Bookmark>,
+    exit_token: Option<u64>,
     msg_timer: slint::Timer,
     pub current_toast: Option<Toast>,
     scroll_timer: slint::Timer,
@@ -587,6 +588,27 @@ impl Runtime {
                 return;
             }
             Action::Receive(Event::Hello { .. }) => return,
+            Action::Receive(Event::Transition {
+                generation,
+                token,
+                ref destination,
+                direction,
+            }) => {
+                if generation == c.link.generation && c.active && c.role.is_layer() {
+                    // The travel binding is otherwise lazy while both cards
+                    // are hidden, so sample its start before enabling the slide.
+                    let _ = c.w.get_slide_progress();
+                    c.exit_token = (!destination.is_empty()).then_some(token);
+                    c.w.set_closing(!destination.is_empty());
+                    c.w.set_direction(i32::from(direction));
+                    let _ = c.w.get_slide_progress();
+                    if c.role == Role::Switcher {
+                        self.app.handle(c, event);
+                        self.render();
+                    }
+                }
+                return;
+            }
             Action::Receive(Event::Ping(challenge)) => {
                 c.send(Command::Pong(challenge));
                 return;
@@ -646,6 +668,9 @@ impl Runtime {
                 c.link.generation = generation;
                 c.active = active;
                 c.task = task.clone();
+                c.exit_token = None;
+                c.w.set_closing(false);
+                c.w.set_direction(0);
                 c.w.set_active(active);
                 if !active || switched {
                     c.adjusting = None;
@@ -672,6 +697,8 @@ impl Runtime {
                                         c.art.clear();
                                         c.w.set_hero(Default::default());
                                         c.w.set_previous(Default::default());
+                                        c.w.set_grid_hero(Default::default());
+                                        c.w.set_grid_previous(Default::default());
                                         c.w.set_grid(Default::default());
                                         c.w.set_favorite_grid(Default::default());
                                         c.w.set_application_items(Default::default());
@@ -704,7 +731,9 @@ impl Runtime {
             }
             _ => {}
         }
-        if !c.active && !matches!(event, Action::Receive(_) | Action::Render | Action::Resize) {
+        if (!c.active || c.w.get_closing())
+            && !matches!(event, Action::Receive(_) | Action::Render | Action::Resize)
+        {
             return;
         }
         if let Some(ev) = c.filter(event) {

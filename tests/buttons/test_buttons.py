@@ -742,6 +742,24 @@ class ControllerReconnectTest(unittest.TestCase):
         return controller.refresh_targets(self.journal, self.targets, self.lease, alive,
                                           lambda: self.device, lambda: self.scan)
 
+    def test_pocket_idle_proof_keeps_sources_bound_to_the_current_lease(self):
+        nodes = {self.root / "dev/input" / Path(path).name
+                 for path in self.values["SourceDevicePaths"] if path.startswith("/dev/input/")}
+        fake = SimpleNamespace(st_mode=stat.S_IFCHR, st_dev=7, st_ino=100, st_rdev=3397)
+        original_stat = Path.lstat
+        before = (self.journal.read_bytes(), self.targets.read_bytes())
+        with (patch.object(controller, "manifest_current", return_value=True),
+              patch.object(Path, "lstat", lambda path: fake if path in nodes else original_stat(path))):
+            proof = controller.idle_sources(self.device, self.journal, self.targets,
+                                            self.classes / "input", self.root / "dev/input")
+            self.assertEqual(len(proof.splitlines()), 2)
+            self.assertIn("source event6 ", proof)
+            self.assertIn("source event7 ", proof)
+            self.device.owner = ":1.99"
+            with self.assertRaisesRegex(controller.OwnershipChanged, "owner changed"):
+                controller.idle_sources(self.device, self.journal, self.targets)
+        self.assertEqual((self.journal.read_bytes(), self.targets.read_bytes()), before)
+
     def test_pocket_imu_is_optional_but_bound_to_the_lease(self):
         node = self.root / "virtual/misc/fastrpc-adsp"
         node.mkdir(parents=True)

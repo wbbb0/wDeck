@@ -97,7 +97,7 @@ def replace_block(text, first, following, content):
 def patch_main(text):
     # Bind the physical layout after environment.d and before Gamescope chooses
     # connectors. Only this private launch has no Steam lock-state publisher.
-    layout = "export WDECK_HAS_BOTTOM=" + ("1" if panels == "dual" else "0")
+    layout = "export FADE_OUT_DURATION_MS=0\nexport WDECK_HAS_BOTTOM=" + ("1" if panels == "dual" else "0")
     if panels == "single":
         layout += "\nunset ARMADA_SECONDARY_CONNECTOR ARMADA_SECONDARY_TOUCHSCREEN"
     text = replace(text, "# Setup socket for gamescope", layout + "\n# Setup socket for gamescope")
@@ -226,7 +226,7 @@ entry_main() {
             stock_fallback 'could not publish the one-shot session'
     fi
     export WDECK_RUN_DIR="$entry_run_dir" WDECK_PATCHED_STEAM="$entry_run_dir/steam"
-    if [[ $panel_layout == single ]]; then ticket_oled=; fi
+    if [[ $panel_layout == single && $ticket_oled != "$HOME/.local/bin/odin-oled" ]]; then ticket_oled=; fi
     export WDECK_SUPERVISOR="$armada_dir/supervise" WDECK_OLED_HELPER="$ticket_oled"
     export WDECK_SESSION_ID="$session" WDECK_RELEASE_DIR="$release"
     unset WDECK_TRIAL WDECK_TIMING

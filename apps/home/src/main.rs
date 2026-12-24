@@ -23,6 +23,37 @@ fn grid_slots<T>(window: std::ops::Range<usize>, item: impl FnMut(usize) -> T) -
     slots
 }
 
+// Resolve only the current identities. A late decode can warm the cache but
+// cannot replace either page's newer selection.
+fn update_backdrop(c: &mut Context, w: &wdeck_ui::Deck, art: &Artwork, grid: bool) {
+    let Some(image) = c.backdrop(art) else { return };
+    let blend = if grid {
+        w.get_grid_blend()
+    } else {
+        w.get_blend()
+    };
+    let visible = match (grid, blend) {
+        (true, true) => w.get_grid_hero(),
+        (true, false) => w.get_grid_previous(),
+        (false, true) => w.get_hero(),
+        (false, false) => w.get_previous(),
+    };
+    if visible == image {
+        return;
+    }
+    match (grid, !blend) {
+        (true, true) => w.set_grid_hero(image),
+        (true, false) => w.set_grid_previous(image),
+        (false, true) => w.set_hero(image),
+        (false, false) => w.set_previous(image),
+    }
+    if grid {
+        w.set_grid_blend(!blend);
+    } else {
+        w.set_blend(!blend);
+    }
+}
+
 struct Home {
     lib: Library,
     favorites: Library,
@@ -223,7 +254,9 @@ impl Home {
     fn launch(&mut self, c: &mut Context) {
         let l = self.current();
         l.cancel();
-        if let Some(g) = l.select() {
+        if l.library_entry() {
+            l.open_grid();
+        } else if let Some(g) = l.select() {
             c.send(Command::Game {
                 id: g.id.clone(),
                 action: g.primary_action(),
@@ -357,6 +390,7 @@ impl Home {
             w.set_favorite_columns(l.columns as i32);
             w.set_favorite_current(l.index as i32);
             w.set_favorite_dragging(l.dragged);
+            w.set_favorite_focus_direct(l.direct);
             w.set_favorite_scroll(l.scroll);
             w.set_favorite_sort(SORTS[l.sort].into());
             w.set_favorite_filter(filter.into());
@@ -378,6 +412,7 @@ impl Home {
             );
             w.set_have_recent(!l.recent.is_empty());
             w.set_dragging(l.dragged);
+            w.set_library_focus_direct(l.direct);
             w.set_displacement(l.snap);
             w.set_scroll(l.scroll);
             w.set_shift(l.shift);
@@ -386,43 +421,28 @@ impl Home {
             w.set_condition(l.filtered());
             w.set_query(l.query.as_str().into());
         }
-        if let Some(i) = l.recent.get(l.history) {
-            let g = &l.games[*i];
-            w.set_name(g.name.as_str().into());
-            w.set_play(g.action().into());
-            w.set_info(if g.developer.is_empty() {
-                SharedString::from(g.origin())
-            } else {
-                format!("{}   ·   {}", g.developer, g.origin()).into()
-            });
-            w.set_game_icon(c.image(&g.art.icon, Size::Icon));
-            if let Some(img) = c.backdrop(&g.art) {
-                let visible = if w.get_blend() {
-                    w.get_hero()
+        if n != 2 {
+            let recent = l.recent.get(l.history).map(|&i| &l.games[i]);
+            if let Some(g) = recent {
+                w.set_name(g.name.as_str().into());
+                w.set_play(g.action().into());
+                w.set_info(if g.developer.is_empty() {
+                    SharedString::from(g.origin())
                 } else {
-                    w.get_previous()
-                };
-                if visible != img {
-                    let next = !w.get_blend();
-                    if next {
-                        w.set_hero(img);
-                    } else {
-                        w.set_previous(img);
-                    }
-                    w.set_blend(next);
-                }
+                    format!("{}   ·   {}", g.developer, g.origin()).into()
+                });
+                w.set_game_icon(c.image(&g.art.icon, Size::Icon));
+            } else {
+                w.set_name("游戏库".into());
+                w.set_play("打开游戏库".into());
+                w.set_info(format!("{} 款游戏", l.grid.len()).into());
+                w.set_game_icon(Default::default());
             }
-            if l.top {
-                // One neighbor on either side, within the existing LRU budget.
-                for pos in [l.history.checked_sub(1), Some(l.history + 1)]
-                    .into_iter()
-                    .flatten()
-                {
-                    if let Some(&j) = l.recent.get(pos) {
-                        let _ = c.backdrop(&l.games[j].art);
-                    }
-                }
-            }
+            w.set_library_entry(l.library_entry());
+            let blank = Artwork::default();
+            update_backdrop(c, &w, recent.map_or(&blank, |g| &g.art), false);
+            let grid = l.grid.get(l.index).map(|&i| &l.games[i]);
+            update_backdrop(c, &w, grid.map_or(&blank, |g| &g.art), true);
         }
         let mut tile = |index, idx: usize| {
             let game = &l.games[idx];
@@ -439,7 +459,17 @@ impl Home {
             sync_rows(
                 w.get_recent(),
                 l.recent_window()
-                    .map(|i| tile(i as i32, l.recent[i]))
+                    .map(|i| {
+                        l.recent.get(i).map_or_else(
+                            || Cover {
+                                index: i as i32,
+                                title: "游戏库".into(),
+                                detail: format!("{} 款游戏", l.grid.len()).into(),
+                                ..Default::default()
+                            },
+                            |&idx| tile(i as i32, idx),
+                        )
+                    })
                     .collect(),
                 |rows| w.set_recent(rows),
             );
@@ -468,7 +498,9 @@ impl Home {
         labels.push((
             Nav::A,
             l.select().map_or(
-                if l.filtered() {
+                if l.library_entry() {
+                    "打开游戏库"
+                } else if l.filtered() {
                     "清除条件"
                 } else if n == 2 {
                     "游戏库"
@@ -485,7 +517,7 @@ impl Home {
             ),
         ));
         labels.push((Nav::X, "游戏库菜单"));
-        if !l.grid.is_empty() {
+        if l.select().is_some() {
             labels.push((Nav::Y, "游戏菜单"));
         }
         labels.push((Nav::Rb, if n == 2 { "系统" } else { "收藏" }));

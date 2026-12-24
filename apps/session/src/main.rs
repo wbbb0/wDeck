@@ -9,9 +9,11 @@ mod clients;
 mod db;
 mod focus;
 mod hardware;
+mod idle;
 mod interaction;
 mod legacy;
 mod library;
+mod motion;
 mod notices;
 mod pages;
 mod repair;
@@ -151,6 +153,7 @@ impl Services {
 }
 #[derive(Default)]
 struct Monitoring {
+    motion: motion::Motion,
     heartbeat: Option<PathBuf>,
     home_focused: bool,
     sequence: u64,
@@ -278,6 +281,7 @@ struct Controls {
     close_after_focus: Option<(u64, library::CloseRequest)>,
     snapshot: wdeck_device::DeviceSnapshot,
     brightness: brightness::Quick,
+    idle: idle::State,
     audio: audio::Controls,
     capabilities: perf::Capabilities,
     nested: perf::NestedCapabilities,
@@ -308,6 +312,7 @@ struct Core {
     layouts: wdeck_layouts::Layouts,
     notices: notices::Notices,
     focus: Focus,
+    focus_guard: scene::FocusGuard,
     tasks: Tasks,
     pages: Pages,
     control: Controls,
@@ -366,6 +371,12 @@ impl Core {
         let bottom_timeout = db::preference::<u32>(&db, "bottom_timeout")?
             .filter(|v| *v == 0 || (5..=3600).contains(v))
             .unwrap_or(60);
+        let idle_settings = db::preference::<idle::Settings>(&db, "idle_power")?
+            .filter(idle::Settings::valid)
+            .unwrap_or_default();
+        services
+            .input
+            .send(Input::SetIdleTracking(managed && idle_settings.enabled))?;
         services
             .input
             .send(Input::SetBottomTimeout(bottom_timeout))?;
@@ -407,10 +418,12 @@ impl Core {
             layouts: wdeck_layouts::Layouts::new(false).with_native(managed),
             notices,
             focus: Default::default(),
+            focus_guard: Default::default(),
             tasks: Default::default(),
             pages: Default::default(),
             control: Controls {
                 bottom_timeout,
+                idle: idle::State::new(idle_settings),
                 ..Default::default()
             },
             monitor: Monitoring {
@@ -503,7 +516,9 @@ impl Core {
         }
     }
     fn tick(&mut self) -> Result<()> {
+        self.refresh_focus_guard()?;
         self.checkpoint()?;
+        self.idle_tick()?;
         self.check_controls();
         for (role, epoch) in self.ui.slow() {
             self.lost(role, epoch)?;
@@ -593,7 +608,9 @@ impl Core {
         let never = crossbeam_channel::never();
         while !self.done && !STOP.load(Ordering::Acquire) {
             let launched = self.monitor.launch_gate.timer.as_ref().unwrap_or(&never);
+            let motion = self.monitor.motion.timer.as_ref().unwrap_or(&never);
             crossbeam_channel::select! {
+                recv(motion)->_=>self.finish_motion()?,
                 recv(ticker)->_=>self.tick()?,
                 recv(launched)->_=>{
                     self.monitor.launch_gate.timer = None;
@@ -712,6 +729,9 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
     let _lock = paths.lock()?;
     if managed && std::env::args().nth(1).as_deref() == Some("--recover-bottom") {
         return workers::recover_backlight(&paths, std::env::var("WDECK_SESSION_ID")?);
+    }
+    if managed && std::env::args().nth(1).as_deref() == Some("--recover-main-idle") {
+        return workers::recover_main(&paths, std::env::var("WDECK_SESSION_ID")?);
     }
     paths.verify_selection()?;
     let (tx, rx) = bounded(512);

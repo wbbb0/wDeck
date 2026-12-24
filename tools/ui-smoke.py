@@ -620,7 +620,31 @@ def exercise_switcher(app, tmp):
         assert held <= stopped < fast, (held, stopped, fast)
         refreshed = swipe(.14, refresh=True)
         assert refreshed == held, (held, refreshed)
-        print("Switcher scroll and focus passed")
+        # The foreground at the opposite end must survive list virtualization.
+        # Reverse in mid-flight, then ignore completion from an older generation.
+        def slide(token, destination, direction, generation=1):
+            send(link, {"Transition": dict(generation=generation, token=token,
+                                          destination=destination, direction=direction)})
+
+        slide(1, "task-29", 1)
+        time.sleep(.04)
+        slide(0, "", 0)
+        slide(2, "task-29", 1, 0)
+        time.sleep(.25)
+        send(link, {"Ping":9})
+        assert read(link)["command"] == {"Pong":9}
+        for token, source, target, direction in [(3, 0, 29, 1), (4, 29, 0, -1)]:
+            send(link, {"Tasks":[dict(card, foreground=i == source)
+                                  for i,card in enumerate(cards)]})
+            slide(token, f"task-{target}", direction)
+            send(link, {"Tasks":[dict(card, foreground=i == source, subtitle="New")
+                                  for i,card in enumerate(cards)]})
+            assert read(link)["command"] == {"TransitionDone":token}
+            slide(0, "", 0)
+            time.sleep(.25)
+            key("Return")
+            assert read(link)["command"]["Switch"]["id"] == f"task-{target}"
+        print("Switcher scroll, focus and cross-page transitions passed")
 
 
 def exercise_range_bursts(app, tmp, role):

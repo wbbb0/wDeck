@@ -51,6 +51,7 @@ pub fn spawn_simulated() -> io::Result<(InputWorker, Sender<PhysicalEvent>, Rece
 }
 
 pub(crate) trait Backend: Send + 'static {
+    fn idle_tracking(&mut self, _enabled: bool) {}
     fn poll(&mut self, now: Instant) -> Vec<Result<PhysicalEvent, String>>;
     fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), String>;
     fn output(&mut self, event: OutputEvent) -> Result<(), String>;
@@ -189,6 +190,21 @@ fn handle(
     now: Instant,
 ) {
     let result = match command {
+        InputCommand::SuspendFocus { generation }
+            if engine.begin_focus(generation)
+                || (generation == engine.generation
+                    && engine.pending
+                    && engine.target == Target::Disabled) =>
+        {
+            let result = change_passthrough(engine, backend, false, now)
+                .and_then(|()| drain(engine, backend, events));
+            if result.is_ok() {
+                engine.suspend_controls();
+                engine.event(InputEvent::Stopped { generation });
+                engine.event(InputEvent::FocusReady { generation });
+            }
+            result
+        }
         InputCommand::BeginFocus { generation } if engine.begin_focus(generation) => {
             let result = change_passthrough(engine, backend, false, now)
                 .and_then(|()| drain(engine, backend, events));
@@ -250,6 +266,11 @@ fn handle(
                     && engine.native()) =>
         {
             change_passthrough(engine, backend, enabled, now)
+        }
+        InputCommand::SetIdleTracking(enabled) => {
+            backend.idle_tracking(enabled);
+            engine.configure(InputCommand::SetIdleTracking(enabled), now);
+            Ok(())
         }
         InputCommand::SetCalibration {
             device,
@@ -327,6 +348,9 @@ fn drain(
                     // game output lease. Dropping either edge strands touch.
                     | InputEvent::BottomIdle
                     | InputEvent::BottomWake { .. }
+                    | InputEvent::Activity
+                    | InputEvent::ActivityCoverage { .. }
+                    | InputEvent::MainGate { .. }
             )
         {
             let _ = events.send(event);
@@ -405,6 +429,74 @@ mod fault_tests {
                 return Err("Xbox regrab failed".into());
             }
             Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn switch_only_window_confirms_current_stopped_epoch_without_preparing_output() {
+        let now = Instant::now();
+        let (send, events) = mpsc::channel();
+        let mut engine = Engine::default();
+        let mut backend = FailingOutput {
+            reject_prepare: true,
+            ..Default::default()
+        };
+        handle(
+            &mut engine,
+            &mut backend,
+            &send,
+            InputCommand::BeginFocus { generation: 9 },
+            now,
+        );
+        let _ = events.try_iter().count();
+        handle(
+            &mut engine,
+            &mut backend,
+            &send,
+            InputCommand::SuspendFocus { generation: 9 },
+            now,
+        );
+        assert_eq!(engine.target, Target::Disabled);
+        assert!(!engine.pending);
+        assert!(events
+            .try_iter()
+            .any(|event| event == InputEvent::FocusReady { generation: 9 }));
+        handle(
+            &mut engine,
+            &mut backend,
+            &send,
+            InputCommand::SuspendFocus { generation: 8 },
+            now,
+        );
+        assert!(events.try_iter().next().is_none());
+        assert_eq!(engine.generation, 9);
+    }
+
+    #[test]
+    fn menu_suspend_revokes_passthrough_and_acknowledges_only_after_neutralization() {
+        let now = Instant::now();
+        for fail in [false, true] {
+            let (send, events) = mpsc::channel();
+            let (mut engine, mut backend) = held_button(now);
+            backend.reject_next_flush = fail;
+            handle(
+                &mut engine,
+                &mut backend,
+                &send,
+                InputCommand::SuspendFocus { generation: 8 },
+                now,
+            );
+            assert_eq!(engine.target, Target::Disabled);
+            assert!(!backend.passthrough.is_empty());
+            assert!(!backend.passthrough.iter().any(|enabled| *enabled));
+            if fail {
+                assert_loss(&events, 8, "flush failed");
+            } else {
+                assert!(events
+                    .try_iter()
+                    .any(|event| event == InputEvent::Stopped { generation: 8 }));
+                assert!(!engine.pending);
+            }
         }
     }
 

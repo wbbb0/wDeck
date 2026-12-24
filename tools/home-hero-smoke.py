@@ -38,7 +38,7 @@ def exercise(app, out, tmp):
 
         def focus_outline(frame, left, right):
             strip = frame.crop(ui["header_coordinates"](frame, (left, 175, right, 182)))
-            return sum(min(rgb) >= 245 for rgb in strip.getdata()) > 60
+            return sum(g > 210 and g > r + 20 and r > b + 35 for r, g, b in strip.getdata()) > 45
 
         def expect(action):
             assert read(link)["command"] == {"Game": {"id": "fixture-0", "action": action}}
@@ -93,7 +93,7 @@ def exercise(app, out, tmp):
         snap("grid-drag")
         key("Menu", "Return")
         assert read(link)["command"] == {"Game": {"id": "fixture-4", "action": "Favorite"}}
-        print("Recent game buttons and static backdrop smoke passed")
+        print("Recent game buttons and artwork fallback smoke passed")
 
 
 def grid_reuse(app, out, tmp):
@@ -135,6 +135,7 @@ def grid_reuse(app, out, tmp):
             assert read(link)["command"] == {"Game": {"id": entries[col]["id"], "action": "Play"}}
 
         publish()
+        move("down", 1)  # Unplayed games now have a recent row too.
         move("down", 16)
         move("up", 4)
         row("grid-return", games[84:91], 3)
@@ -153,6 +154,71 @@ def grid_reuse(app, out, tmp):
         print("Grid reuse, reverse, favorites and pointer identity checks passed")
 
 
+def entry_and_background(app, out, tmp):
+    games = []
+    for i in range(40):
+        path = tmp / f"wide-{i}.png"
+        Image.new("RGB", (640, 360), "#b82030" if i % 2 == 0 else "#2040c0").save(path)
+        games.append(dict(id=f"unplayed-{i}", name=f"Game {i:03}", runner="native",
+                          available=True, last_played=0, added=40-i,
+                          art=dict(cover=str(path), hero=str(path))))
+    with ui["client"](app, "home", tmp) as (link, _):
+        send(link, {"Library": {"games": games, "apps": []}})
+        time.sleep(.7)
+
+        def flushed():
+            send(link, {"Ping": 18})
+            assert read(link)["command"] == {"Pong": 18}
+
+        for light in [False, True]:
+            send(link, {"Theme": {"light": light, "reduced": True}})
+            send(link, {"Navigate": "down"})
+            time.sleep(.4)
+            send(link, {"Navigate": "right"})
+            time.sleep(.4)
+            frame = ui["screenshot"](out, f"grid-background-{light}")
+            pixel = frame.getpixel(ui["header_coordinates"](frame, (945, 260)))
+            assert pixel[2] > pixel[0] + 10, (light, pixel)
+            # Fast reversals and asynchronous refreshes retain the latest ID.
+            for direction in ["left", "right", "left", "right"]:
+                send(link, {"Navigate": direction})
+            send(link, {"Navigate": "a"})
+            assert read(link)["command"] == {"Game": {"id": "unplayed-1", "action": "Play"}}
+            send(link, {"Library": {"games": games[::-1], "apps": []}})
+            flushed()
+            time.sleep(.4)
+            key("Return")
+            assert read(link)["command"] == {"Game": {"id": "unplayed-1", "action": "Play"}}
+            key("Page_Up")
+            for _ in range(32):
+                send(link, {"Navigate": "right"})
+            flushed()
+            time.sleep(.4)
+            frame = ui["screenshot"](out, f"library-entry-{light}")
+            pixel = frame.getpixel(ui["header_coordinates"](frame, (850, 220)))
+            assert max(pixel) - min(pixel) <= 2, (light, pixel)
+            # The entry has no Y game menu and A restores the grid selection.
+            key("Menu", "Return")
+            flushed()
+            key("Return")
+            assert read(link)["command"] == {"Game": {"id": "unplayed-1", "action": "Play"}}
+            send(link, {"Tabs": {"tab": 0}})
+            flushed()
+            frame = ui["screenshot"](out, f"normal-bars-{light}")
+            pixel = frame.getpixel(ui["header_coordinates"](frame, (13, 30)))
+            assert pixel == ((255, 255, 255) if light else (21, 21, 21)), pixel
+            send(link, {"Tabs": {"tab": 1}})
+            key("Page_Up")
+            # Reset the recent and grid identities for the next theme.
+            for _ in range(32):
+                send(link, {"Navigate": "left"})
+            send(link, {"Navigate": "down"})
+            send(link, {"Navigate": "left"})
+            send(link, {"Navigate": "lt"})
+            flushed()
+        print("Unplayed row, overflow entry, independent grid background and both themes passed")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("home", type=Path)
@@ -162,3 +228,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="wdeck-hero-") as directory:
         exercise(args.home.resolve(), args.out, Path(directory))
         grid_reuse(args.home.resolve(), args.out, Path(directory))
+        entry_and_background(args.home.resolve(), args.out, Path(directory))

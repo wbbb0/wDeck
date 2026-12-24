@@ -1,6 +1,7 @@
 """Exercise the Odin 3 controller lease against a synthetic sysfs tree."""
 import importlib.util
 import io
+import stat
 import sys
 import tempfile
 import unittest
@@ -112,6 +113,7 @@ class OdinControllerTest(unittest.TestCase):
         self.device.api.LoadProfilePath.assert_not_called()
         self.device.api.SetTargetDevices.assert_not_called()
 
+
     def test_composite_must_match_identified_handheld_and_not_intercept(self):
         self.values["Name"] = "AYANEO Pocket DS"
         with self.assertRaisesRegex(controller.OwnershipChanged, "composite"):
@@ -194,6 +196,88 @@ class OdinControllerTest(unittest.TestCase):
         self.assertFalse(journal.exists())
         self.assertEqual(self.kinds, controller.ORIGINAL)
         self.assertEqual(self.values["ProfileName"], "Default")
+
+    def test_idle_source_proof_is_read_only_and_rejects_profile_or_target_changes(self):
+        journal = self.root / "controller.json"
+        targets = self.root / "controller-targets"
+        with (patch.object(controller, "evdev_targets", self.scan),
+              patch.object(controller, "match_targets", partial(controller.match_targets, scan=self.scan)),
+              patch.object(controller.time, "sleep"), redirect_stdout(io.StringIO())):
+            controller.prepare(self.device, journal, targets)
+        self.device.api.LoadProfileFromYaml.reset_mock()
+        self.device.api.SetTargetDevices.reset_mock()
+        before = (journal.read_bytes(), targets.read_bytes())
+        nodes = {self.root / "dev/input/event3", self.root / "dev/input/event5"}
+        fake = SimpleNamespace(st_mode=stat.S_IFCHR, st_dev=7, st_ino=101, st_rdev=3395)
+        original_stat = Path.lstat
+        with (patch.object(controller, "manifest_current", return_value=True),
+              patch.object(Path, "lstat", lambda path: fake if path in nodes else original_stat(path))):
+            proof = controller.idle_sources(self.device, journal, targets,
+                                            self.classes / "input", self.root / "dev/input")
+            self.assertEqual(len(proof.splitlines()), 2)
+            self.assertIn("source event3 ", proof)
+            self.assertIn("source event5 ", proof)
+            with patch.object(controller, "manifest_current", return_value=False):
+                with self.assertRaisesRegex(controller.OwnershipChanged, "targets changed"):
+                    controller.idle_sources(self.device, journal, targets)
+            self.yaml += "\n# changed profile"
+            with self.assertRaisesRegex(controller.OwnershipChanged, "profile contents"):
+                controller.idle_sources(self.device, journal, targets)
+        self.assertEqual((journal.read_bytes(), targets.read_bytes()), before)
+        self.device.api.LoadProfileFromYaml.assert_not_called()
+        self.device.api.LoadProfilePath.assert_not_called()
+        self.device.api.SetTargetDevices.assert_not_called()
+
+
+class IdleProofPublisherTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.lease = {"test": "lease"}
+        self.device = SimpleNamespace(close=Mock())
+        self.adapter = Mock(return_value=self.device)
+        self.publisher = controller.IdleProof(self.root / "controller.json",
+                                              self.root / "controller-targets", self.lease, self.adapter)
+
+    def request(self, token="42-1", stamp=100_000):
+        controller.publish(self.publisher.request, f"{token} {stamp}\n", replace=True)
+
+    def test_disabled_observer_never_opens_dbus_and_removes_old_proof(self):
+        controller.publish(self.publisher.proof, "old")
+        self.publisher.refresh()
+        self.adapter.assert_not_called()
+        self.assertFalse(self.publisher.proof.exists())
+
+    def test_live_observer_reuses_adapter_and_expiry_removes_coverage(self):
+        self.request()
+        sources = "source event3 /sys/devices/platform/input3/event3 7 1 2\n"
+        with (patch.object(controller, "read_lease", return_value=self.lease),
+              patch.object(controller, "idle_sources", return_value=sources),
+              patch.object(controller.time, "clock_gettime", return_value=100.0)):
+            self.publisher.refresh()
+            self.publisher.refresh()
+            self.adapter.assert_called_once()
+            self.assertEqual(self.publisher.proof.read_text(), "proof 42-1 100000\n" + sources)
+        with patch.object(controller.time, "clock_gettime", return_value=113.0):
+            self.publisher.refresh()
+        self.device.close.assert_called_once()
+        self.assertFalse(self.publisher.proof.exists())
+
+    def test_lease_failure_and_observer_replacement_cannot_publish_stale_proof(self):
+        self.request()
+        with (patch.object(controller, "read_lease", return_value={"other": "lease"}),
+              patch.object(controller.time, "clock_gettime", return_value=100.0)):
+            self.publisher.refresh()
+        self.adapter.assert_not_called()
+        self.assertFalse(self.publisher.proof.exists())
+        def replaced(*args):
+            self.request("42-2")
+            return "source event3 /sys/devices/platform/input3/event3 7 1 2\n"
+        with (patch.object(controller, "read_lease", return_value=self.lease),
+              patch.object(controller, "idle_sources", side_effect=replaced),
+              patch.object(controller.time, "clock_gettime", return_value=100.0)):
+            self.publisher.refresh()
+        self.device.close.assert_called_once()
+        self.assertFalse(self.publisher.proof.exists())
 
 
 if __name__ == "__main__":

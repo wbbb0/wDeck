@@ -1,0 +1,227 @@
+#!/usr/bin/python3
+"""Temporary OLED dark mode for Armada on Pocket DS and Odin 3."""
+import os
+from pathlib import Path
+import select
+import struct
+import subprocess as sp
+import sys
+import time
+
+HERE = str(Path(__file__).resolve())
+MODEL = Path("/sys/firmware/devicetree/base/model").read_bytes().rstrip(b"\0")
+if MODEL not in (b"AYN Odin 3", b"AYANEO Pocket DS"):
+    sys.exit("Unsupported device")
+DUAL = MODEL == b"AYANEO Pocket DS"
+NAME = "pds-oled" if DUAL else "odin-oled"
+UNIT = NAME + ".service"
+BL = Path("/sys/class/backlight/ae94000.dsi.0")
+AC = Path("/sys/class/power_supply/qcom-battmgr-usb/online")
+RUNTIME = Path(os.environ["XDG_RUNTIME_DIR"])
+STATE = RUNTIME / (NAME + "-original")
+GUARD = RUNTIME / (NAME + "-main-sleep")
+DPMS, = Path("/sys/class/drm").glob("card*-DSI-1/dpms")
+CONTROL = ["systemctl", "--user"]
+SESSION = "gamescope-session-plus@steam.service"
+HELPER = "/usr/bin/steamos-polkit-helpers/steamos-priv-write"
+
+
+def active(unit):
+    return sp.run(CONTROL + ["is-active", "--quiet", unit]).returncode == 0
+
+
+def level(name="brightness"):
+    return int((BL / name).read_text())
+
+
+def set_level(n):
+    if not 0 <= n <= level("max_brightness"):
+        raise ValueError("Brightness out of range")
+    sp.run([HELPER, str(BL / "brightness"), str(n)], timeout=4, check=True)
+
+
+def main_sleep(sleep):
+    sp.run(["/usr/bin/gamescopectl", "drm_sleep_internal_screen", str(int(sleep))],
+           env=dict(os.environ, WAYLAND_DISPLAY="gamescope-primary",
+                    GAMESCOPE_WAYLAND_DISPLAY="gamescope-primary"), timeout=2, check=True)
+
+
+def release_guard():
+    if GUARD.exists():
+        main_sleep(False)
+        GUARD.unlink()
+        print("Released temporary main panel sleep", flush=True)
+
+
+def darken():
+    try:
+        set_level(0)
+    except (sp.SubprocessError, OSError) as exc:
+        print("Will retry darkening:", exc, flush=True)
+
+
+def brightness():
+    return level(), level("actual_brightness")
+
+
+def restore():
+    try:
+        if STATE.exists():
+            n = int(STATE.read_text())
+            if n <= 0:
+                raise RuntimeError("Invalid original brightness")
+            set_level(n)
+            for _ in range(15):
+                if level() > 0 and (GUARD.exists() or level("actual_brightness") > 0):
+                    break
+                time.sleep(.05)
+            else:
+                raise RuntimeError("OLED brightness recovery pending")
+            STATE.unlink()
+            print("Restored OLED:", level(), flush=True)
+    finally:
+        release_guard()
+
+
+def watch(seconds):
+    # No EVIOCGRAB. The volume service must still receive the key.
+    expected = {"gpio-keys": 115, "pmic_resin": 114}
+    if DUAL:
+        expected["gpio-keys-lid"] = None
+    events = {}
+    for node in Path("/sys/class/input").glob("event*"):
+        if not node.resolve().is_relative_to("/sys/devices/platform"):
+            continue
+        name = (node / "device/name").read_text().strip()
+        if name not in expected:
+            continue
+        code = expected[name]
+        if code is not None:
+            bits = (node / "device/capabilities/key").read_text().split()
+            if not (int(bits[-1-code//64], 16) >> (code % 64)) & 1:
+                raise RuntimeError("Recovery key mismatch")
+        fd = os.open("/dev/input/" + node.name, os.O_RDONLY | os.O_NONBLOCK)
+        events[fd] = name
+    if set(events.values()) != expected.keys() or len(events) != len(expected):
+        raise RuntimeError("Required recovery keys missing")
+    if (RUNTIME / "wdeck/main-idle.json").exists():
+        raise RuntimeError("Wake the idle display first")
+    initial = level()
+    if not initial or AC.read_text().strip() != "1" or not active(SESSION):
+        raise RuntimeError("Need a lit main panel, USB power and game mode")
+    if not (RUNTIME / "gamescope-primary").is_socket():
+        raise RuntimeError("Main gamescope socket is missing")
+    if DUAL:
+        lid = next(fd for fd, name in events.items() if name == "gpio-keys-lid")
+        import fcntl
+        if fcntl.ioctl(lid, 0x8001451b, bytes(1))[0] & 1:  # EVIOCGSW(1)
+            raise RuntimeError("Open the lid first")
+    with STATE.open("x") as f:
+        f.write(str(initial))
+    darken()
+    previous = (0, 0)
+    changed = retry = guard_retry = 0
+    print("Dark mode active, saved", initial, flush=True)
+    record = struct.Struct("llHHi")
+    deadline = time.monotonic() + seconds if seconds else float("inf")
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            print("Timer complete", flush=True)
+            return
+        ready, _, _ = select.select(list(events), [], [], min(.2, remaining))
+        for fd in ready:
+            data = os.read(fd, record.size * 32)
+            if not data:
+                return
+            for _, _, typ, code, value in record.iter_unpack(data):
+                if value == 1 and ((typ == 1 and code in (114, 115)) or (typ == 5 and code == 0)):
+                    print("Exit on volume key or lid close", flush=True)
+                    return
+        if AC.read_text().strip() != "1":
+            print("USB power disconnected", flush=True)
+            return
+        # Steam can animate brightness for tens of seconds despite the inhibitor.
+        # Keep the primary panel asleep during the burst, without racing each write.
+        current = brightness()
+        now = time.monotonic()
+        if current != previous:
+            previous, changed = current, now
+        if current != (0, 0):
+            if now >= guard_retry and DPMS.read_text().strip() == "On":
+                guard_retry = now + 2
+                GUARD.touch(mode=0o600)
+                try:
+                    main_sleep(True)
+                    print("External brightness write, protecting main panel", flush=True)
+                except (sp.SubprocessError, OSError) as exc:
+                    print("Panel sleep unavailable:", exc, flush=True)
+            if now >= retry and (now - changed >= 1 or DPMS.read_text().strip() == "On"):
+                darken()
+                retry = now + 1
+        elif GUARD.exists() and now - changed >= 1:
+            release_guard()
+            guard_retry = 0
+
+
+def status():
+    print("mode:", "active" if active(UNIT) else "inactive",
+          "brightness:", level(), "actual:", level("actual_brightness"),
+          "DPMS:", DPMS.read_text().strip(), "guard:", GUARD.exists(),
+          "saved:", STATE.read_text().strip() if STATE.exists() else "-",
+          "USB:", AC.read_text().strip())
+    if active(UNIT):
+        sp.run(CONTROL + ["show", UNIT, "-p", "RuntimeMaxUSec", "-p", "ActiveEnterTimestamp"])
+
+
+def main():
+    args = sys.argv[1:] or ["status"]
+    if args[0] == "_watch" and len(args) == 2:
+        watch(int(args[1]))
+    elif args == ["_restore"]:
+        restore()
+    elif args == ["status"]:
+        status()
+    elif args == ["on"]:
+        if active(UNIT):
+            sp.run(CONTROL + ["stop", UNIT], check=True)
+        if STATE.exists() or GUARD.exists():
+            sp.run(["systemd-run", "--user", "--quiet", "--wait", "--collect",
+                    HERE, "_restore"], check=True)
+        status()
+    elif args[0] == "off" and len(args) <= 2:
+        duration = args[1] if len(args) == 2 else "60"
+        if duration == "ac":
+            seconds = 0
+            runtime = "infinity"
+        elif duration.isdigit() and 1 <= int(duration) <= 480:
+            seconds = int(duration) * 60
+            runtime = str(seconds + 15)  # independent fail-safe
+        else:
+            sys.exit("Choose 1 to 480 minutes or ac")
+        if active(UNIT) or STATE.exists() or GUARD.exists():
+            sys.exit("Already active or recovery pending. Run the on command first.")
+        # The service manager runs the restore command even if the watcher crashes.
+        sp.run(["systemd-run", "--user", "--quiet", "--collect", "--unit=" + UNIT,
+                "--property=PartOf=" + SESSION, "--property=After=" + SESSION,
+                "--property=RuntimeMaxSec=" + runtime,
+                "--property=TimeoutStopSec=10s", "--property=UMask=0077",
+                "--property=ExecStopPost=" + HERE + " _restore",
+                "/usr/bin/systemd-inhibit", "--what=idle:sleep", "--mode=block",
+                "--who=" + NAME, "--why=Temporary plugged-in development",
+                HERE, "_watch", str(seconds)], check=True)
+        for _ in range(50):
+            if active(UNIT) and STATE.exists() and (
+                brightness() == (0, 0) or (GUARD.exists() and DPMS.read_text().strip() == "Off")
+            ):
+                status()
+                return
+            time.sleep(.1)
+        sp.run(CONTROL + ["stop", UNIT])
+        sys.exit("Failed to start. Check journalctl --user -u " + UNIT)
+    else:
+        sys.exit("Usage: "+NAME+" off [minutes|ac] | on | status")
+
+
+if __name__ == "__main__":
+    main()

@@ -29,6 +29,16 @@ pub enum Shortcut {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WindowKind {
+    Unknown,
+    Normal,
+    Dialog,
+    Menu,
+    Tooltip,
+    Other,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WindowInfo {
     pub window: u32,
     pub pid: u32,
@@ -36,12 +46,30 @@ pub struct WindowInfo {
     pub class: String,
     pub title: String,
     pub transient_for: Option<u32>,
+    pub kind: WindowKind,
+    pub override_redirect: bool,
+    pub modal: bool,
     pub mapped: bool,
     pub supports_delete: bool,
     pub start_time: Option<u64>,
     /// True when the local XRes client PID corroborates `_NET_WM_PID`, or supplies it.
     pub pid_verified: bool,
     pub overlay: bool,
+}
+
+impl WindowInfo {
+    pub fn ephemeral(&self) -> bool {
+        matches!(self.kind, WindowKind::Menu | WindowKind::Tooltip)
+            || (self.override_redirect && !self.dialog())
+    }
+
+    pub fn dialog(&self) -> bool {
+        self.modal
+            || self.kind == WindowKind::Dialog
+            || (self.transient_for.is_some()
+                && !self.override_redirect
+                && !matches!(self.kind, WindowKind::Menu | WindowKind::Tooltip))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

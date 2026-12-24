@@ -361,9 +361,10 @@ impl Actor {
                 return scan;
             }
         }
-        if self.last_focus != actual && scan {
+        if self.last_focus != actual {
             // When a newly mapped child has become the focus, the catalog must
             // identify it before the session attempts to recover its owner.
+            self.display.force_scan();
             self.scan();
             scan = false;
             actual = self.observed_focus();

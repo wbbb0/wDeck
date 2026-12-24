@@ -757,6 +757,8 @@ prepare_vendor "$stock_launcher" "$stock_session" "$2" "$stock_launcher_hash" "$
         self.assertIn("--lease-connector", main)
         self.assertNotIn("gamescope-environment", steam)
         self.assertIn("unset GAMESCOPE_COMPANION_WAIT_FOR_LOCK\n$GAMESCOPECMD &", main)
+        self.assertLess(main.index("export FADE_OUT_DURATION_MS=0"),
+                        main.index("--fade-out-duration $FADE_OUT_DURATION_MS"))
         self.assertIn(f"export WDECK_HAS_BOTTOM={int(layout == 'dual')}", main)
         self.assertEqual("unset ARMADA_SECONDARY_CONNECTOR ARMADA_SECONDARY_TOUCHSCREEN" in main,
                          layout == "single")
@@ -928,8 +930,17 @@ exit 13
         self.assertFalse(self.log.exists() and "touched" in self.log.read_text())
         self.assertEqual((state / "bottom.json").read_text(), "unrelated")
 
+    def test_single_panel_developer_guard(self):
+        self.environment["WDECK_HAS_BOTTOM"] = "0"
+        helper = Path(self.environment["HOME"]) / ".local/bin/odin-oled"
+        helper.parent.mkdir(parents=True, exist_ok=True)
+        self.check_oled_ownership(helper)
+
     def test_oled_requires_usb_and_restores_only_its_own_protection(self):
         helper = self.release / "bin/pds-oled"
+        self.check_oled_ownership(helper)
+
+    def check_oled_ownership(self, helper):
         self.make_executable(helper, '''#!/usr/bin/bash
 if [[ "$1" == status ]]; then
     printf 'mode: inactive brightness: 42 actual: 42 DPMS: On guard: False saved: - USB: 1\n'

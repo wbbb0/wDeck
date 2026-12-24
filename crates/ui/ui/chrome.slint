@@ -5,17 +5,19 @@ export component Pill inherits Rectangle {
     in property <bool> primary;
     in property <bool> over-art;
     in property <string> icon;
+    in property <string> prompt;
     in property <bool> square;
     callback hit();
     height: 44*Palette.u;
-    width: t.preferred-width + (icon != "" ? 58 : 34)*Palette.u;
+    width: t.preferred-width + (prompt != "" ? 66 : icon != "" ? 58 : 34)*Palette.u;
     border-radius: square ? 10*Palette.u : self.height/2;
-    background: primary ? Palette.accent : over-art ? #101010dc : Palette.paper;
+    background: primary ? Palette.accent : over-art ? Palette.paper.with-alpha(0.84) : Palette.paper;
     border-width: over-art || primary ? 0px : 1px;
     border-color: tap.has-hover ? Palette.accent : Palette.line;
     if icon != "" : Glyph {x:14*Palette.u;y:(parent.height - self.height)/2;width:15*Palette.u;kind:root.icon;ink:t.color;}
-    t := Label { x:root.icon!="" ? 22*Palette.u : 0px; width:parent.width - self.x; height:parent.height;
-        color: root.primary ? Palette.on-accent : root.over-art ? white : Palette.ink;
+    if prompt!="" : ButtonPrompt {x:14*Palette.u;y:(parent.height - self.height)/2;code:root.prompt;ink:t.color;}
+    t := Label { x:root.prompt!="" ? 30*Palette.u : root.icon!="" ? 22*Palette.u : 0px; width:parent.width - self.x; height:parent.height;
+        color: root.primary ? Palette.on-accent : Palette.ink;
         text:root.label; font-weight:root.primary ? 750 : 550; horizontal-alignment:center; }
     opacity: tap.pressed ? 0.72 : 1;
     tap:=TouchArea { clicked => {root.hit();} }
@@ -34,8 +36,12 @@ export component Header inherits Rectangle {
     callback select(int);
     callback back();
     in property <bool> over-art;
-    background:over-art ? Palette.paper.with-alpha(Palette.light ? 0.86 : 0.67) : Palette.paper;
-    Rectangle { y: parent.height - 1px; height: 1px; background: root.over-art ? transparent : Palette.line; }
+    in property <float> art-progress;
+    in property <bool> dragging;
+    private property <float> progress:art-progress;
+    animate progress {duration:root.dragging ? 0ms : Palette.smooth;easing:cubic-bezier(0.2,0.77,0.14,1);}
+    background:over-art ? Palette.paper.with-alpha(progress) : Palette.paper;
+    Rectangle { y: parent.height - 1px; height: 1px; background: root.over-art ? Palette.line.with-alpha(root.progress) : Palette.line; }
     if show-brand : Path { x:27*Palette.u; y:parent.height/2 - 8*Palette.u; width:26*Palette.u; height:16*Palette.u;
         fill:Palette.accent; commands:"M 6 0 L 11 0 L 5 16 L 0 16 Z M 14 0 H 19 L 13 16 H 8 Z M 22 0 H 27 L 21 16 H 16 Z"; }
     if show-brand : Label { x:58*Palette.u; width:90*Palette.u; height:parent.height; font-weight:900; font-size:20*Palette.u; text:"wDeck"; }
@@ -101,8 +107,12 @@ export component Footer inherits Rectangle {
     in property <bool> compact;
     callback hit(string);
     in property <bool> over-art;
-    background:over-art ? Palette.paper.with-alpha(Palette.light ? 0.86 : 0.67) : Palette.paper;
-    Rectangle {y:0px;height:1px;background:root.over-art ? transparent : Palette.line;}
+    in property <float> art-progress;
+    in property <bool> dragging;
+    private property <float> progress:art-progress;
+    animate progress {duration:root.dragging ? 0ms : Palette.smooth;easing:cubic-bezier(0.2,0.77,0.14,1);}
+    background:over-art ? Palette.paper.with-alpha(progress) : Palette.paper;
+    Rectangle {y:0px;height:1px;background:root.over-art ? Palette.line.with-alpha(root.progress) : Palette.line;}
     HorizontalLayout {
         x: root.compact ? 4*Palette.u : 19*Palette.u; width:self.preferred-width; y:5*Palette.u; height:parent.height - 10*Palette.u;
         for hint in root.actions : Action { hint:hint;hit(action)=>{root.hit(action);} }

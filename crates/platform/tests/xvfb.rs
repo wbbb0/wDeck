@@ -1040,3 +1040,100 @@ fn pointer_click(connection: &RustConnection, root: Window) -> Window {
     };
     event.event
 }
+
+#[test]
+#[ignore = "requires a local Xvfb executable; launches a private display"]
+fn override_redirect_menu_outside_client_list_is_observed_without_stealing_focus() {
+    let server = Server::start();
+    let (connection, root) = server.connect();
+    let main = window(&connection, root, b"ordinary app", true);
+    let menu = window(&connection, root, b"", false);
+    connection
+        .change_window_attributes(
+            menu,
+            &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().override_redirect(1),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    connection
+        .change_property32(
+            PropMode::REPLACE,
+            menu,
+            atom(&connection, b"_NET_WM_WINDOW_TYPE"),
+            AtomEnum::ATOM,
+            &[atom(&connection, b"_NET_WM_WINDOW_TYPE_POPUP_MENU")],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    set(&connection, root, b"_NET_CLIENT_LIST", &[main]);
+    let platform = spawn(Some(server.display.clone())).unwrap();
+    wait_event(
+        &platform,
+        |event| matches!(event, Event::Windows(w) if w.iter().any(|w| w.window == main)),
+    );
+    platform
+        .commands
+        .send(Command::Focus {
+            generation: 1,
+            window: main,
+            app_id: 0,
+        })
+        .unwrap();
+    wait_event(&platform, |event| {
+        matches!(event, Event::Focused { generation: 1, .. })
+    });
+    connection.map_window(menu).unwrap().check().unwrap();
+    focus(&connection, menu);
+    let mut cataloged = false;
+    wait_event(&platform, |event| {
+        if let Event::Windows(windows) = event {
+            if let Some(w) = windows.iter().find(|w| w.window == menu && w.mapped) {
+                assert!(w.override_redirect && w.ephemeral() && w.pid_verified);
+                assert_eq!(w.transient_for, None);
+                assert_eq!(w.kind, wdeck_platform::WindowKind::Menu);
+                cataloged = true;
+            }
+        }
+        if matches!(event, Event::ExternalFocus { window: Some(w) } if *w == menu) {
+            assert!(cataloged);
+            return true;
+        }
+        false
+    });
+    platform
+        .commands
+        .send(Command::VerifyFocus { generation: 1 })
+        .unwrap();
+    wait_event(&platform, |event| {
+        matches!(event, Event::Failed { generation: 1, .. })
+    });
+    assert_eq!(
+        connection.get_input_focus().unwrap().reply().unwrap().focus,
+        menu
+    );
+    // Missing EWMH type and missing parent still leave the override-redirect
+    // menu ephemeral. A rescan is observational and must not reactivate main.
+    connection
+        .delete_property(menu, atom(&connection, b"_NET_WM_WINDOW_TYPE"))
+        .unwrap()
+        .check()
+        .unwrap();
+    platform.commands.send(Command::Scan).unwrap();
+    wait_event(&platform, |event| {
+        matches!(event, Event::Windows(windows)
+        if windows.iter().any(|w| w.window == menu && w.kind == wdeck_platform::WindowKind::Unknown && w.ephemeral()))
+    });
+    assert_eq!(
+        connection.get_input_focus().unwrap().reply().unwrap().focus,
+        menu
+    );
+    connection.destroy_window(menu).unwrap().check().unwrap();
+    wait_event(
+        &platform,
+        |event| matches!(event, Event::Windows(windows) if windows.iter().all(|w| w.window != menu)),
+    );
+    platform.commands.send(Command::Shutdown).unwrap();
+    platform.thread.join().unwrap();
+}

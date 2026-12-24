@@ -1,0 +1,15 @@
+import {Palette} from "theme.slint";
+
+// The owner provides the outer bounds in the same space as the moving content.
+// This is a visual only. Hit testing and keyboard ownership stay with the target.
+export component FocusRing inherits Rectangle {
+    in property <bool> direct;
+    in property <length> radius: 14*Palette.u;
+    border-radius:min(self.width/2,self.height/2,root.radius);
+    border-width:2.4*Palette.u;
+    border-color:Palette.accent;
+    animate x, y, width, height, border-radius {
+        duration: root.direct || Palette.reduced ? 0ms : 145ms;
+        easing: cubic-bezier(0.2,0.77,0.14,1);
+    }
+}

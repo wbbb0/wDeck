@@ -194,6 +194,9 @@ reload_units() { timeout 12s systemctl --user daemon-reload; }
 
 find_oled() {
     local helper=${WDECK_PDS_OLED:-} status
+    if [[ $panel_layout == single ]]; then
+        helper="$HOME/.local/bin/odin-oled"
+    fi
     if [[ -z "$helper" ]]; then
         helper=$(type -P pds-oled || true)
     fi
@@ -229,7 +232,7 @@ arm_once() {
     find "$results" -regextype posix-extended -mindepth 1 -maxdepth 1 -type f -mmin +15 \
         -regex '.*/([a-f0-9]{64}|\.status\.[A-Za-z0-9]{8})' -delete || true
     oled=
-    if [[ $panel_layout == dual ]]; then oled=$(find_oled || true); fi
+    oled=$(find_oled || true)
     check_system_idle || return 1
     ticket_temp="$state/.ticket.$id"
     drop_temp="$drop_dir/.wdeck.$id"

@@ -70,6 +70,7 @@ impl Core {
             Field::new("battery", "电池与供电")
                 .value(&self.status.battery)
                 .glyph("power"),
+            Field::new("idle", "电源与睡眠").glyph("power"),
             Field::new("quiet", "免打扰")
                 .note("不弹出横幅，通知仍保留在侧边栏")
                 .toggle(self.theme.quiet),
@@ -438,6 +439,8 @@ impl Core {
     ) -> Result<()> {
         match (&v, key) {
             (View::System, "proxy") => return self.push(r, View::Proxy),
+            (View::System, "idle") => return self.push(r, View::Idle),
+            (View::Idle, _) => return self.idle_field(r, key, &value),
             (View::Proxy, _) => return self.proxy_field(r, key, &value),
             (_, "wifi" | "bluetooth" | "audio" | "display") => {
                 return self.push(r, View::Device(key.into()))

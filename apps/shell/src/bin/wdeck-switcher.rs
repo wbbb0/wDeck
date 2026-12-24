@@ -18,6 +18,7 @@ struct Switcher {
     pending_run: Option<String>,
     pending_action: String,
     opening: bool,
+    dragging: bool,
 }
 const TERMINATE: &str = "请求结束进程";
 fn options(card: &Card) -> (&str, &str) {
@@ -27,12 +28,30 @@ fn options(card: &Card) -> (&str, &str) {
         _ => (&card.close_label, ""),
     }
 }
+fn task_line(card: &Card, c: &mut Context) -> Line {
+    Line {
+        id: card.id.as_str().into(),
+        title: card.title.as_str().into(),
+        note: card.subtitle.as_str().into(),
+        pix: c.image(&card.art, Size::Cover),
+        icon: match card.id.as_str() {
+            "files" => "folder",
+            "steam" => "steam",
+            s if s.starts_with("import:") => "add",
+            _ => "gamepad",
+        }
+        .into(),
+        on: card.attention,
+        ..Default::default()
+    }
+}
 impl Switcher {
     fn rows(&self) -> Axis {
         Axis::new(self.cards.len().div_ceil(3), 2.)
     }
 
     fn scroll_by(&mut self, pixels: f32) -> bool {
+        self.dragging = true;
         let old = self.scroll;
         let rows = self.rows();
         self.scroll = rows.clamp(old + pixels / self.pitch.max(1.));
@@ -106,6 +125,11 @@ impl wdeck_ui::Application for Switcher {
 
     fn handle(&mut self, c: &mut Context, event: Action) {
         match event {
+            Action::Receive(Event::Transition { destination, .. }) => {
+                if let Some(i) = self.cards.iter().position(|card| card.id == destination) {
+                    self.index = i;
+                }
+            }
             Action::Receive(Event::Tasks(list)) => {
                 let old = if std::mem::take(&mut self.opening) {
                     None
@@ -134,6 +158,7 @@ impl wdeck_ui::Application for Switcher {
             }
             Action::Receive(Event::Activation { active: true, .. }) => {
                 self.opening = true;
+                self.dragging = true;
                 self.index = self.cards.iter().position(|g| g.foreground).unwrap_or(0);
                 self.pending.clear();
                 self.pending_run = None;
@@ -194,30 +219,30 @@ impl wdeck_ui::Application for Switcher {
             offset: first as i32,
             total: self.cards.len() as i32,
             scroll: self.scroll,
+            ease: !std::mem::take(&mut self.dragging),
             ..Default::default()
         };
         sync_rows(
             lines,
             self.cards[first..(rows.end * 3).min(self.cards.len())]
                 .iter()
-                .map(|card| Line {
-                    id: card.id.as_str().into(),
-                    title: card.title.as_str().into(),
-                    note: card.subtitle.as_str().into(),
-                    pix: c.image(&card.art, Size::Cover),
-                    icon: match card.id.as_str() {
-                        "files" => "folder",
-                        "steam" => "steam",
-                        s if s.starts_with("import:") => "add",
-                        _ => "gamepad",
-                    }
-                    .into(),
-                    on: card.attention,
-                    ..Default::default()
-                })
+                .map(|card| task_line(card, c))
                 .collect(),
             |lines| data.lines = lines,
         );
+        let origin = self
+            .cards
+            .iter()
+            .position(|card| card.foreground)
+            .unwrap_or(self.index);
+        // The previous task may be far outside the virtualized target page.
+        let source = self
+            .cards
+            .get(origin)
+            .map(|card| task_line(card, c))
+            .unwrap_or_default();
+        c.w.set_origin_card(source);
+        c.w.set_origin_index(origin as i32);
         c.w.set_data(data);
         let (close, extra) = self.cards.get(self.index).map_or(("", ""), options);
         hints(

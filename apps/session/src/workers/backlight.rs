@@ -13,9 +13,24 @@ pub(super) fn transaction() -> std::sync::MutexGuard<'static, ()> {
     GATE.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
+pub(super) fn main_transaction() -> std::sync::MutexGuard<'static, ()> {
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GATE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 pub(super) trait Panel {
     fn read(&self) -> Option<Backlight>;
     fn write(&self, expected: u32, level: u32) -> Option<Backlight>;
+}
+
+pub(super) struct MainPanel(pub Device);
+impl Panel for MainPanel {
+    fn read(&self) -> Option<Backlight> {
+        self.0.main_backlight()
+    }
+    fn write(&self, expected: u32, level: u32) -> Option<Backlight> {
+        self.0.set_main_backlight(expected, level).ok()
+    }
 }
 
 impl Panel for Device {
@@ -38,8 +53,13 @@ pub(super) struct Lease<P> {
 }
 
 impl<P: Panel> Lease<P> {
+    pub(super) fn owns_override(&self) -> bool {
+        self.prior.is_some()
+    }
     pub(super) fn open(panel: P, runtime: &Path) -> Self {
-        let journal = runtime.join("bottom.json");
+        Self::with_journal(panel, runtime.join("bottom.json"))
+    }
+    pub(super) fn with_journal(panel: P, journal: PathBuf) -> Self {
         let prior = fs::read_to_string(&journal)
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
@@ -107,6 +127,14 @@ impl<P: Panel> Lease<P> {
     }
 }
 
+impl Lease<MainPanel> {
+    pub(super) fn panel_active(&self, plugged: bool) -> bool {
+        self.panel.0.active()
+            && !crate::idle::playing()
+            && self.panel.0.local_status().power.plugged == Some(plugged)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +174,23 @@ mod tests {
             self.reads_fail.set(self.fail_after_write.get());
             self.read()
         }
+    }
+
+    #[test]
+    fn main_and_bottom_have_independent_recovery_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bottom = Lease::open(Fake::new(800, 800), dir.path());
+        let mut main =
+            Lease::with_journal(Fake::new(1700, 1700), dir.path().join("main-idle.json"));
+        assert!(bottom.dimmed());
+        assert!(main.dimmed());
+        assert_eq!(fs::read_to_string(&bottom.journal).unwrap(), "800");
+        assert_eq!(fs::read_to_string(&main.journal).unwrap(), "1700");
+        assert!(main.restore());
+        assert_eq!(main.panel.read().unwrap().requested, 1700);
+        assert!(bottom.journal.exists());
+        assert!(bottom.restore());
+        assert_eq!(bottom.panel.read().unwrap().requested, 800);
     }
 
     #[test]

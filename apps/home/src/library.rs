@@ -42,6 +42,7 @@ pub struct Library {
     pub recent: Vec<usize>,
     pub grid: Vec<usize>,
     pub history: usize,
+    game_history: usize,
     pub index: usize,
     pub shift: f32,
     pub column: usize,
@@ -59,6 +60,7 @@ pub struct Library {
     last: Option<(Target, String, Instant, f32, f32)>,
     pointer: Option<Press>,
     pub dragged: bool,
+    pub direct: bool,
     lock: Option<(Nav, Instant)>,
     pub initial: bool,
     unfiltered: Option<Bookmark>,
@@ -66,6 +68,21 @@ pub struct Library {
 pub const SORTS: [&str; 4] = ["游戏名称", "最近游玩", "最近添加", "制作组"];
 pub const FILTERS: [&str; 4] = ["全部", "已安装", "本地游戏", "Steam"];
 impl Library {
+    pub fn recent_len(&self) -> usize {
+        self.recent.len() + usize::from(self.grid.len() > 32 && !self.favorite)
+    }
+
+    pub fn library_entry(&self) -> bool {
+        self.top && self.history == self.recent.len() && self.recent_len() > self.recent.len()
+    }
+
+    pub fn open_grid(&mut self) {
+        self.cancel();
+        self.top = false;
+        self.hero = None;
+        self.reveal();
+    }
+
     pub fn hero_action(&self) -> Option<HeroAction> {
         self.hero.filter(|_| self.top)
     }
@@ -132,6 +149,11 @@ impl Library {
             .recent
             .get(self.history)
             .map(|i| old_games[*i].id.as_str());
+        let old_entry = self.library_entry();
+        let old_game = self
+            .recent
+            .get(self.game_history)
+            .map(|&i| old_games[i].id.as_str());
         let old_grid = self.grid.get(self.index).map(|i| old_games[*i].id.as_str());
         let q = self.query.trim().to_lowercase();
         let mut grid: Vec<_> = self
@@ -171,15 +193,20 @@ impl Library {
                 g.id.clone(),
             )
         });
-        let mut recent = if self.favorite {
-            vec![]
-        } else {
-            grid.iter()
-                .filter(|&&i| games[i].last_played > 0)
-                .copied()
-                .collect()
-        };
-        recent.sort_by_key(|i| std::cmp::Reverse(games[*i].last_played));
+        let mut recent = if self.favorite { vec![] } else { grid.clone() };
+        recent.sort_by_cached_key(|&i| {
+            let g = &games[i];
+            (
+                g.last_played <= 0,
+                std::cmp::Reverse(if g.last_played > 0 {
+                    g.last_played
+                } else {
+                    g.added
+                }),
+                g.name.to_lowercase(),
+                g.id.clone(),
+            )
+        });
         recent.truncate(32);
         let moving = self.pointer.is_some() || self.dragged;
         let changed = |old: &[usize], new: &[usize]| {
@@ -190,14 +217,28 @@ impl Library {
         // Both lists are on-screen while crossing between the two pages.
         let interrupted = moving
             && (self.recent.is_empty() != recent.is_empty()
+                || (self.grid.len() > 32) != (grid.len() > 32)
                 || (self.snap < 1. && changed(&self.recent, &recent))
                 || (self.snap > 0. && changed(&self.grid, &grid)));
 
         self.index = self.anchor(&grid, old_grid, self.index);
-        self.history = self.anchor(&recent, old_recent, self.history);
+        self.game_history = self.anchor(&recent, old_game, self.game_history);
+        self.history = if old_entry && grid.len() > 32 {
+            recent.len()
+        } else {
+            self.anchor(&recent, old_recent, self.history)
+        };
         if recent.get(self.history).map(|&i| games[i].id.as_str()) != old_recent {
             self.hero = None;
         }
+        self.direct |= (old_entry && grid.len() <= 32)
+            || (self.top
+                && !old_entry
+                && old_recent.is_some()
+                && recent.get(self.history).map(|&i| games[i].id.as_str()) != old_recent)
+            || (!self.top
+                && old_grid.is_some()
+                && grid.get(self.index).map(|&i| games[i].id.as_str()) != old_grid);
         self.grid = grid;
         self.recent = recent;
         if !self.initial && !self.grid.is_empty() {
@@ -217,6 +258,7 @@ impl Library {
         }
         self.width = w;
         self.height = h;
+        self.direct = true;
         self.columns = ((w - 56.) / 124.).floor().clamp(4., 10.) as usize;
         self.cancel();
         self.reveal();
@@ -240,7 +282,7 @@ impl Library {
         Axis::new(self.grid.len().div_ceil(self.cols()), self.visible())
     }
     fn strip(&self) -> Axis {
-        Axis::new(self.recent.len(), self.cols() as f32)
+        Axis::new(self.recent_len(), self.cols() as f32)
     }
     pub fn window(&self) -> std::ops::Range<usize> {
         let rows = self.rows().window(self.scroll, 2);
@@ -249,7 +291,13 @@ impl Library {
     pub fn recent_window(&self) -> std::ops::Range<usize> {
         self.strip().window(self.shift, 5)
     }
+    fn remember_recent(&mut self) {
+        if self.top && self.history < self.recent.len() {
+            self.game_history = self.history;
+        }
+    }
     pub fn reveal(&mut self) {
+        self.remember_recent();
         if !self.top {
             self.hero = None;
         }
@@ -273,17 +321,20 @@ impl Library {
             return;
         }
         self.cancel();
+        self.direct = false;
         let w = self.cols();
         let n = self.grid.len();
         let was = self.top;
         if nav == Nav::Lt && !self.recent.is_empty() {
             self.hero = None;
             self.top = true;
-            self.scroll = 0.;
+            if self.library_entry() {
+                self.history = self.game_history.min(self.recent.len().saturating_sub(1));
+            }
         }
         if self.top {
             match nav {
-                Nav::Up => {
+                Nav::Up if !self.library_entry() => {
                     self.hero.get_or_insert(HeroAction::Play);
                 }
                 Nav::Left if self.hero.is_some() => self.hero = Some(HeroAction::Play),
@@ -291,7 +342,7 @@ impl Library {
                 Nav::Down | Nav::B if self.hero.is_some() => self.hero = None,
                 Nav::Left => self.history = self.history.saturating_sub(1),
                 Nav::Right => {
-                    self.history = (self.history + 1).min(self.recent.len().saturating_sub(1))
+                    self.history = (self.history + 1).min(self.recent_len().saturating_sub(1))
                 }
                 Nav::Down | Nav::Rt => {
                     self.column = self
@@ -349,7 +400,7 @@ impl Library {
                 return None;
             }
             let item = (col + self.shift).floor() as usize;
-            self.recent.get(item).map(|_| Target { recent: true, item })
+            (item < self.recent_len()).then_some(Target { recent: true, item })
         } else {
             let row = (y - 74.) / self.row() + self.scroll;
             if row < 0. || row.fract() * self.row() > self.tile_h() {
@@ -363,6 +414,7 @@ impl Library {
         }
     }
     fn focus(&mut self, t: Target) {
+        self.direct = false;
         self.hero = None;
         self.top = t.recent;
         if self.top {
@@ -371,6 +423,7 @@ impl Library {
             self.index = t.item;
             self.column = t.item % self.cols();
         }
+        self.remember_recent();
     }
     pub fn wheel(&mut self, dx: f32, dy: f32) {
         self.cancel();
@@ -406,6 +459,7 @@ impl Library {
                 let axis = self.strip();
                 self.shift = axis.clamp(old + pixels / self.step());
                 self.history = axis.follow(self.shift, self.history);
+                self.remember_recent();
                 self.shift != old
             }
             Surface::LibraryGrid if !self.top => {
@@ -423,6 +477,7 @@ impl Library {
             let axis = self.strip();
             self.shift = axis.snap(self.shift);
             self.history = axis.follow(self.shift, self.history);
+            self.remember_recent();
         }
     }
     pub fn gesture(&mut self, mode: &str, x: f32, y: f32) -> Option<Gesture> {
@@ -437,6 +492,7 @@ impl Library {
                 Some(Gesture::Navigate(Nav::Y))
             }
             "down" | "brake" => {
+                self.direct = true;
                 self.hero = None;
                 if mode == "brake" {
                     self.last = None;
@@ -511,6 +567,10 @@ impl Library {
                     return None;
                 }
                 self.focus(t);
+                if self.library_entry() {
+                    self.open_grid();
+                    return None;
+                }
                 let id = self.select()?.id.clone();
                 if self.last.as_ref().is_some_and(|(prev, old, end, sx, sy)| {
                     t == *prev
@@ -549,6 +609,112 @@ mod tests {
         ));
         l
     }
+    #[test]
+    fn recent_contains_unplayed_games_and_a_separate_overflow_entry() {
+        for count in [0, 1, 32, 33, 2_000] {
+            let mut l = lib(count);
+            for g in &mut l.games {
+                g.last_played = 0;
+            }
+            l.reconcile(None);
+            assert_eq!(l.recent.len(), count.min(32));
+            assert_eq!(l.recent_len(), count.min(32) + usize::from(count > 32));
+            assert_eq!(l.games.len(), count);
+            assert_eq!(l.top, count > 0);
+            assert!(l.recent_window().len() <= 33);
+            if count > 32 {
+                l.history = 31;
+                l.reveal();
+                let id = l.select().unwrap().id.clone();
+                l.nav(Nav::Right);
+                assert!(l.library_entry());
+                assert!(l.select().is_none());
+                l.nav(Nav::Up);
+                assert_eq!(l.hero_action(), None);
+                l.index = 18;
+                l.scroll = 1.;
+                l.open_grid();
+                assert_eq!(l.index, 18);
+                assert_eq!(l.scroll, 1.);
+                l.nav(Nav::Lt);
+                assert_eq!(l.select().unwrap().id, id);
+            }
+        }
+    }
+
+    #[test]
+    fn recent_order_is_independent_and_restores_ids_and_entry() {
+        let mut l = lib(40);
+        for g in &mut l.games {
+            g.last_played = 0;
+            g.added = 5;
+        }
+        l.games[7].last_played = 10;
+        l.games[8].last_played = 10;
+        l.games[8].name = l.games[7].name.clone();
+        l.games[9].added = 20;
+        l.reconcile(None);
+        let ids = |l: &Library| {
+            l.recent
+                .iter()
+                .map(|&i| l.games[i].id.clone())
+                .collect::<Vec<_>>()
+        };
+        let expected = ids(&l);
+        assert_eq!(&expected[..3], &["7", "8", "9"]);
+        l.history = 2;
+        l.reveal();
+        l.sort = 2;
+        l.reconcile(Some(l.games.iter().rev().cloned().collect()));
+        assert_eq!(ids(&l), expected);
+        assert_eq!(l.select().unwrap().id, "9");
+        l.history = 32;
+        l.reconcile(None);
+        assert!(l.library_entry());
+        // Removing the overflow restores the nearest real card.
+        let games = l
+            .games
+            .iter()
+            .filter(|g| g.id != "9")
+            .take(32)
+            .cloned()
+            .collect();
+        l.reconcile(Some(games));
+        assert!(!l.library_entry());
+        assert!(l.select().is_some());
+        assert!(l.direct);
+        l.conditions("missing".into(), 0);
+        assert_eq!(l.recent_len(), 0);
+    }
+
+    #[test]
+    fn removing_the_overflow_entry_cancels_a_pending_gesture() {
+        let mut l = lib(33);
+        l.history = 32;
+        l.reveal();
+        let x = 36. + (32. - l.shift) * l.step() + 20.;
+        l.gesture("down", x, 310.);
+        assert!(l.reconcile(Some(l.games[..32].to_vec())));
+        assert!(!l.library_entry());
+        assert_eq!(l.history, 31);
+        assert_eq!(l.gesture("up", x, 310.), None);
+        assert!(l.direct);
+    }
+
+    #[test]
+    fn overflow_click_opens_grid_without_a_game_action() {
+        let mut l = lib(50);
+        l.history = 32;
+        l.reveal();
+        assert!(l.library_entry());
+        let x = 36. + (32. - l.shift) * l.step() + 20.;
+        assert_eq!(l.gesture("down", x, 310.), None);
+        assert_eq!(l.gesture("up", x, 310.), None);
+        assert!(!l.top);
+        assert_eq!(l.index, 0);
+        assert_eq!(l.hero_action(), None);
+    }
+
     #[test]
     fn clear_conditions_recovers_position_across_empty_and_changed_results() {
         let mut l = lib(150);
@@ -744,18 +910,20 @@ mod tests {
         assert_eq!(l.gesture("up", 220., 130.), None);
     }
     #[test]
-    fn no_history_and_no_lateral_wrap() {
+    fn unplayed_history_and_no_lateral_wrap() {
         let mut l = lib(41);
         for g in &mut l.games {
             g.last_played = 0;
         }
         l.reconcile(None);
-        assert!(!l.top);
+        assert!(l.top);
+        l.nav(Nav::Down);
+        l.cancel();
         for _ in 0..10 {
             l.nav(Nav::Right);
         }
         assert_eq!(l.index, 6);
         l.nav(Nav::Lt);
-        assert!(!l.top);
+        assert!(l.top);
     }
 }

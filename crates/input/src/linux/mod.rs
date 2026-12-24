@@ -1,3 +1,4 @@
+mod activity;
 mod devices;
 mod output;
 
@@ -8,6 +9,7 @@ pub(crate) struct LinuxBackend {
     devices: devices::Devices,
     output: output::Output,
     output_fault: Option<String>,
+    activity: Option<activity::Monitor>,
 }
 
 impl LinuxBackend {
@@ -16,11 +18,18 @@ impl LinuxBackend {
             devices: devices::Devices::new(options.devices),
             output: output::Output::new(options.display, options.allow_virtual_gamepad),
             output_fault: None,
+            activity: None,
         }
     }
 }
 
 impl Backend for LinuxBackend {
+    fn idle_tracking(&mut self, enabled: bool) {
+        if self.activity.is_some() == enabled {
+            return;
+        }
+        self.activity = enabled.then(activity::Monitor::start);
+    }
     fn poll(&mut self, now: Instant) -> Vec<Result<PhysicalEvent, String>> {
         if let Err(error) = self.devices.maintain_passthrough(now, |releasing| {
             self.output.maintain_passthrough(now, releasing)
@@ -28,7 +37,10 @@ impl Backend for LinuxBackend {
             self.output_fault = Some(error);
             return Vec::new();
         }
-        let batch = self.devices.poll(now);
+        let mut batch = self.devices.poll(now);
+        if let Some(activity) = &self.activity {
+            batch.extend(activity.events.try_iter().map(Ok));
+        }
         if self.devices.has_passthrough()
             && batch
                 .iter()

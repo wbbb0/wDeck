@@ -77,7 +77,8 @@ prepare_primary() {
 }
 
 prepare_oled() {
-    [[ ${WDECK_HAS_BOTTOM:-0} == 1 && -n "$oled_helper" ]] || return 0
+    [[ -n "$oled_helper" ]] || return 0
+    [[ ${WDECK_HAS_BOTTOM:-0} == 1 || "$oled_helper" == "$HOME/.local/bin/odin-oled" ]] || return 0
     local status
     [[ -x "$oled_helper" ]] || { say 'recorded OLED helper is unavailable'; return 1; }
     status=$(timeout 5s "$oled_helper" status) || return 1
@@ -122,6 +123,9 @@ cleanup_supervisor() {
     finish_controller_watch
     finish_child
     recover_stock_power || { clean=0; say 'stock power handler recovery is pending'; }
+    if [[ -f "$run_state/main-idle.json" && ! -L "$run_state/main-idle.json" ]]; then
+        timeout 8s "$core" --recover-main-idle || { clean=0; say 'main idle backlight recovery pending'; }
+    fi
     if [[ ${WDECK_HAS_BOTTOM:-0} == 1 && -f "$run_state/bottom.json" && ! -L "$run_state/bottom.json" ]]; then
         timeout 8s "$core" --recover-bottom || { clean=0; say 'bottom backlight recovery pending'; }
     fi

@@ -123,11 +123,27 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         dispatch(Action::Custom("Exit".into()));
         slint::CloseRequestResponse::KeepWindowShown
     });
-    if std::env::var_os("WDECK_TIMING").is_some() {
+    let timed = std::env::var_os("WDECK_TIMING").is_some();
+    if timed || role.is_layer() {
         w.window()
             .set_rendering_notifier(move |state, _| {
                 if matches!(state, slint::RenderingState::AfterRendering) {
-                    timing(role, "render");
+                    if timed {
+                        timing(role, "render");
+                    }
+                    if role.is_layer() {
+                        RT.with(|slot| {
+                            let Ok(mut runtime) = slot.try_borrow_mut() else {
+                                return;
+                            };
+                            let Some(rt) = runtime.as_mut() else { return };
+                            if rt.c.exit_token.is_some() && rt.c.w.get_exit_painted() {
+                                if let Some(token) = rt.c.exit_token.take() {
+                                    rt.c.send(Command::TransitionDone(token));
+                                }
+                            }
+                        });
+                    }
                 }
             })
             .ok();
@@ -159,6 +175,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         keyboard: Keyboard::default(),
         status: indicators,
         theme: appearance,
+        exit_token: None,
         msg_timer: slint::Timer::default(),
         current_toast: None,
         scroll_timer: slint::Timer::default(),

@@ -11,6 +11,7 @@ pub struct Request {
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Command {
     Pong(u64),
+    TransitionDone(u64),
     Online {
         window: u32,
     },
@@ -129,6 +130,13 @@ pub enum Event {
         apps: Vec<Application>,
     },
     Tasks(Vec<Card>),
+    /// Cosmetic only. The session still validates every input and focus handoff.
+    Transition {
+        generation: u64,
+        token: u64,
+        destination: String,
+        direction: i8,
+    },
     Page(Option<Box<Page>>),
     Adjusted(u64),
     Navigate(Nav),

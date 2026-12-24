@@ -59,6 +59,104 @@ fn focus(engine: &mut Engine, target: Target, preset: Preset) {
     engine.confirm_focus(generation, target, preset);
 }
 
+#[test]
+fn main_wake_consumes_button_until_release_and_ignores_stick_drift() {
+    let mut engine = Engine::default();
+    let now = Instant::now();
+    attach(&mut engine, 1, vec![], [0.0; 6], now);
+    focus(&mut engine, UI, Preset::desktop());
+    engine.effects.clear();
+    engine.configure(InputCommand::SetIdleTracking(true), now);
+    engine.physical(
+        PhysicalEvent::Axis {
+            device: 1,
+            axis: Axis::LeftX,
+            raw: 1200,
+            normalized: 0.08,
+        },
+        now,
+    );
+    assert!(!engine
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::Event(InputEvent::Activity))));
+    engine.effects.clear();
+    engine.configure(InputCommand::SetMainAwake(false), now);
+    engine.physical(
+        PhysicalEvent::Button {
+            device: 1,
+            button: Button::South,
+            pressed: true,
+        },
+        now,
+    );
+    assert!(engine
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::Event(InputEvent::Activity))));
+    assert!(!engine.effects.iter().any(|e| matches!(
+        e,
+        Effect::Event(InputEvent::Navigate { .. }) | Effect::Output(_)
+    )));
+    engine.configure(InputCommand::SetMainAwake(true), now);
+    engine.effects.clear();
+    engine.physical(
+        PhysicalEvent::Button {
+            device: 1,
+            button: Button::South,
+            pressed: false,
+        },
+        now,
+    );
+    assert!(!engine
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::Event(InputEvent::Navigate { .. }))));
+    engine.effects.clear();
+    engine.physical(
+        PhysicalEvent::Button {
+            device: 1,
+            button: Button::South,
+            pressed: true,
+        },
+        now,
+    );
+    assert!(engine
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::Event(InputEvent::Navigate { pressed: true, .. }))));
+}
+
+#[test]
+fn main_dark_keeps_bottom_idle_timer_and_activity_from_held_controls() {
+    let mut engine = Engine::default();
+    let now = Instant::now();
+    attach(&mut engine, 1, vec![], [0.0; 6], now);
+    focus(&mut engine, UI, Preset::desktop());
+    engine.configure(InputCommand::SetIdleTracking(true), now);
+    engine.configure(InputCommand::SetBottomState(BottomState::On), now);
+    engine.configure(InputCommand::SetBottomTimeout(5), now);
+    engine.configure(InputCommand::SetMainAwake(false), now);
+    engine.physical(
+        PhysicalEvent::Button {
+            device: 1,
+            button: Button::South,
+            pressed: true,
+        },
+        now,
+    );
+    engine.effects.clear();
+    engine.tick(now + Duration::from_secs(6));
+    assert!(engine
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::Event(InputEvent::Activity))));
+    assert!(engine
+        .effects
+        .iter()
+        .any(|e| matches!(e, Effect::Event(InputEvent::BottomIdle))));
+}
+
 fn attach(engine: &mut Engine, id: u64, buttons: Vec<Button>, axes: [f32; 6], now: Instant) {
     let info = DeviceInfo {
         id,
@@ -127,6 +225,48 @@ fn home(engine: &mut Engine) -> Vec<HomeAction> {
 
 fn mouse(pressed: bool) -> OutputEvent {
     OutputEvent::Button(OutputButton::Mouse(MouseButton::Left), pressed)
+}
+
+#[test]
+fn menu_suspension_keeps_global_controls_but_never_emits_application_output() {
+    let mut engine = Engine::default();
+    let now = Instant::now();
+    attach(&mut engine, 1, vec![], [0.0; 6], now);
+    focus(&mut engine, GAME, Preset::desktop());
+    button(&mut engine, 1, Button::South, true, now);
+    take(&mut engine);
+    let generation = engine.generation + 1;
+    assert!(engine.begin_focus(generation));
+    engine.suspend_controls();
+    take(&mut engine); // the old held binding has been neutralized
+    for key in [Button::South, Button::East, Button::Up] {
+        button(&mut engine, 1, key, true, now);
+        button(&mut engine, 1, key, false, now);
+    }
+    axis(&mut engine, 1, Axis::LeftX, 1.0, now);
+    axis(&mut engine, 1, Axis::RightY, 1.0, now);
+    engine.tick(now + Duration::from_millis(20));
+    let (events, output) = take(&mut engine);
+    assert!(output.is_empty());
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, InputEvent::Navigate { .. })));
+    button(&mut engine, 1, Button::QuickAccess, true, now);
+    button(&mut engine, 1, Button::QuickAccess, false, now);
+    assert!(take(&mut engine)
+        .0
+        .iter()
+        .any(|e| matches!(e, InputEvent::QuickAccess { generation: g } if *g == generation)));
+    engine.configure(InputCommand::SetDoubleClick(false), now);
+    button(&mut engine, 1, Button::Home, true, now);
+    button(&mut engine, 1, Button::Home, false, now);
+    assert_eq!(home(&mut engine), vec![HomeAction::ToggleSwitcher]);
+    // A stale confirmation cannot prepare a menu as an application target.
+    engine.confirm_focus(generation, GAME, Preset::desktop());
+    assert_eq!(engine.target, Target::Disabled);
+    assert!(engine.begin_focus(generation + 1));
+    engine.confirm_focus(generation + 1, GAME, Preset::desktop());
+    assert_eq!(engine.target, GAME);
 }
 fn key(key: Key, pressed: bool) -> OutputEvent {
     OutputEvent::Button(OutputButton::Key(key), pressed)

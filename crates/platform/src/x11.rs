@@ -1,4 +1,4 @@
-use crate::{LayerMode, WindowInfo};
+use crate::{LayerMode, WindowInfo, WindowKind};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -28,6 +28,10 @@ atom_manager! {
     pub(crate) Atoms: AtomCookies {
         _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST, _NET_SUPPORTING_WM_CHECK,
         _NET_WM_PID, _NET_WM_NAME, WM_CLASS, WM_NAME, WM_TRANSIENT_FOR, WM_PROTOCOLS, WM_DELETE_WINDOW,
+        _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_NORMAL, _NET_WM_WINDOW_TYPE_DIALOG,
+        _NET_WM_WINDOW_TYPE_MENU, _NET_WM_WINDOW_TYPE_DROPDOWN_MENU, _NET_WM_WINDOW_TYPE_POPUP_MENU,
+        _NET_WM_WINDOW_TYPE_TOOLTIP, _NET_WM_WINDOW_TYPE_COMBO, _NET_WM_WINDOW_TYPE_DND,
+        _NET_WM_STATE, _NET_WM_STATE_MODAL,
         STEAM_GAME, STEAM_OVERLAY, STEAM_INPUT_FOCUS, GAMESCOPE_EXTERNAL_OVERLAY, _NET_WM_WINDOW_OPACITY,
         GAMESCOPE_FOCUSED_WINDOW, GAMESCOPE_FOCUSED_APP_GFX, GAMESCOPE_FOCUSABLE_WINDOWS,
         GAMESCOPECTRL_BASELAYER_APPID, GAMESCOPECTRL_BASELAYER_WINDOW,
@@ -194,6 +198,8 @@ impl Display {
                     a.WM_NAME,
                     a.WM_CLASS,
                     a.WM_TRANSIENT_FOR,
+                    a._NET_WM_WINDOW_TYPE,
+                    a._NET_WM_STATE,
                     a.STEAM_GAME,
                     a.WM_PROTOCOLS,
                     a.STEAM_OVERLAY,
@@ -217,7 +223,7 @@ impl Display {
 
     pub fn scan(&mut self) -> Result<Option<Vec<WindowInfo>>, String> {
         self.refresh_backend();
-        let windows: BTreeSet<_> =
+        let mut windows: BTreeSet<_> =
             if let Some(client_list) = self.property(self.root, self.atoms._NET_CLIENT_LIST)? {
                 client_list
                     .values
@@ -234,6 +240,23 @@ impl Display {
                     .into_iter()
                     .collect()
             };
+        // EWMH client lists omit override-redirect menus. Observe these root
+        // children too, without mistaking a WM's ordinary frames for clients.
+        for child in self
+            .connection
+            .query_tree(self.root)
+            .map_err(xerror)?
+            .reply()
+            .map_err(xerror)?
+            .children
+        {
+            if self
+                .attributes(child)
+                .is_ok_and(|attrs| attrs.override_redirect)
+            {
+                windows.insert(child);
+            }
+        }
         self.selected.retain(|window| windows.contains(window));
         let observed: Vec<_> = windows
             .into_iter()
@@ -282,13 +305,15 @@ impl Display {
             (a.WM_PROTOCOLS, 4096),
             (a.STEAM_OVERLAY, 1),
             (a.GAMESCOPE_EXTERNAL_OVERLAY, 1),
+            (a._NET_WM_WINDOW_TYPE, 32),
+            (a._NET_WM_STATE, 128),
         ]
         .map(|(atom, limit)| {
             self.connection
                 .get_property(false, window, atom, AtomEnum::ANY, 0, limit)
         });
         let local = self.local_pid(window);
-        let [class, title, alternate, pid, app_id, transient_for, protocols, overlay, external] =
+        let [class, title, alternate, pid, app_id, transient_for, protocols, overlay, external, kind, state] =
             requests.map(|request| {
                 request
                     .map_err(xerror)
@@ -313,6 +338,11 @@ impl Display {
             },
             app_id: Self::read_word(app_id?).unwrap_or(0),
             transient_for: Self::read_word(transient_for?).filter(|&parent| parent != 0),
+            kind: self.window_kind(kind?),
+            override_redirect: attrs.override_redirect,
+            modal: state?
+                .value32()
+                .is_some_and(|mut values| values.any(|v| v == a._NET_WM_STATE_MODAL)),
             mapped: attrs.map_state == MapState::VIEWABLE,
             supports_delete: Self::declares_delete(protocols?, a.WM_DELETE_WINDOW),
             start_time: process_start(pid),
@@ -320,6 +350,40 @@ impl Display {
                 || Self::read_word(overlay?).unwrap_or(0) != 0
                 || Self::read_word(external?).unwrap_or(0) != 0,
         })
+    }
+
+    fn window_kind(&self, reply: GetPropertyReply) -> WindowKind {
+        let a = &self.atoms;
+        let Some(values) = reply.value32() else {
+            return WindowKind::Unknown;
+        };
+        // EWMH orders preferred types first. Skip types unknown to this backend.
+        for value in values {
+            if value == a._NET_WM_WINDOW_TYPE_NORMAL {
+                return WindowKind::Normal;
+            }
+            if value == a._NET_WM_WINDOW_TYPE_DIALOG {
+                return WindowKind::Dialog;
+            }
+            if [
+                a._NET_WM_WINDOW_TYPE_MENU,
+                a._NET_WM_WINDOW_TYPE_DROPDOWN_MENU,
+                a._NET_WM_WINDOW_TYPE_POPUP_MENU,
+                a._NET_WM_WINDOW_TYPE_COMBO,
+            ]
+            .contains(&value)
+            {
+                return WindowKind::Menu;
+            }
+            if [a._NET_WM_WINDOW_TYPE_TOOLTIP, a._NET_WM_WINDOW_TYPE_DND].contains(&value) {
+                return WindowKind::Tooltip;
+            }
+        }
+        if reply.value_len == 0 {
+            WindowKind::Unknown
+        } else {
+            WindowKind::Other
+        }
     }
 
     fn pid(&self, window: Window) -> (u32, bool) {

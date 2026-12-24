@@ -742,6 +742,39 @@ class ControllerReconnectTest(unittest.TestCase):
         return controller.refresh_targets(self.journal, self.targets, self.lease, alive,
                                           lambda: self.device, lambda: self.scan)
 
+    def test_pocket_imu_is_optional_but_bound_to_the_lease(self):
+        node = self.root / "virtual/misc/fastrpc-adsp"
+        node.mkdir(parents=True)
+        misc = self.classes / "misc/fastrpc-adsp"
+        misc.parent.mkdir()
+        misc.symlink_to(node)
+        paths = self.values["SourceDevicePaths"]
+        legacy = controller.device_identity(self.device, self.values)
+        paths.insert(1, "/dev/fastrpc-adsp")
+        updated = controller.device_identity(self.device, self.values)
+        self.assertNotEqual(legacy["sources"], updated["sources"])
+        with self.assertRaises(controller.OwnershipChanged):
+            controller.demand_identity(self.device, self.values, self.lease)
+        lease = {**self.lease, **updated}
+        self.set_sources(4)
+        with self.assertRaises(controller.OwnershipChanged):
+            controller.demand_identity(self.device, self.values, lease)
+        self.values["SourceDevicePaths"].append("/dev/fastrpc-adsp")
+        controller.demand_identity(self.device, self.values, lease)
+        misc.unlink()
+        misc.symlink_to(self.platform)
+        with self.assertRaisesRegex(controller.OwnershipChanged, "FastRPC"):
+            controller.device_identity(self.device, self.values)
+
+    def test_pocket_extra_sources_cannot_replace_the_controller(self):
+        original = self.values["SourceDevicePaths"]
+        for extra in [["/dev/fastrpc-adsp-secure"], ["/dev/other"], [original[0]],
+                      ["/dev/fastrpc-adsp"] * 2]:
+            with self.subTest(extra=extra), self.assertRaises(controller.OwnershipChanged):
+                controller.device_identity(self.device, {**self.values, "SourceDevicePaths": original + extra})
+        with self.assertRaises(controller.SourcesIncomplete):
+            controller.device_identity(self.device, {**self.values, "SourceDevicePaths": original[:2]})
+
     def test_renumbered_nodes_reconnect_with_same_lease_and_sources(self):
         self.set_sources(4)
         self.assertTrue(self.refresh())

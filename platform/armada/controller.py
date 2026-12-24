@@ -35,7 +35,7 @@ SYS_INPUT = Path("/sys/class/input")
 DEV_INPUT = Path("/dev/input")
 SYS_VIRTUAL = Path("/sys/devices/virtual/input")
 SOURCE_NAMES = {"1C4F:0002": "AYANEO DEVICE", "4001:0428": "AYANEO Controller"}
-FASTRPC = "fastrpc-adsp-secure"
+IMU_NODES = {POCKET_DS: "fastrpc-adsp", ODIN: "fastrpc-adsp-secure"}
 ODIN_SOURCES = {
     "gpio-keys-paddles": ("gpio-keys-paddles", "gpio-keys/input0", "0019", "0001", "0001"),
     "soc@0/8c0000.geniqup/89c000.serial/89c000.serial:0/89c000.serial:0.0/serial1/serial1-0": (
@@ -134,7 +134,19 @@ def trusted(device):
     return trusted_model(device, device.read("Name"), device.read("InterceptMode"))
 
 
+def imu_source(model, paths, sys_class, sys_platform):
+    name = IMU_NODES[model]
+    path = "/dev/" + name
+    if path not in paths:
+        return paths, None
+    node = (sys_class / "misc" / name).resolve(strict=True)
+    if node != sys_platform.parent / "virtual" / "misc" / name:
+        raise OwnershipChanged(f"unexpected {model} FastRPC source")
+    return tuple(p for p in paths if p != path), str(node)
+
+
 def pocket_ds_sources(paths, sys_class, sys_platform):
+    paths, imu = imu_source(POCKET_DS, paths, sys_class, sys_platform)
     evdev, hidraw = {}, None
     for path in paths:
         event = re.fullmatch(r"/dev/input/(event[0-9]+)", path)
@@ -165,19 +177,17 @@ def pocket_ds_sources(paths, sys_class, sys_platform):
         raise OwnershipChanged("Pocket DS controller sources disagree")
     if evdev.keys() != SOURCE_NAMES.keys() or hidraw is None:
         raise SourcesIncomplete("incomplete Pocket DS built-in sources")
-    # Preserve the fingerprint for existing Pocket DS recovery journals.
+    # InputPlumber 0.83 adds an IMU. Bind it to the lease when present,
+    # preserving the exact legacy fingerprint on older images.
+    if imu is not None:
+        return {"model": POCKET_DS, "fastrpc": imu, "evdev": evdev}
     return evdev
 
 
 def odin_sources(paths, sys_class, sys_platform):
-    fastrpc = None
+    paths, fastrpc = imu_source(ODIN, paths, sys_class, sys_platform)
     sources = {}
     for path in paths:
-        if path == "/dev/" + FASTRPC:
-            fastrpc = (sys_class / "misc" / FASTRPC).resolve(strict=True)
-            if fastrpc != sys_platform.parent / "virtual" / "misc" / FASTRPC:
-                raise OwnershipChanged("unexpected Odin 3 FastRPC source")
-            continue
         event = re.fullmatch(r"/dev/input/(event[0-9]+)", path)
         if event is None:
             raise OwnershipChanged("unexpected Odin 3 source path")
@@ -196,7 +206,7 @@ def odin_sources(paths, sys_class, sys_platform):
         sources[relative_anchor] = identity
     if fastrpc is None or sources.keys() != ODIN_SOURCES.keys():
         raise SourcesIncomplete("incomplete Odin 3 built-in sources")
-    return {"model": ODIN, "fastrpc": str(fastrpc), "evdev": sources}
+    return {"model": ODIN, "fastrpc": fastrpc, "evdev": sources}
 
 
 def device_identity(device, values, sys_class=Path("/sys/class"),
@@ -207,7 +217,7 @@ def device_identity(device, values, sys_class=Path("/sys/class"),
     if not (re.fullmatch(r"[A-Za-z0-9_.:-]{1,200}", persistent) or (model == ODIN and persistent == PATH)):
         raise RuntimeError(f"missing {model} persistent identity")
     paths = tuple(map(str, values["SourceDevicePaths"]))
-    if len(paths) > 3 or len(set(paths)) != len(paths):
+    if len(paths) > (4 if model == POCKET_DS else 3) or len(set(paths)) != len(paths):
         raise OwnershipChanged(f"unexpected {model} sources")
     source_evidence = (pocket_ds_sources if model == POCKET_DS else odin_sources)(paths, sys_class, sys_platform)
     sources = hashlib.sha256(json.dumps(source_evidence, sort_keys=True).encode()).hexdigest()

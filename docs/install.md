@@ -1,6 +1,6 @@
 # 在 Pocket DS 和 Odin 3 上安装与回退
 
-当前入口只接受已验证的 Armada 厂商启动脚本。设备树须匹配 AYANEO Pocket DS 或 AYN Odin 3。Pocket DS 原有会话验证使用 Armada `20261010.c3d178c`，Odin 3 实测使用 `20261109.dfed5d6`。两者都使用 Linux AArch64、主屏 Gamescope + Xwayland 和 InputPlumber 原始 Default 配置。各组合的实测范围见 [M1.7 验收](validation/m1.7.md)。原版 Steam 已初始化，系统提供用户 D-Bus、systemd、X11、KDE、Python 3、PyGObject、dbus-python、Bubblewrap 和显示控制工具。此版本不更改 OpenABL、分区、系统镜像或 SDDM 默认启动项。
+当前入口只接受已验证的 Armada 厂商启动脚本。设备树须匹配 AYANEO Pocket DS 或 AYN Odin 3。Pocket DS 已验证 Armada `20261010.c3d178c` 和 `20261109.dfed5d6`，后者需要 `wd-m17-03` 或具有相同输入适配的更新版本。Odin 3 实测使用 `20261109.dfed5d6`。两者都使用 Linux AArch64、主屏 Gamescope + Xwayland 和 InputPlumber 原始 Default 配置。各组合的实测范围见 [M1.7 验收](validation/m1.7.md)。原版 Steam 已初始化，系统提供用户 D-Bus、systemd、X11、KDE、Python 3、PyGObject、dbus-python、Bubblewrap 和显示控制工具。此版本不更改 OpenABL、分区、系统镜像或 SDDM 默认启动项。
 
 ## 安装
 
@@ -9,7 +9,7 @@
 ```sh
 cd /path/to/wDeck-M1.7/arm64
 sha256sum --check SHA256SUMS
-tag=wd-m17-02
+tag=wd-m17-03
 bundle="$tag.tar.xz"
 digest=$(sha256sum "$bundle" | cut -d' ' -f1)
 python3 -I -B install-armada.py "$tag" --archive "$bundle" --sha256 "$digest"
@@ -90,7 +90,7 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 ```sh
 cargo fetch --locked
 bash tools/check-linux
-bash tools/package-arm64 "$PWD/dist/wd-m17-02.tar.xz"
+bash tools/package-arm64 "$PWD/dist/wd-m17-03.tar.xz"
 ```
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。

@@ -3,13 +3,16 @@ use crate::{
     layout::{Flow, Metrics},
     strings, sync_rows, Deck, Line, SheetData,
 };
-use wdeck_protocol::{Control, Field, Nav, Page, Style};
+use std::time::{Duration, Instant};
+use wdeck_protocol::{Control, Emphasis, Field, Nav, Page, Style};
 
 #[derive(Default)]
 pub struct Panel {
     pub page: Page,
     pub index: usize,
     pub offset: usize,
+    footer: Vec<Field>,
+    guard_until: Option<Instant>,
     flow: Flow,
     viewport: Option<(f32, bool, bool)>,
     pub choice: Option<Choice>,
@@ -50,8 +53,37 @@ impl Panel {
         v.replace(page);
         v
     }
-    pub fn replace(&mut self, page: Page) {
+    /// Suspend a page while a picker owns the screen. Footer commands must
+    /// survive this round trip just like the editable fields.
+    pub fn into_page(mut self) -> Page {
+        self.page.fields.append(&mut self.footer);
+        self.page
+    }
+    pub fn replace(&mut self, mut page: Page) {
         let same = page.id == self.page.id && page.style == self.page.style;
+        let mut start_row = false;
+        let footer: Vec<_> = page
+            .fields
+            .extract_if(.., |f| {
+                if f.footer.is_some() {
+                    start_row |= !f.inline;
+                    true
+                } else {
+                    if start_row {
+                        f.inline = false;
+                        start_row = false;
+                    }
+                    false
+                }
+            })
+            .collect();
+        // A double click or second button press must not approve a newly
+        // presented destructive action. Refreshes of the same action keep
+        // the existing deadline.
+        if !same || self.footer != footer {
+            self.guard_until = Some(Instant::now() + Duration::from_millis(450));
+        }
+        self.footer = footer;
         let key = if same && page.cursor.is_empty() {
             self.field().map(|f| f.key.as_str()).unwrap_or_default()
         } else {
@@ -76,6 +108,25 @@ impl Panel {
         self.flow
             .build(&page, Metrics::new(&page, width, compact, hide_title));
         self.page = page;
+    }
+    pub(crate) fn footer(&self, nav: Nav) -> Option<(&Field, Emphasis)> {
+        let mut fields = self.footer.iter().filter_map(|field| {
+            let hint = field.footer?;
+            (hint.nav == nav).then_some((field, hint.emphasis))
+        });
+        let (field, emphasis) = fields.next()?;
+        (fields.next().is_none() && matches!(field.control, Control::Action))
+            .then_some((field, emphasis))
+    }
+    pub(crate) fn footer_command(&self, nav: Nav, now: Instant) -> Option<(u64, String)> {
+        let (field, emphasis) = self.footer(nav)?;
+        if !field.checked("")
+            || (matches!(emphasis, Emphasis::Warning | Emphasis::Danger)
+                && self.guard_until.is_some_and(|deadline| now < deadline))
+        {
+            return None;
+        }
+        Some((self.page.revision, field.key.clone()))
     }
     pub fn field(&self) -> Option<&Field> {
         self.page.fields.get(self.index)
@@ -240,6 +291,71 @@ pub(crate) fn line(f: &Field, cache: &mut Cache) -> Line {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn side(key: &str, nav: Nav, tone: Emphasis) -> Field {
+        Field::new(key, key).action().footer(nav, tone)
+    }
+
+    #[test]
+    fn footer_commands_are_not_rows_and_survive_picker_round_trip() {
+        let mut page = Page::new("draft", "导入").style(Style::Wizard);
+        page.revision = 7;
+        page.row([
+            Field::new("pick", "选择").action(),
+            Field::new("more", "选项"),
+        ]);
+        page.row([
+            side("next", Nav::Y, Emphasis::Primary),
+            side("prev", Nav::X, Emphasis::Normal),
+            Field::new("close", "取消").action(),
+        ]);
+        let mut p = Panel::new(page);
+        assert_eq!(p.page.fields.len(), 3);
+        assert!(!p.locate("next") && !p.locate("prev"));
+        assert!(p.step(Nav::Right));
+        assert!(p.step(Nav::Down));
+        assert_eq!(p.field().unwrap().key, "close");
+        assert!(!p.has_siblings());
+        let p = Panel::new(p.into_page());
+        for (nav, key) in [(Nav::X, "prev"), (Nav::Y, "next")] {
+            assert_eq!(p.footer_command(nav, Instant::now()), Some((7, key.into())));
+        }
+        assert_eq!(p.footer_command(Nav::A, Instant::now()), None);
+    }
+
+    #[test]
+    fn disabled_and_ambiguous_shortcuts_cannot_submit() {
+        let next = side("next", Nav::Y, Emphasis::Primary);
+        let page = Page::new("draft", "").fields([next.clone().off(true)]);
+        let mut p = Panel::new(page);
+        assert!(p.footer(Nav::Y).unwrap().0.disabled);
+        assert!(p.field().is_none());
+        assert!(!p.step(Nav::Down));
+        assert_eq!(p.footer_command(Nav::Y, Instant::now()), None);
+        p.replace(Page::new("draft", "").fields([next, side("other", Nav::Y, Emphasis::Danger)]));
+        assert!(p.footer(Nav::Y).is_none());
+    }
+
+    #[test]
+    fn newly_presented_warning_and_danger_actions_block_double_press() {
+        for tone in [Emphasis::Danger, Emphasis::Warning] {
+            let mut page = Page::new("confirm", "").style(Style::Confirm).fields([
+                Field::new("path", "来源").readonly(),
+                side("yes", Nav::Y, tone),
+                side("prev", Nav::X, Emphasis::Normal),
+            ]);
+            page.cursor = "yes".into();
+            let mut p = Panel::new(page.clone());
+            let deadline = p.guard_until.unwrap();
+            assert!(p.field().unwrap().disabled);
+            let early = deadline - Duration::from_millis(1);
+            assert_eq!(p.footer_command(Nav::Y, early), None);
+            assert_eq!(p.footer_command(Nav::X, early), Some((0, "prev".into())));
+            page.revision = 15;
+            p.replace(page);
+            assert_eq!(p.footer_command(Nav::Y, deadline), Some((15, "yes".into())));
+        }
+    }
+
     #[test]
     fn live_refresh_only_preserves_opted_in_unchanged_non_secret_edits() {
         let plain = Field::new("duration", "时间").edit(4).value("60");

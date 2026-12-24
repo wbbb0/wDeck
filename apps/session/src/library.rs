@@ -85,7 +85,12 @@ impl Core {
         let games = self
             .games
             .iter()
-            .map(|r| r.game(self.tasks.present(&r.id())))
+            .map(|r| {
+                let mut game = r.game(self.tasks.present(&r.id()));
+                game.outside_library =
+                    r.steam.is_none() && self.workflow.outside_library(&r.install);
+                game
+            })
             .collect();
         let mut apps: Vec<_> = self
             .apps
@@ -350,7 +355,40 @@ impl Core {
     pub(super) fn game_action(&mut self, id: &str, action: GameAction) -> Result<()> {
         let mut r = self.game(id)?;
         let home = Role::Home;
+        if self.workflow.relocating(&r.install.id)
+            && !matches!(
+                action,
+                GameAction::Details | GameAction::Favorite | GameAction::Relocate
+            )
+        {
+            self.inform("请先完成或取消移动");
+            return Ok(());
+        }
         match action {
+            GameAction::Relocate => {
+                if r.steam.is_some()
+                    || (!self.workflow.outside_library(&r.install)
+                        && !self.workflow.relocating(&r.install.id))
+                {
+                    self.inform("仅支持库外的本地游戏");
+                } else if self.tasks.present(id)
+                    || self.pending_launch.contains_key(id)
+                    || self.pending_backups.contains(id)
+                    || self.archives.busy_for(r.install.id)
+                    || matches!(self.pages.view(home), Some(View::Saves(_)))
+                {
+                    self.inform("请先退出游戏并结束存档操作");
+                } else if !self.workflow.relocating(&r.install.id)
+                    && self.archives.removal_guard(r.install.id).is_err()
+                {
+                    self.inform("无法确认存档可安全移动，请先在存档页处理未完成的操作");
+                } else {
+                    match self.workflow.relocate(&self.db, r.install) {
+                        Ok(out) => self.import_result(out, true)?,
+                        Err(_) => self.inform("无法安全移动，请核对原目录、目标库和正在进行的任务"),
+                    }
+                }
+            }
             GameAction::Play => {
                 if self.known_task(id) {
                     return self.go(id);
@@ -649,6 +687,7 @@ impl Core {
     pub(super) fn import_result(&mut self, items: Vec<Outcome>, requested: bool) -> Result<()> {
         for item in items {
             match item {
+                Outcome::Inform(message) => self.inform(message),
                 Outcome::Show(key) if requested => self.go(&key)?,
                 Outcome::Show(_) => {}
                 Outcome::Dismiss(id) => {

@@ -1,7 +1,7 @@
 mod applications;
 mod library;
 use applications::{AppGrid, CELL_WIDTH, HEADING_HEIGHT, ROW_HEIGHT};
-use library::{Library, FILTERS, SORTS};
+use library::{HeroAction, Library, FILTERS, SORTS};
 use wdeck_protocol::*;
 use wdeck_ui::slint::{Model, SharedString};
 use wdeck_ui::{hints, sync_rows, Action, Context, Cover, Line, Panel, Size};
@@ -20,7 +20,6 @@ struct Home {
     all: bool,
     pending: String,
     layout: String,
-    hero_path: String,
 }
 impl Default for Home {
     fn default() -> Self {
@@ -52,7 +51,6 @@ impl Default for Home {
             all: false,
             pending: String::new(),
             layout: String::new(),
-            hero_path: String::new(),
         }
     }
 }
@@ -97,33 +95,41 @@ impl Home {
         };
         self.pending = g.id;
         self.layout = "game".into();
-        c.show(
-            Page::new("game", g.name).style(Style::Dialog).fields([
-                Field::new(
-                    "favorite",
-                    if g.favorite {
-                        "取消收藏"
-                    } else {
-                        "加入收藏"
-                    },
-                )
-                .action(),
-                Field::new("details", "查看详情"),
-                Field::new("metadata", "编辑元数据"),
-                Field::new("profile", "选择输入布局").glyph("gamepad"),
-                Field::new("settings", "游戏设置").glyph("settings"),
-                Field::new(
-                    "remove",
-                    if g.runner == Runner::Steam {
-                        "隐藏游戏"
-                    } else {
-                        "移出游戏库"
-                    },
-                )
-                .action()
-                .off(g.running),
-            ]),
+        let mut menu = Page::new("game", g.name).style(Style::Dialog).fields([
+            Field::new(
+                "favorite",
+                if g.favorite {
+                    "取消收藏"
+                } else {
+                    "加入收藏"
+                },
+            )
+            .action(),
+            Field::new("details", "查看详情"),
+            Field::new("metadata", "编辑元数据"),
+            Field::new("profile", "选择输入布局").glyph("gamepad"),
+            Field::new("settings", "游戏设置").glyph("settings"),
+        ]);
+        if g.outside_library && g.runner != Runner::Steam {
+            menu.push(
+                Field::new("relocate", "移动到库")
+                    .glyph("folder")
+                    .off(g.running),
+            );
+        }
+        menu.push(
+            Field::new(
+                "remove",
+                if g.runner == Runner::Steam {
+                    "隐藏游戏"
+                } else {
+                    "移出游戏库"
+                },
+            )
+            .action()
+            .off(g.running),
         );
+        c.show(menu);
     }
     fn choose(&mut self, c: &mut Context, sort: bool) {
         self.layout = if sort { "sort" } else { "filter" }.into();
@@ -190,6 +196,7 @@ impl Home {
                     "settings" => GameAction::Settings,
                     "details" => GameAction::Details,
                     "metadata" => GameAction::Metadata,
+                    "relocate" => GameAction::Relocate,
                     "profile" => GameAction::Profile,
                     "remove" => GameAction::Remove,
                     "favorite" => GameAction::Favorite,
@@ -284,6 +291,7 @@ impl Home {
         match n {
             Nav::Lb => self.go(self.tab.saturating_sub(1)),
             Nav::Rb => self.go(self.tab + 1),
+            Nav::B if self.tab == 1 && self.lib.hero_action().is_some() => self.lib.nav(n),
             Nav::B => {
                 if self.tab != 1 {
                     self.go(1)
@@ -316,6 +324,7 @@ impl Home {
                     }
                 }
             },
+            Nav::A if self.current().hero_action() == Some(HeroAction::Options) => self.options(c),
             Nav::A => self.launch(c),
             Nav::X => self.library_menu(c),
             Nav::Y => self.options(c),
@@ -352,6 +361,14 @@ impl Home {
             w.set_last(l.history as i32);
             w.set_current(l.index as i32);
             w.set_top(l.top);
+            w.set_hero_focus(
+                match l.hero_action() {
+                    Some(HeroAction::Play) => "play",
+                    Some(HeroAction::Options) => "options",
+                    None => "",
+                }
+                .into(),
+            );
             w.set_have_recent(!l.recent.is_empty());
             w.set_dragging(l.dragged);
             w.set_displacement(l.snap);
@@ -370,19 +387,12 @@ impl Home {
                 format!("{}   ·   {}", g.developer, g.origin()).into()
             });
             w.set_game_icon(c.image(&g.art.icon, Size::Icon));
-            let path = if g.art.hero.is_empty() {
-                &g.art.cover
-            } else {
-                &g.art.hero
-            };
-            let img = c.image(path, Size::Wide);
-            let visible = if w.get_blend() {
-                w.get_hero()
-            } else {
-                w.get_previous()
-            };
-            if self.hero_path != *path || visible != img {
-                self.hero_path = path.clone();
+            if let Some(img) = c.backdrop(&g.art) {
+                let visible = if w.get_blend() {
+                    w.get_hero()
+                } else {
+                    w.get_previous()
+                };
                 if visible != img {
                     let next = !w.get_blend();
                     if next {
@@ -400,13 +410,7 @@ impl Home {
                     .flatten()
                 {
                     if let Some(&j) = l.recent.get(pos) {
-                        let art = &l.games[j].art;
-                        let path = if art.hero.is_empty() {
-                            &art.cover
-                        } else {
-                            &art.hero
-                        };
-                        c.image(path, Size::Wide);
+                        let _ = c.backdrop(&l.games[j].art);
                     }
                 }
             }
@@ -442,7 +446,9 @@ impl Home {
         }
         let mut labels = vec![(Nav::Lb, if n == 2 { "游戏库" } else { "应用" })];
         if !l.recent.is_empty() {
-            labels.push(if l.top {
+            labels.push(if l.hero_action().is_some() {
+                (Nav::Down, "最近游玩")
+            } else if l.top {
                 (Nav::Down, "全部游戏")
             } else {
                 (Nav::Lt, "回到最近")
@@ -452,7 +458,9 @@ impl Home {
             Nav::A,
             l.select()
                 .map_or(if n == 2 { "游戏库" } else { "添加游戏" }, |g| {
-                    if g.running {
+                    if l.hero_action() == Some(HeroAction::Options) {
+                        "更多操作"
+                    } else if g.running {
                         "切回"
                     } else {
                         "启动"
@@ -549,6 +557,8 @@ impl wdeck_ui::Application for Home {
                 }
             }
             Action::Custom(s) => match s.as_str() {
+                "HeroPlay" if self.tab == 1 && self.lib.top => self.launch(c),
+                "HeroOptions" if self.tab == 1 && self.lib.top => self.options(c),
                 "Add" => c.send(Command::Open(Route::Add)),
                 "Filter" => self.choose(c, false),
                 "Sort" => self.choose(c, true),

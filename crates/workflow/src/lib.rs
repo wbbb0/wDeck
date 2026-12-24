@@ -2,6 +2,7 @@
 //! accesses SQLite; file and metadata work report results over the event channel.
 
 mod local_worker;
+mod maintenance;
 mod model;
 mod pages;
 mod worker;
@@ -30,6 +31,7 @@ use worker::{Action, Completion, Metadata, PeSource, Work};
 
 #[derive(Clone, Debug)]
 pub enum Outcome {
+    Inform(&'static str),
     Show(String),
     Dismiss(String),
     Notify(Toast),
@@ -153,6 +155,7 @@ impl Workflow {
                 && task
                     .existing
                     .as_ref()
+                    .or(task.relocation.as_ref())
                     .is_some_and(|existing| existing.id == *install))
             .then_some(key.as_str())
         })
@@ -231,11 +234,19 @@ impl Workflow {
                     "关闭".into()
                 } else if task.existing.is_some() {
                     "取消编辑".into()
+                } else if task.relocation.is_some() {
+                    "取消移动".into()
+                } else if matches!(task.step, Step::TrashConfirm | Step::Trashing) {
+                    "关闭".into()
                 } else {
                     "取消导入".into()
                 },
                 foreground: false,
-                attention: task.issue.is_some() || task.step == Step::Confirm,
+                attention: task.issue.is_some()
+                    || matches!(
+                        task.step,
+                        Step::Confirm | Step::ReplaceConfirm | Step::TrashConfirm
+                    ),
             })
             .collect()
     }
@@ -291,6 +302,9 @@ impl Workflow {
     }
 
     pub fn edit(&mut self, db: &Connection, existing: Installation) -> Result<Vec<Outcome>> {
+        if self.relocating(&existing.id) {
+            return Ok(vec![Outcome::Inform("请先完成或取消移动")]);
+        }
         if let Some(key) = self.editing_key(&existing.id) {
             return Ok(vec![Outcome::Show(key.into())]);
         }
@@ -339,6 +353,25 @@ impl Workflow {
             "art-next" => self.transition(db, key, Step::Confirm),
             "back" => self.back(db, key),
             "close" => self.cancel(db, key),
+            "replace" => self.replace(db, key),
+            "recheck-move" => {
+                let job = storage::recheck_move(db, self.tasks[key].id)?;
+                let task = self.task(key)?;
+                task.prepared = Some(job.clone());
+                task.issue = None;
+                self.transition(db, key, Step::Publishing)?;
+                self.queue(key, Work::Recover(job));
+                Ok(vec![])
+            }
+            "abandon-move" => {
+                if storage::abandon_unmoved(db, self.tasks[key].id).is_err() {
+                    return Ok(vec![Outcome::Inform("无法核实原目录仍在，请检查新旧路径")]);
+                }
+                self.erase(db, key)?;
+                Ok(vec![Outcome::Dismiss(key.into())])
+            }
+            "review-trash" => self.transition(db, key, Step::TrashConfirm),
+            "trash" => self.trash(db, key),
             "confirm" if self.tasks[key].mode == ImportMode::Move => {
                 self.transition(db, key, Step::MoveConfirm)
             }
@@ -423,6 +456,7 @@ impl Workflow {
         match task.step {
             Step::Entry
             | Step::Source
+            | Step::Trashing
             | Step::Preparing
             | Step::Publishing
             | Step::Cancelling
@@ -435,7 +469,13 @@ impl Workflow {
                 self.changed(db, key)
             }
             Step::Artwork => self.transition(db, key, Step::Metadata),
+            Step::Confirm if task.relocation.is_some() => Ok(vec![Outcome::Dismiss(key.into())]),
             Step::Confirm => self.transition(db, key, Step::Artwork),
+            Step::TrashConfirm => self.transition(db, key, Step::Done),
+            Step::ReplaceConfirm => {
+                self.task(key)?.replacement = None;
+                self.transition(db, key, Step::Confirm)
+            }
             Step::MoveConfirm => self.transition(db, key, Step::Confirm),
         }
     }
@@ -445,10 +485,15 @@ impl Workflow {
             return Ok(Vec::new());
         };
         if task.step == Step::Review {
-            self.parked.insert(key.into());
+            if task.mode != ImportMode::Move {
+                self.parked.insert(key.into());
+            }
             return Ok(vec![Outcome::Dismiss(key.into())]);
         }
-        if task.step == Step::Done {
+        if task.step == Step::Trashing {
+            return Ok(vec![Outcome::Dismiss(key.into())]);
+        }
+        if matches!(task.step, Step::Done | Step::TrashConfirm) {
             if task.issue.is_some()
                 || self.active.as_ref().is_some_and(|(id, _, _)| id == key)
                 || self.pending.iter().any(|(id, _)| id == key)
@@ -521,11 +566,16 @@ impl Workflow {
             None
         };
         if epoch.is_some_and(|epoch| epoch != self.protection_epoch) {
-            if matches!(&completion, Completion::Verify(_))
-                && self.tasks.get(&key).is_some_and(|task| {
-                    task.step == Step::Publishing && task.mode == ImportMode::Move
-                })
-            {
+            if self.tasks.get(&key).is_some_and(|task| {
+                task.step == Step::Publishing
+                    && match &completion {
+                        Completion::Replacement(_) => true,
+                        Completion::Verify(_) => {
+                            task.mode == ImportMode::Move || task.replacement.is_some()
+                        }
+                        _ => false,
+                    }
+            }) {
                 let result = self.publication_failed(db, &key, Issue::Review);
                 self.dispatch();
                 return result;
@@ -811,7 +861,22 @@ impl Workflow {
     }
 
     fn protected_for(&self, key: &str) -> Vec<PathBuf> {
+        let owned = self
+            .tasks
+            .get(key)
+            .and_then(|task| task.relocation.as_ref())
+            .map(|game| game.root.as_path());
+        self.protected_except(key, owned)
+    }
+
+    fn protected_except(&self, key: &str, owned: Option<&Path>) -> Vec<PathBuf> {
         let mut paths = self.protected_roots.clone();
+        if let Some(source) = owned {
+            // Only the relocation job is entitled to take its own registered directory.
+            if let Some(index) = paths.iter().position(|p| p == source) {
+                paths.swap_remove(index);
+            }
+        }
         paths.push(self.art_dir.clone());
         paths.push(self.root.join(".wdeck-staging"));
         for (other, task) in &self.tasks {
@@ -819,7 +884,7 @@ impl Workflow {
             if other == key
                 || other == DRAFT_TASK
                 || task.existing.is_some()
-                || task.step == Step::Done
+                || matches!(task.step, Step::Done | Step::TrashConfirm)
             {
                 continue;
             }
@@ -838,6 +903,9 @@ impl Workflow {
                 }
             }
             if let Some(job) = &task.prepared {
+                if task.step == Step::Trashing {
+                    paths.extend(storage::cleanup_sources(job, &self.move_roots));
+                }
                 if let Some(path) = destination_for_plan(&job.plan) {
                     paths.push(path);
                 }
@@ -1241,17 +1309,35 @@ impl Workflow {
             return Ok(Vec::new());
         }
         match completion {
-            Completion::Prepare(job, _, result) => match result {
+            Completion::Prepare(job, _, result) => match result
+                .map_err(|error| storage::issue(&error))
+                .and_then(|prepared| {
+                    if let Some(previous) = &task.relocation {
+                        if previous.origin.as_ref() != Some(&prepared.origin)
+                            || !task
+                                .entry
+                                .as_deref()
+                                .is_some_and(|path| prepared.contains_file(path))
+                        {
+                            return Err(Issue::SourceChanged);
+                        }
+                    }
+                    Ok(prepared)
+                }) {
                 Ok(prepared) => {
                     let storage_job = storage::record_prepared(db, id, &prepared)?;
                     let task = self.task(key)?;
-                    let next = match prepared.entries.as_slice() {
-                        [entry] => {
-                            task.entry = Some(entry.path.clone());
-                            task.runner = runner_for(entry.kind);
-                            Step::Metadata
+                    let next = if task.relocation.is_some() {
+                        Step::Confirm
+                    } else {
+                        match prepared.entries.as_slice() {
+                            [entry] => {
+                                task.entry = Some(entry.path.clone());
+                                task.runner = runner_for(entry.kind);
+                                Step::Metadata
+                            }
+                            _ => Step::Entry,
                         }
-                        _ => Step::Entry,
                     };
                     task.prepared = Some(storage_job);
                     task.step = next;
@@ -1261,8 +1347,7 @@ impl Workflow {
                         self.notice(key, pages::prepared_status(self.tasks[key].mode))
                     ])
                 }
-                Err(error) => {
-                    let issue = storage::issue(&error);
+                Err(issue) => {
                     let job = storage::record_failure(db, id, job.generation, issue)?;
                     let task = self.task(key)?;
                     task.prepared = Some(job);
@@ -1273,6 +1358,27 @@ impl Workflow {
                     ])
                 }
             },
+            Completion::Replacement(candidate) => {
+                let task = self.task(key)?;
+                task.replacement = Some(*candidate);
+                task.step = Step::ReplaceConfirm;
+                task.issue = None;
+                self.changed(db, key)?;
+                Ok(vec![
+                    self.notice(key, "目标目录已存在，请核对后选择是否替换")
+                ])
+            }
+            Completion::Trashed(result) => {
+                let task = self.task(key)?;
+                task.step = Step::Done;
+                let message = match result {
+                    Ok(_) => "原件已移至回收站",
+                    Err(_) => "未能安全清理全部原件，请检查原位置和回收站",
+                };
+                task.cleanup_message = Some(message.into());
+                self.changed(db, key)?;
+                Ok(vec![self.notice(key, message)])
+            }
             Completion::Verify(result) => {
                 let plan = self.tasks[key].prepared.as_ref().map(|job| &job.plan);
                 if plan.is_some_and(|plan| self.check_reservation(key, plan).is_err()) {
@@ -1304,6 +1410,7 @@ impl Workflow {
                         Ok(vec![self.notice(key, "暂存已恢复，等待确认入库")])
                     }
                     Ok(storage::Recovery::Review) => {
+                        self.task(key)?.prepared = storage::load(db, id)?;
                         self.task(key)?.issue = Some(Issue::Review);
                         self.transition(db, key, Step::Review)?;
                         Ok(vec![self.notice(key, pages::issue(Issue::Review))])
@@ -1345,6 +1452,7 @@ impl Workflow {
         let id = self.tasks[key].id;
         let job = storage::load(db, id)?.ok_or_else(|| anyhow!("missing storage job"))?;
         let task = self.task(key)?;
+        task.replacement = None;
         task.step = if job.state == JobState::Publishing {
             Step::Publishing
         } else {
@@ -1372,6 +1480,7 @@ impl Workflow {
         }
         let task = self.task(key)?;
         task.step = Step::Done;
+        task.replacement = None;
         task.issue = None;
         task.prepared = storage::load(db, task.id)?;
         let job = task.prepared.clone();
@@ -1393,14 +1502,13 @@ impl Workflow {
     }
 }
 
-fn normalize_protected(roots: &mut Vec<PathBuf>) -> Result<()> {
+fn normalize_protected(roots: &mut [PathBuf]) -> Result<()> {
     ensure!(
         roots.iter().all(|path| path.is_absolute()
             && !path.components().any(|part| part == Component::ParentDir)),
         "protected paths must be absolute paths without traversal"
     );
     roots.sort_unstable();
-    roots.dedup();
     Ok(())
 }
 

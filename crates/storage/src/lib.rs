@@ -12,13 +12,15 @@ mod names;
 mod protection;
 mod rar;
 mod relocation;
+mod trash;
 mod tree;
 mod work;
 
 pub use jobs::{
-    begin_attempt, create, create_idempotent, create_move_idempotent, finish_cleanup,
-    finish_recovery, install_schema, list, load, publish, publish_verified, record_failure,
-    record_prepared, recover, request_cancel, set_destination, Recovery, RecoveryCheck,
+    abandon_unmoved, begin_attempt, create, create_idempotent, create_move_idempotent,
+    finish_cleanup, finish_recovery, install_schema, list, load, publish, publish_verified,
+    recheck_move, record_failure, record_prepared, recover, request_cancel, set_destination,
+    Recovery, RecoveryCheck,
 };
 pub use names::vn_destination;
 pub use protection::{check_disjoint, lexical_overlap, source_scope};
@@ -26,6 +28,9 @@ pub use protection::{check_disjoint, lexical_overlap, source_scope};
 pub use rar::worker_entry;
 pub use rar::{source_volume_group, RarBackend};
 pub use relocation::MoveRoots;
+pub use trash::{
+    cleanup_sources, replacement_candidate, trash_sources, verify_replacement, Replacement,
+};
 pub use work::{
     check_job_library, cleanup, cleanup_protected, inspect_recovery, open_installed_entry,
     open_preview, prepare, prepare_move, prepare_protected, verify_for_publish,

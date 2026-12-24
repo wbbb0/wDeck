@@ -256,6 +256,10 @@ impl Core {
         value: String,
     ) -> Result<()> {
         let mut g = self.game(id)?;
+        if self.workflow.relocating(&g.install.id) {
+            self.inform("请先完成或取消移动");
+            return Ok(());
+        }
         let settings = &mut g.options;
         let caps = &self.control.capabilities;
         let nested = &self.control.nested;

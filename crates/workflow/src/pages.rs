@@ -2,7 +2,7 @@ use crate::model::{Slot, Step, Task, DRAFT_TASK};
 use anyhow::{anyhow, Result};
 use std::path::PathBuf;
 use wdeck_metadata::Visibility;
-use wdeck_protocol::{Field, Page, Runner, Style};
+use wdeck_protocol::{Emphasis, Field, Nav, Page, Runner, Style};
 use wdeck_storage::{vn_destination, ImportMode, Issue, JobState, MoveRoots, WorkPhase};
 
 fn button(key: &str, label: &str) -> Field {
@@ -18,6 +18,9 @@ pub(crate) fn status(task: &Task) -> &'static str {
         Step::Metadata => "游戏资料",
         Step::Artwork => "封面和图标",
         Step::Confirm | Step::MoveConfirm => "等待确认",
+        Step::ReplaceConfirm => "目标已存在",
+        Step::TrashConfirm => "清理原件",
+        Step::Trashing => "正在将原件移至回收站",
         Step::Publishing
             if task
                 .prepared
@@ -70,7 +73,7 @@ pub(crate) fn prepared_status(mode: ImportMode) -> &'static str {
 
 fn source_mode(mode: ImportMode) -> (&'static str, &'static str) {
     match mode {
-        ImportMode::Reference => ("扫描现有文件", "只扫描本地文件，不创建副本"),
+        ImportMode::Reference => ("索引现有文件", "只索引本地文件，不创建副本"),
         ImportMode::Copy => ("复制到暂存", "先复制到目标库的暂存区，确认后入库"),
         ImportMode::ExtractRar => ("解包到暂存", "先解包到目标库的暂存区，确认后入库"),
         ImportMode::Move => ("检查待移动目录", "核对新旧路径并确认后才移动"),
@@ -171,11 +174,16 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
             task.title()
         },
     )
-    .style(if matches!(task.step, Step::Confirm | Step::MoveConfirm) {
-        Style::Confirm
-    } else {
-        Style::Wizard
-    });
+    .style(
+        if matches!(
+            task.step,
+            Step::Confirm | Step::MoveConfirm | Step::ReplaceConfirm | Step::TrashConfirm
+        ) {
+            Style::Confirm
+        } else {
+            Style::Wizard
+        },
+    );
     page.revision = task.revision;
     if !matches!(
         task.step,
@@ -188,7 +196,9 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
         .map(|failure| task_issue(task, failure))
         .unwrap_or(&task.message)
         .into();
-    page.steps = if task.existing.is_some() {
+    page.steps = if task.relocation.is_some() {
+        vec!["检查目录".into(), "确认移动".into()]
+    } else if task.existing.is_some() {
         ["来源", "资料", "外观", "确认"]
             .into_iter()
             .map(String::from)
@@ -201,7 +211,13 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
     };
     page.step = match task.step {
         Step::Source => 0,
-        Step::Preparing => 1,
+        Step::Preparing => {
+            if task.relocation.is_some() {
+                0
+            } else {
+                1
+            }
+        }
         Step::Entry | Step::Metadata => {
             if task.existing.is_some() {
                 1
@@ -247,7 +263,7 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                     .and_then(|name| name.to_str());
                 let mut modes = vec!["原地登记", "复制到库", "解包 RAR"];
                 if move_available {
-                    modes.push("移动本地目录到库");
+                    modes.push("移动到库");
                 }
                 page.row([
                     button("pick-source", "选择来源")
@@ -297,6 +313,7 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                 .filter(|progress| progress.bytes != 0 || progress.entries != 0)
             {
                 let label = match progress.phase {
+                    WorkPhase::Scan if task.mode == ImportMode::Reference => "已索引文件大小",
                     WorkPhase::Scan => "已扫描",
                     WorkPhase::Copy => "已复制",
                     WorkPhase::ReadVolumes => "已缓存",
@@ -322,12 +339,18 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                         .password()
                         .primary(),
                 );
-                page.primary = "password".into();
+                page.cursor = "password".into();
             } else if task.issue.is_some() {
-                page.push(button("retry", "重新准备文件").primary());
+                page.push(
+                    button("retry", "重新准备文件")
+                        .primary()
+                        .footer(Nav::Y, Emphasis::Primary),
+                );
                 page.primary = "retry".into();
             }
-            search(&mut page, task);
+            if task.relocation.is_none() {
+                search(&mut page, task);
+            }
         }
         Step::Entry => {
             let entries = task
@@ -367,7 +390,7 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                     ),
             );
             footer.push(
-                button("entry-next", "继续")
+                button("entry-next", "下一步")
                     .primary()
                     .off(task.entry.is_none()),
             );
@@ -449,7 +472,7 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                 );
             }
             footer.push(
-                button("metadata-next", "继续选择外观")
+                button("metadata-next", "下一步")
                     .primary()
                     .off(task.name.trim().is_empty() || task.pending_meta.is_some()),
             );
@@ -566,7 +589,7 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                     .off(pending),
                 ]);
             }
-            footer.push(button("art-next", "核对入库").primary().off(pending));
+            footer.push(button("art-next", "下一步").primary().off(pending));
             page.primary = "art-next".into();
         }
         Step::Confirm => {
@@ -628,7 +651,7 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                 page.path("move-target", "新位置", &task.root.join(relative));
             }
             page.push(
-                button("confirm-move", "确认移动并登记")
+                button("confirm-move", "确认移动")
                     .primary()
                     .off(!move_available || !move_library || destination(task).is_err()),
             );
@@ -639,24 +662,123 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
         Step::Cancelling | Step::Done if task.issue.is_some() => {
             page.push(button("retry-cleanup", "重新清理暂存"))
         }
-        Step::Publishing | Step::Cancelling | Step::Review | Step::Done => {}
+        Step::ReplaceConfirm => {
+            page.title = "替换整个目标目录？".into();
+            page.steps.clear();
+            page.note = "旧目录及全部内容将移至回收站，文件不会合并。".into();
+            if let Some(candidate) = &task.replacement {
+                page.path("replace-target", "目标", &candidate.path);
+                page.push(
+                    Field::new("old-size", "现有内容")
+                        .value(if candidate.bytes < 1024 {
+                            format!("{} B", candidate.bytes)
+                        } else if candidate.bytes < 1_048_576 {
+                            format!("{:.1} KiB", candidate.bytes as f64 / 1024.)
+                        } else {
+                            format!("{:.2} MiB", candidate.bytes as f64 / 1048576.)
+                        })
+                        .readonly(),
+                );
+                if let Some(source) = &task.source {
+                    page.path("replace-source", "来源", source);
+                }
+                page.push(button("replace", "确认替换").footer(Nav::Y, Emphasis::Danger));
+                page.cursor = "replace-target-0".into();
+            }
+        }
+        Step::TrashConfirm => {
+            page.steps.clear();
+            page.title = "将原件移至回收站？".into();
+            page.note = "只处理下列原件，已入库的游戏会保留。".into();
+            if let Some(job) = &task.prepared {
+                let sources = wdeck_storage::cleanup_sources(job, move_roots);
+                if task.mode == ImportMode::ExtractRar {
+                    if let Some(parent) = job.plan.source.parent() {
+                        page.path("trash-parent", "所在目录", parent);
+                    }
+                    for (i, path) in sources.iter().enumerate() {
+                        if let Some(name) = path.file_name() {
+                            page.path(&format!("trash-{i}"), "分卷", std::path::Path::new(name));
+                        }
+                    }
+                    page.cursor = "trash-parent-0".into();
+                } else if let Some(path) = sources.first() {
+                    page.path("trash-0", "原件", path);
+                    page.cursor = "trash-0-0".into();
+                }
+                page.push(
+                    button("trash", "移至回收站")
+                        .footer(Nav::Y, Emphasis::Danger)
+                        .off(sources.is_empty()),
+                );
+            }
+        }
+        Step::Done => {
+            if let Some(message) = &task.cleanup_message {
+                page.note = message.clone();
+            } else if let Some(job) = task
+                .prepared
+                .as_ref()
+                .filter(|_| matches!(task.mode, ImportMode::Copy | ImportMode::ExtractRar))
+            {
+                let sources = wdeck_storage::cleanup_sources(job, move_roots);
+                if !sources.is_empty() {
+                    page.note = if task.mode == ImportMode::Copy {
+                        "已入库。是否清理复制前的原件？"
+                    } else {
+                        "已入库。是否清理原压缩分卷？"
+                    }
+                    .into();
+                    page.push(button("close", "保留原件并关闭").primary());
+                    page.push(
+                        button("review-trash", "清理原件…")
+                            .note(format!("共 {} 项，移至回收站前可核对路径", sources.len())),
+                    );
+                    page.cursor = "close".into();
+                    return page;
+                }
+                page.note = "已入库。此来源不支持安全清理，原件已保留。".into();
+            }
+        }
+        Step::Review if task.mode == ImportMode::Move => {
+            page.note = "移动结果不确定。重新检查只核对路径和登记状态，不再次移动。".into();
+            if let Some(source) = &task.source {
+                page.path("review-origin", "原位置", source);
+            }
+            if let Some(target) = task
+                .prepared
+                .as_ref()
+                .and_then(|j| super::destination_for_plan(&j.plan))
+            {
+                page.path("review-target", "新位置", &target);
+            }
+            page.push(button("recheck-move", "重新核对移动结果"));
+            page.push(button("abandon-move", "原目录仍在时放弃移动").note("保留两处所有文件"));
+        }
+        Step::Publishing | Step::Cancelling | Step::Review | Step::Trashing => {}
+    }
+    if matches!(
+        task.step,
+        Step::Artwork | Step::MoveConfirm | Step::ReplaceConfirm | Step::TrashConfirm
+    ) || task.step == Step::Metadata && task.existing.is_none()
+        || task.step == Step::Confirm && task.relocation.is_none()
+    {
+        footer.push(button("back", "上一步").footer(Nav::X, Emphasis::Normal));
     }
     if !matches!(
         task.step,
-        Step::Source | Step::Cancelling | Step::Done | Step::Review
-    ) {
-        footer.push(button("back", "返回"));
-    }
-    if task.step != Step::Cancelling
-        && !task
-            .prepared
-            .as_ref()
-            .is_some_and(|job| job.state == JobState::Publishing)
+        Step::Cancelling | Step::Trashing | Step::TrashConfirm
+    ) && !task
+        .prepared
+        .as_ref()
+        .is_some_and(|job| job.state == JobState::Publishing)
     {
         footer.push(button(
             "close",
             if matches!(task.step, Step::Done | Step::Review) {
                 "关闭"
+            } else if task.relocation.is_some() {
+                "取消移动"
             } else if task.mode == ImportMode::Reference && task.issue == Some(Issue::Unsupported) {
                 "取消原地登记"
             } else {
@@ -671,11 +793,32 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
             page.push(field);
         }
     }
+    if matches!(
+        task.step,
+        Step::Source
+            | Step::Entry
+            | Step::Metadata
+            | Step::Artwork
+            | Step::Confirm
+            | Step::MoveConfirm
+    ) {
+        if let Some(field) = page.fields.iter_mut().find(|f| f.key == page.primary) {
+            let emphasis = if task.step == Step::MoveConfirm {
+                Emphasis::Warning
+            } else {
+                Emphasis::Primary
+            };
+            field.footer = Some(wdeck_protocol::FooterAction {
+                nav: Nav::Y,
+                emphasis,
+            });
+        }
+    }
     if task.step == Step::Confirm {
         page.cursor = if task.existing.is_none() && task.mode != ImportMode::Reference {
             "vn-folder"
         } else {
-            "confirm"
+            "final-name"
         }
         .into();
     }
@@ -733,6 +876,8 @@ mod tests {
         assert_eq!(field(&artwork, "chosen-icon").section, "已采用素材");
         assert!(field(&artwork, "clear-chosen-icon").inline);
         assert!(field(&artwork, "back").inline);
+        assert_eq!(field(&artwork, "back").footer.unwrap().nav, Nav::X);
+        assert_eq!(field(&artwork, "art-next").footer.unwrap().nav, Nav::Y);
         assert!(field(&artwork, "close").inline);
         assert_eq!(artwork.primary, "art-next");
     }
@@ -747,7 +892,7 @@ mod tests {
                 ImportMode::Reference,
                 WorkPhase::Scan,
                 "正在扫描原位置",
-                "已扫描",
+                "已索引文件大小",
             ),
             (
                 ImportMode::Move,

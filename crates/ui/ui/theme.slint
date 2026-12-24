@@ -4,6 +4,8 @@ export global Palette {
     in-out property <int> tint;
     out property <[color]> accents: light ? [#466704,#007454,#006994,#3756ae,#6734aa,#a52867,#b5322a,#935500] : [#c2f46d,#60e4b2,#62d5ff,#91adff,#c49fff,#ffa7d2,#ff9789,#ffcc62];
     out property <color> accent: accents[tint];
+    out property <color> warning: light ? #875000 : #ffd279;
+    out property <color> danger: light ? #b01f27 : #ff938a;
     out property <color> on-accent: light ? #ffffff : #090909;
     out property <color> bg: light ? #f7f7f7 : #000000;
     out property <color> paper: light ? white : #151515;
@@ -18,7 +20,8 @@ export global Palette {
     in-out property <length> u: 1px;
 }
 
-export struct Hint { key: string, label: string, action: string, }
+export enum HintTone { normal, primary, warning, danger }
+export struct Hint { key: string, label: string, action: string, tone: HintTone, disabled: bool, }
 export struct Line {
     id: string, title: string, note: string, value: string, icon: string,
     kind: string, pix: image, on: bool, disabled: bool, primary: bool,

@@ -468,7 +468,11 @@ impl Core {
                 let effect = self.layouts.edit(&self.db, inner, key, &value)?;
                 self.layout_result(effect)
             }
-            View::Saves(_) => {
+            View::Saves(id) => {
+                if self.workflow.relocating(&self.game(id)?.install.id) {
+                    self.inform("请先完成或取消移动");
+                    return Ok(());
+                }
                 let outcome = self.archives.edit(&self.db, inner, key, value)?;
                 self.save_result(outcome)
             }
@@ -611,6 +615,7 @@ impl Core {
         );
         self.workflow.set_root(path.clone())?;
         db::set(&self.db, "games", &path)?;
+        self.library();
         self.pages.root_picker = false;
         self.render_page(Role::Home)?;
         self.go("home")

@@ -8,13 +8,68 @@ use wdeck_ui::{
 fn main() -> anyhow::Result<()> {
     wdeck_ui::run(Role::Files, Files::default())
 }
+
 #[derive(Default)]
 struct Files {
     tabs: Vec<Browser>,
     index: usize,
     network: bool,
+    import_choices: Vec<PickedPath>,
 }
+
+fn import_choices(selection: PickedPath) -> Vec<PickedPath> {
+    if selection.directory
+        || !selection
+            .path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return vec![selection];
+    }
+    let mut choices = selection
+        .path
+        .ancestors()
+        .skip(1)
+        .take(4)
+        .take_while(|path| path.file_name().is_some())
+        .map(|path| PickedPath {
+            path: path.into(),
+            directory: true,
+        })
+        .collect::<Vec<_>>();
+    choices.push(selection);
+    choices
+}
+
 impl Files {
+    fn send_to_import(&mut self, c: &mut Context, selection: PickedPath) {
+        let choices = import_choices(selection);
+        if choices.len() == 1 {
+            c.send(Command::Select {
+                purpose: Pick::Source,
+                selection: choices.into_iter().next().unwrap(),
+            });
+            return;
+        }
+        let mut page = Page::new("send-scope", "选择导入范围")
+            .style(Style::Dialog)
+            .note("只选 EXE 不会导入其他文件。多文件游戏请选择游戏目录。");
+        for (index, item) in choices.iter().enumerate() {
+            let name = item.path.file_name().unwrap().to_string_lossy();
+            let label = if item.directory {
+                format!("目录  {name}")
+            } else {
+                format!("仅此文件  {name}")
+            };
+            page.push(
+                Field::new(format!("scope-{index}"), label)
+                    .note(item.path.to_string_lossy())
+                    .action(),
+            );
+        }
+        self.import_choices = choices;
+        c.show(page);
+    }
     fn open(&mut self, c: &mut Context, path: PathBuf, force: bool, picker: Option<Pick>) {
         if !force {
             if let Some(n) = self
@@ -73,6 +128,19 @@ impl wdeck_ui::Application for Files {
             Action::Nav(Nav::New) => self.open(c, PathBuf::new(), true, None),
             Action::Nav(Nav::Close) => self.close(c),
             Action::Tab(i) if i < self.tabs.len() => self.index = i,
+            Action::Change(id, _) if id.starts_with("scope-") => {
+                let choices = std::mem::take(&mut self.import_choices);
+                if let Some(selection) = id[6..]
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| choices.into_iter().nth(i))
+                {
+                    c.send(Command::Select {
+                        purpose: Pick::Source,
+                        selection,
+                    });
+                }
+            }
             Action::Change(id, _) if id == "close" => self.close(c),
             Action::Change(id, _) if id == "network" => {
                 self.network = true;
@@ -95,7 +163,10 @@ impl wdeck_ui::Application for Files {
                 };
                 self.tabs[self.index].go(c, path);
             }
-            Action::Dismiss => self.network = false,
+            Action::Dismiss => {
+                self.network = false;
+                self.import_choices.clear();
+            }
             Action::Custom(id) if id == "Exit" => c.send(Command::Exit),
             ev => {
                 let tab = &mut self.tabs[self.index];
@@ -111,13 +182,11 @@ impl wdeck_ui::Application for Files {
                     Operation::Back => c.send(Command::Open(Route::Library)),
                     Operation::Menu => tab.menu(c, tab.picker.is_none()),
                     Operation::Select(selection) => {
-                        let pick = tab.picker.take();
-                        c.send(Command::Select {
-                            purpose: pick.unwrap_or(Pick::Source),
-                            selection,
-                        });
-                        if pick.is_some() {
+                        if let Some(purpose) = tab.picker.take() {
+                            c.send(Command::Select { purpose, selection });
                             self.close(c);
+                        } else {
+                            self.send_to_import(c, selection);
                         }
                     }
                     _ => {}
@@ -154,5 +223,28 @@ impl wdeck_ui::Application for Files {
                 ],
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn executable_choices_never_include_the_filesystem_root() {
+        let pick = |s: &str, directory| {
+            import_choices(PickedPath {
+                path: s.into(),
+                directory,
+            })
+        };
+        let choices = pick("/one/two/three/four/five/Test.EXE", false);
+        assert_eq!(choices.len(), 5);
+        assert_eq!(choices[0].path, PathBuf::from("/one/two/three/four/five"));
+        assert_eq!(choices[3].path, PathBuf::from("/one/two"));
+        assert!(choices[..4].iter().all(|it| it.directory));
+        assert!(!choices[4].directory);
+        assert_eq!(pick("/game/test.exe", false).len(), 2);
+        assert_eq!(pick("/game/test.exe", true).len(), 1);
+        assert_eq!(pick("/game/test.rar", false).len(), 1);
     }
 }

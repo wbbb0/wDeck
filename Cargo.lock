@@ -4715,6 +4715,7 @@ dependencies = [
  "wdeck-platform",
  "wdeck-protocol",
  "wdeck-saves",
+ "wdeck-storage",
  "wdeck-workflow",
 ]
 

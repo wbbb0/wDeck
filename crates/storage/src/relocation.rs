@@ -56,6 +56,22 @@ impl MoveRoots {
         self.allows(path) || self.0.iter().any(|(root, _)| root == path)
     }
 
+    pub(crate) fn home_for(&self, path: &Path) -> Result<&Path> {
+        self.roots_for(path)
+            .and_then(|(root, _)| root.parent())
+            .ok_or_else(unsafe_location)
+    }
+
+    pub(crate) fn check_parent(&self, path: &Path, parent: &Dir) -> Result<()> {
+        let (root, _) = self.roots_for(path).ok_or_else(unsafe_location)?;
+        self.check_target(root, path)?;
+        let current = RootIdentity::open_local_dir(path.parent().ok_or_else(unsafe_location)?)?;
+        if current.identity()? != parent.identity()? {
+            return Err(problem(Issue::SourceChanged, "source parent changed"));
+        }
+        owned(&current.metadata()?)
+    }
+
     fn roots_for<'a>(&'a self, path: &Path) -> Option<(&'a Path, &'a RootIdentity)> {
         self.0.iter().find_map(|(root, identity)| {
             let tail = path.strip_prefix(root).ok()?;
@@ -134,7 +150,7 @@ fn reject_steam_library(dir: &Dir) -> Result<()> {
 
 pub(crate) fn reject_steam_tree(tree: &Tree) -> Result<()> {
     let steam = tree.items.iter().any(|item| {
-        item.digest.is_none()
+        !item.is_file()
             && item
                 .path
                 .file_name()
@@ -181,7 +197,7 @@ pub(crate) struct MoveGuard {
     target: PathBuf,
     source_stamp: Stamp,
     checked: Instant,
-    changes: Changes,
+    changes: DirectoryGuard,
 }
 
 impl MoveGuard {
@@ -195,12 +211,6 @@ impl MoveGuard {
         cancel: &Cancellation,
     ) -> Result<Self> {
         let (source, source_stamp) = source_snapshot;
-        if tree.items.len() >= MAX_MOVE_ENTRIES {
-            return Err(problem(
-                Issue::Limit,
-                "move source contains too many entries; choose copy instead",
-            ));
-        }
         let library = plan.library_root.clone().ok_or_else(unsafe_location)?;
         let target = library.join(plan.destination.as_ref().ok_or_else(unsafe_location)?);
         roots.check_source(&plan.source, source)?;
@@ -213,41 +223,7 @@ impl MoveGuard {
         crate::check_disjoint(&[plan.source.clone(), target.clone()], protected, cancel)?;
         owned(&destination.metadata()?)?;
         same_mount(source, destination)?;
-        let changes = Changes::new()?;
-        changes.watch(&source.descriptor_location())?;
-        let mut identities = HashSet::with_capacity(tree.items.len() + 1);
-        let metadata = source.metadata()?;
-        check_stamp(&metadata, &source_stamp)?;
-        identities.insert(file_id(&metadata));
-        for item in &tree.items {
-            cancel.check()?;
-            let file = source.read_path(&item.path)?;
-            let meta = file.metadata()?;
-            if meta.is_dir() {
-                let dir = Dir::from_file(file)?;
-                changes.watch(&dir.descriptor_location())?;
-            }
-            owned(&meta)?;
-            if Some(Stamp::of(&meta)) != item.stamp {
-                return Err(problem(
-                    Issue::SourceChanged,
-                    "move source contents changed",
-                ));
-            }
-            identities.insert(file_id(&meta));
-        }
-        check_activity(&plan.source, &identities, cancel)?;
-        for item in &tree.items {
-            cancel.check()?;
-            if Some(Stamp::of(&source.read_path(&item.path)?.metadata()?)) != item.stamp {
-                return Err(problem(
-                    Issue::SourceChanged,
-                    "move source contents changed",
-                ));
-            }
-        }
-        check_stamp(&source.metadata()?, &source_stamp)?;
-        changes.check()?;
+        let changes = DirectoryGuard::verify(&plan.source, source, source_stamp, tree, cancel)?;
         Ok(Self {
             roots,
             source: plan.source.clone(),
@@ -288,6 +264,89 @@ impl MoveGuard {
     pub(crate) fn check_changes(&self) -> Result<()> {
         self.changes.check()
     }
+}
+
+pub(crate) struct DirectoryGuard {
+    changes: Changes,
+    checked: Instant,
+    identities: HashSet<FileId>,
+}
+
+impl DirectoryGuard {
+    pub(crate) fn verify(
+        path: &Path,
+        source: &Dir,
+        stamp: Stamp,
+        tree: &Tree,
+        cancel: &Cancellation,
+    ) -> Result<Self> {
+        if tree.items.len() >= MAX_MOVE_ENTRIES {
+            return Err(problem(Issue::Limit, "directory contains too many entries"));
+        }
+        reject_steam_tree(tree)?;
+        let changes = Changes::new()?;
+        changes.watch(&source.descriptor_location())?;
+        let mut identities = HashSet::with_capacity(tree.items.len() + 1);
+        let metadata = source.metadata()?;
+        owned(&metadata)?;
+        check_stamp(&metadata, &stamp)?;
+        identities.insert(file_id(&metadata));
+        for item in &tree.items {
+            cancel.check()?;
+            let file = source.read_path(&item.path)?;
+            let meta = file.metadata()?;
+            if meta.is_dir() {
+                let dir = Dir::from_file(file)?;
+                changes.watch(&dir.descriptor_location())?;
+            }
+            owned(&meta)?;
+            if Some(Stamp::of(&meta)) != item.stamp {
+                return Err(problem(Issue::SourceChanged, "directory contents changed"));
+            }
+            identities.insert(file_id(&meta));
+        }
+        check_activity(Some(path), &identities, cancel)?;
+        for item in &tree.items {
+            cancel.check()?;
+            if Some(Stamp::of(&source.read_path(&item.path)?.metadata()?)) != item.stamp {
+                return Err(problem(Issue::SourceChanged, "directory contents changed"));
+            }
+        }
+        check_stamp(&source.metadata()?, &stamp)?;
+        changes.check()?;
+        Ok(Self {
+            changes,
+            identities,
+            checked: Instant::now(),
+        })
+    }
+
+    pub(crate) fn recheck_activity(&mut self, path: &Path, cancel: &Cancellation) -> Result<()> {
+        self.unchanged()?;
+        check_activity(Some(path), &self.identities, cancel)?;
+        self.unchanged()?;
+        self.checked = Instant::now();
+        Ok(())
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.checked.elapsed() >= VERIFICATION_LIFETIME {
+            return Err(problem(Issue::Review, "directory verification expired"));
+        }
+        self.unchanged()
+    }
+
+    /// The installed payload can be watched over a long source digest pass.
+    /// No rename of this payload is authorized by a long-lived watch.
+    pub(crate) fn unchanged(&self) -> Result<()> {
+        self.changes.check()
+    }
+}
+
+pub(crate) fn check_files(files: &[Metadata], cancel: &Cancellation) -> Result<()> {
+    let identities = files.iter().map(file_id).collect::<HashSet<_>>();
+    // File identity alone suffices for a set of regular files.
+    check_activity(None, &identities, cancel)
 }
 
 struct Changes(File);
@@ -376,7 +435,7 @@ fn hidden(error: &io::Error) -> bool {
 }
 
 fn check_activity(
-    source: &Path,
+    source: Option<&Path>,
     identities: &HashSet<FileId>,
     cancel: &Cancellation,
 ) -> Result<()> {
@@ -427,7 +486,7 @@ fn check_activity(
 
 fn check_process(
     proc: &Path,
-    source: &Path,
+    source: Option<&Path>,
     identities: &HashSet<FileId>,
     references: &mut usize,
     cancel: &Cancellation,
@@ -488,13 +547,13 @@ fn check_process(
     Ok(())
 }
 
-fn check_link(link: &Path, source: &Path, identities: &HashSet<FileId>) -> Result<()> {
+fn check_link(link: &Path, source: Option<&Path>, identities: &HashSet<FileId>) -> Result<()> {
     let target = match fs::read_link(link) {
         Ok(target) => target,
         Err(error) if hidden(&error) => return Ok(()),
         Err(_) => return Err(in_use()),
     };
-    if target.starts_with(source) {
+    if source.is_some_and(|source| target.starts_with(source)) {
         return Err(in_use());
     }
     if target.is_absolute() {

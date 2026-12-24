@@ -128,6 +128,7 @@ pub enum Runner {
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Game {
+    pub outside_library: bool,
     pub id: String,
     pub name: String,
     pub developer: String,
@@ -232,6 +233,19 @@ pub enum Control {
     Image(String),
     Color(u8),
 }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Emphasis {
+    #[default]
+    Normal,
+    Primary,
+    Warning,
+    Danger,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FooterAction {
+    pub nav: Nav,
+    pub emphasis: Emphasis,
+}
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Field {
     pub key: String,
@@ -251,6 +265,9 @@ pub struct Field {
     pub section: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inline: bool,
+    /// Bind an action to the footer without changing its server-side authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub footer: Option<FooterAction>,
 }
 impl Field {
     pub fn new(key: impl Into<String>, label: impl Into<String>) -> Self {
@@ -290,6 +307,14 @@ impl Field {
     }
     pub fn action(mut self) -> Self {
         self.control = Control::Action;
+        self
+    }
+    /// X and Y are independent of the selected row. A and B stay reserved
+    /// for interacting with the focused control and backing out of the page.
+    pub fn footer(mut self, nav: Nav, emphasis: Emphasis) -> Self {
+        debug_assert!(matches!(nav, Nav::X | Nav::Y));
+        debug_assert!(matches!(self.control, Control::Action));
+        self.footer = Some(FooterAction { nav, emphasis });
         self
     }
     pub fn readonly(mut self) -> Self {

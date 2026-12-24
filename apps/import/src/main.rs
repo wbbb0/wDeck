@@ -33,7 +33,7 @@ impl wdeck_ui::Application for Wizard {
                 }
             }
             Action::Receive(Event::Pick { purpose, path }) => {
-                self.page = c.remote.take().map(|p| p.page);
+                self.page = c.remote.take().map(|p| p.into_page());
                 let mut b = Browser::default();
                 b.picker = Some(purpose);
                 b.path = if purpose == Pick::Source && self.task.ends_with(":draft") {
@@ -46,7 +46,7 @@ impl wdeck_ui::Application for Wizard {
             }
             Action::Receive(Event::Page(_)) if self.browser.is_some() => {
                 if let Some(p) = c.remote.take() {
-                    self.page = Some(p.page);
+                    self.page = Some(p.into_page());
                 }
             }
             Action::Custom(s) if s == "Exit" => c.send(Command::Exit),

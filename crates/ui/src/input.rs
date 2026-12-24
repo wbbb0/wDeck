@@ -347,6 +347,11 @@ impl Context {
                 }
                 self.field(None, 0)
             }
+            Action::Nav(n @ (Nav::X | Nav::Y)) if self.panel()?.footer(n).is_some() => {
+                let (revision, key) = self.panel()?.footer_command(n, std::time::Instant::now())?;
+                let remote = self.local.take().is_none();
+                self.submit(revision, key, String::new(), remote)
+            }
             Action::Nav(Nav::X) => {
                 if self.panel()?.page.style == Style::Confirm {
                     return None;

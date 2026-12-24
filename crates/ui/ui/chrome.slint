@@ -1,4 +1,4 @@
-import { Palette, Glyph, Label, Hint } from "theme.slint";
+import { Palette, Glyph, Label, Hint, HintTone } from "theme.slint";
 
 export component Pill inherits Rectangle {
     in property <string> label;
@@ -79,16 +79,21 @@ export component Header inherits Rectangle {
 component Action inherits Rectangle {
     in property <Hint> hint;
     callback hit(string);
+    private property <color> ink: hint.disabled ? Palette.low :
+        hint.tone == HintTone.primary ? Palette.accent :
+        hint.tone == HintTone.warning ? Palette.warning :
+        hint.tone == HintTone.danger ? Palette.danger : Palette.ink;
     width:badge.width + label.preferred-width + 22*Palette.u;
     background: tap.pressed ? Palette.pick : tap.has-hover ? Palette.raised : transparent;
     border-radius:9*Palette.u;
     badge:=Rectangle {
         x:7*Palette.u;y:(parent.height - self.height)/2;height:22*Palette.u;
-        width:max(self.height, code.preferred-width + 10*Palette.u);border-radius:8*Palette.u;background:Palette.ink;
+        width:max(self.height, code.preferred-width + 10*Palette.u);border-radius:8*Palette.u;background:root.ink;
         code:=Label {text:root.hint.key;font-weight:850; font-size:11*Palette.u; horizontal-alignment:center; color:Palette.bg; }
     }
-    label:=Label {x:badge.width + 13*Palette.u; width:self.preferred-width; text:root.hint.label; font-size:13*Palette.u; font-weight:600;}
-    tap:=TouchArea { clicked => {root.hit(root.hint.action);} }
+    label:=Label {x:badge.width + 13*Palette.u; width:self.preferred-width; text:root.hint.label;
+        color:root.ink; font-size:13*Palette.u; font-weight:root.hint.tone==HintTone.normal ? 600 : 750;}
+    tap:=TouchArea { enabled:!root.hint.disabled; clicked => {root.hit(root.hint.action);} }
 }
 export component Footer inherits Rectangle {
     in property <[Hint]> actions;
@@ -103,7 +108,7 @@ export component Footer inherits Rectangle {
     }
     if show-home : Action {
         x:parent.width - self.width - 21*Palette.u;y:5*Palette.u;height:parent.height - 10*Palette.u;
-        hint:{key:"Home",label:"后台",action:"Home"}; hit(action)=>{root.hit(action);}
+        hint:{key:"Home",label:"后台",action:"Home",tone:HintTone.normal,disabled:false}; hit(action)=>{root.hit(action);}
     }
 }
 

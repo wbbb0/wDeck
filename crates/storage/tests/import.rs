@@ -126,6 +126,30 @@ fn source_changes_and_stale_verification_inhibit_publication() -> Result<()> {
 }
 
 #[test]
+fn conflict_preflight_avoids_rereading_source_until_replacement_is_confirmed() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let job = fixture.prepare(ImportMode::Copy)?;
+    let job = set_destination(&fixture.db, job.id, Path::new("Game"))?;
+    fs::create_dir(fixture.library.join("Game"))?;
+    fs::write(fixture.source.join("save/記録.dat"), b"after prepare")?;
+    // Opening the payload before checking the destination would return
+    // SourceChanged here. Neither early response authorizes a rename.
+    let cancel = Cancellation::default();
+    assert_eq!(
+        issue(&verify_for_publish(&job, &cancel).err().unwrap()),
+        Issue::Conflict
+    );
+    fs::remove_dir(fixture.library.join("Game"))?;
+    assert_eq!(
+        issue(&verify_for_publish(&job, &cancel).err().unwrap()),
+        Issue::SourceChanged
+    );
+    assert!(fixture.room(&job).is_dir());
+    assert_eq!(fixture.count()?, 0);
+    Ok(())
+}
+
+#[test]
 fn empty_target_and_casefold_collision_stay_intact() -> Result<()> {
     let fixture = Fixture::new()?;
     let job = fixture.prepare(ImportMode::Copy)?;
@@ -212,6 +236,266 @@ fn move_plan(source_root: &Path, library: &Path) -> Result<(ImportPlan, MoveRoot
         },
         roots,
     ))
+}
+
+#[test]
+#[ignore = "requires an isolated unprivileged Linux PID namespace for /proc occupancy checks"]
+fn explicit_replacement_is_bound_to_the_reviewed_directory_and_recovers() -> Result<()> {
+    for mode in [ImportMode::Copy, ImportMode::Move] {
+        let fixture = Fixture::new()?;
+        let library = fixture.root.join("Games");
+        let (mut plan, roots) = move_plan(&fixture.root.join("Downloads"), &library)?;
+        let target = library.join("Moved");
+        let old = target.join("old.txt");
+        fs::create_dir(&target)?;
+        fs::write(&old, b"original")?;
+        plan.mode = mode;
+        let cancel = Cancellation::default();
+        let options = WorkOptions::default();
+        let job = if mode == ImportMode::Move {
+            let job = create_move_idempotent(&fixture.db, uuid::Uuid::new_v4(), &plan, &roots)?;
+            let prepared = prepare_move(&job, &options, &cancel, &[], &roots)?;
+            record_prepared(&fixture.db, job.id, &prepared)?
+        } else {
+            let job = create(&fixture.db, &plan)?;
+            let prepared = prepare(&job, &options, &cancel)?;
+            record_prepared(&fixture.db, job.id, &prepared)?
+        };
+        assert!(cleanup_sources(&job, &roots).is_empty());
+        let result = if mode == ImportMode::Move {
+            verify_move_for_publish(&job, &cancel, &[], &roots)
+        } else {
+            verify_for_publish(&job, &cancel)
+        };
+        assert_eq!(issue(&result.err().unwrap()), Issue::Conflict);
+        assert!(replacement_candidate(&job, &cancel, std::slice::from_ref(&old), &roots).is_err());
+        let approval = replacement_candidate(&job, &cancel, &[], &roots)?;
+        assert_eq!(approval.path, target);
+        assert_eq!(approval.bytes, 8);
+        assert!(!approval.backup.exists());
+        fs::write(&old, b"new data")?;
+        assert!(verify_replacement(&job, &cancel, &[], &roots, &approval).is_err());
+        let approval = replacement_candidate(&job, &cancel, &[], &roots)?;
+        let verified = verify_replacement(&job, &cancel, &[], &roots, &approval)?;
+        fs::write(&old, b"newest")?;
+        assert!(publish_verified(&fixture.db, job.id, verified, register).is_err());
+        assert_eq!(fs::read(&old)?, b"newest");
+        assert!(!approval.backup.exists());
+        let approval = replacement_candidate(&job, &cancel, &[], &roots)?;
+        let verified = verify_replacement(&job, &cancel, &[], &roots, &approval)?;
+        assert!(
+            publish_verified(&fixture.db, job.id, verified, |_, _| anyhow::bail!(
+                "index failed"
+            ))
+            .is_err()
+        );
+        assert_eq!(fs::read(approval.backup.join("old.txt"))?, b"newest");
+        assert_eq!(plan.source.exists(), mode == ImportMode::Copy);
+        assert!(!old.exists());
+        assert!(target.join("start.exe").is_file());
+        assert!(matches!(
+            recover(&fixture.db, job.id, register)?,
+            Recovery::Published(_)
+        ));
+        assert_eq!(fixture.count()?, 1);
+        assert_eq!(fs::read(approval.backup.join("old.txt"))?, b"newest");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated unprivileged Linux PID namespace for /proc occupancy checks"]
+fn trash_after_copy_is_exact_reversible_and_refuses_changed_files() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for case in [
+        "file",
+        "directory",
+        "changed-source",
+        "changed-target",
+        "linked-trash",
+        "writable-trash",
+    ] {
+        let fixture = Fixture::new()?;
+        let library = fixture.root.join("Games");
+        let (mut plan, roots) = move_plan(&fixture.root.join("Downloads"), &library)?;
+        let entry = plan.source.join("start.exe");
+        let other = plan.source.join("file 2.txt");
+        fs::write(&other, b"sibling")?;
+        plan.mode = ImportMode::Copy;
+        if case == "file" {
+            plan.source = entry.clone();
+        }
+        let cancel = Cancellation::default();
+        let job = create(&fixture.db, &plan)?;
+        let prepared = prepare(&job, &WorkOptions::default(), &cancel)?;
+        record_prepared(&fixture.db, job.id, &prepared)?;
+        let result = publish(&fixture.db, job.id, register)?;
+        let job = load(&fixture.db, job.id)?.unwrap();
+        cleanup(&job)?;
+        assert_eq!(cleanup_sources(&job, &roots), [plan.source.clone()]);
+        assert!(cleanup_sources(&job, &MoveRoots::default()).is_empty());
+        assert!(trash_sources(&job, &cancel, std::slice::from_ref(&entry), &roots).is_err());
+        assert!(entry.is_file());
+        let system_trash = fixture.root.join(".local/share/Trash");
+        if matches!(case, "file" | "writable-trash") {
+            for name in ["files", "info"] {
+                fs::create_dir_all(system_trash.join(name))?;
+                fs::set_permissions(
+                    system_trash.join(name),
+                    fs::Permissions::from_mode(if case == "file" { 0o755 } else { 0o775 }),
+                )?;
+            }
+            fs::set_permissions(&system_trash, fs::Permissions::from_mode(0o755))?;
+        }
+        match case {
+            "changed-source" => fs::write(&entry, b"changed entry")?,
+            "changed-target" => fs::write(result.path.join("start.exe"), b"changed entry")?,
+            "linked-trash" => symlink(&fixture.library, fixture.root.join(".local"))?,
+            _ => {}
+        }
+        let removed = trash_sources(&job, &cancel, std::slice::from_ref(&result.path), &roots);
+        if matches!(
+            case,
+            "changed-source" | "changed-target" | "linked-trash" | "writable-trash"
+        ) {
+            assert!(removed.is_err());
+            assert!(entry.is_file());
+            assert!(other.is_file());
+            continue;
+        }
+        let recycle = removed?;
+        if case == "file" {
+            assert_eq!(fs::metadata(&recycle)?.mode() & 0o777, 0o755);
+        }
+        let saved = fs::read_dir(&recycle)?.next().unwrap()?.path();
+        assert!(!entry.exists());
+        assert_eq!(other.exists(), case == "file");
+        assert_eq!(
+            fs::read(if case == "file" {
+                saved
+            } else {
+                saved.join("start.exe")
+            })?,
+            b"synthetic entry"
+        );
+        let info = fs::read_dir(recycle.parent().unwrap().join("info"))?
+            .next()
+            .unwrap()?
+            .path();
+        assert!(fs::read_to_string(info)?.contains(&format!("Path={}\n", plan.source.display())));
+        assert_eq!(fs::read(result.path.join("start.exe"))?, b"synthetic entry");
+        assert!(trash_sources(&job, &cancel, &[], &roots).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an isolated unprivileged Linux PID namespace for /proc occupancy checks"]
+fn change_in_published_payload_during_source_hash_keeps_source() -> Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    let fixture = Fixture::new()?;
+    let library = fixture.root.join("Games");
+    let (mut plan, roots) = move_plan(&fixture.root.join("Downloads"), &library)?;
+    plan.mode = ImportMode::Copy;
+    let source = plan.source.join("data.bin");
+    fs::File::create(&source)?.set_len(4 * 1024 * 1024)?;
+    let job = create(&fixture.db, &plan)?;
+    let cancel = Cancellation::default();
+    let prepared = prepare(&job, &WorkOptions::default(), &cancel)?;
+    record_prepared(&fixture.db, job.id, &prepared)?;
+    let published = publish(&fixture.db, job.id, register)?;
+    let job = load(&fixture.db, job.id)?.unwrap();
+    let target = published.path.join("start.exe");
+    let name = std::ffi::CString::new(source.as_os_str().as_bytes())?;
+    let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
+    assert!(fd >= 0);
+    let mut watch = unsafe { fs::File::from_raw_fd(fd) };
+    assert!(
+        unsafe { libc::inotify_add_watch(watch.as_raw_fd(), name.as_ptr(), libc::IN_ACCESS) } >= 0
+    );
+    let writer = std::thread::spawn(move || -> Result<()> {
+        let mut poll = libc::pollfd {
+            fd: watch.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 10_000) }, 1);
+        assert_ne!(watch.read(&mut [0; 256])?, 0);
+        fs::write(target, b"a different exe")?;
+        Ok(())
+    });
+    let result = trash_sources(&job, &cancel, &[], &roots);
+    writer.join().unwrap()?;
+    assert_eq!(issue(&result.unwrap_err()), Issue::SourceChanged);
+    assert_eq!(fs::read(plan.source.join("start.exe"))?, b"synthetic entry");
+    Ok(())
+}
+
+#[test]
+fn move_review_rechecks_or_abandons_without_replaying_a_rename() -> Result<()> {
+    for scenario in ["unmoved", "moved", "replaced"] {
+        let fixture = Fixture::new()?;
+        let library = fixture.root.join("Games");
+        let (plan, roots) = move_plan(&fixture.root.join("Downloads"), &library)?;
+        let target = library.join("Moved");
+        let job = create_move_idempotent(&fixture.db, uuid::Uuid::new_v4(), &plan, &roots)?;
+        let prepared = prepare_move(
+            &job,
+            &WorkOptions::default(),
+            &Cancellation::default(),
+            &[],
+            &roots,
+        )?;
+        let job = record_prepared(&fixture.db, job.id, &prepared)?;
+        assert!(recheck_move(&fixture.db, job.id).is_err());
+        assert!(abandon_unmoved(&fixture.db, job.id).is_err());
+        fixture.db.execute(
+            "UPDATE storage_jobs SET state = ?1 WHERE id = ?2",
+            params![
+                serde_json::to_string(&JobState::Review)?,
+                job.id.to_string()
+            ],
+        )?;
+        if scenario == "moved" {
+            fs::rename(&plan.source, &target)?;
+            assert!(abandon_unmoved(&fixture.db, job.id).is_err());
+            assert_eq!(
+                recheck_move(&fixture.db, job.id)?.state,
+                JobState::Publishing
+            );
+            assert!(matches!(
+                recover(&fixture.db, job.id, register)?,
+                Recovery::Published(_)
+            ));
+            assert!(!plan.source.exists());
+            assert!(target.join("start.exe").is_file());
+            continue;
+        }
+        fs::create_dir(&target)?;
+        fs::write(target.join("other"), b"unrelated")?;
+        assert_eq!(
+            recheck_move(&fixture.db, job.id)?.state,
+            JobState::Publishing
+        );
+        assert_eq!(recover(&fixture.db, job.id, register)?, Recovery::Review);
+        if scenario == "replaced" {
+            fs::rename(&plan.source, fixture.root.join("other"))?;
+            fs::create_dir(&plan.source)?;
+            assert!(abandon_unmoved(&fixture.db, job.id).is_err());
+            assert_eq!(load(&fixture.db, job.id)?.unwrap().state, JobState::Review);
+        } else {
+            abandon_unmoved(&fixture.db, job.id)?;
+            assert_eq!(
+                load(&fixture.db, job.id)?.unwrap().state,
+                JobState::Cancelled
+            );
+            assert!(plan.source.join("start.exe").is_file());
+        }
+        assert_eq!(fs::read(target.join("other"))?, b"unrelated");
+        assert_eq!(fixture.count()?, 0);
+    }
+    Ok(())
 }
 
 #[test]
@@ -421,6 +705,51 @@ fn copy_rejects_links_and_leaves_originals_when_space_is_insufficient() -> Resul
     );
     cleanup(&request_cancel(&fixture.db, job.id)?)?;
     assert_eq!(fs::read(outsider)?, b"untouched");
+    assert_eq!(fixture.count()?, 0);
+    Ok(())
+}
+
+#[test]
+fn reference_indexes_metadata_and_rejects_same_size_entry_replacements() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new()?;
+    let native = fixture.source.join("native");
+    fs::write(&native, b"#!/bin/sh")?;
+    fs::set_permissions(&native, fs::Permissions::from_mode(0o755))?;
+    fs::File::create(fixture.source.join("data.pak"))?.set_len(1024 * 1024 * 1024)?;
+    let read_count = || -> Result<u64> {
+        let io = fs::read_to_string("/proc/thread-self/io")?;
+        Ok(io
+            .lines()
+            .find_map(|s| s.strip_prefix("rchar: "))
+            .unwrap()
+            .parse()?)
+    };
+    let before = read_count()?;
+    let start = std::time::Instant::now();
+    let job = fixture.prepare(ImportMode::Reference)?;
+    let prepared = job.prepared.as_ref().unwrap();
+    assert!(prepared
+        .entries
+        .iter()
+        .any(|e| e.kind == EntryKind::NativeExecutable));
+    assert!(prepared.contains_file(Path::new("data.pak")));
+    assert!(!prepared.contains_file(Path::new("save")));
+    verify_for_publish(&job, &Cancellation::default())?;
+    let read = read_count()? - before;
+    eprintln!(
+        "1 GiB reference prepare + verify: {:?}, {read} rchar",
+        start.elapsed()
+    );
+    assert!(read < 8 * 1024 * 1024, "full payload was read");
+    let replacement = fixture.root.join("replacement");
+    fs::write(&replacement, b"synthetic entry")?;
+    fs::rename(replacement, fixture.source.join("起動.exe"))?;
+    assert!(open_preview(&job, Path::new("起動.exe")).is_err());
+    assert_eq!(
+        issue(&publish(&fixture.db, job.id, register).unwrap_err()),
+        Issue::SourceChanged
+    );
     assert_eq!(fixture.count()?, 0);
     Ok(())
 }

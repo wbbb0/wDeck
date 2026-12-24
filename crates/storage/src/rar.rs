@@ -5,8 +5,11 @@ use crate::tree::{check_space, Tree, TreeWalk};
 use crate::{problem, Cancellation, Issue, Limits, Result, WorkOptions, WorkPhase};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -69,9 +72,18 @@ struct Volume {
     original: PathBuf,
     staged: String,
     stamp: Stamp,
+    #[serde(default)]
+    accessed: bool,
 }
 
 impl ArchiveSource {
+    pub(crate) fn consumed(&self) -> impl Iterator<Item = (&Path, Stamp)> {
+        self.volumes
+            .iter()
+            .filter(|v| v.accessed)
+            .map(|v| (v.original.as_path(), v.stamp))
+    }
+
     pub(crate) fn verify(&self, source: &Dir, limits: Limits, cancel: &Cancellation) -> Result<()> {
         let options = WorkOptions {
             limits,
@@ -266,6 +278,7 @@ pub(crate) fn extract(
             original: PathBuf::from(name),
             staged: staged.clone(),
             stamp,
+            accessed: false,
         });
     }
     let tree = walk.finish();
@@ -273,13 +286,78 @@ pub(crate) fn extract(
     room.sync()?;
     check_space(room, 1, options.limits.keep_free_bytes)?;
     options.progress(WorkPhase::Extract, 0, 0);
+    // An unrelated but valid archive may follow the actual last volume.
+    // Only authorize cleanup for staged inputs actually read by the worker.
+    let watch = ReadVolumes::watch(&input).ok();
     run_worker(backend, &input, payload, &catalog[0].1, options, cancel)?;
+    if let Some(read) = watch.and_then(|watch| watch.finish().ok()) {
+        for volume in &mut volumes {
+            volume.accessed = read.contains(&volume.staged);
+        }
+    }
     remove_child(room, OsStr::new(INPUT), 70)?;
     room.sync()?;
     Ok(ArchiveSource { tree, volumes })
 }
 
 struct RunningWorker(Child);
+
+struct ReadVolumes(std::fs::File);
+
+impl ReadVolumes {
+    fn watch(input: &Dir) -> Result<Self> {
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let path = std::ffi::CString::new(input.descriptor_location().as_os_str().as_bytes())?;
+        if unsafe {
+            libc::inotify_add_watch(
+                file.as_raw_fd(),
+                path.as_ptr(),
+                libc::IN_ACCESS | libc::IN_ONLYDIR,
+            )
+        } < 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(Self(file))
+    }
+
+    fn finish(mut self) -> Result<HashSet<String>> {
+        let mut read = HashSet::new();
+        let mut buffer = [0u8; 8192];
+        let invalid = || problem(Issue::Review, "incomplete RAR access log");
+        let size = std::mem::size_of::<libc::inotify_event>();
+        loop {
+            let count = match self.0.read(&mut buffer) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Ok(read),
+                Ok(0) => return Err(invalid()),
+                result => result?,
+            };
+            let mut events = &buffer[..count];
+            while !events.is_empty() {
+                let header = events.get(..size).ok_or_else(invalid)?;
+                // The kernel returns a fixed C struct followed by padded name bytes.
+                let event = unsafe {
+                    header
+                        .as_ptr()
+                        .cast::<libc::inotify_event>()
+                        .read_unaligned()
+                };
+                if event.mask != libc::IN_ACCESS {
+                    return Err(invalid());
+                }
+                let end = size + event.len as usize;
+                let bytes = events.get(size..end).ok_or_else(invalid)?;
+                let name = std::ffi::CStr::from_bytes_until_nul(bytes)?.to_str()?;
+                read.insert(name.to_owned());
+                events = &events[end..];
+            }
+        }
+    }
+}
 
 impl Drop for RunningWorker {
     fn drop(&mut self) {

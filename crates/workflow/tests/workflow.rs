@@ -596,6 +596,168 @@ fn move_fixture() -> Result<(Fixture, Vec<PathBuf>)> {
     Ok((fixture, vec![downloads, games]))
 }
 
+fn register_original(
+    wizard: &mut Workflow,
+    fixture: &Fixture,
+    single: bool,
+) -> Result<Installation> {
+    let source = if single {
+        file(fixture.source.join("起動.exe"))
+    } else {
+        folder(fixture.source.clone())
+    };
+    wizard.add_from(&fixture.db, source)?;
+    let out = field(wizard, fixture, DRAFT_TASK, "start", "")?;
+    let [Outcome::Show(key)] = out.as_slice() else {
+        panic!("missing task")
+    };
+    reach_confirm(wizard, fixture, key)?;
+    field(wizard, fixture, key, "confirm", "")?;
+    let mut published = None;
+    while wizard.busy() {
+        for out in event(wizard, fixture, register)? {
+            if let Outcome::Published(game) = out {
+                published = Some(*game);
+            }
+        }
+    }
+    wizard.cancel(&fixture.db, key)?;
+    Ok(published.unwrap())
+}
+
+#[test]
+fn relocation_never_expands_a_single_file_or_uses_an_unapproved_root() -> Result<()> {
+    let (fixture, roots) = move_fixture()?;
+    let mut wizard = fixture.open()?;
+    let game = register_original(&mut wizard, &fixture, true)?;
+    assert!(matches!(
+        wizard.relocate(&fixture.db, game.clone())?.as_slice(),
+        [Outcome::Inform(_)]
+    ));
+    wizard.set_move_roots(roots)?;
+    assert!(matches!(
+        wizard.relocate(&fixture.db, game)?.as_slice(),
+        [Outcome::Inform(_)]
+    ));
+    assert!(!wizard.busy() && fixture.source.exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "uses isolated Linux PID namespace for occupancy checks"]
+fn relocate_preserves_installation_id_and_can_cancel_before_move() -> Result<()> {
+    let (fixture, roots) = move_fixture()?;
+    let mut wizard = fixture.open()?;
+    wizard.set_move_roots(roots)?;
+    let game = register_original(&mut wizard, &fixture, false)?;
+    for cancel in [true, false] {
+        let out = wizard.relocate(&fixture.db, game.clone())?;
+        let [Outcome::Show(key)] = out.as_slice() else {
+            panic!("missing relocation")
+        };
+        assert!(wizard.relocating(&game.id));
+        while wizard.busy() {
+            event(&mut wizard, &fixture, register)?;
+        }
+        let page = wizard.page(key).unwrap();
+        assert_eq!(page.primary, "confirm", "{}", page.error);
+        assert!(!page.accepts(page.revision, "back", ""));
+        field(&mut wizard, &fixture, key, "confirm", "")?;
+        assert!(fixture.source.exists());
+        if cancel {
+            wizard.cancel(&fixture.db, key)?;
+            while wizard.busy() {
+                event(&mut wizard, &fixture, register)?;
+            }
+            assert!(fixture.source.exists() && !wizard.relocating(&game.id));
+        } else {
+            field(&mut wizard, &fixture, key, "confirm-move", "")?;
+            while wizard.busy() {
+                event(&mut wizard, &fixture, register)?;
+            }
+            assert!(
+                !wizard.relocating(&game.id),
+                "{}",
+                wizard.page(key).unwrap().error
+            );
+            let data: String = fixture.db.query_row(
+                "SELECT data FROM installations WHERE id=?1",
+                [game.id.to_string()],
+                |r| r.get(0),
+            )?;
+            let moved: Installation = serde_json::from_str(&data)?;
+            assert_eq!(fixture.count()?, 1);
+            assert_eq!(moved.origin, game.origin);
+            assert_eq!(moved.entry, fixture.library.join("作品/起動.exe"));
+            assert!(moved.entry.is_file() && !fixture.source.exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "uses isolated Linux PID namespace for occupancy checks"]
+fn replacement_requires_new_consent_and_source_removal_is_separate() -> Result<()> {
+    let (fixture, roots) = move_fixture()?;
+    let mut wizard = fixture.open()?;
+    wizard.set_move_roots(roots.clone())?;
+    let key = start_copy(&mut wizard, &fixture)?;
+    reach_confirm(&mut wizard, &fixture, &key)?;
+    let target = fixture.library.join("作品");
+    fs::create_dir(&target)?;
+    fs::write(target.join("old"), b"old")?;
+    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    let old = wizard.page(&key).unwrap();
+    assert!(old.accepts(old.revision, "replace", ""), "{}", old.error);
+    drop(wizard);
+    let mut wizard = fixture.open()?;
+    wizard.set_move_roots(roots)?;
+    assert!(!wizard
+        .page(&key)
+        .unwrap()
+        .accepts(old.revision, "replace", ""));
+    assert!(target.join("old").exists());
+    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    field(&mut wizard, &fixture, &key, "replace", "")?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    assert!(target.join("起動.exe").exists() && !target.join("old").exists());
+    assert!(fixture.source.exists());
+    let done = wizard.page(&key).unwrap();
+    assert_eq!(done.cursor, "close");
+    assert!(!done.accepts(done.revision, "trash", ""));
+    field(&mut wizard, &fixture, &key, "review-trash", "")?;
+    let choice = wizard.page(&key).unwrap();
+    wizard.back(&fixture.db, &key)?;
+    wizard.field(
+        &fixture.db,
+        &key,
+        choice.revision,
+        "trash",
+        String::new(),
+        register,
+    )?;
+    assert!(fixture.source.exists() && !wizard.busy());
+    field(&mut wizard, &fixture, &key, "review-trash", "")?;
+    field(&mut wizard, &fixture, &key, "trash", "")?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    assert!(!fixture.source.exists() && target.join("起動.exe").exists());
+    assert_eq!(
+        fs::read_dir(fixture._temp.path().join(".local/share/Trash/files"))?.count(),
+        2
+    );
+    Ok(())
+}
+
 fn start_move(wizard: &mut Workflow, fixture: &Fixture) -> Result<String> {
     wizard.add_from(&fixture.db, folder(fixture.source.clone()))?;
     field(wizard, fixture, DRAFT_TASK, "mode", "3")?;

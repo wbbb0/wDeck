@@ -48,6 +48,9 @@ pub(crate) enum Step {
     Artwork,
     Confirm,
     MoveConfirm,
+    ReplaceConfirm,
+    TrashConfirm,
+    Trashing,
     Publishing,
     Done,
     Cancelling,
@@ -56,7 +59,8 @@ pub(crate) enum Step {
 
 fn persist_step<S: Serializer>(step: &Step, serializer: S) -> Result<S::Ok, S::Error> {
     match step {
-        Step::MoveConfirm => Step::Confirm,
+        Step::MoveConfirm | Step::ReplaceConfirm => Step::Confirm,
+        Step::TrashConfirm | Step::Trashing => Step::Done,
         step => *step,
     }
     .serialize(serializer)
@@ -90,6 +94,13 @@ pub(crate) struct Task {
     pub mode: ImportMode,
     pub vn_folder: bool,
     pub existing: Option<Installation>,
+    /// A relocation uses its own storage job but retains the library identity.
+    #[serde(default)]
+    pub relocation: Option<Installation>,
+    #[serde(skip)]
+    pub replacement: Option<wdeck_storage::Replacement>,
+    #[serde(default)]
+    pub cleanup_message: Option<String>,
     pub entry: Option<PathBuf>,
     pub runner: Runner,
     pub name: String,
@@ -141,6 +152,9 @@ impl Task {
             mode: ImportMode::Reference,
             vn_folder: false,
             existing: None,
+            relocation: None,
+            replacement: None,
+            cleanup_message: None,
             entry: None,
             runner: Runner::Proton,
             name: String::new(),
@@ -196,7 +210,9 @@ impl Task {
             .and_then(Path::file_name)
             .and_then(|name| name.to_str())
             .unwrap_or("游戏");
-        if self.existing.is_some() {
+        if self.relocation.is_some() {
+            format!("移动到库 · {}", self.name)
+        } else if self.existing.is_some() {
             format!("补充资料 · {}", self.name)
         } else {
             format!("导入 {source}")
@@ -278,6 +294,21 @@ impl Task {
             });
         }
         let published = published.ok_or_else(|| anyhow::anyhow!("missing publication"))?;
+        if let Some(previous) = &self.relocation {
+            let relative = previous.entry.strip_prefix(&previous.root)?;
+            anyhow::ensure!(
+                self.mode == ImportMode::Move
+                    && self.source.as_ref() == Some(&previous.root)
+                    && previous.origin.as_ref() == Some(&published.origin)
+                    && self.entry.as_deref() == Some(relative),
+                "relocated installation identity mismatch"
+            );
+            return Ok(Installation {
+                root: published.path.clone(),
+                entry: published.path.join(relative),
+                ..previous.clone()
+            });
+        }
         let job = self
             .prepared
             .as_ref()

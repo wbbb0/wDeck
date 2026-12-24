@@ -8,11 +8,15 @@ use std::{
     path::Path,
     sync::Arc,
 };
+use wdeck_protocol::Artwork;
+
+mod backdrop;
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash, Debug)]
 pub enum Size {
     Cover,
     Wide,
+    Backdrop,
     Icon,
     Detail,
 }
@@ -37,6 +41,20 @@ pub(crate) struct Cache {
     completed: crossbeam_channel::Receiver<(Key, Option<Pixels>)>,
 }
 const MAX_BYTES: usize = 60 * 1024 * 1024;
+
+impl super::Context {
+    /// Pending work leaves the current frame in place for a single crossfade.
+    /// Missing or failed artwork resolves to an empty image, clearing stale art.
+    pub fn backdrop(&mut self, art: &Artwork) -> Option<Image> {
+        if !art.hero.is_empty() {
+            let image = self.art.request(&art.hero, Size::Wide)?;
+            if image.size().width > 0 {
+                return Some(image);
+            }
+        }
+        self.art.request(&art.cover, Size::Backdrop)
+    }
+}
 
 impl Cache {
     pub(crate) fn new() -> Self {
@@ -113,19 +131,22 @@ impl Cache {
         self.bytes = 0;
     }
     pub(crate) fn get(&mut self, path: &str, size: Size) -> Image {
+        self.request(path, size).unwrap_or_default()
+    }
+    fn request(&mut self, path: &str, size: Size) -> Option<Image> {
         if path.is_empty() {
-            return Image::default();
+            return Some(Image::default());
         }
         let key = (path.to_owned(), size);
         self.index += 1;
         if let Some(item) = self.ready.get_mut(&key) {
             item.used = self.index;
-            return item.image.clone();
+            return Some(item.image.clone());
         }
         if !self.pending.contains(&key) && self.work.try_send(key.clone()).is_ok() {
             self.pending.insert(key);
         }
-        Image::default()
+        None
     }
 }
 
@@ -160,6 +181,8 @@ fn decode(p: &Path, size: Size) -> Option<Pixels> {
     let source = reader.decode().ok()?;
     let (max_w, max_h) = match size {
         Size::Cover => (288, 424),
+        Size::Wide if source.width() <= source.height() => return backdrop::render(&source),
+        Size::Backdrop => return backdrop::render(&source),
         Size::Wide => (1920, 760),
         Size::Icon => (112, 112),
         Size::Detail => (720, 850),

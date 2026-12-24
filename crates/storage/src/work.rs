@@ -3,6 +3,7 @@ use crate::jobs::RecoveryCheck;
 use crate::names::{absolute_path, component_key, path_key, target_key};
 use crate::rar::{extract, ArchiveSource};
 use crate::relocation::{owned, reject_steam_tree, same_mount, MoveGuard, MoveRoots};
+use crate::trash::Retirement;
 use crate::tree::{scan_dir, Binding, Tree, TreeWalk};
 use crate::{
     problem, Cancellation, EntryCandidate, ImportMode, ImportPlan, Issue, Job, JobId, JobState,
@@ -56,7 +57,7 @@ impl Prepared {
         self.tree
             .items
             .iter()
-            .any(|item| item.path == path && item.digest.is_some())
+            .any(|item| item.path == path && item.is_file())
     }
 }
 
@@ -70,6 +71,7 @@ pub struct Verified {
     origin: RootIdentity,
     destination_parents: Vec<Stamp>,
     move_guard: Option<MoveGuard>,
+    pub(crate) replacement: Option<Box<Retirement>>,
 }
 
 struct Stage {
@@ -309,7 +311,7 @@ fn open_source(plan: &ImportPlan) -> Result<(Dir, OsString, File, Binding)> {
     Ok((parent, name, file, binding))
 }
 
-fn open_library(job: &Job) -> Result<Dir> {
+pub(crate) fn open_library(job: &Job) -> Result<Dir> {
     let path = job
         .plan
         .library_root
@@ -339,15 +341,20 @@ fn open_library(job: &Job) -> Result<Dir> {
     Ok(dir)
 }
 
-fn walk_source(
+pub(crate) fn walk_source(
     source: File,
     name: &OsStr,
     destination: Option<&Dir>,
     options: &WorkOptions,
     cancel: &Cancellation,
     phase: WorkPhase,
+    indexed: bool,
 ) -> Result<Tree> {
-    let mut walk = TreeWalk::new(options, cancel, phase);
+    let mut walk = if indexed {
+        TreeWalk::index(options, cancel, phase)
+    } else {
+        TreeWalk::new(options, cancel, phase)
+    };
     if source.metadata()?.is_dir() {
         walk.visit_dir(&Dir::from_file(source)?, Path::new(""), destination)?;
     } else {
@@ -414,7 +421,15 @@ fn prepare_with_move(
         } else {
             RootIdentity::from_dir(&source_parent)?
         };
-        let tree = walk_source(file, &source_name, None, options, cancel, WorkPhase::Scan)?;
+        let tree = walk_source(
+            file,
+            &source_name,
+            None,
+            options,
+            cancel,
+            WorkPhase::Scan,
+            true,
+        )?;
         (Strategy::Reference, tree, source, origin)
     } else {
         let library = open_library(job)?;
@@ -462,7 +477,15 @@ fn prepare_with_move(
                 owned(&library.metadata()?)?;
             }
             let origin = RootIdentity::from_dir(&source_dir)?;
-            let tree = walk_source(file, &source_name, None, options, cancel, WorkPhase::Scan)?;
+            let tree = walk_source(
+                file,
+                &source_name,
+                None,
+                options,
+                cancel,
+                WorkPhase::Scan,
+                false,
+            )?;
             reject_steam_tree(&tree)?;
             (Strategy::Move, tree, source, origin)
         } else {
@@ -495,6 +518,7 @@ fn prepare_with_move(
                     options,
                     cancel,
                     WorkPhase::Copy,
+                    false,
                 )?
             };
             payload.sync()?;
@@ -515,8 +539,10 @@ fn prepare_with_move(
             "source changed during preparation",
         ));
     }
-    for item in &mut tree.items {
-        item.stamp = None;
+    if !tree.indexed && job.plan.mode != ImportMode::Copy {
+        for item in &mut tree.items {
+            item.stamp = None;
+        }
     }
     Ok(Prepared {
         job_id: job.id,
@@ -535,7 +561,7 @@ fn prepare_with_move(
     })
 }
 
-fn need_prepared(job: &Job) -> Result<&Prepared> {
+pub(crate) fn need_prepared(job: &Job) -> Result<&Prepared> {
     job.prepared
         .as_ref()
         .ok_or_else(|| problem(Issue::Review, "job has no verified contents"))
@@ -577,7 +603,10 @@ pub fn open_installed_entry(root: &Path, origin: &RootIdentity, entry: &Path) ->
     Ok(file)
 }
 
-fn check_source(job: &Job, prepared: &Prepared) -> Result<(Dir, OsString, File, Binding)> {
+pub(crate) fn check_source(
+    job: &Job,
+    prepared: &Prepared,
+) -> Result<(Dir, OsString, File, Binding)> {
     let source = open_source(&job.plan)?;
     if source.3 != prepared.source {
         return Err(problem(
@@ -599,7 +628,7 @@ pub fn open_preview(job: &Job, relative: &Path) -> Result<File> {
         .tree
         .items
         .iter()
-        .find(|item| item.path == relative && item.digest.is_some())
+        .find(|item| item.path == relative && item.is_file())
         .ok_or_else(|| {
             problem(
                 Issue::UnsafePath,
@@ -626,14 +655,18 @@ pub fn open_preview(job: &Job, relative: &Path) -> Result<File> {
         }
     };
     let metadata = file.metadata()?;
-    if !metadata.is_file() || metadata.len() != item.bytes {
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.len() != item.bytes
+        || prepared.tree.indexed && item.stamp != Some(Stamp::of(&metadata))
+    {
         return Err(problem(Issue::SourceChanged, "preview file has changed"));
     }
     Ok(file)
 }
 
 pub fn verify_for_publish(job: &Job, cancel: &Cancellation) -> Result<Verified> {
-    verify_with_move(job, cancel, None)
+    verify_with_move(job, cancel, None, false)
 }
 
 pub fn verify_move_for_publish(
@@ -645,13 +678,14 @@ pub fn verify_move_for_publish(
     if job.plan.mode != ImportMode::Move {
         return Err(problem(Issue::UnsafePath, "expected a move job"));
     }
-    verify_with_move(job, cancel, Some((roots, protected)))
+    verify_with_move(job, cancel, Some((roots, protected)), false)
 }
 
-fn verify_with_move(
+pub(crate) fn verify_with_move(
     job: &Job,
     cancel: &Cancellation,
     move_policy: Option<(&MoveRoots, &[PathBuf])>,
+    replacing: bool,
 ) -> Result<Verified> {
     if job.state != JobState::Ready {
         return Err(problem(Issue::Busy, "job is not ready for publication"));
@@ -672,6 +706,14 @@ fn verify_with_move(
         ));
     }
     let (source_parent, source_name, source_file, source) = check_source(job, prepared)?;
+    // Resolve collisions before hashing potentially large inputs. publication()
+    // checks the parent stamps again before any rename is attempted.
+    let destination_parents = if let Some(destination) = &job.plan.destination {
+        let library = open_library(job)?;
+        verify_destination(&library, destination, cancel, replacing)?
+    } else {
+        Vec::new()
+    };
     let (artifact, tree, origin) = if prepared.strategy == Strategy::Payload {
         if let Some(archive) = &prepared.archive {
             archive.verify(&source_parent, prepared.limits, cancel)?;
@@ -687,6 +729,7 @@ fn verify_with_move(
                 &options,
                 cancel,
                 WorkPhase::Verify,
+                false,
             )?;
             if !prepared.tree.matches_content(&tree) {
                 return Err(problem(
@@ -720,6 +763,7 @@ fn verify_with_move(
             &options,
             cancel,
             WorkPhase::Verify,
+            prepared.strategy == Strategy::Reference && prepared.tree.indexed,
         )?;
         (source, tree, origin)
     };
@@ -745,12 +789,6 @@ fn verify_with_move(
             "source changed during verification",
         ));
     }
-    let destination_parents = if let Some(destination) = &job.plan.destination {
-        let library = open_library(job)?;
-        verify_destination(&library, destination, cancel)?
-    } else {
-        Vec::new()
-    };
     let move_guard = if let Some((roots, protected)) = move_policy {
         let directory = Dir::from_file(source_parent.read(&source_name)?)?;
         Some(MoveGuard::verify(
@@ -773,6 +811,7 @@ fn verify_with_move(
         origin,
         destination_parents,
         move_guard,
+        replacement: None,
     })
 }
 
@@ -784,6 +823,7 @@ pub(crate) struct Rename {
     expected: Identity,
     _stage: Option<Stage>,
     move_guard: Option<(MoveGuard, Stamp)>,
+    replacement: Option<Box<Retirement>>,
 }
 
 impl Rename {
@@ -803,12 +843,24 @@ impl Rename {
             }
             guard.check_changes()?;
         }
-        self.source.rename_noreplace(
-            &self.source_name,
-            &self.destination,
-            &self.destination_name,
-        )?;
-        Ok(())
+        let publish = || -> Result<()> {
+            if Identity::of(&self.source.read(&self.source_name)?)? != self.expected {
+                return Err(problem(Issue::SourceChanged, "publication source changed"));
+            }
+            if let Some((guard, _)) = &self.move_guard {
+                guard.check_changes()?;
+            }
+            self.source.rename_noreplace(
+                &self.source_name,
+                &self.destination,
+                &self.destination_name,
+            )?;
+            Ok(())
+        };
+        match &self.replacement {
+            Some(old) => old.replace(&self.destination, &self.destination_name, publish),
+            None => publish(),
+        }
     }
 
     pub(crate) fn sync(&self) -> Result<()> {
@@ -818,7 +870,12 @@ impl Rename {
     }
 }
 
-fn verify_destination(library: &Dir, path: &Path, cancel: &Cancellation) -> Result<Vec<Stamp>> {
+pub(crate) fn verify_destination(
+    library: &Dir,
+    path: &Path,
+    cancel: &Cancellation,
+    replacing: bool,
+) -> Result<Vec<Stamp>> {
     target_key(path)?;
     let mut parents = Vec::new();
     let mut destination = library.clone_handle()?;
@@ -828,7 +885,7 @@ fn verify_destination(library: &Dir, path: &Path, cancel: &Cancellation) -> Resu
         let stamp = Stamp::of(&destination.metadata()?);
         let ancestor = parts.peek().is_some();
         let name = component.as_os_str();
-        protect_name(&destination, name, ancestor, cancel)?;
+        protect_name(&destination, name, ancestor || replacing, cancel)?;
         require_destination_stamp(&destination, Some(&stamp))?;
         parents.push(stamp);
         if ancestor {
@@ -989,6 +1046,7 @@ pub(crate) fn publication(job: &Job, verified: Verified) -> Result<(Published, O
             expected: verified.artifact.identity,
             _stage: stage,
             move_guard,
+            replacement: verified.replacement,
         }),
     ))
 }
@@ -1097,7 +1155,7 @@ pub(crate) fn recovered_publication(job: &Job) -> Result<Published> {
     })
 }
 
-fn approved_move(prepared: &Prepared) -> bool {
+pub(crate) fn approved_move(prepared: &Prepared) -> bool {
     prepared.approved_move && prepared.strategy == Strategy::Move
 }
 

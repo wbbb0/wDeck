@@ -25,6 +25,8 @@ pub struct WorkerEvent {
 pub(crate) enum Work {
     Prepare(Job, Vec<Arc<SessionPassword>>),
     Verify(Job),
+    Replace(Job, Box<storage::Replacement>),
+    Trash(Job),
     Recover(Job),
     Cleanup(Job),
 }
@@ -33,6 +35,8 @@ pub(crate) enum Completion {
     Progress(Progress),
     Prepare(Box<Job>, Vec<Arc<SessionPassword>>, Result<Box<Prepared>>),
     Verify(Result<Box<Verified>>),
+    Replacement(Box<storage::Replacement>),
+    Trashed(Result<PathBuf>),
     Recover(Box<Job>, Result<RecoveryCheck>),
     Cleanup(Box<Job>, Result<()>),
     Metadata(u64, Result<Metadata>),
@@ -185,8 +189,41 @@ pub(crate) fn dispatch(
                             storage::verify_for_publish(&job, &cancel)
                         }
                     });
+                if result
+                    .as_ref()
+                    .is_err_and(|error| storage::issue(error) == Issue::Conflict)
+                {
+                    if let Ok(approval) =
+                        storage::replacement_candidate(&job, &cancel, &protected, &move_roots)
+                    {
+                        Completion::Replacement(Box::new(approval))
+                    } else {
+                        Completion::Verify(result.map(Box::new))
+                    }
+                } else {
+                    Completion::Verify(result.map(Box::new))
+                }
+            }
+            Work::Replace(job, approval) => {
+                let result = check_roots(&job, &protected, &cancel)
+                    .and_then(|()| storage::check_job_library(&job, &protected, &cancel))
+                    .and_then(|()| {
+                        storage::verify_replacement(
+                            &job,
+                            &cancel,
+                            &protected,
+                            &move_roots,
+                            &approval,
+                        )
+                    });
                 Completion::Verify(result.map(Box::new))
             }
+            Work::Trash(job) => Completion::Trashed(storage::trash_sources(
+                &job,
+                &cancel,
+                &protected,
+                &move_roots,
+            )),
             Work::Recover(job) => {
                 let checks = check_roots(&job, &protected, &cancel)
                     .and_then(|()| storage::check_job_library(&job, &protected, &cancel));

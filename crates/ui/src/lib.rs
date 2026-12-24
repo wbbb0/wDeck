@@ -73,15 +73,33 @@ pub fn strings(items: impl IntoIterator<Item = impl AsRef<str>>) -> ModelRc<Shar
     model(items.into_iter().map(|s| s.as_ref().into()).collect())
 }
 pub fn hints(w: &Deck, items: &[(Nav, &str)]) {
+    styled_hints(
+        w,
+        items
+            .iter()
+            .map(|&(nav, text)| (nav, text, Emphasis::Normal, false)),
+    );
+}
+
+/// Disabled shortcuts stay discoverable, but cannot be clicked. Pass the
+/// same availability condition to the corresponding input handler.
+pub fn styled_hints<'a>(w: &Deck, items: impl IntoIterator<Item = (Nav, &'a str, Emphasis, bool)>) {
     sync_rows(
         w.get_hints(),
         items
-            .iter()
-            .filter(|(_, s)| !s.is_empty())
-            .map(|(n, s)| Hint {
+            .into_iter()
+            .filter(|(_, s, _, _)| !s.is_empty())
+            .map(|(n, s, emphasis, disabled)| Hint {
                 key: n.name().into(),
-                label: (*s).into(),
+                label: s.into(),
                 action: format!("{n:?}").into(),
+                tone: match emphasis {
+                    Emphasis::Normal => HintTone::Normal,
+                    Emphasis::Primary => HintTone::Primary,
+                    Emphasis::Warning => HintTone::Warning,
+                    Emphasis::Danger => HintTone::Danger,
+                },
+                disabled,
             })
             .collect(),
         |rows| w.set_hints(rows),
@@ -436,7 +454,7 @@ impl Runtime {
                 ],
             );
         } else if let Some(p) = c.panel() {
-            let primary = if p.field().is_some_and(|f| f.disabled) {
+            let primary = if p.field().is_none_or(|f| f.disabled) {
                 ""
             } else {
                 "选择"
@@ -450,9 +468,20 @@ impl Runtime {
                 .filter(|_| p.page.style != Style::Confirm)
                 .map_or("", |f| &f.label);
             if !compact || dialog {
-                hints(
+                let command = |nav, fallback| {
+                    p.footer(nav)
+                        .map_or((nav, fallback, Emphasis::Normal, false), |(f, tone)| {
+                            (nav, f.label.as_str(), tone, f.disabled)
+                        })
+                };
+                styled_hints(
                     &c.w,
-                    &[(Nav::B, "返回"), (Nav::A, primary), (Nav::X, secondary)],
+                    [
+                        (Nav::B, "返回", Emphasis::Normal, false),
+                        (Nav::A, primary, Emphasis::Normal, false),
+                        command(Nav::X, secondary),
+                        command(Nav::Y, ""),
+                    ],
                 );
             }
         }

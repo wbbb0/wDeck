@@ -43,6 +43,7 @@ export CARGO_NET_OFFLINE=true TMPDIR="$scratch"
 x=(xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp +extension RANDR +extension GLX')
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/session"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/ui-smoke.py "$bin/wdeck-home" "$scratch/out/home"
+"${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/home-hero-smoke.py "$bin/wdeck-home" "$scratch/out/hero"
 "${ns[@]}" python3 -B tools/check-focus/focus_check.py self-test
 "${ns[@]}" bash tests/fixtures/run-headless.sh
 echo "Offline X11 checks passed"

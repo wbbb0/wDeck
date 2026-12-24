@@ -45,15 +45,24 @@ pub(crate) struct Item {
     mode: u32,
     #[serde(default)]
     native_image: bool,
-    /// Observed on the worker and held only until the publication decision.
-    #[serde(skip)]
+    /// In-place indexes compare these on the second walk. Copy manifests
+    /// also retain them to authenticate the original for optional cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) stamp: Option<Stamp>,
+}
+
+impl Item {
+    pub(crate) fn is_file(&self) -> bool {
+        self.mode != 0
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Tree {
     pub(crate) items: Vec<Item>,
     pub(crate) bytes: u64,
+    #[serde(default)]
+    pub(crate) indexed: bool,
 }
 
 impl Tree {
@@ -61,6 +70,7 @@ impl Tree {
         Self {
             items: Vec::new(),
             bytes: 0,
+            indexed: false,
         }
     }
 
@@ -69,7 +79,9 @@ impl Tree {
             .items
             .iter()
             .filter_map(|item| {
-                item.digest?;
+                if !item.is_file() {
+                    return None;
+                }
                 let extension = item.path.extension().and_then(OsStr::to_str);
                 let kind = if extension
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
@@ -93,6 +105,9 @@ impl Tree {
     }
 
     pub(crate) fn matches_content(&self, other: &Self) -> bool {
+        if self.indexed || other.indexed {
+            return self == other;
+        }
         self.bytes == other.bytes
             && self.items.len() == other.items.len()
             && self.items.iter().zip(&other.items).all(|(left, right)| {
@@ -114,6 +129,16 @@ pub(crate) struct TreeWalk<'a> {
 }
 
 impl<'a> TreeWalk<'a> {
+    /// Inventory for an in-place registration. No payload copy or hashing.
+    pub(crate) fn index(
+        options: &'a WorkOptions,
+        cancel: &'a Cancellation,
+        phase: WorkPhase,
+    ) -> Self {
+        let mut walk = Self::new(options, cancel, phase);
+        walk.tree.indexed = true;
+        walk
+    }
     pub(crate) fn new(
         options: &'a WorkOptions,
         cancel: &'a Cancellation,
@@ -221,6 +246,35 @@ impl<'a> TreeWalk<'a> {
             .ok_or_else(|| problem(Issue::Limit, "input exceeds byte limit"))?;
         let stamp = Stamp::of(&metadata);
         let mode = 0o644 | (metadata.mode() & 0o111);
+        if self.tree.indexed {
+            if destination.is_some() {
+                return Err(problem(Issue::UnsafePath, "index cannot copy data"));
+            }
+            let mut header = [0u8; 4];
+            if mode & 0o111 != 0 {
+                file.read_exact(&mut header[..bytes.min(4) as usize])?;
+            }
+            if stamp != Stamp::of(&file.metadata()?) {
+                return Err(problem(
+                    Issue::SourceChanged,
+                    "file changed during indexing",
+                ));
+            }
+            self.tree.bytes = total;
+            self.tree.items.push(Item {
+                path: path.into(),
+                bytes,
+                digest: None,
+                mode,
+                native_image: header == *b"\x7fELF" || header.starts_with(b"#!"),
+                stamp: Some(stamp),
+            });
+            if self.tree.items.len().is_multiple_of(128) {
+                self.options
+                    .progress(self.phase, total, self.tree.items.len());
+            }
+            return Ok(());
+        }
         let mut output = if let Some((dir, name)) = destination {
             check_space(dir, bytes, self.options.limits.keep_free_bytes)?;
             Some(dir.create_file(name, mode)?)

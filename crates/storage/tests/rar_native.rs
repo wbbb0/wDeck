@@ -3,6 +3,7 @@
 use anyhow::Result;
 use rusqlite::Connection;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use wdeck_storage::*;
@@ -18,7 +19,7 @@ fn path(name: &str) -> PathBuf {
 fn encrypted_split_native_worker() -> Result<()> {
     let fixture = path("WD_TEST_RAR_FIXTURE");
     let temporary = tempfile::tempdir()?;
-    let archives = temporary.path().join("source");
+    let archives = temporary.path().join("Downloads");
     let library = temporary.path().join("library");
     fs::create_dir(&archives)?;
     fs::create_dir(&library)?;
@@ -32,11 +33,17 @@ fn encrypted_split_native_worker() -> Result<()> {
         {
             let name = entry.file_name();
             fs::copy(entry.path(), archives.join(&name))?;
+            fs::set_permissions(archives.join(&name), fs::Permissions::from_mode(0o600))?;
             volume_names.push(name);
         }
     }
     volume_names.sort();
     assert_eq!(volume_names.len(), 4);
+    let roots = MoveRoots::new(vec![archives.clone()])?;
+    // A valid but unrelated archive with the next sequential name was
+    // cached. The decoder never consumes it, so it must not be authorized.
+    let extra = archives.join("bundle.part5.rar");
+    fs::copy(archives.join(&volume_names[0]), &extra)?;
     let db = Connection::open_in_memory()?;
     install_schema(&db)?;
     let job = create(
@@ -75,6 +82,22 @@ fn encrypted_split_native_worker() -> Result<()> {
     assert_eq!(prepared.bytes, 930_000);
     record_prepared(&db, job.id, &prepared)?;
     let game = publish(&db, job.id, |_, _| Ok(()))?;
+    let published = load(&db, job.id)?.unwrap();
+    assert_eq!(
+        cleanup_sources(&published, &roots),
+        volume_names
+            .iter()
+            .map(|name| archives.join(name))
+            .collect::<Vec<_>>()
+    );
+    let output = trash_sources(&published, &cancel, &[], &roots)?;
+    assert!(extra.is_file());
+    assert_eq!(fs::read_dir(output)?.count(), 4);
+    for name in &volume_names {
+        assert!(!archives.join(name).exists());
+        fs::copy(fixture.join(name), archives.join(name))?;
+    }
+    fs::remove_file(&extra)?;
     for file in ["fixture.bin", "日本語/セーブ.txt"] {
         assert_eq!(
             fs::read(game.path.join(file))?,

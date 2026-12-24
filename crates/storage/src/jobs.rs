@@ -148,6 +148,71 @@ fn require_job(db: &Connection, id: JobId) -> Result<Job> {
     load(db, id)?.ok_or_else(|| problem(Issue::Review, "unknown import job"))
 }
 
+fn reviewed_move(db: &Connection, id: JobId) -> Result<Job> {
+    let job = require_job(db, id)?;
+    validate_plan(&job.plan, true)?;
+    let prepared = crate::work::need_prepared(&job)?;
+    if job.state != JobState::Review
+        || job.plan.mode != ImportMode::Move
+        || job.plan.destination.is_none()
+        || job.published.is_some()
+        || !crate::work::approved_move(prepared)
+        || prepared.job_id != id
+        || prepared.generation != job.generation
+        || prepared.origin == RootIdentity::default()
+        || !prepared.source_is_directory()
+        || prepared.source != prepared.artifact
+    {
+        return Err(problem(
+            Issue::Review,
+            "expected an approved move under review",
+        ));
+    }
+    Ok(job)
+}
+
+/// Resume reconciliation only. Never executes or authorizes another rename.
+pub fn recheck_move(db: &Connection, id: JobId) -> Result<Job> {
+    let mut job = reviewed_move(db, id)?;
+    set_state(db, id, JobState::Publishing, None)?;
+    job.state = JobState::Publishing;
+    job.issue = None;
+    Ok(job)
+}
+
+/// Dismiss a review only when the approved original is still at its old
+/// location and the target is provably absent or unrelated. No cleanup.
+pub fn abandon_unmoved(db: &Connection, id: JobId) -> Result<()> {
+    let job = reviewed_move(db, id)?;
+    let prepared = crate::work::need_prepared(&job)?;
+    let original = &prepared.origin;
+    let uncertain = || {
+        problem(
+            Issue::Review,
+            "could not establish that the original is still in place",
+        )
+    };
+    if RootIdentity::capture(&job.plan.source)? != *original {
+        return Err(uncertain());
+    }
+    let library = crate::work::open_library(&job)?;
+    let target = job.plan.destination.as_deref().ok_or_else(uncertain)?;
+    match library.read_path(target) {
+        Ok(file) if file.metadata()?.is_dir() => {
+            if RootIdentity::from_dir(&crate::fs::Dir::from_file(file)?)? == *original {
+                return Err(uncertain());
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    if RootIdentity::capture(&job.plan.source)? != *original {
+        return Err(uncertain());
+    }
+    set_state(db, id, JobState::Cancelled, Some(Issue::Cancelled))
+}
+
 fn set_state(db: &Connection, id: JobId, state: JobState, issue: Option<Issue>) -> Result<()> {
     db.execute(
         "UPDATE storage_jobs SET state = ?2, issue = ?3 WHERE id = ?1",
@@ -462,6 +527,8 @@ mod tests {
             Recovery::Review
         );
         assert_eq!(fs::read(source.join("fixture.exe"))?, b"original fixture");
+        assert!(recheck_move(&db, job.id).is_err());
+        assert!(abandon_unmoved(&db, job.id).is_err());
         assert!(!library.join("target").exists());
         Ok(())
     }

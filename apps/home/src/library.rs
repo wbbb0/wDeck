@@ -1,6 +1,12 @@
 use std::time::{Duration, Instant};
 use wdeck_protocol::{Game, Nav, Runner};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeroAction {
+    Play,
+    Options,
+}
+
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub struct Target {
     pub recent: bool,
@@ -30,6 +36,7 @@ pub struct Library {
     pub snap: f32,
     pub scroll: f32,
     pub top: bool,
+    hero: Option<HeroAction>,
     pub columns: usize,
     pub width: f32,
     pub height: f32,
@@ -46,6 +53,10 @@ pub struct Library {
 pub const SORTS: [&str; 4] = ["游戏名称", "最近游玩", "最近添加", "制作组"];
 pub const FILTERS: [&str; 4] = ["全部", "已安装", "本地游戏", "Steam"];
 impl Library {
+    pub fn hero_action(&self) -> Option<HeroAction> {
+        self.hero.filter(|_| self.top)
+    }
+
     pub fn select(&self) -> Option<&Game> {
         let i = if self.top {
             self.recent.get(self.history)
@@ -118,7 +129,10 @@ impl Library {
                 .unwrap_or(old.min(list.len().saturating_sub(1)))
         };
         self.index = find(&self.grid, old_grid, self.index);
-        self.history = find(&self.recent, old_recent, self.history);
+        self.history = find(&self.recent, old_recent.clone(), self.history);
+        if self.recent.get(self.history).map(|&i| &games[i].id) != old_recent.as_ref() {
+            self.hero = None;
+        }
         if !self.initial && !self.grid.is_empty() {
             self.top = !self.recent.is_empty();
             self.initial = true;
@@ -164,6 +178,9 @@ impl Library {
         a.min(self.grid.len())..b.min(self.grid.len())
     }
     pub fn reveal(&mut self) {
+        if !self.top {
+            self.hero = None;
+        }
         self.snap = if self.top { 0. } else { 1. };
         let row = (self.index / self.cols()) as f32;
         self.scroll = self
@@ -189,11 +206,18 @@ impl Library {
         let n = self.grid.len();
         let was = self.top;
         if nav == Nav::Lt && !self.recent.is_empty() {
+            self.hero = None;
             self.top = true;
             self.scroll = 0.;
         }
         if self.top {
             match nav {
+                Nav::Up => {
+                    self.hero.get_or_insert(HeroAction::Play);
+                }
+                Nav::Left if self.hero.is_some() => self.hero = Some(HeroAction::Play),
+                Nav::Right if self.hero.is_some() => self.hero = Some(HeroAction::Options),
+                Nav::Down | Nav::B if self.hero.is_some() => self.hero = None,
                 Nav::Left => self.history = self.history.saturating_sub(1),
                 Nav::Right => {
                     self.history = (self.history + 1).min(self.recent.len().saturating_sub(1))
@@ -268,6 +292,7 @@ impl Library {
         }
     }
     fn focus(&mut self, t: Target) {
+        self.hero = None;
         self.top = t.recent;
         if self.top {
             self.history = t.item
@@ -278,6 +303,10 @@ impl Library {
     }
     pub fn wheel(&mut self, dx: f32, dy: f32) {
         self.cancel();
+        self.hero = None;
+        if self.top && dy > 0. && dy.abs() >= dx.abs() {
+            return;
+        }
         if self.top && dx.abs() > dy.abs() {
             self.nav(if dx > 0. { Nav::Left } else { Nav::Right });
         } else if dy.abs() > 0. {
@@ -313,6 +342,7 @@ impl Library {
                 Some(Nav::Y)
             }
             "down" => {
+                self.hero = None;
                 self.pointer = Some(Press {
                     x,
                     y,
@@ -427,6 +457,42 @@ mod tests {
                 .collect(),
         ));
         l
+    }
+    #[test]
+    fn hero_buttons_keep_game_anchor_and_return_to_recent() {
+        let mut l = lib(15);
+        l.nav(Nav::Right);
+        l.nav(Nav::Up);
+        assert_eq!(l.hero_action(), Some(HeroAction::Play));
+        l.nav(Nav::Right);
+        l.nav(Nav::Right);
+        assert_eq!(l.hero_action(), Some(HeroAction::Options));
+        assert_eq!(l.select().unwrap().id, "1");
+        l.nav(Nav::Left);
+        assert_eq!(l.hero_action(), Some(HeroAction::Play));
+        l.nav(Nav::B);
+        assert_eq!(l.hero_action(), None);
+        assert!(l.top);
+        l.nav(Nav::Up);
+        l.nav(Nav::Down);
+        assert!(l.top);
+        l.nav(Nav::Down);
+        assert!(!l.top);
+        l.nav(Nav::Lt);
+        assert!(l.top);
+        assert_eq!(l.history, 1);
+        l.nav(Nav::Up);
+        l.nav(Nav::Right);
+        l.gesture("down", 56., 310.);
+        l.gesture("up", 56., 310.);
+        assert_eq!(l.hero_action(), None);
+        assert_eq!(l.history, 0);
+        l.nav(Nav::Up);
+        l.games[0].hidden = true;
+        l.reconcile(None);
+        assert_eq!(l.hero_action(), None);
+        l.wheel(0., 1.);
+        assert_eq!(l.hero_action(), None);
     }
     #[test]
     fn selection_snap_and_anchor() {

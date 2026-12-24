@@ -75,6 +75,7 @@ pub enum Touch {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum GameAction {
+    Relocate,
     Play,
     Favorite,
     Details,

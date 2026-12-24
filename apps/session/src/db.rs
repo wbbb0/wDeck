@@ -48,6 +48,7 @@ impl Record {
     }
     pub fn game(&self, running: bool) -> Game {
         Game {
+            outside_library: false,
             id: self.id(),
             name: self.install.name.clone(),
             developer: self.install.developer.clone(),
@@ -276,6 +277,33 @@ pub fn save(db: &Connection, v: &Record) -> Result<()> {
 pub fn register(tx: &Transaction<'_>, install: &Installation) -> Result<()> {
     let id = install.id.to_string();
     let record = if let Some(mut r) = get(tx, &id)? {
+        if r.steam.is_none() && r.install.root != install.root {
+            // Only a same-directory rename may retarget an existing installation.
+            let mut expected = r.install.clone();
+            let relative = expected.entry.strip_prefix(&expected.root)?;
+            expected.entry = install.root.join(relative);
+            expected.root = install.root.clone();
+            ensure!(
+                expected == *install
+                    && install.origin.is_some()
+                    && !r.install.root.try_exists()?
+                    && install.verify_origin(),
+                "installation relocation mismatch"
+            );
+            for other in list(tx)?
+                .into_iter()
+                .filter(|other| other.install.id != install.id)
+            {
+                ensure!(
+                    !install.root.starts_with(&other.install.root)
+                        && !other.install.root.starts_with(&install.root)
+                        && install.origin != other.install.origin,
+                    "game tree already registered"
+                );
+            }
+            r.install = expected;
+            return save(tx, &r);
+        }
         ensure!(
             r.install.runner == install.runner
                 && (r.steam.is_some()
@@ -444,6 +472,45 @@ mod tests {
         assert_eq!(updated.options, original.options);
         assert_eq!(updated.last_played, 123);
         assert_eq!(updated.install.name, "変更");
+    }
+    #[test]
+    fn relocation_keeps_preferences_and_rejects_a_different_directory() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        configure(&db)?;
+        let temp = tempfile::tempdir()?;
+        let mut game = record();
+        game.root = temp.path().join("original");
+        fs::create_dir(&game.root)?;
+        game.entry = game.root.join("test.exe");
+        fs::write(&game.entry, b"sample")?;
+        // Use the same capture path as the workflow, without relying on a root string.
+        game.origin = Some(wdeck_storage::RootIdentity::capture(&game.root)?);
+        let tx = db.unchecked_transaction()?;
+        register(&tx, &game)?;
+        tx.commit()?;
+        let mut record = list(&db)?.pop().unwrap();
+        record.favorite = true;
+        record.last_played = 123;
+        record.options.working_dir = "bin".into();
+        save(&db, &record)?;
+        let next = temp.path().join("new");
+        fs::rename(&game.root, &next)?;
+        game.root = next.clone();
+        game.entry = next.join("test.exe");
+        let tx = db.unchecked_transaction()?;
+        register(&tx, &game)?;
+        tx.commit()?;
+        let updated = list(&db)?.pop().unwrap();
+        assert_eq!(updated.install, game);
+        assert_eq!(updated.options, record.options);
+        assert!(updated.favorite && updated.last_played == 123);
+        fs::rename(&next, temp.path().join("away"))?;
+        game.root = temp.path().join("other");
+        fs::create_dir(&game.root)?;
+        game.entry = game.root.join("test.exe");
+        let tx = db.unchecked_transaction()?;
+        assert!(register(&tx, &game).is_err());
+        Ok(())
     }
     #[test]
     fn incompatible_database_is_read_only() {

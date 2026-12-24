@@ -29,7 +29,7 @@ component FeedEntry inherits Rectangle {
     in property <Line> data;
     in property <bool> selected;
     callback click(string);
-    callback pan(float);
+    callback pan(string,float);
     callback wheel(float);
     background:selected || touch.has-hover ? Palette.pick : Palette.raised;
     border-radius:11*Palette.u;border-width:selected ? 2*Palette.u : 0px;
@@ -59,9 +59,10 @@ component FeedEntry inherits Rectangle {
         font-size:12.5*Palette.u;color:Palette.subtle;text:root.data.note;
     }
     touch:=ScrollSurface {
+        surface:"sheet";
         identity:root.data.id;
         tap=>{root.click(root.data.id);}
-        pan(dy)=>{root.pan(dy);}
+        pan(phase,dy)=>{root.pan(phase,dy);}
         wheel(dx,dy)=>{root.wheel(dy);}
     }
 }
@@ -96,7 +97,7 @@ component ItemRow inherits Rectangle {
     callback amount(string,float);
     callback menu(string);
     callback wheel(float);
-    callback pan(float);
+    callback pan(string,float);
     in property <bool> adjusting;
     property <bool> hot: adjusting || (data.primary && !data.disabled);
     background: hot ? Palette.accent : highlighted ? Palette.pick : dialog ? Palette.raised : Palette.paper;
@@ -166,7 +167,8 @@ component ItemRow inherits Rectangle {
             width:13*Palette.u; height:self.width;border-radius:self.width/2; background:root.hot ? Palette.on-accent : Palette.accent;}
     }
     area:=ScrollSurface {
-        pan(dy)=>{root.pan(dy);}
+        surface:"sheet";
+        pan(phase,dy)=>{root.pan(phase,dy);}
         wheel(dx,dy)=>{root.wheel(dy);}
         menu=>{root.menu(root.data.id);}
         identity:root.data.range-token!="" ? root.data.range-token : root.data.id;
@@ -228,7 +230,7 @@ export component Sheet inherits Rectangle {
     in property <bool> feed: data.style=="feed";
     in property <bool> appearance: data.style=="appearance";
     in property <bool> steps: data.steps.length>0;
-    callback pan(float);
+    callback pan(string,float);
     in property <bool> hide-title;
     property <bool> has-art: data.image.width>0 && !compact && !modal;
     property <length> pad:data.pad*Palette.u;
@@ -256,7 +258,7 @@ export component Sheet inherits Rectangle {
         if root.modal : TouchArea {}
         viewport:=Rectangle {
             x:0px;y:0px;width:parent.width;height:parent.height - root.foot;clip:true;
-            ScrollSurface {pan(dy)=>{root.pan(dy);} wheel(dx,dy)=>{root.wheel(dy);}}
+            ScrollSurface {surface:"sheet";pan(phase,dy)=>{root.pan(phase,dy);} wheel(dx,dy)=>{root.wheel(dy);}}
             scroll:=ScrollViewport {
                 width:parent.width;height:parent.height;
                 top:root.data.scroll*Palette.u;direct:!root.data.ease;duration:Palette.fast;
@@ -296,7 +298,7 @@ export component Sheet inherits Rectangle {
                             if root.feed : FeedEntry {
                                 width:parent.width;height:parent.height;
                                 data:entry;selected:i + root.data.offset==root.data.focus;
-                                pan(dy)=>{root.pan(dy);} wheel(amount)=>{root.wheel(amount);}
+                                pan(phase,dy)=>{root.pan(phase,dy);} wheel(amount)=>{root.wheel(amount);}
                                 click(key)=>{root.click(key);}
                             }
                             if !root.feed : ItemRow {
@@ -305,7 +307,7 @@ export component Sheet inherits Rectangle {
                                 adjusting:self.selected && root.data.editing;
                                 tile:root.tile;tile-color:root.appearance && entry.kind=="color";
                                 compact:root.compact; dialog:root.modal || root.compact;
-                                pan(dy)=>{root.pan(dy);}
+                                pan(phase,dy)=>{root.pan(phase,dy);}
                                 wheel(amount)=>{root.wheel(amount);} click(key)=>{root.click(key);}
                                 menu(key)=>{root.menu(key);} amount(key,value)=>{root.amount(key,value);}
                             }

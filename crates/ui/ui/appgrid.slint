@@ -47,7 +47,7 @@ export component AppGrid inherits Rectangle {
     in property <length> heading-height;
     callback click(string);
     callback menu(string);
-    callback drag(float);
+    callback pan(string,float);
     callback wheel(float);
 
     clip:true;background:Palette.bg;
@@ -72,6 +72,7 @@ export component AppGrid inherits Rectangle {
             }
         }
         surface:=ScrollSurface {
+            surface:"applications";
             x:0px;y:0px;width:parent.width;height:parent.height;
             property <length> content-x:self.mouse-x - root.inset;
             property <length> content-y:self.mouse-y + viewport.offset-y;
@@ -79,7 +80,7 @@ export component AppGrid inherits Rectangle {
             property <string> target:self.content-x>=0px && self.content-x<root.cols*root.cell-width && self.content-y>=0px
                 && self.mouse-y>=0px && self.mouse-y<self.height && self.index>=0 && self.index<root.items.length ? root.items[self.index].id : "";
             identity:self.target;
-            pan(dy)=>{root.drag(dy);}
+            pan(phase,dy)=>{root.pan(phase,dy);}
             tap=>{if self.target!="" {root.click(self.target);}}
             menu=>{if self.target!="" {root.menu(self.target);}}
             wheel(dx,dy)=>{root.wheel(dy);}

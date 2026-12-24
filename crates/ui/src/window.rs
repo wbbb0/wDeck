@@ -1,5 +1,9 @@
 use super::*;
 use anyhow::{ensure, Context as _, Result};
+use i_slint_backend_winit::{
+    winit::event::{ElementState, KeyEvent, Touch, TouchPhase, WindowEvent},
+    EventResult, WinitWindowAccessor,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use x11rb::{
     connection::Connection,
@@ -50,7 +54,71 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     w.on_press(|n, b| dispatch(Action::Key(n as usize, b)));
     w.on_touch(|op, x, y| dispatch(Action::Touch(op.to_string(), x, y)));
     w.on_wheel(|x, y| dispatch(Action::Wheel(x, y)));
+    w.on_scroll_input(|surface, phase, delta| {
+        let surface = match surface.as_str() {
+            "sheet" => Surface::Sheet,
+            "applications" => Surface::Applications,
+            "switcher" => Surface::Switcher,
+            _ => return,
+        };
+        let phase = match phase.as_str() {
+            "down" => Phase::Down,
+            "move" => Phase::Move(delta),
+            "up" => Phase::Up,
+            "cancel" => Phase::Cancel,
+            _ => return,
+        };
+        dispatch(Action::Scroll(surface, phase));
+    });
     w.on_resized(|| dispatch(Action::Resize));
+    let weak = w.as_weak();
+    w.window().on_winit_window_event(move |_, event| {
+        match event {
+            WindowEvent::Focused(false) => dispatch(Action::WindowBlur),
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                ..
+            }
+            | WindowEvent::Touch(Touch {
+                phase: TouchPhase::Started,
+                ..
+            }) => {
+                dispatch(Action::ScrollPress);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                ..
+            }
+            | WindowEvent::Touch(Touch {
+                phase: TouchPhase::Ended,
+                ..
+            }) => {
+                if let Some(w) = weak.upgrade() {
+                    w.global::<ScrollInput>()
+                        .set_stopped_surface(Default::default());
+                }
+            }
+            WindowEvent::Resized(_)
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::MouseWheel { .. }
+            | WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        state: ElementState::Pressed,
+                        ..
+                    },
+                ..
+            }
+            | WindowEvent::Touch(Touch {
+                phase: TouchPhase::Cancelled,
+                ..
+            }) => {
+                dispatch(Action::StopScroll);
+            }
+            _ => {}
+        }
+        EventResult::Propagate
+    });
     w.window().on_close_requested(|| {
         dispatch(Action::Custom("Exit".into()));
         slint::CloseRequestResponse::KeepWindowShown
@@ -93,6 +161,9 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         theme: appearance,
         msg_timer: slint::Timer::default(),
         current_toast: None,
+        scroll_timer: slint::Timer::default(),
+        contact: None,
+        fling: None,
     };
     RT.with(|r| {
         *r.borrow_mut() = Some(Runtime {

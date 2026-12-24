@@ -19,8 +19,13 @@ slint::include_modules!();
 
 use images::Cache;
 use keyboard::Keyboard;
+use scroll::{Contact, Fling, Phase, Surface};
 use slint::{ComponentHandle, Model, ModelRc, SharedString};
-use std::{cell::RefCell, collections::HashMap, time::Duration};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use transport::Link;
 use wdeck_protocol::*;
 
@@ -114,6 +119,14 @@ fn hint(nav: Nav, label: &str, tone: Emphasis, disabled: bool) -> Hint {
 pub trait Application: 'static {
     fn handle(&mut self, c: &mut Context, event: Action);
     fn render(&mut self, c: &mut Context);
+    /// Apply a drag or animation step, returning whether the viewport moved.
+    fn scroll(&mut self, _surface: Surface, _delta: f32) -> bool {
+        false
+    }
+    fn finish_scroll(&mut self, _surface: Surface) {}
+    fn scroll_target_changed(&self, _event: &Event) -> bool {
+        false
+    }
 }
 pub enum Action {
     Receive(Event),
@@ -126,6 +139,11 @@ pub enum Action {
     Custom(String),
     Gesture(String, f32, f32),
     Wheel(f32, f32),
+    Scroll(Surface, Phase),
+    ScrollTick,
+    StopScroll,
+    ScrollPress,
+    WindowBlur,
     Key(usize, bool),
     Touch(String, f32, f32),
     Resize,
@@ -191,10 +209,45 @@ pub struct Context {
     memory: HashMap<String, Bookmark>,
     msg_timer: slint::Timer,
     pub current_toast: Option<Toast>,
+    scroll_timer: slint::Timer,
+    contact: Option<Contact>,
+    fling: Option<(Surface, Fling)>,
     pub theme: Theme,
     pub status: Status,
 }
 impl Context {
+    pub fn start_scroll(&mut self, surface: Surface, speed: f32) -> bool {
+        if !self.active || self.theme.reduced {
+            return false;
+        }
+        let Some(fling) = Fling::new(speed, Instant::now()) else {
+            return false;
+        };
+        self.fling = Some((surface, fling));
+        self.scroll_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(16),
+            || dispatch(Action::ScrollTick),
+        );
+        true
+    }
+
+    pub fn scrolling(&self, surface: Surface) -> bool {
+        self.fling
+            .as_ref()
+            .is_some_and(|(active, _)| *active == surface)
+    }
+
+    pub fn cancel_scroll(&mut self, surface: Surface) {
+        if self.contact.as_ref().is_some_and(|c| c.surface == surface) {
+            self.contact = None;
+        }
+        if self.scrolling(surface) {
+            self.fling = None;
+            self.scroll_timer.stop();
+        }
+    }
+
     pub fn send(&mut self, cmd: Command) {
         self.link.send(cmd);
     }
@@ -301,7 +354,18 @@ impl Context {
                     p.cursor = key;
                 }
             }
-            self.remote.get_or_insert_with(Panel::default).replace(p);
+            let keep_focus = self.scrolling(Surface::Sheet)
+                || self
+                    .contact
+                    .as_ref()
+                    .is_some_and(|c| c.surface == Surface::Sheet);
+            let panel = self.remote.get_or_insert_with(Panel::default);
+            let cursor = (keep_focus && p.id == panel.page.id && p.cursor == panel.page.cursor)
+                .then(|| std::mem::take(&mut p.cursor));
+            panel.replace(p);
+            if let Some(cursor) = cursor {
+                panel.page.cursor = cursor;
+            }
         } else {
             self.remote = None;
         }
@@ -314,6 +378,13 @@ impl Context {
     }
     pub fn panel_mut(&mut self) -> Option<&mut Panel> {
         self.local.as_mut().or(self.remote.as_mut())
+    }
+    fn keeps_scroll_page(&self, next: Option<&Page>) -> bool {
+        match (self.remote.as_ref(), next) {
+            (Some(old), Some(next)) => old.keeps_scroll_layout(next),
+            (None, None) => true,
+            _ => false,
+        }
     }
     pub fn tabs(&self, labels: impl IntoIterator<Item = impl AsRef<str>>) {
         sync_rows(
@@ -362,7 +433,153 @@ fn images_ready() {
     });
 }
 impl Runtime {
-    fn handle(&mut self, mut event: Action) {
+    fn stop_scroll(&mut self) -> bool {
+        self.c.contact = None;
+        if let Some((surface, _)) = self.c.fling.take() {
+            self.c.scroll_timer.stop();
+            self.app.finish_scroll(surface);
+            return true;
+        }
+        false
+    }
+
+    fn scroll(&mut self, surface: Surface, delta: f32) -> bool {
+        if surface == Surface::Sheet && self.c.panel().is_some() {
+            self.c.pan_sheet(delta, true)
+        } else {
+            self.app.scroll(surface, delta)
+        }
+    }
+
+    fn scroll_contact(&mut self, surface: Surface, phase: Phase) -> bool {
+        let now = Instant::now();
+        match phase {
+            Phase::Down => {
+                let changed = self.stop_scroll();
+                self.c.contact = Some(Contact::new(surface, now));
+                changed
+            }
+            Phase::Move(delta) => {
+                if self.c.contact.as_ref().is_none_or(|p| p.surface != surface) {
+                    return false;
+                }
+                let moved = self.scroll(surface, delta);
+                if let Some(contact) = self.c.contact.as_mut() {
+                    contact.move_by(now, delta);
+                    contact.moved = moved;
+                }
+                true
+            }
+            Phase::Up => {
+                if let Some(contact) = self
+                    .c
+                    .contact
+                    .take()
+                    .filter(|p| p.surface == surface && p.moved)
+                {
+                    self.c.start_scroll(surface, contact.samples.velocity(now));
+                }
+                false
+            }
+            Phase::Cancel => {
+                if self
+                    .c
+                    .contact
+                    .as_ref()
+                    .is_some_and(|p| p.surface == surface)
+                {
+                    self.c.contact = None;
+                }
+                false
+            }
+        }
+    }
+
+    fn scroll_frame(&mut self) -> bool {
+        let Some((surface, fling)) = self.c.fling.as_mut() else {
+            return false;
+        };
+        let surface = *surface;
+        if let Some((delta, again)) = fling.step(Instant::now()) {
+            let moved = self.scroll(surface, delta);
+            if moved && again {
+                return true;
+            }
+        }
+        self.stop_scroll()
+    }
+
+    fn handle(&mut self, event: Action) {
+        let scrolled = match event {
+            Action::Scroll(surface, phase) if self.c.active => self.scroll_contact(surface, phase),
+            Action::Scroll(..) => false,
+            Action::ScrollTick => self.scroll_frame(),
+            Action::ScrollPress => {
+                let surface = self.c.fling.as_ref().map_or("", |(s, _)| s.pointer_name());
+                self.c
+                    .w
+                    .global::<ScrollInput>()
+                    .set_stopped_surface(surface.into());
+                self.stop_scroll()
+            }
+            Action::StopScroll => self.stop_scroll(),
+            _ => {
+                self.handle_action(event);
+                return;
+            }
+        };
+        if scrolled && self.c.active {
+            self.render();
+        }
+    }
+
+    fn handle_action(&mut self, mut event: Action) {
+        let scrolling = self.c.contact.is_some() || self.c.fling.is_some();
+        match &event {
+            Action::Receive(Event::Activation {
+                generation,
+                active,
+                task,
+                ..
+            }) if !active || *generation != self.c.link.generation || task != &self.c.task => {
+                self.stop_scroll();
+            }
+            Action::Receive(Event::Theme(theme)) if theme.reduced => {
+                self.stop_scroll();
+            }
+            Action::Receive(Event::Page(page))
+                if scrolling && !self.c.keeps_scroll_page(page.as_deref()) =>
+            {
+                self.stop_scroll();
+            }
+            Action::Receive(event @ Event::Tasks(_))
+                if scrolling && self.app.scroll_target_changed(event) =>
+            {
+                self.stop_scroll();
+            }
+            Action::Receive(
+                Event::Tabs { .. }
+                | Event::OpenPath(_)
+                | Event::Pick { .. }
+                | Event::Browse(_)
+                | Event::LocationsChanged,
+            )
+            | Action::Nav(_)
+            | Action::Receive(Event::Navigate(_))
+            | Action::Tab(_)
+            | Action::Key(..)
+            | Action::Wheel(..)
+            | Action::Resize
+            | Action::Click(_)
+            | Action::Context(_)
+            | Action::Custom(_)
+            | Action::Change(..)
+            | Action::Dismiss
+            | Action::WindowBlur => {
+                self.stop_scroll();
+            }
+            _ => {}
+        }
         let c = &mut self.c;
         match event {
             Action::Receive(Event::Exit) => {
@@ -392,6 +609,14 @@ impl Runtime {
                 c.w.set_toast(t.as_ref().map_or("", |x| &x.title).into());
                 c.w.set_toast_body(t.as_ref().map_or("", |x| &x.body).into());
                 c.current_toast = t;
+                return;
+            }
+            Action::Receive(Event::VolumeIndicator(value)) => {
+                if let Some(value) = value {
+                    c.w.set_volume_percent(i32::from(value.percent.min(100)));
+                    c.w.set_volume_muted(value.muted);
+                }
+                c.w.set_volume_visible(value.is_some());
                 return;
             }
             Action::Receive(Event::Navigate(n)) => event = Action::Nav(n),

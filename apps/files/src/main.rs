@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use wdeck_protocol::*;
 use wdeck_ui::{
     browser::{Browser, Operation, SourceScope},
-    hints, Action, Context,
+    hints,
+    scroll::Surface,
+    Action, Context,
 };
 
 fn main() -> anyhow::Result<()> {
@@ -63,6 +65,14 @@ impl Files {
     }
 }
 impl wdeck_ui::Application for Files {
+    fn scroll(&mut self, surface: Surface, dy: f32) -> bool {
+        surface == Surface::Sheet
+            && self
+                .tabs
+                .get_mut(self.index)
+                .is_some_and(|tab| tab.scroll(dy))
+    }
+
     fn handle(&mut self, c: &mut Context, event: Action) {
         match event {
             Action::Receive(Event::LocationsChanged) => {

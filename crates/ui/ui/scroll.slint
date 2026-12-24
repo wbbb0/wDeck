@@ -1,5 +1,9 @@
 import {Palette} from "theme.slint";
 
+export global ScrollInput {
+    in property <string> stopped-surface;
+}
+
 // The viewport owns clipping and easing. Its caller supplies only the visible
 // items and a logical position, so a long list never needs a full-size texture.
 export component ScrollViewport inherits Rectangle {
@@ -24,10 +28,12 @@ export component ScrollSurface inherits TouchArea {
     in property <bool> raw;
     in property <bool> can-slide;
     in property <bool> live-slide;
+    in property <string> surface;
     out property <bool> dragged;
     private property <bool> tracking;
     private property <bool> horizontal;
     private property <bool> captured-slider;
+    private property <bool> braking;
     private property <string> captured;
     out property <bool> sliding: self.tracking && self.dragged && self.horizontal
         && self.captured-slider && self.captured==self.identity;
@@ -39,7 +45,7 @@ export component ScrollSurface inherits TouchArea {
     private property <length> absolute-y:self.absolute-position.y + self.mouse-y;
     callback tap();
     callback menu();
-    callback pan(float);
+    callback pan(string,float);
     callback slide(string);
     callback gesture(string,float,float);
     callback wheel(float,float);
@@ -57,27 +63,30 @@ export component ScrollSurface inherits TouchArea {
         } else if !self.horizontal && self.previous-y!=self.absolute-y {
             self.delta=self.previous-y - self.absolute-y;
             self.previous-y=self.absolute-y;
-            self.pan(self.delta/Palette.u);
+            self.pan("move",self.delta/Palette.u);
         }
     }
     pointer-event(e)=>{
         if e.kind==PointerEventKind.down && e.button==PointerEventButton.right {
             if self.raw {self.gesture("context",self.px,self.py);} else {self.menu();}
         } else if e.kind==PointerEventKind.down {
+            if !self.raw {self.pan("down",0);}
             self.tracking=true;
             self.dragged=false;
             self.captured=self.identity;
-            self.captured-slider=self.can-slide;
+            self.braking=self.surface!="" && self.surface==ScrollInput.stopped-surface;
+            self.captured-slider=self.can-slide && !self.braking;
             self.anchor-x=self.absolute-x;
             self.anchor-y=self.absolute-y;
             self.previous-y=self.anchor-y;
-            if self.raw {self.gesture("down",self.px,self.py);}
+            if self.raw {self.gesture(self.braking ? "brake" : "down",self.px,self.py);}
         } else if e.kind==PointerEventKind.up && self.tracking && e.button!=PointerEventButton.right {
             self.tracking=false;
             if self.raw {self.gesture("up",self.px,self.py);}
             else {
                 self.update-drag(true);
-                if !self.dragged && self.captured==self.identity && self.mouse-x>=0px && self.mouse-x<self.width && self.mouse-y>=0px && self.mouse-y<self.height {
+                self.pan("up",0);
+                if !self.braking && !self.dragged && self.captured==self.identity && self.mouse-x>=0px && self.mouse-x<self.width && self.mouse-y>=0px && self.mouse-y<self.height {
                     if self.captured-slider && self.can-slide {self.slide(self.captured);}
                     else {self.tap();}
                 }
@@ -87,6 +96,7 @@ export component ScrollSurface inherits TouchArea {
             self.tracking=false;
             self.dragged=false;
             if self.raw {self.gesture("cancel",0,0);}
+            else {self.pan("cancel",0);}
         }
     }
     moved=>{

@@ -161,6 +161,7 @@ export component Library inherits Rectangle {
         }
     }
     ScrollSurface {
+        surface:"library";
         y:root.top && root.have-recent ? root.height - root.th - 99*Palette.u : 68*Palette.u;
         raw:true;origin-y:self.y;width:root.width;height:root.height - self.y;
         enabled:root.top || root.count > 0;

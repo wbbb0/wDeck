@@ -11,6 +11,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use wdeck_proxy::Route;
 
 const WORK_FIELDS: &str = "title,alttitle,titles{lang,title,latin,official,main},aliases,olang,released,platforms,developers{id,name,original},image{id,url,dims,sexual,violence,votecount},screenshots{id,url,dims,sexual,violence,votecount,release.id}";
 const RELEASE_FIELDS: &str = "title,alttitle,released,languages{lang,title,latin,mtl,main},platforms,official,patch,vns{id,rtype},producers{id,name,original,developer,publisher},images{id,url,dims,sexual,violence,votecount,type,vn,languages,photo}";
@@ -428,6 +429,7 @@ type RequestCache = VecDeque<(String, Instant, Vec<u8>)>;
 #[derive(Default)]
 pub struct VndbClient {
     cache: Mutex<RequestCache>,
+    route: Route,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -437,6 +439,13 @@ pub struct WorkPage {
 }
 
 impl VndbClient {
+    pub fn with_route(route: Route) -> Self {
+        Self {
+            route,
+            ..Self::default()
+        }
+    }
+
     pub fn lookup(&self, query: &ApprovedQuery) -> Result<Vec<WorkCandidate>> {
         Ok(self.lookup_page(query, 1)?.works)
     }
@@ -527,7 +536,7 @@ impl VndbClient {
                     .map_err(|_| MetadataError::ProviderResponseInvalid);
             }
         }
-        let bytes = https_request(url, Some(body.as_bytes()), MAX_METADATA_BYTES)?;
+        let bytes = self.https_request(url, Some(body.as_bytes()), MAX_METADATA_BYTES)?;
         let parsed =
             serde_json::from_slice(&bytes).map_err(|_| MetadataError::ProviderResponseInvalid)?;
         if let Ok(mut cache) = self.cache.lock() {
@@ -554,20 +563,27 @@ impl Endpoint {
     }
 }
 
-// Callers use fixed Kana endpoints or validated canonical VNDB CDN URLs.
-pub(crate) fn https_request(url: &str, body: Option<&[u8]>, limit: usize) -> Result<Vec<u8>> {
-    let first = curl_request(url, body, limit);
-    if matches!(
-        first,
-        Err(MetadataError::NetworkUnavailable
-            | MetadataError::TimedOut
-            | MetadataError::RateLimited
-            | MetadataError::ProviderUnavailable)
-    ) {
-        thread::sleep(Duration::from_millis(800));
-        return curl_request(url, body, limit);
+impl VndbClient {
+    // Callers use fixed Kana endpoints or validated canonical VNDB CDN URLs.
+    pub(crate) fn https_request(
+        &self,
+        url: &str,
+        body: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        let first = curl_request(&self.route, url, body, limit);
+        if matches!(
+            first,
+            Err(MetadataError::NetworkUnavailable
+                | MetadataError::TimedOut
+                | MetadataError::RateLimited
+                | MetadataError::ProviderUnavailable)
+        ) {
+            thread::sleep(Duration::from_millis(800));
+            return curl_request(&self.route, url, body, limit);
+        }
+        first
     }
-    first
 }
 
 fn curl() -> Result<Command> {
@@ -594,8 +610,7 @@ fn curl() -> Result<Command> {
     Ok(command)
 }
 
-fn curl_request(url: &str, body: Option<&[u8]>, limit: usize) -> Result<Vec<u8>> {
-    let mut command = curl()?;
+fn curl_arguments(command: &mut Command, route: &Route, url: &str, post: bool, limit: usize) {
     command.args([
         "--disable",
         "--silent",
@@ -604,14 +619,12 @@ fn curl_request(url: &str, body: Option<&[u8]>, limit: usize) -> Result<Vec<u8>>
         "=https",
         "--proto-redir",
         "=https",
-        "--noproxy",
-        "*",
         "--max-redirs",
         "0",
         "--connect-timeout",
         "5",
         "--max-time",
-        if body.is_some() { "8" } else { "18" },
+        if post { "8" } else { "18" },
         "--max-filesize",
         &limit.to_string(),
         "--write-out",
@@ -619,7 +632,13 @@ fn curl_request(url: &str, body: Option<&[u8]>, limit: usize) -> Result<Vec<u8>>
         "--user-agent",
         "wDeck/0.1",
     ]);
-    if body.is_some() {
+    match route {
+        Route::Direct => command.args(["--noproxy", "*"]),
+        Route::Http { endpoint, no_proxy } => {
+            command.args(["--proxy", endpoint.url(), "--noproxy", no_proxy])
+        }
+    };
+    if post {
         command.args([
             "--header",
             "Content-Type: application/json",
@@ -627,9 +646,13 @@ fn curl_request(url: &str, body: Option<&[u8]>, limit: usize) -> Result<Vec<u8>>
             "@-",
         ]);
     }
+    command.arg("--").arg(url);
+}
+
+fn curl_request(route: &Route, url: &str, body: Option<&[u8]>, limit: usize) -> Result<Vec<u8>> {
+    let mut command = curl()?;
+    curl_arguments(&mut command, route, url, body.is_some(), limit);
     let mut child = command
-        .arg("--")
-        .arg(url)
         .stdin(if body.is_some() {
             Stdio::piped()
         } else {
@@ -686,4 +709,50 @@ fn curl_request(url: &str, body: Option<&[u8]>, limit: usize) -> Result<Vec<u8>>
     status?;
     bytes.truncate(cut);
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+
+    #[test]
+    fn vndb_api_and_image_arguments_apply_only_the_explicit_route() {
+        let route = Route::Http {
+            endpoint: "http://127.0.0.1:7890".parse().unwrap(),
+            no_proxy: "localhost,127.0.0.1".into(),
+        };
+        for (post, url) in [
+            (true, Endpoint::Work.url()),
+            (false, "https://t.vndb.org/cv/63/47663.jpg"),
+        ] {
+            for route in [&Route::Direct, &route] {
+                let mut command = Command::new("curl");
+                curl_arguments(&mut command, route, url, post, 8192);
+                let args: Vec<_> = command
+                    .get_args()
+                    .map(|arg| arg.to_str().unwrap())
+                    .collect();
+                assert_eq!(args.first(), Some(&"--disable"));
+                assert!(args.windows(2).any(|args| args == ["--proto", "=https"]));
+                assert!(args.windows(2).any(|args| args == ["--max-redirs", "0"]));
+                assert_eq!(args[args.len() - 2..], ["--", url]);
+                assert_eq!(args.contains(&"--data-binary"), post);
+                let option = |key| {
+                    args.windows(2)
+                        .find(|pair| pair[0] == key)
+                        .map(|pair| pair[1])
+                };
+                match route {
+                    Route::Direct => {
+                        assert_eq!(option("--proxy"), None);
+                        assert_eq!(option("--noproxy"), Some("*"));
+                    }
+                    Route::Http { endpoint, no_proxy } => {
+                        assert_eq!(option("--proxy"), Some(endpoint.url()));
+                        assert_eq!(option("--noproxy"), Some(no_proxy.as_str()));
+                    }
+                }
+            }
+        }
+    }
 }

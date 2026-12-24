@@ -571,3 +571,80 @@ fn worker_acknowledges_stop_after_releasing_output() {
     worker.send(InputCommand::Shutdown).unwrap();
     worker.thread.join().unwrap();
 }
+
+#[test]
+fn ui_repeat_follows_direction_and_stops_on_release_disconnect_and_focus() {
+    let t = Instant::now();
+    let mut e = Engine::default();
+    attach(&mut e, 1, vec![], [0.; 6], t);
+    focus(&mut e, UI, Preset::desktop());
+    take(&mut e);
+    let step = |e: &mut Engine, n: u64| {
+        e.repeat_navigation(at(t, n));
+        take(e)
+            .0
+            .into_iter()
+            .filter_map(|v| match v {
+                InputEvent::Navigate {
+                    action,
+                    pressed: true,
+                    ..
+                } => Some(action),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    button(&mut e, 1, Button::Right, true, t);
+    assert_eq!(step(&mut e, 0), [Navigation::Right]);
+    assert!(step(&mut e, 359).is_empty());
+    assert_eq!(step(&mut e, 360), [Navigation::Right]);
+    assert_eq!(step(&mut e, 430), [Navigation::Right]);
+    assert_eq!(step(&mut e, 1200), [Navigation::Right]);
+    assert!(step(&mut e, 1201).is_empty());
+    button(&mut e, 1, Button::Up, true, at(t, 1210));
+    assert_eq!(step(&mut e, 1210), [Navigation::Up]);
+    button(&mut e, 1, Button::Up, false, at(t, 1230));
+    assert!(step(&mut e, 1589).is_empty());
+    assert_eq!(step(&mut e, 1590), [Navigation::Right]);
+    button(&mut e, 1, Button::Right, false, at(t, 1660));
+    assert!(step(&mut e, 1660).is_empty());
+    button(&mut e, 1, Button::South, true, at(t, 1680));
+    assert_eq!(step(&mut e, 2280), [Navigation::Confirm]);
+    axis(&mut e, 1, Axis::LeftY, 0.8, at(t, 2300));
+    assert_eq!(step(&mut e, 2300), [Navigation::Down]);
+    assert_eq!(step(&mut e, 2660), [Navigation::Down]);
+    axis(&mut e, 1, Axis::LeftY, -0.8, at(t, 2670));
+    assert_eq!(step(&mut e, 2680), [Navigation::Up]);
+    assert!(step(&mut e, 2880).is_empty());
+    focus(&mut e, UI, Preset::desktop());
+    assert!(step(&mut e, 3600).is_empty());
+    button(&mut e, 1, Button::Left, true, at(t, 3690));
+    assert_eq!(step(&mut e, 3690), [Navigation::Left]);
+    e.physical(PhysicalEvent::Disconnect { device: 1 }, at(t, 3700));
+    assert!(step(&mut e, 4500).is_empty());
+}
+
+#[test]
+fn native_pad_never_translates_to_mouse_or_keys_and_preserves_reserved_buttons() {
+    let t = Instant::now();
+    let mut e = Engine::default();
+    attach(&mut e, 1, vec![], [0.; 6], t);
+    focus(&mut e, GAME, Preset::native());
+    assert!(Preset::native().validate().is_ok());
+    take(&mut e);
+    for &b in Button::ALL.iter().filter(|b| !b.reserved()) {
+        button(&mut e, 1, b, true, t);
+        button(&mut e, 1, b, false, t);
+    }
+    axis(&mut e, 1, Axis::LeftX, 1., t);
+    e.tick(t);
+    e.tick(at(t, 500));
+    e.repeat_navigation(at(t, 500));
+    assert_eq!(take(&mut e), (vec![], vec![]));
+    button(&mut e, 1, Button::QuickAccess, true, at(t, 510));
+    button(&mut e, 1, Button::QuickAccess, false, at(t, 520));
+    assert!(matches!(
+        &take(&mut e).0[..],
+        [InputEvent::QuickAccess { .. }]
+    ));
+}

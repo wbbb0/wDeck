@@ -516,3 +516,69 @@ fn exercise_calibration(path: &str) {
     ));
     assert_eq!(removed.page.unwrap().id, "layout.devices");
 }
+
+#[test]
+fn first_launch_is_transactional_and_new_preset_returns_selected() {
+    let db = db();
+    let id = Uuid::new_v4().to_string();
+    let mut ui = Layouts::default().with_native(true);
+    assert!(ui.needs_choice(&db, &id).unwrap());
+    let mut p = ui.open_launch(&db, &id).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut p, "layout.new", "");
+    edit(&mut ui, &db, &mut p, "layout.name", "Cancelled");
+    edit(&mut ui, &db, &mut p, "layout.back", "");
+    edit(&mut ui, &db, &mut p, "layout.back", "");
+    assert_eq!(p.id, "layout.launch");
+    assert_eq!(list(&db, false).unwrap().len(), 1);
+    assert!(ui.back(&db).unwrap().back);
+    assert!(ui.needs_choice(&db, &id).unwrap());
+    p = ui.open_launch(&db, &id).unwrap().page.unwrap();
+    let stale = p.revision;
+    edit(&mut ui, &db, &mut p, "layout.new", "");
+    edit(&mut ui, &db, &mut p, "layout.base", "0");
+    edit(&mut ui, &db, &mut p, "layout.name", "Reader");
+    edit(&mut ui, &db, &mut p, "layout.button.South", "");
+    edit(&mut ui, &db, &mut p, "layout.binding.disable", "");
+    edit(&mut ui, &db, &mut p, "layout.save", "");
+    assert_eq!(p.id, "layout.launch");
+    let wdeck_protocol::Control::Choice { items, index } = &field(&p, "layout.pick").control else {
+        panic!()
+    };
+    assert_eq!(items[*index], "Reader");
+    assert!(ui.needs_choice(&db, &id).unwrap());
+    assert!(ui.edit(&db, stale, "layout.launch", "").is_err());
+    let effect = edit(&mut ui, &db, &mut p, "layout.launch", "");
+    assert_eq!(effect.launch.as_deref(), Some(id.as_str()));
+    assert!(effect.back && effect.changed);
+    assert!(!ui.needs_choice(&db, &id).unwrap());
+    let stored = ui.preset(&db, Some(&id)).unwrap();
+    assert_eq!(stored.binding(Button::South), Binding::Disabled);
+    assert!(matches!(
+        stored.binding(Button::West),
+        Binding::Scroll { .. }
+    ));
+    assert!(ui.edit(&db, p.revision, "layout.launch", "").is_err());
+}
+
+#[test]
+fn follow_default_and_native_are_explicit_per_install_choices() {
+    let db = db();
+    let id = Uuid::new_v4().to_string();
+    let mut ui = Layouts::default().with_native(true);
+    let mut p = ui.open_launch(&db, &id).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut p, "layout.pick", "1");
+    assert!(ui.needs_choice(&db, &id).unwrap());
+    edit(&mut ui, &db, &mut p, "layout.launch", "");
+    assert_eq!(ui.preset(&db, Some(&id)).unwrap(), Preset::native());
+    assert_eq!(ui.preset(&db, None).unwrap(), Preset::desktop());
+    assert_eq!(
+        Layouts::default().preset(&db, Some(&id)).unwrap(),
+        Preset::desktop()
+    );
+    p = ui.open(&db, Some(&id)).unwrap().page.unwrap();
+    assert!(p.field("layout.owner_edit").is_none());
+    edit(&mut ui, &db, &mut p, "layout.assign", "0");
+    assert_eq!(ui.preset(&db, Some(&id)).unwrap(), Preset::desktop());
+    assert!(!ui.needs_choice(&db, &id).unwrap());
+    assert!(ui.needs_choice(&db, &Uuid::new_v4().to_string()).unwrap());
+}

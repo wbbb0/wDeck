@@ -218,6 +218,7 @@ pub(crate) fn reason(e: launch::LauncherError) -> &'static str {
         SteamActivityUnknown => "暂时不能确认 Steam 是否已空闲",
         SteamNotReady => "Steam 仍在启动或退出",
         SteamUnavailable => "未找到可用的 Steam 客户端",
+        SteamProxyInvalid => "Steam 代理配置不可用，请检查网络代理设置",
         InvalidGraphics | GraphicsUnavailable => "当前合成器不支持所选缩放，请恢复默认值",
         _ => "启动失败，未获得有效的进程标识",
     }

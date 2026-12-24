@@ -169,6 +169,9 @@ struct Monitoring {
     controller_nodes: HashMap<String, u64>,
     controller_missing: Option<Instant>,
     controller_notified: bool,
+    native_epoch: Option<u64>,
+    native_active: bool,
+    native_warned: bool,
     power_failed: bool,
 }
 impl Monitoring {
@@ -322,6 +325,7 @@ struct Core {
     pending_files: Option<(Option<Pick>, PathBuf)>,
     notice: Option<wdeck_input::Notice>,
     deferred_toast: Option<Toast>,
+    volume_indicator: audio::Indicator,
     waiting: Option<(Role, String, bool, Instant)>,
     remove_after: HashSet<Role>,
     last_scene: HashMap<Role, (bool, String)>,
@@ -400,7 +404,7 @@ impl Core {
             run,
             workflow,
             archives,
-            layouts: wdeck_layouts::Layouts::new(false),
+            layouts: wdeck_layouts::Layouts::new(false).with_native(managed),
             notices,
             focus: Default::default(),
             tasks: Default::default(),
@@ -429,6 +433,7 @@ impl Core {
             repair: repair::State::default(),
             notice: None,
             deferred_toast: None,
+            volume_indicator: Default::default(),
             waiting: None,
             remove_after: HashSet::new(),
             last_scene: HashMap::new(),
@@ -546,6 +551,7 @@ impl Core {
         }) {
             self.hide_toast()?;
         }
+        self.expire_volume_indicator()?;
         self.status();
         Ok(())
     }
@@ -642,6 +648,9 @@ impl Core {
                     if let Some(toast)=self.notices.handle(ev?){self.toast(toast);}
                     self.update_notices()?;
                 },
+            }
+            if self.monitor.native_epoch.is_some() {
+                self.sync_native()?;
             }
         }
         Ok(())

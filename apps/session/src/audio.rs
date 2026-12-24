@@ -1,9 +1,13 @@
-use crate::absolute;
+use crate::{absolute, Core};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
+use std::time::{Duration, Instant};
 use wdeck_device::{AudioReading, AudioTarget, DeviceError};
+use wdeck_protocol::{Event, Role, VolumeIndicator};
+
+const INDICATOR_DURATION: Duration = Duration::from_millis(1_200);
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Scope(Arc<AtomicBool>);
@@ -46,6 +50,113 @@ pub(super) struct Readback {
     pub scope: Option<Scope>,
     pub reading: Option<AudioReading>,
     pub error: Option<DeviceError>,
+    pub output_stepped: bool,
+}
+
+impl Readback {
+    pub fn indicator(&self) -> Option<VolumeIndicator> {
+        if !self.output_stepped {
+            return None;
+        }
+        self.reading.as_ref().map(|reading| VolumeIndicator {
+            percent: reading.level.percent.min(100) as u8,
+            muted: reading.level.muted,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Indicator {
+    value: Option<(VolumeIndicator, Instant)>,
+    rendered_on: Option<Role>,
+}
+
+impl Indicator {
+    fn update(&mut self, value: VolumeIndicator, now: Instant) {
+        self.value = Some((value, now + INDICATOR_DURATION));
+    }
+
+    fn active(&self, now: Instant) -> Option<VolumeIndicator> {
+        self.value
+            .filter(|&(_, deadline)| now < deadline)
+            .map(|(value, _)| value)
+    }
+
+    fn expire(&mut self, now: Instant) -> bool {
+        if self.value.is_some_and(|(_, deadline)| deadline <= now) {
+            self.value = None;
+            return true;
+        }
+        false
+    }
+}
+
+impl Core {
+    pub(super) fn show_volume_indicator(&mut self, value: VolumeIndicator) -> anyhow::Result<()> {
+        if self.control.leaving.is_none() {
+            self.volume_indicator.update(value, Instant::now());
+            self.refresh_volume_surface()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn volume_needs_passive_shell(&self) -> bool {
+        self.volume_indicator.active(Instant::now()).is_some()
+            && self
+                .focus
+                .active()
+                .is_some_and(|owner| owner.role.is_none())
+    }
+
+    pub(super) fn refresh_volume_surface(&mut self) -> anyhow::Result<()> {
+        self.render_volume_indicator();
+        if self.volume_needs_passive_shell()
+            && self
+                .ui
+                .start(&self.paths.bin, Role::Shell, &self.theme, &self.status)
+                .is_ok()
+        {
+            self.ready_window()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn render_volume_indicator(&mut self) {
+        let value = self.volume_indicator.active(Instant::now());
+        let surface = self.focus.active().and_then(|owner| {
+            owner
+                .role
+                .or_else(|| self.focus.passive_shell_visible().then_some(Role::Shell))
+        });
+        let next = surface.zip(value);
+        let role = next.map(|(role, _)| role);
+        if let Some(prior) = self
+            .volume_indicator
+            .rendered_on
+            .filter(|&prior| Some(prior) != role)
+        {
+            self.ui.emit(prior, Event::VolumeIndicator(None));
+        }
+        self.volume_indicator.rendered_on = role;
+        if let Some((role, value)) = next {
+            self.ui.emit(role, Event::VolumeIndicator(Some(value)));
+        }
+    }
+
+    pub(super) fn expire_volume_indicator(&mut self) -> anyhow::Result<()> {
+        if self.volume_indicator.expire(Instant::now()) {
+            self.render_volume_indicator();
+            self.hide_unused_passive_shell()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn cancel_passive_volume_indicator(&mut self) {
+        if self.volume_needs_passive_shell() {
+            self.volume_indicator.value = None;
+            self.render_volume_indicator();
+        }
+    }
 }
 
 impl Controls {
@@ -109,6 +220,62 @@ pub(super) mod tests {
             "server":"/test/pulse/native", "cookie":"abcd:1234",
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn volume_indicator_only_uses_hardware_step_readback() {
+        let mut reply = Readback {
+            input: false,
+            ticket: Some(1),
+            scope: Some(Scope::default()),
+            reading: Some(AudioReading {
+                target: target(47),
+                level: AudioLevel {
+                    percent: 45,
+                    muted: true,
+                },
+            }),
+            error: None,
+            output_stepped: false,
+        };
+        assert_eq!(reply.indicator(), None);
+        reply.ticket = None;
+        reply.scope = None;
+        reply.error = Some(DeviceError::Changed);
+        assert_eq!(reply.indicator(), None);
+        reply.error = None;
+        assert_eq!(reply.indicator(), None);
+        reply.output_stepped = true;
+        assert_eq!(
+            reply.indicator(),
+            Some(VolumeIndicator {
+                percent: 45,
+                muted: true
+            })
+        );
+    }
+
+    #[test]
+    fn successive_readbacks_extend_the_indicator_deadline() {
+        let mut indicator = Indicator::default();
+        let start = Instant::now();
+        let value = VolumeIndicator {
+            percent: 45,
+            muted: false,
+        };
+        let latest = VolumeIndicator {
+            percent: 50,
+            muted: false,
+        };
+        indicator.update(value, start);
+        let second = start + Duration::from_millis(100);
+        indicator.update(latest, second);
+        let first_deadline = start + INDICATOR_DURATION;
+        assert!(!indicator.expire(first_deadline));
+        assert_eq!(indicator.active(first_deadline), Some(latest));
+        let second_deadline = second + INDICATOR_DURATION;
+        assert!(indicator.expire(second_deadline));
+        assert_eq!(indicator.active(second_deadline), None);
     }
 
     #[test]

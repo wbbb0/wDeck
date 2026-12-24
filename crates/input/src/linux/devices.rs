@@ -1,5 +1,7 @@
 use crate::*;
-use evdev::{raw_stream::RawDevice, AbsoluteAxisCode, EventSummary, KeyCode, SynchronizationCode};
+use evdev::{
+    raw_stream::RawDevice, AbsoluteAxisCode, EventSummary, InputEvent, KeyCode, SynchronizationCode,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -9,6 +11,7 @@ use std::{
         unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -18,6 +21,9 @@ const HAT_X: u16 = 0x10;
 const HAT_Y: u16 = 0x11;
 const MANAGED_TARGET: &str = "inputplumber:";
 const SYS_INPUT: &str = "/sys/class/input";
+const RELEASE_WAIT: Duration = Duration::from_millis(60);
+const MAX_CENTER_TOLERANCE: i64 = 256;
+const IDENTITY_RECHECK: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct NodeId {
@@ -36,6 +42,7 @@ impl From<fs::Metadata> for NodeId {
     }
 }
 
+#[derive(Clone, Eq, PartialEq)]
 struct Target {
     node: PathBuf,
     sys_event: PathBuf,
@@ -162,6 +169,8 @@ struct Device {
     hat: [Option<Button>; 2],
     has_hat: [bool; 2],
     selector: usize,
+    reset_keys: BTreeSet<u16>,
+    reset_axes: BTreeMap<u16, AxisReset>,
 }
 
 impl Device {
@@ -295,6 +304,8 @@ impl Device {
             hat: [None; 2],
             has_hat,
             selector: selector_index,
+            reset_keys: BTreeSet::new(),
+            reset_axes: BTreeMap::new(),
         };
         device.raw.grab()?;
         Ok(device)
@@ -330,11 +341,37 @@ impl Device {
         })
     }
 
+    fn discard_events(&mut self) -> io::Result<()> {
+        for _ in 0..16 {
+            match self.raw.fetch_events() {
+                Ok(events) => {
+                    let _ = events.count();
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::other("Xbox event backlog did not drain"))
+    }
+
     fn decode(&mut self, event: EventSummary, out: &mut Vec<Result<PhysicalEvent, String>>) {
         let device = self.info.id;
         match event {
             EventSummary::Key(_, code, value @ (0 | 1)) => {
                 if let Some(&button) = self.keys.get(&code.0) {
+                    if self.reset_keys.contains(&code.0) {
+                        if value == 0 {
+                            return;
+                        }
+                        // A new down edge follows the kernel's reset. Retire the old
+                        // held state before delivering the new physical press.
+                        self.reset_keys.remove(&code.0);
+                        out.push(Ok(PhysicalEvent::Button {
+                            device,
+                            button,
+                            pressed: false,
+                        }));
+                    }
                     out.push(Ok(PhysicalEvent::Button {
                         device,
                         button,
@@ -343,6 +380,22 @@ impl Device {
                 }
             }
             EventSummary::AbsoluteAxis(_, code, raw) => {
+                if let Some(reset) = self.reset_axes.get_mut(&code.0) {
+                    if reset.suppress(raw) {
+                        return;
+                    }
+                    if matches!(code.0, HAT_X | HAT_Y) {
+                        let index = usize::from(code.0 == HAT_Y);
+                        if let Some(button) = self.hat[index].take() {
+                            out.push(Ok(PhysicalEvent::Button {
+                                device,
+                                button,
+                                pressed: false,
+                            }));
+                        }
+                    }
+                    self.reset_axes.remove(&code.0);
+                }
                 if let Some(&(axis, calibration)) = self.axes.get(&code.0) {
                     let normalized = calibration.normalize(axis, raw);
                     out.push(Ok(PhysicalEvent::Axis {
@@ -382,12 +435,89 @@ impl Device {
     }
 }
 
+struct AxisReset {
+    neutral: i32,
+    echo_pending: bool,
+}
+
+impl AxisReset {
+    fn suppress(&mut self, raw: i32) -> bool {
+        raw == self.neutral && std::mem::take(&mut self.echo_pending)
+    }
+}
+
+#[derive(Default)]
+struct Controls {
+    keys: BTreeSet<u16>,
+    axes: BTreeMap<u16, i32>,
+}
+
+impl Controls {
+    fn read(raw: &RawDevice) -> io::Result<Self> {
+        let keys = raw.get_key_state()?.iter().map(|code| code.0).collect();
+        let abs = raw.get_abs_state()?;
+        let axes = raw
+            .supported_absolute_axes()
+            .into_iter()
+            .flatten()
+            .filter_map(|code| {
+                let state = abs[usize::from(code.0)];
+                let (neutral, tolerance) = match code.0 {
+                    0 | 1 | 3 | 4 => (
+                        if state.minimum < 0 && state.maximum > 0 {
+                            0
+                        } else {
+                            ((i64::from(state.minimum) + i64::from(state.maximum)) / 2) as i32
+                        },
+                        ((i64::from(state.maximum) - i64::from(state.minimum)) / 200)
+                            .clamp(0, MAX_CENTER_TOLERANCE),
+                    ),
+                    2 | 5 => (state.minimum, 0),
+                    HAT_X | HAT_Y => (0, 0),
+                    _ => return None,
+                };
+                (i64::from(state.value).abs_diff(i64::from(neutral)) > tolerance as u64)
+                    .then_some((code.0, neutral))
+            })
+            .collect();
+        Ok(Self { keys, axes })
+    }
+
+    fn idle(&self) -> bool {
+        self.keys.is_empty() && self.axes.is_empty()
+    }
+
+    fn release_events(&self) -> Vec<InputEvent> {
+        self.keys
+            .iter()
+            .map(|&code| InputEvent::new(1, code, 0))
+            .chain(
+                self.axes
+                    .iter()
+                    .map(|(&code, &value)| InputEvent::new(3, code, value)),
+            )
+            .chain([InputEvent::new(0, 0, 0)])
+            .collect()
+    }
+}
+
+struct Passthrough {
+    target: Target,
+    keyboard: Target,
+    released: bool,
+    next_manifest_check: Instant,
+    next_identity_check: Instant,
+}
+
 pub(super) struct Devices {
     selectors: Vec<DeviceSelector>,
     opened: BTreeMap<PathBuf, Device>,
     next_scan: Option<Instant>,
     failed: BTreeSet<PathBuf>,
     generation: u64,
+    passthrough: Option<Passthrough>,
+    recovering_xbox: bool,
+    disconnected: Vec<u64>,
 }
 
 impl Devices {
@@ -398,11 +528,193 @@ impl Devices {
             next_scan: None,
             failed: BTreeSet::new(),
             generation: 0,
+            passthrough: None,
+            recovering_xbox: false,
+            disconnected: Vec::new(),
         }
     }
 
     pub fn any(&self) -> bool {
         !self.opened.is_empty()
+    }
+
+    pub fn request_passthrough(&mut self) -> Result<(), String> {
+        if self.passthrough.is_some() || self.recovering_xbox {
+            return Ok(());
+        }
+        let targets = Targets::load(&self.selectors);
+        let target = targets
+            .0
+            .get("xb360")
+            .ok_or("verified Xbox target unavailable")?;
+        let device = self
+            .opened
+            .get(&target.node)
+            .ok_or("Xbox target is not grabbed")?;
+        let id = device.raw.input_id();
+        let flags = unsafe { libc::fcntl(device.raw.as_raw_fd(), libc::F_GETFL) };
+        if !target.present(&target.node, Path::new(SYS_INPUT))
+            || device.identity != target.identity
+            || managed_kind(&self.selectors[device.selector]) != Some("xb360")
+            || id.vendor() != 0x045e
+            || id.product() != 0x028e
+            || !device.raw.is_grabbed()
+            || flags < 0
+            || flags & libc::O_ACCMODE != libc::O_RDWR
+        {
+            return Err("Xbox target is not a verified writable InputPlumber device".into());
+        }
+        let keyboard = targets
+            .0
+            .get("keyboard")
+            .ok_or("verified InputPlumber keyboard unavailable")?;
+        if !self.opened.get(&keyboard.node).is_some_and(|device| {
+            device.identity == keyboard.identity
+                && managed_kind(&self.selectors[device.selector]) == Some("keyboard")
+                && device.raw.is_grabbed()
+                && keyboard.present(&keyboard.node, Path::new(SYS_INPUT))
+        }) {
+            return Err("reserved-key InputPlumber keyboard is not grabbed".into());
+        }
+        self.passthrough = Some(Passthrough {
+            target: target.clone(),
+            keyboard: keyboard.clone(),
+            released: false,
+            next_manifest_check: Instant::now(),
+            next_identity_check: Instant::now(),
+        });
+        Ok(())
+    }
+
+    pub fn maintain_passthrough(
+        &mut self,
+        now: Instant,
+        verify_focus: impl FnOnce(bool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let Some(lease) = &mut self.passthrough else {
+            return Ok(());
+        };
+        let device = self
+            .opened
+            .get_mut(&lease.target.node)
+            .ok_or("Xbox target disconnected")?;
+        let release = !lease.released
+            && Controls::read(&device.raw)
+                .map_err(|e| format!("read Xbox state: {e}"))?
+                .idle();
+        if release || now >= lease.next_identity_check {
+            let sys = Path::new(SYS_INPUT);
+            if !lease.target.present(&lease.target.node, sys)
+                || !lease.keyboard.present(&lease.keyboard.node, sys)
+            {
+                return Err("InputPlumber target identity changed".into());
+            }
+            lease.next_identity_check = now + IDENTITY_RECHECK;
+        }
+        if release || now >= lease.next_manifest_check {
+            let targets = Targets::load(&self.selectors);
+            if targets.0.get("xb360") != Some(&lease.target)
+                || targets.0.get("keyboard") != Some(&lease.keyboard)
+            {
+                return Err("InputPlumber controller lease changed".into());
+            }
+            lease.next_manifest_check = now + SCAN_INTERVAL;
+        }
+        verify_focus(release)?;
+        if release {
+            device
+                .raw
+                .ungrab()
+                .map_err(|e| format!("release Xbox grab: {e}"))?;
+            lease.released = true;
+        }
+        Ok(())
+    }
+
+    pub fn has_passthrough(&self) -> bool {
+        self.passthrough.is_some()
+    }
+
+    pub fn revoke_passthrough(&mut self, wait: bool) -> Result<Vec<PhysicalEvent>, String> {
+        let Some(lease) = self.passthrough.take().filter(|lease| lease.released) else {
+            return Ok(Vec::new());
+        };
+        let Some(device) = self.opened.get_mut(&lease.target.node) else {
+            return Err("released Xbox target disconnected".into());
+        };
+        let deadline = Instant::now() + if wait { RELEASE_WAIT } else { Duration::ZERO };
+        let reset = (|| -> io::Result<_> {
+            let mut controls = Controls::read(&device.raw)?;
+            while !controls.idle() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(4));
+                controls = Controls::read(&device.raw)?;
+            }
+            if controls.idle() {
+                return Ok(None);
+            }
+            let verified = Targets::load(&self.selectors).0.get("xb360") == Some(&lease.target)
+                && lease
+                    .target
+                    .present(&lease.target.node, Path::new(SYS_INPUT));
+            if !verified {
+                return Err(io::Error::other(
+                    "Xbox identity changed before neutralization",
+                ));
+            }
+            // Retire old events. Seed the engine with real held state and ignore
+            // the artificial report that the same fd receives back from evdev.
+            device.discard_events()?;
+            let snapshot = device.snapshot()?;
+            controls = Controls::read(&device.raw)?;
+            if controls.idle() {
+                return Ok(None);
+            }
+            let events = controls.release_events();
+            device.reset_keys.extend(controls.keys);
+            device
+                .reset_axes
+                .extend(controls.axes.into_iter().map(|(code, neutral)| {
+                    (
+                        code,
+                        AxisReset {
+                            neutral,
+                            echo_pending: true,
+                        },
+                    )
+                }));
+            device.raw.send_events(&events)?;
+            Ok(Some(snapshot))
+        })();
+        // Reacquire even if inspection or neutralization failed.
+        if let Err(error) = device.raw.grab() {
+            let id = device.info.id;
+            self.forget_failed_xbox(lease.target.node, id);
+            return Err(format!("reacquire Xbox grab: {error}"));
+        }
+        let mut snapshot = reset
+            .and_then(|snapshot| match snapshot {
+                Some(snapshot) => Ok(snapshot),
+                None => {
+                    device.discard_events()?;
+                    device.snapshot()
+                }
+            })
+            .map_err(|e| format!("neutralize Xbox handoff: {e}"))?;
+        let prior = device.info.id;
+        self.generation += 1;
+        device.info.id = self.generation;
+        if let PhysicalEvent::Connect { info, .. } = &mut snapshot {
+            info.id = self.generation;
+        }
+        Ok(vec![PhysicalEvent::Disconnect { device: prior }, snapshot])
+    }
+
+    fn forget_failed_xbox(&mut self, node: PathBuf, id: u64) {
+        self.disconnected.push(id);
+        self.opened.remove(&node);
+        self.failed.insert(node);
+        self.recovering_xbox = true;
+        self.next_scan = None;
     }
 
     pub fn configure(&mut self, selectors: Vec<DeviceSelector>) -> Vec<PhysicalEvent> {
@@ -456,10 +768,13 @@ impl Devices {
     }
 
     pub fn poll(&mut self, now: Instant) -> Vec<Result<PhysicalEvent, String>> {
-        let mut out = Vec::new();
+        let mut out: Vec<_> = std::mem::take(&mut self.disconnected)
+            .into_iter()
+            .map(|device| Ok(PhysicalEvent::Disconnect { device }))
+            .collect();
         if self.next_scan.is_none_or(|next| now >= next) {
             self.next_scan = Some(now + SCAN_INTERVAL);
-            if !self.selectors.is_empty() {
+            if !self.selectors.is_empty() && self.passthrough.is_none() {
                 self.scan(&mut out);
             }
         }
@@ -588,6 +903,9 @@ impl Devices {
                 },
             ) {
                 Ok((device, snapshot)) => {
+                    if managed_kind(selector) == Some("xb360") {
+                        self.recovering_xbox = false;
+                    }
                     self.failed.remove(&path);
                     self.opened.insert(path, device);
                     out.push(Ok(snapshot));
@@ -725,6 +1043,55 @@ pub(super) fn default_axis(axis: Axis) -> u16 {
 #[cfg(test)]
 mod filter_tests {
     use super::*;
+    #[test]
+    fn failed_xbox_regrab_reports_disconnect_once_and_blocks_early_reenable() {
+        let mut devices = Devices::new(Vec::new());
+        devices.forget_failed_xbox(PathBuf::from("/dev/input/event8"), 7);
+        assert!(devices.request_passthrough().is_ok());
+        assert!(!devices.has_passthrough());
+        let now = Instant::now();
+        assert!(matches!(
+            devices.poll(now).as_slice(),
+            [Ok(PhysicalEvent::Disconnect { device: 7 })]
+        ));
+        assert!(devices.poll(now).is_empty());
+    }
+
+    #[test]
+    fn only_the_synthetic_neutral_echo_is_suppressed() {
+        let mut reset = AxisReset {
+            neutral: -1,
+            echo_pending: true,
+        };
+        assert!(reset.suppress(-1));
+        assert!(!reset.suppress(-1));
+        assert!(!reset.suppress(4));
+    }
+    #[test]
+    fn forced_neutralization_encodes_only_releases_and_a_report_boundary() {
+        let controls = Controls {
+            keys: BTreeSet::from([0x130, 0x136]),
+            axes: BTreeMap::from([(0, 0), (2, 0), (HAT_X, 0)]),
+        };
+        assert!(Controls::default().idle());
+        assert!(!controls.idle());
+        let report: Vec<_> = controls
+            .release_events()
+            .into_iter()
+            .map(|event| (event.event_type().0, event.code(), event.value()))
+            .collect();
+        assert_eq!(
+            report,
+            [
+                (1, 0x130, 0),
+                (1, 0x136, 0),
+                (3, 0, 0),
+                (3, 2, 0),
+                (3, HAT_X, 0),
+                (0, 0, 0)
+            ]
+        );
+    }
     #[test]
     fn polling_does_not_open_unrelated_devices() {
         let sys = std::env::temp_dir().join(format!("wdeck-devices-{}", std::process::id()));

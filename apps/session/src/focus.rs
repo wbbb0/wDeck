@@ -99,6 +99,34 @@ impl Focus {
     pub fn valid(&self, epoch: u64, role: Role) -> bool {
         self.epoch == epoch && self.active().is_some_and(|t| t.role == Some(role))
     }
+    pub fn passive_shell_visible(&self) -> bool {
+        self.confirmed
+            && self.passive_request.is_none()
+            && self.overlay.as_ref().is_some_and(|layer| {
+                layer.role == Role::Shell
+                    && layer.passive
+                    && self.current.as_ref().and_then(|scene| scene.layer.as_ref()) == Some(layer)
+            })
+    }
+    pub fn forget_passive_shell(&mut self) {
+        self.passive_request = None;
+        if self
+            .overlay
+            .as_ref()
+            .is_some_and(|layer| layer.passive && layer.role == Role::Shell)
+        {
+            self.overlay = None;
+        }
+        if let Some(scene) = &mut self.current {
+            if scene
+                .layer
+                .as_ref()
+                .is_some_and(|layer| layer.passive && layer.role == Role::Shell)
+            {
+                scene.layer = None;
+            }
+        }
+    }
     pub fn request(&mut self, target: Scene) -> u64 {
         self.passive_request = None;
         self.epoch += 1;
@@ -274,9 +302,12 @@ mod tests {
             })
         ));
         let show = f.compositor;
+        assert!(!f.passive_shell_visible());
         assert_eq!(f.ack_banner(show, 42), Some(true));
+        assert!(f.passive_shell_visible());
         assert!(f.valid(epoch, Role::Home));
         f.banner(50, false);
+        assert!(!f.passive_shell_visible());
         assert_eq!(f.ack_banner(show, 42), None);
         assert_eq!(f.ack_banner(f.compositor, 42), Some(false));
         assert!(f.valid(epoch, Role::Home));
@@ -285,6 +316,19 @@ mod tests {
         f.request(scene("files", 43));
         assert!(f.ack_banner(stale, 42).is_none());
         assert_eq!(f.commands().len(), 2);
+    }
+
+    #[test]
+    fn losing_a_passive_shell_keeps_the_input_owner_and_generation() {
+        let mut f = Focus::default();
+        focus(&mut f, scene("home", 42));
+        let epoch = f.epoch;
+        f.banner(50, true).unwrap();
+        f.ack_banner(f.compositor, 42).unwrap();
+        f.forget_passive_shell();
+        assert!(!f.passive_shell_visible());
+        assert!(f.current.as_ref().unwrap().layer.is_none());
+        assert!(f.valid(epoch, Role::Home));
     }
 
     #[test]

@@ -9,6 +9,8 @@ use wdeck_input::{
 };
 
 pub const DESKTOP_ID: &str = "desktop";
+pub(crate) const XBOX_ID: &str = "xbox";
+pub(crate) const XBOX_NAME: &str = "Xbox 手柄";
 pub const GAMEPAD_ID: &str = "gamepad";
 pub(crate) const VN_EXAMPLE_ID: &str = "example-vn";
 pub(crate) const VN_EXAMPLE_NAME: &str = "VN 阅读示例";
@@ -97,6 +99,7 @@ impl ModePatches {
         match mode {
             OutputMode::KeyboardMouse => &self.keyboard,
             OutputMode::Gamepad => &self.gamepad,
+            OutputMode::Native => unreachable!("native controls have no patches"),
         }
     }
 
@@ -104,6 +107,7 @@ impl ModePatches {
         match mode {
             OutputMode::KeyboardMouse => self.keyboard = patch,
             OutputMode::Gamepad => self.gamepad = patch,
+            OutputMode::Native => unreachable!("native controls have no patches"),
         }
     }
 }
@@ -136,6 +140,10 @@ pub fn install_schema(db: &Connection) -> Result<()> {
             preset TEXT,
             patches TEXT NOT NULL DEFAULT '{}',
             revision INTEGER NOT NULL DEFAULT 1
+        );
+        CREATE TABLE IF NOT EXISTS wdeck_layout_choices (
+            owner TEXT PRIMARY KEY,
+            native INTEGER NOT NULL CHECK (native IN (0,1))
         );
         CREATE TABLE IF NOT EXISTS wdeck_layout_calibrations (
             path TEXT NOT NULL,
@@ -280,6 +288,16 @@ pub fn copy(
     name: &str,
     allow_virtual_gamepad: bool,
 ) -> Result<String> {
+    create(db, source, name, allow_virtual_gamepad, None)
+}
+
+pub(crate) fn create(
+    db: &Connection,
+    source: &str,
+    name: &str,
+    allow_virtual_gamepad: bool,
+    edited: Option<&LayoutPatch>,
+) -> Result<String> {
     let tx = db.unchecked_transaction()?;
     // A regular desktop parent keeps the copied row readable by older versions.
     let (source, patch) = if source == VN_EXAMPLE_ID {
@@ -309,7 +327,13 @@ pub fn copy(
     let preset_id = Uuid::new_v4().to_string();
     let result = db.execute(
         "INSERT INTO wdeck_layout_presets(id,name,name_key,base,patch) VALUES(?1,?2,?3,?4,?5)",
-        params![preset_id, name, key, source, encode(&patch)?],
+        params![
+            preset_id,
+            name,
+            key,
+            source,
+            encode(edited.unwrap_or(&patch))?
+        ],
     );
     result.map_err(constraint_error)?;
     if resolve(db, &preset_id)?.0.mode != mode {
@@ -357,12 +381,31 @@ pub fn associate(
     id: Option<&str>,
     allow_virtual_gamepad: bool,
 ) -> Result<()> {
+    select(db, owner, id, allow_virtual_gamepad, false)
+}
+
+pub(crate) fn select(
+    db: &Connection,
+    owner: Option<&str>,
+    id: Option<&str>,
+    allow_virtual_gamepad: bool,
+    native: bool,
+) -> Result<()> {
     let tx = db.unchecked_transaction()?;
+    let xbox = id == Some(XBOX_ID);
+    if xbox && (!native || owner.is_none()) {
+        return Err(LayoutError::GamepadUnavailable);
+    }
+    let id = id.filter(|_| !xbox);
     if let Some(id) = id {
         validate_mode(db, id, allow_virtual_gamepad)?;
     }
     if let Some(owner) = owner {
         let owner = owner_id(owner)?;
+        db.execute(
+            "INSERT OR REPLACE INTO wdeck_layout_choices(owner,native) VALUES(?1,?2)",
+            params![owner, xbox],
+        )?;
         db.execute(
             "INSERT INTO wdeck_layout_owners(owner,preset) VALUES(?1,?2)
             ON CONFLICT(owner) DO UPDATE SET preset=excluded.preset,revision=revision+1",
@@ -379,8 +422,19 @@ pub fn associate(
     Ok(())
 }
 
+pub(crate) fn choice(db: &Connection, owner: &str) -> Result<Option<bool>> {
+    Ok(db
+        .query_row(
+            "SELECT native FROM wdeck_layout_choices WHERE owner=?1",
+            [owner_id(owner)?],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 pub(crate) fn assigned_id(db: &Connection, owner: Option<&str>) -> Result<Option<String>> {
     match owner {
+        Some(owner) if choice(db, owner)? == Some(true) => Ok(Some(XBOX_ID.into())),
         Some(owner) => Ok(owner_row(db, owner)?.preset),
         None => default_id(db).map(Some),
     }
@@ -574,7 +628,7 @@ pub(crate) fn owner_id(owner: &str) -> Result<String> {
     Ok(uuid.to_string())
 }
 
-fn normalize_name(name: &str) -> Result<String> {
+pub(crate) fn normalize_name(name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty()
         || name.chars().count() > 64
@@ -584,6 +638,7 @@ fn normalize_name(name: &str) -> Result<String> {
         || [DESKTOP_ID, GAMEPAD_ID].contains(&name.to_ascii_lowercase().as_str())
         || name == builtin_name(DESKTOP_ID)
         || name == builtin_name(GAMEPAD_ID)
+        || name == XBOX_NAME
     {
         return Err(LayoutError::InvalidName);
     }

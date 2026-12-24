@@ -4624,6 +4624,7 @@ dependencies = [
  "tempfile",
  "uuid",
  "wdeck-performance",
+ "wdeck-proxy",
 ]
 
 [[package]]
@@ -4648,6 +4649,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "wdeck-proxy",
 ]
 
 [[package]]
@@ -4676,6 +4678,15 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "wdeck-proxy"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -4715,6 +4726,7 @@ dependencies = [
  "wdeck-performance",
  "wdeck-platform",
  "wdeck-protocol",
+ "wdeck-proxy",
  "wdeck-saves",
  "wdeck-storage",
  "wdeck-workflow",
@@ -4752,6 +4764,7 @@ dependencies = [
  "anyhow",
  "crossbeam-channel",
  "fontique",
+ "i-slint-backend-winit",
  "image",
  "libc",
  "raw-window-handle",
@@ -4776,6 +4789,7 @@ dependencies = [
  "uuid",
  "wdeck-metadata",
  "wdeck-protocol",
+ "wdeck-proxy",
  "wdeck-storage",
 ]
 

@@ -8,6 +8,8 @@ publish = false
 # Resolve fontconfig at runtime on the target, independently of the build sysroot.
 fontique = { version = "0.12", features = ["fontconfig-dlopen"] }
 slint.workspace = true
+# Match Slint's existing X11 backend without enabling its Wayland backend.
+i-slint-backend-winit = { version = "=1.19.1", default-features = false }
 image.workspace = true
 anyhow.workspace = true
 libc.workspace = true

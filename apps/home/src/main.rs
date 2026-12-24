@@ -1,10 +1,10 @@
 mod applications;
 mod library;
 use applications::{AppGrid, CELL_WIDTH, HEADING_HEIGHT, ROW_HEIGHT};
-use library::{HeroAction, Library, FILTERS, SORTS};
+use library::{Gesture, HeroAction, Library, FILTERS, SORTS};
 use wdeck_protocol::*;
 use wdeck_ui::slint::{Model, SharedString};
-use wdeck_ui::{hints, sync_rows, Action, Context, Cover, Line, Panel, Size};
+use wdeck_ui::{hints, scroll::Surface, sync_rows, Action, Context, Cover, Line, Panel, Size};
 
 fn main() -> anyhow::Result<()> {
     wdeck_ui::run(Role::Home, Home::default())
@@ -83,8 +83,8 @@ impl Home {
             self.applications();
         }
     }
-    fn applications(&mut self) {
-        self.app_grid.replace(&self.apps, self.all);
+    fn applications(&mut self) -> bool {
+        self.app_grid.replace(&self.apps, self.all)
     }
     fn library_menu(&mut self, c: &mut Context) {
         let l = self.current();
@@ -497,7 +497,8 @@ impl Home {
         self.app_grid.resize(width, height);
         let w = c.w.clone_strong();
         w.set_application_ease(
-            w.get_application_columns() == self.app_grid.columns as i32
+            !c.scrolling(Surface::Applications)
+                && w.get_application_columns() == self.app_grid.columns as i32
                 && (w.get_application_scroll() - self.app_grid.scroll).abs() <= 2.,
         );
         w.set_application_title(
@@ -536,16 +537,47 @@ impl Home {
 }
 use wdeck_ui::slint::ComponentHandle;
 impl wdeck_ui::Application for Home {
+    fn scroll(&mut self, surface: Surface, pixels: f32) -> bool {
+        match (self.tab, surface) {
+            (0, Surface::Applications) => {
+                let old = self.app_grid.scroll;
+                self.app_grid.scroll_by(pixels);
+                self.app_grid.scroll != old
+            }
+            (1 | 2, Surface::LibraryGrid | Surface::LibraryHistory) => {
+                self.current().scroll(surface, pixels)
+            }
+            (3, Surface::Sheet) => self.system.pan(pixels, true),
+            _ => false,
+        }
+    }
+
+    fn finish_scroll(&mut self, surface: Surface) {
+        if matches!(surface, Surface::LibraryGrid | Surface::LibraryHistory) {
+            self.current().finish_scroll(surface);
+        }
+    }
+
     fn handle(&mut self, c: &mut Context, ev: Action) {
         match ev {
             Action::Receive(Event::Library { games, apps }) => {
-                self.lib.reconcile(Some(games.clone()));
-                self.favorites.reconcile(Some(games));
+                let library_interrupted = self.lib.reconcile(Some(games.clone()));
+                let favorites_interrupted = self.favorites.reconcile(Some(games));
                 self.apps = apps;
-                self.applications();
+                let applications_changed = self.applications();
+                match self.tab {
+                    0 if applications_changed => c.cancel_scroll(Surface::Applications),
+                    1 if library_interrupted => {
+                        c.cancel_scroll(Surface::LibraryGrid);
+                        c.cancel_scroll(Surface::LibraryHistory);
+                    }
+                    2 if favorites_interrupted => c.cancel_scroll(Surface::LibraryGrid),
+                    _ => {}
+                }
             }
             Action::Receive(Event::Tabs { tab }) => self.go(tab as usize),
-            Action::Receive(Event::Activation { active: false, .. }) => {
+            Action::Receive(Event::Activation { active: false, .. } | Event::Page(_))
+            | Action::WindowBlur => {
                 self.current().cancel();
             }
             Action::Nav(n) => self.nav(c, n),
@@ -553,16 +585,18 @@ impl wdeck_ui::Application for Home {
             Action::Tab(i) => self.go(i),
             Action::Click(id) => self.tile(c, Some(&id), false),
             Action::Context(id) => self.tile(c, Some(&id), true),
-            Action::Gesture(op, _, y) if self.tab == 0 && op == "apps-drag" => {
-                self.app_grid.scroll_by(y);
-            }
             Action::Gesture(op, x, y) if matches!(self.tab, 1 | 2) => {
-                if let Some(nav) = self.current().gesture(&op, x, y) {
-                    self.nav(c, nav);
+                match self.current().gesture(&op, x, y) {
+                    Some(Gesture::Navigate(nav)) => self.nav(c, nav),
+                    Some(Gesture::Fling(surface, speed)) => {
+                        if c.start_scroll(surface, speed) {
+                            self.current().dragged = true;
+                        } else {
+                            self.finish_scroll(surface);
+                        }
+                    }
+                    None => {}
                 }
-            }
-            Action::Gesture(op, _, dy) if self.tab == 3 && op == "sheet-pan" => {
-                self.system.pan(dy, true)
             }
             Action::Wheel(x, y) => {
                 if matches!(self.tab, 1 | 2) {

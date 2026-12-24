@@ -1,6 +1,12 @@
 use std::time::{Duration, Instant};
 use wdeck_protocol::{Game, Nav, Runner};
-use wdeck_ui::scroll::{Axis, Drag, Pan};
+use wdeck_ui::scroll::{Axis, Drag, Pan, Surface};
+
+#[derive(Debug, PartialEq)]
+pub enum Gesture {
+    Navigate(Nav),
+    Fling(Surface, f32),
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HeroAction {
@@ -119,17 +125,16 @@ impl Library {
             .unwrap_or(old.min(list.len().saturating_sub(1)))
     }
 
-    pub fn reconcile(&mut self, games: Option<Vec<Game>>) {
+    pub fn reconcile(&mut self, games: Option<Vec<Game>>) -> bool {
+        let previous = games.map(|games| std::mem::replace(&mut self.games, games));
+        let old_games = previous.as_deref().unwrap_or(&self.games);
         let old_recent = self
             .recent
             .get(self.history)
-            .map(|i| self.games[*i].id.clone());
-        let old_grid = self.grid.get(self.index).map(|i| self.games[*i].id.clone());
-        if let Some(g) = games {
-            self.games = g;
-        }
+            .map(|i| old_games[*i].id.as_str());
+        let old_grid = self.grid.get(self.index).map(|i| old_games[*i].id.as_str());
         let q = self.query.trim().to_lowercase();
-        self.grid = self
+        let mut grid: Vec<_> = self
             .games
             .iter()
             .enumerate()
@@ -149,7 +154,7 @@ impl Library {
             .map(|(i, _)| i)
             .collect();
         let games = &self.games;
-        self.grid.sort_by_cached_key(|&i| {
+        grid.sort_by_cached_key(|&i| {
             let g = &games[i];
             (
                 std::cmp::Reverse(match self.sort {
@@ -166,30 +171,45 @@ impl Library {
                 g.id.clone(),
             )
         });
-        self.recent = if self.favorite {
+        let mut recent = if self.favorite {
             vec![]
         } else {
-            self.grid
-                .iter()
+            grid.iter()
                 .filter(|&&i| games[i].last_played > 0)
                 .copied()
                 .collect()
         };
-        self.recent
-            .sort_by_key(|i| std::cmp::Reverse(games[*i].last_played));
-        self.recent.truncate(32);
-        self.index = self.anchor(&self.grid, old_grid.as_deref(), self.index);
-        self.history = self.anchor(&self.recent, old_recent.as_deref(), self.history);
-        if self.recent.get(self.history).map(|&i| &games[i].id) != old_recent.as_ref() {
+        recent.sort_by_key(|i| std::cmp::Reverse(games[*i].last_played));
+        recent.truncate(32);
+        let moving = self.pointer.is_some() || self.dragged;
+        let changed = |old: &[usize], new: &[usize]| {
+            !old.iter()
+                .map(|&i| &old_games[i].id)
+                .eq(new.iter().map(|&i| &games[i].id))
+        };
+        // Both lists are on-screen while crossing between the two pages.
+        let interrupted = moving
+            && (self.recent.is_empty() != recent.is_empty()
+                || (self.snap < 1. && changed(&self.recent, &recent))
+                || (self.snap > 0. && changed(&self.grid, &grid)));
+
+        self.index = self.anchor(&grid, old_grid, self.index);
+        self.history = self.anchor(&recent, old_recent, self.history);
+        if recent.get(self.history).map(|&i| games[i].id.as_str()) != old_recent {
             self.hero = None;
         }
+        self.grid = grid;
+        self.recent = recent;
         if !self.initial && !self.grid.is_empty() {
             self.top = !self.recent.is_empty();
             self.initial = true;
         }
         self.top &= !self.recent.is_empty();
-        self.cancel();
-        self.reveal();
+        if !moving || interrupted {
+            self.cancel();
+            self.reveal();
+        }
+        interrupted
     }
     pub fn resize(&mut self, w: f32, h: f32) {
         if (self.width - w).abs() < 0.1 && (self.height - h).abs() < 0.1 {
@@ -379,30 +399,65 @@ impl Library {
         self.index =
             (row * self.cols() + self.column.min(self.cols() - 1)).min(self.grid.len() - 1);
     }
-    pub fn gesture(&mut self, mode: &str, x: f32, y: f32) -> Option<Nav> {
-        let now = Instant::now();
+    pub fn scroll(&mut self, surface: Surface, pixels: f32) -> bool {
+        match surface {
+            Surface::LibraryHistory if self.top => {
+                let old = self.shift;
+                let axis = self.strip();
+                self.shift = axis.clamp(old + pixels / self.step());
+                self.history = axis.follow(self.shift, self.history);
+                self.shift != old
+            }
+            Surface::LibraryGrid if !self.top => {
+                let old = self.scroll;
+                self.scroll = self.rows().clamp(old + pixels / self.row());
+                self.follow();
+                self.scroll != old
+            }
+            _ => false,
+        }
+    }
+    pub fn finish_scroll(&mut self, surface: Surface) {
+        self.dragged = false;
+        if surface == Surface::LibraryHistory {
+            let axis = self.strip();
+            self.shift = axis.snap(self.shift);
+            self.history = axis.follow(self.shift, self.history);
+        }
+    }
+    pub fn gesture(&mut self, mode: &str, x: f32, y: f32) -> Option<Gesture> {
+        self.gesture_at(mode, x, y, Instant::now())
+    }
+    fn gesture_at(&mut self, mode: &str, x: f32, y: f32, now: Instant) -> Option<Gesture> {
         match mode {
             "context" => {
                 self.cancel();
                 let t = self.coord(x, y)?;
                 self.focus(t);
-                Some(Nav::Y)
+                Some(Gesture::Navigate(Nav::Y))
             }
-            "down" => {
+            "down" | "brake" => {
                 self.hero = None;
+                if mode == "brake" {
+                    self.last = None;
+                }
                 self.pointer = Some(Press {
-                    pan: Pan::new(x, y),
+                    pan: Pan::new_at(x, y, now),
                     offset: self.snap,
                     shift: self.shift,
                     scroll: self.scroll,
-                    target: self.coord(x, y),
+                    target: if mode == "down" {
+                        self.coord(x, y)
+                    } else {
+                        None
+                    },
                 });
                 None
             }
             "move" | "up" => {
                 let mut p = self.pointer.take()?;
                 let release = mode == "up";
-                let drag = p.pan.update(x, y);
+                let drag = p.pan.update_at(x, y, now);
                 if !release {
                     self.pointer = Some(p);
                 }
@@ -414,8 +469,11 @@ impl Library {
                             let axis = self.strip();
                             self.shift = axis.clamp(p.shift + dx / self.step());
                             if release {
-                                self.shift = axis.snap(self.shift);
-                                self.history = axis.follow(self.shift, self.history);
+                                let speed = p.pan.velocity(now);
+                                if speed != 0. {
+                                    return Some(Gesture::Fling(Surface::LibraryHistory, speed));
+                                }
+                                self.finish_scroll(Surface::LibraryHistory);
                             }
                         }
                         Drag::Horizontal(_) => {}
@@ -425,7 +483,7 @@ impl Library {
                                 .clamp(if self.recent.is_empty() { 1. } else { 0. }, 1.);
                             self.scroll = self.rows().clamp((distance - self.height) / self.row());
                             if release {
-                                let quick = p.pan.quick() && dy.abs() > 40. && p.scroll <= 0.1;
+                                let quick = p.pan.quick(now) && dy.abs() > 40. && p.scroll <= 0.1;
                                 self.top = !self.recent.is_empty()
                                     && self.scroll < 0.01
                                     && if quick { dy < 0. } else { self.snap < 0.5 };
@@ -434,6 +492,10 @@ impl Library {
                                     self.scroll = 0.;
                                 } else {
                                     self.follow();
+                                    let speed = p.pan.velocity(now);
+                                    if p.offset == 1. && speed != 0. {
+                                        return Some(Gesture::Fling(Surface::LibraryGrid, speed));
+                                    }
                                 }
                             }
                         }
@@ -444,7 +506,7 @@ impl Library {
                     return None;
                 }
                 let t = p.target?;
-                if !p.pan.tap() || self.coord(x, y) != Some(t) {
+                if !p.pan.tap(now) || self.coord(x, y) != Some(t) {
                     self.last = None;
                     return None;
                 }
@@ -457,7 +519,7 @@ impl Library {
                         && (x - sx).hypot(y - sy) < 14.
                 }) {
                     self.last = None;
-                    return Some(Nav::A);
+                    return Some(Gesture::Navigate(Nav::A));
                 }
                 self.last = Some((t, id, now, x, y));
                 None
@@ -582,6 +644,66 @@ mod tests {
         assert_eq!(l.gesture("up", 60., 310.), None);
         assert_eq!(l.history, 2);
     }
+
+    #[test]
+    fn catalog_refresh_only_interrupts_when_the_visible_game_order_changes() {
+        let mut l = lib(24);
+        let now = Instant::now();
+        l.gesture_at("down", 630., 320., now);
+        l.gesture_at("move", 430., 320., now + Duration::from_millis(20));
+        let shift = l.shift;
+        assert!(l.dragged && shift > 0.);
+
+        let mut games = l.games.clone();
+        games[0].running = true;
+        games.reverse();
+        assert!(!l.reconcile(Some(games)));
+        assert!(l.dragged && l.shift == shift && l.select().unwrap().running);
+        l.gesture_at("move", 320., 320., now + Duration::from_millis(40));
+        assert!(l.shift > shift);
+
+        let mut games = l.games.clone();
+        games.iter_mut().find(|g| g.id == "11").unwrap().last_played = 99;
+        assert!(l.reconcile(Some(games)));
+        assert!(!l.dragged && l.shift == 0.);
+        l.gesture_at("move", 220., 320., now + Duration::from_millis(60));
+        assert_eq!(l.shift, 0.);
+    }
+
+    #[test]
+    fn library_fling_respects_snap_and_keeps_the_selected_card_visible() {
+        let mut l = lib(48);
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        l.gesture_at("down", 620., 310., at(0));
+        l.gesture_at("move", 550., 310., at(30));
+        let fling = l.gesture_at("up", 520., 310., at(50));
+        assert!(
+            matches!(fling, Some(Gesture::Fling(Surface::LibraryHistory, speed)) if speed > 0.)
+        );
+        assert!(l.scroll(Surface::LibraryHistory, 700.));
+        l.finish_scroll(Surface::LibraryHistory);
+        assert!(l.top && l.shift.fract() == 0.);
+        assert!((l.shift as usize..l.shift as usize + l.cols()).contains(&l.history));
+
+        l.gesture_at("down", 620., 310., at(100));
+        l.gesture_at("move", 620., 210., at(130));
+        assert_eq!(l.gesture_at("up", 620., 160., at(150)), None);
+        assert!(!l.top && l.snap == 1.);
+
+        l.gesture_at("down", 620., 310., at(200));
+        l.gesture_at("move", 620., 220., at(230));
+        assert!(matches!(
+            l.gesture_at("up", 620., 175., at(255)),
+            Some(Gesture::Fling(Surface::LibraryGrid, speed)) if speed > 0.
+        ));
+        assert!(l.scroll(Surface::LibraryGrid, 100_000.));
+        assert_eq!(l.index / l.cols(), l.scroll.ceil() as usize);
+        assert!(!l.scroll(Surface::LibraryGrid, 100.));
+        assert!(l.scroll(Surface::LibraryGrid, -100_000.));
+        assert!(!l.scroll(Surface::LibraryGrid, -100.));
+        assert!(!l.top && l.snap == 1. && l.scroll == 0.);
+    }
     #[test]
     fn selection_snap_and_anchor() {
         let mut l = lib(16);
@@ -612,7 +734,7 @@ mod tests {
         assert_eq!(l.gesture("down", 56., 310.), None);
         assert_eq!(l.gesture("up", 56., 310.), None);
         l.gesture("down", 56., 310.);
-        assert_eq!(l.gesture("up", 56., 310.), Some(Nav::A));
+        assert_eq!(l.gesture("up", 56., 310.), Some(Gesture::Navigate(Nav::A)));
         l.gesture("down", 56., 310.);
         l.gesture("move", 56., 150.);
         assert_eq!(l.gesture("up", 56., 150.), None);

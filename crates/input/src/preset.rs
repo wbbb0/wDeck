@@ -151,6 +151,7 @@ choices!(MouseButton {
 });
 choices!(OutputMode {
     KeyboardMouse,
+    Native,
     Gamepad
 });
 choices!(StickMode {
@@ -259,6 +260,13 @@ impl Preset {
         }
     }
 
+    pub fn native() -> Self {
+        Self {
+            mode: OutputMode::Native,
+            ..Self::gamepad()
+        }
+    }
+
     pub fn gamepad() -> Self {
         let stick = StickConfig::for_mode(StickMode::Gamepad);
         Self {
@@ -276,7 +284,7 @@ impl Preset {
         if let Some(binding) = self.bindings.get(&button) {
             return binding.clone();
         }
-        if self.mode == OutputMode::Gamepad {
+        if self.mode != OutputMode::KeyboardMouse {
             return Binding::GamepadButton { button };
         }
         match button {
@@ -302,6 +310,13 @@ impl Preset {
     }
 
     pub fn validate(&self) -> Result<(), PresetError> {
+        if self.mode == OutputMode::Native {
+            return if *self == Self::native() {
+                Ok(())
+            } else {
+                Err(PresetError("native controller mappings are fixed".into()))
+            };
+        }
         for (name, stick) in [
             ("left_stick", self.left_stick),
             ("right_stick", self.right_stick),

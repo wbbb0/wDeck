@@ -13,4 +13,6 @@
 
 Pocket DS 使用临时 `xb360`、`keyboard` 和 `mouse` 目标。`Guide`、`QuickAccess`、`LeftPaddle1` 和 `RightPaddle1` 在会话专属 InputPlumber 配置中分别映射到 F13 至 F16。核心只抓取核对过身份的虚拟手柄与键盘。输入线程不改系统配置。通常退出时由监督进程验证本次租约并恢复原始目标。实际掌机按压是否都对应相同机身标识仍需人工检查。见 [设备选择器](../../platform/armada/devices.json) 与 [按键和重连](../../tests/buttons/README.md)。
 
-M1 将 `allow_virtual_gamepad` 设为 `false`，只开放键鼠映射。在证明游戏看不到原始和中间控制器之前，保持虚拟手柄输出关闭。本模块使用支持标准手柄轴、按钮和十字键的 `/dev/uinput` 输出，排除 Home 和 QuickAccess。XTest 输出只连传入的主屏 `display`，在应用窗口或其子窗口实际拥有 X 焦点时发送。副屏亮度和屏幕接触采样由显示端完成。XTest 是全局输入，外部抢焦点导致路由失效时只尽力清理已经按下的输出并封闭旧上下文。进程被强制杀死、Gamescope 指针锁定、真机可见性、震动、SDL/Wine 和 Steam Input 互操作需另验收。
+Pocket DS 将 `allow_virtual_gamepad` 设为 `false`，保留键鼠映射和独立的 `Native` 直通模式。后者只为已确认焦点的单个游戏放开现有 InputPlumber Xbox 目标，保留键盘抓取。焦点变化和 Gamescope 属性事件触发复核，另有 50 毫秒兜底检查。切换前先等回中，超时会向已核对身份的可写虚拟节点发送中立报告。重新抓取失败时撤下节点并等待设备重新扫描。其他应用也可以观察放开期间的手柄事件。
+
+本模块使用支持标准手柄轴、按钮和十字键的 `/dev/uinput` 输出，排除 Home 和 QuickAccess。XTest 输出只连传入的主屏 `display`，在应用窗口或其子窗口实际拥有 X 焦点时发送。副屏亮度和屏幕接触采样由显示端完成。XTest 是全局输入，外部抢焦点导致路由失效时只尽力清理已经按下的输出并封闭旧上下文。进程被强制杀死、Gamescope 指针锁定、真机可见性、震动、SDL/Wine 和 Steam Input 互操作需另验收。

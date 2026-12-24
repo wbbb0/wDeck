@@ -49,13 +49,50 @@ fn owns_target(
 
 fn owns_scene(ui: &clients::Clients, tasks: &Tasks, scene: &Scene, windows: &[WindowInfo]) -> bool {
     owns_target(ui, tasks, &scene.base, windows)
-        && scene.layer.as_ref().is_none_or(|layer| {
-            let target = Target::ui(layer.role, layer.window, layer.role.task().into());
-            owns_target(ui, tasks, &target, windows)
-        })
+        && scene
+            .layer
+            .as_ref()
+            .filter(|layer| !layer.passive)
+            .is_none_or(|layer| {
+                let target = Target::ui(layer.role, layer.window, layer.role.task().into());
+                owns_target(ui, tasks, &target, windows)
+            })
 }
 
 impl Core {
+    pub(super) fn sync_native(&mut self) -> Result<()> {
+        let Some(generation) = self.monitor.native_epoch else {
+            return Ok(());
+        };
+        if generation != self.focus.epoch {
+            // BeginFocus reclaims the device before acknowledging Stopped.
+            self.monitor.native_epoch = None;
+            self.monitor.native_active = false;
+            return Ok(());
+        }
+        let active = self.focus.current.as_ref().filter(|_| self.focus.confirmed);
+        let owned = active.filter(|s| {
+            s.base.role.is_none()
+                && s.layer.as_ref().is_none_or(|l| l.passive)
+                && owns_target(&self.ui, &self.tasks, &s.base, &self.tasks.windows)
+        });
+        let single =
+            owned.is_some_and(|s| self.tasks.sole_game(&s.base.task, &self.pending_launch));
+        let enabled =
+            single && self.monitor.controls_ready() && self.control.leaving.is_none() && !self.done;
+        if enabled != self.monitor.native_active {
+            self.send_input(Input::PassThrough {
+                generation,
+                enabled,
+            })?;
+            self.monitor.native_active = enabled;
+        }
+        if owned.is_some() && !single && !self.monitor.native_warned {
+            self.monitor.native_warned = true;
+            self.inform("Xbox 手柄已暂停，请先退出其他运行中的游戏");
+        }
+        Ok(())
+    }
     fn send_x(&self, x: Display) -> Result<()> {
         self.services
             .display
@@ -122,7 +159,9 @@ impl Core {
         if scene.layer.as_ref().is_some_and(|l| l.passive)
             || self.focus.overlay.as_ref().is_some_and(|l| l.passive)
         {
-            self.hide_toast()?;
+            if self.notice.is_some() || self.deferred_toast.is_some() {
+                self.hide_toast()?;
+            }
             scene.layer = None;
         }
         // A same-task dialog gets a full handoff with its own verified XID.
@@ -238,7 +277,7 @@ impl Core {
     }
     pub(super) fn ready_window(&mut self) -> Result<()> {
         if self.waiting.is_none()
-            && self.deferred_toast.is_some()
+            && (self.deferred_toast.is_some() || self.volume_needs_passive_shell())
             && self.focus.confirmed
             && self.focus.overlay.is_none()
         {
@@ -354,9 +393,9 @@ impl Core {
                     if show {
                         if let Some(t) = self.deferred_toast.take() {
                             self.publish_toast(t)?;
-                        } else {
-                            self.hide_toast()?;
                         }
+                        self.render_volume_indicator();
+                        self.hide_unused_passive_shell()?;
                     }
                     return Ok(());
                 }
@@ -372,6 +411,12 @@ impl Core {
                         .layouts
                         .preset(&self.db, id)
                         .unwrap_or_else(|_| Preset::desktop());
+                    self.monitor.native_epoch = (preset.mode == wdeck_input::OutputMode::Native
+                        && id.is_some()
+                        && w.role.is_none())
+                    .then_some(self.focus.epoch);
+                    self.monitor.native_active = false;
+                    self.monitor.native_warned = false;
                     self.send_input(Input::ConfirmFocus {
                         generation: self.focus.epoch,
                         target,
@@ -406,7 +451,10 @@ impl Core {
                 ) =>
             {
                 if let Some(cleanup) = self.focus.reject_banner(generation) {
-                    self.hide_toast()?;
+                    self.cancel_passive_volume_indicator();
+                    if self.notice.is_some() || self.deferred_toast.is_some() {
+                        self.hide_toast()?;
+                    }
                     if let Some(layer) = cleanup {
                         if let Some(command) = self.focus.banner(layer.window, false) {
                             self.send_x(command)?;
@@ -734,6 +782,7 @@ impl Core {
                 self.shortcut(action)?;
             }
         }
+        self.refresh_volume_surface()?;
         Ok(())
     }
     fn start_bottom(&mut self) {
@@ -784,9 +833,12 @@ impl Core {
         }
         if role.is_layer() {
             if role == Role::Shell {
+                self.focus.forget_passive_shell();
+                self.cancel_passive_volume_indicator();
+                if self.notice.take().is_some() {
+                    self.send_input(Input::SetNotice(None))?;
+                }
                 self.deferred_toast = None;
-                self.notice = None;
-                self.send_input(Input::SetNotice(None))?;
             }
             if waiting.is_some()
                 || self

@@ -7,9 +7,9 @@
 使用设备的普通登录用户执行。安装包包含按版本隔离的二进制、平台脚本、UnRAR 共享库、许可和内部校验清单。包外的安装器及快捷方式工具需来自同一份可信交付。先对照可信来源提供的 SHA-256，不能单靠同时收到的文件和清单判定来源可靠。
 
 ```sh
-cd /path/to/wDeck-M1.5/arm64
+cd /path/to/wDeck-M1.6/arm64
 sha256sum --check SHA256SUMS
-tag=wd-m15-09
+tag=wd-m16-02
 bundle="$tag.tar.xz"
 digest=$(sha256sum "$bundle" | cut -d' ' -f1)
 python3 -I -B install-armada.py "$tag" --archive "$bundle" --sha256 "$digest"
@@ -22,7 +22,7 @@ python3 -I -B desktop-shortcut.py
 
 ### 首次打开 M1 的游戏库
 
-M1.5 的库版本为 2。首次读取版本 1 时，核心先在数据库同目录写出独立副本 `library-v1-<UUID>.sqlite`，核对版本和完整性，保存 SHA-256 后在事务中升级。备份失败或存储空间不足会阻止升级。全新空库直接创建为版本 2。此前未写入来源类型的导入任务若没有准备记录或原安装身份可供核实，需要重选文件或目录。
+M1.6 沿用 M1.5 的库版本 2，新增每款游戏的首次布局选择记录。旧版不识别 Xbox 直通。若回退后改动游戏布局，重新使用 M1.6 时请复核关联。首次读取版本 1 时，核心先在数据库同目录写出独立副本 `library-v1-<UUID>.sqlite`，核对版本和完整性，保存 SHA-256 后在事务中升级。备份失败或存储空间不足会阻止升级。全新空库直接创建为版本 2。此前未写入来源类型的导入任务若没有准备记录或原安装身份可供核实，需要重选文件或目录。
 
 请保留这个副本和上一版的安装目录。副本只包含当时的库数据，游戏、图片、前缀和存档需要单独备份。迁移和回退演练见[M1.5 验收记录](validation/m1.5.md)。
 
@@ -90,11 +90,11 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 ```sh
 cargo fetch --locked
 bash tools/check-linux
-bash tools/package-arm64 "$PWD/dist/wd-m15-09.tar.xz"
+bash tools/package-arm64 "$PWD/dist/wd-m16-02.tar.xz"
 ```
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。
 
 在隔离 Linux 构建环境可用 `bash tools/check-linux --ui` 追加断网集成和双显示测试。需要能创建私有网络命名空间、Python Pillow、Xvfb、xauth、xdotool、setxkbmap、C 编译器、X11 开发头文件、D-Bus、X11/XTest、Mesa 软件渲染和中日韩字体。仅在自己的测试显示上运行。WSLg 若共享只读 X11 套接字目录，先在专用挂载命名空间为 Xvfb 准备可写的 `/tmp/.X11-unix`。同一检查不会自动请求特权。
 
-扩展测试依赖合成文件、联网查公开条目、委派的 cgroup 或临时 ext4，按 [M1.5 验收记录](validation/m1.5.md)分组运行。`enter --trial` 启动隔离诊断库，使用 `~/.local/share/wdeck-diagnostics`。诊断库仍然能操作真实设备和用户选择的文件，必须只选可丢弃的测试目录。代码、合成夹具源码、匿名计数可以入库，账户、游戏、截图、凭据、诊断数据库和发布二进制保留在仓库外。
+扩展测试依赖合成文件、联网查公开条目、委派的 cgroup 或临时 ext4，按 [M1.5 验收记录](validation/m1.5.md)分组运行。`enter --trial` 启动隔离诊断库，使用 `~/.local/share/wdeck-diagnostics`。诊断库仍然共享代理设置，能操作真实设备和用户选择的文件，必须只选可丢弃的测试目录。代码、合成夹具源码、匿名计数可以入库，账户、游戏、截图、凭据、诊断数据库和发布二进制保留在仓库外。

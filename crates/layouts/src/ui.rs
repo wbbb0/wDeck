@@ -20,6 +20,7 @@ pub struct LayoutEffect {
     pub back: bool,
     /// Recompute the effective preset for the caller's confirmed foreground installation.
     pub changed: bool,
+    pub launch: Option<String>,
 }
 
 pub struct LayoutSummary {
@@ -31,6 +32,8 @@ pub struct LayoutSummary {
 enum View {
     Closed,
     Main,
+    Launch,
+    NewLayout,
     Effective,
     Library,
     Preset(String),
@@ -47,6 +50,7 @@ enum View {
 
 #[derive(Clone)]
 enum EditTarget {
+    New(String),
     Named(String),
     Owner(String),
     Temporary(Option<String>),
@@ -64,6 +68,10 @@ struct Draft {
 #[derive(Clone)]
 enum Action {
     Open(View),
+    Select(Vec<Option<String>>),
+    SelectBase(Vec<String>),
+    NewName,
+    Launch,
     Back,
     Association(Vec<Option<String>>),
     Copy(String),
@@ -160,6 +168,9 @@ impl Sample {
 
 pub struct Layouts {
     allow_virtual_gamepad: bool,
+    native: bool,
+    selected: Option<String>,
+    base: String,
     owner: Option<String>,
     view: View,
     active: Option<Model>,
@@ -182,6 +193,9 @@ impl Layouts {
     pub fn new(allow_virtual_gamepad: bool) -> Self {
         Self {
             allow_virtual_gamepad,
+            native: false,
+            selected: None,
+            base: store::DESKTOP_ID.into(),
             owner: None,
             view: View::Closed,
             active: None,
@@ -193,6 +207,23 @@ impl Layouts {
             live: Live::default(),
             sample: Sample::default(),
         }
+    }
+
+    pub fn with_native(mut self, enabled: bool) -> Self {
+        self.native = enabled;
+        self
+    }
+    pub fn needs_choice(&self, db: &Connection, owner: &str) -> Result<bool> {
+        let owner = store::owner_id(owner)?;
+        Ok(store::choice(db, &owner)?.is_none() && store::assigned_id(db, Some(&owner))?.is_none())
+    }
+    pub fn open_launch(&mut self, db: &Connection, owner: &str) -> Result<LayoutEffect> {
+        let owner = store::owner_id(owner)?;
+        let mut effect = self.close();
+        self.owner = Some(owner);
+        self.view = View::Launch;
+        effect.page = self.publish(db, false)?.page;
+        Ok(effect)
     }
 
     pub fn preset(&self, db: &Connection, owner: Option<&str>) -> Result<Preset> {
@@ -210,6 +241,26 @@ impl Layouts {
         owner: Option<&str>,
     ) -> Result<(store::Selection, store::ResolvedLayout)> {
         let owner = owner.map(store::owner_id).transpose()?;
+        if self.native
+            && owner
+                .as_ref()
+                .map(|id| store::choice(db, id))
+                .transpose()?
+                .flatten()
+                == Some(true)
+        {
+            return Ok((
+                store::Selection::Installation,
+                store::ResolvedLayout {
+                    name: store::XBOX_NAME.to_owned(),
+                    preset: Preset::native(),
+                    builtin: store::XBOX_NAME,
+                    layers: vec![],
+                    temporary_patch: LayoutPatch::default(),
+                    owner_patch: LayoutPatch::default(),
+                },
+            ));
+        }
         let (selection, mut layout) =
             store::configured(db, owner.as_deref(), self.allow_virtual_gamepad)?;
         if let Some(patches) = self.temporary.get(&owner) {
@@ -220,7 +271,7 @@ impl Layouts {
     }
 
     pub fn name(&self, db: &Connection, owner: Option<&str>) -> Result<String> {
-        store::name_with_gamepad(db, owner, self.allow_virtual_gamepad)
+        Ok(self.resolved(db, owner)?.1.name)
     }
 
     pub fn clear_temporary(&mut self, owner: Option<&str>) -> Result<bool> {
@@ -239,6 +290,8 @@ impl Layouts {
 
     pub fn close(&mut self) -> LayoutEffect {
         self.view = View::Closed;
+        self.selected = None;
+        self.base = store::DESKTOP_ID.into();
         self.active = None;
         self.draft = None;
         self.sample = Sample::default();
@@ -271,13 +324,53 @@ impl Layouts {
             Action::Back => return self.back(db),
             Action::Association(choices) => {
                 let selection = choice(&choices, value)?;
-                store::associate(
+                store::select(
                     db,
                     self.owner.as_deref(),
                     selection.as_deref(),
                     self.allow_virtual_gamepad,
+                    self.native,
                 )?;
                 effect.changed = true;
+            }
+            Action::Select(ids) => self.selected = choice(&ids, value)?.clone(),
+            Action::SelectBase(ids) => self.base = choice(&ids, value)?.clone(),
+            Action::NewName => {
+                let title = store::normalize_name(value)?;
+                let (lower, patch) = if self.base == store::VN_EXAMPLE_ID {
+                    (Preset::desktop(), store::vn_example())
+                } else {
+                    (store::resolve(db, &self.base)?.0, LayoutPatch::default())
+                };
+                if store::list(db, false)?
+                    .iter()
+                    .any(|p| p.name.to_lowercase() == title.to_lowercase())
+                {
+                    return Err(LayoutError::DuplicateName);
+                }
+                self.draft = Some(Draft {
+                    target: EditTarget::New(self.base.clone()),
+                    title,
+                    lower,
+                    patch,
+                    revision: 0,
+                });
+                self.view = View::Editor;
+            }
+            Action::Launch => {
+                let id = self.owner.clone().ok_or(LayoutError::InvalidOwner)?;
+                store::select(
+                    db,
+                    Some(&id),
+                    self.selected.as_deref(),
+                    self.allow_virtual_gamepad,
+                    self.native,
+                )?;
+                effect = self.close();
+                effect.changed = true;
+                effect.back = true;
+                effect.launch = Some(id);
+                return Ok(effect);
             }
             Action::Copy(source) => {
                 let id = store::copy(db, &source, value, self.allow_virtual_gamepad)?;
@@ -422,7 +515,8 @@ impl Layouts {
     pub fn back(&mut self, db: &Connection) -> Result<LayoutEffect> {
         let mut effect = LayoutEffect::default();
         self.view = match &self.view {
-            View::Closed | View::Main => {
+            View::NewLayout => View::Launch,
+            View::Closed | View::Main | View::Launch => {
                 effect = self.close();
                 effect.back = true;
                 return Ok(effect);
@@ -431,7 +525,9 @@ impl Layouts {
             View::Preset(_) => View::Library,
             View::Copy(id) | View::Rename(id) | View::Delete(id) => View::Preset(id.clone()),
             View::Editor => self.draft.take().map_or(View::Main, |draft| {
-                if let EditTarget::Named(id) = draft.target {
+                if matches!(draft.target, EditTarget::New(_)) {
+                    View::NewLayout
+                } else if let EditTarget::Named(id) = draft.target {
                     View::Preset(id)
                 } else {
                     View::Main
@@ -520,6 +616,7 @@ impl Layouts {
 
     fn begin_edit(&mut self, db: &Connection, target: EditTarget) -> Result<()> {
         let (title, lower, patch, revision) = match &target {
+            EditTarget::New(_) => return Err(LayoutError::Changed),
             EditTarget::Named(id) => {
                 let row = store::row(db, id)?;
                 let lower = store::resolve(db, &row.base)?.0;
@@ -568,6 +665,16 @@ impl Layouts {
     fn save_draft(&mut self, db: &Connection) -> Result<()> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
         let target = match &draft.target {
+            EditTarget::New(source) => {
+                self.selected = Some(store::create(
+                    db,
+                    source,
+                    &draft.title,
+                    false,
+                    Some(&draft.patch),
+                )?);
+                View::Launch
+            }
             EditTarget::Named(id) => {
                 store::put_preset_patch(
                     db,

@@ -1,6 +1,20 @@
 use super::*;
 use crate::pages::game::selected;
 use crate::workers::SystemAction;
+use wdeck_proxy::{
+    Endpoint, Selection, Settings as ProxySettings, SteamMode, SystemProxy, WdeckMode,
+};
+
+const WDECK_PROXY_MODES: [WdeckMode; 2] = [WdeckMode::System, WdeckMode::Custom];
+const STEAM_PROXY_MODES: [SteamMode; 3] = [SteamMode::Direct, SteamMode::Wdeck, SteamMode::Custom];
+
+fn proxy_address_field(key: &str, section: &str, endpoint: Option<&Endpoint>) -> Field {
+    Field::new(key, "自定义地址")
+        .section(section)
+        .note("填写 http://主机:端口，保存后启用自定义代理。")
+        .value(endpoint.map_or("", Endpoint::url))
+        .edit(Endpoint::MAX_LENGTH)
+}
 
 impl Controls {
     fn request_exit(
@@ -46,6 +60,7 @@ impl Core {
             Field::new("bluetooth", "蓝牙")
                 .glyph("bluetooth")
                 .value(b(self.status.bluetooth)),
+            Field::new("proxy", "网络代理"),
             Field::new("audio", "声音").glyph("volume"),
             Field::new("display", "显示与亮度").glyph("sun"),
             Field::new("theme", "外观")
@@ -70,6 +85,143 @@ impl Core {
             Field::new("power", "电源选项").glyph("power"),
         ]))
     }
+    pub(super) fn proxy_page(&self) -> Page {
+        let page = Page::new("proxy", "网络代理");
+        let Ok(settings) = ProxySettings::load() else {
+            return page.note("无法读取代理配置").fields([Field::new(
+                "proxy_reset",
+                "恢复默认代理设置",
+            )
+            .action()]);
+        };
+        let system = SystemProxy::current();
+        let system_address = match system.endpoint() {
+            Ok(Some(endpoint)) => endpoint.url(),
+            Ok(None) => "未设置",
+            Err(_) => "格式不受支持",
+        };
+        let mut page = page.note("VNDB 的新请求立即应用设置。Steam 需完全退出后重新打开。");
+        let mut environment = Field::new("proxy_env", "当前会话的 HTTPS 代理")
+            .value(system_address)
+            .readonly();
+        if system.bypasses_all() {
+            environment = environment.note("会话环境配置了 NO_PROXY=*，跟随系统时绕过所有地址。");
+        }
+        page.push(environment);
+        if let Ok(wdeck) = settings.wdeck() {
+            let index = match wdeck.mode {
+                WdeckMode::Direct => 0,
+                WdeckMode::System => 1,
+                WdeckMode::Custom => 2,
+            };
+            page.push(
+                Field::new("wdeck_proxy_mode", "wDeck 代理")
+                    .section("wDeck")
+                    .note("用于 VNDB 查询和图片。跟随系统时，没有环境代理就直连。")
+                    .choice(["直连", "跟随系统", "自定义"], index),
+            );
+            page.push(proxy_address_field(
+                "wdeck_proxy_address",
+                "wDeck",
+                wdeck.endpoint.as_ref(),
+            ));
+        } else {
+            page.push(
+                Field::new("wdeck_proxy_reset", "恢复 wDeck 代理默认设置")
+                    .section("wDeck")
+                    .note("wDeck 的代理配置无效")
+                    .action(),
+            );
+        }
+        if let Ok(steam) = settings.steam() {
+            let index = match steam.mode {
+                SteamMode::Inherit => 0,
+                SteamMode::Direct => 1,
+                SteamMode::Wdeck => 2,
+                SteamMode::Custom => 3,
+            };
+            page.push(
+                Field::new("steam_proxy_mode", "Steam 代理")
+                    .section("Steam")
+                    .note("适用于由 wDeck 启动的 Steam。Steam 更新仍依赖系统 DNS。")
+                    .choice(["继承会话环境", "直连", "跟随 wDeck", "自定义"], index),
+            );
+            page.push(proxy_address_field(
+                "steam_proxy_address",
+                "Steam",
+                steam.endpoint.as_ref(),
+            ));
+        } else {
+            page.push(
+                Field::new("steam_proxy_reset", "恢复 Steam 代理默认设置")
+                    .section("Steam")
+                    .note("Steam 的代理配置无效")
+                    .action(),
+            );
+        }
+        page
+    }
+
+    fn proxy_field(&mut self, role: Role, key: &str, value: &str) -> Result<()> {
+        let mut settings = if key == "proxy_reset" {
+            ProxySettings::default()
+        } else {
+            let Ok(settings) = ProxySettings::load() else {
+                return self.render_page(role);
+            };
+            settings
+        };
+        let update = match key {
+            "proxy_reset" => Ok(()),
+            "wdeck_proxy_reset" => settings.set_wdeck(Selection::default()),
+            "steam_proxy_reset" => settings.set_steam(Selection::default()),
+            "wdeck_proxy_mode" => {
+                let Ok(mut wdeck) = settings.wdeck() else {
+                    return self.render_page(role);
+                };
+                wdeck.mode = selected(&WDECK_PROXY_MODES, value)?.unwrap_or_default();
+                if wdeck.mode == WdeckMode::Custom && wdeck.endpoint.is_none() {
+                    self.inform("请先填写 wDeck 的自定义地址");
+                    return self.render_page(role);
+                }
+                settings.set_wdeck(wdeck)
+            }
+            "steam_proxy_mode" => {
+                let Ok(mut steam) = settings.steam() else {
+                    return self.render_page(role);
+                };
+                steam.mode = selected(&STEAM_PROXY_MODES, value)?.unwrap_or_default();
+                if steam.mode == SteamMode::Custom && steam.endpoint.is_none() {
+                    self.inform("请先填写 Steam 的自定义地址");
+                    return self.render_page(role);
+                }
+                settings.set_steam(steam)
+            }
+            "wdeck_proxy_address" | "steam_proxy_address" => {
+                let Ok(endpoint) = value.parse() else {
+                    self.inform("请输入无需认证的 HTTP 代理地址，例如 http://127.0.0.1:7890");
+                    return self.render_page(role);
+                };
+                if key == "wdeck_proxy_address" {
+                    settings.set_wdeck(Selection {
+                        mode: WdeckMode::Custom,
+                        endpoint: Some(endpoint),
+                    })
+                } else {
+                    settings.set_steam(Selection {
+                        mode: SteamMode::Custom,
+                        endpoint: Some(endpoint),
+                    })
+                }
+            }
+            _ => return Ok(()),
+        };
+        if update.and_then(|_| settings.save()).is_err() {
+            self.inform("无法保存代理配置");
+        }
+        self.render_page(role)
+    }
+
     pub(super) fn theme_page(&self) -> Page {
         let mut p = Page::new("appearance", "外观").style(Style::Appearance);
         for (n, label) in [
@@ -285,6 +437,8 @@ impl Core {
         value: String,
     ) -> Result<()> {
         match (&v, key) {
+            (View::System, "proxy") => return self.push(r, View::Proxy),
+            (View::Proxy, _) => return self.proxy_field(r, key, &value),
             (_, "wifi" | "bluetooth" | "audio" | "display") => {
                 return self.push(r, View::Device(key.into()))
             }

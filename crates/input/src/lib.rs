@@ -168,6 +168,11 @@ pub enum InputCommand {
         preset: Preset,
     },
     SetPreset(Preset),
+    /// Activate only after the compositor and task owner have both been verified.
+    PassThrough {
+        generation: u64,
+        enabled: bool,
+    },
     SetNotice(Option<Notice>),
     SetQuiet(bool),
     SetDoubleClick(bool),

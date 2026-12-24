@@ -700,7 +700,20 @@ impl Device {
         live: impl Fn() -> bool,
     ) -> Result<AudioReading> {
         self.ensure_active()?;
-        system::change_audio(target, change, live)
+        system::change_audio(target, change, live).map(|(reading, _)| reading)
+    }
+
+    /// Step the verified output and report whether its readback changed.
+    pub fn step_output_volume(
+        &self,
+        target: &AudioTarget,
+        steps: &[bool],
+    ) -> Result<(AudioReading, bool)> {
+        if target.input() {
+            return Err(DeviceError::Invalid);
+        }
+        self.ensure_active()?;
+        system::change_audio(target, AudioCommand::Steps(steps), || true)
     }
 
     pub fn active(&self) -> bool {

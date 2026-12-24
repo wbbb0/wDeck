@@ -322,12 +322,18 @@ impl Worker {
         origin: Option<(u64, audio::Scope)>,
     ) -> Update {
         let input = target.input();
-        let result = self.device.change_audio(&target, change, || {
-            origin.as_ref().is_none_or(|(_, scope)| scope.live())
-        });
-        let (reading, error) = match result {
-            Ok(reading) => (Some(reading), None),
-            Err(error) => (self.device.audio_reading(input), Some(error)),
+        let result = match change {
+            AudioCommand::Steps(steps) => self.device.step_output_volume(&target, steps),
+            _ => self
+                .device
+                .change_audio(&target, change, || {
+                    origin.as_ref().is_none_or(|(_, scope)| scope.live())
+                })
+                .map(|reading| (reading, false)),
+        };
+        let (reading, error, output_stepped) = match result {
+            Ok((reading, stepped)) => (Some(reading), None, stepped),
+            Err(error) => (self.device.audio_reading(input), Some(error), false),
         };
         let (ticket, scope) =
             origin.map_or((None, None), |(ticket, scope)| (Some(ticket), Some(scope)));
@@ -337,6 +343,7 @@ impl Worker {
             scope,
             reading,
             error,
+            output_stepped,
         })
     }
 }

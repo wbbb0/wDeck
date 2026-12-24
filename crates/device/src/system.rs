@@ -357,7 +357,7 @@ pub(crate) fn change_audio(
     target: &AudioTarget,
     change: AudioCommand<'_>,
     live: impl Fn() -> bool,
-) -> Result<AudioReading> {
+) -> Result<(AudioReading, bool)> {
     change_audio_with(
         target,
         change,
@@ -373,7 +373,7 @@ fn change_audio_with(
     live: impl Fn() -> bool,
     mut read: impl FnMut() -> Result<AudioReading>,
     mut write: impl FnMut(&AudioTarget, AudioWrite) -> Result<()>,
-) -> Result<AudioReading> {
+) -> Result<(AudioReading, bool)> {
     let before = read()?;
     if &before.target != target || !live() {
         return Err(DeviceError::Changed);
@@ -410,7 +410,8 @@ fn change_audio_with(
         }
     };
     if &after.target == target && matched {
-        Ok(after)
+        let changed = after.level != before.level;
+        Ok((after, changed))
     } else {
         Err(DeviceError::Changed)
     }
@@ -663,7 +664,7 @@ mod tests {
                 },
             ),
         ] {
-            let reading = change_audio_with(
+            let (reading, changed) = change_audio_with(
                 &target,
                 change,
                 || true,
@@ -672,6 +673,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(reading.level, expected);
+            assert!(changed);
         }
         assert_eq!(
             calls,
@@ -683,6 +685,33 @@ mod tests {
                 AudioWrite::Volume(0)
             ]
         );
+    }
+
+    #[test]
+    fn volume_steps_distinguish_saturation_from_a_mute_change() {
+        for muted in [false, true] {
+            let before = audio_fixture(47, 100, muted);
+            let after = audio_fixture(47, 100, false);
+            let mut reads = [before.clone(), before.clone(), after.clone()].into_iter();
+            let mut writes = Vec::new();
+            let result = change_audio_with(
+                &before.target,
+                AudioCommand::Steps(&[true, true]),
+                || true,
+                || Ok(reads.next().unwrap()),
+                |_, command| {
+                    writes.push(command);
+                    Ok(())
+                },
+            );
+            assert_eq!(result, Ok((after, muted)));
+            let expected = if muted {
+                &[AudioWrite::Volume(100), AudioWrite::Mute(false)][..]
+            } else {
+                &[AudioWrite::Volume(100)]
+            };
+            assert_eq!(writes, expected);
+        }
     }
 
     #[test]

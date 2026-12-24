@@ -313,6 +313,7 @@ impl Core {
             }
             Update::Pairing { role, view, page } => self.pairing_page(role, view, *page),
             Update::Volume(reply) => {
+                let indicator = reply.indicator();
                 if reply.input {
                     self.control.snapshot.input_volume = reply.reading;
                 } else {
@@ -327,6 +328,9 @@ impl Core {
                     }
                 }
                 self.update_audio_views()?;
+                if let Some(indicator) = indicator {
+                    self.show_volume_indicator(indicator)?;
+                }
             }
             Update::Resumed { ok, menu } => {
                 if !ok {
@@ -548,7 +552,7 @@ impl Core {
         {
             return;
         }
-        if self.notice.is_some() {
+        if self.focus.passive_shell_visible() {
             let _ = self.publish_toast(t);
         } else {
             self.deferred_toast = Some(t);
@@ -582,6 +586,15 @@ impl Core {
         self.notice = None;
         self.deferred_toast = None;
         self.send_input(Input::SetNotice(None))?;
+        self.hide_unused_passive_shell()
+    }
+    pub(super) fn hide_unused_passive_shell(&mut self) -> Result<()> {
+        if self.notice.is_some()
+            || self.deferred_toast.is_some()
+            || self.volume_needs_passive_shell()
+        {
+            return Ok(());
+        }
         if let Some(layer) = self.focus.overlay.as_ref().filter(|l| l.passive) {
             if let Some(cmd) = self.focus.banner(layer.window, false) {
                 self.services.display.send(cmd)?;

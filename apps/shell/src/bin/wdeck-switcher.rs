@@ -1,5 +1,9 @@
 use wdeck_protocol::*;
-use wdeck_ui::{hints, model, Action, Context, Line, SheetData, Size};
+use wdeck_ui::{
+    hints,
+    scroll::{Axis, Surface},
+    sync_rows, Action, Context, Line, SheetData, Size,
+};
 
 fn main() -> anyhow::Result<()> {
     wdeck_ui::run(Role::Switcher, Switcher::default())
@@ -8,7 +12,8 @@ fn main() -> anyhow::Result<()> {
 struct Switcher {
     cards: Vec<Card>,
     index: usize,
-    offset: usize,
+    scroll: f32,
+    pitch: f32,
     pending: String,
     pending_run: Option<String>,
     pending_action: String,
@@ -23,6 +28,19 @@ fn options(card: &Card) -> (&str, &str) {
     }
 }
 impl Switcher {
+    fn rows(&self) -> Axis {
+        Axis::new(self.cards.len().div_ceil(3), 2.)
+    }
+
+    fn scroll_by(&mut self, pixels: f32) -> bool {
+        let old = self.scroll;
+        let rows = self.rows();
+        self.scroll = rows.clamp(old + pixels / self.pitch.max(1.));
+        self.index = (rows.follow(self.scroll, self.index / 3) * 3 + self.index % 3)
+            .min(self.cards.len().saturating_sub(1));
+        self.scroll != old
+    }
+
     fn choose(&self, c: &mut Context) {
         if let Some(card) = self.cards.get(self.index) {
             c.send(Command::Switch {
@@ -71,6 +89,21 @@ impl Switcher {
     }
 }
 impl wdeck_ui::Application for Switcher {
+    fn scroll(&mut self, surface: Surface, pixels: f32) -> bool {
+        surface == Surface::Switcher && self.scroll_by(pixels)
+    }
+
+    fn scroll_target_changed(&self, event: &Event) -> bool {
+        let Event::Tasks(cards) = event else {
+            return false;
+        };
+        !self
+            .cards
+            .iter()
+            .map(|card| &card.id)
+            .eq(cards.iter().map(|card| &card.id))
+    }
+
     fn handle(&mut self, c: &mut Context, event: Action) {
         match event {
             Action::Receive(Event::Tasks(list)) => {
@@ -148,19 +181,25 @@ impl wdeck_ui::Application for Switcher {
             _ => {}
         }
         self.index = self.index.min(self.cards.len().saturating_sub(1));
-        if self.index >= self.offset + 6 {
-            self.offset = (self.index / 3 - 1) * 3;
-        }
-        if self.index < self.offset {
-            self.offset = self.index / 3 * 3;
-        }
+        self.scroll = self.rows().reveal(self.scroll, self.index / 3);
     }
     fn render(&mut self, c: &mut Context) {
-        let lines = model(
-            self.cards
+        self.pitch = ((c.dimensions().1 - 108.) / 2.).max(1.);
+        let rows = self.rows().window(self.scroll, 1);
+        let first = rows.start * 3;
+        let lines = c.w.get_data().lines;
+        let mut data = SheetData {
+            lines: lines.clone(),
+            focus: self.index as i32,
+            offset: first as i32,
+            total: self.cards.len() as i32,
+            scroll: self.scroll,
+            ..Default::default()
+        };
+        sync_rows(
+            lines,
+            self.cards[first..(rows.end * 3).min(self.cards.len())]
                 .iter()
-                .skip(self.offset)
-                .take(6)
                 .map(|card| Line {
                     id: card.id.as_str().into(),
                     title: card.title.as_str().into(),
@@ -177,14 +216,9 @@ impl wdeck_ui::Application for Switcher {
                     ..Default::default()
                 })
                 .collect(),
+            |lines| data.lines = lines,
         );
-        c.w.set_data(SheetData {
-            lines,
-            focus: self.index as i32,
-            offset: self.offset as i32,
-            total: self.cards.len() as i32,
-            ..Default::default()
-        });
+        c.w.set_data(data);
         let (close, extra) = self.cards.get(self.index).map_or(("", ""), options);
         hints(
             &c.w,
@@ -209,6 +243,27 @@ impl wdeck_ui::Application for Switcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_follows_visible_cards_and_clamps_at_both_ends() {
+        let mut switcher = Switcher {
+            cards: vec![Card::default(); 19],
+            index: 2,
+            pitch: 180.,
+            ..Default::default()
+        };
+        assert!(switcher.scroll_by(270.));
+        assert_eq!(switcher.scroll, 1.5);
+        assert_eq!(switcher.index, 8);
+        assert!(switcher.scroll_by(20_000.));
+        assert_eq!(switcher.scroll, 5.);
+        assert_eq!(switcher.index, 17);
+        assert!(!switcher.scroll_by(240.));
+        assert!(switcher.scroll_by(-20_000.));
+        assert_eq!(switcher.scroll, 0.);
+        assert_eq!(switcher.index, 5);
+        assert!(!switcher.scroll_by(-240.));
+    }
 
     #[test]
     fn normal_window_close_never_becomes_a_process_signal_on_timeout() {

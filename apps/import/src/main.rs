@@ -1,6 +1,7 @@
 use wdeck_protocol::*;
 use wdeck_ui::{
     browser::{Browser, Operation, SourceScope},
+    scroll::Surface,
     Action, Context,
 };
 
@@ -32,6 +33,10 @@ impl Wizard {
     }
 }
 impl wdeck_ui::Application for Wizard {
+    fn scroll(&mut self, surface: Surface, dy: f32) -> bool {
+        surface == Surface::Sheet && self.browser.as_mut().is_some_and(|b| b.scroll(dy))
+    }
+
     fn handle(&mut self, c: &mut Context, event: Action) {
         match event {
             Action::Receive(Event::Activation {

@@ -200,6 +200,12 @@ pub struct Toast {
     pub generation: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VolumeIndicator {
+    pub percent: u8,
+    pub muted: bool,
+}
+
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Style {
     #[default]

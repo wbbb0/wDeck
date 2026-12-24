@@ -61,6 +61,12 @@ pub(crate) trait Backend: Send + 'static {
         Ok(())
     }
     fn fence(&mut self) {}
+    fn passthrough(&mut self, _enabled: bool) -> Result<Vec<PhysicalEvent>, String> {
+        Ok(Vec::new())
+    }
+    fn take_output_fault(&mut self) -> Option<String> {
+        None
+    }
     fn devices(&mut self, _selectors: Vec<DeviceSelector>) -> Vec<PhysicalEvent> {
         Vec::new()
     }
@@ -120,6 +126,10 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                     break;
                 }
                 let batch = backend.poll(now);
+                let output_fault = backend.take_output_fault();
+                if output_fault.is_some() {
+                    engine.close_gate();
+                }
                 let disconnected: std::collections::BTreeSet<_> = batch
                     .iter()
                     .filter_map(|event| {
@@ -147,7 +157,10 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                         Err(message) => engine.event(InputEvent::Error { message }),
                     }
                 }
-                if let Err(message) = drain(&mut engine, &mut backend, &event_tx) {
+                engine.repeat_navigation(now);
+                if let Some(message) = output_fault {
+                    fault(&mut engine, &mut backend, &event_tx, message);
+                } else if let Err(message) = drain(&mut engine, &mut backend, &event_tx) {
                     fault(&mut engine, &mut backend, &event_tx, message);
                 }
                 match command_rx.recv_timeout(backend.poll_interval()) {
@@ -157,6 +170,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                 }
             }
             engine.close_gate();
+            let _ = change_passthrough(&mut engine, &mut backend, false, Instant::now());
             let _ = drain(&mut engine, &mut backend, &event_tx);
             backend.fence();
         })?;
@@ -176,7 +190,8 @@ fn handle(
 ) {
     let result = match command {
         InputCommand::BeginFocus { generation } if engine.begin_focus(generation) => {
-            let result = drain(engine, backend, events);
+            let result = change_passthrough(engine, backend, false, now)
+                .and_then(|()| drain(engine, backend, events));
             if result.is_ok() {
                 engine.event(InputEvent::Stopped { generation });
             }
@@ -201,6 +216,9 @@ fn handle(
         }
         InputCommand::SetPreset(preset) => {
             if let Err(error) = preset.validate() {
+                if let Err(message) = change_passthrough(engine, backend, false, now) {
+                    fault(engine, backend, events, message);
+                }
                 engine.event(InputEvent::Error {
                     message: error.to_string(),
                 });
@@ -208,17 +226,30 @@ fn handle(
             }
             let target = engine.target;
             engine.close_gate();
-            drain(engine, backend, events)
+            change_passthrough(engine, backend, false, now)
+                .and_then(|()| drain(engine, backend, events))
                 .and_then(|()| backend.prepare(target, preset.mode))
                 .map(|()| {
                     engine.apply_preset(preset, target);
                 })
         }
         InputCommand::ConfigureDevices(selectors) => {
-            for event in backend.devices(selectors) {
-                engine.physical(event, now);
-            }
-            Ok(())
+            change_passthrough(engine, backend, false, now).map(|()| {
+                for event in backend.devices(selectors) {
+                    engine.physical(event, now);
+                }
+            })
+        }
+        InputCommand::PassThrough {
+            generation,
+            enabled,
+        } if generation == engine.generation
+            && (!enabled
+                || !engine.pending
+                    && matches!(engine.target, Target::Game { .. })
+                    && engine.native()) =>
+        {
+            change_passthrough(engine, backend, enabled, now)
         }
         InputCommand::SetCalibration {
             device,
@@ -243,6 +274,18 @@ fn handle(
     if let Err(message) = result.and_then(|()| drain(engine, backend, events)) {
         fault(engine, backend, events, message);
     }
+}
+
+fn change_passthrough(
+    engine: &mut Engine,
+    backend: &mut impl Backend,
+    enabled: bool,
+    now: Instant,
+) -> Result<(), String> {
+    for event in backend.passthrough(enabled)? {
+        engine.physical(event, now);
+    }
+    Ok(())
 }
 
 fn drain(
@@ -296,10 +339,13 @@ fn fault(
     engine: &mut Engine,
     backend: &mut impl Backend,
     events: &Sender<InputEvent>,
-    message: String,
+    mut message: String,
 ) {
     engine.close_gate();
     engine.pending = false;
+    if let Err(error) = change_passthrough(engine, backend, false, Instant::now()) {
+        message.push_str(&format!(". {error}"));
+    }
     // Try to neutralize the previously owned output before closing the lease.
     let _ = drain(engine, backend, events);
     backend.fence();
@@ -319,6 +365,8 @@ mod fault_tests {
         reject_next_flush: bool,
         fences: usize,
         sent: Vec<OutputEvent>,
+        passthrough: Vec<bool>,
+        reject_next_revoke: bool,
     }
 
     impl Backend for FailingOutput {
@@ -350,6 +398,59 @@ mod fault_tests {
         fn fence(&mut self) {
             self.fences += 1;
         }
+
+        fn passthrough(&mut self, enabled: bool) -> Result<Vec<PhysicalEvent>, String> {
+            self.passthrough.push(enabled);
+            if !enabled && std::mem::take(&mut self.reject_next_revoke) {
+                return Err("Xbox regrab failed".into());
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn passthrough_requires_the_confirmed_native_game_generation() {
+        let now = Instant::now();
+        let (send, events) = mpsc::channel();
+        let mut engine = Engine::default();
+        let mut backend = FailingOutput::default();
+        assert!(engine.begin_focus(7));
+        let enable = || InputCommand::PassThrough {
+            generation: 7,
+            enabled: true,
+        };
+        handle(&mut engine, &mut backend, &send, enable(), now);
+        assert!(backend.passthrough.is_empty());
+        engine.confirm_focus(7, Target::Game { window: 46 }, Preset::desktop());
+        handle(&mut engine, &mut backend, &send, enable(), now);
+        assert!(backend.passthrough.is_empty());
+        engine.apply_preset(Preset::native(), Target::Ui { window: 94 });
+        handle(&mut engine, &mut backend, &send, enable(), now);
+        assert!(backend.passthrough.is_empty());
+        engine.apply_preset(Preset::native(), Target::Game { window: 46 });
+        handle(&mut engine, &mut backend, &send, enable(), now);
+        handle(
+            &mut engine,
+            &mut backend,
+            &send,
+            InputCommand::PassThrough {
+                generation: 6,
+                enabled: false,
+            },
+            now,
+        );
+        assert_eq!(backend.passthrough, [true]);
+        let _ = events.try_iter().count();
+        backend.reject_next_revoke = true;
+        handle(
+            &mut engine,
+            &mut backend,
+            &send,
+            InputCommand::BeginFocus { generation: 8 },
+            now,
+        );
+        assert_loss(&events, 8, "Xbox regrab failed");
+        assert_eq!(backend.passthrough, [true, false, false]);
     }
 
     fn assert_loss(events: &Receiver<InputEvent>, generation: u64, diagnostic: &str) {

@@ -5,7 +5,8 @@ import {Sheet,Document} from "sheet.slint";
 import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, Cover} from "theme.slint";
 import {BottomKeycap, Editor, TouchPanel} from "keyboard.slint";
 import {Sidebar,Switcher} from "layers.slint";
-export {Palette, Hint, HintTone, Line, SheetData, Cover, BottomKeycap}
+import {ScrollInput} from "scroll.slint";
+export {Palette, Hint, HintTone, Line, SheetData, Cover, BottomKeycap, ScrollInput}
 
 export component Deck inherits Window {
     preferred-width: 1920px;preferred-height: 1080px; no-frame:true;
@@ -85,6 +86,9 @@ export component Deck inherits Window {
     in property <string> message;
     in property <string> toast;
     in property <string> toast-body;
+    in property <bool> volume-visible;
+    in property <int> volume-percent;
+    in property <bool> volume-muted;
     in property <bool> editing;
     in-out property <string> value;
     in property <string> editor-title;
@@ -118,6 +122,7 @@ export component Deck inherits Window {
     callback select(int);
     callback gesture(string,float,float);
     callback wheel(float,float);
+    callback scroll-input(string,string,float);
     callback press(int,bool);
     callback touch(string,float,float);
     callback resized();
@@ -192,20 +197,21 @@ export component Deck inherits Window {
         row-height:root.application-row-height*Palette.u;
         heading-height:root.application-heading-height*Palette.u;
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);}
-        drag(dy)=>{root.gesture("apps-drag",0,dy);} wheel(dy)=>{root.wheel(0,dy);}
+        pan(phase,dy)=>{root.scroll-input("applications",phase,dy);} wheel(dy)=>{root.wheel(0,dy);}
     }
     if sheet-mode && page : Sheet {
         x:0px;width:parent.width;y:root.head; height:root.content; data:root.data;hide-title:root.subpage;
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);} amount(id,n)=>{root.amount(id,n);}
         outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
-        pan(dy)=>{root.gesture("sheet-pan",0,dy);}
+        pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
     }
     if role=="switcher" : Switcher {
         y:0px;width:root.width;height:root.content;data:root.data;opened:root.active;
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);} outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
+        pan(phase,dy)=>{root.scroll-input("switcher",phase,dy);}
     }
     if role=="shell" : Sidebar {
-        pan(dy)=>{root.gesture("sheet-pan",0,dy);}
+        pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
         opened:root.active;modal:root.modal;backed-dialog:root.backed-dialog; tab:root.tab;on-rail:root.on-rail;data:root.data;hints:root.hints;
         select(i)=>{root.select(i);} click(id)=>{root.click(id);} menu(id)=>{root.context(id);}
         amount(id,n)=>{root.amount(id,n);} outside=>{root.action("B");} dismiss=>{root.action("Dismiss");}
@@ -228,7 +234,7 @@ export component Deck inherits Window {
     if modal : Sheet {
         x:0px;y:0px;width:parent.width;height:root.dialog-buttons ? root.height : root.height - root.dialog-foot;data:root.dialog-data;modal:true;
         hit(key)=>{root.action(key);}
-        pan(dy)=>{root.gesture("sheet-pan",0,dy);}
+        pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);}amount(id,n)=>{root.amount(id,n);}
         outside=>{root.action("B");}wheel(n)=>{root.wheel(0,n);}
     }
@@ -249,5 +255,27 @@ export component Deck inherits Window {
         heading:root.active ? "" : root.toast;
         message:root.active ? root.message : root.toast-body;
         hit=>{root.action(root.active ? "ClearMessage" : "Toast");}
+    }
+    if volume-visible : Rectangle {
+        x:root.role=="switcher" ? (parent.width - self.width)/2 : 18*Palette.u;
+        y:root.head + 18*Palette.u;
+        width:min(220*Palette.u, root.width - 36*Palette.u); height:44*Palette.u;
+        border-radius:12*Palette.u; border-width:1px; border-color:Palette.line;
+        background:Palette.paper;
+        Glyph { kind:"volume"; x:12*Palette.u; y:(parent.height - self.height)/2; ink:root.volume-muted ? Palette.subtle : Palette.ink; }
+        track := Rectangle {
+            x:45*Palette.u; y:(parent.height - self.height)/2;
+            width:max(0px, parent.width - 104*Palette.u); height:6*Palette.u;
+            border-radius:3*Palette.u; background:Palette.line;
+            Rectangle {
+                width:parent.width * root.volume-percent / 100; height:parent.height;
+                border-radius:parent.border-radius; background:root.volume-muted ? Palette.low : Palette.accent;
+            }
+        }
+        Label {
+            x:track.x + track.width + 5*Palette.u; width:44*Palette.u; height:parent.height;
+            horizontal-alignment:right; font-weight:700;
+            text:root.volume-muted ? "静音" : "\{root.volume-percent}%";
+        }
     }
 }

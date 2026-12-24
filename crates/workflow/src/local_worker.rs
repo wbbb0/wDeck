@@ -1,4 +1,5 @@
 use anyhow::{anyhow, ensure, Result};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use std::fs::File;
@@ -12,6 +13,7 @@ use wdeck_metadata::{
     cache_local_image, cache_pe_icon_file, cache_vndb_image, inspect_pe_file, ImageCandidate,
     MetadataError, VndbClient, WorkerResponse,
 };
+use wdeck_proxy::Route;
 use wdeck_storage::fs::{remove_child, Dir};
 
 const IMAGE_INPUT_MAX: u64 = 24 * 1024 * 1024;
@@ -209,14 +211,27 @@ pub(crate) fn read(
     run(backend, Stdio::from(input), args, None, cache)
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ImageRequest {
+    candidate: ImageCandidate,
+    reveal: bool,
+    route: Route,
+}
+
 pub(crate) fn remote(
     backend: Option<&LocalBackend>,
     candidate: ImageCandidate,
     reveal: bool,
     cache: &Path,
+    route: Route,
 ) -> Result<WorkerResponse> {
     let backend = backend.ok_or_else(|| anyhow!("metadata sandbox unavailable"))?;
-    let request = serde_json::to_vec(&(candidate, reveal))?;
+    let request = serde_json::to_vec(&ImageRequest {
+        candidate,
+        reveal,
+        route,
+    })?;
     if request.len() as u64 > REQUEST_MAX {
         return Err(MetadataError::TooLarge.into());
     }
@@ -386,9 +401,13 @@ fn parse() -> wdeck_metadata::Result<WorkerResponse> {
             if request.len() as u64 > REQUEST_MAX {
                 return Err(MetadataError::TooLarge);
             }
-            let (candidate, reveal) = serde_json::from_slice::<(ImageCandidate, bool)>(&request)
-                .map_err(|_| MetadataError::InvalidRequest)?;
-            let image = cache_vndb_image(&VndbClient::default(), &candidate, reveal, cache)?;
+            let ImageRequest {
+                candidate,
+                reveal,
+                route,
+            } = serde_json::from_slice(&request).map_err(|_| MetadataError::InvalidRequest)?;
+            let image =
+                cache_vndb_image(&VndbClient::with_route(route), &candidate, reveal, cache)?;
             Ok(WorkerResponse::Image { image })
         }
         [kind, group, language, frame] if kind == OsStr::new("icon") => {
@@ -423,5 +442,54 @@ pub fn metadata_worker_main() -> i32 {
         1
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wdeck_metadata::ImageKind;
+
+    #[test]
+    fn image_worker_wire_request_carries_only_a_validated_proxy_route() {
+        let candidate = ImageCandidate {
+            id: "cv47663".into(),
+            url: "https://t.vndb.org/cv/63/47663.jpg".into(),
+            width: 256,
+            height: 360,
+            kind: ImageKind::WorkCover,
+            work_id: None,
+            release_id: None,
+            languages: None,
+            photo: false,
+            sexual: None,
+            violence: None,
+            votes: None,
+        };
+        for route in [
+            Route::Direct,
+            Route::Http {
+                endpoint: "http://127.0.0.1:7890".parse().unwrap(),
+                no_proxy: "localhost,127.0.0.1,::1".into(),
+            },
+        ] {
+            let request = ImageRequest {
+                candidate: candidate.clone(),
+                reveal: false,
+                route,
+            };
+            let bytes = serde_json::to_vec(&request).unwrap();
+            assert!((bytes.len() as u64) < REQUEST_MAX);
+            let decoded: ImageRequest = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(decoded.candidate, request.candidate);
+            assert_eq!(decoded.route, request.route);
+            assert!(!decoded.reveal);
+        }
+        let invalid = serde_json::json!({
+            "candidate": candidate,
+            "reveal": false,
+            "route": {"http": {"endpoint": "http://user@proxy.example:80", "no_proxy": ""}},
+        });
+        assert!(serde_json::from_value::<ImageRequest>(invalid).is_err());
     }
 }

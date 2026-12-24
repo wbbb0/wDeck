@@ -35,6 +35,7 @@ wdeck-launcher = { path = "crates/launcher" }
 wdeck-layouts = { path = "crates/layouts" }
 wdeck-performance = { path = "crates/performance" }
 wdeck-platform = { path = "crates/platform" }
+wdeck-proxy = { path = "crates/proxy" }
 wdeck-saves = { path = "crates/saves" }
 wdeck-workflow = { path = "crates/workflow" }
 

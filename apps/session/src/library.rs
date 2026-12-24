@@ -472,9 +472,15 @@ impl Core {
                 if self.known_task(id) {
                     return self.go(id);
                 }
+                let first = r.last_played == 0
+                    && !self.pending_launch.contains_key(id)
+                    && !self.tasks.present(id)
+                    && self.layouts.needs_choice(&self.db, id)?;
                 if let Some(app) = r.steam.clone() {
                     if !self.monitor.catalog.ready(&r) {
                         self.push(home, View::Details(id.into()))?;
+                    } else if first {
+                        return self.push(home, View::LaunchLayout(id.into()));
                     } else {
                         self.launch(
                             id,
@@ -489,8 +495,8 @@ impl Core {
                     }
                 } else {
                     match pin_for_launch(&mut r, self.control.fingerprint.as_ref()) {
-                        Some(true) => self.save_game(&r)?,
-                        Some(false) => {}
+                        Some(true) if !first => self.save_game(&r)?,
+                        Some(_) => {}
                         None => {
                             self.monitor
                                 .catalog
@@ -498,6 +504,9 @@ impl Core {
                             self.inform("尚未检测到 Proton，请在「系统 → 更新」中检查后重试");
                             return Ok(());
                         }
+                    }
+                    if first {
+                        return self.push(home, View::LaunchLayout(id.into()));
                     }
                     let policy = wdeck_archive_ui::policy(&self.db, r.install.id)?;
                     self.launch(

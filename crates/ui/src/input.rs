@@ -287,6 +287,12 @@ impl Context {
             .then_some(field)
     }
 
+    pub(crate) fn pan_sheet(&mut self, dy: f32, dragging: bool) -> bool {
+        self.adjusting = None;
+        self.panel_mut()
+            .is_some_and(|panel| panel.pan(dy, dragging))
+    }
+
     pub(crate) fn filter(&mut self, mut event: Action) -> Option<Action> {
         if matches!(event, Action::Dismiss | Action::Context(_)) {
             self.adjusting = None;
@@ -452,13 +458,7 @@ impl Context {
                 None
             }
             Action::Wheel(_, dy) => {
-                self.adjusting = None;
-                self.panel_mut()?.pan(-dy, false);
-                None
-            }
-            Action::Gesture(op, _, dy) if op == "sheet-pan" => {
-                self.adjusting = None;
-                self.panel_mut()?.pan(dy, true);
+                self.pan_sheet(-dy, false);
                 None
             }
             Action::Click(id) => self.pointer_field(&id, None, shell),

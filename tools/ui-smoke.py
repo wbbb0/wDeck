@@ -102,8 +102,8 @@ def client(app, role, tmp):
     try:
         send(link,{"Hello":dict(role=role,theme={},status={"clock":"17:40","wifi":True,"battery":"78%","bluetooth":True})})
         win=read(link)["command"]["Online"]["window"]
-        if role == "shell":
-            # The real compositor maps the secondary layer after registration.
+        if role in ("shell", "switcher"):
+            # The real compositor maps these layers after registration.
             xd("windowmap", "--sync", win)
         xd("windowfocus","--sync",win)
         send(link,{"Activation":{"generation":1,"active":True,"visible":True,"task":role}})
@@ -162,12 +162,32 @@ def exercise(app,dir,tmp):
         assert read(link)["command"] == {"Field":{"revision":22,"key":"f10","value":""}}
         key("Page_Up")
         xd("mousemove", 260, 535, "mousedown", 1, "mousemove", 260, 404,
-           "sleep", .06, "mousemove", 260, 269, "mouseup", 1)
+           "sleep", .06, "mousemove", 260, 269, "sleep", .14, "mouseup", 1)
         time.sleep(.3)
         screenshot(dir, "settings-drag")
         key("Return")
         request = read(link)["command"]
         assert request == {"Field":{"revision":22,"key":"f4","value":""}}, request
+        key("Page_Up")
+        xd("mousemove", 260, 535, "mousedown", 1, "sleep", .025,
+           "mousemove", 260, 404, "sleep", .045, "mousemove", 260, 269, "mouseup", 1)
+        time.sleep(.7)
+        key("Return")
+        request = read(link)["command"]["Field"]
+        assert request["revision"] == 22 and int(request["key"][1:]) > 4, request
+        page.update(title="同一设置页", cursor="f0", progress="正在加载")
+        send(link, {"Page":page})
+        time.sleep(.22)
+        xd("mousemove", 260, 535, "mousedown", 1, "mousemove", 260, 404)
+        send(link, {"Page":dict(page, revision=23, title="设置", progress="正在刷新")})
+        # A background catalog update can even reorder apps without replacing this settings sheet.
+        send(link, {"Library":{"games":[dict(game, running=True) for game in games], "apps":apps[::-1]}})
+        send(link, {"Ping":4})
+        assert read(link)["command"] == {"Pong":4}
+        xd("mousemove", 260, 269, "sleep", .14, "mouseup", 1)
+        key("Return")
+        request = read(link)["command"]["Field"]
+        assert request == {"revision":23,"key":"f4","value":""}, request
         send(link, {"Ping":1})
         assert read(link)["command"] == {"Pong":1}
         click(80)
@@ -258,7 +278,7 @@ def exercise_files(app, out, tmp, brand):
         browse_reply(link, request, entries)
         time.sleep(.4)
         xd("mousemove", 340, 547, "mousedown", 1, "mousemove", 340, 390, "sleep", .08,
-           "mousemove", 340, 220, "mouseup", 1)
+           "mousemove", 340, 220, "sleep", .14, "mouseup", 1)
         time.sleep(.3)
         screenshot(out, "files-drag")
         send(link, {"Ping":3})
@@ -553,13 +573,55 @@ def exercise_shell(app, out, tmp):
         send(link, {"Page":long_page})
         time.sleep(.32)
         xd("mousemove", 1000, 525, "mousedown", 1, "mousemove", 1000, 375,
-           "sleep", .07, "mousemove", 1000, 231, "mouseup", 1)
+           "sleep", .07, "mousemove", 1000, 231, "sleep", .14, "mouseup", 1)
         time.sleep(.26)
         screenshot(out,"sidebar-drag")
         fence("drag over a sidebar control does not submit it")
         nav("a")
         expect_field(16,"item3","","sidebar focus follows drag")
         print("Shell control adjustment smoke passed")
+
+def exercise_switcher(app, tmp):
+    with client(app, "switcher", tmp) as (link, _):
+        link.settimeout(3)
+        cards = [
+            dict(id=f"task-{i}", title=f"Task {i}", subtitle="", art="", close_label="",
+                 foreground=i == 0, attention=False)
+            for i in range(30)
+        ]
+        send(link, {"Tasks": cards})
+        time.sleep(.45)
+
+        def swipe(linger, brake=False, refresh=False):
+            key("Page_Up")
+            events = ["mousemove", 150, 590, "mousedown", 1, "sleep", .025,
+                      "mousemove", 150, 430]
+            if refresh:
+                xd(*events)
+                send(link, {"Tasks":[dict(card, subtitle="Refreshed") for card in cards]})
+                send(link, {"Ping":8})
+                assert read(link)["command"] == {"Pong":8}
+                events = []
+            events += ["sleep", .045, "mousemove", 150, 290, "sleep", linger, "mouseup", 1]
+            if brake:
+                events += ["sleep", .025, "mousemove", 150, 340, "click", 1]
+            xd(*events)
+            time.sleep(.7)
+            send(link, {"Ping": 7})
+            assert read(link)["command"] == {"Pong": 7}, "drag activated a task"
+            key("Return")
+            task = read(link)["command"]["Switch"]["id"]
+            return int(task.removeprefix("task-"))
+
+        held = swipe(.14)
+        fast = swipe(0)
+        assert 0 < held < fast < len(cards), (held, fast)
+        stopped = swipe(0, brake=True)
+        assert held <= stopped < fast, (held, stopped, fast)
+        refreshed = swipe(.14, refresh=True)
+        assert refreshed == held, (held, refreshed)
+        print("Switcher scroll and focus passed")
+
 
 def exercise_range_bursts(app, tmp, role):
     with client(app, role, tmp) as (link, win):
@@ -941,7 +1003,8 @@ def exercise_notices(app, out, tmp):
 
 if __name__=="__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("home", type=Path, help="wdeck-home next to wdeck-files, wdeck-import, and wdeck-shell")
+    parser.add_argument("home", type=Path,
+                        help="wdeck-home next to wdeck-files, wdeck-import, wdeck-switcher, and wdeck-shell")
     parser.add_argument("out", type=Path, help="screenshot directory")
     parser.add_argument("--shell-only", action="store_true", help="run only the shell slider focus check")
     args = parser.parse_args()
@@ -953,6 +1016,7 @@ if __name__=="__main__":
             exercise_dialog(home,args.out,Path(path))
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
             exercise_import(home.with_name("wdeck-import"), args.out, Path(path), brand)
+            exercise_switcher(home.with_name("wdeck-switcher"), Path(path))
         exercise_shell(home.with_name("wdeck-shell"), args.out, Path(path))
         exercise_range_bursts(home.with_name("wdeck-shell"), Path(path), "shell")
         exercise_deferred_range(home.with_name("wdeck-shell"), Path(path), "shell")

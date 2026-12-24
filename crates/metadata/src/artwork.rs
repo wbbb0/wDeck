@@ -278,7 +278,7 @@ pub struct CachedImage {
 
 /// Fetch only a selected provider candidate. Hidden candidates require an explicit reveal.
 pub fn cache_vndb_image(
-    _client: &VndbClient,
+    client: &VndbClient,
     candidate: &ImageCandidate,
     reveal: bool,
     cache_dir: &Path,
@@ -305,7 +305,7 @@ pub fn cache_vndb_image(
             }
         }
     }
-    let bytes = crate::vndb::https_request(&candidate.url, None, MAX_IMAGE_BYTES)?;
+    let bytes = client.https_request(&candidate.url, None, MAX_IMAGE_BYTES)?;
     let (image, format) = decode_image(&bytes)?;
     if image.dimensions() != (candidate.width, candidate.height) {
         return Err(MetadataError::InvalidImage);

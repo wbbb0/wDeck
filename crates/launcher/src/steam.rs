@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+use wdeck_proxy::{Route, Settings as ProxySettings, SystemProxy, PROXY_KEYS};
 
 const START_TIMEOUT: Duration = Duration::from_secs(180);
 pub const STEAM_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -585,6 +586,17 @@ impl SteamClient {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if args.is_empty() {
+            let route = ProxySettings::load()
+                .and_then(|proxy| proxy.steam_route(&SystemProxy::current()))
+                .map_err(|_| LauncherError::SteamProxyInvalid)?;
+            let bootstrap_proxy = route.as_ref().is_some_and(|route| route.bootstrap_proxy);
+            apply_proxy(
+                &mut cmd,
+                route.as_ref().map(|route| &route.route),
+                bootstrap_proxy,
+            );
+        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -612,9 +624,87 @@ impl SteamClient {
     }
 }
 
+fn apply_proxy(command: &mut Command, route: Option<&Route>, bootstrap_proxy: bool) {
+    match route {
+        None => {}
+        Some(Route::Direct) => {
+            for key in PROXY_KEYS {
+                command.env_remove(key);
+            }
+        }
+        Some(Route::Http { endpoint, no_proxy }) => {
+            for key in PROXY_KEYS {
+                command.env(key, endpoint.url());
+            }
+            command.env("no_proxy", no_proxy).env("NO_PROXY", no_proxy);
+            if bootstrap_proxy && !bypasses_steam_updater(no_proxy) {
+                command.args(["-bootstrapperproxy", endpoint.authority()]);
+            }
+        }
+    }
+}
+
+fn bypasses_steam_updater(no_proxy: &str) -> bool {
+    no_proxy.split(',').any(|host| {
+        host.trim_end_matches('.')
+            .eq_ignore_ascii_case("client-update.steamstatic.com")
+    })
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_environment_and_bootstrap_arguments_follow_the_selected_mode() {
+        let mut inherited = Command::new("steam");
+        inherited.env("https_proxy", "http://session.example:80");
+        apply_proxy(&mut inherited, None, false);
+        assert_eq!(inherited.get_envs().count(), 1);
+        assert_eq!(inherited.get_args().count(), 0);
+
+        let mut direct = Command::new("steam");
+        apply_proxy(&mut direct, Some(&Route::Direct), false);
+        let removals = direct.get_envs().collect::<BTreeMap<_, _>>();
+        for key in PROXY_KEYS {
+            assert_eq!(removals.get(std::ffi::OsStr::new(key)), Some(&None));
+        }
+        assert_eq!(direct.get_args().count(), 0);
+
+        for (bootstrap, bypass, expected_arg) in [
+            (true, "localhost,127.0.0.1", true),
+            (false, "localhost,127.0.0.1", false),
+            (true, "localhost,CLIENT-UPDATE.STEAMSTATIC.com", false),
+            (true, "localhost,steamstatic.com", true),
+            (false, "*", false),
+        ] {
+            let route = Route::Http {
+                endpoint: "http://steam-proxy.example:7890".parse().unwrap(),
+                no_proxy: bypass.into(),
+            };
+            let mut command = Command::new("steam");
+            apply_proxy(&mut command, Some(&route), bootstrap);
+            let values = command
+                .get_envs()
+                .map(|(key, value)| (key.to_str().unwrap(), value.unwrap().to_str().unwrap()))
+                .collect::<BTreeMap<_, _>>();
+            for key in PROXY_KEYS {
+                assert_eq!(values[key], "http://steam-proxy.example:7890");
+            }
+            for key in ["no_proxy", "NO_PROXY"] {
+                assert_eq!(values[key], bypass);
+            }
+            let args: Vec<_> = command
+                .get_args()
+                .map(|arg| arg.to_str().unwrap())
+                .collect();
+            if expected_arg {
+                assert_eq!(args, ["-bootstrapperproxy", "steam-proxy.example:7890"]);
+            } else {
+                assert!(args.is_empty());
+            }
+        }
+    }
 
     fn blocked_process(binary: &Path) -> Child {
         assert!(Command::new("/bin/cp")

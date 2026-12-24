@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const REPEAT_DELAY: Duration = Duration::from_millis(360);
 const DOUBLE: Duration = Duration::from_millis(230);
 const HOLD: Duration = Duration::from_millis(520);
 
@@ -68,6 +69,7 @@ pub(crate) struct Engine {
     preset: Preset,
     devices: BTreeMap<u64, Device>,
     holds: Vec<Held>,
+    repeat: Option<(Navigation, Instant)>,
     gamepad: Option<u64>,
     gamepad_axes: [f32; 6],
     notice: Option<Notice>,
@@ -91,6 +93,7 @@ impl Default for Engine {
             preset: Preset::desktop(),
             devices: BTreeMap::new(),
             holds: Vec::new(),
+            repeat: None,
             gamepad: None,
             gamepad_axes: [0.0; 6],
             notice: None,
@@ -160,6 +163,12 @@ impl Engine {
                 .iter()
                 .any(|held| held.destination == destination)
             {
+                if self
+                    .repeat
+                    .is_some_and(|(a, _)| destination == Destination::Navigation(a))
+                {
+                    self.repeat = None;
+                }
                 self.emit_hold(destination, false);
             }
         }
@@ -173,7 +182,57 @@ impl Engine {
         }
     }
 
+    pub fn native(&self) -> bool {
+        self.preset.mode == OutputMode::Native
+    }
+
+    fn direction(action: Navigation) -> bool {
+        matches!(
+            action,
+            Navigation::Left | Navigation::Right | Navigation::Up | Navigation::Down
+        )
+    }
+
+    fn release_navigation(&mut self, source: Source, now: Instant) {
+        let repeating = self.repeat.is_some();
+        self.release(|held| held == source);
+        if repeating && self.repeat.is_none() {
+            self.repeat = self
+                .holds
+                .iter()
+                .rev()
+                .find_map(|held| match held.destination {
+                    Destination::Navigation(action) if Self::direction(action) => {
+                        Some((action, now + REPEAT_DELAY))
+                    }
+                    _ => None,
+                });
+        }
+    }
+
+    fn navigate(&mut self, source: Source, action: Navigation, now: Instant) {
+        self.hold(source, Destination::Navigation(action));
+        if Self::direction(action) {
+            if self.repeat.is_none_or(|(active, _)| active != action) {
+                self.repeat = Some((action, now + REPEAT_DELAY));
+            }
+        } else {
+            self.repeat = None;
+        }
+    }
+
+    /// Poll after physical releases. A stalled loop must never replay a backlog.
+    pub fn repeat_navigation(&mut self, now: Instant) {
+        if let Some((action, due)) = self.repeat {
+            if now >= due && matches!(self.target, Target::Ui { .. }) {
+                self.emit_hold(Destination::Navigation(action), true);
+                self.repeat = Some((action, now + Duration::from_millis(70)));
+            }
+        }
+    }
+
     pub fn close_gate(&mut self) {
+        self.repeat = None;
         self.release(|_| true);
         self.neutralize_gamepad();
         self.gamepad = None;
@@ -417,13 +476,15 @@ impl Engine {
             let source = Source::Pad(id, button);
             if matches!(self.target, Target::Ui { .. }) {
                 if let Some(action) = navigation(button) {
-                    self.hold(source, Destination::Navigation(action));
+                    self.navigate(source, action, now);
                 }
-            } else if self.preset.mode != OutputMode::Gamepad || self.claim_gamepad(id) {
+            } else if !self.native()
+                && (self.preset.mode != OutputMode::Gamepad || self.claim_gamepad(id))
+            {
                 self.bind(source, self.preset.binding(button));
             }
         } else {
-            self.release(|source| source == Source::Pad(id, button));
+            self.release_navigation(Source::Pad(id, button), now);
         }
     }
 
@@ -551,14 +612,17 @@ impl Engine {
             self.button(id, button, down, now);
         } else {
             let index = (axis.index() >= Axis::RightX.index()) as usize;
-            self.update_stick(id, index);
+            self.update_stick(id, index, now);
         }
-        if self.target != Target::Disabled && !observed && self.preset.mode == OutputMode::Gamepad {
+        if matches!(self.target, Target::Game { .. })
+            && !observed
+            && self.preset.mode == OutputMode::Gamepad
+        {
             self.update_gamepad(id);
         }
     }
 
-    fn update_stick(&mut self, id: u64, index: usize) {
+    fn update_stick(&mut self, id: u64, index: usize, now: Instant) {
         let config = self.stick(index);
         let device = self.devices.get_mut(&id).expect("existing device");
         let (x, y) = vector(device, index);
@@ -590,9 +654,9 @@ impl Engine {
         };
         if std::mem::replace(&mut device.nav[index], direction) != direction {
             let source = Source::Stick(id, index);
-            self.release(|held| held == source);
+            self.release_navigation(source, now);
             if let Some(action) = direction {
-                self.hold(source, Destination::Navigation(action));
+                self.navigate(source, action, now);
             }
         }
     }

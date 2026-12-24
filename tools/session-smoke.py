@@ -50,7 +50,7 @@ def execute():
     key("e","e","Return");snap("02-layouts")
     key("Escape","Right","Return");snap("03-update")
     key("Escape","Down","Return");snap("04-system")
-    key("Down","Down","Down","Down","Return");snap("05-theme")
+    key("Down","Down","Down","Down","Down","Return");snap("05-theme")
     key("Right","Return","Down","Down","Return");snap("06-light")
     key("Escape","Escape","Left","Return");wait("文件管理")
     snap("07-files");key("Return","ctrl+t");snap("08-tabs")

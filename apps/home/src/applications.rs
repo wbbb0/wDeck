@@ -47,13 +47,12 @@ impl Default for AppGrid {
 }
 
 impl AppGrid {
-    pub fn replace(&mut self, apps: &[Application], all: bool) {
-        let id = self.tile().map(|tile| tile.id.clone());
-        self.tiles = vec![
+    pub fn replace(&mut self, apps: &[Application], all: bool) -> bool {
+        let mut tiles = vec![
             AppTile::builtin(":files", "文件管理", "folder"),
             AppTile::builtin(":steam", "Steam", "steam"),
         ];
-        self.tiles.extend(
+        tiles.extend(
             apps.iter()
                 .filter(|app| all || app.pinned)
                 .map(|app| AppTile {
@@ -63,11 +62,21 @@ impl AppGrid {
                     glyph: "file",
                 }),
         );
-        self.selected = id
-            .and_then(|id| self.tiles.iter().position(|tile| tile.id == id))
+        let old = std::mem::replace(&mut self.tiles, tiles);
+        if old
+            .iter()
+            .map(|tile| &tile.id)
+            .eq(self.tiles.iter().map(|tile| &tile.id))
+        {
+            return false;
+        }
+        self.selected = old
+            .get(self.selected)
+            .and_then(|selected| self.tiles.iter().position(|tile| tile.id == selected.id))
             .unwrap_or_else(|| self.selected.min(self.tiles.len().saturating_sub(1)));
         self.column = self.selected % self.columns;
         self.reveal();
+        true
     }
 
     pub fn resize(&mut self, width: f32, height: f32) {
@@ -182,6 +191,27 @@ mod tests {
         assert_eq!(grid.tile().unwrap().id, "app-6");
         assert!(!grid.locate("app-7"));
         assert_eq!(grid.tiles[1].id, ":steam");
+    }
+
+    #[test]
+    fn app_refresh_preserves_scroll_when_visible_ids_keep_their_order() {
+        let mut apps = fixture(128);
+        let mut grid = AppGrid::default();
+        grid.replace(&apps, false);
+        grid.scroll_by(3.5 * ROW_HEIGHT);
+        let scroll = grid.scroll;
+        let selected = grid.tile().unwrap().id.clone();
+
+        apps[0].title = "Updated".into();
+        apps.retain(|app| app.pinned);
+        assert!(!grid.replace(&apps, false));
+        assert_eq!(grid.scroll, scroll);
+        assert_eq!(grid.tile().unwrap().id, selected);
+        assert_eq!(grid.tiles[2].title, "Updated");
+
+        apps.swap(0, 1);
+        assert!(grid.replace(&apps, false));
+        assert_eq!(grid.tile().unwrap().id, selected);
     }
 
     #[test]

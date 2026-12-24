@@ -105,6 +105,44 @@ impl Panel {
         self.page.fields.append(&mut self.footer);
         self.page
     }
+    pub(crate) fn keeps_scroll_layout(&self, next: &Page) -> bool {
+        let old = &self.page;
+        let (width, compact, hide_title) = self.viewport.unwrap_or((960., false, false));
+        let has_buttons = next.dialog()
+            && next.style != Style::Menu
+            && next.fields.iter().any(|f| {
+                f.footer
+                    .is_some_and(|hint| matches!(hint.nav, Nav::B | Nav::Y))
+            });
+        if old.id != next.id
+            || old.style != next.style
+            || (!next.cursor.is_empty() && next.cursor != old.cursor)
+            || old.art.is_empty() != next.art.is_empty()
+            || (old.error.is_empty() && old.progress.is_empty())
+                != (next.error.is_empty() && next.progress.is_empty())
+            || has_buttons != self.has_buttons()
+            || Metrics::new(old, width, compact, hide_title)
+                != Metrics::new(next, width, compact, hide_title)
+            || (old.style == Style::Reader && (old.title != next.title || old.body != next.body))
+        {
+            return false;
+        }
+        let mut start_row = false;
+        let next_rows = next.fields.iter().filter_map(|field| {
+            if field.footer.is_some() {
+                start_row |= !field.inline;
+                return None;
+            }
+            let inline = field.inline && !start_row;
+            start_row = false;
+            Some((&field.key, inline, field.section.is_empty()))
+        });
+        old.fields
+            .iter()
+            .map(|f| (&f.key, f.inline, f.section.is_empty()))
+            .eq(next_rows)
+    }
+
     pub fn replace(&mut self, mut page: Page) {
         if self
             .range
@@ -232,11 +270,13 @@ impl Panel {
     pub fn has_siblings(&self) -> bool {
         self.flow.siblings(self.index)
     }
-    pub fn pan(&mut self, dy: f32, dragging: bool) {
+    pub fn pan(&mut self, dy: f32, dragging: bool) -> bool {
+        let before = self.flow.scroll;
         if !self.page.fields.is_empty() || self.page.style == Style::Reader {
             self.button = None;
             self.index = self.flow.pan(self.index, dy, dragging);
         }
+        self.flow.scroll != before
     }
     pub fn step(&mut self, nav: Nav) -> bool {
         if nav == Nav::Lt && self.page.style == Style::Reader {
@@ -502,6 +542,28 @@ mod tests {
             assert_eq!(p.footer_command(nav, Instant::now()), Some((7, key.into())));
         }
         assert_eq!(p.footer_command(Nav::A, Instant::now()), None);
+    }
+
+    #[test]
+    fn scroll_survives_live_values_but_stops_when_row_geometry_changes() {
+        let mut page = Page::new("settings", "Settings")
+            .fields([Field::new("volume", "Volume").range(0, 100, 1, 30)]);
+        page.progress = "Loading".into();
+        let panel = Panel::new(page.clone());
+        page.revision += 1;
+        page.title = "Audio".into();
+        page.progress = "Refreshing".into();
+        page.fields[0] = Field::new("volume", "Master volume").range(0, 100, 1, 50);
+        assert!(panel.keeps_scroll_layout(&page));
+
+        page.fields[0].section = "Device".into();
+        assert!(!panel.keeps_scroll_layout(&page));
+        page.fields[0].section.clear();
+        page.progress.clear();
+        assert!(!panel.keeps_scroll_layout(&page));
+        page.progress = "Refreshing".into();
+        page.id = "another-page".into();
+        assert!(!panel.keeps_scroll_layout(&page));
     }
 
     #[test]

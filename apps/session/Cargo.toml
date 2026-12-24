@@ -16,6 +16,7 @@ wdeck-launcher.workspace = true
 wdeck-layouts.workspace = true
 wdeck-performance.workspace = true
 wdeck-platform.workspace = true
+wdeck-proxy.workspace = true
 wdeck-saves.workspace = true
 wdeck-workflow.workspace = true
 libc.workspace = true

@@ -1,6 +1,7 @@
 import {Palette,Glyph,Label,Line,SheetData,Hint} from "theme.slint";
 import {Footer} from "chrome.slint";
 import {Sheet} from "sheet.slint";
+import {ScrollSurface,ScrollViewport} from "scroll.slint";
 
 export component Sidebar inherits Rectangle {
     in property <int> tab;
@@ -11,7 +12,7 @@ export component Sidebar inherits Rectangle {
     in property <bool> modal;
     in property <bool> backed-dialog;
     callback select(int);
-    callback pan(float);
+    callback pan(string,float);
     callback click(string);
     callback menu(string);
     callback hit(string);
@@ -42,7 +43,7 @@ export component Sidebar inherits Rectangle {
             }
         }
         if !root.modal || root.backed-dialog : Sheet {x:65*Palette.u;y:0px;width:parent.width - self.x; height:parent.height - 53*Palette.u;
-            compact:true; data:root.data;pan(dy)=>{root.pan(dy);} click(id)=>{root.click(id);} menu(id)=>{root.menu(id);}
+            compact:true; data:root.data;pan(phase,dy)=>{root.pan(phase,dy);} click(id)=>{root.click(id);} menu(id)=>{root.menu(id);}
             amount(id,n)=>{root.amount(id,n);} outside=>{root.outside();} wheel(n)=>{root.wheel(n);}}
         if root.modal && !root.backed-dialog : Rectangle {x:65*Palette.u;width:parent.width - self.x;}
         if !root.modal : Footer {x:65*Palette.u; width:parent.width - self.x; height:53*Palette.u; y:parent.height - self.height;
@@ -56,6 +57,7 @@ export component Switcher inherits Rectangle {
     callback menu(string);
     callback outside();
     callback wheel(float);
+    callback pan(string,float);
     background:Palette.bg;
     property <float> progress:opened ? 1 : 0;
     animate progress { duration:Palette.smooth;easing:cubic-bezier(0.2,0.78,0.23,1); }
@@ -64,30 +66,50 @@ export component Switcher inherits Rectangle {
     Label {x:parent.width - 238*Palette.u; width:200*Palette.u;y:24*Palette.u;height:56*Palette.u;
         horizontal-alignment:right;font-size:14*Palette.u;color:Palette.subtle;text:root.data.total + " 项";}
     property <length> pitch:(self.width - 54*Palette.u)/3;
-    property <length> line:(self.height - 108*Palette.u)/2;
-    for task[i] in data.lines : Rectangle {
-        x:38*Palette.u + mod(i,3)*root.pitch;
-        y:86*Palette.u + floor(i/3)*root.line + (1 - root.progress)*38*Palette.u;
-        width:root.pitch - 22*Palette.u; height:root.line - 20*Palette.u;
-        property <bool> selected:i + root.data.offset==root.data.focus;
-        border-radius:17*Palette.u;clip:true;
-        background:Palette.paper;
-        Rectangle {y:0px;height:parent.height - 53*Palette.u; background:Palette.raised;
-            if task.pix.width>0 : Image {width:parent.width;height:parent.height;source:task.pix;image-fit:cover;}
-            if task.pix.width==0 && task.id!="home" : Glyph {kind:task.icon=="" ? "gamepad" : task.icon;
-                x:(parent.width - self.width)/2; y:(parent.height - self.height)/2;width:43*Palette.u;}
-            if task.id=="home" : Glyph {kind:"home";width:45*Palette.u;x:(parent.width - self.width)/2;
-                y:(parent.height - self.height)/2;}
+    property <length> line:max(1*Palette.u,(self.height - 108*Palette.u)/2);
+    Rectangle {
+        x:0px;y:86*Palette.u + (1 - root.progress)*38*Palette.u;
+        width:parent.width;height:2*root.line;clip:true;
+        track:=ScrollViewport {
+            width:parent.width;height:parent.height;top:root.data.scroll*root.line;direct:true;
+            for task[i] in root.data.lines : Rectangle {
+                x:38*Palette.u + mod(i + root.data.offset,3)*root.pitch;
+                y:floor((i + root.data.offset)/3)*root.line;
+                width:root.pitch - 22*Palette.u; height:root.line - 20*Palette.u;
+                property <bool> selected:i + root.data.offset==root.data.focus;
+                border-radius:17*Palette.u;clip:true;
+                background:Palette.paper;
+                Rectangle {y:0px;height:parent.height - 53*Palette.u; background:Palette.raised;
+                    if task.pix.width>0 : Image {width:parent.width;height:parent.height;source:task.pix;image-fit:cover;}
+                    if task.pix.width==0 && task.id!="home" : Glyph {kind:task.icon=="" ? "gamepad" : task.icon;
+                        x:(parent.width - self.width)/2; y:(parent.height - self.height)/2;width:43*Palette.u;}
+                    if task.id=="home" : Glyph {kind:"home";width:45*Palette.u;x:(parent.width - self.width)/2;
+                        y:(parent.height - self.height)/2;}
+                }
+                Label {x:15*Palette.u;y:parent.height - 49*Palette.u;height:24*Palette.u;width:parent.width - 30*Palette.u;
+                    font-size:15*Palette.u; font-weight:700; text:task.title;}
+                Label {x:15*Palette.u;y:parent.height - 27*Palette.u;height:21*Palette.u;width:parent.width - 30*Palette.u;
+                    font-size:12*Palette.u;color:task.on ? Palette.accent : Palette.subtle;text:task.note;}
+                Rectangle {border-width:parent.selected ? 2.5*Palette.u : 1px;
+                    border-color:parent.selected ? Palette.accent : Palette.line;border-radius:parent.border-radius;}
+            }
         }
-        Label {x:15*Palette.u;y:parent.height - 49*Palette.u;height:24*Palette.u;width:parent.width - 30*Palette.u;
-            font-size:15*Palette.u; font-weight:700; text:task.title;}
-        Label {x:15*Palette.u;y:parent.height - 27*Palette.u;height:21*Palette.u;width:parent.width - 30*Palette.u;
-            font-size:12*Palette.u;color:task.on ? Palette.accent : Palette.subtle;text:task.note;}
-        Rectangle {border-width:parent.selected ? 2.5*Palette.u : 1px;
-            border-color:parent.selected ? Palette.accent : Palette.line;border-radius:parent.border-radius;}
-        TouchArea { clicked=>{root.click(task.id);}
-            pointer-event(e)=>{if e.kind==PointerEventKind.down && e.button==PointerEventButton.right {root.menu(task.id);}}
-            scroll-event(e)=>{root.wheel(e.delta-y/Palette.u);return accept;}
+        ScrollSurface {
+            surface:"switcher";
+            property <length> hit-x:self.mouse-x - 38*Palette.u;
+            property <length> hit-y:self.mouse-y + track.offset-y;
+            property <int> card-column:floor(self.hit-x/root.pitch);
+            property <int> card-row:floor(self.hit-y/root.line);
+            property <int> index:self.card-row*3 + self.card-column - root.data.offset;
+            property <bool> on-card: self.card-column>=0 && self.card-column<3 && self.hit-y>=0px
+                && self.hit-x - self.card-column*root.pitch<root.pitch - 22*Palette.u
+                && self.hit-y - self.card-row*root.line<root.line - 20*Palette.u
+                && self.index>=0 && self.index<root.data.lines.length;
+            identity:self.on-card ? root.data.lines[self.index].id : "";
+            pan(phase,dy)=>{root.pan(phase,dy);}
+            tap=>{if self.identity!="" {root.click(self.identity);} else {root.outside();}}
+            menu=>{if self.identity!="" {root.menu(self.identity);}}
+            wheel(dx,dy)=>{root.wheel(dy);}
         }
     }
 }

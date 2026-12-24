@@ -7,6 +7,8 @@ impl Layouts {
         let mut model = match &self.view {
             View::Closed => return Ok(LayoutEffect::default()),
             View::Main => self.main_page(db)?,
+            View::Launch => self.launch_page(db)?,
+            View::NewLayout => self.creation_page(db)?,
             View::Effective => self.effective_page(db)?,
             View::Library => self.library_page(db)?,
             View::Preset(id) => self.preset_page(db, id)?,
@@ -65,7 +67,11 @@ impl Layouts {
             View::Test(device) => self.test_page(*device)?,
             View::Calibration(device, axis) => self.calibration_page(*device, *axis)?,
         };
-        model.button("layout.back", "返回", Action::Back);
+        if matches!(self.view, View::Launch) {
+            model.add(Field::new("layout.back", "取消").cancel(), Action::Back);
+        } else {
+            model.button("layout.back", "返回", Action::Back);
+        }
         if !live {
             self.revision = self.revision.saturating_add(1);
         }
@@ -76,6 +82,66 @@ impl Layouts {
         };
         self.active = Some(model);
         Ok(effect)
+    }
+
+    fn launch_page(&self, db: &Connection) -> Result<Model> {
+        let mut m = Model::page("layout.launch", "选择游戏按键布局");
+        m.page.style = Style::Dialog;
+        let mut names = vec![format!("跟随默认 · {}", self.name(db, None)?)];
+        let mut ids = vec![None];
+        if self.native {
+            names.push(store::XBOX_NAME.into());
+            ids.push(Some(store::XBOX_ID.into()));
+        }
+        for layout in store::list(db, self.allow_virtual_gamepad)? {
+            names.push(layout.name);
+            ids.push(Some(layout.id));
+        }
+        let index = ids
+            .iter()
+            .position(|id| *id == self.selected)
+            .ok_or(LayoutError::Changed)?;
+        m.page.note = if self.selected.as_deref() == Some(store::XBOX_ID) {
+            "直通内置手柄，Home 和侧栏键保留。仅限单游戏，后台程序也可能读取手柄。".into()
+        } else {
+            "记住本次选择。以后可在游戏菜单中更改。".into()
+        };
+        m.add(
+            Field::new("layout.pick", "按键预设").choice(names, index),
+            Action::Select(ids),
+        );
+        m.button("layout.new", "新增预设", Action::Open(View::NewLayout));
+        m.add(
+            Field::new("layout.launch", "保存并启动").confirm(Emphasis::Primary),
+            Action::Launch,
+        );
+        Ok(m)
+    }
+
+    fn creation_page(&self, db: &Connection) -> Result<Model> {
+        let mut m = Model::page("layout.create", "新增按键预设");
+        m.page.style = Style::Dialog;
+        let mut names = vec![store::VN_EXAMPLE_NAME.to_owned()];
+        let mut ids = vec![store::VN_EXAMPLE_ID.to_owned()];
+        for layout in store::list(db, false)? {
+            names.push(layout.name);
+            ids.push(layout.id);
+        }
+        let index = ids
+            .iter()
+            .position(|id| *id == self.base)
+            .ok_or(LayoutError::Changed)?;
+        m.add(
+            Field::new("layout.base", "基于").choice(names, index),
+            Action::SelectBase(ids),
+        );
+        m.add(
+            Field::new("layout.name", "输入新名称并编辑")
+                .edit(64)
+                .primary(),
+            Action::NewName,
+        );
+        Ok(m)
     }
 
     fn main_page(&self, db: &Connection) -> Result<Model> {
@@ -94,6 +160,10 @@ impl Layouts {
         if game {
             names.push("跟随默认布局".into());
             ids.push(None);
+            if self.native {
+                names.push(store::XBOX_NAME.into());
+                ids.push(Some(store::XBOX_ID.into()));
+            }
         }
         for layout in available {
             ids.push(Some(layout.id));
@@ -107,11 +177,23 @@ impl Layouts {
             ids.push(current);
             ids.len() - 1
         };
+        let native = self.native && ids[selected].as_deref() == Some(store::XBOX_ID);
         model.add(
             Field::new("layout.assign", if game { "关联布局" } else { "默认布局" })
                 .choice(names, selected),
             Action::Association(ids),
         );
+        if native {
+            model.page.note =
+                "原样传递内置 Xbox 手柄，不应用键鼠覆盖。仅限单游戏，后台程序也可能读取手柄。"
+                    .into();
+            model.button(
+                "layout.devices",
+                "按键测试与校准",
+                Action::Open(View::Devices),
+            );
+            return Ok(model);
+        }
         model.add(
             Field::new(
                 "layout.effective",
@@ -760,6 +842,7 @@ fn difference(patched: bool, inherited: impl FnOnce() -> String) -> String {
 
 fn mode_name(mode: OutputMode) -> &'static str {
     match mode {
+        OutputMode::Native => "Xbox 手柄直通",
         OutputMode::Gamepad => "手柄输出",
         OutputMode::KeyboardMouse => "键鼠输出",
     }

@@ -54,6 +54,7 @@ fn bottom_seconds(key: &str, value: &str, current: u32) -> Option<u32> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum View {
     System,
+    Proxy,
     Theme,
     Device(String),
     Storage,
@@ -68,6 +69,7 @@ pub(super) enum View {
     SteamInstall(String),
     Saves(String),
     Layout(Option<String>),
+    LaunchLayout(String),
     Import(String),
     Shelf(u8),
     Notice(String),
@@ -487,7 +489,7 @@ impl Core {
     }
     pub(super) fn back(&mut self, role: Role) -> Result<()> {
         match self.pages.view(role) {
-            Some(View::Layout(_)) => {
+            Some(View::Layout(_) | View::LaunchLayout(_)) => {
                 let effect = self.layouts.back(&self.db)?;
                 self.layout_result(effect)
             }
@@ -562,6 +564,7 @@ impl Core {
         };
         let p = match &view {
             View::System => self.system_page()?,
+            View::Proxy => self.proxy_page(),
             View::Runtime(review) => self.review_page(review),
             View::Runtimes(n) => self.runtime_list(*n),
             View::Diagnostics => self.diagnostics(),
@@ -621,6 +624,11 @@ impl Core {
                     g.roots(&self.paths),
                     g.install.origin.clone(),
                 )?
+            }
+            View::LaunchLayout(id) => {
+                self.pages.layout = Some(r);
+                let effect = self.layouts.open_launch(&self.db, id)?;
+                return self.layout_result(effect);
             }
             View::Layout(owner) => {
                 self.pages.layout = Some(r);
@@ -872,9 +880,14 @@ impl Core {
                         .field(&self.db, id, inner, key, value, db::register_workflow)?;
                 self.import_result(out, true)
             }
-            View::Layout(_) => {
-                let effect = self.layouts.edit(&self.db, inner, key, &value)?;
-                self.layout_result(effect)
+            View::Layout(_) | View::LaunchLayout(_) => {
+                match self.layouts.edit(&self.db, inner, key, &value) {
+                    Ok(effect) => self.layout_result(effect),
+                    Err(error) => {
+                        self.inform(error.to_string());
+                        Ok(())
+                    }
+                }
             }
             View::Saves(id) => {
                 let game = self.game(id)?;
@@ -1121,7 +1134,7 @@ impl Core {
         }
         if effect.changed {
             self.library();
-            if let Some(t) = self.focus.active() {
+            if let Some(t) = self.focus.active().filter(|t| t.role.is_none()) {
                 let owner = self.tasks.install(&t.task);
                 self.send_input(Input::SetPreset(self.layouts.preset(&self.db, owner)?))?;
             }
@@ -1129,9 +1142,19 @@ impl Core {
         if let Some(role) = self.pages.layout {
             if effect.back {
                 self.pages.layout = None;
+                let origin = self.pages.view(role);
                 self.pop(role)?;
+                if let Some(id) = effect.launch {
+                    ensure!(
+                        role == Role::Home && origin == Some(View::LaunchLayout(id.clone())),
+                        "stale launch"
+                    );
+                    return self.game_action(&id, GameAction::Play);
+                }
             } else if let Some(p) = effect.page {
-                if let Some(view @ View::Layout(_)) = self.pages.view(role) {
+                if let Some(view @ (View::Layout(_) | View::LaunchLayout(_))) =
+                    self.pages.view(role)
+                {
                     self.present(role, view, p);
                 }
             }

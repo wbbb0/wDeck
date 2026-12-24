@@ -413,16 +413,16 @@ impl Browser {
             directory: item.directory,
         })
     }
+    pub fn scroll(&mut self, dy: f32) -> bool {
+        !self.loading && self.panel.pan(dy, true)
+    }
+
     pub fn handle(&mut self, c: &mut Context, event: Action) -> Operation {
         use Operation::*;
         let mut nav = match event {
             Action::Nav(nav) => nav,
             Action::Wheel(_, dy) => {
                 self.panel.pan(-dy, false);
-                return None;
-            }
-            Action::Gesture(op, _, dy) if op == "sheet-pan" => {
-                self.panel.pan(dy, true);
                 return None;
             }
             Action::Click(id) => {

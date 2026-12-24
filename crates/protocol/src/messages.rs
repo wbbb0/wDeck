@@ -143,6 +143,7 @@ pub enum Event {
     OpenPath(PathBuf),
     LocationsChanged,
     Toast(Option<Toast>),
+    VolumeIndicator(Option<VolumeIndicator>),
     Message(String),
     Bottom {
         lit: bool,

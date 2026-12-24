@@ -38,6 +38,17 @@ impl Tasks {
                         .any(|r| r.install.id == id && r.steam.is_some())
                 })
     }
+    pub fn sole_game(&self, id: &str, pending: &HashMap<String, std::time::Instant>) -> bool {
+        self.install(id).is_some()
+            && self.present(id)
+            && self
+                .groups
+                .keys()
+                .chain(pending.keys())
+                .chain(self.steam_games.iter())
+                .all(|other| other == id || self.install(other).is_none())
+    }
+
     pub fn present(&self, id: &str) -> bool {
         self.groups.contains_key(id)
     }
@@ -227,6 +238,28 @@ impl Tasks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_requires_one_known_game_and_no_second_launch() {
+        let mut tasks = Tasks::default();
+        let mut pending = HashMap::new();
+        let first = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        tasks.groups.insert("steam".into(), vec![]);
+        assert!(!tasks.sole_game("steam", &pending));
+        assert!(!tasks.sole_game(&first, &pending));
+        tasks.groups.insert(first.clone(), vec![]);
+        tasks.steam_games.insert(first.clone());
+        assert!(tasks.sole_game(&first, &pending));
+        pending.insert(other.clone(), std::time::Instant::now());
+        assert!(!tasks.sole_game(&first, &pending));
+        pending.clear();
+        tasks.steam_games.insert(other.clone());
+        assert!(!tasks.sole_game(&first, &pending));
+        tasks.steam_games.remove(&other);
+        tasks.groups.insert(other, vec![]);
+        assert!(!tasks.sole_game(&first, &pending));
+    }
+
     #[test]
     fn dispatch_does_not_create_a_gap_in_steam_shutdown_protection() {
         let mut tasks = Tasks {

@@ -48,7 +48,8 @@ pub enum Command {
     },
     Select {
         purpose: Pick,
-        path: PathBuf,
+        #[serde(flatten)]
+        selection: PickedPath,
     },
     Shelf {
         tab: u8,

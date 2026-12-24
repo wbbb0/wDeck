@@ -26,7 +26,7 @@ pub struct Browser {
 pub enum Operation {
     Back,
     Menu,
-    Select(PathBuf),
+    Select(PickedPath),
     None,
 }
 impl Browser {
@@ -189,12 +189,15 @@ impl Browser {
             false
         }
     }
-    pub fn select(&self, current: bool) -> Option<PathBuf> {
+    pub fn select(&self, current: bool) -> Option<PickedPath> {
         if self.loading {
             return None;
         }
         if current {
-            return (!self.path.as_os_str().is_empty()).then(|| self.path.clone());
+            return (!self.path.as_os_str().is_empty()).then(|| PickedPath {
+                path: self.path.clone(),
+                directory: true,
+            });
         }
         let item = self.selected()?;
         let allowed = match self.picker {
@@ -202,7 +205,10 @@ impl Browser {
             Some(Pick::Icon | Pick::Cover | Pick::Hero | Pick::Entry) => !item.directory,
             _ => true,
         };
-        allowed.then(|| item.path.clone())
+        allowed.then(|| PickedPath {
+            path: item.path.clone(),
+            directory: item.directory,
+        })
     }
     pub fn handle(&mut self, c: &mut Context, event: Action) -> Operation {
         use Operation::*;
@@ -413,6 +419,15 @@ mod tests {
         b.receive(r);
         assert_eq!(b.select(false), None);
         b.search("png".into());
-        assert_eq!(b.select(false), Some("/b".into()));
+        assert_eq!(
+            b.select(false),
+            Some(PickedPath {
+                path: "/b".into(),
+                directory: false,
+            })
+        );
+        b.path = "/folder.rar".into();
+        b.picker = Some(Pick::Source);
+        assert!(b.select(true).unwrap().directory);
     }
 }

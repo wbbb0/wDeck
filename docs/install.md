@@ -9,7 +9,7 @@
 ```sh
 cd /path/to/wDeck-M1
 sha256sum --check SHA256SUMS
-tag=wd-m1-21
+tag=wd-m1-22
 bundle="$tag.tar.xz"
 digest=$(sha256sum "$bundle" | cut -d' ' -f1)
 python3 -I -B install-armada.py "$tag" --archive "$bundle" --sha256 "$digest"
@@ -42,9 +42,9 @@ entry="$HOME/.local/share/wdeck/current/platform/armada/enter"
 
 ```sh
 ls "$HOME/.local/share/wdeck/releases"
-python3 -I -B install-armada.py wd-m1-20
-# 再次选择新版界面
 python3 -I -B install-armada.py wd-m1-21
+# 再次选择导入提示更新版
+python3 -I -B install-armada.py wd-m1-22
 ```
 
 `wd-m1-15` 是本次验证机保留的诊断版本。它只适合经原版 Steam 进入和退出，**不要从该旧版直接切到桌面**。该版没有注销前恢复手柄的修复。日常故障优先回原版 Steam。版本选择只改变下一次的程序，不会回退数据库或游戏。用 `python3 -I -B desktop-shortcut.py --remove` 移除本工具安装且未被修改的快捷方式，库和游戏继续保留。
@@ -79,7 +79,7 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 ```sh
 cargo fetch --locked
 bash tools/check-linux
-bash tools/package-arm64 "$PWD/dist/wd-m1-21.tar.xz"
+bash tools/package-arm64 "$PWD/dist/wd-m1-22.tar.xz"
 ```
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。

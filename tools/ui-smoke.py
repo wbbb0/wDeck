@@ -33,10 +33,38 @@ def key(*keys):
 
 def screenshot(dir,name):
     time.sleep(0.12)
-    frame=ImageGrab.grab()
+    frame=ImageGrab.grab().convert("RGB")
     assert frame.getextrema()[0][1]>35,"frame did not render"
-    frame.thumbnail((1152,648))
-    frame.save(dir / (name + ".png"))
+    preview=frame.copy()
+    preview.thumbnail((1152,648))
+    preview.save(dir / (name + ".png"))
+    return frame
+
+def header_coordinates(frame, coordinates):
+    scale=min(frame.width/960, frame.height/536)
+    return tuple(round(value*scale) for value in coordinates)
+
+def brand_marks(frame):
+    background=frame.getpixel(header_coordinates(frame, (13, 30)))
+    marks={}
+    for name, box in [("logo", (26, 20, 55, 40)), ("wordmark", (56, 14, 141, 47))]:
+        left, top, right, bottom=header_coordinates(frame, box)
+        marks[name]=[]
+        for y in range(top, bottom):
+            for x in range(left, right):
+                pixel=frame.getpixel((x, y))
+                if max(abs(a-b) for a,b in zip(pixel, background))>64:
+                    marks[name].append(((x, y), pixel))
+        assert len(marks[name])>30, f"missing home {name}"
+    return marks
+
+def assert_brand(frame, marks, visible):
+    for name, ink in marks.items():
+        matches=sum(
+            max(abs(a-b) for a,b in zip(frame.getpixel(point), color))<=12
+            for point, color in ink
+        )
+        assert (matches/len(ink)>=0.75)==visible, (name, visible, matches, len(ink))
 
 def fixtures(tmp):
     names=["旅路の記憶","星のかけら","水色図書館","Beside the Sea","Autumn","青い夜","午後の風","Notes","雨の街"]
@@ -84,7 +112,8 @@ def client(app, role, tmp):
 
 
 def exercise(app,dir,tmp):
-    with client(app, "home", tmp) as (link, _):
+    with client(app, "home", tmp) as (link, win):
+        assert xd("getwindowname", win).strip()=="wDeck · 主页"
         send(link,{"Library":{"games":[],"apps":[]}})
         time.sleep(.4)
         screenshot(dir,"empty")
@@ -93,16 +122,16 @@ def exercise(app,dir,tmp):
                      summary="", pinned=True, running=False) for i in range(42)]
         send(link,{"Library":{"games":games,"apps":apps}})
         time.sleep(.55)
-        screenshot(dir,"home")
+        brand=brand_marks(screenshot(dir,"home"))
         def click(x, y=40):
             xd("mousemove", x, y, "click", 1)
             time.sleep(.22)
 
         link.settimeout(3)
         click(430)
-        screenshot(dir,"favorites")
+        assert_brand(screenshot(dir,"favorites"), brand, True)
         click(240)
-        screenshot(dir,"applications")
+        assert_brand(screenshot(dir,"applications"), brand, True)
         key("Return")
         assert read(link)["command"] == {"Open": {"Files": None}}
         click(520)
@@ -115,7 +144,12 @@ def exercise(app,dir,tmp):
         send(link, {"Page":page})
         time.sleep(.2)
         key(*(["Down"]*10))
-        screenshot(dir, "settings-scroll")
+        frame=screenshot(dir, "settings-scroll")
+        assert_brand(frame, brand, False)
+        left=frame.crop(header_coordinates(frame, (124, 13, 300, 48)))
+        assert all(lo==hi for lo,hi in left.getextrema()), "caption next to back button"
+        title=frame.crop(header_coordinates(frame, (420, 13, 540, 48)))
+        assert any(lo!=hi for lo,hi in title.getextrema()), "missing centered page title"
         click(420, 604)
         assert read(link)["command"] == {"Field":{"revision":22,"key":"f10","value":""}}
         key("Page_Up")
@@ -133,7 +167,7 @@ def exercise(app,dir,tmp):
         send(link,{"Page":None})
         time.sleep(.2)
         click(330)
-        screenshot(dir,"library-return")
+        assert_brand(screenshot(dir,"library-return"), brand, True)
         key("Down")
         screenshot(dir,"grid")
         key("Menu")
@@ -142,7 +176,7 @@ def exercise(app,dir,tmp):
         request=read(link)["command"]
         assert request=={"Game":{"id":"fixture-4","action":"Favorite"}}, request
         key("e","e")
-        screenshot(dir,"system")
+        assert_brand(screenshot(dir,"system"), brand, True)
         key("Return")
         assert read(link)["command"]=={"Open":"Layouts"}
         send(link,{"Theme":{"light":True,"accent":4}})
@@ -154,6 +188,7 @@ def exercise(app,dir,tmp):
         screenshot(dir,"editor")
         key("Escape")
         print("Home UI smoke passed")
+        return brand
 
 
 def quick_page(revision, brightness, volume, profile, page_id, cursor):
@@ -180,23 +215,40 @@ def quick_page(revision, brightness, volume, profile, page_id, cursor):
     )}
 
 
-def exercise_files(app, out, tmp):
-    with client(app, "files", tmp) as (link, _):
+def exercise_files(app, out, tmp, brand):
+    with client(app, "files", tmp) as (link, win):
+        assert xd("getwindowname", win).strip()=="wDeck · 文件管理"
         link.settimeout(3)
-        for name in ["first", "second"]:
+        for name in ["first", "second", "third", "fourth"]:
             request=read(link)["command"]["Browse"]
             entry=dict(path="/"+name, name=name, directory=True, size=None, detail="", icon="")
             send(link,{"Browse":dict(serial=request["serial"], path=request["path"],
                                      entries=[entry], error="", truncated=False)})
             time.sleep(.26)
-            if name=="first":
+            if name!="fourth":
                 key("ctrl+t")
-        screenshot(out,"file-tabs")
-        xd("mousemove", 352, 40, "click", 1)
+        assert_brand(screenshot(out,"file-tabs"), brand, False)
+        xd("mousemove", "--window", win, 80, 40, "click", 1)
         key("Return")
         request=read(link)["command"]["Browse"]
         assert request["path"]=="/first", request
         print("File tab pointer smoke passed")
+
+def exercise_import(app, out, tmp, brand):
+    with client(app, "import", tmp) as (link, win):
+        assert xd("getwindowname", win).strip()=="wDeck · 导入游戏"
+        page=quick_page(1, 42, 40, 0, "import:fixture", "")["Page"]
+        page.update(title="导入资料", style="List")
+        send(link, {"Page":page})
+        send(link, {"Ping":1})
+        assert read(link)["command"]=={"Pong":1}
+        frame=screenshot(out, "import-header")
+        assert_brand(frame, brand, False)
+        left=frame.crop(header_coordinates(frame, (13, 13, 325, 48)))
+        assert all(lo==hi for lo,hi in left.getextrema()), "import header still shows a caption"
+        status=frame.crop(header_coordinates(frame, (825, 12, 944, 48)))
+        assert any(lo!=hi for lo,hi in status.getextrema()), "missing import system status"
+        print("Import header smoke passed")
 
 
 def exercise_shell(app, out, tmp):
@@ -324,7 +376,7 @@ def exercise_shell(app, out, tmp):
 
 if __name__=="__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("home", type=Path, help="wdeck-home with wdeck-shell in the same directory")
+    parser.add_argument("home", type=Path, help="wdeck-home next to wdeck-files, wdeck-import, and wdeck-shell")
     parser.add_argument("out", type=Path, help="screenshot directory")
     parser.add_argument("--shell-only", action="store_true", help="run only the shell slider focus check")
     args = parser.parse_args()
@@ -332,6 +384,7 @@ if __name__=="__main__":
         args.out.mkdir(exist_ok=True, parents=True)
         home = args.home.resolve()
         if not args.shell_only:
-            exercise(home, args.out, Path(path))
-            exercise_files(home.with_name("wdeck-files"), args.out, Path(path))
+            brand=exercise(home, args.out, Path(path))
+            exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
+            exercise_import(home.with_name("wdeck-import"), args.out, Path(path), brand)
         exercise_shell(home.with_name("wdeck-shell"), args.out, Path(path))

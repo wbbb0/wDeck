@@ -125,7 +125,8 @@ export component Deck inherits Window {
         }
     }
     if sheet-mode : Header {
-        x:0px;y:0px;width:parent.width;height:root.head; name:root.role=="home" ? "" : root.caption;
+        x:0px;y:0px;width:parent.width;height:root.head;
+        show-brand:root.role=="home" && !root.subpage && root.tabs.length>0;
         subpage:root.subpage; page-title:root.data.title; back=>{root.action("B");}
         selected:root.tab; labels:root.tabs; wifi:root.wifi; bluetooth:root.bluetooth;
         notice:root.unread;status:root.status;select(index)=>{root.select(index);}

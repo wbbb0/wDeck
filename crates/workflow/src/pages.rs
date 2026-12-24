@@ -3,7 +3,7 @@ use anyhow::{anyhow, Result};
 use std::path::PathBuf;
 use wdeck_metadata::Visibility;
 use wdeck_protocol::{Field, Page, Runner, Style};
-use wdeck_storage::{vn_destination, ImportMode, Issue, JobState, MoveRoots};
+use wdeck_storage::{vn_destination, ImportMode, Issue, JobState, MoveRoots, WorkPhase};
 
 fn button(key: &str, label: &str) -> Field {
     Field::new(key, label).action()
@@ -13,15 +13,67 @@ pub(crate) fn status(task: &Task) -> &'static str {
     match task.step {
         Step::Source => "来源与方案",
         Step::Preparing if task.issue.is_some() => "等待处理",
-        Step::Preparing => "正在准备文件",
+        Step::Preparing => preparing(task.mode, task.progress.map(|progress| progress.phase)),
         Step::Entry => "条目与入口",
         Step::Metadata => "游戏资料",
         Step::Artwork => "封面和图标",
         Step::Confirm | Step::MoveConfirm => "等待确认",
-        Step::Publishing => "正在入库或恢复",
+        Step::Publishing
+            if task
+                .prepared
+                .as_ref()
+                .is_some_and(|job| job.state == JobState::Publishing) =>
+        {
+            "正在核对入库结果"
+        }
+        Step::Publishing => match task.mode {
+            ImportMode::Reference => "正在校验并登记原位置",
+            ImportMode::Move => "正在核对并移动目录",
+            ImportMode::Copy | ImportMode::ExtractRar => "正在校验并入库",
+        },
+        Step::Done if task.existing.is_none() && task.mode == ImportMode::Reference => "已登记",
         Step::Done => "已入库",
-        Step::Cancelling => "正在清理暂存",
+        Step::Cancelling if matches!(task.mode, ImportMode::Copy | ImportMode::ExtractRar) => {
+            "正在清理暂存"
+        }
+        Step::Cancelling => "正在取消任务",
         Step::Review => "等待核对入库结果",
+    }
+}
+
+fn preparing(mode: ImportMode, phase: Option<WorkPhase>) -> &'static str {
+    let phase = phase.unwrap_or(match mode {
+        ImportMode::Reference | ImportMode::Move => WorkPhase::Scan,
+        ImportMode::Copy => WorkPhase::Copy,
+        ImportMode::ExtractRar => WorkPhase::ReadVolumes,
+    });
+    match (phase, mode) {
+        (WorkPhase::Scan, ImportMode::Reference) => "正在扫描原位置",
+        (WorkPhase::Scan, ImportMode::Move) => "正在检查待移动目录",
+        (WorkPhase::Scan, _) => "正在扫描来源",
+        (WorkPhase::Copy, _) => "正在复制到暂存",
+        (WorkPhase::ReadVolumes, _) => "正在将 RAR 分卷缓存到暂存区",
+        (WorkPhase::Extract, _) => "正在解包到暂存",
+        (WorkPhase::Verify, ImportMode::Reference | ImportMode::Move) => "正在校验原文件",
+        (WorkPhase::Verify, _) => "正在校验暂存文件",
+    }
+}
+
+pub(crate) fn prepared_status(mode: ImportMode) -> &'static str {
+    match mode {
+        ImportMode::Reference => "原位置扫描完成",
+        ImportMode::Move => "目录检查完成，确认后才会移动",
+        ImportMode::Copy => "文件已复制到暂存",
+        ImportMode::ExtractRar => "文件已解包到暂存",
+    }
+}
+
+fn source_mode(mode: ImportMode) -> (&'static str, &'static str) {
+    match mode {
+        ImportMode::Reference => ("扫描现有文件", "只扫描本地文件，不创建副本"),
+        ImportMode::Copy => ("复制到暂存", "先复制到目标库的暂存区，确认后入库"),
+        ImportMode::ExtractRar => ("解包到暂存", "先解包到目标库的暂存区，确认后入库"),
+        ImportMode::Move => ("检查待移动目录", "核对新旧路径并确认后才移动"),
     }
 }
 
@@ -43,6 +95,20 @@ pub(crate) fn issue(issue: Issue) -> &'static str {
         Issue::Unsupported => "目标文件系统不支持该操作",
         Issue::Review => "暂存或目标归属需要核对",
         Issue::Io => "读取或写入文件失败",
+    }
+}
+
+pub(crate) fn task_issue(task: &Task, failure: Issue) -> &'static str {
+    match (task.mode, failure) {
+        (ImportMode::Reference, Issue::Unsupported) => {
+            "此来源不支持原地登记。请取消本次登记，重新添加时选择「复制到库」。"
+        }
+        (ImportMode::Move, Issue::Busy) => "请先关闭正在使用此目录的程序",
+        (ImportMode::Move, Issue::Unsupported | Issue::UnsafePath | Issue::Limit) => {
+            "此目录不符合移动条件。跨盘或无法检查的来源可选择复制。"
+        }
+        (ImportMode::Move, Issue::Review) if task.step == Step::Confirm => "请重新确认移动",
+        _ => issue(failure),
     }
 }
 
@@ -91,10 +157,11 @@ fn rows(
 }
 
 pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
-    let move_available = task
-        .source
-        .as_ref()
-        .is_some_and(|source| move_roots.allows(source));
+    let move_available = task.source_directory != Some(false)
+        && task
+            .source
+            .as_ref()
+            .is_some_and(|source| move_roots.allows(source));
     let move_library = move_roots.allows_library(&task.root);
     let mut page = Page::new(
         format!("{key}/{}/{:?}", task.id, task.step),
@@ -116,15 +183,11 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
     ) {
         page.note = status(task).into();
     }
-    page.error = match (task.mode, task.issue) {
-        (ImportMode::Move, Some(Issue::Busy)) => "请先关闭正在使用此目录的程序",
-        (ImportMode::Move, Some(Issue::Unsupported | Issue::UnsafePath | Issue::Limit)) => {
-            "此目录不符合移动条件。跨盘或无法检查的来源可选择复制。"
-        }
-        (ImportMode::Move, Some(Issue::Review)) if task.step == Step::Confirm => "请重新确认移动",
-        (_, problem) => problem.map(issue).unwrap_or(&task.message),
-    }
-    .into();
+    page.error = task
+        .issue
+        .map(|failure| task_issue(task, failure))
+        .unwrap_or(&task.message)
+        .into();
     page.steps = if task.existing.is_some() {
         ["来源", "资料", "外观", "确认"]
             .into_iter()
@@ -169,6 +232,7 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
     let mut footer = Vec::new();
     match task.step {
         Step::Source => {
+            let (start_label, mode_note) = source_mode(task.mode);
             if task.existing.is_some() {
                 page.push(
                     Field::new("editing-game", "游戏")
@@ -189,16 +253,14 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                     button("pick-source", "选择来源")
                         .section("文件来源")
                         .value(source.unwrap_or("尚未选择")),
-                    Field::new("mode", "文件处理")
-                        .note("网络存储仅支持复制或解包到本地")
-                        .choice(
-                            modes,
-                            if !move_available && task.mode == ImportMode::Move {
-                                0
-                            } else {
-                                mode_index(task.mode)
-                            },
-                        ),
+                    Field::new("mode", "文件处理").note(mode_note).choice(
+                        modes,
+                        if !move_available && task.mode == ImportMode::Move {
+                            0
+                        } else {
+                            mode_index(task.mode)
+                        },
+                    ),
                 ]);
                 if task.mode != ImportMode::Reference {
                     page.row([
@@ -217,10 +279,8 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
                     "start",
                     if task.existing.is_some() {
                         "编辑资料"
-                    } else if task.mode == ImportMode::Move {
-                        "只读检查移动计划"
                     } else {
-                        "开始导入"
+                        start_label
                     },
                 )
                 .primary()
@@ -232,9 +292,19 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
             page.primary = "start".into();
         }
         Step::Preparing => {
-            if let Some(progress) = task.progress {
+            if let Some(progress) = task
+                .progress
+                .filter(|progress| progress.bytes != 0 || progress.entries != 0)
+            {
+                let label = match progress.phase {
+                    WorkPhase::Scan => "已扫描",
+                    WorkPhase::Copy => "已复制",
+                    WorkPhase::ReadVolumes => "已缓存",
+                    WorkPhase::Extract => "已解包",
+                    WorkPhase::Verify => "已校验",
+                };
                 page.push(
-                    Field::new("processed", "已处理")
+                    Field::new("processed", label)
                         .value(format!(
                             "{} KiB · {} 项",
                             progress.bytes / 1024,
@@ -587,6 +657,8 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots) -> Page {
             "close",
             if matches!(task.step, Step::Done | Step::Review) {
                 "关闭"
+            } else if task.mode == ImportMode::Reference && task.issue == Some(Issue::Unsupported) {
+                "取消原地登记"
             } else {
                 "取消导入"
             },
@@ -663,6 +735,61 @@ mod tests {
         assert!(field(&artwork, "back").inline);
         assert!(field(&artwork, "close").inline);
         assert_eq!(artwork.primary, "art-next");
+    }
+
+    #[test]
+    fn import_phase_distinguishes_read_only_scans_from_writes() {
+        let mut task = Task::new("/library".into());
+        task.step = Step::Preparing;
+        let roots = MoveRoots::default();
+        for (mode, phase, note, counter) in [
+            (
+                ImportMode::Reference,
+                WorkPhase::Scan,
+                "正在扫描原位置",
+                "已扫描",
+            ),
+            (
+                ImportMode::Move,
+                WorkPhase::Scan,
+                "正在检查待移动目录",
+                "已扫描",
+            ),
+            (
+                ImportMode::Copy,
+                WorkPhase::Copy,
+                "正在复制到暂存",
+                "已复制",
+            ),
+            (
+                ImportMode::ExtractRar,
+                WorkPhase::ReadVolumes,
+                "正在将 RAR 分卷缓存到暂存区",
+                "已缓存",
+            ),
+            (
+                ImportMode::ExtractRar,
+                WorkPhase::Extract,
+                "正在解包到暂存",
+                "已解包",
+            ),
+        ] {
+            task.mode = mode;
+            task.progress = Some(wdeck_storage::Progress {
+                phase,
+                bytes: 4096,
+                entries: 2,
+            });
+            let rendered = page("import:test", &task, &roots);
+            assert_eq!(rendered.note, note);
+            let progress = field(&rendered, "processed");
+            assert_eq!(progress.label, counter);
+            assert_eq!(progress.value, "4 KiB · 2 项");
+        }
+        assert_eq!(
+            source_mode(ImportMode::Move),
+            ("检查待移动目录", "核对新旧路径并确认后才移动")
+        );
     }
 
     #[test]

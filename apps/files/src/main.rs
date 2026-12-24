@@ -110,11 +110,11 @@ impl wdeck_ui::Application for Files {
                     }
                     Operation::Back => c.send(Command::Open(Route::Library)),
                     Operation::Menu => tab.menu(c, tab.picker.is_none()),
-                    Operation::Select(path) => {
+                    Operation::Select(selection) => {
                         let pick = tab.picker.take();
                         c.send(Command::Select {
                             purpose: pick.unwrap_or(Pick::Source),
-                            path,
+                            selection,
                         });
                         if pick.is_some() {
                             self.close(c);

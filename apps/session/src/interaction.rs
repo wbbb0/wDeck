@@ -154,21 +154,21 @@ impl Core {
                     );
                 }
             }
-            Command::Select { purpose, path } if r == Role::Import => {
+            Command::Select { purpose, selection } if r == Role::Import => {
                 if let Some(key) = self.owner_task() {
-                    let result = self.workflow.select(&self.db, &key, purpose, path)?;
+                    let result = self.workflow.select(&self.db, &key, purpose, selection)?;
                     self.import_result(result, true)?;
                 }
             }
             Command::Select {
                 purpose: Pick::Root,
-                path,
-            } if r == Role::Files && self.pages.root_picker => self.choose_root(path)?,
+                selection,
+            } if r == Role::Files && self.pages.root_picker => self.choose_root(selection.path)?,
             Command::Select {
                 purpose: Pick::Source,
-                path,
+                selection,
             } if r == Role::Files => {
-                let result = self.workflow.add_from(&self.db, path)?;
+                let result = self.workflow.add_from(&self.db, selection)?;
                 self.import_result(result, true)?;
             }
             _ => {}

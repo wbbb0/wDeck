@@ -130,11 +130,14 @@ pub(crate) fn dispatch(
             Work::Prepare(job, passwords) => {
                 let sender = send.clone();
                 let key = key.clone();
-                let last = Mutex::new(Instant::now() - Duration::from_millis(250));
-                let progress = Arc::new(move |progress| {
+                let last = Mutex::new(None);
+                let progress = Arc::new(move |progress: Progress| {
                     if let Ok(mut last) = last.lock() {
-                        if last.elapsed() >= Duration::from_millis(250) {
-                            *last = Instant::now();
+                        let now = Instant::now();
+                        if last.is_none_or(|(phase, sent)| {
+                            phase != progress.phase || now - sent >= Duration::from_millis(250)
+                        }) {
+                            *last = Some((progress.phase, now));
                             let _ = sender.send(WorkerEvent {
                                 key: key.clone(),
                                 completion: Completion::Progress(progress),

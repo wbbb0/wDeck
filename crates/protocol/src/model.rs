@@ -459,6 +459,14 @@ pub struct Item {
     pub detail: String,
     pub icon: String,
 }
+/// Directory listings supply a presentation hint. Workers still inspect the opened source.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PickedPath {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub directory: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Listing {
     pub serial: u64,

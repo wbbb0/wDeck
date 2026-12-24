@@ -28,29 +28,29 @@ export component Header inherits Rectangle {
     in property <bool> wifi;
     in property <bool> bluetooth;
     in property <bool> notice;
-    in property <string> name;
+    in property <bool> show-brand;
     in property <bool> subpage;
     in property <string> page-title;
     callback select(int);
     callback back();
     background: Palette.paper;
     Rectangle { y: parent.height - 1px; height: 1px; background: Palette.line; }
-    if !subpage : Path { x:27*Palette.u; y:parent.height/2 - 8*Palette.u; width:26*Palette.u; height:16*Palette.u;
+    if show-brand : Path { x:27*Palette.u; y:parent.height/2 - 8*Palette.u; width:26*Palette.u; height:16*Palette.u;
         fill:Palette.accent; commands:"M 6 0 L 11 0 L 5 16 L 0 16 Z M 14 0 H 19 L 13 16 H 8 Z M 22 0 H 27 L 21 16 H 16 Z"; }
-    if !subpage : Label { x:58*Palette.u; width:90*Palette.u; height:parent.height; font-weight:900; font-size:20*Palette.u; text:"wDeck"; }
-    if !subpage && name!="" : Label { x:137*Palette.u; width:116*Palette.u;height:parent.height;font-weight:650;text:root.name; }
+    if show-brand : Label { x:58*Palette.u; width:90*Palette.u; height:parent.height; font-weight:900; font-size:20*Palette.u; text:"wDeck"; }
     if subpage : Pill {
         x:26*Palette.u; y:(parent.height - self.height)/2;
         width:82*Palette.u; height:38*Palette.u; square:true; label:"‹  返回";
         hit=>{root.back();}
     }
     if subpage : Label {
-        x:128*Palette.u; width:max(0px, status-group.x - self.x - 18*Palette.u);
+        x:max(128*Palette.u, parent.width - status-group.x + 18*Palette.u);
+        width:max(0px, parent.width - self.x*2); horizontal-alignment:center;
         height:parent.height; text:root.page-title; font-size:21*Palette.u; font-weight:750;
     }
     if !subpage : HorizontalLayout {
-        y:0px;x:(root.name=="" ? 147 : 235)*Palette.u;
-        width:min(self.preferred-width,parent.width - self.x - 197*Palette.u);
+        y:0px;x:(root.show-brand ? 147 : 26)*Palette.u;
+        width:min(self.preferred-width,max(0px,status-group.x - self.x - 18*Palette.u));
         height:parent.height;spacing:2*Palette.u;
         for tab[i] in root.labels : Rectangle {
             min-width: 60*Palette.u;

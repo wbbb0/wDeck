@@ -21,7 +21,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 use wdeck_metadata::{ApprovedQuery, Visibility};
-use wdeck_protocol::{Card, Page, Pick, Runner, Toast};
+use wdeck_protocol::{Card, Page, Pick, PickedPath, Runner, Toast};
 use wdeck_storage::{
     self as storage, Cancellation, ImportMode, ImportPlan, Issue, Job, JobState, RarBackend,
     SessionPassword,
@@ -264,14 +264,14 @@ impl Workflow {
         Ok(vec![Outcome::Show(DRAFT_TASK.into())])
     }
 
-    pub fn add_from(&mut self, db: &Connection, source: PathBuf) -> Result<Vec<Outcome>> {
-        ensure!(source.is_absolute(), "expected a local source path");
+    pub fn add_from(&mut self, db: &Connection, source: PickedPath) -> Result<Vec<Outcome>> {
+        ensure!(source.path.is_absolute(), "expected a local source path");
         if let Some(task) = self.tasks.get_mut(DRAFT_TASK) {
             if task.existing.is_some()
                 || task
                     .source
                     .as_ref()
-                    .is_some_and(|current| *current != source)
+                    .is_some_and(|current| *current != source.path)
             {
                 return Ok(vec![
                     self.notice(DRAFT_TASK, "请先完成或取消当前草稿，再从此处添加游戏")
@@ -360,21 +360,21 @@ impl Workflow {
         db: &Connection,
         key: &str,
         purpose: Pick,
-        path: PathBuf,
+        selection: PickedPath,
     ) -> Result<Vec<Outcome>> {
-        if self.pickers.get(key) != Some(&purpose) || !path.is_absolute() {
+        if self.pickers.get(key) != Some(&purpose) || !selection.path.is_absolute() {
             return Ok(Vec::new());
         }
         self.pickers.remove(key);
         match purpose {
             Pick::Source => {
                 let task = self.task(key)?;
-                choose_source(task, path);
+                choose_source(task, selection);
                 self.changed(db, key)
             }
             Pick::Root => {
                 let task = self.task(key)?;
-                task.root = path;
+                task.root = selection.path;
                 task.root_custom = true;
                 self.changed(db, key)
             }
@@ -384,7 +384,10 @@ impl Workflow {
                     Pick::Hero => Slot::Hero,
                     _ => Slot::Icon,
                 };
-                self.metadata(key, Action::Local(slot, path, self.art_dir.clone()))
+                self.metadata(
+                    key,
+                    Action::Local(slot, selection.path, self.art_dir.clone()),
+                )
             }
             _ => Ok(Vec::new()),
         }
@@ -546,6 +549,9 @@ impl Workflow {
                     _ => None,
                 });
             if let Some(work) = retry {
+                if matches!(&work, Work::Prepare(_, _)) {
+                    self.task(&key)?.progress = None;
+                }
                 self.queue(&key, work);
                 return Ok(Vec::new());
             }
@@ -661,6 +667,7 @@ impl Workflow {
         task.step = Step::Preparing;
         task.prepared = Some(job.clone());
         task.issue = None;
+        task.progress = None;
         task.message.clear();
         self.changed(db, key)?;
         self.queue(key, Work::Prepare(job, passwords));
@@ -1250,7 +1257,9 @@ impl Workflow {
                     task.step = next;
                     task.issue = None;
                     self.changed(db, key)?;
-                    Ok(vec![self.notice(key, "文件准备完成")])
+                    Ok(vec![
+                        self.notice(key, pages::prepared_status(self.tasks[key].mode))
+                    ])
                 }
                 Err(error) => {
                     let issue = storage::issue(&error);
@@ -1259,7 +1268,9 @@ impl Workflow {
                     task.prepared = Some(job);
                     task.issue = Some(issue);
                     self.changed(db, key)?;
-                    Ok(vec![self.notice(key, pages::issue(issue))])
+                    Ok(vec![
+                        self.notice(key, pages::task_issue(&self.tasks[key], issue))
+                    ])
                 }
             },
             Completion::Verify(result) => {
@@ -1342,7 +1353,9 @@ impl Workflow {
         task.prepared = Some(job);
         task.issue = Some(issue);
         self.changed(db, key)?;
-        Ok(vec![self.notice(key, pages::issue(issue))])
+        Ok(vec![
+            self.notice(key, pages::task_issue(&self.tasks[key], issue))
+        ])
     }
 
     fn published(
@@ -1399,32 +1412,33 @@ fn destination_for_plan(plan: &ImportPlan) -> Option<PathBuf> {
     Some(plan.library_root.as_ref()?.join(plan.destination.as_ref()?))
 }
 
-fn choose_source(task: &mut Task, path: PathBuf) {
-    let is_archive = path
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("rar"));
-    if is_archive {
-        task.mode = ImportMode::ExtractRar;
+fn choose_source(task: &mut Task, PickedPath { path, directory }: PickedPath) {
+    if !directory && is_rar(&path) {
+        let keep_copy = task.mode == ImportMode::Copy
+            && task.source_directory != Some(true)
+            && task.source.as_deref().is_some_and(is_rar);
+        if !keep_copy {
+            task.mode = ImportMode::ExtractRar;
+        }
     } else if matches!(task.mode, ImportMode::ExtractRar | ImportMode::Move) {
         task.mode = ImportMode::Reference;
     }
-    if task.mode == ImportMode::Reference && likely_shared(&path) {
-        task.mode = ImportMode::Copy;
+    task.name = if directory {
+        path.file_name()
+    } else {
+        path.file_stem()
     }
-    task.name = path
-        .file_stem()
-        .and_then(|name| name.to_str())
-        .unwrap_or("")
-        .into();
+    .and_then(|name| name.to_str())
+    .unwrap_or("")
+    .into();
     task.query = task.name.clone();
+    task.source_directory = Some(directory);
     task.source = Some(path);
 }
 
-// Presentation hint only. The storage worker establishes the mount type on
-// its directory descriptor before referencing an installation or staging data.
-fn likely_shared(path: &Path) -> bool {
-    path.components().any(|part| part.as_os_str() == "NasRoot")
-        || path.starts_with("/run/user") && path.components().any(|part| part.as_os_str() == "gvfs")
+fn is_rar(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rar"))
 }
 
 fn runner_for(kind: storage::EntryKind) -> Runner {

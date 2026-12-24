@@ -82,6 +82,8 @@ pub(crate) struct Task {
     #[serde(serialize_with = "persist_step")]
     pub step: Step,
     pub source: Option<PathBuf>,
+    #[serde(default)]
+    pub source_directory: Option<bool>,
     pub root: PathBuf,
     #[serde(default)]
     pub root_custom: bool,
@@ -133,6 +135,7 @@ impl Task {
             revision: 1,
             step: Step::Source,
             source: None,
+            source_directory: None,
             root,
             root_custom: false,
             mode: ImportMode::Reference,

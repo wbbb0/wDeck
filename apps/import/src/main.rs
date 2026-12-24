@@ -58,10 +58,10 @@ impl wdeck_ui::Application for Wizard {
                 };
                 match op {
                     Operation::Menu => b.menu(c, false),
-                    Operation::Select(path) => {
+                    Operation::Select(selection) => {
                         let purpose = b.picker.unwrap_or_default();
                         self.dismiss(c);
-                        c.send(Command::Select { purpose, path });
+                        c.send(Command::Select { purpose, selection });
                     }
                     Operation::Back => self.dismiss(c),
                     Operation::None => {}

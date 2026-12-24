@@ -2,6 +2,70 @@ import {Palette,Label,Glyph,Line,SheetData,HintTone,Hint,ButtonPrompt} from "the
 
 import {ScrollViewport, ScrollSurface} from "scroll.slint";
 
+// A document is measured and painted using the same wrapping rules. It is
+// outside the focus chain, so only genuine actions can be pressed.
+export component Document inherits Rectangle {
+    in property <string> heading;
+    in property <string> source;
+    in property <string> content;
+    height:paragraph.y + paragraph.height + 20*Palette.u;
+    meta:=Label {
+        x:0px;y:17*Palette.u;width:root.width;height:20*Palette.u;
+        color:Palette.subtle;font-size:12*Palette.u;text:root.source;
+    }
+    title:=Text {
+        x:0px;y:meta.y + meta.height + 6*Palette.u;width:root.width;height:self.preferred-height;
+        font-size:19*Palette.u;font-weight:750;wrap:char-wrap;color:Palette.ink;text:root.heading;
+    }
+    Rectangle {x:0px;y:title.y + title.height + 13*Palette.u;width:parent.width;height:1px;background:Palette.line;}
+    paragraph:=Text {
+        x:0px;y:title.y + title.height + 26*Palette.u;width:root.width;
+        height:root.content=="" ? 0px : self.preferred-height;
+        font-size:14*Palette.u;font-weight:400;wrap:word-wrap;color:Palette.ink;text:root.content;
+    }
+}
+
+component FeedEntry inherits Rectangle {
+    in property <Line> data;
+    in property <bool> selected;
+    callback click(string);
+    callback pan(float);
+    callback wheel(float);
+    background:selected || touch.has-hover ? Palette.pick : Palette.raised;
+    border-radius:11*Palette.u;border-width:selected ? 2*Palette.u : 0px;
+    border-color:Palette.accent;
+    opacity:touch.pressed && !touch.dragged ? 0.8 : 1;
+    if data.unread : Rectangle {
+        x:13*Palette.u;y:15*Palette.u;width:7*Palette.u;height:self.width;
+        border-radius:self.width/2;background:Palette.accent;
+    }
+    Label {
+        x:(root.data.unread ? 25 : 13)*Palette.u;y:8*Palette.u;
+        height:20*Palette.u;width:parent.width - self.x - 64*Palette.u;
+        text:root.data.value;font-size:11.5*Palette.u;color:root.data.unread ? Palette.accent : Palette.subtle;
+    }
+    Label {
+        x:parent.width - 61*Palette.u;y:8*Palette.u;height:20*Palette.u;width:48*Palette.u;
+        text:root.data.timestamp;font-size:11*Palette.u;color:Palette.subtle;horizontal-alignment:right;
+    }
+    Label {
+        x:13*Palette.u;y:29*Palette.u;width:parent.width - 2*self.x;
+        height:(root.data.note=="" ? 49 : 23)*Palette.u;
+        font-size:15*Palette.u;font-weight:700;text:root.data.title;
+        wrap:root.data.note=="" ? word-wrap : no-wrap;
+    }
+    if data.note!="" : Label {
+        x:13*Palette.u;y:54*Palette.u;width:parent.width - 2*self.x;height:22*Palette.u;
+        font-size:12.5*Palette.u;color:Palette.subtle;text:root.data.note;
+    }
+    touch:=ScrollSurface {
+        identity:root.data.id;
+        tap=>{root.click(root.data.id);}
+        pan(dy)=>{root.pan(dy);}
+        wheel(dx,dy)=>{root.wheel(dy);}
+    }
+}
+
 component Toggle inherits Rectangle {
     in property <bool> checked;
     width:42*Palette.u; height:23*Palette.u; border-radius:self.height/2;
@@ -158,6 +222,8 @@ export component Sheet inherits Rectangle {
     in property <bool> compact;
     in property <bool> modal: data.style=="dialog" || data.style=="confirm";
     in property <bool> tile: data.style=="tiles" || data.style=="appearance";
+    in property <bool> reader: data.style=="reader";
+    in property <bool> feed: data.style=="feed";
     in property <bool> appearance: data.style=="appearance";
     in property <bool> steps: data.steps.length>0;
     callback pan(float);
@@ -195,12 +261,16 @@ export component Sheet inherits Rectangle {
                 body:=Rectangle {
                     x:root.pad;y:0px;width:parent.width - 2*self.x;height:root.extent;
                     if root.steps : Steps {x:0px;y:6*Palette.u;width:parent.width;height:root.step-height;names:root.data.steps;current:root.data.step;}
-                    if !root.hide-title : Label {
+                    if root.reader : Document {
+                        x:0px;y:0px;width:parent.width;
+                        heading:root.data.title;source:root.data.note;content:root.data.body;
+                    }
+                    if !root.reader && !root.hide-title : Label {
                         x:0px;y:root.step-height;
                         width:parent.width;height:(root.compact ? 43 : root.modal ? 59 : 48)*Palette.u;
                         font-size:(root.compact ? 18 : root.modal ? 19 : 22)*Palette.u;font-weight:750;text:root.data.title;
                     }
-                    if root.data.note!="" : Label {
+                    if !root.reader && root.data.note!="" : Label {
                         x:0px;width:parent.width;height:(root.modal ? 44 : 26)*Palette.u;
                         y:root.data.head*Palette.u - self.height - 5*Palette.u;
                         text:root.data.note; color:Palette.subtle; wrap:word-wrap; font-size:13*Palette.u;
@@ -221,7 +291,13 @@ export component Sheet inherits Rectangle {
                                 x:2*Palette.u;y:-26*Palette.u;height:24*Palette.u;width:list.width;
                                 text:entry.section;color:Palette.subtle;font-size:13*Palette.u;font-weight:650;
                             }
-                            ItemRow {
+                            if root.feed : FeedEntry {
+                                width:parent.width;height:parent.height;
+                                data:entry;selected:i + root.data.offset==root.data.focus;
+                                pan(dy)=>{root.pan(dy);} wheel(amount)=>{root.wheel(amount);}
+                                click(key)=>{root.click(key);}
+                            }
+                            if !root.feed : ItemRow {
                                 width:parent.width;height:parent.height;
                                 data:entry; selected:i + root.data.offset==root.data.focus;
                                 adjusting:self.selected && root.data.editing;

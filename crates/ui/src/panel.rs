@@ -160,7 +160,7 @@ impl Panel {
         Some((self.page.revision, field.key.clone()))
     }
     pub fn field(&self) -> Option<&Field> {
-        if self.button.is_some() {
+        if self.button.is_some() || self.flow.reading() {
             return None;
         }
         self.page.fields.get(self.index)
@@ -179,12 +179,18 @@ impl Panel {
         self.flow.siblings(self.index)
     }
     pub fn pan(&mut self, dy: f32, dragging: bool) {
-        if !self.page.fields.is_empty() {
+        if !self.page.fields.is_empty() || self.page.style == Style::Reader {
             self.button = None;
             self.index = self.flow.pan(self.index, dy, dragging);
         }
     }
     pub fn step(&mut self, nav: Nav) -> bool {
+        if nav == Nav::Lt && self.page.style == Style::Reader {
+            self.index = 0;
+        }
+        if self.flow.read_step(self.index, nav) {
+            return true;
+        }
         self.flow.follow_focus();
         if self.has_buttons() {
             if let Some(old) = self.button {
@@ -220,10 +226,20 @@ impl Panel {
         focus: bool,
     ) -> SheetData {
         let p = &self.page;
-        let width = w.get_view_w();
+        let width = if compact {
+            w.get_sidebar_width()
+        } else {
+            w.get_view_w()
+        };
         let hide_title = w.get_subpage() && !p.dialog();
         self.viewport = Some((width, compact, hide_title));
-        let metrics = Metrics::new(p, width, compact, hide_title);
+        let mut metrics = Metrics::new(p, width, compact, hide_title);
+        if p.style == Style::Reader {
+            w.set_measure_width(width - 2. * metrics.pad);
+            w.set_measure_title(p.title.as_str().into());
+            w.set_measure_body(p.body.as_str().into());
+            metrics.head = w.get_document_height().ceil();
+        }
         if self.flow.metrics != metrics {
             self.flow.build(p, metrics);
         }
@@ -292,9 +308,10 @@ impl Panel {
             ease,
             title: p.title.as_str().into(),
             note: p.note.as_str().into(),
+            body: p.body.as_str().into(),
             image: cache.get(&p.art, Size::Detail),
             total: p.fields.len() as i32,
-            focus: if focus && self.button.is_none() {
+            focus: if focus && self.button.is_none() && !self.flow.reading() {
                 self.index as i32
             } else {
                 -1
@@ -314,6 +331,8 @@ pub(crate) fn line(f: &Field, cache: &mut Cache) -> Line {
         id: f.key.as_str().into(),
         title: f.label.as_str().into(),
         note: f.detail.as_str().into(),
+        timestamp: f.timestamp.as_str().into(),
+        unread: f.unread,
         icon: f.icon.as_str().into(),
         value: f.value.as_str().into(),
         primary: f.primary,

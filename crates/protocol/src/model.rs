@@ -96,7 +96,6 @@ pub struct Theme {
     pub accent: u8,
     pub reduced: bool,
     pub quiet: bool,
-    pub private: bool,
 }
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -203,6 +202,10 @@ pub enum Style {
     Quick,
     Preview,
     Detail,
+    /// Time-stamped previews; only the entries participate in directional focus.
+    Feed,
+    /// A continuous text document with an optional list of actions.
+    Reader,
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Control {
@@ -260,6 +263,10 @@ pub struct Field {
     /// Leave off for accounts, indexed resources and destructive actions.
     #[serde(default)]
     pub keep_edit: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub timestamp: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
     /// Presentation only. A section starts a row and never becomes a focus target.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub section: String,
@@ -398,6 +405,8 @@ pub struct Page {
     pub revision: u64,
     pub title: String,
     pub note: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
     pub art: String,
     pub style: Style,
     pub fields: Vec<Field>,

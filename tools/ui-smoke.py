@@ -454,6 +454,132 @@ def exercise_shell(app, out, tmp):
         expect_field(16,"item3","","sidebar focus follows drag")
         print("Shell control adjustment smoke passed")
 
+def exercise_notices(app, out, tmp):
+    with client(app, "shell", tmp) as (link, _):
+        link.settimeout(3)
+        def expect(command):
+            actual=read(link)["command"]
+            assert actual==command,(actual,command)
+        def fence():
+            send(link, {"Ping":31})
+            expect({"Pong":31})
+        def nav(*keys):
+            for k in keys:
+                send(link, {"Navigate":k})
+        def field(rev,name):
+            expect({"Field":dict(revision=rev,key=name,value="")})
+        def snap(name):
+            time.sleep(.24)
+            return screenshot(out, "notice-"+name)
+        def show(page):
+            send(link,{"Page":page})
+            fence()
+        send(link,{"Tabs":{"tab":2}})
+        page=quick_page(30,40,40,0,"rail.notices","")["Page"]
+        page.update(title="通知",style="Feed",note="")
+        base=dict(page["fields"][2],icon="",value="",control="Action")
+        titles=[
+            ("导入任务","等待确认入库","星空旅人 已完成解压，请核对游戏目录和启动入口。","17:40"),
+            ("文件管理","复制完成","已将 32 个文件复制到 Games。","17:26"),
+            ("Steam","下载完成","夜行列车 已准备就绪。","16:52"),
+            ("系统通知","已连接蓝牙耳机","现在通过耳机播放声音。","16:21"),
+            ("任务通知","存档备份完成","已保存一份新的本地快照。","15:36"),
+        ]
+        entries=[dict(base,key=f"open.{i}",label=t,detail=d,value=source,timestamp=stamp,unread=i<2)
+                 for i,(source,t,d,stamp) in enumerate(titles)]
+        def shortcut(key,label):
+            return dict(base,key=key,label=label,footer=dict(nav="x",emphasis="Normal"))
+        page["fields"]=entries+[shortcut("read_all","全部已读")]
+        show(page)
+        snap("feed")
+        nav("a")
+        field(30,"open.0")
+        nav("x")
+        field(30,"read_all")
+        nav("down","a")
+        field(30,"open.1")
+        remove=shortcut("remove","移除")
+        doc=dict(page,id="article.1",revision=31,title="复制完成",style="Reader",
+            note="文件管理 · 17:26",body="已将 32 个文件复制到 Games。\n\n所有文件均已校验，原件已保留。",fields=[remove])
+        show(doc)
+        snap("plain")
+        nav("a")
+        fence()
+        nav("b")
+        expect("Back")
+        show(page)
+        nav("a")
+        field(30,"open.1")
+        nav("up","a")
+        field(30,"open.0")
+        action=dict(base,key="open-task",label="查看导入任务")
+        doc.update(id="article.2",revision=32,title="等待确认入库",note="导入任务 · 17:40",
+                   body="星空旅人 已完成解压。\n\n请核对游戏目录和启动入口，确认后即可将游戏加入库。",fields=[action,remove])
+        show(doc)
+        snap("task")
+        nav("a")
+        field(32,"open-task")
+        nav("x")
+        field(32,"remove")
+        doc.update(id="article.3",revision=33,title="文件复制中断，重新连接网络后可继续复制剩余文件",
+                   note="文件管理 · 17:41",body="与网络存储的连接已断开。\n\n"+"\n".join(f"第 {i+1} 项　等待重新连接" for i in range(32)),
+                   fields=[dict(action,label="重试",key="retry"),dict(action,label="查看目录",key="folder"),remove])
+        show(doc)
+        start=snap("long")
+        nav("a")
+        fence()  # unseen actions cannot run
+        nav("rt","rt","rt","rt","rt","rt","rt")
+        end=snap("end")
+        assert start.crop((870,20,1240,540)).tobytes()!=end.crop((870,20,1240,540)).tobytes()
+        nav("a")
+        field(33,"folder")
+        nav("up","a")
+        field(33,"retry")
+        nav("down","lt","a")
+        fence()
+        doc.update(id="article.4",revision=34,fields=[remove])
+        show(doc)
+        top=snap("text")
+        xd("mousemove", 1030, 489, "mousedown", 1, "mousemove", 1030, 321, "sleep", .07,
+           "mousemove", 1030, 190, "mouseup", 1)
+        dragged=snap("drag")
+        assert top.crop((870,20,1240,540)).tobytes()!=dragged.crop((870,20,1240,540)).tobytes()
+        nav("lt","down","down","down")
+        moved=snap("scrolled")
+        assert top.crop((870,20,1240,540)).tobytes()!=moved.crop((870,20,1240,540)).tobytes()
+        nav("x")
+        field(34,"remove")
+        # A removed entry falls back to the next surviving ID even after an insertion.
+        feed=[dict(base,key=f"item.{i}",label=f"通知 {i}") for i in range(18)]
+        similar=dict(page,id="rail.test",revision=35,fields=feed)
+        show(similar)
+        nav(*(["down"]*11),"a")
+        field(35,"item.11")
+        show(doc)
+        nav("x")
+        field(34,"remove")
+        del feed[11]
+        feed.insert(0,dict(base,key="new",label="新通知"))
+        show(dict(similar,revision=36))
+        nav("a")
+        field(36,"item.12")
+        nav("rt","rt","a")
+        field(36,"item.17")
+        show(doc)
+        nav("x")
+        field(34,"remove")
+        show(dict(similar,revision=37,fields=feed[:-1]))
+        nav("a")
+        field(37,"item.16")
+        send(link,{"Theme":dict(light=True,accent=4)})
+        show(page)
+        snap("light")
+        show(dict(page,revision=38,fields=[],note="暂无通知"))
+        snap("empty")
+        nav("a","x")
+        fence()
+        print("Shell notification feed, reader, focus and actions passed")
+
 if __name__=="__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("home", type=Path, help="wdeck-home next to wdeck-files, wdeck-import, and wdeck-shell")
@@ -469,3 +595,4 @@ if __name__=="__main__":
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
             exercise_import(home.with_name("wdeck-import"), args.out, Path(path), brand)
         exercise_shell(home.with_name("wdeck-shell"), args.out, Path(path))
+        exercise_notices(home.with_name("wdeck-shell"), args.out, Path(path))

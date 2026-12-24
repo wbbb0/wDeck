@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
-use wdeck_protocol::{Field, Page, Style, Toast};
+use wdeck_protocol::{Emphasis, Field, Nav, Page, Style, Toast};
 
 const HISTORY_LIMIT: usize = 192;
 const EVENT_LIMIT: usize = 160;
@@ -72,6 +72,12 @@ pub enum Effect {
     Task(String),
 }
 
+#[derive(Clone, Copy)]
+struct Pending {
+    request: u64,
+    remove: bool,
+}
+
 struct NativeNotice {
     instance: String,
     id: u32,
@@ -79,7 +85,7 @@ struct NativeNotice {
     app: String,
     actions: Vec<SourceAction>,
     deadline: Option<Instant>,
-    pending: Option<u64>,
+    pending: Option<Pending>,
     error: Option<&'static str>,
 }
 
@@ -98,6 +104,7 @@ enum Source {
 struct Notice {
     toast: Toast,
     source: Source,
+    received: String,
     read: bool,
     closed: bool,
 }
@@ -160,43 +167,75 @@ impl Notices {
                 }
             }
             Wire::Notify {
-                instance, id, generation, app_name, summary, body, timeout_ms, actions,
+                instance,
+                id,
+                generation,
+                app_name,
+                summary,
+                body,
+                timeout_ms,
+                actions,
             } => {
-                if self.instance.as_deref() != Some(&instance) || id == 0
+                if self.instance.as_deref() != Some(&instance)
+                    || id == 0
                     || generation <= self.last_native_generation
                 {
                     return None;
                 }
                 self.last_native_generation = generation;
                 for notice in &mut self.history {
-                    if matches!(&notice.source, Source::System(native) if native.instance == instance && native.id == id) {
+                    if matches!(&notice.source, Source::System(native) if native.instance == instance && native.id == id)
+                    {
                         notice.closed = true;
                         notice.read = true;
                     }
                 }
                 let app = bounded_text(&app_name, 128, false);
-                let title = title_or_fallback(&summary, if app.is_empty() { "系统通知" } else { &app });
+                let title =
+                    title_or_fallback(&summary, if app.is_empty() { "系统通知" } else { &app });
                 let body = bounded_text(&body, MAX_BODY_BYTES, true);
                 let mut keys = HashSet::new();
-                let actions = actions.into_iter().take(MAX_ACTIONS).filter_map(|action| {
-                    let label = bounded_text(&action.label, 160, false);
-                    if label.is_empty() || action.key.is_empty() || action.key.len() > 128
-                        || action.key.chars().any(hidden) || !keys.insert(action.key.clone())
-                    {
-                        return None;
-                    }
-                    Some(SourceAction { key: action.key, label })
-                }).collect();
-                let deadline = timeout_ms.map(|timeout| Instant::now()
-                    + Duration::from_millis(u64::from(timeout.min(60_000))));
+                let actions = actions
+                    .into_iter()
+                    .take(MAX_ACTIONS)
+                    .filter_map(|action| {
+                        let label = bounded_text(&action.label, 160, false);
+                        if label.is_empty()
+                            || action.key.is_empty()
+                            || action.key.len() > 128
+                            || action.key.chars().any(hidden)
+                            || !keys.insert(action.key.clone())
+                        {
+                            return None;
+                        }
+                        Some(SourceAction {
+                            key: action.key,
+                            label,
+                        })
+                    })
+                    .collect();
+                let deadline = timeout_ms.map(|timeout| {
+                    Instant::now() + Duration::from_millis(u64::from(timeout.min(60_000)))
+                });
                 let pop = self.owned() && deadline.is_none_or(|deadline| Instant::now() < deadline);
                 let native = NativeNotice {
-                    instance, id, generation, app, actions, deadline, pending: None, error: None,
+                    instance,
+                    id,
+                    generation,
+                    app,
+                    actions,
+                    deadline,
+                    pending: None,
+                    error: None,
                 };
                 let toast = self.store(title, body, Source::System(native));
                 return pop.then_some(toast);
             }
-            Wire::Closed { instance, id, generation } => {
+            Wire::Closed {
+                instance,
+                id,
+                generation,
+            } => {
                 if let Some(notice) = self.history.iter_mut().find(|notice| {
                     matches!(&notice.source, Source::System(native) if native.instance == instance
                         && native.id == id && native.generation == generation)
@@ -204,27 +243,49 @@ impl Notices {
                     notice.closed = true;
                 }
             }
-            Wire::Result { request: Some(request), ok, reason } => {
-                if let Some(notice) = self.history.iter_mut().find(|notice| {
-                    matches!(&notice.source, Source::System(native) if native.pending == Some(request))
-                }) {
-                    if let Source::System(native) = &mut notice.source {
-                        native.pending = None;
-                        if ok {
-                            native.error = None;
-                        } else if matches!(reason.as_deref(), Some("stale_notification" | "source_disconnected")) {
-                            notice.closed = true;
-                            native.error = Some("来源已关闭此通知");
-                        } else {
-                            native.error = Some("来源暂时无法处理此操作");
-                        }
-                    }
-                }
+            Wire::Result {
+                request: Some(request),
+                ok,
+                reason,
+            } => {
+                self.finish_request(request, ok, reason.as_deref());
             }
             Wire::Result { request: None, .. } => {}
             Wire::Stopped | Wire::Unavailable => self.disconnect(),
         }
         None
+    }
+
+    // A native close signal may arrive before the command result. Only the
+    // matched success acknowledges an explicit removal from local history.
+    fn finish_request(&mut self, request: u64, ok: bool, reason: Option<&str>) {
+        for (index, notice) in self.history.iter_mut().enumerate() {
+            let Source::System(native) = &mut notice.source else {
+                continue;
+            };
+            let Some(pending) = native.pending.filter(|p| p.request == request) else {
+                continue;
+            };
+            native.pending = None;
+            if ok && pending.remove {
+                self.remove(index);
+            } else if ok {
+                native.error = None;
+            } else if matches!(reason, Some("stale_notification" | "source_disconnected")) {
+                notice.closed = true;
+                native.error = Some("来源已关闭此通知");
+            } else {
+                native.error = Some("来源暂时无法处理此操作");
+            }
+            break;
+        }
+    }
+
+    fn remove(&mut self, index: usize) {
+        if self.pinned.as_deref() == Some(&self.history[index].toast.id) {
+            self.pinned = None;
+        }
+        self.history.remove(index);
     }
 
     /// An internal toast uses its input ID only as the task backlink.
@@ -250,6 +311,10 @@ impl Notices {
             .is_some_and(|notice| notice.toast.generation == generation)
     }
 
+    pub fn contains(&self, id: &str) -> bool {
+        self.get(id).is_some()
+    }
+
     pub fn active(&self, id: &str, generation: u64) -> bool {
         self.get(id).is_some_and(|notice| {
             notice.toast.generation == generation
@@ -265,7 +330,7 @@ impl Notices {
         self.history.iter().filter(|notice| !notice.read).count()
     }
 
-    pub fn page(&mut self, detail: Option<&str>, private: bool) -> Page {
+    pub fn page(&mut self, detail: Option<&str>, task_live: bool) -> Page {
         self.pinned = detail
             .filter(|id| self.get(id).is_some())
             .map(str::to_owned);
@@ -273,52 +338,35 @@ impl Notices {
             if let Some(notice) = self.history.iter_mut().find(|notice| notice.toast.id == id) {
                 notice.read = true;
             }
-            return self.detail_page(id);
+            return self.detail_page(id, task_live);
         }
-        let mut page = Page::new("notices", "通知");
-        if !self.owned() {
-            page.note = "系统通知服务未接入。任务通知仍可查看。".into();
-        }
+        let mut page = Page::new("notices", "通知").style(Style::Feed);
         if self.history.is_empty() {
-            page.push(Field::new("notices.empty", "暂无通知").readonly());
-            return page;
-        }
-        if self.unread() > 0 {
-            page.push(Field::new("notices.read_all", "全部标为已读").action());
+            return page.note("暂无通知");
         }
         for notice in self.history.iter().rev() {
-            let source = notice.source_label();
-            let summary = if private {
-                String::new()
-            } else {
-                concise_text(&notice.toast.body, 52)
-            };
-            let detail = if private {
-                "打开查看内容".into()
-            } else if summary.is_empty() {
-                source.to_owned()
-            } else {
-                format!("{source} · {summary}")
-            };
             let mut field = Field::new(
                 format!("notices.open.{}", notice.toast.id),
-                if private { source } else { &notice.toast.title },
+                &notice.toast.title,
             )
-            .note(detail)
+            .value(notice.source_label())
+            .note(concise_text(&notice.toast.body, 52))
             .action();
-            if !notice.read {
-                field.value = "未读".into();
-            }
+            field.timestamp = notice.received.clone();
+            field.unread = !notice.read;
             page.push(field);
+        }
+        if self.unread() > 0 {
+            page.push(
+                Field::new("notices.read_all", "全部已读")
+                    .action()
+                    .footer(Nav::X, Emphasis::Normal),
+            );
         }
         page
     }
 
     pub fn action(&mut self, detail: Option<&str>, key: &str) -> Result<Effect> {
-        if key == "notices.list" {
-            self.pinned = None;
-            return Ok(Effect::List);
-        }
         if detail.is_none() {
             if key == "notices.read_all" {
                 for notice in &mut self.history {
@@ -339,23 +387,23 @@ impl Notices {
             return Ok(Effect::Detail(id.to_owned()));
         }
         let id = detail.ok_or_else(|| anyhow!("通知操作不可用"))?;
-        let notice = self
-            .get(id)
+        let index = self
+            .history
+            .iter()
+            .position(|notice| notice.toast.id == id)
             .ok_or_else(|| anyhow!("这条通知已不在历史中"))?;
+        let notice = &self.history[index];
         if key == "notices.task" {
             return Ok(Effect::Task(
                 self.task(id).ok_or_else(|| anyhow!("通知没有关联任务"))?,
             ));
         }
-        if key == "notices.close" && matches!(&notice.source, Source::Task(_)) {
-            let notice = self
-                .history
-                .iter_mut()
-                .find(|notice| notice.toast.id == id)
-                .ok_or_else(|| anyhow!("这条通知已不在历史中"))?;
-            notice.closed = true;
-            notice.read = true;
-            return Ok(Effect::Detail(id.to_owned()));
+        if let Source::System(native) = &notice.source {
+            ensure!(native.pending.is_none(), "正在等待通知来源处理");
+        }
+        if key == "notices.close" && !notice.live_native(self.owned()) {
+            self.remove(index);
+            return Ok(Effect::List);
         }
         let Source::System(native) = &notice.source else {
             bail!("通知操作不可用")
@@ -364,7 +412,6 @@ impl Notices {
             !notice.closed && self.owned() && native.active(),
             "来源已关闭此通知"
         );
-        ensure!(native.pending.is_none(), "正在等待通知来源处理");
         let action = if key == "notices.close" {
             None
         } else {
@@ -391,15 +438,12 @@ impl Notices {
             .ok_or_else(|| anyhow!("系统通知服务不可用"))?
             .send(command)?;
         self.request = request;
-        if let Some(Notice {
-            source: Source::System(native),
-            read,
-            ..
-        }) = self.history.iter_mut().find(|notice| notice.toast.id == id)
-        {
-            native.pending = Some(request);
+        let remove = action.is_none();
+        let notice = &mut self.history[index];
+        if let Source::System(native) = &mut notice.source {
+            native.pending = Some(Pending { request, remove });
             native.error = None;
-            *read = true;
+            notice.read = true;
         }
         Ok(Effect::Detail(id.to_owned()))
     }
@@ -442,6 +486,7 @@ impl Notices {
         self.history.push_back(Notice {
             toast: original,
             source,
+            received: super::clock(),
             read: false,
             closed: false,
         });
@@ -458,57 +503,59 @@ impl Notices {
         }
     }
 
-    fn detail_page(&self, id: &str) -> Page {
+    fn detail_page(&self, id: &str, task_live: bool) -> Page {
         let Some(notice) = self.get(id) else {
             return Page::new("notices.detail", "通知详情")
-                .style(Style::Detail)
-                .note("这条通知已不在历史中。")
-                .fields([Field::new("notices.list", "返回通知列表").action()]);
+                .style(Style::Reader)
+                .note("这条通知已不在历史中。");
         };
         let mut page = Page::new(format!("notices.detail.{id}"), &notice.toast.title)
-            .style(Style::Detail)
-            .note(notice.source_label());
-        for (index, text) in body_rows(&notice.toast.body).into_iter().enumerate() {
-            page.push(Field::new(format!("notices.body.{index}"), text).readonly());
-        }
+            .style(Style::Reader)
+            .note(format!("{} · {}", notice.source_label(), notice.received));
+        page.body = notice.toast.body.clone();
+        let mut pending = false;
         match &notice.source {
-            Source::Task(task) => {
-                if task.is_some() {
-                    page.cursor = "notices.task".into();
-                    page.push(Field::new("notices.task", "打开任务").action().primary());
-                }
-                if !notice.closed {
-                    page.push(Field::new("notices.close", "关闭通知").action());
-                }
+            Source::Task(Some(task)) if task_live => {
+                let label = match task.as_str() {
+                    "home" => "查看游戏库",
+                    "files" => "打开文件管理",
+                    id if id.starts_with("import:") => "查看导入任务",
+                    _ => "切换到应用",
+                };
+                page.push(Field::new("notices.task", label).action());
             }
+            Source::Task(_) => {}
             Source::System(native) => {
-                let enabled =
-                    !notice.closed && self.owned() && native.active() && native.pending.is_none();
+                pending = native.pending.is_some();
                 if let Some(error) = native.error {
                     page.error = error.to_owned();
                 }
-                for (index, action) in native.actions.iter().enumerate() {
-                    page.push(
-                        Field::new(format!("notices.action.{index}"), &action.label)
-                            .action()
-                            .off(!enabled),
-                    );
-                }
-                if !notice.closed && native.active() && self.owned() {
-                    page.push(
-                        Field::new("notices.close", "关闭通知")
-                            .action()
-                            .off(!enabled),
-                    );
+                if notice.live_native(self.owned()) {
+                    for (index, action) in native.actions.iter().enumerate() {
+                        page.push(
+                            Field::new(format!("notices.action.{index}"), &action.label)
+                                .action()
+                                .off(pending),
+                        );
+                    }
                 }
             }
         }
-        page.push(Field::new("notices.list", "返回通知列表").action());
+        page.push(
+            Field::new("notices.close", "移除")
+                .action()
+                .footer(Nav::X, Emphasis::Normal)
+                .off(pending),
+        );
         page
     }
 }
 
 impl Notice {
+    fn live_native(&self, owned: bool) -> bool {
+        owned && !self.closed && matches!(&self.source, Source::System(native) if native.active())
+    }
+
     fn source_label(&self) -> &str {
         match &self.source {
             Source::Task(_) => "任务通知",
@@ -564,39 +611,6 @@ fn concise_text(text: &str, max_characters: usize) -> String {
         preview.push('…');
     }
     preview
-}
-
-fn body_rows(body: &str) -> Vec<String> {
-    const COLUMNS: usize = 44;
-    if body.is_empty() {
-        return Vec::new();
-    }
-    let mut lines = Vec::new();
-    for paragraph in body.split('\n') {
-        let mut line = String::new();
-        let mut columns = 0;
-        for ch in paragraph.chars() {
-            let width = if ch == '\t' {
-                4
-            } else if ch.is_ascii() {
-                1
-            } else {
-                2
-            };
-            if columns + width > COLUMNS {
-                lines.push(std::mem::take(&mut line));
-                columns = 0;
-            }
-            if ch == '\t' {
-                line.push_str("    ");
-            } else {
-                line.push(ch);
-            }
-            columns += width;
-        }
-        lines.push(line);
-    }
-    lines
 }
 
 struct Bridge {
@@ -868,21 +882,63 @@ mod tests {
     }
 
     #[test]
-    fn privacy_hides_title_and_preview_until_explicit_open() {
+    fn feed_shows_title_and_preview_and_opening_marks_it_read() {
         let mut notices = isolated();
-        let toast = notices.push(task_notice("import:private"));
-        let list = notices.page(None, true);
-        let wire = serde_json::to_string(&list).unwrap();
-        assert!(!wire.contains("任务完成") && !wire.contains("校验通过"));
-        assert!(wire.contains("任务通知") && wire.contains("未读"));
+        let toast = notices.push(task_notice("import:fixture"));
+        let feed = notices.page(None, false);
+        assert!(!serde_json::to_string(&feed)
+            .unwrap()
+            .contains("import:fixture"));
+        assert!(feed.fields[0].unread);
         assert_eq!(notices.unread(), 1);
-        assert!(serde_json::to_string(&notices.page(None, false))
-            .unwrap()
-            .contains("校验通过"));
-        assert!(serde_json::to_string(&notices.page(Some(&toast.id), true))
-            .unwrap()
-            .contains("校验通过"));
+        assert_eq!(feed.style, Style::Feed);
+        assert_eq!(feed.fields[0].label, "任务完成");
+        assert_eq!(feed.fields[0].detail, "存档 校验通过");
+        assert_eq!(feed.fields[0].value, "任务通知");
+        assert_eq!(feed.fields[0].timestamp.len(), 5);
+        assert_eq!(feed.fields[1].footer.unwrap().nav, Nav::X);
+        let reader = notices.page(Some(&toast.id), false);
+        assert_eq!(reader.style, Style::Reader);
+        assert_eq!(
+            reader.note,
+            format!("任务通知 · {}", feed.fields[0].timestamp)
+        );
+        assert_eq!(reader.body, "存档\n校验通过");
+        assert_eq!(reader.fields.len(), 1);
+        assert_eq!(reader.fields[0].key, "notices.close");
         assert_eq!(notices.unread(), 0);
+        let list = notices.page(None, false);
+        assert_eq!(list.fields.len(), 1);
+        assert!(!list.fields[0].unread);
+    }
+
+    #[test]
+    fn long_text_stays_in_one_reader_and_read_all_keeps_history() {
+        let mut notices = isolated();
+        let empty = notices.page(None, false);
+        assert_eq!(empty.note, "暂无通知");
+        assert!(empty.fields.is_empty());
+        let long = "文\n".repeat(MAX_BODY_BYTES);
+        let a = notices.push(Toast {
+            body: long.clone(),
+            ..task_notice("home")
+        });
+        notices.push(task_notice("files"));
+        assert_eq!(notices.unread(), 2);
+        assert_eq!(
+            notices.action(None, "notices.read_all").unwrap(),
+            Effect::List
+        );
+        assert_eq!(notices.unread(), 0);
+        let feed = notices.page(None, false);
+        assert_eq!(feed.fields.len(), 2);
+        assert_eq!(feed.fields[1].key, format!("notices.open.{}", a.id));
+        assert!(feed.fields[1].detail.chars().count() <= 53);
+        let reader = notices.page(Some(&a.id), true);
+        assert_eq!(reader.body, long[..MAX_BODY_BYTES].trim());
+        assert_eq!(reader.fields.len(), 2);
+        assert_eq!(reader.fields[0].label, "查看游戏库");
+        assert!(serde_json::to_vec(&reader).unwrap().len() < MAX_BODY_BYTES * 2);
     }
 
     #[test]
@@ -911,19 +967,23 @@ mod tests {
             Effect::Detail(a.id.clone())
         );
         let page = notices.page(Some(&a.id), true);
-        assert_eq!(page.cursor, "notices.task");
-        assert!(page.fields.iter().any(|field| field.label == "校验通过"));
+        assert_eq!(page.fields[0].key, "notices.task");
+        assert_eq!(page.fields[0].label, "查看导入任务");
+        assert_eq!(page.fields[1].footer.unwrap().nav, Nav::X);
+        assert_eq!(page.body, "存档\n校验通过");
         assert_eq!(notices.unread(), 1);
-        assert_eq!(
-            notices.action(Some(&a.id), "notices.close").unwrap(),
-            Effect::Detail(a.id.clone())
-        );
-        assert!(!notices.active(&a.id, a.generation));
-        assert!(notices.exists(&a.id, a.generation));
         assert_eq!(
             notices.action(Some(&a.id), "notices.task").unwrap(),
             Effect::Task("import:game".into())
         );
+        assert_eq!(
+            notices.action(Some(&a.id), "notices.close").unwrap(),
+            Effect::List
+        );
+        assert!(!notices.exists(&a.id, a.generation));
+        assert!(notices.action(Some(&a.id), "notices.task").is_err());
+        assert_eq!(notices.task(&b.id).as_deref(), Some("import:game"));
+        assert_eq!(notices.unread(), 1);
     }
 
     #[test]
@@ -935,7 +995,7 @@ mod tests {
             owned: true,
         });
         let a = notices.handle(wire(1, "Original\u{202e} title")).unwrap();
-        notices.page(Some(&a.id), true);
+        notices.page(Some(&a.id), false);
         let b = notices.handle(wire(2, "New title")).unwrap();
         assert_eq!(notices.unread(), 1);
         assert!(!notices.active(&a.id, a.generation));
@@ -957,11 +1017,43 @@ mod tests {
             notices.push(task_notice("test"));
         }
         assert_eq!(notices.history.len(), HISTORY_LIMIT);
-        let page = notices.page(Some(&a.id), true);
+        let page = notices.page(Some(&a.id), false);
         assert_eq!(page.title, "Original title");
-        assert!(page.fields.iter().any(|field| field.label == "第二行"));
+        assert_eq!(page.body, "Line one\n第二行\nLast line");
+        assert_eq!(page.fields.len(), 1);
+        assert_eq!(page.fields[0].key, "notices.close");
         assert!(notices.action(Some(&a.id), "notices.action.0").is_err());
         assert!(notices.exists(&a.id, a.generation));
+        assert_eq!(
+            notices.action(Some(&a.id), "notices.close").unwrap(),
+            Effect::List
+        );
+        assert!(!notices.contains(&a.id));
+    }
+
+    #[test]
+    fn expired_native_actions_are_unavailable_before_a_close_event() {
+        let mut notices = isolated();
+        notices.live.store(true, Ordering::Release);
+        notices.handle(Wire::Ready {
+            instance: INSTANCE.into(),
+            owned: true,
+        });
+        let mut message = wire(1, "Timeout");
+        if let Wire::Notify { timeout_ms, .. } = &mut message {
+            *timeout_ms = Some(0);
+        }
+        assert!(notices.handle(message).is_none());
+        let id = notices.history[0].toast.id.clone();
+        let reader = notices.page(Some(&id), false);
+        assert_eq!(reader.fields.len(), 1);
+        assert_eq!(reader.fields[0].key, "notices.close");
+        assert!(notices.action(Some(&id), "notices.action.0").is_err());
+        assert_eq!(
+            notices.action(Some(&id), "notices.close").unwrap(),
+            Effect::List
+        );
+        assert!(!notices.contains(&id));
     }
 
     #[test]
@@ -1013,6 +1105,7 @@ print(json.dumps(dict(event="ready", instance=instance, owned=True)), flush=True
 print(json.dumps(dict(event="notify", instance=instance, id=41, generation=8,
     app_name="Fixture", summary="Requested", body="Full\nbody", timeout_ms=None,
     actions=[dict(key="internal-key", label="View source")])), flush=True)
+fail_close = True
 for line in sys.stdin:
     message = json.loads(line)
     with open({path}, "a", encoding="utf8") as log:
@@ -1020,6 +1113,12 @@ for line in sys.stdin:
     if message["command"] == "shutdown":
         print(json.dumps(dict(event="stopped")), flush=True)
         break
+    if message["command"] == "close":
+        if fail_close:
+            fail_close = False
+            print(json.dumps(dict(event="result", request=message["request"], ok=False)), flush=True)
+            continue
+        print(json.dumps(dict(event="closed", instance=instance, id=41, generation=8)), flush=True)
     print(json.dumps(dict(event="result", request=message["request"], ok=True)), flush=True)
 "#
             ),
@@ -1054,6 +1153,30 @@ for line in sys.stdin:
             .unwrap();
         assert!(matches!(result, Wire::Result { ok: true, .. }));
         notices.handle(result);
+        assert!(notices.contains(id));
+        let next = |notices: &mut Notices| {
+            let event = notices
+                .events()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            notices.handle(event);
+        };
+        notices.action(Some(id), "notices.close").unwrap();
+        assert!(notices.action(Some(id), "notices.close").is_err());
+        assert!(notices
+            .page(Some(id), false)
+            .fields
+            .iter()
+            .all(|field| field.disabled));
+        next(&mut notices);
+        assert!(notices.contains(id));
+        assert!(!notices.page(Some(id), false).error.is_empty());
+        notices.action(Some(id), "notices.close").unwrap();
+        next(&mut notices);
+        assert!(notices.contains(id));
+        assert!(notices.action(Some(id), "notices.close").is_err());
+        next(&mut notices);
+        assert!(!notices.contains(id));
         notices.shutdown();
         assert!(!notices.owned());
         let commands = fs::read_to_string(command_log).unwrap();
@@ -1061,12 +1184,14 @@ for line in sys.stdin:
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .collect::<Vec<_>>();
-        assert_eq!(commands.len(), 2);
+        assert_eq!(commands.len(), 4);
         assert_eq!(commands[0]["instance"], INSTANCE);
         assert_eq!(commands[0]["id"], 41);
         assert_eq!(commands[0]["generation"], 8);
         assert_eq!(commands[0]["key"], "internal-key");
-        assert_eq!(commands[1]["command"], "shutdown");
+        assert_eq!(commands[1]["command"], "close");
+        assert_eq!(commands[2]["command"], "close");
+        assert_eq!(commands[3]["command"], "shutdown");
     }
 
     #[test]

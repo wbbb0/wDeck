@@ -541,10 +541,19 @@ impl Core {
         }
         Ok(())
     }
+    fn refresh_task_notice(&mut self, id: &str) -> Result<()> {
+        if let Some(View::Notice(key)) = self.pages.view(Role::Shell) {
+            if self.notices.task(&key).as_deref() == Some(id) {
+                self.update_notices()?;
+            }
+        }
+        Ok(())
+    }
     fn forget_run(&mut self, id: &str) -> Result<()> {
         self.launch_focused(id);
         self.focus.forget(id);
         self.tasks.remove(id);
+        self.refresh_task_notice(id)?;
         self.played.remove(id);
         self.pages.changed_launch.remove(id);
         if self.tasks.install(id).is_some() {
@@ -691,6 +700,7 @@ impl Core {
                 Outcome::Show(key) if requested => self.go(&key)?,
                 Outcome::Show(_) => {}
                 Outcome::Dismiss(id) => {
+                    self.refresh_task_notice(&id)?;
                     if !self.known_task(&id) {
                         self.focus.forget(&id);
                     }
@@ -732,7 +742,7 @@ impl Core {
             match item {
                 S::Page(page) => {
                     if let Some(view @ View::Saves(_)) = self.pages.view(Role::Home) {
-                        self.present(Role::Home, view, page);
+                        self.present(Role::Home, view, *page);
                     }
                 }
                 S::Close => {

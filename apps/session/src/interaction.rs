@@ -511,9 +511,11 @@ impl Core {
     pub(super) fn banner(&mut self, t: Toast) {
         let toast = self.notices.push(t);
         self.toast(toast);
+        if let Err(error) = self.update_notices() {
+            eprintln!("notification refresh: {error}");
+        }
     }
     pub(super) fn toast(&mut self, t: Toast) {
-        self.status();
         if self.control.leaving.is_some()
             || self.theme.quiet
             || !self.focus.confirmed
@@ -540,13 +542,9 @@ impl Core {
             let _ = self.ready_window();
         }
     }
-    pub(super) fn publish_toast(&mut self, mut t: Toast) -> Result<()> {
+    pub(super) fn publish_toast(&mut self, t: Toast) -> Result<()> {
         if self.theme.quiet || !self.notices.active(&t.id, t.generation) {
             return self.hide_toast();
-        }
-        if self.theme.private {
-            t.title = "收到新通知".into();
-            t.body = "按 Home 查看".into();
         }
         let notice = Notice {
             id: t.id.clone(),

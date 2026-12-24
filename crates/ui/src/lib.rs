@@ -139,6 +139,39 @@ pub enum Edit {
     },
     Custom(String),
 }
+/// Preserve the item across live reordering. Returning from a detail view
+/// after removal prefers a neighbor in the previous reading order.
+struct Bookmark {
+    current: String,
+    neighbors: [Option<String>; 2],
+}
+impl Bookmark {
+    fn capture(panel: &Panel) -> Option<Self> {
+        if panel.page.style == Style::Reader {
+            return None;
+        }
+        let current = panel.field()?.key.clone();
+        let neighbors = if panel.page.style == Style::Feed {
+            [Some(panel.index + 1), panel.index.checked_sub(1)].map(|i| {
+                i.and_then(|n| panel.page.fields.get(n))
+                    .map(|f| f.key.clone())
+            })
+        } else {
+            [None, None]
+        };
+        Some(Self { current, neighbors })
+    }
+    fn restore(&self, page: &Page) -> Option<String> {
+        std::iter::once(&self.current)
+            .chain(self.neighbors.iter().flatten())
+            .find(|key| {
+                page.fields
+                    .iter()
+                    .any(|f| f.key == **key && f.footer.is_none())
+            })
+            .cloned()
+    }
+}
 pub struct Context {
     pub w: Deck,
     pub role: Role,
@@ -152,7 +185,7 @@ pub struct Context {
     art: Cache,
     edit: Option<Edit>,
     editor_limit: usize,
-    memory: HashMap<String, String>,
+    memory: HashMap<String, Bookmark>,
     msg_timer: slint::Timer,
     pub current_toast: Option<Toast>,
     pub theme: Theme,
@@ -213,11 +246,11 @@ impl Context {
     }
     pub fn set_page(&mut self, p: Option<Page>) {
         if let Some(old) = self.remote.as_ref() {
-            if let Some(f) = old.field() {
+            if let Some(bookmark) = Bookmark::capture(old) {
                 if self.memory.len() > 128 {
                     self.memory.clear();
                 }
-                self.memory.insert(old.page.id.clone(), f.key.clone());
+                self.memory.insert(old.page.id.clone(), bookmark);
             }
             if p.as_ref()
                 .is_none_or(|new| new.id != old.page.id || new.revision != old.page.revision)
@@ -248,8 +281,8 @@ impl Context {
         }
         if let Some(mut p) = p {
             if p.cursor.is_empty() && self.remote.as_ref().is_none_or(|v| v.page.id != p.id) {
-                if let Some(f) = self.memory.get(&p.id) {
-                    p.cursor = f.clone();
+                if let Some(key) = self.memory.get(&p.id).and_then(|b| b.restore(&p)) {
+                    p.cursor = key;
                 }
             }
             self.remote.get_or_insert_with(Panel::default).replace(p);
@@ -461,6 +494,8 @@ impl Runtime {
         } else if let Some(p) = c.panel() {
             let primary = if p.field().is_none_or(|f| f.disabled) {
                 ""
+            } else if p.page.style == Style::Feed {
+                "查看"
             } else {
                 "选择"
             };
@@ -468,7 +503,12 @@ impl Runtime {
                 hints(&c.w, &[]);
             } else if !compact
                 || dialog
-                || (p.footer(Nav::Y).is_some() && !adjusting && !c.w.get_on_rail())
+                || (!adjusting
+                    && !c.w.get_on_rail()
+                    && (matches!(p.page.style, Style::Feed | Style::Reader)
+                        || [Nav::B, Nav::X, Nav::Y]
+                            .into_iter()
+                            .any(|nav| p.footer(nav).is_some())))
             {
                 let command = |nav, fallback| {
                     p.footer(nav)

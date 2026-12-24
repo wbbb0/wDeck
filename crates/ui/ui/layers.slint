@@ -21,7 +21,7 @@ export component Sidebar inherits Rectangle {
     clip:true;
     TouchArea {clicked=>{root.dismiss();}}
     panel:=Rectangle {
-        width:402*Palette.u;
+        width:Palette.sidebar-content + 65*Palette.u;
         x:root.width - (root.opened ? self.width : 0px);
         animate x {duration:Palette.smooth;easing:cubic-bezier(0.17,0.84,0.26,1);}
         background:Palette.paper;

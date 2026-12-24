@@ -55,8 +55,9 @@ impl Core {
             Field::new("battery", "电池与供电")
                 .value(&self.status.battery)
                 .glyph("power"),
-            Field::new("quiet", "免打扰").toggle(self.theme.quiet),
-            Field::new("private", "隐藏通知内容").toggle(self.theme.private),
+            Field::new("quiet", "免打扰")
+                .note("不弹出横幅，通知仍保留在侧边栏")
+                .toggle(self.theme.quiet),
             Field::new("double", "双击 Home 切换应用")
                 .toggle(db::preference(&self.db, "double_home")?.unwrap_or(true)),
             Field::new("notify", "系统通知")
@@ -275,11 +276,10 @@ impl Core {
                 self.send_input(Input::SetDoubleClick(on))?;
             }
             _ if key.starts_with("tint:")
-                || matches!(key, "quiet" | "private" | "light" | "dark" | "reduced") =>
+                || matches!(key, "quiet" | "light" | "dark" | "reduced") =>
             {
                 match key {
                     "quiet" => self.theme.quiet = value == "true",
-                    "private" => self.theme.private = value == "true",
                     "reduced" => self.theme.reduced = value == "true",
                     "light" | "dark" => self.theme.light = key == "light",
                     _ => self.theme.accent = key[5..].parse::<u8>()?.min(7),
@@ -287,7 +287,7 @@ impl Core {
                 db::set(&self.db, "theme", &self.theme)?;
                 self.ui.broadcast(Event::Theme(self.theme.clone()));
                 self.send_input(Input::SetQuiet(self.theme.quiet))?;
-                if self.theme.quiet || key == "private" && self.theme.private {
+                if self.theme.quiet {
                     self.hide_toast()?;
                 }
             }

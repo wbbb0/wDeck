@@ -335,11 +335,17 @@ impl Core {
             View::Shelf(tab) => match tab {
                 0 => self.quick_page(),
                 1 => self.playing_page(),
-                2 => self.notices.page(None, self.theme.private),
+                2 => self.notices.page(None, false),
                 _ => Page::new("power", "电源")
                     .fields([Field::new("power", "电源选项").glyph("power")]),
             },
-            View::Notice(id) => self.notices.page(Some(id), self.theme.private),
+            View::Notice(id) => {
+                let live = self
+                    .notices
+                    .task(id)
+                    .is_some_and(|task| self.known_task(&task));
+                self.notices.page(Some(id), live)
+            }
         };
         self.present(r, view, p);
         self.status();
@@ -356,7 +362,13 @@ impl Core {
                 Some(View::Shelf(2) | View::Notice(_))
             )
         {
-            self.render_page(Role::Shell)?;
+            if matches!(self.pages.view(Role::Shell), Some(View::Notice(id)) if !self.notices.contains(&id))
+            {
+                self.pages.detail = None;
+                self.pop(Role::Shell)?;
+            } else {
+                self.render_page(Role::Shell)?;
+            }
         }
         Ok(())
     }
@@ -554,6 +566,7 @@ impl Core {
                         if self.known_task(&id) {
                             self.go(&id)?;
                         } else {
+                            self.update_notices()?;
                             self.inform("该任务已经结束");
                         }
                     }

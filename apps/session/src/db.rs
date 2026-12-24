@@ -216,10 +216,7 @@ pub fn set<T: Serialize>(db: &Connection, key: &str, v: &T) -> Result<()> {
     Ok(())
 }
 pub fn theme(db: &Connection) -> Result<Theme> {
-    Ok(preference(db, "theme")?.unwrap_or_else(|| Theme {
-        private: true,
-        ..Theme::default()
-    }))
+    Ok(preference(db, "theme")?.unwrap_or_default())
 }
 /// Trials have a different registration database. They cannot see which
 /// folders the regular library has claimed, so they must never relocate them.
@@ -423,6 +420,24 @@ pub fn reconcile(db: &Connection, catalog: &SteamCatalog) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn notification_defaults_and_legacy_theme() {
+        let db = Connection::open_in_memory().unwrap();
+        configure(&db).unwrap();
+        assert!(!theme(&db).unwrap().quiet);
+        let legacy = serde_json::json!({"private":true, "accent":4, "quiet":false});
+        set(&db, "theme", &legacy).unwrap();
+        let mut loaded = theme(&db).unwrap();
+        assert_eq!(loaded.accent, 4);
+        assert!(!loaded.quiet);
+        assert!(serde_json::to_value(&loaded)
+            .unwrap()
+            .get("private")
+            .is_none());
+        loaded.quiet = true;
+        set(&db, "theme", &loaded).unwrap();
+        assert!(theme(&db).unwrap().quiet);
+    }
     #[test]
     fn trial_and_regular_move_sources_do_not_overlap() {
         let home = Path::new("/var/home/player");

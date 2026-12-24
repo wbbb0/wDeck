@@ -171,7 +171,7 @@ fn effective(
 
 #[derive(Clone, Debug)]
 pub enum Outcome {
-    Page(Page),
+    Page(Box<Page>),
     Notify(Toast),
     Close,
 }
@@ -512,7 +512,7 @@ impl Archives {
         self.revision = self.revision.saturating_add(1);
         if let Some(view) = &mut self.active {
             view.revision = self.revision;
-            vec![Outcome::Page(render(view))]
+            vec![Outcome::Page(Box::new(render(view)))]
         } else {
             Vec::new()
         }

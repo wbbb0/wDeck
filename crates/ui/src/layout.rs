@@ -12,12 +12,15 @@ pub(crate) struct Metrics {
     pub pad: f32,
     pub columns: usize,
     grid: bool,
+    document: bool,
 }
 impl Metrics {
     pub fn new(p: &Page, width: f32, compact: bool, hide_title: bool) -> Self {
         let (height, gap, pad) = match p.style {
             Style::Tiles => (116., 16., 39.),
             Style::Appearance => (76., 16., 39.),
+            Style::Feed => (86., 8., 12.),
+            Style::Reader => (46., 8., 18.),
             Style::Browser => (47., 5., 34.),
             Style::Dialog | Style::Confirm => (49., 7., 20.),
             _ if compact => (53., 6., 12.),
@@ -63,6 +66,7 @@ impl Metrics {
             head: title + note + steps,
             columns,
             grid,
+            document: p.style == Style::Reader,
         }
     }
 }
@@ -149,16 +153,39 @@ impl Flow {
     pub fn follow_focus(&mut self) {
         self.manual = false;
     }
+    pub fn reading(&self) -> bool {
+        self.metrics.document
+            && (self.rows.is_empty()
+                || self.metrics.head + self.metrics.height > self.scroll + self.viewport + 0.5)
+    }
+    /// Traverse continuous text before moving between the actions below it.
+    pub fn read_step(&mut self, index: usize, nav: Nav) -> bool {
+        if !self.metrics.document || index != 0 {
+            return false;
+        }
+        let delta = match nav {
+            Nav::Lt => -self.scroll,
+            Nav::Up if self.scroll > 0. => -72.,
+            Nav::Down if self.reading() => 72.,
+            Nav::Rt if self.reading() => (self.viewport - 40.).max(72.),
+            _ => return false,
+        };
+        self.pan(index, delta, false);
+        true
+    }
     /// Pan the viewport first. When focus leaves the visible rows, move it
     /// to the nearest complete row so the next controller press is visible.
     pub fn pan(&mut self, index: usize, dy: f32, dragging: bool) -> usize {
         let bounds = Bounds::new(self.extent, self.viewport);
-        if self.rows.is_empty() || self.extent <= self.viewport || self.viewport == 0. {
+        if self.extent <= self.viewport || self.viewport == 0. {
             return index;
         }
         self.manual = true;
         self.dragging = dragging;
         self.scroll = bounds.clamp(self.scroll + dy);
+        if self.rows.is_empty() || self.reading() {
+            return 0;
+        }
         let first = self
             .rows
             .partition_point(|r| r.y < self.scroll)
@@ -193,12 +220,15 @@ impl Flow {
         if let Some(r) = self.rows.get(i) {
             // Preserve a manual position across refresh while focus stays visible.
             self.manual &= r.y >= self.scroll && r.y + self.metrics.height <= self.scroll + view;
-            if !self.manual {
+            if self.metrics.document && i == 0 {
+                // Enter at the heading even if the first button is many screens away.
+                self.scroll = self.scroll.min((r.y - 8.).max(0.));
+            } else if !self.manual {
                 let bottom = r.y + self.metrics.height + 8.;
                 self.scroll =
                     bounds.reveal(self.scroll, (if i == 0 { 0. } else { r.top - 8. })..bottom);
             }
-        } else {
+        } else if !self.metrics.document {
             self.scroll = 0.;
         }
         self.scroll = bounds.clamp(self.scroll);
@@ -224,6 +254,33 @@ impl Flow {
 mod tests {
     use super::*;
     use wdeck_protocol::Field;
+    #[test]
+    fn long_document_starts_at_heading_and_only_visible_actions_receive_focus() {
+        for with_action in [false, true] {
+            let mut p = Page::new("article", "通知").style(Style::Reader);
+            if with_action {
+                p.push(Field::new("open", "查看任务").action());
+            }
+            let mut metrics = Metrics::new(&p, 337., true, false);
+            metrics.head = 1100.;
+            let mut flow = Flow::default();
+            flow.build(&p, metrics);
+            let mut offset = 0;
+            flow.reveal(0, &mut offset, 460.);
+            assert_eq!(flow.scroll, 0.);
+            assert!(flow.reading());
+            assert!(flow.read_step(0, Nav::Rt));
+            flow.reveal(0, &mut offset, 460.);
+            assert!(flow.scroll > 0. && flow.reading());
+            flow.read_step(0, Nav::Rt);
+            flow.reveal(0, &mut offset, 460.);
+            assert_ne!(flow.reading(), with_action);
+            flow.read_step(0, Nav::Lt);
+            flow.reveal(0, &mut offset, 460.);
+            assert!(flow.reading());
+            assert_eq!(flow.scroll, 0.);
+        }
+    }
     #[test]
     fn reflow_changes_both_navigation_and_geometry() {
         let mut p = Page::new("form", "Form");

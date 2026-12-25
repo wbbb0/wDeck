@@ -91,6 +91,15 @@ impl Core {
             }
             return Ok(());
         }
+        if matches!(
+            msg.command,
+            Command::TypeKey { .. } | Command::HideKeyboard { .. }
+        ) {
+            if r == Role::Shell && generation == self.focus.epoch {
+                self.keyboard_command(msg.command)?;
+            }
+            return Ok(());
+        }
         if !self.focus.valid(generation, r) {
             return Ok(());
         }
@@ -643,7 +652,8 @@ impl Core {
         self.hide_unused_passive_shell()
     }
     pub(super) fn hide_unused_passive_shell(&mut self) -> Result<()> {
-        if self.notice.is_some()
+        if self.control.keyboard.busy()
+            || self.notice.is_some()
             || self.deferred_toast.is_some()
             || self.volume_needs_passive_shell()
         {

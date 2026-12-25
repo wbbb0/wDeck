@@ -159,6 +159,13 @@ pub enum BottomAction {
 
 #[derive(Clone, Debug)]
 pub enum InputCommand {
+    TouchKey {
+        generation: u64,
+        key: Key,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+    },
     /// Physical activity reporting is opt-in, independently of output focus.
     SetIdleTracking(bool),
     /// Close intercepted input before dimming; reopen on positive readback.

@@ -21,6 +21,7 @@ enum Source {
     Stick(u64, usize),
     StickDirection(u64, usize, usize),
     Bottom(OutputButton),
+    Keyboard,
 }
 
 impl Source {
@@ -451,6 +452,34 @@ impl Engine {
             }
             InputCommand::BottomBrightness { request, restored } => {
                 self.bottom.brightness(request, restored, now)
+            }
+            InputCommand::TouchKey {
+                generation,
+                key,
+                ctrl,
+                alt,
+                shift,
+            } if generation == self.generation
+                && !self.suspended
+                && self.main_awake
+                && self.target != Target::Disabled =>
+            {
+                // One atomic tap. Do not release keys still held by another source.
+                for key in [
+                    ctrl.then_some(Key::Control),
+                    alt.then_some(Key::Alt),
+                    shift.then_some(Key::Shift),
+                    Some(key),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    self.hold(
+                        Source::Keyboard,
+                        Destination::Output(OutputButton::Key(key)),
+                    );
+                }
+                self.release(|source| source == Source::Keyboard);
             }
             InputCommand::BottomAction {
                 generation,

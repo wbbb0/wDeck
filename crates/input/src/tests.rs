@@ -1362,3 +1362,40 @@ fn native_pad_never_translates_to_mouse_or_keys_and_preserves_reserved_buttons()
         [InputEvent::QuickAccess { .. }]
     ));
 }
+
+#[test]
+fn overlay_chords_are_scoped_to_an_awake_confirmed_target() {
+    let mut engine = Engine::default();
+    let now = Instant::now();
+    let chord = |generation| InputCommand::TouchKey {
+        generation,
+        key: Key::A,
+        ctrl: true,
+        shift: true,
+        alt: false,
+    };
+    for target in [UI, Target::Game { window: 85 }] {
+        focus(&mut engine, target, Preset::desktop());
+        let epoch = engine.generation;
+        take(&mut engine);
+        engine.configure(chord(epoch - 1), now);
+        assert!(take(&mut engine).1.is_empty());
+        engine.configure(chord(epoch), now);
+        assert_eq!(
+            take(&mut engine).1,
+            [
+                key(Key::Control, true),
+                key(Key::Shift, true),
+                key(Key::A, true),
+                key(Key::A, false),
+                key(Key::Shift, false),
+                key(Key::Control, false)
+            ]
+        );
+        engine.configure(InputCommand::SetMainAwake(false), now);
+        take(&mut engine);
+        engine.configure(chord(epoch), now);
+        assert!(take(&mut engine).1.is_empty());
+        engine.configure(InputCommand::SetMainAwake(true), now);
+    }
+}

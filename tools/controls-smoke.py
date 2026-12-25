@@ -199,6 +199,41 @@ def exercise_sidebar(app, temporary):
         print("Held reset cancels on focus movement, return to the same item, and page replacement")
 
 
+def exercise_keyboard(app, temporary):
+    # Passive shells may emit only the keyboard actions bound to the current token.
+    with smoke.client(app, "shell", temporary) as (link, _):
+        link.settimeout(4)
+        activation = dict(generation=2, active=False, visible=True, task="shell")
+        smoke.send(link, {"Activation": activation})
+        smoke.send(link, {"TouchKeyboard": {"token": 71}})
+        ping(link, 801)
+        time.sleep(.25)
+
+        def click(x, y):
+            smoke.xd("mousemove", x, y, "click", 1)
+
+        def chord(code, **modifiers):
+            values = dict(token=71, code=code, ctrl=False, alt=False, shift=False)
+            expect(link, {"TypeKey": dict(values, **modifiers)})
+
+        click(115, 605)
+        click(210, 545)
+        chord("a", shift=True)
+        for x, y, code in [(1090, 604, "up"), (1090, 665, "down"), (1190, 604, "delete")]:
+            click(x, y)
+            chord(code)
+        click(660, 360)
+        click(173, 425)
+        chord("f2")
+        click(900, 360)
+        expect(link, {"HideKeyboard": {"token": 71}})
+        smoke.send(link, {"TouchKeyboard": {"token": 0}})
+        ping(link, 802)
+        click(210, 545)
+        ping(link, 803)
+        print("Passive keyboard taps, modifiers, full arrows, functions and dismissal passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("import_app", type=Path)
@@ -207,6 +242,7 @@ def main():
     with tempfile.TemporaryDirectory() as temporary:
         exercise_import(args.import_app.resolve(), Path(temporary))
         exercise_sidebar(args.shell_app.resolve(), Path(temporary))
+        exercise_keyboard(args.shell_app.resolve(), Path(temporary))
 
 
 if __name__ == "__main__":

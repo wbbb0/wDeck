@@ -162,6 +162,9 @@ export component Deck inherits Window {
     in property <bool> volume-visible;
     in property <int> volume-percent;
     in property <bool> volume-muted;
+    in-out property <bool> editor-keys;
+    in property <bool> main-keyboard;
+    in-out property <bool> keyboard-top;
     in property <bool> editing;
     in-out property <string> value;
     in property <string> editor-title;
@@ -383,7 +386,20 @@ export component Deck inherits Window {
         outside=>{if root.live-dialog {root.action("B");}}
         wheel(n)=>{if root.live-dialog {root.wheel(0,n);}}
     }
+    if role=="shell" && root.main-keyboard : Rectangle {
+        TouchArea {clicked=>{root.action("HideKeyboard");}}
+        TouchPanel {
+            overlay:true; at-top:root.keyboard-top;
+            height:parent.height * 0.56;
+            y:root.keyboard-top ? 0px : parent.height - self.height;
+            keyboard:true; functions:root.functions; keys:root.bottom-keys;
+            key-down:root.bottom-key-down;shift:root.bottom-shift;ctrl:root.bottom-ctrl;alt:root.bottom-alt;
+            touch(op,px,py)=>{root.touch(op,px,py);}
+            action(n)=>{if n=="MoveKeyboard" {root.keyboard-top=!root.keyboard-top;} else {root.action(n);}}
+        }
+    }
     if editing : Editor {
+        expanded <=> root.editor-keys;
         x:0px;y:0px;width:parent.width;height:parent.height - root.foot;title:root.editor-title;secret:root.secret;value<=>root.value;
         keys:root.keys;index:root.key-index;shifted:root.shifted;paste-request:root.paste-request;
         init=>{self.take-focus();}

@@ -112,7 +112,8 @@ def control_layout():
             assert row is not None, "control center layout was not stored"
             return [(card["id"], card["visible"]) for card in json.loads(row[0])]
 
-        default_order = ["quick.wifi", "quick.bluetooth", "quiet", "quick.mute", "quick.light", "reduced"]
+        default_order = ["quick.wifi", "quick.bluetooth", "quiet", "quick.mute", "quick.light", "reduced",
+                         "quick.keyboard", "quick.auto_keyboard"]
         assert cards() == [(card, card != "quick.wifi") for card in default_order]
 
         # Choose the third position and return. A should reopen the moved card.

@@ -100,6 +100,7 @@ pub struct Theme {
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Status {
+    pub auto_keyboard: bool,
     pub clock: String,
     pub battery: String,
     pub plugged: bool,

@@ -190,6 +190,8 @@ mod tests {
                 QuickControl::Bluetooth,
                 QuickControl::Quiet,
                 QuickControl::Light,
+                QuickControl::Keyboard,
+                QuickControl::AutoKeyboard,
             ]
         );
         db::set(&db, PREFERENCE, &"malformed preference")?;
@@ -207,14 +209,18 @@ mod tests {
         }
         assert_eq!(layout.visible().count(), 0);
         layout.edit(Some(QuickControl::Reduced), POSITION, "0");
-        layout.edit(Some(QuickControl::Reduced), POSITION, "6");
+        layout.edit(
+            Some(QuickControl::Reduced),
+            POSITION,
+            &QuickControl::ALL.len().to_string(),
+        );
         layout.save(&db)?;
         let mut layout = QuickLayout::load(&db)?;
         let page = layout.page();
         let card_key = "layout.card.reduced";
         assert_eq!(page.fields[0].key, card_key);
         assert_eq!(page.fields[0].value, "隐藏");
-        assert_eq!(page.fields.len(), 7);
+        assert_eq!(page.fields.len(), QuickControl::ALL.len() + 1);
         assert!(page.field("brightness").is_none());
         assert!(page.field("volume").is_none());
 
@@ -222,7 +228,7 @@ mod tests {
         assert_eq!(page.field(VISIBLE).unwrap().control, Control::Toggle(false));
         assert!(matches!(
             &page.field(POSITION).unwrap().control,
-            Control::Choice { index: 0, items } if items.len() == 6
+            Control::Choice { index: 0, items } if items.len() == QuickControl::ALL.len()
         ));
         layout.edit(Some(QuickControl::Reduced), VISIBLE, "true");
         assert_eq!(

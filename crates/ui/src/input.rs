@@ -452,6 +452,12 @@ impl Context {
         if self.edit.is_some() {
             match event {
                 Action::Nav(n) => {
+                    if !self.w.get_editor_keys()
+                        && matches!(n, Nav::A | Nav::Up | Nav::Down | Nav::Left | Nav::Right)
+                    {
+                        self.w.set_editor_keys(true);
+                        return None;
+                    }
                     let i = self.keyboard.navigate(n, &self.w)?;
                     return self.edit_key(i);
                 }

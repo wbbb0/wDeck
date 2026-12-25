@@ -110,9 +110,9 @@ class Test:
         self.key(14.1, 2, "enter")
         self.key(5.0, 4, "space")
         self.key(11.6, 4, "left")
-        self.key(13.0, 3.75, "up")
-        self.click(self.at(13.0, 4), [CONTACT, RELEASE])  # Gap between the two half-height keys.
-        self.key(13.0, 4.25, "down")
+        self.key(13.0, 3, "up")
+        self.key(14.3, 3, "delete")
+        self.key(13.0, 4, "down")
         self.key(14.3, 4, "right")
         self.key(14.1, 1, "backslash")
 
@@ -122,7 +122,7 @@ class Test:
         self.shot("modifiers")
         self.key(1.5, 0, "control", "alt", "shift", "num1")
         self.key(2.2, 2, "a")
-        self.key(13.7, 3)
+        self.key(1.1, 3)
         self.click((self.width - round(92 * self.scale), round(39 * self.scale)), [CONTACT, RELEASE])
         self.key(1.5, 0, "num1")
 

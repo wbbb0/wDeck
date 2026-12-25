@@ -16,16 +16,20 @@ pub(crate) enum QuickControl {
     Mute,
     Light,
     Reduced,
+    Keyboard,
+    AutoKeyboard,
 }
 
 impl QuickControl {
-    pub(super) const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::Wifi,
         Self::Bluetooth,
         Self::Quiet,
         Self::Mute,
         Self::Light,
         Self::Reduced,
+        Self::Keyboard,
+        Self::AutoKeyboard,
     ];
 
     pub(super) fn definition(self) -> (&'static str, &'static str, &'static str, &'static str) {
@@ -35,6 +39,8 @@ impl QuickControl {
             Self::Quiet => ("quiet", "免打扰", "bell", ""),
             Self::Mute => ("quick.mute", "静音", "volume", "audio"),
             Self::Light => ("quick.light", "浅色模式", "palette", ""),
+            Self::Keyboard => ("quick.keyboard", "触摸键盘", "keyboard", ""),
+            Self::AutoKeyboard => ("quick.auto_keyboard", "自动弹出键盘", "edit", ""),
             Self::Reduced => ("reduced", "减少动态效果", "quick", ""),
         }
     }
@@ -515,6 +521,10 @@ impl Core {
             ),
             QuickControl::Quiet => (Some(self.theme.quiet), true),
             QuickControl::Light => (Some(self.theme.light), true),
+            QuickControl::Keyboard => {
+                return Field::new(key, label).glyph(glyph).span(1).value("打开")
+            }
+            QuickControl::AutoKeyboard => (Some(self.control.keyboard.auto), true),
             QuickControl::Reduced => (Some(self.theme.reduced), true),
         };
         let pending = self.pages.quick_toggles.get(&control);
@@ -542,6 +552,18 @@ impl Core {
     }
 
     fn quick_action(&mut self, role: Role, control: QuickControl, value: &str) -> Result<()> {
+        if control == QuickControl::Keyboard {
+            return self.open_keyboard();
+        }
+        if control == QuickControl::AutoKeyboard {
+            if let Ok(enabled) = value.parse::<bool>() {
+                db::set(&self.db, "auto_keyboard", &enabled)?;
+                self.control.keyboard.auto = enabled;
+                self.status();
+                self.update_quick()?;
+            }
+            return Ok(());
+        }
         if value.is_empty() {
             let details = control.definition().3;
             if !details.is_empty() {

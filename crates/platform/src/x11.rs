@@ -635,7 +635,7 @@ impl Display {
         } else {
             0
         };
-        let pass_from_overlay = if mode == LayerMode::Passthrough {
+        let pass_from_overlay = if matches!(mode, LayerMode::Passthrough | LayerMode::Keyboard) {
             let actual = self.focus_signature()?;
             let owns_keyboard = same_base && actual.keyboard == Some(window);
             let owns_base = !self.gamescope
@@ -663,6 +663,8 @@ impl Display {
                 self.map_layer(window, true)?;
                 if mode == LayerMode::Active {
                     self.write_leased(window, self.atoms.STEAM_INPUT_FOCUS, &[1])?;
+                } else if mode == LayerMode::Keyboard {
+                    self.write_leased(window, self.atoms.STEAM_INPUT_FOCUS, &[2])?;
                 }
             }
         } else {

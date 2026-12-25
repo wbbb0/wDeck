@@ -329,6 +329,7 @@ impl Core {
     }
 
     fn external_focus(&mut self, window: Option<u32>) -> Result<()> {
+        self.reset_keyboard();
         let Some(mut scene) = self
             .focus_guard
             .menu
@@ -434,6 +435,7 @@ impl Core {
         }
     }
     fn wait_for(&mut self, role: Role, task: &str, passive: bool) -> Result<()> {
+        self.reset_keyboard();
         self.monitor.motion.cancel();
         self.focus_guard.cancel();
         self.device_surface(None)?;
@@ -508,7 +510,8 @@ impl Core {
         }
         self.layer(role, false)
     }
-    fn request_focus(&mut self, scene: Scene) -> Result<()> {
+    pub(super) fn request_focus(&mut self, scene: Scene) -> Result<()> {
+        self.reset_keyboard();
         if self.focus.current.as_ref().map(Scene::owner).as_ref() != Some(&scene.owner()) {
             self.idle_activity()?;
         }
@@ -526,6 +529,7 @@ impl Core {
         self.send_input(Input::BeginFocus { generation })
     }
     pub(super) fn ready_window(&mut self) -> Result<()> {
+        self.ready_keyboard()?;
         if self.waiting.is_none()
             && (self.deferred_toast.is_some() || self.volume_needs_passive_shell())
             && self.focus.confirmed
@@ -662,6 +666,7 @@ impl Core {
             }
             X::Focused { generation, window } => {
                 if let Some(show) = self.focus.ack_banner(generation, window) {
+                    self.keyboard_ack(generation);
                     if show {
                         if let Some(t) = self.deferred_toast.take() {
                             self.publish_toast(t)?;
@@ -739,6 +744,7 @@ impl Core {
                 ) =>
             {
                 if let Some(cleanup) = self.focus.reject_banner(generation) {
+                    self.reset_keyboard();
                     self.cancel_passive_volume_indicator();
                     if self.notice.is_some() || self.deferred_toast.is_some() {
                         self.hide_toast()?;
@@ -1115,6 +1121,7 @@ impl Core {
             None => self.mark_played(&owner.task)?,
             _ => {}
         }
+        self.keyboard_focus(&s)?;
         self.update_performance()?;
         if let Some((epoch, close)) = self.control.close_after_focus.take() {
             if epoch == generation && self.focus.epoch == generation {
@@ -1148,6 +1155,9 @@ impl Core {
     pub(super) fn lost(&mut self, role: Role, epoch: u64) -> Result<()> {
         if !self.ui.lost(role, epoch) {
             return Ok(());
+        }
+        if role == Role::Shell {
+            self.reset_keyboard();
         }
         self.revoke_device_view(role);
         eprintln!("wDeck: lost {role:?} UI");

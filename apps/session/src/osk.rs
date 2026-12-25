@@ -1,0 +1,287 @@
+//! Pointer-only overlay. The base retains its original keyboard output lease.
+use super::*;
+use focus::Scene;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, Stdio};
+
+#[derive(Default)]
+pub(super) struct Keyboard {
+    pub auto: bool,
+    pending: Option<(u64, u32)>,
+    opening: Option<u64>,
+    visible: Option<u64>,
+    probe: Option<Probe>,
+    automatic: bool,
+}
+
+impl Keyboard {
+    pub fn load(db: &rusqlite::Connection, device: DeviceKind) -> Result<Self> {
+        Ok(Self {
+            auto: db::preference(db, "auto_keyboard")?.unwrap_or(device == DeviceKind::Odin3),
+            ..Self::default()
+        })
+    }
+    pub fn busy(&self) -> bool {
+        self.pending.is_some() || self.opening.is_some() || self.visible.is_some()
+    }
+    pub fn events(&self) -> Receiver<(u64, bool)> {
+        self.probe
+            .as_ref()
+            .map_or_else(crossbeam_channel::never, |p| p.events.clone())
+    }
+}
+
+// Reuse the accessibility bus connection across focus changes. Rapid
+// disconnect/reconnect cycles destabilize GTK3 clients on Armada.
+// A revoked lease disables XI2 and carries no right to display the keyboard.
+struct Probe {
+    child: Child,
+    events: Receiver<(u64, bool)>,
+}
+impl Drop for Probe {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Probe {
+    fn target(&mut self, epoch: u64, window: u32, pid: u32) -> std::io::Result<()> {
+        let input = self.child.stdin.as_mut().expect("piped");
+        input.write_all(format!("{epoch} {window} {pid}\n").as_bytes())
+    }
+    fn start() -> std::io::Result<Self> {
+        let mut child = std::process::Command::new("/usr/bin/python3")
+            .args(["-I", "-B", "-u", "-c", include_str!("osk_probe.py")])
+            .arg(std::process::id().to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let stream = BufReader::new(child.stdout.take().expect("piped"));
+        let (tx, events) = bounded(4);
+        let probe = Self { child, events };
+        thread::Builder::new()
+            .name("keyboard-probe".into())
+            .spawn(move || {
+                for line in stream.lines().map_while(std::result::Result::ok) {
+                    let Some((epoch, action)) = line.split_once(' ') else {
+                        break;
+                    };
+                    let Ok(epoch) = epoch.parse() else { break };
+                    let show = match action {
+                        "show" => true,
+                        "hide" => false,
+                        _ => break,
+                    };
+                    if tx.send((epoch, show)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(probe)
+    }
+}
+
+impl Core {
+    pub(super) fn reset_keyboard(&mut self) {
+        if self.control.keyboard.busy() {
+            self.ui.emit(Role::Shell, Event::TouchKeyboard { token: 0 });
+        }
+        let probe = self
+            .control
+            .keyboard
+            .probe
+            .take()
+            .and_then(|mut probe| probe.target(0, 0, 0).ok().map(|_| probe));
+        self.control.keyboard = Keyboard {
+            probe,
+            auto: self.control.keyboard.auto,
+            ..Keyboard::default()
+        };
+    }
+    pub(super) fn open_keyboard(&mut self) -> Result<()> {
+        let Some(base) = self.focus.base().cloned() else {
+            return Ok(());
+        };
+        if base.task.starts_with("window:") {
+            self.inform("当前窗口不支持模拟输入");
+            return Ok(());
+        }
+        let window = base.window;
+        self.request_focus(Scene { base, layer: None })?;
+        self.control.keyboard.pending = Some((self.focus.epoch, window));
+        Ok(())
+    }
+    pub(super) fn keyboard_focus(&mut self, scene: &Scene) -> Result<()> {
+        if self.control.keyboard.auto
+            && scene.owner().role.is_none()
+            && !scene.base.task.starts_with("window:")
+            && self.focus.confirmed
+        {
+            let window = scene.base.window;
+            if let Some(w) = self
+                .tasks
+                .windows
+                .iter()
+                .find(|w| w.window == window && w.pid_verified)
+            {
+                let slot = &mut self.control.keyboard.probe;
+                if slot.is_none() {
+                    *slot = Probe::start().ok();
+                }
+                if let Some(probe) = slot {
+                    if probe.target(self.focus.epoch, window, w.pid).is_err() {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        self.ready_keyboard()
+    }
+    pub(super) fn keyboard_hint(&mut self, hint: Option<(u64, bool)>) -> Result<()> {
+        let Some((epoch, show)) = hint else {
+            self.control.keyboard.probe = None;
+            eprintln!("wDeck keyboard: accessibility detection unavailable");
+            return Ok(());
+        };
+        if epoch == 0 || epoch != self.focus.epoch || !self.control.keyboard.auto {
+            return Ok(());
+        }
+        if !show {
+            if self.control.keyboard.automatic && self.control.keyboard.busy() {
+                self.hide_keyboard()?;
+            }
+            return Ok(());
+        }
+        if self.control.keyboard.busy()
+            || self.control.idle.input_blocked()
+            || self.control.leaving.is_some()
+        {
+            return Ok(());
+        }
+        let Some(target) = self.focus.active().filter(|w| w.role.is_none()) else {
+            return Ok(());
+        };
+        let window = target.window;
+        if self
+            .ui
+            .start(&self.paths.bin, Role::Shell, &self.theme, &self.status)
+            .is_ok()
+        {
+            self.control.keyboard.pending = Some((self.focus.epoch, window));
+            self.control.keyboard.automatic = true;
+            self.ready_keyboard()?;
+        }
+        Ok(())
+    }
+    pub(super) fn ready_keyboard(&mut self) -> Result<()> {
+        let Some((epoch, window)) = self.control.keyboard.pending else {
+            return Ok(());
+        };
+        if !self.focus.confirmed {
+            return Ok(());
+        }
+        if epoch != self.focus.epoch || !self.focus.active().is_some_and(|w| w.window == window) {
+            self.control.keyboard.pending = None;
+            return Ok(());
+        }
+        let Some(shell) = self.window_for(Role::Shell) else {
+            return Ok(());
+        };
+        if let Some(cmd) = self
+            .focus
+            .passive_layer(shell, platform::LayerMode::Keyboard)
+        {
+            self.control.keyboard.pending = None;
+            self.control.keyboard.opening = Some(self.focus.compositor);
+            self.ui.emit(
+                Role::Shell,
+                Event::Activation {
+                    generation: epoch,
+                    active: false,
+                    visible: true,
+                    task: "shell".into(),
+                },
+            );
+            self.services.display.send(cmd)?;
+        }
+        Ok(())
+    }
+    pub(super) fn keyboard_ack(&mut self, token: u64) {
+        if self.control.keyboard.opening == Some(token) {
+            self.control.keyboard.opening = None;
+            self.control.keyboard.visible = Some(token);
+            self.ui.emit(Role::Shell, Event::TouchKeyboard { token });
+        }
+    }
+    fn hide_keyboard(&mut self) -> Result<()> {
+        let kb = &mut self.control.keyboard;
+        kb.pending = None;
+        kb.opening = None;
+        kb.visible = None;
+        kb.automatic = false;
+        self.ui.emit(Role::Shell, Event::TouchKeyboard { token: 0 });
+        if self.notice.is_some()
+            || self.deferred_toast.is_some()
+            || self.volume_needs_passive_shell()
+        {
+            if let Some(layer) = self.focus.overlay.as_ref().filter(|l| l.passive) {
+                if let Some(cmd) = self.focus.banner(layer.window, true) {
+                    self.services.display.send(cmd)?;
+                }
+            }
+            return Ok(());
+        }
+        self.hide_unused_passive_shell()
+    }
+    pub(super) fn keyboard_command(&mut self, cmd: Command) -> Result<()> {
+        if !self.focus.passive_shell_visible()
+            || self.control.idle.input_blocked()
+            || self.control.leaving.is_some()
+        {
+            return Ok(());
+        }
+        let granted = self.control.keyboard.visible;
+        match cmd {
+            Command::HideKeyboard { token } if granted == Some(token) => self.hide_keyboard()?,
+            Command::TypeKey {
+                token,
+                code,
+                ctrl,
+                alt,
+                shift,
+            } if granted == Some(token) => {
+                if let Ok(key) = serde_json::from_value(serde_json::Value::String(code)) {
+                    self.send_input(Input::TouchKey {
+                        generation: self.focus.epoch,
+                        key,
+                        ctrl,
+                        alt,
+                        shift,
+                    })?;
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn device_defaults_yield_to_explicit_preference() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db::configure(&db)?;
+        assert!(!Keyboard::load(&db, DeviceKind::PocketDs)?.auto);
+        assert!(Keyboard::load(&db, DeviceKind::Odin3)?.auto);
+        for enabled in [true, false] {
+            db::set(&db, "auto_keyboard", &enabled)?;
+            for device in [DeviceKind::PocketDs, DeviceKind::Odin3] {
+                assert_eq!(Keyboard::load(&db, device)?.auto, enabled);
+            }
+        }
+        Ok(())
+    }
+}

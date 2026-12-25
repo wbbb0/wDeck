@@ -12,6 +12,7 @@ fn main() -> anyhow::Result<()> {
 
 #[derive(Default)]
 struct Sidebar {
+    keyboard: touch::Overlay,
     tab: ShelfTab,
     rail: bool,
     page: Option<String>,
@@ -41,6 +42,9 @@ impl Sidebar {
 }
 impl wdeck_ui::Application for Sidebar {
     fn handle(&mut self, c: &mut Context, event: Action) {
+        if self.keyboard.handle(c, &event) {
+            return;
+        }
         match event {
             Action::Receive(Event::Activation { active: true, .. }) => {
                 self.rail = false;

@@ -10,6 +10,16 @@ pub struct Request {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Command {
+    HideKeyboard {
+        token: u64,
+    },
+    TypeKey {
+        token: u64,
+        code: String,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+    },
     Pong(u64),
     TransitionDone(u64),
     Online {
@@ -162,6 +172,9 @@ pub struct TransitionSpec {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Event {
+    TouchKeyboard {
+        token: u64,
+    },
     Ping(u64),
     Hello {
         role: Role,

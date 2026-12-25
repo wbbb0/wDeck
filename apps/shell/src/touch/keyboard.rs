@@ -20,7 +20,6 @@ struct Cap {
     legend: &'static str,
     shifted: &'static str,
     action: Action,
-    lower: Option<(&'static str, &'static str)>,
 }
 
 const fn command(legend: &'static str, code: &'static str, width: f32) -> Cap {
@@ -29,7 +28,6 @@ const fn command(legend: &'static str, code: &'static str, width: f32) -> Cap {
         legend,
         shifted: "",
         action: Action::Key(code),
-        lower: None,
     }
 }
 
@@ -121,19 +119,18 @@ const US: [&[Cap]; 5] = [
         symbol(",", "<", "comma"),
         symbol(".", ">", "period"),
         symbol("/", "?", "slash"),
-        modifier("Shift", Modifier::Shift, 2.75),
+        gap(0.25),
+        command("↑", "up", 1.25),
+        command("Del", "delete", 1.25),
     ],
     &[
         modifier("Ctrl", Modifier::Ctrl, 1.5),
         modifier("Alt", Modifier::Alt, 1.5),
         command("Space", "space", 7.5),
-        gap(0.5),
-        command("←", "left", 4. / 3.),
-        Cap {
-            lower: Some(("↓", "down")),
-            ..command("↑", "up", 4. / 3.)
-        },
-        command("→", "right", 4. / 3.),
+        gap(0.75),
+        command("←", "left", 1.25),
+        command("↓", "down", 1.25),
+        command("→", "right", 1.25),
     ],
 ];
 
@@ -220,23 +217,13 @@ pub(super) struct Layout(Vec<Key>);
 impl Layout {
     pub(super) fn new(functions: bool) -> Self {
         const CAP_HEIGHT: f32 = 0.185;
-        const STACK_GAP: f32 = 0.01;
-        const HALF_HEIGHT: f32 = (CAP_HEIGHT - STACK_GAP) / 2.;
         let rows = if functions { FUNCTIONS } else { US };
         let mut keys = Vec::new();
         for (row, caps) in rows.iter().enumerate() {
             let top = row as f32 / 5.;
             let mut x = 0.;
             for cap in *caps {
-                if let Some((label, code)) = cap.lower {
-                    keys.push(Key::new(*cap, x, top, HALF_HEIGHT));
-                    keys.push(Key::new(
-                        command(label, code, cap.width),
-                        x,
-                        top + HALF_HEIGHT + STACK_GAP,
-                        HALF_HEIGHT,
-                    ));
-                } else if !matches!(cap.action, Action::Gap) {
+                if !matches!(cap.action, Action::Gap) {
                     keys.push(Key::new(*cap, x, top, CAP_HEIGHT));
                 }
                 x += cap.width;
@@ -382,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn arrow_stack_aligns_with_the_outer_keys_and_has_a_dead_gap() {
+    fn arrows_are_full_size_in_an_inverted_t() {
         let layout = Layout::new(false);
         let caps = layout.caps();
         let arrow = |label| caps.iter().find(|cap| cap.label == label).unwrap();
@@ -392,7 +379,10 @@ mod tests {
         let right = arrow("→");
         assert_eq!(left.cap_height, right.cap_height);
         assert_eq!(up.cap_height, down.cap_height);
+        assert_eq!(up.cap_height, left.cap_height);
         assert_eq!(up.left, down.left);
+        assert_eq!(caps.iter().filter(|cap| cap.label == "Shift").count(), 1);
+        assert_eq!(arrow("Del").left, right.left);
         assert!(up.top + up.cap_height < down.top);
         let gap = (up.top + up.cap_height + down.top) / 2.;
         assert_eq!(layout.hit(up.left + up.cap_width / 2., gap), None);

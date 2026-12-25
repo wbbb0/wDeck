@@ -16,6 +16,7 @@ mod legacy;
 mod library;
 mod motion;
 mod notices;
+mod osk;
 mod pages;
 mod repair;
 mod run;
@@ -276,6 +277,7 @@ mod monitoring_tests {
 }
 #[derive(Default)]
 struct Controls {
+    keyboard: osk::Keyboard,
     power_menu: bool,
     startup: startup::Startup,
     leaving: Option<Role>,
@@ -353,7 +355,9 @@ impl Core {
         let db = paths.database()?;
         let theme = db::theme(&db)?;
         let quick_layout = pages::QuickLayout::load(&db)?;
+        let keyboard = osk::Keyboard::load(&db, handheld::detect())?;
         let status = Status {
+            auto_keyboard: keyboard.auto,
             clock: clock(),
             ..Default::default()
         };
@@ -431,6 +435,7 @@ impl Core {
             tasks: Default::default(),
             pages: Default::default(),
             control: Controls {
+                keyboard,
                 quick_layout,
                 bottom_timeout,
                 idle: idle::State::new(idle_settings),
@@ -520,6 +525,7 @@ impl Core {
     fn status(&mut self) {
         let mut s = self.control.snapshot.status();
         s.clock = clock();
+        s.auto_keyboard = self.control.keyboard.auto;
         s.unread = self.notices.unread();
         if self.status != s {
             self.status = s;
@@ -620,7 +626,9 @@ impl Core {
         while !self.done && !STOP.load(Ordering::Acquire) {
             let launched = self.monitor.launch_gate.timer.as_ref().unwrap_or(&never);
             let motion = self.monitor.motion.timer.as_ref().unwrap_or(&never);
+            let keyboard = self.control.keyboard.events();
             crossbeam_channel::select! {
+                recv(keyboard)->event=>self.keyboard_hint(event.ok())?,
                 recv(motion)->_=>self.finish_motion()?,
                 recv(ticker)->_=>self.tick()?,
                 recv(launched)->_=>{

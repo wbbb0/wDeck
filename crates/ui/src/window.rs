@@ -175,6 +175,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         art: Cache::new(),
         edit: None,
         editor_limit: 0,
+        pointer_action: false,
         memory: HashMap::new(),
         keyboard: Keyboard::default(),
         status: indicators,

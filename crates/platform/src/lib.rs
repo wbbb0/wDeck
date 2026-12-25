@@ -25,6 +25,8 @@ use std::{
 pub enum LayerMode {
     Active,
     Passthrough,
+    /// Pointer input belongs to the layer, keyboard input stays on the base.
+    Keyboard,
     Hidden,
 }
 

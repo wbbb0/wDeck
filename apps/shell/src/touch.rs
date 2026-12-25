@@ -274,3 +274,80 @@ impl wdeck_ui::Application for Bottom {
         c.w.set_awake(self.lit && !matches!(self.contact, Some(Contact::Wake)));
     }
 }
+
+/// Reuse the lower display's layout and hit testing, but never its contact
+/// sequence or power gate. The session grants this surface one focus token.
+#[derive(Default)]
+pub(super) struct Overlay {
+    token: u64,
+    keys: Keyboard,
+    layout: Option<Layout>,
+}
+impl Overlay {
+    fn reset(&mut self, c: &mut Context, token: u64) {
+        *self = Self {
+            token,
+            ..Self::default()
+        };
+        c.w.set_main_keyboard(token != 0);
+        c.w.set_keyboard_top(false);
+        if token != 0 {
+            c.set_page(None);
+            c.clear();
+            self.select(c, false);
+        }
+    }
+    fn select(&mut self, c: &mut Context, functions: bool) {
+        self.keys.pressed = None;
+
+        let layout = Layout::new(functions);
+        c.w.set_bottom_keys(wdeck_ui::model(layout.caps()));
+        self.layout = Some(layout);
+        c.w.set_functions(functions);
+    }
+    pub(super) fn handle(&mut self, c: &mut Context, event: &Action) -> bool {
+        match event {
+            Action::Receive(Event::Activation { .. }) => {
+                self.reset(c, 0);
+                return false;
+            }
+            Action::Receive(Event::TouchKeyboard { token }) if !c.active => self.reset(c, *token),
+            _ if self.token == 0 => return false,
+            Action::Custom(s) => match s.as_str() {
+                "HideKeyboard" => c.send(Command::HideKeyboard { token: self.token }),
+                "Functions" | "Keyboard" => self.select(c, s == "Functions"),
+                "ReleaseModifiers" => self.keys = Keyboard::default(),
+                _ => return false,
+            },
+            Action::Touch(op, x, y) => {
+                let Some(layout) = &self.layout else {
+                    return true;
+                };
+                match op.as_str() {
+                    "key-down" => self.keys.down(layout, *x, *y),
+                    "key-move" => self.keys.moved(layout, *x, *y),
+                    "key-cancel" => self.keys.pressed = None,
+                    "key-up" => {
+                        if let Some(chord) = self.keys.up(layout, *x, *y) {
+                            let m = chord.modifiers;
+                            c.send(Command::TypeKey {
+                                token: self.token,
+                                code: chord.key.into(),
+                                ctrl: m.ctrl,
+                                alt: m.alt,
+                                shift: m.shift,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => return false,
+        }
+        c.w.set_bottom_key_down(self.keys.pressed.map_or(-1, |key| key as i32));
+        c.w.set_bottom_shift(self.keys.modifiers.shift);
+        c.w.set_bottom_ctrl(self.keys.modifiers.ctrl);
+        c.w.set_bottom_alt(self.keys.modifiers.alt);
+        true
+    }
+}

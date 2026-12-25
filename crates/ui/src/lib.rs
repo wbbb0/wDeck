@@ -263,6 +263,7 @@ pub struct Context {
     art: Cache,
     edit: Option<Edit>,
     editor_limit: usize,
+    pointer_action: bool,
     memory: HashMap<String, Bookmark>,
     exit_token: Option<u64>,
     launch_anchors: VecDeque<(String, HomeEntry, LaunchRect)>,
@@ -474,6 +475,8 @@ impl Context {
         self.w.set_editor_title(title.into());
         self.w
             .set_value(if secret { "".into() } else { initial.into() });
+        self.w
+            .set_editor_keys(!self.pointer_action || self.status.auto_keyboard);
         self.w.set_editing(true);
     }
     fn end_edit(&mut self) {
@@ -1108,11 +1111,20 @@ impl Runtime {
         {
             return;
         }
+        if !c.active
+            && c.role == Role::Shell
+            && c.w.get_main_keyboard()
+            && matches!(event, Action::Touch(..) | Action::Custom(_))
+        {
+            self.app.handle(c, event);
+            return;
+        }
         if (!c.active || c.w.get_motion_busy())
             && !matches!(event, Action::Receive(_) | Action::Render | Action::Resize)
         {
             return;
         }
+        c.pointer_action = matches!(event, Action::Click(_) | Action::Custom(_));
         if let Some(ev) = c.filter(event) {
             self.app.handle(c, ev);
         }

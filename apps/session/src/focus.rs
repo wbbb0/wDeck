@@ -188,6 +188,18 @@ impl Focus {
     }
     /// A banner must never release a held button or cancel a Home gesture.
     pub fn banner(&mut self, window: u32, show: bool) -> Option<Command> {
+        self.passive_layer(
+            window,
+            if show {
+                LayerMode::Passthrough
+            } else {
+                LayerMode::Hidden
+            },
+        )
+    }
+    pub fn passive_layer(&mut self, window: u32, mode: LayerMode) -> Option<Command> {
+        debug_assert_ne!(mode, LayerMode::Active);
+        let show = mode != LayerMode::Hidden;
         let scene = self.current.as_ref()?;
         if !self.confirmed
             || self.phase != Phase::Idle
@@ -208,11 +220,7 @@ impl Focus {
             window,
             base: scene.base.window,
             app_id: scene.base.app_id,
-            mode: if show {
-                LayerMode::Passthrough
-            } else {
-                LayerMode::Hidden
-            },
+            mode,
         })
     }
     pub fn ack_banner(&mut self, generation: u64, window: u32) -> Option<bool> {
@@ -346,6 +354,29 @@ mod tests {
         assert_eq!(f.game_target(f.epoch), None);
         f.request(scene("next", 46));
         assert_eq!(f.game_target(f.epoch), None);
+    }
+
+    #[test]
+    fn keyboard_is_pointer_only_and_cannot_survive_a_task_switch() {
+        let mut f = Focus::default();
+        focus(&mut f, scene("home", 42));
+        let epoch = f.epoch;
+        assert!(matches!(
+            f.passive_layer(50, LayerMode::Keyboard),
+            Some(Command::Layer {
+                mode: LayerMode::Keyboard,
+                base: 42,
+                ..
+            })
+        ));
+        let token = f.compositor;
+        assert_eq!(f.ack_banner(token, 50), None);
+        assert_eq!(f.ack_banner(token, 42), Some(true));
+        assert!(f.valid(epoch, Role::Home));
+        assert!(!f.valid(epoch, Role::Shell));
+        f.request(scene("files", 43));
+        assert!(!f.passive_shell_visible());
+        assert_eq!(f.ack_banner(token, 42), None);
     }
 
     #[test]

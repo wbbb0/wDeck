@@ -303,7 +303,7 @@ export component Deck inherits Window {
             width:max(0px, parent.width - 104*Palette.u); height:6*Palette.u;
             border-radius:3*Palette.u; background:Palette.line;
             Rectangle {
-                width:parent.width * root.volume-percent / 100; height:parent.height;
+                x:0px; width:parent.width * root.volume-percent / 100; height:parent.height;
                 border-radius:parent.border-radius; background:root.volume-muted ? Palette.low : Palette.accent;
             }
         }

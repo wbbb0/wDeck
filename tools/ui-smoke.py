@@ -125,6 +125,7 @@ def exercise(app,dir,tmp):
         send(link,{"Library":{"games":[],"apps":[]}})
         time.sleep(.4)
         screenshot(dir,"empty")
+        check_volume_indicator(link, "home")
         games = fixtures(tmp)
         apps = [dict(id=f"app-{i}", title=f"应用 {i}", icon=games[i%9]["art"]["cover"],
                      summary="", pinned=True, running=False) for i in range(42)]
@@ -449,6 +450,7 @@ def exercise_dialog(app, out, tmp):
 
 def exercise_shell(app, out, tmp):
     with client(app, "shell", tmp) as (link, win):
+        check_volume_indicator(link, "shell")
         link.settimeout(3)
 
         def expect(command, action):
@@ -581,6 +583,30 @@ def exercise_shell(app, out, tmp):
         expect_field(16,"item3","","sidebar focus follows drag")
         print("Shell control adjustment smoke passed")
 
+def check_volume_indicator(link, role):
+    # Sample inside the track, clear of rounded ends and percentage text.
+    # Compare with the same pixels at 0% and 100% so any accent works.
+    def sample(level, muted=False):
+        send(link, {"VolumeIndicator": {"percent": level, "muted": muted}})
+        time.sleep(.15)
+        frame = ImageGrab.grab().convert("RGB")
+        unit = min(frame.width / 960, frame.height / 536)
+        left = (frame.width - 220 * unit) / 2 if role == "switcher" else 18 * unit
+        top = (78 if role == "home" else 18) * unit
+        return [frame.getpixel((round(left + (45 + 116 * x) * unit), round(top + 22 * unit)))
+                for x in (.125, .375, .625, .875)]
+
+    empty, full = sample(0), sample(100)
+    assert all(a != b for a, b in zip(empty, full)), (role, empty, full)
+    for level in (25, 50, 75, 25):
+        split = level // 25
+        actual = sample(level)
+        assert actual == full[:split] + empty[split:], (role, level, actual, empty, full)
+    muted = sample(25, True)
+    assert muted[0] != empty[0] and muted[1:] == empty[1:], (role, muted)
+    send(link, {"VolumeIndicator": None})
+
+
 def exercise_switcher(app, tmp):
     with client(app, "switcher", tmp) as (link, _):
         link.settimeout(3)
@@ -591,6 +617,7 @@ def exercise_switcher(app, tmp):
         ]
         send(link, {"Tasks": cards})
         time.sleep(.45)
+        check_volume_indicator(link, "switcher")
 
         def swipe(linger, brake=False, refresh=False):
             key("Page_Up")

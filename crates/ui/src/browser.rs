@@ -419,7 +419,7 @@ impl Browser {
 
     pub fn handle(&mut self, c: &mut Context, event: Action) -> Operation {
         use Operation::*;
-        let mut nav = match event {
+        let nav = match event {
             Action::Nav(nav) => nav,
             Action::Wheel(_, dy) => {
                 self.panel.pan(-dy, false);
@@ -447,12 +447,6 @@ impl Browser {
             }
             _ => return None,
         };
-        if nav == Nav::Left {
-            nav = Nav::B;
-        }
-        if nav == Nav::Right {
-            nav = Nav::A;
-        }
         match nav {
             Nav::Up | Nav::Down | Nav::Lt | Nav::Rt => {
                 self.panel.step(nav);

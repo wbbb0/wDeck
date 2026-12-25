@@ -7,7 +7,7 @@ export component FocusRing inherits Rectangle {
     in property <length> radius: 14*Palette.u;
     border-radius:min(self.width/2,self.height/2,root.radius);
     border-width:2.4*Palette.u;
-    border-color:Palette.accent;
+    border-color:Palette.accent-edge;
     animate x, y, width, height, border-radius {
         duration: root.direct || Palette.reduced ? 0ms : 145ms;
         easing: cubic-bezier(0.2,0.77,0.14,1);

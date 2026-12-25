@@ -20,6 +20,15 @@ fn db() -> Connection {
     db
 }
 
+#[test]
+fn desktop_uses_the_same_mouse_speed_for_both_sticks() {
+    let layout = preset(&db(), None).unwrap();
+    for stick in [layout.left_stick, layout.right_stick] {
+        assert_eq!(stick.mode, StickMode::Mouse);
+        assert_eq!(stick.speed, 1000.0);
+    }
+}
+
 fn edit(
     layouts: &mut Layouts,
     db: &Connection,

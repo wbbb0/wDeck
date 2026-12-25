@@ -326,7 +326,7 @@ impl Panel {
         } else {
             w.get_view_w()
         };
-        let hide_title = w.get_subpage() && !p.dialog();
+        let hide_title = !p.dialog() && (w.get_subpage() || (compact && p.shelf_root()));
         self.viewport = Some((width, compact, hide_title));
         let mut metrics = Metrics::new(p, width, compact, hide_title);
         if p.style == Style::Reader {
@@ -413,6 +413,7 @@ impl Panel {
             gap: metrics.gap,
             pad: metrics.pad,
             head: metrics.head,
+            hide_title,
             row_height: metrics.height,
             buttons: actions,
             button_height,

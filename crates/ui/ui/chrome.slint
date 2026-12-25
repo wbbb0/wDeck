@@ -13,7 +13,7 @@ export component Pill inherits Rectangle {
     border-radius: square ? 10*Palette.u : self.height/2;
     background: primary ? Palette.accent : over-art ? Palette.paper.with-alpha(0.84) : Palette.paper;
     border-width: over-art || primary ? 0px : 1px;
-    border-color: tap.has-hover ? Palette.accent : Palette.line;
+    border-color: tap.has-hover ? Palette.accent-edge : Palette.line;
     if icon != "" : Glyph {x:14*Palette.u;y:(parent.height - self.height)/2;width:15*Palette.u;kind:root.icon;ink:t.color;}
     if prompt!="" : ButtonPrompt {x:14*Palette.u;y:(parent.height - self.height)/2;code:root.prompt;ink:t.color;}
     t := Label { x:root.prompt!="" ? 30*Palette.u : root.icon!="" ? 22*Palette.u : 0px; width:parent.width - self.x; height:parent.height;
@@ -43,7 +43,7 @@ export component Header inherits Rectangle {
     background:over-art ? Palette.paper.with-alpha(progress) : Palette.paper;
     Rectangle { y: parent.height - 1px; height: 1px; background: root.over-art ? Palette.line.with-alpha(root.progress) : Palette.line; }
     if show-brand : Path { x:27*Palette.u; y:parent.height/2 - 8*Palette.u; width:26*Palette.u; height:16*Palette.u;
-        fill:Palette.accent; commands:"M 6 0 L 11 0 L 5 16 L 0 16 Z M 14 0 H 19 L 13 16 H 8 Z M 22 0 H 27 L 21 16 H 16 Z"; }
+        fill:Palette.accent-edge; commands:"M 6 0 L 11 0 L 5 16 L 0 16 Z M 14 0 H 19 L 13 16 H 8 Z M 22 0 H 27 L 21 16 H 16 Z"; }
     if show-brand : Label { x:58*Palette.u; width:90*Palette.u; height:parent.height; font-weight:900; font-size:20*Palette.u; text:"wDeck"; }
     if subpage : Pill {
         x:26*Palette.u; y:(parent.height - self.height)/2;
@@ -66,10 +66,10 @@ export component Header inherits Rectangle {
             Rectangle {x:2*Palette.u; y:8*Palette.u; width:parent.width - self.x*2; height:parent.height - self.y*2;
                 border-radius:10*Palette.u; background: ta.has-hover ? Palette.pick : transparent; }
             title:=Label {x:6*Palette.u;width:parent.width - self.x*2;height:parent.height;
-                text:tab; color: parent.current ? Palette.accent : Palette.ink;
+                text:tab; color: parent.current ? Palette.accent-ink : Palette.ink;
                 horizontal-alignment:center; font-weight: parent.current ? 750 : 500; }
             if current : Rectangle {y:parent.height*0.71; x:(parent.width - self.width)/2;
-                height:1.6*Palette.u; border-radius:self.height; width:min(title.preferred-width,parent.width - 12*Palette.u); background:Palette.accent; }
+                height:1.6*Palette.u; border-radius:self.height; width:min(title.preferred-width,parent.width - 12*Palette.u); background:Palette.accent-edge; }
             ta:=TouchArea {
                 x:0px;y:0px;width:parent.width;height:parent.height;
                 clicked=>{root.select(i);}
@@ -87,7 +87,7 @@ component Action inherits Rectangle {
     in property <Hint> hint;
     callback hit(string);
     private property <color> ink: hint.disabled ? Palette.low :
-        hint.tone == HintTone.primary ? Palette.accent :
+        hint.tone == HintTone.primary ? Palette.accent-ink :
         hint.tone == HintTone.warning ? Palette.warning :
         hint.tone == HintTone.danger ? Palette.danger : Palette.ink;
     width:badge.width + label.preferred-width + 22*Palette.u;

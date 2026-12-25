@@ -415,12 +415,7 @@ impl Context {
                 if self.local.take().is_some() {
                     return Some(Action::Dismiss);
                 }
-                if shell
-                    && self
-                        .remote
-                        .as_ref()
-                        .is_some_and(|p| p.page.id.starts_with("rail."))
-                {
+                if shell && self.remote.as_ref().is_some_and(|p| p.page.shelf_root()) {
                     return Some(Action::Nav(Nav::B));
                 }
                 self.send(Command::Back);
@@ -435,9 +430,6 @@ impl Context {
                 self.field(None, 0)
             }
             Action::Nav(n @ (Nav::Left | Nav::Right)) => {
-                if shell && n == Nav::Left {
-                    return Some(Action::Nav(n));
-                }
                 if !shell && self.panel()?.has_siblings() {
                     self.panel_mut()?.step(n);
                     return None;

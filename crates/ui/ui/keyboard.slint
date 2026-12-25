@@ -20,7 +20,7 @@ export component Keyboard inherits Rectangle {
         property <bool> fixed:i==36 || i==48 || i==49 || i==50 || name=="粘贴";
         property <bool> hot:i==root.index || tap.pressed || (i==36 && root.shifted);
         background:hot ? Palette.accent : tap.has-hover ? Palette.pick : fixed ? Palette.bg : Palette.raised;
-        border-color:hot ? Palette.accent : Palette.line;border-width:1px;border-radius:9*Palette.u;
+        border-color:hot ? Palette.accent-edge : Palette.line;border-width:1px;border-radius:9*Palette.u;
         Label {horizontal-alignment:center;text:name; color:parent.hot ? Palette.on-accent : Palette.ink;
             font-weight:i==59 ? 800 : 600; font-size:(name.character-count>2 ? 13 : 17)*Palette.u;}
         tap:=TouchArea {
@@ -59,7 +59,7 @@ export component Editor inherits Rectangle {
         Label {x:26*Palette.u; y:12*Palette.u; height:35*Palette.u;width:parent.width - 60*Palette.u;
             font-size:18*Palette.u;font-weight:750;text:root.title;}
         Rectangle {x:23*Palette.u; y:58*Palette.u;width:parent.width - 2*self.x;height:51*Palette.u;
-            border-radius:10*Palette.u;border-width:1.5*Palette.u;border-color:Palette.accent;background:Palette.bg;
+            border-radius:10*Palette.u;border-width:1.5*Palette.u;border-color:Palette.accent-edge;background:Palette.bg;
             input:=TextInput {
                 x:14*Palette.u;width:parent.width - self.x*2;height:parent.height;
                 font-size:18*Palette.u; color:Palette.ink;vertical-alignment:center;single-line:true;
@@ -99,8 +99,8 @@ export component TouchPanel inherits Rectangle {
         for label[i] in ["触摸板","键盘","功能键"] : Rectangle {
             property <bool> selected: i==0 ? !root.keyboard : i==1 ? root.keyboard && !root.functions : root.functions;
             background:selected ? Palette.pick : Palette.paper;
-            border-radius:12*Palette.u;border-color:selected ? Palette.accent : Palette.line;border-width:2*Palette.u;
-            Label {text:label;horizontal-alignment:center;font-size:17*Palette.u;color:parent.selected ? Palette.accent : Palette.ink; font-weight:700;}
+            border-radius:12*Palette.u;border-color:selected ? Palette.accent-edge : Palette.line;border-width:2*Palette.u;
+            Label {text:label;horizontal-alignment:center;font-size:17*Palette.u;color:parent.selected ? Palette.accent-ink : Palette.ink; font-weight:700;}
             TouchArea {clicked=>{root.action(i==0?"Pad":i==1?"Keyboard":"Functions");}}
         }
     }
@@ -108,9 +108,9 @@ export component TouchPanel inherits Rectangle {
         width:147*Palette.u; height:55*Palette.u; x:parent.width - self.width - 24*Palette.u; y:12*Palette.u;
         property <bool> armed:root.shift || root.ctrl || root.alt;
         background:armed ? Palette.pick : Palette.paper;
-        border-radius:12*Palette.u; border-color:armed ? Palette.accent : Palette.line; border-width:1px;
+        border-radius:12*Palette.u; border-color:armed ? Palette.accent-edge : Palette.line; border-width:1px;
         Label {text:"清除修饰键";horizontal-alignment:center;font-size:16*Palette.u;
-            font-weight:650;color:parent.armed ? Palette.accent : Palette.low;}
+            font-weight:650;color:parent.armed ? Palette.accent-ink : Palette.low;}
         TouchArea {enabled:parent.armed;clicked=>{root.action("ReleaseModifiers");}}
     }
     if keyboard : Rectangle {
@@ -121,13 +121,13 @@ export component TouchPanel inherits Rectangle {
             property <bool> held: i==root.key-down;
             property <bool> armed: cap.modifier==1 ? root.shift : cap.modifier==2 ? root.ctrl : cap.modifier==3 && root.alt;
             border-radius:9*Palette.u;
-            background:self.held || self.armed ? Palette.accent : Palette.line;
+            background:self.held || self.armed ? Palette.accent-edge : Palette.line;
             face:=Rectangle {
                 x:1px; y:parent.held ? 3*Palette.u : 1px;
                 width:parent.width - 2px; height:parent.height - self.y - (parent.held ? 1px : 5*Palette.u);
                 border-radius:8*Palette.u;
                 background:parent.held ? Palette.accent : parent.armed ? Palette.pick : cap.command ? Palette.paper : Palette.raised;
-                property <color> text-color:parent.held ? Palette.on-accent : parent.armed ? Palette.accent : Palette.ink;
+                property <color> text-color:parent.held ? Palette.on-accent : parent.armed ? Palette.accent-ink : Palette.ink;
                 Label {
                     y:cap.legend=="" ? 0px : parent.height*0.21;
                     height:parent.height - self.y;
@@ -140,7 +140,7 @@ export component TouchPanel inherits Rectangle {
                     y:parent.height*0.06; height:parent.height*0.32;
                     text:cap.legend; horizontal-alignment:center;
                     font-size:min(17*Palette.u,parent.height*0.30); font-weight:700;
-                    color:i==root.key-down ? Palette.on-accent : root.shift ? Palette.accent : Palette.subtle;
+                    color:i==root.key-down ? Palette.on-accent : root.shift ? Palette.accent-ink : Palette.subtle;
                 }
                 if cap.label=="F" || cap.label=="J" : Rectangle {
                     width:10*Palette.u; height:2*Palette.u;

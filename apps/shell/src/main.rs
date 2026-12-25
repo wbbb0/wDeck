@@ -41,12 +41,12 @@ impl wdeck_ui::Application for Sidebar {
                 c.end_adjustment();
             }
             Action::Receive(Event::Page(_)) => {
-                let next = c.remote.as_ref().map(|panel| panel.page.id.as_str());
-                if next != self.page.as_deref() {
-                    if next.is_some_and(|id| !id.starts_with("rail.")) {
+                let next = c.remote.as_ref().map(|panel| &panel.page);
+                if next.map(|p| p.id.as_str()) != self.page.as_deref() {
+                    if next.is_some_and(|p| !p.shelf_root()) {
                         self.rail = false;
                     }
-                    self.page = next.map(str::to_owned);
+                    self.page = next.map(|p| p.id.clone());
                 }
             }
             Action::Tab(i) => self.select(c, i, true),
@@ -55,8 +55,8 @@ impl wdeck_ui::Application for Sidebar {
             Action::Nav(Nav::Up) if self.rail => self.select(c, (self.tab + 3) % 4, false),
             Action::Nav(Nav::Down) if self.rail => self.select(c, (self.tab + 1) % 4, false),
             Action::Nav(Nav::B) if self.rail => c.send(Command::Back),
-            Action::Nav(Nav::B | Nav::Left) => self.rail = true,
-            Action::Nav(Nav::A | Nav::Right) => {
+            Action::Nav(Nav::B) => self.rail = true,
+            Action::Nav(Nav::A) => {
                 if self.tab == 3 {
                     c.send(Command::Open(Route::Power));
                 } else {
@@ -99,10 +99,7 @@ impl wdeck_ui::Application for Sidebar {
                 ],
             );
         } else if c.adjustable_control().is_some() {
-            hints(
-                &c.w,
-                &[(Nav::A, "调整"), (Nav::Left, "侧栏"), (Nav::B, "返回")],
-            );
+            hints(&c.w, &[(Nav::A, "调整"), (Nav::B, "返回")]);
         } else {
             hints(
                 &c.w,

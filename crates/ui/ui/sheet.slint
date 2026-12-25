@@ -37,12 +37,12 @@ component FeedEntry inherits Rectangle {
     opacity:touch.pressed && !touch.dragged ? 0.8 : 1;
     if data.unread : Rectangle {
         x:13*Palette.u;y:15*Palette.u;width:7*Palette.u;height:self.width;
-        border-radius:self.width/2;background:Palette.accent;
+        border-radius:self.width/2;background:Palette.accent-edge;
     }
     Label {
         x:(root.data.unread ? 25 : 13)*Palette.u;y:8*Palette.u;
         height:20*Palette.u;width:parent.width - self.x - 64*Palette.u;
-        text:root.data.value;font-size:11.5*Palette.u;color:root.data.unread ? Palette.accent : Palette.subtle;
+        text:root.data.value;font-size:11.5*Palette.u;color:root.data.unread ? Palette.accent-ink : Palette.subtle;
     }
     Label {
         x:parent.width - 61*Palette.u;y:8*Palette.u;height:20*Palette.u;width:48*Palette.u;
@@ -102,11 +102,11 @@ component ItemRow inherits Rectangle {
     property <bool> hot: adjusting || (data.primary && !data.disabled);
     background: hot ? Palette.accent : highlighted ? Palette.pick : dialog ? Palette.raised : Palette.paper;
     border-width:1px;
-    border-color:hot ? Palette.accent : Palette.line;
+    border-color:hot ? Palette.accent-edge : Palette.line;
     border-radius:(compact ? 9 : tile ? 16 : 12)*Palette.u;
     opacity: area.pressed ? 0.75 : 1;
     if root.icon && !root.image : Glyph { kind:root.data.icon; x:root.margin; y:(root.height - self.height)/2;
-        width:(root.tile ? 33 : root.compact ? 21 : 27)*Palette.u;ink:root.hot ? Palette.on-accent : Palette.accent; }
+        width:(root.tile ? 33 : root.compact ? 21 : 27)*Palette.u;ink:root.hot ? Palette.on-accent : Palette.accent-edge; }
     if root.image : Image { x:root.margin;y:(root.height - self.height)/2;
         height:min(root.height - 10*Palette.u,(root.tile ? 46 : root.compact ? 26 : 36)*Palette.u);
         width:self.height;image-fit:contain;source:root.data.pix; }
@@ -147,7 +147,7 @@ component ItemRow inherits Rectangle {
         x:parent.width - self.width - root.margin - root.menu-room;
         y:root.meter ? -6*Palette.u : 0px; width:root.value-room;height:parent.height;
         font-size:root.data.value=="" ? 21*Palette.u : root.compact ? 12.5*Palette.u : 14*Palette.u;
-        color:root.hot ? Palette.on-accent : root.selected ? Palette.accent : Palette.subtle;
+        color:root.hot ? Palette.on-accent : root.selected ? Palette.accent-ink : Palette.subtle;
         horizontal-alignment:right;
     }
     if data.kind=="menu" || (data.kind=="link" && !tile && data.value=="") : Glyph {
@@ -185,11 +185,11 @@ component Steps inherits Rectangle {
         Rectangle {
             y:0px;width:27*Palette.u; height:self.width;x:(parent.width - self.width)/2;
             background:i<=root.current ? Palette.accent : Palette.paper; border-radius:self.width/2;
-            border-width:1px; border-color:i<=root.current ? Palette.accent : Palette.line;
+            border-width:1px; border-color:i<=root.current ? Palette.accent-edge : Palette.line;
             Label {font-size:13*Palette.u; font-weight:750;text:i<root.current ? "✓" : i + 1;
                 horizontal-alignment:center; color:i<=root.current ? Palette.on-accent : Palette.subtle;}
         }
-        Label {y:29*Palette.u;height:21*Palette.u;text:name;font-size:12*Palette.u; color:i==root.current ? Palette.accent : Palette.subtle; horizontal-alignment:center;}
+        Label {y:29*Palette.u;height:21*Palette.u;text:name;font-size:12*Palette.u; color:i==root.current ? Palette.accent-ink : Palette.subtle; horizontal-alignment:center;}
     }
 }
 
@@ -200,7 +200,8 @@ component DialogButton inherits Rectangle {
     property <color> tint:button.tone==HintTone.danger ? Palette.danger :
         button.tone==HintTone.warning ? Palette.warning : Palette.accent;
     property <bool> filled:button.tone!=HintTone.normal && !button.disabled;
-    property <color> ink:button.disabled ? Palette.low : filled ? Palette.on-accent : Palette.ink;
+    property <color> ink:button.disabled ? Palette.low : !filled ? Palette.ink :
+        button.tone==HintTone.primary ? Palette.on-accent : Palette.on-alert;
     background:filled ? tint : click.has-hover ? Palette.pick : Palette.raised;
     opacity:click.pressed ? 0.72 : 1;
     HorizontalLayout {
@@ -225,7 +226,6 @@ export component Sheet inherits Rectangle {
     in property <bool> appearance: data.style=="appearance";
     in property <bool> steps: data.steps.length>0;
     callback pan(string,float);
-    in property <bool> hide-title;
     property <bool> has-art: data.image.width>0 && !compact && !modal;
     property <length> pad:data.pad*Palette.u;
     property <length> gap:data.gap*Palette.u;
@@ -263,7 +263,7 @@ export component Sheet inherits Rectangle {
                         x:0px;y:0px;width:parent.width;
                         heading:root.data.title;source:root.data.note;content:root.data.body;
                     }
-                    if !root.reader && !root.hide-title : Label {
+                    if !root.reader && !root.data.hide-title : Label {
                         x:0px;y:root.step-height;
                         width:parent.width;height:(root.compact ? 43 : root.modal ? 59 : 48)*Palette.u;
                         font-size:(root.compact ? 18 : root.modal ? 19 : 22)*Palette.u;font-weight:750;text:root.data.title;
@@ -324,7 +324,7 @@ export component Sheet inherits Rectangle {
                 Rectangle {
                     height:max(14*Palette.u,parent.height*viewport.height/max(1px,root.extent));width:parent.width;
                     y:(parent.height - self.height)*scroll.offset-y/max(1px,root.extent - viewport.height);
-                    background:Palette.accent;border-radius:self.width;
+                    background:Palette.accent-edge;border-radius:self.width;
                 }
             }
         }
@@ -344,7 +344,7 @@ export component Sheet inherits Rectangle {
         }
         if root.data.footer!="" : Label {
             x:root.pad;width:parent.width - 2*self.x; y:viewport.height;
-            height:root.data.foot*Palette.u; text:root.data.footer; font-size:13*Palette.u; color:root.data.waiting ? Palette.accent : Palette.subtle; wrap:word-wrap;
+            height:root.data.foot*Palette.u; text:root.data.footer; font-size:13*Palette.u; color:root.data.waiting ? Palette.accent-ink : Palette.subtle; wrap:word-wrap;
         }
     }
 }

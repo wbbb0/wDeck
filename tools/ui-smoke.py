@@ -272,6 +272,9 @@ def exercise_files(app, out, tmp, brand):
                 key("ctrl+t")
         assert_brand(screenshot(out,"file-tabs"), brand, False)
         xd("mousemove", "--window", win, 80, 40, "click", 1)
+        key("Left", "Right")
+        send(link, {"Ping":1})
+        assert read(link)["command"] == {"Pong":1}, "arrows entered or left the root"
         key("Return")
         request=read(link)["command"]["Browse"]
         assert request["path"]=="/first", request
@@ -282,6 +285,8 @@ def exercise_files(app, out, tmp, brand):
            "mousemove", 340, 220, "sleep", .14, "mouseup", 1)
         time.sleep(.3)
         screenshot(out, "files-drag")
+        send(link, {"Navigate":"left"})
+        send(link, {"Navigate":"right"})
         send(link, {"Ping":3})
         assert read(link)["command"] == {"Pong":3}, "drag activated a file"
         key("Return")
@@ -479,7 +484,8 @@ def exercise_shell(app, out, tmp):
             expect({"Field": {"revision": revision, "key": name, "value": str(value)}}, action)
 
         redraw(1, 28)
-        # Verify the initial focus really belongs to the rail.
+        # Right must not enter the content pane.
+        nav("right")
         nav("down")
         expect({"Shelf": {"tab": 1}}, "verify initial rail focus")
         nav("up")
@@ -487,8 +493,8 @@ def exercise_shell(app, out, tmp):
         geometry = dict(line.split("=", 1) for line in xd("getwindowgeometry", "--shell", win).splitlines())
         assert (geometry["WIDTH"], geometry["HEIGHT"]) == ("1280", "720"), geometry
         time.sleep(0.4)
-        # At this screen size (1102, 195) is 62% along the second row's track.
-        xd("mousemove", "--sync", "--window", win, 1102, 195, "click", 1)
+        # At this screen size (1102, 150) is 62% along the second row's track.
+        xd("mousemove", "--sync", "--window", win, 1102, 150, "click", 1)
         expect_field(1, "brightness", 62, "mouse click on the second slider")
         redraw(1, 62)
         key("Right")
@@ -506,16 +512,18 @@ def exercise_shell(app, out, tmp):
         fence("B exits adjustment without rolling back brightness")
         key("Right")
         fence("Right after leaving adjustment")
-        key("Left")
+        key("Left", "Return", "Right")
+        expect_field(2, "brightness", 63, "Left keeps focus on the slider")
+        key("Escape", "Escape")
         nav("down")
-        expect({"Shelf": {"tab": 1}}, "Left returns to the rail outside adjustment")
+        expect({"Shelf": {"tab": 1}}, "B returns to the rail outside adjustment")
         nav("up")
         expect({"Shelf": {"tab": 0}}, "return to quick controls")
         redraw(3, 62)
-        nav("right")  # Enter the rail's selected page; brightness is still highlighted.
+        nav("a")  # Enter the rail's selected page; brightness is still highlighted.
         nav("a")
         fence("re-enter brightness adjustment")
-        xd("mousemove", "--sync", "--window", win, 1075, 113, "click", 1)
+        xd("mousemove", "--sync", "--window", win, 1075, 69, "click", 1)
         expect_field(3, "volume", 55, "point at a different slider during adjustment")
         redraw(4, 62, volume=55)
         nav("right")
@@ -541,8 +549,8 @@ def exercise_shell(app, out, tmp):
         fence("second A leaves Choice adjustment and keeps its value")
         nav("left")
         redraw(9, 62, volume=60, page="display-settings")
-        nav("down")
-        expect({"Shelf": {"tab": 1}}, "same child-page update keeps rail focus after Left")
+        nav("b")
+        expect("Back", "Left keeps child-page focus and B goes back one level")
 
         redraw(10, 62, volume=60, page="display-settings", cursor="volume")
         nav("right")
@@ -580,7 +588,7 @@ def exercise_shell(app, out, tmp):
         screenshot(out,"sidebar-drag")
         fence("drag over a sidebar control does not submit it")
         nav("a")
-        expect_field(16,"item3","","sidebar focus follows drag")
+        expect_field(16,"item4","","sidebar focus follows drag")
         print("Shell control adjustment smoke passed")
 
 def check_volume_indicator(link, role):
@@ -770,7 +778,7 @@ def exercise_range_bursts(app, tmp, role):
 
         page(21, 40)
         if role == "shell":
-            nav("right", "a")
+            nav("a", "a")
         nav("right", "right")
         first, _ = adjustment(21, 45)
         second, _ = adjustment(21, 50)
@@ -796,27 +804,27 @@ def exercise_range_bursts(app, tmp, role):
             nav("b")
             fence()
             time.sleep(.15)
-            xd("mousemove", "--sync", "--window", win, 1010, 113, "mousedown", 1,
-               "mousemove", "--sync", "--window", win, 1075, 113)
+            xd("mousemove", "--sync", "--window", win, 1010, 69, "mousedown", 1,
+               "mousemove", "--sync", "--window", win, 1075, 69)
             drag_first, first_amount = adjustment(25)
-            xd("mousemove", "--sync", "--window", win, 1170, 113, "mouseup", 1)
+            xd("mousemove", "--sync", "--window", win, 1170, 69, "mouseup", 1)
             drag_last, last_amount = adjustment(25)
             assert first_amount >= 40 and last_amount > first_amount, (first_amount, last_amount)
             send(link, {"Adjusted":drag_first})
             page(26, last_amount)
             send(link, {"Adjusted":drag_last})
-            xd("mousemove", "--sync", "--window", win, 1030, 113, "mousedown", 1)
+            xd("mousemove", "--sync", "--window", win, 1030, 69, "mousedown", 1)
             page(27, 40, generation=43)
-            xd("mousemove", "--sync", "--window", win, 1180, 113, "mouseup", 1)
+            xd("mousemove", "--sync", "--window", win, 1180, 69, "mouseup", 1)
             fence()  # A captured drag belongs to its original audio output.
-            xd("mousemove", "--sync", "--window", win, 1030, 113, "mousedown", 1,
-               "mousemove", "--sync", "--window", win, 1040, 179, "mouseup", 1)
+            xd("mousemove", "--sync", "--window", win, 1030, 69, "mousedown", 1,
+               "mousemove", "--sync", "--window", win, 1040, 135, "mouseup", 1)
             fence()  # A vertical swipe beginning on the slider stays a scroll.
-            xd("mousemove", "--sync", "--window", win, 1030, 113, "mousedown", 1)
+            xd("mousemove", "--sync", "--window", win, 1030, 69, "mousedown", 1)
             for active in (False, True):
                 send(link, {"Activation":{"generation":1,"active":active,"visible":True,"task":"shell"}})
                 fence()
-            xd("mousemove", "--sync", "--window", win, 1180, 113, "mouseup", 1)
+            xd("mousemove", "--sync", "--window", win, 1180, 69, "mouseup", 1)
             fence()  # Reacquiring focus does not revive an old mouse capture.
         print(f"{role} range gestures, delayed readbacks and control identity passed")
 

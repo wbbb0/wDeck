@@ -625,6 +625,10 @@ impl Page {
             index += 1;
         }
     }
+    pub fn shelf_root(&self) -> bool {
+        self.id.starts_with("rail.")
+    }
+
     pub fn dialog(&self) -> bool {
         matches!(self.style, Style::Dialog | Style::Menu | Style::Confirm)
     }

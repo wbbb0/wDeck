@@ -229,7 +229,7 @@ export component Deck inherits Window {
     }
     if sheet-mode && page : Sheet {
         focus-active:root.active && !root.modal && !root.editing;
-        x:0px;width:parent.width;y:root.head; height:root.content; data:root.data;hide-title:root.subpage;
+        x:0px;width:parent.width;y:root.head; height:root.content; data:root.data;
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);} amount(id,n)=>{root.amount(id,n);}
         outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}

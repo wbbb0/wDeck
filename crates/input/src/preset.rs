@@ -199,10 +199,10 @@ impl StickConfig {
                 0.14
             },
             hysteresis: 0.04,
-            speed: if mode == StickMode::Scroll {
-                24.0
-            } else {
-                800.0
+            speed: match mode {
+                StickMode::Mouse => 1000.0,
+                StickMode::Scroll => 24.0,
+                StickMode::Gamepad | StickMode::Disabled => 800.0,
             },
             exponent: if mode == StickMode::Gamepad { 1.0 } else { 1.6 },
             invert_y: false,

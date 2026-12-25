@@ -21,14 +21,14 @@ component IconTile inherits Rectangle {
         }
         if root.item.pix.width == 0 : Glyph {
             x:(parent.width - self.width)/2;y:self.x;width:29*Palette.u;
-            ink:root.current ? Palette.accent : Palette.subtle;kind:root.item.icon;
+            ink:root.current ? Palette.accent-edge : Palette.subtle;kind:root.item.icon;
         }
     }
     Label {
         x:3*Palette.u;y:icon-box.y+icon-box.height;
         width:parent.width - 2*self.x;height:parent.height - self.y;
         text:root.item.title;horizontal-alignment:center;
-        color:root.current ? Palette.accent : Palette.ink;
+        color:root.current ? Palette.accent-ink : Palette.ink;
         font-size:12.5*Palette.u;font-weight:root.current ? 700 : 500;
     }
 }

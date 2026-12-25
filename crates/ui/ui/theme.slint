@@ -2,11 +2,15 @@ export global Palette {
     in-out property <bool> light;
     in-out property <bool> reduced;
     in-out property <int> tint;
-    out property <[color]> accents: light ? [#466704,#007454,#006994,#3756ae,#6734aa,#a52867,#b5322a,#935500] : [#c2f46d,#60e4b2,#62d5ff,#91adff,#c49fff,#ffa7d2,#ff9789,#ffcc62];
+    // Fills, small text and thin outlines have different contrast needs.
+    out property <[color]> accents: light ? [#a4e82c,#22deb1,#35c6ff,#6395ff,#b38aff,#ff76b9,#ff806b,#ffba28] : [#c2f46d,#60e4b2,#62d5ff,#91adff,#c49fff,#ffa7d2,#ff9789,#ffcc62];
     out property <color> accent: accents[tint];
+    out property <color> accent-ink: light ? [#4d7200,#007452,#006ba0,#1e56db,#7633d5,#b6196c,#c32d1c,#9a5700][tint] : accent;
+    out property <color> accent-edge: light ? [#629300,#00916b,#008ac6,#437bff,#965cff,#ec4089,#ec4530,#bf7600][tint] : accent;
     out property <color> warning: light ? #875000 : #ffd279;
     out property <color> danger: light ? #b01f27 : #ff938a;
-    out property <color> on-accent: light ? #ffffff : #090909;
+    out property <color> on-accent: #090909;
+    out property <color> on-alert: light ? #ffffff : #090909;
     out property <color> bg: light ? #f7f7f7 : #000000;
     out property <color> paper: light ? white : #151515;
     out property <color> raised: light ? #ededed : #252525;
@@ -32,7 +36,7 @@ export struct Line {
 }
 export struct Cover { index: int, title: string, detail: string, pix: image, favorite: bool, running: bool, }
 export struct SheetData {
-    style: string, title: string, note: string, body: string, footer: string, waiting:bool,
+    style: string, title: string, hide-title: bool, note: string, body: string, footer: string, waiting:bool,
     buttons: [Hint], selected-button:string, button-height:float,
     scroll: float, extent: float, ease: bool, row-height: float, gap: float, pad: float, head: float, foot: float,
     image: image, lines: [Line], focus: int, offset: int, total: int, steps: [string], step: int, editing: bool,
@@ -44,7 +48,7 @@ export component Label inherits Text {
 }
 export component Glyph inherits Rectangle {
     in property <string> kind;
-    in property <color> ink: Palette.accent;
+    in property <color> ink: Palette.accent-edge;
     width: 24*Palette.u; height: self.width;
     Image {
         width:parent.width;height:parent.height;

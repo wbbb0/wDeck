@@ -140,6 +140,8 @@ pub struct LaunchRect {
     pub width: u16,
     pub height: u16,
 }
+pub const MAX_LAUNCH_ANCHORS: usize = 64;
+
 impl LaunchRect {
     pub fn fits(self) -> bool {
         self.width > 0

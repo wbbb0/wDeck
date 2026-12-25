@@ -698,6 +698,13 @@ def exercise_motion(app, tmp):
         widths, _ = frames()
         assert widths[-1]<.01 and max(widths)<.69, widths
         assert read(link)["command"] == {"TransitionDone": 8}
+        activate(8, True)
+        switcher_motion(link, 8, "shrink_home", "files", "files", "home", 9)
+        send(link, {"Ping": 82})
+        assert read(link)["command"] == {"Pong": 82}
+        widths, _ = frames()
+        assert max(widths) < .01, ("missing entry exposed a task card", widths)
+        assert read(link)["command"] == {"TransitionDone": 9}
         print("Switcher rendered entry, expansion, both slides, Home fade and reduced motion passed")
 
 
@@ -722,6 +729,14 @@ def exercise_switcher(app, tmp):
 
         key("Page_Up")
         assert read(link)["command"] == "ShowHome"
+        xd("mousemove", 150, 90, "mousedown", 1)
+        send(link, {"Navigate": "x"})
+        fence(22, "held card press leaked into the confirmation")
+        send(link, {"Navigate": "b"})
+        fence(23, "closing the confirmation changed the task")
+        xd("mouseup", 1)
+        time.sleep(.035)
+        fence(24, "release after the confirmation activated the held card")
         key("space")
         time.sleep(.48)
         key("Menu")
@@ -810,6 +825,94 @@ def exercise_home_motion(app, tmp):
         assert widths[-1] > .99 and len({value for value in widths if .1 < value < .95}) >= 2, widths
         assert read(link)["command"] == {"TransitionDone": 1}
         print("Home anchored launch card, dismissal and full-screen expansion passed")
+
+
+def exercise_home_anchors(app, tmp):
+    with client(app, "home", tmp) as (link, _):
+        def application(id):
+            return dict(id=id, title=id, icon="", summary="", pinned=True, running=True)
+
+        apps = [application("alpha"), application("beta")]
+        send(link, {"Library": dict(games=[], apps=apps)})
+        send(link, {"HomeTab": "apps"})
+        for nav in ["right", "right"]:
+            send(link, {"Navigate": nav})
+
+        def launch(id):
+            send(link, {"Navigate": "a"})
+            anchor = read(link, anchors=True)["command"]["LaunchAnchor"]
+            assert anchor["task"] == f"app:{id}" and anchor["rect"], anchor
+            assert read(link, anchors=True)["command"] == {"Application": {"id": id, "pin": False}}
+            return anchor["rect"]
+
+        alpha = launch("alpha")
+        send(link, {"Navigate": "right"})
+        beta = launch("beta")
+        assert alpha["x"] + alpha["width"] <= beta["x"] and alpha["y"] == beta["y"], (alpha, beta)
+
+        send(link, {"Activation": dict(generation=2, active=False, visible=False, task="home")})
+        send(link, {"Library": dict(games=[], apps=[application("gamma"), apps[1]])})
+        anchor = read(link, anchors=True)
+        assert anchor["generation"] == 2
+        assert anchor["command"] == {"LaunchAnchor": {"task": "app:alpha", "rect": None}}, anchor
+        send(link, {"Ping": 73})
+        assert read(link, anchors=True)["command"] == {"Pong": 73}, "unchanged Beta entry was revoked"
+        send(link, {"Activation": dict(generation=3, active=True, visible=True, task="home")})
+        send(link, {"HomeTab": "library"})
+        assert read(link, anchors=True)["command"] == {"LaunchAnchor": {"task": "app:beta", "rect": None}}
+        print("Home entry rectangles survived focus movement and revoked only obsolete tasks")
+
+
+def exercise_dialog_handoff(app, tmp):
+    with client(app, "home", tmp) as (link, _):
+        send(link, {"Library": {"games": [], "apps": []}})
+        send(link, {"HomeTab": "apps"})
+        parent = quick_page(40, 60, 40, 0, "parent-dialog", "")["Page"]
+        row = dict(parent["fields"][2], icon="", value="", control="Action")
+        cancel = dict(row, key="back", label="取消", footer=dict(nav="b", emphasis="Normal"))
+        # Use a harmless action so the 450 ms double-press guard for destructive
+        # confirmations cannot mask stale pointer events in this test.
+        accept = dict(row, key="commit", label="确定", footer=dict(nav="y", emphasis="Primary"))
+        parent.update(title="应用设置？", style="Confirm", note="确认后会应用新的设置。",
+                      fields=[cancel, accept])
+        child = dict(parent, id="child-dialog", revision=41)
+
+        def fence(challenge):
+            send(link, {"Ping": challenge})
+            assert read(link)["command"] == {"Pong": challenge}, "a stale pointer press activated a replacement dialog"
+
+        send(link, {"Page": parent})
+        fence(74)
+        time.sleep(.2)
+        xd("mousemove", 777, 432, "mousedown", 1)
+        send(link, {"Page": child})
+        fence(75)
+        xd("mouseup", 1)
+        time.sleep(.035)
+        fence(76)
+        time.sleep(.15)
+        xd("click", 1)
+        assert read(link)["command"] == {"Field": {"revision": 41, "key": "commit", "value": ""}}
+
+        width, height = map(int, xd("getdisplaygeometry").split())
+        unit = min(width / 960, height / 536)
+        columns = min(14, int(width / unit / 100))
+        xd("mousemove", round((width - columns * 100 * unit) / 2 + 50 * unit), round(144 * unit))
+        send(link, {"Page": None})
+        fence(77)
+        xd("click", 1)
+        assert read(link)["command"] == {"Open": {"Files": None}}, "retiring dialog swallowed an immediate tap"
+        xd("mousedown", 1)
+        send(link, {"Navigate": "y"})
+        fence(78)
+        send(link, {"Navigate": "b"})
+        fence(79)
+        xd("mouseup", 1)
+        time.sleep(.035)
+        fence(80)
+        xd("click", 1)
+        assert read(link)["command"] == {"Open": {"Files": None}}, "fresh tap did not reach the app grid"
+        print("Dialog replacement dropped old pointer presses and closing restored pointer input")
 
 
 def exercise_range_bursts(app, tmp, role):
@@ -1329,6 +1432,8 @@ if __name__=="__main__":
         home = args.home.resolve()
         if args.motion_only:
             exercise_home_motion(home, Path(path))
+            exercise_home_anchors(home, Path(path))
+            exercise_dialog_handoff(home, Path(path))
             exercise_motion(home.with_name("wdeck-switcher"), Path(path))
             exercise_switcher(home.with_name("wdeck-switcher"), Path(path))
             raise SystemExit(0)
@@ -1342,6 +1447,8 @@ if __name__=="__main__":
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
             exercise_import(home.with_name("wdeck-import"), args.out, Path(path), brand)
             exercise_home_motion(home, Path(path))
+            exercise_home_anchors(home, Path(path))
+            exercise_dialog_handoff(home, Path(path))
             exercise_motion(home.with_name("wdeck-switcher"), Path(path))
             exercise_switcher(home.with_name("wdeck-switcher"), Path(path))
         exercise_shell(home.with_name("wdeck-shell"), args.out, Path(path))

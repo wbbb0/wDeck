@@ -19,6 +19,7 @@ mod pages;
 mod repair;
 mod run;
 mod scene;
+mod startup;
 mod tasks;
 mod update_guard;
 mod workers;
@@ -275,12 +276,14 @@ mod monitoring_tests {
 #[derive(Default)]
 struct Controls {
     power_menu: bool,
+    startup: startup::Startup,
     leaving: Option<Role>,
     transition: Option<workers::SystemAction>,
     suspended_at: Option<Instant>,
     close_after_focus: Option<(u64, library::CloseRequest)>,
     snapshot: wdeck_device::DeviceSnapshot,
     brightness: brightness::Quick,
+    quick_layout: pages::QuickLayout,
     idle: idle::State,
     audio: audio::Controls,
     capabilities: perf::Capabilities,
@@ -348,6 +351,7 @@ impl Core {
     ) -> Result<Self> {
         let db = paths.database()?;
         let theme = db::theme(&db)?;
+        let quick_layout = pages::QuickLayout::load(&db)?;
         let status = Status {
             clock: clock(),
             ..Default::default()
@@ -424,6 +428,7 @@ impl Core {
             tasks: Default::default(),
             pages: Default::default(),
             control: Controls {
+                quick_layout,
                 bottom_timeout,
                 idle: idle::State::new(idle_settings),
                 ..Default::default()

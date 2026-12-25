@@ -700,4 +700,32 @@ mod tests {
         p.flow.reveal(p.index, &mut p.offset, 396.);
         assert_eq!(p.offset, 0);
     }
+
+    #[test]
+    fn control_center_refresh_follows_the_card_or_slider_key() {
+        let mut page = Page::new("rail.controls", "")
+            .style(Style::ControlCenter)
+            .fields([
+                Field::new("quiet", "").toggle(false).span(1),
+                Field::new("quick.light", "").toggle(false).span(1),
+                Field::new("reduced", "").toggle(false).span(1),
+                Field::new("brightness", "").range(1, 100, 1, 40).span(2),
+                Field::new("volume", "").range(0, 100, 5, 60).span(2),
+            ]);
+        let mut panel = Panel::new(page.clone());
+        assert!(panel.locate("reduced"));
+        page.fields.swap(0, 2);
+        page.revision += 1;
+        panel.replace(page.clone());
+        assert_eq!(panel.field().unwrap().key, "reduced");
+        assert_eq!(panel.index, 0);
+
+        assert!(panel.locate("volume"));
+        page.fields.drain(..3);
+        page.revision += 1;
+        panel.replace(page);
+        assert_eq!(panel.field().unwrap().key, "volume");
+        assert!(panel.step(Nav::Up));
+        assert_eq!(panel.field().unwrap().key, "brightness");
+    }
 }

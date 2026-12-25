@@ -302,6 +302,7 @@ impl Core {
                 self.inform("正在检查 Steam 能否退出");
             }
             "files" => {
+                self.monitor.motion.forget_anchor(task);
                 self.focus.forget(task);
                 self.pending_files = None;
                 if self.owner_task().as_deref() == Some("files") {
@@ -678,6 +679,7 @@ impl Core {
     }
     fn forget_run(&mut self, id: &str) -> Result<()> {
         self.launch_focused(id);
+        self.monitor.motion.forget_anchor(id);
         self.focus.forget(id);
         self.tasks.remove(id);
         self.activity.clear_exit(id);

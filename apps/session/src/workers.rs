@@ -45,6 +45,7 @@ impl SystemAction {
 }
 
 pub enum Work {
+    Startup(Option<bool>),
     QuickToggle {
         ticket: u64,
         target: QuickTarget,
@@ -117,6 +118,7 @@ pub(super) enum QuickReadback {
 }
 
 pub enum Update {
+    Startup(crate::startup::Readback),
     Listed {
         role: Role,
         page: Listing,
@@ -181,11 +183,15 @@ impl Workers {
         let directories = directory::DirectoryWorkers::new(paths.home.clone(), tx.clone());
         let devices = device::DeviceWorkers::new(tx.clone(), seat.clone(), paths.runtime.clone());
         let (chassis, buttons) = bounded(8);
+        let startup = paths.platform.join("startup");
         let (report, seat_buttons, runtime) = (tx.clone(), seat.clone(), paths.runtime.clone());
         thread::spawn(move || {
             let device = open_device(seat_buttons);
             for button in buttons {
                 let result = match button {
+                    Work::Startup(target) => {
+                        Update::Startup(crate::startup::apply(&startup, target, device.active()))
+                    }
                     Work::System(action) => Update::System {
                         result: if device.active() {
                             crate::update_guard::check().map_err(crate::run::reason)
@@ -356,7 +362,9 @@ impl Workers {
     }
     pub fn queue(&self, w: Work) -> bool {
         let tx = match &w {
-            Work::Sleep { .. } | Work::System(_) | Work::AutoSleep { .. } => &self.chassis,
+            Work::Startup(_) | Work::Sleep { .. } | Work::System(_) | Work::AutoSleep { .. } => {
+                &self.chassis
+            }
             Work::IdleProbe => &self.idle_probe,
             Work::SleepMain { .. } | Work::WakeMain => &self.main,
             Work::SleepBottom | Work::WakeBottom { .. } => &self.bottom,

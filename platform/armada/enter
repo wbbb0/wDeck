@@ -77,10 +77,6 @@ confirm_idle() {
     check_seat && [[ "$active_seat" == "$2" ]] && check_idle && [[ "$steam_identity" == "$1" ]]
 }
 
-check_controller() {
-    timeout 9 python3 -I -B "$armada_dir/controller.py" check
-}
-
 plasma_owner() {
     # On the Pocket DS sddm-autologin can leave logind's Desktop field
     # empty. Bind the live Wayland compositor to this specific local login.
@@ -165,7 +161,7 @@ desktop_shortcut() {
         return 1
     }
     command kdialog --title wDeck --yes-label '进入 wDeck' --no-label '取消' \
-        --yesno '将注销桌面并进入 wDeck。请保存工作并退出所有游戏，部分游戏无法自动识别。下次正常登录游戏模式仍进入 Steam。' || return 0
+        --yesno '将注销桌面并进入 wDeck。请保存工作并退出所有游戏，部分游戏无法自动识别。本次切换不更改开机设置。' || return 0
     # Do not tie ticket cleanup to the Plasma process that requested logout.
     if ! systemd-run --user --collect --quiet --wait --unit=wdeck-desktop-entry \
         --property=RuntimeMaxSec=180 --property=TimeoutStopSec=18 \
@@ -226,7 +222,7 @@ wait_for_request() {
                 failed|ended) log '本次会话未通过启动检查或已退出'; return 1 ;;
                 starting)
                     if ready_core "$result_session" "$result_dir"; then
-                        log '本次 wDeck 会话已就绪，下次正常登录仍使用原版 Steam'
+                        log '本次 wDeck 会话已就绪，开机设置保持不变'
                         return 0
                     fi
                     ;;

@@ -49,7 +49,6 @@ pub(super) struct Previews {
     request: Option<(Source, mpsc::Receiver<PreviewPixels>)>,
     cache: VecDeque<(Source, Image)>,
     armed: bool,
-    deferred: bool,
     deadline: Option<Instant>,
     busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -58,7 +57,6 @@ impl Previews {
         self.request = None;
         self.deadline = None;
         self.armed = active;
-        self.deferred = false;
     }
     pub fn reconcile(&mut self, cards: &[Card]) {
         let live = |key: &Source| cards.iter().any(|c| key.matches(c));
@@ -103,27 +101,18 @@ impl Previews {
             }
         }
     }
-    pub fn update(&mut self, moving: bool) {
-        let Some((key, recv)) = self.request.as_ref() else {
-            return;
-        };
+    pub fn update(&mut self) -> Option<String> {
+        let (key, recv) = self.request.as_ref()?;
         if self.deadline.is_none_or(|t| Instant::now() >= t) {
             self.request = None;
-            return;
-        }
-        if moving {
-            if !self.deferred {
-                self.deferred = true;
-                slint::Timer::single_shot(Duration::from_millis(270), wdeck_ui::request_render);
-            }
-            return;
+            return None;
         }
         let pixels = match recv.try_recv() {
             Ok(p) => p,
-            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Empty) => return None,
             Err(_) => {
                 self.request = None;
-                return;
+                return None;
             }
         };
         let image = Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
@@ -131,10 +120,12 @@ impl Previews {
             pixels.width,
             pixels.height,
         ));
+        let first = (!self.cache.iter().any(|(k, _)| k == key)).then(|| key.0.clone());
         self.cache.retain(|(k, _)| k != key);
         self.cache.push_front((key.clone(), image));
         self.cache.truncate(8);
         self.request = None;
+        first
     }
     pub fn image(&self, card: &Card) -> Option<Image> {
         self.cache
@@ -181,8 +172,36 @@ fn late_frame_is_discarded_even_when_the_task_is_still_live() {
         deadline: Some(Instant::now()),
         ..Default::default()
     };
-    previews.update(false);
+    assert!(previews.update().is_none());
     assert!(previews.request.is_none() && previews.cache.is_empty());
+}
+
+#[test]
+fn fades_only_the_first_frame_for_a_source() {
+    let card = Card {
+        id: "app".into(),
+        preview: Some(WindowPreview::default()),
+        ..Default::default()
+    };
+    let source = Source(card.id.clone(), card.preview.clone().unwrap());
+    let mut previews = Previews::default();
+    for (value, first) in [(1, Some("app")), (2, None)] {
+        let (tx, rx) = mpsc::channel();
+        tx.send(PreviewPixels {
+            width: 1,
+            height: 1,
+            rgba: vec![value; 4],
+        })
+        .unwrap();
+        previews.request = Some((source.clone(), rx));
+        previews.deadline = Some(Instant::now() + Duration::from_secs(1));
+        assert_eq!(previews.update().as_deref(), first);
+        assert_eq!(previews.cache.len(), 1);
+        assert!(previews.image(&card).is_some());
+        assert!(previews.update().is_none());
+        previews.activate(false);
+        assert!(previews.image(&card).is_some());
+    }
 }
 
 #[test]

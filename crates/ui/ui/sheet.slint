@@ -29,6 +29,8 @@ export component Document inherits Rectangle {
 component FeedEntry inherits Rectangle {
     in property <Line> data;
     in property <bool> selected;
+    in property <bool> interactive;
+    in property <int> input-context;
     callback click(string);
     callback pan(string,float);
     callback wheel(float);
@@ -59,6 +61,7 @@ component FeedEntry inherits Rectangle {
         font-size:12.5*Palette.u;color:Palette.subtle;text:root.data.note;
     }
     touch:=ScrollSurface {
+        enabled:root.interactive;input-context:root.input-context;
         surface:"sheet";
         identity:root.data.id;
         tap=>{root.click(root.data.id);}
@@ -86,6 +89,8 @@ component ItemRow inherits Rectangle {
     in property <bool> tile;
     in property <bool> tile-color;
     in property <bool> marked;
+    in property <bool> interactive;
+    in property <int> input-context;
     in property <string> scroll-surface:"sheet";
     in property <bool> highlighted: marked || selected || area.has-hover;
     in property <bool> image: data.pix.width > 0;
@@ -165,6 +170,7 @@ component ItemRow inherits Rectangle {
             width:13*Palette.u; height:self.width;border-radius:self.width/2; background:root.hot ? Palette.on-accent : Palette.accent;}
     }
     area:=ScrollSurface {
+        enabled:root.interactive;input-context:root.input-context;
         surface:root.scroll-surface;
         pan(phase,dy)=>{root.pan(phase,dy);}
         wheel(dx,dy)=>{root.wheel(dy);}
@@ -179,6 +185,8 @@ component ItemRow inherits Rectangle {
 
 component ControlCard inherits Rectangle {
     in property <Line> data;
+    in property <bool> interactive;
+    in property <int> input-context;
     callback click(string);
     callback details(string);
     callback pan(string,float);
@@ -202,6 +210,7 @@ component ControlCard inherits Rectangle {
         text:root.data.value + (root.data.disabled && root.data.note!="" ? " · …" : "");
     }
     area:=ScrollSurface {
+        enabled:root.interactive;input-context:root.input-context;
         width:parent.width - root.arrow; height:parent.height;
         surface:"sheet"; identity:root.data.id;
         tap=>{root.click(root.data.id);}
@@ -216,6 +225,7 @@ component ControlCard inherits Rectangle {
         Glyph {width:17*Palette.u;x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
             kind:"forward";ink:root.ink;}
         ScrollSurface {
+            enabled:root.interactive;input-context:root.input-context;
             surface:"sheet";identity:root.data.id;
             tap=>{root.details(root.data.id);}
             pan(phase,dy)=>{root.pan(phase,dy);} wheel(dx,dy)=>{root.wheel(dy);}
@@ -257,12 +267,21 @@ component DialogButton inherits Rectangle {
         ButtonPrompt {y:(parent.height - self.height)/2;ink:root.ink;code:root.button.key;}
         Label {text:button.label; color:root.ink; font-weight:700; font-size:14*Palette.u;}
     }
-    click:=TouchArea {clicked=>{if !button.disabled {root.invoke(button.action);}}}
+    in property <bool> interactive;
+    in property <int> input-context;
+    click:=TouchArea {
+        enabled:root.interactive;
+        property <int> pressed-context;
+        pointer-event(e)=>{if e.kind==PointerEventKind.down {self.pressed-context=root.input-context;}}
+        clicked=>{if self.pressed-context==root.input-context && !root.button.disabled {root.invoke(root.button.action);}}
+    }
 }
 
 export component Sheet inherits Rectangle {
     in property <SheetData> data;
     in property <bool> focus-active:true;
+    in property <bool> interactive:true;
+    in property <int> input-context;
     in property <float> presentation:1;
     private property <int> position:data.focus - data.offset;
     private property <bool> pointing:focus-active && data.focus>=0 && position>=0 && position<data.lines.length;
@@ -292,7 +311,15 @@ export component Sheet inherits Rectangle {
     callback outside();
     callback wheel(float);
     clip:true;
-    if modal : Rectangle {background:#000.with-alpha(0.6 * root.presentation); TouchArea {clicked=>{root.outside();}}}
+    if modal : Rectangle {
+        background:#000.with-alpha(0.6 * root.presentation);
+        TouchArea {
+            enabled:root.interactive;
+            property <int> pressed-context;
+            pointer-event(e)=>{if e.kind==PointerEventKind.down {self.pressed-context=root.input-context;}}
+            clicked=>{if self.pressed-context==root.input-context {root.outside();}}
+        }
+    }
     canvas:=Rectangle {
         width:root.modal ? min(root.width - 38*Palette.u,466*Palette.u) : root.width;
         height:root.modal ? min(root.height - 24*Palette.u,root.extent + root.foot) : root.height;
@@ -303,10 +330,13 @@ export component Sheet inherits Rectangle {
         border-width:root.modal ? 1px : 0px; border-color:Palette.line;
         background:root.modal || root.compact ? Palette.paper : Palette.bg;
         // Padding and disabled controls belong to the dialog, not the dismiss layer.
-        if root.modal : TouchArea {}
+        if root.modal : TouchArea {enabled:root.interactive;}
         viewport:=Rectangle {
             x:0px;y:0px;width:parent.width;height:parent.height - root.foot;clip:true;
-            ScrollSurface {surface:root.scroll-surface;pan(phase,dy)=>{root.pan(phase,dy);} wheel(dx,dy)=>{root.wheel(dy);}}
+            ScrollSurface {
+                enabled:root.interactive;input-context:root.input-context;
+                surface:root.scroll-surface;pan(phase,dy)=>{root.pan(phase,dy);} wheel(dx,dy)=>{root.wheel(dy);}
+            }
             scroll:=ScrollViewport {
                 width:parent.width;height:parent.height;
                 top:root.data.scroll*Palette.u;direct:!root.data.ease;duration:Palette.fast;
@@ -345,17 +375,20 @@ export component Sheet inherits Rectangle {
                             }
                             if root.feed : FeedEntry {
                                 width:parent.width;height:parent.height;
+                                interactive:root.interactive;input-context:root.input-context;
                                 data:entry;selected:root.focus-active && i + root.data.offset==root.data.focus;
                                 pan(phase,dy)=>{root.pan(phase,dy);} wheel(amount)=>{root.wheel(amount);}
                                 click(key)=>{root.click(key);}
                             }
                             if root.control-center && entry.kind!="range" : ControlCard {
                                 width:parent.width;height:parent.height;data:entry;
+                                interactive:root.interactive;input-context:root.input-context;
                                 pan(phase,dy)=>{root.pan(phase,dy);} wheel(amount)=>{root.wheel(amount);}
                                 click(id)=>{root.click(id);} details(id)=>{root.details(id);}
                             }
                             if !root.feed && (!root.control-center || entry.kind=="range") : ItemRow {
                                 width:parent.width;height:parent.height;
+                                interactive:root.interactive;input-context:root.input-context;
                                 data:entry; selected:root.focus-active && i + root.data.offset==root.data.focus;
                                 adjusting:self.selected && root.data.editing;
                                 tile:root.tile;tile-color:root.appearance && entry.kind=="color";
@@ -393,6 +426,7 @@ export component Sheet inherits Rectangle {
             width:parent.width - 2*self.x;height:46*Palette.u;spacing:12*Palette.u;
             for button in root.data.buttons : DialogButton {
                 button:button;
+                interactive:root.interactive;input-context:root.input-context;
                 invoke(key)=>{root.hit(key);}
             }
         }

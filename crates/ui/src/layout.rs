@@ -266,25 +266,39 @@ mod tests {
 
     #[test]
     fn control_center_keeps_card_columns_and_full_width_sliders() {
-        let mut page = Page::new("controls", "控制中心").style(Style::ControlCenter);
-        for id in 0..6 {
-            page.push(
-                Field::new(format!("card.{id}"), "")
-                    .toggle(id % 2 == 0)
-                    .span(1),
-            );
+        for (count, expected) in [
+            (0, vec![0..1, 1..2]),
+            (1, vec![0..1, 1..2, 2..3]),
+            (3, vec![0..2, 2..3, 3..4, 4..5]),
+            (6, vec![0..2, 2..4, 4..6, 6..7, 7..8]),
+        ] {
+            let mut page = Page::new("controls", "控制中心").style(Style::ControlCenter);
+            for id in 0..count {
+                page.push(
+                    Field::new(format!("card.{id}"), "")
+                        .toggle(id % 2 == 0)
+                        .span(1),
+                );
+            }
+            page.push(Field::new("brightness", "").range(1, 100, 1, 40).span(2));
+            page.push(Field::new("volume", "").range(0, 100, 5, 60).span(2));
+            let mut flow = Flow::default();
+            flow.build(&page, Metrics::new(&page, 337., true, false));
+            let rows: Vec<_> = flow.rows.iter().map(|row| row.fields.clone()).collect();
+            assert_eq!(rows, expected);
+            assert_eq!(flow.target(count, Nav::Right), count);
+            assert_eq!(flow.target(count, Nav::Down), count + 1);
+            if count > 0 {
+                assert_eq!(flow.target(count - 1, Nav::Down), count);
+                assert_eq!(flow.target(count, Nav::Up), (count - 1) / 2 * 2);
+            }
+            if count >= 2 {
+                assert_eq!(flow.target(0, Nav::Right), 1);
+            }
+            if count == 6 {
+                assert_eq!(flow.target(1, Nav::Down), 3);
+            }
         }
-        page.push(Field::new("brightness", "").range(1, 100, 1, 40).span(2));
-        page.push(Field::new("volume", "").range(0, 100, 5, 60).span(2));
-        let mut flow = Flow::default();
-        flow.build(&page, Metrics::new(&page, 337., true, false));
-        let rows: Vec<_> = flow.rows.iter().map(|row| row.fields.clone()).collect();
-        assert_eq!(rows, [0..2, 2..4, 4..6, 6..7, 7..8]);
-        assert_eq!(flow.target(0, Nav::Right), 1);
-        assert_eq!(flow.target(1, Nav::Down), 3);
-        assert_eq!(flow.target(5, Nav::Down), 6);
-        assert_eq!(flow.target(6, Nav::Right), 6);
-        assert_eq!(flow.target(6, Nav::Down), 7);
     }
     #[test]
     fn long_document_starts_at_heading_and_only_visible_actions_receive_focus() {

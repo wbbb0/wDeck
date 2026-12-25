@@ -1,9 +1,10 @@
 #!/usr/bin/bash
-# Invoked by the runtime one-shot unit override. Retains the wrapper's stock fallback.
+# Both the persistent policy and explicit one-shot requests use this launcher.
 set -euo pipefail
 
 script_dir=$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")
 source "$script_dir/arm"
+source "$script_dir/startup"
 
 stock_fallback() {
     log "$1; starting the original Steam session"
@@ -161,17 +162,9 @@ clean_launch_files() {
     rmdir -- "$directory" 2>/dev/null || true
 }
 
-entry_main() {
-    local +x identifier=${1:-} expected
-    local entry_path session='' try exit_code=0
-    export -n entry_pending_token
-    unset arm_lock
-    entry_receipt= entry_run_dir= entry_launcher= entry_launcher_start= entry_started=0 entry_pending_token=
-    setup_paths || stock_fallback 'runtime directory is unavailable'
-    entry_path="$release/platform/armada/entry"
-    [[ $# == 1 && ( "$identifier" =~ ^[a-f0-9]{64}$ || "$identifier" =~ ^[a-f0-9]{32}$ ) ]] ||
-        stock_fallback 'one-shot request is missing'
-    open_arm_lock || stock_fallback 'could not acquire the one-shot lock'
+claim_once() {
+    local +x identifier=$1 expected
+    local entry_path="$release/platform/armada/entry"
     if ! read_ticket; then
         if [[ ! -e "$ticket" && ! -L "$ticket" ]] && owns_drop_in_for_id "$entry_path" "$identifier"; then
             rm -f -- "$drop_in"
@@ -191,10 +184,6 @@ entry_main() {
        ! owns_drop_in "$entry_path" "$ticket_token" "$ticket_version"; then
         stock_fallback 'one-shot ticket and unit override do not match'
     fi
-    trap 'stop_entry "$?"' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    trap 'exit 129' HUP
     entry_pending_token=$ticket_token
     entry_pending_path=$entry_path
     entry_pending_version=$ticket_version
@@ -206,9 +195,49 @@ entry_main() {
     rm -- "$drop_in" || stock_fallback 'could not remove the one-shot override'
     reload_units || stock_fallback 'could not reload the original Steam unit'
     entry_pending_token=
+}
+
+claim_default() {
+    [[ $(policy_status) == wdeck &&
+       $(realpath -e -- "$install_root/current") == "$release" &&
+       ! -e "$ticket" && ! -L "$ticket" && ! -e "$drop_in" && ! -L "$drop_in" ]] || return 1
+    record_boot automatic || return 1
+    ticket_mode=once
+    ticket_oled=
+}
+
+entry_main() {
+    local +x identifier=${1:-}
+    local session='' try exit_code=0
+    export -n entry_pending_token
+    unset arm_lock
+    entry_receipt= entry_run_dir= entry_launcher= entry_launcher_start= entry_started=0 entry_pending_token=
+    setup_paths && startup_paths || stock_fallback 'runtime directory is unavailable'
+    [[ $# == 1 && ( "$identifier" == default || "$identifier" =~ ^[a-f0-9]{64}$ || "$identifier" =~ ^[a-f0-9]{32}$ ) ]] ||
+        stock_fallback 'no valid request'
+    open_arm_lock || stock_fallback 'could not acquire the launch lock'
+    trap 'stop_entry "$?"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    if [[ "$identifier" == default ]]; then
+        claim_default || stock_fallback 'automatic entry unavailable or already used'
+    else
+        claim_once "$identifier"
+        if [[ -e "$policy" || -L "$policy" ]]; then
+            record_boot manual || stock_fallback 'could not mark this boot'
+        fi
+    fi
     flock -u "$arm_lock"
     exec {arm_lock}>&-
     verify_vendor || stock_fallback 'stock launch scripts no longer match the verified Armada build'
+    if [[ "$identifier" == default ]]; then
+        [[ "$panel_layout" == dual && -r "$armada_dir/controller.sh" && -r "$armada_dir/supervise" &&
+           -x "$release/bin/wdeck-session" && -x "$release/bin/wdeck-performance-recover" ]] ||
+            stock_fallback 'automatic entry is not supported on this installation'
+        check_controller || stock_fallback 'stock controller is unavailable'
+        ticket_oled=$(find_oled || true)
+    fi
     for try in {1..12}; do
         if session=$(local_session); then break; fi
         sleep 0.25

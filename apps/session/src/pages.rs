@@ -1,9 +1,11 @@
 //! Each UI gets a stack of typed views. A page revision is a short-lived
 //! capability scoped to its UI, route, owner and the module's own revision.
 mod game;
+mod quick_layout;
 mod system;
 mod updates;
 use super::*;
+pub(super) use quick_layout::QuickLayout;
 use wdeck_device::{AudioStatus, PairingScope};
 use wdeck_layouts::LayoutEffect;
 
@@ -57,6 +59,8 @@ pub(super) enum View {
     Idle,
     Proxy,
     Theme,
+    QuickLayout,
+    QuickLayoutCard(system::QuickControl),
     Device(String),
     Storage,
     Hidden,
@@ -599,6 +603,8 @@ impl Core {
             View::Diagnostics => self.diagnostics(),
             View::Activity(id) => self.activity_page(id),
             View::Theme => self.theme_page(),
+            View::QuickLayout => self.control.quick_layout.page(),
+            View::QuickLayoutCard(control) => self.control.quick_layout.card_page(*control),
             View::Storage => self.storage_page()?,
             View::Hidden => self.hidden_page(),
             View::Legacy => self.legacy_page(),

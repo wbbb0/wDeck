@@ -24,7 +24,7 @@ use scroll::{Contact, Fling, Phase, Surface};
 use slint::{ComponentHandle, Model, ModelRc, SharedString};
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     time::{Duration, Instant},
 };
 use transport::Link;
@@ -262,7 +262,7 @@ pub struct Context {
     editor_limit: usize,
     memory: HashMap<String, Bookmark>,
     exit_token: Option<u64>,
-    launch_anchor: Option<(String, LaunchRect)>,
+    launch_anchors: VecDeque<(String, HomeEntry, LaunchRect)>,
     waiting_art: String,
     msg_timer: slint::Timer,
     pub current_toast: Option<Toast>,
@@ -337,72 +337,98 @@ impl Context {
                 _ => None,
             };
             if let Some(task) = task {
-                let rect = self.entry_rect(&task);
-                if rect.is_some() || self.launch_anchor.is_some() {
+                let had_saved = self
+                    .launch_anchors
+                    .iter()
+                    .position(|(id, _, _)| id == &task)
+                    .and_then(|index| self.launch_anchors.remove(index))
+                    .is_some();
+                let w = &self.w;
+                let entry = match w.get_tab() {
+                    0 => Some(HomeEntry::Applications),
+                    1 if !w.get_top() => Some(HomeEntry::Library),
+                    1 if w.get_hero_focus() == "play" => Some(HomeEntry::Play),
+                    1 => Some(HomeEntry::Recent),
+                    2 => Some(HomeEntry::Favorites),
+                    _ => None,
+                };
+                if let Some((kind, rect)) = entry.and_then(|kind| {
+                    Self::entry_rect(w, &task, kind, false).map(|rect| (kind, rect))
+                }) {
+                    if self.launch_anchors.len() == MAX_LAUNCH_ANCHORS {
+                        if let Some((evicted, _, _)) = self.launch_anchors.pop_front() {
+                            self.link.send(Command::LaunchAnchor {
+                                task: evicted,
+                                rect: None,
+                            });
+                        }
+                    }
+                    self.launch_anchors.push_back((task.clone(), kind, rect));
                     self.link.send(Command::LaunchAnchor {
-                        task: task.clone(),
-                        rect,
+                        task,
+                        rect: Some(rect),
                     });
-                    self.launch_anchor = rect.map(|rect| (task, rect));
+                } else if had_saved {
+                    self.link.send(Command::LaunchAnchor { task, rect: None });
                 }
             }
         }
         self.link.send(cmd);
     }
-    fn entry_rect(&self, task: &str) -> Option<LaunchRect> {
-        let w = &self.w;
-        if !w.get_entry_visible() {
-            return None;
-        }
-        let matches = match w.get_tab() {
-            0 => {
+    fn entry_rect(w: &Deck, task: &str, kind: HomeEntry, settled: bool) -> Option<LaunchRect> {
+        let index = match kind {
+            HomeEntry::Applications => {
                 let id = match task {
                     "files" => ":files",
                     "steam" => ":steam",
                     _ => task.strip_prefix("app:")?,
                 };
                 let local = w
-                    .get_application_current()
-                    .checked_sub(w.get_application_first())?;
-                w.get_application_items()
-                    .row_data(local.try_into().ok()?)
-                    .is_some_and(|item| item.id == id)
-            }
-            1 | 2 => {
-                let (model, index) = match (w.get_tab(), w.get_top()) {
-                    (2, _) => (w.get_favorite_grid(), w.get_favorite_current()),
-                    (1, true) => (w.get_recent(), w.get_last()),
-                    _ => (w.get_grid(), w.get_current()),
-                };
-                model
+                    .get_application_items()
                     .iter()
-                    .any(|item| item.index == index && item.id == task)
+                    .position(|item| item.id == id)?;
+                w.get_application_first() + i32::try_from(local).ok()?
             }
-            _ => false,
+            _ => {
+                let model = match kind {
+                    HomeEntry::Favorites => w.get_favorite_grid(),
+                    HomeEntry::Recent | HomeEntry::Play => w.get_recent(),
+                    _ => w.get_grid(),
+                };
+                let item = model.iter().find(|item| item.id == task)?;
+                if kind == HomeEntry::Play && item.index != w.get_last() {
+                    return None;
+                }
+                item.index
+            }
         };
+        let bounds = w.invoke_launch_entry(index, kind, settled);
         let permille = |n: f32| (n * 1000.).round() as u16;
         let rect = LaunchRect {
-            x: permille(w.get_entry_x()),
-            y: permille(w.get_entry_y()),
-            width: permille(w.get_entry_width()),
-            height: permille(w.get_entry_height()),
+            x: permille(bounds.x),
+            y: permille(bounds.y),
+            width: permille(bounds.width),
+            height: permille(bounds.height),
         };
-        (matches && rect.fits()).then_some(rect)
+        (bounds.visible && rect.fits()).then_some(rect)
     }
 
-    fn check_anchor(&mut self) {
-        if let Some((task, old)) = self.launch_anchor.as_ref() {
-            if self.entry_rect(task).is_none_or(|current| {
-                current.x.abs_diff(old.x) > 8
-                    || current.y.abs_diff(old.y) > 8
-                    || current.width.abs_diff(old.width) > 8
-                    || current.height.abs_diff(old.height) > 8
-            }) {
-                if let Some((task, _)) = self.launch_anchor.take() {
-                    self.link.send(Command::LaunchAnchor { task, rect: None });
-                }
+    fn check_anchors(&mut self) {
+        self.launch_anchors.retain(|(task, kind, old)| {
+            let valid = Self::entry_rect(&self.w, task, *kind, true).is_some_and(|current| {
+                current.x.abs_diff(old.x) <= 8
+                    && current.y.abs_diff(old.y) <= 8
+                    && current.width.abs_diff(old.width) <= 8
+                    && current.height.abs_diff(old.height) <= 8
+            });
+            if !valid {
+                self.link.send(Command::LaunchAnchor {
+                    task: task.clone(),
+                    rect: None,
+                });
             }
-        }
+            valid
+        });
     }
     pub fn image(&mut self, path: &str, size: Size) -> slint::Image {
         self.art.get(path, size)
@@ -454,6 +480,12 @@ impl Context {
         self.w.set_editing(false);
     }
     pub fn set_page(&mut self, p: Option<Page>) {
+        let identity = |page: &Page| page.dialog().then(|| (page.id.clone(), page.revision));
+        if self.remote.as_ref().and_then(|old| identity(&old.page)) != p.as_ref().and_then(identity)
+        {
+            self.invalidate_dialog_press();
+            self.cancel_scroll(Surface::Sheet);
+        }
         self.settings_received(p.as_ref());
         if let Some(old) = self.remote.as_ref() {
             if let Some(bookmark) = Bookmark::capture(old) {
@@ -569,12 +601,22 @@ impl Context {
         )
     }
 
-    fn show_dialog(&self, identity: Option<String>) {
+    fn show_dialog(&mut self, identity: Option<String>) {
         // Sample both endpoints even when no dialog currently reads the binding.
-        let _ = self.w.get_dialog_progress();
+        let progress = self.w.get_dialog_progress();
+        let active = self.w.get_modal();
+        let same = identity
+            .as_ref()
+            .is_some_and(|id| self.w.get_dialog_id().as_str() == id);
+        if active != identity.is_some() || (active && !same) {
+            self.invalidate_dialog_press();
+            self.cancel_scroll(Surface::Sheet);
+        }
         if let Some(id) = identity {
-            if self.w.get_modal() && self.w.get_dialog_id().as_str() != id {
+            if !same && progress > 0. {
                 self.w.set_restart_dialog(true);
+                self.w.set_modal(true);
+                let _ = self.w.get_dialog_progress();
                 self.w.set_modal(false);
                 let _ = self.w.get_dialog_progress();
                 self.w.set_restart_dialog(false);
@@ -585,6 +627,11 @@ impl Context {
             self.w.set_modal(false);
         }
         let _ = self.w.get_dialog_progress();
+    }
+
+    fn invalidate_dialog_press(&self) {
+        let context = self.w.get_dialog_context().wrapping_add(1);
+        self.w.set_dialog_context(context);
     }
 }
 
@@ -711,7 +758,15 @@ impl Runtime {
 
     fn handle(&mut self, event: Action) {
         let scrolled = match event {
-            Action::Scroll(surface, phase) if self.c.active => self.scroll_contact(surface, phase),
+            Action::Scroll(surface, phase)
+                if self.c.active
+                    && !self.c.w.get_motion_busy()
+                    && self.c.w.get_motion_mode() != MotionPhase::LaunchWaiting
+                    && !self.c.w.get_editing()
+                    && (!self.c.w.get_modal() || surface == Surface::Sheet) =>
+            {
+                self.scroll_contact(surface, phase)
+            }
             Action::Scroll(..) => false,
             Action::ScrollTick => self.scroll_frame(),
             Action::ScrollPress => {
@@ -796,6 +851,13 @@ impl Runtime {
             _ => {}
         }
         let c = &mut self.c;
+        let validate_hidden_home = c.role == Role::Home
+            && !c.launch_anchors.is_empty()
+            && matches!(
+                event,
+                Action::Receive(Event::Library { .. } | Event::HomeTab(_) | Event::Page(_))
+                    | Action::Resize
+            );
         match event {
             Action::Receive(Event::Exit) => {
                 let _ = slint::quit_event_loop();
@@ -816,17 +878,18 @@ impl Runtime {
                     let rect = visual
                         .as_ref()
                         .and_then(|visual| visual.rect)
-                        .filter(|rect| rect.fits())
-                        .unwrap_or(LaunchRect {
-                            x: 460,
-                            y: 920,
-                            width: 80,
-                            height: 80,
-                        });
-                    c.w.set_motion_x(f32::from(rect.x) / 1000.);
-                    c.w.set_motion_y(f32::from(rect.y) / 1000.);
-                    c.w.set_motion_width(f32::from(rect.width) / 1000.);
-                    c.w.set_motion_height(f32::from(rect.height) / 1000.);
+                        .filter(|rect| rect.fits());
+                    let bounds = rect.unwrap_or(LaunchRect {
+                        x: 460,
+                        y: 920,
+                        width: 80,
+                        height: 80,
+                    });
+                    c.w.set_motion_x(f32::from(bounds.x) / 1000.);
+                    c.w.set_motion_y(f32::from(bounds.y) / 1000.);
+                    c.w.set_motion_width(f32::from(bounds.width) / 1000.);
+                    c.w.set_motion_height(f32::from(bounds.height) / 1000.);
+                    c.w.set_motion_anchored(rect.is_some());
                     let mode = match visual.as_ref().map(|visual| visual.kind) {
                         Some(MotionKind::Enter) => MotionPhase::Enter,
                         Some(MotionKind::RevealHome) => MotionPhase::RevealHome,
@@ -941,6 +1004,7 @@ impl Runtime {
                 let switched = c.task != *task;
                 if generation != c.link.generation || active != c.active || switched {
                     c.input_epoch = c.input_epoch.saturating_add(1);
+                    c.invalidate_dialog_press();
                     c.adjusting = None;
                     if let Some(p) = &mut c.remote {
                         p.reset_range();
@@ -1047,7 +1111,12 @@ impl Runtime {
         if let Some(ev) = c.filter(event) {
             self.app.handle(c, ev);
         }
-        if c.active || c.renders_underlay() || c.role == Role::Bottom || c.role == Role::Shell {
+        if c.active
+            || c.renders_underlay()
+            || validate_hidden_home
+            || c.role == Role::Bottom
+            || c.role == Role::Shell
+        {
             self.render();
         }
     }
@@ -1195,7 +1264,7 @@ impl Runtime {
             None
         };
         c.show_dialog(dialog_id);
-        if c.active && c.role == Role::Home && !c.w.get_closing() {
+        if c.role == Role::Home && !c.w.get_closing() {
             if c.w.get_motion_mode() == MotionPhase::LaunchWaiting {
                 let mut card = c.w.get_anchor_card();
                 if card.pix.size().width == 0 && !c.waiting_art.is_empty() {
@@ -1203,7 +1272,7 @@ impl Runtime {
                     c.w.set_anchor_card(card);
                 }
             } else {
-                c.check_anchor();
+                c.check_anchors();
             }
         }
     }

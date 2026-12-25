@@ -283,10 +283,16 @@ impl Core {
                     .unavailable_if(!self.managed, "预览中不控制电源"),
             );
         }
+        if self.startup_supported() {
+            page.push(self.control.startup.field());
+        }
         page
     }
     pub(super) fn idle_field(&mut self, role: Role, key: &str, value: &str) -> Result<()> {
         ensure!(self.managed, "requires managed seat");
+        if key == "startup.default" {
+            return self.set_startup(role, value);
+        }
         let mut settings = self.control.idle.settings.clone();
         if key == "idle.enabled" {
             settings.enabled = match value {
@@ -460,7 +466,8 @@ impl Core {
             .with(13, !self.pending_launch.is_empty())
             .with(14, self.workflow.busy())
             .with(15, self.archives.busy())
-            .with(16, probe.is_some_and(|(_, p)| !p.sleep_allowed));
+            .with(16, probe.is_some_and(|(_, p)| !p.sleep_allowed))
+            .with(17, self.control.startup.writing());
         let lit_blocked = display_blocks.any();
         let sleep_blocked = sleep_blocks.any() || probe.is_none();
         let developer = developer_dark(&self.paths.runtime);

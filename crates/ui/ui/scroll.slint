@@ -29,12 +29,14 @@ export component ScrollSurface inherits TouchArea {
     in property <bool> can-slide;
     in property <bool> live-slide;
     in property <string> surface;
+    in property <int> input-context;
     out property <bool> dragged;
     private property <bool> tracking;
     private property <bool> horizontal;
     private property <bool> captured-slider;
     private property <bool> braking;
     private property <string> captured;
+    private property <int> captured-context;
     out property <bool> sliding: self.tracking && self.dragged && self.horizontal
         && self.captured-slider && self.captured==self.identity;
     private property <length> anchor-x;
@@ -74,6 +76,7 @@ export component ScrollSurface inherits TouchArea {
             self.tracking=true;
             self.dragged=false;
             self.captured=self.identity;
+            self.captured-context=self.input-context;
             self.braking=self.surface!="" && self.surface==ScrollInput.stopped-surface;
             self.captured-slider=self.can-slide && !self.braking;
             self.anchor-x=self.absolute-x;
@@ -82,6 +85,10 @@ export component ScrollSurface inherits TouchArea {
             if self.raw {self.gesture(self.braking ? "brake" : "down",self.px,self.py);}
         } else if e.kind==PointerEventKind.up && self.tracking && e.button!=PointerEventButton.right {
             self.tracking=false;
+            if self.captured-context!=self.input-context {
+                self.dragged=false;
+                return;
+            }
             if self.raw {self.gesture("up",self.px,self.py);}
             else {
                 self.update-drag(true);
@@ -100,7 +107,7 @@ export component ScrollSurface inherits TouchArea {
         }
     }
     moved=>{
-        if self.tracking {
+        if self.tracking && self.captured-context==self.input-context {
             if self.raw {self.gesture("move",self.px,self.py);}
             else {self.update-drag(false);}
         }

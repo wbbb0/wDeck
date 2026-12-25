@@ -9,7 +9,7 @@ pub(super) struct Motion {
     pending: Option<(u64, Move)>,
     reverse: bool,
     serial: u64,
-    launch_anchor: Option<(String, LaunchRect)>,
+    launch_anchors: VecDeque<(String, LaunchRect)>,
     waiting_launch: Option<(u64, String)>,
 }
 struct Exit {
@@ -31,12 +31,24 @@ impl Motion {
         self.exit.as_ref().is_some_and(|e| e.generation == epoch)
     }
     pub fn set_anchor(&mut self, task: String, rect: Option<LaunchRect>) {
-        self.launch_anchor = rect.filter(|rect| rect.fits()).map(|rect| (task, rect));
+        self.forget_anchor(&task);
+        if let Some(rect) = rect.filter(|rect| rect.fits()) {
+            if self.launch_anchors.len() == MAX_LAUNCH_ANCHORS {
+                let _ = self.launch_anchors.pop_front();
+            }
+            self.launch_anchors.push_back((task, rect));
+        }
+    }
+    pub fn forget_anchor(&mut self, task: &str) {
+        self.launch_anchors.retain(|(id, _)| id != task);
+    }
+    pub fn clear_anchors(&mut self) {
+        self.launch_anchors.clear();
     }
     fn anchor_for(&self, task: &str) -> Option<LaunchRect> {
-        self.launch_anchor
-            .as_ref()
-            .filter(|(id, _)| id == task)
+        self.launch_anchors
+            .iter()
+            .find(|(id, _)| id == task)
             .map(|(_, rect)| *rect)
     }
     pub fn refresh_focus(&mut self, epoch: u64, generation: u64, cold_switcher: bool) {
@@ -279,15 +291,11 @@ impl Core {
         } else {
             (MotionKind::ShrinkHome, Some(source.as_str()))
         };
-        let mut spec = visual(kind, &source, anchor);
-        if kind == MotionKind::ShrinkHome {
-            spec.rect = self.monitor.motion.anchor_for(&source);
-        }
         let pending = Move {
             role: Role::Switcher,
             destination: "home".into(),
             direction: 0,
-            visual: spec,
+            visual: visual(kind, &source, anchor),
         };
         // The switcher remains opaque until the compositor has switched to a
         // verified Home base. Fading over the outgoing game would expose it again.
@@ -366,8 +374,11 @@ impl Core {
         Ok(())
     }
     pub(super) fn animate_switcher(&mut self) -> Result<()> {
-        if let Some((epoch, pending)) = self.monitor.motion.pending.take() {
+        if let Some((epoch, mut pending)) = self.monitor.motion.pending.take() {
             if epoch == self.focus.epoch && self.known_task(&pending.destination) {
+                if pending.visual.kind == MotionKind::ShrinkHome {
+                    pending.visual.rect = self.monitor.motion.anchor_for(&pending.visual.source);
+                }
                 return self.motion_exit(
                     pending.role,
                     &pending.destination,
@@ -400,6 +411,53 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_live_task_keeps_only_its_own_home_entry() {
+        let mut motion = Motion::default();
+        let first = LaunchRect {
+            x: 100,
+            y: 200,
+            width: 70,
+            height: 110,
+        };
+        let second = LaunchRect { x: 270, ..first };
+        motion.set_anchor("app:a".into(), Some(first));
+        motion.set_anchor("app:b".into(), Some(second));
+        motion.cancel();
+        assert_eq!(motion.anchor_for("app:a"), Some(first));
+        assert_eq!(motion.anchor_for("app:b"), Some(second));
+        assert_eq!(motion.anchor_for("app:c"), None);
+        motion.set_anchor("app:a".into(), Some(LaunchRect { x: 990, ..first }));
+        assert_eq!(motion.anchor_for("app:a"), None);
+        assert_eq!(motion.anchor_for("app:b"), Some(second));
+        motion.clear_anchors();
+        assert_eq!(motion.anchor_for("app:b"), None);
+    }
+
+    #[test]
+    fn recent_anchor_writes_survive_the_capacity_limit() {
+        let mut motion = Motion::default();
+        let rect = LaunchRect {
+            x: 100,
+            y: 200,
+            width: 70,
+            height: 110,
+        };
+        for task in 0..MAX_LAUNCH_ANCHORS {
+            motion.set_anchor(task.to_string(), Some(rect));
+        }
+        let updated = LaunchRect { x: 150, ..rect };
+        motion.set_anchor("0".into(), Some(updated));
+        assert_eq!(motion.launch_anchors.len(), MAX_LAUNCH_ANCHORS);
+        motion.set_anchor("overflow".into(), Some(rect));
+        assert_eq!(motion.launch_anchors.len(), MAX_LAUNCH_ANCHORS);
+        assert_eq!(motion.anchor_for("0"), Some(updated));
+        assert_eq!(motion.anchor_for("1"), None);
+        assert_eq!(motion.anchor_for("2"), Some(rect));
+        assert_eq!(motion.anchor_for("overflow"), Some(rect));
+    }
+
     #[test]
     fn cancelled_exit_cannot_hide_reopened_layer() {
         let mut motion = Motion::default();

@@ -1,0 +1,124 @@
+#!/usr/bin/bash
+# Persistent policy for the first Steam session of a boot. The unit never
+# depends on an installed release to get back to the vendor launcher.
+set -euo pipefail
+
+startup_paths() {
+    install_root="$HOME/.local/share/wdeck"
+    config="${XDG_CONFIG_HOME:-$HOME/.config}"
+    boot_record="$install_root/last-startup-boot"
+    policy_dir="$config/systemd/user/$stock_unit.d"
+    policy="$policy_dir/80-wdeck-startup.conf"
+}
+
+policy_text() {
+    # Resolve current once. A separate, later 90-wdeck-once.conf can override
+    # this command, including for a diagnostic session or a manual retry.
+    cat <<'UNIT'
+# wDeck startup v1
+[Service]
+ExecStart=
+ExecStart=:/usr/bin/bash -c 'root="$HOME/.local/share/wdeck"; stamp="$root/last-startup-boot"; boot=$(cat /proc/sys/kernel/random/boot_id); \
+    if [[ -n "$boot" && -d "$root" && -O "$root" && ! -L "$root" && ! -L "$stamp" && ( ! -e "$stamp" || -f "$stamp" ) ]] && ! grep -qxF "$boot" "$stamp" 2>/dev/null; then \
+        d=$(realpath -e -- "$root/current") && [[ -f "$d/platform/armada/startup" && -r "$d/platform/armada/entry" && -r "$d/platform/armada/arm" ]] && \
+        (cd -- "$d" && timeout 12 sha256sum --status --check SHA256SUMS) && exec /usr/bin/bash "$d/platform/armada/entry" default; \
+        t=$(mktemp "$root/.boot.XXXXXXXX") && echo "$boot" >"$t" && mv -fT -- "$t" "$stamp"; \
+    fi; exec /usr/bin/bash /usr/share/gamescope-session-plus/gamescope-session-plus steam'
+UNIT
+}
+
+safe_policy_dir() {
+    local dir
+    [[ "$config" == /* && "$(realpath -m -- "$policy_dir")" == "$policy_dir" ]] || return 1
+    for dir in "$config" "$config/systemd" "$config/systemd/user" "$policy_dir"; do
+        if [[ -e "$dir" || -L "$dir" ]]; then
+            private_directory "$dir" 0022 || return 1
+        fi
+    done
+}
+
+policy_status() {
+    safe_policy_dir || return 1
+    if [[ ! -e "$policy" && ! -L "$policy" ]]; then
+        echo steam
+    elif [[ -f "$policy" && ! -L "$policy" && -O "$policy" ]] &&
+         cmp -s -- "$policy" <(policy_text); then
+        echo wdeck
+    else
+        log 'unrecognized startup override; leaving it unchanged'
+        return 1
+    fi
+}
+
+boot_id() {
+    cat /proc/sys/kernel/random/boot_id
+}
+
+# The user manager (and /run/user) may disappear between two logins. Claim
+# this boot under arm.lock before preflight, even when preflight later fails.
+record_boot() {
+    local id previous='' temp
+    id=$(boot_id) && [[ "$id" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || return 1
+    private_directory "$install_root" 0022 || return 1
+    if [[ -e "$boot_record" || -L "$boot_record" ]]; then
+        [[ -f "$boot_record" && ! -L "$boot_record" && -O "$boot_record" ]] || return 1
+        read -r previous <"$boot_record" || return 1
+        if [[ "$previous" == "$id" ]]; then
+            [[ "$1" == manual ]]
+            return
+        fi
+    fi
+    temp=$(mktemp -- "$install_root/.boot.XXXXXXXX") || return 1
+    if ! printf '%s\n' "$id" >"$temp" || ! mv -fT -- "$temp" "$boot_record"; then
+        rm -f -- "$temp"
+        return 1
+    fi
+}
+
+change_policy() {
+    local target=$1 current tmp
+    current=$(policy_status) || return 1
+    [[ "$target" != "$current" ]] || return 0
+    if [[ "$target" == wdeck ]]; then
+        valid_entry_path "$release/platform/armada/entry" &&
+            [[ "$(realpath -e -- "$install_root/current")" == "$release" ]] &&
+            verify_vendor && [[ "$panel_layout" == dual ]] &&
+            check_system_idle && record_boot manual || return 1
+        mkdir -p -- "$policy_dir" && safe_policy_dir || return 1
+    fi
+    tmp=$(mktemp -- "$policy_dir/.startup.XXXXXXXX") || return 1
+    if [[ "$target" == wdeck ]]; then
+        if ! policy_text >"$tmp" || ! ln -T -- "$tmp" "$policy"; then
+            rm -f -- "$tmp"
+            return 1
+        fi
+    else
+        mv -fT -- "$policy" "$tmp" || { rm -f -- "$tmp"; return 1; }
+    fi
+    if ! reload_units; then
+        if [[ "$target" == wdeck ]]; then
+            if [[ "$tmp" -ef "$policy" ]]; then rm -f -- "$policy"; fi
+        else
+            ln -T -- "$tmp" "$policy" || log 'could not restore the previous policy'
+        fi
+        rm -f -- "$tmp"
+        reload_units || log 'could not reload restored policy'
+        return 1
+    fi
+    rm -f -- "$tmp"
+}
+
+startup_main() {
+    [[ $# == 1 ]] || return 2
+    setup_paths && startup_paths && open_arm_lock || return 1
+    case "$1" in
+        status) policy_status ;;
+        steam|wdeck) change_policy "$1" ;;
+        *) log 'usage: startup status | steam | wdeck'; return 2 ;;
+    esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+    source "$(dirname -- "$(realpath -e -- "$0")")/arm"
+    startup_main "$@"
+fi

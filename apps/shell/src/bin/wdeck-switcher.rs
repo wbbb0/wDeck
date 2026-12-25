@@ -4,7 +4,7 @@ use wdeck_protocol::*;
 use wdeck_ui::{
     hints,
     scroll::{Axis, Surface},
-    sync_rows, Action, Context, Line, MotionPhase, SheetData, Size,
+    sync_rows, Action, Context, Line, SheetData, Size,
 };
 
 fn main() -> anyhow::Result<()> {
@@ -33,14 +33,12 @@ const TERMINATE: &str = "请求结束进程";
 fn actionable_close(card: &Card) -> Option<&str> {
     (!card.close_label.is_empty()).then_some(card.close_label.as_str())
 }
-fn task_line(card: &Card, c: &mut Context, previews: &preview::Previews) -> Line {
-    let image = previews.image(card);
+fn task_line(card: &Card, c: &mut Context) -> Line {
     Line {
         id: card.id.as_str().into(),
         title: card.title.as_str().into(),
         note: card.subtitle.as_str().into(),
-        preview: image.is_some(),
-        pix: image.unwrap_or_else(|| c.image(&card.art, Size::Cover)),
+        pix: c.image(&card.art, Size::Cover),
         kind: if card.id.starts_with("app:") {
             "task-icon"
         } else {
@@ -59,6 +57,13 @@ fn task_line(card: &Card, c: &mut Context, previews: &preview::Previews) -> Line
     }
 }
 impl Switcher {
+    fn with_preview(&self, mut line: Line, card: Option<&Card>) -> Line {
+        line.snapshot = card
+            .and_then(|card| self.previews.image(card))
+            .unwrap_or_default();
+        line
+    }
+
     fn rows(&self) -> Axis {
         Axis::new(self.cards.len().div_ceil(3), 2.)
     }
@@ -163,7 +168,7 @@ impl wdeck_ui::Application for Switcher {
                     }
                     let mut line = |index: Option<usize>| {
                         index
-                            .map(|i| task_line(&self.cards[i], c, &self.previews))
+                            .map(|i| task_line(&self.cards[i], c))
                             .unwrap_or_default()
                     };
                     MotionCards {
@@ -201,12 +206,17 @@ impl wdeck_ui::Application for Switcher {
             }
             Action::Receive(Event::Activation { active: false, .. }) => {
                 self.previews.activate(false);
+                c.w.set_preview_fade_task(Default::default());
+                let _ = c.w.get_preview_progress();
                 self.transition = None;
                 c.w.set_origin_card(Line::default());
                 c.w.set_anchor_card(Line::default());
+                c.w.set_data(SheetData::default());
             }
             Action::Receive(Event::Activation { active: true, .. }) => {
                 self.previews.activate(true);
+                c.w.set_preview_fade_task(Default::default());
+                let _ = c.w.get_preview_progress();
                 self.dragging = true;
                 self.pending.clear();
                 self.pending_run = None;
@@ -273,10 +283,10 @@ impl wdeck_ui::Application for Switcher {
         self.scroll = self.rows().reveal(self.scroll, self.index / 3);
     }
     fn render(&mut self, c: &mut Context) {
-        self.previews.update(
-            c.w.get_motion_busy()
-                || (c.w.get_motion_mode() == MotionPhase::Enter && c.w.get_enter_progress() < 1.),
-        );
+        if let Some(task) = self.previews.update() {
+            c.w.set_preview_fade_task(task.into());
+            let _ = c.w.get_preview_progress();
+        }
         self.pitch = (c.dimensions().1 / 2.).max(1.);
         let rows = self.rows().window(self.scroll, 1);
         let first = rows.start * 3;
@@ -294,13 +304,19 @@ impl wdeck_ui::Application for Switcher {
             lines,
             self.cards[first..(rows.end * 3).min(self.cards.len())]
                 .iter()
-                .map(|card| task_line(card, c, &self.previews))
+                .map(|card| self.with_preview(task_line(card, c), Some(card)))
                 .collect(),
             |lines| data.lines = lines,
         );
         if let Some(card) = &self.transition {
-            c.w.set_origin_card(card.source.clone());
-            c.w.set_anchor_card(card.anchor.clone());
+            let preview = |line: &Line| {
+                self.with_preview(
+                    line.clone(),
+                    self.cards.iter().find(|card| card.id == line.id.as_str()),
+                )
+            };
+            c.w.set_origin_card(preview(&card.source));
+            c.w.set_anchor_card(preview(&card.anchor));
             c.w.set_origin_index(card.index);
             c.w.set_origin_scroll(card.scroll);
         } else {

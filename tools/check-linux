@@ -11,7 +11,7 @@ fi
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-for script in arm enter entry supervise controller.sh; do
+for script in arm enter entry supervise startup controller.sh; do
     /usr/bin/bash -n "platform/armada/$script"
 done
 for suite in tests/session-launch/test_install.py tests/buttons/test_buttons.py \

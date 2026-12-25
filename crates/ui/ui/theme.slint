@@ -26,6 +26,9 @@ export global Palette {
 }
 
 export enum MotionPhase { idle, enter, reveal-home, shrink-home, expand-from-home, expand-task, slide, launch-waiting }
+export enum HomeEntry { applications, recent, play, library, favorites }
+export struct EntryBounds { x: length, y: length, width: length, height: length, visible: bool, }
+export struct LaunchBounds { x: float, y: float, width: float, height: float, visible: bool, }
 export enum HintTone { normal, primary, warning, danger }
 export struct Hint { key: string, label: string, action: string, tone: HintTone, disabled: bool, priority: bool, }
 export struct Line {
@@ -33,7 +36,7 @@ export struct Line {
     live-range: bool,
     details: bool,
     id: string, title: string, note: string, value: string, icon: string, timestamp: string, unread: bool,
-    kind: string, pix: image, preview: bool, on: bool, disabled: bool, primary: bool, deferred: bool,
+    kind: string, pix: image, snapshot: image, on: bool, disabled: bool, primary: bool, deferred: bool,
     fraction: float, shade: int, section: string, column: int, columns: int, top: float,
 }
 export struct Cover { index: int, id: string, title: string, detail: string, pix: image, favorite: bool, running: bool, }

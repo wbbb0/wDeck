@@ -1,4 +1,4 @@
-import {Palette, Glyph, Label, Line} from "theme.slint";
+import {Palette, Glyph, Label, Line, EntryBounds} from "theme.slint";
 
 import {FocusRing} from "focus.slint";
 import {ScrollViewport, ScrollSurface} from "scroll.slint";
@@ -35,6 +35,8 @@ component IconTile inherits Rectangle {
 
 export component AppGrid inherits Rectangle {
     in property <bool> focus-active;
+    in property <bool> interactive;
+    in property <int> input-context;
     in property <[Line]> items;
     in property <string> heading;
     in property <int> first;
@@ -53,11 +55,13 @@ export component AppGrid inherits Rectangle {
     clip:true;background:Palette.bg;
     private property <int> cols:max(1,self.columns);
     private property <length> inset:(self.width - self.cols*self.cell-width)/2;
-    out property <length> entry-x:inset + (mod(current,cols)+0.5)*cell-width - 31*Palette.u;
-    out property <length> entry-y:heading-height + floor(current/cols)*row-height + 5*Palette.u - viewport.offset-y;
-    out property <length> entry-width:62*Palette.u;
-    out property <length> entry-height:entry-width;
-    out property <bool> entry-visible:entry-y>=heading-height && entry-y+entry-height<=self.height;
+    public pure function entry(index: int, settled: bool) -> EntryBounds {
+        let width = 62*Palette.u;
+        let x = self.inset + (mod(index,self.cols)+0.5)*self.cell-width - width/2;
+        let offset = settled ? self.scroll*self.row-height : viewport.offset-y;
+        let y = self.heading-height + floor(index/self.cols)*self.row-height + 5*Palette.u - offset;
+        return { x:x, y:y, width:width, height:width, visible:y>=self.heading-height && y+width<=self.height };
+    }
     Label {
         x:max(root.inset,18*Palette.u);y:0px;
         width:parent.width - 2*self.x;height:root.heading-height;
@@ -83,6 +87,7 @@ export component AppGrid inherits Rectangle {
             }
         }
         surface:=ScrollSurface {
+            enabled:root.interactive;input-context:root.input-context;
             surface:"applications";
             x:0px;y:0px;width:parent.width;height:parent.height;
             property <length> content-x:self.mouse-x - root.inset;

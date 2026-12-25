@@ -67,6 +67,18 @@ impl Core {
             }
             return Ok(());
         }
+        // Home may observe a removed or moved tile while drawing behind a layer.
+        // Its current connection may revoke a saved rect even without input focus.
+        if r == Role::Home {
+            if let Command::LaunchAnchor {
+                ref task,
+                rect: None,
+            } = msg.command
+            {
+                self.monitor.motion.forget_anchor(task);
+                return Ok(());
+            }
+        }
         if let Command::Notice { id, revision } = msg.command {
             if r == Role::Shell
                 && generation == self.focus.epoch
@@ -316,6 +328,7 @@ impl Core {
                 self.control.snapshot.main_backlight = light;
                 self.update_quick()?;
             }
+            Update::Startup(result) => self.startup_done(result)?,
             Update::MainIdle(dark) => self.idle_main(dark)?,
             Update::IdleProbe(probe) => self.idle_probe(probe),
             Update::AutoResumed(ok) => self.idle_resumed(ok)?,

@@ -179,7 +179,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         status: indicators,
         theme: appearance,
         exit_token: None,
-        launch_anchor: None,
+        launch_anchors: VecDeque::new(),
         waiting_art: String::new(),
         msg_timer: slint::Timer::default(),
         current_toast: None,

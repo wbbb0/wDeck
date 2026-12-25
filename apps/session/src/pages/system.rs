@@ -19,7 +19,7 @@ pub(crate) enum QuickControl {
 }
 
 impl QuickControl {
-    const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::Wifi,
         Self::Bluetooth,
         Self::Quiet,
@@ -28,7 +28,7 @@ impl QuickControl {
         Self::Reduced,
     ];
 
-    fn definition(self) -> (&'static str, &'static str, &'static str, &'static str) {
+    pub(super) fn definition(self) -> (&'static str, &'static str, &'static str, &'static str) {
         match self {
             Self::Wifi => ("quick.wifi", "Wi-Fi", "wifi", "wifi"),
             Self::Bluetooth => ("quick.bluetooth", "蓝牙", "bluetooth", "bluetooth"),
@@ -39,7 +39,7 @@ impl QuickControl {
         }
     }
 
-    fn for_key(key: &str) -> Option<Self> {
+    pub(super) fn for_key(key: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
             .find(|control| control.definition().0 == key)
@@ -131,7 +131,15 @@ impl Core {
                     Field::new("battery", "电池与供电")
                         .value(&self.status.battery)
                         .glyph("power"),
-                    Field::new("idle", "熄屏与睡眠").glyph("power"),
+                    Field::new(
+                        "idle",
+                        if self.startup_supported() {
+                            "启动、熄屏与睡眠"
+                        } else {
+                            "熄屏与睡眠"
+                        },
+                    )
+                    .glyph("power"),
                     Field::new("power", "电源选项").glyph("power"),
                 ],
             ),
@@ -160,6 +168,7 @@ impl Core {
                         .glyph("palette")
                         .value(if self.theme.light { "浅色" } else { "深色" }),
                     Field::new("reduced", "减少动态效果").toggle(self.theme.reduced),
+                    Field::new("quick_layout", "控制中心布局").glyph("quick"),
                 ],
             ),
         ];
@@ -375,7 +384,8 @@ impl Core {
         p
     }
     pub(crate) fn busy(&self) -> bool {
-        !self.tasks.groups.is_empty()
+        self.control.startup.writing()
+            || !self.tasks.groups.is_empty()
             || !self.pending_backups.is_empty()
             || self.monitor.install_pending
             || !self.pending_launch.is_empty()
@@ -448,7 +458,7 @@ impl Core {
     pub(super) fn quick_page(&self) -> Page {
         let mut p = Page::new("controls", "控制中心").style(Style::ControlCenter);
         let s = &self.control.snapshot;
-        for control in QuickControl::ALL {
+        for control in self.control.quick_layout.visible() {
             p.push(self.quick_card(control));
         }
         let vol = s
@@ -657,8 +667,18 @@ impl Core {
         value: String,
     ) -> Result<()> {
         match (&v, key) {
+            (View::System(SettingsCategory::Appearance), "quick_layout") => {
+                return self.push(r, View::QuickLayout)
+            }
+            (View::QuickLayout, _) => return self.quick_layout_field(r, None, key, &value),
+            (View::QuickLayoutCard(control), _) => {
+                return self.quick_layout_field(r, Some(*control), key, &value)
+            }
             (View::System(_), "proxy") => return self.push(r, View::Proxy),
-            (View::System(_), "idle") => return self.push(r, View::Idle),
+            (View::System(_), "idle") => {
+                self.read_startup();
+                return self.push(r, View::Idle);
+            }
             (View::System(_), "sensitivity") => return self.push(r, View::Sensitivity),
             (View::System(_), "layouts") => return self.push(r, View::Layout(None)),
             (View::Idle, _) => return self.idle_field(r, key, &value),

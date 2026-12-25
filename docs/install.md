@@ -7,9 +7,9 @@
 使用设备的普通登录用户执行。安装包包含按版本隔离的二进制、平台脚本、UnRAR 共享库、许可和内部校验清单。包外的安装器及快捷方式工具需来自同一份可信交付。先对照可信来源提供的 SHA-256，不能单靠同时收到的文件和清单判定来源可靠。
 
 ```sh
-cd /path/to/wDeck-M1.9/arm64
+cd /path/to/wDeck-M1.9.1/arm64
 sha256sum --check SHA256SUMS
-tag=wd-m19-05
+tag=wd-m191-03
 bundle="$tag.tar.xz"
 digest=$(sha256sum "$bundle" | cut -d' ' -f1)
 python3 -I -B install-armada.py "$tag" --archive "$bundle" --sha256 "$digest"
@@ -22,7 +22,7 @@ python3 -I -B desktop-shortcut.py
 
 ### 从 M1.8 升级
 
-[本轮验证](validation/m1.9.md)使用 `wd-m19-05`。升级后所有符合条件的窗口默认使用清晰预览，旧的预览开关不转换为模糊开关。可在游戏设置或应用管理菜单逐项开启「模糊后台预览」。首次打开时在独立表中迁移已有命名预设的鼠标速度，保留原布局数据。此前单独设置在某个游戏上的旧速度留在原记录中，实际使用所选预设或全局速度。需要为该游戏单独调速时，复制其预设并关闭「跟随全局」。旧程序不读取新速度表。已有上一版本时，可在关闭会话后执行 `python3 -I -B install-armada.py wd-m19-04` 重新选择它。
+[M1.9 预览验证](validation/m1.9.md)使用 `wd-m19-05`。升级后所有符合条件的窗口默认使用清晰预览，旧的预览开关不转换为模糊开关。可在游戏设置或应用管理菜单逐项开启「模糊后台预览」。首次打开时在独立表中迁移已有命名预设的鼠标速度，保留原布局数据。此前单独设置在某个游戏上的旧速度留在原记录中，实际使用所选预设或全局速度。需要为该游戏单独调速时，复制其预设并关闭「跟随全局」。旧程序不读取新速度表。已有上一版本时，可在关闭会话后执行 `python3 -I -B install-armada.py wd-m19-04` 重新选择它。
 
 ### 首次打开 M1 的游戏库
 
@@ -46,10 +46,23 @@ entry="$HOME/.local/share/wdeck/current/platform/armada/enter"
 
 从独立 KDE 桌面使用 **进入 wDeck**，也可以运行 `"$entry" --check-desktop` 预检，再运行 `"$entry" --desktop` 显示注销确认。必须先保存工作并手动关闭游戏。进程检查只能识别一部分常见运行器。确认后由用户级临时服务调用 Armada 返回游戏模式。嵌套桌面、锁定会话、其他显示或无法确认身份的合成器不能在此切换。
 
+## 开机进入 wDeck
+
+Pocket DS 的正式会话在 **系统 → 系统设置 → 电源与睡眠 → 启动、熄屏与睡眠** 提供「开机进入 wDeck」。安装不会自动打开开关。设置只影响当前用户，下一次系统启动生效。选择桌面仍然可以进入桌面。使用 SSH 时也可以操作同一份配置。
+
+```sh
+startup="$HOME/.local/share/wdeck/current/platform/armada/startup"
+"$startup" status
+```
+
+将 `status` 换成 `wdeck` 即可开启，换成 `steam` 关闭。无需 sudo。备用入口仍可用 `enter` 手动进入。自动启动跟随安装器选中的版本，校验安装清单、已支持的厂商脚本、机型、手柄、活动座席和更新状态。预检失败时执行原版启动命令。wDeck 运行后退出或崩溃，由原会话管理器接续游戏模式。同一开机周期不会再次自动进入 wDeck，重启系统才会重试。
+
+若需要回到旧包，先关闭开关，再退出 wDeck 并用安装器选择旧包。若已回退，可从保留的 `~/.local/share/wdeck/releases/wd-m191-03/platform/armada/startup` 执行 `steam`。启动文件损坏时，在桌面或 SSH 中检查 `~/.config/systemd/user/gamescope-session-plus@steam.service.d/80-wdeck-startup.conf`。仅在确认为 wDeck 写入的文件时移走它，再执行 `systemctl --user daemon-reload`。采用自定义 XDG 配置目录时，将上述 `~/.config` 替换为该目录。
+
 ## 退出、回退与排查
 
 1. 在 wDeck 的后台页退出游戏和 Steam，完成或取消导入。主页按 B 或 Esc，在 **电源选项** 选择 **返回原版 Steam**。也可选择 **进入桌面**。
-2. wDeck 只为本次启动创建临时 systemd 用户配置，启动时已消费。正常重启仍进入系统的原游戏模式。若正在准备切换时中断，可用 `bash ~/.local/share/wdeck/current/platform/armada/arm cancel` 撤销仍未消费的预约。它不会结束已在运行的应用。
+2. 手动启动创建的一次性预约在启动时消费，优先于开机选项。若正在准备切换时中断，可用 `bash ~/.local/share/wdeck/current/platform/armada/arm cancel` 撤销仍未消费的预约。它不会结束已在运行的应用。
 3. 关闭 wDeck 后，在安装器所在目录运行 `ls "$HOME/.local/share/wdeck/releases"` 查看已有版本。使用本次交付的安装器重新选择同一库版本的程序，例如 `python3 -I -B install-armada.py wd-m16-02`。此示例仅适用于仍在原版旧系统上的 Pocket DS，Odin 3 和新版 Armada 需要支持其机型与启动脚本的版本。它会重新校验已安装的版本。不同版本的程序不能混用数据库。
 
 ### 从版本 2 回到版本 1
@@ -101,7 +114,7 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 ```sh
 cargo fetch --locked
 bash tools/check-linux
-bash tools/package-arm64 "$PWD/dist/wd-m19-05.tar.xz"
+bash tools/package-arm64 "$PWD/dist/wd-m191-03.tar.xz"
 ```
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。

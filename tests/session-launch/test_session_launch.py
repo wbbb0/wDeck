@@ -37,9 +37,10 @@ class SessionLaunch(unittest.TestCase):
             "WDECK_SESSION_ID": "c7", "WDECK_RELEASE_DIR": str(self.release),
             "WDECK_HAS_BOTTOM": "1", "DISPLAY": ":88", "GAMESCOPE_WAYLAND_DISPLAY": "fixture-wayland",
         }
+        self.environment["XDG_CONFIG_HOME"] = str(self.home / ".config")
         self.environment.pop("WDECK_OLED_HELPER", None)
         self.environment.pop("WDECK_RUN_DIR", None)
-        for name in ("arm", "enter", "entry", "supervise", "buttons.py", "handheld.py"):
+        for name in ("arm", "enter", "entry", "startup", "supervise", "buttons.py", "handheld.py"):
             shutil.copyfile(SCRIPTS / name, self.scripts / name)
         self.make_executable(base / "tools/systemctl", '''#!/usr/bin/bash
 printf 'reload\n' >>"$WDECK_FIXTURE_LOG"
@@ -90,7 +91,8 @@ arm_main "$@"
 
     def entry(self, token):
         return self.shell(self.scripts / "entry", '''
-verify_vendor() { return 0; }
+verify_vendor() { panel_layout=dual; }
+find_oled() { return 1; }
 stock_launcher="$WDECK_RELEASE_DIR/bin/stock"
 local_session() { printf 'c7\n'; }
 prepare_vendor() {
@@ -153,6 +155,111 @@ send_steam_exit() { printf 'shutdown\n' >>"$WDECK_FIXTURE_LOG"; }
 
     def assert_command(self, result, code=0):
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+
+    def prepare_policy(self):
+        root = self.release.parents[1]
+        self.boot = root / "last-startup-boot"
+        (root / "current").symlink_to(self.release)
+        (self.scripts / "controller.sh").touch()
+        self.policy = self.home / ".config/systemd/user" / self.drop_in.parent.name / "80-wdeck-startup.conf"
+
+    def startup(self, action, *, dual=True):
+        return self.shell(self.scripts / "arm", '''
+source "$WDECK_RELEASE_DIR/platform/armada/startup"
+verify_vendor() { panel_layout=$model; }
+model=$2
+startup_main "$1"
+''', action, "dual" if dual else "single")
+
+    def new_boot(self):
+        self.boot.write_text("00000000-0000-0000-0000-000000000000\n")
+
+    def test_default_and_return_to_steam_once_per_boot(self):
+        self.prepare_policy()
+        self.assertEqual(self.startup("status").stdout, "steam\n")
+        self.assert_command(self.startup("wdeck", dual=False), 1)
+        self.assertFalse(self.policy.exists())
+        self.assert_command(self.startup("wdeck"))
+        self.assertEqual(self.startup("status").stdout, "wdeck\n")
+        self.assertIn("ExecStart=:/usr/bin/bash", self.policy.read_text())
+        self.assertIn("stock:steam", self.entry("default").stdout)
+        self.new_boot()
+        launched = self.entry("default")
+        self.assert_command(launched)
+        self.assertIn("launch:c7:", launched.stdout)
+        shutil.rmtree(self.runtime)
+        self.runtime.mkdir(mode=0o700)
+        self.assertIn("stock:steam", self.entry("default").stdout)
+        self.assertTrue(self.policy.exists())
+        self.updating.touch()
+        self.assert_command(self.startup("steam", dual=False))
+        self.assertFalse(self.policy.exists())
+        self.assertIn("stock:steam", self.entry("default").stdout)
+
+    def test_default_yields_to_manual_entry_and_never_retries_failed_boot(self):
+        self.prepare_policy()
+        self.assert_command(self.startup("wdeck"))
+        self.new_boot()
+        self.assert_command(self.arm("trial"))
+        _, identifier = self.attempt()
+        self.assertIn("stock:steam", self.entry("default").stdout)
+        self.assertIn("launch:c7:", self.entry(identifier).stdout)
+        self.assertIn("stock:steam", self.entry("default").stdout)
+        self.new_boot()
+        self.updating.touch()
+        self.assertIn("stock:steam", self.entry("default").stdout)
+        self.updating.unlink()
+        self.assertIn("stock:steam", self.entry("default").stdout)
+        self.assert_command(self.arm("once"))
+        self.assert_command(self.arm("cancel"))
+        self.new_boot()
+        self.assertIn("launch:c7:", self.entry("default").stdout)
+        self.new_boot()
+        (self.scripts / "controller.py").write_text("raise SystemExit(1)\n")
+        self.assertIn("stock:steam", self.entry("default").stdout)
+
+    def test_default_rechecks_updater_after_controller_probe(self):
+        self.prepare_policy()
+        self.assert_command(self.startup("wdeck"))
+        self.new_boot()
+        (self.scripts / "controller.py").write_text(
+            "import pathlib,os\n(pathlib.Path(os.environ['XDG_RUNTIME_DIR']) / 'updating').touch()\n"
+        )
+        self.assertIn("stock:steam", self.entry("default").stdout)
+        self.assertTrue(self.updating.exists())
+
+    def test_default_rollback_foreign_override_and_no_missing_release_loop(self):
+        self.prepare_policy()
+        self.reload_fails.touch()
+        self.assert_command(self.startup("wdeck"), 1)
+        self.assertFalse(self.policy.exists())
+        self.reload_fails.unlink()
+        self.assert_command(self.startup("wdeck"))
+        self.reload_fails.touch()
+        self.assert_command(self.startup("steam"), 1)
+        self.assertEqual(self.startup("status").stdout, "wdeck\n")
+        self.reload_fails.unlink()
+        command = self.policy.read_text().split(" -c '", 1)[1].rstrip().removesuffix("'")
+        command = command.replace("/usr/share/gamescope-session-plus/gamescope-session-plus",
+                                  str(self.release / "bin/stock"))
+        for broken in (self.release / "SHA256SUMS", self.scripts / "startup"):
+            self.new_boot()
+            saved = broken.read_bytes()
+            broken.unlink()
+            result = subprocess.run(["/usr/bin/bash", "-c", command], env=self.environment,
+                                    capture_output=True, text=True, timeout=8)
+            self.assert_command(result)
+            self.assertEqual(result.stdout.strip(), "stock:steam")
+            broken.write_bytes(saved)
+            self.assertIn("stock:steam", self.entry("default").stdout)
+        self.policy.write_text("[Service]\nEnvironment=FOREIGN=1\n")
+        for action in ("wdeck", "steam", "status"):
+            self.assert_command(self.startup(action), 1)
+            self.assertIn("FOREIGN=1", self.policy.read_text())
+        self.policy.unlink()
+        self.policy.symlink_to(self.log)
+        self.assert_command(self.startup("steam"), 1)
+        self.assertTrue(self.policy.is_symlink())
 
     def test_update_blocks_arming_but_never_cancel(self):
         self.updating.touch()

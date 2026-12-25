@@ -98,6 +98,33 @@ def motion():
     stop()
     print("Home, Files and switcher focus, LT underlay, keyboard and pointer passed")
 
+def control_layout():
+    # Return from the theme page to Appearance, then open the layout and Wi-Fi.
+    key("Escape", "Down", "Down", "Return", "Return")
+    width, height = map(int, run("xdotool", "getdisplaygeometry").split())
+    unit = min(width / 960, height / 536)
+    run("xdotool", "mousemove", width // 2, round(99 * unit), "click", 1)
+    time.sleep(.2)
+
+    with sqlite3.connect(home / ".local/share/wdeck/library.sqlite") as db:
+        def cards():
+            row = db.execute("select value from preferences where name='quick_layout'").fetchone()
+            assert row is not None, "control center layout was not stored"
+            return [(card["id"], card["visible"]) for card in json.loads(row[0])]
+
+        default_order = ["quick.wifi", "quick.bluetooth", "quiet", "quick.mute", "quick.light", "reduced"]
+        assert cards() == [(card, card != "quick.wifi") for card in default_order]
+
+        # Choose the third position and return. A should reopen the moved card.
+        key("Down", "Return", "Down", "Down", "Return")
+        assert cards()[:3] == [("quick.bluetooth", True), ("quiet", True), ("quick.wifi", False)]
+        key("Escape", "Return", "Up", "Return")
+        assert cards()[2] == ("quick.wifi", True)
+
+        key("Escape", "Page_Down", "Return")
+        assert cards() == [(card, True) for card in default_order]
+    print("Control center layout touch toggle, controller reorder, restored focus and reset passed")
+
 def execute():
     global p
     p=start()
@@ -108,6 +135,7 @@ def execute():
     key("Escape","Down","Return");snap("04-system")
     key("Down","Down","Down","Down","Down","Return","Down","Down","Return");snap("05-theme")
     key("Right","Return","Down","Down","Return");snap("06-light")
+    control_layout()
     key("Escape","Escape","Escape","Left","Return");wait("文件管理")
     snap("07-files");key("Return","ctrl+t");snap("08-tabs")
     key("alt+Tab");wait("后台");snap("09-switcher")

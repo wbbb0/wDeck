@@ -1124,7 +1124,9 @@ impl Core {
         eprintln!("wDeck: lost {role:?} UI");
         self.last_scene.remove(&role);
         if role == Role::Home {
-            self.monitor.motion.set_anchor(String::new(), None);
+            self.monitor.motion.clear_anchors();
+        } else if role == Role::Files {
+            self.monitor.motion.forget_anchor("files");
         }
         if role == Role::Bottom {
             self.send_input(Input::SetBottomState(wdeck_input::BottomState::Suspended))?;

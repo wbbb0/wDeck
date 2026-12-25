@@ -13,6 +13,7 @@ export component Sidebar inherits Rectangle {
     in property <SheetData> data;
     in property <[Hint]> hints;
     in property <int> footer-context;
+    in property <int> input-context;
     in property <bool> modal;
     in property <bool> backed-dialog;
     callback select(int);
@@ -53,6 +54,7 @@ export component Sidebar inherits Rectangle {
         }
         if !root.modal || root.backed-dialog : Sheet {x:65*Palette.u;y:0px;width:parent.width - self.x; height:parent.height - 53*Palette.u;
             focus-active:root.opened && !root.on-rail && !root.modal;
+            interactive:root.opened && !root.modal;input-context:root.input-context;
             compact:true; data:root.data;pan(phase,dy)=>{root.pan(phase,dy);} click(id)=>{root.click(id);} menu(id)=>{root.menu(id);}
             details(id)=>{root.details(id);}
             amount(id,n)=>{root.amount(id,n);} outside=>{root.outside();} wheel(n)=>{root.wheel(n);}}
@@ -65,34 +67,37 @@ export component Sidebar inherits Rectangle {
 export component TaskArt inherits Rectangle {
     in property <Line> item;
     in property <float> decoration:1;
+    in property <float> preview-opacity:1;
     background:Palette.raised;clip:true;
-    if item.preview && item.pix.width>0 : Image {
-        source:root.item.pix;
-        property <float> scale:max(parent.width / max(1px,root.item.pix.width * 1px),
-            parent.height / max(1px,root.item.pix.height * 1px));
-        x:(parent.width - self.width)/2;y:0px;
-        width:root.item.pix.width * self.scale * 1px;
-        height:root.item.pix.height * self.scale * 1px;
-        image-fit:fill;
-    }
-    if !item.preview && item.pix.width>0 && item.kind!="task-icon" : Image {
+    if item.pix.width>0 && item.kind!="task-icon" && (item.snapshot.width==0 || preview-opacity<1) : Image {
         x:0px;y:0px;width:parent.width;height:parent.height;source:root.item.pix;image-fit:cover;
     }
-    if !item.preview && item.pix.width>0 && item.kind=="task-icon" : Image {
+    if item.pix.width>0 && item.kind=="task-icon" && (item.snapshot.width==0 || preview-opacity<1) : Image {
         width:min(98*Palette.u,min(parent.width,parent.height)*0.76);height:self.width;
         x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
         source:root.item.pix;image-fit:contain;
     }
-    if item.pix.width==0 : Glyph {
+    if item.pix.width==0 && (item.snapshot.width==0 || preview-opacity<1) : Glyph {
         kind:root.item.icon=="" ? "gamepad" : root.item.icon;
         x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
         width:min(82*Palette.u, min(parent.height,parent.width)*0.45);
+    }
+    if item.snapshot.width>0 : Image {
+        source:root.item.snapshot;opacity:root.preview-opacity;
+        property <float> scale:max(parent.width / max(1px,self.source.width * 1px),
+            parent.height / max(1px,self.source.height * 1px));
+        x:(parent.width - self.width)/2;y:0px;
+        width:self.source.width * self.scale * 1px;
+        height:self.source.height * self.scale * 1px;
+        image-fit:fill;
     }
     Rectangle {opacity:root.decoration;border-width:1px;border-color:Palette.line;border-radius:parent.border-radius;}
 }
 
 export component Switcher inherits Rectangle {
     in property <bool> focus-active;
+    in property <bool> interactive;
+    in property <int> input-context;
     in property <bool> closing;
     in property <int> direction;
     in property <int> origin-index;
@@ -104,10 +109,16 @@ export component Switcher inherits Rectangle {
     in property <length> footer-height;
     in property <Line> origin-card;
     in property <Line> anchor-card;
+    in property <string> preview-fade-task;
+    in property <float> preview-progress;
+    pure function snapshot-opacity(id: string) -> float {
+        return id==root.preview-fade-task ? root.preview-progress : 1;
+    }
     in property <float> home-x:0.5;
     in property <float> home-y:0.92;
     in property <float> home-width:0.08;
     in property <float> home-height:0.08;
+    in property <bool> home-anchored;
     callback click(string);
     callback menu(string);
     callback outside();
@@ -134,7 +145,7 @@ export component Switcher inherits Rectangle {
         opacity:root.home-entry ? min(1,root.entry*1.7)
             : root.reveal ? min(1,(1-root.travel)*1.55) : root.shrink-home ? max(0,1-root.travel*2.8) : 1;
     }
-    TouchArea { enabled:!root.closing; clicked=>{root.outside();} scroll-event(e)=>{root.wheel(e.delta-y/Palette.u);return accept;} }
+    TouchArea { enabled:root.interactive; clicked=>{root.outside();} scroll-event(e)=>{root.wheel(e.delta-y/Palette.u);return accept;} }
     Rectangle {
         x:0px;y:0px;width:root.width;height:root.card-area;clip:true;
         Label {visible:root.data.total==0;opacity:root.cards-opacity;
@@ -150,6 +161,7 @@ export component Switcher inherits Rectangle {
                 accessible-role:button;accessible-label:task.title;
                 if !root.task-move || task.id!=root.anchor-card.id : TaskArt {
                     y:0px;x:0px;width:parent.width;height:root.art-height;item:task;border-radius:14*Palette.u;
+                    preview-opacity:root.snapshot-opacity(task.id);
                 }
                 Rectangle {
                     y:root.art-height;width:parent.width;height:34*Palette.u;
@@ -169,7 +181,7 @@ export component Switcher inherits Rectangle {
             }
         }
         surface:=ScrollSurface {
-            enabled:!root.closing;
+            enabled:root.interactive;input-context:root.input-context;
             surface:"switcher";
             property <length> hit-x:self.mouse-x - 32*Palette.u;
             property <length> hit-y:self.mouse-y + track.offset-y - 6*Palette.u - root.shift;
@@ -194,23 +206,27 @@ export component Switcher inherits Rectangle {
         width:root.width + root.shape*(root.card-width - root.width);
         height:root.height + root.shape*(root.art-height - root.height);
         border-radius:root.shape*14*Palette.u;decoration:root.shape;item:root.anchor-card;
+        preview-opacity:root.snapshot-opacity(root.anchor-card.id);
     }
-    if root.shrink-home && root.travel<1 : TaskArt {
+    if root.shrink-home && root.home-anchored && root.travel<1 : TaskArt {
         x:root.travel * root.home-x * root.width; y:root.travel * root.home-y * root.height;
         width:root.width * (1-root.travel*(1-root.home-width));
         height:root.height * (1-root.travel*(1-root.home-height));
         border-radius:root.travel*12*Palette.u;
         decoration:root.travel;item:root.origin-card;
+        preview-opacity:root.snapshot-opacity(root.origin-card.id);
     }
     if root.motion-mode==MotionPhase.slide : Rectangle {
         width:root.width;height:root.height;clip:true;background:Palette.bg;
         TaskArt {
             x:-root.direction*root.travel*(root.width+12*Palette.u);
             width:parent.width;height:parent.height;item:root.origin-card;decoration:0;
+            preview-opacity:root.snapshot-opacity(root.origin-card.id);
         }
         TaskArt {
             x:root.direction*(1-root.travel)*(root.width+12*Palette.u);
             width:parent.width;height:parent.height;item:root.anchor-card;decoration:0;
+            preview-opacity:root.snapshot-opacity(root.anchor-card.id);
         }
     }
 }

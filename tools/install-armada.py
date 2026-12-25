@@ -22,10 +22,10 @@ FILES = {
 }
 FILES |= {"platform/armada/" + f for f in "arm entry supervise controller.sh controller.py notifications.py devices.json".split()}
 FILES |= {"bin/libunrar.so", "licenses/UnRAR.txt", "SHA256SUMS"}
-OPTIONAL = {"platform/armada/handheld.py", "platform/armada/library-version", "licenses/Tabler.txt", "platform/armada/buttons.py", "platform/armada/enter", "bin/wdeck-game-host"}
+OPTIONAL = {"platform/armada/startup", "platform/armada/handheld.py", "platform/armada/library-version", "licenses/Tabler.txt", "platform/armada/buttons.py", "platform/armada/enter", "bin/wdeck-game-host"}
 DIRS = {"bin", "licenses", "platform", "platform/armada"}
 EXECUTABLES = {name for name in FILES | OPTIONAL if name.startswith("bin/") or
-               Path(name).name in ("arm", "entry", "enter", "supervise")}
+               Path(name).name in ("arm", "entry", "enter", "supervise", "startup")}
 
 def check(condition, reason):
     if not condition:
@@ -89,8 +89,8 @@ def verify(root):
             result = subprocess.run(["ldd", f], env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
                                     capture_output=True, check=True, timeout=8)
             check(b"not found" not in result.stdout + result.stderr, "missing dynamic library for " + f.name)
-    for name in ("arm", "supervise", "entry", "enter", "controller.sh"):
-        if name == "enter" and not (root/"platform/armada"/name).exists():
+    for name in ("arm", "supervise", "entry", "enter", "startup", "controller.sh"):
+        if name in ("enter", "startup") and not (root/"platform/armada"/name).exists():
             continue
         subprocess.run(["/usr/bin/bash", "-n", root/"platform/armada"/name], check=True, timeout=8)
 
@@ -290,7 +290,7 @@ def main():
             private(final)
             verify(final)
         select_release(final, base, opt.restore_v1)
-        print("Selected", final.name, "for the next manual start")
+        print("Selected", final.name, "for the next wDeck start")
 
 if __name__ == "__main__":
     main()

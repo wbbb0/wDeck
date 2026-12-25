@@ -15,7 +15,10 @@
       "home": 183,
       "quick_access": 184,
       "back_left": 185,
-      "back_right": 186
+      "back_right": 186,
+      "share": 187,
+      "dots": 188,
+      "extra": 189
     }
   }
 ]

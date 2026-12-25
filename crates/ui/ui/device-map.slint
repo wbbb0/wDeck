@@ -1,0 +1,529 @@
+import { Palette, Label, ButtonPrompt } from "theme.slint";
+
+export struct MapKey {
+    id: string,
+    label: string,
+    shape: string,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    locked: bool,
+    selected: bool,
+}
+
+export struct MapData {
+    device: string,
+    view: string,
+    layer: string,
+    other-layer: string,
+    title: string,
+    badge: string,
+    value: string,
+    other: string,
+    inherited: bool,
+    reset: bool,
+    keys: [MapKey],
+    current: string,
+    context: int,
+}
+
+global CaseColors {
+    out property <color> shell: Palette.raised.mix(Palette.ink, Palette.light ? 95% : 100%);
+    out property <color> rim: Palette.line.mix(Palette.low, Palette.light ? 53% : 35%);
+    out property <color> shadow: shell.mix(Palette.ink, 90%);
+    out property <color> cap: Palette.paper.mix(Palette.ink, Palette.light ? 97% : 84%);
+    out property <color> glass: Palette.bg;
+    out property <color> reflection: rim.with-alpha(0.12);
+}
+
+component MapTap inherits TouchArea {
+    in property <int> context;
+    in property <string> action;
+    callback activated(string);
+    private property <bool> held;
+    private property <int> held-context;
+    private property <string> held-action;
+
+    mouse-cursor: pointer;
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+            root.held = true;
+            root.held-context = root.context;
+            root.held-action = root.action;
+        }
+        if event.kind == PointerEventKind.cancel { root.held = false; }
+    }
+    clicked => {
+        if root.held && root.enabled && root.held-context == root.context && root.held-action == root.action {
+            root.held = false;
+            root.activated(root.held-action);
+        } else {
+            root.held = false;
+        }
+    }
+}
+
+component ScreenGlass inherits Rectangle {
+    border-radius: self.width * 0.024;
+    border-width: max(0.6px, self.width * 0.0025);
+    border-color: CaseColors.rim;
+    background: @linear-gradient(127deg,
+        CaseColors.glass 24%, CaseColors.glass.mix(CaseColors.rim, 88%) 24%,
+        CaseColors.glass.mix(CaseColors.rim, 88%) 39%, CaseColors.glass 39%,
+        CaseColors.glass 43%, CaseColors.glass.mix(CaseColors.rim, 93%) 43%,
+        CaseColors.glass.mix(CaseColors.rim, 93%) 46%, CaseColors.glass 46%);
+}
+
+component Hinge inherits Rectangle {
+    border-radius: self.height * 0.18;
+    border-color: CaseColors.rim;
+    border-width: max(0.6px, self.width * 0.0025);
+    background: @linear-gradient(180deg, CaseColors.shell 0%, CaseColors.cap 34%, CaseColors.shell 80%);
+    for seam in [0.14, 0.86] : Rectangle {
+        x: parent.width * seam;
+        y: 1px;
+        width: parent.border-width;
+        height: parent.height - 2px;
+        background: CaseColors.rim;
+    }
+}
+
+component Vent inherits Rectangle {
+    in property <int> slots: 5;
+    in property <color> ink: CaseColors.rim;
+    for i in root.slots : Rectangle {
+        x: parent.width * i / root.slots;
+        width: parent.width * 0.32 / root.slots;
+        height: parent.height;
+        border-radius: self.width / 2;
+        background: root.ink;
+    }
+}
+
+component PocketFront inherits Rectangle {
+    // The upper lid flares away from the hinge as it tilts towards the viewer.
+    Path {
+        x: -parent.width * 0.012;
+        y: 0px;
+        width: parent.width * 1.024;
+        height: parent.height * 0.385;
+        fit: fill;
+        viewbox-width: 1000;
+        viewbox-height: 323;
+        stroke: CaseColors.rim;
+        stroke-width: max(0.8px, self.width * 0.0025);
+        fill: CaseColors.shell;
+        commands: "M 66 4 H 934 Q 993 4 990 53 L 955 286 Q 950 322 912 322 H 88 Q 50 322 45 286 L 10 53 Q 7 4 66 4 Z";
+    }
+    Path {
+        x: -parent.width * 0.012;
+        y: 0px;
+        width: parent.width * 1.024;
+        height: parent.height * 0.385;
+        fit: fill;
+        viewbox-width: 1000;
+        viewbox-height: 323;
+        fill: CaseColors.glass;
+        stroke: CaseColors.rim;
+        stroke-width: max(0.6px, self.width * 0.0017);
+        commands: "M 72 26 H 928 Q 949 26 947 49 L 916 274 Q 913 296 892 296 H 108 Q 87 296 84 274 L 53 49 Q 51 26 72 26 Z";
+    }
+    Path {
+        x: -parent.width * 0.012;
+        y: 0px;
+        width: parent.width * 1.024;
+        height: parent.height * 0.385;
+        fit: fill;
+        viewbox-width: 1000;
+        viewbox-height: 323;
+        fill: CaseColors.reflection;
+        commands: "M 275 28 H 418 L 250 294 H 108 Z M 449 28 H 478 L 311 294 H 282 Z";
+    }
+    Rectangle {
+        x: parent.width * 0.007;
+        y: parent.height * 0.37;
+        width: parent.width * 0.986;
+        height: parent.height * 0.63;
+        border-radius: parent.width * 0.068;
+        border-color: CaseColors.rim;
+        border-width: max(0.8px, parent.width * 0.0025);
+        background: @linear-gradient(180deg, CaseColors.shell 0%, CaseColors.shell 97%, CaseColors.shadow 100%);
+    }
+    ScreenGlass {
+        x: parent.width * 0.22;
+        y: parent.height * 0.43;
+        width: parent.width * 0.56;
+        height: parent.height * 0.475;
+    }
+    Hinge {
+        x: parent.width * 0.2;
+        y: parent.height * 0.34;
+        width: parent.width * 0.6;
+        height: parent.height * 0.07;
+    }
+    for edge in [0.145, 0.80] : Vent {
+        x: parent.width * edge;
+        y: parent.height * 0.944;
+        width: parent.width * 0.06;
+        height: parent.height * 0.024;
+        ink: Palette.low;
+    }
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: parent.height * 0.955 - self.height / 2;
+        width: parent.width * 0.015;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: Palette.accent-edge;
+    }
+}
+
+component HandheldFront inherits Rectangle {
+    border-radius: self.width * 0.064;
+    border-color: CaseColors.rim;
+    border-width: max(0.8px, self.width * 0.0025);
+    background: @linear-gradient(180deg, CaseColors.shell 0%, CaseColors.shell 95%, CaseColors.shadow 100%);
+    ScreenGlass { x: parent.width * 0.223; y: parent.height * 0.09; width: parent.width * 0.554; height: parent.height * 0.82; }
+}
+
+component ControllerFront inherits Rectangle {
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 1000;
+        viewbox-height: 460;
+        fill: CaseColors.shell;
+        stroke: CaseColors.rim;
+        stroke-width: max(0.8px, self.width * 0.0025);
+        commands: "M 212 9 H 788 Q 933 9 964 127 L 995 328 Q 1007 424 935 451 Q 877 473 827 424 L 701 313 H 299 L 173 424 Q 123 473 65 451 Q -7 424 5 328 L 36 127 Q 67 9 212 9 Z";
+    }
+}
+
+component TopCase inherits Rectangle {
+    in property <bool> pocket;
+    border-radius: self.width * 0.078;
+    border-color: CaseColors.rim;
+    border-width: max(0.8px, self.width * 0.0025);
+    background: CaseColors.shell;
+    Vent {
+        slots: 18;
+        x: parent.width * 0.33;
+        y: parent.height * 0.25;
+        width: parent.width * 0.34;
+        height: parent.height * 0.15;
+    }
+    if root.pocket : Hinge {
+        x: parent.width * 0.25;
+        y: parent.height * 0.59;
+        width: parent.width * 0.5;
+        height: parent.height * 0.18;
+    }
+    if !root.pocket : Rectangle {
+        x: parent.width * 0.465;
+        y: parent.height * 0.64;
+        width: parent.width * 0.07;
+        height: parent.height * 0.12;
+        border-radius: self.height * 0.40;
+        border-color: CaseColors.rim;
+        border-width: max(0.6px, parent.width * 0.0015);
+        background: CaseColors.glass;
+    }
+}
+
+component RearCase inherits Rectangle {
+    border-radius: self.width * 0.075;
+    border-color: CaseColors.rim;
+    border-width: max(0.8px, self.width * 0.0025);
+    background: CaseColors.shell;
+    Vent {
+        slots: 17;
+        x: parent.width * 0.37;
+        y: parent.height * 0.27;
+        width: parent.width * 0.26;
+        height: parent.height * 0.32;
+    }
+}
+
+component DirectionBacking inherits Rectangle {
+    in property <MapKey> key;
+    in property <length> machine-width;
+    in property <length> machine-height;
+    private property <float> w: key.w * 1.12;
+    private property <float> h: key.h * 1.12;
+    x: (key.x - w / 2 - (key.label == "→" ? w * 0.7 : 0)) * machine-width;
+    y: (key.y - h / 2 - (key.label == "↓" ? h * 0.7 : 0)) * machine-height;
+    width: w * machine-width * (key.label == "←" || key.label == "→" ? 1.7 : 1);
+    height: h * machine-height * (key.label == "↑" || key.label == "↓" ? 1.7 : 1);
+    border-radius: min(self.width, self.height) * 0.2;
+    background: CaseColors.rim;
+}
+
+component PhysicalKey inherits Rectangle {
+    in property <MapKey> key;
+    in property <length> machine-width;
+    in property <length> machine-height;
+    in property <int> context;
+    in property <bool> interactive;
+    callback activated(string);
+    private property <bool> direction: key.shape == "direction";
+    private property <bool> stick: key.shape == "stick";
+    private property <length> size: min(self.width, self.height);
+    private property <length> bevel: max(0.55px, size * 0.048);
+    private property <length> radius: direction ? size * 0.18 :
+        (key.shape == "shoulder" || key.shape == "trigger") ? size * 0.28 :
+        size / 2;
+    private property <color> cap: key.selected ? Palette.accent :
+        key.locked ? CaseColors.rim.mix(CaseColors.shell, 29%) :
+        input.pressed ? Palette.pick : CaseColors.cap;
+
+    x: machine-width * key.x - self.width / 2;
+    y: machine-height * key.y - self.height / 2;
+    width: machine-width * key.w;
+    height: machine-height * key.h;
+
+    if root.stick || root.key.selected || (input.has-hover && root.interactive && !root.key.locked) : Rectangle {
+        x: -root.bevel * 2;
+        y: self.x;
+        width: parent.width - 2 * self.x;
+        height: parent.height - 2 * self.y;
+        border-radius: root.radius - self.x;
+        border-width: root.bevel;
+        border-color: root.key.selected || (input.has-hover && !root.key.locked) ? Palette.accent-edge : CaseColors.rim;
+        background: CaseColors.shell;
+    }
+    Rectangle {
+        border-radius: root.radius;
+        border-width: root.direction && !root.key.selected ? 0px : root.bevel;
+        border-color: root.key.selected ? Palette.accent-edge : CaseColors.rim;
+        background: root.cap;
+        animate background, border-color { duration: Palette.reduced ? 0ms : 80ms; }
+    }
+    if root.stick : Rectangle {
+        x: parent.width * 0.12;
+        y: parent.height * 0.12;
+        width: parent.width * 0.76;
+        height: parent.height * 0.76;
+        border-radius: root.radius * 0.76;
+        border-width: root.bevel;
+        border-color: root.key.selected ? Palette.accent-ink : CaseColors.rim;
+    }
+    if root.key.shape == "power" : Rectangle {
+        width: root.size * 0.5;
+        height: self.width;
+        border-radius: self.width / 2;
+        border-width: max(1px, root.size * 0.07);
+        border-color: Palette.subtle;
+        Rectangle {
+            y: -parent.height * 0.12;
+            width: parent.width * 0.44;
+            height: parent.height * 0.54;
+            background: root.cap;
+            Rectangle { width: root.size * 0.075; background: Palette.subtle; }
+        }
+    }
+    if !root.stick && root.key.label != "" : Label {
+        text: !root.direction ? root.key.label : root.key.label == "↑" ? "▴" :
+            root.key.label == "↓" ? "▾" : root.key.label == "←" ? "◂" :
+            root.key.label == "→" ? "▸" : root.key.label;
+        font-size: min(19 * Palette.u, root.size * (root.key.shape == "pill" ? 0.68 : 0.55),
+            root.width * (root.key.label.character-count > 1 ? 0.34 : 0.72));
+        font-weight: 650;
+        horizontal-alignment: center;
+        color: root.key.selected ? Palette.on-accent : root.key.locked ? Palette.subtle : Palette.ink;
+        animate color { duration: Palette.reduced ? 0ms : 80ms; }
+    }
+    input := MapTap {
+        context: root.context;
+        action: "map:" + root.key.id;
+        enabled: root.interactive && !root.key.locked;
+        activated(action) => { root.activated(action); }
+    }
+}
+
+component MapAction inherits Rectangle {
+    in property <string> label;
+    in property <string> prompt;
+    in property <string> action;
+    in property <int> context;
+    in property <bool> interactive;
+    in property <bool> primary;
+    in property <length> unit;
+    callback activated(string);
+    private property <color> ink: action == "" ? Palette.subtle : primary ? Palette.on-accent : Palette.ink;
+    border-radius: 10 * unit;
+    background: action == "" ? transparent : primary ? Palette.accent : Palette.raised;
+    border-width: tap.has-hover && tap.enabled ? 1.5 * unit : 0px;
+    border-color: primary ? Palette.accent-ink : Palette.accent-edge;
+    ButtonPrompt {
+        code: root.prompt;
+        ink: root.ink;
+        width: 24 * root.unit;
+        height: self.width;
+        x: 13 * root.unit;
+        y: (parent.height - self.height) / 2;
+        visible: root.prompt != "";
+    }
+    Label {
+        x: root.prompt == "" ? 0px : 47 * root.unit;
+        width: parent.width - self.x - 8 * root.unit;
+        text: root.label;
+        font-size: 15 * root.unit;
+        font-weight: root.primary ? 690 : 550;
+        color: root.ink;
+    }
+    tap := MapTap {
+        context: root.context;
+        action: root.action;
+        enabled: root.interactive && root.action != "";
+        activated(action) => { root.activated(action); }
+    }
+}
+
+component BindingPreview inherits Rectangle {
+    in property <MapData> data;
+    in property <bool> interactive;
+    callback activated(string);
+    private property <length> u: max(Palette.u * 0.55, min(Palette.u, self.height / 302));
+
+    VerticalLayout {
+        y: (parent.height - self.height) / 2;
+        height: self.preferred-height;
+        spacing: 11 * root.u;
+        HorizontalLayout {
+            spacing: 8 * root.u;
+            height: 21 * root.u;
+            Label {
+                text: root.data.device;
+                font-size: 14 * root.u;
+                color: Palette.subtle;
+                horizontal-stretch: 1;
+            }
+            Label {
+                text: root.data.view;
+                font-size: 13 * root.u;
+                color: Palette.subtle;
+                width: self.preferred-width;
+            }
+        }
+        HorizontalLayout {
+            height: 42 * root.u;
+            spacing: 11 * root.u;
+            Rectangle {
+                width: max(self.height, badge.preferred-width + 17 * root.u);
+                border-radius: self.height / 2;
+                background: Palette.accent;
+                badge := Label {
+                    text: root.data.badge;
+                    horizontal-alignment: center;
+                    font-weight: 700;
+                    font-size: 23 * root.u;
+                    color: Palette.on-accent;
+                }
+            }
+            Label {
+                text: root.data.title;
+                font-size: 24 * root.u;
+                font-weight: 650;
+                horizontal-stretch: 1;
+            }
+        }
+        Rectangle { height: max(0.6px, root.u); background: Palette.line; }
+        HorizontalLayout {
+            spacing: 6 * root.u;
+            height: 19 * root.u;
+            Label { text: root.data.layer; font-size: 14 * root.u; color: Palette.subtle; horizontal-stretch: 1; }
+            if root.data.inherited : Label {
+                text: "继承基础层";
+                font-size: 13 * root.u;
+                color: Palette.accent-ink;
+                width: self.preferred-width;
+            }
+        }
+        Label {
+            height: 31 * root.u;
+            text: root.data.value;
+            font-size: root.u * (root.data.value.character-count > 19 ? 16 : root.data.value.character-count > 13 ? 20 : 27);
+            font-weight: 700;
+        }
+        HorizontalLayout {
+            spacing: 10 * root.u;
+            height: 20 * root.u;
+            Label { text: root.data.other-layer; font-size: 14 * root.u; color: Palette.subtle; width: self.preferred-width; }
+            Label { text: root.data.other; font-size: 15 * root.u; horizontal-alignment: right; horizontal-stretch: 1; }
+        }
+        Rectangle { height: max(0.6px, root.u); background: Palette.line; }
+        MapAction {
+            unit: root.u;
+            height: 41 * root.u;
+            label: "更改布局";
+            prompt: "A";
+            action: "map-edit:" + root.data.current;
+            primary: true;
+            context: root.data.context;
+            interactive: root.interactive && root.data.current != "";
+            activated(action) => { root.activated(action); }
+        }
+        MapAction {
+            unit: root.u;
+            height: 38 * root.u;
+            label: root.data.reset ? "恢复默认" : root.data.inherited ? "" : "已是默认值";
+            prompt: root.data.reset ? "X" : "";
+            action: root.data.reset ? "map-reset:" + root.data.current : "";
+            context: root.data.context;
+            interactive: root.interactive && root.data.current != "";
+            activated(action) => { root.activated(action); }
+        }
+    }
+}
+
+export component DeviceMapView inherits Rectangle {
+    in property <MapData> data;
+    in property <bool> interactive;
+    callback click(string);
+    private property <bool> pocket: data.device == "Pocket DS";
+    private property <bool> odin: data.device == "Odin 3";
+    private property <bool> top: data.view == "顶部";
+    private property <bool> rear: data.view == "背面";
+    private property <float> aspect: top ? 0.30 : pocket && !rear ? 0.84 : 0.46;
+    private property <length> inset: min(32 * Palette.u, self.width * 0.038);
+    private property <length> gap: min(24 * Palette.u, self.width * 0.04);
+    private property <length> stage: max(0px, (self.width - 2 * inset - gap) * 0.638);
+
+    clip: true;
+    machine := Rectangle {
+        x: root.inset + (root.stage - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        width: max(0px, min(root.stage, (root.height - 2 * root.inset) / root.aspect));
+        height: self.width * root.aspect;
+
+        if root.top : TopCase { pocket: root.pocket; }
+        if root.rear : RearCase {}
+        if !root.top && !root.rear && root.pocket : PocketFront {}
+        if !root.top && !root.rear && root.odin : HandheldFront {}
+        if !root.top && !root.rear && !root.pocket && !root.odin : ControllerFront {}
+        for key in root.data.keys : Rectangle {
+            if key.shape == "direction" : DirectionBacking {
+                key: key;
+                machine-width: machine.width;
+                machine-height: machine.height;
+            }
+        }
+        for key in root.data.keys : PhysicalKey {
+            key: key;
+            machine-width: machine.width;
+            machine-height: machine.height;
+            transform-rotation: key.shape == "paddle" ? (key.x < 0.5 ? 12deg : -12deg) : 0deg;
+            context: root.data.context;
+            interactive: root.interactive;
+            activated(action) => { root.click(action); }
+        }
+    }
+    BindingPreview {
+        x: root.inset + root.stage + root.gap;
+        width: max(0px, root.width - self.x - root.inset);
+        data: root.data;
+        interactive: root.interactive;
+        activated(action) => { root.click(action); }
+    }
+}

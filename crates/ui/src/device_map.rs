@@ -1,0 +1,237 @@
+//! Spatial selection is local to the UI. The session supplies the actions that
+//! exist on this device and remains the sole owner of both layers of the draft.
+use super::*;
+
+mod geometry;
+use geometry::{parts, Face, Part};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+pub(super) struct MapFocus {
+    face: Face,
+    remembered: [String; 3],
+    device: DeviceKind,
+}
+
+impl MapFocus {
+    fn current(&self, page: &Page) -> Option<Part> {
+        let wanted = &self.remembered[self.face as usize];
+        let mut candidates = self.selectable(page, self.face);
+        candidates
+            .clone()
+            .find(|p| p.id == wanted)
+            .or_else(|| candidates.next())
+    }
+
+    fn selectable<'a>(
+        &self,
+        page: &'a Page,
+        face: Face,
+    ) -> impl Iterator<Item = Part> + Clone + 'a {
+        parts(self.device, face).filter(move |p| p.item(page).is_some())
+    }
+
+    fn select(&mut self, part: Part) {
+        self.remembered[self.face as usize] = part.id.to_owned();
+    }
+
+    fn cycle(&mut self, page: &Page) {
+        for _ in 0..3 {
+            self.face = self.face.next();
+            if self.current(page).is_some() {
+                return;
+            }
+        }
+    }
+
+    fn move_cursor(&mut self, page: &Page, nav: Nav) {
+        let Some(origin) = self.current(page) else {
+            return;
+        };
+        let next = self
+            .selectable(page, self.face)
+            .filter_map(|p| {
+                origin
+                    .score(p, nav, self.face.aspect(self.device))
+                    .map(|s| (p, s))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((part, _)) = next {
+            self.select(part)
+        }
+    }
+
+    fn action(&mut self, page: &Page, input: &Action) -> Option<String> {
+        let current = self.current(page)?;
+        let item = current.item(page)?;
+        let key = match input {
+            Action::Nav(n @ (Nav::Left | Nav::Right | Nav::Up | Nav::Down)) => {
+                self.move_cursor(page, *n);
+                return None;
+            }
+            Action::Nav(Nav::Lb) => {
+                self.cycle(page);
+                return None;
+            }
+            Action::Nav(Nav::Rb) => "layout.layer",
+            Action::Nav(Nav::Lt) => "layout.options",
+            Action::Nav(Nav::A) => current.id,
+            Action::Nav(Nav::X) => &item.reset,
+            Action::Click(action) => {
+                let (op, id) = action.split_once(':')?;
+                match op {
+                    "map" => {
+                        let part = self.selectable(page, self.face).find(|p| p.id == id)?;
+                        self.select(part);
+                        part.id
+                    }
+                    "map-edit" if id == current.id => current.id,
+                    "map-reset" if id == current.id => &item.reset,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        (!key.is_empty() && page.field(key)?.checked("")).then(|| key.to_owned())
+    }
+}
+
+impl Context {
+    pub(super) fn map_input(&mut self, event: &Action) -> bool {
+        let Some(panel) = self
+            .remote
+            .as_mut()
+            .filter(|p| p.page.device_map.is_some() && self.local.is_none())
+        else {
+            return false;
+        };
+        // Save and back use standard guarded footer / session navigation.
+        if matches!(event, Action::Nav(Nav::B | Nav::Y)) {
+            return false;
+        }
+        let key = self.map_focus.action(&panel.page, event);
+        if let Some(part) = self.map_focus.current(&panel.page) {
+            panel.locate(part.id);
+        }
+        if let Some(key) = key {
+            let revision = panel.page.revision;
+            self.send(Command::Field {
+                revision,
+                key,
+                value: String::new(),
+            });
+        }
+        true
+    }
+
+    pub(super) fn map_hints(&self) {
+        let Some(panel) = self.remote.as_ref() else {
+            return;
+        };
+        let mut rows = Vec::new();
+        if [Face::Front, Face::Top, Face::Rear]
+            .into_iter()
+            .any(|face| {
+                face != self.map_focus.face
+                    && self
+                        .map_focus
+                        .selectable(&panel.page, face)
+                        .next()
+                        .is_some()
+            })
+        {
+            rows.push(hint(Nav::Lb, "切换视图", Emphasis::Normal, false));
+        }
+        if panel.page.field("layout.layer").is_some() {
+            rows.push(hint(Nav::Rb, "切换层", Emphasis::Normal, false));
+        }
+        rows.push(hint(Nav::Lt, "布局选项", Emphasis::Normal, false));
+        if let Some((f, tone)) = panel.footer(Nav::Y) {
+            rows.push(hint(Nav::Y, &f.label, tone, f.disabled));
+        }
+        render_hints(&self.w, rows);
+    }
+
+    pub(super) fn render_device_map(&mut self) -> bool {
+        let panel = self
+            .underlay
+            .as_mut()
+            .or(self.remote.as_mut())
+            .filter(|p| p.page.device_map.is_some());
+        self.w.set_map_visible(panel.is_some());
+        let Some(panel) = panel else { return false };
+        let page = &panel.page;
+        let map = page.device_map.as_ref().unwrap();
+        if self.map_focus.device != map.device {
+            self.map_focus = MapFocus {
+                device: map.device,
+                ..Default::default()
+            };
+        }
+        if self.map_focus.current(page).is_none() {
+            self.map_focus.cycle(page)
+        }
+        let face = self.map_focus.face;
+        let current = self.map_focus.current(page);
+        let mut data = MapData {
+            device: match map.device {
+                DeviceKind::PocketDs => "Pocket DS",
+                DeviceKind::Odin3 => "Odin 3",
+                DeviceKind::Generic => "通用手柄",
+            }
+            .into(),
+            view: face.name().into(),
+            layer: if map.fn_layer { "Fn 层" } else { "基础层" }.into(),
+            other_layer: if map.fn_layer { "基础层" } else { "Fn 层" }.into(),
+            context: self.w.get_footer_context(),
+            ..Default::default()
+        };
+        let keys = parts(map.device, face)
+            .map(|p| {
+                let selected = current.is_some_and(|c| c.id == p.id);
+                if selected {
+                    let item = p.item(page).unwrap();
+                    let field = page.field(p.id).unwrap();
+                    data.current = p.id.into();
+                    data.title = p.title.unwrap_or(&field.label).into();
+                    data.badge = p.label.into();
+                    data.value = field.value.as_str().into();
+                    data.other = if !map.fn_layer && item.inherited {
+                        "继承"
+                    } else {
+                        &item.other
+                    }
+                    .into();
+                    data.inherited = map.fn_layer && item.inherited;
+                    data.reset = !item.reset.is_empty()
+                        && page.field(&item.reset).is_some_and(|f| f.checked(""));
+                }
+                MapKey {
+                    id: p.id.into(),
+                    label: p.label.into(),
+                    shape: p.shape.into(),
+                    x: p.x,
+                    y: p.y,
+                    w: p.w,
+                    h: p.h,
+                    locked: p.item(page).is_none(),
+                    selected,
+                }
+            })
+            .collect();
+        data.keys = self.w.get_map_data().keys;
+        sync_rows(data.keys.clone(), keys, |rows| data.keys = rows);
+        self.w.set_map_data(data);
+        self.w.set_page(true);
+        self.w.set_data(SheetData {
+            title: page.title.as_str().into(),
+            ..Default::default()
+        });
+        if let Some(part) = current {
+            panel.locate(part.id);
+        }
+        true
+    }
+}

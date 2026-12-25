@@ -19,7 +19,7 @@ sha2 = "0.10"
 tempfile = "3"
 rusqlite = { version = "0.44", features = ["bundled", "backup"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico", "webp", "bmp"] }
-slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit-x11", "renderer-femtovg", "renderer-software", "software-renderer-systemfonts", "compat-1-2", "raw-window-handle-06"] }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit-x11", "renderer-femtovg", "renderer-software", "software-renderer-systemfonts", "software-renderer-path", "compat-1-2", "raw-window-handle-06"] }
 slint-build = "=1.19.1"
 x11rb = { version = "0.13", features = ["xtest", "xinput", "randr", "xkb"] }
 crossbeam-channel = "0.5"

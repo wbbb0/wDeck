@@ -6,6 +6,8 @@ import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, Cover, ShelfItem
 import {BottomKeycap, Editor, TouchPanel} from "keyboard.slint";
 import {Sidebar,Switcher,TaskArt} from "layers.slint";
 import {ScrollInput} from "scroll.slint";
+import {DeviceMapView, MapData, MapKey} from "device-map.slint";
+export {MapData, MapKey}
 export {Palette, Hint, HintTone, Line, SheetData, Cover, ShelfItem, BottomKeycap, ScrollInput, MotionPhase, HomeEntry, LaunchBounds}
 
 export component Deck inherits Window {
@@ -83,6 +85,9 @@ export component Deck inherits Window {
     private property <bool> live-dialog: modal && active && !motion-busy && !editing;
     in property <bool> backed-dialog;
     in property <bool> page;
+    in property <bool> map-visible;
+    in property <bool> wide-editor;
+    in property <MapData> map-data;
     in property <bool> subpage;
     in property <SheetData> data;
     in property <SheetData> category-data;
@@ -172,9 +177,9 @@ export component Deck inherits Window {
     in property <bool> bottom-ctrl;
     in property <bool> bottom-alt;
     in property <bool> awake:true;
-    property <bool> sheet-mode:role!="shell" && role!="bottom" && role!="switcher";
+    property <bool> sheet-mode:wide-editor || (role!="shell" && role!="bottom" && role!="switcher");
     property <length> head:sheet-mode ? 60*Palette.u : 0px;
-    property <length> foot:role=="shell" || role=="bottom" ? 0px : 54*Palette.u;
+    property <length> foot:(role=="shell" && !wide-editor) || role=="bottom" ? 0px : 54*Palette.u;
     property <length> content:self.height - head - foot;
     out property <float> view-w:self.width/Palette.u;
     private property <bool> dialog-buttons:dialog-data.buttons.length>0 && !dialog-footer;
@@ -241,11 +246,12 @@ export component Deck inherits Window {
         grid-hero:root.grid-hero;grid-previous:root.grid-previous;grid-blend:root.grid-blend;
         displacement:root.displacement;dragging:root.dragging;
     }
+    if wide-editor : Rectangle { background:Palette.bg; }
     if sheet-mode : Header {
         over-art:root.artwork;art-progress:root.have-recent ? root.displacement : 1;dragging:root.dragging;
         x:0px;y:0px;width:parent.width;height:root.head;
         show-brand:root.role=="home" && !root.subpage && root.tabs.length>0;
-        subpage:root.subpage;
+        subpage:root.subpage || root.wide-editor;
         page-title:root.settings-page && !root.settings-wide && !root.categories-focused
             ? root.setting-category-title : root.data.title;
         back=>{root.action("B");}
@@ -295,7 +301,13 @@ export component Deck inherits Window {
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);}
         pan(phase,dy)=>{root.scroll-input("applications",phase,dy);} wheel(dy)=>{root.wheel(0,dy);}
     }
-    if sheet-mode && page && (!root.settings-page || root.settings-wide || !root.categories-focused) : Sheet {
+    if map-visible : DeviceMapView {
+        x:0px;y:root.head;width:parent.width;height:root.content;
+        data:root.map-data;
+        interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
+        click(id)=>{root.click(id);}
+    }
+    if sheet-mode && page && !map-visible && (!root.settings-page || root.settings-wide || !root.categories-focused) : Sheet {
         focus-active:root.active && !root.modal && !root.editing && (!root.settings-page || !root.categories-focused);
         interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
         input-context:root.dialog-context;
@@ -331,7 +343,7 @@ export component Deck inherits Window {
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);} outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
         pan(phase,dy)=>{root.scroll-input("switcher",phase,dy);}
     }
-    if role=="shell" : Sidebar {
+    if role=="shell" && !wide-editor : Sidebar {
         tabs:root.shelf-tabs;
         progress:root.layer-progress;
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}

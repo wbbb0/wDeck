@@ -2,7 +2,7 @@
 
 wDeck 是面向 Linux 掌机的游戏库和游戏会话。主页、输入路由、侧边栏、通知和后台切换器可以独立于 Steam 运行。同一份 ARM64 安装包支持运行 Armada 的 AYANEO Pocket DS 和 AYN Odin 3。按设备树识别机型，单屏设备不启动副屏服务。安装后默认保留原版游戏模式。Pocket DS 可以选择开机进入 wDeck。
 
-[安装、回退与构建](docs/install.md) · [M1.9.1 启动与交互验证](docs/validation/m1.9.1.md) · [M1.9 宽屏与后台验证](docs/validation/m1.9.md) · [M1.8 交互与待机验证](docs/validation/m1.8.md) · [M1.7 机型与会话验证](docs/validation/m1.7.md) · [M1.6 交互与代理验证](docs/validation/m1.6.md) · [M1.5 测试与待验项](docs/validation/m1.5.md) · [M1 历史记录](docs/validation/README.md) · [架构与边界](docs/architecture.md)
+[安装、回退与构建](docs/install.md) · [机身选键与 Fn 验证](docs/validation/device-map.md) · [M1.9.1 启动与交互验证](docs/validation/m1.9.1.md) · [M1.9 宽屏与后台验证](docs/validation/m1.9.md) · [M1.8 交互与待机验证](docs/validation/m1.8.md) · [M1.7 机型与会话验证](docs/validation/m1.7.md) · [M1.6 交互与代理验证](docs/validation/m1.6.md) · [M1.5 测试与待验项](docs/validation/m1.5.md) · [M1 历史记录](docs/validation/README.md) · [架构与边界](docs/architecture.md)
 
 ## 开始使用
 
@@ -98,6 +98,10 @@ wDeck 是面向 Linux 掌机的游戏库和游戏会话。主页、输入路由�
 默认桌面布局下，双摇杆移动鼠标，满推速度默认为每秒 1000 像素。按下任一摇杆或 LB / RB 发左键，LT / RT 发右键。A、B、X、Y 分别对应 Enter、Esc、Page Down、Page Up，十字键对应方向键。在按键布局管理里复制预设并编辑，再为游戏指定布局。wDeck 自身使用独立的导航输入，Home 和 QuickAccess 始终保留。未运行过且未指定布局的游戏在首次启动时弹出选择框。选「新增预设」，选择来源，输入名称并编辑。保存后会回到选择框，自动选中新预设。按 Y「保存并启动」才会关联游戏。取消启动会保留已保存的预设。
 
 在两款掌机的受管会话里，还可以为单个游戏选择「Xbox 手柄」。它直接使用 InputPlumber 已有的 Xbox 360 手柄，不套用键鼠覆盖。切到 wDeck 界面会收回手柄，返回游戏并松开按键、摇杆回中后恢复。系统键仍由 wDeck 处理。直通期间其他程序也可能读到手柄，检测到多个登记游戏运行时会暂停直通。若强制切换时扳机或摇杆仍按住，回到界面后可能需要再拨动并回中一次。
+
+进入 **按键布局管理 → 编辑本次覆盖**，或在预设库中编辑自定义预设。方向键和左摇杆只在机身图上移动。LB 切换视图，RB 切换基础层和 Fn 层，A 或点击按键进入绑定页。右侧出现 X 时可以恢复当前层的这个部件，弹窗内按 B 取消或 Y 确认。选键页按 Y 保存整个草稿，B 放弃草稿。左右摇杆的移动与按下分别设置。
+
+Pocket DS 可选正面和顶部，LC、RC 在顶部，分享、三点和附加键在副屏下方。Odin 3 可切换到背面选择背键。Home 和侧边栏键不参与编辑。键鼠预设在 LT「布局选项」中指定一个 Fn 修饰键，默认未分配。游戏中按住该键使用 Fn 层，未设置的动作继承基础层。修饰键自身原有的绑定在取消分配后恢复。原生 Xbox 直通不经过这套映射。
 
 按键布局管理提供可复制的「VN 阅读示例」，X 和 Y 映射滚轮，左摇杆用于精细移动。用「按键测试与校准」核对设备。
 

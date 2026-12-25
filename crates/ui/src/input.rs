@@ -343,6 +343,7 @@ impl Context {
 
     fn shell_panel(&self) -> bool {
         self.role == Role::Shell
+            && !self.w.get_wide_editor()
             && self.local.is_none()
             && self
                 .remote
@@ -466,6 +467,14 @@ impl Context {
         if self.panel().is_none() {
             return Some(event);
         }
+        if self.map_input(&event) {
+            return None;
+        }
+        if let Action::Nav(n @ (Nav::Lb | Nav::Rb)) = event {
+            if self.panel()?.footer(n).is_some() {
+                return self.page_shortcut(n);
+            }
+        }
         let shell = self.shell_panel();
         let rail = shell && self.w.get_on_rail();
         if shell
@@ -549,9 +558,7 @@ impl Context {
             }
         }
         match event {
-            Action::Nav(n @ (Nav::B | Nav::X | Nav::Y | Nav::Lb))
-                if self.panel()?.footer(n).is_some() =>
-            {
+            Action::Nav(n @ (Nav::B | Nav::X | Nav::Y)) if self.panel()?.footer(n).is_some() => {
                 self.page_shortcut(n)
             }
             Action::Nav(Nav::B) => {

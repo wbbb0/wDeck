@@ -78,10 +78,12 @@ impl Speed {
     }
     pub fn apply(self, p: &mut Preset) {
         for (stick, value) in [
-            (&mut p.left_stick, self.left),
-            (&mut p.right_stick, self.right.unwrap_or(self.left)),
+            (Some(&mut p.left_stick), self.left),
+            (p.fn_left_stick.as_mut(), self.left),
+            (Some(&mut p.right_stick), self.right.unwrap_or(self.left)),
+            (p.fn_right_stick.as_mut(), self.right.unwrap_or(self.left)),
         ] {
-            if stick.mode == StickMode::Mouse {
+            if let Some(stick) = stick.filter(|stick| stick.mode == StickMode::Mouse) {
                 stick.speed = value as f32;
             }
         }

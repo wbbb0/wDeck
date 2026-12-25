@@ -46,21 +46,29 @@ EVDEV_TARGETS = {
     "xb360": ("Microsoft X-Box 360 pad", 0x045e, 0x028e),
     "keyboard": ("InputPlumber Keyboard", 0x1234, 0x5678),
 }
-YAML = """version: 1
+PROFILE_TEMPLATE = """version: 1
 kind: DeviceProfile
 name: {profile}
 description: wdeck-{token}
 target_devices: [xb360, keyboard, mouse]
 mapping:
 """
-for index, button in enumerate(["Guide", "QuickAccess", "LeftPaddle1", "RightPaddle1"]):
-    YAML += f"""  - name: {button}
+def profile_yaml(model, token):
+    # The Pocket DS capability map (aya10) names the top LC/RC keys
+    # Paddle1, and uses Paddle2 and QuickAccess2 for its front controls.
+    buttons = ["Guide", "QuickAccess", "LeftPaddle1", "RightPaddle1"]
+    if model == POCKET_DS:
+        buttons.extend(["LeftPaddle2", "RightPaddle2", "QuickAccess2"])
+    yaml = PROFILE_TEMPLATE.format(profile=PROFILES[model], token=token)
+    for index, button in enumerate(buttons):
+        yaml += f"""  - name: {button}
     source_event:
       gamepad:
         button: {button}
     target_events:
       - keyboard: KeyF{13+index}
 """
+    return yaml
 
 class Adapter:
     def __init__(self):
@@ -109,7 +117,7 @@ class Adapter:
     def profile_yaml(self):
         return str(self.api.GetProfileYaml(timeout=2))
     def load(self, token):
-        self.api.LoadProfileFromYaml(self.dbus.String(YAML.format(profile=PROFILES[self.model], token=token)), timeout=4)
+        self.api.LoadProfileFromYaml(self.dbus.String(profile_yaml(self.model, token)), timeout=4)
     def revert(self):
         self.api.LoadProfilePath(self.dbus.String(DEFAULT), timeout=4)
     def set_targets(self, kinds):

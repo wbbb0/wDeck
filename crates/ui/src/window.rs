@@ -169,6 +169,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         remote: None,
         underlay: None,
         categories: None,
+        map_focus: Default::default(),
         adjusting: None,
         local: None,
         art: Cache::new(),

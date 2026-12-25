@@ -373,7 +373,7 @@ impl Device {
         Err(io::Error::other("Xbox event backlog did not drain"))
     }
 
-    fn decode(&mut self, event: EventSummary, out: &mut Vec<Result<PhysicalEvent, String>>) {
+    fn decode(&mut self, event: EventSummary, mut output: impl FnMut(PhysicalEvent)) {
         let device = self.info.id;
         match event {
             EventSummary::Key(_, code, value @ (0 | 1)) => {
@@ -385,17 +385,17 @@ impl Device {
                         // A new down edge follows the kernel's reset. Retire the old
                         // held state before delivering the new physical press.
                         self.reset_keys.remove(&code.0);
-                        out.push(Ok(PhysicalEvent::Button {
+                        output(PhysicalEvent::Button {
                             device,
                             button,
                             pressed: false,
-                        }));
+                        });
                     }
-                    out.push(Ok(PhysicalEvent::Button {
+                    output(PhysicalEvent::Button {
                         device,
                         button,
                         pressed: value == 1,
-                    }));
+                    });
                 }
             }
             EventSummary::AbsoluteAxis(_, code, raw) => {
@@ -406,23 +406,23 @@ impl Device {
                     if matches!(code.0, HAT_X | HAT_Y) {
                         let index = usize::from(code.0 == HAT_Y);
                         if let Some(button) = self.hat[index].take() {
-                            out.push(Ok(PhysicalEvent::Button {
+                            output(PhysicalEvent::Button {
                                 device,
                                 button,
                                 pressed: false,
-                            }));
+                            });
                         }
                     }
                     self.reset_axes.remove(&code.0);
                 }
                 if let Some(&(axis, calibration)) = self.axes.get(&code.0) {
                     let normalized = calibration.normalize(axis, raw);
-                    out.push(Ok(PhysicalEvent::Axis {
+                    output(PhysicalEvent::Axis {
                         device,
                         axis,
                         raw,
                         normalized,
-                    }));
+                    });
                 } else if matches!(code.0, HAT_X | HAT_Y) {
                     let index = usize::from(code.0 == HAT_Y);
                     if !self.has_hat[index] {
@@ -434,18 +434,18 @@ impl Device {
                         return;
                     }
                     if let Some(button) = prior {
-                        out.push(Ok(PhysicalEvent::Button {
+                        output(PhysicalEvent::Button {
                             device,
                             button,
                             pressed: false,
-                        }));
+                        });
                     }
                     if let Some(button) = next {
-                        out.push(Ok(PhysicalEvent::Button {
+                        output(PhysicalEvent::Button {
                             device,
                             button,
                             pressed: true,
-                        }));
+                        });
                     }
                 }
             }
@@ -797,9 +797,10 @@ impl Devices {
                 self.scan(&mut out);
             }
         }
+        let mut managed_events = Vec::new();
         self.opened.retain(|path, device| {
             let batch = match device.raw.fetch_events() {
-                Ok(events) => events.map(|event| event.destructure()).collect::<Vec<_>>(),
+                Ok(events) => events.collect::<Vec<_>>(),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
                 Err(error) => {
                     out.push(Ok(PhysicalEvent::Disconnect {
@@ -813,7 +814,7 @@ impl Devices {
             };
             if batch.iter().any(|event| {
                 matches!(
-                    event,
+                    event.destructure(),
                     EventSummary::Synchronization(_, SynchronizationCode::SYN_DROPPED, _)
                 )
             }) {
@@ -833,11 +834,23 @@ impl Devices {
                     }
                 };
             }
+            let managed = managed_kind(&self.selectors[device.selector]).is_some();
             for event in batch {
-                device.decode(event, &mut out);
+                if managed {
+                    let timestamp = event.timestamp();
+                    device.decode(event.destructure(), |event| {
+                        managed_events.push((timestamp, event))
+                    });
+                } else {
+                    device.decode(event.destructure(), |event| out.push(Ok(event)));
+                }
             }
             true
         });
+        // The two InputPlumber nodes can report different keys in the same poll.
+        // Deliver a modifier edge before a later control edge regardless of fd order.
+        managed_events.sort_by_key(|(timestamp, _)| *timestamp);
+        out.extend(managed_events.into_iter().map(|(_, event)| Ok(event)));
         out
     }
 
@@ -1044,7 +1057,12 @@ pub(super) fn default_button(button: Button) -> Option<u16> {
         Button::Down => 0x221,
         Button::Left => 0x222,
         Button::Right => 0x223,
-        Button::BackLeft | Button::BackRight | Button::QuickAccess => return None,
+        Button::BackLeft
+        | Button::BackRight
+        | Button::QuickAccess
+        | Button::Share
+        | Button::Dots
+        | Button::Extra => return None,
     })
 }
 

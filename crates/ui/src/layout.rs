@@ -18,6 +18,7 @@ pub(crate) struct Metrics {
 impl Metrics {
     pub fn new(p: &Page, width: f32, compact: bool, hide_title: bool) -> Self {
         let (height, gap, pad) = match p.style {
+            _ if p.id == "layout.binding" => (46., 6., 26.),
             Style::Tiles => (116., 16., 39.),
             Style::Appearance => (76., 16., 39.),
             Style::ControlCenter => (60., 9., 12.),
@@ -36,6 +37,10 @@ impl Metrics {
                 width * 0.31 + 24.
             };
         let (columns, grid) = match p.style {
+            _ if p.id == "layout.binding" => (
+                ((available + gap) / (49. + gap)).floor().clamp(1., 14.) as usize,
+                false,
+            ),
             Style::Tiles => (2, true),
             Style::Appearance => (4, true),
             Style::ControlCenter => (2, true),

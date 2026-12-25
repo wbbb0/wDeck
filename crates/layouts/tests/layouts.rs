@@ -11,7 +11,7 @@ use wdeck_layouts::{
     preset_with_gamepad, rename, LayoutEffect, LayoutError, LayoutPatch, Layouts, DESKTOP_ID,
     GAMEPAD_ID,
 };
-use wdeck_protocol::{Field, Page};
+use wdeck_protocol::{Control, DeviceKind, Field, MapItem, Nav, Page, Style};
 
 fn db() -> Connection {
     let db = Connection::open_in_memory().unwrap();
@@ -47,6 +47,428 @@ fn edit(
 
 fn field<'a>(page: &'a Page, key: &str) -> &'a Field {
     page.fields.iter().find(|field| field.key == key).unwrap()
+}
+
+fn map_item<'a>(page: &'a Page, key: &str) -> &'a MapItem {
+    page.device_map
+        .as_ref()
+        .unwrap()
+        .items
+        .iter()
+        .find(|item| item.key == key)
+        .unwrap()
+}
+
+#[test]
+fn generic_editor_tracks_reported_controls_across_nodes() {
+    let db = db();
+    let mut ui = Layouts::default();
+    let add = |id, buttons, axes| {
+        InputEvent::DeviceAdded(DeviceInfo {
+            id,
+            path: format!("dev{id}"),
+            name: "partial".into(),
+            buttons,
+            axes,
+        })
+    };
+    ui.event(&db, &add(1, vec![Button::South, Button::Home], vec![]))
+        .unwrap();
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
+    assert_eq!(page.device_map.as_ref().unwrap().items.len(), 1);
+    assert!(page.field("layout.button.South").is_some());
+    assert!(page.field("layout.stick.left").is_none());
+    assert!(page.field("layout.button.LeftShoulder").is_none());
+    page = ui
+        .event(&db, &add(2, vec![Button::LeftShoulder], vec![Axis::RightX]))
+        .unwrap()
+        .page
+        .unwrap();
+    assert!(page.field("layout.stick.right").is_some());
+    assert!(page.field("layout.button.LeftShoulder").is_some());
+    edit(&mut ui, &db, &mut page, "layout.options", "");
+    page = ui
+        .event(&db, &InputEvent::DeviceRemoved { device: 2 })
+        .unwrap()
+        .page
+        .unwrap();
+    assert!(page.field("layout.trigger.press").is_none());
+    let Control::Choice { items, .. } = &field(&page, "layout.fn.source").control else {
+        panic!()
+    };
+    assert_eq!(items, &["未分配", "A"]);
+}
+
+#[test]
+fn device_map_and_fn_settings_only_authorize_available_controls() {
+    let db = db();
+    for (device, back_keys, ds_keys) in [
+        (DeviceKind::PocketDs, true, true),
+        (DeviceKind::Odin3, true, false),
+        (DeviceKind::Generic, false, false),
+    ] {
+        let mut ui = Layouts::default().with_device(device);
+        let mut page = ui.open(&db, None).unwrap().page.unwrap();
+        edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
+        let map = page.device_map.as_ref().unwrap();
+        assert_eq!(map.device, device);
+        assert!(!map.fn_layer);
+        assert!(map
+            .items
+            .iter()
+            .all(|item| page.accepts(page.revision, &item.key, "")));
+        assert!(map.items.iter().all(|item| item.reset.is_empty()));
+        assert_eq!(map_item(&page, "layout.button.South").other, "Enter");
+        assert!(map_item(&page, "layout.button.South").inherited);
+        assert!(page.field("layout.button.Home").is_none());
+        assert!(page.field("layout.button.QuickAccess").is_none());
+        for key in ["BackLeft", "BackRight"] {
+            assert_eq!(
+                page.field(&format!("layout.button.{key}")).is_some(),
+                back_keys
+            );
+        }
+        for key in ["Share", "Dots", "Extra"] {
+            assert_eq!(
+                page.field(&format!("layout.button.{key}")).is_some(),
+                ds_keys
+            );
+        }
+        assert!(page.field("layout.trigger.press").is_none());
+        edit(&mut ui, &db, &mut page, "layout.options", "");
+        assert!(page.device_map.is_none());
+        assert!(page.field("layout.trigger.press").is_some());
+        let Control::Choice { items, index } = &field(&page, "layout.fn.source").control else {
+            panic!("Fn source must be a choice");
+        };
+        assert_eq!(items[*index], "未分配");
+        assert!(!items
+            .iter()
+            .any(|item| ["Home", "快速访问"].contains(&item.as_str())));
+        assert_eq!(items.iter().any(|item| item == "LC"), ds_keys);
+        assert_eq!(
+            items.iter().any(|item| item == "左背键"),
+            device == DeviceKind::Odin3
+        );
+    }
+}
+
+#[test]
+fn fn_modifier_hotspot_opens_its_option_and_keeps_dormant_bindings() {
+    let db = db();
+    let mut ui = Layouts::default().with_device(DeviceKind::PocketDs);
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
+    edit(&mut ui, &db, &mut page, "layout.button.BackLeft", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.keys", "Escape");
+    edit(&mut ui, &db, &mut page, "layout.layer", "");
+    edit(&mut ui, &db, &mut page, "layout.button.BackLeft", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.keys", "Tab");
+    edit(&mut ui, &db, &mut page, "layout.options", "");
+    let Control::Choice { items, .. } = &field(&page, "layout.fn.source").control else {
+        panic!("Fn source must be a choice");
+    };
+    let lc = items.iter().position(|item| item == "LC").unwrap();
+    edit(&mut ui, &db, &mut page, "layout.fn.source", &lc.to_string());
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    for _ in 0..2 {
+        let key = "layout.button.BackLeft";
+        assert_eq!(field(&page, key).value, "Fn 修饰键");
+        assert!(map_item(&page, key).reset.is_empty());
+        assert!(page.field("layout.reset.BackLeft").is_none());
+        edit(&mut ui, &db, &mut page, key, "");
+        assert_eq!(page.id, "layout.options");
+        assert_eq!(page.cursor, "layout.fn.source");
+        assert!(page.field("layout.binding.keys").is_none());
+        edit(&mut ui, &db, &mut page, "layout.back", "");
+        edit(&mut ui, &db, &mut page, "layout.layer", "");
+    }
+    edit(&mut ui, &db, &mut page, "layout.button.BackLeft", "");
+    edit(&mut ui, &db, &mut page, "layout.fn.source", "0");
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    assert!(page.device_map.as_ref().unwrap().fn_layer);
+    assert_eq!(field(&page, "layout.button.BackLeft").value, "Tab");
+    assert_eq!(map_item(&page, "layout.button.BackLeft").other, "Escape");
+    edit(&mut ui, &db, &mut page, "layout.button.BackLeft", "");
+    assert_eq!(page.id, "layout.binding");
+}
+
+#[test]
+fn preview_details_use_device_labels_and_include_fn_output() {
+    let db = db();
+    let id = copy(&db, DESKTOP_ID, "Layer previews", false).unwrap();
+    let mut ui = Layouts::default().with_device(DeviceKind::PocketDs);
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.library", "");
+    edit(&mut ui, &db, &mut page, &format!("layout.preset.{id}"), "");
+    edit(&mut ui, &db, &mut page, "layout.edit", "");
+    edit(&mut ui, &db, &mut page, "layout.options", "");
+    let Control::Choice { items, .. } = &field(&page, "layout.fn.source").control else {
+        panic!("Fn source must be a choice");
+    };
+    let lc = items.iter().position(|item| item == "LC").unwrap();
+    edit(&mut ui, &db, &mut page, "layout.fn.source", &lc.to_string());
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    edit(&mut ui, &db, &mut page, "layout.layer", "");
+    edit(&mut ui, &db, &mut page, "layout.button.South", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.keys", "Tab");
+    edit(&mut ui, &db, &mut page, "layout.button.Share", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.keys", "Space");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    assert_eq!(field(&page, "layout.preview.BackLeft").label, "LC");
+    assert_eq!(field(&page, "layout.preview.BackLeft").value, "Fn 修饰键");
+    assert_eq!(field(&page, "layout.preview.South").value, "Enter · Fn Tab");
+    assert!(page.field("layout.preview.Share").is_some());
+
+    associate(&db, None, Some(&id), false).unwrap();
+    let mut odin = Layouts::default().with_device(DeviceKind::Odin3);
+    let device = DeviceInfo {
+        id: 11,
+        path: "fixture".into(),
+        name: "fixture".into(),
+        buttons: vec![Button::South, Button::BackLeft, Button::Share],
+        axes: vec![],
+    };
+    odin.event(&db, &InputEvent::DeviceAdded(device)).unwrap();
+    let mut page = odin.open(&db, None).unwrap().page.unwrap();
+    edit(&mut odin, &db, &mut page, "layout.effective", "");
+    assert!(page.field("layout.effective.Share").is_none());
+    assert_eq!(field(&page, "layout.effective.BackLeft").label, "左背键");
+    assert_eq!(field(&page, "layout.effective.BackLeft").value, "Fn 修饰键");
+    assert_eq!(
+        field(&page, "layout.effective.South").value,
+        "Enter · Fn Tab"
+    );
+
+    edit(&mut odin, &db, &mut page, "layout.back", "");
+    edit(&mut odin, &db, &mut page, "layout.devices", "");
+    edit(&mut odin, &db, &mut page, "layout.device.11", "");
+    assert!(page.field("layout.test.button.Share").is_none());
+    assert_eq!(
+        field(&page, "layout.test.button.BackLeft").detail,
+        "布局输出：Fn 修饰键"
+    );
+    assert_eq!(
+        field(&page, "layout.test.button.South").detail,
+        "布局输出：Enter · Fn Tab"
+    );
+}
+
+#[test]
+fn stick_reset_preview_compares_changed_parameters() {
+    let db = db();
+    let mut ui = Layouts::default();
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
+    edit(&mut ui, &db, &mut page, "layout.stick.left", "");
+    edit(&mut ui, &db, &mut page, "layout.stick.deadzone", "25");
+    edit(&mut ui, &db, &mut page, "layout.stick.hysteresis", "15");
+    edit(&mut ui, &db, &mut page, "layout.stick.invert", "true");
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    edit(&mut ui, &db, &mut page, "layout.reset.left", "");
+    let (current, restored) = page.note.split_once('\n').unwrap();
+    assert!(current.contains("死区 25% · 滞回 15% · 反转纵轴"));
+    assert!(restored.contains("死区"));
+    assert!(restored.contains("滞回"));
+    assert!(restored.ends_with("正常纵轴"));
+}
+
+#[test]
+fn binding_categories_revoke_hidden_targets_and_keep_edit_layer() {
+    let db = db();
+    let mut ui = Layouts::default();
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
+    edit(&mut ui, &db, &mut page, "layout.layer", "");
+    edit(&mut ui, &db, &mut page, "layout.button.South", "");
+    assert!(page.note.contains("Fn 层 · 键盘主区"));
+    assert!(field(&page, "layout.binding.key.W").inline);
+    assert!(page.field("layout.binding.key.F1").is_none());
+    assert!(page.field("layout.binding.mouse.Left").is_none());
+    assert!(page.field("layout.binding.pad.North").is_none());
+
+    let main_revision = page.revision;
+    assert_eq!(
+        field(&page, "layout.binding.next").footer.unwrap().nav,
+        Nav::Rb
+    );
+    edit(&mut ui, &db, &mut page, "layout.binding.next", "");
+    assert!(page.note.contains("Fn 层 · 键盘功能区"));
+    assert!(page.field("layout.binding.key.F1").is_some());
+    assert!(ui
+        .edit(&db, main_revision, "layout.binding.key.W", "")
+        .is_err());
+    assert!(ui
+        .edit(&db, page.revision, "layout.binding.key.W", "")
+        .is_err());
+    edit(&mut ui, &db, &mut page, "layout.binding.next", "");
+    assert!(page.note.contains("Fn 层 · 鼠标"));
+    assert!(page.field("layout.binding.keys").is_some());
+    assert!(page.field("layout.binding.scroll.left").is_some());
+    edit(&mut ui, &db, &mut page, "layout.binding.mouse.Middle", "");
+    assert!(page.device_map.as_ref().unwrap().fn_layer);
+    assert_eq!(map_item(&page, "layout.button.South").other, "Enter");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    assert_eq!(
+        ui.preset(&db, None).unwrap().fn_bindings[&Button::South],
+        Binding::MouseButton {
+            button: MouseButton::Middle
+        }
+    );
+}
+
+#[test]
+fn existing_virtual_gamepad_editor_only_offers_supported_targets() {
+    let db = db();
+    let id = copy(&db, GAMEPAD_ID, "Virtual pad", true).unwrap();
+    let mut ui = Layouts::new(true).with_device(DeviceKind::PocketDs);
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.library", "");
+    edit(&mut ui, &db, &mut page, &format!("layout.preset.{id}"), "");
+    edit(&mut ui, &db, &mut page, "layout.edit", "");
+    assert!(page.field("layout.layer").is_none());
+    edit(&mut ui, &db, &mut page, "layout.button.Share", "");
+    assert!(page.field("layout.binding.pad.South").is_some());
+    assert!(page.field("layout.binding.pad.Share").is_none());
+    assert!(page.field("layout.binding.prev").is_none());
+    assert!(page.field("layout.binding.next").is_none());
+    assert!(page.field("layout.binding.keys").is_none());
+    edit(&mut ui, &db, &mut page, "layout.binding.pad.South", "");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    associate(&db, None, Some(&id), true).unwrap();
+    assert_eq!(
+        preset_with_gamepad(&db, None, true)
+            .unwrap()
+            .binding(Button::Share),
+        Binding::GamepadButton {
+            button: Button::South
+        }
+    );
+}
+
+#[test]
+fn fn_reset_masks_parent_override_and_preserves_other_parts_and_layers() {
+    let db = db();
+    let parent = copy(&db, DESKTOP_ID, "Fn parent", false).unwrap();
+    let child = copy(&db, &parent, "Fn child", false).unwrap();
+    let owner = Uuid::new_v4().to_string();
+    associate(&db, Some(&owner), Some(&child), false).unwrap();
+    let mut ui = Layouts::default().with_device(DeviceKind::Odin3);
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.library", "");
+    edit(
+        &mut ui,
+        &db,
+        &mut page,
+        &format!("layout.preset.{parent}"),
+        "",
+    );
+    edit(&mut ui, &db, &mut page, "layout.edit", "");
+    edit(&mut ui, &db, &mut page, "layout.options", "");
+    let Control::Choice { items, .. } = &field(&page, "layout.fn.source").control else {
+        panic!("Fn source must be a choice");
+    };
+    let left_back = items.iter().position(|item| item == "左背键").unwrap();
+    edit(
+        &mut ui,
+        &db,
+        &mut page,
+        "layout.fn.source",
+        &left_back.to_string(),
+    );
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    assert_eq!(field(&page, "layout.button.BackLeft").value, "Fn 修饰键");
+    edit(&mut ui, &db, &mut page, "layout.layer", "");
+    edit(&mut ui, &db, &mut page, "layout.button.South", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.keys", "Tab");
+    edit(&mut ui, &db, &mut page, "layout.stick.left", "");
+    edit(&mut ui, &db, &mut page, "layout.stick.mode", "2");
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    edit(&mut ui, &db, &mut page, "layout.button.LeftStick", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.disable", "");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    edit(
+        &mut ui,
+        &db,
+        &mut page,
+        &format!("layout.preset.{child}"),
+        "",
+    );
+    edit(&mut ui, &db, &mut page, "layout.edit", "");
+    assert!(!page.device_map.as_ref().unwrap().fn_layer);
+    edit(&mut ui, &db, &mut page, "layout.button.South", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.keys", "Space");
+    assert_eq!(map_item(&page, "layout.button.South").other, "Tab");
+    edit(&mut ui, &db, &mut page, "layout.layer", "");
+    let reset = map_item(&page, "layout.button.South").reset.clone();
+    let editor_revision = page.revision;
+    edit(&mut ui, &db, &mut page, &reset, "");
+    assert_eq!(page.style, Style::Confirm);
+    assert_eq!(page.cursor, "layout.back");
+    assert!(page.note.contains("当前：Tab"));
+    assert!(page.note.contains("继承基础层：Space"));
+    assert_eq!(
+        field(&page, "layout.reset.confirm").footer.unwrap().nav,
+        Nav::Y
+    );
+    assert_eq!(field(&page, "layout.back").footer.unwrap().nav, Nav::B);
+    assert!(ui.edit(&db, editor_revision, &reset, "").is_err());
+    assert!(ui.edit(&db, page.revision, "layout.layer", "").is_err());
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    assert_eq!(field(&page, "layout.button.South").value, "Tab");
+    edit(&mut ui, &db, &mut page, &reset, "");
+    edit(&mut ui, &db, &mut page, "layout.reset.confirm", "");
+    assert_eq!(field(&page, "layout.button.South").value, "Space");
+    assert!(map_item(&page, "layout.button.South").reset.is_empty());
+    assert!(map_item(&page, "layout.button.South").inherited);
+    let reset = map_item(&page, "layout.stick.left").reset.clone();
+    edit(&mut ui, &db, &mut page, &reset, "");
+    edit(&mut ui, &db, &mut page, "layout.reset.confirm", "");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+
+    let child_preset = preset(&db, Some(&owner)).unwrap();
+    assert_eq!(child_preset.fn_button, Some(Button::BackLeft));
+    assert!(!child_preset.fn_bindings.contains_key(&Button::South));
+    assert_eq!(
+        child_preset.binding(Button::South),
+        Binding::Key { key: Key::Space }
+    );
+    assert_eq!(
+        child_preset.fn_bindings[&Button::LeftStick],
+        Binding::Disabled
+    );
+    assert_eq!(child_preset.fn_left_stick, None);
+    associate(&db, Some(&owner), Some(&parent), false).unwrap();
+    let parent_preset = preset(&db, Some(&owner)).unwrap();
+    assert_eq!(
+        parent_preset.fn_bindings[&Button::South],
+        Binding::Key { key: Key::Tab }
+    );
+    assert_eq!(parent_preset.fn_left_stick.unwrap().mode, StickMode::Scroll);
+}
+
+#[test]
+fn base_reset_cannot_confirm_after_preset_revision_changes() {
+    let db = db();
+    let id = copy(&db, DESKTOP_ID, "Reset validation", false).unwrap();
+    let mut ui = Layouts::default();
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.library", "");
+    edit(&mut ui, &db, &mut page, &format!("layout.preset.{id}"), "");
+    edit(&mut ui, &db, &mut page, "layout.edit", "");
+    edit(&mut ui, &db, &mut page, "layout.button.South", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.disable", "");
+    edit(&mut ui, &db, &mut page, "layout.reset.South", "");
+    assert!(page.note.contains("默认：Enter"));
+    rename(&db, &id, "Renamed").unwrap();
+    assert!(matches!(
+        ui.edit(&db, page.revision, "layout.reset.confirm", ""),
+        Err(LayoutError::Changed)
+    ));
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    assert_eq!(field(&page, "layout.button.South").value, "禁用");
 }
 
 #[test]

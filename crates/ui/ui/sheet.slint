@@ -95,7 +95,8 @@ component ItemRow inherits Rectangle {
     in property <bool> highlighted: marked || selected || area.has-hover;
     in property <bool> image: data.pix.width > 0;
     in property <bool> icon: data.icon!="" || image;
-    in property <length> margin: (compact ? 12 : tile ? 23 : 18)*Palette.u;
+    private property <bool> keycap: data.columns >= 5 && data.kind=="action" && !icon && data.note=="";
+    in property <length> margin: (keycap ? 2 : compact ? 12 : tile ? 23 : 18)*Palette.u;
     in property <length> start: margin + (icon ? (tile ? 58 : compact ? 31 : 41) : 0)*Palette.u;
     in property <bool> meter: data.kind=="range" || data.kind=="progress";
     property <float> pointer-fraction: clamp((area.mouse-x - root.margin)/max(1px,root.width - root.margin*2),0,1);
@@ -131,7 +132,8 @@ component ItemRow inherits Rectangle {
         Label {
             text:root.data.title + (root.data.deferred ? "   · 下次启动" : ""); color:root.hot ? Palette.on-accent : root.data.disabled && root.data.kind!="read" ? Palette.low : Palette.ink;
             font-weight:root.tile || root.data.primary ? 750 : 600;
-            font-size:(root.tile ? 20 : root.compact ? 13 : root.dialog ? 15 : 16)*Palette.u;
+            horizontal-alignment:root.keycap ? center : left;
+            font-size:(root.keycap && root.data.title.character-count>3 ? 13 : root.tile ? 20 : root.compact ? 13 : root.dialog ? 15 : 16)*Palette.u;
             width:parent.width; height:parent.height;
             y:root.data.note!="" ? (root.tile ? -13 : -10)*Palette.u : 0px;
         }

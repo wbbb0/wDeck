@@ -62,13 +62,15 @@ impl Layouts {
                 model
             }
             View::Editor => self.editor_page(db)?,
-            View::Button(button) => self.binding_page(*button)?,
+            View::EditorOptions => self.editor_options()?,
+            View::Reset(part) => self.reset_page(db, *part)?,
+            View::Button(button, tab) => self.binding_page(*button, *tab)?,
             View::Stick(right) => self.stick_page(*right)?,
             View::Devices => self.devices_page(),
             View::Test(device) => self.test_page(*device)?,
             View::Calibration(device, axis) => self.calibration_page(*device, *axis)?,
         };
-        if matches!(self.view, View::Launch) {
+        if matches!(self.view, View::Launch | View::Reset(_)) {
             model.add(Field::new("layout.back", "取消").cancel(), Action::Back);
         } else if !matches!(self.view, View::SystemSpeed | View::Sensitivity(_)) {
             model.button("layout.back", "返回", Action::Back);
@@ -247,34 +249,58 @@ impl Layouts {
         let summary = summary(selection, &layout);
         let mut model = Model::page("layout.effective", summary.name);
         model.page.note = summary.detail;
-        for &button in Button::ALL.iter().filter(|button| !button.reserved()) {
+        for button in self.editable_buttons() {
+            let origin = if layout.preset.fn_button == Some(button) {
+                source(&layout, |patch| patch.fn_button.is_some()).into()
+            } else {
+                let base = source(&layout, |patch| patch.bindings.contains_key(&button));
+                let layer = layout
+                    .preset
+                    .fn_bindings
+                    .contains_key(&button)
+                    .then(|| source(&layout, |patch| patch.fn_bindings.contains_key(&button)));
+                with_fn(base, layer)
+            };
             model.page.push(
-                Field::new(format!("layout.effective.{button:?}"), button_name(button))
-                    .value(binding_name(&layout.preset.binding(button)))
-                    .note(source(&layout, |patch| {
-                        patch.bindings.contains_key(&button)
-                    }))
-                    .readonly(),
+                Field::new(
+                    format!("layout.effective.{button:?}"),
+                    self.device_button_name(button),
+                )
+                .value(button_value(&layout.preset, button))
+                .note(origin)
+                .readonly(),
             );
         }
         for (key, label, value, origin) in [
             (
                 "left",
                 "左摇杆",
-                stick_value(layout.preset.left_stick),
-                source(&layout, |patch| patch.left_stick.is_some()),
+                stick_layer_value(layout.preset.left_stick, layout.preset.fn_left_stick),
+                with_fn(
+                    source(&layout, |patch| patch.left_stick.is_some()),
+                    layout
+                        .preset
+                        .fn_left_stick
+                        .map(|_| source(&layout, |patch| patch.fn_left_stick.is_some())),
+                ),
             ),
             (
                 "right",
                 "右摇杆",
-                stick_value(layout.preset.right_stick),
-                source(&layout, |patch| patch.right_stick.is_some()),
+                stick_layer_value(layout.preset.right_stick, layout.preset.fn_right_stick),
+                with_fn(
+                    source(&layout, |patch| patch.right_stick.is_some()),
+                    layout
+                        .preset
+                        .fn_right_stick
+                        .map(|_| source(&layout, |patch| patch.fn_right_stick.is_some())),
+                ),
             ),
             (
                 "triggers",
                 "扳机阈值",
                 trigger_value(layout.preset.triggers),
-                source(&layout, |patch| patch.triggers.is_some()),
+                source(&layout, |patch| patch.triggers.is_some()).into(),
             ),
         ] {
             model.page.push(
@@ -398,16 +424,29 @@ impl Layouts {
             Button::LeftShoulder,
             Button::LeftTrigger,
         ];
-        for &button in Button::ALL {
-            let mut field = Field::new(format!("layout.preview.{button:?}"), button_name(button))
-                .value(binding_name(&preset.binding(button)))
-                .readonly();
+        for button in self.editable_buttons() {
+            let mut field = Field::new(
+                format!("layout.preview.{button:?}"),
+                self.device_button_name(button),
+            )
+            .value(button_value(&preset, button))
+            .readonly();
             if let Some((lower, _, patch)) = &comparison {
-                let patched = patch.bindings.contains_key(&button);
-                if !patched && !defaults.contains(&button) {
+                let base_override = patch.bindings.contains_key(&button);
+                let layer_override = patch.fn_bindings.contains_key(&button);
+                let modifier = preset.fn_button == Some(button);
+                if !base_override
+                    && !layer_override
+                    && !modifier
+                    && !preset.fn_bindings.contains_key(&button)
+                    && !defaults.contains(&button)
+                {
                     continue;
                 }
-                field = field.note(difference(patched, || binding_name(&lower.binding(button))));
+                field = field.note(difference(
+                    base_override || layer_override || (modifier && patch.fn_button.is_some()),
+                    || button_value(lower, button),
+                ));
             } else if !defaults.contains(&button) {
                 continue;
             }
@@ -418,16 +457,16 @@ impl Layouts {
                 (
                     "left",
                     "左摇杆",
-                    stick_value(preset.left_stick),
-                    stick_value(lower.left_stick),
-                    patch.left_stick.is_some(),
+                    stick_layer_value(preset.left_stick, preset.fn_left_stick),
+                    stick_layer_value(lower.left_stick, lower.fn_left_stick),
+                    patch.left_stick.is_some() || patch.fn_left_stick.is_some(),
                 ),
                 (
                     "right",
                     "右摇杆",
-                    stick_value(preset.right_stick),
-                    stick_value(lower.right_stick),
-                    patch.right_stick.is_some(),
+                    stick_layer_value(preset.right_stick, preset.fn_right_stick),
+                    stick_layer_value(lower.right_stick, lower.fn_right_stick),
+                    patch.right_stick.is_some() || patch.fn_right_stick.is_some(),
                 ),
                 (
                     "triggers",
@@ -445,254 +484,6 @@ impl Layouts {
                 );
             }
         }
-        Ok(model)
-    }
-
-    fn editor_page(&self, db: &Connection) -> Result<Model> {
-        let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        let mut preset = draft.patch.apply(draft.lower.clone())?;
-        let speed = match &draft.target {
-            EditTarget::New(id) if id == store::VN_EXAMPLE_ID => Some(crate::speed::Speed::READING),
-            EditTarget::New(_) => Some(crate::speed::Speed::global(db)?),
-            EditTarget::Named(id) => Some(crate::speed::Speed::resolve(db, id)?),
-            EditTarget::Owner(_) | EditTarget::Temporary(_) => {
-                store::configured(db, self.owner.as_deref(), self.allow_virtual_gamepad)?
-                    .1
-                    .speed
-            }
-        };
-        if let Some(speed) = speed {
-            speed.apply(&mut preset);
-        }
-        let mut model = Model::page("layout.editor", draft.title.clone());
-        model.page.note = "保存后应用修改。继承项随来源布局更新。".into();
-        model.add(
-            Field::new("layout.save", "保存布局").confirm(Emphasis::Primary),
-            Action::Save,
-        );
-        for &button in Button::ALL.iter().filter(|button| !button.reserved()) {
-            let field = Field::new(format!("layout.button.{button:?}"), button_name(button))
-                .value(binding_name(&preset.binding(button)))
-                .note(difference(
-                    draft.patch.bindings.contains_key(&button),
-                    || binding_name(&draft.lower.binding(button)),
-                ))
-                .action();
-            model.add(field, Action::Open(View::Button(button)));
-        }
-        for (right, name, stick, patched) in [
-            (
-                false,
-                "左摇杆",
-                preset.left_stick,
-                draft.patch.left_stick.is_some(),
-            ),
-            (
-                true,
-                "右摇杆",
-                preset.right_stick,
-                draft.patch.right_stick.is_some(),
-            ),
-        ] {
-            model.add(
-                Field::new(
-                    if right {
-                        "layout.stick.right"
-                    } else {
-                        "layout.stick.left"
-                    },
-                    name,
-                )
-                .value(stick_value(stick))
-                .note(difference(patched, || {
-                    stick_value(if right {
-                        draft.lower.right_stick
-                    } else {
-                        draft.lower.left_stick
-                    })
-                }))
-                .action(),
-                Action::Open(View::Stick(right)),
-            );
-        }
-        let position = |level: f32| (level * 100.0).round() as i32;
-        model.add(
-            Field::new("layout.trigger.press", "扳机按下阈值 %")
-                .note(difference(draft.patch.triggers.is_some(), || {
-                    format!("{}%", position(draft.lower.triggers.press))
-                }))
-                .range(
-                    position(preset.triggers.release) + 1,
-                    100,
-                    1,
-                    position(preset.triggers.press),
-                ),
-            Action::TriggerValue(true),
-        );
-        model.add(
-            Field::new("layout.trigger.release", "扳机释放阈值 %")
-                .note(difference(draft.patch.triggers.is_some(), || {
-                    format!("{}%", position(draft.lower.triggers.release))
-                }))
-                .range(
-                    0,
-                    position(preset.triggers.press) - 1,
-                    1,
-                    position(preset.triggers.release),
-                ),
-            Action::TriggerValue(false),
-        );
-        if draft.patch.triggers.is_some() {
-            model.button(
-                "layout.trigger.inherit",
-                "继承扳机阈值",
-                Action::TriggerReset,
-            );
-        }
-        Ok(model)
-    }
-
-    fn binding_page(&self, button: Button) -> Result<Model> {
-        let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        let current = draft.patch.apply(draft.lower.clone())?.binding(button);
-        let mut model = Model::page("layout.binding", format!("{}的绑定", button_name(button)));
-        model.page.note = format!("当前：{}", binding_name(&current));
-        model.button(
-            "layout.binding.inherit",
-            format!("继承 {}", binding_name(&draft.lower.binding(button))),
-            Action::Binding(button, None),
-        );
-        model.button(
-            "layout.binding.disable",
-            "显式禁用",
-            Action::Binding(button, Some(Binding::Disabled)),
-        );
-        if draft.lower.mode == OutputMode::KeyboardMouse {
-            let value = match current {
-                Binding::Key { key } => format!("{key:?}"),
-                Binding::Chord { keys } => keys
-                    .iter()
-                    .map(|key| format!("{key:?}"))
-                    .collect::<Vec<_>>()
-                    .join("+"),
-                _ => String::new(),
-            };
-            model.add(
-                Field::new("layout.binding.keys", "按键或组合键")
-                    .note("例如 Enter、Ctrl+Shift+S")
-                    .value(value)
-                    .edit(100),
-                Action::Keys(button),
-            );
-            for &mouse in MouseButton::ALL {
-                model.button(
-                    &format!("layout.binding.mouse.{mouse:?}"),
-                    mouse_name(mouse),
-                    Action::Binding(button, Some(Binding::MouseButton { button: mouse })),
-                );
-            }
-            for (key, title, horizontal, vertical) in [
-                ("up", "滚轮上", 0, -1),
-                ("down", "滚轮下", 0, 1),
-                ("left", "滚轮左", -1, 0),
-                ("right", "滚轮右", 1, 0),
-            ] {
-                model.button(
-                    &format!("layout.binding.scroll.{key}"),
-                    title,
-                    Action::Binding(
-                        button,
-                        Some(Binding::Scroll {
-                            horizontal,
-                            vertical,
-                        }),
-                    ),
-                );
-            }
-        } else {
-            for &output in Button::ALL.iter().filter(|button| !button.reserved()) {
-                model.button(
-                    &format!("layout.binding.pad.{output:?}"),
-                    button_name(output),
-                    Action::Binding(button, Some(Binding::GamepadButton { button: output })),
-                );
-            }
-        }
-        Ok(model)
-    }
-
-    fn stick_page(&self, right: bool) -> Result<Model> {
-        let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        let effective = draft.patch.apply(draft.lower.clone())?;
-        let stick = if right {
-            effective.right_stick
-        } else {
-            effective.left_stick
-        };
-        let title = if right { "右摇杆" } else { "左摇杆" };
-        let mut model = Model::page("layout.stick", title);
-        let modes = if draft.lower.mode == OutputMode::Gamepad {
-            vec![StickMode::Disabled, StickMode::Gamepad]
-        } else {
-            vec![StickMode::Disabled, StickMode::Mouse, StickMode::Scroll]
-        };
-        let index = modes
-            .iter()
-            .position(|mode| *mode == stick.mode)
-            .ok_or(LayoutError::InvalidBinding)?;
-        model.add(
-            Field::new("layout.stick.mode", "摇杆输出")
-                .choice(modes.iter().map(|mode| stick_name(*mode)), index),
-            Action::StickMode(right, modes),
-        );
-        model.add(
-            Field::new("layout.stick.deadzone", "死区 %").range(
-                0,
-                80,
-                1,
-                (stick.deadzone * 100.0).round() as i32,
-            ),
-            Action::StickValue(right, "deadzone"),
-        );
-        model.add(
-            Field::new("layout.stick.hysteresis", "滞回 %").range(
-                0,
-                20,
-                1,
-                (stick.hysteresis * 100.0).round() as i32,
-            ),
-            Action::StickValue(right, "hysteresis"),
-        );
-        if stick.mode == StickMode::Scroll {
-            let max = 60;
-            model.add(
-                Field::new("layout.stick.speed", "滚轮速度").range(
-                    1,
-                    max,
-                    1,
-                    stick.speed.round() as i32,
-                ),
-                Action::StickValue(right, "speed"),
-            );
-        }
-        model.add(
-            Field::new("layout.stick.exponent", "曲线指数 × 100").range(
-                25,
-                500,
-                1,
-                (stick.exponent * 100.0).round() as i32,
-            ),
-            Action::StickValue(right, "exponent"),
-        );
-        model.add(
-            Field::new("layout.stick.invert", "反转纵轴").toggle(stick.invert_y),
-            Action::StickValue(right, "invert"),
-        );
-        model.button(
-            "layout.stick.inherit",
-            "恢复继承",
-            Action::StickReset(right),
-        );
         Ok(model)
     }
 
@@ -725,7 +516,11 @@ impl Layouts {
         model.page.note =
             "此处显示实际输入和所选布局的映射。测试期间拦截普通手柄输入。用触摸、鼠标或键盘返回。"
                 .into();
-        for &button in &device.buttons {
+        for &button in device
+            .buttons
+            .iter()
+            .filter(|&&button| button.reserved() || self.has_editable_button(button))
+        {
             let state = match self.live.buttons.get(&button) {
                 Some(true) => "按下",
                 Some(false) => "已松开",
@@ -733,17 +528,14 @@ impl Layouts {
             };
             let mut field = Field::new(
                 format!("layout.test.button.{button:?}"),
-                button_name(button),
+                self.device_button_name(button),
             )
             .value(state)
             .readonly();
             if button.reserved() {
                 field = field.note("系统快捷键仍可用");
             } else if let Some(preset) = &self.live.preset {
-                field = field.note(format!(
-                    "布局输出：{}",
-                    binding_name(&preset.binding(button))
-                ));
+                field = field.note(format!("布局输出：{}", button_value(preset, button)));
             }
             model.page.push(field);
         }
@@ -857,7 +649,7 @@ fn source(layout: &store::ResolvedLayout, defines: impl Fn(&LayoutPatch) -> bool
     }
 }
 
-fn difference(patched: bool, inherited: impl FnOnce() -> String) -> String {
+pub(super) fn difference(patched: bool, inherited: impl FnOnce() -> String) -> String {
     if patched {
         format!("已覆盖 · 继承值 {}", inherited())
     } else {
@@ -873,7 +665,7 @@ fn mode_name(mode: OutputMode) -> &'static str {
     }
 }
 
-fn stick_value(stick: StickConfig) -> String {
+pub(super) fn stick_value(stick: StickConfig) -> String {
     let mode = stick_name(stick.mode);
     let mut value = match stick.mode {
         StickMode::Mouse => format!("{mode} · {} px/s", stick.speed),
@@ -884,6 +676,29 @@ fn stick_value(stick: StickConfig) -> String {
         value.push_str(&format!(" · 曲线 {}", stick.exponent));
     }
     value
+}
+
+fn with_fn(base: impl Into<String>, layer: Option<impl std::fmt::Display>) -> String {
+    let base = base.into();
+    match layer {
+        Some(layer) => format!("{base} · Fn {layer}"),
+        None => base,
+    }
+}
+
+fn button_value(preset: &Preset, button: Button) -> String {
+    if preset.fn_button == Some(button) {
+        "Fn 修饰键".into()
+    } else {
+        with_fn(
+            binding_name(&preset.binding(button)),
+            preset.fn_bindings.get(&button).map(binding_name),
+        )
+    }
+}
+
+fn stick_layer_value(base: StickConfig, layer: Option<StickConfig>) -> String {
+    with_fn(stick_value(base), layer.map(stick_value))
 }
 
 fn trigger_value(triggers: TriggerConfig) -> String {
@@ -903,7 +718,7 @@ fn clean_name(name: &str) -> String {
         .collect()
 }
 
-fn button_name(button: Button) -> &'static str {
+pub(super) fn button_name(button: Button) -> &'static str {
     match button {
         Button::South => "A",
         Button::East => "B",
@@ -923,6 +738,9 @@ fn button_name(button: Button) -> &'static str {
         Button::Select => "视图",
         Button::BackLeft => "左背键",
         Button::BackRight => "右背键",
+        Button::Share => "分享",
+        Button::Dots => "三点键",
+        Button::Extra => "附加键",
         Button::Home => "Home",
         Button::QuickAccess => "快速访问",
     }
@@ -939,7 +757,7 @@ fn axis_name(axis: Axis) -> &'static str {
     }
 }
 
-fn stick_name(mode: StickMode) -> &'static str {
+pub(super) fn stick_name(mode: StickMode) -> &'static str {
     match mode {
         StickMode::Disabled => "禁用",
         StickMode::Mouse => "移动鼠标",
@@ -948,7 +766,7 @@ fn stick_name(mode: StickMode) -> &'static str {
     }
 }
 
-fn mouse_name(button: MouseButton) -> &'static str {
+pub(super) fn mouse_name(button: MouseButton) -> &'static str {
     match button {
         MouseButton::Left => "鼠标左键",
         MouseButton::Middle => "鼠标中键",
@@ -958,7 +776,7 @@ fn mouse_name(button: MouseButton) -> &'static str {
     }
 }
 
-fn binding_name(binding: &Binding) -> String {
+pub(super) fn binding_name(binding: &Binding) -> String {
     match binding {
         Binding::Disabled => "禁用".into(),
         Binding::Key { key } => format!("{key:?}"),

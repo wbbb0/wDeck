@@ -8,6 +8,7 @@ mod catalog;
 mod clients;
 mod db;
 mod focus;
+mod handheld;
 mod hardware;
 mod idle;
 mod interaction;
@@ -421,7 +422,9 @@ impl Core {
             run,
             workflow,
             archives,
-            layouts: wdeck_layouts::Layouts::new(false).with_native(managed),
+            layouts: wdeck_layouts::Layouts::new(false)
+                .with_native(managed)
+                .with_device(handheld::detect()),
             notices,
             focus: Default::default(),
             focus_guard: Default::default(),

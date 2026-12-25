@@ -19,6 +19,10 @@ pub struct InputWorker {
 }
 
 impl InputWorker {
+    #[allow(
+        clippy::result_large_err,
+        reason = "the channel returns the original unsent command"
+    )]
     pub fn send(&self, command: InputCommand) -> Result<(), mpsc::SendError<InputCommand>> {
         self.commands.send(command)
     }

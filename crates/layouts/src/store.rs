@@ -24,6 +24,32 @@ pub struct LayoutPatch {
     pub left_stick: Option<StickConfig>,
     pub right_stick: Option<StickConfig>,
     pub triggers: Option<TriggerConfig>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_override"
+    )]
+    pub fn_button: Option<Option<Button>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub fn_bindings: BTreeMap<Button, Option<Binding>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_override"
+    )]
+    pub fn_left_stick: Option<Option<StickConfig>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_override"
+    )]
+    pub fn_right_stick: Option<Option<StickConfig>>,
+}
+
+// Omission keeps the parent's override. Null restores the resolved base layer.
+fn read_override<'de, D, T>(value: D) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::deserialize(value).map(Some)
 }
 
 impl LayoutPatch {
@@ -38,6 +64,25 @@ impl LayoutPatch {
         if let Some(triggers) = self.triggers {
             base.triggers = triggers;
         }
+        if let Some(button) = self.fn_button {
+            base.fn_button = button;
+        }
+        for (&button, binding) in &self.fn_bindings {
+            if button.reserved() {
+                return Err(LayoutError::InvalidBinding);
+            }
+            if let Some(binding) = binding {
+                base.fn_bindings.insert(button, binding.clone());
+            } else {
+                base.fn_bindings.remove(&button);
+            }
+        }
+        if let Some(stick) = self.fn_left_stick {
+            base.fn_left_stick = stick;
+        }
+        if let Some(stick) = self.fn_right_stick {
+            base.fn_right_stick = stick;
+        }
         base.validate().map_err(|_| LayoutError::InvalidBinding)?;
         Ok(base)
     }
@@ -47,6 +92,10 @@ impl LayoutPatch {
             + usize::from(self.left_stick.is_some())
             + usize::from(self.right_stick.is_some())
             + usize::from(self.triggers.is_some())
+            + usize::from(self.fn_button.is_some())
+            + self.fn_bindings.len()
+            + usize::from(self.fn_left_stick.is_some())
+            + usize::from(self.fn_right_stick.is_some())
     }
 }
 

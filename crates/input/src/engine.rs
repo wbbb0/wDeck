@@ -37,15 +37,63 @@ struct Held {
     destination: Destination,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Controller {
+    InputPlumber,
+    Standalone(u64),
+}
+
+impl Controller {
+    fn from_info(info: &DeviceInfo) -> Self {
+        match info.path.as_str() {
+            "inputplumber:xb360" | "inputplumber:keyboard" => Self::InputPlumber,
+            _ => Self::Standalone(info.id),
+        }
+    }
+}
+
 struct Device {
+    controller: Controller,
     held: BTreeSet<Button>,
     blocked: BTreeSet<Button>,
     axes: [f32; 6],
-    stick_blocked: [bool; 2],
+    fn_active: bool,
+    stick_center: [Option<f32>; 2],
     stick_active: [bool; 2],
     nav: [Option<Navigation>; 2],
     trigger_blocked: [bool; 2],
+}
+
+#[derive(Clone, Copy)]
+struct RelativeInput {
+    device: u64,
+    stick: usize,
+    rate: (f32, f32),
+}
+
+#[derive(Default)]
+struct RelativeMotion {
+    source: Option<(u64, usize)>,
+    carry: (f32, f32),
+}
+
+impl RelativeMotion {
+    fn integrate(&mut self, input: RelativeInput, seconds: f32) -> (i16, i16) {
+        let source = (input.device, input.stick);
+        if self.source.replace(source) != Some(source) {
+            self.carry = (0.0, 0.0);
+        }
+        (
+            integrate(&mut self.carry.0, input.rate.0 * seconds),
+            integrate(&mut self.carry.1, input.rate.1 * seconds),
+        )
+    }
+
+    fn discard(&mut self, matches: impl FnOnce(u64, usize) -> bool) {
+        if self.source.is_some_and(|(id, stick)| matches(id, stick)) {
+            *self = Self::default();
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,8 +131,8 @@ pub(crate) struct Engine {
     main_awake: bool,
     activity_at: Option<Instant>,
     last_tick: Option<Instant>,
-    motion: (f32, f32),
-    scroll: (f32, f32),
+    motion: RelativeMotion,
+    scroll: RelativeMotion,
     pub effects: Vec<Effect>,
 }
 
@@ -111,8 +159,8 @@ impl Default for Engine {
             main_awake: true,
             activity_at: None,
             last_tick: None,
-            motion: (0.0, 0.0),
-            scroll: (0.0, 0.0),
+            motion: RelativeMotion::default(),
+            scroll: RelativeMotion::default(),
             effects: Vec::new(),
         }
     }
@@ -256,8 +304,8 @@ impl Engine {
         self.neutralize_gamepad();
         self.gamepad = None;
         self.home = None;
-        self.motion = (0.0, 0.0);
-        self.scroll = (0.0, 0.0);
+        self.motion = RelativeMotion::default();
+        self.scroll = RelativeMotion::default();
         self.bottom.invalidate();
         for device in self.devices.values_mut() {
             block_device(device, &self.preset);
@@ -317,22 +365,14 @@ impl Engine {
                 self.double = enabled;
             }
             InputCommand::ObserveDevice(device) => {
-                self.observe = device;
-                self.release(|src| device.is_some_and(|id| src.belongs(id)));
-                if device.is_some() && self.gamepad == device {
-                    self.gamepad = None;
-                    self.neutralize_gamepad();
+                if self.observe != device {
+                    if let Some(previous) = self.observe {
+                        self.stop_controller(previous);
+                    }
+                    self.observe = device;
                 }
-                if device.is_some()
-                    && self
-                        .home
-                        .as_ref()
-                        .is_some_and(|press| Some(press.device) == device)
-                {
-                    self.home = None;
-                }
-                if let Some(state) = device.and_then(|id| self.devices.get_mut(&id)) {
-                    block_device(state, &self.preset);
+                if let Some(id) = device {
+                    self.stop_controller(id);
                 }
             }
             InputCommand::SetBottomTimeout(seconds) => self.bottom.set_timeout(seconds, now),
@@ -346,6 +386,9 @@ impl Engine {
                     self.release(|_| true);
                     self.neutralize_gamepad();
                     self.home = None;
+                    self.motion = RelativeMotion::default();
+                    self.scroll = RelativeMotion::default();
+                    self.last_tick = None;
                     for device in self.devices.values_mut() {
                         block_device(device, &self.preset);
                     }
@@ -439,10 +482,26 @@ impl Engine {
                 for &axis in Axis::ALL {
                     axes[axis.index()] = sanitize_axis(axis, axes[axis.index()]);
                 }
+                let controller = Controller::from_info(&info);
+                if self.preset.fn_button.is_some() && controller == Controller::InputPlumber {
+                    if let Some((&peer, _)) = self
+                        .devices
+                        .iter()
+                        .find(|(_, device)| device.controller == controller)
+                    {
+                        self.stop_controller(peer);
+                    }
+                }
                 let mut device = Device {
+                    controller,
                     held: held.into_iter().collect(),
+                    blocked: BTreeSet::new(),
                     axes,
-                    ..Device::default()
+                    fn_active: false,
+                    stick_center: [None; 2],
+                    stick_active: [false; 2],
+                    nav: [None; 2],
+                    trigger_blocked: [false; 2],
                 };
                 for axis in [Axis::LeftTrigger, Axis::RightTrigger] {
                     if axes[axis.index()] >= self.preset.triggers.press {
@@ -454,17 +513,11 @@ impl Engine {
                 self.event(InputEvent::DeviceAdded(info));
             }
             PhysicalEvent::Disconnect { device } => {
-                if self.devices.remove(&device).is_none() {
+                if !self.devices.contains_key(&device) {
                     return;
                 }
-                self.release(|source| source.belongs(device));
-                if self.home.as_ref().is_some_and(|home| home.device == device) {
-                    self.home = None;
-                }
-                if self.gamepad == Some(device) {
-                    self.gamepad = None;
-                    self.neutralize_gamepad();
-                }
+                self.stop_controller(device);
+                self.devices.remove(&device);
                 if self.observe == Some(device) {
                     self.observe = None;
                 }
@@ -484,7 +537,79 @@ impl Engine {
         }
     }
 
+    // The verified InputPlumber keyboard and Xbox nodes belong to one handheld.
+    fn shares_controller(&self, first: u64, second: u64) -> bool {
+        first == second
+            || self.preset.fn_button.is_some()
+                && matches!(
+                    (self.devices.get(&first), self.devices.get(&second)),
+                    (Some(first), Some(second)) if first.controller == second.controller
+                )
+    }
+
+    fn observing(&self, id: u64) -> bool {
+        self.observe
+            .is_some_and(|observed| self.shares_controller(observed, id))
+    }
+
+    fn stop_controller(&mut self, id: u64) {
+        let sources: Vec<_> = self
+            .devices
+            .keys()
+            .copied()
+            .filter(|other| self.shares_controller(id, *other))
+            .collect();
+        self.release(|source| sources.iter().any(|&id| source.belongs(id)));
+        if self.gamepad.is_some_and(|owner| sources.contains(&owner)) {
+            self.gamepad = None;
+            self.neutralize_gamepad();
+        }
+        if self
+            .home
+            .as_ref()
+            .is_some_and(|home| sources.contains(&home.device))
+        {
+            self.home = None;
+        }
+        self.motion.discard(|id, _| sources.contains(&id));
+        self.scroll.discard(|id, _| sources.contains(&id));
+        for id in sources {
+            block_device(
+                self.devices.get_mut(&id).expect("existing device"),
+                &self.preset,
+            );
+        }
+    }
+
+    fn update_fn(&mut self, id: u64, button: Button) {
+        let controller = self.devices[&id].controller;
+        let active = self.devices.values().any(|device| {
+            device.controller == controller
+                && device.held.contains(&button)
+                && !device.blocked.contains(&button)
+        });
+        for (&id, device) in &mut self.devices {
+            if device.controller != controller || device.fn_active == active {
+                continue;
+            }
+            let was_active = std::mem::replace(&mut device.fn_active, active);
+            for index in 0..2 {
+                let before = self.preset.stick_for_layer(index, was_active);
+                let after = self.preset.stick_for_layer(index, active);
+                if before == after {
+                    continue;
+                }
+                block_stick(device, index, before.deadzone.min(after.deadzone));
+                self.motion
+                    .discard(|source, stick| source == id && stick == index);
+                self.scroll
+                    .discard(|source, stick| source == id && stick == index);
+            }
+        }
+    }
+
     fn button(&mut self, id: u64, button: Button, pressed: bool, now: Instant) {
+        let observing = self.observing(id);
         let Some(device) = self.devices.get_mut(&id) else {
             return;
         };
@@ -503,7 +628,12 @@ impl Engine {
         let blocked = if pressed {
             let blocked = !self.main_awake
                 || (self.target == Target::Disabled && !(self.suspended && button.reserved()))
-                || self.observe == Some(id) && !button.reserved();
+                || observing && !button.reserved()
+                || match button {
+                    Button::LeftTrigger => device.trigger_blocked[0],
+                    Button::RightTrigger => device.trigger_blocked[1],
+                    _ => false,
+                };
             if blocked {
                 device.blocked.insert(button);
             }
@@ -511,6 +641,7 @@ impl Engine {
         } else {
             device.blocked.remove(&button)
         };
+        let fn_layer = device.fn_active;
         if self.observe == Some(id) {
             self.event(InputEvent::PhysicalButton {
                 device: id,
@@ -529,16 +660,24 @@ impl Engine {
                     generation: self.generation,
                 });
             }
+        } else if matches!(self.target, Target::Game { .. })
+            && self.preset.mode == OutputMode::KeyboardMouse
+            && self.preset.fn_button == Some(button)
+        {
+            self.update_fn(id, button);
         } else if pressed {
             let source = Source::Pad(id, button);
             if matches!(self.target, Target::Ui { .. }) {
                 if let Some(action) = navigation(button) {
                     self.navigate(source, action, now);
                 }
-            } else if !self.native()
-                && (self.preset.mode != OutputMode::Gamepad || self.claim_gamepad(id))
-            {
-                self.bind(source, self.preset.binding(button));
+            } else if !self.native() {
+                let binding = self.preset.binding_for_layer(button, fn_layer);
+                if binding != Binding::Disabled
+                    && (self.preset.mode != OutputMode::Gamepad || self.claim_gamepad(id))
+                {
+                    self.bind(source, binding);
+                }
             }
         } else {
             self.release_navigation(Source::Pad(id, button), now);
@@ -652,10 +791,12 @@ impl Engine {
             if let Some(device) = self.devices.get_mut(&id) {
                 block_device(device, &self.preset);
             }
-            return;
+            if !axis.trigger() {
+                return;
+            }
         }
-        let observed = self.observe == Some(id);
-        if observed {
+        let observed = self.observing(id);
+        if self.main_awake && self.observe == Some(id) {
             self.event(InputEvent::PhysicalAxis {
                 device: id,
                 axis,
@@ -680,7 +821,8 @@ impl Engine {
             let index = (axis.index() >= Axis::RightX.index()) as usize;
             self.update_stick(id, index, now);
         }
-        if matches!(self.target, Target::Game { .. })
+        if self.main_awake
+            && matches!(self.target, Target::Game { .. })
             && !observed
             && self.preset.mode == OutputMode::Gamepad
         {
@@ -689,20 +831,23 @@ impl Engine {
     }
 
     fn update_stick(&mut self, id: u64, index: usize, now: Instant) {
-        let config = self.stick(index);
+        let observed = self.observing(id);
         let device = self.devices.get_mut(&id).expect("existing device");
+        let config = self.preset.stick_for_layer(index, device.fn_active);
         let (x, y) = vector(device, index);
         let magnitude = x.hypot(y);
+        if device.stick_center[index].is_some_and(|center| magnitude <= center) {
+            device.stick_center[index] = None;
+        }
         if magnitude <= config.deadzone {
-            device.stick_blocked[index] = false;
             device.stick_active[index] = false;
         } else if magnitude >= config.deadzone + config.hysteresis {
             device.stick_active[index] = true;
         }
         let direction = if matches!(self.target, Target::Ui { .. })
-            && self.observe != Some(id)
+            && !observed
             && device.stick_active[index]
-            && !device.stick_blocked[index]
+            && device.stick_center[index].is_none()
         {
             Some(if x.abs() >= y.abs() {
                 if x >= 0.0 {
@@ -727,14 +872,6 @@ impl Engine {
         }
     }
 
-    fn stick(&self, index: usize) -> StickConfig {
-        if index == 0 {
-            self.preset.left_stick
-        } else {
-            self.preset.right_stick
-        }
-    }
-
     fn claim_gamepad(&mut self, id: u64) -> bool {
         if self.gamepad.is_none() {
             self.gamepad = Some(id);
@@ -749,10 +886,10 @@ impl Engine {
         let device = &self.devices[&id];
         let mut axes = [0.0; 6];
         for index in 0..2 {
-            let config = self.stick(index);
+            let config = self.preset.stick_for_layer(index, false);
             if config.mode == StickMode::Gamepad
                 && device.stick_active[index]
-                && !device.stick_blocked[index]
+                && device.stick_center[index].is_none()
             {
                 let (x, y) = curved_vector(device, index, config);
                 axes[index * 2] = x;
@@ -820,37 +957,42 @@ impl Engine {
             return;
         }
         let seconds = elapsed.min(Duration::from_millis(30)).as_secs_f32();
-        let mut strongest: HashMap<StickMode, (f32, f32)> = HashMap::new();
+        let mut strongest: HashMap<StickMode, RelativeInput> = HashMap::new();
         for (&id, device) in &self.devices {
-            if Some(id) == self.observe {
+            if self.observing(id) {
                 continue;
             }
             for index in 0..2 {
-                let config = self.stick(index);
+                let config = self.preset.stick_for_layer(index, device.fn_active);
                 if !matches!(config.mode, StickMode::Mouse | StickMode::Scroll)
                     || !device.stick_active[index]
-                    || device.stick_blocked[index]
+                    || device.stick_center[index].is_some()
                 {
                     continue;
                 }
                 let (x, y) = curved_vector(device, index, config);
-                let candidate = (x * config.speed, y * config.speed);
-                let current = strongest.entry(config.mode).or_default();
-                if candidate.0.hypot(candidate.1) > current.0.hypot(current.1) {
+                let rate = (x * config.speed, y * config.speed);
+                let candidate = RelativeInput {
+                    device: id,
+                    stick: index,
+                    rate,
+                };
+                let current = strongest.entry(config.mode).or_insert(candidate);
+                if rate.0.hypot(rate.1) > current.rate.0.hypot(current.rate.1) {
                     *current = candidate;
                 }
             }
         }
-        if let Some(&(x, y)) = strongest.get(&StickMode::Mouse) {
-            let dx = integrate(&mut self.motion.0, x * seconds);
-            let dy = integrate(&mut self.motion.1, y * seconds);
+        if let Some(&input) = strongest.get(&StickMode::Mouse) {
+            let (dx, dy) = self.motion.integrate(input, seconds);
             if dx != 0 || dy != 0 {
                 self.out(OutputEvent::Move(dx, dy));
             }
         }
-        if let Some(&(x, y)) = strongest.get(&StickMode::Scroll) {
-            let horizontal = integrate(&mut self.scroll.0, x * seconds).clamp(-32, 32) as i8;
-            let vertical = integrate(&mut self.scroll.1, y * seconds).clamp(-32, 32) as i8;
+        if let Some(&input) = strongest.get(&StickMode::Scroll) {
+            let (x, y) = self.scroll.integrate(input, seconds);
+            let horizontal = x.clamp(-32, 32) as i8;
+            let vertical = y.clamp(-32, 32) as i8;
             if horizontal != 0 || vertical != 0 {
                 self.out(OutputEvent::Scroll(horizontal, vertical));
             }
@@ -868,16 +1010,21 @@ fn sanitize_axis(axis: Axis, value: f32) -> f32 {
 fn block_device(device: &mut Device, preset: &Preset) {
     device.blocked.extend(&device.held);
     device.nav = [None; 2];
-    for (index, config) in [preset.left_stick, preset.right_stick]
-        .into_iter()
-        .enumerate()
-    {
-        let (x, y) = vector(device, index);
-        device.stick_blocked[index] = x.hypot(y) > config.deadzone;
-        device.stick_active[index] = false;
+    let fn_active = std::mem::take(&mut device.fn_active);
+    for index in 0..2 {
+        let before = preset.stick_for_layer(index, fn_active);
+        let base = preset.stick_for_layer(index, false);
+        block_stick(device, index, before.deadzone.min(base.deadzone));
         device.trigger_blocked[index] =
             device.axes[Axis::LeftTrigger.index() + index] > preset.triggers.release;
     }
+}
+
+fn block_stick(device: &mut Device, index: usize, deadzone: f32) {
+    let center = device.stick_center[index].map_or(deadzone, |previous| previous.min(deadzone));
+    let (x, y) = vector(device, index);
+    device.stick_center[index] = (x.hypot(y) > center).then_some(center);
+    device.stick_active[index] = false;
 }
 
 fn trigger_button(axis: Axis) -> Button {
@@ -893,13 +1040,11 @@ fn vector(device: &Device, index: usize) -> (f32, f32) {
 }
 
 fn meaningful_axes(device: &Device, preset: &Preset) -> bool {
-    [(0, preset.left_stick), (1, preset.right_stick)]
-        .iter()
-        .any(|(index, config)| {
-            let (x, y) = vector(device, *index);
-            x.hypot(y) > config.deadzone + config.hysteresis
-        })
-        || device.axes[Axis::LeftTrigger.index()] >= preset.triggers.press
+    (0..2).any(|index| {
+        let config = preset.stick_for_layer(index, device.fn_active);
+        let (x, y) = vector(device, index);
+        x.hypot(y) > config.deadzone + config.hysteresis
+    }) || device.axes[Axis::LeftTrigger.index()] >= preset.triggers.press
         || device.axes[Axis::RightTrigger.index()] >= preset.triggers.press
 }
 

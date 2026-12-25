@@ -31,11 +31,21 @@ choices!(Button {
     BackRight,
     Home,
     QuickAccess,
+    Share,
+    Dots,
+    Extra,
 });
 
 impl Button {
     pub const fn reserved(self) -> bool {
         matches!(self, Self::Home | Self::QuickAccess)
+    }
+
+    pub const fn virtual_target(self) -> bool {
+        !matches!(
+            self,
+            Self::Home | Self::QuickAccess | Self::Share | Self::Dots | Self::Extra
+        )
     }
 }
 
@@ -234,6 +244,14 @@ pub struct Preset {
     pub left_stick: StickConfig,
     pub right_stick: StickConfig,
     pub triggers: TriggerConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fn_button: Option<Button>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub fn_bindings: BTreeMap<Button, Binding>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fn_left_stick: Option<StickConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fn_right_stick: Option<StickConfig>,
 }
 
 impl Default for Preset {
@@ -257,6 +275,10 @@ impl Preset {
             left_stick: StickConfig::default(),
             right_stick: StickConfig::default(),
             triggers: TriggerConfig::default(),
+            fn_button: None,
+            fn_bindings: BTreeMap::new(),
+            fn_left_stick: None,
+            fn_right_stick: None,
         }
     }
 
@@ -285,7 +307,11 @@ impl Preset {
             return binding.clone();
         }
         if self.mode != OutputMode::KeyboardMouse {
-            return Binding::GamepadButton { button };
+            return if button.virtual_target() {
+                Binding::GamepadButton { button }
+            } else {
+                Binding::Disabled
+            };
         }
         match button {
             Button::LeftShoulder
@@ -309,6 +335,29 @@ impl Preset {
         }
     }
 
+    /// Resolves an editor layer regardless of whether it has a runtime modifier source.
+    pub fn binding_for_layer(&self, button: Button, fn_layer: bool) -> Binding {
+        if fn_layer && !button.reserved() {
+            if let Some(binding) = self.fn_bindings.get(&button) {
+                return binding.clone();
+            }
+        }
+        self.binding(button)
+    }
+
+    pub fn stick_for_layer(&self, index: usize, fn_layer: bool) -> StickConfig {
+        let (base, overlay) = if index == 0 {
+            (self.left_stick, self.fn_left_stick)
+        } else {
+            (self.right_stick, self.fn_right_stick)
+        };
+        if fn_layer {
+            overlay.unwrap_or(base)
+        } else {
+            base
+        }
+    }
+
     pub fn validate(&self) -> Result<(), PresetError> {
         if self.mode == OutputMode::Native {
             return if *self == Self::native() {
@@ -317,10 +366,26 @@ impl Preset {
                 Err(PresetError("native controller mappings are fixed".into()))
             };
         }
+        if self.mode != OutputMode::KeyboardMouse
+            && (self.fn_button.is_some()
+                || !self.fn_bindings.is_empty()
+                || self.fn_left_stick.is_some()
+                || self.fn_right_stick.is_some())
+        {
+            return Err(PresetError("Fn requires keyboard and mouse output".into()));
+        }
+        if let Some(button) = self.fn_button.filter(|button| button.reserved()) {
+            return Err(PresetError(format!("{button:?} is reserved")));
+        }
         for (name, stick) in [
-            ("left_stick", self.left_stick),
-            ("right_stick", self.right_stick),
-        ] {
+            ("left_stick", Some(self.left_stick)),
+            ("right_stick", Some(self.right_stick)),
+            ("fn_left_stick", self.fn_left_stick),
+            ("fn_right_stick", self.fn_right_stick),
+        ]
+        .into_iter()
+        .filter_map(|(name, stick)| Some((name, stick?)))
+        {
             if !Self::DEADZONE_RANGE.contains(&stick.deadzone)
                 || !Self::HYSTERESIS_RANGE.contains(&stick.hysteresis)
                 || stick.deadzone + stick.hysteresis >= 1.0
@@ -346,14 +411,14 @@ impl Preset {
         if !(0.0..1.0).contains(&release) || !(0.0..=1.0).contains(&press) || press <= release {
             return Err(PresetError("invalid trigger hysteresis".into()));
         }
-        for (button, binding) in &self.bindings {
+        for (button, binding) in self.bindings.iter().chain(&self.fn_bindings) {
             if button.reserved() {
                 return Err(PresetError(format!("{button:?} is reserved")));
             }
             match binding {
                 Binding::Disabled => (),
                 Binding::GamepadButton { button }
-                    if self.mode == OutputMode::Gamepad && !button.reserved() => {}
+                    if self.mode == OutputMode::Gamepad && button.virtual_target() => {}
                 Binding::Key { .. } | Binding::MouseButton { .. }
                     if self.mode == OutputMode::KeyboardMouse => {}
                 Binding::Chord { keys }

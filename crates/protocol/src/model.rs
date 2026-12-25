@@ -454,7 +454,7 @@ impl Field {
     /// B cancels, X goes back a step and Y submits. A activates focus.
     /// An explicit shortcut has one presentation: dialog buttons or page footer.
     pub fn footer(mut self, nav: Nav, emphasis: Emphasis) -> Self {
-        debug_assert!(matches!(nav, Nav::B | Nav::X | Nav::Y | Nav::Lb));
+        debug_assert!(matches!(nav, Nav::B | Nav::X | Nav::Y | Nav::Lb | Nav::Rb));
         debug_assert!(matches!(self.control, Control::Action));
         self.footer = Some(FooterAction {
             nav,
@@ -690,6 +690,30 @@ impl ShelfTab {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DeviceKind {
+    PocketDs,
+    Odin3,
+    #[default]
+    Generic,
+}
+
+/// Presentation references only. Every action must still belong to Page.fields.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MapItem {
+    pub key: String,
+    pub reset: String,
+    pub other: String,
+    pub inherited: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DeviceMap {
+    pub device: DeviceKind,
+    pub fn_layer: bool,
+    pub items: Vec<MapItem>,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     /// Stable across updates. Revision changes on every new authorization.
@@ -712,6 +736,8 @@ pub struct Page {
     pub progress: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<SettingsPage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_map: Option<DeviceMap>,
 }
 impl Page {
     /// On return the original operation may still complete. Keep a back

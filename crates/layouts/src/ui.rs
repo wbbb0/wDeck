@@ -8,8 +8,9 @@ use wdeck_input::{
     Axis, AxisCalibration, Binding, Button, DeviceInfo, InputCommand, InputEvent, Key, MouseButton,
     OutputMode, Preset, StickConfig, StickMode,
 };
-use wdeck_protocol::{Field, Page, Style};
+use wdeck_protocol::{DeviceKind, Field, Page, Style};
 
+mod editor;
 mod sensitivity;
 mod views;
 
@@ -46,7 +47,9 @@ enum View {
     Rename(String),
     Delete(String),
     Editor,
-    Button(Button),
+    EditorOptions,
+    Reset(MapPart),
+    Button(Button, editor::BindingTab),
     Stick(bool),
     Devices,
     Test(u64),
@@ -68,6 +71,35 @@ struct Draft {
     lower: Preset,
     patch: LayoutPatch,
     revision: i64,
+    fn_layer: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MapPart {
+    Button(Button),
+    Stick(bool),
+}
+
+impl MapPart {
+    fn overridden(self, draft: &Draft, effective: &Preset) -> bool {
+        match self {
+            Self::Button(button) if draft.fn_layer => effective.fn_bindings.contains_key(&button),
+            Self::Button(button) => draft.patch.bindings.contains_key(&button),
+            Self::Stick(right) if draft.fn_layer => fn_stick(effective, right).is_some(),
+            Self::Stick(true) => draft.patch.right_stick.is_some(),
+            Self::Stick(false) => draft.patch.left_stick.is_some(),
+        }
+    }
+
+    fn reset(self, patch: &mut LayoutPatch, lower: &Preset, fn_layer: bool) {
+        match self {
+            Self::Button(button) => set_binding(patch, lower, fn_layer, button, None),
+            Self::Stick(right) if fn_layer => {
+                *fn_stick_patch(patch, right) = fn_stick(lower, right).map(|_| None);
+            }
+            Self::Stick(right) => *stick_patch(patch, right) = None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -86,6 +118,9 @@ enum Action {
     Edit(EditTarget),
     Save,
     ClearTemporary,
+    ChangeLayer,
+    FnSource(Vec<Option<Button>>),
+    ConfirmReset(MapPart),
     Binding(Button, Option<Binding>),
     Keys(Button),
     StickMode(bool, Vec<StickMode>),
@@ -175,6 +210,7 @@ impl Sample {
 pub struct Layouts {
     allow_virtual_gamepad: bool,
     native: bool,
+    device: DeviceKind,
     selected: Option<String>,
     base: String,
     owner: Option<String>,
@@ -200,6 +236,7 @@ impl Layouts {
         Self {
             allow_virtual_gamepad,
             native: false,
+            device: DeviceKind::default(),
             selected: None,
             base: store::DESKTOP_ID.into(),
             owner: None,
@@ -217,6 +254,10 @@ impl Layouts {
 
     pub fn with_native(mut self, enabled: bool) -> Self {
         self.native = enabled;
+        self
+    }
+    pub fn with_device(mut self, device: DeviceKind) -> Self {
+        self.device = device;
         self
     }
     pub fn needs_choice(&self, db: &Connection, owner: &str) -> Result<bool> {
@@ -374,6 +415,7 @@ impl Layouts {
                     lower,
                     patch,
                     revision: 0,
+                    fn_layer: false,
                 });
                 self.view = View::Editor;
             }
@@ -413,28 +455,43 @@ impl Layouts {
             Action::ClearTemporary => {
                 effect.changed = self.temporary.remove(&self.owner).is_some();
             }
+            Action::ChangeLayer => {
+                let draft = self.draft.as_mut().ok_or(LayoutError::Changed)?;
+                draft.fn_layer = !draft.fn_layer;
+            }
+            Action::FnSource(choices) => {
+                let source = *choice(&choices, value)?;
+                self.change_patch(|patch, _, lower, _| {
+                    patch.fn_button = (source != lower.fn_button).then_some(source);
+                })?;
+            }
+            Action::ConfirmReset(part) => {
+                self.check_reset_target(db, part)?;
+                self.change_patch(|patch, _, lower, fn_layer| part.reset(patch, lower, fn_layer))?;
+                self.view = View::Editor;
+            }
             Action::Binding(button, binding) => {
-                self.change_patch(|patch, _| set_binding(patch, button, binding))?;
+                self.change_patch(|patch, _, lower, fn_layer| {
+                    set_binding(patch, lower, fn_layer, button, binding)
+                })?;
                 self.view = View::Editor;
             }
             Action::Keys(button) => {
                 let binding = parse_keys(value)?;
-                self.change_patch(|patch, _| set_binding(patch, button, Some(binding)))?;
+                self.change_patch(|patch, _, lower, fn_layer| {
+                    set_binding(patch, lower, fn_layer, button, Some(binding))
+                })?;
                 self.view = View::Editor;
             }
             Action::StickMode(right, choices) => {
                 let mode = *choice(&choices, value)?;
-                self.change_patch(|patch, _| {
-                    *stick_patch(patch, right) = Some(StickConfig::for_mode(mode))
+                self.change_patch(|patch, _, _, fn_layer| {
+                    set_stick(patch, right, fn_layer, StickConfig::for_mode(mode));
                 })?;
             }
             Action::StickValue(right, field) => {
-                self.change_patch(|patch, effective| {
-                    let mut stick = if right {
-                        effective.right_stick
-                    } else {
-                        effective.left_stick
-                    };
+                self.change_patch(|patch, effective, _, fn_layer| {
+                    let mut stick = effective.stick_for_layer(usize::from(right), fn_layer);
                     match field {
                         "deadzone" => stick.deadzone = value.parse::<f32>().unwrap_or(-1.0) / 100.0,
                         "hysteresis" => {
@@ -445,17 +502,19 @@ impl Layouts {
                         "invert" => stick.invert_y = value == "true",
                         _ => {}
                     }
-                    *stick_patch(patch, right) = Some(stick);
+                    set_stick(patch, right, fn_layer, stick);
                 })?;
             }
             Action::StickReset(right) => {
-                self.change_patch(|patch, _| *stick_patch(patch, right) = None)?
+                self.change_patch(|patch, _, lower, fn_layer| {
+                    MapPart::Stick(right).reset(patch, lower, fn_layer);
+                })?;
             }
             Action::TriggerValue(press) => {
                 let value = value
                     .parse::<u8>()
                     .map_err(|_| LayoutError::InvalidBinding)?;
-                self.change_patch(|patch, effective| {
+                self.change_patch(|patch, effective, _, _| {
                     let mut triggers = effective.triggers;
                     if press {
                         triggers.press = f32::from(value) / 100.0;
@@ -465,7 +524,7 @@ impl Layouts {
                     patch.triggers = Some(triggers);
                 })?;
             }
-            Action::TriggerReset => self.change_patch(|patch, _| patch.triggers = None)?,
+            Action::TriggerReset => self.change_patch(|patch, _, _, _| patch.triggers = None)?,
             Action::Observe(device) => {
                 if !self.devices.contains_key(&device) {
                     return Err(LayoutError::Missing);
@@ -555,7 +614,9 @@ impl Layouts {
                     View::Main
                 }
             }),
-            View::Button(_) | View::Stick(_) => View::Editor,
+            View::EditorOptions | View::Reset(_) | View::Button(..) | View::Stick(_) => {
+                View::Editor
+            }
             View::Test(_) => {
                 self.observed = None;
                 effect.commands.push(InputCommand::ObserveDevice(None));
@@ -576,7 +637,10 @@ impl Layouts {
                 if self.devices.len() < 32 || self.devices.contains_key(&device.id) {
                     self.devices.insert(device.id, device.clone());
                 }
-                if matches!(self.view, View::Devices) {
+                if matches!(self.view, View::Devices)
+                    || (self.device == DeviceKind::Generic
+                        && matches!(self.view, View::Editor | View::EditorOptions))
+                {
                     return self.publish(db, false);
                 }
             }
@@ -590,7 +654,10 @@ impl Layouts {
                     effect.commands.push(InputCommand::ObserveDevice(None));
                     return Ok(effect);
                 }
-                if matches!(self.view, View::Devices) {
+                if matches!(self.view, View::Devices)
+                    || (self.device == DeviceKind::Generic
+                        && matches!(self.view, View::Editor | View::EditorOptions))
+                {
                     return self.publish(db, false);
                 }
             }
@@ -670,17 +737,53 @@ impl Layouts {
             lower,
             patch,
             revision,
+            fn_layer: false,
         });
         self.view = View::Editor;
         Ok(())
     }
 
-    fn change_patch(&mut self, change: impl FnOnce(&mut LayoutPatch, &Preset)) -> Result<()> {
+    fn change_patch(
+        &mut self,
+        change: impl FnOnce(&mut LayoutPatch, &Preset, &Preset, bool),
+    ) -> Result<()> {
         let draft = self.draft.as_mut().ok_or(LayoutError::Changed)?;
         let mut candidate = draft.patch.clone();
-        change(&mut candidate, &draft.patch.apply(draft.lower.clone())?);
+        change(
+            &mut candidate,
+            &draft.patch.apply(draft.lower.clone())?,
+            &draft.lower,
+            draft.fn_layer,
+        );
         candidate.apply(draft.lower.clone())?;
         draft.patch = candidate;
+        Ok(())
+    }
+
+    fn check_reset_target(&self, db: &Connection, part: MapPart) -> Result<()> {
+        let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
+        let (revision, lower) = match &draft.target {
+            EditTarget::New(source) if source == store::VN_EXAMPLE_ID => (0, Preset::desktop()),
+            EditTarget::New(source) => (0, store::resolve(db, source)?.0),
+            EditTarget::Named(id) => {
+                let row = store::row(db, id)?;
+                (row.revision, store::resolve(db, &row.base)?.0)
+            }
+            EditTarget::Owner(owner) => (
+                store::owner_row(db, owner)?.revision,
+                store::effective_base(db, Some(owner), self.allow_virtual_gamepad)?,
+            ),
+            EditTarget::Temporary(owner) => (
+                0,
+                store::preset_with_gamepad(db, owner.as_deref(), self.allow_virtual_gamepad)?,
+            ),
+        };
+        if revision != draft.revision
+            || lower != draft.lower
+            || !part.overridden(draft, &draft.patch.apply(lower)?)
+        {
+            return Err(LayoutError::Changed);
+        }
         Ok(())
     }
 
@@ -746,11 +849,47 @@ fn choice<'a, T>(choices: &'a [T], input: &str) -> Result<&'a T> {
         .ok_or(LayoutError::InvalidBinding)
 }
 
-fn set_binding(patch: &mut LayoutPatch, button: Button, value: Option<Binding>) {
-    if let Some(value) = value {
+fn set_binding(
+    patch: &mut LayoutPatch,
+    lower: &Preset,
+    fn_layer: bool,
+    button: Button,
+    value: Option<Binding>,
+) {
+    if fn_layer {
+        if value.is_some() || lower.fn_bindings.contains_key(&button) {
+            patch.fn_bindings.insert(button, value);
+        } else {
+            patch.fn_bindings.remove(&button);
+        }
+    } else if let Some(value) = value {
         patch.bindings.insert(button, value);
     } else {
         patch.bindings.remove(&button);
+    }
+}
+
+fn fn_stick(preset: &Preset, right: bool) -> Option<StickConfig> {
+    if right {
+        preset.fn_right_stick
+    } else {
+        preset.fn_left_stick
+    }
+}
+
+fn fn_stick_patch(patch: &mut LayoutPatch, right: bool) -> &mut Option<Option<StickConfig>> {
+    if right {
+        &mut patch.fn_right_stick
+    } else {
+        &mut patch.fn_left_stick
+    }
+}
+
+fn set_stick(patch: &mut LayoutPatch, right: bool, fn_layer: bool, stick: StickConfig) {
+    if fn_layer {
+        *fn_stick_patch(patch, right) = Some(Some(stick));
+    } else {
+        *stick_patch(patch, right) = Some(stick);
     }
 }
 

@@ -22,6 +22,23 @@ PROFILE = "wDeck Odin 3"
 COMPOSITE_PATH = "/org/shadowblip/InputPlumber/CompositeDevice0"
 
 
+class ProfileTest(unittest.TestCase):
+    def test_ds_extra_controls_do_not_change_odin_or_reserved_buttons(self):
+        import json
+        keyboard = json.loads((SCRIPT.parent / "devices.json").read_text())[1]["buttons"]
+        shared = ["Guide", "QuickAccess", "LeftPaddle1", "RightPaddle1"]
+        extra = ["LeftPaddle2", "RightPaddle2", "QuickAccess2"]
+        for model in (controller.POCKET_DS, controller.ODIN):
+            profile = controller.profile_yaml(model, "fixture")
+            buttons = shared + (extra if model == controller.POCKET_DS else [])
+            self.assertEqual(profile.count("source_event:"), len(buttons))
+            logical = ("home", "quick_access", "back_left", "back_right", "share", "dots", "extra")
+            for button, key in zip(buttons, logical):
+                segment = profile.split("  - name: " + button + "\n")[1].split("  - name:")[0]
+                self.assertIn("button: " + button + "\n", segment)
+                self.assertIn(f"keyboard: KeyF{keyboard[key]-170}\n", segment)
+
+
 class OdinControllerTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))

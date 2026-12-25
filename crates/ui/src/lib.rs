@@ -1,6 +1,7 @@
 //! Shared display, input semantics and UI primitives. Application state stays in
 //! the four front ends, persistent state belongs to the session.
 pub mod browser;
+mod device_map;
 mod images;
 mod input;
 pub mod keyboard;
@@ -255,6 +256,7 @@ pub struct Context {
     pub remote: Option<Panel>,
     underlay: Option<Panel>,
     categories: Option<settings::Categories>,
+    map_focus: device_map::MapFocus,
     pub local: Option<Panel>,
     link: Link,
     art: Cache,
@@ -523,9 +525,9 @@ impl Context {
         }
         // Item menus and nested confirmations keep the parent sheet visible,
         // but only the top page owns a live input capability.
-        if p.as_ref()
-            .is_some_and(|p| p.style == Style::Menu || p.id.starts_with("confirm.quick."))
-            && self.remote.as_ref().is_some_and(|v| !v.page.dialog())
+        if p.as_ref().is_some_and(|p| {
+            p.style == Style::Menu || p.id.starts_with("confirm.quick.") || p.id == "layout.reset"
+        }) && self.remote.as_ref().is_some_and(|v| !v.page.dialog())
         {
             self.underlay = self.remote.take();
         } else if p.as_ref().is_none_or(|p| !p.dialog()) {
@@ -1124,23 +1126,32 @@ impl Runtime {
         let c = &mut self.c;
         let remote_modal = c.remote.as_ref().is_some_and(|p| p.page.dialog());
         let full = c.underlay.is_some() || c.remote.as_ref().is_some_and(|p| !p.page.dialog());
-        c.w.set_subpage(full && c.role == Role::Home);
+        let editor = c.underlay.as_ref().or(c.remote.as_ref()).is_some_and(|p| {
+            p.page.device_map.is_some()
+                || matches!(
+                    p.page.id.as_str(),
+                    "layout.binding" | "layout.options" | "layout.stick"
+                )
+        });
+        c.w.set_wide_editor(editor);
+        c.w.set_subpage(full && (c.role == Role::Home || editor));
         let settings_preview = c.render_categories();
-        if !full || c.role == Role::Shell {
+        let map_visible = c.render_device_map();
+        if !full || (c.role == Role::Shell && !editor) {
             self.app.render(c);
         }
-        let compact = c.role == Role::Shell;
+        let compact = c.role == Role::Shell && !editor;
         let mut dialog = remote_modal;
         let adjusting = c.adjusted_control().is_some();
         c.w.set_backed_dialog(c.underlay.is_some());
-        if let Some(parent) = &mut c.underlay {
+        if let Some(parent) = c.underlay.as_mut().filter(|_| !map_visible) {
             c.w.set_page(true);
             c.w.set_data(parent.render(&mut c.art, &c.w, compact, false, c.input_epoch));
         }
         if let Some(p) = &mut c.remote {
             if p.page.dialog() {
                 c.w.set_dialog_data(p.render(&mut c.art, &c.w, false, true, c.input_epoch));
-            } else if !settings_preview {
+            } else if !settings_preview && !map_visible {
                 c.w.set_page(true);
                 let mut data = p.render(
                     &mut c.art,
@@ -1169,6 +1180,8 @@ impl Runtime {
                 actions.insert(3, (Nav::Lt, "粘贴"));
             }
             hints(&c.w, &actions);
+        } else if map_visible && !dialog {
+            c.map_hints();
         } else if let Some(p) = c.panel() {
             let menu = p
                 .field()
@@ -1214,7 +1227,7 @@ impl Runtime {
                         add(hint(Nav::B, "退出调整", Emphasis::Normal, false));
                     }
                 }
-                for nav in [Nav::B, Nav::Lb, Nav::X, Nav::Y] {
+                for nav in [Nav::B, Nav::Lb, Nav::Rb, Nav::X, Nav::Y] {
                     if p.has_buttons() && matches!(nav, Nav::B | Nav::Y) {
                         continue;
                     }

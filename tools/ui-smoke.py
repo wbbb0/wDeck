@@ -1374,6 +1374,86 @@ def exercise_settings_categories(app, out, tmp):
         print("Settings category preview, touch, separate scroll, restored focus and narrow navigation passed")
 
 
+def exercise_device_map(app, out, tmp, role):
+    with client(app, role, tmp) as (link, _):
+        page = quick_page(40, 60, 40, 0, "layout.editor", "")["Page"]
+        row = dict(page["fields"][2], icon="", value="", control="Action")
+        page.update(style="List", title="VN 阅读", fields=[
+            dict(row, key="layout.options"), dict(row, key="layout.layer"),
+            dict(row, key="layout.save", label="保存", footer=dict(nav="y", emphasis="Primary")),
+        ])
+        items = []
+        for part in ("South East North West Up Down Left Right LeftStick RightStick Select Start "
+                     "LeftTrigger RightTrigger LeftShoulder RightShoulder BackLeft BackRight "
+                     "Share Dots Extra").split():
+            key = "layout.button." + part
+            reset = "layout.reset." + part if part == "South" else ""
+            page["fields"].append(dict(row, key=key, label=part, value="Enter"))
+            if reset:
+                page["fields"].append(dict(row, key=reset))
+            items.append(dict(key=key, reset=reset, other="Enter", inherited=True))
+        for side in ("left", "right"):
+            key = "layout.stick." + side
+            page["fields"].append(dict(row, key=key, label="摇杆", value="鼠标"))
+            items.append(dict(key=key, reset="", other="鼠标", inherited=True))
+        page.update(device_map=dict(device="PocketDs", fn_layer=False, items=items))
+
+        def nav(*keys):
+            for k in keys:
+                send(link, {"Navigate": k})
+
+        def expect(field):
+            command = read(link)["command"]
+            assert command == {"Field": dict(revision=page["revision"], key="layout." + field, value="")}, command
+
+        def snap(name):
+            time.sleep(.21)
+            if role == "home":
+                screenshot(out, "map-" + name)
+
+        send(link, {"Page": page})
+        snap("ds")
+        xd("mousemove", 1000, 472, "mousedown", 1)
+        nav("lb", "lb")
+        time.sleep(.15)
+        xd("mouseup", 1)
+        time.sleep(.12)
+        send(link, {"Ping": 77})
+        assert read(link)["command"] == {"Pong": 77}, "held map action survived a view change"
+
+        def click(x, y):
+            xd("mousemove", round(x / .9), round(y / .9), "click", 1)
+        click(191, 487)  # Home
+        click(553, 487)  # sidebar
+        click(426, 525)  # power
+        click(910, 425)
+        expect("button.South")
+        click(910, 486)
+        expect("reset.South")
+        click(278, 525)
+        expect("button.Dots")
+        click(575, 365)
+        expect("button.South")
+        nav("a", "x", "rb", "lt", "y")
+        for action in ("button.South", "reset.South", "layer", "options", "save"):
+            expect(action)
+        nav("lb")
+        snap("ds-top")
+        nav("x", "a", "lb", "a")
+        expect("button.LeftTrigger")
+        expect("button.South")
+        page["revision"] += 1
+        page["device_map"].update(device="Odin3", fn_layer=True)
+        send(link, {"Page": page})
+        snap("odin")
+        nav("lb", "lb")
+        snap("odin-rear")
+        nav("a", "lb", "a")
+        expect("button.BackRight")
+        expect("button.South")
+        print(role, "device views, layers, guarded system keys and reset shortcuts passed")
+
+
 def exercise_control_center(app, out, tmp):
     with client(app, "shell", tmp) as (link, win):
         sample = quick_page(1, 45, 50, 0, "rail.controls", "")["Page"]
@@ -1426,10 +1506,16 @@ if __name__=="__main__":
     parser.add_argument("--shell-only", action="store_true", help="run only the shell slider focus check")
     parser.add_argument("--settings-only", action="store_true", help="run only settings and Control Center")
     parser.add_argument("--motion-only", action="store_true", help="run only Home and switcher transition checks")
+    parser.add_argument("--map-only", action="store_true", help="check both device editors")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="wdeck-ui-") as path:
         args.out.mkdir(exist_ok=True, parents=True)
         home = args.home.resolve()
+        if not (args.motion_only or args.settings_only or args.shell_only):
+            exercise_device_map(home, args.out, Path(path), "home")
+            exercise_device_map(home.with_name("wdeck-shell"), args.out, Path(path), "shell")
+        if args.map_only:
+            raise SystemExit(0)
         if args.motion_only:
             exercise_home_motion(home, Path(path))
             exercise_home_anchors(home, Path(path))

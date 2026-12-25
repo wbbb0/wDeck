@@ -607,6 +607,66 @@ def check_volume_indicator(link, role):
     send(link, {"VolumeIndicator": None})
 
 
+def exercise_motion(app, tmp):
+    # Sample rendered pixels, not just TransitionDone. A lazy binding can jump
+    # straight to its endpoint while the focus handshake still succeeds.
+    with client(app, "switcher", tmp) as (link, _):
+        cards = [dict(id=name, title=name, subtitle="", art="", close_label="",
+                      foreground=i == 0, attention=False)
+                 for i, name in enumerate(["home", "files"])]
+
+        def frames():
+            end = time.monotonic() + .38
+            widths, gaps = [], []
+            while time.monotonic() < end:
+                frame = ImageGrab.grab().convert("RGB")
+                w, h = frame.size
+                y = int(h * .26)  # Above the icons, across the two dark task cards.
+                row = frame.crop((0, y, w, y+1)).getchannel("R").tobytes()
+                widths.append(row.count(37) / w)
+                # Two fullscreen cards travel together with a narrow black seam.
+                if widths[-1] > .97:
+                    gap = row.find(bytes(5))
+                    if 0 < gap < w-5:
+                        gaps.append(gap)
+                time.sleep(.006)
+            return widths, gaps
+
+        def activate(generation, active):
+            send(link, {"Activation": dict(generation=generation, active=active,
+                                           visible=active, task="switcher")})
+
+        def transition(token, direction):
+            send(link, {"Transition": dict(generation=token, token=token,
+                                          destination="files" if direction else "home",
+                                          direction=direction)})
+            result = frames()
+            assert read(link)["command"] == {"TransitionDone": token}
+            return result
+
+        for generation, direction in enumerate([0, 0, 1, -1, 0], 1):
+            reduced = generation == 5
+            if reduced:
+                send(link, {"Theme": {"reduced": True}})
+            if generation > 1:
+                activate(generation, True)
+            send(link, {"Tasks": cards})
+            widths, _ = frames()
+            assert .45 < widths[-1] < .65, widths
+            if reduced:
+                assert not any(.65 < w < .99 for w in widths), widths
+                break
+            assert len({w for w in widths if .57 < w < .99}) >= 2, widths
+            widths, gaps = transition(generation, direction)
+            if direction:
+                assert len(gaps) >= 2 and direction * (gaps[0] - gaps[-1]) > 40, gaps
+            else:
+                assert widths[-1] > .99 and any(.60 < w < .97 for w in widths), widths
+            activate(generation, False)
+            time.sleep(.12)
+        print("Switcher rendered entry, reopen, expansion, both slide directions and reduced motion passed")
+
+
 def exercise_switcher(app, tmp):
     with client(app, "switcher", tmp) as (link, _):
         link.settimeout(3)
@@ -1067,6 +1127,7 @@ if __name__=="__main__":
             exercise_dialog(home,args.out,Path(path))
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
             exercise_import(home.with_name("wdeck-import"), args.out, Path(path), brand)
+            exercise_motion(home.with_name("wdeck-switcher"), Path(path))
             exercise_switcher(home.with_name("wdeck-switcher"), Path(path))
         exercise_shell(home.with_name("wdeck-shell"), args.out, Path(path))
         exercise_range_bursts(home.with_name("wdeck-shell"), Path(path), "shell")

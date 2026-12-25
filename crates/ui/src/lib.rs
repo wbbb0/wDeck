@@ -217,6 +217,21 @@ pub struct Context {
     pub status: Status,
 }
 impl Context {
+    // Hidden layers have no visible children reading these lazy bindings.
+    // Resolve both endpoints, including a reset while hidden, so the next
+    // frame interpolates from the previous shape even on first activation.
+    fn layer_state(&self, active: bool, closing: bool, direction: i32) {
+        let sample = || {
+            let _ = self.w.get_layer_progress();
+            let _ = self.w.get_slide_progress();
+        };
+        sample();
+        self.w.set_active(active);
+        self.w.set_closing(closing);
+        self.w.set_direction(direction);
+        sample();
+    }
+
     pub fn start_scroll(&mut self, surface: Surface, speed: f32) -> bool {
         if !self.active || self.theme.reduced {
             return false;
@@ -595,13 +610,8 @@ impl Runtime {
                 direction,
             }) => {
                 if generation == c.link.generation && c.active && c.role.is_layer() {
-                    // The travel binding is otherwise lazy while both cards
-                    // are hidden, so sample its start before enabling the slide.
-                    let _ = c.w.get_slide_progress();
                     c.exit_token = (!destination.is_empty()).then_some(token);
-                    c.w.set_closing(!destination.is_empty());
-                    c.w.set_direction(i32::from(direction));
-                    let _ = c.w.get_slide_progress();
+                    c.layer_state(true, c.exit_token.is_some(), i32::from(direction));
                     if c.role == Role::Switcher {
                         self.app.handle(c, event);
                         self.render();
@@ -669,9 +679,11 @@ impl Runtime {
                 c.active = active;
                 c.task = task.clone();
                 c.exit_token = None;
-                c.w.set_closing(false);
-                c.w.set_direction(0);
-                c.w.set_active(active);
+                if c.role.is_layer() {
+                    c.layer_state(active, false, 0);
+                } else {
+                    c.w.set_active(active);
+                }
                 if !active || switched {
                     c.adjusting = None;
                     if c.w.get_secret() || switched {

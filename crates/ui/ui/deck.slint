@@ -20,9 +20,9 @@ export component Deck inherits Window {
     in property <int> origin-index;
     in property <int> direction;
     in property <Line> origin-card;
-    property <float> layer-progress: active && !closing ? 1 : 0;
+    out property <float> layer-progress: active && !closing ? 1 : 0;
     animate layer-progress {
-        duration: Palette.reduced || (root.role!="shell" && root.role!="switcher") ? 0ms
+        duration: !root.active || Palette.reduced || (root.role!="shell" && root.role!="switcher") ? 0ms
             : root.role=="shell" ? root.closing ? 150ms : 195ms : root.closing ? 190ms : 215ms;
         easing: cubic-bezier(0.2,0.78,0.23,1);
     }

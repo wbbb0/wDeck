@@ -22,8 +22,9 @@ struct Pending {
     deadline: Instant,
 }
 
-pub(crate) fn spawn(display: Option<String>) -> io::Result<Platform> {
-    let display = Display::connect(display.as_deref()).map_err(io::Error::other)?;
+pub(crate) fn spawn(display: Option<String>, control: crate::FocusControl) -> io::Result<Platform> {
+    let mut display = Display::connect(display.as_deref()).map_err(io::Error::other)?;
+    display.focus_control = control;
     let (mut wake_read, mut wake_write) = UnixStream::pair()?;
     wake_read.set_nonblocking(true)?;
     wake_write.set_nonblocking(true)?;

@@ -186,13 +186,24 @@ pub fn close_inner_window(display: &str, owners: &[(u32, u64)]) -> Result<(), St
 }
 
 pub fn spawn(display: Option<String>) -> io::Result<Platform> {
+    spawn_with_focus(display, FocusControl::Shared)
+}
+
+/// Only the compositor's session owner can arbitrate competing base-layer requests.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FocusControl {
+    Shared,
+    SessionOwner,
+}
+
+pub fn spawn_with_focus(display: Option<String>, control: FocusControl) -> io::Result<Platform> {
     #[cfg(unix)]
     {
-        actor::spawn(display)
+        actor::spawn(display, control)
     }
     #[cfg(not(unix))]
     {
-        let _ = display;
+        let _ = (display, control);
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "X11 platform backend requires Unix",

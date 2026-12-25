@@ -77,6 +77,7 @@ pub(crate) struct Display {
     pub root: Window,
     atoms: Atoms,
     gamescope: bool,
+    pub(super) focus_control: crate::FocusControl,
     window_manager: bool,
     res_pid: bool,
     selected: BTreeSet<Window>,
@@ -125,6 +126,7 @@ impl Display {
             root,
             atoms,
             gamescope: false,
+            focus_control: crate::FocusControl::Shared,
             window_manager: false,
             res_pid,
             selected: BTreeSet::new(),
@@ -532,8 +534,10 @@ impl Display {
     }
 
     fn focus_base(&mut self, window: Window, app_id: u32) -> Result<(), String> {
-        self.check_lease(self.root, self.atoms.GAMESCOPECTRL_BASELAYER_WINDOW)?;
-        self.check_lease(self.root, self.atoms.GAMESCOPECTRL_BASELAYER_APPID)?;
+        if self.focus_control == crate::FocusControl::Shared {
+            self.check_lease(self.root, self.atoms.GAMESCOPECTRL_BASELAYER_WINDOW)?;
+            self.check_lease(self.root, self.atoms.GAMESCOPECTRL_BASELAYER_APPID)?;
+        }
         if app_id != 0 {
             self.write_leased(
                 self.root,
@@ -908,7 +912,21 @@ impl Display {
         };
         if let Some(lease) = self.leases.get(&(window, atom)) {
             if current.as_ref() != Some(&lease.written) {
-                return Err("another X11 client changed a managed window property".into());
+                // Steam may publish a new Gamescope preference list when it
+                // raises a prompt. In our own session only, re-acquire these
+                // two root controls and preserve the latest outside values
+                // for teardown. Never override client window properties.
+                if self.focus_control != crate::FocusControl::SessionOwner
+                    || window != self.root
+                    || ![
+                        self.atoms.GAMESCOPECTRL_BASELAYER_APPID,
+                        self.atoms.GAMESCOPECTRL_BASELAYER_WINDOW,
+                    ]
+                    .contains(&atom)
+                {
+                    return Err("another X11 client changed a managed window property".into());
+                }
+                self.leases.remove(&(window, atom));
             }
         }
         if current.as_ref() == Some(&written) {

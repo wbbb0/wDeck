@@ -151,6 +151,13 @@ impl Tasks {
                 )
             })
     }
+    pub fn steam_prompt(&self, w: &WindowInfo) -> bool {
+        self.steam_ready
+            && active(w)
+            && !self.ephemeral(w)
+            && self.ids.get("steam") == Some(&w.app_id)
+            && self.owner(w) == Some("steam")
+    }
     pub fn close_dialog(&self, task: &str, parent: u32) -> Option<u32> {
         // WM_DELETE can map a confirmation without moving X keyboard focus.
         // A different task's dialog, a menu or an unrelated modal must not
@@ -391,6 +398,44 @@ mod tests {
             overlay: false,
             supports_delete: true,
         }
+    }
+    #[test]
+    fn launch_prompts_require_a_ready_client_and_verified_visible_steam_window() {
+        let mut tasks = Tasks::default();
+        let mut prompt = window();
+        prompt.app_id = 769;
+        prompt.kind = wdeck_platform::WindowKind::Dialog;
+        tasks.bind("steam", Some(prompt.app_id));
+        let group = vec![Process {
+            pid: prompt.pid,
+            start_ticks: prompt.start_time.unwrap(),
+        }];
+        tasks.groups.insert("steam".into(), group.clone());
+        assert!(!tasks.steam_prompt(&prompt));
+        tasks.steam_ready = true;
+        assert!(tasks.steam_prompt(&prompt));
+        for invalid in [
+            WindowInfo {
+                mapped: false,
+                ..prompt.clone()
+            },
+            WindowInfo {
+                kind: wdeck_platform::WindowKind::Menu,
+                ..prompt.clone()
+            },
+            WindowInfo {
+                app_id: 0,
+                ..prompt.clone()
+            },
+            WindowInfo {
+                pid_verified: false,
+                ..prompt.clone()
+            },
+        ] {
+            assert!(!tasks.steam_prompt(&invalid));
+        }
+        tasks.groups.insert("other".into(), group);
+        assert!(!tasks.steam_prompt(&prompt));
     }
     #[test]
     fn steam_close_and_dialog_focus_require_matching_window_identity() {

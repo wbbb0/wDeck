@@ -9,9 +9,9 @@
 使用设备的普通登录用户执行。安装包包含按版本隔离的二进制、平台脚本、UnRAR 共享库、许可和内部校验清单。包外的安装器及快捷方式工具需来自同一份可信交付。先对照可信来源提供的 SHA-256，不能单靠同时收到的文件和清单判定来源可靠。
 
 ```sh
-cd /path/to/wDeck-Steam-06/arm64
+cd /path/to/wDeck-Steam-07/arm64
 sha256sum --check SHA256SUMS
-tag=wd-steam-06
+tag=wd-steam-07
 bundle="$tag.tar.xz"
 digest=$(sha256sum "$bundle" | cut -d' ' -f1)
 python3 -I -B install-armada.py "$tag" --archive "$bundle" --sha256 "$digest"
@@ -65,7 +65,7 @@ startup="$HOME/.local/share/wdeck/current/platform/armada/startup"
 
 将 `status` 换成 `wdeck` 即可开启，换成 `steam` 关闭。无需 sudo。备用入口仍可用 `enter` 手动进入。自动启动跟随安装器选中的版本，校验安装清单、已支持的厂商脚本、机型、手柄、活动座席和更新状态。预检失败时执行原版启动命令。wDeck 运行后退出或崩溃，由原会话管理器接续游戏模式。同一开机周期不会再次自动进入 wDeck，重启系统才会重试。
 
-若需要回到旧包，先关闭开关，再退出 wDeck 并用安装器选择旧包。若已回退，可从保留的 `~/.local/share/wdeck/releases/wd-steam-06/platform/armada/startup` 执行 `steam`。启动文件损坏时，在桌面或 SSH 中检查 `~/.config/systemd/user/gamescope-session-plus@steam.service.d/80-wdeck-startup.conf`。仅在确认为 wDeck 写入的文件时移走它，再执行 `systemctl --user daemon-reload`。采用自定义 XDG 配置目录时，将上述 `~/.config` 替换为该目录。
+若需要回到旧包，先关闭开关，再退出 wDeck 并用安装器选择旧包。若已回退，可从保留的 `~/.local/share/wdeck/releases/wd-steam-07/platform/armada/startup` 执行 `steam`。启动文件损坏时，在桌面或 SSH 中检查 `~/.config/systemd/user/gamescope-session-plus@steam.service.d/80-wdeck-startup.conf`。仅在确认为 wDeck 写入的文件时移走它，再执行 `systemctl --user daemon-reload`。采用自定义 XDG 配置目录时，将上述 `~/.config` 替换为该目录。
 
 ## 退出、回退与排查
 
@@ -122,7 +122,7 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 ```sh
 cargo fetch --locked
 bash tools/check-linux
-bash tools/package-arm64 "$PWD/dist/wd-steam-06.tar.xz"
+bash tools/package-arm64 "$PWD/dist/wd-steam-07.tar.xz"
 ```
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。

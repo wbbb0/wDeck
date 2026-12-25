@@ -446,6 +446,65 @@ fn x11_focus_layer_close_and_shortcut() {
 
 #[test]
 #[ignore = "requires a local Xvfb executable; Gamescope properties are simulated"]
+fn gamescope_base_requests_can_only_be_reacquired_by_session_owner() {
+    use wdeck_platform::{spawn_with_focus, FocusControl};
+    for control in [FocusControl::Shared, FocusControl::SessionOwner] {
+        let server = Server::start();
+        let (connection, root) = server.connect();
+        let home = window(&connection, root, b"home", true);
+        let app = b"GAMESCOPECTRL_BASELAYER_APPID";
+        let win = b"GAMESCOPECTRL_BASELAYER_WINDOW";
+        set(&connection, root, b"GAMESCOPE_FOCUSED_WINDOW", &[home]);
+        set(&connection, root, b"GAMESCOPE_FOCUSED_APP_GFX", &[10]);
+        focus(&connection, home);
+        let platform = spawn_with_focus(Some(server.display.clone()), control).unwrap();
+        let request = |generation| {
+            platform
+                .commands
+                .send(Command::Focus {
+                    generation,
+                    window: home,
+                    app_id: 10,
+                })
+                .unwrap()
+        };
+        request(1);
+        wait_event(&platform, |e| {
+            matches!(e, Event::Focused { generation: 1, .. })
+        });
+        // A launcher can publish its own ordered preference list and clear
+        // the explicit XID while the home screen owns focus.
+        set(&connection, root, app, &[42, 77]);
+        set(&connection, root, win, &[0]);
+        request(2);
+        if control == FocusControl::SessionOwner {
+            wait_event(&platform, |e| {
+                matches!(e, Event::Focused { generation: 2, .. })
+            });
+            assert_eq!(get(&connection, root, app), [10]);
+            assert_eq!(get(&connection, root, win), [home]);
+        } else {
+            wait_event(&platform, |e| {
+                matches!(e, Event::Failed { generation: 2, .. })
+            });
+            assert_eq!(get(&connection, root, app), [42, 77]);
+            assert_eq!(get(&connection, root, win), [0]);
+        }
+        set(&connection, home, b"STEAM_GAME", &[99]);
+        request(3);
+        wait_event(&platform, |e| {
+            matches!(e, Event::Failed { generation: 3, .. })
+        });
+        platform.commands.send(Command::Shutdown).unwrap();
+        platform.thread.join().unwrap();
+        assert_eq!(get(&connection, root, app), [42, 77]);
+        assert_eq!(get(&connection, root, win), [0]);
+        assert_eq!(get(&connection, home, b"STEAM_GAME"), [99]);
+    }
+}
+
+#[test]
+#[ignore = "requires a local Xvfb executable; Gamescope properties are simulated"]
 fn gamescope_contract_checks_keyboard_base_and_graphics_identity() {
     let server = Server::start();
     let (connection, root) = server.connect();

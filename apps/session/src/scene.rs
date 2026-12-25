@@ -367,6 +367,27 @@ impl Core {
             if same_task_menu(&self.tasks, &scene, &w) {
                 return self.pause_menu(scene, w);
             }
+            // A game launch can require a decision in the managed launcher
+            // before any game process exists. Give only its verified window
+            // the normal focus handoff, without completing the game's launch.
+            if scene.layer.is_none()
+                && scene.base.role == Some(Role::Home)
+                && self
+                    .launching
+                    .as_ref()
+                    .is_some_and(|id| self.game(id).is_ok_and(|game| game.steam.is_some()))
+                && self.tasks.steam_prompt(&w)
+            {
+                return self.request_focus(Scene {
+                    base: Target {
+                        task: "steam".into(),
+                        role: None,
+                        window: w.window,
+                        app_id: w.app_id,
+                    },
+                    layer: None,
+                });
+            }
         }
         if self
             .focus_guard

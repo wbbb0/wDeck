@@ -111,7 +111,12 @@ impl Services {
             }
             wdeck_layouts::apply_saved_calibrations(db, &mut devices)?;
         }
-        let x = platform::spawn(Some(display.clone()))?;
+        let control = if managed {
+            platform::FocusControl::SessionOwner
+        } else {
+            platform::FocusControl::Shared
+        };
+        let x = platform::spawn_with_focus(Some(display.clone()), control)?;
         let pad = wdeck_input::spawn(wdeck_input::InputOptions {
             devices,
             display: Some(display),

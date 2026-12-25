@@ -121,7 +121,7 @@ Pocket DS 的副屏提供触摸板、键盘和功能键，向当前主屏窗口�
 
 Steam 已安装项由本地清单识别。「打开 Steam」会打开客户端。详情页显示安装状态，只有确认未安装且条件允许时才提供「在 Steam 中安装」，需再次确认。扫描不完整时保留先前记录。启动 Steam 游戏会按需打开客户端，退出游戏后保留客户端。要完全关闭，请在后台选中 Steam 并确认退出。
 
-在 wDeck 掌机会话中，Steam 使用 `-nojoy` 并关闭内置覆盖，让 Proton 能读到 InputPlumber 提供的 Xbox 360 手柄。这个设置只跟随本次启动的客户端，不改原版 Steam 配置。其他型号的外接手柄可能被过滤。需要原生 Steam Input、Decky 或完整 Steam 内置覆盖时，可回原版游戏模式。参见 [Odin 3 上的 Steam 验证](docs/validation/steam-routing.md)。
+在 wDeck 掌机会话中，Steam 使用 `-nojoy` 并关闭内置覆盖，让 Proton 能读到 InputPlumber 提供的 Xbox 360 手柄。这个设置只跟随本次启动的客户端，不改原版 Steam 配置。其他型号的外接手柄可能被过滤。需要原生 Steam Input、Decky 或完整 Steam 内置覆盖时，可回原版游戏模式。参见 [两台掌机上的 Steam 验证](docs/validation/steam-routing.md)。
 
 ## 数据与限制
 

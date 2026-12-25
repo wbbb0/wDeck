@@ -6,6 +6,8 @@
 
 `Focus` 优先复用现有 `STEAM_GAME`。在受管 Gamescope 中，只有调用者明确传入合适且非零的 AppID、窗口缺少标识时才设置。现有 AppID 冲突会拒绝切换。`Layer` 的 `base` 是图形底窗口，`window` 是独立的覆盖窗口。穿透显示须复核当前底层与键盘归属，使用空输入形状。隐藏只撤销自有覆盖层的可见性和输入权。Gamescope 中曾显示的覆盖层保持已映射，`STEAM_OVERLAY=1` 和 `GAMESCOPE_EXTERNAL_OVERLAY=0`，同时清零 `STEAM_INPUT_FOCUS` 和不透明度并清空输入形状。普通 X11 隐藏刚持有键盘的自有覆盖层时，如果焦点已回落到根窗口，会恢复到记录的原底层。正常退出仅撤销仍由本模块拥有的属性。
 
+默认的 `spawn` 使用共享模式，其他客户端改写已托管的属性时中止写入。只有受管会话通过 `spawn_with_focus` 选择 `FocusControl::SessionOwner`。Steam 在启动游戏时可能重写 Gamescope 根窗口的 `GAMESCOPECTRL_BASELAYER_APPID` 和 `GAMESCOPECTRL_BASELAYER_WINDOW`。会话在下次切焦时可重新接管这两个属性，并保留最近一次外部值供退出时恢复。此权限不适用于客户端窗口及覆盖层属性。
+
 窗口快照含 XID、PID、进程启动时间、应用标识、类名、标题、从属窗口及 `WM_DELETE_WINDOW` 能力。可用 XRes 时标记 PID 是否经本地客户端交叉验证。`Close` 校验缓存和当前进程实例，并只发送 `WM_DELETE_WINDOW` 消息。快捷键为 Ctrl+Alt+Q、Alt+Tab、Ctrl+Alt+H、Ctrl+Alt+Left。若已有窗口管理器占用某一快捷键，报告冲突，其他可用项继续注册。
 
 ## 验证

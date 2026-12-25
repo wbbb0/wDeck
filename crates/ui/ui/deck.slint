@@ -1,4 +1,6 @@
 import {Header, Banner, Footer} from "chrome.slint";
+import {MemoryBar,MemoryMeter} from "memory.slint";
+export {MemoryBar}
 import {Library, LibraryBackdrop} from "library.slint";
 import {AppGrid} from "appgrid.slint";
 import {Sheet,Document} from "sheet.slint";
@@ -18,6 +20,7 @@ export component Deck inherits Window {
     title:"wDeck · " + caption;
     in property <string> role;
     in property <string> caption;
+    in property <MemoryBar> memory;
     in property <bool> active;
     in property <bool> scene-visible;
     in property <bool> closing;
@@ -472,6 +475,12 @@ export component Deck inherits Window {
         show-home:root.sheet-mode && !root.modal && !root.editing && !root.dropdown;
         context:root.footer-context;
         hit(id,context)=>{root.footer-action(id,context);}
+        if root.role=="switcher" && !root.modal && !root.editing && root.memory.available!="" : MemoryMeter {
+            visible:self.width <= parent.free-space;
+            summary:root.memory;
+            x:parent.width - self.width - 20*Palette.u;
+            y:(parent.height - self.height)/2;
+        }
     }
     if (message!="" && active) || (toast!="" && !active && role=="shell") : Banner {
         x:root.width - self.width - 18*Palette.u;y:root.active ? root.height - self.height - 63*Palette.u : 18*Palette.u;

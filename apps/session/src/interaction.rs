@@ -303,6 +303,7 @@ impl Core {
     }
     pub(super) fn work(&mut self, event: Update) -> Result<()> {
         match event {
+            Update::Memory(generation, tasks) => self.memory_ready(generation, tasks),
             Update::Listed { role, page, epoch } if self.ui.epoch(role) == Some(epoch) => {
                 self.ui.emit(role, Event::Browse(page))
             }

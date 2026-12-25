@@ -172,6 +172,14 @@ pub struct TransitionSpec {
     pub art: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
+pub struct TaskMemory {
+    pub task: String,
+    pub anonymous: u64,
+    pub swapped: Option<u64>,
+    pub estimated: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub enum Event {
     Network(crate::NetworkEvent),
     TouchKeyboard {
@@ -199,6 +207,7 @@ pub enum Event {
         blurred_apps: Vec<String>,
     },
     Tasks(Vec<Card>),
+    TaskMemory(Vec<TaskMemory>),
     /// Cosmetic only. The session still validates every input and focus handoff.
     Transition {
         generation: u64,

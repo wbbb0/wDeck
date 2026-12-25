@@ -2,6 +2,8 @@ mod appinfo;
 mod catalogue;
 #[cfg(target_os = "linux")]
 mod cgroup;
+#[cfg(target_os = "linux")]
+pub use cgroup::resources::{ResourceGroup, SessionGroups};
 mod game;
 mod kv;
 mod locale;
@@ -26,6 +28,8 @@ pub use game::{
     LaunchedGame, Runner, RuntimeFingerprint,
 };
 pub use nested::{nested_capabilities, NestedWindows};
+#[cfg(target_os = "linux")]
+pub use process::process_memory;
 pub use process::{
     inspect_process, ProcessEvidence, ProcessIdentity, ProcessMatch, ProcessSnapshot, RunIdentity,
 };

@@ -20,6 +20,7 @@ mod notices;
 mod osk;
 mod pages;
 mod repair;
+mod resources;
 mod run;
 mod scene;
 mod startup;
@@ -369,6 +370,9 @@ impl Core {
             ..Default::default()
         };
         let mut ui = clients::Clients::new(updates);
+        if managed {
+            ui.resources.enable();
+        }
         let seat = if managed {
             Some(std::env::var("WDECK_SESSION_ID")?)
         } else {
@@ -415,7 +419,7 @@ impl Core {
         )?;
         let network = network::State::open(&db, &mut workflow)?;
         let archives = wdeck_archive_ui::Archives::open(paths.saves.clone())?;
-        let run = run::Runtime::spawn(paths.clone());
+        let run = run::Runtime::spawn(paths.clone(), ui.resources.groups.clone());
         let workers = workers::Workers::new(&paths, seat);
         workers.queue(Work::Scan);
         workers.queue(Work::Apps);
@@ -543,6 +547,7 @@ impl Core {
     }
     fn tick(&mut self) -> Result<()> {
         self.network_tick();
+        self.sample_memory(false);
         self.refresh_focus_guard()?;
         self.checkpoint()?;
         self.idle_tick()?;

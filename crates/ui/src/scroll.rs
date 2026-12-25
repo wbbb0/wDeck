@@ -4,6 +4,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) const FRAME_FALLBACK: Duration = Duration::from_millis(20);
+pub(crate) fn significant(delta: f32) -> bool {
+    delta.is_finite() && delta.abs() >= 0.01
+}
+
 const SAMPLE_WINDOW: Duration = Duration::from_millis(100);
 const RELEASE_PAUSE: Duration = Duration::from_millis(65);
 const MIN_SAMPLE: Duration = Duration::from_millis(8);
@@ -58,7 +63,7 @@ impl Samples {
 
     pub fn record(&mut self, now: Instant, position: f32) {
         let previous = self.points[(self.next + self.points.len() - 1) % self.points.len()];
-        if position == previous.1 || !position.is_finite() {
+        if !significant(position - previous.1) {
             return;
         }
         self.points[self.next] = (now, position);
@@ -297,6 +302,18 @@ mod tests {
         assert_eq!(samples.velocity(at(765)), -800.);
         samples.record(at(780), -80.);
         assert_eq!(samples.velocity(at(780)), -MAX_SPEED);
+    }
+
+    #[test]
+    fn release_coordinate_rounding_cannot_reverse_the_drag() {
+        let now = Instant::now();
+        let mut samples = Samples::new(now);
+        samples.record(now + Duration::from_millis(12), 12.);
+        samples.record(now + Duration::from_millis(24), 24.);
+        samples.record(now + Duration::from_millis(25), 23.99995);
+        assert!(!significant(-0.00005));
+        assert!(significant(0.1));
+        assert_eq!(samples.velocity(now + Duration::from_millis(25)), 1000.);
     }
 
     #[test]

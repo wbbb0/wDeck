@@ -144,6 +144,7 @@ export component Footer inherits Rectangle {
     Rectangle {y:0px;height:1px;background:root.over-art ? Palette.line.with-alpha(root.progress) : Palette.line;}
     private property <length> start: (compact ? 4 : 19)*Palette.u;
     private property <length> available: max(0px, self.width - 2*start - (show-home ? 106*Palette.u : 0px));
+    out property <length> free-space: max(0px, available - measure.preferred-width - 20*Palette.u);
     private property <bool> overflow: measure.preferred-width > available;
     private property <bool> keep-priority: priority-measure.preferred-width + 56*Palette.u <= available;
     measure:=HorizontalLayout {

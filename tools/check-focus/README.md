@@ -57,3 +57,5 @@ python3 -B tools/check-focus/focus_check.py self-test
 `shoulders.py TEST_DIR --cycles 100` 对专用 A/B 测试窗口回放双肩按住、交接和释放。`ui_check.py` 只向已确认属于本次诊断库的 UI 发送输入，每次核对实际窗口身份和焦点，不用于真实游戏或正式库。
 
 `python3 -B tools/check-focus/idle.py 45` 只读取受管会话核心作用域的 CPU 和 PSS。测量时不运行游戏、移动焦点或中途切换会话。口径见 [M1.5 正式库静置结果](../../docs/validation/m1.5.md)。
+
+在主屏为 1920×1080 的隔离诊断会话中，打开文件管理的本地测试目录。目录内准备至少 96 个空文件夹，选中第一屏第二行。运行 `python3 -B tools/check-focus/scroll_cadence.py`。脚本仅向前台诊断版文件管理发送上下移动和十次向上拖动，记录 Gamescope 回调、渲染和实际滚动位置更新。切换焦点时要等脚本结束。遇到边界的手势不能计入惯性帧率。回调窗口、采样口径及限制见 [前台调度与帧率](../../docs/validation/foreground.md)。

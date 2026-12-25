@@ -8,11 +8,25 @@ proc=base/str(pid)
 assert (proc/'exe').resolve().name=='wdeck-session'
 group=(proc/'cgroup').read_text().strip().split(':',2)[2]
 cg=Path('/sys/fs/cgroup')/group.lstrip('/')
+if cg.name == "session":
+    cg = cg.parent
 assert cg.name.startswith("wdeck-core-") and cg.name.endswith(".scope")
+
+
+def members():
+    # cpu.stat already accounts for descendants. Keep the per-process sample
+    # aligned with that scope on both delegated and flat installations.
+    for path in cg.rglob("cgroup.procs"):
+        try:
+            yield from path.read_text().split()
+        except FileNotFoundError:
+            pass
+
+
 def snapshot():
     usage=int(dict(line.split() for line in (cg/'cpu.stat').read_text().splitlines())['usage_usec'])
     tasks={}
-    for item in (cg/'cgroup.procs').read_text().split():
+    for item in set(members()):
         p=base/item
         try:
             fields=(p/'stat').read_text().rsplit(')',1)[1].split()

@@ -29,7 +29,15 @@ impl DesktopApp {
         launch_app(self, run_id)
     }
     pub fn launch_before(&self, run_id: Uuid, deadline: std::time::Instant) -> Result<()> {
-        launch_checked(self, run_id, Some(deadline))
+        self.launch_with(run_id, deadline, |_| {})
+    }
+    pub fn launch_with(
+        &self,
+        run_id: Uuid,
+        deadline: std::time::Instant,
+        prepare: impl FnOnce(&mut Command),
+    ) -> Result<()> {
+        launch_checked(self, run_id, Some(deadline), prepare)
     }
 }
 
@@ -422,12 +430,13 @@ pub fn scan_apps() -> Vec<DesktopApp> {
 }
 
 pub fn launch_app(app: &DesktopApp, run_id: Uuid) -> Result<()> {
-    launch_checked(app, run_id, None)
+    launch_checked(app, run_id, None, |_| {})
 }
 fn launch_checked(
     app: &DesktopApp,
     run_id: Uuid,
     deadline: Option<std::time::Instant>,
+    prepare: impl FnOnce(&mut Command),
 ) -> Result<()> {
     let current = scan_apps()
         .into_iter()
@@ -445,6 +454,7 @@ fn launch_checked(
         deadline.is_none_or(|d| std::time::Instant::now() < d),
         "desktop launch deadline expired"
     );
+    prepare(&mut command);
     let status = command
         .arg("launch")
         .arg(&current.path)

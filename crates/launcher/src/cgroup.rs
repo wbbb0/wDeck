@@ -19,6 +19,8 @@ use std::{
 };
 use uuid::Uuid;
 
+pub(crate) mod resources;
+
 const ROOT: &str = "/sys/fs/cgroup";
 const CGROUP2_SUPER_MAGIC: libc::c_long = 0x6367_7270;
 

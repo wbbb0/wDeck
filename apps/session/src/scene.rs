@@ -460,6 +460,9 @@ impl Core {
         self.monitor.motion.cancel();
         self.focus_guard.cancel();
         self.device_surface(None)?;
+        if !passive {
+            self.ui.resources.select(role.task());
+        }
         self.waiting = Some((role, task.into(), passive, Instant::now()));
         self.focus.retire_input();
         self.focus.target = None;
@@ -542,6 +545,7 @@ impl Core {
         self.device_surface(scene.owner().role)?;
         self.trace("request");
         self.waiting = None;
+        self.ui.resources.focus(&scene);
         let generation = self.focus.request(scene);
         self.monitor
             .motion
@@ -1049,6 +1053,7 @@ impl Core {
     fn activated(&mut self, s: Scene) -> Result<()> {
         self.focus_guard.cancel();
         self.trace("active");
+        self.ui.resources.focus(&s);
         let owner = s.owner();
         let generation = self.focus.epoch;
         if s.base.role.is_none() {
@@ -1161,6 +1166,7 @@ impl Core {
             }
             Some(Role::Switcher) => {
                 self.cards();
+                self.sample_memory(true);
                 self.animate_switcher()?;
             }
             None => self.mark_played(&owner.task)?,

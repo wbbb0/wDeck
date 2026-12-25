@@ -32,6 +32,7 @@ struct Client {
     healthy: Instant,
 }
 pub struct Clients {
+    pub resources: crate::resources::Policy,
     next: u64,
     active: HashMap<Role, Client>,
     starts: HashMap<Role, VecDeque<Instant>>,
@@ -40,6 +41,7 @@ pub struct Clients {
 impl Clients {
     pub fn new(sink: Sender<Update>) -> Self {
         Self {
+            resources: Default::default(),
             next: 0,
             active: HashMap::new(),
             starts: HashMap::new(),
@@ -95,7 +97,11 @@ impl Clients {
         let output = input.try_clone()?;
         let socket = input.try_clone()?;
         output.set_write_timeout(Some(Duration::from_secs(3)))?;
+        let group = self.resources.prepare(&mut cmd, role);
         let child = cmd.spawn()?;
+        if let Some(group) = group {
+            self.resources.bind(role.task(), group);
+        }
         self.next += 1;
         let epoch = self.next;
         let tx_sink = self.sink.clone();
@@ -242,10 +248,14 @@ impl Clients {
     }
     pub fn remove(&mut self, role: Role) {
         if let Some(mut c) = self.active.remove(&role) {
+            let scope = self.resources.forget(role.task());
             let _ = c.tx.try_send(Event::Exit);
             drop(c.tx);
             let _ = c.socket.shutdown(std::net::Shutdown::Both);
             thread::spawn(move || {
+                // Keep the pinned scope until wait() has reaped this client.
+                // Removing a populated cgroup would leave it behind on each restart.
+                let _scope = scope;
                 for _ in 0..25 {
                     if c.child.try_wait().ok().flatten().is_some() {
                         return;

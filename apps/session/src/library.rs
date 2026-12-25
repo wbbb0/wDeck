@@ -694,6 +694,7 @@ impl Core {
         self.launch_focused(id);
         self.monitor.motion.forget_anchor(id);
         self.focus.forget(id);
+        self.ui.resources.forget(id);
         self.tasks.remove(id);
         self.activity.clear_exit(id);
         self.refresh_task_notice(id)?;
@@ -723,6 +724,10 @@ impl Core {
             _ => false,
         };
         match event {
+            Update::Resources(task, group) => {
+                self.ui.resources.bind(&task, group);
+                return Ok(());
+            }
             Update::Nested(task, run) => {
                 if self.tasks.present(&task) {
                     self.tasks.nested.insert(task, run);

@@ -1,3 +1,5 @@
+#[path = "wdeck-switcher/memory.rs"]
+mod memory;
 #[path = "wdeck-switcher/preview.rs"]
 mod preview;
 use wdeck_protocol::*;
@@ -13,6 +15,7 @@ fn main() -> anyhow::Result<()> {
 #[derive(Default)]
 struct Switcher {
     previews: preview::Previews,
+    memory: memory::Memory,
     cards: Vec<Card>,
     index: usize,
     scroll: f32,
@@ -58,6 +61,7 @@ fn task_line(card: &Card, c: &mut Context) -> Line {
 }
 impl Switcher {
     fn with_preview(&self, mut line: Line, card: Option<&Card>) -> Line {
+        line.value = self.memory.label(line.id.as_str()).into();
         line.snapshot = card
             .and_then(|card| self.previews.image(card))
             .unwrap_or_default();
@@ -179,6 +183,9 @@ impl wdeck_ui::Application for Switcher {
                     }
                 });
             }
+            Action::Receive(Event::TaskMemory(entries)) => {
+                c.w.set_memory(self.memory.update(entries));
+            }
             Action::Receive(Event::Tasks(list)) => {
                 let old = self.cards.get(self.index).map(|g| &g.id);
                 self.index = list
@@ -205,6 +212,8 @@ impl wdeck_ui::Application for Switcher {
                 }
             }
             Action::Receive(Event::Activation { active: false, .. }) => {
+                self.memory = Default::default();
+                c.w.set_memory(Default::default());
                 self.previews.activate(false);
                 c.w.set_preview_fade_task(Default::default());
                 let _ = c.w.get_preview_progress();

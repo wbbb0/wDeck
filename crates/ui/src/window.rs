@@ -126,30 +126,27 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         slint::CloseRequestResponse::KeepWindowShown
     });
     let timed = std::env::var_os("WDECK_TIMING").is_some();
-    if timed || role.is_layer() || role == Role::Home {
-        w.window()
-            .set_rendering_notifier(move |state, _| {
-                if matches!(state, slint::RenderingState::AfterRendering) {
-                    if timed {
-                        timing(role, "render");
-                    }
-                    if role.is_layer() || role == Role::Home {
-                        RT.with(|slot| {
-                            let Ok(mut runtime) = slot.try_borrow_mut() else {
-                                return;
-                            };
-                            let Some(rt) = runtime.as_mut() else { return };
-                            if rt.c.exit_token.is_some() && rt.c.w.get_exit_painted() {
-                                if let Some(token) = rt.c.exit_token.take() {
-                                    rt.c.send(Command::TransitionDone(token));
-                                }
-                            }
-                        });
+    let _ = w.window().set_rendering_notifier(move |state, _| {
+        if matches!(state, slint::RenderingState::AfterRendering) {
+            if timed {
+                timing(role, "render");
+            }
+            RT.with(|slot| {
+                let Ok(mut runtime) = slot.try_borrow_mut() else {
+                    return;
+                };
+                let Some(rt) = runtime.as_mut() else { return };
+                if rt.c.fling.is_some() {
+                    rt.c.schedule_scroll(Duration::ZERO);
+                }
+                if rt.c.exit_token.is_some() && rt.c.w.get_exit_painted() {
+                    if let Some(token) = rt.c.exit_token.take() {
+                        rt.c.send(Command::TransitionDone(token));
                     }
                 }
-            })
-            .ok();
-    }
+            });
+        }
+    });
     let (conn, n) = x11rb::connect(None)?;
     let screen = &conn.setup().roots[n];
     w.window().set_size(slint::PhysicalSize::new(
@@ -186,6 +183,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         msg_timer: slint::Timer::default(),
         current_toast: None,
         scroll_timer: slint::Timer::default(),
+        timed,
         contact: None,
         fling: None,
     };

@@ -45,6 +45,7 @@ impl SystemAction {
 }
 
 pub enum Work {
+    Memory(crate::resources::Sample),
     Startup(Option<bool>),
     QuickToggle {
         ticket: u64,
@@ -118,6 +119,7 @@ pub(super) enum QuickReadback {
 }
 
 pub enum Update {
+    Memory(u64, Vec<TaskMemory>),
     Startup(crate::startup::Readback),
     Listed {
         role: Role,
@@ -316,6 +318,7 @@ impl Workers {
         thread::spawn(move || {
             for job in jobs {
                 let ev = match job {
+                    Work::Memory(sample) => Update::Memory(sample.generation, sample.read()),
                     Work::Scan | Work::ManualScan => {
                         let user = matches!(job, Work::ManualScan);
                         let steam = wdeck_launcher::default_steam_root();
@@ -368,7 +371,8 @@ impl Workers {
             Work::IdleProbe => &self.idle_probe,
             Work::SleepMain { .. } | Work::WakeMain => &self.main,
             Work::SleepBottom | Work::WakeBottom { .. } => &self.bottom,
-            Work::Scan
+            Work::Memory(_)
+            | Work::Scan
             | Work::ManualScan
             | Work::RuntimeCheck(_, _)
             | Work::Legacy(_)

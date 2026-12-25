@@ -185,7 +185,7 @@ impl Tasks {
     }
     // Group live windows, not launch requests or past visits. A modal
     // replaces its parent's target without changing the card's identity.
-    fn visible_tasks(&self) -> HashMap<&str, &WindowInfo> {
+    pub(super) fn visible_tasks(&self) -> HashMap<&str, &WindowInfo> {
         let mut targets: HashMap<&str, &WindowInfo> = HashMap::new();
         for window in &self.windows {
             let Some(task) = self.candidate(window) else {

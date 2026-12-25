@@ -44,6 +44,7 @@ pub enum Start {
     Stop,
 }
 pub enum Update {
+    Resources(String, wdeck_launcher::ResourceGroup),
     Nested(String, Uuid),
     StopOffer(String, Option<StopOffer>),
     Warning(&'static str),
@@ -493,7 +494,7 @@ struct Desktop {
     last: Vec<Process>,
 }
 impl Runtime {
-    pub fn spawn(paths: Paths) -> Self {
+    pub fn spawn(paths: Paths, groups: Option<wdeck_launcher::SessionGroups>) -> Self {
         let (requests, commands) = bounded::<Start>(32);
         let (tx, messages) = bounded(100);
         thread::spawn(move || {
@@ -591,12 +592,17 @@ impl Runtime {
                                     last: vec![],
                                 },
                             );
+                            let group = groups.as_ref().and_then(|g| g.child());
+                            if let Some(group) = &group {
+                                let _ = tx.send(Update::Resources(task.clone(), group.clone()));
+                            }
                             thread::spawn(move || {
-                                let _ = result.send((
-                                    task,
-                                    token,
-                                    app.launch_before(token, deadline).is_ok(),
-                                ));
+                                let launched = app.launch_with(token, deadline, |cmd| {
+                                    if let Some(group) = group {
+                                        group.attach(cmd);
+                                    }
+                                });
+                                let _ = result.send((task, token, launched.is_ok()));
                             });
                         }
                         Start::Client => {
@@ -656,6 +662,9 @@ impl Runtime {
                                     task.clone(),
                                     game.handle.identity().run_id,
                                 ));
+                            }
+                            if let Some(group) = game.handle.resources() {
+                                let _ = tx.send(Update::Resources(task.clone(), group));
                             }
                             active.insert(task, game);
                             force = true;
@@ -849,7 +858,7 @@ exit 0
         let guard = store.lock_for(id, &roots, record.install.origin.as_ref())?;
         let before =
             wdeck_archive_ui::after_exit(&paths.saves, guard, &roots, policy.clone())?.unwrap();
-        let runtime = Runtime::spawn(paths.clone());
+        let runtime = Runtime::spawn(paths.clone(), None);
         let deadline = Instant::now() + Duration::from_secs(12);
         runtime
             .requests

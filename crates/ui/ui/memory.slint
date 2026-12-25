@@ -1,0 +1,38 @@
+import {Palette,Label} from "theme.slint";
+
+export struct MemoryBar {
+    apps: string, compressed: string, other: string, available: string,
+    app-share: float, compressed-share: float, other-share: float,
+}
+
+component Legend inherits HorizontalLayout {
+    in property <color> ink;
+    in property <string> title;
+    spacing: 4*Palette.u;
+    Rectangle { width:7*Palette.u;height:self.width;border-radius:self.width/2;
+        y:(parent.height - self.height)/2;background:root.ink; }
+    Label { text:root.title;font-size:12*Palette.u; }
+}
+
+export component MemoryMeter inherits Rectangle {
+    in property <MemoryBar> summary;
+    width:legend.preferred-width;height:31*Palette.u;
+    private property <color> apps: Palette.light ? #126fa9 : #70c7ff;
+    private property <color> compressed: Palette.light ? #b75c07 : #ffb666;
+    private property <color> other: Palette.low;
+    private property <color> free: Palette.line;
+    legend:=HorizontalLayout {
+        width:parent.width;height:19*Palette.u;spacing:14*Palette.u;
+        Legend { ink:root.apps;title:"应用 " + root.summary.apps; }
+        if root.summary.compressed!="" : Legend { ink:root.compressed;title:"压缩 " + root.summary.compressed; }
+        Legend { ink:root.other;title:"其他 " + root.summary.other; }
+        Legend { ink:root.free;title:"可用 " + root.summary.available; }
+    }
+    Rectangle {
+        y:parent.height - self.height;width:parent.width;height:5*Palette.u;
+        background:root.free;border-radius:self.height/2;clip:true;
+        used:=Rectangle {x:0px;width:parent.width*root.summary.app-share;background:root.apps;}
+        zip:=Rectangle {x:used.width;width:parent.width*root.summary.compressed-share;background:root.compressed;}
+        Rectangle {x:zip.x + zip.width;width:parent.width*root.summary.other-share;background:root.other;}
+    }
+}

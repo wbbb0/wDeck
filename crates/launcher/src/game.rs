@@ -55,10 +55,19 @@ pub struct LaunchedGame {
     prefix: Option<PathBuf>,
     _lock: Option<File>,
     #[cfg(target_os = "linux")]
-    scope: Option<crate::cgroup::OwnedScope>,
+    scope: Option<std::sync::Arc<crate::cgroup::OwnedScope>>,
 }
 
 impl LaunchedGame {
+    #[cfg(target_os = "linux")]
+    pub fn resources(&self) -> Option<crate::ResourceGroup> {
+        let group = self.identity.dedicated_cgroup.as_ref()?;
+        if self.identity.cgroup.as_ref() != Some(group) {
+            return None;
+        }
+        self.scope.clone().map(crate::ResourceGroup)
+    }
+
     pub fn is_nested(&self) -> bool {
         self.nested_host.is_some()
     }
@@ -465,7 +474,7 @@ fn launch_with(
         prefix,
         _lock: lock,
         #[cfg(target_os = "linux")]
-        scope: owned_scope,
+        scope: owned_scope.map(std::sync::Arc::new),
     })
 }
 

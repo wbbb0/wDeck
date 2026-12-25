@@ -118,6 +118,27 @@ impl ProcessSnapshot {
     }
 }
 
+/// Read only a tracked process. Recheck start time across the procfs reads
+/// so an exiting game cannot donate a recycled PID to another card.
+#[cfg(target_os = "linux")]
+pub fn process_memory(id: ProcessIdentity) -> Option<(u64, u64)> {
+    if stat(id.pid)?.identity != id {
+        return None;
+    }
+    let raw = read_bounded(&proc_path(id.pid, "status"), 32 * 1024).ok()?;
+    let status = std::str::from_utf8(&raw).ok()?;
+    let kb = |name: &str| -> Option<u64> {
+        let mut fields = status
+            .lines()
+            .find_map(|s| s.strip_prefix(name))?
+            .split_whitespace();
+        let value = fields.next()?.parse::<u64>().ok()?.checked_mul(1024)?;
+        (fields.next()? == "kB").then_some(value)
+    };
+    let result = (kb("RssAnon:")?, kb("VmSwap:")?);
+    (stat(id.pid)?.identity == id).then_some(result)
+}
+
 pub fn inspect_process(pid: u32) -> Result<ProcessIdentity> {
     info(pid)
         .map(|record| record.identity)
@@ -475,6 +496,15 @@ impl TerminationTarget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_accounting_refuses_a_stale_identity() {
+        let mut me = inspect_process(std::process::id()).unwrap();
+        assert!(process_memory(me).is_some());
+        me.start_ticks += 1;
+        assert!(process_memory(me).is_none());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

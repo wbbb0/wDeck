@@ -272,6 +272,7 @@ pub struct Context {
     msg_timer: slint::Timer,
     pub current_toast: Option<Toast>,
     scroll_timer: slint::Timer,
+    timed: bool,
     contact: Option<Contact>,
     fling: Option<(Surface, Fling)>,
     pub theme: Theme,
@@ -305,12 +306,18 @@ impl Context {
             return false;
         };
         self.fling = Some((surface, fling));
-        self.scroll_timer.start(
-            slint::TimerMode::Repeated,
-            Duration::from_millis(16),
-            || dispatch(Action::ScrollTick),
-        );
+        self.w.window().request_redraw();
+        self.schedule_scroll(scroll::FRAME_FALLBACK);
         true
+    }
+
+    // One outstanding tick per surface. AfterRendering replaces this fallback
+    // with an event-loop callback, never mutating the model inside the renderer.
+    fn schedule_scroll(&self, delay: Duration) {
+        self.scroll_timer
+            .start(slint::TimerMode::SingleShot, delay, || {
+                dispatch(Action::ScrollTick)
+            });
     }
 
     pub fn scrolling(&self, surface: Surface) -> bool {
@@ -730,7 +737,15 @@ impl Runtime {
                 if self.c.contact.as_ref().is_none_or(|p| p.surface != surface) {
                     return false;
                 }
+                // Virtualized rows can shift by a fraction of a pixel while
+                // Slint maps release coordinates back into the viewport.
+                if !scroll::significant(delta) {
+                    return false;
+                }
                 let moved = self.scroll(surface, delta);
+                if moved && self.c.timed {
+                    window::timing(self.c.role, "movement");
+                }
                 if let Some(contact) = self.c.contact.as_mut() {
                     contact.move_by(now, delta);
                     contact.moved = moved;
@@ -769,7 +784,12 @@ impl Runtime {
         let surface = *surface;
         if let Some((delta, again)) = fling.step(Instant::now()) {
             let moved = self.scroll(surface, delta);
+            if moved && self.c.timed {
+                window::timing(self.c.role, "fling");
+            }
             if moved && again {
+                self.c.schedule_scroll(scroll::FRAME_FALLBACK);
+                self.c.w.window().request_redraw();
                 return true;
             }
         }

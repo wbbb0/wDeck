@@ -21,6 +21,13 @@ pub struct Backlight {
     pub write_blocked: bool,
 }
 
+impl Backlight {
+    /// The wDeck fallback for a writable percentage-based panel.
+    pub fn default_percent(&self) -> Option<u8> {
+        (!self.write_blocked && self.max >= 100).then_some(35)
+    }
+}
+
 /// Set by the temporary launcher after device-tree identification. Never
 /// infer a secondary panel from an installed helper or a stale state file.
 pub fn has_bottom_panel() -> bool {
@@ -131,12 +138,41 @@ impl AudioTarget {
     pub fn input(&self) -> bool {
         self.input
     }
+
+    fn default_output_percent(&self) -> Option<u8> {
+        if self.input {
+            return None;
+        }
+        let port = self.port.as_ref()?.to_ascii_lowercase();
+        let has = |name| {
+            port.split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|part| part == name)
+        };
+        if has("headphones") || has("headphone") || has("headset") {
+            Some(15)
+        } else if has("earpiece") {
+            Some(20)
+        } else if has("speaker") || has("speakers") {
+            Some(30)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AudioReading {
     pub target: AudioTarget,
     pub level: AudioLevel,
+}
+
+impl AudioReading {
+    /// Keep a reset within ten points of the confirmed output level when it increases volume.
+    pub fn default_percent(&self) -> Option<u8> {
+        self.target
+            .default_output_percent()
+            .filter(|&target| u16::from(target) <= self.level.percent.saturating_add(10))
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -592,6 +628,22 @@ mod tests {
         }
         assert_eq!(read_power(path.path()).battery_percent, Some(75));
         assert_eq!(read_power(path.path()).plugged, Some(true));
+    }
+
+    #[test]
+    fn output_defaults_respect_the_route_and_current_volume() {
+        let mut reading = audio_fixture(1, 55, true);
+        assert_eq!(reading.default_percent(), Some(30));
+        reading.target.port = Some("[Out] Headphones".into());
+        assert_eq!(reading.default_percent(), Some(15));
+        reading.level.percent = 0;
+        assert_eq!(reading.default_percent(), None);
+        reading.level.percent = 55;
+        reading.target.input = true;
+        assert_eq!(reading.default_percent(), None);
+        reading.target.input = false;
+        reading.target.port = Some("hdmi-output".into());
+        assert_eq!(reading.default_percent(), None);
     }
 
     fn audio_fixture(index: u32, percent: u16, muted: bool) -> AudioReading {

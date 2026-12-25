@@ -164,12 +164,7 @@ impl Core {
         Ok(())
     }
     pub(super) fn card_list(&self) -> Vec<Card> {
-        let mut list = vec![Card {
-            id: "home".into(),
-            title: "主页".into(),
-            subtitle: "wDeck".into(),
-            ..Card::default()
-        }];
+        let mut list = Vec::new();
         if self.known_task("files") {
             list.push(Card {
                 id: "files".into(),
@@ -191,7 +186,7 @@ impl Core {
         for c in &mut list {
             c.foreground = Some(&c.id) == task.as_ref();
         }
-        list[1..].sort_by_key(|c| {
+        list.sort_by_key(|c| {
             (
                 self.focus
                     .history
@@ -329,7 +324,7 @@ impl Core {
         let already_open = self.known_task(id);
         if self.tasks.present(id) && !install_request {
             if already_open {
-                return self.go(id);
+                return self.open_task(id);
             }
             if id != "steam" {
                 self.inform("正在等待应用窗口");
@@ -365,14 +360,16 @@ impl Core {
             self.refresh_steam_details()?;
         }
         if already_open {
-            return self.go(id);
+            return self.open_task(id);
         }
         self.pending_launch.insert(id.into(), Instant::now());
         self.monitor.launch_gate = Default::default();
         self.launching = Some(id.into());
         self.library();
         self.cards();
-        self.inform("正在启动…");
+        if !self.show_launch_card(id) {
+            self.inform("正在启动…");
+        }
         Ok(())
     }
     pub(super) fn can_install(&self, game: &db::Record) -> bool {
@@ -470,7 +467,7 @@ impl Core {
             }
             GameAction::Play => {
                 if self.known_task(id) {
-                    return self.go(id);
+                    return self.open_task(id);
                 }
                 let first = r.last_played == 0
                     && !self.pending_launch.contains_key(id)
@@ -548,6 +545,7 @@ impl Core {
         Ok(())
     }
     pub(super) fn launch_focused(&mut self, task: &str) {
+        self.clear_launch_card(task);
         self.pending_launch.remove(task);
         self.dispatched.remove(task);
         if self.launching.as_deref() == Some(task) {
@@ -556,7 +554,11 @@ impl Core {
         }
     }
     pub(super) fn find_launch(&mut self) -> Result<()> {
-        if self.focus.target.is_some() || self.waiting.is_some() || !self.focus.confirmed {
+        if self.focus.target.is_some()
+            || self.waiting.is_some()
+            || !self.focus.confirmed
+            || self.monitor.motion.closing(self.focus.epoch)
+        {
             return Ok(());
         }
         let superseded = self
@@ -582,7 +584,7 @@ impl Core {
                 .active()
                 .is_some_and(|t| t.role == Some(Role::Home))
         {
-            return self.go(&id);
+            return self.open_task(&id);
         }
         self.launch_focused(&id);
         if self.owner_task().as_ref() != Some(&id) {
@@ -612,6 +614,7 @@ impl Core {
             .collect::<Vec<_>>();
         for id in expired {
             if self.launching.as_ref() == Some(&id) {
+                self.clear_launch_card(&id);
                 self.launching = None;
                 self.monitor.launch_gate = Default::default();
                 self.inform("启动等待超时，仍在核对进程");

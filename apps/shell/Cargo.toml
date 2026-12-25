@@ -9,3 +9,4 @@ license.workspace = true
 anyhow.workspace = true
 wdeck-protocol.workspace = true
 wdeck-ui.workspace = true
+wdeck-platform.workspace = true

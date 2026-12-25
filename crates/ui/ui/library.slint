@@ -95,6 +95,13 @@ export component Library inherits Rectangle {
     property <length> travel: self.height;
     property <length> y-offset: travel*displacement;
     animate y-offset {duration: root.dragging || !root.visible ? 0ms : Palette.smooth;easing:cubic-bezier(0.2,0.77,0.14,1);}
+    out property <length> entry-x:top ? (hero-focus=="play" ? play-btn.x : side + last*pitch - history-view.offset-x)
+        : side + mod(current,max(1,columns))*pitch;
+    out property <length> entry-y:top ? (hero-focus=="play" ? play-btn.y : self.height - th - 28*Palette.u) - y-offset
+        : all.y + 74*Palette.u + floor(current/max(1,columns))*line - grid-view.offset-y;
+    out property <length> entry-width:top && hero-focus=="play" ? play-btn.width : tw;
+    out property <length> entry-height:top && hero-focus=="play" ? play-btn.height : th;
+    out property <bool> entry-visible:entry-y>=(top ? 0px : all.y + grid-view.y) && entry-y+entry-height<=self.height;
     recent-pane:=Rectangle {
         visible:root.have-recent;
         y: -root.y-offset; width: root.width; height: root.height; clip:true;

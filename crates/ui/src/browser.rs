@@ -588,14 +588,6 @@ impl Browser {
             &c.w,
             &[
                 (Nav::B, up),
-                (
-                    Nav::A,
-                    if self.selected().is_some_and(|it| !it.directory) {
-                        "打开"
-                    } else {
-                        "进入"
-                    },
-                ),
                 (Nav::X, if picker { "菜单" } else { "新建标签" }),
                 (Nav::Y, if picker { "选择" } else { "菜单" }),
                 (Nav::Lt, "回到顶部"),

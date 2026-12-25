@@ -89,6 +89,9 @@ impl Core {
             return Ok(());
         }
         if self.monitor.motion.closing(generation) {
+            if matches!(msg.command, Command::Back | Command::Home) {
+                self.reverse_exit(r)?;
+            }
             return Ok(());
         }
         // Commands already queued by the first wake gesture must not activate
@@ -98,7 +101,12 @@ impl Core {
         }
         match msg.command {
             Command::Home => self.home_shortcut()?,
+            Command::ShowHome if r == Role::Switcher => self.show_home()?,
+            Command::LaunchAnchor { task, rect } if r == Role::Home => {
+                self.monitor.motion.set_anchor(task, rect);
+            }
             Command::Quick if r == Role::Shell => self.return_from_layer()?,
+            Command::Back if r == Role::Home && self.dismiss_launch_card() => {}
             Command::Back => self.back(r)?,
             Command::Exit => match r {
                 Role::Files => self.close("files")?,
@@ -135,10 +143,16 @@ impl Core {
             Command::Terminate { id, run } if r == Role::Switcher => {
                 self.terminate_run(&id, &run)?
             }
-            Command::Shelf { tab } if r == Role::Shell && tab < 4 => {
+            Command::Shelf { tab } if r == Role::Shell => {
                 self.pages.shelf = tab;
                 self.pages.detail = None;
                 self.open_shelf()?;
+            }
+            Command::SettingsCategory(category) if r == Role::Home => {
+                self.settings_category(r, category)?
+            }
+            Command::Details { revision, key } if r == Role::Shell => {
+                self.quick_details(r, revision, &key)?
             }
             Command::Field {
                 revision,
@@ -288,6 +302,7 @@ impl Core {
                 self.status();
                 self.update_quick()?;
             }
+            Update::QuickToggle(ticket, result) => self.quick_toggle_done(ticket, result)?,
             Update::Audio(status) => {
                 self.control.snapshot.merge_audio(status);
                 self.update_audio_views()?;
@@ -627,7 +642,7 @@ impl Core {
         if !self.notices.exists(id, revision) {
             return Ok(());
         }
-        self.pages.shelf = 2;
+        self.pages.shelf = ShelfTab::Notices;
         self.pages.detail = Some(id.into());
         self.layer(Role::Shell, false)
     }

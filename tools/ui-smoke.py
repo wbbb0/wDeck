@@ -22,11 +22,14 @@ def read_exact(link, size):
         data.extend(chunk)
     return data
 
-def read(link):
-    header = read_exact(link, 6)
-    version, size = struct.unpack("<HI", header)
-    assert version==1 and 0<size<131072
-    return json.loads(read_exact(link, size))
+def read(link, anchors=False):
+    while True:
+        header = read_exact(link, 6)
+        version, size = struct.unpack("<HI", header)
+        assert version==1 and 0<size<131072
+        request = json.loads(read_exact(link, size))
+        if anchors or "LaunchAnchor" not in request["command"]:
+            return request
 
 def send(link, obj):
     data = json.dumps(obj).encode()
@@ -484,17 +487,19 @@ def exercise_shell(app, out, tmp):
             expect({"Field": {"revision": revision, "key": name, "value": str(value)}}, action)
 
         redraw(1, 28)
-        # Right must not enter the content pane.
+        # Initial focus is on the first control and B returns to the rail.
         nav("right")
+        fence("Right cannot adjust the initial control")
+        nav("b")
         nav("down")
-        expect({"Shelf": {"tab": 1}}, "verify initial rail focus")
+        expect({"Shelf": {"tab": "device"}}, "B moves focus to the rail")
         nav("up")
-        expect({"Shelf": {"tab": 0}}, "return to quick controls")
+        expect({"Shelf": {"tab": "controls"}}, "return to quick controls")
         geometry = dict(line.split("=", 1) for line in xd("getwindowgeometry", "--shell", win).splitlines())
         assert (geometry["WIDTH"], geometry["HEIGHT"]) == ("1280", "720"), geometry
         time.sleep(0.4)
-        # At this screen size (1102, 150) is 62% along the second row's track.
-        xd("mousemove", "--sync", "--window", win, 1102, 150, "click", 1)
+        # At this screen size (1102, 194) is 62% along the second row's track.
+        xd("mousemove", "--sync", "--window", win, 1102, 194, "click", 1)
         expect_field(1, "brightness", 62, "mouse click on the second slider")
         redraw(1, 62)
         key("Right")
@@ -516,14 +521,14 @@ def exercise_shell(app, out, tmp):
         expect_field(2, "brightness", 63, "Left keeps focus on the slider")
         key("Escape", "Escape")
         nav("down")
-        expect({"Shelf": {"tab": 1}}, "B returns to the rail outside adjustment")
+        expect({"Shelf": {"tab": "device"}}, "B returns to the rail outside adjustment")
         nav("up")
-        expect({"Shelf": {"tab": 0}}, "return to quick controls")
+        expect({"Shelf": {"tab": "controls"}}, "return to quick controls")
         redraw(3, 62)
         nav("a")  # Enter the rail's selected page; brightness is still highlighted.
         nav("a")
         fence("re-enter brightness adjustment")
-        xd("mousemove", "--sync", "--window", win, 1075, 69, "click", 1)
+        xd("mousemove", "--sync", "--window", win, 1075, 113, "click", 1)
         expect_field(3, "volume", 55, "point at a different slider during adjustment")
         redraw(4, 62, volume=55)
         nav("right")
@@ -588,7 +593,7 @@ def exercise_shell(app, out, tmp):
         screenshot(out,"sidebar-drag")
         fence("drag over a sidebar control does not submit it")
         nav("a")
-        expect_field(16,"item4","","sidebar focus follows drag")
+        expect_field(16,"item3","","sidebar focus follows drag")
         print("Shell control adjustment smoke passed")
 
 def check_volume_indicator(link, role):
@@ -615,25 +620,31 @@ def check_volume_indicator(link, role):
     send(link, {"VolumeIndicator": None})
 
 
+def switcher_motion(link, generation, kind=None, source="", anchor=None,
+                    destination="", token=0, direction=0):
+    transition = dict(generation=generation, token=token, destination=destination,
+                      direction=direction)
+    if kind:
+        transition["visual"] = dict(kind=kind, source=source, anchor=anchor)
+    send(link, {"Transition": transition})
+
+
 def exercise_motion(app, tmp):
-    # Sample rendered pixels, not just TransitionDone. A lazy binding can jump
-    # straight to its endpoint while the focus handshake still succeeds.
     with client(app, "switcher", tmp) as (link, _):
         cards = [dict(id=name, title=name, subtitle="", art="", close_label="",
                       foreground=i == 0, attention=False)
-                 for i, name in enumerate(["home", "files"])]
+                 for i, name in enumerate(["fixture-game", "files"])]
 
         def frames():
-            end = time.monotonic() + .38
+            end = time.monotonic() + .36
             widths, gaps = [], []
             while time.monotonic() < end:
                 frame = ImageGrab.grab().convert("RGB")
                 w, h = frame.size
-                y = int(h * .26)  # Above the icons, across the two dark task cards.
+                y = int(h * .19)
                 row = frame.crop((0, y, w, y+1)).getchannel("R").tobytes()
                 widths.append(row.count(37) / w)
-                # Two fullscreen cards travel together with a narrow black seam.
-                if widths[-1] > .97:
+                if widths[-1] > .95:
                     gap = row.find(bytes(5))
                     if 0 < gap < w-5:
                         gaps.append(gap)
@@ -644,14 +655,6 @@ def exercise_motion(app, tmp):
             send(link, {"Activation": dict(generation=generation, active=active,
                                            visible=active, task="switcher")})
 
-        def transition(token, direction):
-            send(link, {"Transition": dict(generation=token, token=token,
-                                          destination="files" if direction else "home",
-                                          direction=direction)})
-            result = frames()
-            assert read(link)["command"] == {"TransitionDone": token}
-            return result
-
         for generation, direction in enumerate([0, 0, 1, -1, 0], 1):
             reduced = generation == 5
             if reduced:
@@ -659,20 +662,43 @@ def exercise_motion(app, tmp):
             if generation > 1:
                 activate(generation, True)
             send(link, {"Tasks": cards})
+            switcher_motion(link, generation, "enter", "fixture-game", "fixture-game")
             widths, _ = frames()
-            assert .45 < widths[-1] < .65, widths
+            assert .5 < widths[-1] < .69, widths
             if reduced:
-                assert not any(.65 < w < .99 for w in widths), widths
+                assert not any(.69 < w < .99 for w in widths), widths
                 break
-            assert len({w for w in widths if .57 < w < .99}) >= 2, widths
-            widths, gaps = transition(generation, direction)
+            assert len({w for w in widths if .69 < w < .99}) >= 2, widths
+            if generation == 1:
+                switcher_motion(link, 1, "expand_task", "fixture-game", "files", "files", 99)
+                time.sleep(.075)
+                switcher_motion(link, 1, "expand_task", "fixture-game", "files")
+                widths, _ = frames()
+                assert .5 < widths[-1] < .69, widths
+                assert len({w for w in widths if .69 < w < .99}) >= 2, widths
+                send(link, {"Ping": 1})
+                assert read(link)["command"] == {"Pong": 1}, "reversal completed an obsolete handoff"
+            switcher_motion(link, generation, "slide" if direction else "expand_task",
+                            "fixture-game", "files", "files", generation, direction)
+            widths, gaps = frames()
+            assert read(link)["command"] == {"TransitionDone": generation}
             if direction:
                 assert len(gaps) >= 2 and direction * (gaps[0] - gaps[-1]) > 40, gaps
             else:
-                assert widths[-1] > .99 and any(.60 < w < .97 for w in widths), widths
+                assert widths[-1] > .99 and any(.69 < w < .97 for w in widths), widths
             activate(generation, False)
             time.sleep(.12)
-        print("Switcher rendered entry, reopen, expansion, both slide directions and reduced motion passed")
+        send(link, {"Theme": {"reduced": False}})
+        activate(6, False)
+        activate(7, True)
+        switcher_motion(link, 7, "enter", "home")
+        widths, _ = frames()
+        assert .5 < widths[-1] < .69 and max(widths)<.69, widths
+        switcher_motion(link, 7, "reveal_home", "home", destination="home", token=8)
+        widths, _ = frames()
+        assert widths[-1]<.01 and max(widths)<.69, widths
+        assert read(link)["command"] == {"TransitionDone": 8}
+        print("Switcher rendered entry, expansion, both slides, Home fade and reduced motion passed")
 
 
 def exercise_switcher(app, tmp):
@@ -683,30 +709,48 @@ def exercise_switcher(app, tmp):
                  foreground=i == 0, attention=False)
             for i in range(30)
         ]
+        cards[0]["close_label"] = "关闭窗口"
+        cards[0]["terminate_run"] = "run-0"
+        cards[1]["terminate_run"] = "run-1"
         send(link, {"Tasks": cards})
         time.sleep(.45)
         check_volume_indicator(link, "switcher")
 
+        def fence(challenge, message):
+            send(link, {"Ping": challenge})
+            assert read(link)["command"] == {"Pong": challenge}, message
+
+        key("Page_Up")
+        assert read(link)["command"] == "ShowHome"
+        key("space")
+        time.sleep(.48)
+        key("Menu")
+        assert read(link)["command"] == {"Close": {"id": "task-0"}}
+        key("Right", "space")
+        fence(20, "X must not fall back to terminating a process")
+        key("Menu", "Return")
+        time.sleep(.48)
+        key("Menu")
+        assert read(link)["command"] == {"Terminate": {"id": "task-1", "run": "run-1"}}
+
         def swipe(linger, brake=False, refresh=False):
-            key("Page_Up")
+            switcher_motion(link, 1, "enter", "task-0", "task-0")
+            time.sleep(.24)
             events = ["mousemove", 150, 590, "mousedown", 1, "sleep", .025,
                       "mousemove", 150, 430]
             if refresh:
                 xd(*events)
                 send(link, {"Tasks":[dict(card, subtitle="Refreshed") for card in cards]})
-                send(link, {"Ping":8})
-                assert read(link)["command"] == {"Pong":8}
+                fence(8, "metadata refresh must preserve the active drag")
                 events = []
             events += ["sleep", .045, "mousemove", 150, 290, "sleep", linger, "mouseup", 1]
             if brake:
                 events += ["sleep", .025, "mousemove", 150, 340, "click", 1]
             xd(*events)
             time.sleep(.7)
-            send(link, {"Ping": 7})
-            assert read(link)["command"] == {"Pong": 7}, "drag activated a task"
+            fence(7, "drag activated a task")
             key("Return")
-            task = read(link)["command"]["Switch"]["id"]
-            return int(task.removeprefix("task-"))
+            return int(read(link)["command"]["Switch"]["id"].removeprefix("task-"))
 
         held = swipe(.14)
         fast = swipe(0)
@@ -715,31 +759,57 @@ def exercise_switcher(app, tmp):
         assert held <= stopped < fast, (held, stopped, fast)
         refreshed = swipe(.14, refresh=True)
         assert refreshed == held, (held, refreshed)
-        # The foreground at the opposite end must survive list virtualization.
-        # Reverse in mid-flight, then ignore completion from an older generation.
-        def slide(token, destination, direction, generation=1):
-            send(link, {"Transition": dict(generation=generation, token=token,
-                                          destination=destination, direction=direction)})
-
-        slide(1, "task-29", 1)
+        # Check both ends of the grid even when neither card is in the current viewport.
+        switcher_motion(link, 1, "slide", "task-0", "task-29", "task-29", 1, 1)
         time.sleep(.04)
-        slide(0, "", 0)
-        slide(2, "task-29", 1, 0)
+        switcher_motion(link, 1)
+        switcher_motion(link, 0, "slide", "task-0", "task-29", "task-29", 2, 1)
         time.sleep(.25)
-        send(link, {"Ping":9})
-        assert read(link)["command"] == {"Pong":9}
+        fence(9, "stale and cancelled transitions cannot send a completion")
         for token, source, target, direction in [(3, 0, 29, 1), (4, 29, 0, -1)]:
-            send(link, {"Tasks":[dict(card, foreground=i == source)
-                                  for i,card in enumerate(cards)]})
-            slide(token, f"task-{target}", direction)
-            send(link, {"Tasks":[dict(card, foreground=i == source, subtitle="New")
-                                  for i,card in enumerate(cards)]})
-            assert read(link)["command"] == {"TransitionDone":token}
-            slide(0, "", 0)
-            time.sleep(.25)
-            key("Return")
-            assert read(link)["command"]["Switch"]["id"] == f"task-{target}"
-        print("Switcher scroll, focus and cross-page transitions passed")
+            switcher_motion(link, 1, "slide", f"task-{source}", f"task-{target}",
+                            f"task-{target}", token, direction)
+            send(link, {"Tasks":[dict(card, subtitle="New") for card in cards]})
+            assert read(link)["command"] == {"TransitionDone": token}
+            switcher_motion(link, 1)
+        send(link, {"Tasks": []})
+        time.sleep(.15)
+        key("Return", "space", "Menu")
+        fence(21, "empty task list cannot activate or close")
+        key("Escape", "Page_Up")
+        assert read(link)["command"] == "Back"
+        assert read(link)["command"] == "ShowHome"
+        print("Switcher capabilities, empty state, scrolling and cross-page transitions passed")
+
+def exercise_home_motion(app, tmp):
+    with client(app, "home", tmp) as (link, _):
+        rect = dict(x=130, y=180, width=160, height=180)
+
+        def phase(kind, token=0):
+            send(link, {"Transition": dict(generation=1, token=token,
+                destination="app:fixture" if token else "", direction=0,
+                visual=dict(kind=kind, source="home", anchor="app:fixture", rect=rect))})
+
+        phase("launch_waiting")
+        time.sleep(.2)
+        frame = ImageGrab.grab().convert("RGB")
+        w, h = frame.size
+        assert frame.getpixel((round(w*.14), round(h*.201)))[0] == 37
+        key("Escape")
+        assert read(link)["command"] == "Back"
+        switcher_motion(link, 1)
+        phase("expand_from_home", token=1)
+        widths = []
+        end = time.monotonic() + .36
+        while time.monotonic() < end:
+            frame = ImageGrab.grab().convert("RGB")
+            y = round(h*.125)
+            line = frame.crop((0,y,w,y+1)).getchannel("R").tobytes()
+            widths.append(line.count(37)/w)
+            time.sleep(.006)
+        assert widths[-1] > .99 and len({value for value in widths if .1 < value < .95}) >= 2, widths
+        assert read(link)["command"] == {"TransitionDone": 1}
+        print("Home anchored launch card, dismissal and full-screen expansion passed")
 
 
 def exercise_range_bursts(app, tmp, role):
@@ -777,8 +847,7 @@ def exercise_range_bursts(app, tmp, role):
             return frame["seq"], int(actual["value"])
 
         page(21, 40)
-        if role == "shell":
-            nav("a", "a")
+        nav("a")
         nav("right", "right")
         first, _ = adjustment(21, 45)
         second, _ = adjustment(21, 50)
@@ -804,27 +873,27 @@ def exercise_range_bursts(app, tmp, role):
             nav("b")
             fence()
             time.sleep(.15)
-            xd("mousemove", "--sync", "--window", win, 1010, 69, "mousedown", 1,
-               "mousemove", "--sync", "--window", win, 1075, 69)
+            xd("mousemove", "--sync", "--window", win, 1010, 113, "mousedown", 1,
+               "mousemove", "--sync", "--window", win, 1075, 113)
             drag_first, first_amount = adjustment(25)
-            xd("mousemove", "--sync", "--window", win, 1170, 69, "mouseup", 1)
+            xd("mousemove", "--sync", "--window", win, 1170, 113, "mouseup", 1)
             drag_last, last_amount = adjustment(25)
             assert first_amount >= 40 and last_amount > first_amount, (first_amount, last_amount)
             send(link, {"Adjusted":drag_first})
             page(26, last_amount)
             send(link, {"Adjusted":drag_last})
-            xd("mousemove", "--sync", "--window", win, 1030, 69, "mousedown", 1)
+            xd("mousemove", "--sync", "--window", win, 1030, 113, "mousedown", 1)
             page(27, 40, generation=43)
-            xd("mousemove", "--sync", "--window", win, 1180, 69, "mouseup", 1)
+            xd("mousemove", "--sync", "--window", win, 1180, 113, "mouseup", 1)
             fence()  # A captured drag belongs to its original audio output.
-            xd("mousemove", "--sync", "--window", win, 1030, 69, "mousedown", 1,
-               "mousemove", "--sync", "--window", win, 1040, 135, "mouseup", 1)
+            xd("mousemove", "--sync", "--window", win, 1030, 113, "mousedown", 1,
+               "mousemove", "--sync", "--window", win, 1040, 179, "mouseup", 1)
             fence()  # A vertical swipe beginning on the slider stays a scroll.
-            xd("mousemove", "--sync", "--window", win, 1030, 69, "mousedown", 1)
+            xd("mousemove", "--sync", "--window", win, 1030, 113, "mousedown", 1)
             for active in (False, True):
                 send(link, {"Activation":{"generation":1,"active":active,"visible":True,"task":"shell"}})
                 fence()
-            xd("mousemove", "--sync", "--window", win, 1180, 69, "mouseup", 1)
+            xd("mousemove", "--sync", "--window", win, 1180, 113, "mouseup", 1)
             fence()  # Reacquiring focus does not revive an old mouse capture.
         print(f"{role} range gestures, delayed readbacks and control identity passed")
 
@@ -1014,7 +1083,7 @@ def exercise_notices(app, out, tmp):
         def show(page):
             send(link,{"Page":page})
             fence()
-        send(link,{"Tabs":{"tab":2}})
+        send(link,{"Tabs":{"tab":"notices"}})
         page=quick_page(30,40,40,0,"rail.notices","")["Page"]
         page.update(title="通知",style="Feed",note="")
         base=dict(page["fields"][2],icon="",value="",control="Action")
@@ -1120,21 +1189,159 @@ def exercise_notices(app, out, tmp):
         fence()
         print("Shell notification feed, reader, focus and actions passed")
 
+def exercise_settings_categories(app, out, tmp):
+    with client(app, "home", tmp) as (link, win):
+        sample = quick_page(1, 38, 42, 0, "settings.network", "")["Page"]
+        label = sample["fields"][2]
+        categories = [
+            ("network", [dict(label, key=f"network.{i}", label=f"网络设置 {i}") for i in range(18)]),
+            ("display", [dict(label, key=f"display.{i}", label=f"显示设置 {i}", icon="sun") for i in range(3)]),
+            ("input", [dict(label, key="sensitivity", label="摇杆鼠标灵敏度", icon="gamepad")]),
+        ]
+
+        def page(category, revision):
+            fields = dict(categories)[category]
+            return dict(sample, revision=revision, id=f"settings.{category}", title="系统设置",
+                        style="List", fields=fields, settings=dict(active=category, categories=categories))
+
+        ping = 0
+
+        def fence():
+            nonlocal ping
+            ping += 1
+            send(link, {"Ping": ping})
+            assert read(link)["command"] == {"Pong": ping}
+
+        def expect(category, revision, index):
+            expected = {"Field": {"revision": revision, "key": f"{category}.{index}", "value": ""}}
+            assert read(link)["command"] == expected
+
+        send(link, {"Page": page("network", 1)})
+        fence()
+        def nav(*buttons):
+            for button in buttons:
+                send(link, {"Navigate": button})
+        nav("right", "left", "a")
+        fence()
+        nav("down", "a")
+        expect("network", 1, 1)
+        nav("b", "down")
+        assert read(link)["command"] == {"SettingsCategory": "display"}
+        nav("right", "a", "a")
+        fence()
+        screenshot(out, "settings-category-preview")
+        send(link, {"Page": page("display", 2)})
+        fence()
+        nav("down", "a")
+        expect("display", 2, 1)
+        nav("b", "up")
+        assert read(link)["command"] == {"SettingsCategory": "network"}
+        send(link, {"Page": page("network", 3)})
+        fence()
+        # Touch enters the right region directly, regardless of controller focus.
+        xd("mousemove", 700, 135, "click", 1)
+        expect("network", 3, 0)
+        before = screenshot(out, "settings-categories")
+        xd("mousemove", 800, 450, "click", "--repeat", 7, 5)
+        after = screenshot(out, "settings-categories-right-scroll")
+        assert before.crop((0, 84, 400, 640)).tobytes() == after.crop((0, 84, 400, 640)).tobytes()
+        assert before.crop((420, 84, 1260, 640)).tobytes() != after.crop((420, 84, 1260, 640)).tobytes()
+        nav("b", "down")
+        assert read(link)["command"] == {"SettingsCategory": "display"}
+        send(link, {"Page": page("display", 4)})
+        nav("a", "a")
+        expect("display", 4, 1)
+        nav("b", "b")
+        assert read(link)["command"] == "Back"
+        send(link, {"Page": None})
+        xd("windowsize", "--sync", win, 410, 540)
+        send(link, {"Page": page("network", 5)})
+        fence()
+        screenshot(out, "settings-narrow-categories")
+        nav("down")
+        assert read(link)["command"] == {"SettingsCategory": "display"}
+        send(link, {"Page": page("display", 6)})
+        nav("a")
+        fence()
+        screenshot(out, "settings-narrow-display")
+        nav("a")
+        expect("display", 6, 1)
+        nav("b", "b")
+        assert read(link)["command"] == "Back"
+        print("Settings category preview, touch, separate scroll, restored focus and narrow navigation passed")
+
+
+def exercise_control_center(app, out, tmp):
+    with client(app, "shell", tmp) as (link, win):
+        sample = quick_page(1, 45, 50, 0, "rail.controls", "")["Page"]
+        label = sample["fields"][2]
+        cards = [
+            ("quick.wifi", "Wi-Fi", "wifi", True, "wifi"),
+            ("quick.bluetooth", "蓝牙", "bluetooth", False, "bluetooth"),
+            ("quiet", "免打扰", "bell", False, ""),
+            ("quick.mute", "静音", "volume", False, "audio"),
+            ("quick.light", "浅色模式", "palette", False, ""),
+            ("reduced", "减少动态效果", "quick", False, ""),
+        ]
+        fields = [dict(label, key=key, label=title, icon=icon, details=details, span=1,
+                       control={"Toggle": on}, value="已开启" if on else "已关闭")
+                  for key, title, icon, on, details in cards]
+        fields += [dict(field, span=2) for field in reversed(sample["fields"][:2])]
+        page = dict(sample, style="ControlCenter", title="控制中心", fields=fields)
+        send(link, {"Page": page})
+        def nav(*buttons):
+            for button in buttons:
+                send(link, {"Navigate": button})
+        nav("a")
+        assert read(link)["command"] == {"Field": {"revision": 1, "key": "quick.wifi", "value": "false"}}
+        fields[0] = dict(fields[0], disabled=True, unavailable="正在应用…")
+        send(link, {"Page": dict(page, revision=2)})
+        nav("a")
+        send(link, {"Ping": 1})
+        assert read(link)["command"] == {"Pong": 1}
+        time.sleep(.22)
+        screenshot(out, "control-center")
+        nav("right", "y")
+        assert read(link)["command"] == {"Details": {"revision": 2, "key": "quick.bluetooth"}}
+        details = dict(sample, id="device.bluetooth", revision=3, style="List", fields=[])
+        send(link, {"Page": details})
+        nav("b")
+        assert read(link)["command"] == "Back"
+        send(link, {"Page": dict(page, revision=4)})
+        nav("a")
+        assert read(link)["command"] == {"Field": {"revision": 4, "key": "quick.bluetooth", "value": "true"}}
+        xd("mousemove", 1025, 64, "click", 1)
+        assert read(link)["command"] == {"Details": {"revision": 4, "key": "quick.wifi"}}
+        print("Control Center grid, toggle, pending guard and details passed")
+
+
 if __name__=="__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("home", type=Path,
                         help="wdeck-home next to wdeck-files, wdeck-import, wdeck-switcher, and wdeck-shell")
     parser.add_argument("out", type=Path, help="screenshot directory")
     parser.add_argument("--shell-only", action="store_true", help="run only the shell slider focus check")
+    parser.add_argument("--settings-only", action="store_true", help="run only settings and Control Center")
+    parser.add_argument("--motion-only", action="store_true", help="run only Home and switcher transition checks")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="wdeck-ui-") as path:
         args.out.mkdir(exist_ok=True, parents=True)
         home = args.home.resolve()
+        if args.motion_only:
+            exercise_home_motion(home, Path(path))
+            exercise_motion(home.with_name("wdeck-switcher"), Path(path))
+            exercise_switcher(home.with_name("wdeck-switcher"), Path(path))
+            raise SystemExit(0)
+        if args.settings_only:
+            exercise_settings_categories(home, args.out, Path(path))
+            exercise_control_center(home.with_name("wdeck-shell"), args.out, Path(path))
+            raise SystemExit(0)
         if not args.shell_only:
             brand=exercise(home, args.out, Path(path))
             exercise_dialog(home,args.out,Path(path))
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
             exercise_import(home.with_name("wdeck-import"), args.out, Path(path), brand)
+            exercise_home_motion(home, Path(path))
             exercise_motion(home.with_name("wdeck-switcher"), Path(path))
             exercise_switcher(home.with_name("wdeck-switcher"), Path(path))
         exercise_shell(home.with_name("wdeck-shell"), args.out, Path(path))
@@ -1146,3 +1353,6 @@ if __name__=="__main__":
             exercise_deferred_range(home, Path(path), "home")
             exercise_wireless(home, args.out, Path(path), "home")
         exercise_notices(home.with_name("wdeck-shell"), args.out, Path(path))
+        if not args.shell_only:
+            exercise_settings_categories(home, args.out, Path(path))
+        exercise_control_center(home.with_name("wdeck-shell"), args.out, Path(path))

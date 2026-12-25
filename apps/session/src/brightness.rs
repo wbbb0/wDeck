@@ -1,7 +1,7 @@
 //! Quick controls and settings share the device FIFO. Keep the latest selected
 //! level separate from hardware readings until its own write has completed.
 use crate::absolute;
-use std::time::Instant;
+use std::{path::Path, time::Instant};
 use wdeck_device::{Backlight, Device, DeviceError};
 
 #[derive(Default)]
@@ -45,13 +45,18 @@ impl Write {
         (ticket, level)
     }
 
-    pub fn apply(self, device: &Device) -> Readback {
+    pub fn apply(self, device: &Device, runtime: &Path) -> Readback {
         let (ticket, level) = self.take();
         let start = Instant::now();
         let result = device
             .main_backlight()
             .ok_or(DeviceError::Unavailable)
-            .and_then(|v| device.set_main_brightness_percent(v.requested, level));
+            .and_then(|v| {
+                if crate::idle::developer_dark(runtime) {
+                    return Err(DeviceError::Busy);
+                }
+                device.set_main_brightness_percent(v.requested, level)
+            });
         let (light, error) = match result {
             Ok(v) => (Some(v), None),
             Err(e) => (device.main_backlight(), Some(e)),

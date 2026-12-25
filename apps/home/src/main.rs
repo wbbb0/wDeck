@@ -4,7 +4,10 @@ use applications::{AppGrid, CELL_WIDTH, HEADING_HEIGHT, ROW_HEIGHT};
 use library::{Gesture, HeroAction, Library, FILTERS, SORTS};
 use wdeck_protocol::*;
 use wdeck_ui::slint::{Model, SharedString};
-use wdeck_ui::{hints, scroll::Surface, sync_rows, Action, Context, Cover, Line, Panel, Size};
+use wdeck_ui::{
+    hints, operation_hints, scroll::Surface, sync_rows, Action, Context, Cover, Line,
+    OperationHint, Panel, Size,
+};
 
 fn main() -> anyhow::Result<()> {
     wdeck_ui::run(Role::Home, Home::default())
@@ -257,10 +260,12 @@ impl Home {
         if l.library_entry() {
             l.open_grid();
         } else if let Some(g) = l.select() {
-            c.send(Command::Game {
+            let command = Command::Game {
                 id: g.id.clone(),
                 action: g.primary_action(),
-            });
+            };
+            self.draw_library(c);
+            c.send(command);
         } else if l.filtered() {
             l.clear_conditions();
         } else if self.tab == 2 {
@@ -298,14 +303,18 @@ impl Home {
                         .action()]),
                 );
             } else if key == ":files" {
+                self.draw_apps(c);
                 c.send(Command::Open(Route::Files(None)));
             } else if key == ":steam" {
+                self.draw_apps(c);
                 c.send(Command::Open(Route::Steam));
             } else {
-                c.send(Command::Application {
+                let command = Command::Application {
                     id: key.into(),
                     pin: false,
-                });
+                };
+                self.draw_apps(c);
+                c.send(command);
             }
         } else if self.tab == 3 {
             if key.is_some_and(|id| !self.system.locate(id)) {
@@ -448,6 +457,7 @@ impl Home {
             let game = &l.games[idx];
             Cover {
                 index,
+                id: game.id.as_str().into(),
                 title: game.name.as_str().into(),
                 detail: game.origin().into(),
                 pix: c.image(&game.art.cover, Size::Cover),
@@ -482,46 +492,15 @@ impl Home {
         } else {
             sync_rows(w.get_grid(), rows, |rows| w.set_grid(rows));
         }
-        let mut labels = vec![(Nav::Lb, if n == 2 { "游戏库" } else { "应用" })];
-        if !l.recent.is_empty() {
-            labels.push(if l.hero_action().is_some() {
-                (Nav::Down, "最近游玩")
-            } else if l.top {
-                (Nav::Down, "全部游戏")
-            } else {
-                (Nav::Lt, "回到最近")
-            });
-        }
-        if l.filtered() && !l.grid.is_empty() {
-            labels.push((Nav::B, "清除条件"));
-        }
-        labels.push((
-            Nav::A,
-            l.select().map_or(
-                if l.library_entry() {
-                    "打开游戏库"
-                } else if l.filtered() {
-                    "清除条件"
-                } else if n == 2 {
-                    "游戏库"
-                } else {
-                    "添加游戏"
-                },
-                |g| {
-                    if l.hero_action() == Some(HeroAction::Options) {
-                        "更多操作"
-                    } else {
-                        g.action()
-                    }
-                },
-            ),
-        ));
-        labels.push((Nav::X, "游戏库菜单"));
-        if l.select().is_some() {
-            labels.push((Nav::Y, "游戏菜单"));
-        }
-        labels.push((Nav::Rb, if n == 2 { "系统" } else { "收藏" }));
-        hints(&w, &labels);
+        operation_hints(
+            &w,
+            [
+                OperationHint::new(Nav::Lt, "回到最近").visible(!l.recent.is_empty() && !l.top),
+                OperationHint::new(Nav::B, "清除条件").visible(l.filtered() && !l.grid.is_empty()),
+                OperationHint::new(Nav::X, "游戏库菜单"),
+                OperationHint::new(Nav::Y, "游戏菜单").visible(l.select().is_some() && !l.top),
+            ],
+        );
     }
 
     fn draw_apps(&mut self, c: &mut Context) {
@@ -607,7 +586,7 @@ impl wdeck_ui::Application for Home {
                     _ => {}
                 }
             }
-            Action::Receive(Event::Tabs { tab }) => self.go(tab as usize),
+            Action::Receive(Event::HomeTab(tab)) => self.go(tab as usize),
             Action::Receive(Event::Activation { active: false, .. } | Event::Page(_))
             | Action::WindowBlur => {
                 self.current().cancel();
@@ -666,8 +645,6 @@ impl wdeck_ui::Application for Home {
                 hints(
                     &w,
                     &[
-                        (Nav::B, "返回"),
-                        (Nav::A, "打开"),
                         (
                             Nav::X,
                             if self.all {
@@ -677,21 +654,12 @@ impl wdeck_ui::Application for Home {
                             },
                         ),
                         (Nav::Y, "管理"),
-                        (Nav::Rb, "游戏库"),
                     ],
                 );
             }
             3 => {
                 w.set_data(c.render_panel(&mut self.system, true));
-                hints(
-                    &w,
-                    &[
-                        (Nav::Lb, "收藏"),
-                        (Nav::B, "返回"),
-                        (Nav::A, "进入"),
-                        (Nav::X, "电源"),
-                    ],
-                );
+                hints(&w, &[(Nav::X, "电源")]);
             }
             _ => self.draw_library(c),
         }

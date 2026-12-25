@@ -256,11 +256,9 @@ fn vn_example_copies_into_the_existing_layout_format() {
     associate(&db, Some(&install), Some(&layout.id), false).unwrap();
     assert_eq!(ui.preset(&db, None).unwrap(), Preset::desktop());
 
-    edit(&mut ui, &db, &mut page, "layout.edit", "");
-    edit(&mut ui, &db, &mut page, "layout.stick.left", "");
-    edit(&mut ui, &db, &mut page, "layout.stick.speed", "250");
-    edit(&mut ui, &db, &mut page, "layout.back", "");
-    edit(&mut ui, &db, &mut page, "layout.save", "");
+    edit(&mut ui, &db, &mut page, "layout.speed", "");
+    edit(&mut ui, &db, &mut page, "mouse.left", "250");
+    ui.back(&db).unwrap();
     let second = copy(&db, "example-vn", "另一份阅读布局", false).unwrap();
     let other = Uuid::new_v4().to_string();
     associate(&db, Some(&other), Some(&second), false).unwrap();
@@ -590,4 +588,78 @@ fn follow_default_and_native_are_explicit_per_install_choices() {
     assert_eq!(ui.preset(&db, Some(&id)).unwrap(), Preset::desktop());
     assert!(!ui.needs_choice(&db, &id).unwrap());
     assert!(ui.needs_choice(&db, &Uuid::new_v4().to_string()).unwrap());
+}
+
+#[test]
+fn speed_follows_global_through_stick_edits_and_copies_are_independent() {
+    let db = db();
+    let mut ui = Layouts::default();
+    let id = copy(&db, DESKTOP_ID, "测试", false).unwrap();
+    let owner = Uuid::new_v4().to_string();
+    associate(&db, Some(&owner), Some(&id), false).unwrap();
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.library", "");
+    edit(&mut ui, &db, &mut page, &format!("layout.preset.{id}"), "");
+    edit(&mut ui, &db, &mut page, "layout.edit", "");
+    edit(&mut ui, &db, &mut page, "layout.stick.left", "");
+    edit(&mut ui, &db, &mut page, "layout.stick.deadzone", "20");
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    let mut page = ui.open_sensitivity(&db).unwrap().page.unwrap();
+    assert!(edit(&mut ui, &db, &mut page, "mouse.left", "1500").speed_changed);
+    edit(&mut ui, &db, &mut page, "mouse.link", "false");
+    assert_eq!(
+        ui.preset(&db, Some(&owner)).unwrap().right_stick.speed,
+        1500.
+    );
+    edit(&mut ui, &db, &mut page, "mouse.right", "650");
+    assert!(ui.back(&db).unwrap().back);
+    let check = |ui: &Layouts, owner: &str, l: f32, r: f32| {
+        let p = ui.preset(&db, Some(owner)).unwrap();
+        assert_eq!((p.left_stick.speed, p.right_stick.speed), (l, r));
+        assert_eq!(p.left_stick.deadzone, 0.2);
+    };
+    check(&ui, &owner, 1500., 650.);
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.library", "");
+    edit(&mut ui, &db, &mut page, &format!("layout.preset.{id}"), "");
+    edit(&mut ui, &db, &mut page, "layout.speed", "");
+    assert!(ui.edit(&db, page.revision, "mouse.left", "900").is_err());
+    edit(&mut ui, &db, &mut page, "mouse.inherit", "false");
+    check(&ui, &owner, 1500., 650.);
+    edit(&mut ui, &db, &mut page, "mouse.link", "true");
+    edit(&mut ui, &db, &mut page, "mouse.left", "900");
+    check(&ui, &owner, 900., 900.);
+    let second = copy(&db, &id, "复制", false).unwrap();
+    let other = Uuid::new_v4().to_string();
+    associate(&db, Some(&other), Some(&second), false).unwrap();
+    edit(&mut ui, &db, &mut page, "mouse.inherit", "true");
+    check(&ui, &owner, 1500., 650.);
+    check(&Layouts::default(), &other, 900., 900.);
+}
+
+#[test]
+fn fine_mouse_step_survives_round_numbers_and_reset_until_page_exit() {
+    let db = db();
+    db.execute(
+        "INSERT INTO wdeck_layout_mouse(preset,speed) VALUES('',647)",
+        [],
+    )
+    .unwrap();
+    let mut ui = Layouts::default();
+    let mut page = ui.open_sensitivity(&db).unwrap().page.unwrap();
+    for value in ["648", "649", "650", "651", "17", "1000", "1001"] {
+        edit(&mut ui, &db, &mut page, "mouse.left", value);
+        assert!(matches!(
+            field(&page, "mouse.left").control,
+            wdeck_protocol::Control::Range { step: 1, .. }
+        ));
+    }
+    edit(&mut ui, &db, &mut page, "mouse.left", "1000");
+    assert!(ui.back(&db).unwrap().back);
+    let page = ui.open_sensitivity(&db).unwrap().page.unwrap();
+    assert!(matches!(
+        field(&page, "mouse.left").control,
+        wdeck_protocol::Control::Range { step: 50, .. }
+    ));
 }

@@ -6,6 +6,14 @@ mod actor;
 mod shortcuts;
 #[cfg(unix)]
 mod x11;
+#[cfg(unix)]
+pub use x11::capture::capture_preview;
+
+pub struct PreviewPixels {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
 
 use std::{
     io,
@@ -58,6 +66,18 @@ pub struct WindowInfo {
 }
 
 impl WindowInfo {
+    pub fn previewable(&self) -> bool {
+        self.pid_verified
+            && self.pid != 0
+            && self.start_time.is_some()
+            && self.mapped
+            && !self.overlay
+            && !self.override_redirect
+            && !self.dialog()
+            && self.transient_for.is_none()
+            && self.kind == WindowKind::Normal
+    }
+
     pub fn ephemeral(&self) -> bool {
         matches!(self.kind, WindowKind::Menu | WindowKind::Tooltip)
             || (self.override_redirect && !self.dialog())

@@ -25,21 +25,25 @@ export global Palette {
     out property <length> sidebar-content:337*self.u;
 }
 
+export enum MotionPhase { idle, enter, reveal-home, shrink-home, expand-from-home, expand-task, slide, launch-waiting }
 export enum HintTone { normal, primary, warning, danger }
-export struct Hint { key: string, label: string, action: string, tone: HintTone, disabled: bool, }
+export struct Hint { key: string, label: string, action: string, tone: HintTone, disabled: bool, priority: bool, }
 export struct Line {
     range-token: string,
     live-range: bool,
+    details: bool,
     id: string, title: string, note: string, value: string, icon: string, timestamp: string, unread: bool,
-    kind: string, pix: image, on: bool, disabled: bool, primary: bool, deferred: bool,
+    kind: string, pix: image, preview: bool, on: bool, disabled: bool, primary: bool, deferred: bool,
     fraction: float, shade: int, section: string, column: int, columns: int, top: float,
 }
-export struct Cover { index: int, title: string, detail: string, pix: image, favorite: bool, running: bool, }
+export struct Cover { index: int, id: string, title: string, detail: string, pix: image, favorite: bool, running: bool, }
+export struct ShelfItem { id: string, title: string, icon: string, }
 export struct SheetData {
     style: string, title: string, hide-title: bool, note: string, body: string, footer: string, waiting:bool,
     buttons: [Hint], selected-button:string, button-height:float,
     scroll: float, extent: float, ease: bool, row-height: float, gap: float, pad: float, head: float, foot: float,
     image: image, lines: [Line], focus: int, offset: int, total: int, steps: [string], step: int, editing: bool,
+    marked: string,
 }
 
 export component Label inherits Text {

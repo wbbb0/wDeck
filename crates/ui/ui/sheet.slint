@@ -85,7 +85,9 @@ component ItemRow inherits Rectangle {
     in property <bool> dialog;
     in property <bool> tile;
     in property <bool> tile-color;
-    in property <bool> highlighted: selected || area.has-hover;
+    in property <bool> marked;
+    in property <string> scroll-surface:"sheet";
+    in property <bool> highlighted: marked || selected || area.has-hover;
     in property <bool> image: data.pix.width > 0;
     in property <bool> icon: data.icon!="" || image;
     in property <length> margin: (compact ? 12 : tile ? 23 : 18)*Palette.u;
@@ -102,7 +104,7 @@ component ItemRow inherits Rectangle {
     property <bool> hot: adjusting || (data.primary && !data.disabled);
     background: hot ? Palette.accent : highlighted ? Palette.pick : dialog ? Palette.raised : Palette.paper;
     border-width:1px;
-    border-color:hot ? Palette.accent-edge : Palette.line;
+    border-color:hot || marked ? Palette.accent-edge : Palette.line;
     border-radius:(compact ? 9 : tile ? 16 : 12)*Palette.u;
     opacity: area.pressed ? 0.75 : 1;
     if root.icon && !root.image : Glyph { kind:root.data.icon; x:root.margin; y:(root.height - self.height)/2;
@@ -163,7 +165,7 @@ component ItemRow inherits Rectangle {
             width:13*Palette.u; height:self.width;border-radius:self.width/2; background:root.hot ? Palette.on-accent : Palette.accent;}
     }
     area:=ScrollSurface {
-        surface:"sheet";
+        surface:root.scroll-surface;
         pan(phase,dy)=>{root.pan(phase,dy);}
         wheel(dx,dy)=>{root.wheel(dy);}
         menu=>{root.menu(root.data.id);}
@@ -172,6 +174,52 @@ component ItemRow inherits Rectangle {
         live-slide:root.data.live-range;
         slide(token)=>{root.amount(token, root.pointer-fraction);}
         tap=>{root.click(root.data.id);}
+    }
+}
+
+component ControlCard inherits Rectangle {
+    in property <Line> data;
+    callback click(string);
+    callback details(string);
+    callback pan(string,float);
+    callback wheel(float);
+    property <color> ink:data.on ? Palette.on-accent : Palette.ink;
+    property <length> arrow:data.details ? 35*Palette.u : 0px;
+    background:data.on ? Palette.accent : area.has-hover ? Palette.pick : Palette.raised;
+    border-radius:12*Palette.u;
+    opacity:area.pressed ? 0.8 : 1;
+    accessible-role:button;
+    accessible-label:data.title + " " + data.value + " " + data.note;
+    Glyph {x:10*Palette.u;y:(parent.height - self.height)/2;width:21*Palette.u;kind:root.data.icon;ink:root.ink;}
+    Label {
+        x:38*Palette.u; y:8*Palette.u; width:parent.width - self.x - root.arrow - 6*Palette.u;
+        height:23*Palette.u; text:root.data.title; color:root.ink; font-weight:700; font-size:13*Palette.u;
+    }
+    Label {
+        x:38*Palette.u; y:30*Palette.u; width:parent.width - self.x - root.arrow - 6*Palette.u;
+        height:19*Palette.u;font-size:11*Palette.u;
+        color:root.data.on ? root.ink : Palette.subtle;
+        text:root.data.value + (root.data.disabled && root.data.note!="" ? " · …" : "");
+    }
+    area:=ScrollSurface {
+        width:parent.width - root.arrow; height:parent.height;
+        surface:"sheet"; identity:root.data.id;
+        tap=>{root.click(root.data.id);}
+        menu=>{if root.data.details {root.details(root.data.id);}}
+        pan(phase,dy)=>{root.pan(phase,dy);} wheel(dx,dy)=>{root.wheel(dy);}
+    }
+    if root.data.details : Rectangle {
+        x:parent.width - root.arrow;width:root.arrow;height:parent.height;
+        accessible-role:button;accessible-label:root.data.title + "详情";
+        Rectangle {width:1px;height:parent.height - 20*Palette.u;y:10*Palette.u;
+            background:root.ink;opacity:0.22;}
+        Glyph {width:17*Palette.u;x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
+            kind:"forward";ink:root.ink;}
+        ScrollSurface {
+            surface:"sheet";identity:root.data.id;
+            tap=>{root.details(root.data.id);}
+            pan(phase,dy)=>{root.pan(phase,dy);} wheel(dx,dy)=>{root.wheel(dy);}
+        }
     }
 }
 
@@ -215,10 +263,13 @@ component DialogButton inherits Rectangle {
 export component Sheet inherits Rectangle {
     in property <SheetData> data;
     in property <bool> focus-active:true;
+    in property <float> presentation:1;
     private property <int> position:data.focus - data.offset;
     private property <bool> pointing:focus-active && data.focus>=0 && position>=0 && position<data.lines.length;
     private property <Line> target:data.lines[max(0,position)];
     in property <bool> compact;
+    in property <string> scroll-surface:"sheet";
+    private property <bool> control-center:data.style=="controlcenter";
     in property <bool> modal: data.style=="dialog" || data.style=="menu" || data.style=="confirm";
     in property <bool> tile: data.style=="tiles" || data.style=="appearance";
     in property <bool> reader: data.style=="reader";
@@ -235,16 +286,19 @@ export component Sheet inherits Rectangle {
     property <length> extent:data.extent*Palette.u;
     property <length> step-height: steps ? 56*Palette.u : 0px;
     callback click(string);
+    callback details(string);
     callback menu(string);
     callback amount(string,float);
     callback outside();
     callback wheel(float);
     clip:true;
-    if modal : Rectangle {background:#0009; TouchArea {clicked=>{root.outside();}}}
+    if modal : Rectangle {background:#000.with-alpha(0.6 * root.presentation); TouchArea {clicked=>{root.outside();}}}
     canvas:=Rectangle {
         width:root.modal ? min(root.width - 38*Palette.u,466*Palette.u) : root.width;
         height:root.modal ? min(root.height - 24*Palette.u,root.extent + root.foot) : root.height;
-        x:(root.width - self.width)/2;y:(root.height - self.height)/2;
+        x:(root.width - self.width)/2;
+        y:(root.height - self.height)/2 + (1 - root.presentation)*(root.data.style=="menu" ? 24 : 10)*Palette.u;
+        opacity:root.presentation;
         border-radius:root.modal ? 19*Palette.u : 0px;
         border-width:root.modal ? 1px : 0px; border-color:Palette.line;
         background:root.modal || root.compact ? Palette.paper : Palette.bg;
@@ -252,7 +306,7 @@ export component Sheet inherits Rectangle {
         if root.modal : TouchArea {}
         viewport:=Rectangle {
             x:0px;y:0px;width:parent.width;height:parent.height - root.foot;clip:true;
-            ScrollSurface {surface:"sheet";pan(phase,dy)=>{root.pan(phase,dy);} wheel(dx,dy)=>{root.wheel(dy);}}
+            ScrollSurface {surface:root.scroll-surface;pan(phase,dy)=>{root.pan(phase,dy);} wheel(dx,dy)=>{root.wheel(dy);}}
             scroll:=ScrollViewport {
                 width:parent.width;height:parent.height;
                 top:root.data.scroll*Palette.u;direct:!root.data.ease;duration:Palette.fast;
@@ -295,12 +349,18 @@ export component Sheet inherits Rectangle {
                                 pan(phase,dy)=>{root.pan(phase,dy);} wheel(amount)=>{root.wheel(amount);}
                                 click(key)=>{root.click(key);}
                             }
-                            if !root.feed : ItemRow {
+                            if root.control-center && entry.kind!="range" : ControlCard {
+                                width:parent.width;height:parent.height;data:entry;
+                                pan(phase,dy)=>{root.pan(phase,dy);} wheel(amount)=>{root.wheel(amount);}
+                                click(id)=>{root.click(id);} details(id)=>{root.details(id);}
+                            }
+                            if !root.feed && (!root.control-center || entry.kind=="range") : ItemRow {
                                 width:parent.width;height:parent.height;
                                 data:entry; selected:root.focus-active && i + root.data.offset==root.data.focus;
                                 adjusting:self.selected && root.data.editing;
                                 tile:root.tile;tile-color:root.appearance && entry.kind=="color";
                                 compact:root.compact; dialog:root.modal || root.compact;
+                                marked:root.data.marked==entry.id;scroll-surface:root.scroll-surface;
                                 pan(phase,dy)=>{root.pan(phase,dy);}
                                 wheel(amount)=>{root.wheel(amount);} click(key)=>{root.click(key);}
                                 menu(key)=>{root.menu(key);} amount(key,value)=>{root.amount(key,value);}

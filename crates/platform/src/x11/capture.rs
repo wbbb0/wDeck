@@ -1,0 +1,171 @@
+//! Read a single named client pixmap. Never redirect windows or read the root.
+use super::Display;
+use std::{
+    os::fd::{AsFd, AsRawFd},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+const TIMEOUT: Duration = Duration::from_millis(180);
+
+// X11 reply cookies can wait indefinitely. Hold a duplicate descriptor so a
+// timeout can only interrupt this request, even if the fd number is reused.
+fn watchdog(fd: impl AsFd, remaining: Duration) -> Option<mpsc::Sender<()>> {
+    let socket = fd.as_fd().try_clone_to_owned().ok()?;
+    let (done, wait) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("preview-deadline".into())
+        .spawn(move || {
+            if matches!(
+                wait.recv_timeout(remaining),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                // SAFETY: owned duplicate of the private X socket, held until shutdown completes.
+                unsafe {
+                    libc::shutdown(socket.as_raw_fd(), libc::SHUT_RDWR);
+                }
+            }
+        })
+        .ok()?;
+    Some(done)
+}
+
+use x11rb::{
+    connection::Connection,
+    protocol::{
+        composite::ConnectionExt as _,
+        render::{self, ConnectionExt as _},
+        xproto::{ConnectionExt as _, ImageFormat, ImageOrder},
+    },
+};
+
+use crate::PreviewPixels;
+
+fn fit(width: u16, height: u16) -> Option<(u16, u16)> {
+    if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+        return None;
+    }
+    let scale = (640.0 / width as f64).min(480.0 / height as f64).min(1.0);
+    Some((
+        (width as f64 * scale).round().max(1.) as u16,
+        (height as f64 * scale).round().max(1.) as u16,
+    ))
+}
+
+/// Called off the UI thread. A private connection owns and releases all server
+/// resources even on partial failure. Unsupported formats fall back to artwork.
+pub fn capture_preview(window: u32, pid: u32, start_time: u64) -> Option<PreviewPixels> {
+    let started = Instant::now();
+    let (connection, index) = x11rb::connect(None).ok()?;
+    let _guard = watchdog(connection.stream(), TIMEOUT.checked_sub(started.elapsed())?)?;
+    let d = Display::from_connection(connection, index).ok()?;
+    let c = &d.connection;
+    if window == d.root || c.setup().image_byte_order != ImageOrder::LSB_FIRST {
+        return None;
+    }
+    let verify = || {
+        let attrs = d.attributes(window).ok()?;
+        let visual = attrs.visual;
+        let info = d.window_info(window, attrs).ok()?;
+        (info.previewable()
+            && info.pid == pid
+            && info.start_time == Some(start_time)
+            && d.focus_signature().ok()?.base == Some(window))
+        .then_some(visual)
+    };
+    let visual = verify()?;
+    c.composite_query_version(0, 4).ok()?.reply().ok()?;
+    c.render_query_version(0, 11).ok()?.reply().ok()?;
+    let formats = c.render_query_pict_formats().ok()?.reply().ok()?;
+    let format = formats
+        .screens
+        .iter()
+        .flat_map(|s| &s.depths)
+        .flat_map(|d| &d.visuals)
+        .find(|v| v.visual == visual)?
+        .format;
+    let f = formats.formats.iter().find(|f| f.id == format)?;
+    let ch = f.direct;
+    if !matches!(f.depth, 24 | 32)
+        || f.type_ != render::PictType::DIRECT
+        || (ch.red_shift, ch.green_shift, ch.blue_shift) != (16, 8, 0)
+        || (ch.red_mask, ch.green_mask, ch.blue_mask) != (255, 255, 255)
+        || !c
+            .setup()
+            .pixmap_formats
+            .iter()
+            .any(|p| p.depth == f.depth && p.bits_per_pixel == 32)
+    {
+        return None;
+    }
+    let raw = c.generate_id().ok()?;
+    c.composite_name_window_pixmap(window, raw)
+        .ok()?
+        .check()
+        .ok()?;
+    let geo = c.get_geometry(raw).ok()?.reply().ok()?;
+    let (w, h) = fit(geo.width, geo.height)?;
+    let dest = c.generate_id().ok()?;
+    let src = c.generate_id().ok()?;
+    let out = c.generate_id().ok()?;
+    let aux = render::CreatePictureAux::default();
+    let pix = c.create_pixmap(f.depth, dest, d.root, w, h).ok()?;
+    let from = c.render_create_picture(src, raw, format, &aux).ok()?;
+    let to = c.render_create_picture(out, dest, format, &aux).ok()?;
+    let transform = c
+        .render_set_picture_transform(
+            src,
+            render::Transform {
+                matrix11: (geo.width as i32 * 65536) / w as i32,
+                matrix22: (geo.height as i32 * 65536) / h as i32,
+                matrix33: 65536,
+                ..Default::default()
+            },
+        )
+        .ok()?;
+    let filter = c.render_set_picture_filter(src, b"bilinear", &[]).ok()?;
+    let draw = c
+        .render_composite(render::PictOp::SRC, src, 0u32, out, 0, 0, 0, 0, 0, 0, w, h)
+        .ok()?;
+    let reply = c
+        .get_image(ImageFormat::Z_PIXMAP, dest, 0, 0, w, h, u32::MAX)
+        .ok()?
+        .reply()
+        .ok()?;
+    for request in [pix, from, to, transform, filter, draw] {
+        request.check().ok()?;
+    }
+    if verify()? != visual || reply.data.len() != usize::from(w) * usize::from(h) * 4 {
+        return None;
+    }
+    let mut rgba = reply.data;
+    for p in rgba.as_chunks_mut::<4>().0 {
+        p.swap(0, 2);
+        p[3] = 255;
+    }
+    (started.elapsed() < TIMEOUT).then_some(PreviewPixels {
+        width: w.into(),
+        height: h.into(),
+        rgba,
+    })
+}
+
+#[test]
+fn preview_is_bounded_without_upscaling_or_stretching() {
+    assert_eq!(fit(1920, 1080), Some((640, 360)));
+    assert_eq!(fit(960, 1280), Some((360, 480)));
+    assert_eq!(fit(300, 300), Some((300, 300)));
+    assert_eq!(fit(0, 720), None);
+    assert_eq!(fit(u16::MAX, 1), None);
+}
+
+#[test]
+fn stalled_preview_releases_its_private_connection() {
+    use std::{io::Read, os::unix::net::UnixStream};
+    let (mut reader, _unused) = UnixStream::pair().unwrap();
+    reader
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let _guard = watchdog(&reader, Duration::from_millis(10)).unwrap();
+    assert_eq!(reader.read(&mut [0u8]).unwrap(), 0);
+}

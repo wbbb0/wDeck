@@ -293,6 +293,7 @@ impl Workflow {
             })
             .map(|(key, task)| Card {
                 id: key.clone(),
+                preview: None,
                 terminate_run: None,
                 inspect: false,
                 title: if key == DRAFT_TASK && task.existing.is_none() {

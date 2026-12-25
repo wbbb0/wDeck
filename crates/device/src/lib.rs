@@ -80,6 +80,10 @@ pub struct DeviceSnapshot {
     pub wifi_name: Option<String>,
     pub wifi_signal: Option<u8>,
     pub bluetooth: Option<bool>,
+    #[serde(default)]
+    pub wifi_switch: bool,
+    #[serde(default)]
+    pub bluetooth_switch: Option<String>,
     pub output_volume: Option<AudioReading>,
     pub input_volume: Option<AudioReading>,
     pub main_backlight: Option<Backlight>,
@@ -99,6 +103,8 @@ pub struct RadioStatus {
     pub wifi_name: Option<String>,
     pub wifi_signal: Option<u8>,
     pub bluetooth: Option<bool>,
+    pub wifi_switch: bool,
+    pub bluetooth_switch: Option<String>,
 }
 
 impl DeviceSnapshot {
@@ -113,6 +119,8 @@ impl DeviceSnapshot {
         self.wifi_name = status.wifi_name;
         self.wifi_signal = status.wifi_signal;
         self.bluetooth = status.bluetooth;
+        self.wifi_switch = status.wifi_switch;
+        self.bluetooth_switch = status.bluetooth_switch;
     }
 
     pub fn merge_audio(&mut self, status: AudioStatus) {
@@ -474,8 +482,16 @@ impl Device {
             wifi_name: current.map(|point| clean(&point.name, 64)),
             wifi_signal: current.map(|point| point.strength),
             bluetooth: bluetooth
+                .as_ref()
                 .filter(|bt| !bt.adapters.is_empty())
                 .map(|bt| bt.adapters.iter().any(|adapter| adapter.powered)),
+            wifi_switch: wifi.as_ref().is_some_and(|wifi| wifi.hardware),
+            bluetooth_switch: bluetooth
+                .as_ref()
+                .and_then(|bt| match bt.adapters.as_slice() {
+                    [adapter] => Some(adapter.id.clone()),
+                    _ => None,
+                }),
         }
     }
 
@@ -881,6 +897,7 @@ impl Device {
                         format!("{label}音量"),
                     )
                     .range(0, 100, 1, i32::from(volume.percent.min(100)))
+                    .default_value_if(reading.default_percent())
                     .off(read_only),
                     Action::AudioLevel {
                         target: target.clone(),
@@ -913,6 +930,7 @@ impl Device {
             if let Some(backlight) = system::backlight(node) {
                 let mut field = Field::new(format!("device.display.{key}"), name)
                     .range(1, 100, 1, i32::from(backlight.percent.max(1)))
+                    .default_value_if(backlight.default_percent())
                     .off(self.session.is_none() || backlight.write_blocked);
                 if backlight.write_blocked {
                     field.detail = "由 Armada 的副屏亮度设置控制".into();

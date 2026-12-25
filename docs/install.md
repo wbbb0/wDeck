@@ -7,9 +7,9 @@
 使用设备的普通登录用户执行。安装包包含按版本隔离的二进制、平台脚本、UnRAR 共享库、许可和内部校验清单。包外的安装器及快捷方式工具需来自同一份可信交付。先对照可信来源提供的 SHA-256，不能单靠同时收到的文件和清单判定来源可靠。
 
 ```sh
-cd /path/to/wDeck-M1.8/arm64
+cd /path/to/wDeck-M1.9/arm64
 sha256sum --check SHA256SUMS
-tag=wd-m18-06
+tag=wd-m19-04
 bundle="$tag.tar.xz"
 digest=$(sha256sum "$bundle" | cut -d' ' -f1)
 python3 -I -B install-armada.py "$tag" --archive "$bundle" --sha256 "$digest"
@@ -20,9 +20,13 @@ python3 -I -B desktop-shortcut.py
 
 快捷方式工具写入用户应用目录和已存在的 XDG 桌面目录，入口为 `~/.local/share/wdeck/start-desktop`。它拒绝替换不属于自己的同名文件。旧版不支持桌面入口时会显示提示。桌面目录不在本机主目录内或是链接时，只安装应用菜单入口。
 
+### 从 M1.8 升级
+
+[本轮验证](validation/m1.9.md)使用 `wd-m19-04`。首次打开时在独立表中迁移已有命名预设的鼠标速度，保留原布局数据。此前单独设置在某个游戏上的旧速度留在原记录中，实际使用所选预设或全局速度。需要为该游戏单独调速时，复制其预设并关闭「跟随全局」。旧程序不读取新速度表。已有上一版本时，可在关闭会话后执行 `python3 -I -B install-armada.py wd-m18-06` 重新选择它。
+
 ### 首次打开 M1 的游戏库
 
-M1.8 沿用 M1.5 的库版本 2 和 M1.6 的首次布局选择记录。M1.5不识别 Xbox 直通。若回退后改动游戏布局，重新使用 M1.8 时请复核关联。首次读取版本 1 时，核心先在数据库同目录写出独立副本 `library-v1-<UUID>.sqlite`，核对版本和完整性，保存 SHA-256 后在事务中升级。备份失败或存储空间不足会阻止升级。全新空库直接创建为版本 2。此前未写入来源类型的导入任务若没有准备记录或原安装身份可供核实，需要重选文件或目录。
+M1.9 沿用 M1.5 的库版本 2 和 M1.6 的首次布局选择记录。M1.5 不识别 Xbox 直通。若回退后改动游戏布局，重新使用 M1.9 时请复核关联。首次读取版本 1 时，核心先在数据库同目录写出独立副本 `library-v1-<UUID>.sqlite`，核对版本和完整性，保存 SHA-256 后在事务中升级。备份失败或存储空间不足会阻止升级。全新空库直接创建为版本 2。此前未写入来源类型的导入任务若没有准备记录或原安装身份可供核实，需要重选文件或目录。
 
 请保留这个副本和上一版的安装目录。副本只包含当时的库数据，游戏、图片、前缀和存档需要单独备份。迁移和回退演练见[M1.5 验收记录](validation/m1.5.md)。
 
@@ -97,7 +101,7 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 ```sh
 cargo fetch --locked
 bash tools/check-linux
-bash tools/package-arm64 "$PWD/dist/wd-m18-06.tar.xz"
+bash tools/package-arm64 "$PWD/dist/wd-m19-04.tar.xz"
 ```
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。

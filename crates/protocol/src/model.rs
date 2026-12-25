@@ -179,7 +179,15 @@ pub struct Application {
     pub running: bool,
 }
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WindowPreview {
+    pub window: u32,
+    pub pid: u32,
+    pub start_time: u64,
+}
+#[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Card {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<WindowPreview>,
     pub id: String,
     #[serde(default)]
     pub terminate_run: Option<String>,
@@ -218,6 +226,7 @@ pub enum Style {
     Wizard,
     Browser,
     Quick,
+    ControlCenter,
     Preview,
     Detail,
     /// Time-stamped previews; only the entries participate in directional focus.
@@ -267,6 +276,14 @@ pub enum Emphasis {
 pub struct FooterAction {
     pub nav: Nav,
     pub emphasis: Emphasis,
+    #[serde(default = "show_hint_by_default", skip_serializing_if = "is_true")]
+    pub show_hint: bool,
+}
+fn show_hint_by_default() -> bool {
+    true
+}
+fn is_true(value: &bool) -> bool {
+    *value
 }
 /// Optional behavior shared by all renderers. These annotations never grant
 /// permission to invoke an action. That still requires a fresh page revision.
@@ -328,6 +345,10 @@ pub struct Field {
     /// Allow pointer motion to submit intermediate range values when the writer can merge them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub live_range: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub default_label: String,
     pub primary: bool,
     /// The value has a stable meaning across live refreshes of this page.
     /// Leave off for accounts, indexed resources and destructive actions.
@@ -342,11 +363,19 @@ pub struct Field {
     pub section: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inline: bool,
+    /// Additional action declared by the page for this control.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub details: String,
+    #[serde(default, skip_serializing_if = "is_zero_span")]
+    pub span: u8,
     /// Bind an action to the footer without changing its server-side authorization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub footer: Option<FooterAction>,
 }
 fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+fn is_zero_span(value: &u8) -> bool {
     *value == 0
 }
 impl Field {
@@ -371,6 +400,14 @@ impl Field {
     }
     pub fn glyph(mut self, icon: impl Into<String>) -> Self {
         self.icon = icon.into();
+        self
+    }
+    pub fn details(mut self, key: impl Into<String>) -> Self {
+        self.details = key.into();
+        self
+    }
+    pub fn span(mut self, columns: u8) -> Self {
+        self.span = columns;
         self
     }
     pub fn while_running(mut self, action: PendingAction) -> Self {
@@ -417,7 +454,17 @@ impl Field {
     pub fn footer(mut self, nav: Nav, emphasis: Emphasis) -> Self {
         debug_assert!(matches!(nav, Nav::B | Nav::X | Nav::Y | Nav::Lb));
         debug_assert!(matches!(self.control, Control::Action));
-        self.footer = Some(FooterAction { nav, emphasis });
+        self.footer = Some(FooterAction {
+            nav,
+            emphasis,
+            show_hint: true,
+        });
+        self
+    }
+    pub fn show_hint(mut self, show: bool) -> Self {
+        if let Some(footer) = &mut self.footer {
+            footer.show_hint = show;
+        }
         self
     }
     pub fn confirm(self, tone: Emphasis) -> Self {
@@ -474,6 +521,37 @@ impl Field {
         self.control = Control::Image(path.into());
         self
     }
+    pub fn default_value(self, value: impl ToString) -> Self {
+        self.default_value_if(Some(value))
+    }
+    pub fn default_value_if(mut self, value: Option<impl ToString>) -> Self {
+        self.default_value = value.map(|v| v.to_string());
+        self
+    }
+    pub fn default_label(mut self, label: impl Into<String>) -> Self {
+        self.default_label = label.into();
+        self
+    }
+    /// Defaults are submitted by the same typed controls that own ordinary writes.
+    pub fn reset_value(&self) -> Option<(&str, bool)> {
+        let value = self.default_value.as_deref()?;
+        if self.pending.is_some() || !self.checked(value) {
+            return None;
+        }
+        let unchanged = match &self.control {
+            Control::Range {
+                min,
+                max,
+                value: current,
+                ..
+            } if min < max => value.parse::<i32>().ok()? == *current,
+            Control::Toggle(current) => (value == "true") == *current,
+            Control::Choice { index, .. } => value.parse::<usize>().ok()? == *index,
+            Control::Text { secret: false, .. } => value == self.value,
+            _ => return None,
+        };
+        Some((value, unchanged))
+    }
     pub fn checked(&self, value: &str) -> bool {
         if self.disabled {
             return false;
@@ -494,6 +572,122 @@ impl Field {
         }
     }
 }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsCategory {
+    #[default]
+    Network,
+    Display,
+    Input,
+    Power,
+    Storage,
+    Appearance,
+}
+impl SettingsCategory {
+    pub const ALL: [Self; 6] = [
+        Self::Network,
+        Self::Display,
+        Self::Input,
+        Self::Power,
+        Self::Storage,
+        Self::Appearance,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::Display => "display",
+            Self::Input => "input",
+            Self::Power => "power",
+            Self::Storage => "storage",
+            Self::Appearance => "appearance",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Network => "网络与连接",
+            Self::Display => "显示与声音",
+            Self::Input => "手柄与输入",
+            Self::Power => "电源与睡眠",
+            Self::Storage => "游戏与存储",
+            Self::Appearance => "通知与外观",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Network => "wifi",
+            Self::Display => "sun",
+            Self::Input => "gamepad",
+            Self::Power => "power",
+            Self::Storage => "storage",
+            Self::Appearance => "palette",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SettingsPage {
+    pub active: SettingsCategory,
+    /// Presentation for instant category changes. Only Page.fields can authorize actions.
+    pub categories: Vec<(SettingsCategory, Vec<Field>)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShelfTab {
+    #[default]
+    Controls,
+    Device,
+    Game,
+    Notices,
+    Power,
+}
+impl ShelfTab {
+    pub const ALL: [Self; 5] = [
+        Self::Controls,
+        Self::Device,
+        Self::Game,
+        Self::Notices,
+        Self::Power,
+    ];
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Controls => "controls",
+            Self::Device => "device",
+            Self::Game => "game",
+            Self::Notices => "notices",
+            Self::Power => "power",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Controls => "控制中心",
+            Self::Device => "设备调整",
+            Self::Game => "当前游戏",
+            Self::Notices => "通知",
+            Self::Power => "电源",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Controls => "quick",
+            Self::Device => "settings",
+            Self::Game => "gamepad",
+            Self::Notices => "bell",
+            Self::Power => "power",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     /// Stable across updates. Revision changes on every new authorization.
@@ -514,6 +708,8 @@ pub struct Page {
     pub error: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub progress: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<SettingsPage>,
 }
 impl Page {
     /// On return the original operation may still complete. Keep a back
@@ -737,6 +933,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hidden_footer_migrates_and_keeps_its_action() {
+        let legacy: FooterAction =
+            serde_json::from_str(r#"{"nav":"x","emphasis":"Normal"}"#).unwrap();
+        assert!(legacy.show_hint);
+        let previous = Field::new("back", "上一步")
+            .action()
+            .footer(Nav::X, Emphasis::Normal)
+            .show_hint(false);
+        let wire = serde_json::to_string(&previous).unwrap();
+        let decoded: Field = serde_json::from_str(&wire).unwrap();
+        assert!(!decoded.footer.unwrap().show_hint);
+        assert!(Page::new("import", "导入")
+            .fields([decoded])
+            .accepts(0, "back", ""));
+    }
+
+    #[test]
+    fn defaults_obey_the_control_type_availability_and_scale() {
+        let level = Field::new("level", "亮度").range(2, 10, 3, 5);
+        assert_eq!(level.reset_value(), None);
+        for invalid in [0, 4, 11] {
+            assert_eq!(level.clone().default_value(invalid).reset_value(), None);
+        }
+        assert_eq!(
+            level.clone().default_value(5).reset_value(),
+            Some(("5", true))
+        );
+        assert_eq!(
+            level.clone().default_value(10).reset_value(),
+            Some(("10", false))
+        );
+        assert_eq!(level.clone().default_value(8).off(true).reset_value(), None);
+        assert_eq!(
+            level
+                .default_value(8)
+                .while_running(PendingAction::Apply)
+                .reset_value(),
+            None
+        );
+        assert_eq!(
+            Field::new("secret", "密码")
+                .password()
+                .default_value("")
+                .reset_value(),
+            None
+        );
+    }
+
+    #[test]
     fn busy_is_serializable_and_cannot_grant_or_replay_a_command() {
         let mut source = Page::new("wifi", "无线").fields([
             Field::new("back", "取消").cancel(),
@@ -778,4 +1023,13 @@ mod tests {
         }
         assert_eq!(displayed, path);
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HomeTab {
+    Apps,
+    Library,
+    Favorites,
+    System,
 }

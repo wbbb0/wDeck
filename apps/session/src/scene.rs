@@ -466,6 +466,30 @@ impl Core {
             self.wait_for(role, role.task(), passive)
         }
     }
+    pub(super) fn switcher_over(&mut self, id: &str) -> Result<()> {
+        let base = if let Some(role) = role_of(id) {
+            self.window_for(role)
+                .map(|window| Target::ui(role, window, id.into()))
+        } else {
+            self.tasks.target(id, |w, p| self.ui.owns(w, p))
+        };
+        let Some(base) = base else {
+            return self.go("home");
+        };
+        let role = Role::Switcher;
+        if let Some(window) = self.window_for(role) {
+            self.request_focus(Scene {
+                base,
+                layer: Some(Layer {
+                    role,
+                    window,
+                    passive: false,
+                }),
+            })
+        } else {
+            self.wait_for(role, id, false)
+        }
+    }
     pub(super) fn resume(&mut self) -> Result<()> {
         if let Some(base) = self.focus.base().cloned() {
             if self.known_task(&base.task) {
@@ -476,13 +500,13 @@ impl Core {
     }
     pub(super) fn toggle(&mut self, role: Role) -> Result<()> {
         if self.focus.active().is_some_and(|t| t.role == Some(role)) {
-            if self.reverse_exit(role) {
+            if self.reverse_exit(role)? {
                 return Ok(());
             }
             return self.return_from_layer();
         }
         if role == Role::Shell {
-            self.pages.shelf = 0;
+            self.pages.shelf = ShelfTab::Controls;
             self.pages.detail = None;
         }
         self.layer(role, false)
@@ -491,21 +515,17 @@ impl Core {
         if self.focus.current.as_ref().map(Scene::owner).as_ref() != Some(&scene.owner()) {
             self.idle_activity()?;
         }
-        // A cold switcher must complete its Online handshake before a slide.
-        let slide = if self.waiting.as_ref().is_some_and(|w| w.0 == Role::Switcher)
-            && scene.owner().role == Some(Role::Switcher)
-        {
-            self.monitor.motion.take_cold_slide(self.focus.epoch)
-        } else {
-            None
-        };
-        self.monitor.motion.cancel();
+        let cold_switcher = self.waiting.as_ref().is_some_and(|w| w.0 == Role::Switcher)
+            && scene.owner().role == Some(Role::Switcher);
+        let previous = self.focus.epoch;
         self.focus_guard.cancel();
         self.device_surface(scene.owner().role)?;
         self.trace("request");
         self.waiting = None;
         let generation = self.focus.request(scene);
-        self.monitor.motion.continue_slide(generation, slide);
+        self.monitor
+            .motion
+            .refresh_focus(previous, generation, cold_switcher);
         self.send_input(Input::BeginFocus { generation })
     }
     pub(super) fn ready_window(&mut self) -> Result<()> {
@@ -535,7 +555,9 @@ impl Core {
         if self.window_for(role).is_none() {
             return Ok(());
         }
-        if role.is_layer() {
+        if role == Role::Switcher && id != role.task() {
+            self.switcher_over(&id)
+        } else if role.is_layer() {
             self.layer(role, passive)
         } else {
             self.go(&id)
@@ -785,7 +807,7 @@ impl Core {
         match action {
             Shortcut::Quick => self.toggle(Role::Shell),
             Shortcut::Switcher => self.home_shortcut(),
-            Shortcut::Home => self.go("home"),
+            Shortcut::Home => self.show_home(),
             Shortcut::Previous => self.previous(),
         }
     }
@@ -834,11 +856,20 @@ impl Core {
             {
                 match action {
                     HomeAction::ToggleSwitcher => self.toggle(Role::Switcher)?,
-                    HomeAction::ShowHome => self.go("home")?,
+                    HomeAction::ShowHome => self.show_home()?,
                     HomeAction::PreviousTask => self.previous()?,
                     HomeAction::OpenNotice { id, generation } => {
                         self.open_notice(&id, generation)?
                     }
+                }
+            }
+            InputEvent::Navigate {
+                generation,
+                action: Navigation::Back,
+                pressed: true,
+            } if generation == self.focus.epoch && self.monitor.motion.closing(generation) => {
+                if let Some(role) = self.focus.active().and_then(|owner| owner.role) {
+                    self.reverse_exit(role)?;
                 }
             }
             InputEvent::Navigate {
@@ -1050,7 +1081,7 @@ impl Core {
             }
             Some(Role::Switcher) => {
                 self.cards();
-                self.animate_slide()?;
+                self.animate_switcher()?;
             }
             None => self.mark_played(&owner.task)?,
             _ => {}
@@ -1092,6 +1123,9 @@ impl Core {
         self.revoke_device_view(role);
         eprintln!("wDeck: lost {role:?} UI");
         self.last_scene.remove(&role);
+        if role == Role::Home {
+            self.monitor.motion.set_anchor(String::new(), None);
+        }
         if role == Role::Bottom {
             self.send_input(Input::SetBottomState(wdeck_input::BottomState::Suspended))?;
             self.start_bottom();

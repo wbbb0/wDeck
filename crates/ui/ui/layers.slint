@@ -1,4 +1,4 @@
-import {Palette,Glyph,Label,Line,SheetData,Hint} from "theme.slint";
+import {Palette,Glyph,Label,Line,SheetData,Hint,ShelfItem,MotionPhase} from "theme.slint";
 import {FocusRing} from "focus.slint";
 import {Footer} from "chrome.slint";
 import {Sheet} from "sheet.slint";
@@ -7,17 +7,20 @@ import {ScrollSurface,ScrollViewport} from "scroll.slint";
 export component Sidebar inherits Rectangle {
     in property <float> progress;
     in property <int> tab;
+    in property <[ShelfItem]> tabs;
     in property <bool> on-rail;
     in property <bool> opened;
     in property <SheetData> data;
     in property <[Hint]> hints;
+    in property <int> footer-context;
     in property <bool> modal;
     in property <bool> backed-dialog;
     callback select(int);
     callback pan(string,float);
     callback click(string);
     callback menu(string);
-    callback hit(string);
+    callback details(string);
+    callback hit(string,int);
     callback amount(string,float);
     callback wheel(float);
     callback outside();
@@ -30,42 +33,62 @@ export component Sidebar inherits Rectangle {
         background:Palette.paper;
         Rectangle {x:0px;width:65*Palette.u;background:Palette.bg;
             Rectangle {x:parent.width - 1px;width:1px;background:Palette.line;}
-            for title[i] in ["快速","游戏","通知","电源"] : Rectangle {
-                x:7*Palette.u; y:i==3 ? parent.height - self.height - 10*Palette.u : (12 + i*76)*Palette.u;
-                width:parent.width - 2*self.x; height:66*Palette.u;border-radius:10*Palette.u;
+            for item[i] in root.tabs : Rectangle {
+                x:6*Palette.u; y:item.id=="power" ? parent.height - self.height - 10*Palette.u : (12 + i*69)*Palette.u;
+                width:parent.width - 2*self.x; height:60*Palette.u;border-radius:10*Palette.u;
                 property <bool> here:i==root.tab;
                 background:here || area.has-hover ? Palette.pick : transparent;
                 border-color:here && !root.on-rail ? Palette.accent-edge : transparent;border-width:1px;
                 accessible-role:button;
-                accessible-label:title;
+                accessible-label:item.title;
                 Glyph {ink:parent.here ? Palette.accent-edge : Palette.ink;
                     x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;width:26*Palette.u;
-                    kind:i==0?"quick":i==1?"gamepad":i==2?"bell":"power";}
+                    kind:item.icon;}
                 area:=TouchArea {clicked=>{root.select(i);}}
             }
-            if root.opened && root.on-rail && !root.modal : FocusRing {
-                x:3*Palette.u; width:parent.width - self.x*2;height:74*Palette.u;radius:14*Palette.u;
-                y:root.tab==3 ? parent.height - self.height - 6*Palette.u : (8 + root.tab*76)*Palette.u;
+            if root.opened && root.on-rail && !root.modal && root.tabs.length>root.tab : FocusRing {
+                x:2*Palette.u; width:parent.width - self.x*2;height:68*Palette.u;radius:14*Palette.u;
+                y:root.tabs[root.tab].id=="power" ? parent.height - self.height - 6*Palette.u : (8 + root.tab*69)*Palette.u;
             }
         }
         if !root.modal || root.backed-dialog : Sheet {x:65*Palette.u;y:0px;width:parent.width - self.x; height:parent.height - 53*Palette.u;
             focus-active:root.opened && !root.on-rail && !root.modal;
             compact:true; data:root.data;pan(phase,dy)=>{root.pan(phase,dy);} click(id)=>{root.click(id);} menu(id)=>{root.menu(id);}
+            details(id)=>{root.details(id);}
             amount(id,n)=>{root.amount(id,n);} outside=>{root.outside();} wheel(n)=>{root.wheel(n);}}
         if root.modal && !root.backed-dialog : Rectangle {x:65*Palette.u;width:parent.width - self.x;}
         if !root.modal : Footer {x:65*Palette.u; width:parent.width - self.x; height:53*Palette.u; y:parent.height - self.height;
-            actions:root.hints;compact:true;hit(action)=>{root.hit(action);}}
+            actions:root.hints;compact:true;context:root.footer-context;
+            hit(action,context)=>{root.hit(action,context);}}
     }
 }
-component TaskArt inherits Rectangle {
+export component TaskArt inherits Rectangle {
     in property <Line> item;
-    background:Palette.raised;
-    if item.pix.width>0 : Image {width:parent.width;height:parent.height;source:root.item.pix;image-fit:cover;}
-    if item.pix.width==0 : Glyph {
-        kind:root.item.id=="home" ? "home" : root.item.icon=="" ? "gamepad" : root.item.icon;
-        x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
-        width:min(82*Palette.u, min(parent.height,parent.width)*0.24);
+    in property <float> decoration:1;
+    background:Palette.raised;clip:true;
+    if item.preview && item.pix.width>0 : Image {
+        source:root.item.pix;
+        property <float> scale:max(parent.width / max(1px,root.item.pix.width * 1px),
+            parent.height / max(1px,root.item.pix.height * 1px));
+        x:(parent.width - self.width)/2;y:0px;
+        width:root.item.pix.width * self.scale * 1px;
+        height:root.item.pix.height * self.scale * 1px;
+        image-fit:fill;
     }
+    if !item.preview && item.pix.width>0 && item.kind!="task-icon" : Image {
+        x:0px;y:0px;width:parent.width;height:parent.height;source:root.item.pix;image-fit:cover;
+    }
+    if !item.preview && item.pix.width>0 && item.kind=="task-icon" : Image {
+        width:min(98*Palette.u,min(parent.width,parent.height)*0.76);height:self.width;
+        x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
+        source:root.item.pix;image-fit:contain;
+    }
+    if item.pix.width==0 : Glyph {
+        kind:root.item.icon=="" ? "gamepad" : root.item.icon;
+        x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
+        width:min(82*Palette.u, min(parent.height,parent.width)*0.45);
+    }
+    Rectangle {opacity:root.decoration;border-width:1px;border-color:Palette.line;border-radius:parent.border-radius;}
 }
 
 export component Switcher inherits Rectangle {
@@ -73,57 +96,89 @@ export component Switcher inherits Rectangle {
     in property <bool> closing;
     in property <int> direction;
     in property <int> origin-index;
+    in property <float> origin-scroll;
     in property <SheetData> data;
-    in property <bool> opened;
+    in property <MotionPhase> motion-mode;
+    in property <float> entry;
+    in property <float> travel;
+    in property <length> footer-height;
+    in property <Line> origin-card;
+    in property <Line> anchor-card;
+    in property <float> home-x:0.5;
+    in property <float> home-y:0.92;
+    in property <float> home-width:0.08;
+    in property <float> home-height:0.08;
     callback click(string);
     callback menu(string);
     callback outside();
     callback wheel(float);
     callback pan(string,float);
-    background:Palette.bg;
-    in property <float> progress;
-    in property <Line> origin-card;
-    TouchArea { clicked=>{root.outside();} scroll-event(e)=>{root.wheel(e.delta-y/Palette.u);return accept;} }
-    Label {x:39*Palette.u;y:24*Palette.u;height:56*Palette.u; font-size:24*Palette.u; font-weight:750;text:"正在运行"; }
-    Label {x:parent.width - 238*Palette.u; width:200*Palette.u;y:24*Palette.u;height:56*Palette.u;
-        horizontal-alignment:right;font-size:14*Palette.u;color:Palette.subtle;text:root.data.total + " 项";}
-    property <length> pitch:(self.width - 54*Palette.u)/3;
-    property <length> line:max(1*Palette.u,(self.height - 108*Palette.u)/2);
+    private property <length> card-area:root.height - root.footer-height;
+    private property <length> pitch:(root.width - 48*Palette.u)/3;
+    private property <length> line:max(1px, root.card-area/2);
+    private property <length> card-width:max(1px, root.pitch - 16*Palette.u);
+    private property <length> art-height:max(1px,root.line - 46*Palette.u);
+    private property <bool> home-entry:root.motion-mode==MotionPhase.enter && root.anchor-card.id=="";
+    private property <bool> reveal:root.motion-mode==MotionPhase.reveal-home;
+    private property <bool> shrink-home:root.motion-mode==MotionPhase.shrink-home;
+    private property <bool> task-move:((root.motion-mode==MotionPhase.enter && root.entry<1)
+        || (root.motion-mode==MotionPhase.expand-task && root.closing)) && root.anchor-card.id!="";
+    private property <float> shape:root.motion-mode==MotionPhase.enter ? root.entry : 1-root.travel;
+    private property <float> cards-opacity:root.home-entry ? clamp((root.entry - 0.32)/0.68,0,1)
+        : root.reveal ? 1-clamp(root.travel*1.9,0,1) : root.shrink-home ? 0 : 1;
+    private property <length> shift:root.home-entry ? (1-root.entry)*18*Palette.u : 0px;
+
     Rectangle {
-        x:0px;y:82*Palette.u;
-        width:parent.width;height:2*root.line + 8*Palette.u;clip:true;
+        x:0px;y:0px;width:root.width;height:root.height;
+        background:Palette.bg;
+        opacity:root.home-entry ? min(1,root.entry*1.7)
+            : root.reveal ? min(1,(1-root.travel)*1.55) : root.shrink-home ? max(0,1-root.travel*2.8) : 1;
+    }
+    TouchArea { enabled:!root.closing; clicked=>{root.outside();} scroll-event(e)=>{root.wheel(e.delta-y/Palette.u);return accept;} }
+    Rectangle {
+        x:0px;y:0px;width:root.width;height:root.card-area;clip:true;
+        Label {visible:root.data.total==0;opacity:root.cards-opacity;
+            y:root.shift;width:root.width;height:parent.height;horizontal-alignment:center;
+            font-size:19*Palette.u;text:"暂无运行中的应用";}
         track:=ScrollViewport {
             width:parent.width;height:parent.height;top:root.data.scroll*root.line;direct:true;
             for task[i] in root.data.lines : Rectangle {
-                x:38*Palette.u + mod(i + root.data.offset,3)*root.pitch;
-                y:4*Palette.u + floor((i + root.data.offset)/3)*root.line;
-                width:root.pitch - 22*Palette.u; height:root.line - 20*Palette.u;
-                border-radius:17*Palette.u;clip:true;
-                background:Palette.paper;
-                TaskArt {y:0px;width:parent.width;height:parent.height - 53*Palette.u;item:task;}
-                Label {x:15*Palette.u;y:parent.height - 49*Palette.u;height:24*Palette.u;width:parent.width - 30*Palette.u;
-                    font-size:15*Palette.u; font-weight:700; text:task.title;}
-                Label {x:15*Palette.u;y:parent.height - 27*Palette.u;height:21*Palette.u;width:parent.width - 30*Palette.u;
-                    font-size:12*Palette.u;color:task.on ? Palette.accent-ink : Palette.subtle;text:task.note;}
-                Rectangle {border-width:1px;border-color:Palette.line;border-radius:parent.border-radius;}
+                x:32*Palette.u + mod(i + root.data.offset,3)*root.pitch;
+                y:6*Palette.u + floor((i + root.data.offset)/3)*root.line + root.shift;
+                width:root.card-width; height:root.art-height + 34*Palette.u;
+                opacity:root.cards-opacity;
+                accessible-role:button;accessible-label:task.title;
+                if !root.task-move || task.id!=root.anchor-card.id : TaskArt {
+                    y:0px;x:0px;width:parent.width;height:root.art-height;item:task;border-radius:14*Palette.u;
+                }
+                Rectangle {
+                    y:root.art-height;width:parent.width;height:34*Palette.u;
+                    opacity:root.task-move && task.id==root.anchor-card.id ? root.shape : 1;
+                    Glyph {x:8*Palette.u;y:8*Palette.u;width:17*Palette.u;kind:task.icon;
+                        ink:task.on ? Palette.accent-edge : Palette.subtle;}
+                    Label {x:32*Palette.u;width:parent.width - self.x - 8*Palette.u; text:task.title;
+                        font-size:14*Palette.u;font-weight:700;}
+                }
             }
             if root.focus-active && root.data.total>0 : FocusRing {
-                x:34*Palette.u + mod(root.data.focus,3)*root.pitch;
-                y:floor(root.data.focus/3)*root.line;
-                width:root.pitch - 14*Palette.u;height:root.line - 12*Palette.u;
-                radius:21*Palette.u;direct:surface.dragged || !root.data.ease;
+                x:28*Palette.u + mod(root.data.focus,3)*root.pitch;
+                y:2*Palette.u + floor(root.data.focus/3)*root.line + root.shift;
+                width:root.card-width + 8*Palette.u;height:root.art-height + 42*Palette.u;
+                radius:18*Palette.u;direct:surface.dragged || !root.data.ease;
+                opacity:root.home-entry ? root.cards-opacity : root.motion-mode==MotionPhase.enter ? root.entry : 1;
             }
         }
         surface:=ScrollSurface {
+            enabled:!root.closing;
             surface:"switcher";
-            property <length> hit-x:self.mouse-x - 38*Palette.u;
-            property <length> hit-y:self.mouse-y + track.offset-y - 4*Palette.u;
+            property <length> hit-x:self.mouse-x - 32*Palette.u;
+            property <length> hit-y:self.mouse-y + track.offset-y - 6*Palette.u - root.shift;
             property <int> card-column:floor(self.hit-x/root.pitch);
             property <int> card-row:floor(self.hit-y/root.line);
             property <int> index:self.card-row*3 + self.card-column - root.data.offset;
             property <bool> on-card: self.card-column>=0 && self.card-column<3 && self.hit-y>=0px
-                && self.hit-x - self.card-column*root.pitch<root.pitch - 22*Palette.u
-                && self.hit-y - self.card-row*root.line<root.line - 20*Palette.u
+                && self.hit-x - self.card-column*root.pitch<root.card-width
+                && self.hit-y - self.card-row*root.line<root.art-height + 34*Palette.u
                 && self.index>=0 && self.index<root.data.lines.length;
             identity:self.on-card ? root.data.lines[self.index].id : "";
             pan(phase,dy)=>{root.pan(phase,dy);}
@@ -132,31 +187,30 @@ export component Switcher inherits Rectangle {
             wheel(dx,dy)=>{root.wheel(dy);}
         }
     }
-    // Draw one temporary card, never a live desktop capture. Its destination
-    // follows the actual viewport. The card grid stays stationary for hit tests.
-    property <int> anchor:closing ? data.focus : origin-index;
-    property <int> anchor-local:anchor - data.offset;
-    property <length> anchor-y:86*Palette.u + (floor(anchor/3) - data.scroll)*line;
-    property <length> expanded-height:self.height + 54*Palette.u;
-    if (opened || closing) && direction==0 && progress<1 && anchor-local>=0
-        && anchor-local<data.lines.length && anchor-y>=0px && anchor-y<root.height : Rectangle {
-        x:root.progress*(38*Palette.u + mod(root.anchor,3)*root.pitch);
-        y:root.progress*root.anchor-y;
-        width:root.width + root.progress*(root.pitch - 22*Palette.u - root.width);
-        height:root.expanded-height + root.progress*(root.line - 73*Palette.u - root.expanded-height);
-        border-radius:root.progress*17*Palette.u;clip:true;
-        TaskArt {width:parent.width;height:parent.height;item:root.data.lines[root.anchor-local];}
+    if root.task-move : TaskArt {
+        x:root.shape*(32*Palette.u + mod(root.origin-index,3)*root.pitch);
+        y:root.shape*clamp(6*Palette.u + (floor(root.origin-index/3) - root.origin-scroll)*root.line,
+            -root.art-height + 8*Palette.u,root.card-area - 8*Palette.u);
+        width:root.width + root.shape*(root.card-width - root.width);
+        height:root.height + root.shape*(root.art-height - root.height);
+        border-radius:root.shape*14*Palette.u;decoration:root.shape;item:root.anchor-card;
     }
-    in property <float> travel;
-    if direction!=0 && closing && data.focus>=data.offset && data.focus<data.offset + data.lines.length : Rectangle {
-        width:root.width;height:root.expanded-height;clip:true;background:Palette.bg;
+    if root.shrink-home && root.travel<1 : TaskArt {
+        x:root.travel * root.home-x * root.width; y:root.travel * root.home-y * root.height;
+        width:root.width * (1-root.travel*(1-root.home-width));
+        height:root.height * (1-root.travel*(1-root.home-height));
+        border-radius:root.travel*12*Palette.u;
+        decoration:root.travel;item:root.origin-card;
+    }
+    if root.motion-mode==MotionPhase.slide : Rectangle {
+        width:root.width;height:root.height;clip:true;background:Palette.bg;
         TaskArt {
             x:-root.direction*root.travel*(root.width+12*Palette.u);
-            width:parent.width;height:parent.height;item:root.origin-card;
+            width:parent.width;height:parent.height;item:root.origin-card;decoration:0;
         }
         TaskArt {
             x:root.direction*(1-root.travel)*(root.width+12*Palette.u);
-            width:parent.width;height:parent.height;item:root.data.lines[root.data.focus - root.data.offset];
+            width:parent.width;height:parent.height;item:root.anchor-card;decoration:0;
         }
     }
 }

@@ -2,6 +2,7 @@ use super::*;
 use crossbeam_channel::RecvTimeoutError;
 use std::{
     collections::HashMap,
+    path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -43,6 +44,11 @@ impl DeviceLane {
             Work::Devices { section, .. } => Self::for_section(section),
             Work::Apply { lane, .. } => *lane,
             Work::Volume(_) | Work::VolumeStep { .. } => Self::Audio,
+            Work::QuickToggle {
+                target: QuickTarget::Mute(_),
+                ..
+            } => Self::Audio,
+            Work::QuickToggle { .. } => Self::RadioStatus,
             _ => Self::Local,
         }
     }
@@ -72,10 +78,10 @@ pub(super) struct DeviceWorkers {
 }
 
 impl DeviceWorkers {
-    pub fn new(report: Sender<Update>, seat: Option<String>) -> Self {
+    pub fn new(report: Sender<Update>, seat: Option<String>, runtime: PathBuf) -> Self {
         Self::start(|lane, incoming, pending| {
-            let (report, seat) = (report.clone(), seat.clone());
-            thread::spawn(move || Worker::new(lane, seat, report, pending).run(incoming));
+            let (report, seat, runtime) = (report.clone(), seat.clone(), runtime.clone());
+            thread::spawn(move || Worker::new(lane, seat, report, pending).run(incoming, &runtime));
         })
     }
 
@@ -142,7 +148,7 @@ impl Worker {
         }
     }
 
-    fn run(mut self, jobs: Receiver<Work>) {
+    fn run(mut self, jobs: Receiver<Work>, runtime: &Path) {
         let mut next_poll = Instant::now();
         let mut next_job = None;
         loop {
@@ -208,7 +214,7 @@ impl Worker {
                 }
                 Some(self.volume(target, AudioCommand::Steps(&steps), None))
             } else {
-                self.apply(action)
+                self.apply(action, runtime)
             };
             if let Some(update) = update {
                 if self.report.send(update).is_err() {
@@ -218,7 +224,7 @@ impl Worker {
         }
     }
 
-    fn apply(&mut self, action: Work) -> Option<Update> {
+    fn apply(&mut self, action: Work, runtime: &Path) -> Option<Update> {
         Some(match action {
             Work::ReadStatus => {
                 self.status_queued.store(false, Ordering::Release);
@@ -277,9 +283,16 @@ impl Worker {
                     return None;
                 }
                 let start = Instant::now();
-                let result = panel
-                    .device
-                    .apply_scoped(revision, &key, &value, || scope.live());
+                let result = if key == "device.display.main" && crate::idle::developer_dark(runtime)
+                {
+                    Err(DeviceError::Busy)
+                } else {
+                    panel.device.apply_scoped(revision, &key, &value, || {
+                        scope.live()
+                            && (key != "device.display.main"
+                                || !crate::idle::developer_dark(runtime))
+                    })
+                };
                 let result = if key == "device.display.main" {
                     let light = panel.device.main_backlight();
                     brightness::log(
@@ -317,7 +330,40 @@ impl Worker {
                     Some((ticket, target.scope)),
                 )
             }
-            Work::Brightness(write) => Update::Brightness(write.apply(&self.device)),
+            Work::QuickToggle {
+                ticket,
+                target,
+                on,
+                scope,
+            } => {
+                let live = || scope.live();
+                let result = match target {
+                    QuickTarget::Wifi => self
+                        .device
+                        .set_wifi_power(on, live)
+                        .map(QuickReadback::Radio),
+                    QuickTarget::Bluetooth(adapter) => self
+                        .device
+                        .set_bluetooth_power(&adapter, on, live)
+                        .map(QuickReadback::Radio),
+                    QuickTarget::Mute(target) => self
+                        .device
+                        .change_audio(&target, AudioCommand::Mute(on), live)
+                        .map(|reading| {
+                            let mut audio = self.device.audio_status();
+                            if audio
+                                .output
+                                .as_ref()
+                                .is_some_and(|current| current.target == reading.target)
+                            {
+                                audio.output = Some(reading);
+                            }
+                            QuickReadback::Audio(audio)
+                        }),
+                };
+                Update::QuickToggle(ticket, result)
+            }
+            Work::Brightness(write) => Update::Brightness(write.apply(&self.device, runtime)),
             Work::ReadMain => Update::Main(self.device.main_backlight()),
             _ => return None,
         })

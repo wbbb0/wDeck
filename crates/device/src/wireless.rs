@@ -40,6 +40,48 @@ impl DevicePage {
 }
 
 impl Device {
+    pub fn set_wifi_power(&self, on: bool, live: impl Fn() -> bool) -> Result<RadioStatus> {
+        self.change_radio("wifi.power", "", on, live, |status| {
+            status.wifi_switch.then_some(status.wifi).flatten()
+        })
+    }
+
+    pub fn set_bluetooth_power(
+        &self,
+        adapter: &str,
+        on: bool,
+        live: impl Fn() -> bool,
+    ) -> Result<RadioStatus> {
+        self.change_radio("bt.power", adapter, on, live, |status| {
+            if status.bluetooth_switch.as_deref() == Some(adapter) {
+                status.bluetooth
+            } else {
+                None
+            }
+        })
+    }
+
+    fn change_radio(
+        &self,
+        op: &str,
+        id: &str,
+        on: bool,
+        live: impl Fn() -> bool,
+        state: impl Fn(&RadioStatus) -> Option<bool>,
+    ) -> Result<RadioStatus> {
+        // Reuse the same session-checked operation as the wireless detail page.
+        verified_radio_change(
+            on,
+            live,
+            state,
+            || self.radio_status(),
+            || {
+                self.backend_write::<Value>(op, id, json!({"value":on}), 16)
+                    .map(drop)
+            },
+        )
+    }
+
     pub(super) fn wifi_page(&mut self) -> DevicePage {
         match command::backend::<Wifi>(
             json!({"op":"wifi", "attempt":self.wifi_attempt}),
@@ -84,6 +126,34 @@ impl Device {
     }
 }
 
+fn verified_radio_change(
+    on: bool,
+    live: impl Fn() -> bool,
+    state: impl Fn(&RadioStatus) -> Option<bool>,
+    read: impl Fn() -> RadioStatus,
+    write: impl FnOnce() -> Result<()>,
+) -> Result<RadioStatus> {
+    if !live() {
+        return Err(DeviceError::Inactive);
+    }
+    let before = read();
+    match state(&before) {
+        Some(current) if current == on => return Ok(before),
+        None => return Err(DeviceError::Changed),
+        _ => {}
+    }
+    if !live() {
+        return Err(DeviceError::Inactive);
+    }
+    write()?;
+    let after = read();
+    if state(&after) == Some(on) {
+        Ok(after)
+    } else {
+        Err(DeviceError::Changed)
+    }
+}
+
 fn security(point: &AccessPoint) -> &'static str {
     match point.security.as_str() {
         "open" => "开放网络",
@@ -106,6 +176,49 @@ fn wifi_refresh(page: &mut DevicePage) {
 #[cfg(test)]
 mod wifi_tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn quick_radio_needs_a_live_scope_and_confirmed_readback() {
+        let enabled = Cell::new(true);
+        let live = Cell::new(true);
+        let reads = || RadioStatus {
+            wifi: Some(enabled.get()),
+            ..RadioStatus::default()
+        };
+        let actual = |status: &RadioStatus| status.wifi;
+
+        assert_eq!(
+            verified_radio_change(false, || live.get(), actual, reads, || Ok(())),
+            Err(DeviceError::Changed),
+        );
+        assert!(enabled.get());
+        assert_eq!(
+            verified_radio_change(
+                false,
+                || live.get(),
+                actual,
+                || {
+                    live.set(false);
+                    reads()
+                },
+                || panic!("revoked scope reached the write")
+            ),
+            Err(DeviceError::Inactive),
+        );
+        live.set(true);
+        let after = verified_radio_change(
+            false,
+            || live.get(),
+            actual,
+            reads,
+            || {
+                enabled.set(false);
+                Ok(())
+            },
+        );
+        assert_eq!(after.unwrap().wifi, Some(false));
+    }
 
     #[test]
     fn wifi_pending_page_refreshes_without_reusing_credentials_and_terminal_pages_can_continue() {

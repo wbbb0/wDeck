@@ -4737,6 +4737,7 @@ name = "wdeck-shell"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "wdeck-platform",
  "wdeck-protocol",
  "wdeck-ui",
 ]

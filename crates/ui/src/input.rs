@@ -121,7 +121,6 @@ impl Context {
     }
     fn field(&mut self, amount: Option<f32>, delta: i32) -> Option<Action> {
         let remote = self.local.is_none();
-        let sequence = self.link.serial.saturating_add(1);
         let input_epoch = self.input_epoch;
         let p = self.panel_mut()?;
         let revision = p.page.revision;
@@ -161,23 +160,11 @@ impl Context {
                 let token = p.range_token(&field, input_epoch)?;
                 let shown = p.range_intent(&token).unwrap_or(value);
                 let next = range_value(min, max, step, shown, amount, delta)?;
-                if next == shown {
-                    return None;
+                let action = self.write_range(&field, next);
+                if action.is_some() && !remote {
+                    self.local = None;
                 }
-                let generation = field.control_generation;
-                let tracked = remote && generation != 0;
-                p.set_range_intent(token, next, tracked.then_some(sequence));
-                let value = next.to_string();
-                if tracked {
-                    self.send(Command::Adjust {
-                        revision,
-                        control_generation: generation,
-                        key,
-                        value,
-                    });
-                    return None;
-                }
-                value
+                return action;
             }
             Control::Choice { items, index } => {
                 if items.is_empty() {
@@ -215,11 +202,114 @@ impl Context {
         }
         self.submit(revision, key, value, remote)
     }
+
+    fn write_range(&mut self, field: &Field, next: i32) -> Option<Action> {
+        let Control::Range { value, .. } = field.control else {
+            return None;
+        };
+        let remote = self.local.is_none();
+        let sequence = self.link.serial.saturating_add(1);
+        let epoch = self.input_epoch;
+        let panel = self.panel_mut()?;
+        let revision = panel.page.revision;
+        let token = panel.range_token(field, epoch)?;
+        if next == panel.range_intent(&token).unwrap_or(value) {
+            return None;
+        }
+        let generation = field.control_generation;
+        let tracked = remote && generation != 0;
+        panel.set_range_intent(token, next, tracked.then_some(sequence));
+        let value = next.to_string();
+        let key = field.key.clone();
+        if tracked {
+            self.send(Command::Adjust {
+                revision,
+                control_generation: generation,
+                key,
+                value,
+            });
+            None
+        } else {
+            self.submit(revision, key, value, remote)
+        }
+    }
+
+    fn reset_field(&self) -> Option<(&Field, &str, bool)> {
+        if self.edit.is_some()
+            || (self.shell_panel() && self.w.get_on_rail())
+            || self.settings_categories_focused()
+            || self.settings_waiting()
+        {
+            return None;
+        }
+        let panel = self.panel()?;
+        let field = panel.field()?;
+        // The focus cursor is by index. Submission uses a unique field key.
+        panel.page.field(&field.key)?;
+        let (value, unchanged) = field.reset_value()?;
+        let unchanged = match field.control {
+            Control::Range { .. } => panel
+                .range_token(field, self.input_epoch)
+                .and_then(|token| panel.range_intent(&token))
+                .map_or(unchanged, |next| value.parse::<i32>() == Ok(next)),
+            _ => unchanged,
+        };
+        Some((field, value, unchanged))
+    }
+
+    pub(crate) fn reset_hint(&self) -> Option<crate::Hint> {
+        let (field, _, unchanged) = self.reset_field()?;
+        let label = if field.default_label.is_empty() {
+            "恢复默认"
+        } else {
+            &field.default_label
+        };
+        let mut hint = crate::hint(Nav::X, label, Emphasis::Normal, unchanged);
+        hint.action = self.focus_action("Reset", &field.key)?.into();
+        Some(hint)
+    }
+
+    pub(crate) fn focus_action(&self, action: &str, key: &str) -> Option<String> {
+        let panel = self.panel()?;
+        Some(format!(
+            "{action}:{}:{}:{}:{}:{key}",
+            self.input_epoch,
+            panel.page.revision,
+            panel.page.id.len(),
+            panel.page.id
+        ))
+    }
+
+    fn reset_focused(&mut self) -> Option<Action> {
+        let (field, value, unchanged) = self.reset_field()?;
+        if unchanged {
+            return None;
+        }
+        if matches!(field.control, Control::Range { .. }) {
+            return self.write_range(&field.clone(), value.parse().ok()?);
+        }
+        let (key, value) = (field.key.clone(), value.to_owned());
+        self.submit(
+            self.panel()?.page.revision,
+            key,
+            value,
+            self.local.is_none(),
+        )
+    }
+
+    fn page_shortcut(&mut self, nav: Nav) -> Option<Action> {
+        let (revision, key) = self
+            .panel()?
+            .footer_command(nav, std::time::Instant::now())?;
+        let remote = self.local.take().is_none();
+        self.submit(revision, key, String::new(), remote)
+    }
     fn pointer_field(&mut self, id: &str, amount: Option<f32>, shell: bool) -> Option<Action> {
         self.adjusting = None;
         if !self.panel_mut()?.locate(id) {
             return None;
         }
+        self.focus_settings_content();
         if shell {
             self.w.set_on_rail(false);
         }
@@ -270,13 +360,19 @@ impl Context {
     }
 
     pub fn adjustable_control(&self) -> Option<&Field> {
-        if !self.shell_panel() || self.w.get_on_rail() {
+        if self.local.is_some()
+            || self.settings_waiting()
+            || self.settings_categories_focused()
+            || self.shell_panel() && self.w.get_on_rail()
+        {
             return None;
         }
-        self.remote
-            .as_ref()?
-            .field()
-            .filter(|field| Self::is_adjustable(field))
+        let panel = self.remote.as_ref()?;
+        panel.field().filter(|field| {
+            !panel.page.dialog()
+                && (self.shell_panel() || matches!(field.control, Control::Range { .. }))
+                && Self::is_adjustable(field)
+        })
     }
 
     pub fn adjusted_control(&self) -> Option<&Field> {
@@ -321,6 +417,28 @@ impl Context {
                     });
                     return None;
                 }
+                s if s.starts_with("Reset:") => {
+                    if self
+                        .reset_hint()
+                        .is_some_and(|hint| hint.action.as_str() == s)
+                    {
+                        return self.reset_focused();
+                    }
+                    return None;
+                }
+                s if s.starts_with("PageX:") => {
+                    if self.edit.is_some()
+                        || self.settings_waiting()
+                        || self.settings_categories_focused()
+                    {
+                        return None;
+                    }
+                    let (field, _) = self.panel()?.footer(Nav::X)?;
+                    if self.focus_action("PageX", &field.key).as_deref() == Some(s) {
+                        return self.page_shortcut(Nav::X);
+                    }
+                    return None;
+                }
                 s => {
                     if let Some(nav) = navigation(s) {
                         Action::Nav(nav)
@@ -357,9 +475,36 @@ impl Context {
             self.adjusting = None;
             return Some(event);
         }
+        if self.settings_input(&event) {
+            return None;
+        }
+        if shell {
+            let detail = match &event {
+                Action::Custom(action) => action.strip_prefix("Details:"),
+                Action::Nav(Nav::Y) if !rail && self.adjusting.is_none() => self
+                    .remote
+                    .as_ref()?
+                    .field()
+                    .map(|field| field.key.as_str()),
+                _ => None,
+            }
+            .and_then(|key| {
+                let page = &self.remote.as_ref()?.page;
+                let field = page.field(key)?;
+                (!field.details.is_empty()).then(|| (page.revision, key.to_owned()))
+            });
+            if let Some((revision, key)) = detail {
+                self.remote.as_mut()?.locate(&key);
+                self.adjusting = None;
+                self.w.set_on_rail(false);
+                self.send(Command::Details { revision, key });
+                return None;
+            }
+        }
         // Context requests only open declared menus. Never translate a
         // right click into activation of an arbitrary control or operation.
         match &event {
+            Action::Nav(Nav::X) if self.reset_field().is_some() => return self.reset_focused(),
             Action::Context(id) => {
                 if self
                     .panel()?
@@ -385,7 +530,7 @@ impl Context {
         }
         if self.adjusted_control().is_some() {
             match event {
-                Action::Nav(Nav::A | Nav::B | Nav::Y) => {
+                Action::Nav(Nav::A | Nav::B) => {
                     self.adjusting = None;
                     return None;
                 }
@@ -407,9 +552,7 @@ impl Context {
             Action::Nav(n @ (Nav::B | Nav::X | Nav::Y | Nav::Lb))
                 if self.panel()?.footer(n).is_some() =>
             {
-                let (revision, key) = self.panel()?.footer_command(n, std::time::Instant::now())?;
-                let remote = self.local.take().is_none();
-                self.submit(revision, key, String::new(), remote)
+                self.page_shortcut(n)
             }
             Action::Nav(Nav::B) => {
                 if self.local.take().is_some() {
@@ -434,10 +577,19 @@ impl Context {
                     self.panel_mut()?.step(n);
                     return None;
                 }
-                if self.panel()?.field().is_some_and(|f| {
-                    matches!(f.control, Control::Choice { .. } | Control::Range { .. })
-                }) {
-                    if shell {
+                if self
+                    .panel()?
+                    .field()
+                    .is_some_and(|f| matches!(f.control, Control::Range { .. }))
+                {
+                    return None;
+                }
+                if self
+                    .panel()?
+                    .field()
+                    .is_some_and(|f| matches!(f.control, Control::Choice { .. }))
+                {
+                    if shell || self.settings_content_focused() {
                         return None;
                     }
                     return self.field(None, if n == Nav::Right { 1 } else { -1 });

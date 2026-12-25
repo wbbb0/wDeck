@@ -73,6 +73,11 @@ impl Core {
             layout = layout.value(summary.name).note(summary.detail);
         }
         p.push(layout);
+        p.push(
+            Field::new("task-preview", "后台显示游戏画面")
+                .toggle(options.task_preview)
+                .note("仅保存在内存中。游戏内登录画面也可能显示。"),
+        );
         if !self.control.capabilities.profiles.is_empty() {
             p.push(self.profile_field(options.performance.profile));
         }
@@ -371,6 +376,7 @@ impl Core {
                 return self.pop(role);
             }
             "profile" => settings.performance.profile = selected(&caps.profiles, &value)?,
+            "task-preview" => settings.task_preview = value.parse()?,
             "fps" => settings.performance.frame_limit = selected(&caps.frame_limits, &value)?,
             "size" => settings.graphics.render_percent = selected(PERCENT, &value)?,
             "scaler" => settings.graphics.scaler = selected(&nested.scalers, &value)?,

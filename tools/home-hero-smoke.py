@@ -139,7 +139,7 @@ def grid_reuse(app, out, tmp):
         move("down", 16)
         move("up", 4)
         row("grid-return", games[84:91], 3)
-        send(link, {"Tabs": {"tab": 2}})
+        send(link, {"HomeTab": "favorites"})
         time.sleep(.4)
         move("down", 11)
         move("up", 3)
@@ -202,12 +202,12 @@ def entry_and_background(app, out, tmp):
             flushed()
             key("Return")
             assert read(link)["command"] == {"Game": {"id": "unplayed-1", "action": "Play"}}
-            send(link, {"Tabs": {"tab": 0}})
+            send(link, {"HomeTab": "apps"})
             flushed()
             frame = ui["screenshot"](out, f"normal-bars-{light}")
             pixel = frame.getpixel(ui["header_coordinates"](frame, (13, 30)))
             assert pixel == ((255, 255, 255) if light else (21, 21, 21)), pixel
-            send(link, {"Tabs": {"tab": 1}})
+            send(link, {"HomeTab": "library"})
             key("Page_Up")
             # Reset the recent and grid identities for the next theme.
             for _ in range(32):

@@ -42,6 +42,10 @@ pub enum Command {
         key: String,
         value: String,
     },
+    Details {
+        revision: u64,
+        key: String,
+    },
     Adjust {
         revision: u64,
         control_generation: u64,
@@ -60,10 +64,16 @@ pub enum Command {
     },
     CancelRepairPick(Pick),
     Shelf {
-        tab: u8,
+        tab: ShelfTab,
     },
+    SettingsCategory(SettingsCategory),
     Quick,
     Home,
+    ShowHome,
+    LaunchAnchor {
+        task: String,
+        rect: Option<LaunchRect>,
+    },
     Notice {
         id: String,
         revision: u64,
@@ -108,6 +118,42 @@ pub enum Route {
     Library,
     Steam,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionKind {
+    Enter,
+    RevealHome,
+    ShrinkHome,
+    ExpandFromHome,
+    ExpandTask,
+    Slide,
+    LaunchWaiting,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LaunchRect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+impl LaunchRect {
+    pub fn fits(self) -> bool {
+        self.width > 0
+            && self.height > 0
+            && u32::from(self.x) + u32::from(self.width) <= 1000
+            && u32::from(self.y) + u32::from(self.height) <= 1000
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TransitionSpec {
+    pub kind: MotionKind,
+    pub source: String,
+    pub anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<LaunchRect>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub art: String,
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Event {
     Ping(u64),
@@ -136,6 +182,8 @@ pub enum Event {
         token: u64,
         destination: String,
         direction: i8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visual: Option<TransitionSpec>,
     },
     Page(Option<Box<Page>>),
     Adjusted(u64),
@@ -145,8 +193,9 @@ pub enum Event {
         purpose: Pick,
         path: PathBuf,
     },
+    HomeTab(HomeTab),
     Tabs {
-        tab: u8,
+        tab: ShelfTab,
     },
     OpenPath(PathBuf),
     LocationsChanged,
@@ -162,6 +211,37 @@ pub enum Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_transition_can_omit_visual_metadata() {
+        let data =
+            r#"{"Transition":{"generation":8,"token":2,"destination":"home","direction":0}}"#;
+        assert!(matches!(
+            serde_json::from_str::<Event>(data).unwrap(),
+            Event::Transition {
+                generation: 8,
+                token: 2,
+                visual: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn launch_anchor_cannot_extend_beyond_the_viewport() {
+        let mut rect = LaunchRect {
+            x: 460,
+            y: 920,
+            width: 80,
+            height: 80,
+        };
+        assert!(rect.fits());
+        rect.y += 1;
+        assert!(!rect.fits());
+        rect.y = 0;
+        rect.width = 0;
+        assert!(!rect.fits());
+    }
+
     #[test]
     fn fields_are_capabilities() {
         let p = Page::new("test", "test").fields([

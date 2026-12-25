@@ -7,6 +7,7 @@ pub mod keyboard;
 mod layout;
 mod panel;
 pub mod scroll;
+mod settings;
 mod transport;
 pub mod uri;
 mod window;
@@ -79,26 +80,53 @@ pub fn strings(items: impl IntoIterator<Item = impl AsRef<str>>) -> ModelRc<Shar
     model(items.into_iter().map(|s| s.as_ref().into()).collect())
 }
 pub fn hints(w: &Deck, items: &[(Nav, &str)]) {
-    styled_hints(
+    operation_hints(
         w,
         items
             .iter()
-            .map(|&(nav, text)| (nav, text, Emphasis::Normal, false)),
+            .map(|&(nav, text)| OperationHint::new(nav, text)),
     );
 }
 
-/// Disabled shortcuts stay discoverable, but cannot be clicked. Pass the
-/// same availability condition to the corresponding input handler.
-pub fn styled_hints<'a>(w: &Deck, items: impl IntoIterator<Item = (Nav, &'a str, Emphasis, bool)>) {
-    sync_rows(
-        w.get_hints(),
+pub struct OperationHint<'a> {
+    pub nav: Nav,
+    pub label: &'a str,
+    pub show_hint: bool,
+    pub emphasis: Emphasis,
+    pub disabled: bool,
+}
+impl<'a> OperationHint<'a> {
+    pub fn new(nav: Nav, label: &'a str) -> Self {
+        Self {
+            nav,
+            label,
+            show_hint: true,
+            emphasis: Emphasis::Normal,
+            disabled: false,
+        }
+    }
+    pub fn visible(mut self, show: bool) -> Self {
+        self.show_hint = show;
+        self
+    }
+    fn render(self) -> Option<Hint> {
+        (self.show_hint && !self.label.is_empty())
+            .then(|| hint(self.nav, self.label, self.emphasis, self.disabled))
+    }
+}
+
+pub fn operation_hints<'a>(w: &Deck, items: impl IntoIterator<Item = OperationHint<'a>>) {
+    render_hints(
+        w,
         items
             .into_iter()
-            .filter(|(_, s, _, _)| !s.is_empty())
-            .map(|(n, s, tone, disabled)| hint(n, s, tone, disabled))
+            .filter_map(OperationHint::render)
             .collect(),
-        |rows| w.set_hints(rows),
     );
+}
+
+fn render_hints(w: &Deck, items: Vec<Hint>) {
+    sync_rows(w.get_hints(), items, |rows| w.set_hints(rows));
 }
 
 fn hint(nav: Nav, label: &str, tone: Emphasis, disabled: bool) -> Hint {
@@ -107,6 +135,7 @@ fn hint(nav: Nav, label: &str, tone: Emphasis, disabled: bool) -> Hint {
         label: label.into(),
         action: format!("{nav:?}").into(),
         disabled,
+        priority: tone != Emphasis::Normal,
         tone: match tone {
             Emphasis::Normal => HintTone::Normal,
             Emphasis::Primary => HintTone::Primary,
@@ -137,6 +166,7 @@ pub enum Action {
     Change(String, String),
     Range(String, f32),
     Custom(String),
+    Footer(String, i32),
     Gesture(String, f32, f32),
     Wheel(f32, f32),
     Scroll(Surface, Phase),
@@ -149,6 +179,29 @@ pub enum Action {
     Resize,
     Render,
     Dismiss,
+}
+impl Action {
+    fn can_change_footer_target(&self) -> bool {
+        match self {
+            Self::Receive(event) => matches!(
+                event,
+                Event::Activation { .. }
+                    | Event::Transition { .. }
+                    | Event::Page(_)
+                    | Event::Navigate(_)
+                    | Event::Tabs { .. }
+                    | Event::HomeTab(_)
+                    | Event::Library { .. }
+                    | Event::Tasks(_)
+                    | Event::Browse(_)
+                    | Event::Pick { .. }
+                    | Event::OpenPath(_)
+                    | Event::LocationsChanged
+            ),
+            Self::Render => false,
+            _ => true,
+        }
+    }
 }
 pub enum Edit {
     Field {
@@ -201,6 +254,7 @@ pub struct Context {
     pub keyboard: Keyboard,
     pub remote: Option<Panel>,
     underlay: Option<Panel>,
+    categories: Option<settings::Categories>,
     pub local: Option<Panel>,
     link: Link,
     art: Cache,
@@ -208,6 +262,8 @@ pub struct Context {
     editor_limit: usize,
     memory: HashMap<String, Bookmark>,
     exit_token: Option<u64>,
+    launch_anchor: Option<(String, LaunchRect)>,
+    waiting_art: String,
     msg_timer: slint::Timer,
     pub current_toast: Option<Toast>,
     scroll_timer: slint::Timer,
@@ -217,6 +273,9 @@ pub struct Context {
     pub status: Status,
 }
 impl Context {
+    fn renders_underlay(&self) -> bool {
+        self.role == Role::Home && self.w.get_scene_visible()
+    }
     // Hidden layers have no visible children reading these lazy bindings.
     // Resolve both endpoints, including a reset while hidden, so the next
     // frame interpolates from the previous shape even on first activation.
@@ -224,6 +283,7 @@ impl Context {
         let sample = || {
             let _ = self.w.get_layer_progress();
             let _ = self.w.get_slide_progress();
+            let _ = self.w.get_enter_progress();
         };
         sample();
         self.w.set_active(active);
@@ -265,7 +325,84 @@ impl Context {
     }
 
     pub fn send(&mut self, cmd: Command) {
+        if self.role == Role::Home {
+            let task = match &cmd {
+                Command::Game {
+                    id,
+                    action: GameAction::Play,
+                } => Some(id.clone()),
+                Command::Application { id, pin: false } => Some(format!("app:{id}")),
+                Command::Open(Route::Files(_)) => Some("files".into()),
+                Command::Open(Route::Steam) => Some("steam".into()),
+                _ => None,
+            };
+            if let Some(task) = task {
+                let rect = self.entry_rect(&task);
+                if rect.is_some() || self.launch_anchor.is_some() {
+                    self.link.send(Command::LaunchAnchor {
+                        task: task.clone(),
+                        rect,
+                    });
+                    self.launch_anchor = rect.map(|rect| (task, rect));
+                }
+            }
+        }
         self.link.send(cmd);
+    }
+    fn entry_rect(&self, task: &str) -> Option<LaunchRect> {
+        let w = &self.w;
+        if !w.get_entry_visible() {
+            return None;
+        }
+        let matches = match w.get_tab() {
+            0 => {
+                let id = match task {
+                    "files" => ":files",
+                    "steam" => ":steam",
+                    _ => task.strip_prefix("app:")?,
+                };
+                let local = w
+                    .get_application_current()
+                    .checked_sub(w.get_application_first())?;
+                w.get_application_items()
+                    .row_data(local.try_into().ok()?)
+                    .is_some_and(|item| item.id == id)
+            }
+            1 | 2 => {
+                let (model, index) = match (w.get_tab(), w.get_top()) {
+                    (2, _) => (w.get_favorite_grid(), w.get_favorite_current()),
+                    (1, true) => (w.get_recent(), w.get_last()),
+                    _ => (w.get_grid(), w.get_current()),
+                };
+                model
+                    .iter()
+                    .any(|item| item.index == index && item.id == task)
+            }
+            _ => false,
+        };
+        let permille = |n: f32| (n * 1000.).round() as u16;
+        let rect = LaunchRect {
+            x: permille(w.get_entry_x()),
+            y: permille(w.get_entry_y()),
+            width: permille(w.get_entry_width()),
+            height: permille(w.get_entry_height()),
+        };
+        (matches && rect.fits()).then_some(rect)
+    }
+
+    fn check_anchor(&mut self) {
+        if let Some((task, old)) = self.launch_anchor.as_ref() {
+            if self.entry_rect(task).is_none_or(|current| {
+                current.x.abs_diff(old.x) > 8
+                    || current.y.abs_diff(old.y) > 8
+                    || current.width.abs_diff(old.width) > 8
+                    || current.height.abs_diff(old.height) > 8
+            }) {
+                if let Some((task, _)) = self.launch_anchor.take() {
+                    self.link.send(Command::LaunchAnchor { task, rect: None });
+                }
+            }
+        }
     }
     pub fn image(&mut self, path: &str, size: Size) -> slint::Image {
         self.art.get(path, size)
@@ -317,6 +454,7 @@ impl Context {
         self.w.set_editing(false);
     }
     pub fn set_page(&mut self, p: Option<Page>) {
+        self.settings_received(p.as_ref());
         if let Some(old) = self.remote.as_ref() {
             if let Some(bookmark) = Bookmark::capture(old) {
                 if self.memory.len() > 128 {
@@ -353,7 +491,8 @@ impl Context {
         }
         // Item menus and nested confirmations keep the parent sheet visible,
         // but only the top page owns a live input capability.
-        if p.as_ref().is_some_and(|p| p.style == Style::Menu)
+        if p.as_ref()
+            .is_some_and(|p| p.style == Style::Menu || p.id.starts_with("confirm.quick."))
             && self.remote.as_ref().is_some_and(|v| !v.page.dialog())
         {
             self.underlay = self.remote.take();
@@ -397,6 +536,17 @@ impl Context {
     }
     fn keeps_scroll_page(&self, next: Option<&Page>) -> bool {
         match (self.remote.as_ref(), next) {
+            (Some(old), Some(next))
+                if old.page.settings.is_some()
+                    && next.settings.is_some()
+                    && (self.scrolling(Surface::Categories)
+                        || self
+                            .contact
+                            .as_ref()
+                            .is_some_and(|contact| contact.surface == Surface::Categories)) =>
+            {
+                true
+            }
             (Some(old), Some(next)) => old.keeps_scroll_layout(next),
             (None, None) => true,
             _ => false,
@@ -418,6 +568,24 @@ impl Context {
             self.input_epoch,
         )
     }
+
+    fn show_dialog(&self, identity: Option<String>) {
+        // Sample both endpoints even when no dialog currently reads the binding.
+        let _ = self.w.get_dialog_progress();
+        if let Some(id) = identity {
+            if self.w.get_modal() && self.w.get_dialog_id().as_str() != id {
+                self.w.set_restart_dialog(true);
+                self.w.set_modal(false);
+                let _ = self.w.get_dialog_progress();
+                self.w.set_restart_dialog(false);
+            }
+            self.w.set_dialog_id(id.into());
+            self.w.set_modal(true);
+        } else {
+            self.w.set_modal(false);
+        }
+        let _ = self.w.get_dialog_progress();
+    }
 }
 
 struct Runtime {
@@ -425,6 +593,11 @@ struct Runtime {
     c: Context,
 }
 thread_local! { static RT:RefCell<Option<Runtime>>=const { RefCell::new(None) }; }
+
+/// Invalidate the view from a worker completion posted to the UI thread.
+pub fn request_render() {
+    dispatch(Action::Render)
+}
 
 fn dispatch(action: Action) {
     RT.with(|slot| {
@@ -442,13 +615,18 @@ fn dispatch(action: Action) {
 fn images_ready() {
     RT.with(|slot| {
         if let Some(rt) = slot.borrow_mut().as_mut() {
-            if rt.c.art.step() && rt.c.active {
+            if rt.c.art.step() && (rt.c.active || rt.c.renders_underlay()) {
                 rt.render();
             }
         }
     });
 }
 impl Runtime {
+    fn invalidate_footer_press(&self) {
+        let w = &self.c.w;
+        w.set_footer_context(w.get_footer_context().wrapping_add(1));
+    }
+
     fn stop_scroll(&mut self) -> bool {
         self.c.contact = None;
         if let Some((surface, _)) = self.c.fling.take() {
@@ -460,11 +638,17 @@ impl Runtime {
     }
 
     fn scroll(&mut self, surface: Surface, delta: f32) -> bool {
-        if surface == Surface::Sheet && self.c.panel().is_some() {
+        let moved = if surface == Surface::Categories {
+            self.c.pan_categories(delta, true)
+        } else if surface == Surface::Sheet && self.c.panel().is_some() {
             self.c.pan_sheet(delta, true)
         } else {
             self.app.scroll(surface, delta)
+        };
+        if moved {
+            self.invalidate_footer_press();
         }
+        moved
     }
 
     fn scroll_contact(&mut self, surface: Surface, phase: Phase) -> bool {
@@ -550,8 +734,22 @@ impl Runtime {
     }
 
     fn handle_action(&mut self, mut event: Action) {
+        if let Action::Footer(action, context) = event {
+            if context != self.c.w.get_footer_context() {
+                return;
+            }
+            event = Action::Custom(action);
+        }
+        // Navigation and focus events can retarget an unchanged footer label,
+        // including a shortcut resolved by the app after leaving this function.
+        if event.can_change_footer_target() {
+            self.invalidate_footer_press();
+        }
         let scrolling = self.c.contact.is_some() || self.c.fling.is_some();
         match &event {
+            Action::Receive(Event::Transition { .. }) => {
+                self.stop_scroll();
+            }
             Action::Receive(Event::Activation {
                 generation,
                 active,
@@ -575,6 +773,7 @@ impl Runtime {
             }
             Action::Receive(
                 Event::Tabs { .. }
+                | Event::HomeTab(_)
                 | Event::OpenPath(_)
                 | Event::Pick { .. }
                 | Event::Browse(_)
@@ -606,16 +805,91 @@ impl Runtime {
             Action::Receive(Event::Transition {
                 generation,
                 token,
-                ref destination,
                 direction,
+                ref visual,
+                ..
             }) => {
-                if generation == c.link.generation && c.active && c.role.is_layer() {
-                    c.exit_token = (!destination.is_empty()).then_some(token);
-                    c.layer_state(true, c.exit_token.is_some(), i32::from(direction));
+                if generation == c.link.generation
+                    && c.active
+                    && (c.role.is_layer() || c.role == Role::Home)
+                {
+                    let rect = visual
+                        .as_ref()
+                        .and_then(|visual| visual.rect)
+                        .filter(|rect| rect.fits())
+                        .unwrap_or(LaunchRect {
+                            x: 460,
+                            y: 920,
+                            width: 80,
+                            height: 80,
+                        });
+                    c.w.set_motion_x(f32::from(rect.x) / 1000.);
+                    c.w.set_motion_y(f32::from(rect.y) / 1000.);
+                    c.w.set_motion_width(f32::from(rect.width) / 1000.);
+                    c.w.set_motion_height(f32::from(rect.height) / 1000.);
+                    let mode = match visual.as_ref().map(|visual| visual.kind) {
+                        Some(MotionKind::Enter) => MotionPhase::Enter,
+                        Some(MotionKind::RevealHome) => MotionPhase::RevealHome,
+                        Some(MotionKind::ShrinkHome) => MotionPhase::ShrinkHome,
+                        Some(MotionKind::ExpandFromHome) => MotionPhase::ExpandFromHome,
+                        Some(MotionKind::ExpandTask) => MotionPhase::ExpandTask,
+                        Some(MotionKind::Slide) => MotionPhase::Slide,
+                        Some(MotionKind::LaunchWaiting) => MotionPhase::LaunchWaiting,
+                        None => MotionPhase::Idle,
+                    };
+                    if token == 0
+                        && c.w.get_closing()
+                        && c.w.get_motion_mode() == mode
+                        && matches!(
+                            mode,
+                            MotionPhase::ExpandFromHome
+                                | MotionPhase::ExpandTask
+                                | MotionPhase::RevealHome
+                        )
+                    {
+                        c.exit_token = None;
+                        c.w.set_motion_reversing(true);
+                        c.layer_state(true, false, i32::from(direction));
+                        return;
+                    }
+                    c.w.set_motion_reversing(false);
+                    c.exit_token = (token != 0).then_some(token);
+                    if matches!(
+                        mode,
+                        MotionPhase::ExpandFromHome | MotionPhase::LaunchWaiting
+                    ) {
+                        if let Some(v) = visual {
+                            let pix = c.image(&v.art, Size::Cover);
+                            let id = v.anchor.as_deref().unwrap_or_default();
+                            c.w.set_anchor_card(Line {
+                                id: id.into(),
+                                pix,
+                                kind: if id.starts_with("app:") {
+                                    "task-icon"
+                                } else {
+                                    ""
+                                }
+                                .into(),
+                                icon: if id == "files" { "folder" } else { "gamepad" }.into(),
+                                ..Default::default()
+                            });
+                            c.waiting_art = if mode == MotionPhase::LaunchWaiting {
+                                v.art.clone()
+                            } else {
+                                String::new()
+                            };
+                        }
+                    } else {
+                        c.waiting_art.clear();
+                    }
                     if c.role == Role::Switcher {
                         self.app.handle(c, event);
                         self.render();
                     }
+                    let c = &mut self.c;
+                    c.w.set_motion_mode(mode);
+                    c.w.set_motion_entered(mode == MotionPhase::Enter);
+                    c.layer_state(true, c.exit_token.is_some(), i32::from(direction));
                 }
                 return;
             }
@@ -677,9 +951,17 @@ impl Runtime {
                 }
                 c.link.generation = generation;
                 c.active = active;
+                c.w.set_scene_visible(visible);
                 c.task = task.clone();
                 c.exit_token = None;
-                if c.role.is_layer() {
+                c.waiting_art.clear();
+                c.w.set_motion_entered(false);
+                c.w.set_motion_reversing(false);
+                c.w.set_motion_mode(MotionPhase::Idle);
+                if c.role == Role::Home {
+                    c.w.set_anchor_card(Line::default());
+                }
+                if c.role.is_layer() || c.role == Role::Home {
                     c.layer_state(active, false, 0);
                 } else {
                     c.w.set_active(active);
@@ -743,7 +1025,21 @@ impl Runtime {
             }
             _ => {}
         }
-        if (!c.active || c.w.get_closing())
+        if c.active
+            && (c.w.get_closing() || c.w.get_motion_mode() == MotionPhase::LaunchWaiting)
+            && (matches!(event, Action::Nav(Nav::B))
+                || matches!(&event, Action::Custom(key) if key == "B"))
+        {
+            c.send(Command::Back);
+            return;
+        }
+        if c.active
+            && c.w.get_motion_mode() == MotionPhase::LaunchWaiting
+            && !matches!(event, Action::Receive(_) | Action::Render | Action::Resize)
+        {
+            return;
+        }
+        if (!c.active || c.w.get_motion_busy())
             && !matches!(event, Action::Receive(_) | Action::Render | Action::Resize)
         {
             return;
@@ -751,7 +1047,7 @@ impl Runtime {
         if let Some(ev) = c.filter(event) {
             self.app.handle(c, ev);
         }
-        if c.active || c.role == Role::Bottom || c.role == Role::Shell {
+        if c.active || c.renders_underlay() || c.role == Role::Bottom || c.role == Role::Shell {
             self.render();
         }
     }
@@ -760,6 +1056,7 @@ impl Runtime {
         let remote_modal = c.remote.as_ref().is_some_and(|p| p.page.dialog());
         let full = c.underlay.is_some() || c.remote.as_ref().is_some_and(|p| !p.page.dialog());
         c.w.set_subpage(full && c.role == Role::Home);
+        let settings_preview = c.render_categories();
         if !full || c.role == Role::Shell {
             self.app.render(c);
         }
@@ -774,7 +1071,7 @@ impl Runtime {
         if let Some(p) = &mut c.remote {
             if p.page.dialog() {
                 c.w.set_dialog_data(p.render(&mut c.art, &c.w, false, true, c.input_epoch));
-            } else {
+            } else if !settings_preview {
                 c.w.set_page(true);
                 let mut data = p.render(
                     &mut c.art,
@@ -791,7 +1088,6 @@ impl Runtime {
             dialog = true;
             c.w.set_dialog_data(p.render(&mut c.art, &c.w, false, true, c.input_epoch));
         }
-        c.w.set_modal(dialog);
         if c.edit.is_some() {
             let mut actions = vec![
                 (Nav::B, "取消"),
@@ -805,48 +1101,109 @@ impl Runtime {
             }
             hints(&c.w, &actions);
         } else if let Some(p) = c.panel() {
-            let primary = if p.field().is_none_or(|f| f.disabled) {
-                ""
-            } else if p
+            let menu = p
                 .field()
-                .is_some_and(|f| matches!(f.control, Control::Menu))
-            {
-                "操作"
-            } else if p.page.style == Style::Feed {
-                "查看"
-            } else {
-                "选择"
-            };
-            if p.has_buttons() {
-                hints(&c.w, &[]);
-            } else if !compact
-                || dialog
-                || (!adjusting
-                    && !c.w.get_on_rail()
-                    && (p
-                        .field()
-                        .is_some_and(|f| matches!(f.control, Control::Menu))
-                        || matches!(p.page.style, Style::Feed | Style::Reader)
-                        || [Nav::B, Nav::X, Nav::Y]
-                            .into_iter()
-                            .any(|nav| p.footer(nav).is_some())))
-            {
-                let command = |nav, fallback| {
-                    p.footer(nav)
-                        .map_or((nav, fallback, Emphasis::Normal, false), |(f, tone)| {
-                            (nav, f.label.as_str(), tone, f.disabled)
-                        })
+                .is_some_and(|f| !f.disabled && matches!(f.control, Control::Menu));
+            let reset = c.reset_hint();
+            if !compact || dialog || !c.w.get_on_rail() {
+                let mut rows = if compact && !dialog {
+                    c.w.get_hints().iter().collect::<Vec<_>>()
+                } else if c.adjustable_control().is_some() {
+                    vec![hint(
+                        Nav::A,
+                        if adjusting { "完成" } else { "调整" },
+                        Emphasis::Normal,
+                        false,
+                    )]
+                } else {
+                    Vec::new()
                 };
-                styled_hints(
-                    &c.w,
-                    [
-                        command(Nav::B, "返回"),
-                        (Nav::A, primary, Emphasis::Normal, false),
-                        command(Nav::Lb, ""),
-                        command(Nav::X, ""),
-                        command(Nav::Y, ""),
-                    ],
-                );
+                let mut add = |mut item: Hint| {
+                    if item.key == "X" && reset.is_some() {
+                        if let Some((field, _)) = p.footer(Nav::X) {
+                            item.action = c
+                                .focus_action("PageX", &field.key)
+                                .unwrap_or_default()
+                                .into();
+                            item.key = "".into();
+                            item.priority = true;
+                        }
+                    }
+                    rows.retain(|old| old.key != item.key);
+                    rows.push(item);
+                };
+                if !compact && !dialog && c.adjustable_control().is_some() {
+                    add(hint(
+                        Nav::A,
+                        if adjusting { "完成" } else { "调整" },
+                        Emphasis::Normal,
+                        false,
+                    ));
+                    if adjusting {
+                        add(hint(Nav::Left, "减小", Emphasis::Normal, false));
+                        add(hint(Nav::Right, "增大", Emphasis::Normal, false));
+                        add(hint(Nav::B, "退出调整", Emphasis::Normal, false));
+                    }
+                }
+                for nav in [Nav::B, Nav::Lb, Nav::X, Nav::Y] {
+                    if p.has_buttons() && matches!(nav, Nav::B | Nav::Y) {
+                        continue;
+                    }
+                    let item = if let Some((field, emphasis)) = p.footer(nav) {
+                        let mut item = OperationHint::new(nav, &field.label).visible(
+                            field.footer.is_some_and(|action| action.show_hint)
+                                || (nav == Nav::X && reset.is_some()),
+                        );
+                        item.emphasis = emphasis;
+                        item.disabled = field.disabled;
+                        item.render()
+                    } else if nav == Nav::B && (dialog || c.role == Role::Import) {
+                        Some(hint(
+                            nav,
+                            if p.page.style == Style::Menu {
+                                "关闭"
+                            } else {
+                                "返回"
+                            },
+                            Emphasis::Normal,
+                            false,
+                        ))
+                    } else if nav == Nav::Y && menu {
+                        Some(hint(nav, "菜单", Emphasis::Normal, false))
+                    } else {
+                        None
+                    };
+                    if let Some(item) = item {
+                        add(item);
+                    }
+                }
+                if let Some(mut reset) = reset {
+                    reset.priority = true;
+                    rows.retain(|old| old.key != reset.key);
+                    rows.push(reset);
+                }
+                render_hints(&c.w, rows);
+            }
+        }
+        if dialog {
+            c.w.set_dialog_footer(c.w.get_hints().row_count() > 0);
+        }
+        let dialog_id = if dialog {
+            c.panel()
+                .map(|p| format!("{}:{:?}:{}", c.local.is_some(), p.page.style, p.page.id))
+        } else {
+            None
+        };
+        c.show_dialog(dialog_id);
+        if c.active && c.role == Role::Home && !c.w.get_closing() {
+            if c.w.get_motion_mode() == MotionPhase::LaunchWaiting {
+                let mut card = c.w.get_anchor_card();
+                if card.pix.size().width == 0 && !c.waiting_art.is_empty() {
+                    card.pix = c.art.get(&c.waiting_art, Size::Cover);
+                    c.w.set_anchor_card(card);
+                }
+            } else {
+                c.check_anchor();
             }
         }
     }

@@ -1,6 +1,6 @@
 mod touch;
 use wdeck_protocol::*;
-use wdeck_ui::{hints, Action, Context};
+use wdeck_ui::{hints, model, Action, Context, ShelfItem};
 
 fn main() -> anyhow::Result<()> {
     if std::env::args_os().any(|x| x == "--bottom") {
@@ -12,31 +12,43 @@ fn main() -> anyhow::Result<()> {
 
 #[derive(Default)]
 struct Sidebar {
-    tab: usize,
+    tab: ShelfTab,
     rail: bool,
     page: Option<String>,
 }
 impl Sidebar {
-    fn select(&mut self, c: &mut Context, tab: usize, focus: bool) {
-        self.tab = tab.min(3);
+    fn select(&mut self, c: &mut Context, tab: ShelfTab, focus: bool) {
+        if tab == self.tab && c.remote.as_ref().is_some_and(|p| p.page.shelf_root()) {
+            self.rail = !focus;
+            c.w.set_on_rail(self.rail);
+            return;
+        }
+        self.tab = tab;
         self.rail = !focus;
         c.end_adjustment();
         c.w.set_on_rail(self.rail);
-        c.send(Command::Shelf {
-            tab: self.tab as u8,
-        });
+        c.send(Command::Shelf { tab });
+    }
+    fn change(&mut self, c: &mut Context, delta: isize, includes_power: bool, rail: bool) {
+        let tabs = if includes_power {
+            &ShelfTab::ALL[..]
+        } else {
+            &ShelfTab::ALL[..4]
+        };
+        let next = (self.tab.index() as isize + delta).rem_euclid(tabs.len() as isize);
+        self.select(c, tabs[next as usize], !rail);
     }
 }
 impl wdeck_ui::Application for Sidebar {
     fn handle(&mut self, c: &mut Context, event: Action) {
         match event {
             Action::Receive(Event::Activation { active: true, .. }) => {
-                self.rail = true;
-                self.tab = 0;
+                self.rail = false;
+                self.tab = ShelfTab::Controls;
                 self.page = None;
             }
             Action::Receive(Event::Tabs { tab }) => {
-                self.tab = (tab as usize).min(3);
+                self.tab = tab;
                 self.rail = false;
                 c.end_adjustment();
             }
@@ -49,15 +61,19 @@ impl wdeck_ui::Application for Sidebar {
                     self.page = next.map(|p| p.id.clone());
                 }
             }
-            Action::Tab(i) => self.select(c, i, true),
-            Action::Nav(Nav::Lb) => self.select(c, (self.tab + 2) % 3, false),
-            Action::Nav(Nav::Rb) => self.select(c, (self.tab + 1) % 3, false),
-            Action::Nav(Nav::Up) if self.rail => self.select(c, (self.tab + 3) % 4, false),
-            Action::Nav(Nav::Down) if self.rail => self.select(c, (self.tab + 1) % 4, false),
+            Action::Tab(i) => {
+                if let Some(&tab) = ShelfTab::ALL.get(i) {
+                    self.select(c, tab, true);
+                }
+            }
+            Action::Nav(Nav::Lb) => self.change(c, -1, false, false),
+            Action::Nav(Nav::Rb) => self.change(c, 1, false, false),
+            Action::Nav(Nav::Up) if self.rail => self.change(c, -1, true, true),
+            Action::Nav(Nav::Down) if self.rail => self.change(c, 1, true, true),
             Action::Nav(Nav::B) if self.rail => c.send(Command::Back),
             Action::Nav(Nav::B) => self.rail = true,
             Action::Nav(Nav::A) => {
-                if self.tab == 3 {
+                if self.tab == ShelfTab::Power {
                     c.send(Command::Open(Route::Power));
                 } else {
                     self.rail = false;
@@ -69,20 +85,21 @@ impl wdeck_ui::Application for Sidebar {
         c.w.set_on_rail(self.rail);
     }
     fn render(&mut self, c: &mut Context) {
-        c.w.set_tab(self.tab as i32);
+        use wdeck_ui::slint::Model as _;
+        if c.w.get_shelf_tabs().row_count() == 0 {
+            let tabs = ShelfTab::ALL.into_iter().map(|tab| ShelfItem {
+                id: tab.id().into(),
+                title: tab.title().into(),
+                icon: tab.icon().into(),
+            });
+            c.w.set_shelf_tabs(model(tabs.collect()));
+        }
+        c.w.set_tab(self.tab.index() as i32);
         if !c.w.get_on_rail() {
             self.rail = false;
         }
         if self.rail {
-            hints(
-                &c.w,
-                &[
-                    (Nav::Lb, "上一项"),
-                    (Nav::Rb, "下一项"),
-                    (Nav::A, "进入"),
-                    (Nav::B, "收起"),
-                ],
-            );
+            hints(&c.w, &[(Nav::B, "收起")]);
         } else if let Some(field) = c.adjusted_control() {
             let (prev, next) = if matches!(field.control, Control::Choice { .. }) {
                 ("上一项", "下一项")
@@ -100,16 +117,15 @@ impl wdeck_ui::Application for Sidebar {
             );
         } else if c.adjustable_control().is_some() {
             hints(&c.w, &[(Nav::A, "调整"), (Nav::B, "返回")]);
+        } else if c
+            .remote
+            .as_ref()
+            .and_then(|p| p.field())
+            .is_some_and(|f| !f.details.is_empty())
+        {
+            hints(&c.w, &[(Nav::Y, "详情"), (Nav::B, "返回")]);
         } else {
-            hints(
-                &c.w,
-                &[
-                    (Nav::B, "返回"),
-                    (Nav::A, "选择"),
-                    (Nav::Lb, "上页"),
-                    (Nav::Rb, "下页"),
-                ],
-            );
+            hints(&c.w, &[(Nav::B, "返回")]);
         }
     }
 }

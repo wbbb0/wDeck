@@ -7,6 +7,7 @@ impl Layouts {
         let mut model = match &self.view {
             View::Closed => return Ok(LayoutEffect::default()),
             View::Main => self.main_page(db)?,
+            View::SystemSpeed | View::Sensitivity(_) => self.speed_page(db)?,
             View::Launch => self.launch_page(db)?,
             View::NewLayout => self.creation_page(db)?,
             View::Effective => self.effective_page(db)?,
@@ -60,7 +61,7 @@ impl Layouts {
                 );
                 model
             }
-            View::Editor => self.editor_page()?,
+            View::Editor => self.editor_page(db)?,
             View::Button(button) => self.binding_page(*button)?,
             View::Stick(right) => self.stick_page(*right)?,
             View::Devices => self.devices_page(),
@@ -69,7 +70,7 @@ impl Layouts {
         };
         if matches!(self.view, View::Launch) {
             model.add(Field::new("layout.back", "取消").cancel(), Action::Back);
-        } else {
+        } else if !matches!(self.view, View::SystemSpeed | View::Sensitivity(_)) {
             model.button("layout.back", "返回", Action::Back);
         }
         if !live {
@@ -229,6 +230,11 @@ impl Layouts {
         }
         model.button("layout.library", "预设库", Action::Open(View::Library));
         model.button(
+            "layout.speed",
+            "全局摇杆鼠标灵敏度",
+            Action::Open(View::Sensitivity(None)),
+        );
+        model.button(
             "layout.devices",
             "按键测试与校准",
             Action::Open(View::Devices),
@@ -318,7 +324,7 @@ impl Layouts {
     fn preset_page(&self, db: &Connection, id: &str) -> Result<Model> {
         let example = id == store::VN_EXAMPLE_ID;
         let builtin = matches!(id, store::DESKTOP_ID | store::GAMEPAD_ID);
-        let (preset, name, comparison) = if builtin {
+        let (mut preset, name, comparison) = if builtin {
             let (preset, name) = store::resolve(db, id)?;
             (preset, name, None)
         } else {
@@ -339,7 +345,17 @@ impl Layouts {
                 Some((lower, base, patch)),
             )
         };
+        if !example && !builtin {
+            crate::speed::Speed::resolve(db, id)?.apply(&mut preset);
+        }
         let mut model = Model::page("layout.preset", name);
+        if !example && !builtin && preset.mode == OutputMode::KeyboardMouse {
+            model.button(
+                "layout.speed",
+                "摇杆鼠标灵敏度",
+                Action::Open(View::Sensitivity(Some(id.into()))),
+            );
+        }
         if let Some((_, base, patch)) = &comparison {
             model.page.note = format!("继承 {base} · {} 项覆盖", patch.len());
         }
@@ -432,9 +448,22 @@ impl Layouts {
         Ok(model)
     }
 
-    fn editor_page(&self) -> Result<Model> {
+    fn editor_page(&self, db: &Connection) -> Result<Model> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        let preset = draft.patch.apply(draft.lower.clone())?;
+        let mut preset = draft.patch.apply(draft.lower.clone())?;
+        let speed = match &draft.target {
+            EditTarget::New(id) if id == store::VN_EXAMPLE_ID => Some(crate::speed::Speed::READING),
+            EditTarget::New(_) => Some(crate::speed::Speed::global(db)?),
+            EditTarget::Named(id) => Some(crate::speed::Speed::resolve(db, id)?),
+            EditTarget::Owner(_) | EditTarget::Temporary(_) => {
+                store::configured(db, self.owner.as_deref(), self.allow_virtual_gamepad)?
+                    .1
+                    .speed
+            }
+        };
+        if let Some(speed) = speed {
+            speed.apply(&mut preset);
+        }
         let mut model = Model::page("layout.editor", draft.title.clone());
         model.page.note = "保存后应用修改。继承项随来源布局更新。".into();
         model.add(
@@ -634,14 +663,10 @@ impl Layouts {
             ),
             Action::StickValue(right, "hysteresis"),
         );
-        if matches!(stick.mode, StickMode::Mouse | StickMode::Scroll) {
-            let max = if stick.mode == StickMode::Mouse {
-                4000
-            } else {
-                60
-            };
+        if stick.mode == StickMode::Scroll {
+            let max = 60;
             model.add(
-                Field::new("layout.stick.speed", "移动速度").range(
+                Field::new("layout.stick.speed", "滚轮速度").range(
                     1,
                     max,
                     1,

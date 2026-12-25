@@ -15,6 +15,7 @@ const DECAY: f32 = 7.5;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Surface {
     Sheet,
+    Categories,
     Applications,
     Switcher,
     LibraryGrid,
@@ -24,6 +25,7 @@ impl Surface {
     pub(crate) fn pointer_name(self) -> &'static str {
         match self {
             Self::Sheet => "sheet",
+            Self::Categories => "categories",
             Self::Applications => "applications",
             Self::Switcher => "switcher",
             Self::LibraryGrid | Self::LibraryHistory => "library",

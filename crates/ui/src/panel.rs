@@ -135,11 +135,11 @@ impl Panel {
             }
             let inline = field.inline && !start_row;
             start_row = false;
-            Some((&field.key, inline, field.section.is_empty()))
+            Some((&field.key, inline, field.section.is_empty(), field.span))
         });
         old.fields
             .iter()
-            .map(|f| (&f.key, f.inline, f.section.is_empty()))
+            .map(|f| (&f.key, f.inline, f.section.is_empty(), f.span))
             .eq(next_rows)
     }
 
@@ -323,10 +323,15 @@ impl Panel {
         let p = &self.page;
         let width = if compact {
             w.get_sidebar_width()
+        } else if p.id == "settings.categories" {
+            w.get_category_width()
+        } else if p.settings.is_some() && w.get_settings_wide() {
+            w.get_view_w() - w.get_category_width()
         } else {
             w.get_view_w()
         };
-        let hide_title = !p.dialog() && (w.get_subpage() || (compact && p.shelf_root()));
+        let hide_title = !p.dialog()
+            && (w.get_subpage() || (compact && p.shelf_root() && p.style != Style::Quick));
         self.viewport = Some((width, compact, hide_title));
         let mut metrics = Metrics::new(p, width, compact, hide_title);
         if p.style == Style::Reader {
@@ -386,7 +391,9 @@ impl Panel {
                 };
                 item.section = field.section.as_str().into();
                 item.column = column as i32;
-                item.columns = if matches!(p.style, Style::Tiles | Style::Appearance) {
+                item.columns = if matches!(p.style, Style::Tiles | Style::Appearance)
+                    || p.style == Style::ControlCenter && field.span < 2
+                {
                     metrics.columns
                 } else {
                     row.fields.len()
@@ -396,7 +403,9 @@ impl Panel {
             }
         }
         // Keep pointer capture when a field refresh or a scroll changes rows.
-        let previous = if p.dialog() {
+        let previous = if p.id == "settings.categories" {
+            w.get_category_data()
+        } else if p.dialog() {
             w.get_dialog_data()
         } else {
             w.get_data()
@@ -459,6 +468,7 @@ pub(crate) fn line(f: &Field, cache: &mut Cache) -> Line {
         value: f.value.as_str().into(),
         primary: f.primary,
         disabled: f.disabled,
+        details: !f.details.is_empty(),
         ..Default::default()
     };
     let ty = match &f.control {

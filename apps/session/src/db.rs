@@ -17,6 +17,7 @@ use wdeck_workflow::Installation;
 #[derive(Clone, Default, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(default)]
 pub struct Options {
+    pub task_preview: bool,
     pub performance: Settings,
     pub graphics: LaunchGraphics,
     pub args: String,

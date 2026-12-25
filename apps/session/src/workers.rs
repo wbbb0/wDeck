@@ -45,6 +45,12 @@ impl SystemAction {
 }
 
 pub enum Work {
+    QuickToggle {
+        ticket: u64,
+        target: QuickTarget,
+        on: bool,
+        scope: audio::Scope,
+    },
     Devices {
         role: Role,
         section: String,
@@ -98,6 +104,18 @@ pub enum Work {
         request: u64,
     },
 }
+
+pub(super) enum QuickTarget {
+    Wifi,
+    Bluetooth(String),
+    Mute(AudioTarget),
+}
+
+pub(super) enum QuickReadback {
+    Radio(RadioStatus),
+    Audio(AudioStatus),
+}
+
 pub enum Update {
     Listed {
         role: Role,
@@ -111,6 +129,7 @@ pub enum Update {
     Nested(wdeck_performance::NestedCapabilities),
     Local(LocalStatus),
     Radio(RadioStatus),
+    QuickToggle(u64, Result<QuickReadback, wdeck_device::DeviceError>),
     Audio(AudioStatus),
     Brightness(brightness::Readback),
     Main(Option<wdeck_device::Backlight>),
@@ -160,7 +179,7 @@ impl Workers {
     pub fn new(paths: &Paths, seat: Option<String>) -> Self {
         let (tx, rx) = bounded(100);
         let directories = directory::DirectoryWorkers::new(paths.home.clone(), tx.clone());
-        let devices = device::DeviceWorkers::new(tx.clone(), seat.clone());
+        let devices = device::DeviceWorkers::new(tx.clone(), seat.clone(), paths.runtime.clone());
         let (chassis, buttons) = bounded(8);
         let (report, seat_buttons, runtime) = (tx.clone(), seat.clone(), paths.runtime.clone());
         thread::spawn(move || {

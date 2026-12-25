@@ -46,6 +46,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     theme(&w, &appearance);
     status(&w, &indicators);
     w.on_action(|s| dispatch(Action::Custom(s.to_string())));
+    w.on_footer_action(|s, context| dispatch(Action::Footer(s.to_string(), context)));
     w.on_select(|i| dispatch(Action::Tab(i.max(0) as usize)));
     w.on_click(|s| dispatch(Action::Click(s.to_string())));
     w.on_context(|s| dispatch(Action::Context(s.to_string())));
@@ -57,6 +58,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     w.on_scroll_input(|surface, phase, delta| {
         let surface = match surface.as_str() {
             "sheet" => Surface::Sheet,
+            "categories" => Surface::Categories,
             "applications" => Surface::Applications,
             "switcher" => Surface::Switcher,
             _ => return,
@@ -124,14 +126,14 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         slint::CloseRequestResponse::KeepWindowShown
     });
     let timed = std::env::var_os("WDECK_TIMING").is_some();
-    if timed || role.is_layer() {
+    if timed || role.is_layer() || role == Role::Home {
         w.window()
             .set_rendering_notifier(move |state, _| {
                 if matches!(state, slint::RenderingState::AfterRendering) {
                     if timed {
                         timing(role, "render");
                     }
-                    if role.is_layer() {
+                    if role.is_layer() || role == Role::Home {
                         RT.with(|slot| {
                             let Ok(mut runtime) = slot.try_borrow_mut() else {
                                 return;
@@ -166,6 +168,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         link,
         remote: None,
         underlay: None,
+        categories: None,
         adjusting: None,
         local: None,
         art: Cache::new(),
@@ -176,6 +179,8 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         status: indicators,
         theme: appearance,
         exit_token: None,
+        launch_anchor: None,
+        waiting_art: String::new(),
         msg_timer: slint::Timer::default(),
         current_toast: None,
         scroll_timer: slint::Timer::default(),

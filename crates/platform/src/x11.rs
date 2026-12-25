@@ -89,6 +89,9 @@ pub(crate) struct Display {
 impl Display {
     pub fn connect(display: Option<&str>) -> Result<Self, String> {
         let (connection, index) = x11rb::connect(display).map_err(xerror)?;
+        Self::from_connection(connection, index)
+    }
+    fn from_connection(connection: RustConnection, index: usize) -> Result<Self, String> {
         let root = connection
             .setup()
             .roots
@@ -664,6 +667,9 @@ impl Display {
             }
         } else {
             if mapped {
+                if mode == LayerMode::Active && !same_base {
+                    self.raise(base)?;
+                }
                 self.map_layer(window, true)?;
                 self.raise(window)?;
             }
@@ -1015,3 +1021,5 @@ fn process_start(pid: u32) -> Option<u64> {
 fn xerror(error: impl std::fmt::Display) -> String {
     format!("main X11 display: {error}")
 }
+
+pub mod capture;

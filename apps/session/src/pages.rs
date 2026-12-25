@@ -53,7 +53,7 @@ fn bottom_seconds(key: &str, value: &str, current: u32) -> Option<u32> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum View {
-    System,
+    System(SettingsCategory),
     Idle,
     Proxy,
     Theme,
@@ -63,6 +63,10 @@ pub(super) enum View {
     Legacy,
     Power,
     Confirm(String),
+    QuickDisconnect {
+        control: system::QuickControl,
+        adapter: Option<String>,
+    },
     Game(String),
     Details(String),
     Repair(uuid::Uuid),
@@ -70,9 +74,10 @@ pub(super) enum View {
     SteamInstall(String),
     Saves(String),
     Layout(Option<String>),
+    Sensitivity,
     LaunchLayout(String),
     Import(String),
-    Shelf(u8),
+    Shelf(ShelfTab),
     Notice(String),
     Activity(String),
     Runtime(Box<updates::Review>),
@@ -97,7 +102,7 @@ impl Permit {
         scope: &Option<audio::Scope>,
         audio: &AudioStatus,
     ) -> bool {
-        let quick = self.view == View::Shelf(0);
+        let quick = self.view == View::Shelf(ShelfTab::Controls);
         if !(quick || self.view == View::Device("audio".into()))
             || self.original != next.revision
             || &self.scope != scope
@@ -156,7 +161,7 @@ impl Permit {
             return HashMap::new();
         }
         let controls: &[(&str, bool)] = match &self.view {
-            View::Shelf(0) => &[("volume", false)],
+            View::Shelf(ShelfTab::Controls) => &[("volume", false)],
             View::Device(section) if section == "audio" => &[
                 ("device.audio.output.volume", false),
                 ("device.audio.input.volume", true),
@@ -201,6 +206,8 @@ fn range_contract(field: &Field) -> Option<Field> {
     };
     *value = 0;
     field.control_generation = 0;
+    field.default_value = None;
+    field.default_label.clear();
     Some(field)
 }
 
@@ -239,10 +246,11 @@ pub(super) struct Pages {
     scopes: HashMap<Role, DeviceViewScope>,
     audio: HashMap<Role, AudioStatus>,
     busy: HashMap<Role, (PendingAction, Page)>,
+    quick_toggles: HashMap<system::QuickControl, (u64, bool)>,
     pairing: HashMap<Role, PairingView>,
     reread_display: HashSet<Role>,
     layout: Option<Role>,
-    pub(super) shelf: u8,
+    pub(super) shelf: ShelfTab,
     pub(super) detail: Option<String>,
     pub(super) root_picker: bool,
 }
@@ -338,7 +346,9 @@ impl Pages {
             field.live_range = !field.disabled
                 && matches!(field.control, Control::Range { .. })
                 && match view {
-                    View::Shelf(0) => matches!(field.key.as_str(), "brightness" | "volume"),
+                    View::Shelf(ShelfTab::Controls) => {
+                        matches!(field.key.as_str(), "brightness" | "volume")
+                    }
                     View::Device(section) if section == "audio" => {
                         volume_direction(&field.key).is_some()
                     }
@@ -349,7 +359,8 @@ impl Pages {
                 continue;
             };
             let retained = prior.and_then(|p| {
-                let input = (matches!(view, View::Shelf(0)) && field.key == "volume")
+                let input = (matches!(view, View::Shelf(ShelfTab::Controls))
+                    && field.key == "volume")
                     .then_some(false)
                     .or_else(|| volume_direction(&field.key));
                 if let Some(input) = input {
@@ -412,7 +423,17 @@ impl Core {
         if r == Role::Shell && matches!(view, View::Shelf(_)) {
             page.id = format!("rail.{}", page.id);
         }
-        if view == View::Shelf(0) {
+        if let Some(main) = page
+            .fields
+            .iter_mut()
+            .find(|f| f.key == "device.display.main")
+        {
+            if crate::idle::developer_dark(&self.paths.runtime) {
+                main.disabled = true;
+                main.unavailable = "开发暗屏已启用".into();
+            }
+        }
+        if view == View::Shelf(ShelfTab::Controls) {
             self.pages.audio.insert(r, self.audio_snapshot());
         }
         self.pages.range_generations(r, &view, &mut page);
@@ -491,7 +512,7 @@ impl Core {
     }
     pub(super) fn back(&mut self, role: Role) -> Result<()> {
         match self.pages.view(role) {
-            Some(View::Layout(_) | View::LaunchLayout(_)) => {
+            Some(View::Sensitivity | View::Layout(_) | View::LaunchLayout(_)) => {
                 let effect = self.layouts.back(&self.db)?;
                 self.layout_result(effect)
             }
@@ -529,10 +550,10 @@ impl Core {
             Route::Layouts => self.push(r, View::Layout(None)),
             Route::Files(path) => {
                 self.pending_files = path.map(|p| (None, p));
-                self.go("files")
+                self.open_task("files")
             }
             Route::Updates => self.push(r, View::Device("updates".into())),
-            Route::System => self.push(r, View::System),
+            Route::System => self.push(r, View::System(SettingsCategory::Network)),
             Route::Storage => self.push(r, View::Storage),
             Route::Hidden => self.push(r, View::Hidden),
             Route::Library => self.go("home"),
@@ -546,15 +567,20 @@ impl Core {
             self.leave_layouts()?;
         }
         self.clear(role);
-        let tab = self.pages.shelf.min(3);
-        if tab == 0 {
+        let tab = self.pages.shelf;
+        if tab == ShelfTab::Controls {
             self.workers.queue(Work::ReadMain);
             self.workers
                 .queue(Work::Refresh(workers::DeviceLane::Audio));
         }
         self.push(role, View::Shelf(tab))?;
         if let Some(id) = self.pages.detail.clone() {
-            self.ui.emit(role, Event::Tabs { tab: 2 });
+            self.ui.emit(
+                role,
+                Event::Tabs {
+                    tab: ShelfTab::Notices,
+                },
+            );
             self.push(role, View::Notice(id))?;
         }
         Ok(())
@@ -565,7 +591,7 @@ impl Core {
             return Ok(());
         };
         let p = match &view {
-            View::System => self.system_page()?,
+            View::System(category) => self.system_page(*category)?,
             View::Idle => self.idle_page(),
             View::Proxy => self.proxy_page(),
             View::Runtime(review) => self.review_page(review),
@@ -578,6 +604,7 @@ impl Core {
             View::Legacy => self.legacy_page(),
             View::Power => self.power_page(),
             View::Confirm(key) => self.confirm_page(key),
+            View::QuickDisconnect { control, .. } => self.quick_disconnect_page(*control),
             View::Game(id) => self.game_page(&self.game(id)?)?,
             View::Details(id) => self.details(&self.game(id)?),
             View::Repair(id) => self.repair_page(*id),
@@ -633,6 +660,11 @@ impl Core {
                 let effect = self.layouts.open_launch(&self.db, id)?;
                 return self.layout_result(effect);
             }
+            View::Sensitivity => {
+                self.pages.layout = Some(r);
+                let effect = self.layouts.open_sensitivity(&self.db)?;
+                return self.layout_result(effect);
+            }
             View::Layout(owner) => {
                 self.pages.layout = Some(r);
                 let effect = self.layouts.open(&self.db, owner.as_deref())?;
@@ -640,14 +672,17 @@ impl Core {
             }
             View::Import(id) => self.workflow.page(id).context("missing import")?,
             View::Shelf(tab) => match tab {
-                0 => {
+                ShelfTab::Controls => {
                     self.pages.scopes.entry(r).or_default();
                     self.quick_page()
                 }
-                1 => self.playing_page(),
-                2 => self.notices.page(None, false),
-                _ => Page::new("power", "电源")
-                    .fields([Field::new("power", "电源选项").glyph("power")]),
+                ShelfTab::Device => self.quick_device_page(),
+                ShelfTab::Game => self.playing_page(),
+                ShelfTab::Notices => self.notices.page(None, false),
+                ShelfTab::Power => {
+                    Page::new("power", "电源")
+                        .fields([Field::new("power", "电源选项").glyph("power")])
+                }
             },
             View::Notice(id) => {
                 let live = self
@@ -669,7 +704,7 @@ impl Core {
             .is_some_and(|t| t.role == Some(Role::Shell))
             && matches!(
                 self.pages.view(Role::Shell),
-                Some(View::Shelf(2) | View::Notice(_))
+                Some(View::Shelf(ShelfTab::Notices) | View::Notice(_))
             )
         {
             if matches!(self.pages.view(Role::Shell), Some(View::Notice(id)) if !self.notices.contains(&id))
@@ -682,12 +717,54 @@ impl Core {
         }
         Ok(())
     }
+    pub(super) fn settings_category(
+        &mut self,
+        role: Role,
+        category: SettingsCategory,
+    ) -> Result<()> {
+        let view = View::System(category);
+        if let Some(old @ View::System(_)) =
+            self.pages.stacks.get_mut(&role).and_then(|s| s.last_mut())
+        {
+            if *old != view {
+                *old = view;
+                self.pages.permits.remove(&role);
+                return self.render_page(role);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn quick_details(&mut self, role: Role, revision: u64, key: &str) -> Result<()> {
+        let Some(permit) = self.pages.permits.get(&role) else {
+            return Ok(());
+        };
+        if permit.view != View::Shelf(ShelfTab::Controls)
+            || self.pages.view(role).as_ref() != Some(&permit.view)
+            || permit.wire.revision != revision
+            || permit.scope.as_ref().is_none_or(|scope| !scope.live())
+        {
+            return Ok(());
+        }
+        let Some(section) = permit.wire.field(key).map(|field| field.details.as_str()) else {
+            return Ok(());
+        };
+        if matches!(section, "wifi" | "bluetooth" | "audio") {
+            return self.push(role, View::Device(section.into()));
+        }
+        Ok(())
+    }
+
     pub(super) fn update_quick(&mut self) -> Result<()> {
-        if matches!(self.pages.view(Role::Shell), Some(View::Shelf(0 | 1)))
-            && self
-                .focus
-                .active()
-                .is_some_and(|t| t.role == Some(Role::Shell))
+        if matches!(
+            self.pages.view(Role::Shell),
+            Some(View::Shelf(
+                ShelfTab::Controls | ShelfTab::Device | ShelfTab::Game
+            ))
+        ) && self
+            .focus
+            .active()
+            .is_some_and(|t| t.role == Some(Role::Shell))
         {
             self.render_page(Role::Shell)?;
         }
@@ -829,7 +906,7 @@ impl Core {
                 self.revoke_device_view(role);
             } else if matches!(
                 self.pages.view(role),
-                Some(View::Device(_) | View::Shelf(0))
+                Some(View::Device(_) | View::Shelf(ShelfTab::Controls))
             ) && !self.pages.permits.contains_key(&role)
             {
                 self.render_page(role)?;
@@ -883,7 +960,7 @@ impl Core {
                         .field(&self.db, id, inner, key, value, db::register_workflow)?;
                 self.import_result(out, true)
             }
-            View::Layout(_) | View::LaunchLayout(_) => {
+            View::Sensitivity | View::Layout(_) | View::LaunchLayout(_) => {
                 match self.layouts.edit(&self.db, inner, key, &value) {
                     Ok(effect) => self.layout_result(effect),
                     Err(error) => {
@@ -985,7 +1062,7 @@ impl Core {
                 }
                 Ok(())
             }
-            View::Shelf(2) | View::Notice(_) => {
+            View::Shelf(ShelfTab::Notices) | View::Notice(_) => {
                 let detail = if let View::Notice(ref id) = view {
                     Some(id.as_str())
                 } else {
@@ -1084,7 +1161,9 @@ impl Core {
             if let Some(reading) = reading {
                 match &mut field.control {
                     Control::Range { value, .. } => {
-                        *value = i32::from(self.control.audio.displayed(reading, scope))
+                        *value = i32::from(self.control.audio.displayed(reading, scope));
+                        field.default_value =
+                            reading.default_percent().map(|level| level.to_string());
                     }
                     Control::Toggle(muted) => *muted = reading.level.muted,
                     _ => {}
@@ -1099,7 +1178,7 @@ impl Core {
             let Some(view) = self.pages.view(role) else {
                 continue;
             };
-            if view == View::Shelf(0)
+            if view == View::Shelf(ShelfTab::Controls)
                 && self.pages.permits.get(&role).is_some_and(|p| {
                     p.audio.output.as_ref().map(|v| &v.target)
                         != current.output.as_ref().map(|v| &v.target)
@@ -1137,6 +1216,8 @@ impl Core {
         }
         if effect.changed {
             self.library();
+        }
+        if effect.changed || effect.speed_changed {
             if let Some(t) = self.focus.active().filter(|t| t.role.is_none()) {
                 let owner = self.tasks.install(&t.task);
                 self.send_input(Input::SetPreset(self.layouts.preset(&self.db, owner)?))?;
@@ -1155,7 +1236,7 @@ impl Core {
                     return self.game_action(&id, GameAction::Play);
                 }
             } else if let Some(p) = effect.page {
-                if let Some(view @ (View::Layout(_) | View::LaunchLayout(_))) =
+                if let Some(view @ (View::Sensitivity | View::Layout(_) | View::LaunchLayout(_))) =
                     self.pages.view(role)
                 {
                     self.present(role, view, p);
@@ -1202,6 +1283,38 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn speed_readback_keeps_adjustment_but_revokes_the_prior_write() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        wdeck_layouts::install_schema(&db).unwrap();
+        let mut layouts = wdeck_layouts::Layouts::default();
+        let mut pages = Pages::default();
+        let role = Role::Home;
+        let view = View::Sensitivity;
+        pages.stacks.insert(role, vec![view.clone()]);
+        let mut wire = pages.grant(
+            role,
+            view.clone(),
+            layouts.open_sensitivity(&db).unwrap().page.unwrap(),
+        );
+        let key = "mouse.left";
+        let generation = wire.field(key).unwrap().control_generation;
+        for value in ["1050", "1100", "1000", "950"] {
+            let old = wire.revision;
+            let (_, rev) = pages.authorize(role, old, key, value).unwrap();
+            let effect = layouts.edit(&db, rev, key, value).unwrap();
+            assert!(effect.speed_changed && !effect.changed);
+            wire = pages.grant(role, view.clone(), effect.page.unwrap());
+            assert_eq!(wire.field(key).unwrap().control_generation, generation);
+            assert!(pages.authorize(role, old, key, value).is_none());
+        }
+        let new = pages.grant(
+            role,
+            view,
+            layouts.open_sensitivity(&db).unwrap().page.unwrap(),
+        );
+        assert_ne!(new.field(key).unwrap().control_generation, generation);
+    }
     #[test]
     fn import_text_can_cross_a_progress_event_but_never_an_edit_or_a_new_draft() {
         let mut pages = Pages::default();
@@ -1273,7 +1386,7 @@ mod tests {
     #[test]
     fn only_a_live_quick_slider_retains_its_capability_across_value_changes() {
         let mut pages = Pages::default();
-        let view = View::Shelf(0);
+        let view = View::Shelf(ShelfTab::Controls);
         let slider = |level: i32| {
             Page::new("rail.quick", "快速控制")
                 .style(Style::Quick)
@@ -1474,9 +1587,42 @@ mod tests {
     }
 
     #[test]
+    fn cached_settings_fields_have_no_action_capability() {
+        use SettingsCategory::{Input, Network};
+        let mut pages = Pages::default();
+        let role = Role::Home;
+        let network = Field::new("wifi", "Wi-Fi");
+        let input = Field::new("double", "双击 Home").toggle(true);
+        let mut page = Page::new("settings.network", "系统设置").fields([network.clone()]);
+        page.settings = Some(SettingsPage {
+            active: Network,
+            categories: vec![(Network, vec![network]), (Input, vec![input.clone()])],
+        });
+        pages.stacks.insert(role, vec![View::System(Network)]);
+        let first = pages.grant(role, View::System(Network), page.clone());
+        assert!(pages.authorize(role, first.revision, "wifi", "").is_some());
+        assert!(pages
+            .authorize(role, first.revision, "double", "false")
+            .is_none());
+
+        pages.stacks.insert(role, vec![View::System(Input)]);
+        page.id = "settings.input".into();
+        page.settings.as_mut().unwrap().active = Input;
+        page.fields = vec![input];
+        let second = pages.grant(role, View::System(Input), page);
+        assert!(pages.authorize(role, first.revision, "wifi", "").is_none());
+        assert!(pages
+            .authorize(role, first.revision, "double", "false")
+            .is_none());
+        assert!(pages
+            .authorize(role, second.revision, "double", "false")
+            .is_some());
+    }
+
+    #[test]
     fn cannot_replay_other_views_or_stale_revisions() {
         let mut p = Pages::default();
-        let v = View::System;
+        let v = View::System(SettingsCategory::Network);
         p.stacks.insert(Role::Home, vec![v.clone()]);
         let first = p.grant(
             Role::Home,

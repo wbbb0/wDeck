@@ -53,6 +53,11 @@ export component AppGrid inherits Rectangle {
     clip:true;background:Palette.bg;
     private property <int> cols:max(1,self.columns);
     private property <length> inset:(self.width - self.cols*self.cell-width)/2;
+    out property <length> entry-x:inset + (mod(current,cols)+0.5)*cell-width - 31*Palette.u;
+    out property <length> entry-y:heading-height + floor(current/cols)*row-height + 5*Palette.u - viewport.offset-y;
+    out property <length> entry-width:62*Palette.u;
+    out property <length> entry-height:entry-width;
+    out property <bool> entry-visible:entry-y>=heading-height && entry-y+entry-height<=self.height;
     Label {
         x:max(root.inset,18*Palette.u);y:0px;
         width:parent.width - 2*self.x;height:root.heading-height;

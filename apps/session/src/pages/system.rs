@@ -1,12 +1,54 @@
 use super::*;
 use crate::pages::game::selected;
-use crate::workers::SystemAction;
+use crate::workers::{QuickReadback, QuickTarget, SystemAction};
 use wdeck_proxy::{
     Endpoint, Selection, Settings as ProxySettings, SteamMode, SystemProxy, WdeckMode,
 };
 
 const WDECK_PROXY_MODES: [WdeckMode; 2] = [WdeckMode::System, WdeckMode::Custom];
 const STEAM_PROXY_MODES: [SteamMode; 3] = [SteamMode::Direct, SteamMode::Wdeck, SteamMode::Custom];
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum QuickControl {
+    Wifi,
+    Bluetooth,
+    Quiet,
+    Mute,
+    Light,
+    Reduced,
+}
+
+impl QuickControl {
+    const ALL: [Self; 6] = [
+        Self::Wifi,
+        Self::Bluetooth,
+        Self::Quiet,
+        Self::Mute,
+        Self::Light,
+        Self::Reduced,
+    ];
+
+    fn definition(self) -> (&'static str, &'static str, &'static str, &'static str) {
+        match self {
+            Self::Wifi => ("quick.wifi", "Wi-Fi", "wifi", "wifi"),
+            Self::Bluetooth => ("quick.bluetooth", "蓝牙", "bluetooth", "bluetooth"),
+            Self::Quiet => ("quiet", "免打扰", "bell", ""),
+            Self::Mute => ("quick.mute", "静音", "volume", "audio"),
+            Self::Light => ("quick.light", "浅色模式", "palette", ""),
+            Self::Reduced => ("reduced", "减少动态效果", "quick", ""),
+        }
+    }
+
+    fn for_key(key: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|control| control.definition().0 == key)
+    }
+
+    fn radio(self) -> bool {
+        matches!(self, Self::Wifi | Self::Bluetooth)
+    }
+}
 
 fn proxy_address_field(key: &str, section: &str, endpoint: Option<&Endpoint>) -> Field {
     Field::new(key, "自定义地址")
@@ -43,48 +85,92 @@ fn power_label(key: &str) -> &'static str {
     }
 }
 impl Core {
-    pub(super) fn system_page(&self) -> Result<Page> {
+    pub(super) fn system_page(&self, active: SettingsCategory) -> Result<Page> {
         let b = |v: Option<bool>| match v {
             Some(true) => "已开启",
             Some(false) => "已关闭",
             None => "未连接",
         };
-        Ok(Page::new("system", "系统设置").fields([
-            Field::new("wifi", "Wi-Fi").glyph("wifi").value(
-                self.control
-                    .snapshot
-                    .wifi_name
-                    .as_deref()
-                    .unwrap_or(b(self.status.wifi)),
+        use SettingsCategory::*;
+        let categories = vec![
+            (
+                Network,
+                vec![
+                    Field::new("wifi", "Wi-Fi").glyph("wifi").value(
+                        self.control
+                            .snapshot
+                            .wifi_name
+                            .as_deref()
+                            .unwrap_or(b(self.status.wifi)),
+                    ),
+                    Field::new("bluetooth", "蓝牙")
+                        .glyph("bluetooth")
+                        .value(b(self.status.bluetooth)),
+                    Field::new("proxy", "网络代理").glyph("settings"),
+                ],
             ),
-            Field::new("bluetooth", "蓝牙")
-                .glyph("bluetooth")
-                .value(b(self.status.bluetooth)),
-            Field::new("proxy", "网络代理"),
-            Field::new("audio", "声音").glyph("volume"),
-            Field::new("display", "显示与亮度").glyph("sun"),
-            Field::new("theme", "外观")
-                .value(if self.theme.light { "浅色" } else { "深色" })
-                .glyph("palette"),
-            Field::new("storage", "游戏与存储").glyph("folder"),
-            Field::new("battery", "电池与供电")
-                .value(&self.status.battery)
-                .glyph("power"),
-            Field::new("idle", "电源与睡眠").glyph("power"),
-            Field::new("quiet", "免打扰")
-                .note("不弹出横幅，通知仍保留在侧边栏")
-                .toggle(self.theme.quiet),
-            Field::new("double", "双击 Home 切换应用")
-                .toggle(db::preference(&self.db, "double_home")?.unwrap_or(true)),
-            Field::new("notify", "系统通知")
-                .value(if self.notices.owned() {
-                    "已接管"
-                } else {
-                    "仅 wDeck 通知"
-                })
-                .readonly(),
-            Field::new("power", "电源选项").glyph("power"),
-        ]))
+            (
+                Display,
+                vec![
+                    Field::new("display", "显示与亮度").glyph("sun"),
+                    Field::new("audio", "声音与输出设备").glyph("volume"),
+                ],
+            ),
+            (
+                Input,
+                vec![
+                    Field::new("sensitivity", "摇杆鼠标灵敏度").glyph("gamepad"),
+                    Field::new("double", "双击 Home 切换应用")
+                        .toggle(db::preference(&self.db, "double_home")?.unwrap_or(true)),
+                    Field::new("layouts", "按键布局与操作预设").glyph("gamepad"),
+                ],
+            ),
+            (
+                Power,
+                vec![
+                    Field::new("battery", "电池与供电")
+                        .value(&self.status.battery)
+                        .glyph("power"),
+                    Field::new("idle", "熄屏与睡眠").glyph("power"),
+                    Field::new("power", "电源选项").glyph("power"),
+                ],
+            ),
+            (
+                Storage,
+                vec![
+                    Field::new("storage", "游戏库与存档").glyph("folder"),
+                    Field::new("hidden", "隐藏的游戏").glyph("hidden"),
+                ],
+            ),
+            (
+                Appearance,
+                vec![
+                    Field::new("quiet", "免打扰")
+                        .glyph("bell")
+                        .note("不弹出横幅，通知仍保留在侧边栏")
+                        .toggle(self.theme.quiet),
+                    Field::new("notify", "系统通知")
+                        .value(if self.notices.owned() {
+                            "已接管"
+                        } else {
+                            "仅 wDeck 通知"
+                        })
+                        .readonly(),
+                    Field::new("theme", "主题与高亮色")
+                        .glyph("palette")
+                        .value(if self.theme.light { "浅色" } else { "深色" }),
+                    Field::new("reduced", "减少动态效果").toggle(self.theme.reduced),
+                ],
+            ),
+        ];
+        let fields = categories
+            .iter()
+            .find(|(id, _)| *id == active)
+            .map(|(_, fields)| fields.clone())
+            .unwrap_or_default();
+        let mut page = Page::new(format!("settings.{}", active.id()), "系统设置").fields(fields);
+        page.settings = Some(SettingsPage { active, categories });
+        Ok(page)
     }
     pub(super) fn proxy_page(&self) -> Page {
         let page = Page::new("proxy", "网络代理");
@@ -308,6 +394,22 @@ impl Core {
 
         p
     }
+    pub(super) fn quick_disconnect_page(&self, control: QuickControl) -> Page {
+        let (key, name, _, _) = control.definition();
+        let consequence = if control == QuickControl::Wifi {
+            "使用 Wi-Fi 的下载和远程连接会中断。"
+        } else {
+            "连接的蓝牙手柄、耳机和其他设备会断开。"
+        };
+        Page::new(format!("confirm.{key}"), format!("关闭{name}？"))
+            .style(Style::Confirm)
+            .note(consequence)
+            .fields([
+                Field::new("cancel", "取消").cancel(),
+                Field::new("yes", format!("关闭{name}")).confirm(Emphasis::Warning),
+            ])
+    }
+
     pub(super) fn confirm_page(&self, key: &str) -> Page {
         let blocked = self.busy() && key != "sleep";
         let message = if blocked {
@@ -344,13 +446,11 @@ impl Core {
             ])
     }
     pub(super) fn quick_page(&self) -> Page {
-        let mut p = Page::new("quick", "快速控制").style(Style::Quick);
+        let mut p = Page::new("controls", "控制中心").style(Style::ControlCenter);
         let s = &self.control.snapshot;
-        let state = |v: Option<bool>| match v {
-            Some(true) => "开",
-            Some(false) => "关",
-            None => "—",
-        };
+        for control in QuickControl::ALL {
+            p.push(self.quick_card(control));
+        }
         let vol = s
             .output_volume
             .as_ref()
@@ -360,53 +460,172 @@ impl Core {
             });
         let light = self.control.brightness.displayed(s.main_backlight.as_ref());
         p.push(
-            Field::new("volume", "音量")
-                .glyph("volume")
-                .range(0, 100, 5, vol as i32)
-                .unavailable_if(!self.managed, "预览模式只读")
-                .unavailable_if(s.output_volume.is_none(), "未找到当前声音输出"),
-        );
-        p.push(
             Field::new("brightness", "主屏亮度")
                 .glyph("sun")
+                .span(2)
                 .value(if light == 0 && s.main_backlight.is_some() {
                     "背光关闭"
                 } else {
                     ""
                 })
                 .range(1, 100, 1, light.max(1) as i32)
+                .default_value_if(s.main_backlight.as_ref().and_then(|r| r.default_percent()))
                 .unavailable_if(!self.managed, "预览模式只读")
                 .unavailable_if(s.main_backlight.is_none(), "未检测到主屏背光")
                 .unavailable_if(
                     s.main_backlight.as_ref().is_some_and(|v| v.write_blocked),
                     "背光由系统控制",
+                )
+                .unavailable_if(
+                    crate::idle::developer_dark(&self.paths.runtime),
+                    "开发暗屏已启用",
                 ),
         );
         p.push(
-            Field::new("wifi", "Wi-Fi")
-                .glyph("wifi")
-                .value(s.wifi_name.as_deref().unwrap_or(state(s.wifi))),
+            Field::new("volume", "音量")
+                .glyph("volume")
+                .span(2)
+                .range(0, 100, 5, vol as i32)
+                .default_value_if(s.output_volume.as_ref().and_then(|r| r.default_percent()))
+                .unavailable_if(!self.managed, "预览模式只读")
+                .unavailable_if(s.output_volume.is_none(), "未找到当前声音输出"),
         );
-        p.push(
-            Field::new("bluetooth", "蓝牙")
-                .glyph("bluetooth")
-                .value(state(s.bluetooth)),
-        );
+        p
+    }
+
+    fn quick_card(&self, control: QuickControl) -> Field {
+        let s = &self.control.snapshot;
+        let (key, label, glyph, details) = control.definition();
+        let (actual, can_write) = match control {
+            QuickControl::Wifi => (s.wifi, self.managed && s.wifi_switch),
+            QuickControl::Bluetooth => (s.bluetooth, self.managed && s.bluetooth_switch.is_some()),
+            QuickControl::Mute => (
+                s.output_volume.as_ref().map(|r| r.level.muted),
+                self.managed,
+            ),
+            QuickControl::Quiet => (Some(self.theme.quiet), true),
+            QuickControl::Light => (Some(self.theme.light), true),
+            QuickControl::Reduced => (Some(self.theme.reduced), true),
+        };
+        let pending = self.pages.quick_toggles.get(&control);
+        let confirmed = pending.map(|(_, old)| *old).or(actual);
+        let state = confirmed.map_or("设备详情", |on| if on { "已开启" } else { "已关闭" });
+        let field = Field::new(key, label).glyph(glyph).details(details).span(1);
+        if let Some(on) = confirmed.filter(|_| can_write || pending.is_some()) {
+            field
+                .toggle(on)
+                .value(state)
+                .unavailable_if(pending.is_some(), "正在应用…")
+        } else {
+            field.value(state)
+        }
+    }
+
+    pub(super) fn quick_device_page(&self) -> Page {
+        let mut p = Page::new("adjustments", "设备调整");
+        p.push(Field::new("audio", "声音与输出设备").glyph("volume"));
+        p.push(Field::new("display", "屏幕设置").glyph("sun"));
         if !self.control.capabilities.profiles.is_empty() {
             p.push(self.profile_field(self.control.default_profile));
         }
-        p.push(Field::new("quiet", "免打扰").toggle(self.theme.quiet));
-        p.push(Field::new("display", "显示与亮度").glyph("sun"));
-        p.push(Field::new("audio", "音频设备").glyph("volume"));
         p
+    }
+
+    fn quick_action(&mut self, role: Role, control: QuickControl, value: &str) -> Result<()> {
+        if value.is_empty() {
+            let details = control.definition().3;
+            if !details.is_empty() {
+                return self.push(role, View::Device(details.into()));
+            }
+        } else if control.radio() && value == "false" {
+            let adapter = self.control.snapshot.bluetooth_switch.clone();
+            return self.push(role, View::QuickDisconnect { control, adapter });
+        } else {
+            return self.request_quick_toggle(role, control, value == "true");
+        }
+        Ok(())
+    }
+
+    fn request_quick_toggle(&mut self, role: Role, control: QuickControl, on: bool) -> Result<()> {
+        if !self.managed || self.pages.quick_toggles.contains_key(&control) {
+            return Ok(());
+        }
+        let Some(scope) = self.pages.scope(role).cloned() else {
+            return Ok(());
+        };
+        let s = &self.control.snapshot;
+        let (target, actual) = match control {
+            QuickControl::Wifi if s.wifi_switch => (QuickTarget::Wifi, s.wifi),
+            QuickControl::Bluetooth => {
+                let Some(adapter) = &s.bluetooth_switch else {
+                    return Ok(());
+                };
+                (QuickTarget::Bluetooth(adapter.clone()), s.bluetooth)
+            }
+            QuickControl::Mute => {
+                let Some(output) = &s.output_volume else {
+                    return Ok(());
+                };
+                (
+                    QuickTarget::Mute(output.target.clone()),
+                    Some(output.level.muted),
+                )
+            }
+            _ => return Ok(()),
+        };
+        let Some(actual) = actual.filter(|actual| *actual != on) else {
+            return Ok(());
+        };
+        let ticket = self.pages.next();
+        if self.workers.queue(Work::QuickToggle {
+            ticket,
+            target,
+            on,
+            scope,
+        }) {
+            self.pages.quick_toggles.insert(control, (ticket, actual));
+            self.update_quick()?;
+        } else {
+            self.inform("设备正忙，请稍后重试");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn quick_toggle_done(
+        &mut self,
+        ticket: u64,
+        result: std::result::Result<QuickReadback, wdeck_device::DeviceError>,
+    ) -> Result<()> {
+        let Some(control) = self
+            .pages
+            .quick_toggles
+            .iter()
+            .find_map(|(control, (id, _))| (*id == ticket).then_some(*control))
+        else {
+            return Ok(());
+        };
+        self.pages.quick_toggles.remove(&control);
+        match result {
+            Ok(QuickReadback::Audio(audio)) => {
+                self.control.snapshot.merge_audio(audio);
+                return self.update_audio_views();
+            }
+            Ok(QuickReadback::Radio(radio)) => {
+                self.control.snapshot.merge_radio(radio);
+                self.status();
+            }
+            Err(error) => self.inform(format!("{}未调整，{error}", control.definition().1)),
+        }
+        self.update_quick()
     }
     pub(super) fn playing_page(&self) -> Page {
         let task = self.owner_task();
         let owner = task.as_deref().and_then(|id| self.tasks.install(id));
         let g = owner.and_then(|id| self.game(id).ok());
-        let mut p = Page::new("game", g.as_ref().map_or("输入与性能", |r| &r.install.name))
-            .style(Style::Quick);
-        p.note = "侧栏使用系统导航。".into();
+        let mut p = Page::new("game", "当前游戏");
+        if let Some(record) = &g {
+            p.note = record.install.name.clone();
+        }
         let label = if self.focus.base().is_some_and(|base| base.role.is_none()) {
             "返回窗口后的按键布局"
         } else {
@@ -438,8 +657,10 @@ impl Core {
         value: String,
     ) -> Result<()> {
         match (&v, key) {
-            (View::System, "proxy") => return self.push(r, View::Proxy),
-            (View::System, "idle") => return self.push(r, View::Idle),
+            (View::System(_), "proxy") => return self.push(r, View::Proxy),
+            (View::System(_), "idle") => return self.push(r, View::Idle),
+            (View::System(_), "sensitivity") => return self.push(r, View::Sensitivity),
+            (View::System(_), "layouts") => return self.push(r, View::Layout(None)),
             (View::Idle, _) => return self.idle_field(r, key, &value),
             (View::Proxy, _) => return self.proxy_field(r, key, &value),
             (_, "wifi" | "bluetooth" | "audio" | "display") => {
@@ -457,15 +678,18 @@ impl Core {
                 self.send_input(Input::SetDoubleClick(on))?;
             }
             _ if key.starts_with("tint:")
-                || matches!(key, "quiet" | "light" | "dark" | "reduced") =>
+                || matches!(key, "quiet" | "light" | "dark" | "reduced" | "quick.light") =>
             {
+                let mut theme = self.theme.clone();
                 match key {
-                    "quiet" => self.theme.quiet = value == "true",
-                    "reduced" => self.theme.reduced = value == "true",
-                    "light" | "dark" => self.theme.light = key == "light",
-                    _ => self.theme.accent = key[5..].parse::<u8>()?.min(7),
+                    "quiet" => theme.quiet = value == "true",
+                    "reduced" => theme.reduced = value == "true",
+                    "quick.light" => theme.light = value == "true",
+                    "light" | "dark" => theme.light = key == "light",
+                    _ => theme.accent = key[5..].parse::<u8>()?.min(7),
                 }
-                db::set(&self.db, "theme", &self.theme)?;
+                db::set(&self.db, "theme", &theme)?;
+                self.theme = theme;
                 self.ui.broadcast(Event::Theme(self.theme.clone()));
                 self.send_input(Input::SetQuiet(self.theme.quiet))?;
                 if self.theme.quiet {
@@ -508,11 +732,22 @@ impl Core {
                 self.game_action(&k[7..], GameAction::Restore)?
             }
             (View::Power, _) => return self.push(r, View::Confirm(key.into())),
+            (View::QuickDisconnect { control, adapter }, "yes") => {
+                self.pop(r)?;
+                if *control == QuickControl::Bluetooth
+                    && (adapter.is_none() || adapter != &self.control.snapshot.bluetooth_switch)
+                {
+                    self.inform("蓝牙适配器已更换，请重新选择");
+                } else if self.pages.view(r) == Some(View::Shelf(ShelfTab::Controls)) {
+                    self.request_quick_toggle(r, *control, false)?;
+                }
+                return Ok(());
+            }
             (View::Confirm(action), "yes") => return self.execute(r, action),
-            (View::Shelf(0), "volume") => {
+            (View::Shelf(ShelfTab::Controls), "volume") => {
                 return self.set_volume(r, false, value.parse()?);
             }
-            (View::Shelf(0), "brightness") => {
+            (View::Shelf(ShelfTab::Controls), "brightness") => {
                 let level = value.parse::<u8>()?;
                 let ticket = self.pages.next();
                 if !self.control.brightness.request(ticket, level, |write| {
@@ -523,18 +758,23 @@ impl Core {
                 }
                 return self.update_quick();
             }
-            (View::Shelf(0), "profile") => {
+            (View::Shelf(ShelfTab::Controls), key) => {
+                if let Some(control) = QuickControl::for_key(key) {
+                    return self.quick_action(r, control, &value);
+                }
+            }
+            (View::Shelf(ShelfTab::Device), "profile") => {
                 self.control.default_profile =
                     selected(&self.control.capabilities.profiles, &value)?;
                 self.update_performance()?;
             }
-            (View::Shelf(1), "layout") => {
+            (View::Shelf(ShelfTab::Game), "layout") => {
                 let owner = self
                     .owner_task()
                     .filter(|id| self.tasks.install(id).is_some());
                 return self.push(r, View::Layout(owner));
             }
-            (View::Shelf(1), "settings" | "fps" | "profile") => {
+            (View::Shelf(ShelfTab::Game), "settings" | "fps" | "profile") => {
                 if let Some(id) = self.owner_task() {
                     return self.game_field(r, &id, key, value);
                 }

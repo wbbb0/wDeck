@@ -146,7 +146,7 @@ impl Core {
             self.pending_backups.contains(id),
         )
     }
-    fn task_identity(&self, id: &str) -> (String, String) {
+    pub(super) fn task_identity(&self, id: &str) -> (String, String) {
         if let Some(game) = self.games.iter().find(|r| r.id() == id) {
             return (game.install.name.clone(), game.install.art.cover.clone());
         }

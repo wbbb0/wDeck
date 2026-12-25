@@ -85,27 +85,56 @@ export component Header inherits Rectangle {
 }
 component Action inherits Rectangle {
     in property <Hint> hint;
-    callback hit(string);
+    in property <bool> included:true;
+    in property <int> context;
+    callback hit(string,int);
+    private property <bool> held;
+    private property <string> held-action;
+    private property <string> held-label;
+    private property <int> held-context;
+    private property <bool> current-press: held && included && !hint.disabled
+        && held-context==context && held-action==hint.action && held-label==hint.label;
     private property <color> ink: hint.disabled ? Palette.low :
         hint.tone == HintTone.primary ? Palette.accent-ink :
         hint.tone == HintTone.warning ? Palette.warning :
         hint.tone == HintTone.danger ? Palette.danger : Palette.ink;
-    width:badge.width + label.preferred-width + 22*Palette.u;
-    background: tap.pressed ? Palette.pick : tap.has-hover ? Palette.raised : transparent;
+    visible:included;
+    width:included ? (root.hint.key=="" ? 0px : badge.width) + label.preferred-width + 22*Palette.u : 0px;
+    background: tap.pressed && current-press ? Palette.pick : tap.has-hover ? Palette.raised : transparent;
     border-radius:9*Palette.u;
     badge:=ButtonPrompt {
         x:6*Palette.u;y:(parent.height - self.height)/2;
-        ink:root.ink;code:root.hint.key;
+        ink:root.ink;code:root.hint.key;visible:root.hint.key!="";
     }
-    label:=Label {x:badge.width + 13*Palette.u; width:self.preferred-width; text:root.hint.label;
+    label:=Label {x:(root.hint.key=="" ? 0px : badge.width) + 13*Palette.u; width:self.preferred-width; text:root.hint.label;
         color:root.ink; font-size:13*Palette.u; font-weight:root.hint.tone==HintTone.normal ? 600 : 750;}
-    tap:=TouchArea { enabled:!root.hint.disabled; clicked => {root.hit(root.hint.action);} }
+    tap:=TouchArea {
+        enabled:root.included && !root.hint.disabled;
+        pointer-event(e) => {
+            if e.kind==PointerEventKind.down && e.button==PointerEventButton.left {
+                root.held = true;
+                root.held-action = root.hint.action;
+                root.held-label = root.hint.label;
+                root.held-context = root.context;
+            }
+            if e.kind==PointerEventKind.cancel {root.held = false;}
+        }
+        clicked => {
+            if root.current-press {
+                root.held = false;
+                root.hit(root.held-action, root.held-context);
+            } else {
+                root.held = false;
+            }
+        }
+    }
 }
 export component Footer inherits Rectangle {
     in property <[Hint]> actions;
+    in property <int> context;
     in property <bool> show-home;
     in property <bool> compact;
-    callback hit(string);
+    callback hit(string,int);
     in property <bool> over-art;
     in property <float> art-progress;
     in property <bool> dragging;
@@ -113,13 +142,63 @@ export component Footer inherits Rectangle {
     animate progress {duration:root.dragging ? 0ms : Palette.smooth;easing:cubic-bezier(0.2,0.77,0.14,1);}
     background:over-art ? Palette.paper.with-alpha(progress) : Palette.paper;
     Rectangle {y:0px;height:1px;background:root.over-art ? Palette.line.with-alpha(root.progress) : Palette.line;}
-    HorizontalLayout {
-        x: root.compact ? 4*Palette.u : 19*Palette.u; width:self.preferred-width; y:5*Palette.u; height:parent.height - 10*Palette.u;
-        for hint in root.actions : Action { hint:hint;hit(action)=>{root.hit(action);} }
+    private property <length> start: (compact ? 4 : 19)*Palette.u;
+    private property <length> available: max(0px, self.width - 2*start - (show-home ? 106*Palette.u : 0px));
+    private property <bool> overflow: measure.preferred-width > available;
+    private property <bool> keep-priority: priority-measure.preferred-width + 56*Palette.u <= available;
+    measure:=HorizontalLayout {
+        visible:false;
+        for hint in root.actions : Action { hint:hint; }
+    }
+    priority-measure:=HorizontalLayout {
+        visible:false;
+        for hint in root.actions : Action { hint:hint; included:hint.priority; }
+    }
+    if !overflow : HorizontalLayout {
+        x:root.start; width:self.preferred-width; y:5*Palette.u; height:parent.height - 10*Palette.u;
+        for hint in root.actions : Action {
+            hint:hint;context:root.context;
+            hit(action,context)=>{root.hit(action,context);}
+        }
+    }
+    if overflow : HorizontalLayout {
+        x:root.start; width:self.preferred-width; y:5*Palette.u; height:parent.height - 10*Palette.u;
+        for hint in root.actions : Action {
+            hint:hint; included:root.keep-priority && hint.priority;
+            context:root.context;
+            hit(action,context)=>{root.hit(action,context);}
+        }
+        Action {
+            hint:{key:"",label:"更多",action:"",tone:HintTone.normal,disabled:false,priority:true};
+            context:root.context;
+            hit(action,context)=>{more.show();}
+        }
+    }
+    more:=PopupWindow {
+        x:root.start; y:-self.height - 2*Palette.u;
+        close-policy:close-on-click-outside;
+        width:max(150*Palette.u, items.preferred-width + 12*Palette.u);
+        height:items.preferred-height+12*Palette.u;
+        Rectangle {
+            width:parent.width; height:parent.height;
+            border-width:1px; border-color:Palette.line; border-radius:10*Palette.u;
+            background:Palette.paper;
+            items:=VerticalLayout {
+                x:6*Palette.u;y:6*Palette.u;width:parent.width - 12*Palette.u;
+                for hint in root.actions : Action {
+                    height:38*Palette.u;
+                    hint:hint;
+                    context:root.context;
+                    hit(action,context)=>{root.hit(action,context);more.close();}
+                }
+            }
+        }
     }
     if show-home : Action {
         x:parent.width - self.width - 21*Palette.u;y:5*Palette.u;height:parent.height - 10*Palette.u;
-        hint:{key:"Home",label:"后台",action:"Home",tone:HintTone.normal,disabled:false}; hit(action)=>{root.hit(action);}
+        hint:{key:"Home",label:"后台",action:"Home",tone:HintTone.normal,disabled:false,priority:true};
+        context:root.context;
+        hit(action,context)=>{root.hit(action,context);}
     }
 }
 

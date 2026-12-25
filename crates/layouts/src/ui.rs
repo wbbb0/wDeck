@@ -10,6 +10,7 @@ use wdeck_input::{
 };
 use wdeck_protocol::{Field, Page, Style};
 
+mod sensitivity;
 mod views;
 
 #[derive(Clone, Debug, Default)]
@@ -20,6 +21,8 @@ pub struct LayoutEffect {
     pub back: bool,
     /// Recompute the effective preset for the caller's confirmed foreground installation.
     pub changed: bool,
+    /// A speed-only edit never changes a game card or association.
+    pub speed_changed: bool,
     pub launch: Option<String>,
 }
 
@@ -37,6 +40,8 @@ enum View {
     Effective,
     Library,
     Preset(String),
+    Sensitivity(Option<String>),
+    SystemSpeed,
     Copy(String),
     Rename(String),
     Delete(String),
@@ -68,6 +73,7 @@ struct Draft {
 #[derive(Clone)]
 enum Action {
     Open(View),
+    Speed,
     Select(Vec<Option<String>>),
     SelectBase(Vec<String>),
     NewName,
@@ -252,6 +258,7 @@ impl Layouts {
             return Ok((
                 store::Selection::Installation,
                 store::ResolvedLayout {
+                    speed: None,
                     name: store::XBOX_NAME.to_owned(),
                     preset: Preset::native(),
                     builtin: store::XBOX_NAME,
@@ -266,6 +273,9 @@ impl Layouts {
         if let Some(patches) = self.temporary.get(&owner) {
             layout.temporary_patch = patches.for_mode(layout.preset.mode).clone();
             layout.preset = layout.temporary_patch.apply(layout.preset)?;
+            if let Some(speed) = layout.speed {
+                speed.apply(&mut layout.preset);
+            }
         }
         Ok((selection, layout))
     }
@@ -313,6 +323,12 @@ impl Layouts {
         if !model.page.accepts(revision, key, value) {
             return Err(LayoutError::Changed);
         }
+        // Preserve the identity of a slider while its value changes. The session
+        // still validates the fresh wire revision and the full range contract.
+        let adjusting = model
+            .page
+            .field(key)
+            .is_some_and(|field| matches!(field.control, wdeck_protocol::Control::Range { .. }));
         let action = model
             .actions
             .get(key)
@@ -321,6 +337,10 @@ impl Layouts {
         let mut effect = LayoutEffect::default();
         match action {
             Action::Open(view) => self.view = view,
+            Action::Speed => {
+                self.change_speed(db, key, value)?;
+                effect.speed_changed = true;
+            }
             Action::Back => return self.back(db),
             Action::Association(choices) => {
                 let selection = choice(&choices, value)?;
@@ -508,7 +528,7 @@ impl Layouts {
                 });
             }
         }
-        effect.page = self.publish(db, false)?.page;
+        effect.page = self.publish(db, adjusting)?.page;
         Ok(effect)
     }
 
@@ -516,7 +536,9 @@ impl Layouts {
         let mut effect = LayoutEffect::default();
         self.view = match &self.view {
             View::NewLayout => View::Launch,
-            View::Closed | View::Main | View::Launch => {
+            View::Sensitivity(Some(id)) => View::Preset(id.clone()),
+            View::Sensitivity(None) => View::Main,
+            View::SystemSpeed | View::Closed | View::Main | View::Launch => {
                 effect = self.close();
                 effect.back = true;
                 return Ok(effect);

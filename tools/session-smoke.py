@@ -42,6 +42,62 @@ def start():
 def stop():
     p.terminate();p.wait(timeout=10)
     assert p.returncode==0,p.returncode
+def motion():
+    global p
+    p=start()
+    wait("主页",12)
+    home_window=int(run("xdotool","getwindowfocus"))
+    key("alt+Tab")
+    wait("后台")
+    key("Return")
+    assert active()=="后台","Home must not appear as a task"
+    key("Escape")
+    wait("主页")
+    key("q","Return")
+    wait("文件管理")
+    files_window=int(run("xdotool","getwindowfocus"))
+    key("alt+Tab")
+    wait("后台")
+    key("Escape")
+    wait("文件管理")
+    assert int(run("xdotool","getwindowfocus"))==files_window
+
+    def return_home():
+        key("alt+Tab")
+        wait("后台")
+        switcher_window=int(run("xdotool","getwindowfocus"))
+        run("xdotool","key","Page_Up")
+        deadline=time.monotonic()+4
+        rebased=False
+        while time.monotonic()<deadline and active()=="后台":
+            # xwininfo prints children in top-down stacking order.
+            tree=run("xwininfo","-root","-tree")
+            switcher_at=tree.find(f"0x{switcher_window:x} ")
+            home_at=tree.find(f"0x{home_window:x} ")
+            files_at=tree.find(f"0x{files_window:x} ")
+            rebased|=0<=switcher_at<home_at<files_at
+            time.sleep(.01)
+        assert rebased,"Home must become the base before the switcher exits"
+        wait("主页")
+        time.sleep(.16)
+
+    return_home()
+    # Warm launch drives the Home exit animation. Reopening Home must restore
+    # its input before a repeat launch of the same preserved Files window.
+    key("Return")
+    wait("文件管理")
+    return_home()
+    width,height=map(int,run("xdotool","getdisplaygeometry").split())
+    unit=min(width/960,height/536)
+    columns=min(14,int(width/unit/100))
+    x=round((width-columns*100*unit)/2+50*unit)
+    y=round(144*unit)
+    run("xdotool","mousemove",x,y,"click",1)
+    wait("文件管理")
+    assert int(run("xdotool","getwindowfocus"))==files_window
+    stop()
+    print("Home, Files and switcher focus, LT underlay, keyboard and pointer passed")
+
 def execute():
     global p
     p=start()
@@ -50,14 +106,14 @@ def execute():
     key("e","e","Return");snap("02-layouts")
     key("Escape","Right","Return");snap("03-update")
     key("Escape","Down","Return");snap("04-system")
-    key("Down","Down","Down","Down","Down","Return");snap("05-theme")
+    key("Down","Down","Down","Down","Down","Return","Down","Down","Return");snap("05-theme")
     key("Right","Return","Down","Down","Return");snap("06-light")
-    key("Escape","Escape","Left","Return");wait("文件管理")
+    key("Escape","Escape","Escape","Left","Return");wait("文件管理")
     snap("07-files");key("Return","ctrl+t");snap("08-tabs")
     key("alt+Tab");wait("后台");snap("09-switcher")
     key("Escape");wait("文件管理")
     key("ctrl+alt+q");wait("全局侧边栏");snap("10-quick")
-    key("Down","Down","Return");snap("11-notices")
+    key("e","e","e");snap("11-notices")
     key("ctrl+alt+q");wait("文件管理")
     key("ctrl+alt+h");wait("主页")
     key("q","q","space");snap("12-library")
@@ -85,7 +141,11 @@ with tempfile.TemporaryDirectory(prefix="wd-home-") as d, (out/"smoke.log").open
     env=dict(os.environ,HOME=d,XDG_DATA_HOME=d+"/.local/share",XDG_CACHE_HOME=d+"/.cache",XDG_CONFIG_HOME=d+"/.config",
         SLINT_BACKEND=os.getenv("SLINT_BACKEND","winit-software"),WDECK_TIMING="1")
     env.pop("WDECK_MANAGED",None)
-    try:execute()
+    try:
+        if "--motion-only" in sys.argv:
+            motion()
+        else:
+            execute()
     finally:
         if p.poll() is None:stop()
         log.flush()

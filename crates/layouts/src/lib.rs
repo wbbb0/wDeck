@@ -1,3 +1,4 @@
+mod speed;
 mod store;
 mod ui;
 

@@ -1,8 +1,10 @@
+#[path = "wdeck-switcher/preview.rs"]
+mod preview;
 use wdeck_protocol::*;
 use wdeck_ui::{
     hints,
     scroll::{Axis, Surface},
-    sync_rows, Action, Context, Line, SheetData, Size,
+    sync_rows, Action, Context, Line, MotionPhase, SheetData, Size,
 };
 
 fn main() -> anyhow::Result<()> {
@@ -10,6 +12,7 @@ fn main() -> anyhow::Result<()> {
 }
 #[derive(Default)]
 struct Switcher {
+    previews: preview::Previews,
     cards: Vec<Card>,
     index: usize,
     scroll: f32,
@@ -17,23 +20,33 @@ struct Switcher {
     pending: String,
     pending_run: Option<String>,
     pending_action: String,
-    opening: bool,
     dragging: bool,
+    transition: Option<MotionCards>,
+}
+struct MotionCards {
+    source: Line,
+    anchor: Line,
+    index: i32,
+    scroll: f32,
 }
 const TERMINATE: &str = "请求结束进程";
-fn options(card: &Card) -> (&str, &str) {
-    match (card.close_label.is_empty(), card.terminate_run.is_some()) {
-        (true, true) => (TERMINATE, ""),
-        (false, true) => (&card.close_label, TERMINATE),
-        _ => (&card.close_label, ""),
-    }
+fn actionable_close(card: &Card) -> Option<&str> {
+    (!card.close_label.is_empty()).then_some(card.close_label.as_str())
 }
-fn task_line(card: &Card, c: &mut Context) -> Line {
+fn task_line(card: &Card, c: &mut Context, previews: &preview::Previews) -> Line {
+    let image = previews.image(card);
     Line {
         id: card.id.as_str().into(),
         title: card.title.as_str().into(),
         note: card.subtitle.as_str().into(),
-        pix: c.image(&card.art, Size::Cover),
+        preview: image.is_some(),
+        pix: image.unwrap_or_else(|| c.image(&card.art, Size::Cover)),
+        kind: if card.id.starts_with("app:") {
+            "task-icon"
+        } else {
+            ""
+        }
+        .into(),
         icon: match card.id.as_str() {
             "files" => "folder",
             "steam" => "steam",
@@ -67,26 +80,13 @@ impl Switcher {
             });
         }
     }
-    fn close(&mut self, c: &mut Context, alternate: bool) {
+    fn close(&mut self, c: &mut Context, label: &str, run: Option<String>) {
         let Some(card) = self.cards.get(self.index) else {
             return;
         };
-        let (normal, extra) = options(card);
-        let label = if alternate && !extra.is_empty() {
-            extra
-        } else {
-            normal
-        };
-        if label.is_empty() {
-            return;
-        }
         self.pending = card.id.clone();
         self.pending_action = label.to_owned();
-        self.pending_run = if label == TERMINATE {
-            card.terminate_run.clone()
-        } else {
-            None
-        };
+        self.pending_run = run;
         let note = if self.pending_run.is_some() {
             format!("{} · 未保存的进度可能丢失", card.title)
         } else {
@@ -105,6 +105,32 @@ impl Switcher {
                     }),
                 ]),
         );
+    }
+    fn normal_close(&mut self, c: &mut Context) {
+        if let Some(label) = self
+            .cards
+            .get(self.index)
+            .and_then(actionable_close)
+            .map(str::to_owned)
+        {
+            self.close(c, &label, None);
+        }
+    }
+    fn task_menu(&mut self, c: &mut Context) {
+        if let Some(card) = self
+            .cards
+            .get(self.index)
+            .filter(|card| card.terminate_run.is_some())
+        {
+            self.pending = card.id.clone();
+            self.pending_run = card.terminate_run.clone();
+            c.show(
+                Page::new("task-actions", "任务操作")
+                    .style(Style::Menu)
+                    .note(card.title.clone())
+                    .fields([Field::new("terminate", TERMINATE).action()]),
+            );
+        }
     }
 }
 impl wdeck_ui::Application for Switcher {
@@ -125,56 +151,79 @@ impl wdeck_ui::Application for Switcher {
 
     fn handle(&mut self, c: &mut Context, event: Action) {
         match event {
-            Action::Receive(Event::Transition { destination, .. }) => {
-                if let Some(i) = self.cards.iter().position(|card| card.id == destination) {
-                    self.index = i;
-                }
+            Action::Receive(Event::Transition { visual, .. }) => {
+                self.transition = visual.map(|spec| {
+                    let find = |id: &str| self.cards.iter().position(|card| card.id == id);
+                    let source = find(&spec.source);
+                    let anchor = spec.anchor.as_deref().and_then(find);
+                    if spec.kind == MotionKind::Enter {
+                        self.index = anchor.unwrap_or(0);
+                        self.scroll = self.rows().reveal(self.scroll, self.index / 3);
+                        self.dragging = true;
+                    }
+                    let mut line = |index: Option<usize>| {
+                        index
+                            .map(|i| task_line(&self.cards[i], c, &self.previews))
+                            .unwrap_or_default()
+                    };
+                    MotionCards {
+                        source: line(source),
+                        anchor: line(anchor),
+                        index: anchor.map_or(-1, |i| i as i32),
+                        scroll: self.scroll,
+                    }
+                });
             }
             Action::Receive(Event::Tasks(list)) => {
-                let old = if std::mem::take(&mut self.opening) {
-                    None
-                } else {
-                    self.cards.get(self.index).map(|g| &g.id)
-                };
+                let old = self.cards.get(self.index).map(|g| &g.id);
                 self.index = list
                     .iter()
                     .position(|e| Some(&e.id) == old)
-                    .or_else(|| list.iter().position(|e| e.foreground))
-                    .unwrap_or(0);
+                    .unwrap_or_else(|| self.index.min(list.len().saturating_sub(1)));
+                self.previews.reconcile(&list);
                 self.cards = list;
-                if !self.cards.iter().any(|g| {
-                    g.id == self.pending
-                        && match &self.pending_run {
-                            Some(run) => g.terminate_run.as_ref() == Some(run),
-                            None => {
-                                !g.close_label.is_empty() && g.close_label == self.pending_action
+                if !self.pending.is_empty()
+                    && !self.cards.iter().any(|g| {
+                        g.id == self.pending
+                            && match &self.pending_run {
+                                Some(run) => g.terminate_run.as_ref() == Some(run),
+                                None => {
+                                    !g.close_label.is_empty()
+                                        && g.close_label == self.pending_action
+                                }
                             }
-                        }
-                }) {
+                    })
+                {
                     self.pending.clear();
                     self.pending_run = None;
                     c.clear();
                 }
             }
+            Action::Receive(Event::Activation { active: false, .. }) => {
+                self.previews.activate(false);
+                self.transition = None;
+                c.w.set_origin_card(Line::default());
+                c.w.set_anchor_card(Line::default());
+            }
             Action::Receive(Event::Activation { active: true, .. }) => {
-                self.opening = true;
+                self.previews.activate(true);
                 self.dragging = true;
-                self.index = self.cards.iter().position(|g| g.foreground).unwrap_or(0);
                 self.pending.clear();
                 self.pending_run = None;
+                self.transition = None;
                 c.clear();
             }
             Action::Nav(Nav::A) => self.choose(c),
             Action::Nav(Nav::B | Nav::Home) => c.send(Command::Back),
-            Action::Nav(Nav::X) => self.close(c, false),
-            Action::Nav(Nav::Y) => self.close(c, true),
+            Action::Nav(Nav::X) => self.normal_close(c),
+            Action::Nav(Nav::Y) => self.task_menu(c),
             Action::Nav(Nav::Down) if self.index / 3 + 1 < self.cards.len().div_ceil(3) => {
                 self.index += 3
             }
             Action::Nav(Nav::Up) => self.index = self.index.saturating_sub(3),
             Action::Nav(Nav::Right) if self.index % 3 != 2 => self.index += 1,
             Action::Nav(Nav::Left) if !self.index.is_multiple_of(3) => self.index -= 1,
-            Action::Nav(Nav::Lt) => self.index = 0,
+            Action::Nav(Nav::Lt) => c.send(Command::ShowHome),
             Action::Wheel(_, dy) => {
                 self.index = if dy < 0. {
                     self.index + 3
@@ -191,15 +240,30 @@ impl wdeck_ui::Application for Switcher {
             Action::Context(id) => {
                 if let Some(i) = self.cards.iter().position(|x| x.id == id) {
                     self.index = i;
-                    self.close(c, false);
+                    self.normal_close(c);
+                }
+            }
+            Action::Change(id, _) if id == "terminate" => {
+                let run = self.pending_run.take();
+                if let Some(i) = self.cards.iter().position(|card| {
+                    card.id == self.pending && card.terminate_run == run && run.is_some()
+                }) {
+                    self.index = i;
+                    self.close(c, TERMINATE, run);
                 }
             }
             Action::Change(id, _) if id == "confirm" => {
                 let id = std::mem::take(&mut self.pending);
-                if let Some(run) = self.pending_run.take() {
-                    c.send(Command::Terminate { id, run });
-                } else {
-                    c.send(Command::Close { id });
+                if let Some(card) = self.cards.iter().find(|card| card.id == id) {
+                    match self.pending_run.take() {
+                        Some(run) if card.terminate_run.as_ref() == Some(&run) => {
+                            c.send(Command::Terminate { id, run });
+                        }
+                        None if actionable_close(card) == Some(&self.pending_action) => {
+                            c.send(Command::Close { id });
+                        }
+                        _ => {}
+                    }
                 }
             }
             Action::Custom(id) if id == "Exit" => c.send(Command::Back),
@@ -209,7 +273,11 @@ impl wdeck_ui::Application for Switcher {
         self.scroll = self.rows().reveal(self.scroll, self.index / 3);
     }
     fn render(&mut self, c: &mut Context) {
-        self.pitch = ((c.dimensions().1 - 108.) / 2.).max(1.);
+        self.previews.update(
+            c.w.get_motion_busy()
+                || (c.w.get_motion_mode() == MotionPhase::Enter && c.w.get_enter_progress() < 1.),
+        );
+        self.pitch = (c.dimensions().1 / 2.).max(1.);
         let rows = self.rows().window(self.scroll, 1);
         let first = rows.start * 3;
         let lines = c.w.get_data().lines;
@@ -226,40 +294,53 @@ impl wdeck_ui::Application for Switcher {
             lines,
             self.cards[first..(rows.end * 3).min(self.cards.len())]
                 .iter()
-                .map(|card| task_line(card, c))
+                .map(|card| task_line(card, c, &self.previews))
                 .collect(),
             |lines| data.lines = lines,
         );
-        let origin = self
-            .cards
-            .iter()
-            .position(|card| card.foreground)
-            .unwrap_or(self.index);
-        // The previous task may be far outside the virtualized target page.
-        let source = self
-            .cards
-            .get(origin)
-            .map(|card| task_line(card, c))
-            .unwrap_or_default();
-        c.w.set_origin_card(source);
-        c.w.set_origin_index(origin as i32);
+        if let Some(card) = &self.transition {
+            c.w.set_origin_card(card.source.clone());
+            c.w.set_anchor_card(card.anchor.clone());
+            c.w.set_origin_index(card.index);
+            c.w.set_origin_scroll(card.scroll);
+        } else {
+            c.w.set_origin_card(Line::default());
+            c.w.set_anchor_card(Line::default());
+            c.w.set_origin_index(-1);
+            c.w.set_origin_scroll(0.);
+        }
         c.w.set_data(data);
-        let (close, extra) = self.cards.get(self.index).map_or(("", ""), options);
+        let close = self
+            .cards
+            .get(self.index)
+            .and_then(actionable_close)
+            .unwrap_or("");
         hints(
             &c.w,
             &[
-                (Nav::B, "返回"),
+                (Nav::Lt, "主页"),
+                (Nav::X, close),
+                (Nav::B, if self.cards.is_empty() { "返回" } else { "" }),
                 (
                     Nav::A,
-                    if self.cards.get(self.index).is_some_and(|c| c.inspect) {
+                    if self.cards.get(self.index).is_some_and(|card| card.inspect) {
                         "查看"
                     } else {
-                        "切换"
+                        ""
                     },
                 ),
-                (Nav::X, close),
-                (Nav::Y, extra),
-                (Nav::Lt, "主页"),
+                (
+                    Nav::Y,
+                    if self
+                        .cards
+                        .get(self.index)
+                        .is_some_and(|card| card.terminate_run.is_some())
+                    {
+                        "任务操作"
+                    } else {
+                        ""
+                    },
+                ),
             ],
         );
     }
@@ -296,12 +377,12 @@ mod tests {
             close_label: "关闭窗口".into(),
             ..Default::default()
         };
-        assert_eq!(options(&card), ("关闭窗口", ""));
+        assert_eq!(actionable_close(&card), Some("关闭窗口"));
         card.terminate_run = Some("this-run-only".into());
-        assert_eq!(options(&card), ("关闭窗口", TERMINATE));
+        assert_eq!(actionable_close(&card), Some("关闭窗口"));
         card.close_label.clear();
-        assert_eq!(options(&card), (TERMINATE, ""));
+        assert_eq!(actionable_close(&card), None);
         card.terminate_run = None;
-        assert_eq!(options(&card), ("", ""));
+        assert_eq!(actionable_close(&card), None);
     }
 }

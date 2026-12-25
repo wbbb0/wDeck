@@ -323,6 +323,10 @@ class Client:
 
     def select_id(self):
         result = self.commands({"Navigate": "a"})["commands"]
+        if len(result) == 2 and "LaunchAnchor" in result[0]:
+            if result[0]["LaunchAnchor"]["task"] != result[1].get("Game", {}).get("id"):
+                raise RuntimeError(f"Launch animation attached to another game: {result}")
+            result = result[1:]
         if len(result) != 1 or result[0].get("Game", {}).get("action") != "Play":
             raise RuntimeError(f"Home has no selected synthetic game: {result}")
         return result[0]["Game"]["id"]
@@ -523,7 +527,7 @@ def paced(client, damage, steps, period_ms, processes, threshold):
 
 def start_home(home, damage, games, x, geometry, threshold):
     x.show(home.window)
-    home.commands(activation("home", True, True), {"Tabs": {"tab": 1}})
+    home.commands(activation("home", True, True), {"HomeTab": "library"})
     time.sleep(.35)
     sx, sy = geometry[0] * 3 // 4, geometry[1] // 4
     blank = x.pixels(home.window, sx, sy)
@@ -610,12 +614,21 @@ def navigation(args, count, root, out, label, games, env, x, processes, name):
 
 def quick_page():
     fields = []
-    for key, label, control in [("volume", "音量", {"Range": {"min": 0, "max": 100, "step": 5, "value": 40}}),
-                                ("brightness", "主屏亮度", {"Range": {"min": 1, "max": 100, "step": 1, "value": 42}}),
-                                ("wifi", "Wi-Fi", "Link"), ("bluetooth", "蓝牙", "Link")]:
-        fields.append(dict(key=key, label=label, detail="", value="", icon="",
-                           control=control, disabled=False, primary=False))
-    return {"Page": dict(id="rail.quick", revision=1, title="快速控制", note="", art="", style="Quick",
+    for key, title, icon, on, details in [
+            ("quick.wifi", "Wi-Fi", "wifi", True, "wifi"),
+            ("quick.bluetooth", "蓝牙", "bluetooth", False, "bluetooth"),
+            ("quiet", "免打扰", "bell", False, ""),
+            ("quick.mute", "静音", "volume", False, "audio"),
+            ("quick.light", "浅色模式", "palette", False, ""),
+            ("reduced", "减少动态效果", "quick", False, "")]:
+        fields.append(dict(key=key, label=title, detail="", details=details, span=1, icon=icon,
+                           value="已开启" if on else "已关闭", control={"Toggle": on}, disabled=False, primary=False))
+    for key, label, icon, low, step, value in [("brightness", "主屏亮度", "sun", 1, 1, 42),
+                                                ("volume", "音量", "volume", 0, 5, 40)]:
+        fields.append(dict(key=key, label=label, detail="", value="", icon=icon, span=2,
+                           control={"Range": dict(min=low, max=100, step=step, value=value)},
+                           disabled=False, primary=False))
+    return {"Page": dict(id="rail.controls", revision=1, title="控制中心", note="", art="", style="ControlCenter",
                          fields=fields, cursor="", primary="", secondary="", steps=[], step=0, error="")}
 
 
@@ -661,7 +674,7 @@ def transitions(args, root, out, label, games, env, x, processes):
             side = {"first_open": profile(shell, sd, [side_cold], now(), args.long_frame_ms, continuous=False)}
             side["first_open"]["launch_to_map_sync_ms"] = (
                 round((side_cold["mapped"] - shell.launched) / 1000, 3))
-            shell.commands({"Navigate": "down"}, expect={"Shelf": {"tab": 1}})
+            shell.commands({"Navigate": "rb"}, expect={"Shelf": {"tab": "device"}})
             close_sidebar()
             time.sleep(.25)
 

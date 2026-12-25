@@ -1,5 +1,5 @@
-use crate::{LayoutError, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use crate::{speed::Speed, LayoutError, Result};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -75,7 +75,7 @@ pub(crate) fn vn_example() -> LayoutPatch {
             ),
         ]),
         left_stick: Some(StickConfig {
-            speed: 400.0,
+            speed: Speed::READING.left as f32,
             exponent: 2.5,
             ..StickConfig::for_mode(StickMode::Mouse)
         }),
@@ -121,7 +121,12 @@ pub struct LayoutInfo {
 }
 
 pub fn install_schema(db: &Connection) -> Result<()> {
-    let transaction = db.unchecked_transaction()?;
+    let transaction = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    let had_mouse_policy: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='wdeck_layout_mouse')",
+        [],
+        |row| row.get(0),
+    )?;
     transaction.execute_batch(
         "CREATE TABLE IF NOT EXISTS wdeck_layout_presets (
             id TEXT PRIMARY KEY,
@@ -131,6 +136,13 @@ pub fn install_schema(db: &Connection) -> Result<()> {
             patch TEXT NOT NULL,
             revision INTEGER NOT NULL DEFAULT 1
         );
+        CREATE TABLE IF NOT EXISTS wdeck_layout_mouse (
+            preset TEXT PRIMARY KEY,
+            speed INTEGER NOT NULL CHECK(speed BETWEEN 1 AND 4000),
+            secondary INTEGER CHECK(secondary BETWEEN 1 AND 4000)
+        );
+        CREATE TRIGGER IF NOT EXISTS wdeck_layout_mouse_delete AFTER DELETE ON wdeck_layout_presets
+        BEGIN DELETE FROM wdeck_layout_mouse WHERE preset=OLD.id; END;
         CREATE TABLE IF NOT EXISTS wdeck_layout_default (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             preset TEXT NOT NULL
@@ -153,7 +165,26 @@ pub fn install_schema(db: &Connection) -> Result<()> {
             PRIMARY KEY (path, device, axis)
         );",
     )?;
+    // Table creation and migration commit together. Removing a preset's
+    // explicit speed later must leave it following the global policy.
+    if !had_mouse_policy {
+        migrate_mouse_policy(&transaction)?;
+    }
     transaction.commit()?;
+    Ok(())
+}
+
+fn migrate_mouse_policy(db: &Connection) -> Result<()> {
+    let mut statement = db.prepare("SELECT id FROM wdeck_layout_presets")?;
+    let ids = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in ids {
+        let legacy = resolve_layout_unscaled(db, &id)?.preset;
+        if let Some(speed) = Speed::from_legacy(&legacy) {
+            speed.save(db, &id)?;
+        }
+    }
     Ok(())
 }
 
@@ -195,6 +226,7 @@ pub(crate) enum Selection {
 }
 
 pub(crate) struct ResolvedLayout {
+    pub(crate) speed: Option<Speed>,
     pub(crate) name: String,
     pub(crate) preset: Preset,
     pub(crate) builtin: &'static str,
@@ -219,6 +251,9 @@ pub(crate) fn configured(
     let (selection, mut layout) = effective_named(db, &owner, allow)?;
     layout.owner_patch = owner.patches.for_mode(layout.preset.mode).clone();
     layout.preset = layout.owner_patch.apply(layout.preset)?;
+    if let Some(speed) = layout.speed {
+        speed.apply(&mut layout.preset);
+    }
     Ok((selection, layout))
 }
 
@@ -300,6 +335,13 @@ pub(crate) fn create(
 ) -> Result<String> {
     let tx = db.unchecked_transaction()?;
     // A regular desktop parent keeps the copied row readable by older versions.
+    let speed = if source == VN_EXAMPLE_ID {
+        Some(Speed::READING)
+    } else if edited.is_none() {
+        Speed::load(db, source)?
+    } else {
+        None
+    };
     let (source, patch) = if source == VN_EXAMPLE_ID {
         (DESKTOP_ID, vn_example())
     } else {
@@ -336,6 +378,9 @@ pub(crate) fn create(
         ],
     );
     result.map_err(constraint_error)?;
+    if let Some(speed) = speed {
+        speed.save(db, &preset_id)?;
+    }
     if resolve(db, &preset_id)?.0.mode != mode {
         return Err(LayoutError::Changed);
     }
@@ -568,6 +613,16 @@ pub(crate) fn resolve(db: &Connection, id: &str) -> Result<(Preset, String)> {
 }
 
 fn resolve_layout(db: &Connection, id: &str) -> Result<ResolvedLayout> {
+    let mut layout = resolve_layout_unscaled(db, id)?;
+    if layout.preset.mode == OutputMode::KeyboardMouse {
+        let speed = Speed::resolve(db, id)?;
+        speed.apply(&mut layout.preset);
+        layout.speed = Some(speed);
+    }
+    Ok(layout)
+}
+
+fn resolve_layout_unscaled(db: &Connection, id: &str) -> Result<ResolvedLayout> {
     let mut current = id.to_owned();
     let mut visited = BTreeSet::new();
     let mut layers = Vec::new();
@@ -593,6 +648,7 @@ fn resolve_layout(db: &Connection, id: &str) -> Result<ResolvedLayout> {
             .first()
             .map_or_else(|| builtin.to_owned(), |(name, _)| name.clone());
         return Ok(ResolvedLayout {
+            speed: None,
             preset,
             name,
             builtin,

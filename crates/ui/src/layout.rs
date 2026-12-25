@@ -12,6 +12,7 @@ pub(crate) struct Metrics {
     pub pad: f32,
     pub columns: usize,
     grid: bool,
+    control_center: bool,
     document: bool,
 }
 impl Metrics {
@@ -19,6 +20,7 @@ impl Metrics {
         let (height, gap, pad) = match p.style {
             Style::Tiles => (116., 16., 39.),
             Style::Appearance => (76., 16., 39.),
+            Style::ControlCenter => (60., 9., 12.),
             Style::Feed => (86., 8., 12.),
             Style::Reader => (46., 8., 18.),
             Style::Browser => (47., 5., 34.),
@@ -36,6 +38,7 @@ impl Metrics {
         let (columns, grid) = match p.style {
             Style::Tiles => (2, true),
             Style::Appearance => (4, true),
+            Style::ControlCenter => (2, true),
             _ if p.dialog() || compact => (1, false),
             _ => (
                 ((available + gap) / (210. + gap)).floor().clamp(1., 4.) as usize,
@@ -66,6 +69,7 @@ impl Metrics {
             head: title + note + steps,
             columns,
             grid,
+            control_center: p.style == Style::ControlCenter,
             document: p.style == Style::Reader,
         }
     }
@@ -94,7 +98,12 @@ impl Flow {
         self.metrics = metrics;
         let mut top = metrics.head;
         for (i, f) in p.fields.iter().enumerate() {
-            if (metrics.grid || f.inline) && f.section.is_empty() {
+            let pair = if metrics.control_center {
+                i > 0 && f.span < 2 && p.fields[i - 1].span < 2
+            } else {
+                metrics.grid || f.inline
+            };
+            if pair && f.section.is_empty() {
                 if let Some(last) = self
                     .rows
                     .last_mut()
@@ -254,6 +263,29 @@ impl Flow {
 mod tests {
     use super::*;
     use wdeck_protocol::Field;
+
+    #[test]
+    fn control_center_keeps_card_columns_and_full_width_sliders() {
+        let mut page = Page::new("controls", "控制中心").style(Style::ControlCenter);
+        for id in 0..6 {
+            page.push(
+                Field::new(format!("card.{id}"), "")
+                    .toggle(id % 2 == 0)
+                    .span(1),
+            );
+        }
+        page.push(Field::new("brightness", "").range(1, 100, 1, 40).span(2));
+        page.push(Field::new("volume", "").range(0, 100, 5, 60).span(2));
+        let mut flow = Flow::default();
+        flow.build(&page, Metrics::new(&page, 337., true, false));
+        let rows: Vec<_> = flow.rows.iter().map(|row| row.fields.clone()).collect();
+        assert_eq!(rows, [0..2, 2..4, 4..6, 6..7, 7..8]);
+        assert_eq!(flow.target(0, Nav::Right), 1);
+        assert_eq!(flow.target(1, Nav::Down), 3);
+        assert_eq!(flow.target(5, Nav::Down), 6);
+        assert_eq!(flow.target(6, Nav::Right), 6);
+        assert_eq!(flow.target(6, Nav::Down), 7);
+    }
     #[test]
     fn long_document_starts_at_heading_and_only_visible_actions_receive_focus() {
         for with_action in [false, true] {

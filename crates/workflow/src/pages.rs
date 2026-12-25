@@ -1064,6 +1064,7 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
                 Emphasis::Primary
             };
             field.footer = Some(wdeck_protocol::FooterAction {
+                show_hint: true,
                 nav: Nav::Y,
                 emphasis,
             });

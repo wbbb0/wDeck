@@ -210,14 +210,7 @@ impl wdeck_ui::Application for Files {
         if tab.picker.is_none() {
             hints(
                 &c.w,
-                &[
-                    (Nav::Lb, "上一页"),
-                    (Nav::Rb, "下一页"),
-                    (Nav::X, "新建标签"),
-                    (Nav::Y, "菜单"),
-                    (Nav::B, "上一级"),
-                    (Nav::A, "打开"),
-                ],
+                &[(Nav::X, "新建标签"), (Nav::Y, "菜单"), (Nav::B, "上一级")],
             );
         }
     }

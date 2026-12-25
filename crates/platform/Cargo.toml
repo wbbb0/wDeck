@@ -8,4 +8,4 @@ publish.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-x11rb = { workspace = true, features = ["shape", "res"] }
+x11rb = { workspace = true, features = ["shape", "res", "composite", "render"] }

@@ -237,6 +237,16 @@ impl Tasks {
                 }
             } else if let Some(r) = games.iter().find(|r| r.id() == *key) {
                 card.title = r.install.name.clone();
+                // Only a managed game with an unambiguous, verified main window.
+                card.preview = w
+                    .filter(|w| r.options.task_preview && w.previewable())
+                    .and_then(|w| {
+                        Some(wdeck_protocol::WindowPreview {
+                            window: w.window,
+                            pid: w.pid,
+                            start_time: w.start_time?,
+                        })
+                    });
                 if r.steam.is_none() {
                     if let Some(offer) = self
                         .stoppable
@@ -366,6 +376,43 @@ mod tests {
             mapped: true,
             overlay: false,
             supports_delete: true,
+        }
+    }
+    #[test]
+    fn preview_requires_normal_owned_window_and_opt_in() {
+        assert!(!crate::db::Options::default().task_preview);
+        assert!(window().previewable());
+        for w in [
+            WindowInfo {
+                pid_verified: false,
+                ..window()
+            },
+            WindowInfo {
+                kind: wdeck_platform::WindowKind::Unknown,
+                ..window()
+            },
+            WindowInfo {
+                kind: wdeck_platform::WindowKind::Menu,
+                ..window()
+            },
+            WindowInfo {
+                transient_for: Some(18),
+                ..window()
+            },
+            WindowInfo {
+                modal: true,
+                ..window()
+            },
+            WindowInfo {
+                overlay: true,
+                ..window()
+            },
+            WindowInfo {
+                mapped: false,
+                ..window()
+            },
+        ] {
+            assert!(!w.previewable());
         }
     }
     #[test]

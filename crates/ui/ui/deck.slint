@@ -2,36 +2,55 @@ import {Header, Banner, Footer} from "chrome.slint";
 import {Library, LibraryBackdrop} from "library.slint";
 import {AppGrid} from "appgrid.slint";
 import {Sheet,Document} from "sheet.slint";
-import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, Cover} from "theme.slint";
+import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, Cover, ShelfItem, MotionPhase} from "theme.slint";
 import {BottomKeycap, Editor, TouchPanel} from "keyboard.slint";
-import {Sidebar,Switcher} from "layers.slint";
+import {Sidebar,Switcher,TaskArt} from "layers.slint";
 import {ScrollInput} from "scroll.slint";
-export {Palette, Hint, HintTone, Line, SheetData, Cover, BottomKeycap, ScrollInput}
+export {Palette, Hint, HintTone, Line, SheetData, Cover, ShelfItem, BottomKeycap, ScrollInput, MotionPhase}
 
 export component Deck inherits Window {
     preferred-width: 1920px;preferred-height: 1080px; no-frame:true;
     default-font-family:"Noto Sans CJK SC"; default-font-size:14*Palette.u;
-    background:role=="shell" ? transparent : Palette.bg;
+    background:role=="shell" || role=="switcher" ? transparent : Palette.bg;
     title:"wDeck · " + caption;
     in property <string> role;
     in property <string> caption;
     in property <bool> active;
+    in property <bool> scene-visible;
     in property <bool> closing;
     in property <int> origin-index;
+    in property <float> origin-scroll;
     in property <int> direction;
     in property <Line> origin-card;
+    in property <Line> anchor-card;
+    in property <MotionPhase> motion-mode;
+    in property <bool> motion-entered;
+    in property <bool> motion-reversing;
+    in property <float> motion-x:0.46;
+    in property <float> motion-y:0.92;
+    in property <float> motion-width:0.08;
+    in property <float> motion-height:0.08;
+    out property <float> enter-progress: motion-entered ? 1 : 0;
+    animate enter-progress {
+        duration: Palette.reduced || !root.motion-entered ? 0ms : 195ms;
+        easing:ease-out;
+    }
     out property <float> layer-progress: active && !closing ? 1 : 0;
     animate layer-progress {
         duration: !root.active || Palette.reduced || (root.role!="shell" && root.role!="switcher") ? 0ms
             : root.role=="shell" ? root.closing ? 150ms : 195ms : root.closing ? 190ms : 215ms;
         easing: cubic-bezier(0.2,0.78,0.23,1);
     }
-    out property <float> slide-progress: direction!=0 && closing ? 1 : 0;
+    out property <float> slide-progress: motion-mode!=MotionPhase.idle && closing ? 1 : 0;
     animate slide-progress {
-        duration:root.direction!=0 && !Palette.reduced ? 155ms : 0ms;
+        duration:Palette.reduced || (!root.closing && !root.motion-reversing) ? 0ms
+            : root.motion-reversing && !root.closing ? 150ms
+            : root.motion-mode==MotionPhase.reveal-home ? 170ms : root.motion-mode==MotionPhase.shrink-home ? 210ms
+            : root.motion-mode==MotionPhase.expand-from-home ? 240ms : root.motion-mode==MotionPhase.slide ? 155ms : 200ms;
         easing:cubic-bezier(0.2,0.78,0.23,1);
     }
-    out property <bool> exit-painted: closing && (direction!=0 ? slide-progress>=1 : layer-progress<=0);
+    out property <bool> exit-painted: closing && (motion-mode!=MotionPhase.idle ? slide-progress>=1 : layer-progress<=0);
+    out property <bool> motion-busy: closing || (motion-reversing && slide-progress>0);
     in property <bool> library-focus-direct;
     in property <bool> favorite-focus-direct;
     in property <string> status;
@@ -41,12 +60,30 @@ export component Deck inherits Window {
     in property <[string]> tabs;
     in property <int> tab;
     in property <[Hint]> hints;
+    in property <int> footer-context;
     in property <bool> on-rail;
     in property <bool> modal;
+    in property <bool> dialog-footer;
+    in property <string> dialog-id;
+    in property <bool> restart-dialog;
+    out property <float> dialog-progress: modal ? 1 : 0;
+    animate dialog-progress {
+        duration: !root.active || Palette.reduced || root.restart-dialog ? 0ms : root.modal
+            ? (root.dialog-data.style == "menu" ? 150ms : 120ms) : 95ms;
+        easing:cubic-bezier(0.2,0.78,0.23,1);
+    }
+    private property <bool> live-dialog: modal && active && !closing && !editing;
     in property <bool> backed-dialog;
     in property <bool> page;
     in property <bool> subpage;
     in property <SheetData> data;
+    in property <SheetData> category-data;
+    in property <bool> settings-page;
+    in property <bool> categories-focused;
+    in property <string> setting-category-title;
+    in property <[ShelfItem]> shelf-tabs;
+    out property <bool> settings-wide: self.width*0.68 >= max(290px, 360*Palette.u);
+    out property <float> category-width: settings-wide ? self.width*0.32/Palette.u : view-w;
     in property <SheetData> dialog-data;
     in property <string> measure-title;
     in property <string> measure-body;
@@ -132,12 +169,19 @@ export component Deck inherits Window {
     property <length> foot:role=="shell" || role=="bottom" ? 0px : 54*Palette.u;
     property <length> content:self.height - head - foot;
     out property <float> view-w:self.width/Palette.u;
-    private property <bool> dialog-buttons:modal && dialog-data.buttons.length>0;
+    private property <bool> dialog-buttons:dialog-data.buttons.length>0 && !dialog-footer;
     out property <float> full-h:self.height/Palette.u;
     private property <length> dialog-foot:role=="shell" ? 53*Palette.u : foot;
     out property <float> dialog-h:(self.height - dialog-foot)/Palette.u;
     out property <float> view-h:content/Palette.u;
+    out property <float> entry-x:(tab==0 ? applications.entry-x : tab==1 ? library.entry-x : favorites.entry-x)/max(1px,self.width);
+    out property <float> entry-y:(head + (tab==0 ? applications.entry-y : tab==1 ? library.entry-y : favorites.entry-y))/max(1px,self.height);
+    out property <float> entry-width:(tab==0 ? applications.entry-width : tab==1 ? library.entry-width : favorites.entry-width)/max(1px,self.width);
+    out property <float> entry-height:(tab==0 ? applications.entry-height : tab==1 ? library.entry-height : favorites.entry-height)/max(1px,self.height);
+    out property <bool> entry-visible:role=="home" && !subpage && !modal && tab<3
+        && (tab==0 ? applications.entry-visible : tab==1 ? library.entry-visible : favorites.entry-visible);
     callback action(string);
+    callback footer-action(string,int);
     callback click(string);
     callback context(string);
     callback amount(string,float);
@@ -187,12 +231,15 @@ export component Deck inherits Window {
         over-art:root.artwork;art-progress:root.have-recent ? root.displacement : 1;dragging:root.dragging;
         x:0px;y:0px;width:parent.width;height:root.head;
         show-brand:root.role=="home" && !root.subpage && root.tabs.length>0;
-        subpage:root.subpage; page-title:root.data.title; back=>{root.action("B");}
+        subpage:root.subpage;
+        page-title:root.settings-page && !root.settings-wide && !root.categories-focused
+            ? root.setting-category-title : root.data.title;
+        back=>{root.action("B");}
         selected:root.tab; labels:root.tabs; wifi:root.wifi; bluetooth:root.bluetooth;
         notice:root.unread;status:root.status;select(index)=>{root.select(index);}
     }
-    if role=="home" : Library {
-        visible:!root.page && root.tab==1;
+    library:=Library {
+        visible:root.role=="home" && !root.page && root.tab==1;
         x:0px;width:parent.width;y:root.head;height:root.content;
         recent:root.recent;grid:root.grid;count:root.count;columns:root.columns;current:root.current;last:root.last;
         top:root.top;have-recent:root.have-recent;dragging:root.dragging;
@@ -205,8 +252,8 @@ export component Deck inherits Window {
         action(name)=>{root.action(name);} gesture(op,px,py)=>{root.gesture(op,px,py);}
         wheel(dx,dy)=>{root.wheel(dx,dy);}
     }
-    if role=="home" : Library {
-        visible:!root.page && root.tab==2;
+    favorites:=Library {
+        visible:root.role=="home" && !root.page && root.tab==2;
         x:0px;width:parent.width;y:root.head;height:root.content;favorites:true;
         focus-direct:root.favorite-focus-direct;
         focus-active:root.active && !root.modal && !root.editing && !root.page && root.tab==2;
@@ -216,7 +263,8 @@ export component Deck inherits Window {
         action(name)=>{root.action(name);} gesture(op,px,py)=>{root.gesture(op,px,py);}
         wheel(dx,dy)=>{root.wheel(dx,dy);}
     }
-    if role=="home" && tab==0 && !page : AppGrid {
+    applications:=AppGrid {
+        visible:root.role=="home" && root.tab==0 && !root.page;
         focus-active:root.active && !root.modal && !root.editing;
         x:0px;y:root.head;width:root.width;height:root.content;
         ease:root.application-ease;items:root.application-items; heading:root.application-title; first:root.application-first;
@@ -227,28 +275,44 @@ export component Deck inherits Window {
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);}
         pan(phase,dy)=>{root.scroll-input("applications",phase,dy);} wheel(dy)=>{root.wheel(0,dy);}
     }
-    if sheet-mode && page : Sheet {
-        focus-active:root.active && !root.modal && !root.editing;
-        x:0px;width:parent.width;y:root.head; height:root.content; data:root.data;
+    if sheet-mode && page && (!root.settings-page || root.settings-wide || !root.categories-focused) : Sheet {
+        focus-active:root.active && !root.modal && !root.editing && (!root.settings-page || !root.categories-focused);
+        x:root.settings-page && root.settings-wide ? root.category-width*Palette.u : 0px;
+        width:parent.width - self.x;y:root.head; height:root.content; data:root.data;
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);} amount(id,n)=>{root.amount(id,n);}
         outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
     }
+    if sheet-mode && page && root.settings-page && (root.settings-wide || root.categories-focused) : Sheet {
+        focus-active:root.active && !root.modal && !root.editing && root.categories-focused;
+        x:0px;y:root.head; width:root.category-width*Palette.u;height:root.content;data:root.category-data;
+        scroll-surface:"categories";
+        click(id)=>{root.action("Settings:" + id);}
+        pan(phase,dy)=>{root.scroll-input("categories",phase,dy);}
+        wheel(n)=>{root.gesture("categories-wheel",0,n);}
+        if root.settings-wide : Rectangle {x:parent.width - 1px;width:1px;background:Palette.line;}
+    }
     if role=="switcher" : Switcher {
-        y:0px;width:root.width;height:root.content;data:root.data;
-        opened:root.active && !root.closing;closing:root.closing;direction:root.direction;
-        progress:root.layer-progress;travel:root.slide-progress;origin-card:root.origin-card;
-        origin-index:root.origin-index;focus-active:root.active && !root.modal && !root.editing && !root.closing;
+        y:0px;width:root.width;height:root.height;data:root.data;
+        closing:root.motion-busy;direction:root.direction;footer-height:root.foot;
+        motion-mode:root.motion-mode;entry:root.enter-progress;travel:root.slide-progress;
+        origin-card:root.origin-card;anchor-card:root.anchor-card;
+        home-x:root.motion-x;home-y:root.motion-y;home-width:root.motion-width;home-height:root.motion-height;
+        origin-index:root.origin-index;origin-scroll:root.origin-scroll;
+        focus-active:root.active && !root.modal && !root.editing && !root.motion-busy;
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);} outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
         pan(phase,dy)=>{root.scroll-input("switcher",phase,dy);}
     }
     if role=="shell" : Sidebar {
+        tabs:root.shelf-tabs;
         progress:root.layer-progress;
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
         opened:root.active && !root.closing;modal:root.modal;backed-dialog:root.backed-dialog; tab:root.tab;on-rail:root.on-rail;data:root.data;hints:root.hints;
         select(i)=>{root.select(i);} click(id)=>{root.click(id);} menu(id)=>{root.context(id);}
+        details(id)=>{root.action("Details:" + id);}
         amount(id,n)=>{root.amount(id,n);} outside=>{root.action("B");} dismiss=>{root.action("Dismiss");}
-        hit(id)=>{root.action(id);}wheel(n)=>{root.wheel(0,n);}
+        footer-context:root.footer-context;
+        hit(id,context)=>{root.footer-action(id,context);}wheel(n)=>{root.wheel(0,n);}
     }
     if role=="bottom" : TouchPanel {
         keyboard:root.keyboard;functions:root.functions;keys:root.bottom-keys;
@@ -264,13 +328,17 @@ export component Deck inherits Window {
             }
         } }
     }
-    if modal : Sheet {
-        focus-active:root.active && !root.editing;
+    if modal || (root.active && !Palette.reduced && dialog-progress>0) : Sheet {
+        focus-active:root.live-dialog;
+        presentation:Palette.reduced ? (root.modal ? 1 : 0) : root.dialog-progress;
         x:0px;y:0px;width:parent.width;height:root.dialog-buttons ? root.height : root.height - root.dialog-foot;data:root.dialog-data;modal:true;
-        hit(key)=>{root.action(key);}
-        pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
-        click(id)=>{root.click(id);} menu(id)=>{root.context(id);}amount(id,n)=>{root.amount(id,n);}
-        outside=>{root.action("B");}wheel(n)=>{root.wheel(0,n);}
+        hit(key)=>{if root.live-dialog {root.action(key);}}
+        pan(phase,dy)=>{if root.live-dialog {root.scroll-input("sheet",phase,dy);}}
+        click(id)=>{if root.live-dialog {root.click(id);}}
+        menu(id)=>{if root.live-dialog {root.context(id);}}
+        amount(id,n)=>{if root.live-dialog {root.amount(id,n);}}
+        outside=>{if root.live-dialog {root.action("B");}}
+        wheel(n)=>{if root.live-dialog {root.wheel(0,n);}}
     }
     if editing : Editor {
         x:0px;y:0px;width:parent.width;height:parent.height - root.foot;title:root.editor-title;secret:root.secret;value<=>root.value;
@@ -278,12 +346,17 @@ export component Deck inherits Window {
         init=>{self.take-focus();}
         action(s)=>{root.action(s);}hit(i,b)=>{root.press(i,b);}
     }
-    if active && !closing && (!dialog-buttons || editing) && (foot>0px || (role=="shell" && (editing || modal))) : Footer {
+    if (active || (role=="home" && scene-visible)) && (!closing || role=="switcher" || role=="home")
+        && (!modal || !dialog-buttons || editing) && (foot>0px || (role=="shell" && (editing || modal))) : Footer {
         y:parent.height - self.height;height:max(root.foot,53*Palette.u);actions:root.hints;
+        opacity:root.role!="switcher" ? 1 : root.motion-mode==MotionPhase.enter && root.anchor-card.id==""
+            ? clamp((root.enter-progress - 0.45)/0.55,0,1)
+            : root.motion-busy ? max(0,1-root.slide-progress*2) : 1;
         over-art:root.artwork && !root.editing && !root.modal;
         art-progress:root.have-recent ? root.displacement : 1;dragging:root.dragging;
         show-home:root.sheet-mode && !root.modal && !root.editing;
-        hit(id)=>{root.action(id);}
+        context:root.footer-context;
+        hit(id,context)=>{root.footer-action(id,context);}
     }
     if (message!="" && active) || (toast!="" && !active && role=="shell") : Banner {
         x:root.width - self.width - 18*Palette.u;y:root.active ? root.height - self.height - 63*Palette.u : 18*Palette.u;
@@ -311,6 +384,19 @@ export component Deck inherits Window {
             x:track.x + track.width + 5*Palette.u; width:44*Palette.u; height:parent.height;
             horizontal-alignment:right; font-weight:700;
             text:root.volume-muted ? "静音" : "\{root.volume-percent}%";
+        }
+    }
+    if root.role=="home" && ((root.motion-mode==MotionPhase.expand-from-home && root.motion-busy) || root.motion-mode==MotionPhase.launch-waiting) : TaskArt {
+        x:(1-root.slide-progress)*root.motion-x*root.width;
+        y:(1-root.slide-progress)*root.motion-y*root.height;
+        width:root.width*(root.motion-width + root.slide-progress*(1-root.motion-width));
+        height:root.height*(root.motion-height + root.slide-progress*(1-root.motion-height));
+        border-radius:(1-root.slide-progress)*12*Palette.u;
+        decoration:1-root.slide-progress;item:root.anchor-card;
+        if root.motion-mode==MotionPhase.launch-waiting : Label {
+            x:0px;y:parent.height - self.height;width:parent.width;height:min(32*Palette.u,parent.height);
+            horizontal-alignment:center;color:#fff;text:"正在启动…";
+            Rectangle {width:parent.width;height:1px;background:Palette.accent-edge;}
         }
     }
 }

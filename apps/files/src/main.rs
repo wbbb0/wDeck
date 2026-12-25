@@ -15,7 +15,6 @@ fn main() -> anyhow::Result<()> {
 struct Files {
     tabs: Vec<Browser>,
     index: usize,
-    network: bool,
     source_scope: SourceScope,
 }
 
@@ -135,29 +134,7 @@ impl wdeck_ui::Application for Files {
                 }
             }
             Action::Change(id, _) if id == "close" => self.close(c),
-            Action::Change(id, _) if id == "network" => {
-                self.network = true;
-                c.show(
-                    Page::new("network", "网络存储")
-                        .style(Style::Dialog)
-                        .note("使用系统已配置的挂载点，打开目录时才连接。")
-                        .fields([
-                            Field::new("nas", "NAS").note("~/NasRoot").glyph("folder"),
-                            Field::new("locations", "其他位置").glyph("folder"),
-                        ]),
-                );
-            }
-            Action::Change(id, _) if self.network => {
-                self.network = false;
-                let path = if id == "nas" {
-                    PathBuf::from(":nas")
-                } else {
-                    PathBuf::new()
-                };
-                self.tabs[self.index].go(c, path);
-            }
             Action::Dismiss => {
-                self.network = false;
                 self.source_scope.dismiss();
             }
             Action::Custom(id) if id == "Exit" => c.send(Command::Exit),

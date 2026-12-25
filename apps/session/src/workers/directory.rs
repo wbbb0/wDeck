@@ -139,7 +139,7 @@ impl DirectoryWorkers {
                 if !router_state.lock().unwrap().current(&job) {
                     continue;
                 }
-                let target = if wdeck_browse::uses_remote_lane(&job.request.path, &home) {
+                let target = if wdeck_browse::uses_remote_lane(&job.request.path) {
                     &remote
                 } else {
                     &local
@@ -251,7 +251,7 @@ fn spawn_reader(
                 continue;
             }
             if let Some(name) = &job.request.file {
-                let page = wdeck_browse::file_properties(&job.request, &home, name);
+                let page = wdeck_browse::file_properties(&job.request, name);
                 finish(&state, &updates, &job, page, None);
             } else if job.request.snapshot == 0 {
                 let result = read(&job, &home, user.as_deref(), &current);
@@ -313,12 +313,13 @@ mod tests {
         let (started, observed) = bounded(3);
         let (release, blocked) = bounded(2);
         let timeout = Duration::from_millis(700);
+        let remote = Path::new("/run/user/1000/gvfs/fixture");
         let workers = DirectoryWorkers::start(
             root.into(),
             updates,
             timeout,
             Arc::new(move |job, home, user, current| {
-                if job.request.path.starts_with(home.join("NasRoot")) {
+                if job.request.path.starts_with(remote) {
                     started.send(job.request.serial).unwrap();
                     let _ = blocked.recv_timeout(Duration::from_secs(4));
                     return Err("模拟的迟到结果");
@@ -340,7 +341,7 @@ mod tests {
             ));
         };
         for serial in 1..=3 {
-            visit(serial, serial, root.join(format!("NasRoot/test-{serial}")));
+            visit(serial, serial, remote.join(format!("test-{serial}")));
         }
         for _ in 0..2 {
             observed.recv_timeout(Duration::from_secs(1)).unwrap();

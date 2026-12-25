@@ -96,13 +96,8 @@ fn read_mounts() -> String {
     String::from_utf8_lossy(&table).into_owned()
 }
 
-fn remote_path(path: &Path, home: &Path, table: &str) -> bool {
-    if path == Path::new(":nas")
-        || path.starts_with(home.join("NasRoot"))
-        || path.starts_with("/var/mnt/smb")
-        || path.starts_with("/mnt/smb")
-        || path.starts_with("/run/user") && path.components().any(|part| part.as_os_str() == "gvfs")
-    {
+fn remote_path(path: &Path, table: &str) -> bool {
+    if path.starts_with("/run/user") && path.components().any(|part| part.as_os_str() == "gvfs") {
         return true;
     }
     mount_points(table)
@@ -130,8 +125,8 @@ fn remote_path(path: &Path, home: &Path, table: &str) -> bool {
 
 /// Use mount metadata and path components only. In particular, never open
 /// an autofs target to decide which worker may open it.
-pub fn uses_remote_lane(path: &Path, home: &Path) -> bool {
-    !path.as_os_str().is_empty() && remote_path(path, home, &read_mounts())
+pub fn uses_remote_lane(path: &Path) -> bool {
+    !path.as_os_str().is_empty() && remote_path(path, &read_mounts())
 }
 
 fn location(name: &str, path: PathBuf, detail: &str) -> Item {
@@ -145,29 +140,12 @@ fn location(name: &str, path: PathBuf, detail: &str) -> Item {
     }
 }
 
-fn nas_location(home: &Path) -> PathBuf {
-    let shortcut = home.join("NasRoot");
-    // read_link inspects the named link itself. Never resolve or check its
-    // target while building the locations screen: it may be an autofs mount.
-    if let Ok(target) = std::fs::read_link(&shortcut) {
-        if local_path(&target)
-            && ["/var/mnt/smb", "/mnt/smb"]
-                .iter()
-                .any(|root| target.starts_with(root) && target != Path::new(root))
-        {
-            return target;
-        }
-    }
-    shortcut
-}
-
 fn locations(home: &Path, game_root: &Path, user: Option<&str>, mountinfo: &str) -> Vec<Item> {
     let mut entries = Vec::new();
     if local_path(home) {
         entries.extend([
             location("主目录", home.into(), ""),
             location("下载", home.join("Downloads"), ""),
-            location("NAS", nas_location(home), "访问时连接"),
         ]);
         if local_path(game_root) {
             entries.retain(|entry| entry.path != game_root);
@@ -304,12 +282,8 @@ fn item_bytes(item: &Item) -> usize {
         + item.icon.capacity()
 }
 
-fn open_path(request: &BrowseRequest, home: &Path) -> Result<PathBuf, &'static str> {
-    let path = if request.path == Path::new(":nas") {
-        nas_location(home)
-    } else {
-        request.path.clone()
-    };
+fn open_path(request: &BrowseRequest) -> Result<PathBuf, &'static str> {
+    let path = request.path.clone();
     if !local_path(&path)
         || path
             .components()
@@ -320,7 +294,7 @@ fn open_path(request: &BrowseRequest, home: &Path) -> Result<PathBuf, &'static s
     Ok(path)
 }
 
-pub fn file_properties(request: &BrowseRequest, home: &Path, name: &str) -> Listing {
+pub fn file_properties(request: &BrowseRequest, name: &str) -> Listing {
     let component = Path::new(name);
     if component.file_name() != Some(OsStr::new(name))
         || private_component(name)
@@ -328,7 +302,7 @@ pub fn file_properties(request: &BrowseRequest, home: &Path, name: &str) -> List
     {
         return Listing::failure(request, "无法读取文件属性");
     }
-    let Ok(path) = open_path(request, home) else {
+    let Ok(path) = open_path(request) else {
         return Listing::failure(request, "无法读取文件属性");
     };
     let metadata = Dir::open(&path)
@@ -382,7 +356,7 @@ pub fn scan(
             truncated: limit.is_some(),
         });
     }
-    let path = open_path(request, home)?;
+    let path = open_path(request)?;
     let result = Dir::open(&path)
         .and_then(|directory| list_children(&directory, request.hidden, &query, current));
     match result {
@@ -523,9 +497,7 @@ mod tests {
             Some("deck"),
             table,
         );
-        assert!(entries
-            .iter()
-            .any(|entry| entry.path == Path::new("/unmounted/home/NasRoot")));
+        assert!(!entries.iter().any(|entry| entry.name == "NAS"));
         assert!(entries.iter().any(|entry| entry.name == "USB Disk"));
         assert!(entries.iter().any(|entry| entry.name == "archive"));
         assert!(entries
@@ -575,23 +547,18 @@ mod tests {
     }
 
     #[test]
-    fn nas_shortcut_reads_only_the_link_and_uses_an_allowed_mount_target() {
+    fn locations_ignore_personal_shortcuts_and_reject_legacy_aliases() {
         let home = tempfile::tempdir().unwrap();
         let link = home.path().join("NasRoot");
         let target = Path::new("/var/mnt/smb/synthetic-never-mounted-fixture");
         symlink(target, &link).unwrap();
         let entries = locations(home.path(), &home.path().join("Games"), Some("deck"), "");
-        assert_eq!(
-            entries
-                .iter()
-                .find(|entry| entry.name == "NAS")
-                .unwrap()
-                .path,
-            target
-        );
-        fs::remove_file(&link).unwrap();
-        symlink("/var/mnt/smb/../private", &link).unwrap();
-        assert_eq!(nas_location(home.path()), link);
+        assert!(!entries.iter().any(|e| e.path == link || e.path == target));
+        let request = BrowseRequest {
+            path: ":nas".into(),
+            ..Default::default()
+        };
+        assert!(open_path(&request).is_err());
     }
 
     #[test]
@@ -606,16 +573,11 @@ mod tests {
         };
         assert_eq!(listing(root.path(), false).entries[0].size, None);
         assert_eq!(
-            file_properties(&request, root.path(), "file.exe").entries[0].size,
+            file_properties(&request, "file.exe").entries[0].size,
             Some(6)
         );
         for name in ["link.exe", "../file.exe", ".", "missing.exe"] {
-            assert!(
-                !file_properties(&request, root.path(), name)
-                    .error
-                    .is_empty(),
-                "{name}"
-            );
+            assert!(!file_properties(&request, name).error.is_empty(), "{name}");
         }
     }
 
@@ -681,22 +643,27 @@ mod tests {
     }
 
     #[test]
-    fn longest_mount_prefix_with_known_nas_alias() {
-        let home = Path::new("/home/deck");
+    fn longest_mount_prefix_takes_precedence_over_directory_names() {
         let mounts = "5 1 0:1 / / rw - ext4 /dev/test rw\n\
             6 5 0:2 / /srv rw - nfs4 test:/share rw\n\
             7 6 0:3 / /srv/local rw - ext4 /dev/test2 rw\n\
             8 5 0:4 / /mnt/on-demand rw - autofs systemd rw";
         for path in [
-            ":nas",
-            "/home/deck/NasRoot/one",
             "/srv/game",
             "/mnt/on-demand/game",
+            "/run/user/1000/gvfs/files",
         ] {
-            assert!(remote_path(Path::new(path), home, mounts), "{path}");
+            assert!(remote_path(Path::new(path), mounts), "{path}");
         }
-        for path in ["/srv/local/game", "/srv2/game", "/home/deck/Games"] {
-            assert!(!remote_path(Path::new(path), home, mounts), "{path}");
+        for path in [
+            "/srv/local/game",
+            "/srv2/game",
+            "/home/deck/Games",
+            "/home/deck/NasRoot/one",
+            "/var/mnt/smb/local",
+            "/mnt/smb/local",
+        ] {
+            assert!(!remote_path(Path::new(path), mounts), "{path}");
         }
     }
 }

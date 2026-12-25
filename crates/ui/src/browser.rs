@@ -50,8 +50,6 @@ impl Browser {
     pub fn name(&self) -> String {
         if self.path.as_os_str().is_empty() {
             "位置".into()
-        } else if self.path == Path::new(":nas") && self.actual.is_none() {
-            "NAS".into()
         } else {
             self.actual
                 .as_ref()
@@ -542,7 +540,6 @@ impl Browser {
             .action(),
         );
         if files {
-            p.push(Field::new("network", "网络存储"));
             p.push(Field::new("close", "关闭标签页").action());
         } else {
             p.push(Field::new("done", "返回向导").action());

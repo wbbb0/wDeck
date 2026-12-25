@@ -1,5 +1,5 @@
 import { Palette, Label, ButtonPrompt } from "theme.slint";
-import { CaseColors, PocketFront, HandheldFront, ControllerFront, TopCase, RearCase } from "device-cases.slint";
+import { PocketFront, HandheldFront, ControllerFront, TopCase, RearCase } from "device-cases.slint";
 import { MapKey, MapTap, PhysicalKey, DirectionBacking, KeyTag } from "device-keys.slint";
 
 export struct MapFace { id: string, label: string, }
@@ -179,7 +179,7 @@ component MapSwitch inherits Rectangle {
         x: root.lead + root.pad + index * root.cell;
         y: root.pad; height: root.height - 2 * root.pad; width: root.cell;
         border-radius: 8 * root.unit;
-        background: self.selected ? (root.accent ? Palette.accent : Palette.light ? #e4e4e4 : CaseColors.cap) :
+        background: self.selected ? (root.accent ? Palette.accent : Palette.light ? #e4e4e4 : #404040) :
             hit.has-hover && hit.enabled ? Palette.raised : transparent;
         Label {
             text: choice.label; horizontal-alignment: center;
@@ -226,18 +226,19 @@ export component DeviceMapView inherits Rectangle {
     }
     machine := Rectangle {
         x: root.inset + (root.stage - self.width) / 2;
-        y: root.toolbar + (root.height - root.toolbar - self.height) / 2;
+        y: root.toolbar + (root.height - root.toolbar - self.height) / 2
+            - (root.pocket && root.top ? self.height * 0.23 : 0px);
         width: max(0px, min(root.stage / (root.pocket && !root.top ? 1.35 : 1),
             (root.height - root.toolbar - 22 * root.unit) / root.data.aspect));
         height: self.width * root.data.aspect;
 
-        if root.top : TopCase { pocket: root.pocket; }
+        if root.top : TopCase { pocket: root.pocket; odin: root.odin; }
         if root.rear : RearCase {}
         if !root.top && !root.rear && root.pocket : PocketFront {}
         if !root.top && !root.rear && root.odin : HandheldFront {}
         if !root.top && !root.rear && !root.pocket && !root.odin : ControllerFront {}
         for key in root.data.keys : Rectangle {
-            if key.shape == "direction" : DirectionBacking {
+            if key.shape == "direction" && key.label == "↑" : DirectionBacking {
                 key: key;
                 machine-width: machine.width;
                 machine-height: machine.height;

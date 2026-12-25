@@ -44,18 +44,20 @@ export component MapTap inherits TouchArea {
     }
 }
 
+// Derive the single outline from the four clickable direction keys.
 export component DirectionBacking inherits Rectangle {
     in property <MapKey> key;
     in property <length> machine-width;
     in property <length> machine-height;
-    private property <float> w: key.w * 1.03;
-    private property <float> h: key.h * 1.03;
-    x: (key.x - w / 2 - (key.label == "→" ? w * 0.7 : 0)) * machine-width;
-    y: (key.y - h / 2 - (key.label == "↓" ? h * 0.7 : 0)) * machine-height;
-    width: w * machine-width * (key.label == "←" || key.label == "→" ? 1.7 : 1);
-    height: h * machine-height * (key.label == "↑" || key.label == "↓" ? 1.7 : 1);
-    border-radius: min(self.width, self.height) * 0.2;
-    background: CaseColors.cap;
+    x: (key.x - 1.5 * key.w) * machine-width;
+    y: (key.y - 0.5 * key.h) * machine-height;
+    width: key.w * 3 * machine-width; height: key.h * 3 * machine-height;
+    Path {
+        width: parent.width; height: parent.height;
+        fit: fill; viewbox-width: 300; viewbox-height: 300;
+        stroke: CaseColors.key; stroke-width: CaseColors.stroke;
+        commands: "M 123 2 H 177 Q 198 2 198 23 V 87 Q 198 102 213 102 H 277 Q 298 102 298 123 V 177 Q 298 198 277 198 H 213 Q 198 198 198 213 V 277 Q 198 298 177 298 H 123 Q 102 298 102 277 V 213 Q 102 198 87 198 H 23 Q 2 198 2 177 V 123 Q 2 102 23 102 H 87 Q 102 102 102 87 V 23 Q 102 2 123 2 Z";
+    }
 }
 
 export component PhysicalKey inherits Rectangle {
@@ -68,14 +70,17 @@ export component PhysicalKey inherits Rectangle {
     private property <bool> direction: key.shape == "direction";
     private property <bool> stick: key.shape == "stick";
     private property <length> size: min(self.width, self.height);
-    private property <length> bevel: max(0.55px, size * 0.048);
     private property <length> radius: direction ? size * 0.18 :
+        key.shape == "square" ? size * 0.2 :
+        key.shape == "paddle" ? size * 0.36 :
         (key.shape == "shoulder" || key.shape == "trigger") ? size * 0.28 :
         size / 2;
     private property <bool> tagged: key.cw > 0;
     private property <bool> active: key.selected || (input.has-hover && input.enabled);
     private property <color> cap: key.selected ? Palette.accent :
-        key.locked ? CaseColors.shell : input.pressed ? Palette.pick : CaseColors.cap;
+        input.pressed && input.enabled ? Palette.pick : CaseColors.shell;
+    private property <color> line: active ? Palette.accent-edge :
+        key.locked ? CaseColors.detail : CaseColors.key;
 
     x: machine-width * key.x - self.width / 2;
     y: machine-height * key.y - self.height / 2;
@@ -83,40 +88,30 @@ export component PhysicalKey inherits Rectangle {
     height: machine-height * key.h;
 
     if !root.tagged && root.active : Rectangle {
-        x: -root.bevel * 1.6; y: self.x;
+        x: -2.2 * CaseColors.stroke; y: self.x;
         width: parent.width - 2 * self.x; height: parent.height - 2 * self.y;
         border-radius: root.radius - self.x;
-        border-width: root.bevel; border-color: Palette.accent-edge;
+        border-width: CaseColors.stroke; border-color: Palette.accent-edge;
     }
     if root.stick : Rectangle {
         border-radius: root.size / 2;
-        border-width: max(0.7px, root.size * 0.019);
-        border-color: root.key.selected ? Palette.accent-edge : CaseColors.shadow;
-        background: @radial-gradient(circle, CaseColors.cut 32%, CaseColors.shadow 51%, CaseColors.shell 78%);
+        border-width: CaseColors.stroke; border-color: root.line;
         Rectangle {
             width: parent.width * 0.62; height: self.width;
-            y: (parent.height - self.height) * 0.54;
             border-radius: self.width / 2;
-            border-width: root.bevel * 0.85; border-color: CaseColors.cut;
-            background: @linear-gradient(160deg, CaseColors.glint, CaseColors.shadow);
-            Rectangle {
-                width: parent.width * 0.82; height: self.width;
-                border-radius: self.width / 2; border-width: 1px;
-                border-color: root.key.selected ? Palette.accent-edge : CaseColors.glint;
-                background: root.cap;
-            }
+            border-width: CaseColors.stroke; border-color: root.line;
+            background: root.cap;
         }
     }
-    if !root.stick : Rectangle {
-        border-radius: root.radius;
-        border-top-left-radius: root.key.shape == "rocker-right" ? 0px : root.radius;
-        border-bottom-left-radius: self.border-top-left-radius;
-        border-top-right-radius: root.key.shape == "rocker-left" ? 0px : root.radius;
-        border-bottom-right-radius: self.border-top-right-radius;
-        border-width: root.direction && !root.key.selected ? 0px : max(0.6px, root.bevel * 0.86);
-        border-color: root.active ? Palette.accent-edge : CaseColors.cut;
-        background: root.direction || root.key.selected ? root.cap :
-            @linear-gradient(160deg, CaseColors.glint, root.cap 28%, root.cap 73%, CaseColors.shadow);
+    if !root.stick && (!root.direction || root.active) : Rectangle {
+        border-radius: root.key.shape == "trigger" ? root.size * 0.48 : root.radius;
+        border-top-left-radius: root.key.shape == "rocker-right" ? 0px : self.border-radius;
+        border-bottom-left-radius: root.key.shape == "trigger" ? root.size * 0.1 : self.border-top-left-radius;
+        border-top-right-radius: root.key.shape == "rocker-left" ? 0px : self.border-radius;
+        border-bottom-right-radius: root.key.shape == "trigger" ? root.size * 0.1 : self.border-top-right-radius;
+        border-width: root.key.locked || root.size < 16 * Palette.u ? CaseColors.thin : CaseColors.stroke;
+        border-color: root.line;
+        background: root.cap;
         animate border-color { duration: Palette.reduced ? 0ms : 80ms; }
     }
     if root.key.shape == "power" : Rectangle {
@@ -165,9 +160,9 @@ export component KeyTag inherits Rectangle {
     private property <bool> hot: key.selected || (tap.has-hover && tap.enabled);
     private property <color> line: hot ? Palette.accent-edge : Palette.low;
     // Attach at the cap edge so the leader never strikes through its legend.
-    private property <bool> vertical: abs(key.cy - key.y) > 0.01;
+    private property <bool> vertical: abs(key.cy - key.y) > 0.01 && key.shape != "press";
     private property <float> x0: key.x + (vertical ? 0 :
-        (key.cx > key.x ? 1 : -1) * (key.shape == "press" ? 0.065 : key.w / 2));
+        (key.cx > key.x ? 1 : -1) * key.w / 2);
     private property <float> y0: key.y + (vertical ? (key.cy > key.y ? 1 : -1) * key.h / 2 : 0);
     Path {
         x: 0px; y: 0px; width: root.mw; height: root.mh;

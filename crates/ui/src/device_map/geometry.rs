@@ -34,8 +34,11 @@ impl Face {
     }
     pub(super) fn aspect(self, device: DeviceKind) -> f32 {
         match self {
+            Self::Top if device == DeviceKind::PocketDs => 0.184,
+            Self::Top if device == DeviceKind::Odin3 => 0.16,
             Self::Top => 0.30,
-            Self::Front if device == DeviceKind::PocketDs => 0.92,
+            _ if device == DeviceKind::Odin3 => 0.40,
+            Self::Front if device == DeviceKind::PocketDs => 1.055,
             _ => 0.46,
         }
     }
@@ -148,44 +151,50 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
     }
     match face {
         Face::Top => {
+            // Looking past the display, keep left/right in the player's frame.
+            let (edge, width, trigger_y, trigger_h, bumper_y, bumper_h) = match device {
+                DeviceKind::PocketDs => (0.068, 0.126, 0.20, 0.37, 0.511, 0.18),
+                DeviceKind::Odin3 => (0.103, 0.162, 0.246, 0.40, 0.679, 0.27),
+                DeviceKind::Generic => (0.135, 0.19, 0.27, 0.36, 0.72, 0.36),
+            };
             key!(
                 "LeftTrigger",
                 "LT",
                 "trigger",
-                0.135,
-                0.27,
-                0.19,
-                0.36,
+                edge,
+                trigger_y,
+                width,
+                trigger_h,
                 "左扳机"
             );
             key!(
                 "RightTrigger",
                 "RT",
                 "trigger",
-                0.865,
-                0.27,
-                0.19,
-                0.36,
+                1. - edge,
+                trigger_y,
+                width,
+                trigger_h,
                 "右扳机"
             );
             key!(
                 "LeftShoulder",
                 "LB",
                 "shoulder",
-                0.135,
-                0.72,
-                0.19,
-                0.36,
+                edge,
+                bumper_y,
+                width,
+                bumper_h,
                 "左肩键"
             );
             key!(
                 "RightShoulder",
                 "RB",
                 "shoulder",
-                0.865,
-                0.72,
-                0.19,
-                0.36,
+                1. - edge,
+                bumper_y,
+                width,
+                bumper_h,
                 "右肩键"
             );
             if ds {
@@ -193,67 +202,136 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
                     "BackLeft",
                     "LC",
                     "pill",
-                    0.28,
-                    0.31,
-                    0.069,
-                    0.135,
+                    0.174,
+                    bumper_y,
+                    0.055,
+                    0.173,
                     "左功能键"
                 );
                 key!(
                     "BackRight",
                     "RC",
                     "pill",
-                    0.72,
-                    0.31,
-                    0.069,
-                    0.135,
+                    0.826,
+                    bumper_y,
+                    0.055,
+                    0.173,
                     "右功能键"
                 );
+            } else if odin {
+                add("", "−   +", "volume", 0.601, 0.68, 0.09, 0.15, None);
+                add("", "", "power", 0.706, 0.68, 0.061, 0.15, None);
             }
         }
         Face::Rear => {
             if odin {
-                key!("BackRight", "R", "paddle", 0.18, 0.51, 0.12, 0.42, "右背键");
-                key!("BackLeft", "L", "paddle", 0.82, 0.51, 0.12, 0.42, "左背键");
+                key!(
+                    "BackRight",
+                    "R",
+                    "paddle",
+                    0.174,
+                    0.567,
+                    0.057,
+                    0.171,
+                    "右背键"
+                );
+                key!(
+                    "BackLeft",
+                    "L",
+                    "paddle",
+                    0.826,
+                    0.567,
+                    0.057,
+                    0.171,
+                    "左背键"
+                );
             }
         }
         Face::Front => {
             let (lx, rx, upper, lower) = match device {
-                DeviceKind::PocketDs => (0.105, 0.895, 0.561, 0.746),
-                DeviceKind::Odin3 => (0.11, 0.89, 0.242, 0.618),
+                DeviceKind::PocketDs => (0.103, 0.897, 0.605, 0.757),
+                DeviceKind::Odin3 => (0.099, 0.897, 0.276, 0.626),
                 DeviceKind::Generic => (0.16, 0.84, 0.275, 0.662),
             };
-            let step = if ds { 0.052 } else { 0.061 };
+            let step = if odin {
+                0.038
+            } else if ds {
+                0.047
+            } else {
+                0.061
+            };
             let rise = step / aspect;
-            let w = if ds { 0.054 } else { 0.064 };
+            let w = if odin {
+                0.038
+            } else if ds {
+                0.05
+            } else {
+                0.064
+            };
             let h = w / aspect;
             key!("South", "A", "round", rx, upper + rise, w, h, "面键");
             key!("East", "B", "round", rx + step, upper, w, h, "面键");
             key!("West", "X", "round", rx - step, upper, w, h, "面键");
             key!("North", "Y", "round", rx, upper - rise, w, h, "面键");
-            let dx = if ds || odin { lx } else { 0.29 };
-            let right = if ds || odin { rx } else { 0.71 };
-            let w = if ds { 0.051 } else { 0.057 };
+            let dx = if odin {
+                0.118
+            } else if ds {
+                lx
+            } else {
+                0.29
+            };
+            let right = if odin {
+                0.882
+            } else if ds {
+                rx
+            } else {
+                0.71
+            };
+            let step = if odin {
+                0.033
+            } else if ds {
+                step
+            } else {
+                0.057
+            };
+            let rise = step / aspect;
+            let w = if odin {
+                0.033
+            } else if ds {
+                0.047
+            } else {
+                0.057
+            };
             let h = w / aspect;
             key!("Up", "↑", "direction", dx, lower - rise, w, h, "十字键");
             key!("Down", "↓", "direction", dx, lower + rise, w, h, "十字键");
             key!("Left", "←", "direction", dx - step, lower, w, h, "十字键");
             key!("Right", "→", "direction", dx + step, lower, w, h, "十字键");
+            let diameter = if odin { 0.11 } else { 0.134 };
             for (id, label, x, y) in [
                 ("layout.stick.left", "LS", lx, upper),
                 ("layout.stick.right", "RS", right, lower),
             ] {
-                add(id, label, "stick", x, y, 0.134, 0.134 / aspect, None);
+                add(id, label, "stick", x, y, diameter, diameter / aspect, None);
             }
             // Logical presses share the stick center, with distinct focus targets.
-            key!("LeftStick", "L3", "press", lx, upper, 0., 0., "左摇杆按下");
+            key!(
+                "LeftStick",
+                "L3",
+                "press",
+                lx,
+                upper,
+                diameter,
+                0.,
+                "左摇杆按下"
+            );
             key!(
                 "RightStick",
                 "R3",
                 "press",
                 right,
                 lower,
-                0.,
+                diameter,
                 0.,
                 "右摇杆按下"
             );
@@ -304,43 +382,61 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
                 add("", "", "power", 0.604, 0.967, 0.074, 0.029, None);
                 add("", "−   +", "volume", 0.731, 0.967, 0.106, 0.027, None);
             } else {
-                let (x, y) = if odin { (0.155, 0.898) } else { (0.393, 0.262) };
-                key!("Select", "−", "mini", x, y, 0.057, 0.057 / aspect, "视图键");
+                let (x, y, size, shape) = if odin {
+                    (0.157, 0.113, 0.022, "square")
+                } else {
+                    (0.393, 0.262, 0.057, "mini")
+                };
+                key!(
+                    "Select",
+                    if odin { "□" } else { "−" },
+                    shape,
+                    x,
+                    y,
+                    size,
+                    size / aspect,
+                    "视图键"
+                );
                 key!(
                     "Start",
-                    "≡",
-                    "mini",
+                    if odin { "▷" } else { "≡" },
+                    shape,
                     1. - x,
                     y,
-                    0.057,
-                    0.057 / aspect,
+                    size,
+                    size / aspect,
                     "菜单键"
                 );
-                let (x, y) = if odin { (0.060, 0.898) } else { (0.453, 0.44) };
-                add("", "⌂", "mini", x, y, 0.055, 0.055 / aspect, None);
-                add("", "···", "mini", 1. - x, y, 0.055, 0.055 / aspect, None);
+                let (x, y, size) = if odin {
+                    (0.157, 0.85, 0.028)
+                } else {
+                    (0.453, 0.44, 0.055)
+                };
+                add("", "⌂", "mini", x, y, size, size / aspect, None);
+                add("", "···", "mini", 1. - x, y, size, size / aspect, None);
             }
         }
     }
-    // Keep a 0.038 case-width offset between each top button and its tag.
-    const TOP_TAG_INSET: f32 = 0.28 + 0.038;
     for p in &mut keys {
         p.callout = match (face, p.id) {
             (Face::Front, "layout.button.LeftStick") => {
-                Some((if ds || odin { 0.297 } else { 0.285 }, p.y, 0.108))
+                Some((if ds { 0.297 } else { 0.285 }, p.y, 0.108))
             }
             (Face::Front, "layout.button.RightStick") => {
                 Some((if ds || odin { 0.703 } else { 0.527 }, p.y, 0.108))
             }
             (Face::Front, "layout.button.Select") if ds => Some((-0.089, p.y, 0.139)),
             (Face::Front, "layout.button.Start") if ds => Some((1.089, p.y, 0.139)),
-            (Face::Front, "layout.button.Select") if odin => Some((0.277, p.y, 0.108)),
-            (Face::Front, "layout.button.Start") if odin => Some((0.723, p.y, 0.108)),
-            (Face::Front, "layout.button.Share") => Some((0.274, 0.857, 0.142)),
-            (Face::Front, "layout.button.Dots") => Some((0.443, 0.857, 0.142)),
-            (Face::Front, "layout.button.Extra") => Some((0.612, 0.857, 0.142)),
-            (Face::Top, "layout.button.BackLeft") => Some((TOP_TAG_INSET, 0.707, 0.101)),
-            (Face::Top, "layout.button.BackRight") => Some((1.0 - TOP_TAG_INSET, 0.707, 0.101)),
+            (Face::Front, "layout.button.Select") if odin => Some((0.286, -0.085, 0.108)),
+            (Face::Front, "layout.button.Start") if odin => Some((0.714, -0.085, 0.108)),
+            (Face::Front, "layout.button.Share") => Some((0.274, 0.868, 0.148)),
+            (Face::Front, "layout.button.Dots") => Some((0.453, 0.868, 0.148)),
+            (Face::Front, "layout.button.Extra") => Some((0.632, 0.868, 0.148)),
+            (Face::Rear, "layout.button.BackLeft") => Some((0.704, p.y, 0.096)),
+            (Face::Rear, "layout.button.BackRight") => Some((0.296, p.y, 0.096)),
+            (Face::Top, "layout.button.BackLeft" | "layout.button.BackRight") => {
+                Some((p.x, 1.31, 0.105))
+            }
             _ => None,
         };
     }

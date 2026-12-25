@@ -1423,19 +1423,19 @@ def exercise_device_map(app, out, tmp, role):
 
         def click(x, y):
             xd("mousemove", round(x / .9), round(y / .9), "click", 1)
-        click(208, 517)  # Home
-        click(536, 517)  # sidebar
-        click(419, 556)  # power
-        click(477, 556)  # volume
+        click(229, 517)  # Home
+        click(515, 517)  # sidebar
+        click(414, 556)  # power
+        click(463, 556)  # volume
         click(984, 106)  # already editing the base layer
         click(910, 458)
         expect("button.South")
         click(910, 518)
         expect("reset.South")
-        for x, y, part in [(104, 530, "Select"), (640, 530, "Start"),
-                           (280, 385, "LeftStick"), (466, 463, "RightStick"),
-                           (271, 510, "Share"), (347, 510, "Dots"),
-                           (425, 510, "Extra"), (274, 556, "Dots")]:
+        for x, y, part in [(139, 531, "Select"), (605, 531, "Start"),
+                           (292, 405, "LeftStick"), (453, 469, "RightStick"),
+                           (283, 515, "Share"), (354, 515, "Dots"),
+                           (424, 515, "Extra"), (286, 556, "Dots")]:
             click(x, y)
             expect("button." + part)
         snap("ds-callout")
@@ -1445,17 +1445,17 @@ def exercise_device_map(app, out, tmp, role):
         expect("layer")
         click(209, 104)
         time.sleep(.14)
-        click(250, 403)
+        click(154, 433)
         expect("button.BackLeft")
-        click(494, 403)
+        click(589, 433)
         expect("button.BackRight")
-        click(105, 316)
+        click(84, 296)
         expect("button.LeftTrigger")
         click(68, 106)  # LB cycles back to front, with last selection
         time.sleep(.15)
         nav("a")
         expect("button.Dots")
-        click(551, 410)
+        click(529, 424)
         expect("button.South")
         nav("a", "x", "rb", "lt", "y")
         for action in ("button.South", "reset.South", "layer", "options", "save"):
@@ -1472,14 +1472,31 @@ def exercise_device_map(app, out, tmp, role):
         page["device_map"].update(device="Odin3", fn_layer=True)
         send(link, {"Page": page})
         snap("odin")
+        click(143, 455)  # Home
+        click(601, 455)  # sidebar
+        for x, y, part in [(143, 258, "Select"), (515, 206, "Start"),
+                           (228, 302, "LeftStick"), (508, 395, "RightStick"),
+                           (117, 375, "Up"), (637, 327, "South")]:
+            click(x, y)
+            expect("button." + part)
         click(295, 105)
         nav("a")
         expect("button.BackRight")
         click(128, 105)
         click(982, 105)
         expect("layer")
-        nav("lb", "lb")
+        nav("lb")
+        snap("odin-top")
+        click(440, 380)  # volume
+        click(510, 380)  # power
+        click(107, 334)
+        expect("button.LeftTrigger")
+        nav("lb")
         snap("odin-rear")
+        click(508, 379)
+        expect("button.BackLeft")
+        click(154, 379)
+        expect("button.BackRight")
         nav("a", "lb", "a")
         expect("button.BackRight")
         expect("button.South")

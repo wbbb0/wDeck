@@ -13,6 +13,7 @@ serde.workspace = true
 evdev = "0.13.2"
 libc.workspace = true
 x11rb.workspace = true
+wdeck-platform.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

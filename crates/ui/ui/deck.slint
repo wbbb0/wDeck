@@ -99,6 +99,9 @@ export component Deck inherits Window {
     out property <bool> settings-wide: self.width*0.68 >= max(290px, 360*Palette.u);
     out property <float> category-width: settings-wide ? self.width*0.32/Palette.u : view-w;
     in property <SheetData> dialog-data;
+    in property <bool> dropdown;
+    in property <bool> dropdown-in-dialog;
+    in property <SheetData> dropdown-data;
     in property <string> measure-title;
     in property <string> measure-body;
     in property <float> measure-width;
@@ -191,6 +194,25 @@ export component Deck inherits Window {
     private property <length> dialog-foot:role=="shell" ? 53*Palette.u : foot;
     out property <float> dialog-h:(self.height - dialog-foot)/Palette.u;
     out property <float> view-h:content/Palette.u;
+
+    // Anchor to the focused cell, including inline fields and nested dialogs.
+    private property <SheetData> source-sheet: dropdown-in-dialog ? dialog-data : data;
+    private property <Line> source-row: source-sheet.lines[max(0,source-sheet.focus - source-sheet.offset)];
+    private property <length> source-width: dropdown-in-dialog ? min(self.width - 38*Palette.u,466*Palette.u)
+        : !sheet-mode ? Palette.sidebar-content : self.width - (settings-page && settings-wide ? category-width*Palette.u : 0px);
+    private property <length> source-height: self.height - (dialog-buttons ? 0px : dialog-foot);
+    private property <length> source-top: dropdown-in-dialog
+        ? max(12*Palette.u,(source-height - (source-sheet.extent + source-sheet.foot + source-sheet.button-height)*Palette.u)/2)
+        : head;
+    private property <length> row-y:source-top + (source-row.top - source-sheet.scroll)*Palette.u;
+    private property <length> cell-pitch: (source-width - (source-sheet.pad*2 - source-sheet.gap)*Palette.u
+        - (!dropdown-in-dialog && sheet-mode && source-sheet.image.width>0 ? source-width*0.31 + 24*Palette.u : 0px))
+        / max(1,source-row.columns);
+    private property <length> row-right: (dropdown-in-dialog ? (self.width + source-width)/2 : self.width)
+        - source-sheet.pad*Palette.u - max(0,source-row.columns - source-row.column - 1)*cell-pitch;
+    private property <length> above: row-y - 16*Palette.u;
+    private property <length> below: self.height - dialog-foot - row-y - (source-sheet.row-height + 16)*Palette.u;
+    out property <float> dropdown-h: clamp(max(above,below)/Palette.u,68,306);
     public pure function launch-entry(index: int, kind: HomeEntry, settled: bool) -> LaunchBounds {
         let recent = kind==HomeEntry.recent || kind==HomeEntry.play;
         let bounds = kind==HomeEntry.applications ? applications.entry(index,settled)
@@ -312,7 +334,7 @@ export component Deck inherits Window {
         click(id)=>{root.click(id);}
     }
     if sheet-mode && page && !map-visible && (!root.settings-page || root.settings-wide || !root.categories-focused) : Sheet {
-        focus-active:root.active && !root.modal && !root.editing && (!root.settings-page || !root.categories-focused);
+        focus-active:root.active && !root.modal && !root.editing && !root.dropdown && (!root.settings-page || !root.categories-focused);
         interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
         input-context:root.dialog-context;
         x:root.settings-page && root.settings-wide ? root.category-width*Palette.u : 0px;
@@ -351,7 +373,7 @@ export component Deck inherits Window {
         tabs:root.shelf-tabs;
         progress:root.layer-progress;
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
-        opened:root.active && !root.closing;modal:root.modal;backed-dialog:root.backed-dialog; tab:root.tab;on-rail:root.on-rail;data:root.data;hints:root.hints;
+        opened:root.active && !root.closing && !root.dropdown;modal:root.modal;backed-dialog:root.backed-dialog; tab:root.tab;on-rail:root.on-rail;data:root.data;hints:root.hints;
         input-context:root.dialog-context;
         select(i)=>{root.select(i);} click(id)=>{root.click(id);} menu(id)=>{root.context(id);}
         details(id)=>{root.action("Details:" + id);}
@@ -374,7 +396,7 @@ export component Deck inherits Window {
         } }
     }
     if modal || (root.active && !Palette.reduced && dialog-progress>0) : Sheet {
-        focus-active:root.live-dialog;
+        focus-active:root.live-dialog && !root.dropdown;
         interactive:root.live-dialog;input-context:root.dialog-context;
         presentation:Palette.reduced ? (root.modal ? 1 : 0) : root.dialog-progress;
         x:0px;y:0px;width:parent.width;height:root.dialog-buttons ? root.height : root.height - root.dialog-foot;data:root.dialog-data;modal:true;
@@ -385,6 +407,28 @@ export component Deck inherits Window {
         amount(id,n)=>{if root.live-dialog {root.amount(id,n);}}
         outside=>{if root.live-dialog {root.action("B");}}
         wheel(n)=>{if root.live-dialog {root.wheel(0,n);}}
+    }
+    if dropdown && active : Rectangle {
+        x:0px;y:0px;width:root.width;height:root.height - root.dialog-foot;
+        TouchArea {
+            property <int> pressed-context;
+            pointer-event(e)=>{if e.kind==PointerEventKind.down {self.pressed-context=root.dialog-context;}}
+            clicked=>{if self.pressed-context==root.dialog-context {root.action("B");}}
+        }
+        Sheet {
+            dropdown:true;modal:true;data:root.dropdown-data;
+            width:min(parent.width - 20*Palette.u,clamp(root.cell-pitch - root.source-sheet.gap*Palette.u,260*Palette.u,385*Palette.u));
+            height:min(root.dropdown-h,root.dropdown-data.extent)*Palette.u;
+            x:clamp(root.row-right - self.width,10*Palette.u,parent.width - self.width - 10*Palette.u);
+            y:clamp(root.below>=self.height || root.below>=root.above
+                ? root.row-y + (root.source-sheet.row-height + 6)*Palette.u
+                : root.row-y - self.height - 6*Palette.u,
+                10*Palette.u,parent.height - self.height - 10*Palette.u);
+            input-context:root.dialog-context;
+            click(id)=>{root.click(id);}
+            pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
+            wheel(n)=>{root.wheel(0,n);}
+        }
     }
     if role=="shell" && root.main-keyboard : Rectangle {
         TouchArea {clicked=>{root.action("HideKeyboard");}}
@@ -407,14 +451,14 @@ export component Deck inherits Window {
     }
     if (active || (role=="home" && scene-visible)) && (!closing || role=="switcher" || role=="home")
         && (role!="switcher" || motion-mode!=MotionPhase.shrink-home)
-        && (!modal || !dialog-buttons || editing) && (foot>0px || (role=="shell" && (editing || modal))) : Footer {
+        && (dropdown || !modal || !dialog-buttons || editing) && (foot>0px || (role=="shell" && (editing || modal))) : Footer {
         y:parent.height - self.height;height:max(root.foot,53*Palette.u);actions:root.hints;
         opacity:root.role!="switcher" ? 1 : root.motion-mode==MotionPhase.enter && root.anchor-card.id==""
             ? clamp((root.enter-progress - 0.45)/0.55,0,1)
             : root.motion-busy ? max(0,1-root.slide-progress*2) : 1;
         over-art:root.artwork && !root.editing && !root.modal;
         art-progress:root.have-recent ? root.displacement : 1;dragging:root.dragging;
-        show-home:root.sheet-mode && !root.modal && !root.editing;
+        show-home:root.sheet-mode && !root.modal && !root.editing && !root.dropdown;
         context:root.footer-context;
         hit(id,context)=>{root.footer-action(id,context);}
     }

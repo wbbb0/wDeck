@@ -407,7 +407,7 @@ impl Core {
         } else {
             p.push(Field::new("exit", power_label("exit")).action());
         }
-
+        self.background_actions(&mut p);
         p
     }
     pub(super) fn quick_disconnect_page(&self, control: QuickControl) -> Page {
@@ -782,6 +782,9 @@ impl Core {
             (View::Legacy, k) => self.legacy_request(k),
             (View::Hidden, k) if k.starts_with("unhide:") => {
                 self.game_action(&k[7..], GameAction::Restore)?
+            }
+            (View::Power, k) if k.starts_with("stop:") => {
+                return self.confirm_background_exit(r, &k[5..])
             }
             (View::Power, _) => return self.push(r, View::Confirm(key.into())),
             (View::QuickDisconnect { control, adapter }, "yes") => {

@@ -27,42 +27,34 @@ fn range_value(
     Some((base + position.min(span)) as i32)
 }
 
-#[derive(PartialEq)]
-enum Scale {
-    Range(i32, i32, i32),
-    Choice(Vec<String>),
-}
 pub(crate) struct Adjustment {
     page: String,
     field: String,
     generation: u64,
-    scale: Scale,
+    scale: (i32, i32, i32),
 }
 impl Adjustment {
+    fn scale(field: &Field) -> Option<(i32, i32, i32)> {
+        match field.control {
+            Control::Range { min, max, step, .. } if min < max && step > 0 => {
+                Some((min, max, step))
+            }
+            _ => None,
+        }
+    }
     fn start(page: &Page, field: &Field) -> Option<Self> {
-        let scale = match &field.control {
-            Control::Range { min, max, step, .. } => Scale::Range(*min, *max, *step),
-            Control::Choice { items, .. } => Scale::Choice(items.clone()),
-            _ => return None,
-        };
         Some(Self {
             page: page.id.clone(),
             field: field.key.clone(),
             generation: field.control_generation,
-            scale,
+            scale: Self::scale(field)?,
         })
     }
     fn matches(&self, page: &Page, field: &Field) -> bool {
         self.page == page.id
             && self.field == field.key
             && self.generation == field.control_generation
-            && match (&self.scale, &field.control) {
-                (Scale::Range(a, b, c), Control::Range { min, max, step, .. }) => {
-                    (a, b, c) == (min, max, step)
-                }
-                (Scale::Choice(old), Control::Choice { items, .. }) => old == items,
-                _ => false,
-            }
+            && Self::scale(field) == Some(self.scale)
     }
 }
 impl Context {
@@ -170,29 +162,23 @@ impl Context {
                 if items.is_empty() {
                     return None;
                 }
-                if delta != 0 {
-                    (index as i32 + delta)
-                        .rem_euclid(items.len() as i32)
-                        .to_string()
-                } else {
-                    let mut sub = Panel::new(
-                        Page::new("choice", field.label)
-                            .style(Style::Dialog)
-                            .fields(items.into_iter().enumerate().map(|(i, s)| {
-                                Field::new(i.to_string(), s)
-                                    .value(if index == i { "✓" } else { "" })
-                                    .action()
-                            })),
-                    );
-                    sub.index = index.min(sub.page.fields.len() - 1);
-                    sub.choice = Some(Choice {
-                        field: key,
-                        revision,
-                        remote,
-                    });
-                    self.local = Some(sub);
-                    return None;
-                }
+                let mut sub = Panel::new(
+                    Page::new("choice", field.label)
+                        .style(Style::Dialog)
+                        .fields(items.into_iter().enumerate().map(|(i, s)| {
+                            Field::new(i.to_string(), s)
+                                .value(if index == i { "✓" } else { "" })
+                                .action()
+                        })),
+                );
+                sub.index = index.min(sub.page.fields.len() - 1);
+                sub.choice = Some(Choice {
+                    field: key,
+                    revision,
+                    remote,
+                });
+                self.local = Some(sub);
+                return None;
             }
             _ => String::new(),
         };
@@ -351,15 +337,6 @@ impl Context {
                 .is_some_and(|panel| !panel.page.dialog())
     }
 
-    pub fn is_adjustable(field: &Field) -> bool {
-        !field.disabled
-            && match &field.control {
-                Control::Range { min, max, step, .. } => min < max && *step > 0,
-                Control::Choice { items, .. } => !items.is_empty(),
-                _ => false,
-            }
-    }
-
     pub fn adjustable_control(&self) -> Option<&Field> {
         if self.local.is_some()
             || self.settings_waiting()
@@ -370,9 +347,7 @@ impl Context {
         }
         let panel = self.remote.as_ref()?;
         panel.field().filter(|field| {
-            !panel.page.dialog()
-                && (self.shell_panel() || matches!(field.control, Control::Range { .. }))
-                && Self::is_adjustable(field)
+            !panel.page.dialog() && !field.disabled && Adjustment::scale(field).is_some()
         })
     }
 
@@ -568,11 +543,8 @@ impl Context {
                 self.page_shortcut(n)
             }
             Action::Nav(Nav::B) => {
-                if self.local.take().is_some() {
-                    return Some(Action::Dismiss);
-                }
-                if shell && self.remote.as_ref().is_some_and(|p| p.page.shelf_root()) {
-                    return Some(Action::Nav(Nav::B));
+                if let Some(local) = self.local.take() {
+                    return local.choice.is_none().then_some(Action::Dismiss);
                 }
                 self.send(Command::Back);
                 None
@@ -585,33 +557,13 @@ impl Context {
                 }
                 self.field(None, 0)
             }
-            Action::Nav(n @ (Nav::Left | Nav::Right)) => {
-                if !shell && self.panel()?.has_siblings() {
-                    self.panel_mut()?.step(n);
-                    return None;
-                }
-                if self
-                    .panel()?
-                    .field()
-                    .is_some_and(|f| matches!(f.control, Control::Range { .. }))
-                {
-                    return None;
-                }
-                if self
-                    .panel()?
-                    .field()
-                    .is_some_and(|f| matches!(f.control, Control::Choice { .. }))
-                {
-                    if shell || self.settings_content_focused() {
-                        return None;
-                    }
-                    return self.field(None, if n == Nav::Right { 1 } else { -1 });
-                }
-                self.panel_mut()?.step(n);
-                None
-            }
             Action::Nav(n) => {
-                self.panel_mut()?.step(n);
+                // Adjacent cells take precedence. Only an unhandled left edge
+                // reaches the tab rail, never a modal or an active slider.
+                let moved = self.panel_mut()?.step(n);
+                if shell && n == Nav::Left && !moved {
+                    self.w.set_on_rail(true);
+                }
                 None
             }
             Action::Wheel(_, dy) => {

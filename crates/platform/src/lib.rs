@@ -7,7 +7,7 @@ mod shortcuts;
 #[cfg(unix)]
 mod x11;
 #[cfg(unix)]
-pub use x11::capture::capture_preview;
+pub use x11::{capture::capture_preview, popup::MenuScope};
 
 pub struct PreviewPixels {
     pub width: u32,
@@ -111,6 +111,10 @@ pub enum Command {
     Close {
         window: u32,
         pid: u32,
+    },
+    /// Allow verified native popup menus during this keyboard/mouse lease.
+    FollowMenus {
+        generation: u64,
     },
     VerifyFocus {
         generation: u64,

@@ -295,7 +295,6 @@ impl Workflow {
                 id: key.clone(),
                 preview: None,
                 terminate_run: None,
-                inspect: false,
                 title: if key == DRAFT_TASK && task.existing.is_none() {
                     "添加游戏".into()
                 } else {

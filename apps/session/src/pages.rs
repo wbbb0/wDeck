@@ -84,6 +84,7 @@ pub(super) enum View {
     Shelf(ShelfTab),
     Notice(String),
     Activity(String),
+    BackgroundExit(String, tasks::BackgroundExit),
     Runtime(Box<updates::Review>),
     Runtimes(usize),
     Diagnostics,
@@ -579,12 +580,6 @@ impl Core {
         }
         self.push(role, View::Shelf(tab))?;
         if let Some(id) = self.pages.detail.clone() {
-            self.ui.emit(
-                role,
-                Event::Tabs {
-                    tab: ShelfTab::Notices,
-                },
-            );
             self.push(role, View::Notice(id))?;
         }
         Ok(())
@@ -602,6 +597,7 @@ impl Core {
             View::Runtimes(n) => self.runtime_list(*n),
             View::Diagnostics => self.diagnostics(),
             View::Activity(id) => self.activity_page(id),
+            View::BackgroundExit(id, exit) => self.background_page(id, exit),
             View::Theme => self.theme_page(),
             View::QuickLayout => self.control.quick_layout.page(),
             View::QuickLayoutCard(control) => self.control.quick_layout.card_page(*control),
@@ -930,6 +926,7 @@ impl Core {
             View::Runtimes(n) => self.runtime_list_action(r, *n, key),
             View::Device(section) if section == "updates" => self.update_action(r, key),
             View::Activity(id) => self.activity_action(id, key),
+            View::BackgroundExit(id, exit) => self.background_action(r, id, exit, key),
             View::Import(id) => {
                 if self.owner_task().as_ref() != Some(id) {
                     return Ok(());

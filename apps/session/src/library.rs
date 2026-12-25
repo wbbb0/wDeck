@@ -191,12 +191,17 @@ impl Core {
     }
     pub(super) fn card_list(&self) -> Vec<Card> {
         let mut list = Vec::new();
-        if self.known_task("files") {
+        if let Some(xid) = self
+            .window_for(Role::Files)
+            .filter(|_| self.known_task("files"))
+        {
             list.push(Card {
                 id: "files".into(),
                 preview: self
-                    .window_for(Role::Files)
-                    .and_then(|xid| self.tasks.windows.iter().find(|w| w.window == xid))
+                    .tasks
+                    .windows
+                    .iter()
+                    .find(|w| w.window == xid)
                     .and_then(|w| crate::tasks::preview(w, self.blurred_apps.contains(":files"))),
                 title: "文件管理".into(),
                 subtitle: "文件和存储".into(),
@@ -212,7 +217,7 @@ impl Core {
             &self.pending_launch,
             |w, p| self.ui.owns(w, p),
         ));
-        self.activity_cards(&mut list);
+        self.activity.mark_closing(&mut list);
         let task = self.owner_task();
         for c in &mut list {
             c.foreground = Some(&c.id) == task.as_ref();
@@ -241,7 +246,9 @@ impl Core {
         if card.terminate_run.as_deref() != Some(run) {
             return Ok(());
         }
-        let run = uuid::Uuid::try_parse(run)?;
+        self.stop_local_run(task, uuid::Uuid::try_parse(run)?)
+    }
+    pub(super) fn stop_local_run(&mut self, task: &str, run: uuid::Uuid) -> Result<()> {
         self.run
             .requests
             .try_send(Start::Terminate {
@@ -281,6 +288,18 @@ impl Core {
         }
         Ok(())
     }
+    pub(super) fn shutdown_steam(&mut self) -> Result<()> {
+        self.run
+            .requests
+            .try_send(Start::ShutdownSteam {
+                busy: self.monitor.install_pending
+                    || self.tasks.steam_busy(&self.games, &self.pending_launch),
+            })
+            .map_err(|_| anyhow::anyhow!("launch queue full"))?;
+        self.activity.requested_exit("steam");
+        self.inform("正在检查 Steam 能否退出");
+        Ok(())
+    }
     pub(super) fn close(&mut self, task: &str) -> Result<()> {
         if !self
             .card_list()
@@ -290,17 +309,7 @@ impl Core {
             return Ok(());
         }
         match task {
-            "steam" => {
-                self.run
-                    .requests
-                    .try_send(Start::ShutdownSteam {
-                        busy: self.monitor.install_pending
-                            || self.tasks.steam_busy(&self.games, &self.pending_launch),
-                    })
-                    .map_err(|_| anyhow::anyhow!("launch queue full"))?;
-                self.activity.requested_exit("steam");
-                self.inform("正在检查 Steam 能否退出");
-            }
+            "steam" => self.shutdown_steam()?,
             "files" => {
                 self.monitor.motion.forget_anchor(task);
                 self.focus.forget(task);
@@ -359,8 +368,7 @@ impl Core {
                 return self.open_task(id);
             }
             if id != "steam" {
-                self.inform("正在等待应用窗口");
-                return Ok(());
+                return self.push(Role::Home, View::Activity(id.into()));
             }
         }
         if self.pending_backups.contains(id) {
@@ -382,7 +390,9 @@ impl Core {
             .try_send(action)
             .map_err(|_| anyhow::anyhow!("launch queue full"))?;
         self.activity.begin(id);
-        self.refresh_task_notice(id)?;
+        if self.notices.retire_task(id) {
+            self.update_notices()?;
+        }
         // Focusing an existing Steam window may finish the UI launch before
         // the runtime submits the URI. Only its acknowledgement releases this guard.
         self.monitor.install_pending |= install_request;
@@ -501,9 +511,11 @@ impl Core {
                 if self.known_task(id) {
                     return self.open_task(id);
                 }
+                if self.tasks.present(id) || self.pending_backups.contains(id) {
+                    return self.push(home, View::Activity(id.into()));
+                }
                 let first = r.last_played == 0
                     && !self.pending_launch.contains_key(id)
-                    && !self.tasks.present(id)
                     && self.layouts.needs_choice(&self.db, id)?;
                 if let Some(app) = r.steam.clone() {
                     if !self.monitor.catalog.ready(&r) {

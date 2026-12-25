@@ -345,10 +345,17 @@ impl Panel {
         } else {
             w.get_view_w()
         };
-        let hide_title = !p.dialog()
-            && (w.get_subpage() || (compact && p.shelf_root() && p.style != Style::Quick));
+        let dropdown = self.choice.is_some();
+        let hide_title = dropdown
+            || !p.dialog()
+                && (w.get_subpage() || (compact && p.shelf_root() && p.style != Style::Quick));
         self.viewport = Some((width, compact, hide_title));
         let mut metrics = Metrics::new(p, width, compact, hide_title);
+        if dropdown {
+            metrics.height = 42.;
+            metrics.gap = 5.;
+            metrics.pad = 12.;
+        }
         if p.style == Style::Reader {
             w.set_measure_width(width - 2. * metrics.pad);
             w.set_measure_title(p.title.as_str().into());
@@ -358,7 +365,9 @@ impl Panel {
         if self.flow.metrics != metrics {
             self.flow.build(p, metrics);
         }
-        let height = if p.dialog() {
+        let height = if dropdown {
+            w.get_dropdown_h()
+        } else if p.dialog() {
             (if self.has_buttons() {
                 w.get_full_h()
             } else {
@@ -427,6 +436,8 @@ impl Panel {
         // Keep pointer capture when a field refresh or a scroll changes rows.
         let previous = if p.id == "settings.categories" {
             w.get_category_data()
+        } else if dropdown {
+            w.get_dropdown_data()
         } else if p.dialog() {
             w.get_dialog_data()
         } else {
@@ -517,7 +528,7 @@ pub(crate) fn line(f: &Field, cache: &mut Cache) -> Line {
             "text"
         }
         Control::Choice { items, index } => {
-            out.value = format!("{}  ›", items.get(*index).map_or("—", String::as_str)).into();
+            out.value = items.get(*index).map_or("—", String::as_str).into();
             "choice"
         }
         Control::Range {

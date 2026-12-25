@@ -453,7 +453,22 @@ def exercise_dialog(app, out, tmp):
         assert frame.crop((370,140,900,560)).tobytes()!=end.crop((370,140,900,560)).tobytes()
         xd("mousemove",777,645,"click",1)
         expect("commit")
-        print("Dialog shortcuts, disabled state and fixed buttons passed")
+        # First-launch preset selection is nested in an existing dialog.
+        choice=quick_page(40, 60, 40, 1, "layout.launch", "profile")["Page"]
+        choice.update(title="选择按键预设", style="Dialog",
+                      fields=[choice["fields"][4],cancel,accept])
+        send(link, {"Page":choice})
+        time.sleep(.55)
+        key("Left","Right","Return","Down")
+        screenshot(out,"dialog-dropdown")
+        key("Menu","Escape")
+        send(link, {"Ping":22})
+        assert read(link)["command"]=={"Pong":22}, "dropdown leaked to the outer dialog"
+        key("Return","Down","Return")
+        assert read(link)["command"]=={"Field":dict(revision=40,key="profile",value="2")}
+        key("Escape")
+        assert read(link)["command"]=={"Field":dict(revision=40,key="back",value="")}
+        print("Dialog shortcuts, nested dropdown, disabled state and fixed buttons passed")
 
 
 def exercise_shell(app, out, tmp):
@@ -487,12 +502,16 @@ def exercise_shell(app, out, tmp):
             expect({"Field": {"revision": revision, "key": name, "value": str(value)}}, action)
 
         redraw(1, 28)
-        # Initial focus is on the first control and B returns to the rail.
+        # The rail is next to the controls, not a parent in the Back stack.
         nav("right")
         fence("Right cannot adjust the initial control")
         nav("b")
+        expect("Back", "B closes from the content root")
+        nav("left")
         nav("down")
-        expect({"Shelf": {"tab": "device"}}, "B moves focus to the rail")
+        expect({"Shelf": {"tab": "device"}}, "Left moves focus to the rail")
+        nav("b")
+        expect("Back", "B closes from the rail too")
         nav("up")
         expect({"Shelf": {"tab": "controls"}}, "return to quick controls")
         geometry = dict(line.split("=", 1) for line in xd("getwindowgeometry", "--shell", win).splitlines())
@@ -517,17 +536,29 @@ def exercise_shell(app, out, tmp):
         fence("B exits adjustment without rolling back brightness")
         key("Right")
         fence("Right after leaving adjustment")
-        key("Left", "Return", "Right")
-        expect_field(2, "brightness", 63, "Left keeps focus on the slider")
-        key("Escape", "Escape")
+        key("Left", "Right", "Return", "Right")
+        expect_field(2, "brightness", 63, "returning from the rail restores the slider")
+        key("Escape", "Left")
         nav("down")
-        expect({"Shelf": {"tab": "device"}}, "B returns to the rail outside adjustment")
+        expect({"Shelf": {"tab": "device"}}, "Left reaches the rail outside adjustment")
+        send(link, {"Page": None})
+        redraw(3, 62, page="rail.adjustments")
+        for active in [False, True]:
+            send(link, {"Activation": {
+                "generation": 1, "active": active, "visible": active, "task": "shell",
+            }})
+        send(link, {"Tabs": {"tab": "device"}})
+        send(link, {"Page": None})
+        redraw(3, 62, page="rail.adjustments")
         nav("up")
-        expect({"Shelf": {"tab": "controls"}}, "return to quick controls")
+        expect({"Shelf": {"tab": "controls"}}, "reopening keeps tab and rail focus")
+        send(link, {"Page": None})
         redraw(3, 62)
-        nav("a")  # Enter the rail's selected page; brightness is still highlighted.
+        nav("right")
         nav("a")
-        fence("re-enter brightness adjustment")
+        nav("right")
+        expect_field(3, "brightness", 63, "the controls tab remembers its selected field")
+        time.sleep(.4)  # Wait for the reopened shelf to finish sliding in.
         xd("mousemove", "--sync", "--window", win, 1075, 113, "click", 1)
         expect_field(3, "volume", 55, "point at a different slider during adjustment")
         redraw(4, 62, volume=55)
@@ -542,20 +573,44 @@ def exercise_shell(app, out, tmp):
         fence("changing page clears adjustment even with the same field key")
         redraw(6, 62, volume=60, page="display-settings", cursor="profile")
         nav("a")
-        fence("A enters Choice adjustment on a child page")
         nav("right")
-        expect_field(6, "profile", 1, "Right advances the current Choice")
-        redraw(7, 62, volume=60, profile=1, page="display-settings")
-        nav("left")
-        expect_field(7, "profile", 0, "Left changes the Choice after acknowledgement")
-        redraw(8, 62, volume=60, page="display-settings")
-        nav("a")
-        nav("right")
-        fence("second A leaves Choice adjustment and keeps its value")
-        nav("left")
-        redraw(9, 62, volume=60, page="display-settings")
+        nav("down")
         nav("b")
-        expect("Back", "Left keeps child-page focus and B goes back one level")
+        fence("dropdown navigation and cancel never write a setting")
+        nav("a")
+        nav("down")
+        nav("a")
+        expect_field(6, "profile", 1, "A submits only the highlighted choice")
+        redraw(7, 62, volume=60, profile=1, page="display-settings")
+        key("Return", "Up", "Escape")
+        fence("Escape preserves the committed value")
+        key("Return", "Up", "Return")
+        expect_field(7, "profile", 0, "opening starts at the current choice")
+        redraw(8, 62, volume=60, profile=1, page="display-settings")
+        # The fifth row opens upward. Tapping outside dismisses just the list.
+        time.sleep(.22)
+        xd("mousemove", 1100, 410, "click", 1)
+        screenshot(out, "shell-dropdown")
+        xd("mousemove", 400, 200, "click", 1)
+        fence("outside tap does not dismiss the parent page or submit")
+        xd("mousemove", 1100, 410, "click", 1)
+        time.sleep(.15)
+        xd("mousemove", 1100, 190, "click", 1)
+        expect_field(8, "profile", 0, "pointer selects the first row above the field")
+        choices = quick_page(9, 62, 60, 0, "display-settings", "profile")["Page"]
+        choices["fields"][4]["control"]["Choice"] = dict(
+            items=[f"选项 {i}" for i in range(40)], index=32)
+        send(link, {"Page": choices})
+        nav("a")
+        nav("down")
+        screenshot(out, "shell-dropdown-scroll")
+        nav("a")
+        expect_field(9, "profile", 33, "long list starts at its visible current item")
+        nav("a")
+        nav("down")
+        redraw(10, 62, volume=60, page="display-settings", cursor="profile")
+        nav("b")
+        expect("Back", "replacement page invalidates any pending choice")
 
         redraw(10, 62, volume=60, page="display-settings", cursor="volume")
         nav("right")
@@ -1735,8 +1790,23 @@ def exercise_control_center(app, out, tmp):
         nav("b")
         assert read(link)["command"] == "Back"
         send(link, {"Page": dict(page, revision=4)})
+        nav("b")
+        assert read(link)["command"] == "Back"
+        send(link, {"Page": None})
+        for active in (False, True):
+            send(link, {"Activation": dict(generation=1, active=active, visible=active, task="shell")})
+        send(link, {"Tabs": {"tab": "controls"}})
+        send(link, {"Page": dict(page, revision=4)})
         nav("a")
         assert read(link)["command"] == {"Field": {"revision": 4, "key": "quick.bluetooth", "value": "true"}}
+        # Even a temporarily disabled first cell is a real grid neighbor.
+        nav("left", "right", "y")
+        assert read(link)["command"] == {"Details": {"revision": 4, "key": "quick.bluetooth"}}
+        nav("left", "left", "down")
+        assert read(link)["command"] == {"Shelf": {"tab": "device"}}
+        nav("up")
+        assert read(link)["command"] == {"Shelf": {"tab": "controls"}}
+        time.sleep(.25)
         xd("mousemove", 1025, 64, "click", 1)
         assert read(link)["command"] == {"Details": {"revision": 4, "key": "quick.wifi"}}
         print("Control Center grid, toggle, pending guard and details passed")

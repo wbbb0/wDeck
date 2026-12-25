@@ -130,9 +130,6 @@ export component Library inherits Rectangle {
             more-btn:=Pill {visible:!root.library-entry;x:play-btn.x + play-btn.width + 12*Palette.u;y:play-btn.y;over-art:true;prompt:"Y";label:"更多操作";hit=>{root.action("HeroOptions");}}
         }
         Label {x:root.side; y:stage.height; height:71*Palette.u; color:Palette.ink; text:"最近游玩";font-weight:700;width:260*Palette.u;}
-        Label {width:140*Palette.u; y:stage.height; height:71*Palette.u;
-            font-size:13*Palette.u; text:"全部游戏"; horizontal-alignment:right;color:Palette.ink;x:parent.width - root.side - self.width - 20*Palette.u;}
-        Glyph {kind:"down";ink:Palette.ink;width:15*Palette.u;x:parent.width - root.side - self.width;y:stage.height + 28*Palette.u;}
         history-view:=ScrollViewport {
             x:0px;y:stage.height + 63*Palette.u;width:root.width;height:root.th + 16*Palette.u;
             left:root.pitch*root.shift;direct:root.dragging || !root.visible;

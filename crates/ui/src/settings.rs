@@ -59,10 +59,6 @@ impl Context {
             && self.categories.as_ref().is_some_and(|cats| cats.focused)
     }
 
-    pub(super) fn settings_content_focused(&self) -> bool {
-        self.current_settings().is_some() && !self.settings_categories_focused()
-    }
-
     pub(super) fn settings_waiting(&self) -> bool {
         self.current_settings().is_some()
             && self

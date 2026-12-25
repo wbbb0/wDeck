@@ -198,8 +198,6 @@ pub struct Card {
     pub subtitle: String,
     pub art: String,
     pub close_label: String,
-    #[serde(default)]
-    pub inspect: bool,
     pub foreground: bool,
     pub attention: bool,
 }

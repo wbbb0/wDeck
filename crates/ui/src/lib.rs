@@ -771,7 +771,8 @@ impl Runtime {
                     && !self.c.w.get_motion_busy()
                     && self.c.w.get_motion_mode() != MotionPhase::LaunchWaiting
                     && !self.c.w.get_editing()
-                    && (!self.c.w.get_modal() || surface == Surface::Sheet) =>
+                    && (surface == Surface::Sheet
+                        || !self.c.w.get_modal() && !self.c.w.get_dropdown()) =>
             {
                 self.scroll_contact(surface, phase)
             }
@@ -1014,6 +1015,9 @@ impl Runtime {
                     c.input_epoch = c.input_epoch.saturating_add(1);
                     c.invalidate_dialog_press();
                     c.adjusting = None;
+                    if c.local.as_ref().is_some_and(|p| p.choice.is_some()) {
+                        c.local = None;
+                    }
                     if let Some(p) = &mut c.remote {
                         p.reset_range();
                     }
@@ -1156,6 +1160,13 @@ impl Runtime {
             self.app.render(c);
         }
         let compact = c.role == Role::Shell && !editor;
+        let dropdown = c.local.as_ref().is_some_and(|p| p.choice.is_some());
+        if c.w.get_dropdown() != dropdown {
+            c.cancel_scroll(Surface::Sheet);
+            c.invalidate_dialog_press();
+            c.w.set_dropdown(dropdown);
+        }
+        c.w.set_dropdown_in_dialog(dropdown && remote_modal);
         let mut dialog = remote_modal;
         let adjusting = c.adjusted_control().is_some();
         c.w.set_backed_dialog(c.underlay.is_some());
@@ -1180,8 +1191,13 @@ impl Runtime {
             }
         }
         if let Some(p) = &mut c.local {
-            dialog = true;
-            c.w.set_dialog_data(p.render(&mut c.art, &c.w, false, true, c.input_epoch));
+            let data = p.render(&mut c.art, &c.w, false, true, c.input_epoch);
+            if dropdown {
+                c.w.set_dropdown_data(data);
+            } else {
+                dialog = true;
+                c.w.set_dialog_data(data);
+            }
         }
         if c.edit.is_some() {
             let mut actions = vec![
@@ -1195,6 +1211,8 @@ impl Runtime {
                 actions.insert(3, (Nav::Lt, "粘贴"));
             }
             hints(&c.w, &actions);
+        } else if dropdown {
+            hints(&c.w, &[(Nav::B, "取消"), (Nav::A, "选择")]);
         } else if map_visible && !dialog {
             c.map_hints();
         } else if let Some(p) = c.panel() {
@@ -1282,12 +1300,15 @@ impl Runtime {
                 render_hints(&c.w, rows);
             }
         }
-        if dialog {
+        if dialog && !dropdown {
             c.w.set_dialog_footer(c.w.get_hints().row_count() > 0);
         }
         let dialog_id = if dialog {
-            c.panel()
-                .map(|p| format!("{}:{:?}:{}", c.local.is_some(), p.page.style, p.page.id))
+            let local = c.local.is_some() && !dropdown;
+            let parent = if local { &c.local } else { &c.remote };
+            parent
+                .as_ref()
+                .map(|p| format!("{local}:{:?}:{}", p.page.style, p.page.id))
         } else {
             None
         };

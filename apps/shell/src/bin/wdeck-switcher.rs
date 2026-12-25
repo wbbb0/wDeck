@@ -338,14 +338,6 @@ impl wdeck_ui::Application for Switcher {
                 (Nav::X, close),
                 (Nav::B, if self.cards.is_empty() { "返回" } else { "" }),
                 (
-                    Nav::A,
-                    if self.cards.get(self.index).is_some_and(|card| card.inspect) {
-                        "查看"
-                    } else {
-                        ""
-                    },
-                ),
-                (
                     Nav::Y,
                     if self
                         .cards

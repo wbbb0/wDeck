@@ -34,6 +34,7 @@ atom_manager! {
         _NET_WM_STATE, _NET_WM_STATE_MODAL,
         STEAM_GAME, STEAM_OVERLAY, STEAM_INPUT_FOCUS, GAMESCOPE_EXTERNAL_OVERLAY, _NET_WM_WINDOW_OPACITY,
         GAMESCOPE_FOCUSED_WINDOW, GAMESCOPE_FOCUSED_APP_GFX, GAMESCOPE_FOCUSABLE_WINDOWS,
+        GAMESCOPE_CURSOR_VISIBLE_FEEDBACK,
         GAMESCOPECTRL_BASELAYER_APPID, GAMESCOPECTRL_BASELAYER_WINDOW,
     }
 }
@@ -358,7 +359,10 @@ impl Display {
     }
 
     fn window_kind(&self, reply: GetPropertyReply) -> WindowKind {
-        let a = &self.atoms;
+        Self::classify(&self.atoms, reply)
+    }
+
+    fn classify(a: &Atoms, reply: GetPropertyReply) -> WindowKind {
         let Some(values) = reply.value32() else {
             return WindowKind::Unknown;
         };
@@ -397,27 +401,9 @@ impl Display {
     }
 
     fn local_pid(&self, window: Window) -> Option<u32> {
-        if self.res_pid {
-            res::query_client_ids(
-                &self.connection,
-                &[res::ClientIdSpec {
-                    client: window,
-                    mask: res::ClientIdMask::LOCAL_CLIENT_PID,
-                }],
-            )
-            .ok()
-            .and_then(|cookie| cookie.reply().ok())
-            .and_then(|reply| {
-                reply.ids.into_iter().find_map(|id| {
-                    id.value
-                        .first()
-                        .copied()
-                        .filter(|&pid| pid != 0 && pid != u32::MAX)
-                })
-            })
-        } else {
-            None
-        }
+        self.res_pid
+            .then(|| popup::local_pid(&self.connection, window))
+            .flatten()
     }
 
     fn merge_pid(announced: Option<u32>, local: Option<u32>) -> (u32, bool) {
@@ -853,6 +839,21 @@ impl Display {
         })
     }
 
+    pub fn in_menu(&self, actual: FocusSignature, expected: ExpectedFocus) -> bool {
+        if expected.layer.is_some()
+            || expected.keyboard != expected.base
+            || !self.gamescope
+            || actual.base != Some(expected.base)
+            || actual.app_id != Some(expected.app_id)
+            || expected.app_id == 0
+        {
+            return false;
+        }
+        actual
+            .keyboard
+            .is_some_and(|menu| popup::verified(&self.connection, &self.atoms, expected.base, menu))
+    }
+
     pub fn matches_focus(&self, actual: FocusSignature, expected: ExpectedFocus) -> bool {
         actual.keyboard == Some(expected.keyboard)
             && (!self.gamescope
@@ -1043,3 +1044,6 @@ fn xerror(error: impl std::fmt::Display) -> String {
 }
 
 pub mod capture;
+mod hover;
+pub(crate) use hover::Hover;
+pub mod popup;

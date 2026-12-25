@@ -14,30 +14,33 @@ fn main() -> anyhow::Result<()> {
 struct Sidebar {
     keyboard: touch::Overlay,
     tab: ShelfTab,
-    rail: bool,
     page: Option<String>,
 }
 impl Sidebar {
-    fn select(&mut self, c: &mut Context, tab: ShelfTab, focus: bool) {
+    fn select(&mut self, c: &mut Context, tab: ShelfTab) {
+        c.end_adjustment();
         if tab == self.tab && c.remote.as_ref().is_some_and(|p| p.page.shelf_root()) {
-            self.rail = !focus;
-            c.w.set_on_rail(self.rail);
             return;
         }
         self.tab = tab;
-        self.rail = !focus;
-        c.end_adjustment();
-        c.w.set_on_rail(self.rail);
         c.send(Command::Shelf { tab });
     }
-    fn change(&mut self, c: &mut Context, delta: isize, includes_power: bool, rail: bool) {
-        let tabs = if includes_power {
-            &ShelfTab::ALL[..]
+    fn change(&mut self, c: &mut Context, direction: Nav) {
+        let step = if matches!(direction, Nav::Up | Nav::Lb) {
+            -1
         } else {
-            &ShelfTab::ALL[..4]
+            1
         };
-        let next = (self.tab.index() as isize + delta).rem_euclid(tabs.len() as isize);
-        self.select(c, tabs[next as usize], !rail);
+        let tabs = ShelfTab::ALL;
+        let mut i = self.tab.index() as isize;
+        loop {
+            i = (i + step).rem_euclid(tabs.len() as isize);
+            let next = tabs[i as usize];
+            if next != ShelfTab::Power || matches!(direction, Nav::Up | Nav::Down) {
+                self.select(c, next);
+                break;
+            }
+        }
     }
 }
 impl wdeck_ui::Application for Sidebar {
@@ -46,47 +49,38 @@ impl wdeck_ui::Application for Sidebar {
             return;
         }
         match event {
-            Action::Receive(Event::Activation { active: true, .. }) => {
-                self.rail = false;
-                self.tab = ShelfTab::Controls;
-                self.page = None;
-            }
             Action::Receive(Event::Tabs { tab }) => {
+                if self.tab != tab {
+                    c.w.set_on_rail(false);
+                }
                 self.tab = tab;
-                self.rail = false;
                 c.end_adjustment();
             }
             Action::Receive(Event::Page(_)) => {
                 let next = c.remote.as_ref().map(|panel| &panel.page);
                 if next.map(|p| p.id.as_str()) != self.page.as_deref() {
                     if next.is_some_and(|p| !p.shelf_root()) {
-                        self.rail = false;
+                        c.w.set_on_rail(false);
                     }
                     self.page = next.map(|p| p.id.clone());
                 }
             }
             Action::Tab(i) => {
                 if let Some(&tab) = ShelfTab::ALL.get(i) {
-                    self.select(c, tab, true);
+                    c.w.set_on_rail(false);
+                    self.select(c, tab);
                 }
             }
-            Action::Nav(Nav::Lb) => self.change(c, -1, false, false),
-            Action::Nav(Nav::Rb) => self.change(c, 1, false, false),
-            Action::Nav(Nav::Up) if self.rail => self.change(c, -1, true, true),
-            Action::Nav(Nav::Down) if self.rail => self.change(c, 1, true, true),
-            Action::Nav(Nav::B) if self.rail => c.send(Command::Back),
-            Action::Nav(Nav::B) => self.rail = true,
-            Action::Nav(Nav::A) => {
-                if self.tab == ShelfTab::Power {
-                    c.send(Command::Open(Route::Power));
-                } else {
-                    self.rail = false;
-                }
+            Action::Nav(n @ (Nav::Lb | Nav::Rb)) => self.change(c, n),
+            Action::Nav(n @ (Nav::Up | Nav::Down)) if c.w.get_on_rail() => self.change(c, n),
+            Action::Nav(Nav::Right) if c.w.get_on_rail() => c.w.set_on_rail(false),
+            Action::Nav(Nav::B) => c.send(Command::Back),
+            Action::Nav(Nav::A) if c.w.get_on_rail() && self.tab == ShelfTab::Power => {
+                c.send(Command::Open(Route::Power));
             }
             Action::Custom(s) if s == "Exit" => c.send(Command::Back),
             _ => {}
         }
-        c.w.set_on_rail(self.rail);
     }
     fn render(&mut self, c: &mut Context) {
         use wdeck_ui::slint::Model as _;
@@ -99,37 +93,34 @@ impl wdeck_ui::Application for Sidebar {
             c.w.set_shelf_tabs(model(tabs.collect()));
         }
         c.w.set_tab(self.tab.index() as i32);
-        if !c.w.get_on_rail() {
-            self.rail = false;
-        }
-        if self.rail {
-            hints(&c.w, &[(Nav::B, "收起")]);
-        } else if let Some(field) = c.adjusted_control() {
-            let (prev, next) = if matches!(field.control, Control::Choice { .. }) {
-                ("上一项", "下一项")
-            } else {
-                ("减小", "增大")
-            };
+        let back = if c.remote.as_ref().is_some_and(|p| p.page.shelf_root()) {
+            "收起"
+        } else {
+            "返回"
+        };
+        if c.w.get_on_rail() {
+            hints(&c.w, &[(Nav::B, back)]);
+        } else if c.adjusted_control().is_some() {
             hints(
                 &c.w,
                 &[
-                    (Nav::Left, prev),
-                    (Nav::Right, next),
+                    (Nav::Left, "减小"),
+                    (Nav::Right, "增大"),
                     (Nav::A, "完成"),
                     (Nav::B, "退出调整"),
                 ],
             );
         } else if c.adjustable_control().is_some() {
-            hints(&c.w, &[(Nav::A, "调整"), (Nav::B, "返回")]);
+            hints(&c.w, &[(Nav::A, "调整"), (Nav::B, back)]);
         } else if c
             .remote
             .as_ref()
             .and_then(|p| p.field())
             .is_some_and(|f| !f.details.is_empty())
         {
-            hints(&c.w, &[(Nav::Y, "详情"), (Nav::B, "返回")]);
+            hints(&c.w, &[(Nav::Y, "详情"), (Nav::B, back)]);
         } else {
-            hints(&c.w, &[(Nav::B, "返回")]);
+            hints(&c.w, &[(Nav::B, back)]);
         }
     }
 }

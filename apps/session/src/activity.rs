@@ -82,6 +82,14 @@ impl History {
         self.dismiss(id);
         self.clear_exit(id);
     }
+    pub(super) fn mark_closing(&self, cards: &mut [Card]) {
+        for card in cards {
+            if self.closing.contains_key(&card.id) {
+                card.subtitle = Stage::Closing.label().into();
+                card.close_label.clear();
+            }
+        }
+    }
     pub(super) fn clear_exit(&mut self, id: &str) {
         self.closing.remove(id);
     }
@@ -162,39 +170,81 @@ impl Core {
             String::new(),
         )
     }
-    pub(super) fn activity_cards(&self, list: &mut Vec<Card>) {
-        for card in list.iter_mut().filter(|c| self.tasks.present(&c.id)) {
-            let stage = self.stage(&card.id);
-            card.inspect = self.tasks.owned_window(&card.id).is_none();
-            if stage != Stage::Running {
-                card.subtitle = stage.label().into();
-                if stage == Stage::Closing {
-                    card.close_label.clear();
-                }
+    fn background_exit(&self, id: &str) -> Option<tasks::BackgroundExit> {
+        if self.activity.closing.contains_key(id) || (id == "steam" && self.monitor.install_pending)
+        {
+            return None;
+        }
+        self.tasks
+            .background_exit(id, &self.games, &self.pending_launch)
+    }
+
+    // Keep the switcher tied to real surfaces. A client in the tray or
+    // a game that lost its window must still have a safe way to exit.
+    pub(super) fn background_actions(&self, page: &mut Page) {
+        let mut keys: Vec<_> = self.tasks.groups.keys().collect();
+        keys.sort_unstable();
+        for id in keys {
+            if let Some(exit) = self.background_exit(id) {
+                let (name, _) = self.task_identity(id);
+                let label = match exit {
+                    tasks::BackgroundExit::Steam(_) => "退出 Steam".to_owned(),
+                    tasks::BackgroundExit::Local(_) => format!("终止 {name}"),
+                };
+                page.push(Field::new(format!("stop:{id}"), label).action());
             }
         }
-        let failures = self
-            .activity
-            .issues
-            .iter()
-            .map(|(id, _)| id)
-            .filter(|id| !self.pending_backups.contains(*id));
-        for id in self.pending_backups.iter().chain(failures) {
-            if self.tasks.present(id) {
-                continue;
+    }
+    pub(super) fn confirm_background_exit(&mut self, role: Role, id: &str) -> Result<()> {
+        let Some(exit) = self.background_exit(id) else {
+            self.inform("任务状态已变化");
+            return self.render_page(role);
+        };
+        self.push(role, View::BackgroundExit(id.into(), exit))
+    }
+    pub(super) fn background_page(&self, id: &str, exit: &tasks::BackgroundExit) -> Page {
+        let available = self.background_exit(id).as_ref() == Some(exit);
+        let (title, message, action, emphasis) = match exit {
+            tasks::BackgroundExit::Steam(_) => (
+                "退出 Steam？",
+                "Steam 客户端将在后台退出。",
+                "退出",
+                Emphasis::Warning,
+            ),
+            tasks::BackgroundExit::Local(_) => (
+                "终止本次运行？",
+                "未保存的进度可能丢失。",
+                "终止",
+                Emphasis::Danger,
+            ),
+        };
+        let note = if available {
+            format!("{} · {message}", self.task_identity(id).0)
+        } else {
+            "任务状态已变化，请返回后重试。".into()
+        };
+        Page::new("task.stop", title)
+            .style(Style::Confirm)
+            .note(note)
+            .fields([
+                Field::new("cancel", "取消").cancel(),
+                Field::new("yes", action).off(!available).confirm(emphasis),
+            ])
+    }
+    pub(super) fn background_action(
+        &mut self,
+        role: Role,
+        id: &str,
+        exit: &tasks::BackgroundExit,
+        key: &str,
+    ) -> Result<()> {
+        if key == "yes" && self.background_exit(id).as_ref() == Some(exit) {
+            match exit {
+                tasks::BackgroundExit::Steam(_) => self.shutdown_steam()?,
+                tasks::BackgroundExit::Local(run) => self.stop_local_run(id, *run)?,
             }
-            let stage = self.stage(id);
-            let (title, art) = self.task_identity(id);
-            list.push(Card {
-                id: id.clone(),
-                title,
-                art,
-                inspect: true,
-                subtitle: stage.label().into(),
-                attention: matches!(stage, Stage::Failed(_)),
-                ..Default::default()
-            });
         }
+        self.pop(role)
     }
     pub(super) fn record_failure(&mut self, id: &str, failure: Failure) -> Result<()> {
         self.activity.record(id, failure);
@@ -205,7 +255,6 @@ impl Core {
             body: failure.message().into(),
             ..Default::default()
         });
-        self.cards();
         self.refresh_activity()
     }
     pub(super) fn backup_complete(
@@ -216,7 +265,6 @@ impl Core {
         if status.failed() {
             self.record_failure(id, Failure::Backup(status.message()))?;
         }
-        self.cards();
         self.update_notices()
     }
     pub(super) fn openable_task(&self, id: &str) -> bool {
@@ -238,8 +286,13 @@ impl Core {
         Ok(())
     }
     pub(super) fn refresh_activity(&mut self) -> Result<()> {
-        if matches!(self.pages.view(Role::Home), Some(View::Activity(_))) {
-            self.render_page(Role::Home)?;
+        for role in [Role::Home, Role::Shell] {
+            if matches!(
+                self.pages.view(role),
+                Some(View::Activity(_) | View::Power | View::BackgroundExit(_, _))
+            ) {
+                self.render_page(role)?;
+            }
         }
         Ok(())
     }
@@ -251,6 +304,12 @@ impl Core {
         page.push(Field::new("status", stage.detail()).readonly());
         if self.known_task(id) {
             page.push(Field::new("visit", "切换到窗口").action());
+        } else if let Some(exit) = self.background_exit(id) {
+            let label = match exit {
+                tasks::BackgroundExit::Steam(_) => "退出 Steam",
+                tasks::BackgroundExit::Local(_) => "终止本次运行",
+            };
+            page.push(Field::new("stop", label).action());
         }
         let game = self.games.iter().find(|g| g.id() == id && !g.hidden);
         if let Stage::Failed(failure) = stage {
@@ -281,7 +340,6 @@ impl Core {
                 );
                 page.push(Field::new("options", "游戏设置").action());
             }
-            page.push(Field::new("dismiss", "从后台移除这条记录").action());
         }
         page
     }
@@ -290,16 +348,13 @@ impl Core {
             self.pop(Role::Home)?;
             return self.go(id);
         }
+        if action == "stop" {
+            return self.confirm_background_exit(Role::Home, id);
+        }
         if !matches!(self.stage(id), Stage::Failed(_)) {
             return self.refresh_activity();
         }
         match action {
-            "dismiss" => {
-                self.activity.dismiss(id);
-                self.cards();
-                self.update_notices()?;
-                self.pop(Role::Home)
-            }
             "saves" => self.game_action(id, GameAction::Saves),
             "details" => self.game_action(id, GameAction::Details),
             "options" => self.game_action(id, GameAction::Settings),
@@ -356,6 +411,25 @@ mod tests {
         h.requested_exit("steam");
         h.clear_exit("steam");
         assert_eq!(h.stage("steam", true, false, true, false), Stage::Running);
+    }
+    #[test]
+    fn activity_only_decorates_live_cards_and_never_creates_history_entries() {
+        let mut h = History::default();
+        h.record("failed", Failure::Launch("未能启动"));
+        h.record("backup", Failure::Backup("备份未完成"));
+        h.requested_exit("missing");
+        let mut cards = [Card {
+            id: "running".into(),
+            close_label: "关闭窗口".into(),
+            ..Default::default()
+        }];
+        let before = cards.clone();
+        h.mark_closing(&mut cards);
+        assert_eq!(cards, before);
+        h.requested_exit("running");
+        h.mark_closing(&mut cards);
+        assert!(cards[0].close_label.is_empty());
+        assert_eq!(cards[0].subtitle, Stage::Closing.label());
     }
     #[test]
     fn history_is_bounded_and_superseded_by_one_failure_per_installation() {

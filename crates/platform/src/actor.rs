@@ -1,6 +1,6 @@
 use crate::{
     shortcuts::Shortcuts,
-    x11::{Display, ExpectedFocus, FocusSignature},
+    x11::{Display, ExpectedFocus, FocusSignature, Hover},
     Command, Event, Platform,
 };
 use std::{
@@ -59,6 +59,8 @@ pub(crate) fn spawn(display: Option<String>, control: crate::FocusControl) -> io
                 generation: 0,
                 pending: None,
                 confirmed: None,
+                follow_menus: false,
+                hover: Hover::default(),
                 last_focus: FocusSignature::default(),
                 scan_requested: false,
                 verify_requested: None,
@@ -89,7 +91,11 @@ pub(crate) fn spawn(display: Option<String>, control: crate::FocusControl) -> io
                 let timeout = actor
                     .pending
                     .as_ref()
-                    .map(|pending| pending.deadline.saturating_duration_since(Instant::now()));
+                    .map(|pending| pending.deadline)
+                    .into_iter()
+                    .chain(actor.hover.deadline())
+                    .min()
+                    .map(|deadline| deadline.saturating_duration_since(Instant::now()));
                 let ready = wait(actor.display.fd(), wake_read.as_raw_fd(), timeout);
                 match ready {
                     Ok((readable, closed)) => {
@@ -132,6 +138,8 @@ struct Actor {
     generation: u64,
     pending: Option<Pending>,
     confirmed: Option<(u64, ExpectedFocus)>,
+    follow_menus: bool,
+    hover: Hover,
     last_focus: FocusSignature,
     scan_requested: bool,
     verify_requested: Option<u64>,
@@ -181,6 +189,12 @@ impl Actor {
                 }
                 return;
             }
+            Command::FollowMenus { generation }
+                if self.confirmed.is_some_and(|(g, _)| g == generation) =>
+            {
+                self.follow_menus = true;
+                return;
+            }
             Command::VerifyFocus { generation } => {
                 self.verify_requested = Some(generation);
                 return;
@@ -193,6 +207,11 @@ impl Actor {
             _ => return,
         };
         self.generation = generation;
+        self.hover = Hover::default();
+        self.follow_menus = self.follow_menus
+            && self
+                .confirmed
+                .is_some_and(|(_, old)| matches!(&request, Ok(next) if old.same_client(next)));
         self.confirmed = None;
         if let Some(old) = self.pending.take() {
             self.report(Event::Failed {
@@ -278,11 +297,15 @@ impl Actor {
                     inspect_focus = true;
                 }
                 XEvent::PropertyNotify(event) => {
+                    if let Some((_, expected)) = self.confirmed.filter(|_| self.follow_menus) {
+                        self.display
+                            .cursor_feedback(event, expected, &mut self.hover);
+                    }
                     let (affects_windows, affects_focus) =
                         self.display
                             .property_interest(event.window, event.atom, event.state);
                     scan |= affects_windows;
-                    inspect_focus |= affects_focus;
+                    inspect_focus |= affects_focus || (self.follow_menus && affects_windows);
                 }
                 XEvent::MappingNotify(_) => keyboard_mapping = true,
                 XEvent::Error(error) => {
@@ -314,6 +337,13 @@ impl Actor {
         if let Some(generation) = verify {
             self.verify_focus(generation);
         }
+        if self.hover.deadline().is_some_and(|at| at <= Instant::now()) {
+            let hover = std::mem::take(&mut self.hover);
+            if let Some((_, expected)) = self.confirmed.filter(|_| self.follow_menus) {
+                self.display.finish_hover(expected, hover);
+            }
+            return Ok(true);
+        }
         // Round trips can move new X11 events into x11rb's user-space queue.
         // Give commands another turn and inspect that queue before polling the fd.
         Ok(full_batch || inspect_focus || keyboard_mapping || scan || verify.is_some())
@@ -321,7 +351,18 @@ impl Actor {
 
     fn observed_focus(&mut self) -> FocusSignature {
         match self.display.focus_signature() {
-            Ok(window) => window,
+            Ok(mut actual) => {
+                // Keep the base confirmation while the same application owns
+                // an interactive native menu. The X server retains real focus.
+                if let Some((_, expected)) = self.confirmed.filter(|_| self.follow_menus) {
+                    if actual.keyboard != Some(expected.keyboard)
+                        && self.display.in_menu(actual, expected)
+                    {
+                        actual.keyboard = Some(expected.keyboard);
+                    }
+                }
+                actual
+            }
             Err(message) => {
                 if let Some(pending) = self.pending.take() {
                     self.report(Event::Failed {
@@ -372,6 +413,7 @@ impl Actor {
         }
         if self.last_focus != actual {
             self.last_focus = actual;
+            self.hover = Hover::default();
             self.confirmed = None;
             self.report(Event::ExternalFocus {
                 window: actual.keyboard,

@@ -526,7 +526,6 @@ impl Core {
             return self.return_from_layer();
         }
         if role == Role::Shell {
-            self.pages.shelf = ShelfTab::Controls;
             self.pages.detail = None;
         }
         self.layer(role, false)
@@ -736,6 +735,12 @@ impl Core {
                         .layouts
                         .preset(&self.db, id)
                         .unwrap_or_else(|_| Preset::desktop());
+                    if self.managed
+                        && w.role.is_none()
+                        && preset.mode == wdeck_input::OutputMode::KeyboardMouse
+                    {
+                        self.send_x(Display::FollowMenus { generation })?;
+                    }
                     self.monitor.native_epoch = (preset.mode == wdeck_input::OutputMode::Native
                         && id.is_some()
                         && w.role.is_none())
@@ -1141,6 +1146,12 @@ impl Core {
                 }
             }
             Some(Role::Shell) => {
+                self.ui.emit(
+                    Role::Shell,
+                    Event::Tabs {
+                        tab: self.pages.shelf,
+                    },
+                );
                 self.open_shelf()?;
                 if std::mem::take(&mut self.control.power_menu) {
                     self.open(Role::Shell, Route::Power)?;

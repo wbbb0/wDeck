@@ -1196,3 +1196,68 @@ fn override_redirect_menu_outside_client_list_is_observed_without_stealing_focus
     platform.commands.send(Command::Shutdown).unwrap();
     platform.thread.join().unwrap();
 }
+
+#[test]
+#[ignore = "requires a local Xvfb executable; Gamescope properties are simulated"]
+fn keyboard_mouse_menu_keeps_base_until_ownership_changes() {
+    let server = Server::start();
+    let (c, root) = server.connect();
+    let base = window(&c, root, b"base", true);
+    let menu = window(&c, root, b"menu", false);
+    c.change_window_attributes(
+        menu,
+        &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().override_redirect(1),
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    c.change_property32(
+        PropMode::REPLACE,
+        menu,
+        atom(&c, b"_NET_WM_WINDOW_TYPE"),
+        AtomEnum::ATOM,
+        &[atom(&c, b"_NET_WM_WINDOW_TYPE_POPUP_MENU")],
+    )
+    .unwrap()
+    .check()
+    .unwrap();
+    for w in [menu, base] {
+        set(&c, w, b"STEAM_GAME", &[42]);
+    }
+    set(&c, root, b"GAMESCOPE_FOCUSED_WINDOW", &[base]);
+    set(&c, root, b"GAMESCOPE_FOCUSED_APP_GFX", &[42]);
+    focus(&c, base);
+    let platform = spawn(Some(server.display.clone())).unwrap();
+    let send = |command| platform.commands.send(command).unwrap();
+    send(Command::Focus {
+        generation: 1,
+        window: base,
+        app_id: 42,
+    });
+    wait_event(&platform, |event| {
+        matches!(event, Event::Focused { generation: 1, .. })
+    });
+    send(Command::FollowMenus { generation: 1 });
+    send(Command::VerifyFocus { generation: 1 });
+    wait_event(&platform, |e| {
+        matches!(e, Event::FocusVerified { generation: 1, .. })
+    });
+    c.map_window(menu).unwrap().check().unwrap();
+    focus(&c, menu);
+    send(Command::VerifyFocus { generation: 1 });
+    wait_event(&platform, |e| {
+        assert!(!matches!(
+            e,
+            Event::ExternalFocus { .. } | Event::Failed { .. }
+        ));
+        matches!(e, Event::FocusVerified { generation: 1, .. })
+    });
+    assert_eq!(c.get_input_focus().unwrap().reply().unwrap().focus, menu);
+    set(&c, menu, b"STEAM_GAME", &[99]);
+    wait_event(
+        &platform,
+        |e| matches!(e,Event::ExternalFocus{window:Some(w)} if *w==menu),
+    );
+    send(Command::Shutdown);
+    platform.thread.join().unwrap();
+}

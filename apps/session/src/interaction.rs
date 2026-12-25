@@ -164,7 +164,7 @@ impl Core {
             Command::Switch { id } if r == Role::Switcher && self.known_task(&id) => {
                 self.depart(&id, 0)?
             }
-            Command::Switch { id } if r == Role::Switcher => self.visit_task(&id)?,
+            Command::Switch { .. } if r == Role::Switcher => self.cards(),
             Command::Close { id } if r == Role::Switcher => self.close(&id)?,
             Command::Terminate { id, run } if r == Role::Switcher => {
                 self.terminate_run(&id, &run)?

@@ -199,7 +199,7 @@ component ItemRow inherits Rectangle {
         }
         Label { text:root.data.title; horizontal-alignment:center;y:parent.height/2 + 3*Palette.u;height:27*Palette.u; }
     }
-    property <length> menu-room: data.kind=="menu" ? 26*Palette.u : 0px;
+    property <length> menu-room: data.kind=="menu" || data.kind=="choice" ? 24*Palette.u : 0px;
     property <length> value-room: data.kind=="toggle" ? 57*Palette.u : data.value!="" ? min(trailing.preferred-width + 14*Palette.u, self.width*0.53) : data.kind=="link" && !tile ? 25*Palette.u : 0px;
     trailing:=Label {
         visible:root.data.kind!="path";
@@ -210,9 +210,9 @@ component ItemRow inherits Rectangle {
         color:root.hot ? Palette.on-accent : root.selected ? Palette.accent-ink : Palette.subtle;
         horizontal-alignment:right;
     }
-    if data.kind=="menu" || (data.kind=="link" && !tile && data.value=="") : Glyph {
+    if data.kind=="menu" || data.kind=="choice" || (data.kind=="link" && !tile && data.value=="") : Glyph {
         x:parent.width - root.margin - self.width;y:(parent.height - self.height)/2;
-        width:17*Palette.u;kind:root.data.kind=="menu" ? "more" : "forward";ink:trailing.color;
+        width:17*Palette.u;kind:root.data.kind=="menu" ? "more" : root.data.kind=="choice" ? "down" : "forward";ink:trailing.color;
     }
     if data.kind=="toggle" : Toggle {checked:root.data.on;x:parent.width - root.margin - self.width;y:(parent.height - self.height)/2;}
     if meter : Rectangle {
@@ -273,7 +273,7 @@ component ControlCard inherits Rectangle {
     if root.data.details : Rectangle {
         x:parent.width - root.arrow;width:root.arrow;height:parent.height;
         accessible-role:button;accessible-label:root.data.title + "详情";
-        Rectangle {width:1px;height:parent.height - 20*Palette.u;y:10*Palette.u;
+        Rectangle {x:0px;width:1px;height:parent.height - 20*Palette.u;y:10*Palette.u;
             background:root.ink;opacity:0.22;}
         Glyph {width:17*Palette.u;x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
             kind:"forward";ink:root.ink;}
@@ -340,6 +340,7 @@ export component Sheet inherits Rectangle {
     private property <bool> pointing:focus-active && data.focus>=0 && position>=0 && position<data.lines.length;
     private property <Line> target:data.lines[max(0,position)];
     in property <bool> compact;
+    in property <bool> dropdown;
     in property <string> scroll-surface:"sheet";
     private property <bool> control-center:data.style=="controlcenter";
     in property <bool> modal: data.style=="dialog" || data.style=="menu" || data.style=="confirm";
@@ -365,7 +366,7 @@ export component Sheet inherits Rectangle {
     callback wheel(float);
     clip:true;
     if modal : Rectangle {
-        background:#000.with-alpha(0.6 * root.presentation);
+        background:root.dropdown ? transparent : #000.with-alpha(0.6 * root.presentation);
         TouchArea {
             enabled:root.interactive;
             property <int> pressed-context;
@@ -374,8 +375,8 @@ export component Sheet inherits Rectangle {
         }
     }
     canvas:=Rectangle {
-        width:root.modal ? min(root.width - 38*Palette.u,466*Palette.u) : root.width;
-        height:root.modal ? min(root.height - 24*Palette.u,root.extent + root.foot) : root.height;
+        width:root.modal && !root.dropdown ? min(root.width - 38*Palette.u,466*Palette.u) : root.width;
+        height:root.modal && !root.dropdown ? min(root.height - 24*Palette.u,root.extent + root.foot) : root.height;
         x:(root.width - self.width)/2;
         y:(root.height - self.height)/2 + (1 - root.presentation)*(root.data.style=="menu" ? 24 : 10)*Palette.u;
         opacity:root.presentation;

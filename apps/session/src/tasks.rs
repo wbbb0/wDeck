@@ -34,6 +34,14 @@ impl From<&WindowInfo> for WindowIdentity {
     }
 }
 
+// Bound to the currently observed run. Recheck at confirmation instead of
+// trusting an old field, a task name, or even the fact that it had no window.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum BackgroundExit {
+    Steam(Vec<Process>),
+    Local(uuid::Uuid),
+}
+
 #[derive(Default)]
 pub struct Tasks {
     pub windows: Vec<WindowInfo>,
@@ -66,6 +74,24 @@ impl Tasks {
                         .iter()
                         .any(|r| r.install.id == id && r.steam.is_some())
                 })
+    }
+    pub(super) fn background_exit(
+        &self,
+        id: &str,
+        games: &[Record],
+        pending: &HashMap<String, std::time::Instant>,
+    ) -> Option<BackgroundExit> {
+        let group = self.groups.get(id)?;
+        if group.is_empty() || self.owned_window(id).is_some() {
+            return None;
+        }
+        if id == "steam" {
+            return (self.steam_ready && !self.steam_busy(games, pending))
+                .then(|| BackgroundExit::Steam(group.clone()));
+        }
+        let offer = self.stoppable.get(id)?;
+        (!self.steam_games.contains(id) && games.iter().any(|r| r.steam.is_none() && r.id() == id))
+            .then_some(BackgroundExit::Local(offer.run))
     }
     pub fn sole_game(&self, id: &str, pending: &HashMap<String, std::time::Instant>) -> bool {
         self.install(id).is_some()
@@ -136,20 +162,41 @@ impl Tasks {
                 && (role.is_layer() || w.app_id == role.app_id())
         })
     }
+    fn candidate(&self, w: &WindowInfo) -> Option<&str> {
+        if !active(w) || self.ephemeral(w) {
+            return None;
+        }
+        self.owner(w)
+    }
+    fn rank(&self, task: &str, w: &WindowInfo) -> (bool, bool, bool, bool, u32) {
+        (
+            w.dialog(),
+            self.selected.get(task) == Some(&WindowIdentity::from(w)),
+            !w.title.is_empty(),
+            w.supports_delete,
+            w.window,
+        )
+    }
     pub fn owned_window(&self, task: &str) -> Option<&WindowInfo> {
-        let selected = self.selected.get(task).copied();
         self.windows
             .iter()
-            .filter(|w| active(w) && !self.ephemeral(w) && self.owner(w) == Some(task))
-            .max_by_key(|w| {
-                (
-                    w.dialog(),
-                    Some(WindowIdentity::from(*w)) == selected,
-                    !w.title.is_empty(),
-                    w.supports_delete,
-                    w.window,
-                )
-            })
+            .filter(|w| self.candidate(w) == Some(task))
+            .max_by_key(|w| self.rank(task, w))
+    }
+    // Group live windows, not launch requests or past visits. A modal
+    // replaces its parent's target without changing the card's identity.
+    fn visible_tasks(&self) -> HashMap<&str, &WindowInfo> {
+        let mut targets: HashMap<&str, &WindowInfo> = HashMap::new();
+        for window in &self.windows {
+            let Some(task) = self.candidate(window) else {
+                continue;
+            };
+            let best = targets.entry(task).or_insert(window);
+            if self.rank(task, window) > self.rank(task, best) {
+                *best = window;
+            }
+        }
+        targets
     }
     pub fn steam_prompt(&self, w: &WindowInfo) -> bool {
         self.steam_ready
@@ -236,23 +283,18 @@ impl Tasks {
         ui: impl Fn(u32, u32) -> bool,
     ) -> Vec<Card> {
         let mut list = vec![];
-        for key in self.groups.keys() {
+        for (key, w) in self.visible_tasks() {
             let mut card = Card {
-                id: key.clone(),
+                id: key.into(),
+                subtitle: "运行中".into(),
                 ..Default::default()
             };
-            let w = self.owned_window(key);
-            if w.is_some_and(|w| w.supports_delete) {
+            if w.supports_delete {
                 card.close_label = "关闭窗口".into();
             }
-            card.subtitle = if w.is_none() {
-                "等待窗口".into()
-            } else {
-                "运行中".into()
-            };
             if key == "steam" {
                 card.title = "Steam".into();
-                card.preview = w.and_then(|w| preview(w, blurred_apps.contains(":steam")));
+                card.preview = preview(w, blurred_apps.contains(":steam"));
                 let busy = self.steam_busy(games, pending);
                 if self.steam_ready && !busy {
                     card.close_label = "退出 Steam".into()
@@ -264,9 +306,9 @@ impl Tasks {
                 } else if busy {
                     card.subtitle = "正在启动".into();
                 }
-            } else if let Some(r) = games.iter().find(|r| r.id() == *key) {
+            } else if let Some(r) = games.iter().find(|r| r.id() == key) {
                 card.title = r.install.name.clone();
-                card.preview = w.and_then(|w| preview(w, r.options.blur_task_preview));
+                card.preview = preview(w, r.options.blur_task_preview);
                 if r.steam.is_none() {
                     if let Some(offer) = self
                         .stoppable
@@ -277,18 +319,16 @@ impl Tasks {
                     }
                 }
                 card.art = r.install.art.cover.clone();
-                if w.is_some() {
-                    card.subtitle = r.game(true).origin().into();
-                }
+                card.subtitle = r.game(true).origin().into();
             } else if let Some(app) = apps
                 .iter()
                 .find(|a| Some(a.id.as_str()) == key.strip_prefix("app:"))
             {
                 card.title = app.title.clone();
                 card.art = app.icon.clone();
-                card.preview = w.and_then(|w| preview(w, blurred_apps.contains(&app.id)));
+                card.preview = preview(w, blurred_apps.contains(&app.id));
             } else {
-                card.title = w.map_or("应用", |w| w.title.as_str()).to_owned();
+                card.title = w.title.clone();
             }
             list.push(card);
         }
@@ -334,31 +374,10 @@ mod tests {
             steam_ready: true,
             ..Default::default()
         };
-        tasks.groups.insert("steam".into(), vec![]);
-        let id = uuid::Uuid::new_v4();
-        let key = id.to_string();
-        let record = Record {
-            install: wdeck_workflow::Installation {
-                id,
-                name: "example".into(),
-                developer: String::new(),
-                root: "/unused".into(),
-                origin: None,
-                entry: Default::default(),
-                runner: wdeck_protocol::Runner::Steam,
-                art: Default::default(),
-                vndb_work: None,
-                vndb_release: None,
-            },
-            steam: Some("42".into()),
-            options: Default::default(),
-            title_override: false,
-            favorite: false,
-            hidden: false,
-            last_played: 0,
-            added: 0,
-            available: true,
-        };
+        tasks.groups.insert("steam".into(), vec![process()]);
+        tasks.windows.push(window());
+        let record = steam_record();
+        let key = record.id();
         let check = |t: &Tasks, pending: &HashMap<_, _>, busy| {
             let games = std::slice::from_ref(&record);
             assert_eq!(t.steam_busy(games, pending), busy);
@@ -381,6 +400,37 @@ mod tests {
         pending.insert("app:files".into(), std::time::Instant::now());
         check(&tasks, &pending, false);
     }
+    fn steam_record() -> Record {
+        Record {
+            install: wdeck_workflow::Installation {
+                id: uuid::Uuid::new_v4(),
+                name: "example".into(),
+                developer: String::new(),
+                root: "/unused".into(),
+                origin: None,
+                entry: Default::default(),
+                runner: wdeck_protocol::Runner::Steam,
+                art: Default::default(),
+                vndb_work: None,
+                vndb_release: None,
+            },
+            steam: Some("42".into()),
+            options: Default::default(),
+            title_override: false,
+            favorite: false,
+            hidden: false,
+            last_played: 0,
+            added: 0,
+            available: true,
+        }
+    }
+
+    fn process() -> Process {
+        Process {
+            pid: 12,
+            start_ticks: 48,
+        }
+    }
     fn window() -> WindowInfo {
         WindowInfo {
             window: 501,
@@ -399,6 +449,99 @@ mod tests {
             supports_delete: true,
         }
     }
+    #[test]
+    fn cards_require_live_surfaces_and_follow_the_same_selection_as_focus() {
+        let mut t = Tasks::default();
+        let cards = |t: &Tasks| t.cards(&[], &[], &HashSet::new(), &HashMap::new(), |_, _| false);
+        t.groups.insert("pending".into(), vec![]);
+        t.groups.insert("app".into(), vec![process()]);
+        let main = WindowInfo {
+            window: 512,
+            title: "primary".into(),
+            ..window()
+        };
+        let mut second = main.clone();
+        second.window += 1;
+        second.title = "second".into();
+        let mut dialog = main.clone();
+        dialog.window += 2;
+        dialog.title = "modal".into();
+        dialog.transient_for = Some(main.window);
+        t.windows.push(WindowInfo {
+            override_redirect: true,
+            ..window()
+        });
+        t.windows.push(WindowInfo {
+            overlay: true,
+            window: 511,
+            ..window()
+        });
+        assert!(cards(&t).is_empty());
+        t.windows.extend([main.clone(), second.clone()]);
+        t.select("app", second.window);
+        let check = |w: &WindowInfo, t: &Tasks| {
+            let visible = cards(t);
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].id, "app");
+            assert_eq!(visible[0].title, w.title);
+            assert_eq!(t.target("app", |_, _| false).unwrap().window, w.window);
+        };
+        check(&second, &t);
+        t.windows.push(dialog.clone());
+        check(&dialog, &t);
+        t.windows.pop();
+        check(&second, &t);
+        for w in &mut t.windows {
+            w.mapped = false;
+        }
+        assert!(cards(&t).is_empty());
+        assert!(t.present("app"));
+    }
+
+    #[test]
+    fn background_exit_is_bound_to_the_current_headless_instance() {
+        let mut t = Tasks {
+            steam_ready: true,
+            ..Default::default()
+        };
+        t.groups.insert("steam".into(), vec![process()]);
+        let mut pending = HashMap::new();
+        let first = t.background_exit("steam", &[], &pending);
+        assert_eq!(first, Some(BackgroundExit::Steam(vec![process()])));
+        t.windows.push(window());
+        assert!(t.background_exit("steam", &[], &pending).is_none());
+        t.windows.clear();
+        pending.insert("steam".into(), std::time::Instant::now());
+        assert!(t.background_exit("steam", &[], &pending).is_none());
+        pending.clear();
+        t.groups.get_mut("steam").unwrap()[0].start_ticks += 1;
+        assert_ne!(first, t.background_exit("steam", &[], &pending));
+
+        let mut games = [steam_record()];
+        let id = games[0].id();
+        t.groups.insert(id.clone(), vec![process()]);
+        let run = uuid::Uuid::new_v4();
+        t.stoppable.insert(
+            id.clone(),
+            crate::run::StopOffer {
+                run,
+                after_close: false,
+            },
+        );
+        assert!(t.background_exit(&id, &games, &pending).is_none());
+        games[0].steam = None;
+        games[0].install.runner = wdeck_protocol::Runner::Native;
+        let offer = t.background_exit(&id, &games, &pending);
+        assert_eq!(offer, Some(BackgroundExit::Local(run)));
+        t.stoppable.get_mut(&id).unwrap().run = uuid::Uuid::new_v4();
+        assert_ne!(offer, t.background_exit(&id, &games, &pending));
+        t.windows.push(window());
+        assert!(t.background_exit(&id, &games, &pending).is_none());
+        t.windows.clear();
+        t.remove(&id);
+        assert!(t.background_exit(&id, &games, &pending).is_none());
+    }
+
     #[test]
     fn launch_prompts_require_a_ready_client_and_verified_visible_steam_window() {
         let mut tasks = Tasks::default();

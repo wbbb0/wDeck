@@ -76,7 +76,8 @@ impl Output {
             self.x11 = Some(X11::connect(display)?);
         }
         let game_target = matches!(target, Target::Game { .. });
-        let x11 = self.x11.as_ref().expect("connected");
+        let x11 = self.x11.as_mut().expect("connected");
+        x11.follow_menus = game_target && mode == OutputMode::KeyboardMouse;
         let check = if game_target {
             x11.check_focus(window, Some(&self.gamescope_seen))
         } else {
@@ -258,6 +259,8 @@ struct X11 {
     connection: RustConnection,
     root: u32,
     gamescope_base: u32,
+    menus: wdeck_platform::MenuScope,
+    follow_menus: bool,
     keys: BTreeMap<Key, u8>,
     held: BTreeSet<(u8, u8)>,
 }
@@ -317,6 +320,8 @@ impl X11 {
             .atom;
         Ok(Self {
             gamescope_base,
+            menus: wdeck_platform::MenuScope::new(&connection)?,
+            follow_menus: false,
             connection,
             root,
             keys,
@@ -369,13 +374,21 @@ impl X11 {
             if focused <= 1 || focused == self.root {
                 break;
             }
-            focused = self
+            let parent = self
                 .connection
                 .query_tree(focused)
                 .map_err(xerror)?
                 .reply()
                 .map_err(xerror)?
                 .parent;
+            if parent == self.root
+                && self.follow_menus
+                && base_scope.is_some_and(Cell::get)
+                && self.menus.contains(&self.connection, target, focused)
+            {
+                return Ok(());
+            }
+            focused = parent;
         }
         Err("main Xwayland focus changed before input delivery".into())
     }
@@ -418,7 +431,7 @@ impl X11 {
                 }
                 OutputEvent::Button(OutputButton::Mouse(button), pressed) => {
                     if pressed {
-                        self.check_pointer(target)?;
+                        self.check_pointer(target, base_scope.is_some_and(Cell::get))?;
                     }
                     self.button(xproto::BUTTON_PRESS_EVENT, mouse_code(button), pressed)?;
                 }
@@ -432,7 +445,7 @@ impl X11 {
                     }
                 }
                 OutputEvent::Scroll(horizontal, vertical) => {
-                    self.check_pointer(target)?;
+                    self.check_pointer(target, base_scope.is_some_and(Cell::get))?;
                     self.wheel(horizontal, 7, 6)?;
                     self.wheel(vertical, 5, 4)?;
                 }
@@ -442,7 +455,7 @@ impl X11 {
         Ok(())
     }
 
-    fn check_pointer(&self, target: u32) -> Result<(), String> {
+    fn check_pointer(&self, target: u32, gamescope: bool) -> Result<(), String> {
         // X11 mouse buttons go to the pointer's window, not necessarily keyboard focus.
         let geometry = self
             .connection
@@ -480,7 +493,13 @@ impl X11 {
                 .map_err(xerror)?
                 .parent;
             if parent == self.root {
-                return if root_pointer.child == top {
+                return if root_pointer.child == top
+                    || (gamescope
+                        && self.follow_menus
+                        && self
+                            .menus
+                            .contains(&self.connection, target, root_pointer.child))
+                {
                     Ok(())
                 } else {
                     Err("pointer targets a different main-screen window".into())
@@ -708,6 +727,140 @@ mod tests {
         wrapper::ConnectionExt as _,
         COPY_DEPTH_FROM_PARENT, CURRENT_TIME,
     };
+
+    #[test]
+    #[ignore = "requires a private Xvfb display"]
+    fn keyboard_and_pointer_can_follow_a_verified_native_menu_only() {
+        let (_server, display) = crate::tests::x11::start();
+        let (c, screen) = x11rb::connect(Some(&display)).unwrap();
+        let root = c.setup().roots[screen].root;
+        let atom = |name: &[u8]| c.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        let prop = |w, name: &[u8], value| {
+            c.change_property32(
+                PropMode::REPLACE,
+                w,
+                atom(name),
+                AtomEnum::CARDINAL,
+                &[value],
+            )
+            .unwrap()
+            .check()
+            .unwrap()
+        };
+        let create = |parent, size, popup| {
+            let w = c.generate_id().unwrap();
+            c.create_window(
+                COPY_DEPTH_FROM_PARENT,
+                w,
+                parent,
+                0,
+                0,
+                size,
+                size,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new()
+                    .override_redirect(popup)
+                    .event_mask(EventMask::KEY_PRESS | EventMask::BUTTON_PRESS),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            prop(w, b"STEAM_GAME", 88);
+            c.map_window(w).unwrap().check().unwrap();
+            w
+        };
+        let main = create(root, 300, 0u32);
+        let menu = create(root, 120, 1u32);
+        let child = create(menu, 90, 0u32);
+        let focus = |w| {
+            c.set_input_focus(InputFocus::PARENT, w, CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap()
+        };
+        let kind = |name: &[u8]| {
+            c.change_property32(
+                PropMode::REPLACE,
+                menu,
+                atom(b"_NET_WM_WINDOW_TYPE"),
+                AtomEnum::ATOM,
+                &[atom(name)],
+            )
+            .unwrap()
+            .check()
+            .unwrap()
+        };
+        prop(root, b"GAMESCOPE_FOCUSED_WINDOW", main);
+        focus(main);
+        kind(b"_NET_WM_WINDOW_TYPE_POPUP_MENU");
+        let mut output = Output::new(Some(display), false);
+        output
+            .prepare(Target::Game { window: main }, OutputMode::KeyboardMouse)
+            .unwrap();
+        focus(child);
+        c.warp_pointer(0u32, root, 0, 0, 0, 0, 50, 50)
+            .unwrap()
+            .check()
+            .unwrap();
+        output.verify_focus().unwrap();
+        for button in [
+            OutputButton::Key(Key::Enter),
+            OutputButton::Mouse(MouseButton::Left),
+        ] {
+            for pressed in [true, false] {
+                output.write(OutputEvent::Button(button, pressed)).unwrap();
+            }
+        }
+        output.flush().unwrap();
+        c.get_input_focus().unwrap().reply().unwrap();
+        let mut received = Vec::new();
+        while let Some(event) = c.poll_for_event().unwrap() {
+            match event {
+                Event::ButtonPress(e) => received.push(e.event),
+                Event::KeyPress(e) => received.push(e.event),
+                _ => {}
+            }
+        }
+        assert_eq!(received, [child, child]);
+        prop(menu, b"STEAM_GAME", 99);
+        assert!(output.verify_focus().is_err());
+        prop(menu, b"STEAM_GAME", 88);
+        prop(menu, b"_NET_WM_PID", std::process::id() + 1);
+        assert!(output.verify_focus().is_err());
+        prop(menu, b"_NET_WM_PID", std::process::id());
+        for (name, value) in [
+            (b"WM_TRANSIENT_FOR".as_slice(), child),
+            (b"STEAM_OVERLAY", 1),
+            (b"GAMESCOPE_EXTERNAL_OVERLAY", 1),
+            (b"_NET_WM_STATE", atom(b"_NET_WM_STATE_MODAL")),
+        ] {
+            prop(menu, name, value);
+            assert!(output.verify_focus().is_err());
+            c.delete_property(menu, atom(name))
+                .unwrap()
+                .check()
+                .unwrap();
+            output.verify_focus().unwrap();
+        }
+        kind(b"_NET_WM_WINDOW_TYPE_DIALOG");
+        assert!(output.verify_focus().is_err());
+        focus(main);
+        output
+            .write(OutputEvent::Button(
+                OutputButton::Mouse(MouseButton::Left),
+                true,
+            ))
+            .unwrap();
+        assert!(output.flush().is_err());
+        kind(b"_NET_WM_WINDOW_TYPE_POPUP_MENU");
+        output
+            .prepare(Target::Game { window: main }, OutputMode::Native)
+            .unwrap();
+        focus(child);
+        assert!(output.verify_passthrough().is_err());
+    }
 
     #[test]
     #[ignore = "requires a private Xvfb display"]

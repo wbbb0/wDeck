@@ -74,6 +74,9 @@ pub enum Phase {
 #[derive(Default)]
 pub struct Focus {
     pub epoch: u64,
+    // A queued mute request has no page while the game owns the seat.
+    // Its authority expires with the input generation instead.
+    mapped_audio: Option<crate::audio::Scope>,
     pub current: Option<Scene>,
     pub target: Option<Scene>,
     pub phase: Phase,
@@ -127,10 +130,31 @@ impl Focus {
             }
         }
     }
-    pub fn request(&mut self, target: Scene) -> u64 {
-        self.passive_request = None;
+    pub fn game_target(&self, generation: u64) -> Option<&Target> {
+        let scene = self.current.as_ref()?;
+        (self.confirmed
+            && self.epoch == generation
+            && scene.base.role.is_none()
+            && !scene.base.task.starts_with("window:")
+            && scene.layer.as_ref().is_none_or(|layer| layer.passive))
+        .then_some(&scene.base)
+    }
+
+    pub fn mapped_audio(&mut self) -> crate::audio::Scope {
+        self.mapped_audio.get_or_insert_default().clone()
+    }
+
+    pub fn retire_input(&mut self) {
+        if let Some(scope) = self.mapped_audio.take() {
+            scope.revoke();
+        }
         self.epoch += 1;
         self.confirmed = false;
+    }
+
+    pub fn request(&mut self, target: Scene) -> u64 {
+        self.passive_request = None;
+        self.retire_input();
         self.target = Some(target);
         self.since = Some(Instant::now());
         self.phase = Phase::Release;
@@ -289,6 +313,41 @@ mod tests {
         let compositor = f.output_ready(id).unwrap();
         assert!(f.commit(compositor).is_some());
     }
+    #[test]
+    fn system_bindings_require_the_current_game_and_retire_queued_mute_with_focus() {
+        let mut f = Focus::default();
+        let mut game = scene("game", 45);
+        game.base.role = None;
+        focus(&mut f, game.clone());
+        let epoch = f.epoch;
+        assert_eq!(f.game_target(epoch), Some(&game.base));
+        assert_eq!(f.game_target(epoch - 1), None);
+        let lease = f.mapped_audio();
+        f.banner(50, true);
+        f.ack_banner(f.compositor, 45);
+        assert!(lease.live());
+        assert_eq!(f.game_target(epoch), Some(&game.base));
+        let mut shell = game.clone();
+        shell.layer = Some(Layer {
+            role: Role::Shell,
+            window: 50,
+            passive: false,
+        });
+        focus(&mut f, shell);
+        assert!(!lease.live());
+        assert_eq!(f.game_target(f.epoch), None);
+        focus(&mut f, game.clone());
+        assert!(f.mapped_audio().live());
+        assert_eq!(f.game_target(epoch), None);
+        game.base.task = "window:45".into();
+        focus(&mut f, game);
+        assert_eq!(f.game_target(f.epoch), None);
+        focus(&mut f, scene("home", 1));
+        assert_eq!(f.game_target(f.epoch), None);
+        f.request(scene("next", 46));
+        assert_eq!(f.game_target(f.epoch), None);
+    }
+
     #[test]
     fn toast_does_not_own_input_or_advance_epoch() {
         let mut f = Focus::default();

@@ -38,6 +38,7 @@ export struct Line {
     id: string, title: string, note: string, value: string, icon: string, timestamp: string, unread: bool,
     kind: string, pix: image, snapshot: image, on: bool, disabled: bool, primary: bool, deferred: bool,
     fraction: float, shade: int, section: string, column: int, columns: int, top: float,
+    left: float, width: float, binding-style: string,
 }
 export struct Cover { index: int, id: string, title: string, detail: string, pix: image, favorite: bool, running: bool, }
 export struct ShelfItem { id: string, title: string, icon: string, }
@@ -46,7 +47,8 @@ export struct SheetData {
     buttons: [Hint], selected-button:string, button-height:float,
     scroll: float, extent: float, ease: bool, row-height: float, gap: float, pad: float, head: float, foot: float,
     image: image, lines: [Line], focus: int, offset: int, total: int, steps: [string], step: int, editing: bool,
-    marked: string,
+    marked: string, binding: bool,
+    mouse-left: float, mouse-top: float, mouse-width: float, mouse-height: float,
 }
 
 export component Label inherits Text {

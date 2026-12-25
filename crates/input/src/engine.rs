@@ -1,10 +1,12 @@
 use crate::{bottom::BottomGate, *};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
 
 const REPEAT_DELAY: Duration = Duration::from_millis(360);
+const SYSTEM_REPEAT_INTERVAL: Duration = Duration::from_millis(150);
+const DPAD_POINTER_SPEED: f32 = 1000.0;
 const DOUBLE: Duration = Duration::from_millis(230);
 const HOLD: Duration = Duration::from_millis(520);
 
@@ -17,12 +19,13 @@ pub(crate) enum Effect {
 enum Source {
     Pad(u64, Button),
     Stick(u64, usize),
+    StickDirection(u64, usize, usize),
     Bottom(OutputButton),
 }
 
 impl Source {
     fn belongs(self, device: u64) -> bool {
-        matches!(self, Self::Pad(id, _) | Self::Stick(id, _) if id == device)
+        matches!(self, Self::Pad(id, _) | Self::Stick(id, _) | Self::StickDirection(id, _, _) if id == device)
     }
 }
 
@@ -30,6 +33,7 @@ impl Source {
 enum Destination {
     Output(OutputButton),
     Navigation(Navigation),
+    System(SystemAction),
 }
 
 struct Held {
@@ -60,26 +64,43 @@ struct Device {
     fn_active: bool,
     stick_center: [Option<f32>; 2],
     stick_active: [bool; 2],
+    stick_directions: [[bool; 4]; 2],
+    dpad_pointer: [bool; 4],
     nav: [Option<Navigation>; 2],
     trigger_blocked: [bool; 2],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RelativeSource {
+    Stick(usize),
+    Dpad,
+}
+
 struct RelativeInput {
     device: u64,
-    stick: usize,
+    source: RelativeSource,
     rate: (f32, f32),
+}
+
+impl RelativeInput {
+    fn prefer_strongest(self, strongest: &mut Option<Self>) {
+        if strongest.as_ref().is_none_or(|current| {
+            self.rate.0.hypot(self.rate.1) > current.rate.0.hypot(current.rate.1)
+        }) {
+            *strongest = Some(self);
+        }
+    }
 }
 
 #[derive(Default)]
 struct RelativeMotion {
-    source: Option<(u64, usize)>,
+    source: Option<(u64, RelativeSource)>,
     carry: (f32, f32),
 }
 
 impl RelativeMotion {
     fn integrate(&mut self, input: RelativeInput, seconds: f32) -> (i16, i16) {
-        let source = (input.device, input.stick);
+        let source = (input.device, input.source);
         if self.source.replace(source) != Some(source) {
             self.carry = (0.0, 0.0);
         }
@@ -89,8 +110,8 @@ impl RelativeMotion {
         )
     }
 
-    fn discard(&mut self, matches: impl FnOnce(u64, usize) -> bool) {
-        if self.source.is_some_and(|(id, stick)| matches(id, stick)) {
+    fn discard(&mut self, matches: impl FnOnce(u64, RelativeSource) -> bool) {
+        if self.source.is_some_and(|(id, source)| matches(id, source)) {
             *self = Self::default();
         }
     }
@@ -119,6 +140,7 @@ pub(crate) struct Engine {
     devices: BTreeMap<u64, Device>,
     holds: Vec<Held>,
     repeat: Option<(Navigation, Instant)>,
+    system_repeats: BTreeMap<SystemAction, Instant>,
     gamepad: Option<u64>,
     gamepad_axes: [f32; 6],
     notice: Option<Notice>,
@@ -147,6 +169,7 @@ impl Default for Engine {
             devices: BTreeMap::new(),
             holds: Vec::new(),
             repeat: None,
+            system_repeats: BTreeMap::new(),
             gamepad: None,
             gamepad_axes: [0.0; 6],
             notice: None,
@@ -193,7 +216,16 @@ impl Engine {
                 action,
                 pressed,
             }),
+            Destination::System(action) if pressed => self.emit_system(action),
+            Destination::System(_) => (),
         }
+    }
+
+    fn emit_system(&mut self, action: SystemAction) {
+        self.event(InputEvent::System {
+            generation: self.generation,
+            action,
+        });
     }
 
     fn hold(&mut self, source: Source, destination: Destination) {
@@ -234,6 +266,9 @@ impl Engine {
                     .is_some_and(|(a, _)| destination == Destination::Navigation(a))
                 {
                     self.repeat = None;
+                }
+                if let Destination::System(action) = destination {
+                    self.system_repeats.remove(&action);
                 }
                 self.emit_hold(destination, false);
             }
@@ -500,6 +535,8 @@ impl Engine {
                     fn_active: false,
                     stick_center: [None; 2],
                     stick_active: [false; 2],
+                    stick_directions: [[false; 4]; 2],
+                    dpad_pointer: [false; 4],
                     nav: [None; 2],
                     trigger_blocked: [false; 2],
                 };
@@ -588,6 +625,7 @@ impl Engine {
                 && device.held.contains(&button)
                 && !device.blocked.contains(&button)
         });
+        let mut changed_sticks = Vec::new();
         for (&id, device) in &mut self.devices {
             if device.controller != controller || device.fn_active == active {
                 continue;
@@ -596,15 +634,32 @@ impl Engine {
             for index in 0..2 {
                 let before = self.preset.stick_for_layer(index, was_active);
                 let after = self.preset.stick_for_layer(index, active);
-                if before == after {
+                let same_output = if before.mode == StickMode::Directions
+                    && after.mode == StickMode::Directions
+                {
+                    before.deadzone == after.deadzone
+                        && before.hysteresis == after.hysteresis
+                        && before.invert_y == after.invert_y
+                        && self.preset.directions_for_layer(index, was_active)
+                            == self.preset.directions_for_layer(index, active)
+                } else {
+                    before == after
+                };
+                if same_output {
                     continue;
                 }
                 block_stick(device, index, before.deadzone.min(after.deadzone));
+                changed_sticks.push((id, index));
                 self.motion
-                    .discard(|source, stick| source == id && stick == index);
+                    .discard(|source, kind| source == id && kind == RelativeSource::Stick(index));
                 self.scroll
-                    .discard(|source, stick| source == id && stick == index);
+                    .discard(|source, kind| source == id && kind == RelativeSource::Stick(index));
             }
+        }
+        if !changed_sticks.is_empty() {
+            self.release(|source| {
+                matches!(source, Source::StickDirection(id, index, _) if changed_sticks.contains(&(id, index)))
+            });
         }
     }
 
@@ -642,6 +697,14 @@ impl Engine {
             device.blocked.remove(&button)
         };
         let fn_layer = device.fn_active;
+        if !pressed
+            && button
+                .dpad_index()
+                .is_some_and(|index| std::mem::take(&mut device.dpad_pointer[index]))
+        {
+            self.motion
+                .discard(|source, kind| source == id && kind == RelativeSource::Dpad);
+        }
         if self.observe == Some(id) {
             self.event(InputEvent::PhysicalButton {
                 device: id,
@@ -676,7 +739,7 @@ impl Engine {
                 if binding != Binding::Disabled
                     && (self.preset.mode != OutputMode::Gamepad || self.claim_gamepad(id))
                 {
-                    self.bind(source, binding);
+                    self.bind(source, binding, now);
                 }
             }
         } else {
@@ -684,7 +747,7 @@ impl Engine {
         }
     }
 
-    fn bind(&mut self, source: Source, binding: Binding) {
+    fn bind(&mut self, source: Source, binding: Binding, now: Instant) {
         let output = match binding {
             Binding::Disabled => return,
             Binding::Key { key } => OutputButton::Key(key),
@@ -700,6 +763,35 @@ impl Engine {
             Binding::Chord { keys } => {
                 for key in keys {
                     self.hold(source, Destination::Output(OutputButton::Key(key)));
+                }
+                return;
+            }
+            Binding::System { action } => {
+                if matches!(self.target, Target::Game { .. })
+                    && self.preset.mode == OutputMode::KeyboardMouse
+                {
+                    if action.repeats() {
+                        // Share one repeat deadline between sources holding the same action.
+                        self.hold(source, Destination::System(action));
+                        self.system_repeats
+                            .entry(action)
+                            .or_insert(now + REPEAT_DELAY);
+                    } else {
+                        self.emit_system(action);
+                    }
+                }
+                return;
+            }
+            Binding::Pointer => {
+                if let Source::Pad(id, button) = source {
+                    if let Some(index) = button.dpad_index() {
+                        if let Some(device) = self.devices.get_mut(&id) {
+                            device.dpad_pointer[index] = true;
+                            self.motion.discard(|source, kind| {
+                                source == id && kind == RelativeSource::Dpad
+                            });
+                        }
+                    }
                 }
                 return;
             }
@@ -863,11 +955,47 @@ impl Engine {
         } else {
             None
         };
-        if std::mem::replace(&mut device.nav[index], direction) != direction {
+        let navigation_changed = std::mem::replace(&mut device.nav[index], direction) != direction;
+        let fn_layer = device.fn_active;
+        let previous = device.stick_directions[index];
+        let digital = if matches!(self.target, Target::Game { .. })
+            && self.preset.mode == OutputMode::KeyboardMouse
+            && config.mode == StickMode::Directions
+            && !observed
+            && device.stick_center[index].is_none()
+        {
+            let y = if config.invert_y { -y } else { y };
+            let values = [-y, x, y, -x];
+            std::array::from_fn(|direction| {
+                let value = values[direction];
+                if previous[direction] {
+                    value > config.deadzone
+                } else {
+                    value > 0.0 && value >= config.deadzone + config.hysteresis
+                }
+            })
+        } else {
+            [false; 4]
+        };
+        device.stick_directions[index] = digital;
+        if navigation_changed {
             let source = Source::Stick(id, index);
             self.release_navigation(source, now);
             if let Some(action) = direction {
                 self.navigate(source, action, now);
+            }
+        }
+        if previous != digital {
+            self.release(|source| {
+                matches!(source, Source::StickDirection(device, stick, dir)
+                    if device == id && stick == index && !digital[dir])
+            });
+            for direction in 0..4 {
+                if digital[direction] && !previous[direction] {
+                    let binding =
+                        self.preset.directions_for_layer(index, fn_layer)[direction].clone();
+                    self.bind(Source::StickDirection(id, index, direction), binding, now);
+                }
             }
         }
     }
@@ -921,7 +1049,7 @@ impl Engine {
         }
     }
 
-    pub fn tick(&mut self, now: Instant) {
+    pub fn tick_timeouts(&mut self, now: Instant) {
         if self
             .devices
             .values()
@@ -941,8 +1069,32 @@ impl Engine {
             self.release(|source| matches!(source, Source::Bottom(_)));
             self.event(InputEvent::BottomIdle);
         }
+    }
+
+    #[cfg(test)]
+    pub fn tick(&mut self, now: Instant) {
+        self.tick_timeouts(now);
+        self.tick_game_output(now);
+    }
+
+    /// Run after receiving physical releases, including releases detected on this tick.
+    pub fn tick_game_output(&mut self, now: Instant) {
         if !self.main_awake {
             return;
+        }
+        if !matches!(self.target, Target::Game { .. })
+            || self.preset.mode != OutputMode::KeyboardMouse
+        {
+            return;
+        }
+        for (&action, due) in &mut self.system_repeats {
+            if now >= *due {
+                self.effects.push(Effect::Event(InputEvent::System {
+                    generation: self.generation,
+                    action,
+                }));
+                *due = now + SYSTEM_REPEAT_INTERVAL;
+            }
         }
         let elapsed = self
             .last_tick
@@ -951,45 +1103,50 @@ impl Engine {
         let Some(elapsed) = elapsed else {
             return;
         };
-        if !matches!(self.target, Target::Game { .. })
-            || self.preset.mode != OutputMode::KeyboardMouse
-        {
-            return;
-        }
         let seconds = elapsed.min(Duration::from_millis(30)).as_secs_f32();
-        let mut strongest: HashMap<StickMode, RelativeInput> = HashMap::new();
+        let (mut mouse, mut wheel) = (None, None);
         for (&id, device) in &self.devices {
             if self.observing(id) {
                 continue;
             }
+            let [up, right, down, left] = device.dpad_pointer;
+            let x = f32::from(i8::from(right) - i8::from(left));
+            let y = f32::from(i8::from(down) - i8::from(up));
+            if x != 0.0 || y != 0.0 {
+                let speed = DPAD_POINTER_SPEED / x.hypot(y);
+                RelativeInput {
+                    device: id,
+                    source: RelativeSource::Dpad,
+                    rate: (x * speed, y * speed),
+                }
+                .prefer_strongest(&mut mouse);
+            }
             for index in 0..2 {
                 let config = self.preset.stick_for_layer(index, device.fn_active);
-                if !matches!(config.mode, StickMode::Mouse | StickMode::Scroll)
-                    || !device.stick_active[index]
-                    || device.stick_center[index].is_some()
-                {
+                if !device.stick_active[index] || device.stick_center[index].is_some() {
                     continue;
                 }
-                let (x, y) = curved_vector(device, index, config);
-                let rate = (x * config.speed, y * config.speed);
-                let candidate = RelativeInput {
-                    device: id,
-                    stick: index,
-                    rate,
+                let strongest = match config.mode {
+                    StickMode::Mouse => &mut mouse,
+                    StickMode::Scroll => &mut wheel,
+                    _ => continue,
                 };
-                let current = strongest.entry(config.mode).or_insert(candidate);
-                if rate.0.hypot(rate.1) > current.rate.0.hypot(current.rate.1) {
-                    *current = candidate;
+                let (x, y) = curved_vector(device, index, config);
+                RelativeInput {
+                    device: id,
+                    source: RelativeSource::Stick(index),
+                    rate: (x * config.speed, y * config.speed),
                 }
+                .prefer_strongest(strongest);
             }
         }
-        if let Some(&input) = strongest.get(&StickMode::Mouse) {
+        if let Some(input) = mouse {
             let (dx, dy) = self.motion.integrate(input, seconds);
             if dx != 0 || dy != 0 {
                 self.out(OutputEvent::Move(dx, dy));
             }
         }
-        if let Some(&input) = strongest.get(&StickMode::Scroll) {
+        if let Some(input) = wheel {
             let (x, y) = self.scroll.integrate(input, seconds);
             let horizontal = x.clamp(-32, 32) as i8;
             let vertical = y.clamp(-32, 32) as i8;
@@ -1010,6 +1167,7 @@ fn sanitize_axis(axis: Axis, value: f32) -> f32 {
 fn block_device(device: &mut Device, preset: &Preset) {
     device.blocked.extend(&device.held);
     device.nav = [None; 2];
+    device.dpad_pointer = [false; 4];
     let fn_active = std::mem::take(&mut device.fn_active);
     for index in 0..2 {
         let before = preset.stick_for_layer(index, fn_active);
@@ -1025,6 +1183,7 @@ fn block_stick(device: &mut Device, index: usize, deadzone: f32) {
     let (x, y) = vector(device, index);
     device.stick_center[index] = (x.hypot(y) > center).then_some(center);
     device.stick_active[index] = false;
+    device.stick_directions[index] = [false; 4];
 }
 
 fn trigger_button(axis: Axis) -> Button {

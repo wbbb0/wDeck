@@ -63,8 +63,8 @@ impl Backend for LinuxBackend {
     fn flush(&mut self) -> Result<(), String> {
         self.output.flush()
     }
-    fn before_navigation(&self) -> Result<(), String> {
-        self.output.verify_navigation()
+    fn verify_focus(&self) -> Result<(), String> {
+        self.output.verify_focus()
     }
     fn fence(&mut self) {
         self.output.fence();

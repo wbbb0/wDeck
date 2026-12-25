@@ -1,8 +1,10 @@
 use super::{
-    views::{binding_name, button_name, difference, mouse_name, stick_name, stick_value},
+    groups::{stick_layer_value, stick_title, ButtonGroup},
+    views::{binding_name, button_name, difference, system_name},
     *,
 };
 use crate::speed::Speed;
+use wdeck_input::SystemAction;
 use wdeck_protocol::{DeviceMap, Emphasis, MapItem, Nav};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -10,17 +12,34 @@ pub(super) enum BindingTab {
     Mouse,
     MainKeys,
     FunctionKeys,
+    System,
     Gamepad,
 }
 
 impl BindingTab {
-    const KEYBOARD_MOUSE: [Self; 3] = [Self::Mouse, Self::MainKeys, Self::FunctionKeys];
+    const KEYBOARD_MOUSE: [Self; 4] = [
+        Self::Mouse,
+        Self::MainKeys,
+        Self::FunctionKeys,
+        Self::System,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Mouse => "mouse",
+            Self::MainKeys => "main",
+            Self::FunctionKeys => "function",
+            Self::System => "system",
+            Self::Gamepad => "gamepad",
+        }
+    }
 
     fn title(self) -> &'static str {
         match self {
             Self::Mouse => "鼠标",
             Self::MainKeys => "键盘主区",
             Self::FunctionKeys => "键盘功能区",
+            Self::System => "系统功能",
             Self::Gamepad => "手柄",
         }
     }
@@ -69,7 +88,7 @@ impl Layouts {
                     if modifier {
                         View::EditorOptions
                     } else {
-                        View::Button(button, binding_tab)
+                        View::Binding(BindingSource::Button(button), binding_tab)
                     },
                 ),
                 MapPart::Stick(false) => (
@@ -255,9 +274,27 @@ impl Layouts {
                 let index = usize::from(right);
                 let old = current.stick_for_layer(index, draft.fn_layer);
                 let new = restored.stick_for_layer(index, draft.fn_layer);
+                let direction_changed = (old.mode == StickMode::Directions
+                    || new.mode == StickMode::Directions)
+                    && current.directions_for_layer(index, draft.fn_layer)
+                        != restored.directions_for_layer(index, draft.fn_layer);
                 (
-                    changed_stick_value(old, old, new),
-                    changed_stick_value(new, old, new),
+                    changed_stick_value(
+                        &current,
+                        right,
+                        draft.fn_layer,
+                        old,
+                        new,
+                        direction_changed,
+                    ),
+                    changed_stick_value(
+                        &restored,
+                        right,
+                        draft.fn_layer,
+                        old,
+                        new,
+                        direction_changed,
+                    ),
                 )
             }
         };
@@ -269,35 +306,40 @@ impl Layouts {
         Ok(model)
     }
 
-    pub(super) fn binding_page(&self, button: Button, tab: BindingTab) -> Result<Model> {
+    pub(super) fn binding_page(&self, source: BindingSource, tab: BindingTab) -> Result<Model> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
         let preset = draft.patch.apply(draft.lower.clone())?;
-        let current = preset.binding_for_layer(button, draft.fn_layer);
-        let mut model = Model::page(
-            "layout.binding",
-            format!("{}的绑定", self.device_button_name(button)),
-        );
+        let current = source.binding(&preset, draft.fn_layer);
+        let mut model = Model::page("layout.binding", format!("{}的绑定", source.title(self)));
         model.page.note = format!(
-            "{} · {} · 当前：{}",
+            "{} · 当前：{}",
             layer_name(draft.fn_layer),
-            tab.title(),
             binding_name(&current),
         );
-        let inherited = if draft.fn_layer {
-            preset.binding(button)
-        } else {
-            draft.lower.binding(button)
-        };
+        let inherited = source.binding(
+            if draft.fn_layer {
+                &preset
+            } else {
+                &draft.lower
+            },
+            false,
+        );
         model.button(
             "layout.binding.inherit",
             format!("继承 {}", binding_name(&inherited)),
-            Action::Binding(button, None),
+            Action::Binding(source, None),
         );
-        let mut disable = Field::new("layout.binding.disable", "显式禁用").action();
-        disable.inline = true;
-        model.add(disable, Action::Binding(button, Some(Binding::Disabled)));
+        add_target(
+            &mut model,
+            source,
+            &current,
+            "layout.binding.disable",
+            "显式禁用",
+            Binding::Disabled,
+            true,
+        );
         if draft.lower.mode == OutputMode::KeyboardMouse {
-            let value = match current {
+            let value = match &current {
                 Binding::Key { key } => format!("{key:?}"),
                 Binding::Chord { keys } => keys
                     .iter()
@@ -311,12 +353,31 @@ impl Layouts {
                 .value(value)
                 .edit(100);
             combo.inline = true;
-            model.add(combo, Action::Keys(button));
+            model.add(combo, Action::Keys(source));
+            if let BindingSource::Button(button) = source {
+                if let Some(group) = ButtonGroup::of(button) {
+                    let mut field =
+                        Field::new("layout.binding.group", format!("{}整组设置", group.title()))
+                            .action();
+                    field.inline = true;
+                    model.add(field, Action::Open(View::Group(button, tab)));
+                }
+            }
             let tabs = BindingTab::KEYBOARD_MOUSE;
             let index = tabs
                 .iter()
                 .position(|&candidate| candidate == tab)
                 .ok_or(LayoutError::Changed)?;
+            for (index, target) in tabs.into_iter().enumerate() {
+                let mut field = Field::new(
+                    format!("layout.binding.tab.{}", target.key()),
+                    target.title(),
+                )
+                .value(if target == tab { "selected" } else { "" })
+                .action();
+                field.inline = index > 0;
+                model.add(field, Action::Open(View::Binding(source, target)));
+            }
             for (key, nav, offset) in [
                 ("layout.binding.prev", Nav::Lb, tabs.len() - 1),
                 ("layout.binding.next", Nav::Rb, 1),
@@ -326,11 +387,11 @@ impl Layouts {
                     Field::new(key, next.title())
                         .action()
                         .footer(nav, Emphasis::Normal),
-                    Action::Open(View::Button(button, next)),
+                    Action::Open(View::Binding(source, next)),
                 );
             }
         }
-        add_binding_targets(&mut model, button, tab);
+        add_binding_targets(&mut model, source, &current, tab);
         Ok(model)
     }
 
@@ -338,23 +399,41 @@ impl Layouts {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
         let effective = draft.patch.apply(draft.lower.clone())?;
         let stick = effective.stick_for_layer(usize::from(right), draft.fn_layer);
-        let title = if right { "右摇杆" } else { "左摇杆" };
-        let mut model = Model::page("layout.stick", title);
+        let mut model = Model::page("layout.stick", stick_title(right));
         model.page.note = layer_name(draft.fn_layer).into();
+        use StickOutput::{Arrows, Custom, Mode};
         let modes = if draft.lower.mode == OutputMode::Gamepad {
-            vec![StickMode::Disabled, StickMode::Gamepad]
+            vec![Mode(StickMode::Disabled), Mode(StickMode::Gamepad)]
         } else {
-            vec![StickMode::Disabled, StickMode::Mouse, StickMode::Scroll]
+            vec![
+                Mode(StickMode::Disabled),
+                Mode(StickMode::Mouse),
+                Mode(StickMode::Scroll),
+                Arrows,
+                Custom,
+            ]
         };
+        let selected = StickOutput::current(&effective, right, draft.fn_layer);
         let index = modes
             .iter()
-            .position(|mode| *mode == stick.mode)
+            .position(|&mode| mode == selected)
             .ok_or(LayoutError::InvalidBinding)?;
         model.add(
             Field::new("layout.stick.mode", "摇杆输出")
-                .choice(modes.iter().map(|mode| stick_name(*mode)), index),
+                .choice(modes.iter().map(|mode| mode.title()), index),
             Action::StickMode(right, modes),
         );
+        if draft.lower.mode == OutputMode::KeyboardMouse {
+            model.button(
+                "layout.stick.custom",
+                if selected == Custom {
+                    "编辑四个方向"
+                } else {
+                    "自定义方向"
+                },
+                Action::Custom(GroupSource::Stick(right)),
+            );
+        }
         model.add(
             Field::new("layout.stick.deadzone", "死区 %").range(
                 0,
@@ -384,27 +463,33 @@ impl Layouts {
                 Action::StickValue(right, "speed"),
             );
         }
-        model.add(
-            Field::new("layout.stick.exponent", "曲线指数 × 100").range(
-                25,
-                500,
-                1,
-                (stick.exponent * 100.0).round() as i32,
-            ),
-            Action::StickValue(right, "exponent"),
-        );
+        if stick.mode != StickMode::Directions {
+            model.add(
+                Field::new("layout.stick.exponent", "曲线指数 × 100").range(
+                    25,
+                    500,
+                    1,
+                    (stick.exponent * 100.0).round() as i32,
+                ),
+                Action::StickValue(right, "exponent"),
+            );
+        }
         model.add(
             Field::new("layout.stick.invert", "反转纵轴").toggle(stick.invert_y),
             Action::StickValue(right, "invert"),
         );
-        let inherited = if draft.fn_layer {
-            effective.stick_for_layer(usize::from(right), false)
-        } else {
-            draft.lower.stick_for_layer(usize::from(right), false)
-        };
+        let inherited = stick_layer_value(
+            if draft.fn_layer {
+                &effective
+            } else {
+                &draft.lower
+            },
+            right,
+            false,
+        );
         model.button(
             "layout.stick.inherit",
-            format!("继承 {}", stick_value(inherited)),
+            format!("继承 {inherited}"),
             Action::StickReset(right),
         );
         Ok(model)
@@ -471,11 +556,23 @@ impl Layouts {
     }
 }
 
-fn changed_stick_value(stick: StickConfig, old: StickConfig, new: StickConfig) -> String {
+fn changed_stick_value(
+    preset: &Preset,
+    right: bool,
+    fn_layer: bool,
+    old: StickConfig,
+    new: StickConfig,
+    directions_changed: bool,
+) -> String {
+    let stick = preset.stick_for_layer(usize::from(right), fn_layer);
     let mut values = Vec::new();
-    if old.mode != new.mode || old.speed != new.speed || old.exponent != new.exponent || old == new
+    if directions_changed
+        || old.mode != new.mode
+        || old.speed != new.speed
+        || old.exponent != new.exponent
+        || old == new
     {
-        values.push(stick_value(stick));
+        values.push(stick_layer_value(preset, right, fn_layer));
     }
     if old.deadzone != new.deadzone {
         values.push(format!("死区 {:.0}%", stick.deadzone * 100.0));
@@ -512,19 +609,43 @@ impl MapPart {
     fn value(self, preset: &Preset, fn_layer: bool) -> String {
         match self {
             Self::Button(button) => binding_name(&preset.binding_for_layer(button, fn_layer)),
-            Self::Stick(right) => stick_value(preset.stick_for_layer(usize::from(right), fn_layer)),
+            Self::Stick(right) => stick_layer_value(preset, right, fn_layer),
         }
     }
 
     fn has_fn_override(self, preset: &Preset) -> bool {
         match self {
             Self::Button(button) => preset.fn_bindings.contains_key(&button),
-            Self::Stick(right) => fn_stick(preset, right).is_some(),
+            Self::Stick(right) => {
+                fn_stick(preset, right).is_some()
+                    || preset.fn_stick_directions[usize::from(right)].is_some()
+            }
         }
     }
 }
 
-fn add_binding_targets(model: &mut Model, button: Button, tab: BindingTab) {
+fn add_target(
+    model: &mut Model,
+    source: BindingSource,
+    current: &Binding,
+    key: impl Into<String>,
+    title: impl Into<String>,
+    binding: Binding,
+    inline: bool,
+) {
+    let mut field = Field::new(key, title)
+        .value(if current == &binding { "selected" } else { "" })
+        .action();
+    field.inline = inline;
+    model.add(field, Action::Binding(source, Some(binding)));
+}
+
+fn add_binding_targets(
+    model: &mut Model,
+    source: BindingSource,
+    current: &Binding,
+    tab: BindingTab,
+) {
     match tab {
         BindingTab::MainKeys | BindingTab::FunctionKeys => {
             let rows = if tab == BindingTab::MainKeys {
@@ -534,50 +655,97 @@ fn add_binding_targets(model: &mut Model, button: Button, tab: BindingTab) {
             };
             for row in rows {
                 for (index, &key) in row.iter().enumerate() {
-                    let mut field = Field::new(
+                    add_target(
+                        model,
+                        source,
+                        current,
                         format!("layout.binding.key.{key:?}"),
                         keyboard_target_name(key),
-                    )
-                    .action();
-                    field.inline = index > 0;
-                    model.add(field, Action::Binding(button, Some(Binding::Key { key })));
+                        Binding::Key { key },
+                        index > 0,
+                    );
                 }
             }
         }
         BindingTab::Mouse => {
-            for &mouse in MouseButton::ALL {
-                model.button(
-                    &format!("layout.binding.mouse.{mouse:?}"),
-                    mouse_name(mouse),
-                    Action::Binding(button, Some(Binding::MouseButton { button: mouse })),
-                );
-            }
-            for (key, title, horizontal, vertical) in [
-                ("up", "滚轮上", 0, -1),
-                ("down", "滚轮下", 0, 1),
-                ("left", "滚轮左", -1, 0),
-                ("right", "滚轮右", 1, 0),
-            ] {
-                model.button(
-                    &format!("layout.binding.scroll.{key}"),
+            let mouse = |button, title| {
+                (
+                    format!("layout.binding.mouse.{button:?}"),
                     title,
-                    Action::Binding(
-                        button,
-                        Some(Binding::Scroll {
-                            horizontal,
-                            vertical,
-                        }),
-                    ),
-                );
+                    Binding::MouseButton { button },
+                )
+            };
+            let scroll = |key, title, horizontal, vertical| {
+                (
+                    format!("layout.binding.scroll.{key}"),
+                    title,
+                    Binding::Scroll {
+                        horizontal,
+                        vertical,
+                    },
+                )
+            };
+            let front = [
+                mouse(MouseButton::Left, "左键"),
+                mouse(MouseButton::Middle, "中键"),
+                mouse(MouseButton::Right, "右键"),
+                scroll("up", "滚轮上", 0, -1),
+            ];
+            let middle = [
+                mouse(MouseButton::Forward, "前进侧键"),
+                scroll("left", "滚轮左", -1, 0),
+                scroll("right", "滚轮右", 1, 0),
+            ];
+            let back = [
+                mouse(MouseButton::Back, "后退侧键"),
+                scroll("down", "滚轮下", 0, 1),
+            ];
+            for row in [front.as_slice(), middle.as_slice(), back.as_slice()] {
+                for (index, (key, title, binding)) in row.iter().enumerate() {
+                    add_target(
+                        model,
+                        source,
+                        current,
+                        key,
+                        *title,
+                        binding.clone(),
+                        index > 0,
+                    );
+                }
             }
         }
         BindingTab::Gamepad => {
-            for &output in Button::ALL.iter().filter(|button| button.virtual_target()) {
-                model.button(
-                    &format!("layout.binding.pad.{output:?}"),
-                    button_name(output),
-                    Action::Binding(button, Some(Binding::GamepadButton { button: output })),
-                );
+            for row in GAMEPAD_TARGETS {
+                for (index, &output) in row
+                    .iter()
+                    .filter(|button| button.virtual_target())
+                    .enumerate()
+                {
+                    add_target(
+                        model,
+                        source,
+                        current,
+                        format!("layout.binding.pad.{output:?}"),
+                        button_name(output),
+                        Binding::GamepadButton { button: output },
+                        index > 0,
+                    );
+                }
+            }
+        }
+        BindingTab::System => {
+            for row in SYSTEM_TARGETS {
+                for (index, &action) in row.iter().enumerate() {
+                    add_target(
+                        model,
+                        source,
+                        current,
+                        format!("layout.binding.system.{action:?}"),
+                        system_name(action),
+                        Binding::System { action },
+                        index > 0,
+                    );
+                }
             }
         }
     }
@@ -615,9 +783,26 @@ const FUNCTION_KEYS: &[&[Key]] = {
     use Key::*;
     &[
         &[Escape, F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12],
-        &[Insert, Home, PageUp, Delete, End, PageDown, Menu],
-        &[Up],
-        &[Left, Down, Right],
+        &[Insert, Home, PageUp, Up],
+        &[Delete, End, PageDown, Menu, Left, Down, Right],
+    ]
+};
+const GAMEPAD_TARGETS: &[&[Button]] = {
+    use Button::*;
+    &[
+        &[LeftTrigger, LeftShoulder, RightShoulder, RightTrigger],
+        &[Up, North],
+        &[Left, Down, Right, West, South, East],
+        &[LeftStick, Select, Start, RightStick],
+        &[BackLeft, BackRight],
+    ]
+};
+const SYSTEM_TARGETS: &[&[SystemAction]] = {
+    use SystemAction::*;
+    &[
+        &[VolumeUp, VolumeDown, Mute],
+        &[BrightnessUp, BrightnessDown, DoNotDisturb],
+        &[Home, Previous, Switcher, Sidebar, PowerMenu],
     ]
 };
 
@@ -661,7 +846,7 @@ fn keyboard_target_name(key: Key) -> String {
     .into()
 }
 
-fn layer_name(fn_layer: bool) -> &'static str {
+pub(super) fn layer_name(fn_layer: bool) -> &'static str {
     if fn_layer {
         "Fn 层"
     } else {

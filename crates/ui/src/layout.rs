@@ -1,6 +1,6 @@
 //! Sheet geometry in logical units. Layout, directional focus, clipping and
 //! rendering share the same rows. No pixel coordinates travel over IPC.
-use crate::scroll::Bounds;
+use crate::{binding, scroll::Bounds};
 use std::ops::Range;
 use wdeck_protocol::{Nav, Page, Style};
 
@@ -14,11 +14,12 @@ pub(crate) struct Metrics {
     grid: bool,
     control_center: bool,
     document: bool,
+    binding_width: f32,
 }
 impl Metrics {
     pub fn new(p: &Page, width: f32, compact: bool, hide_title: bool) -> Self {
         let (height, gap, pad) = match p.style {
-            _ if p.id == "layout.binding" => (46., 6., 26.),
+            _ if binding::is_picker(&p.id) => (42., 6., 36.),
             Style::Tiles => (116., 16., 39.),
             Style::Appearance => (76., 16., 39.),
             Style::ControlCenter => (60., 9., 12.),
@@ -37,10 +38,7 @@ impl Metrics {
                 width * 0.31 + 24.
             };
         let (columns, grid) = match p.style {
-            _ if p.id == "layout.binding" => (
-                ((available + gap) / (49. + gap)).floor().clamp(1., 14.) as usize,
-                false,
-            ),
+            _ if binding::is_picker(&p.id) => (usize::MAX, false),
             Style::Tiles => (2, true),
             Style::Appearance => (4, true),
             Style::ControlCenter => (2, true),
@@ -76,6 +74,11 @@ impl Metrics {
             grid,
             control_center: p.style == Style::ControlCenter,
             document: p.style == Style::Reader,
+            binding_width: if binding::is_picker(&p.id) {
+                available.max(1.)
+            } else {
+                0.
+            },
         }
     }
 }
@@ -85,6 +88,14 @@ pub(crate) struct Row {
     pub fields: Range<usize>,
     pub top: f32,
     pub y: f32,
+    pub cells: Vec<binding::Cell>,
+}
+#[derive(Default)]
+pub(crate) struct MouseOutline {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
 }
 #[derive(Default)]
 pub(crate) struct Flow {
@@ -92,6 +103,7 @@ pub(crate) struct Flow {
     pub rows: Vec<Row>,
     pub extent: f32,
     pub scroll: f32,
+    pub mouse: MouseOutline,
     initialized: bool,
     viewport: f32,
     manual: bool,
@@ -100,6 +112,7 @@ pub(crate) struct Flow {
 impl Flow {
     pub fn build(&mut self, p: &Page, metrics: Metrics) {
         self.rows.clear();
+        self.mouse = MouseOutline::default();
         self.metrics = metrics;
         let mut top = metrics.head;
         for (i, f) in p.fields.iter().enumerate() {
@@ -118,13 +131,56 @@ impl Flow {
                     continue;
                 }
             }
-            let y = top + if f.section.is_empty() { 0. } else { 26. };
+            let separation = if metrics.binding_width > 0. {
+                self.rows.last().map_or(0., |last| {
+                    let previous = &p.fields[last.fields.start];
+                    if binding::is_tab(previous) != binding::is_tab(f)
+                        || binding::is_target(previous) != binding::is_target(f)
+                    {
+                        14.
+                    } else if binding::is_mouse(previous) && binding::is_mouse(f) {
+                        12.
+                    } else {
+                        0.
+                    }
+                })
+            } else {
+                0.
+            };
+            let y = top + if f.section.is_empty() { 0. } else { 26. } + separation;
             self.rows.push(Row {
                 fields: i..i + 1,
                 top,
                 y,
+                cells: Vec::new(),
             });
             top = y + metrics.height + metrics.gap;
+        }
+        if metrics.binding_width > 0. {
+            for row in &mut self.rows {
+                row.cells = binding::cells(
+                    &p.fields[row.fields.clone()],
+                    metrics.binding_width,
+                    metrics.gap,
+                );
+            }
+            let mut mouse_rows = self
+                .rows
+                .iter()
+                .filter(|row| binding::is_mouse(&p.fields[row.fields.start]));
+            if let Some(first) = mouse_rows.next() {
+                let last = mouse_rows.next_back().unwrap_or(first);
+                let body = binding::mouse_body(metrics.binding_width);
+                let mouse_top = first.y - 10.;
+                let bottom = last.y + metrics.height + 34.;
+                self.mouse = MouseOutline {
+                    left: body.left,
+                    top: mouse_top,
+                    width: body.width,
+                    height: bottom - mouse_top,
+                };
+                top = top.max(bottom);
+            }
         }
         self.extent = top + if p.dialog() { 12. } else { 4. };
     }
@@ -156,7 +212,18 @@ impl Flow {
         let Some(dest) = self.rows.get(next) else {
             return index;
         };
-        let column = if self.metrics.grid {
+        let column = if let Some(current) = row.cells.get(col) {
+            let center = current.center();
+            dest.cells
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    (a.center() - center)
+                        .abs()
+                        .total_cmp(&(b.center() - center).abs())
+                })
+                .map_or(col, |(i, _)| i)
+        } else if self.metrics.grid {
             col
         } else {
             // Pick the destination cell under the current cell's center.

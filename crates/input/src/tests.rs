@@ -547,6 +547,271 @@ fn fn_sticks_require_recenter_only_when_their_output_changes() {
 }
 
 #[test]
+fn digital_direction_and_system_bindings_round_trip_and_validate() {
+    let old: Preset =
+        serde_json::from_str(r#"{"bindings":{"south":{"kind":"disabled"}}}"#).unwrap();
+    let old_json = serde_json::to_value(&old).unwrap();
+    for field in [
+        "stick_directions",
+        "fn_stick_directions",
+        "fn_stick_direction_inherit",
+    ] {
+        assert!(old_json.get(field).is_none());
+    }
+    assert_eq!(
+        old.directions_for_layer(0, true),
+        &[
+            Binding::Disabled,
+            Binding::Disabled,
+            Binding::Disabled,
+            Binding::Disabled
+        ]
+    );
+
+    let mut preset = Preset::desktop();
+    preset.left_stick = StickConfig::for_mode(StickMode::Directions);
+    preset.stick_directions[0][0] = Binding::Chord {
+        keys: vec![Key::Control, Key::W],
+    };
+    preset.fn_stick_directions[0] = Some(preset.stick_directions[0].clone());
+    preset.fn_stick_directions[0].as_mut().unwrap()[0] = Binding::System {
+        action: SystemAction::BrightnessUp,
+    };
+    preset.bindings.insert(Button::Right, Binding::Pointer);
+    assert!(preset.validate().is_ok());
+    let json = serde_json::to_string(&preset).unwrap();
+    assert_eq!(serde_json::from_str::<Preset>(&json).unwrap(), preset);
+    assert!(serde_json::from_str::<Preset>(&json.replace("brightness_up", "shutdown")).is_err());
+
+    for binding in [
+        Binding::Pointer,
+        Binding::Chord {
+            keys: vec![Key::Alt, Key::Alt],
+        },
+        Binding::Chord { keys: vec![Key::A] },
+        Binding::GamepadButton {
+            button: Button::Home,
+        },
+        Binding::Scroll {
+            horizontal: 0,
+            vertical: 0,
+        },
+    ] {
+        let mut invalid = preset.clone();
+        invalid.stick_directions[0][0] = binding.clone();
+        assert!(invalid.validate().is_err());
+        invalid.stick_directions[0][0] = Binding::Disabled;
+        invalid.fn_stick_directions[0].as_mut().unwrap()[0] = binding;
+        assert!(invalid.validate().is_err());
+    }
+    for source in [Button::South, Button::Home, Button::QuickAccess] {
+        let mut invalid = preset.clone();
+        invalid.fn_bindings.insert(source, Binding::Pointer);
+        assert!(invalid.validate().is_err());
+    }
+    let mut unresolved = preset.clone();
+    unresolved.fn_stick_direction_inherit[0][0] = true;
+    assert!(unresolved.validate().is_err());
+    unresolved.fn_stick_directions[0].as_mut().unwrap()[0] =
+        unresolved.stick_directions[0][0].clone();
+    assert!(unresolved.validate().is_ok());
+    for mut gamepad in [Preset::gamepad(), Preset::native()] {
+        gamepad.bindings.insert(
+            Button::South,
+            Binding::System {
+                action: SystemAction::Mute,
+            },
+        );
+        assert!(gamepad.validate().is_err());
+    }
+}
+
+#[test]
+fn digital_stick_directions_use_independent_hysteresis_and_share_output_holds() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    let mut preset = Preset::desktop();
+    preset.left_stick = StickConfig {
+        invert_y: true,
+        ..StickConfig::for_mode(StickMode::Directions)
+    };
+    preset.stick_directions[0][0] = Binding::Chord {
+        keys: vec![Key::Shift, Key::A],
+    };
+    preset.stick_directions[0][1] = Binding::Key { key: Key::A };
+    attach(&mut engine, 1, vec![], [0.0; 6], now);
+    focus(&mut engine, GAME, preset);
+    axis(&mut engine, 1, Axis::LeftY, 0.4, now);
+    assert!(take(&mut engine).1.is_empty());
+    axis(&mut engine, 1, Axis::LeftY, 0.5, now);
+    assert_eq!(
+        take(&mut engine).1,
+        [key(Key::Shift, true), key(Key::A, true)]
+    );
+
+    axis(&mut engine, 1, Axis::LeftX, 0.6, now);
+    axis(&mut engine, 1, Axis::LeftY, 0.4, now);
+    assert!(take(&mut engine).1.is_empty());
+    axis(&mut engine, 1, Axis::LeftY, 0.3, now);
+    axis(&mut engine, 1, Axis::LeftX, 0.4, now);
+    assert_eq!(take(&mut engine).1, [key(Key::Shift, false)]);
+    axis(&mut engine, 1, Axis::LeftX, 0.3, now);
+    assert_eq!(take(&mut engine).1, [key(Key::A, false)]);
+}
+
+#[test]
+fn changed_fn_direction_table_releases_and_blocks_only_its_controller_and_stick() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    let mut preset = Preset::desktop();
+    preset.fn_button = Some(Button::Extra);
+    preset.left_stick = StickConfig::for_mode(StickMode::Directions);
+    preset.right_stick = preset.left_stick;
+    preset.stick_directions[0][1] = Binding::Key { key: Key::D };
+    preset.stick_directions[1][1] = Binding::Key { key: Key::F };
+    let mut overlay = preset.stick_directions[0].clone();
+    overlay[1] = Binding::Key { key: Key::A };
+    preset.fn_stick_directions[0] = Some(overlay);
+    attach(&mut engine, 1, vec![], [0.0; 6], now);
+    attach(&mut engine, 2, vec![], [0.0; 6], now);
+    focus(&mut engine, GAME, preset);
+    axis(&mut engine, 1, Axis::LeftX, 0.8, now);
+    axis(&mut engine, 1, Axis::RightX, 0.8, now);
+    axis(&mut engine, 2, Axis::LeftX, 0.8, now);
+    assert_eq!(take(&mut engine).1, [key(Key::D, true), key(Key::F, true)]);
+    button(&mut engine, 1, Button::Extra, true, now);
+    axis(&mut engine, 2, Axis::LeftX, 0.0, now);
+    assert_eq!(take(&mut engine).1, [key(Key::D, false)]);
+    axis(&mut engine, 1, Axis::LeftX, 0.6, now);
+    axis(&mut engine, 1, Axis::LeftY, 0.6, now);
+    axis(&mut engine, 1, Axis::LeftX, 0.0, now);
+    assert!(take(&mut engine).1.is_empty());
+    axis(&mut engine, 1, Axis::LeftY, 0.0, now);
+    axis(&mut engine, 1, Axis::LeftX, 0.8, now);
+    assert_eq!(take(&mut engine).1, [key(Key::A, true)]);
+    button(&mut engine, 1, Button::Extra, false, now);
+    assert_eq!(take(&mut engine).1, [key(Key::A, false)]);
+    engine.physical(PhysicalEvent::Disconnect { device: 1 }, now);
+    assert_eq!(take(&mut engine).1, [key(Key::F, false)]);
+}
+
+#[test]
+fn dpad_pointer_cancels_opposites_normalizes_diagonals_and_stops_on_release() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    let mut preset = Preset::desktop();
+    preset.fn_button = Some(Button::Extra);
+    preset.fn_bindings.insert(Button::Right, Binding::Disabled);
+    for source in [Button::Up, Button::Right, Button::Down, Button::Left] {
+        preset.bindings.insert(source, Binding::Pointer);
+    }
+    attach(&mut engine, 1, vec![], [0.0; 6], now);
+    focus(&mut engine, GAME, preset.clone());
+    engine.tick(now);
+    button(&mut engine, 1, Button::Right, true, now);
+    button(&mut engine, 1, Button::Extra, true, now);
+    engine.tick(at(now, 20));
+    assert_eq!(take(&mut engine).1, [OutputEvent::Move(20, 0)]);
+    button(&mut engine, 1, Button::Up, true, at(now, 20));
+    engine.tick(at(now, 40));
+    assert_eq!(take(&mut engine).1, [OutputEvent::Move(14, -14)]);
+    button(&mut engine, 1, Button::Left, true, at(now, 40));
+    engine.tick(at(now, 60));
+    assert_eq!(take(&mut engine).1, [OutputEvent::Move(0, -20)]);
+    button(&mut engine, 1, Button::Down, true, at(now, 60));
+    engine.tick(at(now, 80));
+    assert!(take(&mut engine).1.is_empty());
+    for source in [Button::Up, Button::Right, Button::Down, Button::Left] {
+        button(&mut engine, 1, source, false, at(now, 100));
+    }
+    engine.tick(at(now, 100));
+    assert!(take(&mut engine).1.is_empty());
+    button(&mut engine, 1, Button::Right, true, at(now, 100));
+    engine.tick(at(now, 120));
+    assert!(take(&mut engine).1.is_empty());
+
+    button(&mut engine, 1, Button::Up, true, at(now, 120));
+    focus(&mut engine, GAME, preset);
+    engine.tick(at(now, 140));
+    assert!(take(&mut engine).1.is_empty());
+    button(&mut engine, 1, Button::Up, false, at(now, 140));
+    button(&mut engine, 1, Button::Up, true, at(now, 140));
+    engine.tick(at(now, 160));
+    assert_eq!(take(&mut engine).1, [OutputEvent::Move(0, -20)]);
+}
+
+#[test]
+fn system_actions_repeat_only_while_held_in_a_live_game_context() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    let mut preset = Preset::desktop();
+    let volume = SystemAction::VolumeUp;
+    let mute = SystemAction::Mute;
+    let switcher = SystemAction::Switcher;
+    for (source, action) in [
+        (Button::South, volume),
+        (Button::East, mute),
+        (Button::North, switcher),
+        (Button::West, volume),
+    ] {
+        preset.bindings.insert(source, Binding::System { action });
+    }
+    let event = |generation, action| InputEvent::System { generation, action };
+    attach(&mut engine, 1, vec![], [0.0; 6], now);
+    focus(&mut engine, GAME, preset.clone());
+    take(&mut engine);
+    for source in [Button::South, Button::East, Button::North, Button::West] {
+        button(&mut engine, 1, source, true, now);
+        button(&mut engine, 1, source, true, now);
+    }
+    assert_eq!(
+        take(&mut engine),
+        (
+            vec![event(1, volume), event(1, mute), event(1, switcher)],
+            vec![]
+        )
+    );
+    engine.tick(at(now, 359));
+    assert!(take(&mut engine).0.is_empty());
+    engine.tick(at(now, 1000));
+    engine.tick(at(now, 1001));
+    assert_eq!(take(&mut engine).0, [event(1, volume)]);
+    button(&mut engine, 1, Button::South, false, at(now, 1150));
+    engine.tick(at(now, 1150));
+    assert_eq!(take(&mut engine).0, [event(1, volume)]);
+    button(&mut engine, 1, Button::West, false, at(now, 1300));
+    engine.tick(at(now, 1300));
+    assert!(take(&mut engine).0.is_empty());
+
+    button(&mut engine, 1, Button::South, true, at(now, 1400));
+    assert_eq!(take(&mut engine).0, [event(1, volume)]);
+    focus(&mut engine, GAME, preset.clone());
+    take(&mut engine);
+    engine.tick(at(now, 1800));
+    assert!(take(&mut engine).0.is_empty());
+    button(&mut engine, 1, Button::South, false, at(now, 1800));
+    button(&mut engine, 1, Button::South, true, at(now, 1800));
+    assert_eq!(take(&mut engine).0, [event(2, volume)]);
+    engine.configure(InputCommand::ObserveDevice(Some(1)), at(now, 1810));
+    engine.tick(at(now, 2300));
+    assert!(take(&mut engine).0.is_empty());
+
+    engine.configure(InputCommand::ObserveDevice(None), at(now, 2310));
+    focus(&mut engine, UI, preset);
+    take(&mut engine);
+    button(&mut engine, 1, Button::South, false, at(now, 2310));
+    button(&mut engine, 1, Button::South, true, at(now, 2310));
+    assert_eq!(
+        take(&mut engine).0,
+        [InputEvent::Navigate {
+            generation: 3,
+            action: Navigation::Confirm,
+            pressed: true
+        }]
+    );
+}
+
+#[test]
 fn scroll_resets_fractional_motion_when_source_changes() {
     let now = Instant::now();
     let mut engine = Engine::default();

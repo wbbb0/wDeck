@@ -1,4 +1,5 @@
 use crate::{
+    binding,
     images::{Cache, Size},
     layout::{Flow, Metrics},
     strings, sync_rows, Deck, Line, SheetData,
@@ -182,7 +183,11 @@ impl Panel {
             self.guard_until = Some(Instant::now() + Duration::from_millis(450));
         }
         self.footer = footer;
-        let key = if same && page.cursor.is_empty() {
+        let binding_changed = binding::is_picker(&page.id)
+            && (!same
+                || page.title != self.page.title
+                || binding::selected_tab(&page) != binding::selected_tab(&self.page));
+        let key = if same && page.cursor.is_empty() && !binding_changed {
             self.field().map(|f| f.key.as_str()).unwrap_or_default()
         } else {
             &page.cursor
@@ -192,13 +197,23 @@ impl Panel {
             .iter()
             .position(|f| f.key == key)
             .unwrap_or_else(|| {
-                if same {
+                if binding_changed {
+                    page.fields
+                        .iter()
+                        .position(|f| binding::is_target(f) && f.value == "selected" && !f.disabled)
+                        .or_else(|| {
+                            page.fields
+                                .iter()
+                                .position(|f| binding::is_target(f) && !f.disabled)
+                        })
+                        .unwrap_or_default()
+                } else if same {
                     self.index.min(page.fields.len().saturating_sub(1))
                 } else {
                     0
                 }
             });
-        if !same {
+        if !same || binding_changed {
             self.offset = 0;
             self.flow = Flow::default();
         }
@@ -399,6 +414,13 @@ impl Panel {
                     row.fields.len()
                 } as i32;
                 item.top = row.y;
+                if let Some(cell) = row.cells.get(column) {
+                    item.left = cell.left;
+                    item.width = cell.width;
+                    item.binding_style = binding::style(field).into();
+                    item.on = field.value == "selected";
+                    item.value = if item.on { "" } else { field.value.as_str() }.into();
+                }
                 items.push(item);
             }
         }
@@ -423,6 +445,11 @@ impl Panel {
             pad: metrics.pad,
             head: metrics.head,
             hide_title,
+            binding: binding::is_picker(&p.id),
+            mouse_left: self.flow.mouse.left,
+            mouse_top: self.flow.mouse.top,
+            mouse_width: self.flow.mouse.width,
+            mouse_height: self.flow.mouse.height,
             row_height: metrics.height,
             buttons: actions,
             button_height,

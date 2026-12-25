@@ -39,9 +39,13 @@ impl InputRoute {
     }
 
     fn button(&mut self, pressed: bool) {
+        self.pad_button(Button::South, pressed);
+    }
+
+    fn pad_button(&mut self, button: Button, pressed: bool) {
         self.physical(PhysicalEvent::Button {
             device: 1,
-            button: Button::South,
+            button,
             pressed,
         });
     }
@@ -142,6 +146,12 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
         preset
             .bindings
             .insert(Button::South, Binding::Chord { keys: keys.into() });
+        preset.bindings.insert(
+            Button::North,
+            Binding::System {
+                action: SystemAction::Mute,
+            },
+        );
         preset
     });
     let (events, observed) = mpsc::channel();
@@ -159,7 +169,7 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
         id: 1,
         name: "fixture pad".into(),
         path: "synthetic".into(),
-        buttons: vec![Button::South],
+        buttons: vec![Button::South, Button::North],
         axes: Vec::new(),
     };
     route.physical(PhysicalEvent::Connect {
@@ -238,4 +248,44 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
         connection.query_keymap().unwrap().reply().unwrap().keys,
         [0; 32]
     );
+
+    // A system-only batch must also verify both X11 and Gamescope focus.
+    generation += 1;
+    focus(windows[0]);
+    route.begin(generation);
+    route.confirm(generation, windows[0], &presets[0]);
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::FocusReady { generation }
+    );
+    route.pad_button(Button::North, true);
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::System {
+            generation,
+            action: SystemAction::Mute
+        }
+    );
+    route.pad_button(Button::North, false);
+    connection
+        .change_property32(
+            PropMode::REPLACE,
+            root,
+            base,
+            AtomEnum::CARDINAL,
+            &[windows[1]],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    route.pad_button(Button::North, true);
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::OutputLost { generation }
+    );
+    assert!(matches!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::Error { .. }
+    ));
+    assert!(route.observed.try_recv().is_err());
 }

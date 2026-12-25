@@ -557,12 +557,28 @@ impl Core {
     }
 
     fn request_quick_toggle(&mut self, role: Role, control: QuickControl, on: bool) -> Result<()> {
-        if !self.managed || self.pages.quick_toggles.contains_key(&control) {
-            return Ok(());
-        }
         let Some(scope) = self.pages.scope(role).cloned() else {
             return Ok(());
         };
+        self.queue_toggle(control, on, scope)
+    }
+
+    pub(crate) fn toggle_game_mute(&mut self) -> Result<()> {
+        let Some(output) = &self.control.snapshot.output_volume else {
+            self.workers
+                .queue(Work::Refresh(crate::workers::DeviceLane::Audio));
+            self.inform("静音暂不可用");
+            return Ok(());
+        };
+        let on = !output.level.muted;
+        let scope = self.focus.mapped_audio();
+        self.queue_toggle(QuickControl::Mute, on, scope)
+    }
+
+    fn queue_toggle(&mut self, control: QuickControl, on: bool, scope: audio::Scope) -> Result<()> {
+        if !self.managed || self.pages.quick_toggles.contains_key(&control) {
+            return Ok(());
+        }
         let s = &self.control.snapshot;
         let (target, actual) = match control {
             QuickControl::Wifi if s.wifi_switch => (QuickTarget::Wifi, s.wifi),
@@ -708,13 +724,7 @@ impl Core {
                     "light" | "dark" => theme.light = key == "light",
                     _ => theme.accent = key[5..].parse::<u8>()?.min(7),
                 }
-                db::set(&self.db, "theme", &theme)?;
-                self.theme = theme;
-                self.ui.broadcast(Event::Theme(self.theme.clone()));
-                self.send_input(Input::SetQuiet(self.theme.quiet))?;
-                if self.theme.quiet {
-                    self.hide_toast()?;
-                }
+                self.apply_theme(theme)?;
             }
             (View::Storage, "root") => {
                 self.pages.root_picker = true;
@@ -768,15 +778,7 @@ impl Core {
                 return self.set_volume(r, false, value.parse()?);
             }
             (View::Shelf(ShelfTab::Controls), "brightness") => {
-                let level = value.parse::<u8>()?;
-                let ticket = self.pages.next();
-                if !self.control.brightness.request(ticket, level, |write| {
-                    self.workers.queue(Work::Brightness(write))
-                }) {
-                    eprintln!("wDeck brightness source=quick ticket={ticket} target={level} result=queue-full");
-                    self.inform("亮度调节繁忙，请稍后重试");
-                }
-                return self.update_quick();
+                return self.request_main_brightness(value.parse()?);
             }
             (View::Shelf(ShelfTab::Controls), key) => {
                 if let Some(control) = QuickControl::for_key(key) {
@@ -803,6 +805,43 @@ impl Core {
         }
         self.render_page(r)
     }
+    pub(crate) fn apply_theme(&mut self, theme: Theme) -> Result<()> {
+        db::set(&self.db, "theme", &theme)?;
+        self.theme = theme;
+        self.ui.broadcast(Event::Theme(self.theme.clone()));
+        self.send_input(Input::SetQuiet(self.theme.quiet))?;
+        if self.theme.quiet {
+            self.hide_toast()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn step_main_brightness(&mut self, up: bool) -> Result<()> {
+        let Some(light) = &self.control.snapshot.main_backlight else {
+            return Ok(());
+        };
+        if let Some(level) = self.control.brightness.stepped(light, up) {
+            self.request_main_brightness(level)?;
+        }
+        Ok(())
+    }
+
+    fn request_main_brightness(&mut self, level: u8) -> Result<()> {
+        if !self.managed || crate::idle::developer_dark(&self.paths.runtime) {
+            return Ok(());
+        }
+        let ticket = self.pages.next();
+        if !self.control.brightness.request(ticket, level, |write| {
+            self.workers.queue(Work::Brightness(write))
+        }) {
+            eprintln!(
+                "wDeck brightness source=quick ticket={ticket} target={level} result=queue-full"
+            );
+            self.inform("亮度调节繁忙，请稍后重试");
+        }
+        self.update_quick()
+    }
+
     fn execute(&mut self, role: Role, key: &str) -> Result<()> {
         if self.control.leaving.is_some() {
             return Ok(());

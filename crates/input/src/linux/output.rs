@@ -186,12 +186,12 @@ impl Output {
         self.next_focus_check = None;
     }
 
-    pub fn verify_navigation(&self) -> Result<(), String> {
+    pub fn verify_focus(&self) -> Result<(), String> {
         if let Some(window) = self.window {
             self.x11
                 .as_ref()
                 .ok_or("main Xwayland connection unavailable")?
-                .check_focus(window, None)?;
+                .check_focus(window, self.game_target.then_some(&self.gamescope_seen))?;
         }
         Ok(())
     }
@@ -813,7 +813,7 @@ mod tests {
         output
             .prepare(Target::Ui { window }, OutputMode::KeyboardMouse)
             .unwrap();
-        output.verify_navigation().unwrap();
+        output.verify_focus().unwrap();
         output.write(down).unwrap();
         output
             .write(OutputEvent::Button(OutputButton::Key(Key::Enter), false))
@@ -833,6 +833,6 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        assert!(output.verify_navigation().is_err());
+        assert!(output.verify_focus().is_err());
     }
 }

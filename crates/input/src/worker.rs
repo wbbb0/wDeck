@@ -62,7 +62,7 @@ pub(crate) trait Backend: Send + 'static {
     fn flush(&mut self) -> Result<(), String> {
         Ok(())
     }
-    fn before_navigation(&self) -> Result<(), String> {
+    fn verify_focus(&self) -> Result<(), String> {
         Ok(())
     }
     fn fence(&mut self) {}
@@ -148,7 +148,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                 for &device in &disconnected {
                     engine.physical(PhysicalEvent::Disconnect { device }, now);
                 }
-                engine.tick(now);
+                engine.tick_timeouts(now);
                 for event in batch {
                     match event {
                         Ok(PhysicalEvent::Disconnect { .. }) => (),
@@ -162,6 +162,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                         Err(message) => engine.event(InputEvent::Error { message }),
                     }
                 }
+                engine.tick_game_output(now);
                 engine.repeat_navigation(now);
                 if let Some(message) = output_fault {
                     fault(&mut engine, &mut backend, &event_tx, message);
@@ -335,11 +336,14 @@ fn drain(
         result = backend.flush();
     }
     if result.is_ok()
-        && outgoing
-            .iter()
-            .any(|event| matches!(event, InputEvent::Navigate { pressed: true, .. }))
+        && outgoing.iter().any(|event| {
+            matches!(
+                event,
+                InputEvent::Navigate { pressed: true, .. } | InputEvent::System { .. }
+            )
+        })
     {
-        result = backend.before_navigation();
+        result = backend.verify_focus();
     }
     for event in outgoing {
         if result.is_ok()

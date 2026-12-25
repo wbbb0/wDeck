@@ -32,12 +32,11 @@ impl FocusGuard {
             return None;
         }
         self.cancel();
-        focus.epoch += 1;
+        focus.retire_input();
         // Retire delayed platform failures as well as delayed input acks.
         // The pause sends no focus command, so the next real request will
         // simply advance past this unused compositor generation.
         focus.compositor += 2;
-        focus.confirmed = false;
         focus.target = None;
         focus.phase = Phase::Idle;
         focus.since = None;
@@ -310,9 +309,8 @@ impl Core {
             .map(|m| m.2)
             .or_else(|| self.focus_guard.recovery.as_ref().and_then(|r| r.menu));
         self.focus_guard.cancel();
-        self.focus.epoch += 1;
+        self.focus.retire_input();
         self.focus.compositor += 2;
-        self.focus.confirmed = false;
         self.focus.target = None;
         self.focus.phase = Phase::Idle;
         self.focus.since = None;
@@ -440,9 +438,8 @@ impl Core {
         self.focus_guard.cancel();
         self.device_surface(None)?;
         self.waiting = Some((role, task.into(), passive, Instant::now()));
-        self.focus.confirmed = false;
+        self.focus.retire_input();
         self.focus.target = None;
-        self.focus.epoch += 1;
         self.focus.phase = Phase::Release;
         self.focus.since = Some(Instant::now());
         self.send_input(Input::BeginFocus {
@@ -821,12 +818,35 @@ impl Core {
         }
         self.toggle(Role::Switcher)
     }
+    fn mapped_action(&mut self, action: wdeck_input::SystemAction) -> Result<()> {
+        use wdeck_input::SystemAction as Action;
+        match action {
+            Action::Home => self.show_home(),
+            Action::Previous => self.previous(),
+            Action::Switcher => self.toggle(Role::Switcher),
+            Action::Sidebar => self.toggle(Role::Shell),
+            // Only open the menu. Selection and confirmation still belong to the shell.
+            Action::PowerMenu => self.chassis(hardware::Button::Power),
+            Action::VolumeUp => self.chassis(hardware::Button::Up),
+            Action::VolumeDown => self.chassis(hardware::Button::Down),
+            Action::Mute => self.toggle_game_mute(),
+            Action::BrightnessUp | Action::BrightnessDown => {
+                self.step_main_brightness(action == Action::BrightnessUp)
+            }
+            Action::DoNotDisturb => self.apply_theme(Theme {
+                quiet: !self.theme.quiet,
+                ..self.theme.clone()
+            }),
+        }
+    }
+
     pub(super) fn input(&mut self, ev: InputEvent) -> Result<()> {
         self.idle_input(&ev)?;
         if (self.control.leaving.is_some() || !self.monitor.interactive(self.managed))
             && matches!(
                 &ev,
                 InputEvent::Home { .. }
+                    | InputEvent::System { .. }
                     | InputEvent::QuickAccess { .. }
                     | InputEvent::Navigate { .. }
             )
@@ -843,6 +863,15 @@ impl Core {
                 if let Some(generation) = self.focus.output_ready(generation) {
                     self.send_x(Display::VerifyFocus { generation })?;
                 }
+            }
+            InputEvent::System { generation, action }
+                if self.managed
+                    && self.monitor.native_epoch != Some(generation)
+                    && self.focus.game_target(generation).is_some_and(|owner| {
+                        owns_target(&self.ui, &self.tasks, owner, &self.tasks.windows)
+                    }) =>
+            {
+                self.mapped_action(action)?;
             }
             InputEvent::QuickAccess { generation }
                 if generation == self.focus.epoch

@@ -81,6 +81,57 @@ component Toggle inherits Rectangle {
     }
 }
 
+component BindingTile inherits Rectangle {
+    in property <Line> data;
+    in property <bool> focused;
+    in property <bool> interactive;
+    in property <int> input-context;
+    callback click(string);
+    callback pan(string,float);
+    callback wheel(float);
+    private property <bool> tab: data.binding-style == "tab";
+    private property <bool> keycap: data.binding-style == "keycap";
+    private property <bool> utility: data.binding-style == "utility";
+    private property <string> caption: utility ? (data.value == "" ? data.note : data.value) : "";
+    private property <color> ink: data.disabled ? Palette.low : tab && data.on ? Palette.on-accent : data.on ? Palette.accent-ink : Palette.ink;
+    private property <length> radius: (tab || keycap ? 8 : 10)*Palette.u;
+    background:keycap ? Palette.line : transparent;
+    border-radius:radius;
+    accessible-role:button;
+    accessible-label:data.title + (caption == "" ? "" : " " + caption);
+    Rectangle {
+        y:root.keycap && touch.pressed ? 2*Palette.u : 0px;
+        height:parent.height - (root.keycap ? 3*Palette.u : 0px) - self.y;
+        background:root.tab && root.data.on ? Palette.accent :
+            root.focused || root.data.on || touch.has-hover ? Palette.pick :
+            root.utility || root.tab ? Palette.paper : Palette.raised;
+        border-width:1px;
+        border-color:root.data.on ? Palette.accent-edge : Palette.line;
+        border-radius:root.radius;
+        Label {
+            x:(root.keycap ? 3 : 9)*Palette.u;
+            width:parent.width - 2*self.x;
+            y:root.caption == "" ? 0px : -8*Palette.u;
+            height:parent.height;
+            horizontal-alignment:root.utility ? left : center;
+            font-size:(root.keycap ? 15 : 14)*Palette.u;
+            font-weight:root.tab || root.keycap ? 700 : 650;
+            text:root.data.title;
+            color:root.ink;
+        }
+        if root.caption != "" : Label {
+            x:9*Palette.u;y:12*Palette.u;width:parent.width - 2*self.x;height:parent.height;
+            text:root.caption;font-size:11*Palette.u;color:Palette.subtle;
+        }
+    }
+    touch:=ScrollSurface {
+        enabled:root.interactive && !root.data.disabled;input-context:root.input-context;
+        surface:"sheet";identity:root.data.id;
+        tap=>{root.click(root.data.id);}
+        pan(phase,dy)=>{root.pan(phase,dy);} wheel(dx,dy)=>{root.wheel(dy);}
+    }
+}
+
 component ItemRow inherits Rectangle {
     in property <Line> data;
     in property <bool> selected;
@@ -367,9 +418,17 @@ export component Sheet inherits Rectangle {
                     list:=Rectangle {
                         x:root.has-art ? canvas.width*0.31 + 24*Palette.u : 0px;
                         y:0px;width:parent.width - self.x;height:parent.height;
+                        if root.data.mouse-width>0 : Rectangle {
+                            x:root.data.mouse-left*Palette.u;y:root.data.mouse-top*Palette.u;
+                            width:root.data.mouse-width*Palette.u;height:root.data.mouse-height*Palette.u;
+                            background:Palette.paper;border-color:Palette.line;border-width:1.5*Palette.u;
+                            border-radius:self.width*0.24;clip:true;
+                            Rectangle {y:(root.data.row-height + 21)*Palette.u;height:1.5*Palette.u;background:Palette.line;}
+                        }
                         for entry[i] in root.data.lines : Rectangle {
-                            x:entry.column*(self.width + root.gap);y:entry.top*Palette.u;
-                            width:(list.width + root.gap)/max(1,entry.columns) - root.gap;
+                            x:root.data.binding ? entry.left*Palette.u : entry.column*(self.width + root.gap);
+                            y:entry.top*Palette.u;
+                            width:root.data.binding ? entry.width*Palette.u : (list.width + root.gap)/max(1,entry.columns) - root.gap;
                             height:root.data.row-height*Palette.u;
                             if entry.section!="" : Label {
                                 x:2*Palette.u;y:-26*Palette.u;height:24*Palette.u;width:list.width;
@@ -388,7 +447,14 @@ export component Sheet inherits Rectangle {
                                 pan(phase,dy)=>{root.pan(phase,dy);} wheel(amount)=>{root.wheel(amount);}
                                 click(id)=>{root.click(id);} details(id)=>{root.details(id);}
                             }
-                            if !root.feed && (!root.control-center || entry.kind=="range") : ItemRow {
+                            if root.data.binding : BindingTile {
+                                width:parent.width;height:parent.height;
+                                interactive:root.interactive;input-context:root.input-context;
+                                data:entry;focused:root.focus-active && i + root.data.offset==root.data.focus;
+                                click(key)=>{root.click(key);}
+                                pan(phase,dy)=>{root.pan(phase,dy);} wheel(amount)=>{root.wheel(amount);}
+                            }
+                            if !root.data.binding && !root.feed && (!root.control-center || entry.kind=="range") : ItemRow {
                                 width:parent.width;height:parent.height;
                                 interactive:root.interactive;input-context:root.input-context;
                                 data:entry; selected:root.focus-active && i + root.data.offset==root.data.focus;
@@ -403,11 +469,12 @@ export component Sheet inherits Rectangle {
                         }
                         if root.pointing : FocusRing {
                             property <length> cell:(list.width + root.gap)/max(1,root.target.columns);
-                            x:root.target.column*self.cell - 4*Palette.u;
-                            y:root.target.top*Palette.u - 4*Palette.u;
-                            width:self.cell - root.gap + 8*Palette.u;
-                            height:(root.data.row-height + 8)*Palette.u;
-                            radius:(root.feed ? 15 : root.compact ? 13 : root.tile ? 20 : 16)*Palette.u;
+                            property <length> outset:(root.data.binding ? 3 : 4)*Palette.u;
+                            x:(root.data.binding ? root.target.left*Palette.u : root.target.column*self.cell) - self.outset;
+                            y:root.target.top*Palette.u - self.outset;
+                            width:(root.data.binding ? root.target.width*Palette.u : self.cell - root.gap) + 2*self.outset;
+                            height:root.data.row-height*Palette.u + 2*self.outset;
+                            radius:(root.data.binding ? 12 : root.feed ? 15 : root.compact ? 13 : root.tile ? 20 : 16)*Palette.u;
                             direct:!root.data.ease;
                         }
                     }

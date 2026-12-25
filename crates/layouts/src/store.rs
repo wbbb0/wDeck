@@ -41,6 +41,37 @@ pub struct LayoutPatch {
         deserialize_with = "read_override"
     )]
     pub fn_right_stick: Option<Option<StickConfig>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub left_directions: BTreeMap<Direction, Binding>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub right_directions: BTreeMap<Direction, Binding>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_override"
+    )]
+    pub fn_left_directions: Option<Option<BTreeMap<Direction, Option<Binding>>>>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "read_override"
+    )]
+    pub fn_right_directions: Option<Option<BTreeMap<Direction, Option<Binding>>>>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    Up,
+    Right,
+    Down,
+    Left,
+}
+
+impl Direction {
+    pub(crate) const ALL: [Self; 4] = [Self::Up, Self::Right, Self::Down, Self::Left];
+
+    pub(crate) fn index(self) -> usize {
+        self as usize
+    }
 }
 
 // Omission keeps the parent's override. Null restores the resolved base layer.
@@ -83,6 +114,50 @@ impl LayoutPatch {
         if let Some(stick) = self.fn_right_stick {
             base.fn_right_stick = stick;
         }
+        for (index, (directions, overlay)) in [
+            (&self.left_directions, &self.fn_left_directions),
+            (&self.right_directions, &self.fn_right_directions),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (direction, binding) in directions {
+                base.stick_directions[index][direction.index()] = binding.clone();
+            }
+            let inherited = &mut base.fn_stick_direction_inherit[index];
+            let resolved = &mut base.fn_stick_directions[index];
+            match overlay {
+                Some(Some(directions)) => {
+                    let layer = resolved.get_or_insert_with(|| {
+                        *inherited = [true; 4];
+                        base.stick_directions[index].clone()
+                    });
+                    for (direction, binding) in directions {
+                        let direction = direction.index();
+                        inherited[direction] = binding.is_none();
+                        if let Some(binding) = binding {
+                            layer[direction] = binding.clone();
+                        }
+                    }
+                }
+                Some(None) => {
+                    *inherited = [false; 4];
+                    *resolved = None;
+                }
+                None => {}
+            }
+            if inherited.iter().all(|&inherits| inherits) {
+                *inherited = [false; 4];
+                *resolved = None;
+            }
+            if let Some(layer) = resolved {
+                for (direction, value) in layer.iter_mut().enumerate() {
+                    if inherited[direction] {
+                        *value = base.stick_directions[index][direction].clone();
+                    }
+                }
+            }
+        }
         base.validate().map_err(|_| LayoutError::InvalidBinding)?;
         Ok(base)
     }
@@ -96,7 +171,21 @@ impl LayoutPatch {
             + self.fn_bindings.len()
             + usize::from(self.fn_left_stick.is_some())
             + usize::from(self.fn_right_stick.is_some())
+            + self.left_directions.len()
+            + self.right_directions.len()
+            + self
+                .fn_left_directions
+                .as_ref()
+                .map_or(0, patch_direction_count)
+            + self
+                .fn_right_directions
+                .as_ref()
+                .map_or(0, patch_direction_count)
     }
+}
+
+fn patch_direction_count(directions: &Option<BTreeMap<Direction, Option<Binding>>>) -> usize {
+    directions.as_ref().map_or(1, BTreeMap::len)
 }
 
 pub(crate) fn vn_example() -> LayoutPatch {

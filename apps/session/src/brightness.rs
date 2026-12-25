@@ -23,6 +23,19 @@ impl Quick {
             .unwrap_or(0)
     }
 
+    pub fn stepped(&self, confirmed: &Backlight, up: bool) -> Option<u8> {
+        let current = self.displayed(Some(confirmed));
+        if confirmed.write_blocked || current == 0 {
+            return None;
+        }
+        let next = if up {
+            current.saturating_add(5).min(100)
+        } else {
+            current.saturating_sub(5).max(1)
+        };
+        (next != current).then_some(next)
+    }
+
     pub fn request(&mut self, ticket: u64, level: u8, enqueue: impl FnOnce(Write) -> bool) -> bool {
         level != 0
             && self
@@ -164,6 +177,22 @@ mod tests {
         assert!(quick.finish(3));
         assert_eq!(quick.displayed(Some(&backlight(0))), 0);
         assert_eq!(quick.displayed(Some(&backlight(11))), 11);
+    }
+
+    #[test]
+    fn mapped_steps_start_from_pending_level_and_respect_display_limits() {
+        let mut quick = Quick::default();
+        assert_eq!(quick.stepped(&backlight(0), true), None);
+        assert_eq!(quick.stepped(&backlight(1), false), None);
+        assert_eq!(quick.stepped(&backlight(4), false), Some(1));
+        assert_eq!(quick.stepped(&backlight(100), true), None);
+        assert_eq!(quick.stepped(&backlight(97), true), Some(100));
+        let mut locked = backlight(42);
+        locked.write_blocked = true;
+        assert_eq!(quick.stepped(&locked, true), None);
+        assert!(quick.request(1, 55, |_| true));
+        assert_eq!(quick.stepped(&backlight(35), true), Some(60));
+        assert_eq!(quick.stepped(&backlight(35), false), Some(50));
     }
 
     #[test]

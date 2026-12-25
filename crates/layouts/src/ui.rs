@@ -1,4 +1,4 @@
-use crate::{store, LayoutError, LayoutPatch, Result};
+use crate::{store, Direction, LayoutError, LayoutPatch, Result};
 use rusqlite::Connection;
 use std::{
     collections::BTreeMap,
@@ -11,8 +11,12 @@ use wdeck_input::{
 use wdeck_protocol::{DeviceKind, Field, Page, Style};
 
 mod editor;
+mod groups;
 mod sensitivity;
 mod views;
+
+use editor::BindingTab;
+use groups::{BindingSource, ButtonScheme, GroupSource, StickOutput};
 
 #[derive(Clone, Debug, Default)]
 pub struct LayoutEffect {
@@ -49,7 +53,11 @@ enum View {
     Editor,
     EditorOptions,
     Reset(MapPart),
-    Button(Button, editor::BindingTab),
+    Binding(BindingSource, BindingTab),
+    Group(Button, BindingTab),
+    Custom(GroupSource),
+    ConfirmCustom(GroupSource),
+    ConfirmPointerEdit(BindingSource, BindingTab, Option<Binding>),
     Stick(bool),
     Devices,
     Test(u64),
@@ -85,9 +93,17 @@ impl MapPart {
         match self {
             Self::Button(button) if draft.fn_layer => effective.fn_bindings.contains_key(&button),
             Self::Button(button) => draft.patch.bindings.contains_key(&button),
-            Self::Stick(right) if draft.fn_layer => fn_stick(effective, right).is_some(),
-            Self::Stick(true) => draft.patch.right_stick.is_some(),
-            Self::Stick(false) => draft.patch.left_stick.is_some(),
+            Self::Stick(right) if draft.fn_layer => {
+                fn_stick(effective, right).is_some()
+                    || effective.fn_stick_directions[usize::from(right)].is_some()
+            }
+            Self::Stick(right) => {
+                if right {
+                    draft.patch.right_stick.is_some() || !draft.patch.right_directions.is_empty()
+                } else {
+                    draft.patch.left_stick.is_some() || !draft.patch.left_directions.is_empty()
+                }
+            }
         }
     }
 
@@ -96,8 +112,15 @@ impl MapPart {
             Self::Button(button) => set_binding(patch, lower, fn_layer, button, None),
             Self::Stick(right) if fn_layer => {
                 *fn_stick_patch(patch, right) = fn_stick(lower, right).map(|_| None);
+                *groups::fn_direction_patch(patch, right) = lower.fn_stick_directions
+                    [usize::from(right)]
+                .as_ref()
+                .map(|_| None);
             }
-            Self::Stick(right) => *stick_patch(patch, right) = None,
+            Self::Stick(right) => {
+                *stick_patch(patch, right) = None;
+                groups::direction_patch(patch, right).clear();
+            }
         }
     }
 }
@@ -121,9 +144,11 @@ enum Action {
     ChangeLayer,
     FnSource(Vec<Option<Button>>),
     ConfirmReset(MapPart),
-    Binding(Button, Option<Binding>),
-    Keys(Button),
-    StickMode(bool, Vec<StickMode>),
+    Binding(BindingSource, Option<Binding>),
+    Keys(BindingSource),
+    ButtonScheme(Button, ButtonScheme),
+    Custom(GroupSource),
+    StickMode(bool, Vec<StickOutput>),
     StickValue(bool, &'static str),
     StickReset(bool),
     TriggerValue(bool),
@@ -470,24 +495,12 @@ impl Layouts {
                 self.change_patch(|patch, _, lower, fn_layer| part.reset(patch, lower, fn_layer))?;
                 self.view = View::Editor;
             }
-            Action::Binding(button, binding) => {
-                self.change_patch(|patch, _, lower, fn_layer| {
-                    set_binding(patch, lower, fn_layer, button, binding)
-                })?;
-                self.view = View::Editor;
-            }
-            Action::Keys(button) => {
-                let binding = parse_keys(value)?;
-                self.change_patch(|patch, _, lower, fn_layer| {
-                    set_binding(patch, lower, fn_layer, button, Some(binding))
-                })?;
-                self.view = View::Editor;
-            }
+            Action::Binding(source, binding) => self.change_binding(source, binding)?,
+            Action::Keys(source) => self.change_binding(source, Some(parse_keys(value)?))?,
+            Action::ButtonScheme(button, scheme) => self.change_button_scheme(button, scheme)?,
+            Action::Custom(group) => self.enter_custom(group)?,
             Action::StickMode(right, choices) => {
-                let mode = *choice(&choices, value)?;
-                self.change_patch(|patch, _, _, fn_layer| {
-                    set_stick(patch, right, fn_layer, StickConfig::for_mode(mode));
-                })?;
+                self.change_stick_output(right, *choice(&choices, value)?)?;
             }
             Action::StickValue(right, field) => {
                 self.change_patch(|patch, effective, _, fn_layer| {
@@ -614,9 +627,11 @@ impl Layouts {
                     View::Main
                 }
             }),
-            View::EditorOptions | View::Reset(_) | View::Button(..) | View::Stick(_) => {
-                View::Editor
-            }
+            View::EditorOptions | View::Reset(_) | View::Stick(_) => View::Editor,
+            View::Binding(source, _) => source.back(),
+            View::Group(button, tab) => View::Binding(BindingSource::Button(*button), *tab),
+            View::Custom(group) | View::ConfirmCustom(group) => group.back(),
+            View::ConfirmPointerEdit(source, tab, _) => View::Binding(*source, *tab),
             View::Test(_) => {
                 self.observed = None;
                 effect.commands.push(InputCommand::ObserveDevice(None));

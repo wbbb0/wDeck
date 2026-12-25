@@ -47,6 +47,16 @@ impl Button {
             Self::Home | Self::QuickAccess | Self::Share | Self::Dots | Self::Extra
         )
     }
+
+    pub(crate) const fn dpad_index(self) -> Option<usize> {
+        Some(match self {
+            Self::Up => 0,
+            Self::Right => 1,
+            Self::Down => 2,
+            Self::Left => 3,
+            _ => return None,
+        })
+    }
 }
 
 choices!(Axis {
@@ -168,8 +178,32 @@ choices!(StickMode {
     Disabled,
     Mouse,
     Scroll,
-    Gamepad
+    Gamepad,
+    Directions,
 });
+
+choices!(SystemAction {
+    VolumeUp,
+    VolumeDown,
+    Mute,
+    BrightnessUp,
+    BrightnessDown,
+    DoNotDisturb,
+    Home,
+    Previous,
+    Switcher,
+    Sidebar,
+    PowerMenu,
+});
+
+impl SystemAction {
+    pub(crate) const fn repeats(self) -> bool {
+        matches!(
+            self,
+            Self::VolumeUp | Self::VolumeDown | Self::BrightnessUp | Self::BrightnessDown
+        )
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -180,6 +214,8 @@ pub enum Binding {
     MouseButton { button: MouseButton },
     Scroll { horizontal: i8, vertical: i8 },
     GamepadButton { button: Button },
+    System { action: SystemAction },
+    Pointer,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -203,16 +239,20 @@ impl StickConfig {
     pub fn for_mode(mode: StickMode) -> Self {
         Self {
             mode,
-            deadzone: if mode == StickMode::Gamepad {
-                0.06
-            } else {
-                0.14
+            deadzone: match mode {
+                StickMode::Gamepad => 0.06,
+                StickMode::Directions => 0.35,
+                _ => 0.14,
             },
-            hysteresis: 0.04,
+            hysteresis: if mode == StickMode::Directions {
+                0.12
+            } else {
+                0.04
+            },
             speed: match mode {
                 StickMode::Mouse => 1000.0,
                 StickMode::Scroll => 24.0,
-                StickMode::Gamepad | StickMode::Disabled => 800.0,
+                StickMode::Gamepad | StickMode::Directions | StickMode::Disabled => 800.0,
             },
             exponent: if mode == StickMode::Gamepad { 1.0 } else { 1.6 },
             invert_y: false,
@@ -252,6 +292,29 @@ pub struct Preset {
     pub fn_left_stick: Option<StickConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fn_right_stick: Option<StickConfig>,
+    /// Digital stick sources ordered up, right, down, left. Left stick first.
+    #[serde(skip_serializing_if = "disabled_stick_directions")]
+    pub stick_directions: [[Binding; 4]; 2],
+    #[serde(skip_serializing_if = "no_fn_stick_directions")]
+    pub fn_stick_directions: [Option<[Binding; 4]>; 2],
+    /// Marks slots already resolved from the base directions during layout composition.
+    #[serde(skip_serializing_if = "no_inherited_stick_directions")]
+    pub fn_stick_direction_inherit: [[bool; 4]; 2],
+}
+
+fn disabled_stick_directions(directions: &[[Binding; 4]; 2]) -> bool {
+    directions
+        .iter()
+        .flatten()
+        .all(|binding| *binding == Binding::Disabled)
+}
+
+fn no_fn_stick_directions(directions: &[Option<[Binding; 4]>; 2]) -> bool {
+    directions.iter().all(Option::is_none)
+}
+
+fn no_inherited_stick_directions(inherit: &[[bool; 4]; 2]) -> bool {
+    !inherit.iter().flatten().any(|&inherits| inherits)
 }
 
 impl Default for Preset {
@@ -279,6 +342,9 @@ impl Preset {
             fn_bindings: BTreeMap::new(),
             fn_left_stick: None,
             fn_right_stick: None,
+            stick_directions: std::array::from_fn(|_| std::array::from_fn(|_| Binding::Disabled)),
+            fn_stick_directions: [None, None],
+            fn_stick_direction_inherit: [[false; 4]; 2],
         }
     }
 
@@ -358,6 +424,15 @@ impl Preset {
         }
     }
 
+    pub fn directions_for_layer(&self, index: usize, fn_layer: bool) -> &[Binding; 4] {
+        if fn_layer {
+            if let Some(directions) = &self.fn_stick_directions[index] {
+                return directions;
+            }
+        }
+        &self.stick_directions[index]
+    }
+
     pub fn validate(&self) -> Result<(), PresetError> {
         if self.mode == OutputMode::Native {
             return if *self == Self::native() {
@@ -370,9 +445,17 @@ impl Preset {
             && (self.fn_button.is_some()
                 || !self.fn_bindings.is_empty()
                 || self.fn_left_stick.is_some()
-                || self.fn_right_stick.is_some())
+                || self.fn_right_stick.is_some()
+                || !no_fn_stick_directions(&self.fn_stick_directions))
         {
             return Err(PresetError("Fn requires keyboard and mouse output".into()));
+        }
+        if self.mode != OutputMode::KeyboardMouse
+            && !disabled_stick_directions(&self.stick_directions)
+        {
+            return Err(PresetError(
+                "digital stick directions require keyboard and mouse output".into(),
+            ));
         }
         if let Some(button) = self.fn_button.filter(|button| button.reserved()) {
             return Err(PresetError(format!("{button:?} is reserved")));
@@ -415,30 +498,61 @@ impl Preset {
             if button.reserved() {
                 return Err(PresetError(format!("{button:?} is reserved")));
             }
-            match binding {
-                Binding::Disabled => (),
-                Binding::GamepadButton { button }
-                    if self.mode == OutputMode::Gamepad && button.virtual_target() => {}
-                Binding::Key { .. } | Binding::MouseButton { .. }
-                    if self.mode == OutputMode::KeyboardMouse => {}
-                Binding::Chord { keys }
-                    if self.mode == OutputMode::KeyboardMouse
-                        && (2..=Self::MAX_CHORD_KEYS).contains(&keys.len())
-                        && keys
-                            .iter()
-                            .enumerate()
-                            .all(|(i, key)| !keys[..i].contains(key)) => {}
-                Binding::Scroll {
-                    horizontal,
-                    vertical,
-                } if self.mode == OutputMode::KeyboardMouse
-                    && (-32..=32).contains(horizontal)
-                    && (-32..=32).contains(vertical)
-                    && (*horizontal != 0 || *vertical != 0) => {}
-                _ => return Err(PresetError(format!("invalid binding for {button:?}"))),
+            if !self.valid_binding(binding, button.dpad_index().is_some()) {
+                return Err(PresetError(format!("invalid binding for {button:?}")));
+            }
+        }
+        for (index, base) in self.stick_directions.iter().enumerate() {
+            let overlay = self.fn_stick_directions[index].as_ref();
+            for (direction, binding) in base.iter().enumerate() {
+                let fn_binding = overlay.map(|directions| &directions[direction]);
+                if !self.valid_binding(binding, false)
+                    || fn_binding.is_some_and(|binding| !self.valid_binding(binding, false))
+                {
+                    return Err(PresetError(format!(
+                        "invalid binding for stick {index}, direction {direction}"
+                    )));
+                }
+                if self.fn_stick_direction_inherit[index][direction] && fn_binding != Some(binding)
+                {
+                    return Err(PresetError(format!(
+                        "unresolved Fn binding for stick {index}, direction {direction}"
+                    )));
+                }
             }
         }
         Ok(())
+    }
+
+    fn valid_binding(&self, binding: &Binding, dpad: bool) -> bool {
+        match (self.mode, binding) {
+            (_, Binding::Disabled) => true,
+            (OutputMode::Gamepad, Binding::GamepadButton { button }) => button.virtual_target(),
+            (
+                OutputMode::KeyboardMouse,
+                Binding::Key { .. } | Binding::MouseButton { .. } | Binding::System { .. },
+            ) => true,
+            (OutputMode::KeyboardMouse, Binding::Chord { keys }) => {
+                (2..=Self::MAX_CHORD_KEYS).contains(&keys.len())
+                    && keys
+                        .iter()
+                        .enumerate()
+                        .all(|(i, key)| !keys[..i].contains(key))
+            }
+            (
+                OutputMode::KeyboardMouse,
+                Binding::Scroll {
+                    horizontal,
+                    vertical,
+                },
+            ) => {
+                (-32..=32).contains(horizontal)
+                    && (-32..=32).contains(vertical)
+                    && (*horizontal != 0 || *vertical != 0)
+            }
+            (OutputMode::KeyboardMouse, Binding::Pointer) => dpad,
+            _ => false,
+        }
     }
 }
 

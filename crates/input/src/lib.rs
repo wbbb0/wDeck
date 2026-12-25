@@ -236,6 +236,10 @@ pub enum InputEvent {
         action: Navigation,
         pressed: bool,
     },
+    System {
+        generation: u64,
+        action: SystemAction,
+    },
     Home {
         generation: u64,
         action: HomeAction,

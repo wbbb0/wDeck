@@ -1,5 +1,6 @@
 //! Shared display, input semantics and UI primitives. Application state stays in
 //! the four front ends, persistent state belongs to the session.
+mod binding;
 pub mod browser;
 mod device_map;
 mod images;
@@ -1130,7 +1131,11 @@ impl Runtime {
             p.page.device_map.is_some()
                 || matches!(
                     p.page.id.as_str(),
-                    "layout.binding" | "layout.options" | "layout.stick"
+                    "layout.binding"
+                        | "layout.options"
+                        | "layout.stick"
+                        | "layout.group"
+                        | "layout.group.custom"
                 )
         });
         c.w.set_wide_editor(editor);

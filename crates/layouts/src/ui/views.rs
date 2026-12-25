@@ -1,5 +1,5 @@
 use super::*;
-use wdeck_input::TriggerConfig;
+use wdeck_input::{SystemAction, TriggerConfig};
 use wdeck_protocol::Emphasis;
 
 impl Layouts {
@@ -64,14 +64,31 @@ impl Layouts {
             View::Editor => self.editor_page(db)?,
             View::EditorOptions => self.editor_options()?,
             View::Reset(part) => self.reset_page(db, *part)?,
-            View::Button(button, tab) => self.binding_page(*button, *tab)?,
+            View::Binding(source, tab) => self.binding_page(*source, *tab)?,
+            View::Group(button, tab) => self.button_group_page(*button, *tab)?,
+            View::Custom(group) => self.custom_group_page(*group)?,
+            View::ConfirmCustom(group) => self.confirm_custom_page(*group)?,
+            View::ConfirmPointerEdit(source, _, binding) => {
+                self.confirm_pointer_page(*source, binding.clone())
+            }
             View::Stick(right) => self.stick_page(*right)?,
             View::Devices => self.devices_page(),
             View::Test(device) => self.test_page(*device)?,
             View::Calibration(device, axis) => self.calibration_page(*device, *axis)?,
         };
-        if matches!(self.view, View::Launch | View::Reset(_)) {
+        if matches!(
+            self.view,
+            View::Launch | View::Reset(_) | View::ConfirmCustom(_) | View::ConfirmPointerEdit(..)
+        ) {
             model.add(Field::new("layout.back", "取消").cancel(), Action::Back);
+        } else if matches!(
+            self.view,
+            View::Binding(..) | View::Group(..) | View::Custom(_) | View::Stick(_)
+        ) {
+            model.add(
+                Field::new("layout.back", "返回").cancel().show_hint(false),
+                Action::Back,
+            );
         } else if !matches!(self.view, View::SystemSpeed | View::Sensitivity(_)) {
             model.button("layout.back", "返回", Action::Back);
         }
@@ -275,25 +292,31 @@ impl Layouts {
             (
                 "left",
                 "左摇杆",
-                stick_layer_value(layout.preset.left_stick, layout.preset.fn_left_stick),
+                stick_value_with_fn(&layout.preset, false),
                 with_fn(
-                    source(&layout, |patch| patch.left_stick.is_some()),
-                    layout
-                        .preset
-                        .fn_left_stick
-                        .map(|_| source(&layout, |patch| patch.fn_left_stick.is_some())),
+                    source(&layout, |patch| {
+                        patch.left_stick.is_some() || !patch.left_directions.is_empty()
+                    }),
+                    has_fn_stick(&layout.preset, false).then(|| {
+                        source(&layout, |patch| {
+                            patch.fn_left_stick.is_some() || patch.fn_left_directions.is_some()
+                        })
+                    }),
                 ),
             ),
             (
                 "right",
                 "右摇杆",
-                stick_layer_value(layout.preset.right_stick, layout.preset.fn_right_stick),
+                stick_value_with_fn(&layout.preset, true),
                 with_fn(
-                    source(&layout, |patch| patch.right_stick.is_some()),
-                    layout
-                        .preset
-                        .fn_right_stick
-                        .map(|_| source(&layout, |patch| patch.fn_right_stick.is_some())),
+                    source(&layout, |patch| {
+                        patch.right_stick.is_some() || !patch.right_directions.is_empty()
+                    }),
+                    has_fn_stick(&layout.preset, true).then(|| {
+                        source(&layout, |patch| {
+                            patch.fn_right_stick.is_some() || patch.fn_right_directions.is_some()
+                        })
+                    }),
                 ),
             ),
             (
@@ -457,16 +480,22 @@ impl Layouts {
                 (
                     "left",
                     "左摇杆",
-                    stick_layer_value(preset.left_stick, preset.fn_left_stick),
-                    stick_layer_value(lower.left_stick, lower.fn_left_stick),
-                    patch.left_stick.is_some() || patch.fn_left_stick.is_some(),
+                    stick_value_with_fn(&preset, false),
+                    stick_value_with_fn(&lower, false),
+                    patch.left_stick.is_some()
+                        || patch.fn_left_stick.is_some()
+                        || !patch.left_directions.is_empty()
+                        || patch.fn_left_directions.is_some(),
                 ),
                 (
                     "right",
                     "右摇杆",
-                    stick_layer_value(preset.right_stick, preset.fn_right_stick),
-                    stick_layer_value(lower.right_stick, lower.fn_right_stick),
-                    patch.right_stick.is_some() || patch.fn_right_stick.is_some(),
+                    stick_value_with_fn(&preset, true),
+                    stick_value_with_fn(&lower, true),
+                    patch.right_stick.is_some()
+                        || patch.fn_right_stick.is_some()
+                        || !patch.right_directions.is_empty()
+                        || patch.fn_right_directions.is_some(),
                 ),
                 (
                     "triggers",
@@ -697,8 +726,15 @@ fn button_value(preset: &Preset, button: Button) -> String {
     }
 }
 
-fn stick_layer_value(base: StickConfig, layer: Option<StickConfig>) -> String {
-    with_fn(stick_value(base), layer.map(stick_value))
+fn has_fn_stick(preset: &Preset, right: bool) -> bool {
+    fn_stick(preset, right).is_some() || preset.fn_stick_directions[usize::from(right)].is_some()
+}
+
+fn stick_value_with_fn(preset: &Preset, right: bool) -> String {
+    with_fn(
+        groups::stick_layer_value(preset, right, false),
+        has_fn_stick(preset, right).then(|| groups::stick_layer_value(preset, right, true)),
+    )
 }
 
 fn trigger_value(triggers: TriggerConfig) -> String {
@@ -762,6 +798,7 @@ pub(super) fn stick_name(mode: StickMode) -> &'static str {
         StickMode::Disabled => "禁用",
         StickMode::Mouse => "移动鼠标",
         StickMode::Scroll => "滚轮",
+        StickMode::Directions => "逐向绑定",
         StickMode::Gamepad => "手柄轴输出",
     }
 }
@@ -801,5 +838,23 @@ pub(super) fn binding_name(binding: &Binding) -> String {
             format!("滚轮{}", directions.join(" · "))
         }
         Binding::GamepadButton { button } => format!("手柄 {}", button_name(*button)),
+        Binding::Pointer => "移动鼠标".into(),
+        Binding::System { action } => system_name(*action).into(),
+    }
+}
+
+pub(super) fn system_name(action: SystemAction) -> &'static str {
+    match action {
+        SystemAction::VolumeUp => "提高音量",
+        SystemAction::VolumeDown => "降低音量",
+        SystemAction::Mute => "静音",
+        SystemAction::BrightnessUp => "提高亮度",
+        SystemAction::BrightnessDown => "降低亮度",
+        SystemAction::DoNotDisturb => "免打扰",
+        SystemAction::Home => "主页",
+        SystemAction::Previous => "上一应用",
+        SystemAction::Switcher => "后台",
+        SystemAction::Sidebar => "侧栏",
+        SystemAction::PowerMenu => "电源菜单",
     }
 }

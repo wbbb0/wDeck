@@ -1506,6 +1506,170 @@ def exercise_device_map(app, out, tmp, role):
         print(role, "device views, layers, guarded system keys and reset shortcuts passed")
 
 
+def exercise_binding_picker(app, out, tmp, role):
+    with client(app, role, tmp) as (link, win):
+        prefix = "layout.binding."
+        base = quick_page(71, 60, 40, 0, "layout.binding", "")["Page"]
+        template = dict(base["fields"][2], icon="", value="", control="Action")
+        names = {"mouse": "鼠标", "main": "键盘主区", "function": "键盘功能区", "system": "系统功能"}
+        revision = 70
+        ping = 90
+
+        def field(name, label, **options):
+            return dict(template, key=prefix + name, label=label, **options)
+
+        def row(category, keys, labels=None):
+            if labels is None:
+                labels = keys
+            return [field(f"{category}.{key}", label, inline=i > 0)
+                    for i, (key, label) in enumerate(zip(keys, labels))]
+
+        def fence():
+            nonlocal ping
+            ping += 1
+            send(link, {"Ping": ping})
+            assert read(link)["command"] == {"Pong": ping}
+
+        def nav(*keys):
+            for value in keys:
+                send(link, {"Navigate": value})
+
+        def expect(name, value=""):
+            actual = read(link)["command"]
+            expected = {"Field": dict(revision=revision, key=prefix + name, value=value)}
+            assert actual == expected, (actual, expected)
+
+        def show(tab, fields, cursor="", selected=""):
+            nonlocal revision
+            revision += 1
+            utilities = [field("inherit", "继承 Enter"), field("disable", "禁用", inline=True)]
+            tabs = []
+            footer = []
+            if tab in names:
+                utilities += [dict(field("keys", "按键或组合键", inline=True), value="Ctrl+S",
+                                   detail="例如 Enter、Ctrl+Shift+S", control={"Text": dict(secret=False, limit=100)}),
+                              field("group", "整组设置", inline=True)]
+                tabs = [dict(field("tab." + name, label, inline=i > 0), value="selected" if name == tab else "")
+                        for i, (name, label) in enumerate(names.items())]
+                footer = [field("prev", "上一个分类", footer=dict(nav="lb", emphasis="Normal")),
+                          field("next", "下一个分类", footer=dict(nav="rb", emphasis="Normal"))]
+            current = "Ctrl+S"
+            for i, item in enumerate(fields):
+                if item["key"] == prefix + selected:
+                    current = item["label"]
+                    fields[i] = dict(item, value="selected")
+            send(link, {"Page": dict(base, revision=revision, title="A 的绑定", style="List",
+                                     cursor=prefix + cursor if cursor else "", note="Fn 层 · 当前：" + current,
+                                     fields=utilities + tabs + fields + footer)})
+            fence()
+            time.sleep(.16)
+            if role == "home":
+                xd("mousemove", 0, 0)
+                screenshot(out, "binding-" + tab)
+
+        def click(x_offset, y):
+            dimensions = [int(value.split("=")[1]) for value in xd("getwindowgeometry", "--shell", win).splitlines()
+                          if value.startswith(("WIDTH=", "HEIGHT="))]
+            width, height = dimensions
+            scale = min(width / 960, height / 536)
+            xd("mousemove", round(width / 2 + x_offset * scale), round(y * scale), "click", 1)
+
+        mouse = (row("mouse", ["Left", "Middle", "Right"], ["左键", "中键", "右键"])
+                 + [field("scroll.up", "滚轮上", inline=True), field("mouse.Forward", "前进侧键"),
+                    field("scroll.left", "滚轮左", inline=True), field("scroll.right", "滚轮右", inline=True),
+                    field("mouse.Back", "后退侧键"), field("scroll.down", "滚轮下", inline=True)])
+        show("mouse", mouse)
+        nav("left", "a")
+        expect("mouse.Left")
+        nav("right", "a", "right", "a", "right", "a")
+        expect("mouse.Middle")
+        expect("mouse.Right")
+        expect("scroll.up")
+        click(-107, 243)
+        expect("mouse.Middle")
+        nav("down", "a", "down", "a", "right", "a")
+        expect("mouse.Forward")
+        expect("mouse.Back")
+        expect("scroll.down")
+        click(63, 303)
+        expect("scroll.left")
+        nav("right", "a", "down", "a")
+        expect("scroll.right")
+        expect("scroll.down")
+        nav("rb")
+        expect("next")
+
+        main = (row("key", ["Grave", *[f"Num{x}" for x in "1234567890"], "Minus", "Equal", "Backspace"],
+                    ["`", *"1234567890", "-", "=", "⌫"])
+                + row("key", ["Tab", *"QWERTYUIOP", "LeftBracket", "RightBracket", "Backslash"],
+                      ["Tab", *"QWERTYUIOP", "[", "]", "\\"])
+                + row("key", [*"ASDFGHJKL", "Semicolon", "Apostrophe", "Enter"], [*"ASDFGHJKL", ";", "'", "Enter"])
+                + row("key", ["Shift", *"ZXCVBNM", "Comma", "Period", "Slash", "RightShift"],
+                      ["Shift", *"ZXCVBNM", ",", ".", "/", "⇧ R"])
+                + row("key", ["Control", "Super", "Alt", "Space", "RightAlt", "RightControl"],
+                      ["Ctrl", "Super", "Alt", "Space", "Alt R", "Ctrl R"]))
+        show("main", main, cursor="key.Backspace")
+        nav("down", "a", "down", "a", "down", "a", "down", "a")
+        for target in ("Backslash", "Enter", "RightShift", "RightControl"):
+            expect("key." + target)
+        click(-10, 435)
+        expect("key.Space")
+        key("e")
+        expect("next")
+
+        function = (row("key", ["Escape", *[f"F{i}" for i in range(1, 13)]], ["Esc", *[f"F{i}" for i in range(1, 13)]])
+                    + row("key", ["Insert", "Home", "PageUp", "Up"], ["Insert", "Home", "PgUp", "↑"])
+                    + row("key", ["Delete", "End", "PageDown", "Menu", "Left", "Down", "Right"],
+                          ["Delete", "End", "PgDn", "Menu", "←", "↓", "→"]))
+        show("function", function, cursor="key.PageUp")
+        nav("down", "a", "right", "right", "right", "up", "a")
+        expect("key.PageDown")
+        expect("key.Up")
+        key("q")
+        expect("prev")
+        click(240, 181)
+        expect("tab.system")
+
+        system = (row("system", ["VolumeUp", "VolumeDown", "Mute"], ["音量提高", "音量降低", "静音"])
+                  + row("system", ["BrightnessUp", "BrightnessDown", "DoNotDisturb"], ["亮度提高", "亮度降低", "免打扰"])
+                  + row("system", ["Home", "Previous", "Switcher", "Sidebar", "PowerMenu"],
+                        ["主页", "上一应用", "后台", "侧栏", "电源菜单"]))
+        show("system", system)
+        nav("right", "right", "down", "a")
+        expect("system.DoNotDisturb")
+        click(-330, 119)
+        expect("inherit")
+        click(-110, 119)
+        expect("disable")
+        click(330, 119)
+        expect("group")
+        click(110, 119)
+        time.sleep(.25)
+        key("ctrl+a")
+        xd("type", "Ctrl+Shift+S")
+        key("Return")
+        expect("keys", "Ctrl+Shift+S")
+        nav("b")
+        assert read(link)["command"] == "Back"
+
+        show("gamepad", row("pad", ["LeftTrigger", "LeftShoulder", "RightShoulder", "RightTrigger"], ["LT", "LB", "RB", "RT"])
+             + row("pad", ["Up", "North"], ["↑", "Y"])
+             + row("pad", ["Left", "Down", "Right", "West", "South", "East"], ["←", "↓", "→", "X", "A", "B"])
+             + row("pad", ["LeftStick", "Select", "Start", "RightStick"], ["LS", "View", "Menu", "RS"])
+             + row("pad", ["BackLeft", "BackRight"], ["左背键", "右背键"]),
+             selected="pad.LeftTrigger")
+        nav("lb", "rb")
+        fence()
+        nav("right", "right", "a", "down", "a", "down", "a")
+        expect("pad.RightShoulder")
+        expect("pad.North")
+        expect("pad.South")
+        nav("down", "down", "a", "left", "a")
+        expect("pad.BackRight")
+        expect("pad.BackLeft")
+        print(role, "binding tabs, physical rows, group entry and combo editing passed")
+
+
 def exercise_control_center(app, out, tmp):
     with client(app, "shell", tmp) as (link, win):
         sample = quick_page(1, 45, 50, 0, "rail.controls", "")["Page"]
@@ -1558,7 +1722,7 @@ if __name__=="__main__":
     parser.add_argument("--shell-only", action="store_true", help="run only the shell slider focus check")
     parser.add_argument("--settings-only", action="store_true", help="run only settings and Control Center")
     parser.add_argument("--motion-only", action="store_true", help="run only Home and switcher transition checks")
-    parser.add_argument("--map-only", action="store_true", help="check both device editors")
+    parser.add_argument("--map-only", action="store_true", help="check both device editors and binding pickers")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="wdeck-ui-") as path:
         args.out.mkdir(exist_ok=True, parents=True)
@@ -1566,6 +1730,8 @@ if __name__=="__main__":
         if not (args.motion_only or args.settings_only or args.shell_only):
             exercise_device_map(home, args.out, Path(path), "home")
             exercise_device_map(home.with_name("wdeck-shell"), args.out, Path(path), "shell")
+            exercise_binding_picker(home, args.out, Path(path), "home")
+            exercise_binding_picker(home.with_name("wdeck-shell"), args.out, Path(path), "shell")
         if args.map_only:
             raise SystemExit(0)
         if args.motion_only:

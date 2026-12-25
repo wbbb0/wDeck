@@ -1,15 +1,18 @@
 use rusqlite::Connection;
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 use uuid::Uuid;
 use wdeck_input::{
     spawn_simulated, Axis, AxisCalibration, Binding, Button, DeviceInfo, DeviceSelector,
     InputCommand, InputEvent, Key, MouseButton, Navigation, OutputButton, OutputEvent, OutputMode,
-    PhysicalEvent, Preset, StickMode, Target,
+    PhysicalEvent, Preset, StickConfig, StickMode, SystemAction, Target,
 };
 use wdeck_layouts::{
     apply_saved_calibrations, associate, copy, delete, install_schema, list, name, preset,
-    preset_with_gamepad, rename, LayoutEffect, LayoutError, LayoutPatch, Layouts, DESKTOP_ID,
-    GAMEPAD_ID,
+    preset_with_gamepad, rename, Direction, LayoutEffect, LayoutError, LayoutPatch, Layouts,
+    DESKTOP_ID, GAMEPAD_ID,
 };
 use wdeck_protocol::{Control, DeviceKind, Field, MapItem, Nav, Page, Style};
 
@@ -282,8 +285,12 @@ fn binding_categories_revoke_hidden_targets_and_keep_edit_layer() {
     edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
     edit(&mut ui, &db, &mut page, "layout.layer", "");
     edit(&mut ui, &db, &mut page, "layout.button.South", "");
-    assert!(page.note.contains("Fn 层 · 键盘主区"));
+    assert!(page.note.contains("Fn 层 · 当前：Enter"));
+    assert_eq!(field(&page, "layout.binding.tab.main").value, "selected");
     assert!(field(&page, "layout.binding.key.W").inline);
+    let back = field(&page, "layout.back").footer.unwrap();
+    assert_eq!(back.nav, Nav::B);
+    assert!(!back.show_hint);
     assert!(page.field("layout.binding.key.F1").is_none());
     assert!(page.field("layout.binding.mouse.Left").is_none());
     assert!(page.field("layout.binding.pad.North").is_none());
@@ -294,7 +301,10 @@ fn binding_categories_revoke_hidden_targets_and_keep_edit_layer() {
         Nav::Rb
     );
     edit(&mut ui, &db, &mut page, "layout.binding.next", "");
-    assert!(page.note.contains("Fn 层 · 键盘功能区"));
+    assert_eq!(
+        field(&page, "layout.binding.tab.function").value,
+        "selected"
+    );
     assert!(page.field("layout.binding.key.F1").is_some());
     assert!(ui
         .edit(&db, main_revision, "layout.binding.key.W", "")
@@ -303,7 +313,11 @@ fn binding_categories_revoke_hidden_targets_and_keep_edit_layer() {
         .edit(&db, page.revision, "layout.binding.key.W", "")
         .is_err());
     edit(&mut ui, &db, &mut page, "layout.binding.next", "");
-    assert!(page.note.contains("Fn 层 · 鼠标"));
+    assert_eq!(field(&page, "layout.binding.tab.system").value, "selected");
+    assert!(page.field("layout.binding.system.PowerMenu").is_some());
+    assert!(page.field("layout.binding.system.Shutdown").is_none());
+    edit(&mut ui, &db, &mut page, "layout.binding.tab.mouse", "");
+    assert_eq!(field(&page, "layout.binding.tab.mouse").value, "selected");
     assert!(page.field("layout.binding.keys").is_some());
     assert!(page.field("layout.binding.scroll.left").is_some());
     edit(&mut ui, &db, &mut page, "layout.binding.mouse.Middle", "");
@@ -319,6 +333,264 @@ fn binding_categories_revoke_hidden_targets_and_keep_edit_layer() {
 }
 
 #[test]
+fn group_schemes_preserve_other_bindings_when_a_direction_is_edited() {
+    let db = db();
+    let mut ui = Layouts::default();
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
+    edit(&mut ui, &db, &mut page, "layout.options", "");
+    let Control::Choice { items, .. } = &field(&page, "layout.fn.source").control else {
+        panic!("Fn source must be a choice");
+    };
+    let index = items.iter().position(|item| item == "十字键上").unwrap();
+    edit(
+        &mut ui,
+        &db,
+        &mut page,
+        "layout.fn.source",
+        &index.to_string(),
+    );
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    edit(&mut ui, &db, &mut page, "layout.button.Right", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.group", "");
+    edit(&mut ui, &db, &mut page, "layout.group.scroll", "");
+    assert!(page.note.contains("当前：滚轮"));
+    edit(&mut ui, &db, &mut page, "layout.group.custom", "");
+    assert!(page.field("layout.group.direction.Up").is_none());
+    edit(&mut ui, &db, &mut page, "layout.group.direction.Right", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.tab.system", "");
+    edit(
+        &mut ui,
+        &db,
+        &mut page,
+        "layout.binding.system.VolumeUp",
+        "",
+    );
+    for _ in 0..3 {
+        edit(&mut ui, &db, &mut page, "layout.back", "");
+    }
+    edit(&mut ui, &db, &mut page, "layout.button.South", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.group", "");
+    assert!(page.field("layout.group.pointer").is_none());
+    assert!(page.field("layout.group.gamepad").is_none());
+    edit(&mut ui, &db, &mut page, "layout.group.arrows", "");
+    for _ in 0..2 {
+        edit(&mut ui, &db, &mut page, "layout.back", "");
+    }
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    let preset = ui.preset(&db, None).unwrap();
+    assert_eq!(preset.fn_button, Some(Button::Up));
+    assert!(!preset.bindings.contains_key(&Button::Up));
+    assert_eq!(
+        preset.binding(Button::Right),
+        Binding::System {
+            action: SystemAction::VolumeUp
+        }
+    );
+    assert_eq!(
+        preset.binding(Button::Left),
+        Binding::Scroll {
+            horizontal: -1,
+            vertical: 0
+        }
+    );
+    assert_eq!(
+        preset.binding(Button::South),
+        Binding::Key { key: Key::Down }
+    );
+    assert_eq!(preset.binding(Button::North), Binding::Key { key: Key::Up });
+}
+
+#[test]
+fn editing_pointer_direction_requires_confirmation_and_clears_continuous_group() {
+    let db = db();
+    let mut ui = Layouts::default();
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
+    edit(&mut ui, &db, &mut page, "layout.button.Up", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.group", "");
+    edit(&mut ui, &db, &mut page, "layout.group.pointer", "");
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    assert!(page.note.contains("当前：移动鼠标"));
+    edit(&mut ui, &db, &mut page, "layout.binding.keys", "Tab");
+    assert_eq!(page.style, Style::Confirm);
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    assert!(page.note.contains("当前：移动鼠标"));
+    edit(&mut ui, &db, &mut page, "layout.binding.keys", "Tab");
+    edit(&mut ui, &db, &mut page, "layout.group.confirm", "");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    let preset = ui.preset(&db, None).unwrap();
+    assert_eq!(preset.binding(Button::Up), Binding::Key { key: Key::Tab });
+    for button in [Button::Left, Button::Right, Button::Down] {
+        assert_eq!(preset.binding(button), Binding::Disabled);
+    }
+}
+
+#[test]
+fn stick_custom_conversion_preserves_tuning_and_tests_direction_reset() {
+    let db = db();
+    let mut ui = Layouts::default();
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
+    edit(&mut ui, &db, &mut page, "layout.stick.left", "");
+    edit(&mut ui, &db, &mut page, "layout.stick.deadzone", "27");
+    edit(&mut ui, &db, &mut page, "layout.stick.invert", "true");
+    edit(&mut ui, &db, &mut page, "layout.stick.custom", "");
+    assert_eq!(page.style, Style::Confirm);
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    let Control::Choice { items, index } = &field(&page, "layout.stick.mode").control else {
+        panic!("Stick mode must be a choice");
+    };
+    assert_eq!(items[*index], "移动鼠标");
+    edit(&mut ui, &db, &mut page, "layout.stick.custom", "");
+    edit(&mut ui, &db, &mut page, "layout.group.confirm", "");
+    edit(&mut ui, &db, &mut page, "layout.group.direction.Up", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.keys", "Ctrl+F");
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    let preset = ui.preset(&db, None).unwrap();
+    assert_eq!(preset.left_stick.mode, StickMode::Directions);
+    assert_eq!(preset.left_stick.deadzone, 0.27);
+    assert_eq!(
+        preset.left_stick.hysteresis,
+        StickConfig::for_mode(StickMode::Directions).hysteresis
+    );
+    assert!(preset.left_stick.invert_y);
+    assert_eq!(
+        preset.stick_directions[0][0],
+        Binding::Chord {
+            keys: vec![Key::Control, Key::F]
+        }
+    );
+    assert_eq!(preset.stick_directions[0][1], Binding::Disabled);
+    assert_eq!(
+        preset.binding(Button::LeftStick),
+        Binding::MouseButton {
+            button: MouseButton::Left
+        }
+    );
+    assert_eq!(preset.right_stick.mode, StickMode::Mouse);
+    edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
+    edit(&mut ui, &db, &mut page, "layout.reset.left", "");
+    assert!(page.note.contains("Control+F"));
+    edit(&mut ui, &db, &mut page, "layout.reset.confirm", "");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    assert_eq!(
+        ui.preset(&db, None).unwrap().left_stick.mode,
+        StickMode::Mouse
+    );
+}
+
+#[test]
+fn sparse_direction_overlays_track_base_and_round_trip_inheritance_tokens() {
+    let parent = LayoutPatch {
+        left_stick: Some(StickConfig::for_mode(StickMode::Directions)),
+        left_directions: BTreeMap::from([(Direction::Up, Binding::Key { key: Key::W })]),
+        fn_left_directions: Some(Some(BTreeMap::from([
+            (Direction::Up, Some(Binding::Disabled)),
+            (Direction::Left, Some(Binding::Key { key: Key::Left })),
+        ]))),
+        ..LayoutPatch::default()
+    };
+    let child = LayoutPatch {
+        left_directions: BTreeMap::from([(Direction::Right, Binding::Key { key: Key::D })]),
+        fn_left_directions: Some(Some(BTreeMap::from([(Direction::Up, None)]))),
+        fn_right_directions: Some(None),
+        ..LayoutPatch::default()
+    };
+    let wire = serde_json::to_value(&child).unwrap();
+    assert!(wire["fn_left_directions"]
+        .as_object()
+        .unwrap()
+        .contains_key("up"));
+    assert!(wire["fn_left_directions"]["up"].is_null());
+    assert!(wire
+        .as_object()
+        .unwrap()
+        .contains_key("fn_right_directions"));
+    assert!(wire["fn_right_directions"].is_null());
+    let child: LayoutPatch = serde_json::from_value(wire).unwrap();
+    let child = child
+        .apply(parent.apply(Preset::desktop()).unwrap())
+        .unwrap();
+    let newest = LayoutPatch {
+        left_directions: BTreeMap::from([(Direction::Up, Binding::Key { key: Key::F1 })]),
+        ..LayoutPatch::default()
+    }
+    .apply(child)
+    .unwrap();
+    assert_eq!(
+        newest.directions_for_layer(0, true),
+        &[
+            Binding::Key { key: Key::F1 },
+            Binding::Key { key: Key::D },
+            Binding::Disabled,
+            Binding::Key { key: Key::Left },
+        ]
+    );
+}
+
+#[test]
+fn fn_stick_direction_edits_keep_digital_mode_after_base_mode_changes() {
+    let db = db();
+    let mut ui = Layouts::default();
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
+    edit(&mut ui, &db, &mut page, "layout.stick.left", "");
+    edit(&mut ui, &db, &mut page, "layout.stick.mode", "3");
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    edit(&mut ui, &db, &mut page, "layout.layer", "");
+    edit(&mut ui, &db, &mut page, "layout.stick.left", "");
+    edit(&mut ui, &db, &mut page, "layout.stick.custom", "");
+    edit(&mut ui, &db, &mut page, "layout.group.direction.Up", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.inherit", "");
+    for _ in 0..2 {
+        edit(&mut ui, &db, &mut page, "layout.back", "");
+    }
+    assert!(map_item(&page, "layout.stick.left").inherited);
+
+    edit(&mut ui, &db, &mut page, "layout.stick.left", "");
+    edit(&mut ui, &db, &mut page, "layout.stick.custom", "");
+    edit(&mut ui, &db, &mut page, "layout.group.direction.Up", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.tab.system", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.system.Mute", "");
+    for _ in 0..2 {
+        edit(&mut ui, &db, &mut page, "layout.back", "");
+    }
+    edit(&mut ui, &db, &mut page, "layout.layer", "");
+    edit(&mut ui, &db, &mut page, "layout.stick.left", "");
+    edit(&mut ui, &db, &mut page, "layout.stick.mode", "1");
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+
+    let changed = ui.preset(&db, None).unwrap();
+    assert_eq!(changed.stick_for_layer(0, false).mode, StickMode::Mouse);
+    assert_eq!(changed.stick_for_layer(0, true).mode, StickMode::Directions);
+    assert_eq!(
+        changed.directions_for_layer(0, true)[0],
+        Binding::System {
+            action: SystemAction::Mute
+        }
+    );
+    assert_eq!(
+        changed.directions_for_layer(0, true)[1],
+        Binding::Key { key: Key::Right }
+    );
+
+    edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
+    edit(&mut ui, &db, &mut page, "layout.layer", "");
+    edit(&mut ui, &db, &mut page, "layout.reset.left", "");
+    assert!(page.note.contains("静音"));
+    assert!(page.note.contains("继承基础层：移动鼠标"));
+    edit(&mut ui, &db, &mut page, "layout.reset.confirm", "");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    let restored = ui.preset(&db, None).unwrap();
+    assert!(restored.fn_left_stick.is_none());
+    assert!(restored.fn_stick_directions[0].is_none());
+}
+
+#[test]
 fn existing_virtual_gamepad_editor_only_offers_supported_targets() {
     let db = db();
     let id = copy(&db, GAMEPAD_ID, "Virtual pad", true).unwrap();
@@ -329,8 +601,10 @@ fn existing_virtual_gamepad_editor_only_offers_supported_targets() {
     edit(&mut ui, &db, &mut page, "layout.edit", "");
     assert!(page.field("layout.layer").is_none());
     edit(&mut ui, &db, &mut page, "layout.button.Share", "");
-    assert!(page.field("layout.binding.pad.South").is_some());
-    assert!(page.field("layout.binding.pad.Share").is_none());
+    for button in Button::ALL {
+        let key = format!("layout.binding.pad.{button:?}");
+        assert_eq!(page.field(&key).is_some(), button.virtual_target(), "{key}");
+    }
     assert!(page.field("layout.binding.prev").is_none());
     assert!(page.field("layout.binding.next").is_none());
     assert!(page.field("layout.binding.keys").is_none());

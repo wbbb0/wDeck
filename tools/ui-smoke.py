@@ -1423,25 +1423,25 @@ def exercise_device_map(app, out, tmp, role):
 
         def click(x, y):
             xd("mousemove", round(x / .9), round(y / .9), "click", 1)
-        click(229, 517)  # Home
-        click(515, 517)  # sidebar
-        click(414, 556)  # power
-        click(463, 556)  # volume
-        click(984, 106)  # already editing the base layer
+        click(193, 467)  # Home
+        click(551, 467)  # sidebar
+        click(424, 516)  # power
+        click(486, 516)  # volume
+        click(923, 106)  # left end is the active base layer, not a cycle action
         click(910, 458)
         expect("button.South")
         click(910, 518)
         expect("reset.South")
-        for x, y, part in [(139, 531, "Select"), (605, 531, "Start"),
-                           (292, 405, "LeftStick"), (453, 469, "RightStick"),
-                           (283, 515, "Share"), (354, 515, "Dots"),
-                           (424, 515, "Extra"), (286, 556, "Dots")]:
+        for x, y, part in [(81, 485, "Select"), (664, 485, "Start"),
+                           (272, 327, "LeftStick"), (473, 406, "RightStick"),
+                           (260, 464, "Share"), (349, 464, "Dots"),
+                           (437, 464, "Extra"), (264, 516, "Dots")]:
             click(x, y)
             expect("button." + part)
         snap("ds-callout")
-        click(1063, 105)
+        click(1018, 105)  # Fn
         expect("layer")
-        click(923, 105)
+        click(1084, 105)  # right-hand RB cycles layers
         expect("layer")
         click(209, 104)
         time.sleep(.14)
@@ -1455,7 +1455,7 @@ def exercise_device_map(app, out, tmp, role):
         time.sleep(.15)
         nav("a")
         expect("button.Dots")
-        click(529, 424)
+        click(569, 351)
         expect("button.South")
         nav("a", "x", "rb", "lt", "y")
         for action in ("button.South", "reset.South", "layer", "options", "save"):
@@ -1483,7 +1483,10 @@ def exercise_device_map(app, out, tmp, role):
         nav("a")
         expect("button.BackRight")
         click(128, 105)
-        click(982, 105)
+        click(1018, 105)  # active Fn
+        click(1084, 105)  # RB still cycles when Fn is active
+        expect("layer")
+        click(938, 105)  # base
         expect("layer")
         nav("lb")
         snap("odin-top")

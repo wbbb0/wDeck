@@ -1,5 +1,5 @@
 import { Palette, Label, ButtonPrompt } from "theme.slint";
-import { PocketFront, HandheldFront, ControllerFront, TopCase, RearCase } from "device-cases.slint";
+import { PocketFrame, PocketFront, HandheldFront, ControllerFront, TopCase, RearCase } from "device-cases.slint";
 import { MapKey, MapTap, PhysicalKey, DirectionBacking, KeyTag } from "device-keys.slint";
 
 export struct MapFace { id: string, label: string, }
@@ -148,11 +148,14 @@ component BindingPreview inherits Rectangle {
     }
 }
 
+enum PromptSide { left, right }
+
 component MapSwitch inherits Rectangle {
     in property <[MapFace]> choices;
     in property <string> current;
     in property <string> prefix;
     in property <string> shortcut;
+    in property <PromptSide> prompt-side: PromptSide.left;
     in property <int> context;
     in property <bool> interactive;
     in property <bool> accent;
@@ -160,13 +163,15 @@ component MapSwitch inherits Rectangle {
     callback activated(string);
     private property <length> cell: 67 * unit;
     private property <length> pad: 4 * unit;
-    private property <length> lead: choices.length > 1 ? 42 * unit : 0px;
-    width: lead + 2 * pad + choices.length * cell;
+    private property <length> prompt-width: choices.length > 1 ? 42 * unit : 0px;
+    private property <length> choices-width: choices.length * cell;
+    width: prompt-width + 2 * pad + choices-width;
     height: 36 * unit;
     border-radius: 11 * unit;
     background: Palette.paper;
     if root.choices.length > 1 : Rectangle {
-        x: root.pad; width: root.lead;
+        x: root.pad + (root.prompt-side == PromptSide.right ? root.choices-width : 0px);
+        width: root.prompt-width;
         ButtonPrompt { code: root.shortcut; ink: Palette.subtle; }
         MapTap {
             action: root.prefix + "next";
@@ -176,7 +181,7 @@ component MapSwitch inherits Rectangle {
     }
     for choice[index] in root.choices : Rectangle {
         private property <bool> selected: root.current == choice.id;
-        x: root.lead + root.pad + index * root.cell;
+        x: root.pad + (root.prompt-side == PromptSide.left ? root.prompt-width : 0px) + index * root.cell;
         y: root.pad; height: root.height - 2 * root.pad; width: root.cell;
         border-radius: 8 * root.unit;
         background: self.selected ? (root.accent ? Palette.accent : Palette.light ? #e4e4e4 : #404040) :
@@ -220,16 +225,17 @@ export component DeviceMapView inherits Rectangle {
         x: root.width - root.inset - self.width; y: 10 * root.unit; unit: root.unit;
         choices: [{id:"base",label:"基础层"},{id:"fn",label:"Fn 层"}];
         current: root.data.fn-layer ? "fn" : "base"; accent: true;
-        prefix: "map-layer:"; shortcut: "RB";
+        prefix: "map-layer:"; shortcut: "RB"; prompt-side: PromptSide.right;
         context: root.data.context; interactive: root.interactive;
         activated(action) => { root.click(action); }
     }
     machine := Rectangle {
+        private property <float> crop: root.pocket && !root.top ? PocketFrame.cropped : 0;
         x: root.inset + (root.stage - self.width) / 2;
-        y: root.toolbar + (root.height - root.toolbar - self.height) / 2
+        y: root.toolbar + (root.height - root.toolbar - self.height * (1 + crop)) / 2
             - (root.pocket && root.top ? self.height * 0.23 : 0px);
         width: max(0px, min(root.stage / (root.pocket && !root.top ? 1.35 : 1),
-            (root.height - root.toolbar - 22 * root.unit) / root.data.aspect));
+            (root.height - root.toolbar - 22 * root.unit) / (root.data.aspect * (1 - crop))));
         height: self.width * root.data.aspect;
 
         if root.top : TopCase { pocket: root.pocket; odin: root.odin; }

@@ -460,6 +460,13 @@ impl Steam {
             .is_none_or(|(a, b)| *a != clients || *b != games)
             || !self.ready
         {
+            if crate::enabled("WDECK_TIMING") {
+                eprintln!(
+                    "wDeck Steam clients={} games={}",
+                    clients.len(),
+                    games.len()
+                );
+            }
             self.last = Some((clients.clone(), games.clone()));
             self.ready = true;
             let _ = tx.send(Update::Steam {

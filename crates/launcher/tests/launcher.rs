@@ -497,18 +497,26 @@ fn steam_commands_require_current_ownership_and_idle_evidence() {
 [ \"$1\" = --desktop ] && [ \"$2\" = -nojoy ] && [ \"$STEAM_ROOT\" = '{}' ] || exit 2
 case \"$*\" in
   *-shutdown*) echo shutdown >> '{}'; touch '{}'; exit 0;;
-  *steam://*) printf '%s\\n' \"$@\" >> '{}'; SteamAppId=42 SteamGameId=42 /bin/sleep .6 & exit 0;;
+  *steam://*) printf '%s\\n' \"$@\" >> '{}'; SteamAppId=42 SteamGameId=42 /bin/sleep 1.2 &
+    exec '{}' -c 'for i in {{1..80}}; do [ -e \"$1\" ] && exit 0; /bin/sleep .05; done' wdeck '{}' -steamdeck -nojoy -ifrunning \"$@\";;
 esac
-exec '{}' -c '\"$1\" -c \"for i in {{1..140}}; do [ -e \\\"$2\\\" ] && exit 0; /bin/sleep .05; done\" &
-for i in {{1..140}}; do [ -e \"$2\" ] && wait && exit 0; /bin/sleep .05; done' wdeck '{}' '{}' -steamdeck -nojoy
+exec '{}' -c '
+\"$3\" -c \"echo ready > \\\"$4\\\"; for i in {{1..100}}; do [ -f \\\"$5\\\" ] && exit 0; /bin/sleep .05; done\" wdeck -steamdeck -nojoy
+\"$1\" -c \"for i in {{1..140}}; do [ -e \\\"$2\\\" ] && exit 0; /bin/sleep .05; done\" &
+for i in {{1..140}}; do [ -e \"$2\" ] && wait && exit 0; /bin/sleep .05; done' wdeck '{}' '{}' '{}' '{}' '{}' -steamdeck -nojoy
 ",
             root.display(),
             commands.display(),
             closed.display(),
             commands.display(),
             main.display(),
+            root.join("forwarded").display(),
+            main.display(),
             helper.display(),
-            closed.display()
+            closed.display(),
+            main.display(),
+            root.join("updating").display(),
+            root.join("updated").display()
         ),
     );
     let settings = SteamSettings {
@@ -518,6 +526,13 @@ for i in {{1..140}}; do [ -e \"$2\" ] && wait && exit 0; /bin/sleep .05; done' w
     };
     let mut steam = SteamClient::new(settings.clone()).unwrap();
     assert_eq!(steam.start().unwrap(), SteamStatus::Starting);
+    // The startup UI runs under the same binary and token as its parent.
+    // Neither process is a safe command target until the child exits.
+    wait_for(|| root.join("updating").exists().then_some(()));
+    assert_eq!(steam.status().unwrap(), SteamStatus::Starting);
+    assert_eq!(steam.open_app("42"), Err(LauncherError::SteamNotReady));
+    assert!(!commands.exists());
+    fs::write(root.join("updated"), "").unwrap();
     wait_for(|| matches!(steam.status().unwrap(), SteamStatus::Ready { .. }).then_some(()));
     let mut other = SteamClient::new(settings).unwrap();
     assert_eq!(other.start(), Err(LauncherError::SteamExternalClient));
@@ -555,6 +570,48 @@ for i in {{1..140}}; do [ -e \"$2\" ] && wait && exit 0; /bin/sleep .05; done' w
             .ok()
             .filter(|data| data.contains("steam://rungameid/42"))
     });
+    // Armada execs the very same binary to forward URIs. Force the overlap
+    // to last through both snapshots, even on a fast development machine.
+    wait_for(|| {
+        let comm = fs::read_to_string(format!("/proc/{}/comm", launch.request.pid)).ok()?;
+        (comm.trim() == "steam").then_some(())
+    });
+    assert_eq!(
+        steam.status().unwrap(),
+        SteamStatus::Ready {
+            client: launch.client
+        }
+    );
+    assert_eq!(other.status().unwrap(), SteamStatus::External);
+    assert!(steam
+        .owned_processes()
+        .unwrap()
+        .iter()
+        .all(|p| p.evidence.identity != launch.request));
+    // A lookalike request, even with the same token and parent, is not ours.
+    let environment = fs::read(format!("/proc/{}/environ", launch.client.pid)).unwrap();
+    let token = environment
+        .split(|byte| *byte == 0)
+        .find_map(|item| item.strip_prefix(b"WDECK_STEAM_CLIENT_ID="))
+        .unwrap();
+    let mut lookalike = Command::new(&main)
+        .args([
+            "-c",
+            "read -r line",
+            "wdeck",
+            "-steamdeck",
+            "-nojoy",
+            "-ifrunning",
+        ])
+        .env("WDECK_STEAM_CLIENT_ID", std::str::from_utf8(token).unwrap())
+        .env("DISPLAY", ":19")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert_eq!(steam.status().unwrap(), SteamStatus::External);
+    drop(lookalike.stdin.take());
+    lookalike.wait().unwrap();
+    fs::write(root.join("forwarded"), "").unwrap();
     let owned = wait_for(|| {
         steam
             .owned_processes()

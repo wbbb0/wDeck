@@ -659,6 +659,17 @@ impl Core {
                 if let Some(scene) = self.focus.scene_to_validate().cloned() {
                     if !owns_scene(&self.ui, &self.tasks, &scene, &self.tasks.windows) {
                         self.recover_scene(scene)?;
+                    } else if self.focus.phase == Phase::Idle
+                        && scene.layer.is_none()
+                        && scene.base.role.is_none()
+                        && self.focus.closing == Some(scene.base.window)
+                        && self
+                            .tasks
+                            .close_dialog(&scene.base.task, scene.base.window)
+                            .is_some()
+                    {
+                        self.focus.closing = None;
+                        self.go(&scene.base.task)?;
                     }
                 }
                 self.cards();

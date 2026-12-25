@@ -151,6 +151,14 @@ impl Tasks {
                 )
             })
     }
+    pub fn close_dialog(&self, task: &str, parent: u32) -> Option<u32> {
+        // WM_DELETE can map a confirmation without moving X keyboard focus.
+        // A different task's dialog, a menu or an unrelated modal must not
+        // receive the closing window's input.
+        self.owned_window(task)
+            .filter(|w| w.window != parent && w.dialog() && w.transient_for == Some(parent))
+            .map(|w| w.window)
+    }
     pub fn ephemeral(&self, window: &WindowInfo) -> bool {
         window.ephemeral() || self.ephemeral.contains(&WindowIdentity::from(window))
     }
@@ -382,6 +390,49 @@ mod tests {
             mapped: true,
             overlay: false,
             supports_delete: true,
+        }
+    }
+    #[test]
+    fn steam_close_and_dialog_focus_require_matching_window_identity() {
+        let mut tasks = Tasks::default();
+        let mut game = window();
+        game.app_id = 42;
+        let key = "installed";
+        tasks.bind(key, Some(42));
+        tasks.steam_games.insert(key.into());
+        tasks.groups.insert(
+            key.into(),
+            vec![Process {
+                pid: game.pid,
+                start_ticks: game.start_time.unwrap(),
+            }],
+        );
+        tasks.windows.push(game.clone());
+        assert_eq!(tasks.target(key, |_, _| false).unwrap().window, game.window);
+        let mut dialog = game.clone();
+        dialog.window += 1;
+        dialog.transient_for = Some(game.window);
+        dialog.kind = wdeck_platform::WindowKind::Dialog;
+        tasks.windows.push(dialog.clone());
+        assert_eq!(tasks.close_dialog(key, game.window), Some(dialog.window));
+        assert_eq!(tasks.close_dialog(key, 999), None);
+        for invalid in [
+            WindowInfo {
+                app_id: 77,
+                ..dialog.clone()
+            },
+            WindowInfo {
+                pid_verified: false,
+                ..dialog.clone()
+            },
+            WindowInfo {
+                start_time: Some(49),
+                ..dialog
+            },
+        ] {
+            tasks.windows = vec![invalid];
+            assert_eq!(tasks.close_dialog(key, game.window), None);
+            assert!(tasks.target(key, |_, _| false).is_none());
         }
     }
     #[test]

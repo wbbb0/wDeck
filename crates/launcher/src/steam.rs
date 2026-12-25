@@ -78,13 +78,21 @@ pub struct SteamProcess {
     pub game_id: Option<String>,
 }
 
+// On Armada the wrapper execs the main Steam binary even for -ifrunning.
+// Keep the actual child and its birth identity until reaped. Arguments or
+// inherited environment alone must never excuse another Steam instance.
+struct ControlRequest {
+    child: Child,
+    identity: Option<ProcessIdentity>,
+}
+
 pub struct SteamClient {
     settings: SteamSettings,
     token: String,
     bootstrap: Option<Child>,
     started: Option<Instant>,
     relaunched: u8,
-    helpers: Vec<Child>,
+    helpers: Vec<ControlRequest>,
     stopping: Option<Instant>,
 }
 
@@ -379,14 +387,30 @@ impl SteamClient {
         &self,
         mut snapshot: impl FnMut() -> Result<BTreeMap<u32, Process>>,
     ) -> Result<(BTreeMap<u32, Process>, SteamStatus)> {
-        let processes = snapshot()?;
+        let sample = |mut processes: BTreeMap<u32, Process>| {
+            // Control children never own windows, games, or shutdown authority.
+            // Filter every snapshot, including the retry and shutdown census.
+            for helper in &self.helpers {
+                if let Some(id) = helper.identity {
+                    if processes.get(&id.pid).is_some_and(|p| {
+                        p.identity == id
+                            && p.ppid == std::process::id()
+                            && helper.child.id() == id.pid
+                    }) {
+                        processes.remove(&id.pid);
+                    }
+                }
+            }
+            processes
+        };
+        let processes = sample(snapshot()?);
         let state = self.status_in(&processes);
         if state != SteamStatus::External {
             return Ok((processes, state));
         }
         // A candidate can exit during verification. Also, a freshly forked
         // helper can still have Steam's comm until it execs its own executable.
-        let fresh = snapshot()?;
+        let fresh = sample(snapshot()?);
         let state = self.status_in(&fresh);
         if state == SteamStatus::External {
             return Ok((fresh, state));
@@ -422,7 +446,21 @@ impl SteamClient {
     fn status_in(&self, processes: &BTreeMap<u32, Process>) -> SteamStatus {
         let mut candidates = processes.values().filter(|process| main_candidate(process));
         if let Some(client) = candidates.next() {
-            if candidates.next().is_some() || !self.owns(client) {
+            if candidates.next().is_some() {
+                // Native Steam can display its updater from a second "steam"
+                // process for several seconds. Never dispatch or grant ownership
+                // until the verified bootstrap tree has a single client again.
+                return if self.starting_tree(processes) {
+                    if self.stopping.is_some() {
+                        SteamStatus::Stopping
+                    } else {
+                        SteamStatus::Starting
+                    }
+                } else {
+                    SteamStatus::External
+                };
+            }
+            if !self.owns(client) {
                 return SteamStatus::External;
             }
             return if self.stopping.is_some() {
@@ -440,6 +478,23 @@ impl SteamClient {
         } else {
             SteamStatus::Stopped
         }
+    }
+
+    fn starting_tree(&self, processes: &BTreeMap<u32, Process>) -> bool {
+        let Some(root) = self.bootstrap.as_ref().and_then(|c| processes.get(&c.id())) else {
+            return false;
+        };
+        main_candidate(root)
+            && root.ppid == std::process::id()
+            && self.owns(root)
+            && processes
+                .values()
+                .filter(|p| main_candidate(p) && p.identity != root.identity)
+                .all(|p| {
+                    process::is_descendant(processes, p, root.identity)
+                        && self.owns(p)
+                        && p.exe() == root.exe()
+                })
     }
 
     fn owner_from(state: SteamStatus) -> Result<ProcessIdentity> {
@@ -549,8 +604,12 @@ impl SteamClient {
         check()?;
         let mut child = self.spawn_control(args)?;
         let identity = process::inspect_process(child.id());
-        let _ = child.try_wait();
-        self.helpers.push(child);
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            self.helpers.push(ControlRequest {
+                child,
+                identity: identity.as_ref().ok().copied(),
+            });
+        }
         identity
     }
 
@@ -587,6 +646,13 @@ impl SteamClient {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if args.is_empty() {
+            // Steam still blacklists Xbox hardware in its children's SDL
+            // environment with -nojoy. Match the xb360 target leased by
+            // Armada's controller.py. The session controls exclusive access.
+            if std::env::var_os("WDECK_MANAGED").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                cmd.env("SUPPRESS_STEAM_OVERLAY", "1")
+                    .env("SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT", "0x045e/0x028e");
+            }
             let route = ProxySettings::load()
                 .and_then(|proxy| proxy.steam_route(&SystemProxy::current()))
                 .map_err(|_| LauncherError::SteamProxyInvalid)?;
@@ -607,7 +673,7 @@ impl SteamClient {
 
     fn reap_helpers(&mut self) {
         self.helpers
-            .retain_mut(|child| child.try_wait().is_ok_and(|waited| waited.is_none()));
+            .retain_mut(|request| !matches!(request.child.try_wait(), Ok(Some(_))));
     }
 
     fn reap_bootstrap(&mut self) -> Result<Option<ExitStatus>> {

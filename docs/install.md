@@ -9,7 +9,7 @@
 ```sh
 cd /path/to/wDeck-M1.9/arm64
 sha256sum --check SHA256SUMS
-tag=wd-m19-04
+tag=wd-m19-05
 bundle="$tag.tar.xz"
 digest=$(sha256sum "$bundle" | cut -d' ' -f1)
 python3 -I -B install-armada.py "$tag" --archive "$bundle" --sha256 "$digest"
@@ -22,7 +22,7 @@ python3 -I -B desktop-shortcut.py
 
 ### 从 M1.8 升级
 
-[本轮验证](validation/m1.9.md)使用 `wd-m19-04`。首次打开时在独立表中迁移已有命名预设的鼠标速度，保留原布局数据。此前单独设置在某个游戏上的旧速度留在原记录中，实际使用所选预设或全局速度。需要为该游戏单独调速时，复制其预设并关闭「跟随全局」。旧程序不读取新速度表。已有上一版本时，可在关闭会话后执行 `python3 -I -B install-armada.py wd-m18-06` 重新选择它。
+[本轮验证](validation/m1.9.md)使用 `wd-m19-05`。升级后所有符合条件的窗口默认使用清晰预览，旧的预览开关不转换为模糊开关。可在游戏设置或应用管理菜单逐项开启「模糊后台预览」。首次打开时在独立表中迁移已有命名预设的鼠标速度，保留原布局数据。此前单独设置在某个游戏上的旧速度留在原记录中，实际使用所选预设或全局速度。需要为该游戏单独调速时，复制其预设并关闭「跟随全局」。旧程序不读取新速度表。已有上一版本时，可在关闭会话后执行 `python3 -I -B install-armada.py wd-m19-04` 重新选择它。
 
 ### 首次打开 M1 的游戏库
 
@@ -101,7 +101,7 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 ```sh
 cargo fetch --locked
 bash tools/check-linux
-bash tools/package-arm64 "$PWD/dist/wd-m19-04.tar.xz"
+bash tools/package-arm64 "$PWD/dist/wd-m19-05.tar.xz"
 ```
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。

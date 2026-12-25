@@ -3,8 +3,37 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
+use wdeck_platform::PreviewPixels;
 use wdeck_protocol::{Card, WindowPreview};
 use wdeck_ui::slint::{self, Image, Rgba8Pixel, SharedPixelBuffer};
+
+// Do this once in the capture worker. Only the finished thumbnail crosses
+// the channel. Keep the original aspect ratio even for very narrow windows.
+#[cfg(any(unix, test))]
+fn prepare(pixels: PreviewPixels, blurred: bool) -> Option<PreviewPixels> {
+    use image::{imageops, RgbaImage};
+    if !blurred {
+        return Some(pixels);
+    }
+    let PreviewPixels {
+        width,
+        height,
+        rgba,
+    } = pixels;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let original = RgbaImage::from_raw(width, height, rgba)?;
+    let longest = width.max(height);
+    let scale = |n: u32| ((n * longest.min(32) + longest / 2) / longest).max(1);
+    let small = imageops::thumbnail(&original, scale(width), scale(height));
+    let soft = imageops::blur(&small, 1.8);
+    Some(PreviewPixels {
+        width,
+        height,
+        rgba: imageops::resize(&soft, width, height, imageops::FilterType::Triangle).into_raw(),
+    })
+}
 
 #[derive(Clone, PartialEq)]
 struct Source(String, WindowPreview);
@@ -17,7 +46,7 @@ impl Source {
 pub(super) struct Previews {
     // At most one outstanding request. Dropping the receiver on deactivation
     // discards late replies, even when the same game is reopened immediately.
-    request: Option<(Source, mpsc::Receiver<wdeck_platform::PreviewPixels>)>,
+    request: Option<(Source, mpsc::Receiver<PreviewPixels>)>,
     cache: VecDeque<(Source, Image)>,
     armed: bool,
     deferred: bool,
@@ -60,7 +89,8 @@ impl Previews {
                 .name("task-preview".into())
                 .spawn(move || {
                     let pixels =
-                        wdeck_platform::capture_preview(src.window, src.pid, src.start_time);
+                        wdeck_platform::capture_preview(src.window, src.pid, src.start_time)
+                            .and_then(|pixels| prepare(pixels, src.blurred));
                     busy.store(false, Ordering::Release);
                     if pixels.is_some_and(|p| send.send(p).is_ok()) {
                         let _ = slint::invoke_from_event_loop(wdeck_ui::request_render);
@@ -122,6 +152,7 @@ fn never_reuse_a_frame_after_process_or_window_change() {
             window: 1,
             pid: 2,
             start_time: 3,
+            blurred: false,
         }),
         ..Default::default()
     };
@@ -152,4 +183,72 @@ fn late_frame_is_discarded_even_when_the_task_is_still_live() {
     };
     previews.update(false);
     assert!(previews.request.is_none() && previews.cache.is_empty());
+}
+
+#[test]
+fn blur_removes_detail_before_delivery_but_retains_color_and_shape() {
+    for (width, height) in [(640, 360), (9, 127), (640, 1), (1, 480)] {
+        let frame = || PreviewPixels {
+            width,
+            height,
+            rgba: (0..width * height)
+                .flat_map(|i| [if i % 2 == 0 { 255 } else { 0 }, 80, 150, 255])
+                .collect(),
+        };
+        assert_eq!(prepare(frame(), false).unwrap().rgba, frame().rgba);
+        let result = prepare(frame(), true).unwrap();
+        assert_eq!((result.width, result.height), (width, height));
+        assert!(result
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| (80..180).contains(&p[0]) && p[1..] == [80, 150, 255]));
+    }
+    assert!(prepare(
+        PreviewPixels {
+            width: 1,
+            height: 1,
+            rgba: vec![]
+        },
+        true
+    )
+    .is_none());
+}
+
+#[test]
+fn policy_changes_invalidate_cached_and_in_flight_frames() {
+    for blurred in [false, true] {
+        let src = Source(
+            "app".into(),
+            WindowPreview {
+                blurred,
+                ..Default::default()
+            },
+        );
+        let (tx, rx) = mpsc::channel();
+        let mut previews = Previews {
+            request: Some((src.clone(), rx)),
+            ..Default::default()
+        };
+        previews.cache.push_back((src, Image::default()));
+        let card = Card {
+            id: "app".into(),
+            preview: Some(WindowPreview {
+                blurred: !blurred,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(previews.image(&card).is_none());
+        previews.reconcile(&[card]);
+        assert!(previews.request.is_none() && previews.cache.is_empty());
+        assert!(tx
+            .send(PreviewPixels {
+                width: 1,
+                height: 1,
+                rgba: vec![255; 4]
+            })
+            .is_err());
+    }
 }

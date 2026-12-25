@@ -134,7 +134,33 @@ impl Core {
             })
             .collect();
         apps.sort_by_key(|a| !a.pinned);
-        self.ui.emit(Role::Home, Event::Library { games, apps });
+        let mut blurred_apps: Vec<_> = self.blurred_apps.iter().cloned().collect();
+        blurred_apps.sort_unstable();
+        self.ui.emit(
+            Role::Home,
+            Event::Library {
+                games,
+                apps,
+                blurred_apps,
+            },
+        );
+    }
+    pub(super) fn set_preview_blur(&mut self, id: &str, blurred: bool) -> Result<()> {
+        anyhow::ensure!(
+            matches!(id, ":files" | ":steam") || self.apps.iter().any(|a| a.id == id),
+            "找不到应用"
+        );
+        let mut next = self.blurred_apps.clone();
+        if blurred {
+            next.insert(id.to_owned());
+        } else {
+            next.remove(id);
+        }
+        db::set(&self.db, "blurred_apps", &next)?;
+        self.blurred_apps = next;
+        self.library();
+        self.cards();
+        Ok(())
     }
     pub(super) fn protect_roots(&mut self) -> Result<()> {
         self.workflow.set_protected_roots(protected_roots(
@@ -168,6 +194,10 @@ impl Core {
         if self.known_task("files") {
             list.push(Card {
                 id: "files".into(),
+                preview: self
+                    .window_for(Role::Files)
+                    .and_then(|xid| self.tasks.windows.iter().find(|w| w.window == xid))
+                    .and_then(|w| crate::tasks::preview(w, self.blurred_apps.contains(":files"))),
                 title: "文件管理".into(),
                 subtitle: "文件和存储".into(),
                 close_label: "关闭".into(),
@@ -175,12 +205,13 @@ impl Core {
             });
         }
         list.extend(self.workflow.cards());
-        list.extend(
-            self.tasks
-                .cards(&self.games, &self.apps, &self.pending_launch, |w, p| {
-                    self.ui.owns(w, p)
-                }),
-        );
+        list.extend(self.tasks.cards(
+            &self.games,
+            &self.apps,
+            &self.blurred_apps,
+            &self.pending_launch,
+            |w, p| self.ui.owns(w, p),
+        ));
         self.activity_cards(&mut list);
         let task = self.owner_task();
         for c in &mut list {

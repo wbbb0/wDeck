@@ -26,6 +26,10 @@ pub enum Command {
         id: String,
         pin: bool,
     },
+    PreviewBlur {
+        id: String,
+        blurred: bool,
+    },
     Open(Route),
     Switch {
         id: String,
@@ -174,6 +178,8 @@ pub enum Event {
     Library {
         games: Vec<Game>,
         apps: Vec<Application>,
+        #[serde(default)]
+        blurred_apps: Vec<String>,
     },
     Tasks(Vec<Card>),
     /// Cosmetic only. The session still validates every input and focus handoff.

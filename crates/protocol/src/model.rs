@@ -180,6 +180,8 @@ pub struct Application {
 }
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WindowPreview {
+    #[serde(default)]
+    pub blurred: bool,
     pub window: u32,
     pub pid: u32,
     pub start_time: u64,

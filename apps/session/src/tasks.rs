@@ -4,7 +4,19 @@ use crate::{db::Record, focus::Target};
 use std::collections::{HashMap, HashSet};
 use wdeck_launcher::ProcessIdentity as Process;
 use wdeck_platform::WindowInfo;
-use wdeck_protocol::{Card, Role};
+use wdeck_protocol::{Card, Role, WindowPreview};
+
+pub(super) fn preview(w: &WindowInfo, blurred: bool) -> Option<WindowPreview> {
+    if !w.previewable() {
+        return None;
+    }
+    Some(WindowPreview {
+        window: w.window,
+        pid: w.pid,
+        start_time: w.start_time?,
+        blurred,
+    })
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct WindowIdentity {
@@ -204,6 +216,7 @@ impl Tasks {
         &self,
         games: &[Record],
         apps: &[wdeck_browse::DesktopApp],
+        blurred_apps: &HashSet<String>,
         pending: &HashMap<String, std::time::Instant>,
         ui: impl Fn(u32, u32) -> bool,
     ) -> Vec<Card> {
@@ -224,6 +237,7 @@ impl Tasks {
             };
             if key == "steam" {
                 card.title = "Steam".into();
+                card.preview = w.and_then(|w| preview(w, blurred_apps.contains(":steam")));
                 let busy = self.steam_busy(games, pending);
                 if self.steam_ready && !busy {
                     card.close_label = "退出 Steam".into()
@@ -237,16 +251,7 @@ impl Tasks {
                 }
             } else if let Some(r) = games.iter().find(|r| r.id() == *key) {
                 card.title = r.install.name.clone();
-                // Only a managed game with an unambiguous, verified main window.
-                card.preview = w
-                    .filter(|w| r.options.task_preview && w.previewable())
-                    .and_then(|w| {
-                        Some(wdeck_protocol::WindowPreview {
-                            window: w.window,
-                            pid: w.pid,
-                            start_time: w.start_time?,
-                        })
-                    });
+                card.preview = w.and_then(|w| preview(w, r.options.blur_task_preview));
                 if r.steam.is_none() {
                     if let Some(offer) = self
                         .stoppable
@@ -266,6 +271,7 @@ impl Tasks {
             {
                 card.title = app.title.clone();
                 card.art = app.icon.clone();
+                card.preview = w.and_then(|w| preview(w, blurred_apps.contains(&app.id)));
             } else {
                 card.title = w.map_or("应用", |w| w.title.as_str()).to_owned();
             }
@@ -342,7 +348,7 @@ mod tests {
             let games = std::slice::from_ref(&record);
             assert_eq!(t.steam_busy(games, pending), busy);
             let c = t
-                .cards(games, &[], pending, |_, _| false)
+                .cards(games, &[], &HashSet::new(), pending, |_, _| false)
                 .into_iter()
                 .find(|c| c.id == "steam")
                 .unwrap();
@@ -379,8 +385,20 @@ mod tests {
         }
     }
     #[test]
-    fn preview_requires_normal_owned_window_and_opt_in() {
-        assert!(!crate::db::Options::default().task_preview);
+    fn preview_requires_normal_owned_window() {
+        for old in [
+            r#"{}"#,
+            r#"{"task_preview":false}"#,
+            r#"{"task_preview":true}"#,
+        ] {
+            let options: crate::db::Options = serde_json::from_str(old).unwrap();
+            assert!(
+                !preview(&window(), options.blur_task_preview)
+                    .unwrap()
+                    .blurred
+            );
+        }
+        assert!(preview(&window(), true).unwrap().blurred);
         assert!(window().previewable());
         for w in [
             WindowInfo {
@@ -476,7 +494,7 @@ mod tests {
         w.pid_verified = false;
         assert!(t.owner(&w).is_none());
         t.windows.push(w.clone());
-        let cards = t.cards(&[], &[], &HashMap::new(), |_, _| false);
+        let cards = t.cards(&[], &[], &HashSet::new(), &HashMap::new(), |_, _| false);
         assert!(cards.iter().all(|c| c.close_label.is_empty()));
         w.pid_verified = true;
         t.groups.insert("second".into(), vec![p]);

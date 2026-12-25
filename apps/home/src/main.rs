@@ -61,6 +61,7 @@ struct Home {
     lib: Library,
     favorites: Library,
     apps: Vec<Application>,
+    blurred_apps: Vec<String>,
     tab: usize,
     system: Panel,
     app_grid: AppGrid,
@@ -92,6 +93,7 @@ impl Default for Home {
             lib: Library::default(),
             favorites,
             apps: vec![],
+            blurred_apps: vec![],
             tab: 1,
             system,
             app_grid: AppGrid::default(),
@@ -242,6 +244,14 @@ impl Home {
                     action,
                 });
             }
+            "app" if key == "blur" => {
+                if let Ok(blurred) = value.parse() {
+                    c.send(Command::PreviewBlur {
+                        id: self.pending.clone(),
+                        blurred,
+                    });
+                }
+            }
             "app" if key == "pin" => c.send(Command::Application {
                 id: self.pending.clone(),
                 pin: true,
@@ -284,15 +294,12 @@ impl Home {
             };
             let key = tile.id.as_str();
             if context {
-                let Some(app) = self.apps.iter().find(|a| a.id == key) else {
-                    return;
-                };
                 self.layout = "app".into();
                 self.pending = key.into();
-                c.show(
-                    Page::new("app", &app.title)
-                        .style(Style::Dialog)
-                        .fields([Field::new(
+                let mut page = Page::new("app", &tile.title).style(Style::Dialog);
+                if let Some(app) = self.apps.iter().find(|a| a.id == key) {
+                    page.push(
+                        Field::new(
                             "pin",
                             if app.pinned {
                                 "取消固定"
@@ -300,8 +307,14 @@ impl Home {
                                 "固定到常用应用"
                             },
                         )
-                        .action()]),
+                        .action(),
+                    );
+                }
+                page.push(
+                    Field::new("blur", "模糊后台预览")
+                        .toggle(self.blurred_apps.iter().any(|id| id == key)),
                 );
+                c.show(page);
             } else if key == ":files" {
                 self.draw_apps(c);
                 c.send(Command::Open(Route::Files(None)));
@@ -571,10 +584,15 @@ impl wdeck_ui::Application for Home {
 
     fn handle(&mut self, c: &mut Context, ev: Action) {
         match ev {
-            Action::Receive(Event::Library { games, apps }) => {
+            Action::Receive(Event::Library {
+                games,
+                apps,
+                blurred_apps,
+            }) => {
                 let library_interrupted = self.lib.reconcile(Some(games.clone()));
                 let favorites_interrupted = self.favorites.reconcile(Some(games));
                 self.apps = apps;
+                self.blurred_apps = blurred_apps;
                 let applications_changed = self.applications();
                 match self.tab {
                     0 if applications_changed => c.cancel_scroll(Surface::Applications),

@@ -125,6 +125,11 @@ impl Core {
             Command::Game { id, action } if r == Role::Home && self.pages.view(r).is_none() => {
                 self.game_action(&id, action)?
             }
+            Command::PreviewBlur { id, blurred }
+                if r == Role::Home && self.pages.view(r).is_none() =>
+            {
+                self.set_preview_blur(&id, blurred)?
+            }
             Command::Application { id, pin } if r == Role::Home && self.pages.view(r).is_none() => {
                 self.application(&id, pin)?
             }

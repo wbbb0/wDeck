@@ -320,6 +320,7 @@ struct Core {
     games: Vec<db::Record>,
     apps: Vec<wdeck_browse::DesktopApp>,
     pins: HashSet<String>,
+    blurred_apps: HashSet<String>,
     launching: Option<String>,
     pending_launch: HashMap<String, Instant>,
     dispatched: HashSet<String>,
@@ -385,6 +386,7 @@ impl Core {
             db::preference(&db, "double_home")?.unwrap_or(true),
         ));
         let games = db::list(&db)?;
+        let blurred_apps = db::preference(&db, "blurred_apps")?.unwrap_or_default();
         let pins = db::preference(&db, "pins")?.unwrap_or_default();
         let steam_roots: Vec<PathBuf> = db::preference(&db, "steam_roots")?.unwrap_or_default();
         let (library_root, move_roots) = db::workflow_roots(&db, &paths)?;
@@ -435,6 +437,7 @@ impl Core {
             games,
             apps: vec![],
             pins,
+            blurred_apps,
             launching: None,
             pending_launch: HashMap::new(),
             dispatched: HashSet::new(),

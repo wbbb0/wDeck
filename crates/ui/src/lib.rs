@@ -527,7 +527,9 @@ impl Context {
         // Item menus and nested confirmations keep the parent sheet visible,
         // but only the top page owns a live input capability.
         if p.as_ref().is_some_and(|p| {
-            p.style == Style::Menu || p.id.starts_with("confirm.quick.") || p.id == "layout.reset"
+            p.style == Style::Menu
+                || p.id.starts_with("confirm.quick.")
+                || matches!(p.id.as_str(), "layout.reset" | "layout.group.confirm")
         }) && self.remote.as_ref().is_some_and(|v| !v.page.dialog())
         {
             self.underlay = self.remote.take();
@@ -1131,11 +1133,7 @@ impl Runtime {
             p.page.device_map.is_some()
                 || matches!(
                     p.page.id.as_str(),
-                    "layout.binding"
-                        | "layout.options"
-                        | "layout.stick"
-                        | "layout.group"
-                        | "layout.group.custom"
+                    "layout.binding" | "layout.options" | "layout.stick"
                 )
         });
         c.w.set_wide_editor(editor);

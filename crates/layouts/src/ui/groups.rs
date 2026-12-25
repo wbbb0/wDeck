@@ -40,7 +40,7 @@ impl BindingSource {
     pub(super) fn back(self) -> View {
         match self {
             Self::Button(_) => View::Editor,
-            Self::Direction(group, _) => View::Custom(group),
+            Self::Direction(group, direction) => View::Custom(group, Some(direction)),
         }
     }
 
@@ -366,7 +366,7 @@ impl Layouts {
                 }
             }
         }
-        self.view = View::Custom(group);
+        self.view = View::Custom(group, None);
         Ok(())
     }
 
@@ -381,15 +381,22 @@ impl Layouts {
                     effective.binding_for_layer(button, draft.fn_layer) == scheme.binding(direction)
                 })
         });
-        let mut model = Model::page("layout.group", format!("{}整组设置", group.title()));
-        model.page.note = format!(
-            "{} · 当前：{}",
-            layer_name(draft.fn_layer),
-            current.map_or("自定义", ButtonScheme::title)
+        let mut model = Model::menu(
+            "layout.group",
+            format!("{}整组设置 · {}", group.title(), layer_name(draft.fn_layer)),
+        );
+        model.page.cursor = format!(
+            "layout.group.{}",
+            current.map_or("custom", ButtonScheme::key)
         );
         for scheme in group.schemes() {
             model.add(
                 Field::new(format!("layout.group.{}", scheme.key()), scheme.title())
+                    .value(if current == Some(scheme) {
+                        "当前"
+                    } else {
+                        ""
+                    })
                     .action()
                     .off(active.is_empty()),
                 Action::ButtonScheme(source, scheme),
@@ -397,6 +404,7 @@ impl Layouts {
         }
         model.add(
             Field::new("layout.group.custom", "自定义")
+                .value(if current.is_none() { "当前" } else { "" })
                 .action()
                 .off(active.is_empty()),
             Action::Custom(GroupSource::Buttons(source, tab)),
@@ -404,7 +412,11 @@ impl Layouts {
         Ok(model)
     }
 
-    pub(super) fn custom_group_page(&self, group: GroupSource) -> Result<Model> {
+    pub(super) fn custom_group_page(
+        &self,
+        group: GroupSource,
+        focus: Option<Direction>,
+    ) -> Result<Model> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
         let effective = draft.patch.apply(draft.lower.clone())?;
         let title = match group {
@@ -413,8 +425,10 @@ impl Layouts {
             }
             GroupSource::Stick(right) => stick_title(right),
         };
-        let mut model = Model::page("layout.group.custom", format!("{title} · 自定义"));
-        model.page.note = layer_name(draft.fn_layer).into();
+        let mut model = Model::menu(
+            "layout.group.custom",
+            format!("{title}自定义 · {}", layer_name(draft.fn_layer)),
+        );
         for direction in Direction::ALL {
             let source = BindingSource::Direction(group, direction);
             if source.button().is_some_and(|button| {
@@ -422,13 +436,14 @@ impl Layouts {
             }) {
                 continue;
             }
+            let key = format!("layout.group.direction.{direction:?}");
+            if focus == Some(direction) {
+                model.page.cursor.clone_from(&key);
+            }
             model.add(
-                Field::new(
-                    format!("layout.group.direction.{direction:?}"),
-                    source.title(self),
-                )
-                .value(binding_name(&source.binding(&effective, draft.fn_layer)))
-                .action(),
+                Field::new(key, source.title(self))
+                    .value(binding_name(&source.binding(&effective, draft.fn_layer)))
+                    .action(),
                 Action::Open(View::Binding(source, BindingTab::MainKeys)),
             );
         }

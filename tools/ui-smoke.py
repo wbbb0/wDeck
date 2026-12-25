@@ -1643,6 +1643,34 @@ def exercise_binding_picker(app, out, tmp, role):
         expect("disable")
         click(330, 119)
         expect("group")
+
+        def group_menu():
+            nonlocal revision
+            revision += 1
+            fields = [dict(template, key="layout.group." + key, label=label)
+                      for key, label in (("arrows", "方向键"), ("scroll", "滚轮"),
+                                         ("disable", "禁用"), ("custom", "自定义"))]
+            fields[-1]["value"] = "当前"
+            fields.append(dict(template, key="layout.back", label="返回",
+                               footer=dict(nav="b", emphasis="Normal")))
+            send(link, {"Page": dict(base, revision=revision, id="layout.group", style="Menu",
+                                     title="ABXY整组设置 · Fn 层", cursor="layout.group.custom",
+                                     fields=fields)})
+            fence()
+            time.sleep(.22)
+
+        group_menu()
+        screenshot(out, "binding-menu-" + role)
+        nav("lb", "rb", "up", "a")
+        assert read(link)["command"] == {"Field": dict(revision=revision, key="layout.group.disable", value="")}
+        show("system", system)
+        nav("a")
+        expect("group")
+        group_menu()
+        # The underlying tab is outside the dialog. It can only dismiss the menu.
+        click(240, 181)
+        assert read(link)["command"] == {"Field": dict(revision=revision, key="layout.back", value="")}
+        show("system", system)
         click(110, 119)
         time.sleep(.25)
         key("ctrl+a")

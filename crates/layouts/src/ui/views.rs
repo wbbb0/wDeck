@@ -66,7 +66,7 @@ impl Layouts {
             View::Reset(part) => self.reset_page(db, *part)?,
             View::Binding(source, tab) => self.binding_page(*source, *tab)?,
             View::Group(button, tab) => self.button_group_page(*button, *tab)?,
-            View::Custom(group) => self.custom_group_page(*group)?,
+            View::Custom(group, focus) => self.custom_group_page(*group, *focus)?,
             View::ConfirmCustom(group) => self.confirm_custom_page(*group)?,
             View::ConfirmPointerEdit(source, _, binding) => {
                 self.confirm_pointer_page(*source, binding.clone())
@@ -76,15 +76,29 @@ impl Layouts {
             View::Test(device) => self.test_page(*device)?,
             View::Calibration(device, axis) => self.calibration_page(*device, *axis)?,
         };
+        // A direction editor can replace the original sheet underneath a menu.
+        // Return to the opener even when both editors share the same page id.
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|m| m.page.style == Style::Menu)
+        {
+            match self.view {
+                View::Binding(BindingSource::Button(_), _) => {
+                    model.page.cursor = "layout.binding.group".into();
+                }
+                View::Stick(_) => model.page.cursor = "layout.stick.custom".into(),
+                _ => {}
+            }
+        }
         if matches!(
             self.view,
             View::Launch | View::Reset(_) | View::ConfirmCustom(_) | View::ConfirmPointerEdit(..)
         ) {
             model.add(Field::new("layout.back", "取消").cancel(), Action::Back);
-        } else if matches!(
-            self.view,
-            View::Binding(..) | View::Group(..) | View::Custom(_) | View::Stick(_)
-        ) {
+        } else if model.page.style == Style::Menu {
+            model.add(Field::new("layout.back", "返回").cancel(), Action::Back);
+        } else if matches!(self.view, View::Binding(..) | View::Stick(_)) {
             model.add(
                 Field::new("layout.back", "返回").cancel().show_hint(false),
                 Action::Back,

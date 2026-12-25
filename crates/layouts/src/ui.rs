@@ -55,7 +55,7 @@ enum View {
     Reset(MapPart),
     Binding(BindingSource, BindingTab),
     Group(Button, BindingTab),
-    Custom(GroupSource),
+    Custom(GroupSource, Option<Direction>),
     ConfirmCustom(GroupSource),
     ConfirmPointerEdit(BindingSource, BindingTab, Option<Binding>),
     Stick(bool),
@@ -171,6 +171,11 @@ impl Model {
             page: Page::new(id, title),
             actions: BTreeMap::new(),
         }
+    }
+    fn menu(id: &str, title: impl Into<String>) -> Self {
+        let mut model = Self::page(id, title);
+        model.page.style = Style::Menu;
+        model
     }
     fn add(&mut self, field: Field, action: Action) {
         self.actions.insert(field.key.clone(), action);
@@ -497,7 +502,10 @@ impl Layouts {
             }
             Action::Binding(source, binding) => self.change_binding(source, binding)?,
             Action::Keys(source) => self.change_binding(source, Some(parse_keys(value)?))?,
-            Action::ButtonScheme(button, scheme) => self.change_button_scheme(button, scheme)?,
+            Action::ButtonScheme(button, scheme) => {
+                self.change_button_scheme(button, scheme)?;
+                return self.back(db);
+            }
             Action::Custom(group) => self.enter_custom(group)?,
             Action::StickMode(right, choices) => {
                 self.change_stick_output(right, *choice(&choices, value)?)?;
@@ -630,7 +638,7 @@ impl Layouts {
             View::EditorOptions | View::Reset(_) | View::Stick(_) => View::Editor,
             View::Binding(source, _) => source.back(),
             View::Group(button, tab) => View::Binding(BindingSource::Button(*button), *tab),
-            View::Custom(group) | View::ConfirmCustom(group) => group.back(),
+            View::Custom(group, _) | View::ConfirmCustom(group) => group.back(),
             View::ConfirmPointerEdit(source, tab, _) => View::Binding(*source, *tab),
             View::Test(_) => {
                 self.observed = None;

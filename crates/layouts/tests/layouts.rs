@@ -333,6 +333,58 @@ fn binding_categories_revoke_hidden_targets_and_keep_edit_layer() {
 }
 
 #[test]
+fn group_menu_returns_to_the_original_category_and_rejects_stale_actions() {
+    let db = db();
+    let mut ui = Layouts::default();
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    for key in [
+        "layout.temporary_edit",
+        "layout.layer",
+        "layout.button.South",
+        "layout.binding.tab.system",
+    ] {
+        edit(&mut ui, &db, &mut page, key, "");
+    }
+    let parent = page.clone();
+    edit(&mut ui, &db, &mut page, "layout.binding.group", "");
+    assert_eq!(page.style, Style::Menu);
+    assert!(page.title.contains("Fn 层"));
+    assert_eq!(page.cursor, "layout.group.custom");
+    assert_eq!(field(&page, &page.cursor).value, "当前");
+    assert_eq!(field(&page, "layout.back").footer.unwrap().nav, Nav::B);
+    let menu_revision = page.revision;
+    assert!(ui
+        .edit(&db, parent.revision, "layout.binding.disable", "")
+        .is_err());
+    page = ui.back(&db).unwrap().page.unwrap();
+    assert_eq!(page.fields, parent.fields);
+    assert_eq!(page.cursor, "layout.binding.group");
+    assert!(ui
+        .edit(&db, menu_revision, "layout.group.scroll", "")
+        .is_err());
+    edit(&mut ui, &db, &mut page, "layout.binding.group", "");
+    edit(&mut ui, &db, &mut page, "layout.group.arrows", "");
+    assert_eq!(page.id, "layout.binding");
+    assert_eq!(field(&page, "layout.binding.tab.system").value, "selected");
+    assert!(page.note.contains("当前：Down"));
+    edit(&mut ui, &db, &mut page, "layout.binding.group", "");
+    assert_eq!(page.cursor, "layout.group.arrows");
+    edit(&mut ui, &db, &mut page, "layout.group.custom", "");
+    assert_eq!(page.style, Style::Menu);
+    edit(&mut ui, &db, &mut page, "layout.group.direction.Left", "");
+    assert!(!page.dialog());
+    page = ui.back(&db).unwrap().page.unwrap();
+    assert_eq!(page.cursor, "layout.group.direction.Left");
+    assert_eq!(field(&page, &page.cursor).value, "Left");
+    page = ui.back(&db).unwrap().page.unwrap();
+    assert_eq!(page.id, "layout.group");
+    edit(&mut ui, &db, &mut page, "layout.group.scroll", "");
+    assert_eq!(page.title, parent.title);
+    assert_eq!(page.cursor, "layout.binding.group");
+    assert_eq!(field(&page, "layout.binding.tab.system").value, "selected");
+}
+
+#[test]
 fn group_schemes_preserve_other_bindings_when_a_direction_is_edited() {
     let db = db();
     let mut ui = Layouts::default();
@@ -354,7 +406,9 @@ fn group_schemes_preserve_other_bindings_when_a_direction_is_edited() {
     edit(&mut ui, &db, &mut page, "layout.button.Right", "");
     edit(&mut ui, &db, &mut page, "layout.binding.group", "");
     edit(&mut ui, &db, &mut page, "layout.group.scroll", "");
-    assert!(page.note.contains("当前：滚轮"));
+    assert_eq!(page.id, "layout.binding");
+    edit(&mut ui, &db, &mut page, "layout.binding.group", "");
+    assert_eq!(page.cursor, "layout.group.scroll");
     edit(&mut ui, &db, &mut page, "layout.group.custom", "");
     assert!(page.field("layout.group.direction.Up").is_none());
     edit(&mut ui, &db, &mut page, "layout.group.direction.Right", "");
@@ -366,6 +420,8 @@ fn group_schemes_preserve_other_bindings_when_a_direction_is_edited() {
         "layout.binding.system.VolumeUp",
         "",
     );
+    assert_eq!(page.style, Style::Menu);
+    assert_eq!(page.cursor, "layout.group.direction.Right");
     for _ in 0..3 {
         edit(&mut ui, &db, &mut page, "layout.back", "");
     }
@@ -374,9 +430,8 @@ fn group_schemes_preserve_other_bindings_when_a_direction_is_edited() {
     assert!(page.field("layout.group.pointer").is_none());
     assert!(page.field("layout.group.gamepad").is_none());
     edit(&mut ui, &db, &mut page, "layout.group.arrows", "");
-    for _ in 0..2 {
-        edit(&mut ui, &db, &mut page, "layout.back", "");
-    }
+    assert_eq!(page.id, "layout.binding");
+    edit(&mut ui, &db, &mut page, "layout.back", "");
     edit(&mut ui, &db, &mut page, "layout.save", "");
     let preset = ui.preset(&db, None).unwrap();
     assert_eq!(preset.fn_button, Some(Button::Up));
@@ -410,7 +465,7 @@ fn editing_pointer_direction_requires_confirmation_and_clears_continuous_group()
     edit(&mut ui, &db, &mut page, "layout.button.Up", "");
     edit(&mut ui, &db, &mut page, "layout.binding.group", "");
     edit(&mut ui, &db, &mut page, "layout.group.pointer", "");
-    edit(&mut ui, &db, &mut page, "layout.back", "");
+    assert_eq!(page.id, "layout.binding");
     assert!(page.note.contains("当前：移动鼠标"));
     edit(&mut ui, &db, &mut page, "layout.binding.keys", "Tab");
     assert_eq!(page.style, Style::Confirm);
@@ -446,7 +501,11 @@ fn stick_custom_conversion_preserves_tuning_and_tests_direction_reset() {
     edit(&mut ui, &db, &mut page, "layout.group.confirm", "");
     edit(&mut ui, &db, &mut page, "layout.group.direction.Up", "");
     edit(&mut ui, &db, &mut page, "layout.binding.keys", "Ctrl+F");
+    assert_eq!(page.style, Style::Menu);
+    assert_eq!(page.cursor, "layout.group.direction.Up");
+    assert_eq!(field(&page, &page.cursor).value, "Control+F");
     edit(&mut ui, &db, &mut page, "layout.back", "");
+    assert_eq!(page.cursor, "layout.stick.custom");
     edit(&mut ui, &db, &mut page, "layout.back", "");
     edit(&mut ui, &db, &mut page, "layout.save", "");
     let preset = ui.preset(&db, None).unwrap();

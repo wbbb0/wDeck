@@ -8,6 +8,16 @@ pub(super) enum Face {
     Rear,
 }
 impl Face {
+    pub(super) const ALL: [Self; 3] = [Self::Front, Self::Top, Self::Rear];
+
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Self::Front => "front",
+            Self::Top => "top",
+            Self::Rear => "rear",
+        }
+    }
+
     pub(super) fn next(self) -> Self {
         match self {
             Self::Front => Self::Top,
@@ -25,7 +35,7 @@ impl Face {
     pub(super) fn aspect(self, device: DeviceKind) -> f32 {
         match self {
             Self::Top => 0.30,
-            Self::Front if device == DeviceKind::PocketDs => 0.84,
+            Self::Front if device == DeviceKind::PocketDs => 0.92,
             _ => 0.46,
         }
     }
@@ -41,6 +51,9 @@ pub(super) struct Part {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    // The keycap stays at its physical position. This separate target is
+    // shared by rendering, pointer hit testing and direction navigation.
+    pub callout: Option<(f32, f32, f32)>,
 }
 impl Part {
     pub(super) fn item(self, page: &Page) -> Option<&MapItem> {
@@ -53,9 +66,25 @@ impl Part {
             .iter()
             .find(|item| item.key == self.id)
     }
+    pub(super) fn tag(self) -> &'static str {
+        match self.id {
+            "layout.button.Select" => "视图",
+            "layout.button.Start" => "菜单",
+            "layout.button.Share" => "分享",
+            "layout.button.Dots" => "三点",
+            "layout.button.Extra" => "附加",
+            _ => self.label,
+        }
+    }
+
+    fn center(self) -> (f32, f32) {
+        self.callout.map_or((self.x, self.y), |(x, y, _)| (x, y))
+    }
     pub(super) fn score(self, to: Self, nav: Nav, aspect: f32) -> Option<f32> {
-        let x = to.x - self.x;
-        let y = (to.y - self.y) * aspect;
+        let (sx, sy) = self.center();
+        let (tx, ty) = to.center();
+        let x = tx - sx;
+        let y = (ty - sy) * aspect;
         let (along, across) = match nav {
             Nav::Left => (-x, y),
             Nav::Right => (x, y),
@@ -100,6 +129,7 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
             w,
             h,
             title,
+            callout: None,
         })
     };
     macro_rules! key {
@@ -159,15 +189,24 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
                 "右肩键"
             );
             if ds {
-                key!("BackLeft", "LC", "pill", 0.28, 0.31, 0.08, 0.24, "左功能键");
+                key!(
+                    "BackLeft",
+                    "LC",
+                    "pill",
+                    0.28,
+                    0.31,
+                    0.069,
+                    0.135,
+                    "左功能键"
+                );
                 key!(
                     "BackRight",
                     "RC",
                     "pill",
                     0.72,
                     0.31,
-                    0.08,
-                    0.24,
+                    0.069,
+                    0.135,
                     "右功能键"
                 );
             }
@@ -180,13 +219,13 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
         }
         Face::Front => {
             let (lx, rx, upper, lower) = match device {
-                DeviceKind::PocketDs => (0.108, 0.892, 0.513, 0.72),
+                DeviceKind::PocketDs => (0.105, 0.895, 0.561, 0.746),
                 DeviceKind::Odin3 => (0.11, 0.89, 0.242, 0.618),
                 DeviceKind::Generic => (0.16, 0.84, 0.275, 0.662),
             };
-            let step = 0.061;
+            let step = if ds { 0.052 } else { 0.061 };
             let rise = step / aspect;
-            let w = 0.064;
+            let w = if ds { 0.054 } else { 0.064 };
             let h = w / aspect;
             key!("South", "A", "round", rx, upper + rise, w, h, "面键");
             key!("East", "B", "round", rx + step, upper, w, h, "面键");
@@ -194,7 +233,7 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
             key!("North", "Y", "round", rx, upper - rise, w, h, "面键");
             let dx = if ds || odin { lx } else { 0.29 };
             let right = if ds || odin { rx } else { 0.71 };
-            let w = 0.057;
+            let w = if ds { 0.051 } else { 0.057 };
             let h = w / aspect;
             key!("Up", "↑", "direction", dx, lower - rise, w, h, "十字键");
             key!("Down", "↓", "direction", dx, lower + rise, w, h, "十字键");
@@ -206,44 +245,64 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
             ] {
                 add(id, label, "stick", x, y, 0.134, 0.134 / aspect, None);
             }
-            // Separate thumb presses use adjacent callouts, never overlapping
-            // the axis targets. They remain reachable by controller and touch.
-            let (a, b) = if ds || odin {
-                (0.269, 0.731)
-            } else {
-                (0.34, 0.66)
-            };
-            key!(
-                "LeftStick",
-                "L3",
-                "pill",
-                a,
-                upper,
-                0.078,
-                0.054 / aspect,
-                "左摇杆按下"
-            );
+            // Logical presses share the stick center, with distinct focus targets.
+            key!("LeftStick", "L3", "press", lx, upper, 0., 0., "左摇杆按下");
             key!(
                 "RightStick",
                 "R3",
-                "pill",
-                b,
+                "press",
+                right,
                 lower,
-                0.078,
-                0.054 / aspect,
+                0.,
+                0.,
                 "右摇杆按下"
             );
             if ds {
-                key!("Select", "▣", "mini", 0.078, 0.905, 0.05, 0.06, "视图键");
-                add("", "≡", "mini", 0.15, 0.868, 0.054, 0.064, None);
-                add("", "AYA", "mini", 0.85, 0.868, 0.057, 0.068, None);
-                key!("Start", "Ⅱ", "mini", 0.922, 0.905, 0.05, 0.06, "菜单键");
-                // The left rocker has two independently reported directions.
-                key!("Share", "▤", "pill", 0.247, 0.954, 0.061, 0.055, "分享键");
-                key!("Dots", "···", "pill", 0.314, 0.954, 0.061, 0.055, "三点键");
-                key!("Extra", "≋", "pill", 0.411, 0.954, 0.084, 0.055, "附加键");
-                add("", "", "power", 0.606, 0.954, 0.09, 0.055, None);
-                add("", "−  +", "pill", 0.735, 0.954, 0.125, 0.055, None);
+                key!(
+                    "Select",
+                    "▣",
+                    "mini",
+                    0.079,
+                    0.908,
+                    0.037,
+                    0.037 / aspect,
+                    "视图键"
+                );
+                add("", "≡", "mini", 0.138, 0.873, 0.042, 0.042 / aspect, None);
+                add("", "AYA", "mini", 0.862, 0.873, 0.046, 0.046 / aspect, None);
+                key!(
+                    "Start",
+                    "Ⅱ",
+                    "mini",
+                    0.921,
+                    0.908,
+                    0.037,
+                    0.037 / aspect,
+                    "菜单键"
+                );
+                key!(
+                    "Share",
+                    "▤",
+                    "rocker-left",
+                    0.231,
+                    0.967,
+                    0.051,
+                    0.027,
+                    "分享键"
+                );
+                key!(
+                    "Dots",
+                    "···",
+                    "rocker-right",
+                    0.282,
+                    0.967,
+                    0.051,
+                    0.027,
+                    "三点键"
+                );
+                key!("Extra", "≋", "pill", 0.391, 0.967, 0.066, 0.027, "附加键");
+                add("", "", "power", 0.604, 0.967, 0.074, 0.029, None);
+                add("", "−   +", "volume", 0.731, 0.967, 0.106, 0.027, None);
             } else {
                 let (x, y) = if odin { (0.155, 0.898) } else { (0.393, 0.262) };
                 key!("Select", "−", "mini", x, y, 0.057, 0.057 / aspect, "视图键");
@@ -262,6 +321,28 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
                 add("", "···", "mini", 1. - x, y, 0.055, 0.055 / aspect, None);
             }
         }
+    }
+    // Keep a 0.038 case-width offset between each top button and its tag.
+    const TOP_TAG_INSET: f32 = 0.28 + 0.038;
+    for p in &mut keys {
+        p.callout = match (face, p.id) {
+            (Face::Front, "layout.button.LeftStick") => {
+                Some((if ds || odin { 0.297 } else { 0.285 }, p.y, 0.108))
+            }
+            (Face::Front, "layout.button.RightStick") => {
+                Some((if ds || odin { 0.703 } else { 0.527 }, p.y, 0.108))
+            }
+            (Face::Front, "layout.button.Select") if ds => Some((-0.089, p.y, 0.139)),
+            (Face::Front, "layout.button.Start") if ds => Some((1.089, p.y, 0.139)),
+            (Face::Front, "layout.button.Select") if odin => Some((0.277, p.y, 0.108)),
+            (Face::Front, "layout.button.Start") if odin => Some((0.723, p.y, 0.108)),
+            (Face::Front, "layout.button.Share") => Some((0.274, 0.857, 0.142)),
+            (Face::Front, "layout.button.Dots") => Some((0.443, 0.857, 0.142)),
+            (Face::Front, "layout.button.Extra") => Some((0.612, 0.857, 0.142)),
+            (Face::Top, "layout.button.BackLeft") => Some((TOP_TAG_INSET, 0.707, 0.101)),
+            (Face::Top, "layout.button.BackRight") => Some((1.0 - TOP_TAG_INSET, 0.707, 0.101)),
+            _ => None,
+        };
     }
     keys
 }

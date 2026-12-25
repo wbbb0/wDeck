@@ -1413,7 +1413,7 @@ def exercise_device_map(app, out, tmp, role):
 
         send(link, {"Page": page})
         snap("ds")
-        xd("mousemove", 1000, 472, "mousedown", 1)
+        xd("mousemove", 1000, 509, "mousedown", 1)
         nav("lb", "lb")
         time.sleep(.15)
         xd("mouseup", 1)
@@ -1423,16 +1423,39 @@ def exercise_device_map(app, out, tmp, role):
 
         def click(x, y):
             xd("mousemove", round(x / .9), round(y / .9), "click", 1)
-        click(191, 487)  # Home
-        click(553, 487)  # sidebar
-        click(426, 525)  # power
-        click(910, 425)
+        click(208, 517)  # Home
+        click(536, 517)  # sidebar
+        click(419, 556)  # power
+        click(477, 556)  # volume
+        click(984, 106)  # already editing the base layer
+        click(910, 458)
         expect("button.South")
-        click(910, 486)
+        click(910, 518)
         expect("reset.South")
-        click(278, 525)
+        for x, y, part in [(104, 530, "Select"), (640, 530, "Start"),
+                           (280, 385, "LeftStick"), (466, 463, "RightStick"),
+                           (271, 510, "Share"), (347, 510, "Dots"),
+                           (425, 510, "Extra"), (274, 556, "Dots")]:
+            click(x, y)
+            expect("button." + part)
+        snap("ds-callout")
+        click(1063, 105)
+        expect("layer")
+        click(923, 105)
+        expect("layer")
+        click(209, 104)
+        time.sleep(.14)
+        click(250, 403)
+        expect("button.BackLeft")
+        click(494, 403)
+        expect("button.BackRight")
+        click(105, 316)
+        expect("button.LeftTrigger")
+        click(68, 106)  # LB cycles back to front, with last selection
+        time.sleep(.15)
+        nav("a")
         expect("button.Dots")
-        click(575, 365)
+        click(551, 410)
         expect("button.South")
         nav("a", "x", "rb", "lt", "y")
         for action in ("button.South", "reset.South", "layer", "options", "save"):
@@ -1442,10 +1465,19 @@ def exercise_device_map(app, out, tmp, role):
         nav("x", "a", "lb", "a")
         expect("button.LeftTrigger")
         expect("button.South")
+        send(link, {"Theme": dict(light=True, accent=4)})
+        snap("ds-light")
+        send(link, {"Theme": dict(light=False, accent=0)})
         page["revision"] += 1
         page["device_map"].update(device="Odin3", fn_layer=True)
         send(link, {"Page": page})
         snap("odin")
+        click(295, 105)
+        nav("a")
+        expect("button.BackRight")
+        click(128, 105)
+        click(982, 105)
+        expect("layer")
         nav("lb", "lb")
         snap("odin-rear")
         nav("a", "lb", "a")

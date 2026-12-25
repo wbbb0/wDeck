@@ -82,6 +82,27 @@ impl MapFocus {
             Action::Click(action) => {
                 let (op, id) = action.split_once(':')?;
                 match op {
+                    "map-face" if id == "next" => {
+                        self.cycle(page);
+                        return None;
+                    }
+                    "map-layer" if id == "next" => "layout.layer",
+                    "map-face" => {
+                        if let Some(face) = Face::ALL.into_iter().find(|face| {
+                            face.id() == id && self.selectable(page, *face).next().is_some()
+                        }) {
+                            self.face = face;
+                        }
+                        return None;
+                    }
+                    "map-layer"
+                        if matches!(
+                            (id, page.device_map.as_ref()?.fn_layer),
+                            ("fn", false) | ("base", true)
+                        ) =>
+                    {
+                        "layout.layer"
+                    }
                     "map" => {
                         let part = self.selectable(page, self.face).find(|p| p.id == id)?;
                         self.select(part);
@@ -131,22 +152,6 @@ impl Context {
             return;
         };
         let mut rows = Vec::new();
-        if [Face::Front, Face::Top, Face::Rear]
-            .into_iter()
-            .any(|face| {
-                face != self.map_focus.face
-                    && self
-                        .map_focus
-                        .selectable(&panel.page, face)
-                        .next()
-                        .is_some()
-            })
-        {
-            rows.push(hint(Nav::Lb, "切换视图", Emphasis::Normal, false));
-        }
-        if panel.page.field("layout.layer").is_some() {
-            rows.push(hint(Nav::Rb, "切换层", Emphasis::Normal, false));
-        }
         rows.push(hint(Nav::Lt, "布局选项", Emphasis::Normal, false));
         if let Some((f, tone)) = panel.footer(Nav::Y) {
             rows.push(hint(Nav::Y, &f.label, tone, f.disabled));
@@ -182,12 +187,25 @@ impl Context {
                 DeviceKind::Generic => "通用手柄",
             }
             .into(),
-            view: face.name().into(),
+            view: face.id().into(),
+            aspect: face.aspect(map.device),
+            can_layer: page.field("layout.layer").is_some_and(|f| f.checked("")),
+            fn_layer: map.fn_layer,
             layer: if map.fn_layer { "Fn 层" } else { "基础层" }.into(),
             other_layer: if map.fn_layer { "基础层" } else { "Fn 层" }.into(),
             context: self.w.get_footer_context(),
             ..Default::default()
         };
+        let faces = Face::ALL
+            .into_iter()
+            .filter(|&f| self.map_focus.selectable(page, f).next().is_some())
+            .map(|f| MapFace {
+                id: f.id().into(),
+                label: f.name().into(),
+            })
+            .collect();
+        data.faces = self.w.get_map_data().faces;
+        sync_rows(data.faces.clone(), faces, |rows| data.faces = rows);
         let keys = parts(map.device, face)
             .map(|p| {
                 let selected = current.is_some_and(|c| c.id == p.id);
@@ -208,8 +226,13 @@ impl Context {
                     data.reset = !item.reset.is_empty()
                         && page.field(&item.reset).is_some_and(|f| f.checked(""));
                 }
+                let (cx, cy, cw) = p.callout.unwrap_or_default();
                 MapKey {
+                    cx,
+                    cy,
+                    cw,
                     id: p.id.into(),
+                    tag: p.tag().into(),
                     label: p.label.into(),
                     shape: p.shape.into(),
                     x: p.x,

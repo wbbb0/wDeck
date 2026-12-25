@@ -1,0 +1,213 @@
+import { Palette, Label } from "theme.slint";
+import { CaseColors } from "device-cases.slint";
+
+export struct MapKey {
+    id: string,
+    label: string,
+    shape: string,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    cx: float,
+    cy: float,
+    cw: float,
+    tag: string,
+    locked: bool,
+    selected: bool,
+}
+
+export component MapTap inherits TouchArea {
+    in property <int> context;
+    in property <string> action;
+    callback activated(string);
+    private property <bool> held;
+    private property <int> held-context;
+    private property <string> held-action;
+
+    mouse-cursor: pointer;
+    pointer-event(event) => {
+        if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+            root.held = true;
+            root.held-context = root.context;
+            root.held-action = root.action;
+        }
+        if event.kind == PointerEventKind.cancel { root.held = false; }
+    }
+    clicked => {
+        if root.held && root.enabled && root.held-context == root.context && root.held-action == root.action {
+            root.held = false;
+            root.activated(root.held-action);
+        } else {
+            root.held = false;
+        }
+    }
+}
+
+export component DirectionBacking inherits Rectangle {
+    in property <MapKey> key;
+    in property <length> machine-width;
+    in property <length> machine-height;
+    private property <float> w: key.w * 1.03;
+    private property <float> h: key.h * 1.03;
+    x: (key.x - w / 2 - (key.label == "→" ? w * 0.7 : 0)) * machine-width;
+    y: (key.y - h / 2 - (key.label == "↓" ? h * 0.7 : 0)) * machine-height;
+    width: w * machine-width * (key.label == "←" || key.label == "→" ? 1.7 : 1);
+    height: h * machine-height * (key.label == "↑" || key.label == "↓" ? 1.7 : 1);
+    border-radius: min(self.width, self.height) * 0.2;
+    background: CaseColors.cap;
+}
+
+export component PhysicalKey inherits Rectangle {
+    in property <MapKey> key;
+    in property <length> machine-width;
+    in property <length> machine-height;
+    in property <int> context;
+    in property <bool> interactive;
+    callback activated(string);
+    private property <bool> direction: key.shape == "direction";
+    private property <bool> stick: key.shape == "stick";
+    private property <length> size: min(self.width, self.height);
+    private property <length> bevel: max(0.55px, size * 0.048);
+    private property <length> radius: direction ? size * 0.18 :
+        (key.shape == "shoulder" || key.shape == "trigger") ? size * 0.28 :
+        size / 2;
+    private property <bool> tagged: key.cw > 0;
+    private property <bool> active: key.selected || (input.has-hover && input.enabled);
+    private property <color> cap: key.selected ? Palette.accent :
+        key.locked ? CaseColors.shell : input.pressed ? Palette.pick : CaseColors.cap;
+
+    x: machine-width * key.x - self.width / 2;
+    y: machine-height * key.y - self.height / 2;
+    width: machine-width * key.w;
+    height: machine-height * key.h;
+
+    if !root.tagged && root.active : Rectangle {
+        x: -root.bevel * 1.6; y: self.x;
+        width: parent.width - 2 * self.x; height: parent.height - 2 * self.y;
+        border-radius: root.radius - self.x;
+        border-width: root.bevel; border-color: Palette.accent-edge;
+    }
+    if root.stick : Rectangle {
+        border-radius: root.size / 2;
+        border-width: max(0.7px, root.size * 0.019);
+        border-color: root.key.selected ? Palette.accent-edge : CaseColors.shadow;
+        background: @radial-gradient(circle, CaseColors.cut 32%, CaseColors.shadow 51%, CaseColors.shell 78%);
+        Rectangle {
+            width: parent.width * 0.62; height: self.width;
+            y: (parent.height - self.height) * 0.54;
+            border-radius: self.width / 2;
+            border-width: root.bevel * 0.85; border-color: CaseColors.cut;
+            background: @linear-gradient(160deg, CaseColors.glint, CaseColors.shadow);
+            Rectangle {
+                width: parent.width * 0.82; height: self.width;
+                border-radius: self.width / 2; border-width: 1px;
+                border-color: root.key.selected ? Palette.accent-edge : CaseColors.glint;
+                background: root.cap;
+            }
+        }
+    }
+    if !root.stick : Rectangle {
+        border-radius: root.radius;
+        border-top-left-radius: root.key.shape == "rocker-right" ? 0px : root.radius;
+        border-bottom-left-radius: self.border-top-left-radius;
+        border-top-right-radius: root.key.shape == "rocker-left" ? 0px : root.radius;
+        border-bottom-right-radius: self.border-top-right-radius;
+        border-width: root.direction && !root.key.selected ? 0px : max(0.6px, root.bevel * 0.86);
+        border-color: root.active ? Palette.accent-edge : CaseColors.cut;
+        background: root.direction || root.key.selected ? root.cap :
+            @linear-gradient(160deg, CaseColors.glint, root.cap 28%, root.cap 73%, CaseColors.shadow);
+        animate border-color { duration: Palette.reduced ? 0ms : 80ms; }
+    }
+    if root.key.shape == "power" : Rectangle {
+        width: root.size * 0.5;
+        height: self.width;
+        border-radius: self.width / 2;
+        border-width: max(1px, root.size * 0.07);
+        border-color: Palette.subtle;
+        Rectangle {
+            y: -parent.height * 0.12;
+            width: parent.width * 0.44;
+            height: parent.height * 0.54;
+            background: root.cap;
+            Rectangle { width: root.size * 0.075; background: Palette.subtle; }
+        }
+    }
+    if !root.stick && root.key.label != "" : Label {
+        text: !root.direction ? root.key.label : root.key.label == "↑" ? "▴" :
+            root.key.label == "↓" ? "▾" : root.key.label == "←" ? "◂" :
+            root.key.label == "→" ? "▸" : root.key.label;
+        font-size: min(19 * Palette.u, root.size * (root.key.shape == "pill" ? 0.68 : 0.55),
+            root.width * (root.key.label.character-count > 1 ? 0.34 : 0.72));
+        font-weight: 650;
+        horizontal-alignment: center;
+        color: root.key.selected ? Palette.on-accent : root.key.locked ? Palette.low : Palette.ink;
+        animate color { duration: Palette.reduced ? 0ms : 80ms; }
+    }
+    input := MapTap {
+        context: root.context;
+        action: "map:" + root.key.id;
+        enabled: root.interactive && !root.key.locked;
+        activated(action) => { root.activated(action); }
+    }
+}
+
+// Callouts use the same action as the small built-in switch. Position
+// and leader endpoints are relative to the machine, including its margins.
+export component KeyTag inherits Rectangle {
+    in property <MapKey> key;
+    in property <length> mw;
+    in property <length> mh;
+    in property <bool> interactive;
+    in property <int> context;
+    callback activated(string);
+
+    private property <bool> hot: key.selected || (tap.has-hover && tap.enabled);
+    private property <color> line: hot ? Palette.accent-edge : Palette.low;
+    // Attach at the cap edge so the leader never strikes through its legend.
+    private property <bool> vertical: abs(key.cy - key.y) > 0.01;
+    private property <float> x0: key.x + (vertical ? 0 :
+        (key.cx > key.x ? 1 : -1) * (key.shape == "press" ? 0.065 : key.w / 2));
+    private property <float> y0: key.y + (vertical ? (key.cy > key.y ? 1 : -1) * key.h / 2 : 0);
+    Path {
+        x: 0px; y: 0px; width: root.mw; height: root.mh;
+        viewbox-width: 1000; viewbox-height: 1000; fit: fill;
+        stroke: root.line; stroke-width: max(1px, root.mw * 0.0028);
+        MoveTo { x: root.x0 * 1000; y: root.y0 * 1000; }
+        LineTo { x: root.key.cx * 1000; y: root.key.cy * 1000; }
+    }
+    Rectangle {
+        x: root.mw * root.x0 - self.width / 2;
+        y: root.mh * root.y0 - self.height / 2;
+        width: max(3px, root.mw * 0.009); height: self.width;
+        border-radius: self.width / 2; background: root.line;
+    }
+    tag := Rectangle {
+        x: root.mw * root.key.cx - self.width / 2;
+        y: root.mh * root.key.cy - self.height / 2;
+        width: root.mw * root.key.cw;
+        height: min(root.mw * 0.079, 32 * Palette.u);
+        border-radius: self.height * 0.37;
+        border-width: max(0.9px, self.height * 0.035);
+        border-color: root.hot ? Palette.accent-edge : CaseColors.rim;
+        background: root.key.selected ? Palette.accent : CaseColors.callout;
+        if root.key.selected : Rectangle {
+            x: -3 * Palette.u; y: self.x;
+            width: parent.width - 2 * self.x; height: parent.height - 2 * self.y;
+            border-radius: parent.border-radius - self.x;
+            border-width: 1.4 * Palette.u; border-color: Palette.accent-edge;
+        }
+        Label {
+            text: root.key.tag;
+            font-size: min(15 * Palette.u, parent.height * 0.47, parent.width * 0.35);
+            color: root.key.selected ? Palette.on-accent : Palette.ink;
+            horizontal-alignment: center; font-weight: 650;
+        }
+        tap := MapTap {
+            action: "map:" + root.key.id;
+            context: root.context;
+            enabled: root.interactive && !root.key.locked;
+            activated(action) => { root.activated(action); }
+        }
+    }
+}

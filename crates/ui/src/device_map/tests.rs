@@ -75,7 +75,15 @@ fn view_memory_and_inert_controls() {
         device: DeviceKind::PocketDs,
         ..Default::default()
     };
-    for id in ["Home", "QuickAccess", "BackLeft", "BackRight"] {
+    for id in [
+        "Home",
+        "QuickAccess",
+        "Power",
+        "VolumeUp",
+        "VolumeDown",
+        "BackLeft",
+        "BackRight",
+    ] {
         assert_eq!(
             pos.action(&page, &Action::Click(format!("map:layout.button.{id}"))),
             None
@@ -93,4 +101,63 @@ fn view_memory_and_inert_controls() {
         pos.action(&page, &Action::Click("map-edit:layout.button.South".into())),
         None
     );
+}
+
+#[test]
+fn callouts_leave_all_physical_controls_and_other_tags_clear() {
+    for device in [DeviceKind::PocketDs, DeviceKind::Odin3, DeviceKind::Generic] {
+        for face in Face::ALL {
+            let height = 0.079 / face.aspect(device);
+            for tag in parts(device, face) {
+                let Some((x, y, w)) = tag.callout else {
+                    continue;
+                };
+                assert!(!tag.id.is_empty());
+                for other in parts(device, face) {
+                    let clear = |ox: f32, oy: f32, ow: f32, oh: f32| {
+                        (x - ox).abs() >= (w + ow) * 0.5 || (y - oy).abs() >= (height + oh) * 0.5
+                    };
+                    assert!(
+                        clear(other.x, other.y, other.w, other.h),
+                        "{device:?} {} overlaps physical {}",
+                        tag.id,
+                        other.label
+                    );
+                    if let Some((ox, oy, ow)) = other.callout {
+                        if other.id != tag.id {
+                            assert!(
+                                clear(ox, oy, ow, height),
+                                "{device:?} {} overlaps tag {}",
+                                tag.id,
+                                other.id
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_switches_only_accept_available_views_and_a_different_layer() {
+    let mut page = editor(DeviceKind::PocketDs);
+    let mut focus = MapFocus {
+        device: DeviceKind::PocketDs,
+        ..Default::default()
+    };
+    let click = |name: &str| Action::Click(name.to_string());
+    focus.action(&page, &click("map-face:rear"));
+    assert_eq!(focus.face, Face::Front);
+    focus.action(&page, &click("map-face:top"));
+    assert_eq!(focus.face, Face::Top);
+    assert_eq!(focus.action(&page, &click("map-layer:fn")), None);
+    page.push(Field::new("layout.layer", "层").action());
+    assert_eq!(focus.action(&page, &click("map-layer:base")), None);
+    assert_eq!(
+        focus.action(&page, &click("map-layer:fn")).as_deref(),
+        Some("layout.layer")
+    );
+    page.device_map.as_mut().unwrap().fn_layer = true;
+    assert_eq!(focus.action(&page, &click("map-layer:fn")), None);
 }

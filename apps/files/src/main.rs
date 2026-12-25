@@ -35,7 +35,7 @@ impl Files {
             if let Some(n) = self
                 .tabs
                 .iter()
-                .position(|b| b.path == path && b.picker == picker)
+                .position(|b| !b.network_active() && b.path == path && b.picker == picker)
             {
                 self.index = n;
                 self.tabs[n].refresh(c);
@@ -74,6 +74,16 @@ impl wdeck_ui::Application for Files {
 
     fn handle(&mut self, c: &mut Context, event: Action) {
         match event {
+            Action::Receive(Event::Network(event)) => {
+                if matches!(event, NetworkEvent::Add)
+                    && (self.tabs.is_empty() || self.tabs[self.index].picker.is_some())
+                {
+                    self.open(c, PathBuf::new(), true, None)
+                }
+                for (index, tab) in self.tabs.iter_mut().enumerate() {
+                    tab.network_event(c, &event, index == self.index);
+                }
+            }
             Action::Receive(Event::LocationsChanged) => {
                 for tab in &mut self.tabs {
                     tab.invalidate_locations();
@@ -119,7 +129,10 @@ impl wdeck_ui::Application for Files {
                 self.index = (self.index + self.tabs.len() - 1) % self.tabs.len()
             }
             Action::Nav(Nav::Rb) => self.index = (self.index + 1) % self.tabs.len(),
-            Action::Nav(Nav::X) if self.tabs[self.index].picker.is_none() => {
+            Action::Nav(Nav::X)
+                if self.tabs[self.index].picker.is_none()
+                    && !self.tabs[self.index].editing_connection() =>
+            {
                 self.open(c, PathBuf::new(), true, None)
             }
             Action::Nav(Nav::New) => self.open(c, PathBuf::new(), true, None),
@@ -141,7 +154,11 @@ impl wdeck_ui::Application for Files {
             ev => {
                 let tab = &mut self.tabs[self.index];
                 let action = match ev {
-                    Action::Change(ref key, _) if key != "files.search" => tab.menu_action(c, key),
+                    Action::Change(ref key, _)
+                        if !tab.network_active() && key != "files.search" =>
+                    {
+                        tab.menu_action(c, key)
+                    }
                     _ => tab.handle(c, ev),
                 };
                 match action {
@@ -184,7 +201,7 @@ impl wdeck_ui::Application for Files {
         c.tabs(&names);
         let tab = &mut self.tabs[self.index];
         tab.render(c);
-        if tab.picker.is_none() {
+        if tab.picker.is_none() && !tab.network_active() {
             hints(
                 &c.w,
                 &[(Nav::X, "新建标签"), (Nav::Y, "菜单"), (Nav::B, "上一级")],

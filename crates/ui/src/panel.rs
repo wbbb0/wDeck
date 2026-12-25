@@ -335,8 +335,23 @@ impl Panel {
         focus: bool,
         input_epoch: u64,
     ) -> SheetData {
+        self.render_pane(cache, w, compact, focus, input_epoch, false)
+    }
+    pub(crate) fn render_pane(
+        &mut self,
+        cache: &mut Cache,
+        w: &Deck,
+        compact: bool,
+        focus: bool,
+        input_epoch: u64,
+        detail: bool,
+    ) -> SheetData {
         let p = &self.page;
-        let width = if compact {
+        let width = if detail {
+            w.get_detail_width()
+        } else if w.get_show_detail() && !p.dialog() && self.choice.is_none() {
+            w.get_view_w() - w.get_detail_width()
+        } else if compact {
             w.get_sidebar_width()
         } else if p.id == "settings.categories" {
             w.get_category_width()
@@ -434,7 +449,9 @@ impl Panel {
             }
         }
         // Keep pointer capture when a field refresh or a scroll changes rows.
-        let previous = if p.id == "settings.categories" {
+        let previous = if detail {
+            w.get_detail_data()
+        } else if p.id == "settings.categories" {
             w.get_category_data()
         } else if dropdown {
             w.get_dropdown_data()

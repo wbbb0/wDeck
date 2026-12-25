@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use wdeck_storage::fs::Dir;
 
-pub(super) const VERSION: i64 = 2;
+pub(super) const VERSION: i64 = 3;
 fn version(db: &Connection) -> Result<i64> {
     Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
@@ -123,7 +123,7 @@ pub(super) fn configure(db: &Connection) -> Result<()> {
         check_schema(&tx)? == version,
         "library changed during migration"
     );
-    let copy = if version == 1 {
+    let copy = if version > 0 && version < VERSION {
         let file = db
             .path()
             .filter(|path| !path.is_empty())
@@ -177,6 +177,25 @@ mod tests {
     }
 
     #[test]
+    fn version_two_has_its_own_verified_snapshot() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        private(tmp.path())?;
+        let path = tmp.path().join("library.sqlite");
+        let db = legacy(&path)?;
+        db.pragma_update(None, "user_version", 2)?;
+        configure(&db)?;
+        let file: String = db.query_row(
+            "SELECT backup FROM library_upgrades WHERE previous=2",
+            [],
+            |row| row.get(0),
+        )?;
+        let copy = Connection::open(tmp.path().join(file))?;
+        assert_eq!(version(&copy)?, 2);
+        assert_eq!(version(&db)?, VERSION);
+        Ok(())
+    }
+
+    #[test]
     fn upgrade_preserves_uncheckpointed_data_and_snapshot_is_standalone() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         private(tmp.path())?;
@@ -185,7 +204,7 @@ mod tests {
         assert!(tmp.path().join("library.sqlite-wal").metadata()?.len() > 0);
         let second = Connection::open(&path)?;
         configure(&second)?;
-        assert_eq!(version(&writer)?, 2);
+        assert_eq!(version(&writer)?, VERSION);
         let name: String = writer.query_row(
             "SELECT backup FROM library_upgrades WHERE previous=1",
             [],
@@ -264,7 +283,7 @@ mod tests {
         assert_eq!(version(&db)?, 1);
         db.execute_batch("DROP VIEW library_upgrades")?;
         configure(&db)?;
-        assert_eq!(version(&db)?, 2);
+        assert_eq!(version(&db)?, VERSION);
         assert_eq!(
             fs::read_dir(tmp.path())?
                 .filter_map(Result::ok)

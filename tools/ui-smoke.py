@@ -346,6 +346,98 @@ def exercise_files(app, out, tmp, brand):
             browse_reply(link, request)
         print("File tabs, location refresh, return focus, and EXE source scope passed")
 
+def exercise_network(app, out, tmp):
+    ep=dict(host="fixture",port=445,base=[],user="",remember_session=False,
+            protocol={"Smb":{"share":"games","domain":""}})
+    info=dict(key="c1",revision=1,label="局域网游戏",pinned=True,endpoint=ep)
+    catalog={"Network":{"Catalog":[dict(info=info,connected=False,busy=False)]}}
+    def nav(*directions):
+        for direction in directions:
+            send(link,{"Navigate":direction})
+            time.sleep(.13)
+    def root(items):
+        request=read(link)["command"]["Browse"]
+        send(link,items)
+        browse_reply(link,request)
+        browse_applied(link)
+    def command():
+        return read(link)["command"]["Network"]
+    def answer(q,items):
+        send(link,{"Network":{"Result":dict(serial=q["serial"], result={"Ok":items})}})
+        browse_applied(link)
+    folder=dict(name="Game",directory=True)
+    exe=dict(name="Start.exe",directory=False)
+    with client(app,"files",tmp) as (link,win):
+        link.settimeout(3)
+        root({"Network":{"Catalog":[]}})
+        nav("a","a","a")
+        screenshot(out,"network-new")
+        nav("b")
+        send(link,catalog)
+        browse_applied(link)
+        nav("lt")
+        screenshot(out,"network-connections")
+        nav("y","down","down","a")
+        screenshot(out,"network-editor")
+        nav("x")
+        probe=command()["Query"]
+        assert probe["query"]=={"Probe":dict(endpoint=ep,shares=False)},probe
+        answer(probe,[folder])
+        nav("y")
+        assert command()=={"Save":info}
+        send(link,{"Network":{"Saved":"c1"}})
+        browse_applied(link)
+        nav("a")
+        first=command()["Query"]
+        assert first["query"]["List"]["parts"]==[]
+        nav("x")
+        root(catalog)
+        nav("down","a")
+        second=command()["Query"]
+        assert first["serial"]!=second["serial"]
+        answer(second,[folder])
+        screenshot(out,"network-folder")
+        answer(first,[dict(name="Other",directory=True)])
+        nav("a")
+        child=command()["Query"]
+        assert child["query"]["List"]["parts"]==["Game"]
+        answer(child,[exe])
+        nav("y","a","a")
+        chosen=command()["Select"]["source"]
+        assert chosen["location"]["parts"]==["Game"] and chosen["directory"],chosen
+        nav("lb","a")
+        child=command()["Query"]
+        assert child["query"]["List"]["parts"]==["Other"]
+        nav("b")
+        assert command()=={"Cancel":child["serial"]}
+        answer(child,[exe])
+        screenshot(out,"network-list")
+        send(link,{"Network":"Add"})
+        browse_applied(link)
+        nav("x","b")
+        assert command()=="CancelAdd"
+        send(link,{"Network":"Add"})
+        browse_applied(link)
+        nav("right","a")
+        xd("type","fixture/games")
+        key("Return")
+        nav("y")
+        created=command()["SaveForImport"]
+        assert created["endpoint"]==ep and not created["key"],created
+    with client(app.with_name("wdeck-import"),"import",tmp) as (link,_):
+        link.settimeout(3)
+        send(link,{"Pick":dict(purpose="Source",path="")})
+        root(catalog)
+        nav("a","down","a")
+        assert command()=="Add"
+        send(link,{"Network":{"AddFinished":"c1"}})
+        browse_applied(link)
+        nav("a")
+        answer(command()["Query"],[folder])
+        nav("y")
+        assert command()["Select"]["source"]==dict(location=dict(key="c1",revision=1,parts=["Game"]),directory=True)
+    print("Network editor, manual test, tabs, late replies, EXE scope and remote picker passed")
+
 def exercise_import(app, out, tmp, brand):
     with client(app, "import", tmp) as (link, win):
         assert xd("getwindowname", win).strip()=="wDeck · 导入游戏"
@@ -1847,6 +1939,7 @@ if __name__=="__main__":
             brand=exercise(home, args.out, Path(path))
             exercise_dialog(home,args.out,Path(path))
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
+            exercise_network(home.with_name("wdeck-files"), args.out, Path(path))
             exercise_import(home.with_name("wdeck-import"), args.out, Path(path), brand)
             exercise_home_motion(home, Path(path))
             exercise_home_anchors(home, Path(path))

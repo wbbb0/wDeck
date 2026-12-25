@@ -39,11 +39,12 @@ pub use preview::{preview_import, preview_import_with_source_kind, ImportPreview
 pub use protection::{check_disjoint, lexical_overlap, source_scope, source_scope_with_kind};
 #[doc(hidden)]
 pub use rar::worker_entry;
-pub use rar::{source_volume_group, RarBackend};
+pub use rar::{source_volume_group, volume_names, RarBackend};
 pub use relocation::{MoveRoots, PathWatch};
 pub use trash::{
     cleanup_sources, replacement_candidate, trash_sources, verify_replacement, Replacement,
 };
+pub use work::download;
 pub use work::{
     check_job_library, cleanup, cleanup_protected, inspect_recovery, open_installed_entry,
     open_preview, prepare, prepare_move, prepare_protected, verify_for_publish,

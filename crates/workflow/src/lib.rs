@@ -6,6 +6,7 @@ mod maintenance;
 #[cfg(test)]
 mod metadata_tests;
 mod model;
+mod network;
 mod operations;
 mod pages;
 mod previews;
@@ -46,9 +47,26 @@ pub enum Outcome {
     Published(Box<Installation>),
 }
 
+/// Decryption passwords are scoped to the selected archive, not to the
+/// temporary copy's random path or to a filename shared across servers.
+#[derive(Eq, PartialEq)]
+enum ArchiveKey {
+    Local(PathBuf),
+    Remote(wdeck_protocol::RemotePath),
+}
+impl ArchiveKey {
+    fn of(task: &Task) -> Option<Self> {
+        if let Some(remote) = &task.remote {
+            Some(Self::Remote(remote.location.clone()))
+        } else {
+            task.source.clone().map(Self::Local)
+        }
+    }
+}
 pub struct Workflow {
     root: PathBuf,
     art_dir: PathBuf,
+    network: network::Network,
     tasks: BTreeMap<String, Task>,
     operations: BTreeMap<String, OperationView>,
     send: Sender<WorkerEvent>,
@@ -61,7 +79,7 @@ pub struct Workflow {
     test_metadata_requests: Option<Sender<(String, u64, Action)>>,
     parked: BTreeSet<String>,
     pickers: HashMap<String, Pick>,
-    passwords: VecDeque<(PathBuf, Arc<SessionPassword>)>,
+    passwords: VecDeque<(ArchiveKey, Arc<SessionPassword>)>,
     rar: Option<RarBackend>,
     local_backend: Option<LocalBackend>,
     token: u64,
@@ -101,7 +119,14 @@ impl Workflow {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS workflow_tasks(
             task_key TEXT PRIMARY KEY NOT NULL, data TEXT NOT NULL
-        );",
+        );
+        CREATE VIEW IF NOT EXISTS network_transfers AS
+        SELECT task_key, json_extract(data,'$.id') AS job_id,
+          json_extract(data,'$.remote.location.key') AS connection_id,
+          json_extract(data,'$.remote.location.revision') AS endpoint_revision,
+          json_extract(data,'$.remote.location.parts') AS components,
+          json_extract(data,'$.step') AS step
+        FROM workflow_tasks WHERE json_type(data,'$.remote')='object';",
         )?;
         let mut statement = db.prepare("SELECT task_key, data FROM workflow_tasks")?;
         let mut tasks = BTreeMap::new();
@@ -131,6 +156,7 @@ impl Workflow {
             receive,
             pending: VecDeque::new(),
             active: None,
+            network: Default::default(),
             metadata_workers: BTreeMap::new(),
             previews: Default::default(),
             #[cfg(test)]
@@ -184,7 +210,10 @@ impl Workflow {
     }
 
     pub fn busy(&self) -> bool {
-        self.active.is_some() || !self.pending.is_empty() || !self.metadata_workers.is_empty()
+        self.active.is_some()
+            || self.network.active.is_some()
+            || !self.pending.is_empty()
+            || !self.metadata_workers.is_empty()
     }
 
     pub fn editing(&self, install: &Uuid) -> bool {
@@ -211,6 +240,9 @@ impl Workflow {
             self.protection_epoch = self.protection_epoch.saturating_add(1);
             self.protected_roots = roots;
             self.invalidate_operation_protection();
+            if let Some((_, cancel, _)) = &self.network.active {
+                cancel.cancel();
+            }
             if let Some((_, cancel, _)) = &self.active {
                 cancel.cancel();
             }
@@ -226,6 +258,9 @@ impl Workflow {
             self.previews.invalidate();
             self.protection_epoch = self.protection_epoch.saturating_add(1);
             self.invalidate_operation_protection();
+            if let Some((_, cancel, _)) = &self.network.active {
+                cancel.cancel();
+            }
             if let Some((_, cancel, _)) = &self.active {
                 cancel.cancel();
             }
@@ -355,6 +390,23 @@ impl Workflow {
             return Some(page);
         }
         let task = self.tasks.get(task_key)?;
+        if let Some((_, source, _)) = self
+            .network
+            .replacement
+            .as_ref()
+            .filter(|(id, _, _)| task_key == DRAFT_TASK && *id == task.id)
+        {
+            use wdeck_protocol::{Emphasis, Field, Style};
+            let mut page = Page::new("network-replace", "替换草稿中的来源？")
+                .style(Style::Confirm)
+                .note(format!("新来源  {}", source.location.parts.join("/")))
+                .fields([
+                    Field::new("keep-draft", "保留草稿").cancel(),
+                    Field::new("replace-draft", "替换来源").confirm(Emphasis::Warning),
+                ]);
+            page.revision = task.revision;
+            return Some(page);
+        }
         let metadata_running = self.metadata_workers.contains_key(task_key);
         let mut page = pages::page(task_key, task, &self.move_roots, metadata_running);
         if self.storage_waiting(task_key) {
@@ -466,6 +518,23 @@ impl Workflow {
         }
         if self.operations.contains_key(key) {
             return Ok(self.operation_field(key, field));
+        }
+        if key == DRAFT_TASK && matches!(field, "keep-draft" | "replace-draft") {
+            if let Some((id, source, summary)) = self.network.replacement.take() {
+                if self.draft_id() == Some(id) && field == "replace-draft" {
+                    return self.select_network(db, None, source, summary, true);
+                }
+            }
+            return self.changed(db, key);
+        }
+        if field == "network-password" {
+            ensure!(self.tasks[key].remote.is_some(), "missing network input");
+            self.network.credentials.insert(key.to_owned(), value);
+            let result = self.retry(db, key, None);
+            if self.tasks[key].issue.is_some() {
+                self.network.credentials.remove(key);
+            }
+            return result;
         }
         if field == "password" {
             return self.password(db, key, revision, value);
@@ -600,7 +669,7 @@ impl Workflow {
         }
         let password = Arc::new(SessionPassword::new(value)?);
         if self.tasks[key].remember_password {
-            if let Some(source) = self.tasks[key].source.clone() {
+            if let Some(source) = ArchiveKey::of(&self.tasks[key]) {
                 self.passwords.push_front((source, password.clone()));
                 self.passwords.truncate(4);
             }
@@ -609,6 +678,9 @@ impl Workflow {
     }
 
     pub fn back(&mut self, db: &Connection, key: &str) -> Result<Vec<Outcome>> {
+        if key == DRAFT_TASK && self.network.replacement.take().is_some() {
+            return self.changed(db, key);
+        }
         if self.operations.contains_key(key) {
             return Ok(self.operation_back(key));
         }
@@ -716,14 +788,18 @@ impl Workflow {
         tx.commit()?;
         self.tasks.insert(key.into(), next);
         self.pending.retain(|(other, _)| other != key);
-        let wait_for_worker = self.active.as_ref().is_some_and(|(active_id, cancel, _)| {
-            if active_id == key {
-                cancel.cancel();
-                true
-            } else {
-                false
-            }
-        });
+        let wait_for_worker =
+            self.active
+                .iter()
+                .chain(self.network.active.iter())
+                .any(|(active_id, cancel, _)| {
+                    if active_id == key {
+                        cancel.cancel();
+                        true
+                    } else {
+                        false
+                    }
+                });
         if !wait_for_worker {
             self.queue(key, Work::Cleanup(job));
         }
@@ -777,6 +853,13 @@ impl Workflow {
         }
         let epoch = if self.active.as_ref().is_some_and(|(id, _, _)| id == &key) {
             self.active.take().map(|(_, _, epoch)| epoch)
+        } else if self
+            .network
+            .active
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == &key)
+        {
+            self.network.active.take().map(|(_, _, epoch)| epoch)
         } else {
             None
         };
@@ -865,7 +948,9 @@ impl Workflow {
     fn erase(&mut self, db: &Connection, key: &str) -> Result<()> {
         db.execute("DELETE FROM workflow_tasks WHERE task_key = ?1", [key])?;
         self.tasks.remove(key);
+        self.network.credentials.remove(key);
         if key == DRAFT_TASK {
+            self.network.replacement = None;
             self.previews.invalidate();
         }
         self.pickers.remove(key);
@@ -877,6 +962,7 @@ impl Workflow {
         let task = &self.tasks[key];
         let path = match purpose {
             Pick::Root => task.root.clone(),
+            _ if task.remote.is_some() => task.root.clone(),
             _ => task
                 .source
                 .as_ref()
@@ -910,7 +996,7 @@ impl Workflow {
             task.step = Step::Metadata;
         } else {
             let plan = initial_plan(&task)?;
-            self.check_reservation(&key, &plan)?;
+            self.check_reservation(DRAFT_TASK, &plan)?;
             task.step = Step::Creating;
         }
         task.bump();
@@ -946,6 +1032,11 @@ impl Workflow {
         );
         ensure!(
             !self.operations.contains_key(key)
+                && self
+                    .network
+                    .active
+                    .as_ref()
+                    .is_none_or(|(id, _, _)| id != key)
                 && !self.pending.iter().any(|(other, _)| other == key)
                 && self
                     .active
@@ -955,6 +1046,8 @@ impl Workflow {
         );
         let mut draft = Task::new(old.root.clone());
         draft.source = old.source.clone();
+        draft.remote = old.remote.clone();
+        draft.remote_summary = old.remote_summary.clone();
         draft.source_directory = old.source_directory;
         draft.root_custom = old.root_custom;
         draft.mode = old.mode;
@@ -1022,7 +1115,7 @@ impl Workflow {
         match result {
             Ok((job, next)) => {
                 self.tasks.insert(key.into(), next);
-                let passwords = self.passwords_for(&job);
+                let passwords = self.passwords_for(key);
                 self.pending
                     .push_front((key.into(), Work::Prepare(job, passwords)));
                 Ok(Vec::new())
@@ -1052,7 +1145,7 @@ impl Workflow {
                 JobState::Waiting | JobState::Pending => {
                     let job = storage::begin_attempt(&tx, job.id)?;
                     let passwords =
-                        password.map_or_else(|| self.passwords_for(&job), |value| vec![value]);
+                        password.map_or_else(|| self.passwords_for(key), |value| vec![value]);
                     next.step = Step::Preparing;
                     next.prepared = Some(job.clone());
                     Some(Work::Prepare(job, passwords))
@@ -1061,6 +1154,7 @@ impl Workflow {
             };
             next.bump();
             next.issue = None;
+            next.network_error = None;
             next.progress = None;
             next.message.clear();
             save(&tx, key, &next)?;
@@ -1175,6 +1269,10 @@ impl Workflow {
                 task.step = Step::Preparing;
                 task.issue = Some(Issue::SourceChanged);
             }
+            JobState::Pending if task.remote.is_some() => {
+                task.step = Step::Preparing;
+                task.issue = Some(Issue::SourceUnavailable);
+            }
             JobState::Pending if job.plan.mode == ImportMode::Move => {
                 task.step = Step::Preparing;
                 task.issue = Some(Issue::Review);
@@ -1224,33 +1322,61 @@ impl Workflow {
         self.dispatch();
     }
 
-    fn passwords_for(&self, job: &Job) -> Vec<Arc<SessionPassword>> {
+    fn passwords_for(&self, key: &str) -> Vec<Arc<SessionPassword>> {
+        let Some(archive) = self.tasks.get(key).and_then(ArchiveKey::of) else {
+            return Vec::new();
+        };
         self.passwords
             .iter()
-            .filter(|(source, _)| *source == job.plan.source)
+            .filter(|(source, _)| *source == archive)
             .map(|(_, password)| password.clone())
             .collect()
     }
 
     fn dispatch(&mut self) {
-        if self.active.is_some() {
-            return;
+        for remote in [false, true] {
+            if (if remote {
+                &self.network.active
+            } else {
+                &self.active
+            })
+            .is_some()
+            {
+                continue;
+            }
+            let Some(index) = self.pending.iter().position(|(key, work)| {
+                let transfer = matches!(work, Work::Prepare(..))
+                    && self.tasks.get(key).is_some_and(|t| t.remote.is_some());
+                transfer == remote
+                    && self
+                        .network
+                        .active
+                        .iter()
+                        .chain(self.active.iter())
+                        .all(|(id, _, _)| id != key)
+            }) else {
+                continue;
+            };
+            let (key, work) = self.pending.remove(index).unwrap();
+            let cancel = Cancellation::default();
+            let protected = self.protected_for(&key);
+            let active = Some((key.clone(), cancel.clone(), self.protection_epoch));
+            if remote {
+                self.network.active = active
+            } else {
+                self.active = active
+            }
+            let download = self.download(&key);
+            worker::dispatch(
+                self.send.clone(),
+                key,
+                work,
+                self.rar.clone(),
+                cancel,
+                protected,
+                (self.move_roots.clone(), download),
+            );
         }
-        let Some((key, work)) = self.pending.pop_front() else {
-            return;
-        };
-        let cancel = Cancellation::default();
-        let protected = self.protected_for(&key);
-        self.active = Some((key.clone(), cancel.clone(), self.protection_epoch));
-        worker::dispatch(
-            self.send.clone(),
-            key,
-            work,
-            self.rar.clone(),
-            cancel,
-            protected,
-            self.move_roots.clone(),
-        );
     }
 
     fn protected_for(&self, key: &str) -> Vec<PathBuf> {
@@ -1292,7 +1418,7 @@ impl Workflow {
             {
                 continue;
             }
-            if let Some(source) = &task.source {
+            if let Some(source) = task.source.as_ref().filter(|_| task.remote.is_none()) {
                 paths.push(source.clone());
                 if reference_file(task) {
                     if let Some(parent) = source.parent() {
@@ -1314,7 +1440,11 @@ impl Workflow {
 
     fn check_reservation(&self, key: &str, plan: &ImportPlan) -> Result<()> {
         let protected = self.protected_for(key);
-        let mut paths = vec![plan.source.clone()];
+        let mut paths = if self.tasks.get(key).is_some_and(|t| t.remote.is_some()) {
+            Vec::new()
+        } else {
+            vec![plan.source.clone()]
+        };
         if plan.mode == ImportMode::Reference && self.tasks.get(key).is_some_and(reference_file) {
             paths.push(plan.source.parent().unwrap().into());
         }
@@ -1362,7 +1492,7 @@ impl Workflow {
         let cache = self.art_dir.clone();
         let task = self.task(key)?;
         match field {
-            "mode" => {
+            "mode" if task.remote.is_none() => {
                 task.mode = match value {
                     "0" => ImportMode::Reference,
                     "1" => ImportMode::Copy,
@@ -1848,15 +1978,25 @@ impl Workflow {
             Completion::Create(plan, result) => self.finish_creation(db, key, &plan, result),
             Completion::Prepare(job, _, result) => {
                 let mut next = task.clone();
+                next.network_error = result
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.downcast_ref::<wdeck_protocol::NetworkError>())
+                    .copied();
                 let result = (|| {
                     let tx = db.unchecked_transaction()?;
-                    let result =
-                        result
-                            .map_err(|error| storage::issue(&error))
-                            .and_then(|prepared| {
-                                advance_entry(&mut next, &prepared)?;
-                                Ok(prepared)
-                            });
+                    let result = result
+                        .map_err(|error| {
+                            if next.network_error.is_some() {
+                                Issue::SourceUnavailable
+                            } else {
+                                storage::issue(&error)
+                            }
+                        })
+                        .and_then(|prepared| {
+                            advance_entry(&mut next, &prepared)?;
+                            Ok(prepared)
+                        });
                     let storage_job = match result {
                         Ok(prepared) => storage::record_prepared(&tx, id, &prepared)?,
                         Err(issue) => storage::record_failure(&tx, id, job.generation, issue)?,
@@ -2114,10 +2254,23 @@ const RESELECT_SOURCE: &str = "请重新选择来源，确认是单个文件还�
 fn initial_plan(task: &Task) -> Result<ImportPlan> {
     ensure!(selected_source_kind(task).is_some(), RESELECT_SOURCE);
     Ok(ImportPlan {
-        source: task
-            .source
-            .clone()
-            .ok_or_else(|| anyhow!("select a source"))?,
+        source: if let Some(source) = &task.remote {
+            storage::download::input_path(
+                &task.root,
+                task.id,
+                task.mode,
+                source.directory,
+                source
+                    .location
+                    .parts
+                    .last()
+                    .ok_or_else(|| anyhow!("missing source"))?,
+            )?
+        } else {
+            task.source
+                .clone()
+                .ok_or_else(|| anyhow!("select a source"))?
+        },
         library_root: (task.mode != ImportMode::Reference).then(|| task.root.clone()),
         destination: None,
         mode: task.mode,
@@ -2209,6 +2362,12 @@ fn reference_file(task: &Task) -> bool {
 }
 
 fn choose_source(task: &mut Task, PickedPath { path, directory }: PickedPath) {
+    task.remote_summary = None;
+    task.network_error = None;
+    if task.remote.take().is_some() {
+        task.mode = ImportMode::Reference;
+        task.mode_explicit = false;
+    }
     if task.source.as_deref() != Some(path.as_path()) || task.source_directory != Some(directory) {
         task.entry = None;
         task.runner = Runner::default();

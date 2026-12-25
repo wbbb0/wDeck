@@ -6,6 +6,7 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+wdeck-remote.workspace = true
 anyhow.workspace = true
 wdeck-protocol.workspace = true
 wdeck-input.workspace = true

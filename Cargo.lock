@@ -4691,6 +4691,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "wdeck-remote"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+ "uuid",
+ "wdeck-protocol",
+]
+
+[[package]]
 name = "wdeck-saves"
 version = "0.1.0"
 dependencies = [
@@ -4728,6 +4740,7 @@ dependencies = [
  "wdeck-platform",
  "wdeck-protocol",
  "wdeck-proxy",
+ "wdeck-remote",
  "wdeck-saves",
  "wdeck-storage",
  "wdeck-workflow",
@@ -4793,6 +4806,7 @@ dependencies = [
  "wdeck-metadata",
  "wdeck-protocol",
  "wdeck-proxy",
+ "wdeck-remote",
  "wdeck-storage",
 ]
 

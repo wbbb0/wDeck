@@ -195,6 +195,7 @@ impl Action {
                     | Event::HomeTab(_)
                     | Event::Library { .. }
                     | Event::Tasks(_)
+                    | Event::Network(NetworkEvent::Result { .. })
                     | Event::Browse(_)
                     | Event::Pick { .. }
                     | Event::OpenPath(_)
@@ -609,6 +610,17 @@ impl Context {
         )
     }
 
+    /// A read-only companion to the active sheet. On narrow displays callers
+    /// keep the important details on the rows themselves.
+    pub fn render_detail(&mut self, panel: &mut Panel) {
+        if self.w.get_detail_width() > 0. {
+            self.w.set_show_detail(true);
+            let data =
+                panel.render_pane(&mut self.art, &self.w, false, false, self.input_epoch, true);
+            self.w.set_detail_data(data);
+        }
+    }
+
     fn show_dialog(&mut self, identity: Option<String>) {
         // Sample both endpoints even when no dialog currently reads the binding.
         let progress = self.w.get_dialog_progress();
@@ -840,6 +852,7 @@ impl Runtime {
                 | Event::HomeTab(_)
                 | Event::OpenPath(_)
                 | Event::Pick { .. }
+                | Event::Network(NetworkEvent::Result { .. })
                 | Event::Browse(_)
                 | Event::LocationsChanged,
             )
@@ -1152,6 +1165,7 @@ impl Runtime {
                     "layout.binding" | "layout.options" | "layout.stick"
                 )
         });
+        c.w.set_show_detail(false);
         c.w.set_wide_editor(editor);
         c.w.set_subpage(full && (c.role == Role::Home || editor));
         let settings_preview = c.render_categories();

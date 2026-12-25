@@ -196,6 +196,25 @@ pub fn source_volume_group(path: &Path) -> Option<(PathBuf, String)> {
 }
 
 fn catalog(parent: &Dir, selected: &OsStr, limits: Limits) -> Result<Vec<(OsString, String)>> {
+    volume_names(parent.entries(limits.entries)?, selected)
+}
+
+pub(crate) fn normalized_first(name: &str) -> Result<String> {
+    let name = name.to_ascii_lowercase();
+    if let Some((_, digits)) = modern(&name) {
+        Ok(format!(
+            "archive.part{:0width$}.rar",
+            1,
+            width = digits.len()
+        ))
+    } else if legacy(&name).is_some() {
+        Ok("archive.rar".into())
+    } else {
+        Err(problem(Issue::InvalidArchive, "unsupported archive name"))
+    }
+}
+
+pub fn volume_names(names: Vec<OsString>, selected: &OsStr) -> Result<Vec<(OsString, String)>> {
     let selected = selected
         .to_str()
         .ok_or_else(|| problem(Issue::UnsafePath, "volume name is not UTF-8"))?;
@@ -214,7 +233,7 @@ fn catalog(parent: &Dir, selected: &OsStr, limits: Limits) -> Result<Vec<(OsStri
         ));
     };
     let mut volumes = BTreeMap::new();
-    for name in parent.entries(limits.entries)? {
+    for name in names {
         let Some(text) = name.to_str() else { continue };
         let text = text.to_ascii_lowercase();
         let (index, staged) = match &numbering {
@@ -289,6 +308,7 @@ pub(crate) fn extract(
     payload: &Dir,
     options: &WorkOptions,
     cancel: &Cancellation,
+    received: bool,
 ) -> Result<ArchiveSource> {
     let backend = options.rar.as_ref().ok_or_else(|| {
         problem(
@@ -297,7 +317,11 @@ pub(crate) fn extract(
         )
     })?;
     let catalog = catalog(source, selected, options.limits)?;
-    let input = room.mkdir(OsStr::new(INPUT), 0o700)?;
+    let input = if received {
+        source.clone_handle()?
+    } else {
+        room.mkdir(OsStr::new(INPUT), 0o700)?
+    };
     let mut walk = TreeWalk::new(options, cancel, WorkPhase::ReadVolumes);
     let mut volumes = Vec::new();
     for (name, staged) in &catalog {
@@ -305,7 +329,14 @@ pub(crate) fn extract(
         let mut file = source.read(name)?;
         check_signature(&mut file)?;
         let stamp = Stamp::of(&file.metadata()?);
-        walk.visit_file(file, Path::new(name), Some((&input, OsStr::new(staged))))?;
+        if received && name != OsStr::new(staged) {
+            return Err(problem(Issue::InvalidArchive, "unexpected input volume"));
+        }
+        walk.visit_file(
+            file,
+            Path::new(name),
+            (!received).then_some((&input, OsStr::new(staged))),
+        )?;
         volumes.push(Volume {
             original: PathBuf::from(name),
             staged: staged.clone(),
@@ -327,7 +358,9 @@ pub(crate) fn extract(
             volume.accessed = read.contains(&volume.staged);
         }
     }
-    remove_child(room, OsStr::new(INPUT), 70)?;
+    if !received {
+        remove_child(room, OsStr::new(INPUT), 70)?;
+    }
     room.sync()?;
     Ok(ArchiveSource { tree, volumes })
 }

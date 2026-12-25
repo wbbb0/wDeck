@@ -117,7 +117,7 @@ def check_idle(db, expected):
           "wrong or damaged library version")
     tables = {name for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
     check({"library", "preferences"} <= tables, "not a wDeck library")
-    if expected == 2:
+    if expected >= 2:
         check({"storage_operation_intents","library_upgrades"} <= tables, "missing upgrade information")
     for table in ("workflow_tasks", "storage_operation_intents"):
         if table in tables:
@@ -155,7 +155,7 @@ def session_lock():
         yield
 
 
-def restore_previous(library, pending, selected, undo):
+def restore_previous(library, pending, selected, undo, source, target):
     with closing(sqlite3.connect(library.as_uri()+"?mode=rw", uri=True, timeout=0.3)) as current:
         current.execute("PRAGMA trusted_schema=OFF")
         current.execute("PRAGMA synchronous=FULL")
@@ -165,49 +165,47 @@ def restore_previous(library, pending, selected, undo):
               "exclusive SQLite lock unavailable")
         current.execute("BEGIN EXCLUSIVE")
         current.execute("COMMIT")
-        check_idle(current, 2)
+        check_idle(current, source)
         saves = library.parent / "saves"
         if os.path.lexists(saves):
             private(saves)
             for room in saves.iterdir():
                 check(not room.is_symlink() and not os.path.lexists(room/"restore-active"),
                       "an interrupted save restore needs review")
-        row = current.execute("SELECT backup,sha256 FROM library_upgrades WHERE previous=1").fetchone()
-        check(row and re.fullmatch(r"library-v1-[0-9a-f-]{36}\.sqlite", row[0]),
+        row = current.execute("SELECT backup,sha256 FROM library_upgrades WHERE previous=?", (target,)).fetchone()
+        check(row and re.fullmatch(rf"library-v{target}-[0-9a-f-]{{36}}\.sqlite", row[0]),
               "matching pre-upgrade database unavailable")
         previous = library.parent/row[0]
-        with closing(independent(previous, 1)) as old:
+        with closing(independent(previous, target)) as old:
             with previous.open("rb") as f:
                 check(hashlib.file_digest(f, "sha256").hexdigest()==row[1],
                       "pre-upgrade database checksum mismatch")
-            # A v1 copy might otherwise point to a different installation
-            # after a v2 move or to new data under a reused path.
+            # A previous copy might point at a reused installation path.
             def installs(db):
                 for key, record in db.execute("SELECT id, record FROM library WHERE steam IS NULL"):
                     obj = json.loads(record)["install"]
                     yield key, (obj["root"],obj["entry"],obj.get("origin"))
             check(dict(installs(old)) == dict(installs(current)),
                   "local installation paths or identities changed since migration")
-            retained = library.parent/f"library-v2-{uuid.uuid4()}.sqlite"
+            retained = library.parent/f"library-v{source}-{uuid.uuid4()}.sqlite"
             with retained.open("xb") as keep:
                 with closing(sqlite3.connect(retained)) as copy:
                     current.backup(copy)
                     check(copy.execute("PRAGMA journal_mode=DELETE").fetchone()==("delete",),
                           "backup is not standalone")
                 os.fsync(keep.fileno())
-            with closing(independent(retained, 2)):
+            with closing(independent(retained, source)):
                 pass
             sync_dir(library.parent)
-            # A crash between the two commits leaves a v1 executable refusing
-            # v2 data. The reverse order would silently re-upgrade stale data.
+            # An older executable refuses a newer schema after an interrupted restore.
             pending.replace(selected)
             try:
                 sync_dir(selected.parent)
                 old.backup(current)
-                check_idle(current, 1)
+                check_idle(current, target)
                 sync_dir(library.parent)
             except BaseException:
-                if version(current) == 2:
+                if version(current) == source:
                     undo.replace(selected)
                     sync_dir(selected.parent)
                 raise
@@ -218,8 +216,9 @@ def select_release(release, base, restore):
     marker = release/"platform/armada/library-version"
     supported = 1
     if marker.exists():
-        check(marker.read_bytes() == b"2\n", "unsupported database version marker")
-        supported = 2
+        value = marker.read_bytes()
+        check(value in (b"2\n", b"3\n"), "unsupported database version marker")
+        supported = int(value)
     data = os.environ.get("XDG_DATA_HOME","")
     library = ((Path(data)/"wdeck") if os.path.isabs(data) else base) / "library.sqlite"
     current = base / "current"
@@ -227,9 +226,8 @@ def select_release(release, base, restore):
     undo = base / (".current-" + uuid.uuid4().hex)
     pending.symlink_to(release.relative_to(base))
     try:
-        # New candidates can be selected while v1 is still running. A legacy
-        # candidate must exclude a concurrent first-time v2 migration.
-        with session_lock() if supported == 1 else nullcontext():
+        # Only the latest reader may be staged while another version is migrating.
+        with session_lock() if supported < 3 else nullcontext():
             if os.path.lexists(library):
                 check(library.parent.resolve()==library.parent, "unexpected data directory")
                 private(library.parent)
@@ -237,9 +235,9 @@ def select_release(release, base, restore):
                 with closing(sqlite3.connect(library.as_uri()+"?mode=ro", uri=True, timeout=0.3)) as db:
                     found = version(db)
                 if restore:
-                    check(found==2 and supported==1, "restore requires a v2 database and a v1 release")
+                    check(1 <= supported < found <= 3, "restore requires a matching earlier database snapshot")
                     undo.symlink_to(current.readlink())
-                    restore_previous(library, pending, current, undo)
+                    restore_previous(library, pending, current, undo, found, supported)
                     return
                 check(0 <= found <= supported, "release cannot open this database, see the rollback guide")
             else:
@@ -257,8 +255,8 @@ def main():
     cli.add_argument("tag")
     cli.add_argument("--archive", type=Path)
     cli.add_argument("--sha256")
-    cli.add_argument("--restore-v1", action="store_true",
-                     help="restore the verified pre-migration copy and keep a separate v2 database")
+    cli.add_argument("--restore-previous", "--restore-v1", dest="restore_v1", action="store_true",
+                     help="restore the verified pre-migration copy and preserve the current database separately")
     opt = cli.parse_args()
     check(not (opt.archive and opt.restore_v1), "rollback requires a previously verified local release")
     check(bool(opt.archive) == bool(opt.sha256), "provide both archive and SHA256, or neither for rollback")

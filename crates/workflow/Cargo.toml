@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+wdeck-remote.workspace = true
 anyhow.workspace = true
 crossbeam-channel.workspace = true
 libc.workspace = true

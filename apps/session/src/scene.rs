@@ -1068,6 +1068,7 @@ impl Core {
             self.send_input(Input::SetNotice(None))?;
         }
         if self.remove_after.contains(&Role::Files) && s.base.role != Some(Role::Files) {
+            self.network.forget_ui(Role::Files);
             self.ui.remove(Role::Files);
             self.remove_after.remove(&Role::Files);
             self.last_scene.remove(&Role::Files);
@@ -1134,6 +1135,7 @@ impl Core {
                 self.replay(Role::Import);
             }
             Some(Role::Files) => {
+                self.network_add_page();
                 if let Some((pick, path)) = self.pending_files.take() {
                     self.ui.emit(
                         Role::Files,
@@ -1202,6 +1204,7 @@ impl Core {
         if role == Role::Shell {
             self.reset_keyboard();
         }
+        self.network.forget_ui(role);
         self.revoke_device_view(role);
         eprintln!("wDeck: lost {role:?} UI");
         self.last_scene.remove(&role);

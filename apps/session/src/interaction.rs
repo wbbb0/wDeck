@@ -195,7 +195,20 @@ impl Core {
                 self.ui.emit(r, Event::Adjusted(msg.seq));
                 result?;
             }
+            Command::Network(request) if matches!(r, Role::Import | Role::Files) => {
+                if let Err(error) = self.network_request(r, epoch, *request) {
+                    let message = error
+                        .downcast_ref::<NetworkError>()
+                        .map(|e| e.message())
+                        .unwrap_or("操作未完成，请重新选择连接");
+                    self.ui
+                        .emit(r, Event::Network(NetworkEvent::Error(message.into())));
+                }
+            }
             Command::Browse(request) if matches!(r, Role::Import | Role::Files) => {
+                if request.path.as_os_str().is_empty() {
+                    self.network_catalog(r);
+                }
                 if !self
                     .workers
                     .browse(r, epoch, request.clone(), self.workflow.root().into())

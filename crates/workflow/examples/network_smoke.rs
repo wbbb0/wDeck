@@ -1,0 +1,257 @@
+//! Disposable loopback-only integration check. No user database or saved credentials.
+use anyhow::{ensure, Context, Result};
+use rusqlite::{Connection, Transaction};
+use std::{
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
+use wdeck_protocol::*;
+use wdeck_remote::Pool;
+use wdeck_workflow::{Installation, Outcome, Workflow, DRAFT_TASK};
+
+fn register(tx: &Transaction<'_>, game: &Installation, _: Option<&Installation>) -> Result<()> {
+    ensure!(game.entry.is_file(), "missing published file");
+    tx.execute(
+        "INSERT INTO result VALUES(?1)",
+        [game.root.to_string_lossy()],
+    )?;
+    Ok(())
+}
+fn run(
+    db: &Connection,
+    w: &mut Workflow,
+    key: &str,
+    field: &str,
+    value: &str,
+) -> Result<Vec<Outcome>> {
+    let page = w.page(key).context("missing page")?;
+    ensure!(
+        page.accepts(page.revision, field, value),
+        "field {field} unavailable: {} {}",
+        page.primary,
+        page.error
+    );
+    w.field(db, key, page.revision, field, value.into(), register)
+}
+fn drain(db: &Connection, w: &mut Workflow) -> Result<()> {
+    while w.busy() {
+        let e = w.events().recv_timeout(Duration::from_secs(15))?;
+        w.handle(db, e, register)?;
+    }
+    Ok(())
+}
+fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--network-reader") {
+        let _ = wdeck_remote::reader_main();
+        return Ok(());
+    }
+    let temp = tempfile::tempdir_in(std::env::current_dir()?)?;
+    let db = Connection::open(temp.path().join("test.db"))?;
+    db.execute_batch("CREATE TABLE result(path TEXT)")?;
+    let library = temp.path().join("games");
+    fs::create_dir(&library)?;
+    let mut w = Workflow::open(&db, library.clone(), temp.path().join("art"))?;
+    let pool = Pool::default();
+    let mut items = Vec::new();
+    let mut ep = Endpoint {
+        host: "127.0.0.1".into(),
+        port: std::env::var("WD_SMB_PORT")?.parse()?,
+        protocol: NetworkProtocol::Smb {
+            share: "fixture".into(),
+            domain: String::new(),
+        },
+        user: "armada".into(),
+        remember_session: true,
+        ..Default::default()
+    };
+    let password = std::io::stdin().lines().next().context("no secret")??;
+    let started = Instant::now();
+    let bad = Pool::probe(ep.clone(), false, Some("fixture-wrong".into()), &|| false);
+    ensure!(
+        matches!(bad, Err(NetworkError::Denied)),
+        "wrong password: {bad:?}"
+    );
+    let list = Pool::probe(ep.clone(), false, Some(password.clone()), &|| false)?;
+    ensure!(
+        list.iter().any(|i| i.name == "目录 #1%"),
+        "listing {list:?}"
+    );
+    println!("probe {:?} {} entries", started.elapsed(), list.len());
+    let names = Pool::probe(ep.clone(), true, Some(password.clone()), &|| false)?;
+    ensure!(
+        names.iter().any(|i| i.name == "fixture"),
+        "share names {names:?}"
+    );
+    let info = wdeck_remote::save(
+        &mut items,
+        ConnectionInfo {
+            endpoint: ep.clone(),
+            ..Default::default()
+        },
+    )?;
+    let first = pool.access(&info);
+    let second = pool.access(&info);
+    let now = Instant::now();
+    // The session uses a fresh thread for each directory request. A cached
+    // process must survive the thread which performed its first query.
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                first.use_reader(Some(password.clone()), &|| false, |reader| {
+                    reader.list(&[], false)
+                })
+            })
+            .join()
+            .unwrap()
+    })?;
+    println!("first {:?}", now.elapsed());
+    std::thread::sleep(Duration::from_millis(150));
+    let now = Instant::now();
+    second.use_reader(None, &|| false, |reader| reader.list(&[], false))?;
+    println!("shared {:?}", now.elapsed());
+    second.use_reader(None, &|| false, |reader| {
+        reader.list(&["目录 #1%".into()], false)
+    })?;
+    let now = Instant::now();
+    let mut bytes = 0;
+    first.transfer(None, &|| false, |reader| {
+        reader.stream(
+            &["目录 #1%".into(), "nested".into(), "data.bin".into()],
+            |data| {
+                bytes += data.len();
+                Ok(())
+            },
+        )
+    })?;
+    ensure!(bytes == 32 * 1024 * 1024);
+    println!("32 MiB to sink {:?}", now.elapsed());
+    drop((first, second));
+    if let Ok(port) = std::env::var("WD_STALL_PORT") {
+        let mut stalled = ep.clone();
+        stalled.port = port.parse()?;
+        for cancel in [true, false] {
+            let now = Instant::now();
+            let result = Pool::probe(stalled.clone(), false, Some(password.clone()), &|| {
+                cancel && now.elapsed() > Duration::from_millis(150)
+            });
+            println!("stalled {result:?} {:?}", now.elapsed());
+            ensure!(
+                result.is_err()
+                    && now.elapsed() < Duration::from_millis(if cancel { 800 } else { 6600 })
+            );
+        }
+    }
+    ep.user.clear();
+    let mut guest = ep.clone();
+    let NetworkProtocol::Smb { share, .. } = &mut guest.protocol;
+    *share = "public".into();
+    Pool::probe(guest, false, None, &|| false)?;
+    for (name, dir, abort) in [
+        ("目录 #1%", true, true),
+        ("目录 #1%", true, false),
+        ("wdeck-synthetic.part2.rar", false, false),
+        ("single.exe", false, false),
+    ] {
+        let started = Instant::now();
+        w.set_connections(pool.clone(), items.clone());
+        pool.access(&info)
+            .use_reader(Some(password.clone()), &|| false, |r| r.list(&[], false))?;
+        let mut path = info.root();
+        path.parts.push(name.into());
+        w.network_source(
+            &db,
+            None,
+            RemoteSource {
+                location: path,
+                directory: dir,
+            },
+            None,
+        )?;
+        ensure!(!w.page(DRAFT_TASK).unwrap().accepts(
+            w.page(DRAFT_TASK).unwrap().revision,
+            "mode",
+            "0"
+        ));
+        if name == "single.exe" {
+            pool.disconnect(&info.key);
+        }
+        let out = run(&db, &mut w, DRAFT_TASK, "start", "")?;
+        let [Outcome::Show(key)] = out.as_slice() else {
+            anyhow::bail!("no task")
+        };
+        if abort {
+            for _ in 0..2 {
+                let ev = w.events().recv_timeout(Duration::from_secs(8))?;
+                w.handle(&db, ev, register)?;
+            }
+            w.cancel(&db, key)?;
+            drain(&db, &mut w)?;
+            ensure!(fs::read_dir(library.join(".wdeck-staging"))?
+                .next()
+                .is_none());
+            println!("cancelled, clean");
+            continue;
+        }
+        drain(&db, &mut w)?;
+        if name == "single.exe" {
+            for connection_pass in ["wrong-fixture", &password] {
+                run(&db, &mut w, key, "network-password", connection_pass)?;
+                drain(&db, &mut w)?;
+            }
+        }
+        println!(
+            "received {name} {:?} {}",
+            started.elapsed(),
+            w.page(key).unwrap().error
+        );
+        // Sever access before password entry, local verification and publish.
+        pool.disconnect(&info.key);
+        w.set_connections(pool.clone(), Vec::new());
+        if name.ends_with(".rar") {
+            for pass in ["wrong-fixture", "synthetic-wdeck-fixture"] {
+                run(&db, &mut w, key, "password", pass)?;
+                drain(&db, &mut w)?;
+            }
+        }
+        if w.page(key).unwrap().primary == "entry-next" {
+            run(&db, &mut w, key, "entry", "1")?;
+            run(&db, &mut w, key, "entry-next", "")?;
+        }
+        for field in ["metadata-next", "art-next", "confirm"] {
+            run(&db, &mut w, key, field, "")?;
+        }
+        drain(&db, &mut w)?;
+        let dest: String = db.query_row(
+            "SELECT path FROM result ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )?;
+        ensure!(Path::new(&dest).starts_with(&library) && !dest.contains(".wdeck-staging"));
+        if dir {
+            ensure!(Path::new(&dest).join("nested/data.bin").metadata()?.len() == 32 * 1024 * 1024);
+        }
+        if let Some(page) = w.page(key) {
+            ensure!(page.field("review-trash").is_none());
+            w.cancel(&db, key)?;
+        }
+        println!("published {name} {:?}", started.elapsed());
+    }
+    ensure!(db.query_row("SELECT COUNT(*) FROM result", [], |r| r.get::<_, i64>(0))? == 3);
+    ensure!(fs::read_dir(library.join(".wdeck-staging"))?
+        .next()
+        .is_none());
+    if std::env::var_os("WD_IDLE").is_some() {
+        let mut guest = info;
+        guest.endpoint.user.clear();
+        let NetworkProtocol::Smb { share, .. } = &mut guest.endpoint.protocol;
+        *share = "public".into();
+        pool.access(&guest)
+            .use_reader(None, &|| false, |r| r.list(&[], false))?;
+        std::thread::sleep(Duration::from_secs(61));
+        pool.expire();
+        ensure!(!pool.summary(guest).connected);
+        println!("idle release ok");
+    }
+    Ok(())
+}

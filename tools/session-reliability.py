@@ -164,7 +164,7 @@ def slow(binary, delay, stage, baseline):
                 assert during > 0 and resumed * 1e6 < events["end"], (during, rows, beats)
                 assert h.value("select count(*) from storage_operation_intents") == 0
             assert (h.home / "Games/SessionFixture/game.exe").read_bytes() == b"not executed"
-            print("slow", "v1" if baseline else "v2", stage, delay,
+            print("slow", "v1" if baseline else "v3", stage, delay,
                   "open_ms=%.1f roundtrip_ms=%.1f" % ((opened-t0)*1000, (resumed-t0)*1000),
                   "checkpoints=" + ("n/a" if baseline else str(during)), "published=1", flush=True)
         assert h.value("pragma integrity_check") == "ok"
@@ -207,7 +207,8 @@ def install_pair(h, old, new):
     fixture = runpy.run_path(str(FIXTURES.parent / "session-launch/test_install.py"))["Installer"]()
     fixture.home, fixture.root, fixture.runtime = h.home, h.data, h.home / "runtime"
     fixture.current, fixture.bundle = h.data / "current", h.home / "fixture.tar.xz"
-    fixture.two_releases()
+    fixture.run_cli("one", fixture.pack())
+    fixture.run_cli("two", fixture.pack(v3=True))
     for tag, binary in [("one", old), ("two", new)]:
         path = h.data / "releases" / tag
         manifest = path / "SHA256SUMS"
@@ -253,7 +254,7 @@ def upgrade(old, new):
                 key_before = h.value("select task_key from workflow_tasks")
             current = install_pair(h, old, new)
             with h.session(current):
-                assert h.value("pragma user_version") == 2
+                assert h.value("pragma user_version") == 3
                 if pending:
                     h.resume()
                     assert h.value("select task_key from workflow_tasks") == key_before
@@ -265,23 +266,23 @@ def upgrade(old, new):
             failed = sp.run([old / "wdeck-session", "--preview"], cwd=h.home, env=h.env,
                             timeout=7, text=True, capture_output=True)
             assert failed.returncode != 0 and "database requires a newer wDeck version" in failed.stderr, failed
-            assert h.value("pragma user_version") == 2
+            assert h.value("pragma user_version") == 3
             assert h.value("select value from preferences where name='fixture'") == "2"
             old_select(h, False, "release cannot open this database")
             if pending:
                 old_select(h, True, "pending tasks or file operations need review")
                 assert h.value("select task_key from workflow_tasks") == key_before
-                print("upgrade resumed original v1 task on v2, blocked incompatible launch + rollback")
+                print("upgrade resumed original v1 task on v3, blocked incompatible launch + rollback")
             else:
                 old_select(h, True)
                 with h.session(current):
                     assert h.value("pragma user_version") == 1
                     assert h.value("select value from preferences where name='fixture'") == "1"
-                keep, = h.data.glob("library-v2-*.sqlite")
+                keep, = h.data.glob("library-v3-*.sqlite")
                 assert h.value("pragma integrity_check", keep) == "ok"
-                assert h.value("pragma user_version", keep) == 2
+                assert h.value("pragma user_version", keep) == 3
                 assert h.value("select value from preferences where name='fixture'", keep) == "2"
-                print("upgrade v1/v2 backup, incompatible launch refused, v1 restored + v2 preserved")
+                print("upgrade v1/v3 backup, incompatible launch refused, v1 restored + v3 preserved")
 
 
 def interrupted(binary):
@@ -349,11 +350,11 @@ def migration_interrupt(old, new):
         ledger = hashlib.sha256(original.read_bytes()).hexdigest()
         with h.session(new):
             h.resume()
-        assert h.value("pragma user_version") == 2
+        assert h.value("pragma user_version") == 3
         assert h.value("select task_key from workflow_tasks") == task
         assert h.value("select backup from library_upgrades where previous=1") != original.name
         assert hashlib.sha256(original.read_bytes()).hexdigest() == ledger
-        print("migration SIGKILL after backup during WAL write, v1 intact, v2 retry kept original task and both copies")
+        print("migration SIGKILL after backup during WAL write, v1 intact, v3 retry kept original task and both copies")
 
 
 def changed_during_recovery(new):

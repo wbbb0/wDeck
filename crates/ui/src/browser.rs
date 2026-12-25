@@ -1,4 +1,6 @@
 //! The same directory navigation and embedded picker are used by Files and Import.
+mod connection;
+mod network;
 use crate::{hints, Action, Context, Panel};
 use std::{
     collections::HashMap,
@@ -17,6 +19,7 @@ struct Bookmark {
 
 #[derive(Default)]
 pub struct Browser {
+    net: network::Network,
     pub path: PathBuf,
     pub entries: Vec<Item>,
     pub panel: Panel,
@@ -47,7 +50,30 @@ pub enum Operation {
     None,
 }
 impl Browser {
+    pub fn network_event(&mut self, c: &mut Context, event: &NetworkEvent, visible: bool) {
+        if !matches!(self.picker, None | Some(Pick::Source)) {
+            return;
+        }
+        let changed = matches!(event, NetworkEvent::Catalog(items) if self.net.catalog.as_ref() != Some(items));
+        self.net.receive(c, event, self.picker.is_some(), visible);
+        if changed && self.path.as_os_str().is_empty() {
+            let cursor = self.panel.field().map(|f| f.key.clone());
+            self.rebuild();
+            if let Some(key) = cursor {
+                self.panel.locate(&key);
+            }
+        }
+    }
+    pub fn network_active(&self) -> bool {
+        self.net.active
+    }
+    pub fn editing_connection(&self) -> bool {
+        self.net.active && self.net.editing()
+    }
     pub fn name(&self) -> String {
+        if self.net.active {
+            return self.net.name();
+        }
         if self.path.as_os_str().is_empty() {
             "位置".into()
         } else {
@@ -260,6 +286,7 @@ impl Browser {
         true
     }
     pub fn cancel(&mut self, c: &mut Context) {
+        self.net.close(c);
         if let Some(serial) = self
             .inspection
             .take()
@@ -325,7 +352,11 @@ impl Browser {
         } else if !self.filter.is_empty() {
             format!("搜索   {}", self.filter)
         } else if self.path.as_os_str().is_empty() {
-            "本机与已挂载的存储".into()
+            if self.net.catalog.is_some() {
+                "本机、已挂载的存储与网络连接".into()
+            } else {
+                "本机与已挂载的存储".into()
+            }
         } else {
             self.actual
                 .as_ref()
@@ -358,6 +389,12 @@ impl Browser {
         }
         if self.ready && self.start + self.entries.len() < self.total {
             page.push(Field::new("next-page", "下一页").action());
+        }
+        if self.path.as_os_str().is_empty()
+            && matches!(self.picker, None | Some(Pick::Source))
+            && self.filter.is_empty()
+        {
+            self.net.locations(&mut page)
         }
         if page.fields.is_empty() && !self.loading {
             page.push(if self.error.is_empty() {
@@ -412,11 +449,39 @@ impl Browser {
         })
     }
     pub fn scroll(&mut self, dy: f32) -> bool {
+        if self.net.active {
+            return self.net.panel.pan(dy, true);
+        }
         !self.loading && self.panel.pan(dy, true)
     }
 
     pub fn handle(&mut self, c: &mut Context, event: Action) -> Operation {
         use Operation::*;
+        if self.net.active && !matches!(event, Action::Receive(Event::Browse(_))) {
+            self.net.handle(c, event, self.picker.is_some());
+            return None;
+        }
+        let context = matches!(event, Action::Context(_) | Action::Nav(Nav::Y));
+        if let Action::Context(id) = &event {
+            self.panel.locate(id);
+        }
+        if matches!(
+            event,
+            Action::Nav(Nav::A | Nav::Y) | Action::Click(_) | Action::Context(_)
+        ) {
+            if let Action::Click(id) = &event {
+                self.panel.locate(id);
+            }
+            if let Some(key) = self
+                .panel
+                .field()
+                .map(|f| f.key.as_str())
+                .filter(|s| *s == "net" || s.starts_with("net."))
+            {
+                self.net.open(c, key, self.picker.is_some(), context);
+                return None;
+            }
+        }
         let nav = match event {
             Action::Nav(nav) => nav,
             Action::Wheel(_, dy) => {
@@ -569,6 +634,9 @@ impl Browser {
         Operation::None
     }
     pub fn render(&mut self, c: &mut Context) {
+        if self.net.active {
+            return self.net.render(c, self.picker.is_some());
+        }
         if c.active && self.locations_dirty {
             self.refresh(c);
         }

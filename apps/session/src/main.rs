@@ -15,6 +15,7 @@ mod interaction;
 mod legacy;
 mod library;
 mod motion;
+mod network;
 mod notices;
 mod osk;
 mod pages;
@@ -318,6 +319,7 @@ struct Core {
     workers: workers::Workers,
     run: run::Runtime,
     workflow: wdeck_workflow::Workflow,
+    network: network::State,
     repair: repair::State,
     archives: wdeck_archive_ui::Archives,
     layouts: wdeck_layouts::Layouts,
@@ -404,13 +406,14 @@ impl Core {
         let pins = db::preference(&db, "pins")?.unwrap_or_default();
         let steam_roots: Vec<PathBuf> = db::preference(&db, "steam_roots")?.unwrap_or_default();
         let (library_root, move_roots) = db::workflow_roots(&db, &paths)?;
-        let workflow = wdeck_workflow::Workflow::open_with_roots(
+        let mut workflow = wdeck_workflow::Workflow::open_with_roots(
             &db,
             library_root,
             paths.art.clone(),
             library::protected_roots(&paths, &games, &steam_roots),
             move_roots,
         )?;
+        let network = network::State::open(&db, &mut workflow)?;
         let archives = wdeck_archive_ui::Archives::open(paths.saves.clone())?;
         let run = run::Runtime::spawn(paths.clone());
         let workers = workers::Workers::new(&paths, seat);
@@ -430,6 +433,7 @@ impl Core {
             workers,
             run,
             workflow,
+            network,
             archives,
             layouts: wdeck_layouts::Layouts::new(false)
                 .with_native(managed)
@@ -538,6 +542,7 @@ impl Core {
         }
     }
     fn tick(&mut self) -> Result<()> {
+        self.network_tick();
         self.refresh_focus_guard()?;
         self.checkpoint()?;
         self.idle_tick()?;
@@ -624,6 +629,7 @@ impl Core {
     ) -> Result<()> {
         let ticker = crossbeam_channel::tick(Duration::from_millis(350));
         let jobs = self.workflow.events().clone();
+        let network = self.network.rx.clone();
         let repairs = self.repair.receive.clone();
         let saves = self.archives.events().clone();
         let system = self.notices.events().clone();
@@ -676,6 +682,7 @@ impl Core {
                 recv(self.run.messages)->ev=>self.runtime(ev?)?,
                 recv(self.workers.rx)->ev=>self.work(ev?)?,
                 recv(repairs)->ev=>self.repair_complete(ev?)?,
+                recv(network)->ev=>self.network_result(ev?),
                 recv(jobs)->ev=>{
                     match self.workflow.handle(&self.db,ev?,db::register_workflow){
                         Ok(out)=>self.import_result(out,false)?,
@@ -717,6 +724,9 @@ fn clock() -> String {
     }
 }
 fn main() -> Result<std::process::ExitCode> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--network-reader")) {
+        return Ok(wdeck_remote::reader_main());
+    }
     let mut action = None;
     run_session(&mut action)?;
     let status = if STOP.load(Ordering::Acquire) {

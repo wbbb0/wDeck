@@ -48,6 +48,12 @@ impl wdeck_ui::Application for Wizard {
                     self.dismiss(c);
                 }
             }
+            Action::Receive(Event::Network(NetworkEvent::Selected)) => self.dismiss(c),
+            Action::Receive(Event::Network(event)) => {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.network_event(c, &event, true)
+                }
+            }
             Action::Receive(Event::LocationsChanged) => {
                 if let Some(browser) = self.browser.as_mut() {
                     browser.invalidate_locations();
@@ -85,7 +91,9 @@ impl wdeck_ui::Application for Wizard {
             ev if self.browser.is_some() => {
                 let b = self.browser.as_mut().unwrap();
                 let op = match ev {
-                    Action::Change(ref key, _) if key != "files.search" => b.menu_action(c, key),
+                    Action::Change(ref key, _) if !b.network_active() && key != "files.search" => {
+                        b.menu_action(c, key)
+                    }
                     _ => b.handle(c, ev),
                 };
                 match op {

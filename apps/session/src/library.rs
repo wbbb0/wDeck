@@ -314,6 +314,7 @@ impl Core {
                 self.monitor.motion.forget_anchor(task);
                 self.focus.forget(task);
                 self.pending_files = None;
+                self.network.forget_ui(Role::Files);
                 if self.owner_task().as_deref() == Some("files") {
                     self.remove_after.insert(Role::Files);
                     self.go("home")?;

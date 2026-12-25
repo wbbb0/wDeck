@@ -9,9 +9,9 @@
 使用设备的普通登录用户执行。安装包包含按版本隔离的二进制、平台脚本、UnRAR 共享库、许可和内部校验清单。包外的安装器及快捷方式工具需来自同一份可信交付。先对照可信来源提供的 SHA-256，不能单靠同时收到的文件和清单判定来源可靠。
 
 ```sh
-cd /path/to/wDeck-Shelf-11/arm64
+cd /path/to/wDeck-M2.1/arm64
 sha256sum --check SHA256SUMS
-tag=wd-shelf-11
+tag=wd-network-21b
 bundle="$tag.tar.xz"
 digest=$(sha256sum "$bundle" | cut -d' ' -f1)
 python3 -I -B install-armada.py "$tag" --archive "$bundle" --sha256 "$digest"
@@ -30,13 +30,15 @@ python3 -I -B desktop-shortcut.py
 
 ### 从 M1.8 升级
 
-[M1.9 预览验证](validation/m1.9.md)使用 `wd-m19-05`。升级后所有符合条件的窗口默认使用清晰预览，旧的预览开关不转换为模糊开关。可在游戏设置或应用管理菜单逐项开启「模糊后台预览」。首次打开时在独立表中迁移已有命名预设的鼠标速度，保留原布局数据。此前单独设置在某个游戏上的旧速度留在原记录中，实际使用所选预设或全局速度。需要为该游戏单独调速时，复制其预设并关闭「跟随全局」。旧程序不读取新速度表。已有上一版本时，可在关闭会话后执行 `python3 -I -B install-armada.py wd-m19-04` 重新选择它。
+[M1.9 预览验证](validation/m1.9.md)使用 `wd-m19-05`。升级后所有符合条件的窗口默认使用清晰预览，旧的预览开关不转换为模糊开关。可在游戏设置或应用管理菜单逐项开启「模糊后台预览」。首次打开时在独立表中迁移已有命名预设的鼠标速度，保留原布局数据。此前单独设置在某个游戏上的旧速度留在原记录中，实际使用所选预设或全局速度。需要为该游戏单独调速时，复制其预设并关闭「跟随全局」。旧程序不读取新速度表。已有上一版本时，仅在库尚未升级到版本 3 时可直接重新选择它。库已升级请使用下文的回退流程。
 
-### 首次打开 M1 的游戏库
+### 首次打开旧版本的游戏库
 
-M1.9 沿用 M1.5 的库版本 2 和 M1.6 的首次布局选择记录。M1.5 不识别 Xbox 直通。若回退后改动游戏布局，重新使用 M1.9 时请复核关联。首次读取版本 1 时，核心先在数据库同目录写出独立副本 `library-v1-<UUID>.sqlite`，核对版本和完整性，保存 SHA-256 后在事务中升级。备份失败或存储空间不足会阻止升级。全新空库直接创建为版本 2。此前未写入来源类型的导入任务若没有准备记录或原安装身份可供核实，需要重选文件或目录。
+M2.1 引入网络任务，数据库版本升级到 3。首次读取版本 1 或 2 时，核心在同目录写出独立副本 `library-v<原版本>-<UUID>.sqlite`，核对版本和完整性，保存 SHA-256 后在事务中升级。备份失败或存储空间不足会阻止升级。全新空库直接创建为版本 3。没有明确来源类型或原安装身份的旧导入任务需要重选文件或目录。
 
-请保留这个副本和上一版的安装目录。副本只包含当时的库数据，游戏、图片、前缀和存档需要单独备份。迁移和回退演练见[M1.5 验收记录](validation/m1.5.md)。
+请保留升级副本和上一版的安装目录。副本仅包含库数据，游戏、图片、前缀和存档需要单独备份。
+
+SMB 直连依赖 `/usr/bin/bwrap` 和 `libsmbclient.so.0`，均在打开网络连接时使用。浏览和导入无需提权。用户需要自行添加连接，wDeck 不导入系统挂载配置或账号密码。
 
 ## 从原版模式进入
 
@@ -65,23 +67,23 @@ startup="$HOME/.local/share/wdeck/current/platform/armada/startup"
 
 将 `status` 换成 `wdeck` 即可开启，换成 `steam` 关闭。无需 sudo。备用入口仍可用 `enter` 手动进入。自动启动跟随安装器选中的版本，校验安装清单、已支持的厂商脚本、机型、手柄、活动座席和更新状态。预检失败时执行原版启动命令。wDeck 运行后退出或崩溃，由原会话管理器接续游戏模式。同一开机周期不会再次自动进入 wDeck，重启系统才会重试。
 
-若需要回到旧包，先关闭开关，再退出 wDeck 并用安装器选择旧包。若已回退，可从保留的 `~/.local/share/wdeck/releases/wd-shelf-11/platform/armada/startup` 执行 `steam`。启动文件损坏时，在桌面或 SSH 中检查 `~/.config/systemd/user/gamescope-session-plus@steam.service.d/80-wdeck-startup.conf`。仅在确认为 wDeck 写入的文件时移走它，再执行 `systemctl --user daemon-reload`。采用自定义 XDG 配置目录时，将上述 `~/.config` 替换为该目录。
+若需要回到旧包，先关闭开关，再退出 wDeck 并用安装器选择旧包。若已回退，可从保留的 `~/.local/share/wdeck/releases/wd-network-21b/platform/armada/startup` 执行 `steam`。启动文件损坏时，在桌面或 SSH 中检查 `~/.config/systemd/user/gamescope-session-plus@steam.service.d/80-wdeck-startup.conf`。仅在确认为 wDeck 写入的文件时移走它，再执行 `systemctl --user daemon-reload`。采用自定义 XDG 配置目录时，将上述 `~/.config` 替换为该目录。
 
 ## 退出、回退与排查
 
 1. 在 wDeck 的后台页退出游戏和 Steam，完成或取消导入。主页按 B 或 Esc，在 **电源选项** 选择 **返回原版 Steam**。也可选择 **进入桌面**。
 2. 手动启动创建的一次性预约在启动时消费，优先于开机选项。若正在准备切换时中断，可用 `bash ~/.local/share/wdeck/current/platform/armada/arm cancel` 撤销仍未消费的预约。它不会结束已在运行的应用。
-3. 关闭 wDeck 后，在安装器所在目录运行 `ls "$HOME/.local/share/wdeck/releases"` 查看已有版本。使用本次交付的安装器重新选择同一库版本的程序，例如 `python3 -I -B install-armada.py wd-m16-02`。此示例仅适用于仍在原版旧系统上的 Pocket DS，Odin 3 和新版 Armada 需要支持其机型与启动脚本的版本。它会重新校验已安装的版本。不同版本的程序不能混用数据库。
+3. 关闭 wDeck 后，运行 `ls "$HOME/.local/share/wdeck/releases"` 查看已有版本。从本次交付目录运行 `python3 -I -B install-armada.py wd-network-21b` 可重新选择已安装的同版本程序。切到更早的库版本请按下文操作。
 
-### 从版本 2 回到版本 1
+### 回到升级前的游戏库
 
-**只在需要回到升级前的库时使用。** 先退出 wDeck，在同一用户会话中备份完整数据目录和游戏目录，保留原有的 `XDG_DATA_HOME`。普通诊断库和正式库分开。下面的命令只处理正式库。检查旧发布包仍然存在，使用**新版**安装器执行。
+先退出 wDeck，备份完整数据目录和游戏目录，保留原有的 `XDG_DATA_HOME`。普通诊断库和正式库分开。以下示例仅在正式库从版本 2 升级到 3、机器上仍保留 `wd-shelf-11` 时适用。请使用**新安装器**。
 
 ```sh
-python3 -I -B install-armada.py wd-m1-26 --restore-v1
+python3 -I -B install-armada.py wd-shelf-11 --restore-previous
 ```
 
-安装器要求核心已退出、没有未完成的任务或恢复操作、新旧库中的本地安装 ID、路径、入口和目录身份相符。它会校验迁移前副本，并在库目录另存 `library-v2-<UUID>.sqlite`。切回后看到的是备份时的记录。游戏文件和实际存档不会随数据库回退。之后直接再选 M1.5 会从当时正在使用的版本 1 库重新升级，不会自动合并保留的版本 2 数据。
+安装器要求核心已退出、没有未完成的任务或恢复操作，新旧库中的本地安装 ID、路径、入口和目录身份相符。它会核对目标版本的升级前副本，并另存 `library-v3-<UUID>.sqlite`。切回后看到的是备份时的记录。游戏文件和实际存档不会随数据库回退。重新选择新版会从当时正在使用的旧库升级，不会自动合并保留的版本 3 数据。
 
 条件不满足时保留当前版本和全部副本，在新版内检查未决任务。请勿手工替换正在使用的数据库、删除 WAL 或通过旧安装器绕过检查。日常故障优先回到原版 Steam。仅移除快捷方式可运行 `python3 -I -B desktop-shortcut.py --remove`，已经手工改过的快捷方式和用户数据会保留。
 
@@ -122,7 +124,7 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 ```sh
 cargo fetch --locked
 bash tools/check-linux
-bash tools/package-arm64 "$PWD/dist/wd-shelf-11.tar.xz"
+bash tools/package-arm64 "$PWD/dist/wd-network-21b.tar.xz"
 ```
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。

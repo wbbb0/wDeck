@@ -2054,3 +2054,92 @@ fn installed_editor_reads_pe_and_applies_multiple_sizes_without_reimporting() ->
     assert!(wdeck_storage::list(&fixture.db)?.is_empty());
     Ok(())
 }
+
+fn remote_fixture(w: &mut Workflow) -> wdeck_protocol::RemoteSource {
+    use wdeck_protocol::*;
+    let info = ConnectionInfo {
+        key: "test".into(),
+        revision: 1,
+        endpoint: Endpoint {
+            host: "fixture".into(),
+            user: "fixture".into(),
+            port: 445,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut location = info.root();
+    location.parts = vec!["new.exe".into()];
+    w.set_connections(Default::default(), vec![info]);
+    RemoteSource {
+        location,
+        directory: false,
+    }
+}
+#[test]
+fn remote_draft_needs_explicit_replacement_and_cannot_register_or_move() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut w = fixture.open()?;
+    let source = remote_fixture(&mut w);
+    let mut root = source.clone();
+    root.location.parts.clear();
+    assert!(w.network_source(&fixture.db, None, root, None).is_err());
+    w.add_from(&fixture.db, folder(fixture.source.clone()))?;
+    for action in ["keep-draft", "replace-draft"] {
+        w.network_source(&fixture.db, None, source.clone(), None)?;
+        assert!(w.page(DRAFT_TASK).unwrap().field("replace-draft").is_some());
+        field(&mut w, &fixture, DRAFT_TASK, action, "")?;
+        if action == "keep-draft" {
+            assert_eq!(draft_mode(&w), 0);
+        }
+    }
+    let page = w.page(DRAFT_TASK).unwrap();
+    for value in ["0", "1", "2", "3"] {
+        assert!(!page.accepts(page.revision, "mode", value));
+    }
+    assert!(page.field("plan-check").is_none());
+    assert_eq!(
+        fixture
+            .db
+            .query_row("SELECT connection_id FROM network_transfers", [], |r| {
+                r.get::<_, String>(0)
+            })?,
+        "test"
+    );
+    field(&mut w, &fixture, DRAFT_TASK, "pick-source", "")?;
+    w.select(
+        &fixture.db,
+        DRAFT_TASK,
+        Pick::Source,
+        folder(fixture.source.clone()),
+    )?;
+    assert_eq!(draft_mode(&w), 0);
+    Ok(())
+}
+#[test]
+fn pending_transfer_cold_start_is_offline_and_stale_endpoint_cannot_resume() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut w = fixture.open()?;
+    let source = remote_fixture(&mut w);
+    w.network_source(&fixture.db, None, source, None)?;
+    let out = field(&mut w, &fixture, DRAFT_TASK, "start", "")?;
+    let [Outcome::Show(key)] = out.as_slice() else {
+        panic!("expected import")
+    };
+    event(&mut w, &fixture, register)?;
+    drop(w);
+    let mut w = fixture.open()?;
+    assert!(!w.busy());
+    assert!(w.page(key).unwrap().field("retry").is_some());
+    field(&mut w, &fixture, key, "retry", "")?;
+    while w.busy() {
+        event(&mut w, &fixture, register)?;
+    }
+    assert!(w.page(key).unwrap().error.contains("更改"));
+    w.cancel(&fixture.db, key)?;
+    while w.busy() {
+        event(&mut w, &fixture, register)?;
+    }
+    assert_eq!(fixture.count()?, 0);
+    Ok(())
+}

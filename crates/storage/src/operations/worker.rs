@@ -20,7 +20,11 @@ impl OperationIntent {
             generation: job.generation,
             plan: job.plan.clone(),
             kind,
-            paths: vec![job.plan.source.clone()],
+            paths: if job.prepared.as_ref().is_some_and(|p| p.downloaded) {
+                Vec::new()
+            } else {
+                vec![job.plan.source.clone()]
+            },
             limits,
             publication: None,
             retirements: Vec::new(),

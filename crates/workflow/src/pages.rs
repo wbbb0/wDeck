@@ -141,6 +141,11 @@ pub(crate) fn issue(issue: Issue) -> &'static str {
 }
 
 pub(crate) fn task_issue(task: &Task, failure: Issue) -> &'static str {
+    if failure == Issue::SourceUnavailable {
+        if let Some(error) = task.network_error {
+            return error.message();
+        }
+    }
     match (task.mode, failure) {
         (ImportMode::Reference, Issue::Unsupported) => {
             "此来源不支持原地登记。请取消本次登记，重新添加时选择「复制到库」。"
@@ -358,9 +363,19 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
                     button("pick-source", "选择来源")
                         .section("文件来源")
                         .value(source.unwrap_or("尚未选择")),
-                    Field::new("mode", "文件处理")
-                        .note(mode_note)
-                        .choice(modes, mode_index(task.mode)),
+                    if task.remote.is_some() {
+                        Field::new("mode", "网络来源 · 只读")
+                            .value(if task.mode == ImportMode::ExtractRar {
+                                "下载并解包 RAR"
+                            } else {
+                                "下载到库"
+                            })
+                            .readonly()
+                    } else {
+                        Field::new("mode", "文件处理")
+                            .note(mode_note)
+                            .choice(modes, mode_index(task.mode))
+                    },
                 ]);
                 if task.mode != ImportMode::Reference {
                     page.row([
@@ -370,7 +385,10 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
                         Field::new("vn-folder", "按 VN 目录整理").toggle(task.vn_folder),
                     ]);
                 }
-                if task.source.is_some() {
+                if let Some(summary) = &task.remote_summary {
+                    page.push(Field::new("download", "预计下载").value(summary).readonly());
+                }
+                if task.source.is_some() && task.remote.is_none() {
                     let check_unavailable = if !known_kind {
                         Some(RESELECT_SOURCE)
                     } else {
@@ -471,6 +489,7 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
                 let label = match progress.phase {
                     WorkPhase::Scan if task.mode == ImportMode::Reference => "已索引文件大小",
                     WorkPhase::Scan => "已扫描",
+                    WorkPhase::Copy if task.remote.is_some() => "已下载",
                     WorkPhase::Copy => "已复制",
                     WorkPhase::ReadVolumes => "已缓存",
                     WorkPhase::Extract => "已解包",
@@ -482,7 +501,17 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
                     progress.entries
                 );
             }
-            if matches!(task.issue, Some(Issue::NeedPassword | Issue::BadPassword)) {
+            if matches!(
+                task.network_error,
+                Some(wdeck_protocol::NetworkError::Password | wdeck_protocol::NetworkError::Denied)
+            ) {
+                page.push(
+                    Field::new("network-password", "输入连接密码并重试")
+                        .password()
+                        .primary(),
+                );
+                page.cursor = "network-password".into();
+            } else if matches!(task.issue, Some(Issue::NeedPassword | Issue::BadPassword)) {
                 page.push(
                     Field::new("remember", "本次会话记住密码").toggle(task.remember_password),
                 );

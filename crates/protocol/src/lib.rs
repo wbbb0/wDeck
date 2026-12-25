@@ -1,6 +1,8 @@
 //! Typed messages shared by the session and its children.
 //! One socketpair per spawned UI. There is no public listener.
 mod messages;
+mod remote;
+pub use remote::*;
 mod model;
 use anyhow::{ensure, Result};
 pub use messages::*;

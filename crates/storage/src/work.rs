@@ -17,6 +17,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+pub mod download;
 const STAGING: &str = ".wdeck-staging";
 const MARKER: &str = "owner";
 const LOCK: &str = "worker-lock";
@@ -37,6 +38,8 @@ pub struct Prepared {
     pub bytes: u64,
     #[serde(default)]
     pub origin: RootIdentity,
+    #[serde(default)]
+    pub(crate) downloaded: bool,
     pub(crate) strategy: Strategy,
     pub(crate) source: Binding,
     pub(crate) library: Option<Identity>,
@@ -527,6 +530,7 @@ fn prepare_with_move(
                     &payload,
                     options,
                     cancel,
+                    false,
                 )?);
                 scan_dir(&payload, options.limits, cancel)?
             } else {
@@ -566,6 +570,7 @@ fn prepare_with_move(
     Ok(Prepared {
         job_id: job.id,
         generation: job.generation,
+        downloaded: false,
         entries: tree.candidates(),
         bytes: tree.bytes,
         origin,
@@ -741,7 +746,7 @@ pub(crate) fn verify_with_move(
     let (artifact, tree, origin) = if prepared.strategy == Strategy::Payload {
         if let Some(archive) = &prepared.archive {
             archive.verify(&source_parent, prepared.limits, cancel)?;
-        } else {
+        } else if !prepared.downloaded {
             let options = WorkOptions {
                 limits: prepared.limits,
                 ..WorkOptions::default()
@@ -1010,7 +1015,7 @@ pub(crate) fn publication(job: &Job, verified: Verified) -> Result<(Published, O
     let mut published = Published {
         job_id: job.id,
         path: job.plan.source.clone(),
-        source_retained: prepared.strategy != Strategy::Move,
+        source_retained: prepared.strategy != Strategy::Move && !prepared.downloaded,
         entries: prepared.entries.clone(),
         origin: verified.origin,
     };
@@ -1209,7 +1214,7 @@ fn recovered_publication_with_sync(
     Ok(Some(Published {
         job_id: job.id,
         path: job.plan.library_root.as_ref().unwrap().join(relative),
-        source_retained: prepared.strategy != Strategy::Move,
+        source_retained: prepared.strategy != Strategy::Move && !prepared.downloaded,
         entries: prepared.entries.clone(),
         origin: RootIdentity::from_dir(&directory)?,
     }))

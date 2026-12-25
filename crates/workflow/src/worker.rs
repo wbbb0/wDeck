@@ -139,21 +139,22 @@ pub(crate) fn dispatch(
     rar: Option<RarBackend>,
     cancel: Cancellation,
     protected: Vec<PathBuf>,
-    move_roots: storage::MoveRoots,
+    sources: (storage::MoveRoots, Option<crate::network::Download>),
 ) {
+    let (move_roots, mut download) = sources;
     std::thread::spawn(move || {
         let completion = match work {
             Work::Create(plan, expected) => {
-                let result = storage::source_scope_with_kind(&plan, expected)
-                    .and_then(|source| storage::check_disjoint(&[source], &protected, &cancel))
-                    .and_then(|()| {
-                        let roots = (plan.mode == storage::ImportMode::Move).then_some(&move_roots);
-                        storage::prepare_job_creation_with_source_kind(
-                            plan.clone(),
-                            roots,
-                            expected,
-                        )
-                    });
+                let result = if download.is_some() {
+                    Ok(())
+                } else {
+                    storage::source_scope_with_kind(&plan, expected)
+                        .and_then(|source| storage::check_disjoint(&[source], &protected, &cancel))
+                }
+                .and_then(|()| {
+                    let roots = (plan.mode == storage::ImportMode::Move).then_some(&move_roots);
+                    storage::prepare_job_creation_with_source_kind(plan.clone(), roots, expected)
+                });
                 Completion::Create(plan, result)
             }
             Work::Prepare(job, passwords) => {
@@ -179,16 +180,28 @@ pub(crate) fn dispatch(
                     progress: Some(progress),
                     ..WorkOptions::default()
                 };
+                if download.is_some() {
+                    options.limits.keep_free_bytes = 256 * 1024 * 1024;
+                }
                 let mut attempts = passwords.iter().cloned();
                 options.password = attempts.next();
                 let result = loop {
-                    let result = check_roots(&job, &protected, &cancel).and_then(|()| {
-                        if job.plan.mode == storage::ImportMode::Move {
-                            storage::prepare_move(&job, &options, &cancel, &protected, &move_roots)
-                        } else {
-                            storage::prepare_protected(&job, &options, &cancel, &protected)
-                        }
-                    });
+                    let result = check_roots(&job, &protected, &cancel, download.is_some())
+                        .and_then(|()| {
+                            if let Some(download) = &mut download {
+                                download.prepare(&job, &options, &cancel, &protected)
+                            } else if job.plan.mode == storage::ImportMode::Move {
+                                storage::prepare_move(
+                                    &job,
+                                    &options,
+                                    &cancel,
+                                    &protected,
+                                    &move_roots,
+                                )
+                            } else {
+                                storage::prepare_protected(&job, &options, &cancel, &protected)
+                            }
+                        });
                     if result.as_ref().err().is_some_and(|error| {
                         matches!(
                             storage::issue(error),
@@ -205,7 +218,7 @@ pub(crate) fn dispatch(
                 Completion::Prepare(Box::new(job), passwords, result.map(Box::new))
             }
             Work::Verify(job) => {
-                let result = check_roots(&job, &protected, &cancel)
+                let result = check_roots(&job, &protected, &cancel, download.is_some())
                     .and_then(|()| storage::check_job_library(&job, &protected, &cancel))
                     .and_then(|()| {
                         if job.plan.mode == storage::ImportMode::Move {
@@ -246,7 +259,7 @@ pub(crate) fn dispatch(
                 }
             }
             Work::Replace(job, approval) => {
-                let result = check_roots(&job, &protected, &cancel)
+                let result = check_roots(&job, &protected, &cancel, download.is_some())
                     .and_then(|()| storage::check_job_library(&job, &protected, &cancel))
                     .and_then(|()| {
                         storage::verify_replacement(
@@ -271,7 +284,7 @@ pub(crate) fn dispatch(
                 storage::prepare_retirement(&job, &cancel, &protected, &move_roots).map(Box::new),
             ),
             Work::Recover(job) => {
-                let checks = check_roots(&job, &protected, &cancel)
+                let checks = check_roots(&job, &protected, &cancel, download.is_some())
                     .and_then(|()| storage::check_job_library(&job, &protected, &cancel));
                 let result = checks.and_then(|()| storage::check_legacy_recovery(&job, &cancel));
                 Completion::Recover(Box::new(job), result.map(Box::new))
@@ -304,8 +317,17 @@ pub(crate) fn dispatch(
     });
 }
 
-fn check_roots(job: &Job, protected: &[PathBuf], cancel: &Cancellation) -> Result<()> {
-    let mut paths = vec![storage::source_scope_with_kind(&job.plan, job.source_kind)?];
+fn check_roots(
+    job: &Job,
+    protected: &[PathBuf],
+    cancel: &Cancellation,
+    downloaded: bool,
+) -> Result<()> {
+    let mut paths = if downloaded {
+        Vec::new()
+    } else {
+        vec![storage::source_scope_with_kind(&job.plan, job.source_kind)?]
+    };
     if let (Some(library), Some(destination)) = (&job.plan.library_root, &job.plan.destination) {
         paths.push(library.join(destination));
     }

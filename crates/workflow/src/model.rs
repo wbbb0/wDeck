@@ -114,6 +114,12 @@ pub(crate) struct Task {
     pub step: Step,
     pub source: Option<PathBuf>,
     #[serde(default)]
+    pub remote: Option<wdeck_protocol::RemoteSource>,
+    #[serde(default)]
+    pub network_error: Option<wdeck_protocol::NetworkError>,
+    #[serde(default)]
+    pub remote_summary: Option<String>,
+    #[serde(default)]
     pub source_directory: Option<bool>,
     pub root: PathBuf,
     #[serde(default)]
@@ -193,6 +199,9 @@ impl Task {
             revision: 1,
             step: Step::Source,
             source: None,
+            remote: None,
+            network_error: None,
+            remote_summary: None,
             source_directory: None,
             root,
             root_custom: false,

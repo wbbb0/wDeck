@@ -10,6 +10,7 @@ pub struct Request {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Command {
+    Network(Box<crate::NetworkCommand>),
     HideKeyboard {
         token: u64,
     },
@@ -172,6 +173,7 @@ pub struct TransitionSpec {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Event {
+    Network(crate::NetworkEvent),
     TouchKeyboard {
         token: u64,
     },

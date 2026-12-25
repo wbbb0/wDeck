@@ -92,6 +92,9 @@ export component Deck inherits Window {
     in property <bool> subpage;
     in property <SheetData> data;
     in property <SheetData> category-data;
+    in property <SheetData> detail-data;
+    in property <bool> show-detail;
+    out property <float> detail-width: self.width >= 780*Palette.u ? view-w*0.46 : 0;
     in property <bool> settings-page;
     in property <bool> categories-focused;
     in property <string> setting-category-title;
@@ -338,10 +341,18 @@ export component Deck inherits Window {
         interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
         input-context:root.dialog-context;
         x:root.settings-page && root.settings-wide ? root.category-width*Palette.u : 0px;
-        width:parent.width - self.x;y:root.head; height:root.content; data:root.data;
+        width:parent.width - self.x - (root.show-detail ? root.detail-width*Palette.u : 0px);
+        y:root.head; height:root.content; data:root.data;
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);} amount(id,n)=>{root.amount(id,n);}
         outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
+    }
+    if sheet-mode && page && root.show-detail : Sheet {
+        focus-active:false;
+        interactive:false;
+        x:parent.width - self.width;y:root.head;
+        width:root.detail-width*Palette.u;height:root.content;data:root.detail-data;
+        Rectangle {x:0px;y:0px;width:1px;height:parent.height;background:Palette.line;}
     }
     if sheet-mode && page && root.settings-page && (root.settings-wide || root.categories-focused) : Sheet {
         focus-active:root.active && !root.modal && !root.editing && root.categories-focused;

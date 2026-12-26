@@ -576,7 +576,8 @@ impl Home {
                     format!("{}   ·   {}", g.developer, g.origin()).into()
                 });
                 w.set_game_icon(c.image(&g.art.icon, Size::Icon));
-                let (logo, contrast) = c.game_logo(&g.art.logo);
+                let (logo, shade, contrast) = c.game_logo(&g.art.logo);
+                w.set_logo_shade(shade);
                 w.set_logo_contrast(contrast);
                 w.set_game_logo(logo);
             } else {
@@ -586,6 +587,7 @@ impl Home {
                 w.set_info(format!("{} 款游戏", l.grid.len()).into());
                 w.set_game_icon(Default::default());
                 w.set_game_logo(Default::default());
+                w.set_logo_shade(Default::default());
                 w.set_logo_contrast(0.0);
             }
             w.set_library_entry(l.library_entry());

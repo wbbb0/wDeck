@@ -11,6 +11,7 @@ use std::{
 use wdeck_protocol::Artwork;
 
 mod backdrop;
+mod logo;
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash, Debug)]
 pub enum Size {
@@ -30,10 +31,15 @@ struct Pixels {
     h: u32,
     rgba: Vec<u8>,
 }
+#[derive(Default, Clone, Debug)]
+struct ArtworkFrame<T> {
+    image: T,
+    shade: Option<T>,
+    contrast: f32,
+}
 struct Entry {
     used: u64,
-    image: Image,
-    contrast: f32,
+    frame: ArtworkFrame<Image>,
     bytes: usize,
 }
 pub(crate) struct Cache {
@@ -44,37 +50,14 @@ pub(crate) struct Cache {
     backpressured: bool,
     index: u64,
     bytes: usize,
-    completed: crossbeam_channel::Receiver<(Job, Option<(Decoded, f32)>)>,
+    completed: crossbeam_channel::Receiver<(Job, Option<ArtworkFrame<Decoded>>)>,
 }
 const MAX_BYTES: usize = 60 * 1024 * 1024;
 
-// Signed strength of the local backing. Transparent margins contribute
-// nothing; alpha squared reduces the influence of soft drop shadows.
-fn logo_contrast(rgba: &[u8]) -> f32 {
-    let (mut total, mut sum) = (0u64, 0u64);
-    for pixel in rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .step_by((rgba.len() / 4).div_ceil(8192).max(1))
-    {
-        let [r, g, b, a] = pixel.map(u64::from);
-        let weight = a * a;
-        total += weight;
-        sum += weight * (54 * r + 183 * g + 19 * b);
-    }
-    if total == 0 {
-        return 0.0;
-    }
-    let luma = sum as f32 / total as f32 / 256.0;
-    ((122.0 - luma) / 62.0).clamp(-1.0, 1.0)
-}
-
 impl super::Context {
-    pub fn game_logo(&mut self, path: &str) -> (Image, f32) {
-        self.art
-            .request_with_contrast(path, Size::Logo)
-            .unwrap_or_default()
+    pub fn game_logo(&mut self, path: &str) -> (Image, Image, f32) {
+        let frame = self.art.request_frame(path, Size::Logo).unwrap_or_default();
+        (frame.image, frame.shade.unwrap_or_default(), frame.contrast)
     }
 
     /// Pending work leaves the current frame in place for a single crossfade.
@@ -101,14 +84,16 @@ impl Cache {
                 while let Ok(job) = rx.recv() {
                     let (_, key) = &job;
                     let result = decode(Path::new(&key.0), key.1).map(|pixels| {
-                        (
-                            Decoded::clone_from_slice(pixels.rgba.as_slice(), pixels.w, pixels.h),
-                            if key.1 == Size::Logo {
-                                logo_contrast(&pixels.rgba)
-                            } else {
-                                0.0
-                            },
-                        )
+                        let (shade, contrast) = if key.1 == Size::Logo {
+                            logo::shade(&pixels)
+                        } else {
+                            (None, 0.0)
+                        };
+                        ArtworkFrame {
+                            image: Decoded::clone_from_slice(&pixels.rgba, pixels.w, pixels.h),
+                            shade,
+                            contrast,
+                        }
                     });
                     if writer.send((job, result)).is_err() {
                         break;
@@ -139,10 +124,19 @@ impl Cache {
             if epoch != self.epoch || !self.pending.remove(&key) {
                 continue;
             }
-            let (bytes, image, contrast) = if let Some((buf, contrast)) = image {
-                (buf.as_bytes().len(), Image::from_rgba8(buf), contrast)
+            let (bytes, frame) = if let Some(decoded) = image {
+                let bytes = decoded.image.as_bytes().len()
+                    + decoded.shade.as_ref().map_or(0, |buf| buf.as_bytes().len());
+                (
+                    bytes,
+                    ArtworkFrame {
+                        image: Image::from_rgba8(decoded.image),
+                        shade: decoded.shade.map(Image::from_rgba8),
+                        contrast: decoded.contrast,
+                    },
+                )
             } else {
-                (0, Image::default(), 0.0)
+                (0, ArtworkFrame::default())
             };
             while self.bytes + bytes > MAX_BYTES || self.ready.len() >= 220 {
                 let Some(old) = self
@@ -159,8 +153,7 @@ impl Cache {
             self.ready.insert(
                 key,
                 Entry {
-                    image,
-                    contrast,
+                    frame,
                     used: self.index,
                     bytes,
                 },
@@ -180,17 +173,17 @@ impl Cache {
         self.request(path, size).unwrap_or_default()
     }
     fn request(&mut self, path: &str, size: Size) -> Option<Image> {
-        self.request_with_contrast(path, size).map(|v| v.0)
+        self.request_frame(path, size).map(|v| v.image)
     }
-    fn request_with_contrast(&mut self, path: &str, size: Size) -> Option<(Image, f32)> {
+    fn request_frame(&mut self, path: &str, size: Size) -> Option<ArtworkFrame<Image>> {
         if path.is_empty() {
-            return Some((Image::default(), 0.0));
+            return Some(ArtworkFrame::default());
         }
         let key = (path.to_owned(), size);
         self.index += 1;
         if let Some(item) = self.ready.get_mut(&key) {
             item.used = self.index;
-            return Some((item.image.clone(), item.contrast));
+            return Some(item.frame.clone());
         }
         if !self.pending.contains(&key) {
             if self.work.try_send((self.epoch, key.clone())).is_ok() {
@@ -259,13 +252,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn logo_contrast_ignores_padding_and_faint_shadows() {
-        assert_eq!(logo_contrast(&[0, 0, 0, 0]), 0.0);
-        assert_eq!(logo_contrast(&[255, 255, 255, 0, 35, 18, 12, 255]), 1.0);
-        assert_eq!(logo_contrast(&[0, 0, 0, 50, 240, 236, 230, 255]), -1.0);
-        assert!(logo_contrast(&[122, 122, 122, 255]).abs() < 0.01);
-    }
-    #[test]
     fn a_late_completion_cannot_replace_a_fresh_request_or_stall_a_full_queue() {
         let (work, rx) = bounded(1);
         let (tx, completed) = bounded(2);
@@ -294,10 +280,17 @@ mod tests {
         assert!(!cache.step());
         assert_eq!(cache.pending.len(), 1);
         assert!(get(&mut cache).is_none());
-        tx.send((rx.try_recv().unwrap(), Some((Decoded::new(3, 5), 0.0))))
-            .unwrap();
+        tx.send((
+            rx.try_recv().unwrap(),
+            Some(ArtworkFrame {
+                image: Decoded::new(3, 5),
+                shade: Some(Decoded::new(2, 2)),
+                contrast: 1.0,
+            }),
+        ))
+        .unwrap();
         assert!(cache.step());
-        assert_eq!(cache.bytes, 3 * 5 * 4);
+        assert_eq!(cache.bytes, (3 * 5 + 4) * 4);
         assert_eq!(get(&mut cache).unwrap().size().width, 3);
         assert!(cache.pending.is_empty());
         cache.clear();

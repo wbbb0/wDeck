@@ -28,10 +28,14 @@ def logo_shade(app, out, tmp):
             send(link, {"Library": {"games": games, "apps": []}})
             time.sleep(.8)
             frame = ui["screenshot"](out, f"logo-{color}")
-            # Compare the transparent gap with the untouched far side.
-            center, far = [frame.getpixel(ui["header_coordinates"](frame, (x, 124)))[0]
-                           for x in (175, 780)]
-            assert (far - center if light else center - far) > 100, (light, center, far)
+            # The gap between strokes must stay clear even in a very wide logo.
+            def level(x):
+                return frame.getpixel(ui["header_coordinates"](frame, (x, 124)))[0]
+
+            center, far = level(175), level(780)
+            assert abs(center - far) < 12, (light, center, far)
+            edge = [level(x) for x in range(74, 124)]
+            assert max(edge) - min(edge) > 75, (light, edge)
 
 
 def exercise(app, out, tmp):

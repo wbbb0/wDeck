@@ -1002,7 +1002,7 @@ mod tests {
     }
 }
 
-fn main_candidate(process: &Process) -> bool {
+pub(crate) fn main_candidate(process: &Process) -> bool {
     !process.dead() && process.comm == "steam"
 }
 

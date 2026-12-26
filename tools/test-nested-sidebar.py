@@ -47,6 +47,64 @@ def exercise(link, window, output):
             frame.save(output / f"{name}.png")
         return frame
 
+    game = dict(card(1), id="game:pause-fixture", title="Pause fixture",
+                subtitle="运行中", pause_run="run-1", terminate_run="run-1", foreground=True)
+    other = dict(card(0), foreground=False)
+
+    def tasks(game_card):
+        send(link, {"Tasks": [other, game_card]})
+
+    tasks(game)
+    navigate("right", "y", "a")
+    expect(link, {"Pause": dict(id=game["id"], run="run-1", paused=True)}, 1)
+
+    paused = dict(game, paused=True, subtitle="已暂停")
+    tasks(paused)
+    ping(101)
+    with_status = shot("game-paused")
+    tasks(dict(paused, subtitle=""))
+    ping(102)
+    without_status = shot("game-paused-no-subtitle")
+    status = (484, 297, 626, 315)
+    assert with_status.crop(status).tobytes() != without_status.crop(status).tobytes()
+    tasks(paused)
+    navigate("a")
+    expect(link, {"Switch": dict(id=game["id"])}, 1)
+
+    # A right click on the card offers a background resume.
+    xd("mousemove", 620, 125, "click", 3)
+    shot("pause-context")
+    navigate("a")
+    expect(link, {"Pause": dict(id=game["id"], run="run-1", paused=False)}, 1)
+
+    # Tapping the other card's menu glyph selects it without switching to it.
+    tasks(game)
+    navigate("left")
+    ping(103)
+    xd("mousemove", 811, 30, "click", 1)
+    shot("pause-touch-menu")
+    xd("mousemove", 640, 323, "click", 1)
+    expect(link, {"Pause": dict(id=game["id"], run="run-1", paused=True)}, 1)
+
+    # A reused task id cannot act on the run targeted by an open old menu.
+    navigate("y")
+    game = dict(game, pause_run="run-2", terminate_run="run-2")
+    tasks(game)
+    navigate("a")
+    expect(link, {"Switch": dict(id=game["id"])}, 1)
+
+    navigate("y", "down", "down", "a")
+    ping(104)
+    time.sleep(.5)
+    navigate("y")
+    expect(link, {"Terminate": dict(id=game["id"], run="run-2")}, 1)
+    navigate("x")
+    ping(105)
+    time.sleep(.5)
+    navigate("y")
+    expect(link, {"Close": dict(id=game["id"])}, 1)
+    navigate("left")
+
     cards = [card(i) for i in range(14)]
     send(link, {"Tasks": cards})
     send(link, {"TaskMemory": [
@@ -169,7 +227,7 @@ def main():
         with client(options.switcher.resolve(), "switcher", Path(work)) as (link, window):
             link.settimeout(4)
             exercise(link, window, options.screenshots)
-    print("Nested sidebar input, card selection, old text rejection, and same-window transitions passed")
+    print("Task pause, nested sidebar input, card selection, old text rejection, and same-window transitions passed")
 
 
 if __name__ == "__main__":

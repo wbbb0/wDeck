@@ -90,6 +90,9 @@ impl History {
             }
         }
     }
+    pub(super) fn closing(&self, id: &str) -> bool {
+        self.closing.contains_key(id)
+    }
     pub(super) fn clear_exit(&mut self, id: &str) {
         self.closing.remove(id);
     }

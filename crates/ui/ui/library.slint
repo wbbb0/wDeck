@@ -36,21 +36,33 @@ export component LibraryBackdrop inherits Rectangle {
 
 component Tile inherits Rectangle {
     in property <Cover> data;
+    private property <bool> has-status:root.data.running || root.data.paused;
+    private property <bool> has-badge:root.data.favorite || root.has-status;
     border-radius:11*Palette.u;
     Rectangle {border-radius:parent.border-radius;clip:true;background:Palette.paper;
         if root.data.pix.width > 0 : Image {x:0px;y:0px;width:parent.width;height:parent.height;source:root.data.pix;image-fit:cover;}
         if root.data.pix.width == 0 : Rectangle {
             background:@linear-gradient(138deg,Palette.raised 0%,Palette.paper 95%);
-            Label {x:12*Palette.u;width:parent.width - self.x*2; y:(root.data.favorite || root.data.running ? 34 : 11)*Palette.u;height:max(0px,parent.height - self.y - 35*Palette.u);
+            Label {x:12*Palette.u;width:parent.width - self.x*2; y:(root.has-badge ? 34 : 11)*Palette.u;height:max(0px,parent.height - self.y - 35*Palette.u);
                 wrap:word-wrap; font-size:16*Palette.u; font-weight:750; text:root.data.title;vertical-alignment:top;}
             Label {x:12*Palette.u;width:parent.width - self.x*2; y:parent.height - 34*Palette.u;height:24*Palette.u;
                 font-size:12*Palette.u; color:Palette.subtle; text:root.data.detail;}
         }
-        if root.data.favorite || root.data.running : Rectangle {
-            x:6*Palette.u; y:self.x; height:22*Palette.u; width:(root.data.favorite && root.data.running ? 49 : 24)*Palette.u;
+        if root.has-badge : Rectangle {
+            x:6*Palette.u; y:self.x; height:22*Palette.u; width:(root.data.favorite && root.has-status ? 49 : 24)*Palette.u;
             background:#000b; border-radius:9*Palette.u;
-            Label {text:(root.data.favorite ? "★" : "") + (root.data.running ? " ▶" : ""); color:#fff;
-                font-size:13*Palette.u;horizontal-alignment:center;}
+            if root.data.favorite || (root.data.running && !root.data.paused) : Label {
+                x:root.data.paused ? 4*Palette.u : 0px;
+                width:root.data.paused ? 24*Palette.u : parent.width;height:parent.height;
+                text:(root.data.favorite ? "★" : "") + (root.data.running && !root.data.paused ? " ▶" : ""); color:#fff;
+                font-size:13*Palette.u;horizontal-alignment:center;
+            }
+            if root.data.paused : Rectangle {
+                x:parent.width - 16*Palette.u;y:(parent.height - self.height)/2;width:8*Palette.u;height:10*Palette.u;
+                accessible-role:text;accessible-label:"已暂停";
+                Rectangle {x:0px;width:3*Palette.u;height:parent.height;border-radius:1px;background:white;}
+                Rectangle {x:5*Palette.u;width:3*Palette.u;height:parent.height;border-radius:1px;background:white;}
+            }
         }
     }
 }
@@ -82,6 +94,7 @@ export component Library inherits Rectangle {
     in property <string> name;
     in property <string> info;
     in property <string> play;
+    in property <bool> paused;
     in property <string> hero-focus;
     in property <image> icon;
     in property <image> logo;
@@ -132,7 +145,8 @@ export component Library inherits Rectangle {
             }
             if root.logo.width == 0 : Label {x:stage.left;y:stage.mid - 47*Palette.u;width:parent.width*0.85;
                 height:66*Palette.u;text:root.name;font-size:(root.name.character-count > 32 ? 28 : 40)*Palette.u;color:Palette.ink;font-weight:800;}
-            play-btn:=Pill {x:stage.left;y:stage.mid + 33*Palette.u;primary:true;prompt:"A";label:root.play;hit=>{root.action("HeroPlay");}}
+            play-btn:=Pill {x:stage.left;y:stage.mid + 33*Palette.u;primary:true;
+                prompt:"A";icon:root.paused ? "play" : "";label:root.play;hit=>{root.action("HeroPlay");}}
             more-btn:=Pill {visible:!root.library-entry;x:play-btn.x + play-btn.width + 12*Palette.u;y:play-btn.y;over-art:true;prompt:"Y";label:"更多操作";hit=>{root.action("HeroOptions");}}
         }
         Label {x:root.side; y:stage.height; height:71*Palette.u; color:Palette.ink; text:"最近游玩";font-weight:700;width:260*Palette.u;}

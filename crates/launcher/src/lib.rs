@@ -3,6 +3,8 @@ mod catalogue;
 #[cfg(target_os = "linux")]
 mod cgroup;
 #[cfg(target_os = "linux")]
+pub use cgroup::freezer::{guard_freeze, GameFreezer};
+#[cfg(target_os = "linux")]
 pub use cgroup::resources::{ResourceGroup, SessionGroups};
 mod game;
 mod kv;

@@ -154,6 +154,14 @@ impl Library {
         }?;
         self.games.get(*i)
     }
+
+    pub fn set_paused(&mut self, id: &str, paused: bool) {
+        if let Some(game) = self.games.iter_mut().find(|game| game.id == id) {
+            game.paused = paused;
+            game.running |= paused;
+        }
+    }
+
     pub fn filtered(&self) -> bool {
         !self.query.is_empty()
             || self.filter != 0
@@ -1026,6 +1034,29 @@ mod tests {
         assert!(!l.dragged && l.shift == 0.);
         l.gesture_at("move", 220., 320., now + Duration::from_millis(60));
         assert_eq!(l.shift, 0.);
+    }
+
+    #[test]
+    fn pause_update_keeps_the_library_order_and_the_current_gesture() {
+        let mut l = lib(24);
+        l.gesture("down", 630., 320.);
+        l.gesture("move", 430., 320.);
+        let id = l.select().unwrap().id.clone();
+        let shift = l.shift;
+        let recent = l.recent.clone();
+        assert!(l.dragged && shift > 0.);
+
+        l.set_paused(&id, true);
+        assert!(l.dragged && l.shift == shift && l.recent == recent);
+        let game = l.select().unwrap();
+        assert!(game.paused && game.running);
+        assert_eq!(game.action(), "唤醒");
+        assert_eq!(game.primary_action(), wdeck_protocol::GameAction::Play);
+        assert_eq!(l.games.iter().filter(|g| g.paused).count(), 1);
+
+        l.set_paused(&id, false);
+        assert_eq!(l.select().unwrap().action(), "切回");
+        assert!(l.dragged && l.shift == shift && l.recent == recent);
     }
 
     #[test]

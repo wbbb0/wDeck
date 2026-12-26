@@ -14,10 +14,21 @@ use wdeck_performance::{LaunchGraphics, Settings};
 use wdeck_protocol::{Artwork, Game, Runner, Theme};
 use wdeck_workflow::Installation;
 
+#[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseMode {
+    #[default]
+    Smart,
+    Keep,
+    Auto,
+    Manual,
+}
+
 #[derive(Clone, Default, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(default)]
 pub struct Options {
     pub blur_task_preview: bool,
+    pub pause: Option<PauseMode>,
     pub performance: Settings,
     pub graphics: LaunchGraphics,
     pub args: String,
@@ -68,6 +79,7 @@ impl Record {
             last_played: self.last_played,
             added: self.added,
             running,
+            paused: false,
             profile: String::new(),
         }
     }
@@ -637,6 +649,15 @@ mod tests {
         }
     }
     #[test]
+    fn missing_pause_settings_follow_the_smart_default() -> Result<()> {
+        let options: Options = serde_json::from_str(r#"{"args":"--locale ja"}"#)?;
+        assert_eq!(options.args, "--locale ja");
+        assert_eq!(options.pause, None);
+        assert_eq!(PauseMode::default(), PauseMode::Smart);
+        Ok(())
+    }
+
+    #[test]
     fn hiding_in_place_survives_restart_and_keeps_the_installation_reserved() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("library.sqlite");
@@ -649,6 +670,7 @@ mod tests {
         let id = i.id.to_string();
         let mut original = get(&db, &id)?.unwrap();
         original.options.args = "--locale ja".into();
+        original.options.pause = Some(PauseMode::Manual);
         original.last_played = 123;
         original.favorite = true;
         save(&db, &original)?;

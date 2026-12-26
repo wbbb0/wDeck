@@ -1,6 +1,26 @@
 use super::*;
-use crate::pages::game::selected;
+use crate::db::PauseMode;
+use crate::pages::game::{pause_label, selected};
 use crate::workers::{QuickReadback, QuickTarget, SystemAction};
+
+const PAUSE_MODES: &[PauseMode] = &[
+    PauseMode::Smart,
+    PauseMode::Keep,
+    PauseMode::Auto,
+    PauseMode::Manual,
+];
+
+fn default_pause_field(mode: PauseMode) -> Field {
+    Field::new("game-pause", "游戏后台暂停")
+        .choice(
+            PAUSE_MODES.iter().copied().map(pause_label),
+            PAUSE_MODES.iter().position(|&v| v == mode).unwrap_or(0),
+        )
+        .note(
+            "智能仅自动暂停分类为视觉小说的直启 Proton 游戏。保持运行关闭暂停。暂停可能中断联网。",
+        )
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum QuickControl {
     Wifi,
@@ -200,6 +220,7 @@ impl Core {
     pub(super) fn storage_page(&self) -> Result<Page> {
         let root = db::library_root(&self.db, &self.paths)?;
         Ok(Page::new("storage", "游戏与存储").fields([
+            default_pause_field(self.pause_default()),
             Field::new("root", "游戏根目录")
                 .note(root.to_string_lossy().as_ref())
                 .glyph("folder"),
@@ -605,6 +626,12 @@ impl Core {
                 self.pending_files =
                     Some((Some(Pick::Root), db::library_root(&self.db, &self.paths)?));
                 return self.go("files");
+            }
+            (View::Storage, "game-pause") => {
+                let mode = *PAUSE_MODES
+                    .get(value.parse::<usize>()?)
+                    .context("invalid pause mode")?;
+                self.set_pause_default(mode)?;
             }
             (View::Storage, "open_root") => {
                 return self.open(

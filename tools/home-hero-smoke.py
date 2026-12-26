@@ -96,6 +96,46 @@ def exercise(app, out, tmp):
         print("Recent game buttons and artwork fallback smoke passed")
 
 
+def pause_updates(app, out, tmp):
+    game = dict(id="pause-game", name="Pause fixture", runner="proton", available=True,
+                favorite=True, running=True)
+    with ui["client"](app, "home", tmp) as (link, _):
+        def frame(name):
+            return ui["screenshot"](out, name)
+
+        def crop(image, rect):
+            return image.crop(ui["header_coordinates"](image, rect)).tobytes()
+
+        def pause(paused):
+            send(link, {"GamePaused": {"id": game["id"], "paused": paused}})
+
+        send(link, {"Library": {"games": [game], "apps": []}})
+        running = frame("home-game-running")
+        pause(True)
+        paused = frame("home-game-paused")
+        hero = (48, 174, 175, 218)
+        recent = (45, 319, 87, 336)
+        assert crop(running, hero) != crop(paused, hero)
+        assert crop(running, recent) != crop(paused, recent)
+
+        key("Up", "Return")
+        play = {"Game": {"id": game["id"], "action": "Play"}}
+        assert read(link)["command"] == play
+        xd("mousemove", 154, 264, "click", 1)
+        assert read(link)["command"] == play
+
+        send(link, {"HomeTab": "favorites"})
+        favorite_paused = frame("favorite-game-paused")
+        pause(False)
+        favorite_running = frame("favorite-game-running")
+        favorite_badge = (45, 142, 87, 158)
+        assert crop(favorite_running, favorite_badge) != crop(favorite_paused, favorite_badge)
+        send(link, {"HomeTab": "library"})
+        assert crop(frame("home-game-resumed"), recent) == crop(running, recent)
+
+    print("Home updates the wake action and game badges from incremental pause events")
+
+
 def grid_reuse(app, out, tmp):
     # The smoke display is 1280x720. Each of the seven columns has a
     # distinct center. Moving up to reveal a row aligns it at the top.
@@ -227,5 +267,6 @@ if __name__ == "__main__":
     args.out.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(prefix="wdeck-hero-") as directory:
         exercise(args.home.resolve(), args.out, Path(directory))
+        pause_updates(args.home.resolve(), args.out, Path(directory))
         grid_reuse(args.home.resolve(), args.out, Path(directory))
         entry_and_background(args.home.resolve(), args.out, Path(directory))

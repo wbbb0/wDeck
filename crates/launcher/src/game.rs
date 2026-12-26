@@ -59,6 +59,16 @@ pub struct LaunchedGame {
 }
 
 impl LaunchedGame {
+    /// Take the exclusive freezer handle for a directly launched game.
+    /// Perform freezer operations on a worker, where membership can be verified.
+    #[cfg(target_os = "linux")]
+    pub fn freezer(&self) -> Option<crate::GameFreezer> {
+        if self.is_nested() {
+            return None;
+        }
+        crate::GameFreezer::claim(self.resources()?.0, self.identity.clone())
+    }
+
     #[cfg(target_os = "linux")]
     pub fn resources(&self) -> Option<crate::ResourceGroup> {
         let group = self.identity.dedicated_cgroup.as_ref()?;

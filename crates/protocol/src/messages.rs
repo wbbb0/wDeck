@@ -74,6 +74,11 @@ pub enum Command {
         id: String,
         run: String,
     },
+    Pause {
+        id: String,
+        run: String,
+        paused: bool,
+    },
     Field {
         revision: u64,
         key: String,
@@ -273,6 +278,10 @@ pub enum Event {
         apps: Vec<Application>,
         #[serde(default)]
         blurred_apps: Vec<String>,
+    },
+    GamePaused {
+        id: String,
+        paused: bool,
     },
     Tasks(Vec<Card>),
     TaskMemory(Vec<TaskMemory>),

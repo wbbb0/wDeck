@@ -363,8 +363,6 @@ impl Workflow {
             })
             .map(|(key, task)| Card {
                 id: key.clone(),
-                preview: None,
-                terminate_run: None,
                 title: if key == DRAFT_TASK && task.existing.is_none() {
                     "添加游戏".into()
                 } else {
@@ -394,12 +392,12 @@ impl Workflow {
                 } else {
                     "取消导入".into()
                 },
-                foreground: false,
                 attention: task.issue.is_some()
                     || matches!(
                         task.step,
                         Step::Confirm | Step::ReplaceConfirm | Step::TrashConfirm
                     ),
+                ..Default::default()
             })
             .chain(
                 self.operations

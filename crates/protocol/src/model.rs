@@ -151,20 +151,23 @@ pub struct Game {
     pub last_played: i64,
     pub added: i64,
     pub running: bool,
+    pub paused: bool,
     pub profile: String,
 }
 impl Game {
     /// Keep the command paired with the label even if a background scan
     /// finishes between selecting the tile and handling its request.
     pub fn primary_action(&self) -> crate::GameAction {
-        if !self.running && !self.available && self.runner == Runner::Steam {
+        if !self.running && !self.paused && !self.available && self.runner == Runner::Steam {
             crate::GameAction::Details
         } else {
             crate::GameAction::Play
         }
     }
     pub fn action(&self) -> &'static str {
-        if self.running {
+        if self.paused {
+            "唤醒"
+        } else if self.running {
             "切回"
         } else if self.primary_action() == crate::GameAction::Details {
             "查看详情"
@@ -205,6 +208,10 @@ pub struct Card {
     pub id: String,
     #[serde(default)]
     pub terminate_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_run: Option<String>,
+    #[serde(default)]
+    pub paused: bool,
     pub title: String,
     pub subtitle: String,
     pub art: String,

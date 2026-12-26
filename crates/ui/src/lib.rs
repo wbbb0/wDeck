@@ -1020,8 +1020,12 @@ impl Runtime {
             && !c.launch_anchors.is_empty()
             && matches!(
                 event,
-                Action::Receive(Event::Library { .. } | Event::HomeTab(_) | Event::Page(_))
-                    | Action::Resize
+                Action::Receive(
+                    Event::Library { .. }
+                        | Event::GamePaused { .. }
+                        | Event::HomeTab(_)
+                        | Event::Page(_)
+                ) | Action::Resize
             );
         match event {
             Action::Receive(Event::Exit) => {

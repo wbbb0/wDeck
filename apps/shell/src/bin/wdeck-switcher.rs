@@ -32,9 +32,7 @@ struct Switcher {
     index: usize,
     scroll: f32,
     pitch: f32,
-    pending: String,
-    pending_run: Option<String>,
-    pending_action: String,
+    dialog: Option<TaskDialog>,
     dragging: bool,
     transition: Option<MotionCards>,
 }
@@ -45,16 +43,163 @@ struct MotionCards {
     scroll: f32,
 }
 const TERMINATE: &str = "请求结束进程";
+
 fn actionable_close(card: &Card) -> Option<&str> {
     (!card.close_label.is_empty()).then_some(card.close_label.as_str())
 }
+
+fn has_task_actions(card: &Card) -> bool {
+    card.pause_run.is_some() || card.terminate_run.is_some()
+}
+
+#[derive(PartialEq, Eq)]
+struct TaskActions {
+    close: Option<String>,
+    terminate: Option<String>,
+    pause: Option<(String, bool)>,
+}
+
+impl TaskActions {
+    fn for_card(card: &Card) -> Self {
+        Self {
+            close: actionable_close(card).map(str::to_owned),
+            terminate: card.terminate_run.clone(),
+            pause: card.pause_run.clone().map(|run| (run, !card.paused)),
+        }
+    }
+
+    fn matches(&self, card: &Card) -> bool {
+        self.close.as_deref() == actionable_close(card)
+            && self.terminate == card.terminate_run
+            && self.pause.as_ref().map(|(run, _)| run) == card.pause_run.as_ref()
+            && self
+                .pause
+                .as_ref()
+                .is_none_or(|(_, pause)| *pause != card.paused)
+    }
+
+    fn page(&self, card: &Card) -> Page {
+        let mut page = Page::new("task-actions", "任务操作")
+            .style(Style::Menu)
+            .note(&card.title);
+        if let Some((_, pause)) = &self.pause {
+            let mut field = Field::new(
+                "task.pause",
+                if *pause {
+                    "暂停运行"
+                } else {
+                    "恢复后台运行"
+                },
+            )
+            .action();
+            if *pause && card.foreground {
+                field = field.note("暂停当前游戏后返回主页");
+            }
+            page.push(field);
+        }
+        if let Some(label) = &self.close {
+            page.push(Field::new("task.close", label).action());
+        }
+        if self.terminate.is_some() {
+            page.push(Field::new("task.terminate", TERMINATE).action());
+        }
+        page
+    }
+}
+
+enum CloseAction {
+    Normal(String),
+    Terminate(String),
+}
+
+impl CloseAction {
+    fn page(&self, card: &Card) -> Page {
+        let (label, note, emphasis) = match self {
+            Self::Normal(label) => (label.as_str(), card.title.clone(), Emphasis::Warning),
+            Self::Terminate(_) => (
+                TERMINATE,
+                format!("{} · 未保存的进度可能丢失", card.title),
+                Emphasis::Danger,
+            ),
+        };
+        Page::new("task-confirm", format!("{label}？"))
+            .note(note)
+            .style(Style::Confirm)
+            .fields([
+                Field::new("task.cancel", "取消").cancel(),
+                Field::new("task.confirm", label).confirm(emphasis),
+            ])
+    }
+
+    fn matches(&self, card: &Card) -> bool {
+        match self {
+            Self::Normal(label) => actionable_close(card) == Some(label.as_str()),
+            Self::Terminate(run) => card.terminate_run.as_deref() == Some(run.as_str()),
+        }
+    }
+
+    fn command(self, id: String) -> Command {
+        match self {
+            Self::Normal(_) => Command::Close { id },
+            Self::Terminate(run) => Command::Terminate { id, run },
+        }
+    }
+}
+
+enum TaskDialog {
+    Menu { id: String, actions: TaskActions },
+    Confirm { id: String, action: CloseAction },
+}
+
+enum Submission {
+    Confirm(usize, CloseAction),
+    Send(Command),
+}
+
+impl TaskDialog {
+    fn matches(&self, card: &Card) -> bool {
+        match self {
+            Self::Menu { id, actions } => card.id == *id && actions.matches(card),
+            Self::Confirm { id, action } => card.id == *id && action.matches(card),
+        }
+    }
+
+    fn submit(self, cards: &[Card], key: &str) -> Option<Submission> {
+        let index = cards.iter().position(|card| self.matches(card))?;
+        match self {
+            Self::Menu { id, actions } => match key {
+                "task.pause" => {
+                    let (run, paused) = actions.pause?;
+                    Some(Submission::Send(Command::Pause { id, run, paused }))
+                }
+                "task.close" => Some(Submission::Confirm(
+                    index,
+                    CloseAction::Normal(actions.close?),
+                )),
+                "task.terminate" => Some(Submission::Confirm(
+                    index,
+                    CloseAction::Terminate(actions.terminate?),
+                )),
+                _ => None,
+            },
+            Self::Confirm { id, action } if key == "task.confirm" => {
+                Some(Submission::Send(action.command(id)))
+            }
+            _ => None,
+        }
+    }
+}
+
 fn task_line(card: &Card, c: &mut Context) -> Line {
     Line {
         id: card.id.as_str().into(),
         title: card.title.as_str().into(),
         note: card.subtitle.as_str().into(),
         pix: c.image(&card.art, Size::Cover),
-        kind: if card.id.starts_with("app:") {
+        details: card.pause_run.is_some(),
+        kind: if card.paused {
+            "task-paused"
+        } else if card.id.starts_with("app:") {
             "task-icon"
         } else {
             ""
@@ -79,13 +224,7 @@ impl Switcher {
         self.dragging = true;
     }
 
-    fn cancel_pending(&mut self) {
-        self.pending.clear();
-        self.pending_run = None;
-        self.pending_action.clear();
-    }
-
-    fn footer_hints(&self) -> [(Nav, &str); 4] {
+    fn footer_hints(&self) -> [(Nav, &str); 5] {
         let selected = self.cards.get(self.index);
         [
             (Nav::Lt, "主页"),
@@ -93,8 +232,16 @@ impl Switcher {
             (Nav::B, if self.cards.is_empty() { "返回" } else { "" }),
             (
                 Nav::Y,
-                if selected.is_some_and(|card| card.terminate_run.is_some()) {
+                if selected.is_some_and(has_task_actions) {
                     "任务操作"
+                } else {
+                    ""
+                },
+            ),
+            (
+                Nav::A,
+                if selected.is_some_and(|card| card.paused) {
+                    "恢复并切回"
                 } else {
                     ""
                 },
@@ -131,31 +278,15 @@ impl Switcher {
             });
         }
     }
-    fn close(&mut self, c: &mut Context, label: &str, run: Option<String>) {
+    fn confirm_close(&mut self, c: &mut Context, action: CloseAction) {
         let Some(card) = self.cards.get(self.index) else {
             return;
         };
-        self.pending = card.id.clone();
-        self.pending_action = label.to_owned();
-        self.pending_run = run;
-        let note = if self.pending_run.is_some() {
-            format!("{} · 未保存的进度可能丢失", card.title)
-        } else {
-            card.title.clone()
-        };
-        c.show(
-            Page::new("close", format!("{label}？"))
-                .note(note)
-                .style(Style::Confirm)
-                .fields([
-                    Field::new("cancel", "取消").cancel(),
-                    Field::new("confirm", label).confirm(if self.pending_run.is_some() {
-                        Emphasis::Danger
-                    } else {
-                        Emphasis::Warning
-                    }),
-                ]),
-        );
+        c.show(action.page(card));
+        self.dialog = Some(TaskDialog::Confirm {
+            id: card.id.clone(),
+            action,
+        });
     }
     fn normal_close(&mut self, c: &mut Context) {
         if let Some(label) = self
@@ -164,23 +295,21 @@ impl Switcher {
             .and_then(actionable_close)
             .map(str::to_owned)
         {
-            self.close(c, &label, None);
+            self.confirm_close(c, CloseAction::Normal(label));
         }
     }
     fn task_menu(&mut self, c: &mut Context) {
         if let Some(card) = self
             .cards
             .get(self.index)
-            .filter(|card| card.terminate_run.is_some())
+            .filter(|card| has_task_actions(card))
         {
-            self.pending = card.id.clone();
-            self.pending_run = card.terminate_run.clone();
-            c.show(
-                Page::new("task-actions", "任务操作")
-                    .style(Style::Menu)
-                    .note(card.title.clone())
-                    .fields([Field::new("terminate", TERMINATE).action()]),
-            );
+            let actions = TaskActions::for_card(card);
+            c.show(actions.page(card));
+            self.dialog = Some(TaskDialog::Menu {
+                id: card.id.clone(),
+                actions,
+            });
         }
     }
 }
@@ -216,7 +345,9 @@ impl wdeck_ui::Application for Switcher {
                 if previous == Presentation::Hidden {
                     self.begin_previews(c);
                 }
-                self.cancel_pending();
+                if self.dialog.take().is_some() {
+                    c.clear();
+                }
                 self.transition = None;
                 if next == Presentation::Sidebar {
                     self.sidebar.handle(c, event);
@@ -268,23 +399,19 @@ impl wdeck_ui::Application for Switcher {
                     .unwrap_or_else(|| self.index.min(list.len().saturating_sub(1)));
                 self.previews.reconcile(&list);
                 self.cards = list;
-                if !self.pending.is_empty()
-                    && !self.cards.iter().any(|g| {
-                        g.id == self.pending
-                            && match &self.pending_run {
-                                Some(run) => g.terminate_run.as_ref() == Some(run),
-                                None => {
-                                    !g.close_label.is_empty()
-                                        && g.close_label == self.pending_action
-                                }
-                            }
-                    })
+                if self
+                    .dialog
+                    .as_ref()
+                    .is_some_and(|dialog| !self.cards.iter().any(|card| dialog.matches(card)))
                 {
-                    self.cancel_pending();
+                    self.dialog = None;
                     c.clear();
                 }
             }
             Action::Receive(Event::Activation { active: false, .. }) => {
+                if self.dialog.take().is_some() {
+                    c.clear();
+                }
                 self.memory = Default::default();
                 c.w.set_memory(Default::default());
                 self.previews.activate(false);
@@ -297,7 +424,7 @@ impl wdeck_ui::Application for Switcher {
             }
             Action::Receive(Event::Activation { active: true, .. }) => {
                 self.begin_previews(c);
-                self.cancel_pending();
+                self.dialog = None;
                 self.transition = None;
                 c.clear();
             }
@@ -328,30 +455,26 @@ impl wdeck_ui::Application for Switcher {
             Action::Context(id) => {
                 if let Some(i) = self.cards.iter().position(|x| x.id == id) {
                     self.index = i;
-                    self.normal_close(c);
-                }
-            }
-            Action::Change(id, _) if id == "terminate" => {
-                let run = self.pending_run.take();
-                if let Some(i) = self.cards.iter().position(|card| {
-                    card.id == self.pending && card.terminate_run == run && run.is_some()
-                }) {
-                    self.index = i;
-                    self.close(c, TERMINATE, run);
-                }
-            }
-            Action::Change(id, _) if id == "confirm" => {
-                let id = std::mem::take(&mut self.pending);
-                if let Some(card) = self.cards.iter().find(|card| card.id == id) {
-                    match self.pending_run.take() {
-                        Some(run) if card.terminate_run.as_ref() == Some(&run) => {
-                            c.send(Command::Terminate { id, run });
-                        }
-                        None if actionable_close(card) == Some(&self.pending_action) => {
-                            c.send(Command::Close { id });
-                        }
-                        _ => {}
+                    if self.cards[i].pause_run.is_some() {
+                        self.task_menu(c);
+                    } else {
+                        self.normal_close(c);
                     }
+                }
+            }
+            Action::Dismiss => self.dialog = None,
+            Action::Change(key, _) => {
+                match self
+                    .dialog
+                    .take()
+                    .and_then(|dialog| dialog.submit(&self.cards, &key))
+                {
+                    Some(Submission::Confirm(index, action)) => {
+                        self.index = index;
+                        self.confirm_close(c, action);
+                    }
+                    Some(Submission::Send(command)) => c.send(command),
+                    None => {}
                 }
             }
             Action::Custom(id) if id == "Exit" => c.send(Command::Back),
@@ -463,5 +586,76 @@ mod tests {
         assert_eq!(actionable_close(&card), None);
         card.terminate_run = None;
         assert_eq!(actionable_close(&card), None);
+    }
+
+    #[test]
+    fn pause_menu_binds_to_the_run_and_shown_state() {
+        let mut card = Card {
+            id: "game".into(),
+            pause_run: Some("game-run".into()),
+            ..Default::default()
+        };
+        let menu = |card: &Card| TaskDialog::Menu {
+            id: card.id.clone(),
+            actions: TaskActions::for_card(card),
+        };
+        assert!(has_task_actions(&card));
+        assert!(matches!(
+            menu(&card).submit(std::slice::from_ref(&card), "task.pause"),
+            Some(Submission::Send(Command::Pause { id, run, paused: true }))
+                if id == "game" && run == "game-run"
+        ));
+        let stale = menu(&card);
+        card.paused = true;
+        assert!(stale
+            .submit(std::slice::from_ref(&card), "task.pause")
+            .is_none());
+        assert!(matches!(
+            menu(&card).submit(std::slice::from_ref(&card), "task.pause"),
+            Some(Submission::Send(Command::Pause { paused: false, .. }))
+        ));
+        let stale = menu(&card);
+        card.pause_run = Some("new-run".into());
+        assert!(stale.submit(&[card], "task.pause").is_none());
+    }
+
+    #[test]
+    fn close_confirmation_and_pause_use_separate_actions() {
+        let card = Card {
+            id: "game".into(),
+            close_label: "关闭窗口".into(),
+            terminate_run: Some("terminate-run".into()),
+            pause_run: Some("pause-run".into()),
+            ..Default::default()
+        };
+        let cards = [card];
+        let menu = || TaskDialog::Menu {
+            id: cards[0].id.clone(),
+            actions: TaskActions::for_card(&cards[0]),
+        };
+        assert!(menu().submit(&cards, "task.confirm").is_none());
+        let confirm = |key| {
+            let Some(Submission::Confirm(_, action)) = menu().submit(&cards, key) else {
+                panic!("expected close confirmation");
+            };
+            TaskDialog::Confirm {
+                id: cards[0].id.clone(),
+                action,
+            }
+        };
+        assert!(confirm("task.terminate")
+            .submit(&cards, "task.pause")
+            .is_none());
+        assert!(confirm("task.terminate")
+            .submit(&cards, "task.cancel")
+            .is_none());
+        assert!(matches!(
+            confirm("task.terminate").submit(&cards, "task.confirm"),
+            Some(Submission::Send(Command::Terminate { run, .. })) if run == "terminate-run"
+        ));
+        assert!(matches!(
+            confirm("task.close").submit(&cards, "task.confirm"),
+            Some(Submission::Send(Command::Close { .. }))
+        ));
     }
 }

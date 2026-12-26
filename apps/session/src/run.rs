@@ -45,6 +45,7 @@ pub enum Start {
     Stop,
 }
 pub enum Update {
+    Freezer(String, Uuid, Box<launch::GameFreezer>),
     Resources(String, wdeck_launcher::ResourceGroup),
     Nested(String, Uuid),
     StopOffer(String, Option<StopOffer>),
@@ -719,6 +720,13 @@ impl Runtime {
                                 let _ = tx.send(Update::Nested(
                                     task.clone(),
                                     game.handle.identity().run_id,
+                                ));
+                            }
+                            if let Some(freezer) = game.handle.freezer() {
+                                let _ = tx.send(Update::Freezer(
+                                    task.clone(),
+                                    game.handle.identity().run_id,
+                                    Box::new(freezer),
                                 ));
                             }
                             if let Some(group) = game.handle.resources() {

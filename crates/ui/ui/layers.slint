@@ -198,6 +198,9 @@ export component Switcher inherits Rectangle {
     private property <length> line:max(1px, root.card-area/2);
     private property <length> card-width:max(1px, root.pitch - 16*Palette.u);
     private property <length> art-height:max(1px,root.line - 46*Palette.u);
+    private property <length> menu-size:38*Palette.u;
+    private property <length> menu-inset:7*Palette.u;
+    private property <length> menu-x:root.card-width - root.menu-size - root.menu-inset;
     private property <bool> home-entry:root.motion-mode==MotionPhase.enter && root.anchor-card.id=="";
     private property <bool> reveal:root.motion-mode==MotionPhase.reveal-home;
     private property <bool> shrink-home:root.motion-mode==MotionPhase.shrink-home;
@@ -223,22 +226,36 @@ export component Switcher inherits Rectangle {
         track:=ScrollViewport {
             width:parent.width;height:parent.height;top:root.data.scroll*root.line;direct:true;
             for task[i] in root.data.lines : Rectangle {
+                property <bool> paused:task.kind=="task-paused";
                 x:32*Palette.u + mod(i + root.data.offset,3)*root.pitch;
                 y:6*Palette.u + floor((i + root.data.offset)/3)*root.line + root.shift;
                 width:root.card-width; height:root.art-height + 34*Palette.u;
                 opacity:root.cards-opacity;
-                accessible-role:button;accessible-label:task.title;
+                accessible-role:button;accessible-label:self.paused ? task.title + " · " + task.note : task.title;
                 if !root.task-move || task.id!=root.anchor-card.id : TaskArt {
                     y:0px;x:0px;width:parent.width;height:root.art-height;item:task;border-radius:14*Palette.u;
                     preview-opacity:root.snapshot-opacity(task.id);
                 }
+                if task.details && (!root.task-move || task.id!=root.anchor-card.id) : Rectangle {
+                    x:root.menu-x;y:root.menu-inset;width:root.menu-size;height:self.width;
+                    border-radius:9*Palette.u;background:Palette.paper;border-width:1px;border-color:Palette.line;
+                    accessible-role:button;accessible-label:"任务操作";
+                    Glyph {kind:"more";ink:Palette.ink;width:20*Palette.u;
+                        x:(parent.width - self.width)/2;y:self.x;}
+                }
                 Rectangle {
                     y:root.art-height;width:parent.width;height:34*Palette.u;
+                    property <length> title-width:max(0px, usage.x - 39*Palette.u);
                     opacity:root.task-move && task.id==root.anchor-card.id ? root.shape : 1;
                     Glyph {x:8*Palette.u;y:8*Palette.u;width:17*Palette.u;kind:task.icon;
                         ink:task.on ? Palette.accent-edge : Palette.subtle;}
-                    Label {x:32*Palette.u;width:max(0px, usage.x - self.x - 7*Palette.u); text:task.title;
+                    Label {x:32*Palette.u;y:0px;width:parent.title-width;
+                        height:task.kind=="task-paused" ? 19*Palette.u : parent.height;text:task.title;
                         font-size:14*Palette.u;font-weight:700;}
+                    if task.kind=="task-paused" : Label {
+                        x:32*Palette.u;y:18*Palette.u;width:parent.title-width;height:14*Palette.u;
+                        text:task.note;font-size:11*Palette.u;font-weight:700;color:Palette.accent-ink;
+                    }
                     usage:=Label {text:task.value;font-size:11*Palette.u;color:Palette.subtle;
                         width:min(self.preferred-width,parent.width*0.53);x:parent.width - self.width - 9*Palette.u;}
                 }
@@ -259,14 +276,23 @@ export component Switcher inherits Rectangle {
             property <int> card-column:floor(self.hit-x/root.pitch);
             property <int> card-row:floor(self.hit-y/root.line);
             property <int> index:self.card-row*3 + self.card-column - root.data.offset;
+            property <length> card-x:self.hit-x - self.card-column*root.pitch;
+            property <length> card-y:self.hit-y - self.card-row*root.line;
             property <bool> on-card: self.card-column>=0 && self.card-column<3 && self.hit-y>=0px
-                && self.hit-x - self.card-column*root.pitch<root.card-width
-                && self.hit-y - self.card-row*root.line<root.art-height + 34*Palette.u
+                && self.card-x<root.card-width && self.card-y<root.art-height + 34*Palette.u
                 && self.index>=0 && self.index<root.data.lines.length;
-            identity:self.on-card ? root.data.lines[self.index].id : "";
+            property <string> card-id:self.on-card ? root.data.lines[self.index].id : "";
+            property <bool> on-menu:self.on-card && root.data.lines[self.index].details
+                && self.card-x>=root.menu-x && self.card-x<root.menu-x + root.menu-size
+                && self.card-y>=root.menu-inset && self.card-y<root.menu-inset + root.menu-size;
+            identity:self.on-card ? (self.on-menu ? "menu:" : "card:") + self.card-id : "";
             pan(phase,dy)=>{root.pan(phase,dy);}
-            tap=>{if self.identity!="" {root.click(self.identity);} else {root.outside();}}
-            menu=>{if self.identity!="" {root.menu(self.identity);}}
+            tap=>{
+                if self.on-menu {root.menu(self.card-id);}
+                else if self.on-card {root.click(self.card-id);}
+                else {root.outside();}
+            }
+            menu=>{if self.on-card {root.menu(self.card-id);}}
             wheel(dx,dy)=>{root.wheel(dy);}
         }
     }

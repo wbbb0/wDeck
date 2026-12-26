@@ -19,6 +19,7 @@ mod network;
 mod notices;
 mod osk;
 mod pages;
+mod pause;
 mod repair;
 mod resources;
 mod run;
@@ -320,6 +321,7 @@ struct Core {
     services: Services,
     workers: workers::Workers,
     run: run::Runtime,
+    pause: pause::State,
     workflow: wdeck_workflow::Workflow,
     network: network::State,
     repair: repair::State,
@@ -436,6 +438,7 @@ impl Core {
         let mut core = Self {
             paths,
             managed,
+            pause: pause::State::new(db::preference(&db, "game-pause")?.unwrap_or_default()),
             updater: updater::Center::new(&db, managed),
             db,
             theme,
@@ -559,6 +562,7 @@ impl Core {
         }
     }
     fn tick(&mut self) -> Result<()> {
+        self.pause_tick()?;
         self.network_tick();
         self.update_tick()?;
         self.keyboard_tick()?;
@@ -655,6 +659,7 @@ impl Core {
         let system = self.notices.events().clone();
         let never = crossbeam_channel::never();
         while !self.done && !STOP.load(Ordering::Acquire) {
+            let pause_due = self.pause.timer.as_ref().unwrap_or(&never);
             let launched = self.monitor.launch_gate.timer.as_ref().unwrap_or(&never);
             let motion = self.monitor.motion.timer.as_ref().unwrap_or(&never);
             let keyboard = self.control.keyboard.events();
@@ -662,6 +667,8 @@ impl Core {
                 recv(keyboard)->event=>self.keyboard_hint(event.ok())?,
                 recv(motion)->_=>self.finish_motion()?,
                 recv(ticker)->_=>self.tick()?,
+                recv(pause_due)->_=>self.pause_due(),
+                recv(self.pause.events())->event=>self.pause_reply(event?)?,
                 recv(launched)->_=>{
                     self.monitor.launch_gate.timer = None;
                     self.find_launch()?;
@@ -741,6 +748,11 @@ fn clock() -> String {
     }
 }
 fn main() -> Result<std::process::ExitCode> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--guard-freeze")) {
+        return Ok(std::process::ExitCode::from(u8::from(
+            !wdeck_launcher::guard_freeze(),
+        )));
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--network-reader")) {
         return Ok(wdeck_remote::reader_main());
     }

@@ -61,4 +61,22 @@ mod tests {
         }
         assert!(send(&mut vec![], &"very long", 1).is_err());
     }
+
+    #[test]
+    fn older_task_cards_have_no_pause_capability() {
+        let card: Card = serde_json::from_value(serde_json::json!({
+            "id": "task",
+            "terminate_run": "run",
+            "title": "Game",
+            "subtitle": "Running",
+            "art": "",
+            "close_label": "Close",
+            "foreground": false,
+            "attention": false
+        }))
+        .unwrap();
+        assert_eq!(card.terminate_run.as_deref(), Some("run"));
+        assert_eq!(card.pause_run, None);
+        assert!(!card.paused);
+    }
 }

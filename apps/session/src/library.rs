@@ -113,7 +113,9 @@ impl Core {
             .games
             .iter()
             .map(|r| {
-                let mut game = r.game(self.tasks.present(&r.id()));
+                let id = r.id();
+                let mut game = r.game(self.tasks.present(&id));
+                game.paused = self.pause.paused(&id);
                 for maker in &mut game.makers {
                     if let Some(aliases) = self.maker_aliases.get(&maker.id) {
                         maker.aliases.clone_from(aliases);
@@ -238,6 +240,7 @@ impl Core {
         let task = self.owner_task();
         for c in &mut list {
             c.foreground = Some(&c.id) == task.as_ref();
+            self.pause_card(c);
         }
         list.sort_by_key(|c| {
             (
@@ -266,6 +269,10 @@ impl Core {
         self.stop_local_run(task, uuid::Uuid::try_parse(run)?)
     }
     pub(super) fn stop_local_run(&mut self, task: &str, run: uuid::Uuid) -> Result<()> {
+        if self.wake_before_close(task, None) {
+            self.cards();
+            return Ok(());
+        }
         self.run
             .requests
             .try_send(Start::Terminate {
@@ -281,6 +288,9 @@ impl Core {
     pub(super) fn send_close(&mut self, request: CloseRequest, foreground: bool) -> Result<()> {
         match request {
             CloseRequest::Window { task, window, pid } => {
+                if self.wake_before_close(&task, Some(window)) {
+                    return Ok(());
+                }
                 self.services
                     .display
                     .send(platform::Command::Close { window, pid })?;
@@ -744,6 +754,7 @@ impl Core {
         self.monitor.motion.forget_anchor(id);
         self.focus.forget(id);
         self.ui.resources.forget(id);
+        self.pause.forget(id);
         self.tasks.remove(id);
         self.activity.clear_exit(id);
         self.refresh_task_notice(id)?;
@@ -768,6 +779,10 @@ impl Core {
             _ => false,
         };
         match event {
+            Update::Freezer(task, run, freezer) => {
+                self.pause.register(task, run, freezer);
+                return Ok(());
+            }
             Update::Resources(task, group) => {
                 self.ui.resources.bind(&task, group);
                 return Ok(());
@@ -828,6 +843,7 @@ impl Core {
                 }
             }
             Update::Processes(id, list) => {
+                self.pause.members_changed(&id);
                 self.tasks.groups.insert(id, list);
                 self.find_launch()?;
                 self.cards();

@@ -657,6 +657,7 @@ impl Core {
         self.waiting = None;
         self.ui.resources.focus(&scene);
         let generation = self.focus.request(scene);
+        self.pause_target();
         self.monitor
             .motion
             .refresh_focus(previous, generation, cold_switcher);
@@ -696,7 +697,12 @@ impl Core {
         } else if role.is_layer() {
             self.layer(role, passive)
         } else {
-            self.go(&id)
+            let previous = self.focus.epoch;
+            self.go(&id)?;
+            if role == Role::Home {
+                self.pause.continue_home(previous, self.focus.epoch);
+            }
+            Ok(())
         }
     }
     fn released(&mut self) -> Result<()> {
@@ -733,6 +739,9 @@ impl Core {
         self.map()
     }
     pub(super) fn map(&mut self) -> Result<()> {
+        if self.wait_for_thaw()? {
+            return Ok(());
+        }
         if let Some(next) = &self.focus.target {
             if self.focus.current.as_ref().is_some_and(|s| {
                 s.base.task != next.base.task
@@ -762,6 +771,7 @@ impl Core {
                     .collect();
                 self.tasks.windows = windows;
                 self.tasks.prune_windows();
+                self.pause.verify_windows(&self.tasks);
                 if self.focus.closing.is_some_and(|closing| {
                     !self
                         .tasks
@@ -1210,6 +1220,7 @@ impl Core {
     fn activated(&mut self, s: Scene, retained: bool, same_sidebar: bool) -> Result<()> {
         self.focus_guard.cancel();
         self.trace("active");
+        self.pause_committed(&s.base);
         self.ui.resources.focus(&s);
         let owner = s.owner();
         let generation = self.focus.epoch;

@@ -166,6 +166,7 @@ pub enum Phase {
     Idle,
     Release,
     Restore,
+    Thaw,
     Compositor,
     Output,
     Verify,

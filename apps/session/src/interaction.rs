@@ -183,6 +183,9 @@ impl Core {
             Command::Terminate { id, run } if r == Role::Switcher => {
                 self.terminate_run(&id, &run)?
             }
+            Command::Pause { id, run, paused } if r == Role::Switcher => {
+                self.manual_pause(&id, &run, paused)?
+            }
             Command::Shelf { tab } if r == Role::Shell && !self.pages.notice_root() => {
                 self.pages.shelf = tab;
                 self.open_shelf(None)?;

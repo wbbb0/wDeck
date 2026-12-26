@@ -9,15 +9,20 @@ export component Pill inherits Rectangle {
     in property <string> prompt;
     in property <bool> square;
     callback hit();
+    private property <bool> with-prompt-and-icon:prompt!="" && icon!="";
     height: 44*Palette.u;
-    width: t.preferred-width + (prompt != "" ? 66 : icon != "" ? 58 : 34)*Palette.u;
+    width: t.preferred-width + (with-prompt-and-icon ? 92 : prompt != "" ? 66 : icon != "" ? 58 : 34)*Palette.u;
     border-radius: square ? 10*Palette.u : self.height/2;
     background: primary ? Palette.accent : over-art ? Palette.paper.with-alpha(0.84) : Palette.paper;
     border-width: over-art || primary ? 0px : 1px;
     border-color: tap.has-hover ? Palette.accent-edge : Palette.line;
-    if icon != "" : Glyph {x:14*Palette.u;y:(parent.height - self.height)/2;width:15*Palette.u;kind:root.icon;ink:t.color;}
+    if icon != "" : Glyph {
+        x:(root.with-prompt-and-icon ? 44 : 14)*Palette.u;
+        y:(parent.height - self.height)/2;width:15*Palette.u;kind:root.icon;ink:t.color;
+    }
     if prompt!="" : ButtonPrompt {x:14*Palette.u;y:(parent.height - self.height)/2;code:root.prompt;ink:t.color;}
-    t := Label { x:root.prompt!="" ? 30*Palette.u : root.icon!="" ? 22*Palette.u : 0px; width:parent.width - self.x; height:parent.height;
+    t := Label { x:(root.with-prompt-and-icon ? 56 : root.prompt!="" ? 30 : root.icon!="" ? 22 : 0)*Palette.u;
+        width:parent.width - self.x; height:parent.height;
         color: root.primary ? Palette.on-accent : Palette.ink;
         text:root.label; font-weight:root.primary ? 750 : 550; horizontal-alignment:center; }
     opacity: tap.pressed ? 0.72 : 1;

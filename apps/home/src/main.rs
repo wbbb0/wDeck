@@ -569,6 +569,7 @@ impl Home {
             if let Some(g) = recent {
                 w.set_name(g.name.as_str().into());
                 w.set_play(g.action().into());
+                w.set_game_paused(g.paused);
                 w.set_info(if g.developer.is_empty() {
                     SharedString::from(g.origin())
                 } else {
@@ -579,6 +580,7 @@ impl Home {
             } else {
                 w.set_name("游戏库".into());
                 w.set_play("打开游戏库".into());
+                w.set_game_paused(false);
                 w.set_info(format!("{} 款游戏", l.grid.len()).into());
                 w.set_game_icon(Default::default());
                 w.set_game_logo(Default::default());
@@ -599,6 +601,7 @@ impl Home {
                 pix: c.image(&game.art.cover, Size::Cover),
                 favorite: game.favorite,
                 running: game.running,
+                paused: game.paused,
             }
         };
         if n != 2 {
@@ -726,6 +729,10 @@ impl wdeck_ui::Application for Home {
                     2 if favorites_interrupted => c.cancel_scroll(Surface::LibraryGrid),
                     _ => {}
                 }
+            }
+            Action::Receive(Event::GamePaused { id, paused }) => {
+                self.lib.set_paused(&id, paused);
+                self.favorites.set_paused(&id, paused);
             }
             Action::Receive(Event::HomeTab(tab)) => {
                 c.clear();

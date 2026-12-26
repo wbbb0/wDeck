@@ -344,6 +344,7 @@ fn termination_signals_only_owned_run_in_a_delegated_unit() {
     let mut borrowed = spec(temporary.path(), "short");
     borrowed.cgroup = Some(explicit.clone());
     let mut borrowed = launch(&borrowed).unwrap();
+    assert!(borrowed.freezer().is_none());
     assert!(!borrowed.can_terminate());
     assert_eq!(
         borrowed.terminate_owned(),

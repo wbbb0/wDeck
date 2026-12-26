@@ -148,6 +148,7 @@ export component Deck inherits Window {
     in property <string> name;
     in property <string> info;
     in property <string> play;
+    in property <bool> game-paused;
     in property <string> hero-focus;
     in property <image> game-icon;
     in property <image> game-logo;
@@ -354,7 +355,7 @@ export component Deck inherits Window {
         top:root.top;have-recent:root.have-recent;dragging:root.dragging;
         scroll:root.scroll;shift:root.shift;displacement:root.displacement;sort:root.sort;filter:root.filter;
         query:root.query;condition:root.condition;
-        name:root.name;info:root.info;play:root.play;icon:root.game-icon;logo:root.game-logo;
+        name:root.name;info:root.info;play:root.play;paused:root.game-paused;icon:root.game-icon;logo:root.game-logo;
         hero-focus:root.hero-focus;library-entry:root.library-entry;
         focus-direct:root.library-focus-direct;
         focus-active:root.active && !root.modal && !root.editing && !root.page && root.tab==1;

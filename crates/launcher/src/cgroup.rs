@@ -14,11 +14,13 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
+    sync::atomic::AtomicBool,
     thread,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
+pub(crate) mod freezer;
 pub(crate) mod resources;
 
 const ROOT: &str = "/sys/fs/cgroup";
@@ -30,6 +32,7 @@ pub(crate) struct OwnedScope {
     device: u64,
     inode: u64,
     uid: u32,
+    freezer_claimed: AtomicBool,
 }
 
 impl OwnedScope {
@@ -53,6 +56,7 @@ impl OwnedScope {
             device: metadata.dev(),
             inode: metadata.ino(),
             uid: metadata.uid(),
+            freezer_claimed: AtomicBool::new(false),
         })
     }
 

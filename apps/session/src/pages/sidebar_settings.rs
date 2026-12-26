@@ -493,33 +493,6 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_suspends_each_device_page_and_retires_repeated_reads() {
-        for section in ["audio", "display", "wifi", "bluetooth"] {
-            let mut pages = Pages::default();
-            let home = Role::Home;
-            let view = View::Device(section.into());
-            pages.stacks.insert(home, vec![view.clone()]);
-            let mut page = Page::new("device.test", "设备");
-            page.push(Field::new("test", "test"));
-            let first = pages.scopes.entry(home).or_default().0.clone();
-            let old = pages.grant(home, view.clone(), page.clone());
-            assert!(pages.authorize(home, old.revision, "test", "").is_some());
-            assert!(pages.suspend_home_device());
-            assert!(!first.live());
-            assert!(pages.authorize(home, old.revision, "test", "").is_none());
-            assert_eq!(pages.view(home), Some(view.clone()));
-            let retry = pages.scopes.entry(home).or_default().0.clone();
-            pages.device.insert(home, 42);
-            assert!(pages.suspend_home_device());
-            assert!(!retry.live() && !pages.device.contains_key(&home));
-            let fresh = pages.grant(home, view, page);
-            assert_ne!(fresh.revision, old.revision);
-            assert!(pages.authorize(home, old.revision, "test", "").is_none());
-        }
-        assert!(!Pages::default().suspend_home_device());
-    }
-
-    #[test]
     fn covering_home_can_keep_a_display_draft_without_a_device_capability() {
         let mut pages = Pages::default();
         let role = Role::Home;
@@ -532,7 +505,7 @@ mod tests {
         assert!(pages
             .authorize(role, previous.revision, "bottom.seconds", "45")
             .is_some());
-        assert!(pages.suspend_home_device());
+        assert_eq!(pages.suspend_home_device(), Some(previous.revision));
         assert!(!scope.live());
         assert!(pages.scope(role).is_none());
         assert!(pages

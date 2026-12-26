@@ -659,11 +659,7 @@ impl Core {
             && scene.owner().role == Some(Role::Switcher);
         let previous = self.focus.epoch;
         self.focus_guard.cancel();
-        if scene.base.role == Some(Role::Home) && scene.owner().role == Some(Role::Shell) {
-            self.device_surface_for_sidebar()?;
-        } else {
-            self.device_surface(scene.owner().role)?;
-        }
+        self.device_surface(scene.owner().role)?;
         self.trace("request");
         self.waiting = None;
         self.ui.resources.focus(&scene);

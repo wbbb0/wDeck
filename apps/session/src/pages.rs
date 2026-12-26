@@ -336,21 +336,23 @@ impl Pages {
         self.scopes.get(&role).map(|scope| &scope.0)
     }
 
-    /// Preserve the client-side presentation while the sidebar owns input.
-    /// Neither a stale worker result nor a second overlay may restore authority.
-    fn suspend_home_device(&mut self) -> bool {
+    /// Losing focus never pops the Home route. Repeated transitions (window
+    /// startup, overlays, app switches) can still retire a pending refresh.
+    fn suspend_home_device(&mut self) -> Option<u64> {
         let home = Role::Home;
-        if !self.retained_home_device
-            && !self.permits.get(&home).is_some_and(|p| {
+        let revision = self
+            .permits
+            .get(&home)
+            .filter(|p| {
                 matches!(p.view, View::Device(_)) && self.view(home).as_ref() == Some(&p.view)
             })
-        {
-            return false;
+            .map(|p| p.wire.revision);
+        if revision.is_some() || self.retained_home_device || self.scope(home).is_some() {
+            self.retire_device(home);
+            self.permits.remove(&home);
+            self.retained_home_device |= revision.is_some();
         }
-        self.retire_device(home);
-        self.permits.remove(&home);
-        self.retained_home_device = true;
-        true
+        revision
     }
 
     fn retire_device(&mut self, role: Role) {
@@ -1038,34 +1040,18 @@ impl Core {
         }
     }
 
-    pub(super) fn device_surface_for_sidebar(&mut self) -> Result<()> {
-        self.update_device_surface(Some(Role::Shell), true)
-    }
-
-    pub(super) fn device_surface(&mut self, visible: Option<Role>) -> Result<()> {
-        self.update_device_surface(visible, false)
-    }
-
-    fn update_device_surface(
-        &mut self,
-        visible: Option<Role>,
-        sidebar_over_home: bool,
-    ) -> Result<()> {
-        for role in [Role::Home, Role::Shell] {
-            if role == Role::Home && sidebar_over_home {
-                let revision = self.pages.permits.get(&role).map(|p| p.wire.revision);
-                if self.pages.suspend_home_device() {
-                    if let Some(revision) = revision {
-                        self.emit_page(role, Event::SuspendPage { revision });
-                    }
-                    continue;
-                }
+    /// Home owns a persistent navigation stack. The sidebar is transient
+    /// and its device controls are rebuilt whenever it becomes the owner.
+    pub(super) fn device_surface(&mut self, owner: Option<Role>) -> Result<()> {
+        if owner != Some(Role::Home) {
+            if let Some(revision) = self.pages.suspend_home_device() {
+                self.emit_page(Role::Home, Event::SuspendPage { revision });
             }
-            if Some(role) != visible {
-                self.revoke_device_view(role);
-            } else if role == Role::Shell && self.needs_device_page(role) {
-                self.render_page(role)?;
-            }
+        }
+        if owner != Some(Role::Shell) {
+            self.revoke_device_view(Role::Shell);
+        } else if self.needs_device_page(Role::Shell) {
+            self.render_page(Role::Shell)?;
         }
         Ok(())
     }
@@ -1535,6 +1521,34 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_loss_suspends_each_device_page_once_and_retires_repeated_reads() {
+        for section in ["audio", "display", "wifi", "bluetooth"] {
+            let mut pages = Pages::default();
+            let home = Role::Home;
+            let view = View::Device(section.into());
+            pages.stacks.insert(home, vec![view.clone()]);
+            let mut page = Page::new("device.test", "设备");
+            page.push(Field::new("test", "test"));
+            let first = pages.scopes.entry(home).or_default().0.clone();
+            let old = pages.grant(home, view.clone(), page.clone());
+            assert!(pages.authorize(home, old.revision, "test", "").is_some());
+            assert_eq!(pages.suspend_home_device(), Some(old.revision));
+            assert!(!first.live());
+            assert!(pages.authorize(home, old.revision, "test", "").is_none());
+            assert_eq!(pages.view(home), Some(view.clone()));
+            let retry = pages.scopes.entry(home).or_default().0.clone();
+            pages.device.insert(home, 42);
+            assert_eq!(pages.suspend_home_device(), None);
+            assert!(!retry.live() && !pages.device.contains_key(&home));
+            let fresh = pages.grant(home, view, page);
+            assert_ne!(fresh.revision, old.revision);
+            assert!(pages.authorize(home, old.revision, "test", "").is_none());
+        }
+        assert_eq!(Pages::default().suspend_home_device(), None);
+    }
+
     #[test]
     fn banner_promotion_is_one_shot_and_does_not_retarget_the_shelf() {
         let mut pages = Pages {

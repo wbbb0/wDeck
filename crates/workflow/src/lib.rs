@@ -1725,7 +1725,6 @@ impl Workflow {
                 task.pe = None;
                 task.pending_meta = None;
             }
-            "discard-preview" => task.preview = None,
             "inspect-pe" => {
                 if let Some(source) = PeSource::for_task(task) {
                     task.pe = None;

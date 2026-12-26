@@ -68,7 +68,6 @@ pub(crate) enum Overlay {
     ChooseMaker,
     Exit,
     Discard,
-    Unselect,
     Preview,
 }
 fn action(key: &str, title: &str) -> Field {
@@ -733,14 +732,18 @@ fn location(page: &mut Page, t: &Task) {
     }
 }
 
-fn gallery(page: &mut Page, t: &Task, busy: bool) {
-    let a = &t.art;
-    for (key, label, path) in [
+fn art_slots(a: &wdeck_protocol::Artwork) -> [(&'static str, &'static str, &str); 4] {
+    [
         ("cover", "卡片图片", &a.cover),
         ("hero", "背景图片", &a.hero),
-        ("logo", "Logo", &a.logo),
+        ("logo", "标题图", &a.logo),
         ("icon", "启动图标", &a.icon),
-    ] {
+    ]
+}
+
+fn gallery(page: &mut Page, t: &Task, busy: bool) {
+    let a = &t.art;
+    for (key, label, path) in art_slots(a) {
         let mut buttons =
             vec![action(&format!("local-{key}"), &format!("选择本地{label}")).off(busy)];
         if !path.is_empty() {
@@ -805,20 +808,18 @@ fn gallery(page: &mut Page, t: &Task, busy: bool) {
                     let image = &pic.image;
                     let key = format!("picture-{i}");
                     let label = if image.kind == wdeck_metadata::ImageKind::Logo {
-                        "Logo".to_owned()
+                        "标题图".to_owned()
                     } else if image.width == 0 || image.height == 0 {
                         "封面".to_owned()
                     } else {
                         format!("{} × {}", image.width, image.height)
                     };
                     if let Some(path) = t.editor.images.get(&pic.key) {
-                        let badge = match (path == &a.cover, path == &a.hero, path == &a.logo) {
-                            (true, true, _) => "卡片 · 背景",
-                            (true, _, _) => "卡片",
-                            (_, true, _) => "背景",
-                            (_, _, true) => "Logo",
-                            _ => "",
-                        };
+                        let badge = art_slots(a)
+                            .into_iter()
+                            .filter_map(|(_, label, used)| (used == path).then_some(label))
+                            .collect::<Vec<_>>()
+                            .join(" · ");
                         Field::new(key, label).image(path).note(badge)
                     } else {
                         let note = match image.visibility() {
@@ -879,44 +880,23 @@ fn render_overlay(page: &mut Page, t: &Task, busy: bool) -> bool {
         page.style = Style::Wizard;
         page.art = path.clone();
         page.title = "选择图片用途".into();
-        let cover = t.art.cover == *path;
-        let hero = t.art.hero == *path;
-        match (&editor.overlay, slot) {
-            (Overlay::Unselect, _) => {
-                page.push(action("unselect-cover", "仅取消卡片"));
-                page.push(action("unselect-hero", "仅取消背景"));
-                page.push(action("unselect-both", "同时取消两项"));
-            }
-            (_, Slot::Logo | Slot::Icon) => {
-                page.push(action(
-                    "adopt-preview",
-                    if *slot == Slot::Logo {
-                        "选为 Logo"
-                    } else {
-                        "选为启动图标"
-                    },
-                ));
-                page.push(action("discard-preview", "取消"));
-            }
-            _ => {
-                page.push(action("as-cover", "选为卡片图片").note(if cover {
-                    "已选中"
-                } else {
-                    ""
-                }));
-                page.push(action("as-hero", "选为背景图片").note(if hero {
-                    "已选中"
-                } else {
-                    ""
-                }));
-                page.push(action("unselect", "取消选中").off(!cover && !hero));
-                page.cursor = if *slot == Slot::Hero {
-                    "as-hero"
-                } else {
-                    "as-cover"
+        let mut count = 0;
+        for (key, label, used) in art_slots(&t.art) {
+            if used == path {
+                count += 1;
+                page.push(
+                    action(&format!("unset-{key}"), &format!("取消用作{label}")).note("已选中"),
+                );
+            } else {
+                let action_key = format!("as-{key}");
+                if slot_key(*slot) == key {
+                    page.cursor = action_key.clone();
                 }
-                .into();
+                page.push(action(&action_key, &format!("选为{label}")));
             }
+        }
+        if count > 1 {
+            page.push(action("unset-all", "取消这张图的所有用途"));
         }
     } else {
         match &editor.overlay {
@@ -1054,7 +1034,7 @@ fn render_overlay(page: &mut Page, t: &Task, busy: bool) -> bool {
                 }
                 for (k, v, label) in [
                     ("card", &t.art.cover, "卡片"),
-                    ("logo", &t.art.logo, "Logo"),
+                    ("logo", &t.art.logo, "标题图"),
                     ("icon", &t.art.icon, "启动图标"),
                 ] {
                     if !v.is_empty() {
@@ -1193,7 +1173,7 @@ pub(crate) fn review(page: &mut Page, t: &Task) {
     for (k, label, prev, next) in [
         ("cover", "卡片", &a.cover, &t.art.cover),
         ("hero", "背景", &a.hero, &t.art.hero),
-        ("logo", "Logo", &a.logo, &t.art.logo),
+        ("logo", "标题图", &a.logo, &t.art.logo),
         ("icon", "图标", &a.icon, &t.art.icon),
     ] {
         if prev == next {
@@ -1251,9 +1231,7 @@ impl Workflow {
             t.editor.loading = None;
             return self.changed(db, key);
         }
-        if t.editor.overlay == Overlay::Unselect {
-            t.editor.overlay = Overlay::None;
-        } else if t.preview.take().is_none() {
+        if t.preview.take().is_none() {
             t.editor.overlay = match &t.editor.overlay {
                 Overlay::None => Overlay::Exit,
                 Overlay::Maker | Overlay::Library => {
@@ -1418,30 +1396,14 @@ impl Workflow {
                 t.details.provenance.insert(k, origin.into());
                 t.editor.overlay = Overlay::None;
             }
-            "adopt-preview" | "as-cover" | "as-hero" | "unselect" | "unselect-cover"
-            | "unselect-hero" | "unselect-both" => {
-                let (old, path) = t.preview.clone().unwrap();
-                if field == "unselect" && t.art.cover == path && t.art.hero == path {
-                    t.editor.overlay = Overlay::Unselect;
-                } else {
-                    t.remember_art();
-                    if field.starts_with("unselect") {
-                        if t.art.cover == path && field != "unselect-hero" {
-                            t.write_art(Slot::Cover, String::new(), "手动".into())
-                        }
-                        if t.art.hero == path && field != "unselect-cover" {
-                            t.write_art(Slot::Hero, String::new(), "手动".into())
-                        }
-                    } else {
-                        let slot = match field {
-                            "as-cover" => Slot::Cover,
-                            "as-hero" => Slot::Hero,
-                            _ => old,
-                        };
-                        t.write_art(slot, path, t.editor.selected_origin.clone())
+            "unset-all" => {
+                let (_, path) = t.preview.take().unwrap();
+                t.remember_art();
+                for key in ART_KEYS {
+                    let slot = art_slot(key).unwrap();
+                    if *t.art_mut(slot) == path {
+                        t.write_art(slot, String::new(), "手动".into());
                     }
-                    t.preview = None;
-                    t.editor.overlay = Overlay::None;
                 }
             }
             "undo-art" => {
@@ -1554,6 +1516,10 @@ impl Workflow {
                         t.release = Some(r);
                         t.editor.gallery_page.remove("vndb");
                     }
+                } else if let Some(slot) = field.strip_prefix("as-").and_then(art_slot) {
+                    let (_, path) = t.preview.take().unwrap();
+                    t.remember_art();
+                    t.write_art(slot, path, t.editor.selected_origin.clone());
                 } else if let Some(slot) = field.strip_prefix("show-").and_then(art_slot) {
                     t.editor.selected_origin = t
                         .details
@@ -1562,7 +1528,12 @@ impl Workflow {
                         .cloned()
                         .unwrap_or_else(|| "本地".into());
                     t.preview = Some((slot, t.art_mut(slot).clone()));
-                } else if let Some(slot) = field.strip_prefix("clear-chosen-").and_then(art_slot) {
+                } else if let Some(slot) = field
+                    .strip_prefix("clear-chosen-")
+                    .or_else(|| field.strip_prefix("unset-"))
+                    .and_then(art_slot)
+                {
+                    t.preview = None;
                     t.remember_art();
                     t.write_art(slot, String::new(), "手动".into())
                 } else if let Some(p) =

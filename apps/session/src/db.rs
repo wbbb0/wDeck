@@ -398,6 +398,7 @@ pub(super) fn register_workflow(
                     ),
                     (2, &before.art.hero, &mut next.art.hero, &r.install.art.hero),
                     (4, &before.art.icon, &mut next.art.icon, &r.install.art.icon),
+                    (8, &before.art.logo, &mut next.art.logo, &r.install.art.logo),
                 ] {
                     if old == submitted {
                         submitted.clone_from(live);
@@ -516,6 +517,18 @@ pub fn reconcile_roots(
         }
         if r.art_overrides & 4 == 0 {
             r.install.art.icon = file(&game.artwork.icon);
+        }
+        // Older versions never supplied a Steam logo. Any existing one
+        // before the first sync was selected manually, even without provenance.
+        const LOGO_SYNCED: u8 = 16;
+        if r.art_overrides & LOGO_SYNCED == 0 && !r.install.art.logo.is_empty() {
+            r.art_overrides |= 8;
+        }
+        if r.art_overrides & 8 == 0 {
+            r.install.art.logo = file(&game.artwork.logo);
+            if !r.install.art.logo.is_empty() {
+                r.art_overrides |= LOGO_SYNCED;
+            }
         }
         if before != serde_json::to_string(&r)? {
             save(&tx, &r)?;

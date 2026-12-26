@@ -2285,8 +2285,10 @@ fn sandbox_reads_real_pe_and_caches_png_without_exposing_source_directory() -> R
         .unwrap();
     field(&mut wizard, &fixture, &key, &icon.key, "")?;
     event(&mut wizard, &fixture, register)?;
-    assert!(wizard.page(&key).unwrap().field("adopt-preview").is_some());
-    field(&mut wizard, &fixture, &key, "discard-preview", "")?;
+    for role in ["as-cover", "as-hero", "as-logo", "as-icon"] {
+        assert!(wizard.page(&key).unwrap().field(role).is_some());
+    }
+    field(&mut wizard, &fixture, &key, "back", "")?;
     field(&mut wizard, &fixture, &key, "local-icon", "")?;
     wizard.select(&fixture.db, &key, Pick::Icon, file(input))?;
     event(&mut wizard, &fixture, register)?;
@@ -2300,10 +2302,10 @@ fn sandbox_reads_real_pe_and_caches_png_without_exposing_source_directory() -> R
         .unwrap()
         .fields
         .iter()
-        .any(|field| field.key == "adopt-preview"));
+        .any(|field| field.key == "as-icon"));
     let selected = wizard.page(&key).unwrap().art;
     assert!(Path::new(&selected).starts_with("/dev/shm") && Path::new(&selected).is_file());
-    field(&mut wizard, &fixture, &key, "adopt-preview", "")?;
+    field(&mut wizard, &fixture, &key, "as-icon", "")?;
     assert!(wizard
         .page(&key)
         .unwrap()
@@ -2384,20 +2386,17 @@ fn installed_editor_reads_pe_and_applies_multiple_sizes_without_reimporting() ->
     let small_artwork = wizard.page(&key).unwrap();
     assert!(small_artwork.error.is_empty(), "{}", small_artwork.error);
     let small_preview = small_artwork.art;
-    field(&mut wizard, &fixture, &key, "discard-preview", "")?;
+    field(&mut wizard, &fixture, &key, "back", "")?;
     field(&mut wizard, &fixture, &key, &large, "")?;
     event(&mut wizard, &fixture, register)?;
     let artwork = wizard.page(&key).unwrap();
     assert!(artwork.error.is_empty(), "{}", artwork.error);
-    assert_eq!(
-        artwork.field("adopt-preview").unwrap().label,
-        "选为启动图标"
-    );
+    assert_eq!(artwork.field("as-icon").unwrap().label, "选为启动图标");
     let selected = artwork.art;
     assert!(Path::new(&selected).is_file());
     assert!(Path::new(&small_preview).is_file());
     assert_ne!(selected, small_preview);
-    field(&mut wizard, &fixture, &key, "adopt-preview", "")?;
+    field(&mut wizard, &fixture, &key, "as-icon", "")?;
 
     let replaced = fixture.source.join("new-entry.exe");
     fs::copy(&pe, &replaced)?;

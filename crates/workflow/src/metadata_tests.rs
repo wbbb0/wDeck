@@ -345,9 +345,15 @@ fn hidden_candidates_require_individual_consents_and_preview_remains_reversible(
     let art = &fixture.workflow.tasks[DRAFT_TASK].art;
     assert!(!art.cover.is_empty());
     assert_eq!(art.cover, art.hero);
+    for key in ["as-logo", "as-icon"] {
+        fixture.field("picture-0", "")?;
+        fixture.field(key, "")?;
+    }
+    let art = &fixture.workflow.tasks[DRAFT_TASK].art;
+    assert_eq!(art.cover, art.logo);
+    assert_eq!(art.cover, art.icon);
     fixture.field("picture-0", "")?;
-    fixture.field("unselect", "")?;
-    fixture.field("unselect-hero", "")?;
+    fixture.field("unset-hero", "")?;
     assert!(fixture.workflow.tasks[DRAFT_TASK].art.hero.is_empty());
     assert!(!fixture.workflow.tasks[DRAFT_TASK].art.cover.is_empty());
     fixture.field("preview-all", "")?;
@@ -361,8 +367,7 @@ fn hidden_candidates_require_individual_consents_and_preview_remains_reversible(
         .provenance
         .clone();
     fixture.field("picture-0", "")?;
-    fixture.field("unselect", "")?;
-    fixture.field("unselect-both", "")?;
+    fixture.field("unset-all", "")?;
     assert!(
         fixture.workflow.tasks[DRAFT_TASK].art.cover.is_empty()
             && fixture.workflow.tasks[DRAFT_TASK].art.hero.is_empty()

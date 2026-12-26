@@ -238,6 +238,53 @@ mod tests {
     }
 
     #[test]
+    fn steam_logos_follow_cache_until_customized() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db::configure(&db)?;
+        let mut catalog = sample(&["10", "11"], true);
+        db::reconcile_roots(&db, &catalog, None)?;
+        let mut legacy = db::list(&db)?.pop().unwrap();
+        legacy.install.art.logo = "/manual.png".into();
+        db::save(&db, &legacy)?;
+        for path in ["/logo.png", "/new.png"] {
+            for game in &mut catalog.games {
+                game.artwork.logo = Some(path.into());
+            }
+            db::reconcile_roots(&db, &catalog, None)?;
+            for row in db::list(&db)? {
+                assert_eq!(
+                    row.install.art.logo,
+                    if row.steam == legacy.steam {
+                        "/manual.png"
+                    } else {
+                        path
+                    }
+                );
+            }
+        }
+        let original = db::list(&db)?
+            .into_iter()
+            .find(|r| r.steam != legacy.steam)
+            .unwrap()
+            .install;
+        let mut edit = original.clone();
+        edit.art.logo.clear();
+        let tx = db.unchecked_transaction()?;
+        db::register_workflow(&tx, &edit, Some(&original))?;
+        tx.commit()?;
+        db::reconcile_roots(&db, &catalog, None)?;
+        assert!(db::list(&db)?
+            .into_iter()
+            .find(|r| r.steam != legacy.steam)
+            .unwrap()
+            .install
+            .art
+            .logo
+            .is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn editing_steam_category_and_cover_does_not_freeze_title_or_hero() -> Result<()> {
         let db = rusqlite::Connection::open_in_memory()?;
         db::configure(&db)?;

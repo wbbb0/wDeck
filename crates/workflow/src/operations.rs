@@ -225,6 +225,9 @@ impl Workflow {
             "operation-check" if view.working.is_none() => {
                 view.working = Some("正在核对文件位置");
                 let work = Work::Inspect(view.intent.clone());
+                if let Some(task) = self.tasks.get_mut(key) {
+                    task.clear_issue();
+                }
                 self.queue(key, work);
             }
             "operation-restore" if view.confirm && view.can_restore() && view.working.is_none() => {
@@ -397,14 +400,21 @@ impl Workflow {
             )
         });
         match result {
-            Ok(OperationOutcome::Review) => {
-                Ok(vec![self.operation_notice(key, "需要核对原位置与处理结果")])
-            }
+            Ok(OperationOutcome::Review) => Ok(self.operation_failure(
+                key,
+                report.issue().unwrap_or(Issue::Review),
+                None,
+                "需要核对原位置与处理结果",
+            )),
             Err(error) => {
-                self.operations.get_mut(key).unwrap().issue = Some(storage::issue(&error));
-                Ok(vec![
-                    self.operation_notice(key, "未能保存处理结果，请重新核对")
-                ])
+                let issue = storage::issue(&error);
+                self.operations.get_mut(key).unwrap().issue = Some(issue);
+                Ok(self.operation_failure(
+                    key,
+                    issue,
+                    crate::diagnostics::detail(&error),
+                    "未能保存处理结果，请重新核对",
+                ))
             }
             Ok(OperationOutcome::Published(published)) => {
                 self.operations.remove(key);
@@ -414,6 +424,9 @@ impl Workflow {
                 self.operations.remove(key);
                 let job = storage::load(db, report.intent().job_id())?;
                 let retired = matches!(outcome, OperationOutcome::Retired(_));
+                let interrupted = matches!(outcome, OperationOutcome::Unchanged)
+                    && report.intent().kind() != OperationKind::Retire;
+                let issue = report.issue();
                 let message = match outcome {
                     OperationOutcome::Retired(_) => "原件已移至回收站",
                     OperationOutcome::Restored => "已还原回收的原件",
@@ -431,24 +444,54 @@ impl Workflow {
                     };
                     task.prepared = job;
                     task.replacement = None;
+                    task.clear_issue();
                     task.issue = if task.step == Step::Done {
                         None
                     } else {
-                        report.issue()
+                        issue.filter(|issue| *issue != Issue::Cancelled)
                     };
-                    task.message = if retired {
+                    task.message = if retired || interrupted && issue.is_some() {
                         String::new()
                     } else {
                         message.into()
                     };
                     task.cleanup_message = (retired || missing_job).then(|| message.into());
                     self.changed(db, key)?;
+                    if interrupted && issue == Some(Issue::Cancelled) {
+                        return Ok(Vec::new());
+                    }
+                    if interrupted && self.tasks[key].import_failed() {
+                        return Ok(vec![
+                            self.failure_notice(key, "文件仍在原位置，请重新确认后重试")
+                        ]);
+                    }
                     Ok(vec![self.notice(key, message)])
                 } else {
                     Ok(vec![Outcome::Dismiss(key.into()), Outcome::Inform(message)])
                 }
             }
         }
+    }
+
+    fn operation_failure(
+        &mut self,
+        key: &str,
+        issue: Issue,
+        detail: Option<String>,
+        message: &'static str,
+    ) -> Vec<Outcome> {
+        if issue == Issue::Cancelled {
+            return Vec::new();
+        }
+        if self.operations[key].intent.kind() != OperationKind::Retire {
+            if let Some(task) = self.tasks.get_mut(key) {
+                task.issue = Some(issue);
+                task.failure_detail = detail;
+                task.bump();
+                return vec![self.failure_notice(key, message)];
+            }
+        }
+        vec![self.operation_notice(key, message)]
     }
 
     fn operation_notice(&self, key: &str, message: &'static str) -> Outcome {
@@ -462,5 +505,77 @@ impl Workflow {
                 ..Default::default()
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn an_interrupted_publication_reports_failure_only_for_a_real_error() -> Result<()> {
+        for expected in [Issue::Conflict, Issue::Cancelled] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path().join("library");
+            let source = temp.path().join("source");
+            fs::create_dir(&root)?;
+            fs::create_dir(&source)?;
+            fs::write(source.join("game.exe"), b"original game")?;
+            let db = Connection::open_in_memory()?;
+            let mut workflow = Workflow::open(&db, root.clone(), temp.path().join("art"))?;
+            let plan = ImportPlan {
+                source: source.clone(),
+                library_root: Some(root.clone()),
+                destination: Some("OTHER/Game".into()),
+                mode: ImportMode::Copy,
+            };
+            let mut task = Task::new(root.clone());
+            task.source = Some(source.clone());
+            task.source_directory = Some(true);
+            task.mode = ImportMode::Copy;
+            task.step = Step::Publishing;
+            task.name = "Game".into();
+            task.destination_name = "Game".into();
+            task.entry = Some("game.exe".into());
+            let key = task_key(task.id);
+            let cancel = Cancellation::default();
+            let job = storage::create_idempotent(&db, task.id, &plan)?;
+            let payload = storage::prepare(&job, &storage::WorkOptions::default(), &cancel)?;
+            let job = storage::record_prepared(&db, job.id, &payload)?;
+            let verified = storage::verify_for_publish(&job, &cancel)?;
+            let prepared = storage::prepare_publication(&job, verified, &cancel)?;
+            let intent = prepared.intent().clone();
+            let authorized = storage::begin_operation(&db, prepared)?;
+            task.prepared = Some(job);
+            workflow.tasks.insert(key.clone(), task);
+            workflow.remember_operation(intent, "正在发布");
+            let report = storage::execute_operation(authorized, || {
+                if expected == Issue::Cancelled {
+                    cancel.cancel();
+                    cancel.check()
+                } else {
+                    Err(std::io::Error::from_raw_os_error(libc::EEXIST).into())
+                }
+            });
+            assert_eq!(report.issue(), Some(expected));
+            let result = workflow.operation_report(&db, &key, report, false, |_, _, _| {
+                panic!("interrupted publication registered a game")
+            })?;
+            assert!(storage::pending_operations(&db)?.is_empty());
+            assert!(!root.join("OTHER/Game").exists());
+            assert_eq!(fs::read(source.join("game.exe"))?, b"original game");
+            let page = workflow.page(&key).unwrap();
+            assert!(page.accepts(page.revision, "confirm", ""));
+            if expected == Issue::Cancelled {
+                assert!(result.is_empty());
+                assert!(page.field("failure-details").is_none());
+            } else {
+                assert!(matches!(result.as_slice(), [Outcome::ImportFailed(_)]));
+                workflow.show_pending_failure(&key);
+                assert_eq!(workflow.page(&key).unwrap().title, "导入未完成");
+            }
+        }
+        Ok(())
     }
 }

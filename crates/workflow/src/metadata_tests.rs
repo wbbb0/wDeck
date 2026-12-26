@@ -69,6 +69,54 @@ impl Fixture {
     }
 }
 
+#[test]
+fn image_commit_errors_and_failed_confirmation_report_only_the_live_import() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let mut task = Task::new("/library".into());
+    task.name = "Game".into();
+    task.step = Step::Confirm;
+    task.editor.frozen = true;
+    let key = task_key(task.id);
+    fixture.workflow.tasks.insert(key.clone(), task);
+    fixture.workflow.metadata_workers.insert(key.clone(), 4);
+    let mut reply = |token, result| {
+        fixture.workflow.handle(
+            &fixture.db,
+            WorkerEvent {
+                key: key.clone(),
+                completion: Completion::Metadata(token, result),
+            },
+            |_, _, _| unreachable!("fixture has no prepared files"),
+        )
+    };
+    let private_error = || anyhow!("private data from an image helper");
+    assert!(reply(3, Err(private_error()))?.is_empty());
+    let failure = reply(4, Err(private_error()))?;
+    let [Outcome::ImportFailed(toast)] = failure.as_slice() else {
+        panic!("image publication failure was not reported");
+    };
+    assert_eq!(toast.body, SAVE_IMAGES_FAILED);
+    fixture.workflow.show_pending_failure(&key);
+    let dialog = fixture.workflow.page(&key).unwrap();
+    assert!(!serde_json::to_string(&dialog)?.contains("private data"));
+    fixture.workflow.back(&fixture.db, &key)?;
+
+    // Receiving the images does not guarantee that storage authorization can finish.
+    fixture.workflow.task(&key)?.editor.frozen = true;
+    fixture.workflow.metadata_workers.insert(key.clone(), 5);
+    let output = fixture.workflow.handle(
+        &fixture.db,
+        WorkerEvent {
+            key: key.clone(),
+            completion: Completion::Metadata(5, Ok(Metadata::Committed(vec![String::new(); 4]))),
+        },
+        |_, _, _| unreachable!("fixture has no prepared files"),
+    )?;
+    assert!(matches!(output.as_slice(), [Outcome::ImportFailed(_)]));
+    assert!(!fixture.workflow.tasks[&key].editor.frozen);
+    Ok(())
+}
+
 fn work(number: u32, images: Vec<ImageCandidate>) -> WorkCandidate {
     WorkCandidate {
         id: format!("v{number}"),

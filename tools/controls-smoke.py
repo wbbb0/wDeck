@@ -145,6 +145,33 @@ def exercise_import(app, temporary):
         ping(link, 18)
         print("Held overflow action cancels when the page changes")
 
+        phase = dict(other, key="failure-phase", label="处理阶段", control="Read",
+                     disabled=True, value="", icon="", detail="下载或校验文件")
+        detail = dict(phase, key="failure-detail-0", label="读取远程文件 · data.bin", detail="")
+        sizes = dict(detail, key="failure-detail-1", label="预期 8192 字节，已读取 4096 字节")
+        close = dict(previous, key="failure-dismiss", label="关闭", icon="", value="",
+                     footer={"nav": "b", "emphasis": "Normal"})
+        retry = dict(confirm, key="retry", label="重试", icon="", value="")
+        failure = dict(page, revision=9, id="import-failure/fixture", style="Dialog",
+                       title="导入未完成", note="连接或来源已更改，请重新选择",
+                       fields=[phase, detail, sizes, close, retry], cursor="")
+        show(link, failure)
+        navigate(link, "b")
+        expect_field(link, 9, "failure-dismiss", "")
+        show(link, dict(page, revision=10))
+        show(link, dict(failure, revision=11))
+        navigate(link, "y")
+        expect_field(link, 11, "retry", "")
+        show(link, dict(page, revision=12))
+        show(link, dict(failure, revision=13))
+        smoke.xd("mousemove", 784, 540, "click", 1)
+        expect_field(link, 13, "retry", "")
+        show(link, dict(page, revision=14))
+        show(link, dict(failure, revision=15))
+        smoke.xd("key", "Escape")
+        expect_field(link, 15, "failure-dismiss", "")
+        print("Import failure dismissal and retry passed")
+
 
 def exercise_sidebar(app, temporary):
     with smoke.client(app, "shell", temporary) as (link, _):

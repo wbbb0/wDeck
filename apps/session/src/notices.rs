@@ -105,6 +105,7 @@ enum Source {
 struct Notice {
     toast: Toast,
     source: Source,
+    workflow_failure: Option<u64>,
     received: String,
     read: bool,
     closed: bool,
@@ -319,16 +320,35 @@ impl Notices {
     }
 
     pub fn push_workflow(&mut self, toast: Toast) -> Option<Toast> {
+        self.update_workflow(toast, None)
+    }
+
+    pub fn push_import_failure(&mut self, toast: Toast) -> Option<Toast> {
+        let revision = toast.generation;
+        self.update_workflow(toast, Some(revision))
+    }
+
+    fn update_workflow(&mut self, toast: Toast, failure: Option<u64>) -> Option<Toast> {
         let index = self.history.iter().position(
             |entry| matches!(&entry.source, Source::Task(Some(task)) if task == &toast.id),
         );
         let Some(index) = index else {
-            return Some(self.push(toast));
+            let result = self.push(toast);
+            self.history.back_mut().unwrap().workflow_failure = failure;
+            return Some(result);
         };
         let title = title_or_fallback(&toast.title, "任务通知");
         let body = bounded_text(&toast.body, MAX_BODY_BYTES, true);
         let prior = &self.history[index];
-        if prior.toast.title == title && prior.toast.body == body {
+        let repeated_failure = failure
+            .zip(prior.workflow_failure)
+            .is_some_and(|(current, displayed)| current <= displayed);
+        if repeated_failure
+            || (failure.is_none()
+                && prior.workflow_failure.is_none()
+                && prior.toast.title == title
+                && prior.toast.body == body)
+        {
             return None;
         }
         self.serial = self.serial.wrapping_add(1).max(1);
@@ -336,6 +356,7 @@ impl Notices {
         entry.toast.title = title;
         entry.toast.body = body;
         entry.toast.generation = self.serial;
+        entry.workflow_failure = failure;
         entry.received = super::clock();
         entry.read = false;
         let popup = Toast {
@@ -551,6 +572,7 @@ impl Notices {
         self.history.push_back(Notice {
             toast: original,
             source,
+            workflow_failure: None,
             received: super::clock(),
             read: false,
             closed: false,
@@ -1075,6 +1097,35 @@ mod tests {
         assert_eq!(notices.task(&waiting.id).as_deref(), Some("import:fixture"));
         assert_eq!(notices.page(Some(&first.id), true).body, "等待密码");
         assert_eq!(notices.page(None, true).fields.len(), 1);
+    }
+
+    #[test]
+    fn a_new_import_failure_attempt_reuses_history_and_refreshes_the_banner() {
+        let mut notices = isolated();
+        let task = "import:fixture";
+        let first = Toast {
+            title: "导入未完成".into(),
+            body: "来源或游戏库暂时不可用".into(),
+            generation: 11,
+            ..task_notice(task)
+        };
+        let popup = notices.push_import_failure(first.clone()).unwrap();
+        assert_eq!(notices.task(&popup.id).as_deref(), Some(task));
+        assert!(notices.push_import_failure(first.clone()).is_none());
+        notices.page(Some(&popup.id), true);
+        assert_eq!(notices.unread(), 0);
+        let retry = notices
+            .push_import_failure(Toast {
+                generation: 19,
+                ..first.clone()
+            })
+            .unwrap();
+        assert_eq!(retry.id, popup.id);
+        assert!(!notices.active(&popup.id, popup.generation));
+        assert!(notices.active(&retry.id, retry.generation));
+        assert!(notices.push_import_failure(first).is_none());
+        assert_eq!(notices.unread(), 1);
+        assert_eq!(notices.history.len(), 1);
     }
 
     #[test]

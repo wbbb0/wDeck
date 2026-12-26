@@ -715,7 +715,10 @@ impl Core {
                 recv(jobs)->ev=>{
                     match self.workflow.handle(&self.db,ev?,db::register_workflow){
                         Ok(out)=>self.import_result(out,false)?,
-                        Err(_)=>self.inform("导入未完成，已保留任务记录"),
+                        Err(error)=>{
+                            eprintln!("wDeck import stage=workflow error={}", kind(&error));
+                            self.inform("导入未完成，已保留任务记录");
+                        }
                     }
                 },
                 recv(saves)->ev=>match self.archives.handle(&self.db,ev?){

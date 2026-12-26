@@ -137,7 +137,12 @@ impl Core {
             return Ok(());
         }
         match msg.command {
-            Command::Editor { token, visible } => self.editor_target(r, token, visible)?,
+            Command::Editor { token, visible } => {
+                self.editor_target(r, token, visible)?;
+                if r == Role::Import && token == 0 {
+                    self.refresh_import()?;
+                }
+            }
             Command::Home => self.home_shortcut()?,
             Command::ShowHome if r == Role::Switcher => self.show_home()?,
             Command::LaunchAnchor { task, rect } if r == Role::Home => {

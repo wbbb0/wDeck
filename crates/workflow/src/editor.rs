@@ -227,7 +227,7 @@ impl Task {
             req.open_preview = false;
         }
         if self.issue == Some(Issue::Conflict) {
-            self.issue = None;
+            self.clear_issue();
             self.editor.suggested_folder = None;
         }
         self.editor.tab = tab;
@@ -1658,6 +1658,9 @@ impl Workflow {
                 })?;
             self.metadata_workers.insert(key.into(), token);
             let t = self.task(key)?;
+            if t.new_import() {
+                t.clear_issue();
+            }
             t.editor.frozen = true;
             t.bump();
             return Ok(Vec::new());

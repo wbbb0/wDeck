@@ -1,7 +1,9 @@
 //! Actor-owned import wizard and worker dispatch. Only the caller's actor
 //! accesses SQLite; file and metadata work report results over the event channel.
 
+mod diagnostics;
 mod editor;
+mod failure_log;
 mod local_worker;
 mod maintenance;
 pub mod makers;
@@ -23,7 +25,9 @@ pub use worker::WorkerEvent;
 
 use anyhow::{anyhow, ensure, Result};
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use model::{ArtworkRequest, PendingMetadata, Slot, Step, Task, IMAGE_PAGE_SIZE};
+use model::{
+    ArtworkRequest, FailurePresentation, PendingMetadata, Slot, Step, Task, IMAGE_PAGE_SIZE,
+};
 use operations::OperationView;
 use rusqlite::{params, Connection, Transaction};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -39,6 +43,7 @@ use wdeck_storage::{
 use worker::{Action, Completion, Metadata, PeSource, Work};
 
 const MAX_METADATA_WORKERS: usize = 4;
+const SAVE_IMAGES_FAILED: &str = "保存图片失败，已保留选择，请检查空间后重试";
 
 #[derive(Clone, Debug)]
 pub enum Outcome {
@@ -46,6 +51,7 @@ pub enum Outcome {
     Show(String),
     Dismiss(String),
     Notify(Toast),
+    ImportFailed(Toast),
     OpenPicker(Pick, PathBuf),
     Published(Box<Installation>),
 }
@@ -415,14 +421,25 @@ impl Workflow {
     }
 
     pub fn page(&self, task_key: &str) -> Option<Page> {
+        let task = self.tasks.get(task_key);
+        if let Some(task) = task.filter(|task| {
+            task.import_failed() && task.failure_presentation == FailurePresentation::Open
+        }) {
+            return Some(pages::failure(task));
+        }
         if let Some(view) = self.operations.get(task_key) {
             let mut page = view.page(task_key);
             if self.pending.iter().any(|(pending, _)| pending == task_key) {
                 page.note = "等待存储任务".into();
+            } else if let Some(progress) = self.tasks.get(task_key).and_then(|task| task.progress) {
+                page.progress = pages::verified_label(progress);
+            }
+            if view.is_reviewing() && task.is_some_and(Task::import_failed) {
+                page.push(pages::failure_link());
             }
             return Some(page);
         }
-        let task = self.tasks.get(task_key)?;
+        let task = task?;
         if let Some((_, source, _)) = self
             .network
             .replacement
@@ -470,6 +487,29 @@ impl Workflow {
                     | Step::Cancelling
             )
         }) && self.pending.iter().any(|(pending, _)| pending == key)
+    }
+
+    /// Called only by the confirmed foreground import host.
+    pub fn show_pending_failure(&mut self, key: &str) {
+        if let Some(task) = self.tasks.get_mut(key).filter(|task| {
+            task.import_failed()
+                && !task.editor.frozen
+                && task.failure_presentation == FailurePresentation::Pending
+        }) {
+            task.failure_presentation = FailurePresentation::Open;
+            task.bump();
+        }
+    }
+
+    fn dismiss_failure(&mut self, key: &str) -> bool {
+        let Some(task) = self.tasks.get_mut(key).filter(|task| {
+            task.import_failed() && task.failure_presentation == FailurePresentation::Open
+        }) else {
+            return false;
+        };
+        task.failure_presentation = FailurePresentation::Seen;
+        task.bump();
+        true
     }
 
     pub fn add(&mut self, db: &Connection) -> Result<Vec<Outcome>> {
@@ -547,6 +587,16 @@ impl Workflow {
         {
             return Ok(Vec::new());
         }
+        if field == "failure-details" {
+            let task = self.task(key)?;
+            task.failure_presentation = FailurePresentation::Open;
+            task.bump();
+            return Ok(Vec::new());
+        }
+        if field == "failure-dismiss" {
+            self.dismiss_failure(key);
+            return Ok(Vec::new());
+        }
         if self.operations.contains_key(key) {
             return Ok(self.operation_field(key, field));
         }
@@ -605,7 +655,7 @@ impl Workflow {
                 let job = storage::recheck_move(db, self.tasks[key].id)?;
                 let task = self.task(key)?;
                 task.prepared = Some(job.clone());
-                task.issue = None;
+                task.clear_issue();
                 self.transition(db, key, Step::Publishing)?;
                 self.queue(key, Work::Recover(job));
                 Ok(vec![])
@@ -623,7 +673,9 @@ impl Workflow {
             "confirm" if self.tasks[key].mode == ImportMode::Move => {
                 self.transition(db, key, Step::MoveConfirm)
             }
-            "confirm" | "confirm-move" => self.apply_editor(db, key, register),
+            "confirm" | "confirm-move" => self
+                .apply_editor(db, key, register)
+                .or_else(|error| self.publication_start_failed(db, key, error, None)),
             "lookup" => self.lookup(db, key, None),
             "works-prev" => self.lookup(db, key, Some(self.tasks[key].works_page - 1)),
             "works-next" => self.lookup(db, key, Some(self.tasks[key].works_page + 1)),
@@ -722,6 +774,9 @@ impl Workflow {
     }
 
     pub fn back(&mut self, db: &Connection, key: &str) -> Result<Vec<Outcome>> {
+        if self.dismiss_failure(key) {
+            return Ok(Vec::new());
+        }
         if key == DRAFT_TASK && self.network.replacement.take().is_some() {
             return self.changed(db, key);
         }
@@ -833,7 +888,7 @@ impl Workflow {
         apply_step(&mut next, Step::Cancelling);
         next.hidden = false;
         next.prepared = Some(job.clone());
-        next.issue = None;
+        next.clear_issue();
         next.progress = None;
         next.bump();
         save(&tx, key, &next)?;
@@ -885,11 +940,20 @@ impl Workflow {
             }
             return Ok(Vec::new());
         }
-        if let Completion::Progress(progress) = completion {
-            if let Some(task) = self.tasks.get_mut(&key) {
-                if task.step == Step::Preparing {
-                    task.progress = Some(progress);
-                }
+        if let Completion::Progress(token, progress) = completion {
+            let live = !token.is_cancelled()
+                && self
+                    .active
+                    .iter()
+                    .chain(&self.network.active)
+                    .any(|(id, current, epoch)| {
+                        id == &key && *epoch == self.protection_epoch && current.same_work(&token)
+                    });
+            if let Some(task) = self.tasks.get_mut(&key).filter(|task| {
+                live && matches!(task.step, Step::Preparing | Step::Publishing)
+                    && task.issue.is_none()
+            }) {
+                task.progress = Some(progress);
             }
             return Ok(Vec::new());
         }
@@ -901,19 +965,30 @@ impl Workflow {
             if self.tasks.get(&key).is_some_and(|t| t.editor.frozen) {
                 let t = self.task(&key)?;
                 t.editor.frozen = false;
-                let Ok(Metadata::Committed(paths)) = output else {
-                    t.message = "保存图片失败，已保留选择，请检查空间后重试".into();
+                let paths: Option<[String; 4]> = match output {
+                    Ok(Metadata::Committed(paths)) => paths.try_into().ok(),
+                    _ => None,
+                };
+                let Some([cover, hero, logo, icon]) = paths else {
+                    if t.new_import() {
+                        return self.publication_start_failed(
+                            db,
+                            &key,
+                            anyhow!(SAVE_IMAGES_FAILED),
+                            Some(SAVE_IMAGES_FAILED),
+                        );
+                    }
+                    t.message = SAVE_IMAGES_FAILED.into();
                     t.bump();
                     return Ok(vec![]);
                 };
-                let [cover, hero, logo, icon]: [String; 4] = paths
-                    .try_into()
-                    .map_err(|_| anyhow!("invalid image publication"))?;
                 t.art.cover = cover;
                 t.art.hero = hero;
                 t.art.logo = logo;
                 t.art.icon = icon;
-                return self.finish_apply(db, &key, register);
+                return self
+                    .finish_apply(db, &key, register)
+                    .or_else(|error| self.publication_start_failed(db, &key, error, None));
             }
             return self.handle_metadata(db, &key, token, output);
         }
@@ -949,7 +1024,17 @@ impl Workflow {
         } else {
             None
         };
+        if epoch.is_some() {
+            if let Some(task) = self.tasks.get_mut(&key) {
+                task.progress = None;
+            }
+        }
         let stale = epoch != Some(self.protection_epoch);
+        if !stale {
+            if let Some(task) = self.tasks.get(&key).filter(|t| t.step != Step::Cancelling) {
+                failure_log::worker(task, &completion);
+            }
+        }
         let completion = match completion {
             Completion::Operation(report) => {
                 let result = self.operation_report(db, &key, *report, stale, register);
@@ -1106,10 +1191,11 @@ impl Workflow {
         self.pickers.remove(DRAFT_TASK);
         let create = task.step == Step::Creating;
         self.tasks.insert(key.clone(), task);
+        let mut outcomes = vec![Outcome::Show(key.clone())];
         if create {
-            self.queue_creation(&key)?;
+            outcomes.extend(self.queue_creation(&key)?);
         }
-        Ok(vec![Outcome::Show(key)])
+        Ok(outcomes)
     }
 
     fn reopen_plan(&mut self, db: &Connection, key: &str) -> Result<Vec<Outcome>> {
@@ -1171,10 +1257,16 @@ impl Workflow {
     }
 
     fn queue_creation(&mut self, key: &str) -> Result<Vec<Outcome>> {
-        let plan = initial_plan(&self.tasks[key])?;
-        self.check_reservation(key, &plan)?;
+        let plan = initial_plan(&self.tasks[key]).and_then(|plan| {
+            self.check_reservation(key, &plan)?;
+            Ok(plan)
+        });
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(error) => return Ok(self.storage_retry_needed(key, &error, None)),
+        };
         let task = self.task(key)?;
-        task.issue = None;
+        task.clear_issue();
         task.bump();
         let expected = selected_source_kind(task);
         self.queue(key, Work::Create(plan, expected));
@@ -1265,7 +1357,7 @@ impl Workflow {
                 _ => anyhow::bail!("storage job can no longer prepare files"),
             };
             next.bump();
-            next.issue = None;
+            next.clear_issue();
             next.network_error = None;
             next.progress = None;
             next.message.clear();
@@ -1296,11 +1388,31 @@ impl Workflow {
                 task.clear_copied_entries();
             }
             task.issue = Some(issue);
+            task.failure_detail = diagnostics::detail(error);
             task.progress = None;
             task.hidden = false;
             task.bump();
         }
-        vec![self.notice(key, notice.unwrap_or(pages::issue(issue)))]
+        if issue == Issue::Cancelled || self.tasks[key].step == Step::Cancelling {
+            return Vec::new();
+        }
+        vec![self.failure_notice(key, notice.unwrap_or(pages::issue(issue)))]
+    }
+
+    fn publication_start_failed(
+        &mut self,
+        db: &Connection,
+        key: &str,
+        error: anyhow::Error,
+        summary: Option<&'static str>,
+    ) -> Result<Vec<Outcome>> {
+        if !self.tasks.get(key).is_some_and(Task::new_import) {
+            return Err(error);
+        }
+        if self.tasks[key].step == Step::MoveConfirm {
+            self.transition(db, key, Step::Confirm)?;
+        }
+        Ok(self.storage_retry_needed(key, &error, summary))
     }
 
     fn confirm<F>(&mut self, db: &Connection, key: &str, register: F) -> Result<Vec<Outcome>>
@@ -1384,7 +1496,7 @@ impl Workflow {
         };
         let mut next = task.clone();
         next.prepared = Some(job.clone());
-        next.issue = None;
+        next.clear_issue();
         next.editor.suggested_folder = None;
         apply_step(&mut next, Step::Publishing);
         next.bump();
@@ -1458,7 +1570,10 @@ impl Workflow {
             JobState::Cancelled => {
                 self.erase(db, key)?;
             }
-            JobState::Review => task.step = Step::Review,
+            JobState::Review => {
+                task.step = Step::Review;
+                task.issue.get_or_insert(Issue::Review);
+            }
             JobState::Ready => {}
         }
         Ok(())
@@ -1670,7 +1785,7 @@ impl Workflow {
                 task.editor.numbered_from = None;
                 task.editor.suggested_folder = None;
                 if task.issue == Some(Issue::Conflict) {
-                    task.issue = None;
+                    task.clear_issue();
                 }
             }
             "suffix-folder" => {
@@ -1679,7 +1794,7 @@ impl Workflow {
                         .numbered_from
                         .get_or_insert_with(|| task.destination_name.clone());
                     task.destination_name = name;
-                    task.issue = None;
+                    task.clear_issue();
                 }
             }
             "query" => {
@@ -1756,7 +1871,7 @@ impl Workflow {
                     let issue = task.issue.unwrap_or(Issue::Review);
                     return self.mark_publication_failed(db, key, job, issue);
                 }
-                task.issue = None;
+                task.clear_issue();
                 task.bump();
                 self.queue(key, Work::Recover(job));
                 return Ok(Vec::new());
@@ -1774,7 +1889,7 @@ impl Workflow {
                         )),
                     };
                 }
-                task.issue = None;
+                task.clear_issue();
                 task.bump();
                 self.queue(key, Work::Cleanup(job));
                 return Ok(Vec::new());
@@ -2153,6 +2268,7 @@ impl Workflow {
             Completion::Create(plan, result) => self.finish_creation(db, key, &plan, result),
             Completion::Prepare(job, _, result) => {
                 let mut next = task.clone();
+                next.failure_detail = result.as_ref().err().and_then(diagnostics::detail);
                 next.network_error = result
                     .as_ref()
                     .err()
@@ -2216,8 +2332,18 @@ impl Workflow {
                             .map_or(pages::prepared_status(next.mode), |issue| {
                                 pages::task_issue(&next, issue)
                             });
+                        let failed = next.issue.is_some();
+                        let cancelled = next.issue == Some(Issue::Cancelled)
+                            || next.network_error == Some(wdeck_protocol::NetworkError::Cancelled);
                         self.tasks.insert(key.into(), next);
-                        Ok(vec![self.notice(key, body)])
+                        if cancelled {
+                            return Ok(Vec::new());
+                        }
+                        Ok(vec![if failed {
+                            self.failure_notice(key, body)
+                        } else {
+                            self.notice(key, body)
+                        }])
                     }
                     Err(error) => Ok(self.storage_retry_needed(
                         key,
@@ -2238,7 +2364,7 @@ impl Workflow {
                 let task = self.task(key)?;
                 task.replacement = Some(*candidate);
                 task.step = Step::ReplaceConfirm;
-                task.issue = None;
+                task.clear_issue();
                 self.changed(db, key)?;
                 Ok(vec![
                     self.notice(key, "目标目录已存在，请核对后选择是否替换")
@@ -2275,7 +2401,14 @@ impl Workflow {
                     .is_err()
                 {
                     self.transition(db, key, Step::Review)?;
-                    return Ok(vec![Outcome::Inform("无法核实原目录仍在，请检查新旧路径")]);
+                    let task = self.task(key)?;
+                    if !task.new_import() {
+                        return Ok(vec![Outcome::Inform("无法核实原目录仍在，请检查新旧路径")]);
+                    }
+                    task.issue = Some(Issue::Review);
+                    return Ok(vec![
+                        self.failure_notice(key, "无法核实原目录仍在，请检查新旧位置")
+                    ]);
                 }
                 self.erase(db, key)?;
                 Ok(vec![Outcome::Dismiss(key.into())])
@@ -2306,7 +2439,9 @@ impl Workflow {
                         self.published(db, key, &published)
                     }
                     Ok(storage::Recovery::Ready) => {
-                        self.task(key)?.prepared = storage::load(db, id)?;
+                        let task = self.task(key)?;
+                        task.prepared = storage::load(db, id)?;
+                        task.clear_issue();
                         self.transition(db, key, Step::Confirm)?;
                         Ok(vec![self.notice(key, "暂存已恢复，等待确认入库")])
                     }
@@ -2314,7 +2449,7 @@ impl Workflow {
                         self.task(key)?.prepared = storage::load(db, id)?;
                         self.task(key)?.issue = Some(Issue::Review);
                         self.transition(db, key, Step::Review)?;
-                        Ok(vec![self.notice(key, pages::issue(Issue::Review))])
+                        Ok(vec![self.failure_notice(key, pages::issue(Issue::Review))])
                     }
                     Ok(storage::Recovery::Unchanged(_)) => Ok(Vec::new()),
                     Err(error) => self.publication_failed(db, key, storage::issue(&error)),
@@ -2325,12 +2460,10 @@ impl Workflow {
                     .and_then(|()| storage::finish_cleanup(db, id, job.generation))
                     .and_then(|job| {
                         let cancelled = job.state == JobState::Cancelled;
-                        let notice = cancelled
-                            .then(|| self.notice(key, "已取消。暂存清理完成，原件已保留。"));
                         if cancelled || self.parked.contains(key) {
                             self.erase(db, key)?;
                         }
-                        Ok(notice.into_iter().collect())
+                        Ok(Vec::new())
                     });
                 match result {
                     Ok(outcomes) => Ok(outcomes),
@@ -2362,7 +2495,7 @@ impl Workflow {
             self.transition(db, key, Step::Publishing)?;
         }
         let task = self.task(key)?;
-        task.issue = None;
+        task.clear_issue();
         task.editor.suggested_folder = None;
         task.message.clear();
         self.queue(key, Work::SuggestFolder(job, original));
@@ -2395,6 +2528,7 @@ impl Workflow {
     ) -> Result<Vec<Outcome>> {
         let task = self.task(key)?;
         task.replacement = None;
+        task.clear_issue();
         let (step, issue) = match job.state {
             JobState::Ready => (Step::Confirm, issue),
             JobState::Publishing => (Step::Publishing, issue),
@@ -2409,7 +2543,10 @@ impl Workflow {
         } else {
             "入库核对状态暂未保存，请按当前任务提示处理"
         };
-        Ok(vec![self.notice(key, notice)])
+        if issue == Issue::Cancelled {
+            return Ok(Vec::new());
+        }
+        Ok(vec![self.failure_notice(key, notice)])
     }
 
     fn published(
@@ -2431,6 +2568,7 @@ impl Workflow {
         let task = self.task(key)?;
         apply_step(task, Step::Done);
         task.replacement = None;
+        task.clear_issue();
         task.issue = job.as_ref().err().map(storage::issue);
         task.prepared = job.as_ref().ok().cloned();
         task.bump();
@@ -2457,6 +2595,25 @@ impl Workflow {
         Outcome::Notify(Toast {
             id: key.into(),
             title: task.title(),
+            body: body.into(),
+            generation: task.revision,
+        })
+    }
+
+    fn failure_notice(&mut self, key: &str, body: &str) -> Outcome {
+        let task = self.tasks.get_mut(key).expect("failed task exists");
+        failure_log::task(task);
+        if !task.import_failed() {
+            return self.notice(key, body);
+        }
+        task.failure_presentation = FailurePresentation::Pending;
+        task.failure_summary = task
+            .issue
+            .filter(|issue| pages::task_issue(task, *issue) != body)
+            .map(|_| body.into());
+        Outcome::ImportFailed(Toast {
+            id: key.into(),
+            title: pages::failure_title(task).into(),
             body: body.into(),
             generation: task.revision,
         })
@@ -2751,6 +2908,49 @@ mod protection_tests {
         assert!(task.entry.is_none());
         assert_eq!(task.runner, Runner::default());
         assert_eq!(task.name, "手填的游戏");
+    }
+
+    #[test]
+    fn publication_progress_belongs_to_the_live_worker_only() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = Connection::open_in_memory()?;
+        let mut wizard = Workflow::open(&db, temp.path().into(), temp.path().join("art"))?;
+        let mut task = Task::new(temp.path().into());
+        task.step = Step::Publishing;
+        task.mode = ImportMode::Copy;
+        let key = task_key(task.id);
+        wizard.tasks.insert(key.clone(), task);
+        let token = Cancellation::default();
+        wizard.active = Some((key.clone(), token.clone(), wizard.protection_epoch));
+        let report = |wizard: &mut Workflow, token, bytes| {
+            let progress = storage::Progress {
+                phase: storage::WorkPhase::Verify,
+                bytes,
+                entries: 2,
+            };
+            wizard.handle(
+                &db,
+                WorkerEvent {
+                    key: key.clone(),
+                    completion: Completion::Progress(token, progress),
+                },
+                |_, _, _| Ok(()),
+            )
+        };
+        report(&mut wizard, token.clone(), 4096)?;
+        assert!(wizard
+            .page(&key)
+            .unwrap()
+            .progress
+            .contains("已校验暂存 4.0 KiB"));
+        report(&mut wizard, Cancellation::default(), 7)?;
+        wizard.protection_epoch += 1;
+        report(&mut wizard, token.clone(), 8)?;
+        wizard.protection_epoch -= 1;
+        token.cancel();
+        report(&mut wizard, token, 9)?;
+        assert_eq!(wizard.tasks[&key].progress.unwrap().bytes, 4096);
+        Ok(())
     }
 
     fn pending_worker(wizard: &Workflow) -> anyhow::Result<WorkerEvent> {

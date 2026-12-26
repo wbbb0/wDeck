@@ -41,7 +41,7 @@ pub(crate) enum Work {
 
 pub(crate) enum Completion {
     Preview(u64, u64, Option<storage::ImportPreview>),
-    Progress(Progress),
+    Progress(Cancellation, Progress),
     Entry(u64, Arc<storage::EntryPreview>),
     Create(ImportPlan, Result<storage::PreparedJobCreation>),
     Prepare(Box<Job>, Vec<Arc<SessionPassword>>, Result<Box<Prepared>>),
@@ -152,6 +152,25 @@ pub(crate) fn dispatch(
 ) {
     let (move_roots, mut download) = sources;
     std::thread::spawn(move || {
+        let sender = send.clone();
+        let progress_key = key.clone();
+        let token = cancel.clone();
+        let last = Mutex::new(None);
+        let progress: storage::ProgressSink = Arc::new(move |progress: Progress| {
+            if let Ok(mut last) = last.lock() {
+                let now = Instant::now();
+                if last.is_none_or(|(phase, sent)| {
+                    phase != progress.phase || now - sent >= Duration::from_millis(250)
+                }) {
+                    *last = Some((progress.phase, now));
+                    let _ = sender.send(WorkerEvent {
+                        key: progress_key.clone(),
+                        completion: Completion::Progress(token.clone(), progress),
+                    });
+                }
+            }
+        });
+        let cancel = cancel.with_progress(Some(progress.clone()));
         let completion = match work {
             Work::Create(plan, expected) => {
                 let result = if download.is_some() {
@@ -167,23 +186,6 @@ pub(crate) fn dispatch(
                 Completion::Create(plan, result)
             }
             Work::Prepare(job, passwords) => {
-                let sender = send.clone();
-                let key = key.clone();
-                let last = Mutex::new(None);
-                let progress = Arc::new(move |progress: Progress| {
-                    if let Ok(mut last) = last.lock() {
-                        let now = Instant::now();
-                        if last.is_none_or(|(phase, sent)| {
-                            phase != progress.phase || now - sent >= Duration::from_millis(250)
-                        }) {
-                            *last = Some((progress.phase, now));
-                            let _ = sender.send(WorkerEvent {
-                                key: key.clone(),
-                                completion: Completion::Progress(progress),
-                            });
-                        }
-                    }
-                });
                 let mut options = WorkOptions {
                     rar,
                     progress: Some(progress),
@@ -333,11 +335,9 @@ pub(crate) fn dispatch(
                 let result = storage::cleanup_protected(&job, &protected, &cancel);
                 Completion::Cleanup(Box::new(job), result)
             }
-            Work::Commit(value) => {
-                Completion::Operation(Box::new(storage::execute_operation(*value, || {
-                    cancel.check()
-                })))
-            }
+            Work::Commit(value) => Completion::Operation(Box::new(
+                storage::execute_operation_with_progress(*value, || cancel.check(), Some(progress)),
+            )),
             Work::Inspect(intent) => Completion::Operation(Box::new(storage::inspect_operation(
                 &intent, &cancel, &protected,
             ))),

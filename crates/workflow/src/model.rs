@@ -115,6 +115,14 @@ pub(crate) enum Step {
     Review,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum FailurePresentation {
+    #[default]
+    Pending,
+    Open,
+    Seen,
+}
+
 fn persist_step<S: Serializer>(step: &Step, serializer: S) -> Result<S::Ok, S::Error> {
     match step {
         Step::MoveConfirm | Step::ReplaceConfirm => Step::Confirm,
@@ -218,6 +226,12 @@ pub(crate) struct Task {
     #[serde(skip)]
     pub issue: Option<Issue>,
     #[serde(skip)]
+    pub failure_detail: Option<String>,
+    #[serde(skip)]
+    pub failure_summary: Option<String>,
+    #[serde(skip)]
+    pub failure_presentation: FailurePresentation,
+    #[serde(skip)]
     pub message: String,
     #[serde(skip)]
     pub works: Vec<WorkCandidate>,
@@ -283,6 +297,9 @@ impl Task {
             progress: None,
             copied: Vec::new(),
             issue: None,
+            failure_detail: None,
+            failure_summary: None,
+            failure_presentation: Default::default(),
             message: String::new(),
             works: Vec::new(),
             works_page: 0,
@@ -344,6 +361,26 @@ impl Task {
 
     pub fn bump(&mut self) {
         self.revision = self.revision.saturating_add(1);
+    }
+
+    pub fn new_import(&self) -> bool {
+        self.existing.is_none() && self.relocation.is_none()
+    }
+
+    pub fn import_failed(&self) -> bool {
+        self.new_import()
+            && self.issue.is_some_and(|issue| issue != Issue::Cancelled)
+            && matches!(
+                self.step,
+                Step::Creating | Step::Preparing | Step::Confirm | Step::Publishing | Step::Review
+            )
+    }
+
+    pub fn clear_issue(&mut self) {
+        self.issue = None;
+        self.failure_detail = None;
+        self.failure_summary = None;
+        self.failure_presentation = FailurePresentation::Pending;
     }
 
     pub fn title(&self) -> String {

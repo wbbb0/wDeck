@@ -9,7 +9,11 @@ use std::{
 
 pub(super) trait Provider {
     fn list(&mut self, path: &[String]) -> Result<DirectoryListing>;
-    fn stream(&mut self, path: &[String], sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>;
+    fn stream(
+        &mut self,
+        path: &[String],
+        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> std::result::Result<(), ReadFailure>;
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Request {
@@ -23,6 +27,7 @@ pub(super) enum Reply {
     List(DirectoryListing),
     Chunk(usize),
     Error(NetworkError),
+    ReadError(ReadFailure),
 }
 
 fn reply(out: &mut std::fs::File, msg: &Reply) -> Result<()> {
@@ -66,10 +71,13 @@ fn run(out: &mut std::fs::File) -> Result<()> {
             Request::Connect(..) => return Err(NetworkError::Invalid),
             Request::List(parts) => reply(out, &Reply::List(provider.list(&parts)?))?,
             Request::Read(parts) => {
-                provider.stream(&parts, &mut |data| {
+                if let Err(failure) = provider.stream(&parts, &mut |data| {
                     reply(out, &Reply::Chunk(data.len()))?;
                     out.write_all(data).map_err(|_| NetworkError::Offline)
-                })?;
+                }) {
+                    reply(out, &Reply::ReadError(failure))?;
+                    return Ok(());
+                }
                 reply(out, &Reply::Ok)?;
             }
         }

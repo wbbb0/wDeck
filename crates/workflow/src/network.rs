@@ -1,7 +1,9 @@
 //! Network selection is separate from the local picker. The storage job
 //! always refers to its own local artifact, including during recovery.
 use super::*;
-use wdeck_protocol::{ConnectionInfo, NetworkError, RemoteSource};
+use crate::diagnostics::{self, EntryChange, EntryMetadata, Phase, Reason};
+use std::borrow::Borrow;
+use wdeck_protocol::{ConnectionInfo, NetworkError, RemoteItem, RemoteSource};
 use wdeck_remote::{Client, DirectoryListing, Pool, Reader};
 
 /// The preview and both download checks must agree about the selected family,
@@ -175,39 +177,71 @@ impl Download {
             "wrong job input"
         );
         storage::download::prepare(job, options, cancel, protected, |sink| {
-            let client = self.client.as_ref().ok_or(NetworkError::Changed)?;
+            let client = self.client.as_ref().ok_or_else(|| {
+                diagnostics::attach(
+                    NetworkError::Changed,
+                    Phase::Connection,
+                    None,
+                    Reason::ConnectionChanged,
+                )
+            })?;
             ensure!(
                 client.matches(&self.source.location),
-                NetworkError::Password
+                diagnostics::attach(
+                    NetworkError::Password,
+                    Phase::Connection,
+                    None,
+                    Reason::LoginRevoked
+                )
             );
             let result =
                 client.transfer(self.password.take(), &|| cancel.is_cancelled(), |reader| {
-                    let listing = reader.selected_parent(parts, self.source.directory)?;
+                    let listing = reader
+                        .selected_parent(parts, self.source.directory)
+                        .map_err(|error| {
+                            diagnostics::attach(
+                                error,
+                                Phase::Selection,
+                                Some(name),
+                                Reason::Network,
+                            )
+                        })?;
                     if self.source.directory {
                         drop(listing);
                         tree(reader, sink, parts, Path::new(""), cancel)
                     } else if job.plan.mode == ImportMode::ExtractRar {
-                        let family = remote_volume_family(&listing, name)?;
+                        let family = volume_family(&listing, name, Phase::ArchiveScan)?;
                         let names = family.iter().map(|i| i.name.as_str().into()).collect();
                         let volumes = storage::volume_names(names, name.as_ref())?;
                         ensure!(
                             volumes
                                 .iter()
                                 .any(|(original, _)| original.to_str() == Some(name.as_str())),
-                            "selected volume disappeared"
+                            diagnostics::attach(
+                                NetworkError::Changed,
+                                Phase::Selection,
+                                Some(name),
+                                Reason::Network
+                            )
                         );
                         for (original, local) in volumes {
                             let mut parts = parent.to_vec();
                             parts.push(original.into_string().map_err(|_| NetworkError::Invalid)?);
-                            sink.file(Path::new(&local), |out| reader.stream(&parts, out))?;
+                            copy_file(reader, sink, &parts, Path::new(&local))?;
                         }
-                        if family != remote_volume_family(&reader.list(parent)?, name)? {
-                            return Err(NetworkError::Changed.into());
-                        }
-                        Ok(())
+                        let listing = reader.list(parent).map_err(|error| {
+                            diagnostics::attach(
+                                error,
+                                Phase::ArchiveRecheck,
+                                Some(name),
+                                Reason::Network,
+                            )
+                        })?;
+                        let after = volume_family(&listing, name, Phase::ArchiveRecheck)?;
+                        verify_listing(&family, &after, Phase::ArchiveRecheck)
                     } else {
                         drop(listing);
-                        sink.file(Path::new(name), |out| reader.stream(parts, out))
+                        copy_file(reader, sink, parts, Path::new(name))
                     }
                 });
             if !cancel.is_cancelled()
@@ -217,12 +251,62 @@ impl Download {
                     .and_then(|e: &anyhow::Error| e.downcast_ref::<NetworkError>())
                     == Some(&NetworkError::Cancelled)
             {
-                return Err(NetworkError::Password.into());
+                return Err(diagnostics::attach(
+                    NetworkError::Password,
+                    Phase::Connection,
+                    None,
+                    Reason::LoginRevoked,
+                ));
             }
             result
         })
     }
 }
+
+fn volume_family<'a>(
+    listing: &'a DirectoryListing,
+    name: &str,
+    phase: Phase,
+) -> Result<Vec<&'a RemoteItem>> {
+    remote_volume_family(listing, name)
+        .map_err(|error| diagnostics::attach(error, phase, Some(name), Reason::Network))
+}
+
+fn copy_file(
+    reader: &mut Reader,
+    sink: &mut storage::download::Sink,
+    source: &[String],
+    local: &Path,
+) -> Result<()> {
+    sink.file(local, |out| {
+        reader.stream(source, out).map_err(|error| {
+            diagnostics::track(error, Phase::FileRead, source.last().map(String::as_str))
+        })
+    })
+}
+
+fn complete_listing(
+    reader: &mut Reader,
+    source: &[String],
+    phase: Phase,
+) -> Result<Vec<RemoteItem>> {
+    let name = source.last().map(String::as_str);
+    let listing = reader
+        .list(source)
+        .map_err(|error| diagnostics::attach(error, phase, name, Reason::Network))?;
+    if let Some(entry) = listing.omitted.first() {
+        return Err(diagnostics::attach(
+            NetworkError::UnsupportedEntry,
+            phase,
+            Some(&entry.name),
+            Reason::Omitted {
+                count: listing.omitted.len(),
+            },
+        ));
+    }
+    Ok(listing.complete()?)
+}
+
 fn tree(
     reader: &mut Reader,
     sink: &mut storage::download::Sink,
@@ -231,7 +315,7 @@ fn tree(
     cancel: &Cancellation,
 ) -> Result<()> {
     cancel.check()?;
-    let listing = reader.list(source)?.complete()?;
+    let listing = complete_listing(reader, source, Phase::DirectoryScan)?;
     // Preserve the unmodified listing for the source-change check below.
     let mut order: Vec<_> = listing.iter().collect();
     order.sort_by_key(|item| {
@@ -245,11 +329,69 @@ fn tree(
             sink.directory(&next)?;
             tree(reader, sink, &remote, &next, cancel)?;
         } else {
-            sink.file(&next, |out| reader.stream(&remote, out))?;
+            copy_file(reader, sink, &remote, &next)?;
         }
     }
-    if listing != reader.list(source)?.complete()? {
-        return Err(NetworkError::Changed.into());
+    let after = complete_listing(reader, source, Phase::DirectoryRecheck)?;
+    verify_listing(&listing, &after, Phase::DirectoryRecheck)
+}
+
+fn verify_listing<T: Borrow<RemoteItem> + PartialEq>(
+    before: &[T],
+    after: &[T],
+    phase: Phase,
+) -> Result<()> {
+    if before == after {
+        return Ok(());
+    }
+    // The reader has rejected ambiguous or duplicate names. An SMB server may
+    // enumerate equivalent sort keys in a different order, so match exact names.
+    let changed = |name: &str, change| {
+        diagnostics::attach(
+            NetworkError::Changed,
+            phase,
+            Some(name),
+            Reason::Listing {
+                before: before.len(),
+                after: after.len(),
+                change,
+            },
+        )
+    };
+    let mut current: HashMap<_, _> = after
+        .iter()
+        .map(|item| {
+            let item = item.borrow();
+            (item.name.as_str(), item)
+        })
+        .collect();
+    for previous in before {
+        let previous = previous.borrow();
+        let name = previous.name.as_str();
+        let Some(item) = current.remove(name) else {
+            return Err(changed(name, EntryChange::Removed));
+        };
+        if previous.directory != item.directory {
+            return Err(changed(
+                name,
+                EntryChange::Type {
+                    before: previous.directory,
+                    after: item.directory,
+                },
+            ));
+        }
+        let before = EntryMetadata::from(previous);
+        let after = EntryMetadata::from(item);
+        if before != after {
+            return Err(changed(name, EntryChange::Metadata { before, after }));
+        }
+    }
+    if let Some(item) = after
+        .iter()
+        .map(Borrow::borrow)
+        .find(|item| current.contains_key(item.name.as_str()))
+    {
+        return Err(changed(&item.name, EntryChange::Added));
     }
     Ok(())
 }
@@ -257,6 +399,70 @@ fn tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn item(name: &str) -> RemoteItem {
+        RemoteItem {
+            name: name.into(),
+            directory: false,
+            size: Some(4),
+            modified: Some((10, 2)),
+        }
+    }
+
+    #[test]
+    fn recheck_accepts_a_permutation_of_the_same_exact_entries() -> Result<()> {
+        let a = item("Game.exe");
+        let b = item("game.exe");
+        verify_listing(&[&a, &b], &[&b, &a], Phase::ArchiveRecheck)
+    }
+
+    #[test]
+    fn recheck_reports_the_first_actual_difference_in_exact_names_and_metadata() {
+        let original = item("Game.exe");
+        let changed = |after: &[RemoteItem], text: &str| {
+            let error = verify_listing(
+                std::slice::from_ref(&original),
+                after,
+                Phase::DirectoryRecheck,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<NetworkError>(),
+                Some(&NetworkError::Changed)
+            );
+            assert!(diagnostics::detail(&error).unwrap().contains(text));
+        };
+        changed(
+            &[item("game.exe")],
+            "「Game.exe」。传输开始时存在的条目已消失",
+        );
+        changed(
+            &[original.clone(), item("extra.dll")],
+            "「extra.dll」。发现传输开始后新增的条目",
+        );
+        changed(
+            &[RemoteItem {
+                directory: true,
+                ..original.clone()
+            }],
+            "类型从文件变为目录",
+        );
+        changed(
+            &[RemoteItem {
+                size: Some(5),
+                ..original.clone()
+            }],
+            "4 字节 变为 5 字节",
+        );
+        changed(
+            &[RemoteItem {
+                modified: Some((10, 3)),
+                ..original.clone()
+            }],
+            "10.000000002 变为 10.000000003",
+        );
+    }
+
     #[test]
     fn blocked_volume_is_scoped_to_the_selected_archive() {
         use wdeck_remote::{Omission, OmittedEntry};

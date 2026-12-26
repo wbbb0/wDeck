@@ -67,6 +67,7 @@ fn preparing(mode: ImportMode, phase: Option<WorkPhase>) -> &'static str {
         (WorkPhase::Copy, _) => "正在复制到暂存",
         (WorkPhase::ReadVolumes, _) => "正在将 RAR 分卷缓存到暂存区",
         (WorkPhase::Extract, _) => "正在解包到暂存",
+        (WorkPhase::VerifySource, _) => "正在校验来源",
         (WorkPhase::Verify, ImportMode::Reference | ImportMode::Move) => "正在校验原文件",
         (WorkPhase::Verify, _) => "正在校验暂存文件",
     }
@@ -106,6 +107,14 @@ fn blocked_reason(block: wdeck_storage::PlanBlock) -> &'static str {
         PlanBlock::MoveVolume => "来源和目标不在同一合规本地挂载",
         PlanBlock::NoSpace => "目标可用空间小于预计写入量",
     }
+}
+
+pub(crate) fn verified_label(progress: wdeck_storage::Progress) -> String {
+    format!(
+        "已校验 {} · {} 项",
+        byte_label(Some(progress.bytes)),
+        progress.entries
+    )
 }
 
 fn byte_label(bytes: Option<u64>) -> String {
@@ -160,6 +169,117 @@ pub(crate) fn task_issue(task: &Task, failure: Issue) -> &'static str {
         (ImportMode::Move, Issue::Review) if task.step == Step::Confirm => "请重新确认移动",
         _ => issue(failure),
     }
+}
+
+fn password_field(task: &Task) -> Option<Field> {
+    if matches!(
+        task.network_error,
+        Some(
+            wdeck_protocol::NetworkError::Password
+                | wdeck_protocol::NetworkError::Denied
+                | wdeck_protocol::NetworkError::Vault
+        )
+    ) {
+        Some(Field::new("network-password", "输入连接密码并重试").password())
+    } else if matches!(task.issue, Some(Issue::NeedPassword | Issue::BadPassword)) {
+        Some(Field::new("password", "输入密码并重试").password())
+    } else {
+        None
+    }
+}
+
+fn create_retry(task: &Task) -> Field {
+    button("retry-create", "重新核对并创建任务")
+        .unavailable_if(selected_source_kind(task).is_none(), RESELECT_SOURCE)
+}
+
+fn prepare_retry(task: &Task) -> Field {
+    let missing_scope = task
+        .prepared
+        .as_ref()
+        .is_some_and(|job| job_source_kind(task, job).is_none());
+    button("retry", "重新准备文件").unavailable_if(missing_scope, RESELECT_SOURCE)
+}
+
+pub(crate) fn failure_title(task: &Task) -> &'static str {
+    if task.step == Step::Preparing && password_field(task).is_some() {
+        "导入需要密码"
+    } else {
+        "导入未完成"
+    }
+}
+
+pub(crate) fn failure(task: &Task) -> Page {
+    let issue = task.issue.expect("a failure dialog requires an issue");
+    let mut page = Page::new(format!("import-failure/{}", task.id), failure_title(task))
+        .style(Style::Dialog)
+        .note(task_issue(task, issue));
+    page.revision = task.revision;
+    let phase = match task.step {
+        Step::Creating => "核对导入位置",
+        Step::Preparing => match task.mode {
+            ImportMode::Reference => "检查来源文件",
+            ImportMode::Copy if task.remote.is_some() => "下载或校验文件",
+            ImportMode::Copy => "复制或校验文件",
+            ImportMode::ExtractRar => "读取或解包 RAR",
+            ImportMode::Move => "检查待移动的目录",
+        },
+        Step::Confirm | Step::Publishing => "发布到游戏库",
+        _ => "核对入库结果",
+    };
+    page.push(
+        Field::new("failure-phase", "处理阶段")
+            .readonly()
+            .note(phase),
+    );
+    for (index, line) in task
+        .failure_detail
+        .as_deref()
+        .into_iter()
+        .chain(task.failure_summary.as_deref())
+        .flat_map(|text| {
+            let mut rest = text;
+            std::iter::from_fn(move || {
+                if rest.is_empty() {
+                    return None;
+                }
+                let end = rest.char_indices().nth(24).map_or(rest.len(), |(i, _)| i);
+                let line = &rest[..end];
+                rest = &rest[end..];
+                Some(line)
+            })
+        })
+        .take(8)
+        .enumerate()
+    {
+        page.push(Field::new(format!("failure-detail-{index}"), line).readonly());
+    }
+    let retry = match task.step {
+        Step::Creating => Some(create_retry(task)),
+        Step::Preparing => match password_field(task) {
+            Some(field) => {
+                if field.key == "password" {
+                    page.push(
+                        Field::new("remember", "本次会话记住密码").toggle(task.remember_password),
+                    );
+                }
+                page.cursor = field.key.clone();
+                page.push(field.primary());
+                None
+            }
+            None => Some(prepare_retry(task)),
+        },
+        _ => None,
+    };
+    if let Some(field) = retry.filter(|field| !field.disabled) {
+        page.push(field.confirm(Emphasis::Primary));
+    }
+    page.push(Field::new("failure-dismiss", "关闭").cancel());
+    page
+}
+
+pub(crate) fn failure_link() -> Field {
+    button("failure-details", "查看失败详情")
 }
 
 pub(crate) fn destination(task: &Task) -> Result<PathBuf> {
@@ -265,7 +385,7 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
         .map(|failure| task_issue(task, failure))
         .unwrap_or(&task.message)
         .into();
-    if task.step == Step::Preparing {
+    if matches!(task.step, Step::Preparing | Step::Publishing) {
         if let Some(progress) = task
             .progress
             .filter(|progress| progress.bytes != 0 || progress.entries != 0)
@@ -277,6 +397,13 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
                 WorkPhase::Copy => "已复制",
                 WorkPhase::ReadVolumes => "已缓存",
                 WorkPhase::Extract => "已解包",
+                WorkPhase::VerifySource if task.mode == ImportMode::ExtractRar => "已校验分卷",
+                WorkPhase::VerifySource => "已校验来源",
+                WorkPhase::Verify
+                    if matches!(task.mode, ImportMode::Copy | ImportMode::ExtractRar) =>
+                {
+                    "已校验暂存"
+                }
                 WorkPhase::Verify => "已校验",
             };
             page.progress = format!(
@@ -476,49 +603,26 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
                 page.path("create-source", "来源", source);
             }
             if task.issue.is_some() {
-                page.push(
-                    button("retry-create", "重新核对并创建任务")
-                        .unavailable_if(selected_source_kind(task).is_none(), RESELECT_SOURCE),
-                );
+                page.push(create_retry(task));
             } else {
                 page.note = "正在核对导入位置。".into();
             }
         }
         Step::Preparing => {
-            if matches!(
-                task.network_error,
-                Some(
-                    wdeck_protocol::NetworkError::Password
-                        | wdeck_protocol::NetworkError::Denied
-                        | wdeck_protocol::NetworkError::Vault
-                )
-            ) {
-                page.push(
-                    Field::new("network-password", "输入连接密码并重试")
-                        .password()
-                        .primary(),
-                );
-                page.cursor = "network-password".into();
-                page.push(button("retry", "使用当前连接重试").footer(Nav::Y, Emphasis::Normal));
-            } else if matches!(task.issue, Some(Issue::NeedPassword | Issue::BadPassword)) {
-                page.push(
-                    Field::new("remember", "本次会话记住密码").toggle(task.remember_password),
-                );
-                page.push(
-                    Field::new("password", "输入密码并重试")
-                        .password()
-                        .primary(),
-                );
-                page.cursor = "password".into();
+            if let Some(field) = password_field(task) {
+                if field.key == "password" {
+                    page.push(
+                        Field::new("remember", "本次会话记住密码").toggle(task.remember_password),
+                    );
+                } else {
+                    page.push(button("retry", "使用当前连接重试").footer(Nav::Y, Emphasis::Normal));
+                }
+                page.cursor = field.key.clone();
+                page.push(field.primary());
             } else if task.issue.is_some() {
-                let missing_scope = task
-                    .prepared
-                    .as_ref()
-                    .is_some_and(|job| job_source_kind(task, job).is_none());
                 page.push(
-                    button("retry", "重新准备文件")
+                    prepare_retry(task)
                         .primary()
-                        .unavailable_if(missing_scope, RESELECT_SOURCE)
                         .footer(Nav::Y, Emphasis::Primary),
                 );
                 page.primary = "retry".into();
@@ -706,6 +810,9 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
             page.push(button("abandon-move", "原目录仍在时放弃移动").note("保留两处所有文件"));
         }
         Step::Publishing | Step::Cancelling | Step::Review | Step::Trashing => {}
+    }
+    if task.import_failed() {
+        page.push(failure_link());
     }
     if task
         .relocation
@@ -923,6 +1030,31 @@ mod tests {
         assert_eq!(status(&task), "等待补齐分卷");
         let volume = page("import:test", &task, &MoveRoots::default(), false);
         assert!(volume.field("retry").is_some() && volume.field("password").is_none());
+    }
+
+    #[test]
+    fn failure_dialog_can_request_a_secret_and_contains_only_approved_diagnostics() {
+        let mut task = Task::new("/fixtures/private-library".into());
+        task.source = Some("/fixtures/private-source/locked.rar".into());
+        task.message = "internal message with sensitive text".into();
+        task.mode = ImportMode::ExtractRar;
+        task.step = Step::Preparing;
+        task.issue = Some(Issue::BadPassword);
+        task.failure_detail = Some("压缩包密码未能解锁档案".into());
+        let dialog = failure(&task);
+        assert_eq!(dialog.title, "导入需要密码");
+        assert_eq!(dialog.cursor, "password");
+        assert!(matches!(
+            dialog.field("password").unwrap().control,
+            wdeck_protocol::Control::Text { secret: true, .. }
+        ));
+        assert!(dialog.field("password").unwrap().value.is_empty());
+        assert!(dialog.accepts(dialog.revision, "failure-dismiss", ""));
+        let data = serde_json::to_string(&dialog).unwrap();
+        assert!(data.contains("压缩包密码未能解锁档案"));
+        for private in ["private-library", "private-source", "sensitive text"] {
+            assert!(!data.contains(private));
+        }
     }
 
     #[test]

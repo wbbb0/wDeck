@@ -343,6 +343,7 @@ pub enum WorkPhase {
     Copy,
     ReadVolumes,
     Extract,
+    VerifySource,
     Verify,
 }
 

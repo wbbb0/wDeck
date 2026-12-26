@@ -98,7 +98,7 @@ impl ArchiveSource {
             limits,
             ..WorkOptions::default()
         };
-        let mut walk = TreeWalk::new(&options, cancel, WorkPhase::Verify);
+        let mut walk = TreeWalk::new(&options, cancel, WorkPhase::VerifySource);
         for volume in &self.volumes {
             cancel.check()?;
             let file = source.read_path(&volume.original).map_err(|error| {

@@ -4,12 +4,14 @@ mod listing;
 mod pipe;
 mod pool;
 mod private_io;
+mod read_failure;
 mod reader;
 mod smb;
 mod vault;
 
 pub use listing::{DirectoryListing, Omission, OmittedEntry};
 pub use pool::{Client, NewConnection, Pool, Reader};
+pub use read_failure::{FileStamp, ReadFailure, ReadPhase};
 pub use reader::reader_main;
 use wdeck_protocol::{
     ConnectionInfo, Endpoint, NetworkError, NetworkProtocol, NetworkSummary, RemotePath,

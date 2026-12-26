@@ -760,7 +760,7 @@ pub(crate) fn verify_with_move(
                 None,
                 &options,
                 cancel,
-                WorkPhase::Verify,
+                WorkPhase::VerifySource,
                 false,
             )?;
             if !prepared.tree.matches_content(&tree) {

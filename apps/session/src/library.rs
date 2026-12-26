@@ -1258,6 +1258,9 @@ impl Core {
     }
     pub(super) fn refresh_import(&mut self) -> Result<()> {
         if let Some(t) = self.focus.active().filter(|a| a.role == Some(Role::Import)) {
+            if !self.has_internal_editor() && !self.control.keyboard.busy() {
+                self.workflow.show_pending_failure(&t.task);
+            }
             if let Some(p) = self.workflow.page(&t.task) {
                 self.present(Role::Import, View::Import(t.task), p);
             } else {
@@ -1302,6 +1305,12 @@ impl Core {
                         {
                             self.hide_toast()?;
                         }
+                    }
+                }
+                Outcome::ImportFailed(t) => {
+                    if let Some(toast) = self.notices.push_import_failure(t) {
+                        refresh_notices = true;
+                        self.toast(toast);
                     }
                 }
                 Outcome::OpenPicker(purpose, path) => {

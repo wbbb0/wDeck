@@ -1,8 +1,8 @@
 //! One isolated Samba context per process. Resolve the public libsmbclient ABI
 //! at runtime so local browsing still works on distributions without Samba.
 use super::{
-    check_parts, private_io::Secret, reader::Provider, DirectoryListing, NetworkError as Error,
-    Omission, Result,
+    check_parts, private_io::Secret, reader::Provider, DirectoryListing, FileStamp,
+    NetworkError as Error, Omission, ReadFailure, ReadPhase, Result,
 };
 use libc::{c_char, c_int, c_void};
 use std::{
@@ -222,7 +222,7 @@ impl Smb {
         }
         CString::new(url).map_err(|_| Error::Invalid)
     }
-    unsafe fn stamp(&self, file: Ptr) -> Result<(u64, i64, i64)> {
+    unsafe fn stamp(&self, file: Ptr) -> Result<FileStamp> {
         let mut s = std::mem::zeroed::<libc::stat>();
         if (self.stat)(self.ctx, file, &mut s) != 0 {
             return Err(last_error());
@@ -230,7 +230,54 @@ impl Smb {
         if s.st_mode & libc::S_IFMT != libc::S_IFREG || s.st_size < 0 {
             return Err(Error::Invalid);
         }
-        Ok((s.st_size as u64, s.st_mtime, s.st_mtime_nsec))
+        Ok(FileStamp {
+            size: s.st_size as u64,
+            modified: (s.st_mtime, s.st_mtime_nsec),
+        })
+    }
+
+    unsafe fn stream_open(
+        &self,
+        file: Ptr,
+        out: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> std::result::Result<(), ReadFailure> {
+        let before = self
+            .stamp(file)
+            .map_err(ReadFailure::operation(ReadPhase::StatBefore))?;
+        let mut total = 0;
+        let mut buf = vec![0u8; super::CHUNK];
+        let read_error = ReadFailure::operation(ReadPhase::Read);
+        loop {
+            let size = (self.read)(self.ctx, file, buf.as_mut_ptr().cast(), buf.len());
+            if size < 0 {
+                return Err(read_error(last_error()));
+            }
+            if size == 0 {
+                break;
+            }
+            let chunk = buf
+                .get(..size as usize)
+                .ok_or_else(|| read_error(Error::Invalid))?;
+            total += size as u64;
+            if total > before.size {
+                return Err(ReadFailure::LongRead {
+                    expected: before.size,
+                    read: total,
+                });
+            }
+            out(chunk).map_err(ReadFailure::operation(ReadPhase::Read))?;
+        }
+        let after = self
+            .stamp(file)
+            .map_err(ReadFailure::operation(ReadPhase::StatAfter))?;
+        if before != after || total != before.size {
+            return Err(ReadFailure::EndOfFile {
+                before,
+                after,
+                read: total,
+            });
+        }
+        Ok(())
     }
 }
 fn omission(attrs: u16) -> Option<Omission> {
@@ -318,38 +365,24 @@ impl Provider for Smb {
             .sort_by_cached_key(|v| (!v.directory, v.name.to_lowercase()));
         Ok(listing)
     }
-    fn stream(&mut self, path: &[String], out: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    fn stream(
+        &mut self,
+        path: &[String],
+        out: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> std::result::Result<(), ReadFailure> {
+        let open_error = ReadFailure::operation(ReadPhase::Open);
         if self.root.is_empty() && path.len() < 2 {
-            return Err(Error::Invalid);
+            return Err(open_error(Error::Invalid));
         }
-        let url = self.url(path)?;
+        let url = self.url(path).map_err(open_error)?;
         unsafe {
             let file = (self.open)(self.ctx, url.as_ptr(), libc::O_RDONLY, 0);
             if file.is_null() {
-                return Err(last_error());
+                return Err(open_error(last_error()));
             }
-            let stamp = self.stamp(file)?;
-            let mut total = 0;
-            let mut buf = vec![0u8; super::CHUNK];
-            loop {
-                let size = (self.read)(self.ctx, file, buf.as_mut_ptr().cast(), buf.len());
-                if size < 0 {
-                    return Err(last_error());
-                }
-                if size == 0 {
-                    break;
-                }
-                total += size as u64;
-                if total > stamp.0 {
-                    return Err(Error::Changed);
-                }
-                out(&buf[..size as usize])?;
-            }
-            if stamp != self.stamp(file)? || stamp.0 != total {
-                return Err(Error::Changed);
-            }
+            self.stream_open(file, out)?;
             if (self.close)(self.ctx, file) != 0 {
-                return Err(last_error());
+                return Err(ReadFailure::operation(ReadPhase::Close)(last_error()));
             }
         }
         Ok(())

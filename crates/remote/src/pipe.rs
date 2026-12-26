@@ -210,6 +210,7 @@ impl Pipe {
                     sink(&buf[..n])?;
                 }
                 Reply::Ok => return Ok(()),
+                Reply::ReadError(failure) => return Err(failure.into_error()),
                 _ => return Err(NetworkError::Invalid.into()),
             }
         }

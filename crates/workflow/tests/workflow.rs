@@ -4,7 +4,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use uuid::Uuid;
 use wdeck_protocol::{Artwork, Pick, PickedPath, Runner};
@@ -378,10 +378,11 @@ fn rejected_prepare_result_stays_actionable_until_sqlite_recovers() -> Result<()
         while wizard.busy() {
             outcomes.extend(event(&mut wizard, &fixture, register)?);
         }
-        assert!(outcomes.iter().any(|outcome| matches!(
-            outcome,
-            Outcome::Notify(toast) if toast.id == key && toast.body.contains("准备结果暂未保存")
-        )));
+        let [Outcome::ImportFailed(failure)] = outcomes.as_slice() else {
+            panic!("expected one preparation failure notice");
+        };
+        assert_eq!(failure.id, key);
+        assert!(failure.body.contains("准备结果暂未保存"));
         let pending = wdeck_storage::list(&fixture.db)?.pop().unwrap();
         assert_eq!(pending.state, JobState::Pending);
         assert!(pending.prepared.is_none());
@@ -389,7 +390,39 @@ fn rejected_prepare_result_stays_actionable_until_sqlite_recovers() -> Result<()
         assert!(!blocked.error.is_empty());
         assert!(blocked.accepts(blocked.revision, "retry", ""));
         assert!(blocked.accepts(blocked.revision, "reopen-plan", ""));
-        field(&mut wizard, &fixture, &key, "retry", "")?;
+        wizard.show_pending_failure(&key);
+        let modal = wizard.page(&key).unwrap();
+        assert!(modal.dialog() && modal.accepts(modal.revision, "failure-dismiss", ""));
+        assert!(!serde_json::to_string(&modal)?
+            .contains(fixture._temp.path().to_string_lossy().as_ref()));
+        assert!(modal.accepts(modal.revision, "retry", ""));
+        assert_eq!(
+            modal.field("retry").unwrap().footer.unwrap().nav,
+            wdeck_protocol::Nav::Y
+        );
+        wizard.back(&fixture.db, &key)?;
+        wizard.show_pending_failure(&key);
+        assert!(!wizard.page(&key).unwrap().dialog());
+        assert!(wizard
+            .field(
+                &fixture.db,
+                &key,
+                modal.revision,
+                "failure-dismiss",
+                String::new(),
+                register
+            )?
+            .is_empty());
+        field(&mut wizard, &fixture, &key, "failure-details", "")?;
+        assert!(wizard.page(&key).unwrap().dialog());
+        let retried = field(&mut wizard, &fixture, &key, "retry", "")?;
+        let [Outcome::ImportFailed(next)] = retried.as_slice() else {
+            panic!("retry should report that SQLite remains unavailable");
+        };
+        assert!(next.generation > failure.generation);
+        wizard.show_pending_failure(&key);
+        assert!(wizard.page(&key).unwrap().dialog());
+        field(&mut wizard, &fixture, &key, "failure-dismiss", "")?;
         assert!(!wizard.busy());
         assert_eq!(
             wdeck_storage::load(&fixture.db, pending.id)?
@@ -484,9 +517,12 @@ fn rejected_cancel_and_confirm_writes_leave_the_prepared_task_intact() -> Result
          END;",
     )?;
     assert!(wizard.cancel(&fixture.db, &key).is_err());
-    assert!(field(&mut wizard, &fixture, &key, "confirm", "").is_err());
+    let failures = field(&mut wizard, &fixture, &key, "confirm", "")?;
+    assert!(matches!(failures.as_slice(), [Outcome::ImportFailed(_)]));
     assert!(!wizard.busy());
-    assert_eq!(wizard.page(&key).unwrap(), original);
+    let still_confirming = wizard.page(&key).unwrap();
+    assert_eq!(still_confirming.id, original.id);
+    assert!(still_confirming.accepts(still_confirming.revision, "confirm", ""));
     assert_eq!(
         wdeck_storage::load(&fixture.db, ready.id)?,
         Some(ready.clone())
@@ -584,7 +620,7 @@ fn plan_shows_real_space_and_refuses_a_sparse_file_larger_than_available_space()
 }
 
 #[test]
-fn queued_cancel_creates_no_job_and_preparing_cancel_reports_safe_cleanup() -> Result<()> {
+fn queued_cancel_creates_no_job_and_preparing_cancel_cleans_up_quietly() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut wizard = fixture.open()?;
     let archive = fixture._temp.path().join("waiting.rar");
@@ -638,7 +674,7 @@ fn queued_cancel_creates_no_job_and_preparing_cancel_reports_safe_cleanup() -> R
     while wizard.busy() {
         outcomes.extend(event(&mut wizard, &fixture, register)?);
     }
-    assert!(outcomes.iter().any(|outcome| matches!(outcome, Outcome::Notify(toast) if toast.id == first && toast.body.contains("暂存清理完成"))));
+    assert!(!outcomes.iter().any(|outcome| matches!(outcome, Outcome::Notify(toast) | Outcome::ImportFailed(toast) if toast.id == first)));
     assert!(wizard.page(&first).is_none());
     assert!(next.join("entry.exe").is_file());
     assert!(fixture.source.join("起動.exe").is_file());
@@ -1722,9 +1758,11 @@ fn replacement_interruption_is_reviewable_and_restorable_without_the_workflow_ro
         .execute("DELETE FROM workflow_tasks WHERE task_key=?", [&key])?;
 
     let mut wizard = open()?;
-    event(&mut wizard, &fixture, |_, _, _| {
-        panic!("orphan was registered")
-    })?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, |_, _, _| {
+            panic!("orphan was registered")
+        })?;
+    }
     assert!(wizard
         .cards()
         .iter()
@@ -1735,9 +1773,11 @@ fn replacement_interruption_is_reviewable_and_restorable_without_the_workflow_ro
     wizard.cancel(&fixture.db, &key)?;
     assert!(wizard.page(&key).is_some());
     field(&mut wizard, &fixture, &key, "operation-check", "")?;
-    event(&mut wizard, &fixture, |_, _, _| {
-        panic!("orphan was registered")
-    })?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, |_, _, _| {
+            panic!("orphan was registered")
+        })?;
+    }
     assert_eq!(storage::pending_operations(&fixture.db)?, intents);
     fixture
         .db
@@ -1745,7 +1785,9 @@ fn replacement_interruption_is_reviewable_and_restorable_without_the_workflow_ro
 
     fs::write(&target, b"new unrelated occupant")?;
     field(&mut wizard, &fixture, &key, "operation-check", "")?;
-    event(&mut wizard, &fixture, register)?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
     let conflict = wizard.page(&key).unwrap();
     assert!(!conflict.accepts(conflict.revision, "operation-review-restore", ""));
     assert_eq!(fs::read(&target)?, b"new unrelated occupant");
@@ -1754,7 +1796,9 @@ fn replacement_interruption_is_reviewable_and_restorable_without_the_workflow_ro
     drop(wizard);
 
     let mut wizard = open()?;
-    event(&mut wizard, &fixture, register)?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
     field(&mut wizard, &fixture, &key, "operation-review-restore", "")?;
     let confirm = wizard.page(&key).unwrap();
     assert!(confirm.accepts(confirm.revision, "operation-restore", ""));
@@ -1780,13 +1824,25 @@ fn completed_rename_with_stale_protection_remains_reviewable_until_rechecked() -
     let key = start_copy(&mut wizard, &fixture)?;
     reach_confirm(&mut wizard, &fixture, &key)?;
     field(&mut wizard, &fixture, &key, "confirm", "")?;
-    event(&mut wizard, &fixture, register)?;
-    let completed = wizard.events().recv_timeout(Duration::from_secs(5))?;
-    assert!(fixture.library.join("OTHER/作品/起動.exe").is_file());
+    while wdeck_storage::pending_operations(&fixture.db)?.is_empty() {
+        event(&mut wizard, &fixture, register)?;
+    }
+    // Leave all post-authorization messages queued until protection changes.
+    let entry = fixture.library.join("OTHER/作品/起動.exe");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !entry.is_file() {
+        anyhow::ensure!(
+            Instant::now() < deadline,
+            "publication did not rename files"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
     wizard.set_protected_roots(vec![fixture._temp.path().join("another-installation")])?;
-    wizard.handle(&fixture.db, completed, |_, _, _| {
-        panic!("stale report registered a game")
-    })?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, |_, _, _| {
+            panic!("stale report registered a game")
+        })?;
+    }
     assert!(wizard.events().is_empty() && !wizard.busy());
     assert_eq!(fixture.count()?, 0);
     assert_eq!(wdeck_storage::pending_operations(&fixture.db)?.len(), 1);
@@ -1975,7 +2031,7 @@ fn review_card_can_be_parked_until_next_session_without_deleting_evidence() -> R
                 anyhow::bail!("fixture index failure")
             })?
             .iter()
-            .any(|message| matches!(message, Outcome::Notify(_)))
+            .any(|message| matches!(message, Outcome::ImportFailed(_)))
             {
                 break;
             }
@@ -2125,7 +2181,7 @@ fn reopening_workflow_reconciles_visible_directory_after_registration_rollback()
             })?;
             if outputs
                 .iter()
-                .any(|output| matches!(output, Outcome::Notify(_)))
+                .any(|output| matches!(output, Outcome::ImportFailed(_)))
             {
                 break;
             }
@@ -2134,7 +2190,12 @@ fn reopening_workflow_reconciles_visible_directory_after_registration_rollback()
         assert_eq!(fixture.count()?, 0);
     }
     let mut wizard = fixture.open()?;
-    let outputs = event(&mut wizard, &fixture, register)?;
+    let outputs = loop {
+        let outcomes = event(&mut wizard, &fixture, register)?;
+        if !outcomes.is_empty() || !wizard.busy() {
+            break outcomes;
+        }
+    };
     assert!(matches!(
         outputs.as_slice(),
         [Outcome::Published(_), Outcome::Notify(_)]

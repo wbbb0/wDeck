@@ -34,8 +34,9 @@ export component LibraryBackdrop inherits Rectangle {
 
 }
 
-component Tile inherits Rectangle {
+export component Tile inherits Rectangle {
     in property <Cover> data;
+    in property <float> details-opacity:1;
     private property <bool> has-status:root.data.running || root.data.starting || root.data.paused;
     private property <bool> status-icon:root.data.paused || root.data.starting;
     private property <bool> has-badge:root.data.favorite || root.has-status;
@@ -45,13 +46,15 @@ component Tile inherits Rectangle {
         if root.data.pix.width == 0 : Rectangle {
             background:@linear-gradient(138deg,Palette.raised 0%,Palette.paper 95%);
             Label {x:12*Palette.u;width:parent.width - self.x*2; y:(root.has-badge ? 34 : 11)*Palette.u;height:max(0px,parent.height - self.y - 35*Palette.u);
+                opacity:root.details-opacity;
                 wrap:word-wrap; font-size:16*Palette.u; font-weight:750; text:root.data.title;vertical-alignment:top;}
             Label {x:12*Palette.u;width:parent.width - self.x*2; y:parent.height - 34*Palette.u;height:24*Palette.u;
+                opacity:root.details-opacity;
                 font-size:12*Palette.u; color:Palette.subtle; text:root.data.detail;}
         }
         if root.has-badge : Rectangle {
             x:6*Palette.u; y:self.x; height:22*Palette.u; width:(root.data.favorite && root.has-status ? 49 : 24)*Palette.u;
-            background:#000b; border-radius:9*Palette.u;
+            background:#000b; border-radius:9*Palette.u;opacity:root.details-opacity;
             if root.data.favorite || (root.data.running && !root.status-icon) : Label {
                 x:root.status-icon ? 4*Palette.u : 0px;
                 width:root.status-icon ? 24*Palette.u : parent.width;height:parent.height;
@@ -77,6 +80,8 @@ component Tile inherits Rectangle {
 export component Library inherits Rectangle {
     in property <[Cover]> recent;
     in property <[Cover]> grid;
+    in property <string> recent-launch-source;
+    in property <string> grid-launch-source;
     in property <int> count;
     in property <int> columns;
     in property <int> current;
@@ -120,18 +125,17 @@ export component Library inherits Rectangle {
     property <length> travel: self.height;
     property <length> y-offset: travel*displacement;
     animate y-offset {duration: root.dragging || !root.visible ? 0ms : Palette.smooth;easing:cubic-bezier(0.2,0.77,0.14,1);}
-    public pure function entry(index: int, recent: bool, play: bool, settled: bool) -> EntryBounds {
+    public pure function entry(index: int, recent: bool, settled: bool) -> EntryBounds {
         let offset-x = settled ? self.pitch*self.shift : history-view.offset-x;
         let offset-y = settled ? self.line*self.scroll : grid-view.offset-y;
         let displacement = settled ? self.travel*self.displacement : self.y-offset;
         let grid-top = (self.have-recent ? self.travel - displacement : 0px) + grid-view.y;
-        let x = play ? play-btn.x : recent ? self.side + index*self.pitch - offset-x
+        let x = recent ? self.side + index*self.pitch - offset-x
             : self.side + mod(index,max(1,self.columns))*self.pitch;
-        let y = play ? play-btn.y - displacement : recent ? history-view.y + 8*Palette.u - displacement
+        let y = recent ? history-view.y + 8*Palette.u - displacement
             : grid-top + 5*Palette.u + floor(index/max(1,self.columns))*self.line - offset-y;
-        let height = play ? play-btn.height : self.th;
-        return { x:x, y:y, width:play ? play-btn.width : self.tw, height:height,
-            visible:y>=max(0px,recent ? 0px : grid-top) && y+height<=self.height };
+        return { x:x, y:y, width:self.tw, height:self.th,
+            visible:y>=max(0px,recent ? 0px : grid-top) && y+self.th<=self.height };
     }
     recent-pane:=Rectangle {
         visible:root.have-recent;
@@ -178,6 +182,7 @@ export component Library inherits Rectangle {
             for item in root.recent : Tile {
                 x:root.side + item.index*root.pitch;
                 y:8*Palette.u;width:root.tw;height:root.th;data:item;
+                visible:root.recent-launch-source=="" || item.id!=root.recent-launch-source;
             }
 
         }
@@ -190,6 +195,7 @@ export component Library inherits Rectangle {
                 y:5*Palette.u + floor(item.index/max(1,root.columns))*root.line;
                 width:root.tw; height:root.th;
                 data:item;
+                visible:root.grid-launch-source=="" || item.id!=root.grid-launch-source;
             }
 
         }

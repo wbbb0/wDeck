@@ -6,7 +6,7 @@ use super::*;
 pub(super) struct Motion {
     pub timer: Option<Receiver<Instant>>,
     exit: Option<Exit>,
-    pending: Option<(u64, Move)>,
+    pending: Option<(u64, Pending)>,
     reverse: bool,
     serial: u64,
     launch_anchors: VecDeque<(String, LaunchRect)>,
@@ -26,10 +26,31 @@ struct Exit {
     destination: String,
     direction: i8,
     visual: Option<TransitionSpec>,
-    game_target: Option<focus::Target>,
+    launch_target: Option<focus::Target>,
+    step: ExitStep,
 }
+
+enum ExitStep {
+    Depart,
+    Prepared(Move),
+    ReplaceBase { source: String },
+}
+
+enum Pending {
+    Open(Move),
+    Base {
+        base: focus::Target,
+        host: u32,
+        finish: AfterBase,
+    },
+}
+
+enum AfterBase {
+    Animate(Move),
+    Depart,
+}
+
 struct Move {
-    role: Role,
     destination: String,
     direction: i8,
     visual: TransitionSpec,
@@ -43,11 +64,14 @@ impl Motion {
             .map(|launch| launch.task.as_str())
     }
 
-    pub fn game_to_refocus(&self, epoch: u64) -> Option<&str> {
-        self.waiting_game_at(epoch)
+    pub fn launch_to_refocus(&self, epoch: u64) -> Option<&str> {
+        self.waiting_launch
+            .as_ref()
+            .filter(|launch| launch.generation == epoch)
+            .map(|launch| launch.task.as_str())
             .or_else(|| {
                 let exit = self.exit.as_ref()?;
-                (exit.generation == epoch && exit.game_target.is_some())
+                (exit.generation == epoch && exit.launch_target.is_some())
                     .then_some(exit.destination.as_str())
             })
             .or_else(|| {
@@ -80,7 +104,7 @@ impl Motion {
             .as_ref()
             .is_some_and(|launch| launch.generation == epoch && launch.task == task);
         let expanding = self.exit.as_ref().is_some_and(|exit| {
-            exit.generation == epoch && exit.game_target.is_some() && exit.destination == task
+            exit.generation == epoch && exit.launch_target.is_some() && exit.destination == task
         });
         if expanding {
             self.finish(epoch, Some(Role::Home));
@@ -91,10 +115,20 @@ impl Motion {
         waiting || expanding
     }
 
-    pub fn pending_for(&self, epoch: u64) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|(generation, _)| *generation == epoch)
+    fn take_pending(&mut self, epoch: u64, scene: &focus::Scene) -> Option<Pending> {
+        let (generation, pending) = self.pending.take()?;
+        if generation != epoch || scene.owner().role != Some(Role::Switcher) {
+            return None;
+        }
+        match &pending {
+            Pending::Open(motion) if motion.visual.source == scene.base.task => Some(pending),
+            Pending::Base { base, host, .. }
+                if *base == scene.base && scene.switcher() == Some(*host) =>
+            {
+                Some(pending)
+            }
+            _ => None,
+        }
     }
     pub fn closing(&self, epoch: u64) -> bool {
         self.exit.as_ref().is_some_and(|e| e.generation == epoch)
@@ -121,10 +155,9 @@ impl Motion {
             .map(|(_, rect)| *rect)
     }
     pub fn refresh_focus(&mut self, epoch: u64, generation: u64, cold_switcher: bool) {
-        let pending = self
-            .pending
-            .take()
-            .filter(|(old, _)| cold_switcher && *old == epoch);
+        let pending = self.pending.take().filter(|(old, pending)| {
+            cold_switcher && *old == epoch && matches!(pending, Pending::Open(_))
+        });
         self.cancel();
         self.pending = pending.map(|(_, pending)| (generation, pending));
     }
@@ -143,9 +176,13 @@ impl Motion {
                 .is_some_and(|e| e.generation == generation && e.role == role)
     }
     fn start(&mut self, exit: Exit) -> u64 {
-        self.serial = self.serial.wrapping_add(1);
+        self.serial = self.serial.wrapping_add(1).max(1);
+        let timeout = match exit.step {
+            ExitStep::Depart => Duration::from_millis(500),
+            _ => Duration::from_millis(250),
+        };
         self.exit = Some(exit);
-        self.timer = Some(crossbeam_channel::after(Duration::from_millis(500)));
+        self.timer = Some(crossbeam_channel::after(timeout));
         self.serial
     }
     fn finish(&mut self, epoch: u64, role: Option<Role>) -> Option<Exit> {
@@ -180,6 +217,16 @@ impl Core {
             },
         );
     }
+    pub(super) fn waiting_launch(&self) -> Option<&str> {
+        let epoch = self.focus.epoch;
+        self.monitor
+            .motion
+            .waiting_launch
+            .as_ref()
+            .filter(|waiting| waiting.generation == epoch && self.focus.valid(epoch, Role::Home))
+            .map(|waiting| waiting.task.as_str())
+    }
+
     pub(super) fn waiting_game(&self) -> Option<&str> {
         let generation = self.focus.epoch;
         self.focus
@@ -189,9 +236,7 @@ impl Core {
     }
 
     pub(super) fn show_launch_card(&mut self, id: &str, status: Option<&'static str>) -> bool {
-        if !self.focus.valid(self.focus.epoch, Role::Home)
-            || (status.is_none() && self.theme.reduced)
-        {
+        if !self.focus.valid(self.focus.epoch, Role::Home) {
             return false;
         }
         let waiting = WaitingLaunch {
@@ -204,18 +249,27 @@ impl Core {
         }
         let mut spec = visual(MotionKind::LaunchWaiting, "home", Some(id));
         spec.rect = self.monitor.motion.anchor_for(id);
-        if let Some(status) = status {
+        let launch = if let Some(status) = status {
             let Some(game) = self.games.iter().find(|r| r.id() == id) else {
                 return false;
             };
-            spec.launch = Some(Box::new(LaunchArt {
+            LaunchArt {
                 title: game.install.name.clone(),
                 art: game.install.art.clone(),
                 status: status.into(),
-            }));
+            }
         } else {
-            spec.art = self.task_identity(id).1;
-        }
+            let (title, icon) = self.task_identity(id);
+            LaunchArt {
+                title,
+                art: wdeck_protocol::Artwork {
+                    icon,
+                    ..Default::default()
+                },
+                status: "正在启动…".into(),
+            }
+        };
+        spec.launch = Some(Box::new(launch));
         self.monitor.motion.waiting_launch = Some(waiting);
         self.emit_home_motion(Some(spec));
         true
@@ -259,7 +313,7 @@ impl Core {
         destination: &str,
         direction: i8,
         visual: Option<TransitionSpec>,
-        game_target: Option<focus::Target>,
+        launch_target: Option<focus::Target>,
     ) -> Result<()> {
         if self.theme.reduced
             || !self.ui.alive(self.focus.page_host(role))
@@ -267,26 +321,72 @@ impl Core {
         {
             return self.complete_departure(destination);
         }
-        let generation = self.focus.epoch;
-        let token = self.monitor.motion.start(Exit {
-            generation,
+        self.start_motion(Exit {
+            generation: self.focus.epoch,
             role,
             destination: destination.into(),
             direction,
-            visual: visual.clone(),
-            game_target,
+            visual,
+            launch_target,
+            step: ExitStep::Depart,
         });
+        Ok(())
+    }
+
+    fn start_motion(&mut self, exit: Exit) {
+        let role = exit.role;
+        let generation = exit.generation;
+        let destination = exit.destination.clone();
+        let direction = exit.direction;
+        let visual = exit.visual.clone();
+        let token = self.monitor.motion.start(exit);
         self.emit_page(
             role,
             Event::Transition {
                 generation,
                 token,
-                destination: destination.into(),
+                destination,
                 direction,
                 visual,
             },
         );
-        Ok(())
+    }
+
+    fn emit_switcher_motion(&self, visual: Option<TransitionSpec>) {
+        self.ui.emit(
+            Role::Switcher,
+            Event::Transition {
+                generation: self.focus.epoch,
+                token: 0,
+                destination: String::new(),
+                direction: 0,
+                visual,
+            },
+        );
+    }
+
+    fn prepare_switcher(&mut self, motion: Move) {
+        self.start_motion(Exit {
+            generation: self.focus.epoch,
+            role: Role::Switcher,
+            destination: motion.destination.clone(),
+            direction: 0,
+            visual: Some(visual(MotionKind::HoldTask, &motion.visual.source, None)),
+            launch_target: None,
+            step: ExitStep::Prepared(motion),
+        });
+    }
+
+    fn hold_for_base(&mut self, destination: &str, source: String) {
+        self.start_motion(Exit {
+            generation: self.focus.epoch,
+            role: Role::Switcher,
+            destination: destination.into(),
+            direction: 0,
+            visual: Some(visual(MotionKind::HoldTask, destination, None)),
+            launch_target: None,
+            step: ExitStep::ReplaceBase { source },
+        });
     }
 
     pub(super) fn reverse_exit(&mut self, role: Role) -> Result<bool> {
@@ -294,6 +394,28 @@ impl Core {
         let Some(exit) = self.monitor.motion.finish(generation, Some(role)) else {
             return Ok(false);
         };
+        let source = match &exit.step {
+            ExitStep::Prepared(motion) => Some(motion.visual.source.as_str()),
+            ExitStep::ReplaceBase { source } => Some(source.as_str()),
+            ExitStep::Depart => exit.visual.as_ref().and_then(|v| {
+                (v.source != "home"
+                    && matches!(
+                        v.kind,
+                        MotionKind::ShrinkHome | MotionKind::RevealHome | MotionKind::Slide
+                    ))
+                .then_some(v.source.as_str())
+            }),
+        };
+        if let Some(source) = source {
+            if self.switcher_target(source).is_none() {
+                self.go("home")?;
+            } else if self.owner_task().as_deref() == Some(source) {
+                self.complete_departure(source)?;
+            } else {
+                self.hold_for_base(source, self.owner_task().unwrap_or_else(|| "home".into()));
+            }
+            return Ok(true);
+        }
         let reverse = exit.visual.as_ref().filter(|v| match v.kind {
             MotionKind::ExpandTask | MotionKind::ExpandFromHome => true,
             MotionKind::RevealHome => v.source == "home",
@@ -312,18 +434,6 @@ impl Core {
         if role == Role::Home {
             self.disarm_launch(&exit.destination);
         }
-        if let Some(v) = exit.visual {
-            if v.source != "home"
-                && self.owner_task().as_deref() == Some("home")
-                && self.switchable_task(&v.source)
-            {
-                if v.kind == MotionKind::RevealHome {
-                    self.switcher_over(&v.source)?;
-                } else if v.kind == MotionKind::ShrinkHome {
-                    self.go(&v.source)?;
-                }
-            }
-        }
         Ok(true)
     }
 
@@ -336,8 +446,13 @@ impl Core {
         else {
             return self.go(id);
         };
-        if id == "home" && role == Role::Switcher {
-            return self.show_home();
+        if role == Role::Switcher {
+            if id == "home" {
+                return self.show_home();
+            }
+            if self.theme.reduced {
+                return self.change_switcher_base(id, AfterBase::Depart);
+            }
         }
         let spec = (role == Role::Switcher).then(|| {
             visual(
@@ -357,12 +472,12 @@ impl Core {
         self.open_task_to(id, None)
     }
 
-    pub(super) fn open_ready_game(&mut self, target: focus::Target) -> Result<()> {
+    pub(super) fn open_ready_window(&mut self, target: focus::Target) -> Result<()> {
         let task = target.task.clone();
         self.open_task_to(&task, Some(target))
     }
 
-    fn open_task_to(&mut self, id: &str, game_target: Option<focus::Target>) -> Result<()> {
+    fn open_task_to(&mut self, id: &str, launch_target: Option<focus::Target>) -> Result<()> {
         if id != "home"
             && self.switchable_task(id)
             && self
@@ -375,7 +490,7 @@ impl Core {
             self.monitor.motion.waiting_launch = None;
             spec.art = art;
             spec.rect = self.monitor.motion.anchor_for(id);
-            return self.motion_exit_to(Role::Home, id, 0, Some(spec), game_target);
+            return self.motion_exit_to(Role::Home, id, 0, Some(spec), launch_target);
         }
         self.go(id)
     }
@@ -386,15 +501,21 @@ impl Core {
         };
         let source = self.owner_task().unwrap_or_else(|| "home".into());
         if owner.role == Some(Role::Home) {
-            if !self.reverse_exit(Role::Home)? && self.waiting_game().is_some() {
+            if !self.reverse_exit(Role::Home)? && self.waiting_launch().is_some() {
                 self.dismiss_launch_card();
             }
             return Ok(());
         }
-        if self.theme.reduced || (owner.role == Some(Role::Shell) && source == "home") {
+        if self.theme.reduced {
+            if owner.role == Some(Role::Switcher) {
+                return self.change_switcher_base("home", AfterBase::Depart);
+            }
             return self.go("home");
         }
         if source == "home" {
+            if owner.role != Some(Role::Switcher) {
+                return self.go("home");
+            }
             return self.motion_exit(
                 Role::Switcher,
                 "home",
@@ -405,19 +526,31 @@ impl Core {
         if self.window_for(Role::Home).is_none() {
             return self.go("home");
         }
-        let (kind, anchor) = if owner.role == Some(Role::Switcher) {
-            (MotionKind::RevealHome, None)
-        } else {
-            (MotionKind::ShrinkHome, Some(source.as_str()))
-        };
-        let pending = Move {
-            role: Role::Switcher,
+        if owner.role == Some(Role::Switcher) {
+            let motion = Move {
+                destination: "home".into(),
+                direction: 0,
+                visual: visual(MotionKind::RevealHome, &source, None),
+            };
+            // The existing grid provides the cover while the base changes.
+            return self.switch_home_base(motion);
+        }
+        self.open_switcher(Move {
             destination: "home".into(),
             direction: 0,
-            visual: visual(kind, &source, anchor),
-        };
-        // The switcher remains opaque until the compositor has switched to a
-        // verified Home base. Fading over the outgoing game would expose it again.
+            visual: visual(MotionKind::ShrinkHome, &source, Some(&source)),
+        })
+    }
+
+    fn open_switcher(&mut self, motion: Move) -> Result<()> {
+        self.layer(Role::Switcher, false)?;
+        self.monitor.motion.pending = Some((self.focus.epoch, Pending::Open(motion)));
+        Ok(())
+    }
+
+    fn switch_home_base(&mut self, motion: Move) -> Result<()> {
+        // Prepare Home behind the cover so its first visible frame can be
+        // revealed by the switcher once the new base has been verified.
         self.ui.emit(
             Role::Home,
             Event::Activation {
@@ -428,9 +561,53 @@ impl Core {
                 task: "home".into(),
             },
         );
-        self.switcher_over("home")?;
-        self.monitor.motion.pending = Some((self.focus.epoch, pending));
+        self.change_switcher_base("home", AfterBase::Animate(motion))
+    }
+
+    fn change_switcher_base(&mut self, destination: &str, finish: AfterBase) -> Result<()> {
+        let Some(base) = self.switcher_target(destination) else {
+            // Import tasks can outlive the single UI that presents them.
+            return if destination == "home"
+                || (destination.starts_with("import:")
+                    && self.switchable_task(destination)
+                    && self.window_for(Role::Import).is_none())
+            {
+                self.complete_departure(destination)
+            } else {
+                self.resume()
+            };
+        };
+        let Some(host) = self
+            .focus
+            .current
+            .as_ref()
+            .and_then(focus::Scene::switcher)
+            .filter(|host| self.window_for(Role::Switcher) == Some(*host))
+        else {
+            return self.complete_departure(destination);
+        };
+        if self.focus.base() == Some(&base) {
+            return self.finish_base(finish, &base.task);
+        }
+        self.request_focus(focus::Scene {
+            base: base.clone(),
+            layer: Some(focus::Layer::new(Role::Switcher, host, false)),
+        })?;
+        self.monitor.motion.pending =
+            Some((self.focus.epoch, Pending::Base { base, host, finish }));
         Ok(())
+    }
+
+    fn finish_base(&mut self, finish: AfterBase, task: &str) -> Result<()> {
+        match finish {
+            AfterBase::Animate(mut motion) => {
+                if motion.visual.kind == MotionKind::ShrinkHome {
+                    motion.visual.rect = self.monitor.motion.anchor_for(&motion.visual.source);
+                }
+                self.motion_exit(Role::Switcher, task, motion.direction, Some(motion.visual))
+            }
+            AfterBase::Depart => self.complete_departure(task),
+        }
     }
 
     fn complete_departure(&mut self, destination: &str) -> Result<()> {
@@ -443,10 +620,30 @@ impl Core {
         self.go(destination)
     }
     pub(super) fn finish_motion(&mut self) -> Result<()> {
+        self.complete_motion(false)
+    }
+
+    pub(super) fn motion_painted(&mut self) -> Result<()> {
+        self.complete_motion(true)
+    }
+
+    fn complete_motion(&mut self, painted: bool) -> Result<()> {
         let role = self.focus.active().and_then(|t| t.role);
         if let Some(exit) = self.monitor.motion.finish(self.focus.epoch, role) {
-            if let Some(target) = &exit.game_target {
-                if !self.game_launch_active(&target.task, Instant::now()) {
+            match exit.step {
+                ExitStep::Prepared(motion) => return self.present_switcher(motion, painted),
+                ExitStep::ReplaceBase { .. } => {
+                    return self.change_switcher_base(&exit.destination, AfterBase::Depart);
+                }
+                ExitStep::Depart => {}
+            }
+            if let Some(target) = &exit.launch_target {
+                if !self.launch_handoff_allowed() {
+                    self.emit_home_motion(None);
+                    return self.find_launch();
+                }
+                let application = self.application_launch_active(&target.task);
+                if !application && !self.game_launch_active(&target.task, Instant::now()) {
                     self.emit_home_motion(None);
                     return self.expire_launches();
                 }
@@ -456,6 +653,10 @@ impl Core {
                     .as_ref()
                     != Some(target)
                 {
+                    if application {
+                        self.show_launch_card(&exit.destination, None);
+                        return self.find_launch();
+                    }
                     if !self.wait_for_game(&exit.destination)? {
                         self.emit_home_motion(None);
                     }
@@ -465,6 +666,16 @@ impl Core {
             if self.switchable_task(&exit.destination)
                 || exit.destination == Role::Switcher.task() && self.focus.nested_sidebar()
             {
+                if exit.role == Role::Switcher
+                    && exit.destination != "home"
+                    && self.owner_task().as_deref() != Some(exit.destination.as_str())
+                {
+                    self.hold_for_base(
+                        &exit.destination,
+                        self.owner_task().unwrap_or_else(|| "home".into()),
+                    );
+                    return Ok(());
+                }
                 return self.complete_departure(&exit.destination);
             }
             if exit.role == Role::Home {
@@ -499,6 +710,9 @@ impl Core {
         if id == "home" {
             return self.show_home();
         }
+        if self.focus.valid(self.focus.epoch, Role::Switcher) {
+            return self.depart(id, 0);
+        }
         if self.owner_task().as_deref() == Some("home") {
             return self.open_task(id);
         }
@@ -512,49 +726,68 @@ impl Core {
         let direction = if self.monitor.motion.reverse { -1 } else { 1 };
         self.monitor.motion.reverse = !self.monitor.motion.reverse;
         let source = self.owner_task().unwrap_or_else(|| "home".into());
-        self.layer(Role::Switcher, false)?;
-        self.monitor.motion.pending = Some((
-            self.focus.epoch,
-            Move {
-                role: Role::Switcher,
-                destination: id.into(),
-                direction,
-                visual: visual(MotionKind::Slide, &source, Some(id)),
-            },
-        ));
-        Ok(())
+        self.open_switcher(Move {
+            destination: id.into(),
+            direction,
+            visual: visual(MotionKind::Slide, &source, Some(id)),
+        })
     }
-    pub(super) fn animate_switcher(&mut self) -> Result<()> {
-        if let Some((epoch, mut pending)) = self.monitor.motion.pending.take() {
-            if epoch == self.focus.epoch && self.switchable_task(&pending.destination) {
-                if pending.visual.kind == MotionKind::ShrinkHome {
-                    pending.visual.rect = self.monitor.motion.anchor_for(&pending.visual.source);
-                }
-                return self.motion_exit(
-                    pending.role,
-                    &pending.destination,
-                    pending.direction,
-                    Some(pending.visual),
-                );
-            }
+
+    fn present_switcher(&mut self, motion: Move, painted: bool) -> Result<()> {
+        if motion.visual.kind == MotionKind::Enter {
+            self.emit_switcher_motion((painted && !self.theme.reduced).then_some(motion.visual));
+            return Ok(());
+        }
+        if !self.switchable_task(&motion.destination) {
             return self.resume();
         }
-        let source = self.owner_task().unwrap_or_else(|| "home".into());
-        let generation = self.focus.epoch;
-        self.ui.emit(
+        if motion.visual.kind == MotionKind::ShrinkHome {
+            if !painted || self.theme.reduced {
+                return self.change_switcher_base("home", AfterBase::Depart);
+            }
+            return self.switch_home_base(motion);
+        }
+        if !painted || self.theme.reduced {
+            return self.change_switcher_base(&motion.destination, AfterBase::Depart);
+        }
+        self.motion_exit(
             Role::Switcher,
-            Event::Transition {
-                generation,
-                token: 0,
+            &motion.destination,
+            motion.direction,
+            Some(motion.visual),
+        )
+    }
+
+    pub(super) fn animate_switcher(&mut self, scene: &focus::Scene, retained: bool) -> Result<()> {
+        match self.monitor.motion.take_pending(self.focus.epoch, scene) {
+            Some(Pending::Open(motion)) => {
+                if self.theme.reduced {
+                    return self.present_switcher(motion, false);
+                }
+                self.prepare_switcher(motion);
+                return Ok(());
+            }
+            Some(Pending::Base { base, finish, .. }) => {
+                return self.finish_base(finish, &base.task)
+            }
+            None => {}
+        }
+        if retained || self.theme.reduced {
+            // A normal sidebar return or compositor recovery can keep the
+            // window alive after retiring its previous visual and timer.
+            self.emit_switcher_motion(None);
+        } else {
+            let source = &scene.base.task;
+            self.prepare_switcher(Move {
                 destination: String::new(),
                 direction: 0,
-                visual: Some(visual(
+                visual: visual(
                     MotionKind::Enter,
-                    &source,
-                    (source != "home").then_some(source.as_str()),
-                )),
-            },
-        );
+                    source,
+                    (source != "home").then_some(source),
+                ),
+            });
+        }
         Ok(())
     }
 }
@@ -562,6 +795,102 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn switcher_scene(task: &str, base: u32, host: u32) -> focus::Scene {
+        focus::Scene {
+            base: focus::Target {
+                task: task.into(),
+                role: (task == "home").then_some(Role::Home),
+                window: base,
+                app_id: base,
+            },
+            layer: Some(focus::Layer::new(Role::Switcher, host, false)),
+        }
+    }
+
+    fn shrink_home() -> Move {
+        Move {
+            destination: "home".into(),
+            direction: 0,
+            visual: visual(MotionKind::ShrinkHome, "game", Some("game")),
+        }
+    }
+
+    #[test]
+    fn only_an_opening_waits_for_a_cold_switcher() {
+        let game = switcher_scene("game", 20, 60);
+        let home = switcher_scene("home", 1, 60);
+        let mut motion = Motion {
+            pending: Some((8, Pending::Open(shrink_home()))),
+            ..Default::default()
+        };
+        motion.refresh_focus(8, 9, true);
+        assert!(matches!(
+            motion.take_pending(9, &game),
+            Some(Pending::Open(_))
+        ));
+        motion.pending = Some((8, Pending::Open(shrink_home())));
+        motion.refresh_focus(8, 9, false);
+        assert!(motion.take_pending(9, &game).is_none());
+
+        motion.pending = Some((
+            8,
+            Pending::Base {
+                base: home.base.clone(),
+                host: 60,
+                finish: AfterBase::Animate(shrink_home()),
+            },
+        ));
+        motion.refresh_focus(8, 9, true);
+        assert!(motion.take_pending(9, &home).is_none());
+    }
+
+    #[test]
+    fn a_prepared_move_rejects_delayed_frames_after_its_focus_generation_changes() {
+        let mut motion = Motion::default();
+        let first = motion.start(Exit {
+            generation: 8,
+            role: Role::Switcher,
+            destination: "home".into(),
+            direction: 0,
+            visual: Some(visual(MotionKind::HoldTask, "game", None)),
+            launch_target: None,
+            step: ExitStep::Prepared(shrink_home()),
+        });
+        assert!(motion.accepts(8, Role::Switcher, first));
+        assert!(!motion.accepts(8, Role::Shell, first));
+        assert!(!motion.accepts(9, Role::Switcher, first));
+        let painted = motion.finish(8, Some(Role::Switcher)).unwrap();
+        assert!(matches!(painted.step, ExitStep::Prepared(_)));
+        motion.refresh_focus(8, 9, false);
+        assert!(!motion.accepts(9, Role::Switcher, first));
+        assert!(motion.timer.is_none());
+    }
+
+    #[test]
+    fn a_base_handoff_requires_the_verified_base_window_and_switcher_host() {
+        let mut motion = Motion::default();
+        let home = switcher_scene("home", 1, 60);
+        for (generation, scene, accepted) in [
+            (8, home.clone(), false),
+            (9, switcher_scene("game", 20, 60), false),
+            (9, switcher_scene("home", 2, 60), false),
+            (9, switcher_scene("home", 1, 61), false),
+            (9, home.with_sidebar(true).unwrap(), false),
+            (9, home.clone(), true),
+        ] {
+            motion.pending = Some((
+                9,
+                Pending::Base {
+                    base: home.base.clone(),
+                    host: 60,
+                    finish: AfterBase::Animate(shrink_home()),
+                },
+            ));
+            assert_eq!(motion.take_pending(generation, &scene).is_some(), accepted);
+            assert!(motion.take_pending(9, &home).is_none());
+        }
+    }
 
     #[test]
     fn each_live_task_keeps_only_its_own_home_entry() {
@@ -629,11 +958,26 @@ mod tests {
     }
 
     #[test]
+    fn application_wait_can_survive_revalidation_but_is_not_a_game_prompt() {
+        let motion = Motion {
+            waiting_launch: Some(WaitingLaunch {
+                task: "app:files".into(),
+                generation: 8,
+                status: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(motion.launch_to_refocus(8), Some("app:files"));
+        assert_eq!(motion.launch_to_refocus(9), None);
+        assert!(motion.waiting_game_at(8).is_none());
+    }
+
+    #[test]
     fn focus_revalidation_only_restores_the_exact_saved_generation() {
         let mut motion = Motion::default();
         motion.restore_launch_after_refocus(4, "game".into());
-        assert_eq!(motion.game_to_refocus(4), Some("game"));
-        assert_eq!(motion.game_to_refocus(5), None);
+        assert_eq!(motion.launch_to_refocus(4), Some("game"));
+        assert_eq!(motion.launch_to_refocus(5), None);
         assert_eq!(motion.take_restored_launch(3), None);
         assert_eq!(motion.take_restored_launch(4), None);
         motion.restore_launch_after_refocus(5, "game".into());
@@ -666,7 +1010,8 @@ mod tests {
                 "home",
                 Some(&target.task),
             )),
-            game_target: Some(target),
+            launch_target: Some(target),
+            step: ExitStep::Depart,
         });
         assert!(!motion.retire_launch("other", 3));
         assert!(!motion.retire_launch("game", 2));
@@ -687,7 +1032,8 @@ mod tests {
             destination: "home".into(),
             direction: 0,
             visual: None,
-            game_target: None,
+            launch_target: None,
+            step: ExitStep::Depart,
         };
         let previous = motion.start(exit(1));
         assert!(motion.closing(1));

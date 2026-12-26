@@ -178,22 +178,33 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
                 if rt.c.fling.is_some() {
                     rt.c.schedule_scroll(Duration::ZERO);
                 }
+                rt.c.mark_launch_painted();
                 if rt.c.exit_token.is_some() && rt.c.w.get_exit_painted() {
                     if let Some(token) = rt.c.exit_token.take() {
-                        rt.c.send(Command::TransitionDone(token));
+                        // AfterRendering runs inside the draw call, before the
+                        // backend swaps buffers. Let that call return before
+                        // the session can replace the base under this frame.
+                        let generation = rt.c.link.generation;
+                        slint::Timer::single_shot(Duration::ZERO, move || {
+                            RT.with(|slot| {
+                                let mut runtime = slot.borrow_mut();
+                                if let Some(rt) = runtime
+                                    .as_mut()
+                                    .filter(|rt| rt.c.active && rt.c.link.generation == generation)
+                                {
+                                    rt.c.send(Command::TransitionDone(token));
+                                }
+                            });
+                        });
                     }
                 }
             });
         }
     });
-    let (conn, n) = x11rb::connect(None)?;
-    let screen = &conn.setup().roots[n];
-    w.window().set_size(slint::PhysicalSize::new(
-        screen.width_in_pixels.into(),
-        screen.height_in_pixels.into(),
-    ));
-    w.window().set_position(slint::PhysicalPosition::new(0, 0));
-    w.show()?;
+    let standby = role == Role::Switcher && std::env::var_os("WDECK_SWITCHER_STANDBY").is_some();
+    if !standby {
+        show(&w, role)?;
+    }
     link.listen();
     let c = Context {
         input_epoch: 0,
@@ -237,32 +248,40 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
             c,
         })
     });
-    let open = std::rc::Rc::new(slint::Timer::default());
-    let weak = std::rc::Rc::downgrade(&open);
-    let mut tries = 0;
-    open.start(
-        slint::TimerMode::Repeated,
-        Duration::from_millis(8),
+    slint::run_event_loop_until_quit()?;
+    RT.with(|r| r.borrow_mut().take());
+    Ok(())
+}
+// Standby runs the event loop without creating a visible Slint window.
+// Register only when the session actually requests the surface. The client
+// may already have replied to health probes, so serial is not an online flag.
+pub(super) fn show(w: &Deck, role: Role) -> Result<()> {
+    let (conn, n) = x11rb::connect(None)?;
+    let screen = &conn.setup().roots[n];
+    w.window().set_size(slint::PhysicalSize::new(
+        screen.width_in_pixels.into(),
+        screen.height_in_pixels.into(),
+    ));
+    let x = if role == Role::Switcher {
+        -i32::from(screen.width_in_pixels)
+    } else {
+        0
+    };
+    w.window().set_position(slint::PhysicalPosition::new(x, 0));
+    w.show()?;
+    register(role, conn, 0);
+    Ok(())
+}
+fn register(role: Role, conn: x11rb::rust_connection::RustConnection, tries: u8) {
+    slint::Timer::single_shot(
+        Duration::from_millis(if tries == 0 { 0 } else { 8 }),
         move || {
             RT.with(|slot| {
                 let mut runtime = slot.borrow_mut();
-                let Some(rt) = runtime.as_mut() else {
-                    return;
-                };
-                if rt.c.link.serial != 0 {
-                    return;
-                }
+                let Some(rt) = runtime.as_mut() else { return };
                 match mark_window(&rt.c.w, role, &conn) {
-                    Ok(key) => {
-                        if let Some(timer) = weak.upgrade() {
-                            timer.stop();
-                        }
-                        rt.c.send(Command::Online { window: key });
-                    }
-                    Err(e) if tries < 100 => {
-                        let _ = e;
-                        tries += 1;
-                    }
+                    Ok(key) => rt.c.send(Command::Online { window: key }),
+                    Err(_) if tries < 100 => register(role, conn, tries + 1),
                     Err(e) => {
                         eprintln!("UI window: {e}");
                         let _ = slint::quit_event_loop();
@@ -271,9 +290,6 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
             });
         },
     );
-    slint::run_event_loop_until_quit()?;
-    RT.with(|r| r.borrow_mut().take());
-    Ok(())
 }
 pub(crate) fn theme(w: &Deck, t: &Theme) {
     let p = w.global::<Palette>();
@@ -336,6 +352,10 @@ fn mark_window(w: &Deck, role: Role, conn: &x11rb::rust_connection::RustConnecti
         // Keep a newly registered secondary layer hidden until the compositor
         // adapter has installed its shape and input policy.
         conn.unmap_window(key)?.check()?;
+        if role == Role::Switcher {
+            let position = x11rb::protocol::xproto::ConfigureWindowAux::new().x(0).y(0);
+            conn.configure_window(key, &position)?.check()?;
+        }
     }
     property(b"_WDECK_CLIENT", role.app_id())?;
     property(b"_NET_WM_PID", std::process::id())?;

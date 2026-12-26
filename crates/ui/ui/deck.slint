@@ -34,12 +34,9 @@ export component Deck inherits Window {
     in property <int> direction;
     in property <Line> origin-card;
     in property <Line> anchor-card;
-    in property <string> preview-fade-task;
-    out property <float> preview-progress: preview-fade-task=="" ? 0 : 1;
-    animate preview-progress {
-        duration: Palette.reduced || root.preview-fade-task=="" ? 0ms : 120ms;
-        easing:ease-out;
-    }
+    in property <bool> switcher-ready;
+    in property <bool> hold-home;
+    private property <bool> switcher-visible: role=="switcher" && active && (switcher-ready || nested-sidebar);
     in property <MotionPhase> motion-mode;
     in property <bool> motion-entered;
     in property <bool> motion-reversing;
@@ -50,7 +47,9 @@ export component Deck inherits Window {
     in property <bool> motion-anchored;
     in property <LaunchVisual> launch-art;
     in property <LaunchBounds> launch-origin;
-    in property <bool> launch-recent;
+    in property <string> launch-source;
+    in property <HomeEntry> launch-source-kind;
+    in property <float> launch-detach-progress;
     in property <bool> launch-present;
     in property <bool> launch-open;
     in property <bool> launch-can-back;
@@ -59,16 +58,18 @@ export component Deck inherits Window {
     in property <int> launch-context;
     out property <float> launch-progress:launch-open ? 1 : 0;
     animate launch-progress {
-        duration: Palette.reduced || root.launch-resetting ? 0ms : !root.launch-open ? 150ms
-            : root.launch-origin.visible ? 240ms : 180ms;
-        easing:cubic-bezier(0.2,0.78,0.23,1);
+        duration: Palette.reduced || root.launch-resetting ? 0ms : !root.launch-open ? 180ms
+            : root.launch-origin.visible ? 280ms : 180ms;
+        easing:cubic-bezier(0.28,0.66,0.25,1);
     }
     out property <bool> launch-visible:role=="home" && active && launch-present && (launch-open || launch-progress>0);
     private property <float> home-chrome:launch-visible ? 1-launch-progress : 1;
-    changed launch-visible=>{if !root.launch-visible {root.action("LaunchRetired");}}
+    changed launch-visible=>{if !root.launch-visible && !root.launch-handoff {root.action("LaunchRetired");}}
     out property <float> enter-progress: motion-entered ? 1 : 0;
     animate enter-progress {
-        duration: Palette.reduced || !root.motion-entered ? 0ms : 195ms;
+        duration: Palette.reduced ? 0ms : !root.motion-entered
+            ? (root.closing && root.motion-mode==MotionPhase.enter ? 150ms : 0ms)
+            : root.anchor-card.id=="" ? 200ms : 250ms;
         easing:ease-out;
     }
     out property <float> layer-progress: active && !closing ? 1 : 0;
@@ -82,17 +83,24 @@ export component Deck inherits Window {
         duration:!root.active || !root.sidebar-view || Palette.reduced ? 0ms : root.closing ? 150ms : 195ms;
         easing:cubic-bezier(0.2,0.78,0.23,1);
     }
-    out property <float> slide-progress: !launch-handoff && motion-mode!=MotionPhase.idle && closing ? 1 : 0;
+    out property <bool> returning-task:motion-mode==MotionPhase.shrink-home && motion-reversing && closing;
+    out property <float> slide-progress: !launch-handoff && motion-mode!=MotionPhase.idle
+        && motion-mode!=MotionPhase.hold-task && closing && !returning-task ? 1 : 0;
     animate slide-progress {
-        duration:Palette.reduced || (!root.closing && !root.motion-reversing) ? 0ms
-            : root.motion-reversing && !root.closing ? 150ms
-            : root.motion-mode==MotionPhase.reveal-home ? 170ms : root.motion-mode==MotionPhase.shrink-home ? 210ms
-            : root.motion-mode==MotionPhase.expand-from-home ? 240ms : root.motion-mode==MotionPhase.slide ? 155ms : 200ms;
+        duration:Palette.reduced || root.motion-mode==MotionPhase.idle || root.motion-mode==MotionPhase.hold-task
+            || (!root.closing && !root.motion-reversing) ? 0ms
+            : root.motion-reversing ? 150ms
+            : root.motion-mode==MotionPhase.reveal-home ? 180ms : root.motion-mode==MotionPhase.shrink-home ? 240ms
+            : root.motion-mode==MotionPhase.expand-from-home ? 240ms : root.motion-mode==MotionPhase.slide ? 200ms : 250ms;
         easing:cubic-bezier(0.2,0.78,0.23,1);
     }
-    out property <bool> exit-painted:closing && (launch-handoff || (motion-mode!=MotionPhase.idle ? slide-progress>=1
-        : sidebar-view ? sidebar-progress<=0 : layer-progress<=0));
+    out property <bool> exit-painted:closing && (motion-mode==MotionPhase.hold-task ? true : returning-task ? slide-progress<=0
+        : motion-mode==MotionPhase.enter ? enter-progress<=0 : launch-handoff ? !launch-present || launch-progress>=1
+        : motion-mode!=MotionPhase.idle ? slide-progress>=1 : sidebar-view ? sidebar-progress<=0 : layer-progress<=0);
     out property <bool> motion-busy: closing || (motion-reversing && slide-progress>0);
+    private property <bool> motion-settled: role=="switcher" && active && !closing
+        && ((motion-entered && enter-progress>=1) || (motion-reversing && slide-progress<=0));
+    changed motion-settled=>{if root.motion-settled {root.action("MotionSettled");}}
     in property <bool> library-focus-direct;
     in property <bool> favorite-focus-direct;
     in property <string> status;
@@ -266,10 +274,10 @@ export component Deck inherits Window {
     private property <length> below: self.height - dialog-foot - row-y - (source-sheet.row-height + 16)*Palette.u;
     out property <float> dropdown-h: clamp(max(above,below)/Palette.u,68,306);
     public pure function launch-entry(index: int, kind: HomeEntry, settled: bool) -> LaunchBounds {
-        let recent = kind==HomeEntry.recent || kind==HomeEntry.play;
+        let recent = kind==HomeEntry.recent;
         let bounds = kind==HomeEntry.applications ? applications.entry(index,settled)
-            : kind==HomeEntry.favorites ? favorites.entry(index,false,false,settled)
-            : library.entry(index,recent,kind==HomeEntry.play,settled);
+            : kind==HomeEntry.favorites ? favorites.entry(index,false,settled)
+            : library.entry(index,recent,settled);
         let w = max(1px,self.width);
         let h = max(1px,self.height);
         return { x:bounds.x/w, y:(self.head+bounds.y)/h, width:bounds.width/w, height:bounds.height/h,
@@ -332,12 +340,11 @@ export component Deck inherits Window {
         grid-hero:root.grid-hero;grid-previous:root.grid-previous;grid-blend:root.grid-blend;
         displacement:root.displacement;dragging:root.dragging;
     }
-    if role=="switcher" : Switcher {
+    if switcher-visible && motion-mode!=MotionPhase.hold-task : Switcher {
         y:0px;width:root.width;height:root.height;data:root.switcher-data;
         closing:root.motion-busy && !root.nested-sidebar;direction:root.direction;footer-height:root.switcher-footer;
         motion-mode:root.motion-mode;entry:root.enter-progress;travel:root.slide-progress;
         origin-card:root.origin-card;anchor-card:root.anchor-card;
-        preview-fade-task:root.preview-fade-task;preview-progress:root.preview-progress;
         home-x:root.motion-x;home-y:root.motion-y;home-width:root.motion-width;home-height:root.motion-height;
         home-anchored:root.motion-anchored;
         origin-index:root.origin-index;origin-scroll:root.origin-scroll;
@@ -349,6 +356,9 @@ export component Deck inherits Window {
         outside=>{if self.interactive {root.action("B");}}
         wheel(n)=>{if self.interactive {root.wheel(0,n);}}
         pan(phase,dy)=>{if self.interactive {root.scroll-input("switcher",phase,dy);}}
+    }
+    if switcher-visible && motion-mode==MotionPhase.hold-task && !hold-home : TaskArt {
+        width:parent.width;height:parent.height;item:root.origin-card;decoration:0;
     }
     if nested-sidebar : Footer {
         y:parent.height - self.height; height:root.switcher-footer;
@@ -385,13 +395,15 @@ export component Deck inherits Window {
         visible:root.role=="home" && !root.page && root.tab==1 && root.home-chrome>0;
         x:0px;width:parent.width;y:root.head;height:root.content;
         recent:root.recent;grid:root.grid;count:root.count;columns:root.columns;current:root.current;last:root.last;
+        recent-launch-source:root.launch-visible && root.launch-source-kind==HomeEntry.recent ? root.launch-source : "";
+        grid-launch-source:root.launch-visible && root.launch-source-kind==HomeEntry.library ? root.launch-source : "";
         top:root.top;have-recent:root.have-recent;dragging:root.dragging;
         scroll:root.scroll;shift:root.shift;displacement:root.displacement;sort:root.sort;filter:root.filter;
         query:root.query;condition:root.condition;
         name:root.name;info:root.info;play:root.play;paused:root.game-paused;icon:root.game-icon;logo:root.game-logo;logo-shade:root.logo-shade;
         hero-focus:root.hero-focus;library-entry:root.library-entry;
         focus-direct:root.library-focus-direct;
-        focus-active:root.active && !root.modal && !root.editing && !root.page && root.tab==1;
+        focus-active:root.active && !root.modal && !root.editing && !root.page && root.tab==1 && !root.launch-visible;
         interactive:root.active && !root.modal && !root.editing && !root.motion-busy && !root.launch-visible;
         input-context:root.dialog-context;
         action(name)=>{root.action(name);} gesture(op,px,py)=>{root.gesture(op,px,py);}
@@ -402,19 +414,21 @@ export component Deck inherits Window {
         visible:root.role=="home" && !root.page && root.tab==2 && root.home-chrome>0;
         x:0px;width:parent.width;y:root.head;height:root.content;favorites:true;
         focus-direct:root.favorite-focus-direct;
-        focus-active:root.active && !root.modal && !root.editing && !root.page && root.tab==2;
+        focus-active:root.active && !root.modal && !root.editing && !root.page && root.tab==2 && !root.launch-visible;
         interactive:root.active && !root.modal && !root.editing && !root.motion-busy && !root.launch-visible;
         input-context:root.dialog-context;
         grid:root.favorite-grid;count:root.favorite-count;columns:root.favorite-columns;current:root.favorite-current;
+        grid-launch-source:root.launch-visible && root.launch-source-kind==HomeEntry.favorites ? root.launch-source : "";
         dragging:root.favorite-dragging;scroll:root.favorite-scroll;sort:root.favorite-sort;filter:root.favorite-filter;
         query:root.favorite-query;condition:root.favorite-condition;
         action(name)=>{root.action(name);} gesture(op,px,py)=>{root.gesture(op,px,py);}
         wheel(dx,dy)=>{root.wheel(dx,dy);}
     }
     applications:=AppGrid {
-        visible:root.role=="home" && root.tab==0 && !root.page;
-        focus-active:root.active && !root.modal && !root.editing;
-        interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
+        visible:root.role=="home" && root.tab==0 && !root.page && root.home-chrome>0;
+        focus-active:root.active && !root.modal && !root.editing && !root.launch-visible;
+        interactive:root.active && !root.modal && !root.editing && !root.motion-busy && !root.launch-visible;
+        launch-source:root.launch-visible && root.launch-source-kind==HomeEntry.applications ? root.launch-source : "";
         input-context:root.dialog-context;
         x:0px;y:root.head;width:root.width;height:root.content;
         ease:root.application-ease;items:root.application-items; heading:root.application-title; first:root.application-first;
@@ -555,7 +569,7 @@ export component Deck inherits Window {
         touch(kind,x,y)=>{root.touch(kind,x,y);}
     }
     if !editing && (active || (role=="home" && scene-visible)) && (!closing || role=="switcher" || role=="home")
-        && (role!="switcher" || motion-mode!=MotionPhase.shrink-home)
+        && (role!="switcher" || (switcher-visible && motion-mode!=MotionPhase.shrink-home && motion-mode!=MotionPhase.hold-task))
         && (dropdown || !modal || !dialog-buttons || editing) && (foot>0px || (sidebar-view && modal)) : Footer {
         visible:root.home-chrome>0;
         y:parent.height - self.height;height:max(root.foot,53*Palette.u);actions:root.hints;
@@ -568,7 +582,7 @@ export component Deck inherits Window {
         hit(id,context)=>{root.footer-action(id,context);}
         memory:root.role=="switcher" && !root.nested-sidebar && !root.modal ? root.memory : {};
     }
-    if root.role=="home" && !root.launch-visible
+    if root.role=="home" && !root.launch-visible && !root.launch-handoff
         && ((root.motion-mode==MotionPhase.expand-from-home && root.motion-busy) || root.motion-mode==MotionPhase.launch-waiting) : TaskArt {
         x:(1-root.slide-progress)*root.motion-x*root.width;
         y:(1-root.slide-progress)*root.motion-y*root.height;
@@ -584,8 +598,8 @@ export component Deck inherits Window {
     }
     if root.launch-visible : LaunchScreen {
         width:root.width;height:root.height;
-        art:root.launch-art;origin:root.launch-origin;progress:root.launch-progress;recent:root.launch-recent && root.artwork;
-        waiting:root.launch-open;can-back:root.launch-can-back;context:root.launch-context;
+        art:root.launch-art;origin:root.launch-origin;progress:root.launch-progress;detach-progress:root.launch-detach-progress;
+        waiting:root.launch-open;handoff:root.launch-handoff;can-back:root.launch-can-back;context:root.launch-context;
         back=>{root.action("LaunchBack");}
     }
     if (message!="" && active) || (toast!="" && !active && role=="shell") : Banner {

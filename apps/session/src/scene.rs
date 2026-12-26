@@ -515,7 +515,7 @@ impl Core {
             let launch = (scene.layer.is_none()
                 && scene.base.role == Some(Role::Home)
                 && self.focus.base() == Some(&scene.base))
-            .then(|| self.monitor.motion.game_to_refocus(self.focus.epoch))
+            .then(|| self.monitor.motion.launch_to_refocus(self.focus.epoch))
             .flatten()
             .map(str::to_owned);
             self.request_focus(scene)?;
@@ -561,6 +561,7 @@ impl Core {
         }
     }
     fn wait_for(&mut self, role: Role, task: &str, passive: bool) -> Result<()> {
+        self.plan_departure_preview(role == Role::Switcher || !role.is_layer());
         self.pages.cancel_sidebar_settings();
         self.reset_keyboard(true);
         self.monitor.motion.cancel();
@@ -591,13 +592,21 @@ impl Core {
             self.wait_for(role, role.task(), passive)
         }
     }
+    pub(super) fn switcher_target(&self, id: &str) -> Option<Target> {
+        if self.ending_task(id) {
+            return None;
+        }
+        match role_of(id) {
+            Some(role) if self.known_task(id) => self
+                .window_for(role)
+                .map(|window| Target::ui(role, window, id.into())),
+            Some(_) => None,
+            None => self.tasks.target(id, |w, p| self.ui.owns(w, p)),
+        }
+        .filter(|base| self.focus.closing != Some(base.window))
+    }
     pub(super) fn switcher_over(&mut self, id: &str) -> Result<()> {
-        let base = if let Some(role) = role_of(id) {
-            self.window_for(role)
-                .map(|window| Target::ui(role, window, id.into()))
-        } else {
-            self.tasks.target(id, |w, p| self.ui.owns(w, p))
-        };
+        let base = self.switcher_target(id);
         let Some(base) = base else {
             return self.go("home");
         };
@@ -661,6 +670,12 @@ impl Core {
     pub(super) fn request_focus(&mut self, mut scene: Scene) -> Result<()> {
         self.pages.cancel_sidebar_settings();
         self.keyboard_handoff(&mut scene);
+        self.plan_departure_preview(
+            self.focus.base() != Some(&scene.base)
+                || (scene.active_host() == Some(Role::Switcher)
+                    && self.focus.current.as_ref().and_then(Scene::active_host)
+                        != Some(Role::Switcher)),
+        );
         if self.focus.current.as_ref().map(Scene::owner).as_ref() != Some(&scene.owner()) {
             self.idle_activity()?;
         }
@@ -723,6 +738,7 @@ impl Core {
     }
     fn released(&mut self) -> Result<()> {
         self.trace("output-stopped");
+        self.capture_departure_preview();
         if let Some((role, _, _, _)) = self.waiting.clone() {
             self.ui
                 .start(&self.paths.bin, role, &self.theme, &self.status)?;
@@ -1119,7 +1135,7 @@ impl Core {
                 generation,
                 action: Navigation::Back,
                 pressed: true,
-            } if self.focus.valid(generation, Role::Home) && self.waiting_game().is_some() => {
+            } if self.focus.valid(generation, Role::Home) && self.waiting_launch().is_some() => {
                 if !self.control.idle.input_blocked() {
                     self.dismiss_launch_card();
                 }
@@ -1252,6 +1268,7 @@ impl Core {
         if s.base.role.is_none() {
             self.tasks.select(&s.base.task, s.base.window);
         }
+        self.schedule_preview(&s);
         if self.launch_focused(&s.base.task) {
             self.emit_game_starting(&s.base.task, false);
         }
@@ -1392,8 +1409,9 @@ impl Core {
             Some(Role::Switcher) => {
                 self.cards();
                 self.sample_memory(true);
-                if !retained || self.monitor.motion.pending_for(generation) {
-                    self.animate_switcher()?;
+                self.animate_switcher(&s, retained)?;
+                if generation != self.focus.epoch {
+                    return Ok(());
                 }
             }
             None => self.mark_played(&owner.task)?,
@@ -1419,6 +1437,9 @@ impl Core {
             if let Some(id) = self.monitor.motion.take_restored_launch(generation) {
                 if self.game_launch_active(&id, Instant::now()) {
                     self.wait_for_game(&id)?;
+                } else if self.application_launch_active(&id) {
+                    self.show_launch_card(&id, None);
+                    self.find_launch()?;
                 }
             }
         }

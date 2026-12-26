@@ -1,20 +1,26 @@
-import { ButtonPrompt, Label, LaunchBounds, Palette } from "theme.slint";
+import { AppIcon } from "appgrid.slint";
+import { Tile } from "library.slint";
+import { ButtonPrompt, Cover, Label, LaunchBounds, Palette } from "theme.slint";
 
 export struct LaunchVisual {
     title: string,
     status: string,
     hero: image,
-    cover: image,
+    tile: Cover,
     logo: image,
     shade: image,
+    application: bool,
+    icon: image,
+    glyph: string,
 }
 
 export component LaunchScreen inherits Rectangle {
     in property <LaunchVisual> art;
     in property <LaunchBounds> origin;
     in property <float> progress;
-    in property <bool> recent;
+    in property <float> detach-progress;
     in property <bool> waiting;
+    in property <bool> handoff;
     in property <bool> can-back;
     in property <int> context;
     callback back();
@@ -23,46 +29,53 @@ export component LaunchScreen inherits Rectangle {
     // frame when the artwork still occupies only the selected tile.
     TouchArea { scroll-event(event) => { return accept; } }
 
-    private property <float> remaining: 1 - progress;
-    private property <bool> portrait: art.hero.width == 0 && art.cover.width > 0;
+    private property <float> layout-progress: max(progress, detach-progress);
+    private property <float> remaining: 1 - layout-progress;
+    private property <float> title-opacity: clamp((progress - 0.28) / 0.55, 0, 1);
+    private property <float> hero-mix: art.hero.width > 0 ? 1 : 0;
+    animate hero-mix { duration: Palette.reduced ? 0ms : 120ms; easing: ease-out; }
+    private property <float> portrait: art.tile.pix.width > 0 ? 1 - hero-mix : 0;
+    private property <float> cover-reveal: 1 - hero-mix * (origin.visible ? clamp((progress - 0.12) / 0.55, 0, 1) : 1);
     art-stage := Rectangle {
-        x: root.origin.visible ? root.width * root.origin.x * root.remaining : 0px;
-        y: root.origin.visible ? root.height * root.origin.y * root.remaining : 0px;
-        width: root.origin.visible ? root.width * (1 - (1 - root.origin.width) * root.remaining) : root.width;
-        height: root.origin.visible ? root.height * (1 - (1 - root.origin.height) * root.remaining) : root.height;
-        border-radius: root.origin.visible ? 11*Palette.u * root.remaining : 0px;
+        x: root.width * (root.origin.visible ? root.origin.x : 0.03) * root.remaining;
+        y: root.height * (root.origin.visible ? root.origin.y : 0.03) * root.remaining;
+        width: root.width * (1 - (root.origin.visible ? 1 - root.origin.width : 0.06) * root.remaining);
+        height: root.height * (1 - (root.origin.visible ? 1 - root.origin.height : 0.06) * root.remaining);
+        border-radius: (root.art.application ? 14 : 11)*Palette.u * root.remaining;
+        opacity: root.detach-progress > 0 ? min(1, root.progress / root.detach-progress)
+            : root.origin.visible ? 1 : root.progress;
+        background: Palette.bg;
         clip: true;
 
-        // Recent and Play crossfade from Home's existing full-window canvas
-        // to the launch task's image, using the same screen coordinates.
-        Rectangle {
-            background: Palette.bg;
-            opacity: root.origin.visible ? 1 : root.progress;
-            Image {
-                width: parent.width; height: parent.height;
-                source: root.art.hero;
-                image-fit: cover;
-                opacity: root.art.hero.width > 0 ? 1 : 0;
-                animate opacity { duration: root.recent && root.waiting ? Palette.fast : 0ms; easing: ease-out; }
-            }
+        if root.art.hero.width > 0 : Image {
+            width: parent.width; height: parent.height;
+            source: root.art.hero; image-fit: cover;
+            opacity: root.hero-mix;
         }
         if root.art.hero.width > 0 : Rectangle {
             background: Palette.bg.with-alpha(Palette.light ? 0.34 : 0.42);
-            opacity: root.progress;
+            opacity: root.hero-mix * root.progress;
         }
-        if root.portrait : Image {
-            width: parent.width * (0.30 + 0.70 * root.remaining);
-            height: parent.height * (0.48 + 0.52 * root.remaining);
+        if !root.art.application && (root.art.tile.pix.width > 0 || root.origin.visible) : Tile {
+            property <float> fit: root.portrait * (root.origin.visible ? root.layout-progress : 1);
+            property <float> ratio: max(1, root.art.tile.pix.width) * 1.0 / max(1, root.art.tile.pix.height);
+            property <length> fitted-width: min(parent.width * 0.30, parent.height * 0.48 * self.ratio);
+            width: parent.width + (self.fitted-width - parent.width) * self.fit;
+            height: parent.height + (self.fitted-width / self.ratio - parent.height) * self.fit;
             x: (parent.width - self.width) / 2;
-            y: parent.height * 0.13 * root.progress;
-            source: root.art.cover;
-            image-fit: contain;
+            y: parent.height * 0.13 * self.fit;
+            data: root.art.tile;
+            opacity: root.art.tile.pix.width > 0 ? root.cover-reveal
+                : clamp(1 - root.progress / 0.45, 0, 1);
+            details-opacity: root.origin.visible ? clamp(1 - root.progress / 0.30, 0, 1) : 0;
+            visible: self.opacity > 0;
         }
-        if root.origin.visible && root.art.hero.width > 0 && root.art.cover.width > 0 && root.progress < 0.45 : Image {
-            width: parent.width; height: parent.height;
-            source: root.art.cover;
-            image-fit: cover;
-            opacity: 1 - root.progress / 0.45;
+        if root.art.application : AppIcon {
+            property <float> scale-progress: root.origin.visible ? root.layout-progress : 1;
+            width: (62 + 50 * self.scale-progress)*Palette.u;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) * (0.5 - 0.15 * self.scale-progress);
+            pix: root.art.icon; glyph: root.art.glyph; raised: true; selected: true;
         }
         Rectangle {
             y: parent.height - self.height;
@@ -71,8 +84,8 @@ export component LaunchScreen inherits Rectangle {
             background: @linear-gradient(0deg, Palette.bg.with-alpha(0.94) 0%, Palette.bg.with-alpha(0.65) 50%, transparent 100%);
         }
         Rectangle {
-            opacity: root.origin.visible ? clamp((root.progress - 0.32) / 0.68, 0, 1) : root.progress;
-            property <length> mid: parent.height * (root.portrait ? 0.72 : 0.5);
+            opacity: root.title-opacity;
+            property <length> mid: parent.height * (root.art.application ? 0.64 : 0.5 + 0.22 * root.portrait);
             property <length> logo-height: min(99*Palette.u, min(parent.height * 0.28,
                 parent.width * 0.62 * root.art.logo.height / max(1, root.art.logo.width)));
             property <length> logo-width: logo-height * root.art.logo.width / max(1, root.art.logo.height);
@@ -107,10 +120,10 @@ export component LaunchScreen inherits Rectangle {
     Rectangle {
         x: 27*Palette.u; y: parent.height - self.height - 19*Palette.u;
         width: parent.width - 2*self.x; height: 44*Palette.u;
-        opacity: root.waiting ? 1 : root.progress;
+        opacity: root.progress;
         property <int> dot;
         Timer {
-            interval: 170ms; running: root.waiting && !Palette.reduced;
+            interval: 170ms; running: root.waiting && !root.handoff && !Palette.reduced;
             triggered => { parent.dot = mod(parent.dot + 1, 3); }
         }
         for i in 3 : Rectangle {

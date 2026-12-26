@@ -11,6 +11,11 @@ impl Core {
         // Only the current client can change its own capture eligibility.
         if let Command::PrivateSurface(private) = msg.command {
             self.ui.private_surface(r, private);
+            if r == Role::Files && private {
+                self.ui
+                    .emit(Role::Switcher, Event::ForgetPreview { id: "files".into() });
+                self.cards();
+            }
             return Ok(());
         }
         // Home can already be mapped while one of the two exclusive device
@@ -113,7 +118,7 @@ impl Core {
         };
         if let Command::TransitionDone(token) = msg.command {
             if self.monitor.motion.accepts(generation, r, token) {
-                self.finish_motion()?;
+                self.motion_painted()?;
             }
             return Ok(());
         }
@@ -131,7 +136,7 @@ impl Core {
         // Home can have queued another action before it received the launch
         // visual. Keep the waiting screen exclusive even across that IPC gap.
         if r == Role::Home
-            && self.waiting_game().is_some()
+            && self.waiting_launch().is_some()
             && !matches!(msg.command, Command::Back | Command::Home)
         {
             return Ok(());

@@ -8,7 +8,8 @@ use wdeck_protocol::*;
 use wdeck_ui::{
     hints,
     scroll::{Axis, Surface},
-    sync_rows, Action, Context, Line, OperationHint, SheetData, Size,
+    slint::Image,
+    sync_rows, Action, Context, Line, OperationHint, SheetData,
 };
 
 fn main() -> anyhow::Result<()> {
@@ -37,11 +38,66 @@ struct Switcher {
     transition: Option<MotionCards>,
 }
 struct MotionCards {
-    source: Line,
-    anchor: Line,
+    kind: MotionKind,
+    source: MotionCard,
+    anchor: MotionCard,
     index: i32,
     scroll: f32,
 }
+
+impl MotionCards {
+    fn find(&self, id: &str) -> Option<&MotionCard> {
+        [&self.source, &self.anchor]
+            .into_iter()
+            .find(|card| !id.is_empty() && card.line.id.as_str() == id)
+    }
+
+    fn reconcile(&mut self, cards: &[Card]) {
+        for pin in [&mut self.source, &mut self.anchor] {
+            if pin.preview.is_some() && !cards.iter().any(|card| pin.matches(card)) {
+                pin.preview = None;
+                pin.line.snapshot = Image::default();
+            }
+        }
+    }
+
+    fn forget(&mut self, id: &str) {
+        for pin in [&mut self.source, &mut self.anchor] {
+            if id.is_empty() || pin.line.id.as_str() == id {
+                pin.line.snapshot = Image::default();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct MotionCard {
+    line: Line,
+    preview: Option<WindowPreview>,
+}
+
+impl MotionCard {
+    fn frozen(card: &Card, previous: Option<&MotionCards>, previews: &preview::Previews) -> Self {
+        let previous = previous.and_then(|motion| motion.find(&card.id));
+        let snapshot = previous
+            .filter(|pin| pin.matches(card))
+            .map(|pin| pin.line.snapshot.clone())
+            .or_else(|| previews.image(card))
+            .unwrap_or_default();
+        Self {
+            line: Line {
+                snapshot,
+                ..task_line(card)
+            },
+            preview: card.preview.clone(),
+        }
+    }
+
+    fn matches(&self, card: &Card) -> bool {
+        self.line.id.as_str() == card.id.as_str() && self.preview == card.preview
+    }
+}
+
 struct TaskConfirmation {
     id: String,
     action: TaskClose,
@@ -100,19 +156,16 @@ fn pause_hint(card: &Card) -> Option<&'static str> {
     })
 }
 
-fn task_line(card: &Card, c: &mut Context) -> Line {
+fn task_line(card: &Card) -> Line {
     Line {
         id: card.id.as_str().into(),
         title: card.title.as_str().into(),
         note: card.subtitle.as_str().into(),
-        pix: c.image(&card.art, Size::Cover),
         details: card.close.is_some(),
         kind: if card.ending {
             "task-ending"
         } else if card.paused {
             "task-paused"
-        } else if card.id.starts_with("app:") {
-            "task-icon"
         } else {
             ""
         }
@@ -129,13 +182,6 @@ fn task_line(card: &Card, c: &mut Context) -> Line {
     }
 }
 impl Switcher {
-    fn begin_previews(&mut self, c: &mut Context) {
-        self.previews.activate(true);
-        c.w.set_preview_fade_task(Default::default());
-        let _ = c.w.get_preview_progress();
-        self.dragging = true;
-    }
-
     fn footer_hints(&self) -> [(Nav, &str); 5] {
         let selected = self.cards.get(self.index);
         [
@@ -159,12 +205,49 @@ impl Switcher {
         ]
     }
 
-    fn with_preview(&self, mut line: Line, card: Option<&Card>) -> Line {
-        line.value = self.memory.label(line.id.as_str()).into();
-        line.snapshot = card
-            .and_then(|card| self.previews.image(card))
+    fn with_preview(&self, card: &Card) -> Line {
+        // The moving card and its grid counterpart share one frame across
+        // their visibility handoff, including when both show the placeholder.
+        let pin = self
+            .transition
+            .as_ref()
+            .and_then(|motion| motion.find(&card.id));
+        let snapshot = pin
+            .map(|pin| pin.line.snapshot.clone())
+            .or_else(|| self.previews.image(card))
             .unwrap_or_default();
-        line
+        Line {
+            value: self.memory.label(&card.id).into(),
+            snapshot,
+            ..task_line(card)
+        }
+    }
+
+    fn set_transition(&mut self, visual: Option<TransitionSpec>) {
+        self.transition = visual.map(|spec| {
+            let find = |id: &str| self.cards.iter().position(|card| card.id == id);
+            let source = find(&spec.source);
+            let anchor = spec.anchor.as_deref().and_then(find);
+            if spec.kind == MotionKind::Enter {
+                self.index = anchor.unwrap_or(0);
+                self.scroll = self.rows().reveal(self.scroll, self.index / 3);
+                self.dragging = true;
+            }
+            let freeze = |index: Option<usize>| {
+                index
+                    .map(|i| {
+                        MotionCard::frozen(&self.cards[i], self.transition.as_ref(), &self.previews)
+                    })
+                    .unwrap_or_default()
+            };
+            MotionCards {
+                kind: spec.kind,
+                source: freeze(source),
+                anchor: freeze(anchor),
+                index: anchor.map_or(-1, |i| i as i32),
+                scroll: self.scroll,
+            }
+        });
     }
 
     fn rows(&self) -> Axis {
@@ -240,6 +323,43 @@ impl wdeck_ui::Application for Switcher {
     }
 
     fn handle(&mut self, c: &mut Context, event: Action) {
+        match event {
+            Action::Receive(Event::CapturePreview { id, source }) => {
+                self.previews.capture(id, source, &self.cards);
+                return;
+            }
+            Action::Receive(Event::ForgetPreview { id }) => {
+                self.previews.forget(&id);
+                if let Some(motion) = &mut self.transition {
+                    motion.forget(&id);
+                }
+                return;
+            }
+            Action::Render => {
+                self.previews.update(&self.cards);
+                return;
+            }
+            Action::Custom(ref action) if action == "MotionSettled" => {
+                if !c.w.get_closing()
+                    && self
+                        .transition
+                        .as_ref()
+                        .is_some_and(|motion| match motion.kind {
+                            MotionKind::Enter => {
+                                c.w.get_motion_entered() && c.w.get_enter_progress() >= 1.
+                            }
+                            MotionKind::ExpandTask | MotionKind::RevealHome => {
+                                c.w.get_motion_reversing() && c.w.get_slide_progress() <= 0.
+                            }
+                            _ => false,
+                        })
+                {
+                    self.transition = None;
+                }
+                return;
+            }
+            _ => {}
+        }
         if let Action::Receive(Event::Activation { active, .. }) = &event {
             let next = match (*active, c.sidebar()) {
                 (false, _) => Presentation::Hidden,
@@ -253,7 +373,7 @@ impl wdeck_ui::Application for Switcher {
             }
             if *active && (previous == Presentation::Sidebar || next == Presentation::Sidebar) {
                 if previous == Presentation::Hidden {
-                    self.begin_previews(c);
+                    self.dragging = true;
                 }
                 if matches!(std::mem::take(&mut self.dialog), TaskDialog::Confirm(_)) {
                     c.clear();
@@ -288,27 +408,7 @@ impl wdeck_ui::Application for Switcher {
         }
         match event {
             Action::Receive(Event::Transition { visual, .. }) => {
-                self.transition = visual.map(|spec| {
-                    let find = |id: &str| self.cards.iter().position(|card| card.id == id);
-                    let source = find(&spec.source);
-                    let anchor = spec.anchor.as_deref().and_then(find);
-                    if spec.kind == MotionKind::Enter {
-                        self.index = anchor.unwrap_or(0);
-                        self.scroll = self.rows().reveal(self.scroll, self.index / 3);
-                        self.dragging = true;
-                    }
-                    let mut line = |index: Option<usize>| {
-                        index
-                            .map(|i| task_line(&self.cards[i], c))
-                            .unwrap_or_default()
-                    };
-                    MotionCards {
-                        source: line(source),
-                        anchor: line(anchor),
-                        index: anchor.map_or(-1, |i| i as i32),
-                        scroll: self.scroll,
-                    }
-                });
+                self.set_transition(visual);
             }
             Action::Receive(Event::TaskMemory(entries)) => {
                 c.w.set_memory(self.memory.update(entries));
@@ -324,6 +424,9 @@ impl wdeck_ui::Application for Switcher {
                     .position(|e| Some(&e.id) == old)
                     .unwrap_or_else(|| self.index.min(list.len().saturating_sub(1)));
                 self.previews.reconcile(&list);
+                if let Some(motion) = &mut self.transition {
+                    motion.reconcile(&list);
+                }
                 self.cards = list;
                 if matches!(&self.dialog, TaskDialog::Confirm(dialog)
                     if !self.cards.iter().any(|card| dialog.matches(card)))
@@ -338,18 +441,14 @@ impl wdeck_ui::Application for Switcher {
                 }
                 self.memory = Default::default();
                 c.w.set_memory(Default::default());
-                self.previews.activate(false);
-                c.w.set_preview_fade_task(Default::default());
-                let _ = c.w.get_preview_progress();
                 self.transition = None;
                 c.w.set_origin_card(Line::default());
                 c.w.set_anchor_card(Line::default());
                 c.w.set_switcher_data(SheetData::default());
             }
             Action::Receive(Event::Activation { active: true, .. }) => {
-                self.begin_previews(c);
+                self.dragging = true;
                 self.dialog = TaskDialog::None;
-                self.transition = None;
                 c.clear();
             }
             Action::Nav(Nav::A) => self.choose(c),
@@ -397,10 +496,6 @@ impl wdeck_ui::Application for Switcher {
         self.scroll = self.rows().reveal(self.scroll, self.index / 3);
     }
     fn render_underlay(&mut self, c: &mut Context) {
-        if let Some(task) = self.previews.update() {
-            c.w.set_preview_fade_task(task.into());
-            let _ = c.w.get_preview_progress();
-        }
         self.pitch = (c.w.get_switcher_height().max(300.) / 2.).max(1.);
         let rows = self.rows().window(self.scroll, 1);
         let first = rows.start * 3;
@@ -418,19 +513,13 @@ impl wdeck_ui::Application for Switcher {
             lines,
             self.cards[first..(rows.end * 3).min(self.cards.len())]
                 .iter()
-                .map(|card| self.with_preview(task_line(card, c), Some(card)))
+                .map(|card| self.with_preview(card))
                 .collect(),
             |lines| data.lines = lines,
         );
         if let Some(card) = &self.transition {
-            let preview = |line: &Line| {
-                self.with_preview(
-                    line.clone(),
-                    self.cards.iter().find(|card| card.id == line.id.as_str()),
-                )
-            };
-            c.w.set_origin_card(preview(&card.source));
-            c.w.set_anchor_card(preview(&card.anchor));
+            c.w.set_origin_card(card.source.line.clone());
+            c.w.set_anchor_card(card.anchor.line.clone());
             c.w.set_origin_index(card.index);
             c.w.set_origin_scroll(card.scroll);
         } else {

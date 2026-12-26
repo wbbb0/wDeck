@@ -177,6 +177,7 @@ pub enum Route {
 #[serde(rename_all = "snake_case")]
 pub enum MotionKind {
     Enter,
+    HoldTask,
     RevealHome,
     ShrinkHome,
     ExpandFromHome,
@@ -294,6 +295,14 @@ pub enum Event {
         paused: bool,
     },
     Tasks(Vec<Card>),
+    ShowSwitcher,
+    CapturePreview {
+        id: String,
+        source: WindowPreview,
+    },
+    ForgetPreview {
+        id: String,
+    },
     TaskMemory(Vec<TaskMemory>),
     /// Cosmetic only. The session still validates every input and focus handoff.
     Transition {

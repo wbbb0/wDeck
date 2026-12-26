@@ -404,7 +404,8 @@ impl Context {
                 let entry = match w.get_tab() {
                     0 => Some(HomeEntry::Applications),
                     1 if !w.get_top() => Some(HomeEntry::Library),
-                    1 if w.get_hero_focus() == "play" => Some(HomeEntry::Play),
+                    // The hero's Play action and the recent tile start the
+                    // same game. Only the tile matches the expanding artwork.
                     1 => Some(HomeEntry::Recent),
                     2 => Some(HomeEntry::Favorites),
                     _ => None,
@@ -435,29 +436,14 @@ impl Context {
     fn entry_rect(w: &Deck, task: &str, kind: HomeEntry, settled: bool) -> Option<LaunchRect> {
         let index = match kind {
             HomeEntry::Applications => {
-                let id = match task {
-                    "files" => ":files",
-                    "steam" => ":steam",
-                    _ => task.strip_prefix("app:")?,
-                };
+                let id = Self::application_entry_id(task)?;
                 let local = w
                     .get_application_items()
                     .iter()
                     .position(|item| item.id == id)?;
                 w.get_application_first() + i32::try_from(local).ok()?
             }
-            _ => {
-                let model = match kind {
-                    HomeEntry::Favorites => w.get_favorite_grid(),
-                    HomeEntry::Recent | HomeEntry::Play => w.get_recent(),
-                    _ => w.get_grid(),
-                };
-                let item = model.iter().find(|item| item.id == task)?;
-                if kind == HomeEntry::Play && item.index != w.get_last() {
-                    return None;
-                }
-                item.index
-            }
+            _ => Self::game_entry(w, task, kind)?.index,
         };
         let bounds = w.invoke_launch_entry(index, kind, settled);
         let permille = |n: f32| (n * 1000.).round() as u16;
@@ -470,14 +456,41 @@ impl Context {
         (bounds.visible && rect.fits()).then_some(rect)
     }
 
+    fn application_entry_id(task: &str) -> Option<&str> {
+        match task {
+            "files" => Some(":files"),
+            "steam" => Some(":steam"),
+            _ => task.strip_prefix("app:"),
+        }
+    }
+
+    fn game_entry(w: &Deck, task: &str, kind: HomeEntry) -> Option<Cover> {
+        let model = match kind {
+            HomeEntry::Favorites => w.get_favorite_grid(),
+            HomeEntry::Recent => w.get_recent(),
+            _ => w.get_grid(),
+        };
+        model.iter().find(|item| item.id == task)
+    }
+
+    fn entry_matches(
+        w: &Deck,
+        task: &str,
+        kind: HomeEntry,
+        rect: LaunchRect,
+        settled: bool,
+    ) -> bool {
+        Self::entry_rect(w, task, kind, settled).is_some_and(|current| {
+            current.x.abs_diff(rect.x) <= 8
+                && current.y.abs_diff(rect.y) <= 8
+                && current.width.abs_diff(rect.width) <= 8
+                && current.height.abs_diff(rect.height) <= 8
+        })
+    }
+
     fn check_anchors(&mut self) {
         self.launch_anchors.retain(|(task, kind, old)| {
-            let valid = Self::entry_rect(&self.w, task, *kind, true).is_some_and(|current| {
-                current.x.abs_diff(old.x) <= 8
-                    && current.y.abs_diff(old.y) <= 8
-                    && current.width.abs_diff(old.width) <= 8
-                    && current.height.abs_diff(old.height) <= 8
-            });
+            let valid = Self::entry_matches(&self.w, task, *kind, *old, true);
             if !valid {
                 self.link.send(Command::LaunchAnchor {
                     task: task.clone(),
@@ -946,7 +959,7 @@ impl Runtime {
 
     fn handle_action(&mut self, mut event: Action) {
         if matches!(&event, Action::Custom(action) if action == "LaunchRetired") {
-            if !self.c.w.get_launch_visible() {
+            if !self.c.w.get_launch_visible() && !self.c.w.get_launch_handoff() {
                 self.c.clear_game_launch();
             }
             return;
@@ -1020,6 +1033,9 @@ impl Runtime {
         if matches!(event, Action::WindowBlur | Action::Resize | Action::Dismiss) {
             c.cancel_order();
         }
+        if matches!(event, Action::WindowBlur) && c.game_launch.is_some() {
+            c.w.set_launch_context(c.w.get_launch_context().wrapping_add(1));
+        }
         let validate_hidden_home = c.role == Role::Home
             && !c.launch_anchors.is_empty()
             && matches!(
@@ -1037,6 +1053,15 @@ impl Runtime {
                 return;
             }
             Action::Receive(Event::Hello { .. }) => return,
+            Action::Receive(Event::ShowSwitcher) => {
+                if c.role == Role::Switcher
+                    && !c.w.window().is_visible()
+                    && window::show(&c.w, c.role).is_err()
+                {
+                    let _ = slint::quit_event_loop();
+                }
+                return;
+            }
             Action::Receive(Event::Transition {
                 generation,
                 token,
@@ -1051,6 +1076,71 @@ impl Runtime {
                     c.cancel_order();
                     if c.role == Role::Home && c.game_transition(visual.as_ref(), token, direction)
                     {
+                        return;
+                    }
+                    let mode = match visual.as_ref().map(|visual| visual.kind) {
+                        Some(MotionKind::Enter) => MotionPhase::Enter,
+                        Some(MotionKind::HoldTask) => MotionPhase::HoldTask,
+                        Some(MotionKind::RevealHome) => MotionPhase::RevealHome,
+                        Some(MotionKind::ShrinkHome) => MotionPhase::ShrinkHome,
+                        Some(MotionKind::ExpandFromHome) => MotionPhase::ExpandFromHome,
+                        Some(MotionKind::ExpandTask) => MotionPhase::ExpandTask,
+                        Some(MotionKind::Slide) => MotionPhase::Slide,
+                        Some(MotionKind::LaunchWaiting) => MotionPhase::LaunchWaiting,
+                        None => MotionPhase::Idle,
+                    };
+                    // Cancelling a shrink asks us to cover Home with the same
+                    // source again. Restore it from the current geometry before
+                    // acknowledging the replacement base, keeping its frame pinned.
+                    if c.role == Role::Switcher
+                        && mode == MotionPhase::HoldTask
+                        && token != 0
+                        && c.w.get_motion_mode() == MotionPhase::ShrinkHome
+                        && c.w.get_closing()
+                        && visual
+                            .as_ref()
+                            .is_some_and(|v| v.source == c.w.get_origin_card().id.as_str())
+                    {
+                        c.exit_token = Some(token);
+                        c.w.set_motion_reversing(true);
+                        c.w.window().request_redraw();
+                        return;
+                    }
+                    // Back can arrive before the entry reaches the grid. Reverse
+                    // the same geometry instead of flashing a fully settled grid.
+                    if c.role == Role::Switcher
+                        && c.w.get_motion_mode() == MotionPhase::Enter
+                        && (c.w.get_enter_progress() < 1. || c.w.get_closing())
+                        && visual.as_ref().is_some_and(|spec| match spec.kind {
+                            MotionKind::ExpandTask => {
+                                spec.anchor.as_deref() == Some(spec.source.as_str())
+                                    && c.w.get_anchor_card().id.as_str() == spec.source.as_str()
+                            }
+                            MotionKind::RevealHome => {
+                                spec.source == "home" && c.w.get_anchor_card().id.is_empty()
+                            }
+                            _ => false,
+                        })
+                    {
+                        c.exit_token = (token != 0).then_some(token);
+                        c.layer_state(true, token != 0, 0);
+                        c.w.set_motion_entered(token == 0);
+                        c.w.window().request_redraw();
+                        return;
+                    }
+                    if token == 0
+                        && c.w.get_closing()
+                        && c.w.get_motion_mode() == mode
+                        && matches!(
+                            mode,
+                            MotionPhase::ExpandFromHome
+                                | MotionPhase::ExpandTask
+                                | MotionPhase::RevealHome
+                        )
+                    {
+                        c.exit_token = None;
+                        c.w.set_motion_reversing(true);
+                        c.layer_state(true, false, i32::from(direction));
                         return;
                     }
                     let rect = visual
@@ -1068,31 +1158,6 @@ impl Runtime {
                     c.w.set_motion_width(f32::from(bounds.width) / 1000.);
                     c.w.set_motion_height(f32::from(bounds.height) / 1000.);
                     c.w.set_motion_anchored(rect.is_some());
-                    let mode = match visual.as_ref().map(|visual| visual.kind) {
-                        Some(MotionKind::Enter) => MotionPhase::Enter,
-                        Some(MotionKind::RevealHome) => MotionPhase::RevealHome,
-                        Some(MotionKind::ShrinkHome) => MotionPhase::ShrinkHome,
-                        Some(MotionKind::ExpandFromHome) => MotionPhase::ExpandFromHome,
-                        Some(MotionKind::ExpandTask) => MotionPhase::ExpandTask,
-                        Some(MotionKind::Slide) => MotionPhase::Slide,
-                        Some(MotionKind::LaunchWaiting) => MotionPhase::LaunchWaiting,
-                        None => MotionPhase::Idle,
-                    };
-                    if token == 0
-                        && c.w.get_closing()
-                        && c.w.get_motion_mode() == mode
-                        && matches!(
-                            mode,
-                            MotionPhase::ExpandFromHome
-                                | MotionPhase::ExpandTask
-                                | MotionPhase::RevealHome
-                        )
-                    {
-                        c.exit_token = None;
-                        c.w.set_motion_reversing(true);
-                        c.layer_state(true, false, i32::from(direction));
-                        return;
-                    }
                     c.w.set_motion_reversing(false);
                     c.exit_token = (token != 0).then_some(token);
                     if matches!(
@@ -1124,6 +1189,8 @@ impl Runtime {
                         c.waiting_art.clear();
                     }
                     if c.role == Role::Switcher && !c.sidebar() {
+                        c.w.set_hold_home(visual.as_ref().is_some_and(|v| v.source == "home"));
+                        c.w.set_switcher_ready(true);
                         self.app.handle(c, event);
                         self.render();
                     }
@@ -1131,6 +1198,9 @@ impl Runtime {
                     c.w.set_motion_mode(mode);
                     c.w.set_motion_entered(mode == MotionPhase::Enter);
                     c.layer_state(true, c.exit_token.is_some(), i32::from(direction));
+                    if mode == MotionPhase::HoldTask {
+                        c.w.window().request_redraw();
+                    }
                 }
                 return;
             }
@@ -1185,6 +1255,16 @@ impl Runtime {
                 ref task,
             }) => {
                 let nested = c.role == Role::Switcher && active && sidebar;
+                // Activation can precede the new task list and geometry. Keep
+                // the layer clear until their matching transition arrives.
+                let retain_hold = c.role == Role::Switcher
+                    && c.active
+                    && active
+                    && !sidebar
+                    && (c.w.get_motion_mode() == MotionPhase::HoldTask || c.w.get_returning_task());
+                if c.role == Role::Switcher && (!active || !c.active) {
+                    c.w.set_switcher_ready(false);
+                }
                 let sidebar_changed = c.w.get_nested_sidebar() != nested;
                 if sidebar_changed {
                     c.reset_nested_sidebar(nested);
@@ -1217,7 +1297,7 @@ impl Runtime {
                 c.active = active;
                 c.w.set_scene_visible(visible);
                 c.task = task.clone();
-                if changed || !active || c.game_launch.is_none() {
+                if !retain_hold && (changed || !active || c.game_launch.is_none()) {
                     c.exit_token = None;
                     c.waiting_art.clear();
                     if c.role == Role::Home {
@@ -1598,7 +1678,8 @@ impl Runtime {
         if c.role == Role::Home && !c.w.get_closing() {
             if c.game_launch.is_some() {
                 c.refresh_game_launch_art();
-            } else if c.w.get_motion_mode() == MotionPhase::LaunchWaiting {
+            }
+            if c.w.get_motion_mode() == MotionPhase::LaunchWaiting {
                 let mut card = c.w.get_anchor_card();
                 if card.pix.size().width == 0 && !c.waiting_art.is_empty() {
                     card.pix = c.art.get(&c.waiting_art, Size::Cover);

@@ -3,26 +3,38 @@ import {Palette, Glyph, Label, Line, EntryBounds} from "theme.slint";
 import {FocusRing} from "focus.slint";
 import {ScrollViewport, ScrollSurface} from "scroll.slint";
 
+export component AppIcon inherits Rectangle {
+    in property <image> pix;
+    in property <string> glyph;
+    in property <bool> selected;
+    in property <bool> raised;
+
+    width:62*Palette.u; height:self.width;
+    border-radius:self.width * 14 / 62;
+    background:root.raised ? Palette.raised : transparent;
+    if root.pix.width > 0 : Image {
+        x:parent.width * 7 / 62;y:self.x;
+        width:parent.width - 2*self.x;height:self.width;
+        source:root.pix;image-fit:contain;
+    }
+    if root.pix.width == 0 : Glyph {
+        x:(parent.width - self.width)/2;y:self.x;width:parent.width * 29 / 62;
+        ink:root.selected ? Palette.accent-edge : Palette.subtle;kind:root.glyph;
+    }
+}
+
 component IconTile inherits Rectangle {
     in property <Line> item;
     in property <bool> current;
     in property <bool> hovered;
+    in property <bool> transferring;
 
-    icon-box:=Rectangle {
+    icon-box:=AppIcon {
         x:(parent.width - self.width)/2;
         y:5*Palette.u;
-        width:62*Palette.u; height:self.width;
-        border-radius:14*Palette.u;
-        background:root.hovered || root.current ? Palette.raised : transparent;
-        if root.item.pix.width > 0 : Image {
-            x:7*Palette.u;y:self.x;
-            width:parent.width - 2*self.x;height:self.width;
-            source:root.item.pix;image-fit:contain;
-        }
-        if root.item.pix.width == 0 : Glyph {
-            x:(parent.width - self.width)/2;y:self.x;width:29*Palette.u;
-            ink:root.current ? Palette.accent-edge : Palette.subtle;kind:root.item.icon;
-        }
+        visible:!root.transferring;
+        pix:root.item.pix;glyph:root.item.icon;
+        raised:root.hovered || root.current; selected:root.current;
     }
     Label {
         x:3*Palette.u;y:icon-box.y+icon-box.height;
@@ -42,6 +54,7 @@ export component AppGrid inherits Rectangle {
     in property <int> first;
     in property <int> columns;
     in property <int> current;
+    in property <string> launch-source;
     in property <float> scroll;
     in property <bool> ease;
     in property <length> cell-width;
@@ -78,6 +91,7 @@ export component AppGrid inherits Rectangle {
                 y:floor(self.index/root.cols)*root.row-height;
                 width:root.cell-width;height:root.row-height;
                 item:app;current:root.focus-active && self.index==root.current;hovered:surface.has-hover && surface.target==app.id;
+                transferring:root.launch-source!="" && app.id==root.launch-source;
             }
             if root.focus-active && root.current>=root.first && root.current<root.first+root.items.length : FocusRing {
                 x:root.inset + (mod(root.current,root.cols)+0.5)*root.cell-width - self.width/2;

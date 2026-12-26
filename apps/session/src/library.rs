@@ -560,6 +560,18 @@ impl Core {
             _ => None,
         };
         let already_open = self.known_task(id);
+        // Resume the existing request even before the first process/window scan.
+        if matches!(&action, Start::Desktop(..) | Start::Client)
+            && self.pending_launch.contains_key(id)
+            && !self.monitor.game_launches.contains_key(id)
+        {
+            if self.show_launch_card(id, None) {
+                self.launching = Some(id.into());
+                self.monitor.launch_gate = Default::default();
+                self.find_launch()?;
+            }
+            return Ok(());
+        }
         if self.tasks.present(id) && !install_request {
             if already_open {
                 return self.open_task(id);
@@ -732,7 +744,7 @@ impl Core {
                     if let Some(target) =
                         target.filter(|target| launch.gate.ready(Some(target), Instant::now()))
                     {
-                        return self.open_ready_game(target);
+                        return self.open_ready_window(target);
                     }
                     self.wait_for_game(id)?;
                     return Ok(());
@@ -828,6 +840,14 @@ impl Core {
         self.monitor.game_launches.remove(task).is_some()
     }
 
+    pub(super) fn application_launch_active(&self, id: &str) -> bool {
+        self.launching.as_deref() == Some(id)
+            && self
+                .pending_launch
+                .get(id)
+                .is_some_and(|start| start.elapsed() < run::LAUNCH_TIMEOUT)
+    }
+
     pub(super) fn game_launch_active(&self, id: &str, now: Instant) -> bool {
         self.monitor.game_launches.contains_key(id)
             && self
@@ -893,7 +913,12 @@ impl Core {
         true
     }
 
+    pub(super) fn launch_handoff_allowed(&self) -> bool {
+        !self.control.idle.input_blocked() && self.control.leaving.is_none()
+    }
+
     fn find_game_launches(&mut self, now: Instant) -> Result<bool> {
+        let can_handoff = self.launch_handoff_allowed();
         let foreground = self.waiting_game().map(str::to_owned);
         let ids: Vec<_> = self.monitor.game_launches.keys().cloned().collect();
         for id in ids {
@@ -907,12 +932,10 @@ impl Core {
             let launch = self.monitor.game_launches.get_mut(&id).expect("launch");
             let decision = launch.gate.observe(target.clone(), now);
             let status = launch.status(self.tasks.steam_ready);
-            let waiting = foreground.as_ref() == Some(&id)
-                && !self.control.idle.input_blocked()
-                && self.control.leaving.is_none();
+            let waiting = foreground.as_ref() == Some(&id) && can_handoff;
             if let Some(target) = target.filter(|_| decision != LaunchDecision::Wait) {
                 if waiting && decision == LaunchDecision::Focus {
-                    self.open_ready_game(target)?;
+                    self.open_ready_window(target)?;
                     return Ok(true);
                 }
                 self.launch_focused(&id);
@@ -993,22 +1016,31 @@ impl Core {
             .collect::<Vec<_>>();
         for id in superseded {
             self.launch_focused(&id);
+            if self.owner_task().as_deref() != Some(&id) {
+                let (name, _) = self.task_identity(&id);
+                self.banner(Toast {
+                    id,
+                    title: "应用已就绪".into(),
+                    body: name,
+                    ..Default::default()
+                });
+            }
         }
         let Some(id) = self.launching.clone() else {
             return Ok(());
         };
         let target = self.tasks.target(&id, |w, p| self.ui.owns(w, p));
-        let decision = self.monitor.launch_gate.observe(target, now);
+        let decision = self.monitor.launch_gate.observe(target.clone(), now);
         if decision == LaunchDecision::Wait {
             return Ok(());
         }
-        if decision == LaunchDecision::Focus
-            && self
-                .focus
-                .active()
-                .is_some_and(|t| t.role == Some(Role::Home))
-        {
-            return self.open_task(&id);
+        if let Some(target) = target.filter(|_| {
+            decision == LaunchDecision::Focus
+                && self.waiting_launch() == Some(id.as_str())
+                && self.application_launch_active(&id)
+                && self.launch_handoff_allowed()
+        }) {
+            return self.open_ready_window(target);
         }
         self.launch_focused(&id);
         if self.owner_task().as_ref() != Some(&id) {

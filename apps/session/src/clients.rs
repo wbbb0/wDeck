@@ -28,6 +28,7 @@ struct Client {
     failed: Arc<AtomicBool>,
     window: u32,
     private_surface: bool,
+    standby: bool,
     spawned: Instant,
     probe: Option<(u64, Instant)>,
     healthy: Instant,
@@ -52,9 +53,30 @@ impl Clients {
         }
     }
     pub fn start(&mut self, dir: &Path, role: Role, theme: &Theme, status: &Status) -> Result<()> {
-        if self.active.contains_key(&role) {
+        if let Some(client) = self.active.get_mut(&role) {
+            if std::mem::take(&mut client.standby) {
+                client.spawned = Instant::now();
+                self.emit(role, Event::ShowSwitcher);
+            }
             return Ok(());
         }
+        self.spawn(dir, role, theme, status, false)
+    }
+    /// A preview worker must not map a window or take input from the game.
+    pub fn standby_switcher(&mut self, dir: &Path, theme: &Theme, status: &Status) -> Result<()> {
+        if !self.alive(Role::Switcher) {
+            self.spawn(dir, Role::Switcher, theme, status, true)?;
+        }
+        Ok(())
+    }
+    fn spawn(
+        &mut self,
+        dir: &Path,
+        role: Role,
+        theme: &Theme,
+        status: &Status,
+        standby: bool,
+    ) -> Result<()> {
         let starts = self.starts.entry(role).or_default();
         while starts
             .front()
@@ -73,6 +95,10 @@ impl Clients {
         } else {
             Process::new(&binary)
         };
+        cmd.env_remove("WDECK_SWITCHER_STANDBY");
+        if standby {
+            cmd.env("WDECK_SWITCHER_STANDBY", "1");
+        }
         cmd.env_remove("WDECK_LOGO_DIR");
         if role == Role::Home {
             if let Some(art) = &self.artwork {
@@ -144,6 +170,7 @@ impl Clients {
                 child,
                 window: 0,
                 private_surface: false,
+                standby,
                 tx,
                 socket,
                 seq: 0,
@@ -245,7 +272,7 @@ impl Clients {
     pub fn slow(&mut self) -> Vec<(Role, u64)> {
         let mut stale = Vec::new();
         for (&role, c) in &mut self.active {
-            if c.window == 0 {
+            if c.window == 0 && !c.standby {
                 if c.spawned.elapsed() > Duration::from_secs(14) {
                     stale.push((role, c.epoch));
                 }

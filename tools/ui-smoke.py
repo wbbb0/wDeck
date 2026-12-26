@@ -96,20 +96,34 @@ def fixtures(tmp):
     return entries
 
 @contextmanager
-def client(app, role, tmp):
+def client(app, role, tmp, *, standby=False, before_show=None):
     link,child=socket.socketpair()
     link.settimeout(10)
     env=dict(os.environ,WDECK_PIPE="stdin")
+    if standby:
+        env["WDECK_SWITCHER_STANDBY"]="1"
     p=subprocess.Popen([app],env=env,stdin=child,cwd=tmp)
     child.close()
     try:
         send(link,{"Hello":dict(role=role,theme={},status={"clock":"17:40","wifi":True,"battery":"78%","bluetooth":True})})
+        if standby:
+            # Standby consumes real messages and health probes with no surface.
+            send(link, {"Tasks": []})
+            send(link, {"Ping": 241})
+            assert read(link)["command"] == {"Pong": 241}
+            assert subprocess.run(["xdotool", "search", "--onlyvisible", "--pid", str(p.pid)],
+                                  stdout=subprocess.DEVNULL).returncode == 1
+            if before_show:
+                before_show(link)
+            send(link, "ShowSwitcher")
         win=read(link)["command"]["Online"]["window"]
         if role in ("shell", "switcher"):
             # The real compositor maps these layers after registration.
             xd("windowmap", "--sync", win)
         xd("windowfocus","--sync",win)
         send(link,{"Activation":{"generation":1,"active":True,"visible":True,"task":role}})
+        if role == "switcher" and not standby:
+            switcher_motion(link, 1)
         yield link, win
     finally:
         try: send(link,"Exit")
@@ -1087,29 +1101,96 @@ def check_volume_indicator(link, role):
 
 
 def switcher_motion(link, generation, kind=None, source="", anchor=None,
-                    destination="", token=0, direction=0):
+                    destination="", token=0, direction=0, rect=None):
     transition = dict(generation=generation, token=token, destination=destination,
                       direction=direction)
     if kind:
-        transition["visual"] = dict(kind=kind, source=source, anchor=anchor)
+        transition["visual"] = dict(kind=kind, source=source, anchor=anchor, rect=rect)
     send(link, {"Transition": transition})
 
 
+def exercise_preview(app, tmp):
+    """Use a real redirected X11 window and emulate only the Gamescope base property."""
+    import ctypes as c
+    import runpy
+    if os.environ.get("WD_ISOLATED") != "1":
+        raise RuntimeError("preview test requires the private Xvfb display")
+    fixture = runpy.run_path(str(Path(__file__).parent / "fixtures/x11_window.py"))
+    x = fixture["Display"]()
+    xid = fixture["XID"]
+    prop = "GAMESCOPE_FOCUSED_WINDOW"
+    try:
+        window = x.window("preview", 1337)
+        x.change(window, "_NET_WM_WINDOW_TYPE", "ATOM", 32,
+                 (xid * 1)(x.atom("_NET_WM_WINDOW_TYPE_NORMAL")), 1)
+        x.change(x.root, prop, "CARDINAL", 32, (xid * 1)(window), 1)
+        composite = c.CDLL("libXcomposite.so.1")
+        redirect = composite.XCompositeRedirectWindow
+        redirect.argtypes = [c.c_void_p, xid, c.c_int]
+        redirect.restype = None
+        redirect(x.display, window, 0)
+        x.bind("ClearWindow", c.c_int, c.c_void_p, xid)(x.display, window)
+        x.bind("Sync", c.c_int, c.c_void_p, c.c_int)(x.display, 0)
+        start = int(Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[19])
+        source = dict(window=window, pid=os.getpid(), start_time=start, blurred=False)
+        card = dict(id="app:fixture", title="Window", subtitle="", art="",
+                    preview=source, foreground=True, attention=False)
+
+        def expect_preview(visible):
+            end = time.monotonic() + 2
+            while time.monotonic() < end:
+                frame = ImageGrab.grab().convert("RGB")
+                p = frame.getpixel((frame.width//8, frame.height//8))
+                if (max(abs(a-b) for a,b in zip(p, (28,39,64))) < 4) == visible:
+                    return
+                time.sleep(.03)
+            raise AssertionError(("preview", visible, p))
+
+        def capture_hidden(link):
+            send(link, {"Tasks": [card]})
+            send(link, {"CapturePreview": dict(id=card["id"], source=source)})
+            send(link, {"Ping": 242})
+            assert read(link)["command"] == {"Pong": 242}
+            time.sleep(.35)
+            # There is no capturable base left by the time the overlay opens.
+            x.change(x.root, prop, "CARDINAL", 32, (xid * 1)(0), 1)
+            x.bind("Sync", c.c_int, c.c_void_p, c.c_int)(x.display, 0)
+
+        with client(app, "switcher", tmp, standby=True, before_show=capture_hidden) as (link, _):
+            switcher_motion(link, 1, "hold_task", card["id"], token=321)
+            assert read(link)["command"] == {"TransitionDone": 321}
+            expect_preview(True)
+            send(link, {"Activation": dict(active=False, visible=False, generation=2, task="switcher")})
+            send(link, {"Tasks": [dict(card, paused=True, foreground=False)]})
+            send(link, {"Activation": dict(active=True, visible=True, generation=3, task="switcher")})
+            switcher_motion(link, 3, "hold_task", card["id"], token=322)
+            assert read(link)["command"] == {"TransitionDone": 322}
+            expect_preview(True)
+            send(link, {"ForgetPreview": dict(id=card["id"])})
+            expect_preview(False)
+    finally:
+        x.bind("DeleteProperty", c.c_int, c.c_void_p, xid, xid)(x.display, x.root, x.atom(prop))
+        x.bind("CloseDisplay", c.c_int, c.c_void_p)(x.display)
+    print("XComposite task preview, pause retention and private surface revocation passed")
+
+
 def exercise_motion(app, tmp):
-    with client(app, "switcher", tmp) as (link, _):
+    with client(app, "switcher", tmp, standby=True) as (link, _):
         cards = [dict(id=name, title=name, subtitle="", art="",
                       foreground=i == 0, attention=False)
                  for i, name in enumerate(["fixture-game", "files"])]
 
-        def frames():
-            end = time.monotonic() + .36
+        def frames(duration=.36, row_fraction=.12, fading=False):
+            end = time.monotonic() + duration
             widths, gaps = [], []
             while time.monotonic() < end:
                 frame = ImageGrab.grab().convert("RGB")
                 w, h = frame.size
-                y = int(h * .19)
+                # Sample the solid area above the centred title fallback.
+                y = int(h * row_fraction)
                 row = frame.crop((0, y, w, y+1)).getchannel("R").tobytes()
-                widths.append(row.count(37) / w)
+                # As the unanchored image fades its colour approaches the black X root.
+                widths.append((w - row.count(0) if fading else row.count(37)) / w)
                 if widths[-1] > .95:
                     gap = row.find(bytes(5))
                     if 0 < gap < w-5:
@@ -1128,6 +1209,14 @@ def exercise_motion(app, tmp):
             if generation > 1:
                 activate(generation, True)
             send(link, {"Tasks": cards})
+            if not reduced:
+                if generation == 2:
+                    # Intentionally split activation, task delivery and staging.
+                    widths, _ = frames(.10)
+                    assert max(widths) < .01, ("stale grid flashed before staging", widths)
+                token = 300 + generation
+                switcher_motion(link, generation, "hold_task", "fixture-game", token=token)
+                assert read(link)["command"] == {"TransitionDone": token}
             switcher_motion(link, generation, "enter", "fixture-game", "fixture-game")
             widths, _ = frames()
             assert .5 < widths[-1] < .69, widths
@@ -1165,13 +1254,46 @@ def exercise_motion(app, tmp):
         assert widths[-1]<.01 and max(widths)<.69, widths
         assert read(link)["command"] == {"TransitionDone": 8}
         activate(8, True)
-        switcher_motion(link, 8, "shrink_home", "files", "files", "home", 9)
+        switcher_motion(link, 8, "hold_task", "files", token=80)
+        assert read(link)["command"] == {"TransitionDone": 80}
+        activate(9, True)  # same overlay, new Home base
+        send(link, {"Tasks": cards})
+        widths, _ = frames()
+        assert min(widths) > .99, ("cover disappeared during base change", widths)
+        switcher_motion(link, 9, "shrink_home", "files", "files", "home", 9)
         send(link, {"Ping": 82})
         assert read(link)["command"] == {"Pong": 82}
-        widths, _ = frames()
-        assert max(widths) < .01, ("missing entry exposed a task card", widths)
+        # The unanchored card moves down, leaving the top of the screen first.
+        widths, _ = frames(row_fraction=.88, fading=True)
+        assert widths[-1] < .01 and any(.08 < w < .99 for w in widths), (
+            "missing entry should still shrink toward the bottom centre", widths)
         assert read(link)["command"] == {"TransitionDone": 9}
-        print("Switcher rendered entry, expansion, both slides, Home fade and reduced motion passed")
+        # Interrupt the next shrink after a real intermediate frame. The
+        # replacement cover must grow from there and retire the original token.
+        activate(10, True)
+        switcher_motion(link, 10, "hold_task", "files", token=81)
+        assert read(link)["command"] == {"TransitionDone": 81}
+        activate(11, True)
+        switcher_motion(link, 11, "shrink_home", "files", "files", "home", 10,
+                        rect=dict(x=40, y=50, width=240, height=280))
+        deadline = time.monotonic() + .4
+        while time.monotonic() < deadline:
+            row, _ = frames(.005, .12, True)
+            if row and .15 < row[-1] < .85:
+                break
+        else:
+            raise AssertionError("no intermediate Home shrink frame")
+        switcher_motion(link, 11, "hold_task", "files", token=82)
+        # A hold has no rect. Its first reversed frame must still cover
+        # the original top-left anchor, never the bottom-centre fallback.
+        widths, _ = frames(row_fraction=.12, fading=True)
+        assert min(widths) > .20, ("lost anchor while reversing", widths)
+        assert widths[-1] > .99 and len({w for w in widths if .1 < w < .99}) >= 2, widths
+        assert read(link)["command"] == {"TransitionDone": 82}
+        activate(12, True)
+        widths, _ = frames(.12)
+        assert min(widths) > .99, ("lost cover after reversing shrink", widths)
+        print("Switcher rendered entry, expansion, both slides, Home return/reversal and reduced motion passed")
 
 
 def exercise_switcher(app, tmp):
@@ -1214,7 +1336,8 @@ def exercise_switcher(app, tmp):
 
         def swipe(linger, brake=False, refresh=False):
             switcher_motion(link, 1, "enter", "task-0", "task-0")
-            time.sleep(.24)
+            # Start on the stationary grid, after the 250 ms entry animation.
+            time.sleep(.38)
             events = ["mousemove", 150, 590, "mousedown", 1, "sleep", .025,
                       "mousemove", 150, 430]
             if refresh:
@@ -1298,23 +1421,27 @@ def exercise_game_launch(app, out, tmp):
     Image.new("RGB", (240, 360), "#19c7f0").save(cover)
     Image.new("RGB", (640, 360), "#e93228").save(hero)
     Image.new("RGBA", (200, 70), "#ffc900").save(logo)
+    game["art"]["cover"] = str(cover)
     launch = dict(title=game["name"], status="正在启动…",
                   art=dict(hero=str(hero), cover=str(cover), logo=str(logo)))
     with client(app, "home", tmp) as (link, _):
+        generation = 1
         send(link, {"Library": dict(games=games, apps=[])})
         time.sleep(.5)
 
         def play():
             send(link, {"Navigate": "a"})
+            anchor = read(link, anchors=True)["command"]["LaunchAnchor"]
+            assert anchor["task"] == game["id"] and anchor["rect"], anchor
             assert read(link)["command"] == {"Game": {"id": game["id"], "action": "Play"}}
+            return anchor["rect"]
 
-        def phase(data, token=0):
+        def phase(data, rect, token=0):
             visual = dict(kind="expand_from_home" if token else "launch_waiting",
-                          source="home", anchor=game["id"], art=str(cover),
-                          rect=dict(x=80, y=350, width=150, height=410))
+                          source="home", anchor=game["id"], art=str(cover), rect=rect)
             if data:
                 visual["launch"] = data
-            send(link, {"Transition": dict(generation=1, token=token,
+            send(link, {"Transition": dict(generation=generation, token=token,
                   destination=game["id"] if token else "", direction=0, visual=visual)})
 
         def dismiss():
@@ -1329,15 +1456,43 @@ def exercise_game_launch(app, out, tmp):
                     return False
             return True
 
-        play()
-        phase(launch)
+        def launch_art_width(frame, cover_only=False):
+            sample = frame.resize((160, 90), Image.Resampling.NEAREST)
+            # Follow both images through the crossfade. The wide hero can
+            # already fill most of the stage after the cyan cover disappears.
+            pixels = [i % sample.width for i, (r, g, b) in enumerate(sample.getdata())
+                      if (g > r + 72 and b > r + 90)
+                      or (not cover_only and r > 75 and r > max(g, b) + 45 and g < 85)]
+            return max(pixels) - min(pixels) + 1 if pixels else 0
+
+        def wait_for_expansion(rect):
+            origin_width = rect["width"] * 160 / 1000
+            end = time.monotonic() + .45
+            widths = []
+            while time.monotonic() < end:
+                width = launch_art_width(ImageGrab.grab().convert("RGB"))
+                if origin_width * 1.3 < width < 150:
+                    return
+                widths.append(width)
+            raise AssertionError(f"The expanding stage did not paint an intermediate width: {widths}")
+
+        rect = play()
+        phase(launch, rect)
         send(link, {"GameStarting": dict(id=game["id"], starting=True)})
-        time.sleep(.06)
+        wait_for_expansion(rect)
         send(link, {"Navigate": "b"})
         dismiss()
-        play()  # Same tile, no second Back or leaked navigation.
-        phase(launch)
-        time.sleep(.48)
+        send(link, {"Navigate": "up"})  # Focus the separate Play button.
+        assert play() == rect, "Play must use its visible recent card"
+        phase(launch, rect)
+        widths = []
+        end = time.monotonic() + .50
+        while time.monotonic() < end:
+            widths.append(launch_art_width(ImageGrab.grab().convert("RGB")))
+        origin_width = rect["width"] * 160 / 1000
+        intermediate = [width for width in widths if origin_width * 1.3 < width < 156]
+        assert intermediate and max(intermediate) - min(intermediate) >= 12, widths
+        assert max(widths) >= 158, widths
         frame = screenshot(out, "launch-wide")
         assert is_wide(frame), "launch artwork did not fill the screen"
         r,g,b = frame.getpixel((frame.width//2,frame.height//2))
@@ -1350,9 +1505,9 @@ def exercise_game_launch(app, out, tmp):
         assert read(link)["command"] == {"Pong": 505}
         xd("mousemove", 1170, 665, "click", 1)
         dismiss()
-        play()
+        rect = play()
         send(link, {"Theme": {"light": True, "reduced": True}})
-        phase(dict(launch, art=dict(hero=str(tmp/"missing.png"), cover=str(cover))))
+        phase(dict(launch, art=dict(hero=str(tmp/"missing.png"), cover=str(cover))), rect)
         time.sleep(.35)
         frame = screenshot(out, "launch-cover")
         assert not is_wide(frame)
@@ -1362,39 +1517,52 @@ def exercise_game_launch(app, out, tmp):
         assert frame.width*.06 < cyan < frame.width*.5, "cover stretched or missing"
         key("Escape")
         dismiss()
-        play()
+        rect = play()
         send(link, {"Theme": {"reduced": False}})
-        phase(launch)
+        phase(launch, rect)
         time.sleep(.4)
         # The target can disappear after Home acknowledges its last frame.
-        phase(None, token=43)
+        phase(None, rect, token=43)
         assert read(link)["command"] == {"TransitionDone": 43}
-        phase(dict(launch, status="等待游戏窗口…"))
+        phase(dict(launch, status="等待游戏窗口…"), rect)
         time.sleep(.25)
         assert is_wide(ImageGrab.grab().convert("RGB"))
         send(link, {"Navigate": "b"})
         dismiss()
-        play()
-        phase(launch)
-        time.sleep(.35)
-        phase(None, token=44)
-        # Same anchor. The first painted handoff must keep the full-screen image.
+        rect = play()
+        phase(launch, rect)
+        # Wait for the change to reach the screen before the handoff request.
+        wait_for_expansion(rect)
+        phase(None, rect, token=44)
+        # A ready window can continue the expansion already on screen.
         assert read(link)["command"] == {"TransitionDone": 44}
         assert is_wide(ImageGrab.grab().convert("RGB"))
         send(link, {"Activation": dict(generation=2, active=False, visible=False, task="home")})
-        send(link, {"Activation": dict(generation=3, active=True, visible=True, task="home")})
+        generation = 3
+        send(link, {"Activation": dict(generation=generation, active=True, visible=True, task="home")})
         time.sleep(.3)
         assert not is_wide(ImageGrab.grab().convert("RGB"))
-        play()
+        rect = play()
+        phase(launch, rect)
+        phase(None, rect, token=45)
+        ack = read(link)
+        assert ack["generation"] == generation and ack["command"] == {"TransitionDone": 45}, ack
+        frame = ImageGrab.grab().convert("RGB")
+        # The X server may paint between the requests. Either the original
+        # card or the completed waiting frame is a valid handoff endpoint.
+        assert is_wide(frame) or 0 < launch_art_width(frame, cover_only=True) <= origin_width * 1.2
         print("Game launch, B during expansion, touch, reduced motion, re-entry and handoff passed")
 
 
 def exercise_home_anchors(app, tmp):
     with client(app, "home", tmp) as (link, _):
-        def application(id):
-            return dict(id=id, title=id, icon="", summary="", pinned=True, running=True)
+        icon = tmp / "application-icon.png"
+        Image.new("RGB", (96, 96), "#ea219a").save(icon)
 
-        apps = [application("alpha"), application("beta")]
+        def application(id, art=""):
+            return dict(id=id, title=id, icon=art, summary="", pinned=True, running=True)
+
+        apps = [application("alpha", str(icon)), application("beta")]
         send(link, {"Library": dict(games=[], apps=apps)})
         send(link, {"HomeTab": "apps"})
         for nav in ["right", "right"]:
@@ -1412,6 +1580,66 @@ def exercise_home_anchors(app, tmp):
         beta = launch("beta")
         assert alpha["x"] + alpha["width"] <= beta["x"] and alpha["y"] == beta["y"], (alpha, beta)
 
+        def wait(task, title, rect, art=""):
+            visual = dict(kind="launch_waiting", source="home", anchor=task, rect=rect,
+                          launch=dict(title=title, status="正在启动…", art=dict(icon=art)))
+            send(link, {"Transition": dict(generation=1, token=0, destination="",
+                                           direction=0, visual=visual)})
+
+        def icon_box():
+            frame = ImageGrab.grab().convert("RGB").resize((160, 90), Image.Resampling.NEAREST)
+            points = [(i % frame.width, i // frame.width) for i, (r, g, b) in enumerate(frame.getdata())
+                      if r > 200 and g < 65 and 115 < b < 180]
+            return (min(x for x, _ in points), max(x for x, _ in points)) if points else None
+
+        send(link, {"Navigate": "left"})
+        assert launch("alpha") == alpha
+        wait("app:alpha", "alpha", alpha, str(icon))
+        boxes = []
+        end = time.monotonic() + .38
+        while time.monotonic() < end:
+            if (box := icon_box()) is not None:
+                boxes.append(box)
+        assert boxes[-1][0] > 65 and boxes[-1][1] < 95, boxes
+        assert len({left for left, _ in boxes if 44 < left < 68}) >= 2, boxes
+        send(link, {"Navigate": "a"})
+        send(link, {"Ping": 72})
+        assert read(link)["command"] == {"Pong": 72}, "A passed through the application launch screen"
+        key("Escape")
+        assert read(link)["command"] == "Back"
+        switcher_motion(link, 1)
+        time.sleep(.25)
+        assert launch("alpha") == alpha
+        wait("app:alpha", "alpha", alpha, str(icon))
+        time.sleep(.31)
+        send(link, {"HomeTab": "library"})
+        revoked = [read(link, anchors=True)["command"]["LaunchAnchor"] for _ in range(2)]
+        assert {record["task"] for record in revoked} == {"app:alpha", "app:beta"}, revoked
+        assert all(record["rect"] is None for record in revoked), revoked
+        send(link, {"Navigate": "b"})
+        assert read(link)["command"] == "Back"
+        switcher_motion(link, 1)
+        time.sleep(.25)
+        assert icon_box() is None
+
+        # Native Steam uses the same waiting surface even without a decoded icon.
+        send(link, {"HomeTab": "apps"})
+        send(link, {"Navigate": "left"})
+        send(link, {"Navigate": "a"})
+        anchor = read(link, anchors=True)["command"]["LaunchAnchor"]
+        assert anchor["task"] == "steam" and anchor["rect"], anchor
+        assert read(link)["command"] == {"Open": "Steam"}
+        wait("steam", "Steam", anchor["rect"])
+        time.sleep(.31)
+        xd("mousemove", 1170, 665, "click", 1)
+        assert read(link)["command"] == "Back"
+        switcher_motion(link, 1)
+        time.sleep(.25)
+
+        send(link, {"Navigate": "right"})
+        alpha = launch("alpha")
+        send(link, {"Navigate": "right"})
+        launch("beta")
         send(link, {"Activation": dict(generation=2, active=False, visible=False, task="home")})
         send(link, {"Library": dict(games=[], apps=[application("gamma"), apps[1]])})
         anchor = read(link, anchors=True)
@@ -1421,8 +1649,11 @@ def exercise_home_anchors(app, tmp):
         assert read(link, anchors=True)["command"] == {"Pong": 73}, "unchanged Beta entry was revoked"
         send(link, {"Activation": dict(generation=3, active=True, visible=True, task="home")})
         send(link, {"HomeTab": "library"})
-        assert read(link, anchors=True)["command"] == {"LaunchAnchor": {"task": "app:beta", "rect": None}}
-        print("Home entry rectangles survived focus movement and revoked only obsolete tasks")
+        revoked = [read(link, anchors=True) for _ in range(2)]
+        assert all(request["generation"] == 3 for request in revoked), revoked
+        assert {request["command"]["LaunchAnchor"]["task"] for request in revoked} == {"app:beta", "steam"}, revoked
+        assert all(request["command"]["LaunchAnchor"]["rect"] is None for request in revoked), revoked
+        print("Application and Steam launch, input isolation and Home entry invalidation passed")
 
 
 def exercise_dialog_handoff(app, tmp):
@@ -2399,6 +2630,7 @@ if __name__=="__main__":
             exercise_home_anchors(home, Path(path))
             exercise_dialog_handoff(home, Path(path))
             exercise_home_tab_handoff(home, Path(path))
+            exercise_preview(home.with_name("wdeck-switcher"), Path(path))
             exercise_motion(home.with_name("wdeck-switcher"), Path(path))
             exercise_switcher(home.with_name("wdeck-switcher"), Path(path))
             raise SystemExit(0)
@@ -2417,6 +2649,7 @@ if __name__=="__main__":
             exercise_home_anchors(home, Path(path))
             exercise_dialog_handoff(home, Path(path))
             exercise_home_tab_handoff(home, Path(path))
+            exercise_preview(home.with_name("wdeck-switcher"), Path(path))
             exercise_motion(home.with_name("wdeck-switcher"), Path(path))
             exercise_switcher(home.with_name("wdeck-switcher"), Path(path))
         exercise_sidebar_focus(home.with_name("wdeck-shell"), args.out, Path(path))

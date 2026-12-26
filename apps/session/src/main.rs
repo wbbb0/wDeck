@@ -20,6 +20,7 @@ mod notices;
 mod osk;
 mod pages;
 mod pause;
+mod previews;
 mod repair;
 mod resources;
 mod run;
@@ -166,6 +167,8 @@ impl Services {
 #[derive(Default)]
 struct Monitoring {
     motion: motion::Motion,
+    preview_timer: Option<Receiver<Instant>>,
+    departing_preview: Option<u64>,
     heartbeat: Option<PathBuf>,
     home_focused: bool,
     sequence: u64,
@@ -667,12 +670,14 @@ impl Core {
         let never = crossbeam_channel::never();
         while !self.done && !STOP.load(Ordering::Acquire) {
             let pause_due = self.pause.timer.as_ref().unwrap_or(&never);
+            let preview = self.monitor.preview_timer.as_ref().unwrap_or(&never);
             let launched = self.monitor.launch_timer.as_ref().unwrap_or(&never);
             let motion = self.monitor.motion.timer.as_ref().unwrap_or(&never);
             let keyboard = self.control.keyboard.events();
             crossbeam_channel::select! {
                 recv(keyboard)->event=>self.keyboard_hint(event.ok())?,
                 recv(motion)->_=>self.finish_motion()?,
+                recv(preview)->_=>self.capture_stable_preview(),
                 recv(ticker)->_=>self.tick()?,
                 recv(pause_due)->_=>self.pause_due(),
                 recv(self.pause.events())->event=>self.pause_reply(event?)?,

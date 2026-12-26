@@ -11,7 +11,10 @@ use wdeck_remote::Pool;
 use wdeck_workflow::{Installation, Outcome, Workflow, DRAFT_TASK};
 
 fn register(tx: &Transaction<'_>, game: &Installation, _: Option<&Installation>) -> Result<()> {
-    ensure!(game.entry.is_file(), "missing published file");
+    ensure!(
+        game.root.join(game.relative_entry()?).is_file(),
+        "missing published file"
+    );
     tx.execute(
         "INSERT INTO result VALUES(?1)",
         [game.root.to_string_lossy()],
@@ -222,7 +225,7 @@ fn main() -> Result<()> {
             run(&db, &mut w, key, "entry", "1")?;
             run(&db, &mut w, key, "entry-next", "")?;
         }
-        for field in ["metadata-next", "art-next", "confirm"] {
+        for field in ["art-next", "confirm"] {
             run(&db, &mut w, key, field, "")?;
         }
         drain(&db, &mut w)?;

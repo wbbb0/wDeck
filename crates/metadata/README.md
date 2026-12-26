@@ -1,0 +1,43 @@
+# 游戏资料来源
+
+编辑器按用户选择分别查询来源，也能离线手填。匹配返回候选，字段采用及作品关联由编辑器分别处理。名称、游戏目录、制作组和来源编号之间没有隐含的移动或合并规则。
+
+| 来源 | 查询 | 可用信息 |
+| --- | --- | --- |
+| [VNDB](https://api.vndb.org/kana) | 标题、作品或发行版编号、对应作品或发行版链接 | 名称、别名、制作组、发行资料、作品封面和发行版正面或数字封面。过滤其他作品的图片，不请求截图 |
+| [Steam 商店](https://store.steampowered.com/) | 标题、`steam:620` 或商店作品链接 | StoreSearch 检索，确认候选后调用 IStoreBrowseService/GetItems。读取开发商、发行日期、库封面、横图、商店图和 Logo。部分游戏没有单独的 Logo。图片由指定官方 CDN 按需提供 |
+| [Bangumi](https://bangumi.github.io/api/) | 标题、`bangumi:10038` 或条目链接 | 使用 v0 游戏条目，保留原名、中文名、别名、发行日期、开发和封面。缺少可信的开发者编号时只提供名称 |
+| [IGDB](https://api-docs.igdb.com/) | 标题或 `igdb:123` 形式的游戏编号 | 读取开发者、别名、首发日、封面和宣传图。需自行配置访问凭据 |
+
+纯数字输入作为游戏名称检索。Steam 商店接口及图片的可用性取决于商店地区、版本和条目，不要求登录 Steam 客户端。使用 Steam 元数据不改变本地游戏的安装方式。网络请求使用 wDeck 的代理设置，仅访问固定的 HTTPS 接口和按来源校验过的图片地址，不跟随重定向。缺少可用内容分级的图片需要先确认才读取。
+
+## IGDB 配置
+
+可选。使用 [IGDB 认证文档](https://api-docs.igdb.com/#authentication)要求的 Twitch Client ID 和有效的 App Access Token。将两项放入当前 Linux 用户的 `$XDG_CONFIG_HOME/wdeck/igdb.json`。未设置 XDG_CONFIG_HOME 时读取 `~/.config/wdeck/igdb.json`。此文件需归当前用户，权限建议 `0600`，不允许链接。请勿把凭据提交到仓库或写入命令参数。
+
+```json
+{
+  "client_id": "<Client ID>",
+  "access_token": "<App Access Token without Bearer prefix>"
+}
+```
+
+首次检测配置后，来源按钮的可用状态在本次会话内保留。初次添加配置后重启 wDeck。每次查询都会重新安全打开配置文件，因此已启用的凭据到期后可直接更新文件再重试。令牌只通过查询进程的标准输入传入，不传给图片解码器，不保存在游戏记录中。
+
+## 草稿与图片
+
+解码器位于 Bubblewrap 内。它仅能写入当前请求的私有暂存目录，只有远端图片请求启用网络。草稿目录必须位于通过文件系统检查的 `/dev/shm` 临时内存文件系统中，不可用时拒绝图片操作。单张原始图片上限 24 MiB、单边 8192 像素、总像素 16 Mi，缩略图最长边 384 像素。每个草稿最多保留 64 组图和 96 MiB，会话合计上限 256 MiB。这些限额统计已接纳的图对，另有受并发限制的获取和解码过程。
+
+草稿结束后移除所在的私有目录。下一次会话首次使用图片时会核对独占文件锁，清理上一次异常退出留下的本应用草稿。确认时只将最终选用的图对按摘要写入正式图片目录。若碰到同名而内容不同的文件，保留原件并撤回本批次已写入的新文件。
+
+## 验证
+
+在隔离的 Linux 构建副本执行 `cargo test --locked -p wdeck-metadata` 和 `cargo test --locked -p wdeck-workflow --lib local_worker::`。以下额外检查需要公网访问，会检索固定的公开条目并在 Bubblewrap 内读取样例封面。测试代理按需通过不带凭据的 `WDECK_TEST_METADATA_PROXY` 传入。
+
+```sh
+cargo test --locked -p wdeck-metadata live_public -- --ignored
+cargo build --locked -p wdeck-workflow --bin wdeck-workflow-metadata
+export WD_TEST_BWRAP=/usr/bin/bwrap
+export WD_TEST_METADATA_WORKER="$(pwd)/target/debug/wdeck-workflow-metadata"
+cargo test --locked -p wdeck-workflow --lib live_cover_downloads -- --ignored
+```

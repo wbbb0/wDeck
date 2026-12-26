@@ -13,7 +13,7 @@ use std::{
 };
 use wdeck_proxy::Route;
 
-const WORK_FIELDS: &str = "title,alttitle,titles{lang,title,latin,official,main},aliases,olang,released,platforms,developers{id,name,original},image{id,url,dims,sexual,violence,votecount},screenshots{id,url,dims,sexual,violence,votecount,release.id}";
+const WORK_FIELDS: &str = "title,alttitle,titles{lang,title,latin,official,main},aliases,olang,released,platforms,developers{id,name,original},image{id,url,dims,sexual,violence,votecount}";
 const RELEASE_FIELDS: &str = "title,alttitle,released,languages{lang,title,latin,mtl,main},platforms,official,patch,vns{id,rtype},producers{id,name,original,developer,publisher},images{id,url,dims,sexual,violence,votecount,type,vn,languages,photo}";
 const MAX_METADATA_BYTES: usize = 2 * 1024 * 1024;
 
@@ -237,7 +237,6 @@ struct RawWork {
     platforms: Vec<String>,
     developers: Vec<Developer>,
     image: Option<RawImage>,
-    screenshots: Vec<RawImage>,
 }
 
 impl RawWork {
@@ -303,10 +302,6 @@ impl RawWork {
             .image
             .into_iter()
             .filter_map(|image| image.candidate(ImageKind::WorkCover, None, Some(&self.id)))
-            .chain(self.screenshots.into_iter().take(64).filter_map(|image| {
-                let release_id = image.release.as_ref().map(|release| release.id.clone());
-                image.candidate(ImageKind::Screenshot, release_id.as_deref(), Some(&self.id))
-            }))
             .collect();
         (!title.is_empty()).then(|| WorkCandidate {
             id: self.id,
@@ -454,6 +449,9 @@ impl VndbClient {
         if !(1..=20).contains(&number) {
             return Err(MetadataError::InvalidPage);
         }
+        if query.provider() != crate::Provider::Vndb {
+            return crate::providers::lookup(self, query, number);
+        }
         let release = if let QueryKind::Release(id) = query.kind() {
             let page: ProviderPage<RawRelease> = self.query(
                 Endpoint::Release,
@@ -564,7 +562,7 @@ impl Endpoint {
 }
 
 impl VndbClient {
-    // Callers use fixed Kana endpoints or validated canonical VNDB CDN URLs.
+    // Callers use fixed provider endpoints or validated canonical CDN URLs.
     pub(crate) fn https_request(
         &self,
         url: &str,
@@ -583,6 +581,35 @@ impl VndbClient {
             return curl_request(&self.route, url, body, limit);
         }
         first
+    }
+
+    /// Avoid putting the user's search string in the command line or logs.
+    pub(crate) fn steam_search(&self, term: &str) -> Result<Vec<u8>> {
+        let mut command = curl()?;
+        command.args(["--disable", "--get", "--data-urlencode", "term@-"]);
+        curl_arguments(
+            &mut command,
+            &self.route,
+            "https://store.steampowered.com/api/storesearch/?l=schinese&cc=us",
+            false,
+            MAX_METADATA_BYTES,
+        );
+        run_curl(command, Some(term.as_bytes()), MAX_METADATA_BYTES)
+    }
+
+    /// Keep authorization headers in stdin only. The endpoint is fixed even
+    /// for direct ID lookups and redirects are disabled by curl_arguments.
+    pub(crate) fn igdb_request(&self, config: &[u8]) -> Result<Vec<u8>> {
+        let mut command = curl()?;
+        command.args(["--disable", "--config", "-"]);
+        curl_arguments(
+            &mut command,
+            &self.route,
+            "https://api.igdb.com/v4/games",
+            false,
+            MAX_METADATA_BYTES,
+        );
+        run_curl(command, Some(config), MAX_METADATA_BYTES)
     }
 }
 
@@ -630,7 +657,7 @@ fn curl_arguments(command: &mut Command, route: &Route, url: &str, post: bool, l
         "--write-out",
         "\n%{http_code}",
         "--user-agent",
-        "wDeck/0.1",
+        "wDeck/0.1 (Linux; handheld game library)",
     ]);
     match route {
         Route::Direct => command.args(["--noproxy", "*"]),
@@ -652,6 +679,10 @@ fn curl_arguments(command: &mut Command, route: &Route, url: &str, post: bool, l
 fn curl_request(route: &Route, url: &str, body: Option<&[u8]>, limit: usize) -> Result<Vec<u8>> {
     let mut command = curl()?;
     curl_arguments(&mut command, route, url, body.is_some(), limit);
+    run_curl(command, body, limit)
+}
+
+fn run_curl(mut command: Command, body: Option<&[u8]>, limit: usize) -> Result<Vec<u8>> {
     let mut child = command
         .stdin(if body.is_some() {
             Stdio::piped()
@@ -714,6 +745,14 @@ fn curl_request(route: &Route, url: &str, body: Option<&[u8]>, limit: usize) -> 
 #[cfg(test)]
 mod proxy_tests {
     use super::*;
+
+    #[test]
+    fn catalogue_queries_do_not_request_screenshots() {
+        assert!(!WORK_FIELDS.contains("screenshots"));
+        assert!(!RELEASE_FIELDS.contains("screenshots"));
+        assert!(WORK_FIELDS.contains("image{"));
+        assert!(RELEASE_FIELDS.contains("images{"));
+    }
 
     #[test]
     fn vndb_api_and_image_arguments_apply_only_the_explicit_route() {

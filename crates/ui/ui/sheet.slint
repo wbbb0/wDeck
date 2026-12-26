@@ -286,6 +286,32 @@ component ControlCard inherits Rectangle {
     }
 }
 
+component EditorTabs inherits Rectangle {
+    in property <[string]> names;
+    in property <int> current;
+    callback select(int);
+    height: 48*Palette.u;
+    for name[i] in names : Rectangle {
+        width: root.width/max(root.names.length,1); x:self.width*i;
+        Rectangle {
+            y:5*Palette.u;height:38*Palette.u;width:parent.width - 4*Palette.u;
+            background: i==root.current ? Palette.accent : Palette.paper;
+            border-radius: 9*Palette.u;
+            border-width:1px; border-color:i==root.current ? Palette.accent-edge : Palette.line;
+            Label { text:name;horizontal-alignment:center;vertical-alignment:center;
+                    font-size:15*Palette.u;font-weight:i==root.current?750:550;
+                    color:i==root.current?Palette.on-accent:Palette.subtle; }
+            if i==0 || i==root.names.length - 1 : Label {
+                width:36*Palette.u;x:i==0?0px:parent.width - self.width;
+                text:i==0?"LB":"RB";font-size:11*Palette.u;font-weight:700;
+                horizontal-alignment:center;vertical-alignment:center;
+                color:i==root.current?Palette.on-accent:Palette.subtle;
+            }
+            TouchArea { clicked => {root.select(i);} }
+        }
+    }
+}
+
 component Steps inherits Rectangle {
     in property <[string]> names;
     in property <int> current;
@@ -350,7 +376,7 @@ export component Sheet inherits Rectangle {
     in property <bool> appearance: data.style=="appearance";
     in property <bool> steps: data.steps.length>0;
     callback pan(string,float);
-    property <bool> has-art: data.image.width>0 && !compact && !modal;
+    property <bool> has-art: (data.image.width>0 || data.logo.width>0) && !compact && !modal;
     property <length> pad:data.pad*Palette.u;
     property <length> gap:data.gap*Palette.u;
     callback hit(string);
@@ -396,7 +422,11 @@ export component Sheet inherits Rectangle {
                 top:root.data.scroll*Palette.u;direct:!root.data.ease;duration:Palette.fast;
                 body:=Rectangle {
                     x:root.pad;y:0px;width:parent.width - 2*self.x;height:root.extent;
-                    if root.steps : Steps {x:0px;y:6*Palette.u;width:parent.width;height:root.step-height;names:root.data.steps;current:root.data.step;}
+                    if root.steps && !root.data.tabs : Steps {x:0px;y:6*Palette.u;width:parent.width;height:root.step-height;names:root.data.steps;current:root.data.step;}
+                    if root.data.tabs : EditorTabs {
+                        x:0px;y:2*Palette.u;width:parent.width;names:root.data.steps;current:root.data.step;
+                        select(i)=>{root.click("step-" + i);}
+                    }
                     if root.reader : Document {
                         x:0px;y:0px;width:parent.width;
                         heading:root.data.title;source:root.data.note;content:root.data.body;
@@ -414,7 +444,13 @@ export component Sheet inherits Rectangle {
                     if root.has-art : Rectangle {
                         x:0px;y:max(root.data.head*Palette.u,scroll.offset-y + 8*Palette.u);width:canvas.width*0.31;
                         height:viewport.height - root.data.head*Palette.u - 12*Palette.u; border-radius:14*Palette.u;clip:true;background:Palette.paper;
-                        Image {width:parent.width;height:parent.height;source:root.data.image;image-fit:contain;}
+                        property <length> logo-height:root.data.logo.width==0 ? 0px
+                            : root.data.image.width==0 ? self.height : min(84*Palette.u,self.height*0.22);
+                        if root.data.logo.width>0 : Image {
+                            x:8*Palette.u;y:5*Palette.u;width:max(0px,parent.width - 2*self.x);
+                            height:max(0px,parent.logo-height - 2*self.y);source:root.data.logo;image-fit:contain;
+                        }
+                        Image {y:parent.logo-height;width:parent.width;height:parent.height - self.y;source:root.data.image;image-fit:contain;}
                     }
                     list:=Rectangle {
                         x:root.has-art ? canvas.width*0.31 + 24*Palette.u : 0px;

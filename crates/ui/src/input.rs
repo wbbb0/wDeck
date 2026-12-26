@@ -687,6 +687,13 @@ impl Context {
                 self.pan_sheet(-dy, false);
                 None
             }
+            Action::Click(id) if id.starts_with("step-") && self.panel()?.page.tabs => {
+                let p = &self.panel()?.page;
+                if self.local.is_none() && p.accepts(p.revision, &id, "") {
+                    return self.submit(p.revision, id, String::new(), true);
+                }
+                None
+            }
             Action::Click(id) => self.pointer_field(&id, None, shell),
             Action::Range(token, amount) => self.pointer_range(&token, amount, shell),
             Action::Change(id, q) => self.pointer_field(&id, q.parse().ok(), shell),

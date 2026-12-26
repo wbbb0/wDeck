@@ -332,11 +332,13 @@ struct Core {
     control: Controls,
     monitor: Monitoring,
     games: Vec<db::Record>,
+    maker_aliases: HashMap<String, Vec<String>>,
     apps: Vec<wdeck_browse::DesktopApp>,
     pins: HashSet<String>,
     blurred_apps: HashSet<String>,
     launching: Option<String>,
     pending_launch: HashMap<String, Instant>,
+    move_guards: HashMap<uuid::Uuid, wdeck_saves::InstallGuard>,
     dispatched: HashSet<String>,
     pending_backups: HashSet<String>,
     activity: activity::History,
@@ -407,6 +409,7 @@ impl Core {
             db::preference(&db, "double_home")?.unwrap_or(true),
         ));
         let games = db::list(&db)?;
+        let maker_aliases = wdeck_workflow::makers::aliases(&db)?;
         let blurred_apps = db::preference(&db, "blurred_apps")?.unwrap_or_default();
         let pins = db::preference(&db, "pins")?.unwrap_or_default();
         let steam_roots: Vec<PathBuf> = db::preference(&db, "steam_roots")?.unwrap_or_default();
@@ -463,11 +466,13 @@ impl Core {
                 ..Default::default()
             },
             games,
+            maker_aliases,
             apps: vec![],
             pins,
             blurred_apps,
             launching: None,
             pending_launch: HashMap::new(),
+            move_guards: HashMap::new(),
             dispatched: HashSet::new(),
             steam_roots,
             pending_backups: HashSet::new(),

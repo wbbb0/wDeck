@@ -10,3 +10,8 @@ publish.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ib-romaji = { version = "0.2.1", default-features = false }
+pinyin = { version = "0.11", default-features = false, features = ["plain"] }
+unicode-normalization = "0.1"
+unicode-casefold = "0.2"
+strsim = "0.11"

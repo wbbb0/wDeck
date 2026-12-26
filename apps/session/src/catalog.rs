@@ -238,6 +238,40 @@ mod tests {
     }
 
     #[test]
+    fn editing_steam_category_and_cover_does_not_freeze_title_or_hero() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db::configure(&db)?;
+        let mut catalog = sample(&["10"], true);
+        db::reconcile_roots(&db, &catalog, None)?;
+        let original = db::list(&db)?.pop().unwrap().install;
+        let mut edit = original.clone();
+        edit.category = "RPG".into();
+        edit.art.cover = "/local/custom.png".into();
+        catalog.games[0].title = "更新后的游戏".into();
+        catalog.games[0].artwork.landscape = Some("/steam/hero.png".into());
+        db::reconcile_roots(&db, &catalog, None)?;
+        let tx = db.unchecked_transaction()?;
+        db::register_workflow(&tx, &edit, Some(&original))?;
+        tx.commit()?;
+        let current = db::list(&db)?.pop().unwrap();
+        assert_eq!(current.install.name, "更新后的游戏");
+        assert_eq!(current.install.art.hero, "/steam/hero.png");
+        assert_eq!(current.install.category, "RPG");
+        assert_eq!(current.install.art.cover, "/local/custom.png");
+        assert_eq!(current.art_overrides, 1);
+        assert!(!current.title_override);
+        catalog.games[0].title = "新版本".into();
+        catalog.games[0].artwork.landscape = Some("/steam/hero_v2.png".into());
+        catalog.games[0].artwork.portrait = Some("/steam/portrait.png".into());
+        db::reconcile_roots(&db, &catalog, None)?;
+        let current = db::list(&db)?.pop().unwrap();
+        assert_eq!(current.install.name, "新版本");
+        assert_eq!(current.install.art.hero, "/steam/hero_v2.png");
+        assert_eq!(current.install.art.cover, "/local/custom.png");
+        Ok(())
+    }
+
+    #[test]
     fn failed_scan_transaction_keeps_old_games_and_mounts() -> Result<()> {
         let db = rusqlite::Connection::open_in_memory()?;
         db::configure(&db)?;

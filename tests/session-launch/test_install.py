@@ -30,9 +30,9 @@ class Installer(unittest.TestCase):
         self.runtime = self.home / "runtime"
         self.runtime.mkdir(mode=0o700)
 
-    def pack(self, omit=None, extra=None, forged=False, v2=False, v3=False):
+    def pack(self, omit=None, extra=None, forged=False, v2=False, v3=False, v4=False):
         names = (SPEC["FILES"] | SPEC["OPTIONAL"]) - {"SHA256SUMS", "platform/armada/library-version", omit}
-        if v2 or v3:
+        if v2 or v3 or v4:
             names.add("platform/armada/library-version")
         binary = Path("/usr/bin/true").read_bytes()
         manifest = []
@@ -44,7 +44,7 @@ class Installer(unittest.TestCase):
             for name in sorted(names):
                 data = binary if name.startswith("bin/") else b"#!/bin/sh\nexit 0\n"
                 if name=="platform/armada/library-version":
-                    data=b"3\n" if v3 else b"2\n"
+                    data=b"4\n" if v4 else b"3\n" if v3 else b"2\n"
                 add(name, data)
                 manifest.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
             if forged:
@@ -338,11 +338,45 @@ class Installer(unittest.TestCase):
         with closing(sqlite3.connect(keep)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],3)
 
-    def test_v3_can_be_staged_while_core_is_active_without_touching_the_library(self):
+    def test_v4_relative_entry_restores_matching_v3_only(self):
+        self.migration_fixture()
+        self.run_cli("three",self.pack(v3=True))
+        self.run_cli("four",self.pack(v4=True))
+        previous=self.root/"library-v3-00000000-0000-4000-8000-000000000003.sqlite"
+        with closing(sqlite3.connect(self.library)) as db:
+            db.execute("INSERT INTO library VALUES('a',null,?)",('{"install":{"root":"/game","entry":"/game/bin/a"}}',))
+            db.execute("PRAGMA user_version=3")
+            db.commit()
+            with closing(sqlite3.connect(previous)) as old:
+                db.backup(old)
+                old.execute("PRAGMA journal_mode=DELETE")
+            previous.chmod(0o600)
+            db.execute("PRAGMA user_version=4")
+            db.execute("INSERT INTO library_upgrades VALUES(3,?,?)",
+                       (previous.name,hashlib.sha256(previous.read_bytes()).hexdigest()))
+            db.execute("UPDATE library SET record=?",('{"install":{"root":"/game","entry":"bin/a","position_version":1}}',))
+            db.commit()
+        with mock.patch.dict(os.environ,{"HOME":str(self.home),"XDG_RUNTIME_DIR":str(self.runtime),
+                                          "XDG_DATA_HOME":str(self.home/".local/share")}):
+            mask=os.umask(0o077)
+            try:
+                with self.assertRaisesRegex(SystemExit,"paths or identities changed"):
+                    SPEC["select_release"](self.root/"releases/three",self.root,True)
+                with closing(sqlite3.connect(self.library)) as db:
+                    db.execute("UPDATE library SET record=?",('{"install":{"root":"/game","entry":"bin/a"}}',))
+                    db.commit()
+                SPEC["select_release"](self.root/"releases/three",self.root,True)
+            finally:
+                os.umask(mask)
+        with closing(sqlite3.connect(self.library)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],3)
+            self.assertIn("/game/bin/a",db.execute("SELECT record FROM library").fetchone()[0])
+
+    def test_v4_can_be_staged_while_core_is_active_without_touching_the_library(self):
         self.migration_fixture()
         with (self.runtime/"wdeck/core.lock").open("rb") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
-            self.run_cli("next",self.pack(v3=True))
+            self.run_cli("next",self.pack(v4=True))
             self.assertEqual(self.current.readlink(),Path("releases/next"))
             self.run_cli("two",success=False)
             self.run_cli("one",success=False)

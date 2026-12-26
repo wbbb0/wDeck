@@ -78,6 +78,10 @@ impl Fixture {
                     art: Default::default(),
                     vndb_work: None,
                     vndb_release: None,
+                    category: "OTHER".into(),
+                    details: Default::default(),
+                    managed: None,
+                    position_version: 0,
                 },
                 None,
             )
@@ -191,7 +195,7 @@ fn replacement_entry_requires_directory_scope_and_preserves_record_options() -> 
     let shown = fixture.verify(&change)?.evidence;
     fixture.commit(&change, shown, fixture.verify(&change)?)?;
     let mut expected = fixture.record.clone();
-    expected.install.entry = change.entry;
+    expected.install.entry = change.relative()?.into();
     let reopened = fixture.paths.database()?;
     assert_eq!(
         db::get(&reopened, &expected.id())?.as_ref(),
@@ -225,7 +229,9 @@ fn single_file_registration_can_rebind_same_directory_and_entry_only() -> Result
     fixture.commit(&change, shown, fixture.verify(&change)?)?;
     let current = db::get(&fixture.db, &fixture.record.id())?.unwrap();
     assert_eq!(current.install.root, relocated);
-    assert_eq!(current.install.entry, relocated.join("launcher.exe"));
+    assert_eq!(current.install.entry, Path::new("launcher.exe"));
+    assert_eq!(current.install.position_version, 1);
+    assert!(current.install.managed.is_none());
     assert_eq!(current.install.origin, original.origin);
     let tx = fixture.db.unchecked_transaction()?;
     let mut metadata = current.install.clone();
@@ -264,7 +270,7 @@ fn relocated_native_install_launches_with_its_recorded_working_directory() -> Re
         install_id: install.id,
         install_root: install.root.clone(),
         working_dir: Some(current.options.working_dir.into()),
-        entry: install.entry.strip_prefix(&install.root)?.into(),
+        entry: install.entry.clone(),
         args: Vec::new(),
         locale: None,
         prefix_root: fixture.paths.prefixes.clone(),

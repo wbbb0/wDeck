@@ -71,7 +71,7 @@ impl Change {
         };
         change.relative()?;
         ensure!(
-            change.root != install.root || change.entry != install.entry,
+            change.root != install.root || change.relative()? != previous_entry,
             "所选路径与现有记录相同"
         );
         ensure!(
@@ -92,17 +92,10 @@ impl Change {
 }
 
 fn relative_entry(record: &Record) -> Result<&Path> {
-    let install = &record.install;
-    let relative = if install.entry.is_absolute() {
-        install
-            .entry
-            .strip_prefix(&install.root)
-            .context("原启动程序不在游戏目录内")?
-    } else {
-        &install.entry
-    };
-    ensure!(normal_relative(relative), "原启动程序路径无效");
-    Ok(relative)
+    record
+        .install
+        .relative_entry()
+        .context("原启动程序路径无效")
 }
 
 fn normal_relative(path: &Path) -> bool {
@@ -268,7 +261,7 @@ fn verify(
 
     let mut next = original.clone();
     next.install.root = change.root.clone();
-    next.install.entry = change.entry.clone();
+    next.install.entry = change.relative()?.to_path_buf();
     let store = SaveStore::open(&paths.saves).context("无法打开存档库")?;
     let guard = store
         .lock_for(install.id, &next.roots(paths), Some(origin))
@@ -364,8 +357,18 @@ fn commit(
             "另一项安装已占用所选目录"
         );
     }
-    current.install.root = change.root.clone();
-    current.install.entry = change.entry.clone();
+    if current.install.root != change.root {
+        // A manually re-located tree is not an authorization to manage its
+        // new parent, even when the path looks like a category directory.
+        current.install.managed = None;
+        current.install.position_version = current
+            .install
+            .position_version
+            .checked_add(1)
+            .context("位置版本已失效")?;
+        current.install.root = change.root.clone();
+    }
+    current.install.entry = change.relative()?.to_path_buf();
     db::save(&tx, &current)?;
     ensure!(
         verified.at.elapsed() < Duration::from_secs(2),

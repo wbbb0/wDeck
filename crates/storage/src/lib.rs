@@ -27,7 +27,7 @@ pub use jobs::{
     record_prepared, recover, request_cancel, set_destination, AbandonProof, LegacyRecovery,
     PreparedJobCreation, Recovery, RecoveryCheck,
 };
-pub use names::vn_destination;
+pub use names::{equivalent_destination, game_destination, game_folder};
 pub use operations::{
     begin_operation, begin_restore, execute_operation, execute_restore, finish_operation,
     inspect_operation, pending_operations, prepare_publication, prepare_publication_protected,

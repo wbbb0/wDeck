@@ -31,13 +31,18 @@ for side in old new; do
     # Both trees use the same package names. The second build must not reuse
     # the first tree's outputs just because its source has older timestamps.
     find "$src"/{apps,crates} -type f \( -name '*.rs' -o -name '*.slint' \) -exec touch {} +
-    (cd "$src"; cargo build --workspace --locked)
+    # Keep the actual Home executable within the installer's 64 MiB per-file
+    # limit. Use identical UI optimizations for the baseline and candidate.
+    (cd "$src"; cargo build --workspace --locked \
+        --config 'profile.dev.package.i-slint-core.opt-level="s"' \
+        --config 'profile.dev.package.wdeck-ui.opt-level="s"')
     for program in session home shell switcher files import workflow-metadata metadata-worker rar-worker game-host performance-recover; do
         cp "$CARGO_TARGET_DIR/debug/wdeck-$program" "$src/bin/"
     done
     cp tests/fixtures/seed-import.rs "$src/fixture/src/main.rs"
+    fixture_flags=()
     if [[ $side == old ]]; then
-        sed -E -i 's/\|_, *_, *_\|/|_, _|/g' "$src/fixture/src/main.rs"
+        fixture_flags=(--features baseline)
     fi
     sqlite=$(awk -F '"' '/^rusqlite = / {print $2}' "$src/Cargo.toml")
     cat > "$src/fixture/Cargo.toml" <<EOF
@@ -46,13 +51,15 @@ name="seed-$side"
 edition="2021"
 version="0.1.0"
 [workspace]
+[features]
+baseline=[]
 [dependencies]
 anyhow="1"
 rusqlite={version="$sqlite",features=["bundled"]}
 wdeck-workflow={path="../crates/workflow"}
 wdeck-protocol={path="../crates/protocol"}
 EOF
-    cargo build --offline --manifest-path "$src/fixture/Cargo.toml"
+    cargo build --offline --manifest-path "$src/fixture/Cargo.toml" "${fixture_flags[@]}"
     cp "$CARGO_TARGET_DIR/debug/seed-$side" "$src/bin/seed"
 done
 unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS XAUTHORITY

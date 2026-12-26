@@ -4,7 +4,16 @@ use anyhow::{anyhow, ensure, Result};
 use rusqlite::Connection;
 use std::{env, fs, path::PathBuf, time::Duration};
 use wdeck_protocol::PickedPath;
-use wdeck_workflow::{Outcome, Workflow, DRAFT_TASK};
+use wdeck_workflow::{Installation, Outcome, Workflow, DRAFT_TASK};
+
+fn reject_publish(
+    _: &rusqlite::Transaction<'_>,
+    _: &Installation,
+    #[cfg(not(feature = "baseline"))] _: Option<&Installation>,
+) -> Result<()> {
+    unreachable!("fixture must stop before registration")
+}
+
 fn field(
     w: &mut Workflow,
     db: &Connection,
@@ -17,14 +26,7 @@ fn field(
         page.accepts(page.revision, name, value),
         "unexpected field {name}"
     );
-    w.field(
-        db,
-        key,
-        page.revision,
-        name,
-        value.into(),
-        |_, _, _| unreachable!(),
-    )
+    w.field(db, key, page.revision, name, value.into(), reject_publish)
 }
 fn main() -> Result<()> {
     let home = PathBuf::from(env::args_os().nth(1).unwrap()).canonicalize()?;
@@ -54,24 +56,28 @@ fn main() -> Result<()> {
     else {
         anyhow::bail!("no task")
     };
+    let review = if cfg!(feature = "baseline") {
+        "metadata-next"
+    } else {
+        "art-next"
+    };
     for _ in 0..64 {
-        if w.page(&key)
-            .unwrap()
-            .fields
-            .iter()
-            .any(|f| f.key == "metadata-next")
-        {
+        if w.page(&key).unwrap().fields.iter().any(|f| f.key == review) {
             break;
         }
         let event = w.events().recv_timeout(Duration::from_secs(8))?;
-        w.handle(&db, event, |_, _, _| unreachable!())?;
+        w.handle(&db, event, reject_publish)?;
     }
-    field(&mut w, &db, &key, "metadata-next", "")?;
+    if cfg!(feature = "baseline") {
+        field(&mut w, &db, &key, "metadata-next", "")?;
+    }
     field(&mut w, &db, &key, "art-next", "")?;
     ensure!(
         w.page(&key).unwrap().primary == "confirm",
         "fixture was not ready"
     );
-    field(&mut w, &db, &key, "destination", "SessionFixture")?;
+    if cfg!(feature = "baseline") {
+        field(&mut w, &db, &key, "destination", "SessionFixture")?;
+    }
     Ok(())
 }

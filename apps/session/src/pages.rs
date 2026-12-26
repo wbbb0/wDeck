@@ -1119,9 +1119,39 @@ impl Core {
                         return Ok(());
                     }
                 }
-                let out =
+                if let Some(original) = self.workflow.move_confirmation(id, key) {
+                    let install_id = original.id;
+                    let game_id = install_id.to_string();
+                    let current = db::get(&self.db, &game_id)?;
+                    if !current
+                        .as_ref()
+                        .is_some_and(|r| !r.hidden && r.steam.is_none() && r.install == *original)
+                        || self.tasks.present(&game_id)
+                        || self.pending_launch.contains_key(&game_id)
+                        || self.pending_backups.contains(&game_id)
+                        || self.archives.busy_for_repair(install_id)
+                        || self.repairing(install_id)
+                        || matches!(self.pages.view(Role::Home), Some(View::Saves(ref s)) if s == &game_id)
+                    {
+                        self.inform("游戏位置已变化或正在使用，请先结束游戏、存档和修复操作");
+                        return Ok(());
+                    }
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        self.move_guards.entry(install_id)
+                    {
+                        let Ok(guard) = self.archives.removal_guard(install_id) else {
+                            self.inform("无法确认存档状态，请先处理未完成的存档操作");
+                            return Ok(());
+                        };
+                        slot.insert(guard);
+                    }
+                }
+                let result =
                     self.workflow
-                        .field(&self.db, id, inner, key, value, db::register_workflow)?;
+                        .field(&self.db, id, inner, key, value, db::register_workflow);
+                self.move_guards
+                    .retain(|id, _| self.workflow.relocating(id));
+                let out = result?;
                 self.import_result(out, true)
             }
             View::Sensitivity | View::Layout(_) | View::LaunchLayout(_) => {

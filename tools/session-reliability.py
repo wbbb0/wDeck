@@ -5,6 +5,7 @@ Usage and fixture build steps in tools/check-reliability. No privileged services
 import argparse
 import ctypes
 import hashlib
+import json
 import os
 import re
 import runpy
@@ -55,8 +56,9 @@ def wait(name, timeout=8):
 
 
 class Home:
-    def __init__(self, root):
+    def __init__(self, root, *, baseline=False):
         self.home = Path(root)
+        self.destination = self.home / ("Games" if baseline else "Games/OTHER") / "SessionFixture"
         (self.home / ".wdeck-test").touch()
         (self.home / "runtime").mkdir(mode=0o700)
         self.data = self.home / ".local/share/wdeck"
@@ -111,8 +113,18 @@ class Home:
 
     def seed(self, binary):
         sp.run([binary / "seed", self.home], env=self.env, check=True, timeout=16)
+        expected = "Confirm" if self.value("pragma user_version") == 1 else "Metadata"
+        assert self.value("select json_extract(data,'$.step') from workflow_tasks") == expected
 
-    def resume(self):
+    def check_install(self):
+        assert (self.destination / "game.exe").read_bytes() == b"not executed"
+        if self.value("pragma user_version") == 4:
+            install = json.loads(self.value("select record from library"))["install"]
+            assert install["entry"] == "game.exe" and install["category"] == "OTHER"
+            assert Path(install["root"]) == self.destination
+            assert Path(install["managed"]["root"]) == self.home / "Games"
+
+    def resume(self, *, review=False):
         # X focus leads the core activation acknowledgement by a frame.
         time.sleep(.25)
         key("alt+Tab")
@@ -121,20 +133,25 @@ class Home:
         key("Right", "Return")
         wait("导入游戏")
         time.sleep(.30)
+        if review:
+            # v4 persists a prepared copy at Metadata. Open the review page
+            # again and allow its confirmation guard to expire before applying.
+            key("Menu")
+            time.sleep(.60)
 
 
 def slow(binary, delay, stage, baseline):
     with tempfile.TemporaryDirectory(prefix="wd-slow-") as root:
-        h = Home(root)
+        h = Home(root, baseline=baseline)
         with h.session(binary):
             pass
         h.seed(binary)
         marks = h.home / "timeline"
         marks.touch()
         with h.session(binary, LD_PRELOAD=str(REPORT / "libdelay.so"),
-                       WD_TEST_LOG=str(marks), WD_TEST_DIRECTORY=root + "/Games",
+                       WD_TEST_LOG=str(marks), WD_TEST_DIRECTORY=str(h.destination.parent),
                        WD_TEST_DELAY_STAGE=stage, WD_TEST_DELAY=str(delay)) as (proc, log):
-            h.resume()
+            h.resume(review=not baseline)
             # Cross a checkpoint even with a short stall, without altering core timers.
             if delay == 2 and not baseline:
                 until(lambda: "timing session heartbeat" in log.read_text(), 8, "ready")
@@ -163,8 +180,8 @@ def slow(binary, delay, stage, baseline):
             if not baseline:
                 assert during > 0 and resumed * 1e6 < events["end"], (during, rows, beats)
                 assert h.value("select count(*) from storage_operation_intents") == 0
-            assert (h.home / "Games/SessionFixture/game.exe").read_bytes() == b"not executed"
-            print("slow", "v1" if baseline else "v3", stage, delay,
+            h.check_install()
+            print("slow", "v1" if baseline else "v4", stage, delay,
                   "open_ms=%.1f roundtrip_ms=%.1f" % ((opened-t0)*1000, (resumed-t0)*1000),
                   "checkpoints=" + ("n/a" if baseline else str(during)), "published=1", flush=True)
         assert h.value("pragma integrity_check") == "ok"
@@ -208,7 +225,7 @@ def install_pair(h, old, new):
     fixture.home, fixture.root, fixture.runtime = h.home, h.data, h.home / "runtime"
     fixture.current, fixture.bundle = h.data / "current", h.home / "fixture.tar.xz"
     fixture.run_cli("one", fixture.pack())
-    fixture.run_cli("two", fixture.pack(v3=True))
+    fixture.run_cli("two", fixture.pack(v4=True))
     for tag, binary in [("one", old), ("two", new)]:
         path = h.data / "releases" / tag
         manifest = path / "SHA256SUMS"
@@ -254,10 +271,11 @@ def upgrade(old, new):
                 key_before = h.value("select task_key from workflow_tasks")
             current = install_pair(h, old, new)
             with h.session(current):
-                assert h.value("pragma user_version") == 3
+                assert h.value("pragma user_version") == 4
                 if pending:
                     h.resume()
                     assert h.value("select task_key from workflow_tasks") == key_before
+                    assert h.value("select json_extract(data,'$.step') from workflow_tasks") == "Metadata"
             with closing(sqlite3.connect(h.db)) as db, db:
                 db.execute("update preferences set value='2' where name='fixture'")
             backup = h.data / h.value("select backup from library_upgrades where previous=1")
@@ -266,23 +284,23 @@ def upgrade(old, new):
             failed = sp.run([old / "wdeck-session", "--preview"], cwd=h.home, env=h.env,
                             timeout=7, text=True, capture_output=True)
             assert failed.returncode != 0 and "database requires a newer wDeck version" in failed.stderr, failed
-            assert h.value("pragma user_version") == 3
+            assert h.value("pragma user_version") == 4
             assert h.value("select value from preferences where name='fixture'") == "2"
             old_select(h, False, "release cannot open this database")
             if pending:
                 old_select(h, True, "pending tasks or file operations need review")
                 assert h.value("select task_key from workflow_tasks") == key_before
-                print("upgrade resumed original v1 task on v3, blocked incompatible launch + rollback")
+                print("upgrade resumed original v1 task on v4, blocked incompatible launch + rollback")
             else:
                 old_select(h, True)
                 with h.session(current):
                     assert h.value("pragma user_version") == 1
                     assert h.value("select value from preferences where name='fixture'") == "1"
-                keep, = h.data.glob("library-v3-*.sqlite")
+                keep, = h.data.glob("library-v4-*.sqlite")
                 assert h.value("pragma integrity_check", keep) == "ok"
-                assert h.value("pragma user_version", keep) == 3
+                assert h.value("pragma user_version", keep) == 4
                 assert h.value("select value from preferences where name='fixture'", keep) == "2"
-                print("upgrade v1/v3 backup, incompatible launch refused, v1 restored + v3 preserved")
+                print("upgrade v1/v4 backup, incompatible launch refused, v1 restored + v4 preserved")
 
 
 def interrupted(binary):
@@ -295,9 +313,9 @@ def interrupted(binary):
             marks = h.home / "timeline"
             marks.touch()
             with h.session(binary, LD_PRELOAD=str(REPORT / "libdelay.so"),
-                           WD_TEST_LOG=str(marks), WD_TEST_DIRECTORY=root + "/Games",
+                           WD_TEST_LOG=str(marks), WD_TEST_DIRECTORY=str(h.destination.parent),
                            WD_TEST_DELAY_STAGE=stage, WD_TEST_DELAY="10") as (proc, _):
-                h.resume()
+                h.resume(review=True)
                 key("Menu")
                 until(lambda: "start " in marks.read_text(), 6, "delay injection")
                 assert h.value("select count(*) from storage_operation_intents") == 1
@@ -312,10 +330,10 @@ def interrupted(binary):
                           6, "recover operation")
                     assert h.value("pragma integrity_check") == "ok"
                     assert h.value("select count(*) from library") == published
-                    assert (h.home / "Games/SessionFixture").exists() == bool(published)
+                    assert h.destination.exists() == bool(published)
                     assert (h.home / "Downloads/SessionFixture/game.exe").read_bytes() == b"not executed"
                     if published:
-                        assert (h.home / "Games/SessionFixture/game.exe").read_bytes() == b"not executed"
+                        h.check_install()
                     else:
                         assert h.value("select count(*) from workflow_tasks") == 1
             print("interrupted", stage, "two consecutive restarts, published", published)
@@ -349,12 +367,19 @@ def migration_interrupt(old, new):
         original, = h.data.glob("library-v1-*.sqlite")
         ledger = hashlib.sha256(original.read_bytes()).hexdigest()
         with h.session(new):
-            h.resume()
-        assert h.value("pragma user_version") == 3
-        assert h.value("select task_key from workflow_tasks") == task
+            assert h.value("pragma user_version") == 4
+            assert h.value("select task_key from workflow_tasks") == task
+            h.resume(review=True)
+            key("Menu")
+            until(lambda: h.value("select count(*) from library") == 1, 8, "register migrated copy")
+        with h.session(new):
+            assert h.value("pragma integrity_check") == "ok"
+            assert h.value("select count(*) from library") == 1
+            assert h.value("select count(*) from storage_operation_intents") == 0
+            h.check_install()
         assert h.value("select backup from library_upgrades where previous=1") != original.name
         assert hashlib.sha256(original.read_bytes()).hexdigest() == ledger
-        print("migration SIGKILL after backup during WAL write, v1 intact, v3 retry kept original task and both copies")
+        print("migration SIGKILL during WAL write, v1 intact, v4 retry retained both backups and published original copy once")
 
 
 def changed_during_recovery(new):
@@ -366,16 +391,16 @@ def changed_during_recovery(new):
         marks = h.home / "timeline"
         marks.touch()
         args = dict(LD_PRELOAD=str(REPORT / "libdelay.so"), WD_TEST_LOG=str(marks),
-                    WD_TEST_DIRECTORY=root + "/Games", WD_TEST_DELAY="10")
+                    WD_TEST_DIRECTORY=str(h.destination.parent), WD_TEST_DELAY="10")
         with h.session(new, WD_TEST_DELAY_STAGE="sync", **args) as (proc, _):
-            h.resume()
+            h.resume(review=True)
             key("Menu")
             until(lambda: "start " in marks.read_text(), 6, "delay after rename")
             assert h.value("select count(*) from storage_operation_intents") == 1
             proc.kill()
             proc.wait(timeout=6)
         marks.write_text("")
-        entry = h.home / "Games/SessionFixture/game.exe"
+        entry = h.destination / "game.exe"
         with h.session(new, WD_TEST_DELAY_STAGE="recover", **args):
             until(lambda: "start " in marks.read_text(), 5, "delay recovery directory sync")
             assert entry.read_bytes() == b"not executed"

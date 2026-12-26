@@ -101,13 +101,11 @@ pub(crate) fn archive_path(name: &str, directory: bool, max_depth: usize) -> Res
     Ok(path)
 }
 
-fn vn_component(input: &str) -> Result<String> {
+/// Suggest a portable leaf once. A display-name change never renames a game.
+pub fn game_folder(input: &str) -> Result<String> {
     let input = input.trim();
     if input.is_empty() {
-        return Err(problem(
-            Issue::UnsafePath,
-            "VN title and maker are required",
-        ));
+        return Err(problem(Issue::UnsafePath, "a folder name is required"));
     }
     let mut name = String::new();
     for character in input.nfc() {
@@ -124,21 +122,81 @@ fn vn_component(input: &str) -> Result<String> {
     if reserved(&name) {
         name.insert(0, '_');
     }
+    if name.starts_with('.') || matches!(name.to_ascii_lowercase().as_str(), "steam" | "steamapps")
+    {
+        name.insert(0, '_');
+    }
     component_key(&name)?;
     Ok(name)
 }
 
-/// Keep the title displayed by the library separate from its portable path.
-/// Ambiguous paths are handled by the same publication checks as other targets.
-pub fn vn_destination(maker: &str, title: &str) -> Result<PathBuf> {
-    Ok(PathBuf::from("ADV")
-        .join(vn_component(maker)?)
-        .join(vn_component(title)?))
+/// Stored codes, never localized display labels or a user-supplied path.
+pub fn game_destination(category: &str, folder: &str) -> Result<PathBuf> {
+    if !matches!(
+        category,
+        "VN" | "RPG"
+            | "SIM"
+            | "SLG"
+            | "ACT"
+            | "AVG"
+            | "STG"
+            | "FTG"
+            | "RAC"
+            | "SPT"
+            | "RHY"
+            | "PZL"
+            | "CARD"
+            | "OTHER"
+    ) {
+        return Err(problem(Issue::UnsafePath, "unknown game category"));
+    }
+    let key = component_key(folder)?;
+    if key.starts_with('.')
+        || matches!(key.as_str(), "steam" | "steamapps")
+        || folder
+            .chars()
+            .any(|c| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    {
+        return Err(problem(Issue::UnsafePath, "invalid game folder"));
+    }
+    Ok(PathBuf::from(category).join(folder))
+}
+
+/// Reserve equivalent names before workers race to publish a directory.
+pub fn equivalent_destination(left: &Path, right: &Path) -> bool {
+    matches!((target_key(left), target_key(right)), (Ok(a), Ok(b)) if a == b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn game_folders_are_one_fixed_category_and_one_portable_leaf() -> Result<()> {
+        assert_eq!(
+            game_destination("VN", &game_folder("First: Story")?)?,
+            Path::new("VN/First_ Story")
+        );
+        for folder in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "A/B",
+            "a\\b",
+            "SteamApps",
+            "nul",
+            "abc.",
+        ] {
+            assert!(game_destination("VN", folder).is_err());
+        }
+        assert!(game_destination("VN/组", "foo").is_err());
+        assert!(equivalent_destination(
+            Path::new("RPG/Ä"),
+            Path::new("rpg/a\u{308}")
+        ));
+        Ok(())
+    }
 
     #[test]
     fn portable_collisions_and_reserved_components() {
@@ -160,10 +218,7 @@ mod tests {
         ] {
             assert!(archive_path(path, false, 64).is_err(), "{path}");
         }
-        assert_eq!(
-            vn_destination("製作/組", " 第一章 ").unwrap(),
-            Path::new("ADV/製作_組/第一章")
-        );
-        assert!(vn_destination("", "title").is_err());
+        assert_eq!(game_folder(" 製作/組 ").unwrap(), "製作_組");
+        assert!(game_folder("").is_err());
     }
 }

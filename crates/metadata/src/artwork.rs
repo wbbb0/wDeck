@@ -23,6 +23,8 @@ pub enum ImageKind {
     WorkCover,
     PackageFront,
     DigitalCover,
+    Logo,
+    /// Retained only for decoding historical tasks. Never fetched or listed.
     Screenshot,
 }
 
@@ -53,6 +55,9 @@ pub struct ImageCandidate {
 
 impl ImageCandidate {
     pub fn visibility(&self) -> Visibility {
+        if crate::providers::image_provider(self).is_some() {
+            return Visibility::Unknown;
+        }
         let known_vote = |score: f32| (0.0..=2.0).contains(&score);
         match (self.votes, self.sexual, self.violence) {
             (Some(votes), Some(sexual), Some(violence))
@@ -71,6 +76,15 @@ impl ImageCandidate {
     }
 
     pub fn source(&self) -> ImageSource {
+        if let Some(provider) = crate::providers::image_provider(self) {
+            return ImageSource::Provider {
+                provider,
+                id: self.id.clone(),
+                url: self.url.clone(),
+                work_id: self.work_id.clone().unwrap_or_default(),
+                visibility: self.visibility(),
+            };
+        }
         ImageSource::Vndb {
             id: self.id.clone(),
             url: self.url.clone(),
@@ -81,6 +95,9 @@ impl ImageCandidate {
     }
 
     fn valid_reference(&self) -> bool {
+        if crate::providers::image_provider(self).is_some() {
+            return crate::providers::valid_image(self);
+        }
         valid_dimensions(self.width, self.height)
             && self.work_id.as_deref().is_none_or(|id| valid_id(id, 'v'))
             && self
@@ -95,6 +112,8 @@ impl ImageCandidate {
 pub struct ArtworkList {
     pub landscape: Vec<ImageCandidate>,
     pub portrait: Vec<ImageCandidate>,
+    #[serde(default)]
+    pub logos: Vec<ImageCandidate>,
     pub screenshots: Vec<ImageCandidate>,
 }
 
@@ -112,7 +131,7 @@ impl ArtworkList {
         let mut candidates: Vec<ImageCandidate> = Vec::new();
         let mut by_id = HashMap::new();
         for image in release_images.chain(&work.images) {
-            if !image.valid_reference() {
+            if !image.valid_reference() || image.work_id.as_ref().is_some_and(|id| id != &work.id) {
                 continue;
             }
             let index = *by_id.entry(&image.id).or_insert(candidates.len());
@@ -128,8 +147,8 @@ impl ArtworkList {
         }
         let mut images = Self::default();
         for image in candidates {
-            if image.kind == ImageKind::Screenshot {
-                images.screenshots.push(image);
+            if image.kind == ImageKind::Logo {
+                images.logos.push(image);
             } else if image.width > image.height {
                 images.landscape.push(image);
             } else {
@@ -183,18 +202,12 @@ pub(crate) struct RawImage {
     sexual: Option<f32>,
     violence: Option<f32>,
     votecount: Option<u32>,
-    pub(crate) release: Option<RawImageRelease>,
     #[serde(rename = "type")]
     pub(crate) image_type: Option<String>,
     pub(crate) vn: Option<String>,
     languages: Option<Vec<String>>,
     #[serde(default)]
     photo: bool,
-}
-
-#[derive(Deserialize)]
-pub(crate) struct RawImageRelease {
-    pub(crate) id: String,
 }
 
 impl RawImage {
@@ -223,11 +236,13 @@ impl RawImage {
 }
 
 fn canonical_cdn_url(id: &str, url: &str, kind: ImageKind) -> bool {
-    let expected_prefix = if kind == ImageKind::Screenshot {
-        "sf"
-    } else {
-        "cv"
-    };
+    if !matches!(
+        kind,
+        ImageKind::WorkCover | ImageKind::PackageFront | ImageKind::DigitalCover
+    ) {
+        return false;
+    }
+    let expected_prefix = "cv";
     let Some(digits) = id.strip_prefix(expected_prefix) else {
         return false;
     };
@@ -251,6 +266,13 @@ fn canonical_cdn_url(id: &str, url: &str, kind: ImageKind) -> bool {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "origin", rename_all = "snake_case")]
 pub enum ImageSource {
+    Provider {
+        provider: crate::Provider,
+        id: String,
+        url: String,
+        work_id: String,
+        visibility: Visibility,
+    },
     Vndb {
         id: String,
         url: String,
@@ -290,6 +312,13 @@ pub fn cache_vndb_image(
         return Err(MetadataError::ImageHidden);
     }
     let source = candidate.source();
+    // Storefront dimensions are layout hints. CDNs may select a different
+    // resolution, so enforce image bounds on the decoded bytes instead.
+    if matches!(source, ImageSource::Provider { .. }) {
+        let bytes = client.https_request(&candidate.url, None, MAX_IMAGE_BYTES)?;
+        let (image, format) = decode_image(&bytes)?;
+        return cache_image(bytes, image, format, source, cache_dir);
+    }
     // Persist the cache key only once the original and thumbnail both exist.
     let key = cache_dir.join(format!("vndb-{}", candidate.id));
     let max_record_bytes = 1024;

@@ -2,6 +2,43 @@ use super::*;
 use crate::db::Record;
 use perf::{Filter, Profile, Scaler};
 
+fn describe_catalog(page: &mut Page, game: &wdeck_protocol::Game, released: &str) {
+    if game.art.cover.is_empty() {
+        page.art.clone_from(&game.art.logo);
+    } else {
+        page.art.clone_from(&game.art.cover);
+        page.logo.clone_from(&game.art.logo);
+    }
+    page.note = if game.makers.is_empty() {
+        game.developer.clone()
+    } else {
+        game.makers
+            .iter()
+            .map(|maker| maker.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    page.push(
+        Field::new("category", "游戏类型")
+            .value(wdeck_protocol::category_name(&game.category))
+            .readonly(),
+    );
+    if !released.is_empty() {
+        page.push(
+            Field::new("released", "发行时间")
+                .value(released)
+                .readonly(),
+        );
+    }
+    if !game.aliases.is_empty() {
+        page.push(
+            Field::new("aliases", "游戏别名")
+                .note(game.aliases.join(" · "))
+                .readonly(),
+        );
+    }
+}
+
 fn select<T: Copy + Eq>(
     key: &str,
     title: &str,
@@ -200,13 +237,12 @@ impl Core {
     }
     pub(super) fn details(&mut self, g: &Record) -> Page {
         let i = &g.install;
-        let mut p = Page::new(format!("details.{}", i.id), &i.name)
-            .style(Style::Detail)
-            .note(&i.developer);
-        p.art = i.art.cover.clone();
+        let mut p = Page::new(format!("details.{}", i.id), &i.name).style(Style::Detail);
+        let game = g.game(false);
+        describe_catalog(&mut p, &game, &i.details.released);
         p.push(
-            Field::new("origin", "来源")
-                .value(g.game(false).origin())
+            Field::new("origin", "运行方式")
+                .value(game.origin())
                 .readonly(),
         );
         if let Some(s) = &g.steam {
@@ -423,5 +459,45 @@ impl Core {
             self.update_performance()?;
         }
         self.render_page(role)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wdeck_protocol::{Artwork, Game, Maker};
+
+    #[test]
+    fn details_keep_the_cover_logo_and_original_date_precision() {
+        let mut game = Game {
+            category: "RPG".into(),
+            aliases: vec!["Alias".into()],
+            makers: ["Studio A", "Studio B"]
+                .into_iter()
+                .map(|name| Maker {
+                    name: name.into(),
+                    ..Default::default()
+                })
+                .collect(),
+            art: Artwork {
+                cover: "cover".into(),
+                logo: "logo".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut page = Page::default();
+        describe_catalog(&mut page, &game, "2023-02");
+        assert_eq!(page.note, "Studio A · Studio B");
+        assert_eq!(page.art, "cover");
+        assert_eq!(page.logo, "logo");
+        assert!(page.fields.iter().any(|f| f.value == "角色扮演"));
+        assert!(page.fields.iter().any(|f| f.value == "2023-02"));
+        game.art.cover.clear();
+        let mut page = Page::default();
+        describe_catalog(&mut page, &game, "");
+        assert_eq!(page.art, "logo");
+        assert!(page.logo.is_empty());
+        assert!(page.fields.iter().all(|f| f.key != "released"));
     }
 }

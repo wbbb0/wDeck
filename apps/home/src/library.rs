@@ -1,5 +1,9 @@
-use std::time::{Duration, Instant};
-use wdeck_protocol::{Game, Nav, Runner};
+use std::{
+    cell::OnceCell,
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+use wdeck_protocol::{name_key, search_key, Game, Nav, Runner, SearchIndex};
 use wdeck_ui::scroll::{Axis, Drag, Pan, Surface};
 
 #[derive(Debug, PartialEq)]
@@ -57,6 +61,9 @@ pub struct Library {
     pub sort: usize,
     pub filter: usize,
     pub query: String,
+    pub category: String,
+    pub maker: Option<(String, String)>,
+    search: Vec<OnceCell<SearchIndex>>,
     last: Option<(Target, String, Instant, f32, f32)>,
     pointer: Option<Press>,
     pub dragged: bool,
@@ -67,6 +74,58 @@ pub struct Library {
 }
 pub const SORTS: [&str; 4] = ["游戏名称", "最近游玩", "最近添加", "制作组"];
 pub const FILTERS: [&str; 4] = ["全部", "已安装", "本地游戏", "Steam"];
+
+fn category(game: &Game) -> &str {
+    if game.category.is_empty() {
+        "OTHER"
+    } else {
+        &game.category
+    }
+}
+
+// Legacy credits without a local ID are deliberately kept separate from
+// homonyms. A creator filter includes all credited makers, not just the first.
+fn credits(game: &Game) -> impl Iterator<Item = (String, &str)> {
+    game.makers
+        .iter()
+        .map(|m| {
+            (
+                if m.id.is_empty() {
+                    format!("name:{}", name_key(&m.name))
+                } else {
+                    m.id.clone()
+                },
+                m.name.as_str(),
+            )
+        })
+        .chain(game.makers.is_empty().then(|| {
+            if game.developer.is_empty() {
+                ("unknown".to_owned(), "未填写制作组")
+            } else {
+                (
+                    format!("name:{}", name_key(&game.developer)),
+                    game.developer.as_str(),
+                )
+            }
+        }))
+}
+
+fn index_game(g: &Game) -> SearchIndex {
+    SearchIndex::new(
+        [g.name.as_str(), &g.developer]
+            .into_iter()
+            .chain(g.aliases.iter().map(String::as_str))
+            .chain(g.makers.iter().flat_map(|m| m.names())),
+    )
+}
+
+fn same_names(a: &Game, b: &Game) -> bool {
+    a.id == b.id
+        && a.name == b.name
+        && a.developer == b.developer
+        && a.aliases == b.aliases
+        && a.makers == b.makers
+}
 impl Library {
     pub fn recent_len(&self) -> usize {
         self.recent.len() + usize::from(self.grid.len() > 32 && !self.favorite)
@@ -96,16 +155,85 @@ impl Library {
         self.games.get(*i)
     }
     pub fn filtered(&self) -> bool {
-        !self.query.is_empty() || self.filter != 0
+        !self.query.is_empty()
+            || self.filter != 0
+            || !self.category.is_empty()
+            || self.maker.is_some()
     }
 
     pub fn clear_conditions(&mut self) {
-        self.conditions(String::new(), 0);
+        self.apply_conditions(String::new(), 0, String::new(), None);
+    }
+
+    pub fn maker_options(&self) -> Vec<(String, String)> {
+        let mut names = BTreeMap::new();
+        for game in self
+            .games
+            .iter()
+            .filter(|g| !g.hidden && (!self.favorite || g.favorite))
+        {
+            for (key, name) in credits(game) {
+                names.entry(key).or_insert_with(|| name.to_owned());
+            }
+        }
+        let mut sorted: Vec<_> = names.into_iter().collect();
+        sorted.sort_by_cached_key(|(_, name)| name_key(name));
+        sorted
+    }
+
+    pub fn category_condition(&mut self, category: String) {
+        self.apply_conditions(
+            self.query.clone(),
+            self.filter,
+            category,
+            self.maker.clone(),
+        );
+    }
+
+    pub fn maker_condition(&mut self, maker: Option<(String, String)>) {
+        self.apply_conditions(
+            self.query.clone(),
+            self.filter,
+            self.category.clone(),
+            maker,
+        );
+    }
+
+    pub fn filter_label(&self) -> String {
+        let mut words = Vec::new();
+        if self.filter != 0 {
+            words.push(FILTERS[self.filter]);
+        }
+        if !self.category.is_empty() {
+            words.push(&self.category);
+        }
+        if let Some((_, name)) = &self.maker {
+            words.push(name);
+        }
+        if words.is_empty() {
+            return FILTERS[0].to_owned();
+        }
+        let label = words.join(" · ");
+        if label.chars().count() > 14 {
+            format!("{}…", label.chars().take(13).collect::<String>())
+        } else {
+            label
+        }
     }
 
     pub fn conditions(&mut self, query: String, filter: usize) {
+        self.apply_conditions(query, filter, self.category.clone(), self.maker.clone());
+    }
+
+    fn apply_conditions(
+        &mut self,
+        query: String,
+        filter: usize,
+        category: String,
+        maker: Option<(String, String)>,
+    ) {
         let query = query.trim();
-        let active = !query.is_empty() || filter != 0;
+        let active = !query.is_empty() || filter != 0 || !category.is_empty() || maker.is_some();
         self.cancel();
         if !self.filtered() && active {
             self.unfiltered = Some(Bookmark {
@@ -122,6 +250,8 @@ impl Library {
         }
         self.query = query.to_owned();
         self.filter = filter;
+        self.category = category;
+        self.maker = maker;
         self.reconcile(None);
         if active {
             self.top = false;
@@ -143,6 +273,14 @@ impl Library {
     }
 
     pub fn reconcile(&mut self, games: Option<Vec<Game>>) -> bool {
+        if let Some(games) = &games {
+            self.search.resize_with(games.len(), OnceCell::new);
+            for ((index, next), previous) in self.search.iter_mut().zip(games).zip(&self.games) {
+                if !same_names(previous, next) {
+                    index.take();
+                }
+            }
+        }
         let previous = games.map(|games| std::mem::replace(&mut self.games, games));
         let old_games = previous.as_deref().unwrap_or(&self.games);
         let old_recent = self
@@ -155,12 +293,12 @@ impl Library {
             .get(self.game_history)
             .map(|&i| old_games[i].id.as_str());
         let old_grid = self.grid.get(self.index).map(|i| old_games[*i].id.as_str());
-        let q = self.query.trim().to_lowercase();
+        let q = search_key(&self.query);
         let mut grid: Vec<_> = self
             .games
             .iter()
             .enumerate()
-            .filter(|(_, g)| {
+            .filter(|(i, g)| {
                 !g.hidden
                     && (!self.favorite || g.favorite)
                     && match self.filter {
@@ -169,9 +307,12 @@ impl Library {
                         3 => g.runner == Runner::Steam,
                         _ => true,
                     }
-                    && (q.is_empty()
-                        || g.name.to_lowercase().contains(&q)
-                        || g.developer.to_lowercase().contains(&q))
+                    && (self.category.is_empty() || category(g) == self.category)
+                    && self
+                        .maker
+                        .as_ref()
+                        .is_none_or(|(key, _)| credits(g).any(|(k, _)| &k == key))
+                    && (q.is_empty() || self.search[*i].get_or_init(|| index_game(g)).contains(&q))
             })
             .map(|(i, _)| i)
             .collect();
@@ -609,6 +750,57 @@ mod tests {
         ));
         l
     }
+    #[test]
+    fn type_and_credit_filters_compose_with_search_and_survive_reordering() {
+        let mut l = lib(5);
+        let mut games = l.games.clone();
+        let am = wdeck_protocol::Maker {
+            id: "studio-a".into(),
+            name: "同名".into(),
+            aliases: vec!["ほしぞら".into()],
+            ..Default::default()
+        };
+        let mut bm = am.clone();
+        bm.id = "studio-b".into();
+        bm.aliases.clear();
+        games[0].category = "VN".into();
+        games[0].name = "雾港来信".into();
+        games[0].aliases = vec!["Mist Port".into()];
+        games[0].makers = vec![bm.clone(), am.clone()];
+        games[1].category = "VN".into();
+        games[1].makers = vec![bm];
+        games[2].category = "RPG".into();
+        games[2].makers = vec![am];
+        games[3].developer = "Legacy Studio".into();
+        games[4].developer = "Hidden".into();
+        games[4].hidden = true;
+        l.reconcile(Some(games.clone()));
+        let options = l.maker_options();
+        assert_eq!(options.len(), 3);
+        l.conditions("hoshizora".into(), 0);
+        assert_eq!(l.grid.len(), 2);
+        l.category_condition("VN".into());
+        assert_eq!(l.grid.len(), 1);
+        l.conditions(String::new(), 0);
+        assert_eq!(l.grid.len(), 2);
+        l.maker_condition(options.into_iter().find(|(id, _)| id == "studio-a"));
+        assert_eq!(l.grid.len(), 1);
+        assert_eq!(l.select().unwrap().name, "雾港来信");
+        l.conditions("wglx".into(), 0);
+        assert_eq!(l.grid.len(), 1);
+        l.conditions("mist-port".into(), 0);
+        assert_eq!(l.grid.len(), 1);
+        games.reverse();
+        l.reconcile(Some(games.clone()));
+        assert_eq!(l.select().unwrap().name, "雾港来信");
+        games[4].aliases.clear();
+        l.reconcile(Some(games));
+        assert!(l.grid.is_empty());
+        l.clear_conditions();
+        assert_eq!(l.grid.len(), 4);
+        assert!(!l.filtered());
+    }
+
     #[test]
     fn recent_contains_unplayed_games_and_a_separate_overflow_entry() {
         for count in [0, 1, 32, 33, 2_000] {

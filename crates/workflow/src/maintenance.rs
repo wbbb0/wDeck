@@ -3,12 +3,15 @@ use super::*;
 
 impl Workflow {
     pub fn outside_library(&self, game: &Installation) -> bool {
-        game.runner != Runner::Steam && !game.root.starts_with(&self.root)
+        game.runner != Runner::Steam && game.managed.is_none() && !game.root.starts_with(&self.root)
     }
 
     pub fn relocating(&self, id: &Uuid) -> bool {
         self.tasks.values().any(|task| {
-            task.step != Step::Done && task.relocation.as_ref().is_some_and(|game| game.id == *id)
+            (task.step != Step::Done && task.relocation.as_ref().is_some_and(|game| game.id == *id))
+                || (task.editor.frozen
+                    && task.step == Step::MoveConfirm
+                    && task.existing.as_ref().is_some_and(|game| game.id == *id))
         })
     }
 
@@ -57,9 +60,11 @@ impl Workflow {
         task.source_directory = Some(true);
         task.name = game.name.clone();
         task.maker = game.developer.clone();
+        task.category = game.category.clone();
+        task.details = game.details.clone();
         task.runner = game.runner;
         task.art = game.art.clone();
-        task.entry = Some(game.entry.strip_prefix(&game.root)?.into());
+        task.entry = Some(game.relative_entry()?.into());
         task.destination_name = game
             .root
             .file_name()
@@ -87,6 +92,138 @@ impl Workflow {
         self.tasks.insert(key.clone(), task);
         self.queue_creation(&key)?;
         Ok(vec![Outcome::Show(key)])
+    }
+
+    /// The session revalidates the live record and takes the save lock before
+    /// accepting this action. No filesystem mutation occurs on the preview page.
+    pub fn move_confirmation(&self, key: &str, field: &str) -> Option<&Installation> {
+        let t = self.tasks.get(key)?;
+        if field != "confirm-move" || t.step != Step::MoveConfirm {
+            return None;
+        }
+        t.existing.as_ref().or(t.relocation.as_ref())
+    }
+
+    pub(super) fn begin_managed_move(
+        &mut self,
+        db: &Connection,
+        key: &str,
+    ) -> Result<Vec<Outcome>> {
+        let mut next = self.tasks[key].clone();
+        let target = next
+            .managed_target()?
+            .ok_or_else(|| anyhow!("目标目录未改变"))?;
+        let game = next
+            .existing
+            .take()
+            .ok_or_else(|| anyhow!("找不到当前安装"))?;
+        let library = game
+            .managed
+            .as_ref()
+            .ok_or_else(|| anyhow!("此游戏不由游戏库管理"))?;
+        ensure!(
+            key == task_key(next.id)
+                && next.step == Step::MoveConfirm
+                && next.root == library.root
+                && next.source.as_ref() == Some(&game.root)
+                && self.protected_roots.contains(&game.root)
+                && game.runner != Runner::Steam
+                && next.runner == game.runner,
+            "原安装位置已变，请重新核对"
+        );
+        if !self.move_roots.allows(&game.root) || !self.move_roots.allows_library(&library.root) {
+            return Ok(vec![Outcome::Inform(
+                "此位置不支持移动，可撤销位置修改后保存其他资料",
+            )]);
+        }
+        let protected = self.protected_except(key, Some(&game.root));
+        if protected.iter().any(|path| {
+            storage::lexical_overlap(&game.root, path)
+                || storage::lexical_overlap(&target, path)
+                || library.root.starts_with(path)
+        }) {
+            return Ok(vec![Outcome::Inform("目标已占用，请修改分类或文件夹名称")]);
+        }
+        next.mode = ImportMode::Move;
+        next.source_directory = Some(true);
+        next.entry = Some(game.relative_entry()?.into());
+        next.relocation = Some(game);
+        next.step = Step::Creating;
+        next.bump();
+        let plan = initial_plan(&next)?;
+        if self.destination_reserved(key, &plan) {
+            return Ok(vec![Outcome::Inform("目标目录已由其他任务预留")]);
+        }
+        save(db, key, &next)?;
+        self.approved_moves.insert(next.id);
+        self.tasks.insert(key.into(), next);
+        self.queue_creation(key)
+    }
+
+    /// A failed in-library rename has no staged payload. Return to the shared
+    /// editor only while the operation is known never to have started.
+    pub(super) fn reopen_managed(&mut self, db: &Connection, key: &str) -> Result<Vec<Outcome>> {
+        let mut next = self.tasks[key].clone();
+        let previous = next
+            .relocation
+            .take()
+            .ok_or_else(|| anyhow!("安装信息缺失"))?;
+        ensure!(
+            previous.managed.is_some()
+                && !self.operations.contains_key(key)
+                && !self.active.as_ref().is_some_and(|a| a.0 == key)
+                && !self.pending.iter().any(|(k, _)| k == key),
+            "正在处理文件，请稍候"
+        );
+        let tx = db.unchecked_transaction()?;
+        if let Some(job) = storage::load(&tx, next.id)? {
+            ensure!(
+                job.plan.mode == ImportMode::Move
+                    && matches!(
+                        job.state,
+                        JobState::Ready | JobState::Pending | JobState::Waiting
+                    ),
+                "移动结果待核对"
+            );
+            let cancelled = storage::request_cancel(&tx, next.id)?;
+            storage::finish_cleanup(&tx, next.id, cancelled.generation)?;
+        }
+        tx.execute("DELETE FROM workflow_tasks WHERE task_key=?1", [key])?;
+        tx.commit()?;
+        self.approved_moves.remove(&next.id);
+        self.tasks.remove(key);
+        next.id = Uuid::new_v4();
+        next.mode = ImportMode::Reference;
+        next.existing = Some(previous);
+        next.prepared = None;
+        next.issue = None;
+        next.step = Step::Metadata;
+        next.bump();
+        let new_key = task_key(next.id);
+        self.tasks.insert(new_key.clone(), next);
+        Ok(vec![Outcome::Show(new_key)])
+    }
+
+    pub(super) fn destination_reserved(&self, key: &str, plan: &ImportPlan) -> bool {
+        let (Some(library), Some(dest)) = (&plan.library_root, &plan.destination) else {
+            return false;
+        };
+        self.tasks.iter().any(|(other, t)| {
+            if other == key || matches!(t.step, Step::Done | Step::TrashConfirm) {
+                return false;
+            }
+            let other_plan = t.prepared.as_ref().map(|j| j.plan.clone()).or_else(|| {
+                (t.step == Step::Creating)
+                    .then(|| initial_plan(t).ok())
+                    .flatten()
+            });
+            other_plan.is_some_and(|p| {
+                p.library_root.as_ref() == Some(library)
+                    && p.destination
+                        .as_deref()
+                        .is_some_and(|d| storage::equivalent_destination(d, dest))
+            })
+        })
     }
 
     pub(super) fn replace(&mut self, db: &Connection, key: &str) -> Result<Vec<Outcome>> {

@@ -207,7 +207,7 @@ fn staged_copy_can_choose_destination_later_and_preview_exact_manifest_file() ->
     open_preview(&job, Path::new("save/記録.dat"))?.read_to_string(&mut data)?;
     assert_eq!(data, "synthetic save");
     assert!(open_preview(&job, Path::new("../owner")).is_err());
-    let destination = vn_destination("制作組", "作品")?;
+    let destination = game_destination("VN", "作品")?;
     let job = set_destination(&fixture.db, job.id, &destination)?;
     let verified = verify_for_publish(&job, &Cancellation::default())?;
     let result = publish_verified(&fixture.db, job.id, verified, register)?;

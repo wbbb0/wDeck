@@ -9,9 +9,9 @@
 使用设备的普通登录用户执行。安装包包含按版本隔离的二进制、平台脚本、UnRAR 共享库、许可和内部校验清单。包外的安装器及快捷方式工具需来自同一份可信交付。先对照可信来源提供的 SHA-256，不能单靠同时收到的文件和清单判定来源可靠。
 
 ```sh
-cd /path/to/wDeck-M2.2.1/arm64
+cd /path/to/arm64
 sha256sum --check SHA256SUMS
-tag=wd-input-25c
+tag=wd-editor-26a
 bundle="$tag.tar.xz"
 digest=$(sha256sum "$bundle" | cut -d' ' -f1)
 python3 -I -B install-armada.py "$tag" --archive "$bundle" --sha256 "$digest"
@@ -34,7 +34,11 @@ python3 -I -B desktop-shortcut.py
 
 ### 首次打开旧版本的游戏库
 
-M2.1 引入网络任务，数据库版本升级到 3。首次读取版本 1 或 2 时，核心在同目录写出独立副本 `library-v<原版本>-<UUID>.sqlite`，核对版本和完整性，保存 SHA-256 后在事务中升级。备份失败或存储空间不足会阻止升级。全新空库直接创建为版本 3。没有明确来源类型或原安装身份的旧导入任务需要重选文件或目录。
+M2.1 引入网络任务，数据库版本升级到 3。`wd-editor-26a` 使用版本 4。首次读取版本 1、2 或 3 时，核心在同目录写出独立副本 `library-v<原版本>-<UUID>.sqlite`，核对版本和完整性，保存 SHA-256 后在事务中升级。备份失败或存储空间不足会阻止升级。全新空库直接创建为版本 4。
+
+升级保留已有游戏目录、安装 ID、制作组和 VNDB 关联。能核实位于游戏目录内的本地启动入口会转换为相对路径。旧安装保留当前位置，默认分类为 OTHER。改分类不会自动整理旧目录。升级前请先完成资料编辑，旧版未确认的资料和图片选择需要重新核对。没有明确来源类型或原安装身份的旧导入任务需要重选文件或目录。
+
+新编辑器的预览依赖 `/usr/bin/bwrap` 和可用的 `/dev/shm` 内存文件系统。IGDB 需要单独配置，其他来源和手动编辑可独立使用。详见[资料来源说明](../crates/metadata/README.md)。
 
 请保留升级副本和上一版的安装目录。副本仅包含库数据，游戏、图片、前缀和存档需要单独备份。
 
@@ -67,23 +71,25 @@ startup="$HOME/.local/share/wdeck/current/platform/armada/startup"
 
 将 `status` 换成 `wdeck` 即可开启，换成 `steam` 关闭。无需 sudo。备用入口仍可用 `enter` 手动进入。自动启动跟随安装器选中的版本，校验安装清单、已支持的厂商脚本、机型、手柄、活动座席和更新状态。预检失败时执行原版启动命令。wDeck 运行后退出或崩溃，由原会话管理器接续游戏模式。同一开机周期不会再次自动进入 wDeck，重启系统才会重试。
 
-若需要回到旧包，先关闭开关，再退出 wDeck 并用安装器选择旧包。若已回退，可从保留的 `~/.local/share/wdeck/releases/wd-input-25c/platform/armada/startup` 执行 `steam`。启动文件损坏时，在桌面或 SSH 中检查 `~/.config/systemd/user/gamescope-session-plus@steam.service.d/80-wdeck-startup.conf`。仅在确认为 wDeck 写入的文件时移走它，再执行 `systemctl --user daemon-reload`。采用自定义 XDG 配置目录时，将上述 `~/.config` 替换为该目录。
+若需要回到旧包，先关闭开关，再退出 wDeck 并用安装器选择旧包。若已回退，可从保留的 `~/.local/share/wdeck/releases/wd-editor-26a/platform/armada/startup` 执行 `steam`。启动文件损坏时，在桌面或 SSH 中检查 `~/.config/systemd/user/gamescope-session-plus@steam.service.d/80-wdeck-startup.conf`。仅在确认为 wDeck 写入的文件时移走它，再执行 `systemctl --user daemon-reload`。采用自定义 XDG 配置目录时，将上述 `~/.config` 替换为该目录。
 
 ## 退出、回退与排查
 
 1. 在 wDeck 的后台页退出游戏和 Steam，完成或取消导入。主页按 B 或 Esc，在 **电源选项** 选择 **返回原版 Steam**。也可选择 **进入桌面**。
 2. 手动启动创建的一次性预约在启动时消费，优先于开机选项。若正在准备切换时中断，可用 `bash ~/.local/share/wdeck/current/platform/armada/arm cancel` 撤销仍未消费的预约。它不会结束已在运行的应用。
-3. 关闭 wDeck 后，运行 `ls "$HOME/.local/share/wdeck/releases"` 查看已有版本。如果保留了 M2.2 的 `wd-input-24f`，从本次交付的 `arm64` 目录运行 `python3 -I -B install-armada.py wd-input-24f` 即可回退。M2.2 与 M2.2.1 都使用版本 3 的库，无需还原数据库。重新选择本版使用 `python3 -I -B install-armada.py wd-input-25c`。切到更早的库版本请按下文操作。
+3. 关闭 wDeck 后，运行 `ls "$HOME/.local/share/wdeck/releases"` 查看已有版本。重新选择已安装的本版时，在本次交付的 `arm64` 目录运行 `python3 -I -B install-armada.py wd-editor-26a`。M2.2 的 `wd-input-24f` 与 M2.2.1 的 `wd-input-25c` 都使用版本 3 的库。若库仍为版本 3，可用同一命令指定对应旧标签。库已升级到版本 4 时，请按下文操作。
 
 ### 回到升级前的游戏库
 
-先退出 wDeck，备份完整数据目录和游戏目录，保留原有的 `XDG_DATA_HOME`。普通诊断库和正式库分开。以下示例仅在正式库从版本 2 升级到 3、机器上仍保留 `wd-shelf-11` 时适用。请使用**新安装器**。
+先退出 wDeck，备份完整数据目录和游戏目录，保留原有的 `XDG_DATA_HOME`。普通诊断库和正式库分开。以下示例适用于正式库从版本 3 升级到 4、机器上仍保留 `wd-input-25c` 且本地安装未变化的情况。请使用**新安装器**。
 
 ```sh
-python3 -I -B install-armada.py wd-shelf-11 --restore-previous
+python3 -I -B install-armada.py wd-input-25c --restore-previous
 ```
 
-安装器要求核心已退出、没有未完成的任务或恢复操作，新旧库中的本地安装 ID、路径、入口和目录身份相符。它会核对目标版本的升级前副本，并另存 `library-v3-<UUID>.sqlite`。切回后看到的是备份时的记录。游戏文件和实际存档不会随数据库回退。重新选择新版会从当时正在使用的旧库升级，不会自动合并保留的版本 3 数据。
+安装器要求核心已退出、没有未完成的任务或恢复操作，新旧库中的本地安装 ID、路径、入口、目录身份和位置版本相符。检查入口时，会先将相对路径与游戏目录组合。升级后新增本地安装、移动目录或更换入口都可能阻止回退。移动会递增位置版本，即使再移回原路径也无法用旧快照回退。
+
+安装器会核对目标版本的升级前副本，并另存 `library-v4-<UUID>.sqlite`。切回后看到的是备份时的记录。游戏文件和实际存档不会随数据库回退。重新选择新版会从当时正在使用的旧库升级，不会自动合并保留的版本 4 数据。历史上从版本 2 升级到 3 的库若要恢复版本 2，同样需要对应的升级前副本和已安装的旧包，例如 `wd-shelf-11`。
 
 条件不满足时保留当前版本和全部副本，在新版内检查未决任务。请勿手工替换正在使用的数据库、删除 WAL 或通过旧安装器绕过检查。日常故障优先回到原版 Steam。仅移除快捷方式可运行 `python3 -I -B desktop-shortcut.py --remove`，已经手工改过的快捷方式和用户数据会保留。
 
@@ -124,7 +130,7 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 ```sh
 cargo fetch --locked
 bash tools/check-linux
-bash tools/package-arm64 "$PWD/dist/wd-input-25c.tar.xz"
+bash tools/package-arm64 "$PWD/dist/wd-editor-26a.tar.xz"
 ```
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。

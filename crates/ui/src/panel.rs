@@ -144,6 +144,12 @@ impl Panel {
             .eq(next_rows)
     }
 
+    pub(crate) fn scroll_position(&self) -> f32 {
+        self.flow.scroll
+    }
+    pub(crate) fn restore_scroll(&mut self, scroll: f32) {
+        self.flow.scroll = scroll;
+    }
     pub fn replace(&mut self, mut page: Page) {
         if self
             .range
@@ -494,6 +500,7 @@ impl Panel {
             note: p.note.as_str().into(),
             body: p.body.as_str().into(),
             image: cache.get(&p.art, Size::Detail),
+            logo: cache.get(&p.logo, Size::Detail),
             total: p.fields.len() as i32,
             focus: if focus && self.button.is_none() && !self.flow.reading() {
                 self.index as i32
@@ -506,6 +513,7 @@ impl Panel {
             waiting: !p.progress.is_empty() && p.error.is_empty(),
             steps: strings(p.steps.iter().map(String::as_str)),
             step: p.step as i32,
+            tabs: p.tabs,
             ..Default::default()
         }
     }

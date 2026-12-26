@@ -11,7 +11,27 @@ use wdeck_storage::{ImportMode, Issue, Job, Progress};
 pub const DRAFT_TASK: &str = "import:draft";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ManagedRoot {
+    pub root: PathBuf,
+    pub origin: wdeck_storage::RootIdentity,
+}
+
+fn other_category() -> String {
+    "OTHER".into()
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Installation {
+    #[serde(default = "other_category")]
+    pub category: String,
+    #[serde(default)]
+    pub details: wdeck_protocol::GameDetails,
+    /// Only granted by a verified, directory-owning publication.
+    #[serde(default)]
+    pub managed: Option<ManagedRoot>,
+    /// Old approvals stay invalid even if a game is moved back to its old path.
+    #[serde(default)]
+    pub position_version: u64,
     pub id: Uuid,
     pub name: String,
     pub developer: String,
@@ -28,6 +48,40 @@ pub struct Installation {
 }
 
 impl Installation {
+    /// Old snapshots can still occur in a file job created before the upgrade.
+    pub fn relative_entry(&self) -> anyhow::Result<&Path> {
+        let path = if self.entry.is_absolute() {
+            self.entry.strip_prefix(&self.root)?
+        } else {
+            &self.entry
+        };
+        anyhow::ensure!(
+            path.to_str().is_some_and(|text| !text.is_empty()
+                && text.len() <= 4095
+                && !text.contains('\0')
+                && text.split('/').all(|p| !matches!(p, "" | "." | "..")))
+                && path
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "invalid installation entry"
+        );
+        Ok(path)
+    }
+
+    pub fn managed_location(&self) -> bool {
+        self.runner != Runner::Steam
+            && self.origin.is_some()
+            && self.managed.as_ref().is_some_and(|library| {
+                self.root
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .and_then(|folder| wdeck_storage::game_destination(&self.category, folder).ok())
+                    .is_some_and(|dest| {
+                        library.root.is_absolute() && library.root.join(dest) == self.root
+                    })
+            })
+    }
+
     pub fn verify_origin(&self) -> bool {
         self.origin.as_ref().is_some_and(|expected| {
             wdeck_storage::RootIdentity::capture(&self.root)
@@ -74,6 +128,7 @@ fn persist_step<S: Serializer>(step: &Step, serializer: S) -> Result<S::Ok, S::E
 pub(crate) enum Slot {
     Cover,
     Hero,
+    Logo,
     Icon,
 }
 
@@ -90,14 +145,10 @@ pub(crate) struct ArtworkRequest {
 pub(crate) struct PendingMetadata {
     pub token: u64,
     pub artwork: Option<ArtworkRequest>,
-}
-
-#[derive(Clone)]
-pub(crate) struct MetadataSelection {
-    name: String,
-    maker: String,
-    work: Option<WorkCandidate>,
-    release: Option<Release>,
+    pub detail: Option<String>,
+    pub loading: Option<(String, bool)>,
+    pub origin: String,
+    pub open_preview: bool,
 }
 
 #[derive(Clone)]
@@ -131,7 +182,12 @@ pub(crate) struct Task {
     pub preview_plan: Option<wdeck_storage::ImportPreview>,
     #[serde(skip)]
     pub plan_check: Option<u64>,
-    pub vn_folder: bool,
+    #[serde(default = "crate::editor::default_category")]
+    pub category: String,
+    #[serde(default)]
+    pub details: wdeck_protocol::GameDetails,
+    #[serde(skip)]
+    pub editor: crate::editor::Editor,
     pub existing: Option<Installation>,
     /// A relocation uses its own storage job but retains the library identity.
     #[serde(default)]
@@ -146,8 +202,11 @@ pub(crate) struct Task {
     pub maker: String,
     pub destination_name: String,
     pub art: Artwork,
+    #[serde(skip)]
     pub query: String,
+    #[serde(skip)]
     pub work: Option<WorkCandidate>,
+    #[serde(skip)]
     pub release: Option<Release>,
     pub hidden: bool,
     #[serde(skip)]
@@ -167,8 +226,6 @@ pub(crate) struct Task {
     #[serde(skip)]
     pub recent_queries: Vec<String>,
     #[serde(skip)]
-    pub metadata_undo: Option<MetadataSelection>,
-    #[serde(skip)]
     pub releases: Vec<Release>,
     #[serde(skip)]
     pub releases_page: u16,
@@ -182,12 +239,6 @@ pub(crate) struct Task {
     pub reveal: Option<(Slot, ImageCandidate)>,
     #[serde(skip)]
     pub preview: Option<(Slot, String)>,
-    #[serde(skip)]
-    pub art_undo: Option<(Slot, String)>,
-    #[serde(skip)]
-    pub cover_page: usize,
-    #[serde(skip)]
-    pub hero_page: usize,
     #[serde(skip)]
     pub remember_password: bool,
 }
@@ -209,7 +260,9 @@ impl Task {
             mode_explicit: false,
             preview_plan: None,
             plan_check: None,
-            vn_folder: false,
+            category: crate::editor::default_category(),
+            details: Default::default(),
+            editor: Default::default(),
             existing: None,
             relocation: None,
             replacement: None,
@@ -232,7 +285,6 @@ impl Task {
             works_page: 0,
             works_more: false,
             recent_queries: Vec::new(),
-            metadata_undo: None,
             releases: Vec::new(),
             releases_page: 0,
             releases_more: false,
@@ -240,26 +292,48 @@ impl Task {
             pending_meta: None,
             reveal: None,
             preview: None,
-            art_undo: None,
-            cover_page: 0,
-            hero_page: 0,
             remember_password: false,
         }
     }
 
     pub fn edit(installation: Installation, root: PathBuf) -> Self {
+        let mut details = installation.details.clone();
+        if let Some(id) = &installation.vndb_work {
+            details
+                .sources
+                .entry("vndb".into())
+                .or_insert_with(|| id.clone());
+            if let Some(id) = &installation.vndb_release {
+                details
+                    .releases
+                    .entry("vndb".into())
+                    .or_insert_with(|| id.clone());
+            }
+        }
+        let root = installation
+            .managed
+            .as_ref()
+            .map_or(root, |m| m.root.clone());
         Self {
             source: Some(installation.root.clone()),
+            step: Step::Metadata,
             name: installation.name.clone(),
             maker: installation.developer.clone(),
+            category: installation.category.clone(),
+            details,
+            destination_name: installation
+                .root
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            editor: crate::editor::Editor {
+                tab: 1,
+                ..Default::default()
+            },
             art: installation.art.clone(),
             runner: installation.runner,
-            query: installation
-                .vndb_release
-                .as_ref()
-                .or(installation.vndb_work.as_ref())
-                .cloned()
-                .unwrap_or_default(),
+            query: installation.name.clone(),
             existing: Some(installation),
             ..Self::new(root)
         }
@@ -279,21 +353,9 @@ impl Task {
         if self.relocation.is_some() {
             format!("移动到库 · {}", self.name)
         } else if self.existing.is_some() {
-            format!("补充资料 · {}", self.name)
+            format!("管理游戏 · {}", self.name)
         } else {
             format!("导入 {source}")
-        }
-    }
-
-    pub fn image_list(&self, slot: Slot) -> Vec<ImageCandidate> {
-        let Some(work) = &self.work else {
-            return Vec::new();
-        };
-        let list = work.artwork(self.release.as_ref());
-        match slot {
-            Slot::Cover => list.portrait,
-            Slot::Hero => list.landscape.into_iter().chain(list.screenshots).collect(),
-            Slot::Icon => Vec::new(),
         }
     }
 
@@ -341,17 +403,7 @@ impl Task {
         self.pending_meta = None;
         self.preview = None;
         self.reveal = None;
-        self.cover_page = 0;
-        self.hero_page = 0;
-    }
-
-    pub fn remember_metadata_selection(&mut self) {
-        self.metadata_undo = Some(MetadataSelection {
-            name: self.name.clone(),
-            maker: self.maker.clone(),
-            work: self.work.clone(),
-            release: self.release.clone(),
-        });
+        self.editor.gallery_page.clear();
     }
 
     pub fn clear_release_results(&mut self) {
@@ -360,30 +412,12 @@ impl Task {
         self.releases_more = false;
     }
 
-    pub fn undo_metadata_selection(&mut self) {
-        if let Some(previous) = self.metadata_undo.take() {
-            self.name = previous.name;
-            self.maker = previous.maker;
-            self.work = previous.work;
-            self.release = previous.release;
-            self.clear_release_results();
-            self.reset_artwork_candidates();
-        }
-    }
-
-    pub fn replace_art(&mut self, slot: Slot, path: String) {
-        let current = self.art_mut(slot);
-        if *current != path {
-            self.art_undo = Some((slot, std::mem::replace(current, path)));
-            self.metadata_undo = None;
-        }
-    }
-
     pub fn art_mut(&mut self, slot: Slot) -> &mut String {
         match slot {
             Slot::Cover => &mut self.art.cover,
             Slot::Hero => &mut self.art.hero,
             Slot::Icon => &mut self.art.icon,
+            Slot::Logo => &mut self.art.logo,
         }
     }
 
@@ -392,8 +426,7 @@ impl Task {
             existing.runner != Runner::Steam
                 && existing.origin.is_some()
                 && existing.root.is_absolute()
-                && existing.entry.is_absolute()
-                && existing.entry.starts_with(&existing.root)
+                && existing.relative_entry().is_ok()
                 && existing
                     .entry
                     .extension()
@@ -421,46 +454,103 @@ impl Task {
         choices
     }
 
+    /// A legacy installation, a directory reference, and Steam all accept logical
+    /// categories, but those records cannot authorize an in-library rename.
+    pub fn managed_target(&self) -> anyhow::Result<Option<PathBuf>> {
+        let Some(old) = self.existing.as_ref() else {
+            return Ok(None);
+        };
+        let Some(library) = &old.managed else {
+            return Ok(None);
+        };
+        anyhow::ensure!(old.managed_location(), "请先核对原游戏目录");
+        let target = library.root.join(wdeck_storage::game_destination(
+            &self.category,
+            &self.destination_name,
+        )?);
+        Ok((target != old.root).then_some(target))
+    }
+
     pub fn installation(
         &self,
         published: Option<&wdeck_storage::Published>,
     ) -> anyhow::Result<Installation> {
-        let work = self.work.as_ref().map(|work| work.id.clone());
-        let release = self.release.as_ref().map(|release| release.id.clone());
+        let work = self.details.sources.get("vndb").cloned();
+        let release = self.details.releases.get("vndb").cloned();
         if let Some(existing) = &self.existing {
+            anyhow::ensure!(self.managed_target()?.is_none(), "需要先完成目录移动");
             return Ok(Installation {
                 name: self.name.trim().into(),
                 developer: self.maker.trim().into(),
+                category: self.category.clone(),
+                details: self.details.clone(),
                 art: self.art.clone(),
-                vndb_work: work.or_else(|| existing.vndb_work.clone()),
-                vndb_release: if self.work.is_some() {
-                    release
-                } else {
-                    existing.vndb_release.clone()
-                },
+                vndb_work: work,
+                vndb_release: release,
                 ..existing.clone()
             });
         }
         let published = published.ok_or_else(|| anyhow::anyhow!("missing publication"))?;
-        if let Some(previous) = &self.relocation {
-            let relative = previous.entry.strip_prefix(&previous.root)?;
-            anyhow::ensure!(
-                self.mode == ImportMode::Move
-                    && self.source.as_ref() == Some(&previous.root)
-                    && previous.origin.as_ref() == Some(&published.origin)
-                    && self.entry.as_deref() == Some(relative),
-                "relocated installation identity mismatch"
-            );
-            return Ok(Installation {
-                root: published.path.clone(),
-                entry: published.path.join(relative),
-                ..previous.clone()
-            });
-        }
         let job = self
             .prepared
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("missing prepared job"))?;
+        let managed = match (
+            &job.plan.library_root,
+            &job.target_root,
+            &job.plan.destination,
+        ) {
+            (Some(root), Some(origin), Some(dest))
+                if job.plan.mode != ImportMode::Reference
+                    && root.join(dest) == published.path
+                    && dest
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|folder| {
+                            wdeck_storage::game_destination(&self.category, folder)
+                                .as_ref()
+                                .ok()
+                                == Some(dest)
+                        }) =>
+            {
+                Some(ManagedRoot {
+                    root: root.clone(),
+                    origin: origin.clone(),
+                })
+            }
+            _ => None,
+        };
+        if let Some(previous) = &self.relocation {
+            let relative = previous.relative_entry()?;
+            anyhow::ensure!(
+                self.mode == ImportMode::Move
+                    && self.source.as_ref() == Some(&previous.root)
+                    && previous.origin.as_ref() == Some(&published.origin)
+                    && self.entry.as_deref() == Some(relative)
+                    && (previous.managed.is_none() || previous.managed == managed),
+                "relocated installation identity mismatch"
+            );
+            let mut next = previous.clone();
+            next.root = published.path.clone();
+            next.entry = relative.to_owned();
+            next.position_version = previous
+                .position_version
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("position version exhausted"))?;
+            next.managed = managed;
+            next.category = self.category.clone();
+            // Library imports of a former external entry only relocate it. An
+            // editor-initiated move publishes the approved metadata in the same tx.
+            if previous.managed.is_some() {
+                next.name = self.name.trim().into();
+                next.developer = self.maker.trim().into();
+                next.details = self.details.clone();
+                next.art = self.art.clone();
+                next.vndb_work = work;
+                next.vndb_release = release;
+            }
+            return Ok(next);
+        }
         let prepared = job
             .prepared
             .as_ref()
@@ -486,7 +576,11 @@ impl Task {
             id: self.id,
             name: self.name.trim().into(),
             developer: self.maker.trim().into(),
-            entry: root.join(relative),
+            entry: relative.clone(),
+            category: self.category.clone(),
+            details: self.details.clone(),
+            managed,
+            position_version: 0,
             origin: Some(published.origin.clone()),
             root,
             runner: self.runner,

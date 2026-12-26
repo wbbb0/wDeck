@@ -84,6 +84,7 @@ export component Library inherits Rectangle {
     in property <string> play;
     in property <string> hero-focus;
     in property <image> icon;
+    in property <image> logo;
     callback action(string);
     callback gesture(string,float,float);
     callback wheel(float,float);
@@ -124,7 +125,12 @@ export component Library inherits Rectangle {
             }
             Label {x:stage.left + (root.icon.width>0 ? 36 : 0)*Palette.u; y:stage.mid - 75*Palette.u;
                 width:parent.width*0.73; height:27*Palette.u;color:Palette.ink;font-size:14*Palette.u;font-weight:650; text:root.info; }
-            Label {x:stage.left;y:stage.mid - 47*Palette.u;width:parent.width*0.85;
+            if root.logo.width > 0 : Image {
+                x:stage.left; y:stage.mid - 44*Palette.u;
+                width:min(parent.width*0.66, 66*Palette.u*root.logo.width/max(1, root.logo.height));
+                height:66*Palette.u; source:root.logo; image-fit:contain;
+            }
+            if root.logo.width == 0 : Label {x:stage.left;y:stage.mid - 47*Palette.u;width:parent.width*0.85;
                 height:66*Palette.u;text:root.name;font-size:(root.name.character-count > 32 ? 28 : 40)*Palette.u;color:Palette.ink;font-weight:800;}
             play-btn:=Pill {x:stage.left;y:stage.mid + 33*Palette.u;primary:true;prompt:"A";label:root.play;hit=>{root.action("HeroPlay");}}
             more-btn:=Pill {visible:!root.library-entry;x:play-btn.x + play-btn.width + 12*Palette.u;y:play-btn.y;over-art:true;prompt:"Y";label:"更多操作";hit=>{root.action("HeroOptions");}}

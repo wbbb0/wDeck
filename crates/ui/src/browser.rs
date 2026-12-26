@@ -338,6 +338,7 @@ impl Browser {
     fn rebuild(&mut self) {
         let title = match self.picker {
             Some(Pick::Source) => "选择游戏文件或文件夹",
+            Some(Pick::Logo) => "选择游戏 Logo",
             Some(Pick::Icon) => "选择图标",
             Some(Pick::Hero) => "选择横向背景",
             Some(Pick::Cover) => "选择竖版封面",
@@ -441,9 +442,14 @@ impl Browser {
             Some(Pick::Directory | Pick::Root | Pick::Save | Pick::RepairDirectory(_)) => {
                 item.directory
             }
-            Some(Pick::Icon | Pick::Cover | Pick::Hero | Pick::Entry | Pick::RepairEntry(_)) => {
-                !item.directory
-            }
+            Some(
+                Pick::Icon
+                | Pick::Cover
+                | Pick::Logo
+                | Pick::Hero
+                | Pick::Entry
+                | Pick::RepairEntry(_),
+            ) => !item.directory,
             _ => true,
         };
         allowed.then(|| PickedPath {

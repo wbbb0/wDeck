@@ -184,7 +184,13 @@ def restore_previous(library, pending, selected, undo, source, target):
             def installs(db):
                 for key, record in db.execute("SELECT id, record FROM library WHERE steam IS NULL"):
                     obj = json.loads(record)["install"]
-                    yield key, (obj["root"],obj["entry"],obj.get("origin"))
+                    root, entry = obj["root"], obj["entry"]
+                    # v4 stores local entries relative to the same installation.
+                    if not os.path.isabs(entry):
+                        check(all(p not in ("", ".", "..") for p in entry.split("/")),
+                              "invalid relative installation entry")
+                        entry = os.path.join(root,entry)
+                    yield key, (root,entry,obj.get("origin"),obj.get("position_version",0))
             check(dict(installs(old)) == dict(installs(current)),
                   "local installation paths or identities changed since migration")
             retained = library.parent/f"library-v{source}-{uuid.uuid4()}.sqlite"
@@ -217,7 +223,7 @@ def select_release(release, base, restore):
     supported = 1
     if marker.exists():
         value = marker.read_bytes()
-        check(value in (b"2\n", b"3\n"), "unsupported database version marker")
+        check(value in (b"2\n", b"3\n", b"4\n"), "unsupported database version marker")
         supported = int(value)
     data = os.environ.get("XDG_DATA_HOME","")
     library = ((Path(data)/"wdeck") if os.path.isabs(data) else base) / "library.sqlite"
@@ -227,7 +233,7 @@ def select_release(release, base, restore):
     pending.symlink_to(release.relative_to(base))
     try:
         # Only the latest reader may be staged while another version is migrating.
-        with session_lock() if supported < 3 else nullcontext():
+        with session_lock() if supported < 4 else nullcontext():
             if os.path.lexists(library):
                 check(library.parent.resolve()==library.parent, "unexpected data directory")
                 private(library.parent)
@@ -235,7 +241,7 @@ def select_release(release, base, restore):
                 with closing(sqlite3.connect(library.as_uri()+"?mode=ro", uri=True, timeout=0.3)) as db:
                     found = version(db)
                 if restore:
-                    check(1 <= supported < found <= 3, "restore requires a matching earlier database snapshot")
+                    check(1 <= supported < found <= 4, "restore requires a matching earlier database snapshot")
                     undo.symlink_to(current.readlink())
                     restore_previous(library, pending, current, undo, found, supported)
                     return

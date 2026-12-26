@@ -393,6 +393,10 @@ mod tests {
                 art: Default::default(),
                 vndb_work: None,
                 vndb_release: None,
+                category: "OTHER".into(),
+                details: Default::default(),
+                managed: None,
+                position_version: 0,
             },
             options: db::Options {
                 runtime: build.map(runtime),
@@ -400,6 +404,7 @@ mod tests {
             },
             steam: None,
             title_override: false,
+            art_overrides: 0,
             hidden: false,
             favorite: false,
             last_played: 0,

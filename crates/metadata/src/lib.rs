@@ -1,5 +1,6 @@
 mod artwork;
 mod pe;
+mod providers;
 mod query;
 mod vndb;
 mod worker;
@@ -15,6 +16,7 @@ pub use pe::{
     cache_pe_icon, cache_pe_icon_file, inspect_pe, inspect_pe_file, IconFrame, IconGroup,
     PeEvidence, VersionEvidence,
 };
+pub use providers::Provider;
 pub use query::{
     local_search_terms, local_search_terms_with_entry, ApprovedQuery, SearchSource, SearchTerm,
 };
@@ -52,15 +54,15 @@ pub enum MetadataError {
 impl fmt::Display for MetadataError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
-            Self::InvalidQuery => "Enter a title, VNDB ID, or VNDB work or release link",
-            Self::InvalidId => "Invalid VNDB identifier",
+            Self::InvalidQuery => "Enter a title or an identifier from the selected provider",
+            Self::InvalidId => "Invalid provider identifier",
             Self::InvalidPage => "This release page is outside the supported range",
-            Self::AccessDenied => "VNDB declined the request",
-            Self::NetworkUnavailable => "Could not connect to VNDB",
-            Self::TimedOut => "The VNDB request timed out",
-            Self::RateLimited => "VNDB is rate limiting requests. Please retry later",
-            Self::ProviderUnavailable => "VNDB is temporarily unavailable",
-            Self::ProviderResponseInvalid => "VNDB returned an unexpected response",
+            Self::AccessDenied => "The provider declined the request",
+            Self::NetworkUnavailable => "Could not connect to the provider",
+            Self::TimedOut => "The provider request timed out",
+            Self::RateLimited => "The provider is rate limiting requests. Please retry later",
+            Self::ProviderUnavailable => "The provider is temporarily unavailable",
+            Self::ProviderResponseInvalid => "The provider returned an unexpected response",
             Self::ImageHidden => "Confirm revealing this image before downloading it",
             Self::InvalidImageReference => "The image reference is invalid",
             Self::InvalidImage => "The selected image is invalid or unsupported",

@@ -228,6 +228,7 @@ pub enum Edit {
 /// after removal prefers a neighbor in the previous reading order.
 struct Bookmark {
     current: String,
+    scroll: Option<f32>,
     neighbors: [Option<String>; 2],
 }
 impl Bookmark {
@@ -244,7 +245,11 @@ impl Bookmark {
         } else {
             [None, None]
         };
-        Some(Self { current, neighbors })
+        Some(Self {
+            current,
+            neighbors,
+            scroll: panel.page.tabs.then(|| panel.scroll_position()),
+        })
     }
     fn restore(&self, page: &Page) -> Option<String> {
         std::iter::once(&self.current)
@@ -642,8 +647,10 @@ impl Context {
             }
         }
         if let Some(mut p) = p {
+            let mut restore_scroll = None;
             if p.cursor.is_empty() && self.remote.as_ref().is_none_or(|v| v.page.id != p.id) {
                 if let Some(key) = self.memory.get(&p.id).and_then(|b| b.restore(&p)) {
+                    restore_scroll = self.memory.get(&p.id).and_then(|b| b.scroll);
                     p.cursor = key;
                 }
             }
@@ -656,6 +663,9 @@ impl Context {
             let cursor = (keep_focus && p.id == panel.page.id && p.cursor == panel.page.cursor)
                 .then(|| std::mem::take(&mut p.cursor));
             panel.replace(p);
+            if let Some(scroll) = restore_scroll {
+                panel.restore_scroll(scroll);
+            }
             if let Some(cursor) = cursor {
                 panel.page.cursor = cursor;
             }

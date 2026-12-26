@@ -1,5 +1,7 @@
 //! Typed messages shared by the session and its children.
 //! One socketpair per spawned UI. There is no public listener.
+mod catalog;
+pub use catalog::*;
 mod messages;
 mod remote;
 pub use remote::*;

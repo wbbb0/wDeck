@@ -96,7 +96,7 @@ impl PeSource {
                 root,
                 origin,
                 entry,
-            } => storage::open_installed_entry(root, origin, entry),
+            } => storage::open_installed_entry(root, origin, &root.join(entry)),
             Self::Prepared(job, entry) => storage::open_preview(job, entry),
         }
         .map_err(|_| MetadataError::LocalFileUnavailable.into())
@@ -126,6 +126,7 @@ impl PeSource {
 }
 
 pub(crate) enum Metadata {
+    Committed(Vec<String>),
     Works(u16, WorkPage),
     Releases(u16, ReleasePage),
     Artwork(Slot, CachedImage),
@@ -227,9 +228,17 @@ pub(crate) fn dispatch(
                             storage::verify_for_publish(&job, &cancel)
                         }
                     });
-                if result
-                    .as_ref()
-                    .is_err_and(|error| storage::issue(error) == Issue::Conflict)
+                // A category is shared by many games. Never offer a whole-tree
+                // replacement for a classified import or directory transfer.
+                if job.plan.mode != storage::ImportMode::Move
+                    && job
+                        .plan
+                        .destination
+                        .as_ref()
+                        .is_some_and(|d| d.components().count() != 2)
+                    && result
+                        .as_ref()
+                        .is_err_and(|error| storage::issue(error) == Issue::Conflict)
                 {
                     if let Ok(approval) =
                         storage::replacement_candidate(&job, &cancel, &protected, &move_roots)

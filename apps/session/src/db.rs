@@ -35,6 +35,9 @@ pub struct Record {
     pub options: Options,
     #[serde(default)]
     pub title_override: bool,
+    /// Per-slot local overrides must survive Steam catalog refreshes independently.
+    #[serde(default)]
+    pub art_overrides: u8,
     #[serde(default)]
     pub favorite: bool,
     #[serde(default)]
@@ -54,6 +57,9 @@ impl Record {
             id: self.id(),
             name: self.install.name.clone(),
             developer: self.install.developer.clone(),
+            category: self.install.category.clone(),
+            aliases: self.install.details.aliases.clone(),
+            makers: self.install.details.makers.clone(),
             runner: self.install.runner,
             art: self.install.art.clone(),
             favorite: self.favorite,
@@ -70,8 +76,7 @@ impl Record {
             game: self.install.root.clone(),
             entry_dir: self
                 .install
-                .entry
-                .strip_prefix(&self.install.root)
+                .relative_entry()
                 .ok()
                 .and_then(|p| p.parent())
                 .filter(|p| !p.as_os_str().is_empty())
@@ -302,17 +307,17 @@ pub fn set_hidden(db: &Connection, id: &str, hidden: bool) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
-/// The workflow supplies the old installation only after a completed
-/// filesystem operation or a verified recovery. The SQLite actor checks the
-/// entire prior record and permits only a same-object root change.
+/// For a local relocation the workflow supplies the original installation
+/// only after a verified move or recovery. For Steam, the editor snapshot
+/// distinguishes explicit overrides from a concurrent catalog refresh.
 pub(super) fn register_workflow(
     tx: &Transaction<'_>,
     install: &Installation,
     previous: Option<&Installation>,
 ) -> Result<()> {
     let id = install.id.to_string();
-    let record = if let Some(mut r) = get(tx, &id)? {
-        if let Some(previous) = previous {
+    let mut record = if let Some(mut r) = get(tx, &id)? {
+        if let Some(previous) = previous.filter(|_| r.steam.is_none()) {
             ensure!(
                 r.steam.is_none()
                     && !r.hidden
@@ -320,18 +325,31 @@ pub(super) fn register_workflow(
                     && r.install.root != install.root,
                 "stale relocation"
             );
-            // Only a same-directory rename may retarget an existing installation.
-            let mut expected = r.install.clone();
-            let relative = expected.entry.strip_prefix(&expected.root)?;
-            expected.entry = install.root.join(relative);
-            expected.root = install.root.clone();
+            // Only an authorized, same-object move may retarget a live record.
+            // Previous includes the position version, not just a path which may
+            // have become valid again after A -> B -> A.
             ensure!(
-                expected == *install
+                previous.position_version.checked_add(1) == Some(install.position_version)
                     && install.origin.is_some()
-                    && !install.root.starts_with(&r.install.root)
-                    && !r.install.root.starts_with(&install.root),
+                    && previous.origin == install.origin
+                    && previous.runner == install.runner
+                    && install.entry == previous.relative_entry()?
+                    && (previous.managed.is_none() || previous.managed == install.managed)
+                    && (install.managed.is_none() || install.managed_location())
+                    && !wdeck_storage::lexical_overlap(&previous.root, &install.root),
                 "installation relocation mismatch"
             );
+            if previous.managed.is_none() {
+                ensure!(
+                    previous.name == install.name
+                        && previous.developer == install.developer
+                        && previous.art == install.art
+                        && previous.details == install.details
+                        && previous.vndb_work == install.vndb_work
+                        && previous.vndb_release == install.vndb_release,
+                    "relocation unexpectedly changed game metadata"
+                );
+            }
             for other in list(tx)?
                 .into_iter()
                 .filter(|other| other.install.id != install.id)
@@ -343,24 +361,53 @@ pub(super) fn register_workflow(
                     "game tree already registered"
                 );
             }
-            r.install = expected;
-            return save(tx, &r);
+            r.install = install.clone();
+        } else {
+            ensure!(
+                r.install.runner == install.runner
+                    && r.install.managed == install.managed
+                    && r.install.position_version == install.position_version
+                    && (r.install.managed.is_none() || r.install.category == install.category)
+                    && (r.steam.is_some()
+                        || (r.install.root == install.root
+                            && r.install.origin == install.origin
+                            && r.install.entry == install.entry)),
+                "安装位置已变化，请重新核对"
+            );
+            let mut next = install.clone();
+            if r.steam.is_some() {
+                next.root = r.install.root.clone();
+                next.entry = r.install.entry.clone();
+                next.origin = r.install.origin.clone();
+                let before = previous.unwrap_or(&r.install);
+                ensure!(
+                    before.id == r.install.id && before.runner == Runner::Steam,
+                    "Steam 游戏已变化"
+                );
+                if before.name == next.name {
+                    next.name.clone_from(&r.install.name);
+                } else {
+                    r.title_override = true;
+                }
+                for (flag, old, submitted, live) in [
+                    (
+                        1,
+                        &before.art.cover,
+                        &mut next.art.cover,
+                        &r.install.art.cover,
+                    ),
+                    (2, &before.art.hero, &mut next.art.hero, &r.install.art.hero),
+                    (4, &before.art.icon, &mut next.art.icon, &r.install.art.icon),
+                ] {
+                    if old == submitted {
+                        submitted.clone_from(live);
+                    } else {
+                        r.art_overrides |= flag;
+                    }
+                }
+            }
+            r.install = next;
         }
-        ensure!(
-            r.install.runner == install.runner
-                && (r.steam.is_some()
-                    || (r.install.root == install.root
-                        && r.install.origin == install.origin
-                        && r.install.entry == install.entry)),
-            "cannot reassign a runner during metadata update"
-        );
-        let mut next = install.clone();
-        if r.steam.is_some() {
-            next.root = r.install.root.clone();
-            next.entry = r.install.entry.clone();
-        }
-        r.install = next;
-        r.title_override = true;
         r
     } else {
         ensure!(
@@ -381,6 +428,7 @@ pub(super) fn register_workflow(
             steam: None,
             options: Options::default(),
             title_override: false,
+            art_overrides: 0,
             favorite: false,
             hidden: false,
             last_played: 0,
@@ -388,6 +436,14 @@ pub(super) fn register_workflow(
             available: true,
         }
     };
+    if record.steam.is_none() {
+        record.install.entry = record.install.relative_entry()?.to_path_buf();
+        ensure!(
+            record.install.managed.is_none() || record.install.managed_location(),
+            "游戏库位置与分类不一致"
+        );
+    }
+    wdeck_workflow::makers::save(tx, &record.install.developer, &mut record.install.details)?;
     save(tx, &record)
 }
 pub fn steam_id(app: &str) -> Option<Uuid> {
@@ -427,10 +483,15 @@ pub fn reconcile_roots(
                 art: Artwork::default(),
                 vndb_work: None,
                 vndb_release: None,
+                category: "OTHER".into(),
+                details: Default::default(),
+                managed: None,
+                position_version: 0,
             },
             steam: Some(game.app_id.clone()),
             options: Options::default(),
             title_override: false,
+            art_overrides: 0,
             favorite: false,
             hidden: false,
             last_played: 0,
@@ -446,11 +507,15 @@ pub fn reconcile_roots(
         };
         if !r.title_override {
             r.install.name = game.title.clone();
-            r.install.art = Artwork {
-                cover: file(&game.artwork.portrait),
-                hero: file(&game.artwork.landscape),
-                icon: file(&game.artwork.icon),
-            };
+        }
+        if r.art_overrides & 1 == 0 {
+            r.install.art.cover = file(&game.artwork.portrait);
+        }
+        if r.art_overrides & 2 == 0 {
+            r.install.art.hero = file(&game.artwork.landscape);
+        }
+        if r.art_overrides & 4 == 0 {
+            r.install.art.icon = file(&game.artwork.icon);
         }
         if before != serde_json::to_string(&r)? {
             save(&tx, &r)?;
@@ -549,9 +614,13 @@ mod tests {
             runner: Runner::Proton,
             art: Artwork::default(),
             root: "/ゲーム".into(),
-            entry: "/ゲーム/test.exe".into(),
+            entry: "test.exe".into(),
             vndb_work: None,
             vndb_release: None,
+            category: "OTHER".into(),
+            details: Default::default(),
+            managed: None,
+            position_version: 0,
         }
     }
     #[test]
@@ -623,8 +692,8 @@ mod tests {
         let mut game = record();
         game.root = temp.path().join("original");
         fs::create_dir(&game.root)?;
-        game.entry = game.root.join("test.exe");
-        fs::write(&game.entry, b"sample")?;
+        game.entry = "test.exe".into();
+        fs::write(game.root.join(&game.entry), b"sample")?;
         // Use the same capture path as the workflow, without relying on a root string.
         game.origin = Some(wdeck_storage::RootIdentity::capture(&game.root)?);
         let tx = db.unchecked_transaction()?;
@@ -636,10 +705,11 @@ mod tests {
         record.options.working_dir = "bin".into();
         save(&db, &record)?;
         let next = temp.path().join("new");
-        let original = game.clone();
+        let original = record.install.clone();
+        game = original.clone();
         fs::rename(&game.root, &next)?;
         game.root = next.clone();
-        game.entry = next.join("test.exe");
+        game.position_version += 1;
         let tx = db.unchecked_transaction()?;
         assert!(register(&tx, &game).is_err());
         let mut stale = original.clone();
@@ -662,14 +732,74 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn reclassification_is_bound_to_current_position_and_retains_nested_save_root() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let library = tmp.path().join("Games");
+        let path = library.join("OTHER/Game");
+        fs::create_dir_all(path.join("bin/save"))?;
+        let db = Connection::open_in_memory()?;
+        configure(&db)?;
+        let mut game = record();
+        game.root = path.clone();
+        game.origin = Some(wdeck_storage::RootIdentity::capture(&path)?);
+        game.entry = "bin/game.exe".into();
+        game.managed = Some(wdeck_workflow::ManagedRoot {
+            root: library.clone(),
+            origin: wdeck_storage::RootIdentity::capture(&library)?,
+        });
+        let tx = db.unchecked_transaction()?;
+        register(&tx, &game)?;
+        tx.commit()?;
+        let paths = Paths {
+            home: tmp.path().to_owned(),
+            data: Default::default(),
+            bin: Default::default(),
+            prefixes: tmp.path().join("prefixes"),
+            saves: Default::default(),
+            art: Default::default(),
+            runtime: Default::default(),
+            platform: Default::default(),
+        };
+        let old = get(&db, &game.id.to_string())?.unwrap();
+        let mut prev = old.install.clone();
+        for category in ["RPG", "SIM", "OTHER"] {
+            let mut next = prev.clone();
+            next.category = category.into();
+            next.root = library.join(category).join("Game");
+            next.position_version += 1;
+            fs::create_dir_all(next.root.parent().unwrap())?;
+            let tx = db.unchecked_transaction()?;
+            assert!(register(&tx, &next).is_err());
+            fs::rename(&prev.root, &next.root)?;
+            register_workflow(&tx, &next, Some(&prev))?;
+            tx.commit()?;
+            let persisted = get(&db, &game.id.to_string())?.unwrap();
+            assert_eq!(
+                persisted.roots(&paths).entry_dir.as_deref(),
+                Some(Path::new("bin"))
+            );
+            assert_eq!(persisted.roots(&paths).prefix, old.roots(&paths).prefix);
+            assert_eq!(persisted.install.entry, game.entry);
+            assert_eq!(persisted.install.root, next.root);
+            prev = persisted.install;
+        }
+        assert_eq!(prev.root, path);
+        let tx = db.unchecked_transaction()?;
+        let mut stale = old.install.clone();
+        stale.name = "stale update".into();
+        assert!(register(&tx, &stale).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn incompatible_database_is_read_only() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("PRAGMA user_version=4;").unwrap();
+        db.execute_batch("PRAGMA user_version=5;").unwrap();
         assert!(configure(&db).is_err());
         assert_eq!(
             db.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
                 .unwrap(),
-            4
+            5
         );
     }
 }

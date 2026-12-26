@@ -255,14 +255,10 @@ fn start_game(
         },
         Runner::Steam => return Err("Steam 安装需要官方客户端"),
     };
-    let entry = if g.entry.is_absolute() {
-        g.entry
-            .strip_prefix(&g.root)
-            .map_err(|_| "入口不在游戏目录内")?
-            .to_owned()
-    } else {
-        g.entry.clone()
-    };
+    let entry = g
+        .relative_entry()
+        .map_err(|_| "入口不在游戏目录内")?
+        .to_path_buf();
     let s = launch::LaunchSpec {
         install_id: g.id,
         install_root: g.root.clone(),
@@ -839,10 +835,15 @@ exit 0
                 art: Default::default(),
                 vndb_work: None,
                 vndb_release: None,
+                category: "OTHER".into(),
+                details: Default::default(),
+                managed: None,
+                position_version: 0,
             },
             steam: None,
             options: Default::default(),
             title_override: false,
+            art_overrides: 0,
             favorite: false,
             hidden: false,
             last_played: 0,

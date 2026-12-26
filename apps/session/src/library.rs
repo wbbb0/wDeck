@@ -9,6 +9,7 @@ pub(super) fn same_published_root(
 ) -> bool {
     game.steam.is_none()
         && game.install.id == publication.job_id
+        && game.install.position_version == 0
         && game.install.root == publication.path
         && game.install.origin.as_ref() == Some(&publication.origin)
 }
@@ -113,6 +114,11 @@ impl Core {
             .iter()
             .map(|r| {
                 let mut game = r.game(self.tasks.present(&r.id()));
+                for maker in &mut game.makers {
+                    if let Some(aliases) = self.maker_aliases.get(&maker.id) {
+                        maker.aliases.clone_from(aliases);
+                    }
+                }
                 if r.steam.is_some() {
                     game.available = self.monitor.catalog.ready(r);
                 }
@@ -170,7 +176,9 @@ impl Core {
         ))
     }
     pub(super) fn reload(&mut self) -> Result<()> {
-        self.games = db::list(&self.db)?;
+        let games = db::list(&self.db)?;
+        self.maker_aliases = wdeck_workflow::makers::aliases(&self.db)?;
+        self.games = games;
         self.protect_roots()?;
         self.library();
         self.cards();
@@ -875,6 +883,8 @@ impl Core {
         Ok(())
     }
     pub(super) fn import_result(&mut self, items: Vec<Outcome>, requested: bool) -> Result<()> {
+        self.move_guards
+            .retain(|id, _| self.workflow.relocating(id));
         let draft = self.workflow.draft_id();
         let mut refresh_notices =
             self.notice_draft != draft && self.notices.retire_task(wdeck_workflow::DRAFT_TASK);

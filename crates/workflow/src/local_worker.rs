@@ -15,6 +15,8 @@ use wdeck_metadata::{
 };
 use wdeck_proxy::Route;
 use wdeck_storage::fs::{remove_child, Dir};
+mod draft;
+pub(crate) use draft::DraftCache;
 
 const IMAGE_INPUT_MAX: u64 = 24 * 1024 * 1024;
 const PE_INPUT_MAX: u64 = 4 * 1024 * 1024 * 1024;
@@ -54,6 +56,7 @@ pub(crate) enum ReadKind {
 }
 
 struct CacheScratch {
+    owner: std::sync::Arc<draft::Folder>,
     root: Dir,
     directory: Dir,
     name: String,
@@ -62,12 +65,13 @@ struct CacheScratch {
 
 impl CacheScratch {
     fn open(cache: &Path) -> Result<Self> {
-        let root = Dir::open(cache)?;
-        root.check_private()?;
+        let owner = draft::acquire(cache)?;
+        let root = owner.directory.clone_handle()?;
         let name = format!(".metadata-{}", Uuid::new_v4());
         let directory = root.mkdir(OsStr::new(&name), 0o700)?;
         let path = cache.join(&name);
         Ok(Self {
+            owner,
             root,
             directory,
             name,
@@ -113,22 +117,14 @@ impl CacheScratch {
             "image cache digest mismatch"
         );
         let thumbnail_digest = file_digest(self.directory.read(thumbnail)?, THUMBNAIL_MAX)?;
-        for (name, digest, limit) in [
-            (original, original_digest, IMAGE_INPUT_MAX),
-            (thumbnail, thumbnail_digest, THUMBNAIL_MAX),
-        ] {
-            match self.directory.rename_noreplace(name, &self.root, name) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    ensure!(
-                        file_digest(self.root.read(name)?, limit)? == digest,
-                        "image cache entry already differs"
-                    );
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        self.root.sync()?;
+        self.owner.accept(
+            &self.directory,
+            &image.digest,
+            [
+                (original, original_digest.into()),
+                (thumbnail, thumbnail_digest.into()),
+            ],
+        )?;
         image.original = cache.join(original);
         image.thumbnail = cache.join(thumbnail);
         Ok(())
@@ -275,8 +271,8 @@ fn run(
         }
     }
     let network = request.is_some();
-    // Only an explicitly selected VNDB image request enables the shared
-    // network. The provider validates canonical CDN references and HTTPS.
+    // Only an explicitly selected provider image enables the shared network.
+    // The provider validates canonical CDN references and HTTPS.
     // Curl, its name resolution configuration and CA store are read-only.
     if network {
         command
@@ -448,7 +444,135 @@ pub fn metadata_worker_main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wdeck_metadata::ImageKind;
+    use wdeck_metadata::{CachedImage, ImageKind, ImageSource};
+
+    fn sample(cache: &DraftCache, bytes: &[u8]) -> Result<CachedImage> {
+        let scratch = CacheScratch::open(cache.path())?;
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let mut image = CachedImage {
+            original: PathBuf::from(format!("/cache/{digest}.png")),
+            thumbnail: PathBuf::from(format!("/cache/{digest}.thumb-v1-384.png")),
+            digest,
+            source: ImageSource::Local,
+            width: 1,
+            height: 1,
+        };
+        for path in [&image.original, &image.thumbnail] {
+            scratch
+                .directory
+                .create_file(path.file_name().unwrap(), 0o600)?
+                .write_all(bytes)?;
+        }
+        scratch.promote(&mut image, cache.path())?;
+        Ok(image)
+    }
+
+    #[test]
+    fn images_stay_in_private_memory_until_chosen_and_disappear_on_drop() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let target = tempfile::tempdir()?;
+        std::fs::set_permissions(target.path(), std::fs::Permissions::from_mode(0o700))?;
+        assert!(CacheScratch::open(target.path()).is_err());
+        let cache = DraftCache::new()?;
+        let one = sample(&cache, b"one")?;
+        let two = sample(&cache, b"two")?;
+        assert_eq!(one, sample(&cache, b"one")?);
+        assert_eq!(std::fs::read_dir(target.path())?.count(), 0);
+        let input = vec![
+            one.original.to_string_lossy().into_owned(),
+            one.thumbnail.to_string_lossy().into_owned(),
+            "existing".to_owned(),
+        ];
+        let output = cache.publish(target.path(), &input)?;
+        assert_eq!(output, cache.publish(target.path(), &input)?);
+        assert_eq!(std::fs::read(&output[0])?, b"one");
+        assert_eq!(output[2], "existing");
+        assert_eq!(std::fs::read_dir(target.path())?.count(), 2);
+        assert!(!target
+            .path()
+            .join(two.original.file_name().unwrap())
+            .exists());
+        assert!(one.original.exists());
+        let path = cache.path().to_owned();
+        drop(cache);
+        assert!(!path.exists());
+        assert!(CacheScratch::open(&path).is_err());
+        assert_eq!(std::fs::read(&output[1])?, b"one");
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_thumbnail_rolls_back_new_original_and_allows_retry() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let target = tempfile::tempdir()?;
+        std::fs::set_permissions(target.path(), std::fs::Permissions::from_mode(0o700))?;
+        let cache = DraftCache::new()?;
+        let image = sample(&cache, b"image")?;
+        let path = target.path().join(image.thumbnail.file_name().unwrap());
+        let original = target.path().join(image.original.file_name().unwrap());
+        std::fs::write(&path, b"previous")?;
+        let selected = [image.thumbnail.to_string_lossy().into_owned()];
+        assert!(cache.publish(target.path(), &selected).is_err());
+        assert!(!original.exists());
+        assert_eq!(std::fs::read(&path)?, b"previous");
+        std::fs::remove_file(&path)?;
+        assert!(cache.publish(target.path(), &selected).is_ok());
+        assert_eq!(std::fs::read(&original)?, b"image");
+        Ok(())
+    }
+
+    #[test]
+    fn late_worker_or_other_draft_cannot_publish_discarded_files() -> Result<()> {
+        let one = DraftCache::new()?;
+        let two = DraftCache::new()?;
+        let preview = sample(&one, b"original")?;
+        let target = tempfile::tempdir()?;
+        let selected = [preview.original.to_string_lossy().into_owned()];
+        assert!(two.publish(target.path(), &selected).is_err());
+        let worker = CacheScratch::open(one.path())?;
+        let path = one.path().to_owned();
+        drop(one);
+        assert!(CacheScratch::open(&path).is_err());
+        drop(worker);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(target.path())?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Bubblewrap, metadata worker and public provider network access"]
+    fn live_cover_downloads_remain_in_the_draft_sandbox() -> Result<()> {
+        use wdeck_metadata::{ApprovedQuery, Provider};
+        let backend = LocalBackend {
+            worker: std::env::var_os("WD_TEST_METADATA_WORKER").unwrap().into(),
+            bubblewrap: std::env::var_os("WD_TEST_BWRAP").unwrap().into(),
+        };
+        let route =
+            std::env::var("WDECK_TEST_METADATA_PROXY").map_or(Route::Direct, |url| Route::Http {
+                endpoint: url.parse().unwrap(),
+                no_proxy: String::new(),
+            });
+        for (provider, key) in [
+            (Provider::Steam, "steam:620"),
+            (Provider::Bangumi, "bangumi:10038"),
+        ] {
+            let cache = DraftCache::new()?;
+            let client = VndbClient::with_route(route.clone());
+            let works = client.lookup(&ApprovedQuery::for_provider(provider, key)?)?;
+            let candidate = works[0].artwork(None).portrait[0].clone();
+            let expected = candidate.source();
+            let response = remote(Some(&backend), candidate, true, cache.path(), route.clone())?;
+            let WorkerResponse::Image { image } = response else {
+                panic!("unexpected response for {provider:?} {response:?}")
+            };
+            assert_eq!(image.source, expected);
+            assert!(image.original.starts_with(cache.path()) && image.original.is_file());
+            assert!(image.thumbnail.starts_with(cache.path()) && image.thumbnail.is_file());
+            drop(cache);
+            assert!(!image.original.exists() && !image.thumbnail.exists());
+        }
+        Ok(())
+    }
 
     #[test]
     fn image_worker_wire_request_carries_only_a_validated_proxy_route() {

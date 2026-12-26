@@ -68,9 +68,11 @@ struct Home {
     all: bool,
     pending: String,
     layout: String,
+    maker_choices: Vec<(String, String)>,
 }
 impl Default for Home {
     fn default() -> Self {
+        prepare_search();
         let system = Panel::new(
             Page::new("system", "系统").style(Style::Tiles).fields([
                 Field::new("layouts", "按键布局管理")
@@ -100,6 +102,7 @@ impl Default for Home {
             all: false,
             pending: String::new(),
             layout: String::new(),
+            maker_choices: Vec::new(),
         }
     }
 }
@@ -115,6 +118,7 @@ impl Home {
         self.current().cancel();
         self.tab = tab.min(3);
         self.layout.clear();
+        self.maker_choices.clear();
         if self.tab == 0 {
             self.applications();
         }
@@ -196,7 +200,91 @@ impl Home {
                     .action()
             }));
         p.cursor = index.to_string();
+        if !sort {
+            p.push(
+                Field::new("category", "游戏类型").value(if lib.category.is_empty() {
+                    "全部类型"
+                } else {
+                    category_name(&lib.category)
+                }),
+            );
+            p.push(
+                Field::new("maker", "制作组")
+                    .value(lib.maker.as_ref().map_or("全部制作组", |(_, name)| name)),
+            );
+            p.push(
+                Field::new("clear", "清除搜索与筛选")
+                    .action()
+                    .off(!lib.filtered()),
+            );
+        }
         c.show(p);
+    }
+
+    fn category_filter(&mut self, c: &mut Context) {
+        self.layout = "category".into();
+        let current = &self.current().category;
+        let mut page = Page::new("category", "按游戏类型筛选").style(Style::Dialog);
+        for &(code, name) in std::iter::once(&("", "全部类型")).chain(GAME_CATEGORIES) {
+            let key = format!("type-{code}");
+            if current == code {
+                page.cursor.clone_from(&key);
+            }
+            let label = if code.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{name} · {code}")
+            };
+            page.push(
+                Field::new(key, label)
+                    .value(if current == code { "✓" } else { "" })
+                    .action(),
+            );
+        }
+        c.show(page);
+    }
+
+    fn maker_filter(&mut self, c: &mut Context, start: Option<usize>) {
+        const LIMIT: usize = 24;
+        self.layout = "maker".into();
+        let selected = self.current().maker.clone();
+        if start.is_none() {
+            self.maker_choices = self.current().maker_options();
+        }
+        let index = selected
+            .as_ref()
+            .and_then(|(id, _)| self.maker_choices.iter().position(|(k, _)| k == id));
+        let first = start.unwrap_or_else(|| index.unwrap_or(0) / LIMIT * LIMIT);
+        let mut page = Page::new("maker", "按制作组筛选").style(Style::Dialog);
+        page.push(
+            Field::new("all", "全部制作组")
+                .value(if selected.is_none() { "✓" } else { "" })
+                .action(),
+        );
+        if first >= LIMIT {
+            page.push(Field::new(format!("page-{}", first - LIMIT), "上一页").action());
+        }
+        for (i, (_, name)) in self
+            .maker_choices
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(LIMIT)
+        {
+            let key = format!("maker-{i}");
+            if Some(i) == index || (start.is_some() && i == first) {
+                page.cursor.clone_from(&key);
+            }
+            page.push(
+                Field::new(key, name)
+                    .value(if Some(i) == index { "✓" } else { "" })
+                    .action(),
+            );
+        }
+        if first + LIMIT < self.maker_choices.len() {
+            page.push(Field::new(format!("page-{}", first + LIMIT), "下一页").action());
+        }
+        c.show(page);
     }
     fn changed(&mut self, c: &mut Context, key: &str, value: String) {
         if key == "query" {
@@ -205,6 +293,39 @@ impl Home {
             return;
         }
         match self.layout.as_str() {
+            "filter" if key == "category" => self.category_filter(c),
+            "filter" if key == "maker" => self.maker_filter(c, None),
+            "filter" if key == "clear" => self.current().clear_conditions(),
+            "category" => {
+                if let Some(code) = key.strip_prefix("type-").filter(|code| {
+                    code.is_empty() || GAME_CATEGORIES.iter().any(|(name, _)| name == code)
+                }) {
+                    self.current().category_condition(code.to_owned());
+                }
+                self.layout.clear();
+            }
+            "maker" => {
+                if let Some(first) = key
+                    .strip_prefix("page-")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&i| i < self.maker_choices.len())
+                {
+                    self.maker_filter(c, Some(first));
+                    return;
+                }
+                if key == "all" {
+                    self.current().maker_condition(None);
+                } else if let Some(maker) = key
+                    .strip_prefix("maker-")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .and_then(|i| self.maker_choices.get(i))
+                    .cloned()
+                {
+                    self.current().maker_condition(Some(maker));
+                }
+                self.maker_choices.clear();
+                self.layout.clear();
+            }
             "sort" | "filter" => {
                 let sort = self.layout == "sort";
                 let l = self.current();
@@ -406,7 +527,7 @@ impl Home {
         };
         l.resize(width, height);
         let w = c.w.clone_strong();
-        let filter = FILTERS[l.filter];
+        let filter = l.filter_label();
         if n == 2 {
             w.set_favorite_count(l.grid.len() as i32);
             w.set_favorite_columns(l.columns as i32);
@@ -454,11 +575,13 @@ impl Home {
                     format!("{}   ·   {}", g.developer, g.origin()).into()
                 });
                 w.set_game_icon(c.image(&g.art.icon, Size::Icon));
+                w.set_game_logo(c.image(&g.art.logo, Size::Detail));
             } else {
                 w.set_name("游戏库".into());
                 w.set_play("打开游戏库".into());
                 w.set_info(format!("{} 款游戏", l.grid.len()).into());
                 w.set_game_icon(Default::default());
+                w.set_game_logo(Default::default());
             }
             w.set_library_entry(l.library_entry());
             let blank = Artwork::default();
@@ -615,6 +738,10 @@ impl wdeck_ui::Application for Home {
             }
             Action::Nav(n) => self.nav(c, n),
             Action::Change(key, value) => self.changed(c, &key, value),
+            Action::Dismiss if matches!(self.layout.as_str(), "category" | "maker") => {
+                self.maker_choices.clear();
+                self.choose(c, false);
+            }
             Action::Tab(i) => self.go(i),
             Action::Click(id) => self.tile(c, Some(&id), false),
             Action::Context(id) => self.tile(c, Some(&id), true),

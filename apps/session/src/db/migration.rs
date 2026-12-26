@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use wdeck_storage::fs::Dir;
 
-pub(super) const VERSION: i64 = 3;
+pub(super) const VERSION: i64 = 4;
 fn version(db: &Connection) -> Result<i64> {
     Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
@@ -111,6 +111,124 @@ fn backup(path: &Path, current: i64) -> Result<(String, String)> {
     Ok((final_name, format!("{:x}", hash.finalize())))
 }
 
+/// Upgrade only the registered record and workflow copies of the *same*
+/// installation. Historical file jobs and operation evidence remain immutable.
+fn upgrade_installations(tx: &Transaction<'_>) -> Result<()> {
+    let mut snapshots = std::collections::HashMap::new();
+    for mut record in list(tx)? {
+        let original = record.install.clone();
+        if record.steam.is_none() {
+            if let Ok(relative) = original.relative_entry() {
+                record.install.entry = relative.to_path_buf();
+            }
+        } else if record.title_override {
+            record.art_overrides = 7;
+        }
+        // A directory looking like VN/Title does not imply ownership. Old
+        // installations have no managed-root proof and stay where they are.
+        record.install.managed = None;
+        record.install.position_version = 0;
+        if let Some(work) = &original.vndb_work {
+            record
+                .install
+                .details
+                .sources
+                .insert("vndb".into(), work.clone());
+        }
+        if let Some(release) = &original.vndb_release {
+            record
+                .install
+                .details
+                .releases
+                .insert("vndb".into(), release.clone());
+        }
+        wdeck_workflow::makers::save(tx, &record.install.developer, &mut record.install.details)?;
+        save(tx, &record)?;
+        snapshots.insert(original.id, (original, record.install));
+    }
+    if !tx.table_exists(None, "workflow_tasks")? {
+        return Ok(());
+    }
+    let mut q = tx.prepare("SELECT task_key,data FROM workflow_tasks")?;
+    let rows = q
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(q);
+    for (key, data) in rows {
+        let mut task: serde_json::Value = serde_json::from_str(&data)?;
+        if task["existing"].is_object() && !task["relocation"].is_object() {
+            tx.execute("DELETE FROM workflow_tasks WHERE task_key=?1", [key])?;
+            continue;
+        }
+        if task["relocation"].is_object() {
+            let snapshot: Installation = serde_json::from_value(task["relocation"].clone())?;
+            if let Some((old, new)) = snapshots
+                .get(&snapshot.id)
+                .filter(|(old, _)| old == &snapshot)
+            {
+                task["relocation"] = serde_json::to_value(new)?;
+                task["category"] = old.category.clone().into();
+                task["details"] = serde_json::to_value(&new.details)?;
+            }
+        }
+        // Never resume a pre-upgrade metadata selection without confirmation.
+        // A publication with durable evidence must still retain its final IDs.
+        let approved = matches!(
+            task["step"].as_str(),
+            Some("Publishing" | "Done" | "Review" | "Trashing" | "TrashConfirm")
+        );
+        if approved {
+            for (field, group) in [("work", "sources"), ("release", "releases")] {
+                if let Some(id) = task[field]["id"].as_str().map(str::to_owned) {
+                    task["details"][group]["vndb"] = id.into();
+                }
+            }
+        } else if !task["relocation"].is_object() && task["step"].is_string() {
+            if let Some(source) = task["source"].as_str().map(Path::new) {
+                let name = if task["source_directory"] == true {
+                    source.file_name()
+                } else {
+                    source.file_stem()
+                };
+                task["name"] = name
+                    .and_then(OsStr::to_str)
+                    .unwrap_or_default()
+                    .to_owned()
+                    .into();
+            }
+            task["details"] = serde_json::json!({});
+            task["art"] = serde_json::json!({});
+            task["maker"] = "".into();
+            if matches!(
+                task["step"].as_str(),
+                Some("Artwork" | "Confirm" | "MoveConfirm")
+            ) {
+                task["step"] = "Metadata".into();
+            }
+        }
+        if let Some(object) = task.as_object_mut() {
+            for field in [
+                "query",
+                "work",
+                "release",
+                "works",
+                "releases",
+                "metadata_undo",
+                "recent_queries",
+                "preview",
+                "reveal",
+            ] {
+                object.remove(field);
+            }
+        }
+        tx.execute(
+            "UPDATE workflow_tasks SET data=?1 WHERE task_key=?2",
+            params![task.to_string(), key],
+        )?;
+    }
+    Ok(())
+}
+
 pub(super) fn configure(db: &Connection) -> Result<()> {
     let version = check_schema(db)?;
     db.busy_timeout(std::time::Duration::from_millis(300))?;
@@ -149,6 +267,10 @@ pub(super) fn configure(db: &Connection) -> Result<()> {
         )?;
     }
     wdeck_storage::install_schema(&tx)?;
+    wdeck_workflow::makers::init(&tx)?;
+    if (1..4).contains(&version) {
+        upgrade_installations(&tx)?;
+    }
     if version != VERSION {
         tx.pragma_update(None, "user_version", VERSION)?;
     }
@@ -174,6 +296,103 @@ mod tests {
             INSERT INTO preferences VALUES ('probe','only-in-wal');",
         )?;
         Ok(db)
+    }
+
+    #[test]
+    fn v3_entries_and_relocation_snapshots_change_together_without_moving_files() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        private(tmp.path())?;
+        let db = legacy(&tmp.path().join("library.sqlite"))?;
+        db.pragma_update(None, "user_version", 3)?;
+        let id = Uuid::new_v4();
+        let root = tmp.path().join("ADV/制作组/游戏");
+        let entry = root.join("bin/game.exe");
+        fs::create_dir_all(entry.parent().unwrap())?;
+        fs::write(&entry, b"executable")?;
+        let old = serde_json::json!({
+            "id":id, "name":"游戏","developer":"Maker","root":root,"entry":entry,
+            "runner":"proton","art":{},"vndb_work":"v7","vndb_release":"r91"
+        });
+        let record = serde_json::json!({"install":old,"added":7,"available":true,"favorite":true});
+        db.execute(
+            "INSERT INTO library VALUES(?1,NULL,?2)",
+            params![id.to_string(), record.to_string()],
+        )?;
+        let task = serde_json::json!({"relocation":old,"query":"sensitive","work":{"id":"v7","title":"payload"}});
+        db.execute(
+            "INSERT INTO workflow_tasks VALUES('relocation',?1)",
+            [task.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO workflow_tasks VALUES('edit',?1)",
+            [serde_json::json!({"existing":old}).to_string()],
+        )?;
+        for step in ["Confirm", "Publishing"] {
+            let pending = serde_json::json!({"step":step,"work":{"id":"v8","title":"payload"},"release":{"id":"r9"},
+                "source":"/tmp/Source","source_directory":true, "query":"secret","name":"payload","maker":"Maker","art":{"cover":"cover"}});
+            db.execute(
+                "INSERT INTO workflow_tasks VALUES(?1,?2)",
+                params![step, pending.to_string()],
+            )?;
+        }
+        configure(&db)?;
+        let read = |step: &str| -> Result<serde_json::Value> {
+            let data: String = db.query_row(
+                "SELECT data FROM workflow_tasks WHERE task_key=?1",
+                [step],
+                |r| r.get(0),
+            )?;
+            Ok(serde_json::from_str(&data)?)
+        };
+        let pending = read("Confirm")?;
+        assert_eq!(pending["step"], "Metadata");
+        assert_eq!(pending["name"], "Source");
+        assert_eq!(pending["maker"], "");
+        assert!(
+            pending["work"].is_null()
+                && pending["query"].is_null()
+                && pending["details"]["sources"].is_null()
+        );
+        let approved = read("Publishing")?;
+        assert_eq!(approved["details"]["sources"]["vndb"], "v8");
+        assert_eq!(approved["details"]["releases"]["vndb"], "r9");
+        assert!(approved["work"].is_null() && approved["query"].is_null());
+        let current = get(&db, &id.to_string())?.unwrap();
+        assert_eq!(current.install.entry, Path::new("bin/game.exe"));
+        assert_eq!(current.install.root, root);
+        assert!(current.install.managed.is_none());
+        assert_eq!(current.install.details.makers.len(), 1);
+        assert_eq!(current.install.details.releases["vndb"], "r91");
+        assert!(current.favorite && entry.is_file());
+        let snapshot: String = db.query_row(
+            "SELECT data FROM workflow_tasks WHERE task_key='relocation'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(!snapshot.contains("payload") && !snapshot.contains("sensitive"));
+        let value: serde_json::Value = serde_json::from_str(&snapshot)?;
+        let restored: Installation = serde_json::from_value(value["relocation"].clone())?;
+        assert_eq!(restored, current.install);
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM workflow_tasks WHERE task_key='edit'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        let backup: String = db.query_row(
+            "SELECT backup FROM library_upgrades WHERE previous=3",
+            [],
+            |r| r.get(0),
+        )?;
+        let original = Connection::open(tmp.path().join(backup))?;
+        assert_eq!(
+            get(&original, &id.to_string())?.unwrap().install.entry,
+            entry
+        );
+        assert_eq!(version(&original)?, 3);
+        Ok(())
     }
 
     #[test]

@@ -118,6 +118,8 @@ pub struct Artwork {
     pub cover: String,
     pub hero: String,
     pub icon: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub logo: String,
 }
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -135,6 +137,12 @@ pub struct Game {
     pub id: String,
     pub name: String,
     pub developer: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub category: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub makers: Vec<crate::Maker>,
     pub runner: Runner,
     pub art: Artwork,
     pub favorite: bool,
@@ -726,12 +734,16 @@ pub struct Page {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body: String,
     pub art: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub logo: String,
     pub style: Style,
     pub fields: Vec<Field>,
     pub cursor: String,
     pub primary: String,
     pub secondary: String,
     pub steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tabs: bool,
     pub step: usize,
     pub error: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -864,7 +876,15 @@ impl Page {
         matches!(self.style, Style::Dialog | Style::Menu | Style::Confirm)
     }
     pub fn accepts(&self, revision: u64, key: &str, value: &str) -> bool {
-        self.revision == revision && self.field(key).is_some_and(|f| f.checked(value))
+        self.revision == revision
+            && (self.field(key).is_some_and(|f| f.checked(value))
+                || self.tabs
+                    && !self.dialog()
+                    && value.is_empty()
+                    && key
+                        .strip_prefix("step-")
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .is_some_and(|n| n < self.steps.len() && n != self.step))
     }
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -947,6 +967,7 @@ pub enum Pick {
     #[default]
     Source,
     Hero,
+    Logo,
     Cover,
     Icon,
     Root,

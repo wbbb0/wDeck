@@ -75,7 +75,7 @@ fn sample_release() -> Release {
 }
 
 #[test]
-fn bundle_artwork_filters_other_works_and_keeps_screenshots_folded() {
+fn bundle_artwork_filters_other_works_and_rejects_screenshots() {
     let work = sample_work();
     let release = sample_release();
     let artwork = work.artwork(Some(&release));
@@ -95,8 +95,18 @@ fn bundle_artwork_filters_other_works_and_keeps_screenshots_folded() {
             .collect::<Vec<_>>(),
         ["cv103", "cv395"]
     );
-    assert_eq!(artwork.screenshots.len(), 1);
-    assert_eq!(artwork.screenshots[0].visibility(), Visibility::Spoiler);
+    assert!(artwork.screenshots.is_empty());
+    let directory = tempfile::tempdir().unwrap();
+    assert_eq!(
+        cache_vndb_image(
+            &VndbClient::default(),
+            &work.images[1],
+            true,
+            directory.path()
+        )
+        .unwrap_err(),
+        MetadataError::InvalidImageReference
+    );
     assert_eq!(artwork.portrait[1].visibility(), Visibility::Unknown);
     assert!(work.artwork(None).landscape.is_empty());
 }
@@ -208,7 +218,6 @@ fn hidden_image_cache_is_gated_by_consent() {
     for (id, kind, votes, sexual) in [
         (100, ImageKind::WorkCover, Some(12), Some(0.5)),
         (101, ImageKind::WorkCover, None, Some(0.0)),
-        (102, ImageKind::Screenshot, Some(12), Some(0.0)),
     ] {
         let mut image = candidate(id, kind, Some("v1"), 400, 500);
         image.votes = votes;
@@ -289,7 +298,14 @@ fn one_request_worker_returns_sanitized_errors() {
 #[test]
 #[ignore = "requires explicit permission to query public VNDB metadata"]
 fn live_public_vndb_search_ids_releases_and_artwork_catalogue() {
-    let client = VndbClient::default();
+    let route =
+        std::env::var("WDECK_TEST_METADATA_PROXY").map_or(wdeck_proxy::Route::Direct, |url| {
+            wdeck_proxy::Route::Http {
+                endpoint: url.parse().expect("test proxy"),
+                no_proxy: String::new(),
+            }
+        });
+    let client = VndbClient::with_route(route);
     let results = client
         .lookup(&ApprovedQuery::new("v2002").unwrap())
         .unwrap();
@@ -299,7 +315,7 @@ fn live_public_vndb_search_ids_releases_and_artwork_catalogue() {
     assert!(work.title.replace(' ', "").contains("STEINS;GATE"));
     assert!(!work.developers.is_empty());
     assert!(!work.artwork(None).portrait.is_empty());
-    assert!(!work.artwork(None).screenshots.is_empty());
+    assert!(work.artwork(None).screenshots.is_empty());
     let title = ApprovedQuery::new("STEINS;GATE").unwrap();
     let first_page = client.lookup_page(&title, 1).unwrap();
     assert!((4..=6).contains(&first_page.works.len()));

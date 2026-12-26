@@ -1,4 +1,4 @@
-use crate::{display_text, hidden_character, MetadataError, PeEvidence, Result};
+use crate::{display_text, hidden_character, MetadataError, PeEvidence, Provider, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -7,7 +7,7 @@ const MAX_QUERY_CHARACTERS: usize = 100;
 
 /// Construct this only with the text explicitly approved in the query prompt.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ApprovedQuery(QueryKind);
+pub struct ApprovedQuery(QueryKind, Provider);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum QueryKind {
@@ -26,11 +26,24 @@ impl ApprovedQuery {
     }
 
     pub fn new(text: &str) -> Result<Self> {
+        Self::for_provider(Provider::Vndb, text)
+    }
+
+    pub fn provider(&self) -> Provider {
+        self.1
+    }
+
+    pub fn for_provider(provider: Provider, text: &str) -> Result<Self> {
         if text.len() > MAX_QUERY_BYTES || text.chars().any(hidden_character) {
             return Err(MetadataError::InvalidQuery);
         }
         let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let lower = normalized.to_ascii_lowercase();
+        if provider != Provider::Vndb {
+            if let Some(id) = provider.parse_identifier(&lower)? {
+                return Ok(Self(QueryKind::Work(id), provider));
+            }
+        }
         let id = [
             "https://vndb.org/",
             "https://www.vndb.org/",
@@ -51,11 +64,11 @@ impl ApprovedQuery {
                     .trim_end_matches('/')
             })
             .unwrap_or(&lower);
-        if valid_id(token, 'v') {
-            return Ok(Self(QueryKind::Work(token.to_owned())));
+        if provider == Provider::Vndb && valid_id(token, 'v') {
+            return Ok(Self(QueryKind::Work(token.to_owned()), provider));
         }
-        if valid_id(token, 'r') {
-            return Ok(Self(QueryKind::Release(token.to_owned())));
+        if provider == Provider::Vndb && valid_id(token, 'r') {
+            return Ok(Self(QueryKind::Release(token.to_owned()), provider));
         }
         if id.is_some()
             || normalized.is_empty()
@@ -84,7 +97,7 @@ impl ApprovedQuery {
         {
             return Err(MetadataError::InvalidQuery);
         }
-        Ok(Self(QueryKind::Title(normalized)))
+        Ok(Self(QueryKind::Title(normalized), provider))
     }
 
     pub fn text(&self) -> &str {
@@ -98,6 +111,9 @@ impl ApprovedQuery {
     }
 
     pub fn browser_url(&self) -> String {
+        if self.1 != Provider::Vndb {
+            return self.1.browser_url(self.kind());
+        }
         match &self.0 {
             QueryKind::Work(id) | QueryKind::Release(id) => format!("https://vndb.org/{id}"),
             QueryKind::Title(title) => {

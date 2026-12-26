@@ -26,6 +26,7 @@ mod scene;
 mod startup;
 mod tasks;
 mod update_guard;
+mod updater;
 mod workers;
 
 use anyhow::{ensure, Context as _, Result};
@@ -331,6 +332,7 @@ struct Core {
     pages: Pages,
     control: Controls,
     monitor: Monitoring,
+    updater: updater::Center,
     games: Vec<db::Record>,
     maker_aliases: HashMap<String, Vec<String>>,
     apps: Vec<wdeck_browse::DesktopApp>,
@@ -434,6 +436,7 @@ impl Core {
         let mut core = Self {
             paths,
             managed,
+            updater: updater::Center::new(&db, managed),
             db,
             theme,
             status,
@@ -557,6 +560,7 @@ impl Core {
     }
     fn tick(&mut self) -> Result<()> {
         self.network_tick();
+        self.update_tick()?;
         self.keyboard_tick()?;
         self.sample_memory(false);
         self.refresh_focus_guard()?;

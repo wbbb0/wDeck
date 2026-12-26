@@ -238,7 +238,10 @@ impl Core {
         p
     }
     pub(crate) fn busy(&self) -> bool {
-        self.control.startup.writing()
+        self.updater.active()
+            || self.run.steam_starting
+            || self.updater.restart.is_some()
+            || self.control.startup.writing()
             || !self.tasks.groups.is_empty()
             || !self.pending_backups.is_empty()
             || self.monitor.install_pending

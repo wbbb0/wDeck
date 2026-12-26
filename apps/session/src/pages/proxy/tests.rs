@@ -33,7 +33,7 @@ fn save(state: &mut State, key: &str, value: &str) {
 #[test]
 fn proxy_assignment_uses_the_presented_url_order_and_stable_identity() {
     let mut state = state();
-    assert_eq!(state.page().fields.len(), 4);
+    assert_eq!(state.page().fields.len(), 5);
     enter(&mut state, "profiles", "");
     for (name, url) in [("Z", "http://z.example:80"), ("A", "http://a.example:81")] {
         assert!(state.page().list.is_none());
@@ -54,6 +54,9 @@ fn proxy_assignment_uses_the_presented_url_order_and_stable_identity() {
             matches!(&state.page().field(field).unwrap().control,Control::Choice{items,index:0} if items==&["不启用代理","A","Z"])
         );
     }
+    save(&mut state, "proxy.armada", "1");
+    assert!(!state.settings.as_ref().unwrap().managed(Scope::System));
+    save(&mut state, "proxy.armada", "0");
     save(&mut state, "proxy.wdeck", "1");
     assert!(!state.settings.as_ref().unwrap().managed(Scope::System));
     enter(&mut state, "profiles", "");

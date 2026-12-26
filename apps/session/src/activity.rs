@@ -268,12 +268,16 @@ impl Core {
         self.update_notices()
     }
     pub(super) fn openable_task(&self, id: &str) -> bool {
-        self.known_task(id)
+        matches!(id, updater::SYSTEM | updater::CLIENT)
+            || self.known_task(id)
             || self.tasks.present(id)
             || self.pending_backups.contains(id)
             || self.activity.failure(id).is_some()
     }
     pub(super) fn visit_task(&mut self, id: &str) -> Result<()> {
+        if matches!(id, updater::SYSTEM | updater::CLIENT) {
+            return self.update_task(id == updater::SYSTEM);
+        }
         if self.known_task(id) {
             return self.go(id);
         }

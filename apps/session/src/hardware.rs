@@ -281,6 +281,10 @@ impl Core {
     }
 
     pub(super) fn sleep_request(&mut self, lid: bool, menu: bool) -> Result<()> {
+        if self.run.steam_starting || self.updater.prevent_sleep() {
+            self.inform("正在更新，暂时无法休眠");
+            return Ok(());
+        }
         ensure!(self.managed, "requires managed seat");
         self.idle_activity()?;
         if self.control.idle.explicit_sleep_pending(Instant::now())

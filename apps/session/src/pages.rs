@@ -5,6 +5,7 @@ pub(crate) mod proxy;
 mod quick_layout;
 mod sidebar_settings;
 mod system;
+mod update_center;
 mod updates;
 use super::*;
 pub(super) use quick_layout::QuickLayout;
@@ -113,6 +114,7 @@ pub(super) enum View {
     Runtime(Box<updates::Review>),
     Runtimes(usize),
     Diagnostics,
+    Updates(updater::Screen),
 }
 #[derive(Clone)]
 struct Permit {
@@ -560,6 +562,20 @@ impl Core {
             stack.push(view.clone());
             self.pages.retire_device(role);
         }
+        if added {
+            use updater::{Request, Screen};
+            match &view {
+                View::Updates(Screen::Hub) => {
+                    self.updater.os_probe(Request::Local);
+                    self.updater.client_probe(&self.paths.home, Request::Local);
+                }
+                View::Updates(Screen::Armada) => self.updater.os_probe(Request::Local),
+                View::Updates(Screen::Steam) => {
+                    self.updater.client_probe(&self.paths.home, Request::Local)
+                }
+                _ => {}
+            }
+        }
         if added && view == View::Proxy {
             self.pages.proxy = proxy::State::default();
             self.proxy_request(proxy::Request::Load);
@@ -640,7 +656,7 @@ impl Core {
                 self.pending_files = path.map(|p| (None, p));
                 self.open_task("files")
             }
-            Route::Updates => self.push(r, View::Device("updates".into())),
+            Route::Updates => self.push(r, View::Updates(updater::Screen::Hub)),
             Route::System => self.push(r, View::System(SettingsCategory::Network)),
             Route::Storage => self.push(r, View::Storage),
             Route::Hidden => self.push(r, View::Hidden),
@@ -678,6 +694,7 @@ impl Core {
             View::Runtime(review) => self.review_page(review),
             View::Runtimes(n) => self.runtime_list(*n),
             View::Diagnostics => self.diagnostics(),
+            View::Updates(s) => self.update_page(s),
             View::Activity(id) => self.activity_page(id),
             View::BackgroundExit(id, exit) => self.background_page(id, exit),
             View::Theme => self.theme_page(),
@@ -946,9 +963,6 @@ impl Core {
                             self.ui.window(Role::Bottom).is_some(),
                         );
                     }
-                    if page.id == "device.update" {
-                        self.updates_fields(&mut page);
-                    }
                     if let Some(key) = cursor {
                         if page.field(&key).is_some_and(|field| !field.disabled) {
                             page.cursor = key;
@@ -1091,7 +1105,7 @@ impl Core {
         match &view {
             View::Runtime(review) => self.review_action(r, review, key),
             View::Runtimes(n) => self.runtime_list_action(r, *n, key),
-            View::Device(section) if section == "updates" => self.update_action(r, key),
+            View::Updates(screen) => self.update_field(r, screen, key, &value),
             View::Activity(id) => self.activity_action(id, key),
             View::BackgroundExit(id, exit) => self.background_action(r, id, exit, key),
             View::Import(id) => {

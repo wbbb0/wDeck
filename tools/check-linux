@@ -14,7 +14,7 @@ cargo test --workspace --locked
 for script in arm enter entry supervise startup controller.sh; do
     /usr/bin/bash -n "platform/armada/$script"
 done
-for suite in tests/session-launch/test_install.py tests/buttons/test_buttons.py \
+for suite in tests/updates/test_helper.py tests/session-launch/test_install.py tests/buttons/test_buttons.py \
     tests/buttons/test_odin_controller.py tests/notifications/test_notifications.py tests/session-launch/test_session_launch.py \
     crates/device/tests/platform_test.py; do
     python3 -I -B "$suite"
@@ -44,6 +44,7 @@ x=(xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp +extension RANDR +extensi
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/session"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/motion" --motion-only
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/preferences" --preferences-only
+"${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/updates" --updates-only
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/ui-smoke.py "$bin/wdeck-home" "$scratch/out/home"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/controls-smoke.py "$bin/wdeck-import" "$bin/wdeck-shell"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/test-nested-sidebar.py "$bin/wdeck-switcher"

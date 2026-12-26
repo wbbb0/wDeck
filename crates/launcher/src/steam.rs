@@ -91,6 +91,7 @@ pub struct SteamClient {
     token: String,
     bootstrap: Option<Child>,
     started: Option<Instant>,
+    restart_requested: Option<Instant>,
     relaunched: u8,
     helpers: Vec<ControlRequest>,
     stopping: Option<Instant>,
@@ -112,6 +113,7 @@ impl SteamClient {
             token: Uuid::new_v4().to_string(),
             bootstrap: None,
             started: None,
+            restart_requested: None,
             relaunched: 0,
             helpers: Vec::new(),
             stopping: None,
@@ -119,34 +121,65 @@ impl SteamClient {
     }
 
     pub fn status(&mut self) -> Result<SteamStatus> {
+        self.status_with(process::snapshot)
+    }
+
+    fn status_with(
+        &mut self,
+        mut snapshot: impl FnMut() -> Result<BTreeMap<u32, Process>>,
+    ) -> Result<SteamStatus> {
         self.reap_helpers();
-        let (processes, state) = self.census()?;
+        let (processes, state) = self.census_with(&mut snapshot)?;
         match state {
             SteamStatus::External | SteamStatus::Ready { .. } | SteamStatus::Stopping => {
-                return Ok(state)
+                self.restart_requested = None;
+                self.started = None;
+                return Ok(state);
             }
             SteamStatus::Starting | SteamStatus::Stopped => {}
         }
         let bootstrap_status = self.reap_bootstrap()?;
-        if bootstrap_status.is_some_and(|status| status.code() == Some(42))
-            && self.relaunched < 2
-            && !self.has_steam_helpers(&processes)
-        {
-            let (fresh, state) = self.census()?;
+        // Only the actual child's exit status requests a restart. Helpers can
+        // outlive it briefly. Retain the intent until they drain, never grant
+        // another instance control and never run an old intent indefinitely.
+        if bootstrap_status.is_some_and(|status| status.code() == Some(42)) {
+            if self.relaunched >= 2 {
+                return Err(LauncherError::SteamNotReady);
+            }
+            self.restart_requested = Some(Instant::now());
+        }
+        if let Some(since) = self.restart_requested {
+            if since.elapsed() >= STEAM_SHUTDOWN_TIMEOUT {
+                self.restart_requested = None;
+                return Err(LauncherError::SteamNotReady);
+            }
+            if self.has_steam_helpers(&processes) {
+                return Ok(SteamStatus::Starting);
+            }
+            let (fresh, state) = self.census_with(snapshot)?;
             if state != SteamStatus::Stopped {
+                self.restart_requested = None;
                 return Ok(state);
             }
             if self.has_steam_helpers(&fresh) {
                 return Ok(SteamStatus::Starting);
             }
+            self.restart_requested = None;
             self.relaunched += 1;
             self.bootstrap = Some(self.spawn_control(&[])?);
+            self.started = Some(Instant::now());
             return Ok(SteamStatus::Starting);
         }
         if self
             .started
             .is_some_and(|started| started.elapsed() >= START_TIMEOUT)
         {
+            // A verified native updater can spend minutes downloading. The
+            // deadline on a queued game or install request is independent.
+            if self.starting_tree(&processes) {
+                self.started = Some(Instant::now());
+                return Ok(SteamStatus::Starting);
+            }
             self.started = None;
             if self.bootstrap.is_some() {
                 return Err(LauncherError::SteamNotReady);
@@ -446,7 +479,7 @@ impl SteamClient {
     fn status_in(&self, processes: &BTreeMap<u32, Process>) -> SteamStatus {
         let mut candidates = processes.values().filter(|process| main_candidate(process));
         if let Some(client) = candidates.next() {
-            if candidates.next().is_some() {
+            if candidates.next().is_some() || !self.owns(client) {
                 // Native Steam can display its updater from a second "steam"
                 // process for several seconds. Never dispatch or grant ownership
                 // until the verified bootstrap tree has a single client again.
@@ -459,9 +492,6 @@ impl SteamClient {
                 } else {
                     SteamStatus::External
                 };
-            }
-            if !self.owns(client) {
-                return SteamStatus::External;
             }
             return if self.stopping.is_some() {
                 SteamStatus::Stopping
@@ -484,16 +514,26 @@ impl SteamClient {
         let Some(root) = self.bootstrap.as_ref().and_then(|c| processes.get(&c.id())) else {
             return false;
         };
+        // During replacement /proc reports the deleted original executable.
+        // This evidence only permits waiting, never command dispatch.
+        let Some(binary) = root.exe() else {
+            return false;
+        };
         main_candidate(root)
             && root.ppid == std::process::id()
-            && self.owns(root)
+            && binary.starts_with(&self.settings.steam_root)
+            && (binary.ends_with("steam") || binary.ends_with("steam (deleted)"))
+            && root.has_args(&["-steamdeck", "-nojoy"])
+            && self.session_matches(root)
             && processes
                 .values()
                 .filter(|p| main_candidate(p) && p.identity != root.identity)
                 .all(|p| {
                     process::is_descendant(processes, p, root.identity)
-                        && self.owns(p)
-                        && p.exe() == root.exe()
+                        && (p.has_args(&["-steamdeck", "-nojoy"])
+                            || p.has_args(&["-child-update-ui"]))
+                        && self.session_matches(p)
+                        && p.exe().as_ref() == Some(&binary)
                 })
     }
 
@@ -510,10 +550,13 @@ impl SteamClient {
             binary.starts_with(&self.settings.steam_root)
                 && binary.file_name().is_some_and(|name| name == "steam")
         }) && client.has_args(&["-steamdeck", "-nojoy"])
-            && process::environment(client).is_some_and(|env| {
-                env.matches(STEAM_TOKEN, &self.token)
-                    && env.matches("DISPLAY", &self.settings.display)
-            })
+            && self.session_matches(client)
+    }
+
+    fn session_matches(&self, client: &Process) -> bool {
+        process::environment(client).is_some_and(|env| {
+            env.matches(STEAM_TOKEN, &self.token) && env.matches("DISPLAY", &self.settings.display)
+        })
     }
 
     fn has_steam_helpers(&self, processes: &BTreeMap<u32, Process>) -> bool {
@@ -773,6 +816,114 @@ mod tests {
             display: ":19".into(),
         })
         .unwrap()
+    }
+
+    #[test]
+    fn replacement_and_relaunch_wait_for_the_owned_updater_and_helpers() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        let mut client = fixture_client(root);
+        let binary = root.join("steam");
+        assert!(Command::new("/bin/cp")
+            .arg("/bin/bash")
+            .arg(&binary)
+            .status()
+            .unwrap()
+            .success());
+        let mut child = Command::new(&binary)
+            .args([
+                "-c",
+                "read -r line; exit 42",
+                "steam",
+                "-steamdeck",
+                "-nojoy",
+            ])
+            .env(STEAM_TOKEN, &client.token)
+            .env("DISPLAY", &client.settings.display)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let p = process::info(child.id()).unwrap();
+        let input = child.stdin.take();
+        client.bootstrap = Some(child);
+        client.started = Some(Instant::now() - START_TIMEOUT);
+        // Linux appends " (deleted)" to the running executable during an update.
+        fs::remove_file(binary).unwrap();
+        let state = client.status_with(|| Ok(BTreeMap::from([(p.identity.pid, p.clone())])));
+        assert_eq!(state, Ok(SteamStatus::Starting));
+        assert!(client.started.unwrap().elapsed() < START_TIMEOUT);
+        drop(input);
+        client.bootstrap.as_mut().unwrap().wait().unwrap();
+        let mut helper = blocked_process(&root.join("steamwebhelper"));
+        let h = process::info(helper.id()).unwrap();
+        assert_eq!(
+            client.status_with(|| Ok(BTreeMap::from([(h.identity.pid, h.clone())]))),
+            Ok(SteamStatus::Starting)
+        );
+        assert!(client.restart_requested.is_some());
+        assert_eq!(client.relaunched, 0);
+        drop(helper.stdin.take());
+        helper.wait().unwrap();
+        assert_eq!(
+            client.status_with(|| Ok(BTreeMap::new())),
+            Ok(SteamStatus::Starting)
+        );
+        assert!(client.restart_requested.is_none());
+        assert_eq!(client.relaunched, 1);
+        client.bootstrap.as_mut().unwrap().wait().unwrap();
+        assert_eq!(
+            client.status_with(|| Ok(BTreeMap::new())),
+            Ok(SteamStatus::Stopped)
+        );
+    }
+
+    #[test]
+    fn delayed_relaunch_expires_and_never_overrides_an_external_client() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut client = fixture_client(fixture.path());
+        client.restart_requested = Some(Instant::now() - STEAM_SHUTDOWN_TIMEOUT);
+        assert_eq!(
+            client.status_with(|| Ok(BTreeMap::new())),
+            Err(LauncherError::SteamNotReady)
+        );
+        assert!(client.restart_requested.is_none());
+        let mut other = blocked_process(&fixture.path().join("steam"));
+        let p = process::info(other.id()).unwrap();
+        client.restart_requested = Some(Instant::now());
+        assert_eq!(
+            client.status_with(|| Ok(BTreeMap::from([(p.identity.pid, p.clone())]))),
+            Ok(SteamStatus::External)
+        );
+        assert!(client.restart_requested.is_none());
+        drop(other.stdin.take());
+        other.wait().unwrap();
+        assert_eq!(
+            client.status_with(|| Ok(BTreeMap::new())),
+            Ok(SteamStatus::Stopped)
+        );
+    }
+
+    #[test]
+    fn exit_code_42_has_a_finite_restart_budget() {
+        let fixture = tempfile::tempdir().unwrap();
+        let mut client = fixture_client(fixture.path());
+        client.relaunched = 2;
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 42"])
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        client.bootstrap = Some(child);
+        assert_eq!(
+            client.status_with(|| Ok(BTreeMap::new())),
+            Err(LauncherError::SteamNotReady)
+        );
+        assert!(client.restart_requested.is_none());
+        assert!(client.bootstrap.is_none());
+        assert_eq!(
+            client.status_with(|| Ok(BTreeMap::new())),
+            Ok(SteamStatus::Stopped)
+        );
     }
 
     #[test]

@@ -15,7 +15,7 @@ use std::{
 const ADAPTER: &str = include_str!("platform.py");
 const MAX_OUTPUT: u64 = 2 * 1024 * 1024;
 
-fn command(program: &'static str, args: &[&str]) -> Command {
+pub(crate) fn command(program: &'static str, args: &[&str]) -> Command {
     let mut command = Command::new(format!("/usr/bin/{program}"));
     command
         .args(args)
@@ -54,9 +54,17 @@ pub(crate) fn backend<T: DeserializeOwned>(request: Value, timeout: Duration) ->
     serde_json::from_value(value).map_err(|_| DeviceError::Unavailable)
 }
 
-fn run_command(mut command: Command, request: Option<Value>, timeout: Duration) -> Result<Vec<u8>> {
+pub(crate) fn run_command(
+    mut command: Command,
+    request: Option<Value>,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
     if request.is_some() {
         command.stdin(Stdio::piped());
+    }
+    #[cfg(unix)]
+    if command.get_program() == "/usr/bin/pkexec" {
+        return privileged::run(command, request, timeout);
     }
     let mut child = command.spawn().map_err(|_| DeviceError::Unavailable)?;
     if let Some(request) = request {
@@ -100,6 +108,164 @@ fn run_command(mut command: Command, request: Option<Value>, timeout: Duration) 
                 return Err(DeviceError::Timeout);
             }
         }
+    }
+}
+
+// Once pkexec changes uid the caller may be unable to signal the child.
+// Bound these calls independently of the device queue. On timeout the sole
+// I/O worker closes both pipes, then keeps the permit until the child exits.
+#[cfg(unix)]
+mod privileged {
+    use super::*;
+    use std::{
+        os::fd::AsRawFd,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc::RecvTimeoutError,
+        },
+    };
+
+    static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+    struct Permit;
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn run(
+        mut cmd: Command,
+        request: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        let active = IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
+        let permit = Permit;
+        if active >= 2 {
+            return Err(DeviceError::Busy);
+        }
+        let end = Instant::now() + timeout;
+        let (tx, rx) = channel();
+        thread::Builder::new()
+            .name("device-pkexec".into())
+            .spawn(move || {
+                let _permit = permit;
+                if Instant::now() >= end {
+                    let _ = tx.send(Err(DeviceError::Timeout));
+                    return;
+                }
+                let Ok(mut child) = cmd.spawn() else {
+                    let _ = tx.send(Err(DeviceError::Unavailable));
+                    return;
+                };
+                let reply = exchange(&mut child, request, end);
+                let status = child.wait();
+                let _ = tx.send(reply.and_then(|out| match status {
+                    Ok(s) if s.success() => Ok(out),
+                    _ => Err(DeviceError::Unavailable),
+                }));
+            })
+            .map_err(|_| DeviceError::Unavailable)?;
+        rx.recv_timeout(end.saturating_duration_since(Instant::now()))
+            .map_err(|e| match e {
+                RecvTimeoutError::Timeout => DeviceError::Timeout,
+                RecvTimeoutError::Disconnected => DeviceError::Unavailable,
+            })?
+    }
+
+    fn exchange(child: &mut Child, request: Option<Value>, end: Instant) -> Result<Vec<u8>> {
+        let mut output = child.stdout.take().ok_or(DeviceError::Unavailable)?;
+        if let Some(request) = request {
+            let mut input = child.stdin.take().ok_or(DeviceError::Unavailable)?;
+            if Instant::now() >= end {
+                return Err(DeviceError::Timeout);
+            }
+            // A pending authorization must never leave the writer blocked.
+            // SAFETY: this is our live, private writable pipe descriptor.
+            if unsafe { libc::fcntl(input.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+                return Err(DeviceError::Unavailable);
+            }
+            write_request(&mut input, request)?;
+        }
+        let mut fd = libc::pollfd {
+            fd: output.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut reply = Vec::new();
+        let mut buf = [0; 8192];
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(DeviceError::Timeout);
+            }
+            let ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX);
+            // SAFETY: the single writable pollfd and its only reader stay live.
+            match unsafe { libc::poll(&mut fd, 1, ms) } {
+                0 => return Err(DeviceError::Timeout),
+                -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {
+                    continue
+                }
+                -1 => return Err(DeviceError::Unavailable),
+                _ => {}
+            }
+            match output.read(&mut buf) {
+                Ok(0) => return Ok(reply),
+                Ok(n) if reply.len() + n <= MAX_OUTPUT as usize => {
+                    reply.extend_from_slice(&buf[..n])
+                }
+                _ => return Err(DeviceError::Unavailable),
+            }
+        }
+    }
+
+    #[test]
+    fn request_deadline_covers_open_pipes_and_wait_and_limits_pending_reapers() {
+        // Exercise only ordinary child processes. No pkexec or system service.
+        let fixture = tempfile::tempdir().unwrap();
+        let release = fixture.path().join("release");
+        let delayed = |close: &str| {
+            let mut cmd = command(
+                "sh",
+                &[
+                    "-c",
+                    r#"
+                if [ "$1" = close ]; then exec >/dev/null; fi
+                n=0
+                while [ ! -e "$2" ] && [ "$n" -lt 200 ]; do
+                    n=$((n+1))
+                    sleep .01
+                done
+            "#,
+                    "fixture",
+                    close,
+                ],
+            );
+            cmd.arg(&release);
+            run(cmd, None, Duration::from_millis(100))
+        };
+        let open = delayed("open");
+        let closed = delayed("close");
+        let third = run(command("true", &[]), None, Duration::from_secs(1));
+        std::fs::write(&release, b"go").unwrap();
+        assert_eq!(open, Err(DeviceError::Timeout));
+        assert_eq!(closed, Err(DeviceError::Timeout));
+        assert_eq!(third, Err(DeviceError::Busy));
+        let until = Instant::now() + Duration::from_secs(3);
+        while IN_FLIGHT.load(Ordering::Relaxed) != 0 && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(IN_FLIGHT.load(Ordering::Relaxed), 0);
+        let mut echo = command("cat", &[]);
+        echo.stdin(Stdio::piped());
+        assert_eq!(
+            run(
+                echo,
+                Some(serde_json::json!({"ok":true})),
+                Duration::from_secs(2)
+            )
+            .unwrap(),
+            b"{\"ok\":true}\n"
+        );
     }
 }
 

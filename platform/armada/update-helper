@@ -1,0 +1,384 @@
+#!/usr/bin/python3 -IBS
+"""Fixed Armada actions. Installed separately by an administrator; no user imports."""
+import fcntl
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+BASE = Path("/run/wdeck-update")
+UNIT = "wdeck-armada-update.service"
+TOOLS = "/usr/libexec/armada/armada-tools-priv"
+UPDATE = "/usr/libexec/armada/armada-update"
+ENV = {"PATH": "/usr/sbin:/usr/bin", "HOME": "/root", "LANG": "C.UTF-8"}
+CHANNELS = {"stable": "stable", "beta": "beta", "preview": "testing"}
+REPOS = {"ghcr.io/armada-os/armada", "ghcr.io/virtudude/armada"}
+FIELDS = {"install": {"target", "proxy", "no_proxy"}, "channel": {"value"}, "rollback": {"checksum"}}
+DIGEST = r"sha256:[0-9a-f]{64}"
+MAX_REQUEST = 16 * 1024
+
+
+class Refused(Exception):
+    """Only these fixed codes may reach the unprivileged frontend."""
+
+
+def require(ok, reason="invalid"):
+    if not ok:
+        raise Refused(reason)
+
+
+def hostname(value):
+    if not value or len(value) > 253 or not value.isascii() or "%" in value:
+        return False
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return not re.fullmatch(r"[0-9.]+", value) and all(
+            re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label)
+            for label in value.split("."))
+
+
+def network_environment(request):
+    env = ENV.copy()
+    proxy = request["proxy"]
+    if proxy is not None:
+        require(type(proxy) is str and len(proxy) <= 272)
+        match = re.fullmatch(r"http://(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9.-]+):([0-9]{1,5})", proxy)
+        require(match and 0 < int(match[2]) <= 65535)
+        if match[1].startswith("["):
+            try:
+                ipaddress.IPv6Address(match[1][1:-1])
+            except ValueError:
+                raise Refused("invalid") from None
+        else:
+            require(hostname(match[1]))
+        for key in ("http_proxy", "https_proxy", "all_proxy"):
+            env[key] = env[key.upper()] = proxy
+    bypass = request["no_proxy"]
+    require(type(bypass) is str and len(bypass) <= 4096)
+    entries = bypass.split(",") if bypass else []
+    require(len(entries) <= 129)  # 128 configured entries plus the proxy host.
+    for entry in entries:
+        if "/" in entry:
+            require(re.fullmatch(r"[0-9a-fA-F:.]+/[0-9]{1,3}", entry))
+            try:
+                ipaddress.ip_network(entry, strict=True)
+            except ValueError:
+                raise Refused("invalid") from None
+        else:
+            require(entry == "*" or hostname(entry))
+    env["no_proxy"] = env["NO_PROXY"] = bypass
+    return env
+
+
+def validate(action, request):
+    require(action in FIELDS and type(request) is dict)
+    require(request.keys() == {"repository", "channel", "booted"} | FIELDS[action])
+    require(all(type(x) is str or x is None for x in request.values()))
+    require(request["channel"] in CHANNELS and request["repository"] in REPOS)
+    require(re.fullmatch(DIGEST, request["booted"] or ""))
+    if action == "install":
+        require(re.fullmatch(DIGEST, request["target"] or "") and request["target"] != request["booted"])
+        network_environment(request)
+    elif action == "rollback":
+        require(re.fullmatch(r"[0-9a-f]{64}", request["checksum"] or ""))
+    else:
+        require(request["value"] in CHANNELS and request["value"] != request["channel"])
+
+
+def capture(*args, timeout=10, env=ENV, error="failed"):
+    try:
+        # The stock channel selector creates a file read by the unprivileged
+        # picker. Preserve the vendor's normal umask, not our request umask.
+        return subprocess.run(args, check=True, env=env, cwd="/", timeout=timeout, umask=0o022,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL).stdout.decode("utf-8").strip()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise Refused(error) from None
+
+
+def require_session(uid):
+    require(uid == str(pwd.getpwnam("armada").pw_uid) and uid != "0", "denied")
+    seat = capture("/usr/bin/loginctl", "show-seat", "seat0", "-p", "ActiveSession", "--value")
+    require(re.fullmatch(r"[A-Za-z0-9_-]+", seat), "denied")
+    fields = capture("/usr/bin/loginctl", "show-session", seat, "-p", "User", "-p", "Seat",
+                     "-p", "Remote", "-p", "Active", "-p", "LockedHint")
+    require(set(fields.splitlines()) == {"User=" + uid, "Seat=seat0", "Active=yes",
+                                         "Remote=no", "LockedHint=no"}, "denied")
+
+
+def require_power(root=Path("/sys/class/power_supply")):
+    def value(name):
+        path = supply / name
+        return path.read_text().strip() if path.exists() else ""
+
+    online = False
+    for supply in root.iterdir():
+        if value("scope") == "Device":
+            continue
+        kind = value("type")
+        if kind == "Battery":
+            capacity = value("capacity")
+            if capacity:
+                require(capacity.isdecimal() and 30 <= int(capacity) <= 100, "power")
+        elif kind in {"Mains", "USB", "USB_C", "USB_PD", "USB_PD_DRP", "Wireless"}:
+            online |= value("online") == "1"
+    require(online, "power")
+
+
+def require_idle(root=Path("/proc")):
+    # Other launchers do not participate in our unit lock. bootc still owns the
+    # authoritative deployment lock in case a writer starts after this sample.
+    for entry in root.iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            name = (entry / "comm").read_bytes().rstrip(b"\n")
+            if name not in {b"armada-update", b"steamos-update", b"bootc", b"armada-select-b"}:
+                continue
+            status = (entry / "status").read_bytes()
+            if not re.search(rb"^Uid:\s+\d+\s+0\s", status, re.M) or re.search(rb"^State:\s+Z", status, re.M):
+                continue
+            if name == b"bootc":
+                with (entry / "cmdline").open("rb") as f:
+                    if f.read(512).split(b"\0")[1:2] == [b"status"]:
+                        continue
+            raise Refused("busy")
+        except (FileNotFoundError, ProcessLookupError):
+            if entry.exists():
+                raise Refused("busy") from None
+
+
+def deployment():
+    return json.loads(capture("/usr/bin/bootc", "status", "--format", "json"))["status"]
+
+
+def summary():
+    return json.loads(capture(TOOLS, "get-os", timeout=85))
+
+
+def preflight(action, request):
+    require_idle()
+    state = summary()
+    require(not (state["staged"] or state["rollback_queued"] or state["reboot_ready"]), "busy")
+    require(state["channel"] == request["channel"] and state["repository"] == request["repository"],
+            "changed")
+    require(request["channel"] in state["channels"], "unsupported")
+    booted = state["booted"]
+    require(not booted["incompatible"] and booted["image"] in
+            {state["repository"] + ":" + tag for tag in CHANNELS.values()}, "unsupported")
+    local = deployment()
+    require(not (local.get("staged") or local.get("rollbackQueued")), "busy")
+    require(local["booted"]["image"]["imageDigest"] == request["booted"] and
+            local["booted"]["ostree"]["checksum"] == booted["checksum"], "changed")
+    rpm = json.loads(capture("/usr/bin/rpm-ostree", "status", "--json"))
+    active = [d for d in rpm["deployments"] if d.get("booted")]
+    require(len(active) == 1 and active[0]["checksum"] == booted["checksum"], "changed")
+    require(active[0].get("container-image-reference") == "ostree-image-signed:docker://" + booted["image"],
+            "unsupported")
+    if action == "rollback":
+        previous = state["rollback"]
+        require(previous and not previous["incompatible"] and
+                previous["checksum"] == request["checksum"], "changed")
+        prior = [d for d in rpm["deployments"] if not d.get("booted") and
+                 d.get("checksum") == previous["checksum"]]
+        require(len(prior) == 1 and previous["checksum"] != booted["checksum"] and
+                re.fullmatch(DIGEST, prior[0].get("container-image-reference-digest") or "") and
+                previous["image"] in
+                {repo + ":" + tag for repo in REPOS for tag in CHANNELS.values()} and
+                prior[0].get("container-image-reference") == "ostree-image-signed:docker://" + previous["image"],
+                "unsupported")
+    if action == "channel":
+        require(request["value"] in state["channels"], "unsupported")
+    else:
+        require_power()
+
+
+def apply(action, request, uid, progress):
+    if action == "install":
+        require_idle()
+        env = network_environment(request)
+        target = request["repository"] + ":" + CHANNELS[request["channel"]]
+        digest = capture("/usr/bin/skopeo", "inspect", "--format", "{{.Digest}}", "docker://" + target,
+                         timeout=60, env=env, error="network")
+        require(digest == request["target"], "changed")
+        # Refresh deployment, power and activity after the potentially slow fetch.
+        preflight(action, request)
+        require_session(uid)
+        install(env, progress)
+        staged = deployment().get("staged")
+        require(staged, "failed")
+        image = staged["image"]
+        require(image["image"]["image"] == target and image["imageDigest"] == digest, "changed")
+    else:
+        preflight(action, request)
+        require_session(uid)
+        if action == "rollback":
+            capture(TOOLS, "rollback-os", request["checksum"], timeout=None)
+            state = summary()
+            require(state["rollback_queued"] and state["rollback"]["checksum"] == request["checksum"],
+                    "changed")
+        else:
+            capture(TOOLS, "channel-" + request["value"], timeout=None)
+            require(summary()["channel"] == request["value"], "changed")
+
+
+def install(env, progress):
+    # The vendor hook's only check token is "check". All other arguments may
+    # start an install. Deliberately use *no* arguments for this mutating call.
+    reason = "failed"
+    with subprocess.Popen([UPDATE], stdin=subprocess.DEVNULL, cwd="/", env=env, umask=0o022,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
+        while line := child.stdout.readline(4096):
+            match = re.fullmatch(rb"([0-9]{1,3})%\n", line)
+            if match and int(match[1]) <= 100:
+                progress(int(match[1]))
+            elif b"update does not fit:" in line:
+                reason = "storage"
+            elif b"could not inspect update target" in line:
+                reason = "network"
+        require(child.wait() == 0, reason)
+
+
+def runtime():
+    BASE.mkdir(mode=0o755, exist_ok=True)
+    s = BASE.lstat()
+    require(stat.S_ISDIR(s.st_mode) and s.st_uid == 0 and not s.st_mode & 0o022, "denied")
+    BASE.chmod(0o755)
+
+
+def publish(name, data, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=BASE, delete=False) as temp:
+        path = Path(temp.name)
+        try:
+            temp.write(json.dumps(data, separators=(",", ":")).encode() + b"\n")
+            temp.flush()
+            os.fchmod(temp.fileno(), mode)
+            path.replace(BASE / name)
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def report(item, state, progress=None, error=None):
+    publish("status.json", dict(id=item["id"], action=item["action"], state=state,
+                                progress=progress, error=error), 0o644)
+
+
+def submit(action, request, uid):
+    validate(action, request)
+    require_session(uid)
+    runtime()
+    with (BASE / "lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("busy") from None
+        inactive = capture("/usr/bin/systemctl", "show", UNIT, "-p", "ActiveState", "--value")
+        require(inactive in ("inactive", "failed"), "busy")
+        if action != "channel":
+            require_power()
+        item = dict(id=secrets.token_hex(16), uid=uid, action=action, request=request,
+                    expires=time.monotonic() + 25)
+        publish("request", item)
+        # Type=exec waits for the isolated system service to start, not for
+        # updates to finish. The worker takes ownership of the request.
+        try:
+            capture("/usr/bin/systemctl", "start", UNIT, timeout=10)
+        except Refused:
+            if capture("/usr/bin/systemctl", "show", UNIT, "-p", "ActiveState", "--value") in (
+                    "inactive", "failed"):
+                finish()
+            raise
+        return {"accepted": True, "id": item["id"]}
+
+
+def worker():
+    item = json.loads((BASE / "request").read_bytes())
+    report(item, "running")
+    (BASE / "request").unlink()
+    last = -1
+
+    def progress(percent):
+        nonlocal last
+        if percent > last:
+            last = percent
+            try:
+                report(item, "running", percent)
+            except OSError:
+                pass  # Never interrupt the updater because a progress write failed.
+
+    try:
+        require(time.monotonic() <= item["expires"], "interrupted")
+        action, request = item["action"], item["request"]
+        validate(action, request)
+        require_session(item["uid"])
+        apply(action, request, item["uid"], progress)
+    except Exception as error:
+        report(item, "failed", error=str(error) if isinstance(error, Refused) else "failed")
+        return 1
+    report(item, "done", 100)
+    return 0
+
+
+def finish():
+    # Also runs when the worker was killed or failed before claiming a job.
+    pending = BASE / "request"
+    status = BASE / "status.json"
+    if pending.exists():
+        item = json.loads(pending.read_bytes())
+        pending.unlink()
+    elif status.exists():
+        item = json.loads(status.read_bytes())
+        if item["state"] != "running":
+            return
+    else:
+        return
+    report(item, "failed", error="interrupted")
+
+
+def unique_fields(entries):
+    fields = dict(entries)
+    require(len(fields) == len(entries))
+    return fields
+
+
+def main():
+    os.umask(0o077)
+    if os.geteuid() or len(sys.argv) != 2:
+        return 1
+    action = sys.argv[1]
+    uid = os.environ.get("PKEXEC_UID")
+    if action in {"--worker", "--finish"}:
+        if uid is not None or not os.environ.get("INVOCATION_ID"):
+            return 1
+        if action == "--worker":
+            return worker()
+        finish()
+        return 0
+    try:
+        require(uid and uid.isdecimal() and action in FIELDS, "denied")
+        signal.alarm(5)
+        payload = sys.stdin.buffer.read(MAX_REQUEST + 1)
+        signal.alarm(0)
+        require(len(payload) <= MAX_REQUEST)
+        result = submit(action, json.loads(payload, object_pairs_hook=unique_fields), uid)
+    except (ValueError, RecursionError):
+        result = {"error": "invalid"}
+    except Exception as error:
+        result = {"error": str(error) if isinstance(error, Refused) else "failed"}
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

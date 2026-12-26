@@ -79,7 +79,7 @@ impl Default for Home {
                     .note("默认布局、游戏绑定与按键测试")
                     .glyph("gamepad"),
                 Field::new("updates", "更新")
-                    .note("Armada、驱动与运行器")
+                    .note("Armada、Steam 与运行器")
                     .glyph("update"),
                 Field::new("files", "文件管理")
                     .note("本地文件、移动设备与网络存储")

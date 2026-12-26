@@ -193,3 +193,30 @@ fn list_limits_are_transactional() -> io::Result<()> {
     assert_eq!(s, before);
     Ok(())
 }
+
+#[test]
+fn armada_has_its_own_v2_compatible_route_without_desktop_takeover() -> io::Result<()> {
+    let mut s = Settings::default();
+    let legacy = serde_json::to_value(&s)?;
+    assert!(legacy.get("armada_update_profile").is_none());
+    let id = s.put_profile(None, "OS", "http://updates.example:7890")?;
+    s.assign(Scope::Armada, Some(&id))?;
+    assert!(!s.managed(Scope::System) && !s.managed(Scope::Steam));
+    assert_eq!(
+        s.route(Scope::Armada)?.endpoint().unwrap().host(),
+        "updates.example"
+    );
+    assert!(s.remove_profile(&id).is_err());
+    let wire = serde_json::to_value(&s)?;
+    assert_eq!(legacy["assignments"], wire["assignments"]);
+    let mut restored: Settings = serde_json::from_value(wire)?;
+    restored.validate()?;
+    assert_eq!(restored, s);
+    restored.profiles.clear(); // previous versions can remove an unfamiliar reference
+    restored.validate()?;
+    assert!(restored.route(Scope::Armada).is_err());
+    assert!(restored.route(Scope::Steam)?.endpoint().is_none());
+    restored.assign(Scope::Armada, None)?;
+    assert_eq!(restored, Settings::default());
+    Ok(())
+}

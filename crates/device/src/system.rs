@@ -1,11 +1,6 @@
 use crate::{clean, command, DeviceError, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{fs, path::Path, time::Duration};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 pub(crate) const MAIN: &str = "ae94000.dsi.0";
@@ -484,82 +479,6 @@ fn write_audio(target: &AudioTarget, change: AudioWrite) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct UpdateState {
-    pub current: Option<String>,
-    pub previous: Option<String>,
-    pub channel: Option<String>,
-    pub pending: Option<String>,
-    pub pending_known: bool,
-    pub proton: Option<String>,
-    pub runtime: Option<String>,
-}
-
-pub(crate) fn update() -> UpdateState {
-    let cmd = command::run("armada-tools", &["update", "status"], QUERY_TIMEOUT).ok();
-    let mut state = cmd
-        .as_deref()
-        .and_then(|cmd| std::str::from_utf8(cmd).ok())
-        .map(parse_update)
-        .unwrap_or_default();
-    if let Ok(deployments) = command::run("rpm-ostree", &["status", "--json"], QUERY_TIMEOUT) {
-        if let Ok(value) = serde_json::from_slice::<Value>(&deployments) {
-            if let Some(items) = value.get("deployments").and_then(Value::as_array) {
-                if let Some(booted) = items
-                    .iter()
-                    .position(|item| item.get("booted").and_then(Value::as_bool) == Some(true))
-                {
-                    state.pending_known = true;
-                    if let Some(pending) = items.get(..booted).and_then(|items| items.first()) {
-                        state.pending = pending
-                            .get("version")
-                            .and_then(Value::as_str)
-                            .or_else(|| pending.get("checksum").and_then(Value::as_str))
-                            .map(|value| clean(value, 60))
-                            .or(Some("待启动部署".into()));
-                    }
-                }
-            }
-        }
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        let common = PathBuf::from(home).join(".local/share/Steam/steamapps/common");
-        state.proton = text(&common.join("Proton 11.0 (ARM64)/version"))
-            .and_then(|text| text.lines().next().map(|line| clean(line, 100)));
-        state.runtime =
-            text(&common.join("SteamLinuxRuntime_4-arm64/VERSIONS.txt")).and_then(|text| {
-                text.lines()
-                    .find(|line| {
-                        line.starts_with("SteamLinuxRuntime") || line.starts_with("pressure-vessel")
-                    })
-                    .map(|line| clean(line, 110))
-            });
-    }
-    state
-}
-
-fn parse_update(text: &str) -> UpdateState {
-    let mut state = UpdateState::default();
-    for line in text.lines().take(64) {
-        let Some((key, value)) = line.trim().split_once(':') else {
-            continue;
-        };
-        let value = clean(value.trim(), 80);
-        if value.is_empty() {
-            continue;
-        }
-        match key {
-            "Current Version" => state.current = Some(value),
-            "Previous Version" if value != "No previous version available" => {
-                state.previous = Some(value)
-            }
-            "Update Channel" => state.channel = Some(value),
-            _ => {}
-        }
-    }
-    state
-}
-
 fn text(path: &Path) -> Option<String> {
     use std::io::Read;
     let file = fs::File::open(path).ok()?;
@@ -571,14 +490,6 @@ fn text(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_real_update_status_and_never_claims_current_release_is_latest() {
-        let info = parse_update("Operating System:\n  Current Version: 20261010.c3d178c\n  Previous Version: No previous version available\n  Update Channel: beta\n");
-        assert_eq!(info.current.as_deref(), Some("20261010.c3d178c"));
-        assert_eq!(info.channel.as_deref(), Some("beta"));
-        assert!(!info.pending_known && info.previous.is_none() && info.pending.is_none());
-    }
 
     #[test]
     fn reads_display_without_mistaking_requested_value_for_actual() {

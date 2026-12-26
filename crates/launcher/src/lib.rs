@@ -10,6 +10,7 @@ mod locale;
 mod nested;
 mod process;
 mod steam;
+pub mod steam_update;
 
 use serde::{Deserialize, Serialize};
 use std::{

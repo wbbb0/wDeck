@@ -1,0 +1,177 @@
+use super::*;
+use std::{
+    ffi::OsStr,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::PathBuf,
+};
+
+fn installation(home: &Path) -> PathBuf {
+    let root = home.join(".local/share/Steam");
+    let package = root.join("package");
+    fs::create_dir_all(&package).unwrap();
+    for (name, build) in [
+        ("steam_client_steamdeck_publicbeta_linuxarm64", 1793740892),
+        ("steam_client_steamdeck_stable_linuxarm64", 1792618285),
+        ("steam_client_linuxarm64", 1999999999),
+    ] {
+        fs::write(
+            package.join(format!("{name}.installed")),
+            b"androidarm64/,-1;1793651758;0\nVERSION=3\n",
+        )
+        .unwrap();
+        fs::write(
+            package.join(format!("{name}.manifest")),
+            format!(r#""linuxarm64" {{ "version" "{build}" }} "kvsignatures" {{ "sig" "test" }}"#),
+        )
+        .unwrap();
+    }
+    fs::write(package.join("beta"), "steamdeck_stable\n").unwrap();
+    root
+}
+
+#[test]
+fn only_the_active_deck_channel_and_its_inventory_establish_a_local_build() {
+    let home = tempfile::tempdir().unwrap();
+    let package = installation(home.path()).join("package");
+    let stable = local(home.path()).unwrap();
+    assert_eq!(stable.version, 1792618285);
+    fs::write(package.join("beta"), "steamdeck_publicbeta").unwrap();
+    let beta = local(home.path()).unwrap();
+    assert_eq!(beta.version, 1793740892);
+    assert_ne!(stable.channel, beta.channel);
+    fs::remove_file(package.join(format!("{}.installed", beta.manifest))).unwrap();
+    assert!(local(home.path()).is_err());
+    for invalid in [
+        "",
+        "publicbeta",
+        "../steamdeck_stable",
+        "steamdeck_stable\njunk",
+    ] {
+        fs::write(package.join("beta"), invalid).unwrap();
+        assert!(local(home.path()).is_err());
+    }
+    fs::remove_file(package.join("beta")).unwrap();
+    assert!(local(home.path()).is_err());
+}
+
+#[test]
+fn accepts_only_a_single_numeric_arm_build() {
+    for bad in [
+        r#""ubuntu12" { "version" "2" }"#,
+        r#""linuxarm64" { "version" "0" }"#,
+        r#""linuxarm64" { "version" "3" "VERSION" "5" }"#,
+        r#""linuxarm64" { "version" "-23" }"#,
+        r#""linuxarm64" { "version" "18446744073709551616" }"#,
+        r#""linuxarm64" { "version" "1""#,
+    ] {
+        assert_eq!(version(bad.as_bytes()), None);
+    }
+}
+
+#[test]
+fn check_uses_the_steam_route_and_constant_valve_url() {
+    let home = tempfile::tempdir().unwrap();
+    installation(home.path());
+    let client = local(home.path()).unwrap();
+    for route in [
+        Route::default(),
+        Route::Http {
+            endpoint: "http://steam.example:9000".parse().unwrap(),
+            no_proxy: "localhost,.example.test".into(),
+        },
+    ] {
+        let cmd = request(&client, &route);
+        assert_eq!(cmd.get_args().next(), Some(OsStr::new("--disable")));
+        assert_eq!(
+            cmd.get_args().last(),
+            Some(OsStr::new(
+                "https://client-update.steamstatic.com/steam_client_steamdeck_stable_linuxarm64"
+            ))
+        );
+        let env = cmd.get_envs().collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(
+            env.get(OsStr::new("NO_PROXY")).copied().flatten(),
+            Some(OsStr::new(route.no_proxy()))
+        );
+        assert_eq!(
+            env.get(OsStr::new("https_proxy")).copied().flatten(),
+            route.endpoint().map(|v| OsStr::new(v.url()))
+        );
+    }
+}
+
+#[test]
+fn observes_only_new_complete_bootstrap_events_including_rotation() {
+    let home = tempfile::tempdir().unwrap();
+    let logs = installation(home.path()).join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    let path = logs.join("bootstrap_log.txt");
+    let ts = "[2026-12-26 04:31:06]";
+    fs::write(
+        &path,
+        format!("{ts} Verification complete\n{ts} Fatal error: old"),
+    )
+    .unwrap();
+    let mut watch = Watch::start(home.path());
+    assert_eq!(watch.poll(), None);
+    let append = |s: &str| {
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(s.as_bytes()).unwrap();
+    };
+    append(" failure\n");
+    assert_eq!(watch.poll(), None);
+    append(&format!(
+        "{ts} Startup - updater built Nov 2\n{ts} Downloading update (2,230 of "
+    ));
+    assert_eq!(watch.poll(), Some(Phase::Checking));
+    assert_eq!(watch.poll(), None);
+    append("8,920 KB)...\n");
+    assert_eq!(watch.poll(), Some(Phase::Downloading(Some(25))));
+    append(&format!("{ts} Downloading update (55 of 0 KB)...\n"));
+    assert_eq!(watch.poll(), Some(Phase::Downloading(None)));
+    append(&format!("{ts} Download skipped: /steam_client_steamdeck_stable_linuxarm64 version 12, installed version 11, existing pending version 12\n"));
+    assert_eq!(watch.poll(), Some(Phase::Pending));
+    append(&format!("{ts} Found pending update\n"));
+    assert_eq!(watch.poll(), Some(Phase::Installing));
+    fs::write(&path, format!("{ts} Installing update...\n")).unwrap();
+    assert_eq!(watch.poll(), Some(Phase::Installing));
+    fs::rename(&path, logs.join("old")).unwrap();
+    fs::write(
+        &path,
+        format!("{ts} Verification complete\n{ts} Restarting Steam...\n"),
+    )
+    .unwrap();
+    assert_eq!(watch.poll(), Some(Phase::Restarting));
+    append(&"a".repeat(64 * 1024));
+    append(&format!("\n{ts} Verifying installation...\n"));
+    assert_eq!(watch.poll(), Some(Phase::Verifying));
+    append(&format!("{ts} Update failed\n"));
+    assert_eq!(watch.poll(), Some(Phase::Failed));
+}
+
+#[test]
+fn records_a_late_log_without_exposing_unknown_lines_or_failure_on_cdn_retry() {
+    let home = tempfile::tempdir().unwrap();
+    let logs = installation(home.path()).join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    let path = logs.join("bootstrap_log.txt");
+    let mut watch = Watch::start(home.path());
+    assert_eq!(watch.poll(), None);
+    let ts = "[2026-12-26 04:31:06]";
+    fs::write(
+        &path,
+        format!("{ts} Startup - updater built yesterday\n{ts} Download failed: http error 0\n"),
+    )
+    .unwrap();
+    assert_eq!(watch.poll(), Some(Phase::Checking));
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    writeln!(file, "{ts} Download skipped: /steam_client_steamdeck_publicbeta_linuxarm64 version 1, installed version 1, existing pending version 0").unwrap();
+    assert_eq!(watch.poll(), Some(Phase::Ready));
+    writeln!(
+        file,
+        "{ts} Steam Client launched with: example\nUntrusted Update failed"
+    )
+    .unwrap();
+    assert_eq!(watch.poll(), None);
+}

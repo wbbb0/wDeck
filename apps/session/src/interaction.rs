@@ -170,6 +170,11 @@ impl Core {
             {
                 self.open(r, route)?
             }
+            Command::Switch { id }
+                if r == Role::Switcher && id == updater::SYSTEM && self.updater.active() =>
+            {
+                self.update_task(true)?
+            }
             Command::Switch { id } if r == Role::Switcher && self.known_task(&id) => {
                 self.depart(&id, 0)?
             }

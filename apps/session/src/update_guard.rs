@@ -1,5 +1,5 @@
 //! Best-effort preflight at session transitions only. Armada's updater is
-//! independent of Steam library, game and download state. Never control it.
+//! independent of Steam library, game and download state. This check is read-only.
 use std::{
     fs,
     io::{self, Read},
@@ -11,6 +11,18 @@ pub(crate) const BUSY: &str = "Armada 正在检查或安装系统更新，请完
 pub(crate) const UNKNOWN: &str = "暂时无法确认系统更新状态，请稍后重试";
 
 pub(crate) fn check() -> wdeck_launcher::Result<()> {
+    match wdeck_device::armada::job() {
+        Ok(Some(job)) if job.state == "running" => match wdeck_device::armada::worker_active() {
+            Ok(true) => return Err(LauncherError::SystemUpdating),
+            Err(_) => return Err(LauncherError::SystemActivityUnknown),
+            Ok(false) => {}
+        },
+        Err(_) => return Err(LauncherError::SystemActivityUnknown),
+        _ => {}
+    }
+    vendor_idle()
+}
+pub(crate) fn vendor_idle() -> wdeck_launcher::Result<()> {
     match updating(Path::new("/proc")) {
         Ok(false) => Ok(()),
         Ok(true) => Err(LauncherError::SystemUpdating),

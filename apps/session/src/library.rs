@@ -218,6 +218,14 @@ impl Core {
                 ..Default::default()
             });
         }
+        if let Some(status) = self.updater.system_status() {
+            list.push(Card {
+                id: updater::SYSTEM.into(),
+                title: "Armada 系统更新".into(),
+                subtitle: status,
+                ..Default::default()
+            });
+        }
         list.extend(self.workflow.cards());
         list.extend(self.tasks.cards(
             &self.games,
@@ -298,9 +306,23 @@ impl Core {
         Ok(())
     }
     pub(super) fn shutdown_steam(&mut self) -> Result<()> {
+        self.request_steam_exit(None)
+    }
+    pub(super) fn restart_steam(&mut self) -> Result<()> {
+        if !self.tasks.steam_ready || self.updater.restart.is_some() {
+            self.inform("Steam 尚未就绪，请稍后重试");
+            return Ok(());
+        }
+        let ticket = Instant::now() + wdeck_launcher::STEAM_SHUTDOWN_TIMEOUT;
+        self.request_steam_exit(Some(ticket))?;
+        self.updater.restart = Some(ticket);
+        Ok(())
+    }
+    fn request_steam_exit(&mut self, restart: Option<Instant>) -> Result<()> {
         self.run
             .requests
             .try_send(Start::ShutdownSteam {
+                restart,
                 busy: self.monitor.install_pending
                     || self.tasks.steam_busy(&self.games, &self.pending_launch),
             })
@@ -371,6 +393,12 @@ impl Core {
         Ok(())
     }
     fn launch(&mut self, id: &str, action: Start, app: Option<u32>) -> Result<()> {
+        if (self.updater.active() || self.updater.restart.is_some())
+            && matches!(&action, Start::Steam { .. } | Start::Client)
+        {
+            self.inform("请等待更新任务完成");
+            return Ok(());
+        }
         let install_request = matches!(
             action,
             Start::Steam {
@@ -682,6 +710,11 @@ impl Core {
             }
             // A slow filesystem operation may still hold the install or its saves.
             // Keep ownership until an error/exit or an acknowledged Steam URI.
+            if id == "steam" && self.run.steam_starting && self.dispatched.contains(&id) {
+                // The UI handoff expired, but the updater can still be downloading.
+                self.launch_focused(&id);
+                continue;
+            }
             if self.dispatched.remove(&id)
                 && self.tasks.groups.get(&id).is_some_and(|g| g.is_empty())
                 && !self.tasks.steam_games.contains(&id)
@@ -725,7 +758,10 @@ impl Core {
     }
     pub(super) fn runtime(&mut self, event: Update) -> Result<()> {
         let steam_refresh = match &event {
-            Update::Steam { .. } | Update::InstallSubmitted(_) => true,
+            Update::Steam { .. }
+            | Update::SteamStarting
+            | Update::SteamCloseFailed(_)
+            | Update::InstallSubmitted(_) => true,
             Update::Error(task, _) | Update::Dispatched(task) | Update::Finished(task) => {
                 task == "steam" || self.tasks.steam_games.contains(task)
             }
@@ -752,7 +788,29 @@ impl Core {
                 }
             }
             Update::Warning(message) => self.inform(message),
+            Update::SteamStarting => {
+                self.updater.watch_steam(&self.paths.home);
+                self.run.steam_starting = true;
+                self.tasks.steam_ready = false;
+                self.tasks.bind("steam", Some(769));
+                self.tasks.groups.entry("steam".into()).or_default().clear();
+                self.cards();
+            }
+            Update::SteamRestartReady(ticket) => {
+                let restart = self.updater.restart == Some(ticket);
+                self.runtime(Update::Finished("steam".into()))?;
+                if restart
+                    && ticket > Instant::now()
+                    && !self.updater.active()
+                    && !self.tasks.present("steam")
+                    && self.control.leaving.is_none()
+                {
+                    self.updater.watch_steam(&self.paths.home);
+                    self.steam()?;
+                }
+            }
             Update::SteamCloseFailed(message) => {
+                self.updater.restart = None;
                 self.activity.clear_exit("steam");
                 self.cards();
                 self.inform(message);
@@ -778,6 +836,8 @@ impl Core {
                 let missed =
                     self.pending_launch.contains_key(&id) && id != "steam" && !self.known_task(&id);
                 if id == "steam" {
+                    self.run.steam_starting = false;
+                    self.updater.restart = None;
                     self.activity.clear_exit("steam");
                     self.tasks.steam_ready = false;
                     // The runtime's event queue is ordered. An unacknowledged
@@ -802,6 +862,11 @@ impl Core {
                     self.pending_backups.insert(id.clone());
                 }
                 self.forget_run(&id)?;
+                if id == "steam" {
+                    self.updater.stop_watching();
+                    self.updater
+                        .client_probe(&self.paths.home, updater::Request::Local);
+                }
                 if missed {
                     self.record_failure(
                         &id,
@@ -815,6 +880,7 @@ impl Core {
                 games,
             } => {
                 let present = self.tasks.present("steam");
+                self.run.steam_starting = false;
                 let before = self.tasks.steam_games.clone();
                 let mut fresh = HashSet::new();
                 self.tasks.steam_ready = ready;
@@ -855,7 +921,10 @@ impl Core {
                 self.backup_complete(&task, &status)?;
             }
             Update::Error(task, message) => {
-                if self.pending_launch.contains_key(&task)
+                if task == "steam" && (self.run.steam_starting || self.tasks.steam_ready) {
+                    // Failure of a URI or secondary request doesn't end a live bootstrap.
+                    self.launch_focused(&task);
+                } else if self.pending_launch.contains_key(&task)
                     || (task == "steam" && !self.tasks.steam_ready)
                 {
                     self.forget_run(&task)?;
@@ -870,6 +939,12 @@ impl Core {
         self.refresh_activity()?;
         if steam_refresh {
             self.refresh_steam_details()?;
+            if matches!(
+                self.pages.view(Role::Home),
+                Some(View::Updates(updater::Screen::Hub | updater::Screen::Steam))
+            ) {
+                self.render_page(Role::Home)?;
+            }
         }
         Ok(())
     }

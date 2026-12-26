@@ -60,15 +60,7 @@ fn finish_check(stack: &mut [View], ticket: u64) -> Option<Box<Review>> {
 }
 
 impl Core {
-    pub(super) fn updates_fields(&self, page: &mut Page) {
-        let version = self
-            .paths
-            .bin
-            .parent()
-            .filter(|p| p.parent().is_some_and(|d| d.ends_with("releases")))
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or(env!("CARGO_PKG_VERSION"));
+    pub(super) fn runtime_fields(&self, page: &mut Page) {
         let count = affected(&self.games, self.control.fingerprint.as_ref()).count();
         let note = if self.control.fingerprint.is_none() {
             "未检测到完整运行器，请在 Steam 中检查下载"
@@ -77,46 +69,37 @@ impl Core {
         } else {
             "已绑定的游戏均使用当前版本"
         };
-        let actions = [
-            Field::new("version.wdeck", "wDeck")
-                .value(version)
-                .readonly(),
+        page.push(
             Field::new("updates.games", "Proton 兼容性")
+                .section("运行环境")
                 .value(format!("{count} 项"))
                 .note(note),
+        );
+        if let Some(f) = &self.control.fingerprint {
+            page.push(
+                Field::new("runtime.proton", "Proton")
+                    .value(&f.proton_build)
+                    .readonly(),
+            );
+            page.push(
+                Field::new("runtime.linux", "Steam Linux Runtime")
+                    .value(&f.runtime_build)
+                    .readonly(),
+            );
+        }
+        page.push(
             Field::new("updates.check", "重新检查运行器")
                 .note("只检查本机安装")
                 .unavailable_if(self.monitor.catalog.busy(), "正在检查"),
-            Field::new("updates.steam", "打开 Steam")
-                .note("管理 Steam、Proton 和 Linux Runtime")
-                .glyph("steam"),
-            Field::new("updates.diagnostics", "本机诊断摘要").note("设备能力与本次会话异常"),
-        ];
-        page.fields.splice(0..0, actions);
-        page.push(
-            Field::new("updates.system", "系统与驱动")
-                .note("返回 Armada 的原版 Steam 或桌面管理系统更新")
-                .readonly(),
         );
     }
-    pub(super) fn update_action(&mut self, r: Role, key: &str) -> Result<()> {
-        match key {
-            "updates.games" => self.push(r, View::Runtimes(0)),
-            "updates.diagnostics" => self.push(r, View::Diagnostics),
-            "updates.steam" => self.steam(),
-            "updates.check" => {
-                if self
-                    .monitor
-                    .catalog
-                    .start(|| self.workers.queue(Work::ManualScan))
-                {
-                    self.render_page(r)
-                } else {
-                    self.inform("请等待当前检查完成");
-                    Ok(())
-                }
-            }
-            _ => Ok(()),
+    pub(super) fn scan_runtimes(&mut self) {
+        if !self
+            .monitor
+            .catalog
+            .start(|| self.workers.queue(Work::ManualScan))
+        {
+            self.inform("请等待当前检查完成");
         }
     }
     pub(super) fn diagnostics(&self) -> Page {
@@ -359,8 +342,10 @@ impl Core {
                 self.render_page(r)?;
                 continue;
             }
-            if matches!(self.pages.view(r),Some(View::Device(ref section)) if section=="updates")
-                && !self.pages.device.contains_key(&r)
+            if matches!(
+                self.pages.view(r),
+                Some(View::Updates(updater::Screen::Hub))
+            ) && !self.pages.device.contains_key(&r)
                 && self.focus.active().is_some_and(|v| v.role == Some(r))
             {
                 self.render_page(r)?;

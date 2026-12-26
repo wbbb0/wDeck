@@ -39,6 +39,7 @@ pub enum Start {
     },
     ShutdownSteam {
         busy: bool,
+        restart: Option<Instant>,
     },
     Windows(Vec<Process>),
     Stop,
@@ -48,6 +49,8 @@ pub enum Update {
     Nested(String, Uuid),
     StopOffer(String, Option<StopOffer>),
     Warning(&'static str),
+    SteamStarting,
+    SteamRestartReady(Instant),
     SteamCloseFailed(&'static str),
     Dispatched(String),
     InstallSubmitted(Option<&'static str>),
@@ -67,6 +70,8 @@ pub enum Update {
 pub struct Runtime {
     pub requests: Sender<Start>,
     pub messages: Receiver<Update>,
+    // The last observed bootstrap state. It grants no window or shutdown rights.
+    pub(super) steam_starting: bool,
 }
 struct Native {
     handle: launch::LaunchedGame,
@@ -156,6 +161,7 @@ struct Steam {
     live: bool,
     ready: bool,
     shutdown: bool,
+    restart: Option<Instant>,
     pending: Option<SteamOpen>,
     last: Option<SteamGroups>,
 }
@@ -323,16 +329,19 @@ impl Steam {
         }
         Ok(self.client.as_mut().unwrap())
     }
-    fn start(&mut self, game: Option<SteamOpen>) -> launch::Result<()> {
+    fn start(&mut self, game: Option<SteamOpen>, tx: &Sender<Update>) -> launch::Result<()> {
         let manager = game.is_none();
         if self.shutdown || game.is_some() && self.pending.is_some() {
             return Err(launch::LauncherError::SteamBusy);
         }
         let client = self.init()?;
-        if manager {
-            client.manage()?;
+        let state = if manager {
+            client.manage()?
         } else {
-            client.start()?;
+            client.start()?
+        };
+        if state == SteamStatus::Starting {
+            self.starting(tx);
         }
         self.live = true;
         if game.is_some() {
@@ -340,7 +349,23 @@ impl Steam {
         }
         Ok(())
     }
-    fn close(&mut self, busy: bool, tx: &Sender<Update>) -> launch::Result<()> {
+    fn starting(&mut self, tx: &Sender<Update>) {
+        if !self.live || self.ready {
+            self.ready = false;
+            let _ = tx.send(Update::SteamStarting);
+        }
+    }
+    fn close(
+        &mut self,
+        busy: bool,
+        restart: Option<Instant>,
+        tx: &Sender<Update>,
+    ) -> launch::Result<()> {
+        if restart
+            .is_some_and(|deadline| deadline <= Instant::now() || !self.ready || self.shutdown)
+        {
+            return Err(launch::LauncherError::SteamNotReady);
+        }
         if self.shutdown {
             return Ok(());
         }
@@ -348,17 +373,28 @@ impl Steam {
         let state = self
             .init()?
             .shutdown_checked(active, crate::update_guard::check)?;
+        // Only a shutdown actually dispatched to the verified client can
+        // authorize restarting. An already stopped client is not a receipt.
+        if state == SteamShutdown::Requested {
+            self.restart = restart;
+        }
         self.shutdown_state(state, tx);
         Ok(())
     }
     fn detach(&mut self, tx: &Sender<Update>) {
+        self.finish(tx, None);
+    }
+    fn finish(&mut self, tx: &Sender<Update>, restart: Option<Instant>) {
         let was_live = self.live || self.ready || self.shutdown;
         if let Some(request) = self.pending.take() {
             let _ = tx.send(request.result(Some("Steam 未能完成启动")));
         }
         *self = Self::default();
         if was_live {
-            let _ = tx.send(Update::Finished("steam".into()));
+            let _ = tx.send(match restart {
+                Some(ticket) => Update::SteamRestartReady(ticket),
+                None => Update::Finished("steam".into()),
+            });
         }
     }
     fn failed(&mut self, tx: &Sender<Update>, task: String, error: launch::LauncherError) {
@@ -384,9 +420,10 @@ impl Steam {
     fn shutdown_state(&mut self, state: SteamShutdown, tx: &Sender<Update>) {
         match state {
             SteamShutdown::Requested | SteamShutdown::Waiting => self.shutdown = true,
-            SteamShutdown::Complete => self.detach(tx),
+            SteamShutdown::Complete => self.finish(tx, self.restart),
             SteamShutdown::TimedOut => {
                 self.shutdown = false;
+                self.restart = None;
                 let _ = tx.send(Update::SteamCloseFailed("Steam 尚未退出，已停止等待"));
             }
         }
@@ -405,7 +442,11 @@ impl Steam {
             return Ok(());
         };
         match client.status()? {
-            SteamStatus::Starting | SteamStatus::Stopping => return Ok(()),
+            SteamStatus::Starting => {
+                self.starting(tx);
+                return Ok(());
+            }
+            SteamStatus::Stopping => return Ok(()),
             SteamStatus::External => return Err(launch::LauncherError::SteamExternalClient),
             SteamStatus::Stopped => {
                 self.detach(tx);
@@ -623,7 +664,7 @@ impl Runtime {
                             });
                         }
                         Start::Client => {
-                            if let Err(e) = steam.start(None) {
+                            if let Err(e) = steam.start(None, &tx) {
                                 steam.failed(&tx, "steam".into(), e);
                             } else {
                                 let _ = tx.send(Update::Dispatched("steam".into()));
@@ -643,15 +684,15 @@ impl Runtime {
                             };
                             if Instant::now() >= deadline {
                                 let _ = tx.send(request.result(Some(EXPIRED)));
-                            } else if let Err(error) = steam.start(Some(request.clone())) {
+                            } else if let Err(error) = steam.start(Some(request.clone()), &tx) {
                                 if error == launch::LauncherError::SteamExternalClient {
                                     steam.detach(&tx);
                                 }
                                 let _ = tx.send(request.result(Some(reason(error))));
                             }
                         }
-                        Start::ShutdownSteam { busy } => {
-                            if let Err(e) = steam.close(busy, &tx) {
+                        Start::ShutdownSteam { busy, restart } => {
+                            if let Err(e) = steam.close(busy, restart, &tx) {
                                 steam.close_failed(&tx, e);
                             }
                         }
@@ -788,7 +829,11 @@ impl Runtime {
                 }
             }
         });
-        Self { requests, messages }
+        Self {
+            requests,
+            messages,
+            steam_starting: false,
+        }
     }
 }
 impl Drop for Runtime {
@@ -1051,6 +1096,67 @@ exit 0
     }
 
     #[test]
+    fn only_a_clean_shutdown_can_return_the_requested_restart_ticket() {
+        let (tx, rx) = bounded(8);
+        let ticket = Instant::now() + launch::STEAM_SHUTDOWN_TIMEOUT;
+        let stopping = || Steam {
+            live: true,
+            ready: true,
+            shutdown: true,
+            restart: Some(ticket),
+            ..Default::default()
+        };
+        let mut state = stopping();
+        state.monitor_failed(&tx, launch::LauncherError::SteamExternalClient);
+        assert!(matches!(rx.try_recv(), Ok(Update::Finished(id)) if id=="steam"));
+        assert!(matches!(rx.try_recv(), Ok(Update::Warning(_))));
+        assert!(state.restart.is_none() && rx.is_empty());
+        state = stopping();
+        state.shutdown_state(SteamShutdown::TimedOut, &tx);
+        state.detach(&tx);
+        assert!(matches!(rx.try_recv(), Ok(Update::SteamCloseFailed(_))));
+        assert!(matches!(rx.try_recv(), Ok(Update::Finished(id)) if id=="steam"));
+        assert!(rx.is_empty());
+        state = stopping();
+        state.shutdown_state(SteamShutdown::Complete, &tx);
+        state.detach(&tx);
+        assert!(matches!(rx.try_recv(), Ok(Update::SteamRestartReady(t)) if t == ticket));
+        assert!(rx.is_empty());
+        assert_eq!(
+            state.close(false, Some(ticket), &tx),
+            Err(launch::LauncherError::SteamNotReady)
+        );
+    }
+
+    #[test]
+    fn a_long_client_bootstrap_retains_its_own_lifetime_after_the_uri_expires() {
+        let (tx, rx) = bounded(8);
+        let mut state = Steam::default();
+        state.starting(&tx);
+        state.live = true;
+        state.pending = Some(SteamOpen {
+            task: "steam".into(),
+            app: "42".into(),
+            installed: false,
+            deadline: Instant::now(),
+        });
+        state.expire_pending(&tx, Instant::now());
+        state.starting(&tx);
+        assert!(matches!(rx.try_recv(), Ok(Update::SteamStarting)));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Update::InstallSubmitted(Some(EXPIRED)))
+        ));
+        assert!(rx.is_empty() && state.live && !state.ready);
+        state.ready = true;
+        state.starting(&tx);
+        assert!(matches!(rx.try_recv(), Ok(Update::SteamStarting)));
+        state.detach(&tx);
+        assert!(matches!(rx.try_recv(), Ok(Update::Finished(id)) if id=="steam"));
+        assert!(rx.is_empty());
+    }
+
+    #[test]
     fn shutdown_is_single_flight_and_a_timeout_leaves_the_client_observable() {
         let (tx, rx) = bounded(8);
         let mut state = Steam {
@@ -1059,7 +1165,7 @@ exit 0
             ..Default::default()
         };
         state.shutdown_state(SteamShutdown::Requested, &tx);
-        state.close(false, &tx).unwrap();
+        state.close(false, None, &tx).unwrap();
         assert!(state.shutdown && state.client.is_none() && rx.is_empty());
         state.shutdown_state(SteamShutdown::TimedOut, &tx);
         assert!(state.live && state.ready && !state.shutdown);

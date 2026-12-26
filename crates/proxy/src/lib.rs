@@ -31,6 +31,7 @@ pub enum Scope {
     Wdeck,
     System,
     Steam,
+    Armada,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +48,9 @@ pub struct Settings {
     profiles: Vec<Profile>,
     bypass: Vec<String>,
     assignments: BTreeMap<Scope, Option<String>>,
+    // Keep v2's closed assignment table readable by previous releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    armada_update_profile: Option<String>,
     managed: bool,
     #[serde(flatten)]
     extra: Map<String, Value>,
@@ -59,6 +63,7 @@ impl Default for Settings {
             profiles: vec![],
             bypass: rules::LOOPBACK.map(String::from).into(),
             assignments: SCOPES.into_iter().map(|s| (s, None)).collect(),
+            armada_update_profile: None,
             managed: false,
             extra: Map::new(),
         }
@@ -95,12 +100,15 @@ impl Settings {
         &self.bypass
     }
     pub fn selected(&self, scope: Scope) -> Option<&str> {
+        if scope == Scope::Armada {
+            return self.armada_update_profile.as_deref();
+        }
         self.assignments.get(&scope).and_then(Option::as_deref)
     }
     /// External launch settings are managed together so an unassigned Steam
     /// client cannot inadvertently inherit the newly selected system proxy.
     pub fn managed(&self, scope: Scope) -> bool {
-        scope != Scope::Wdeck && self.managed
+        matches!(scope, Scope::System | Scope::Steam) && self.managed
     }
     pub fn enable_integration(&mut self) {
         self.managed = true;
@@ -116,6 +124,10 @@ impl Settings {
     pub fn assign(&mut self, scope: Scope, id: Option<&str>) -> io::Result<()> {
         if let Some(id) = id {
             self.find(id)?;
+        }
+        if scope == Scope::Armada {
+            self.armada_update_profile = id.map(str::to_owned);
+            return Ok(());
         }
         self.assignments.insert(scope, id.map(str::to_owned));
         if scope != Scope::Wdeck {
@@ -165,7 +177,11 @@ impl Settings {
     }
     pub fn remove_profile(&mut self, id: &str) -> io::Result<()> {
         let index = self.find(id)?;
-        if SCOPES.into_iter().any(|s| self.selected(s) == Some(id)) {
+        if SCOPES
+            .into_iter()
+            .chain([Scope::Armada])
+            .any(|s| self.selected(s) == Some(id))
+        {
             return Err(invalid("该代理正在使用，请先解除所有分配"));
         }
         self.profiles.remove(index);
@@ -234,6 +250,11 @@ impl Settings {
         if self.proxy_schema != FORMAT
             || self.profiles.len() > MAX_PROFILES
             || self.assignments.len() != SCOPES.len()
+            || self.assignments.contains_key(&Scope::Armada)
+            || self
+                .armada_update_profile
+                .as_ref()
+                .is_some_and(|id| Uuid::parse_str(id).is_err())
         {
             return Err(invalid("代理配置版本或内容无效"));
         }

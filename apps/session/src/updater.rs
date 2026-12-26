@@ -1,0 +1,804 @@
+//! Update workers report facts only. Authorization, UI and SQLite stay with the session.
+use super::*;
+mod jobs;
+use pages::View;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use steam::Phase;
+use wdeck_device::armada as os;
+use wdeck_launcher::steam_update as steam;
+use wdeck_proxy::{Route as NetworkRoute, Scope, Settings};
+
+pub(super) const SYSTEM: &str = "updates.armada";
+pub(super) const CLIENT: &str = "updates.client";
+const DAY: i64 = 86_400_000;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum Screen {
+    Hub,
+    Armada,
+    Steam,
+    Preferences,
+    Confirm(Box<Proposal>),
+    OpenSteam(bool),
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Proposal {
+    pub local: os::Local,
+    pub action: os::Action,
+    pub key: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) enum Schedule {
+    Off,
+    Startup,
+    #[default]
+    Daily,
+    Weekly,
+}
+impl Schedule {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Startup, Self::Daily, Self::Weekly];
+    fn due(self, last: i64, now: i64, first: bool) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Startup => first,
+            Self::Daily | Self::Weekly => {
+                last <= 0
+                    || last > now
+                    || now - last >= if self == Self::Daily { DAY } else { 7 * DAY }
+            }
+        }
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Cache<T> {
+    key: String,
+    at: i64,
+    result: T,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct Preferences {
+    schedule: Schedule,
+    notify: bool,
+    system: Option<Cache<os::Candidate>>,
+    client: Option<Cache<u64>>,
+    deployment: Option<String>,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            schedule: Schedule::Daily,
+            notify: true,
+            system: None,
+            client: None,
+            deployment: None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Request {
+    Local,
+    Check,
+    Automatic,
+}
+pub(super) struct Source<L> {
+    pub local: Option<L>,
+    pub key: String,
+    pub error: String,
+    pending: Option<Request>,
+    retry: Option<Request>,
+    last_attempt: i64,
+    checked_this_boot: bool,
+}
+impl<L> Default for Source<L> {
+    fn default() -> Self {
+        Self {
+            local: None,
+            key: String::new(),
+            error: String::new(),
+            pending: None,
+            retry: None,
+            last_attempt: 0,
+            checked_this_boot: false,
+        }
+    }
+}
+impl<L> Source<L> {
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn checking(&self) -> bool {
+        self.pending.is_some_and(|r| r != Request::Local)
+    }
+    fn begin(&mut self, req: Request) -> bool {
+        if let Some(old) = self.pending {
+            if old == Request::Local && req != Request::Local {
+                self.retry = Some(req);
+            }
+            return false;
+        }
+        self.pending = Some(req);
+        if self.checking() {
+            self.error.clear();
+            self.checked_this_boot = true;
+            self.last_attempt = db::now();
+        }
+        true
+    }
+    fn invalidate(&mut self) {
+        self.key.clear();
+        self.error.clear();
+        self.last_attempt = 0;
+        if self.busy() {
+            self.retry = Some(Request::Local);
+        }
+    }
+    fn accept<T>(&mut self, cache: &mut Option<Cache<T>>, r: Report<L, T>) -> bool {
+        let checking = self.checking();
+        self.pending = None;
+        if self.retry.is_some() {
+            return false;
+        }
+        let new_key = r.key;
+        if self.key != new_key {
+            self.error.clear();
+            if !checking {
+                self.last_attempt = 0;
+            }
+        }
+        self.key = new_key;
+        self.local = r.local;
+        if cache.as_ref().is_some_and(|c| c.key != self.key) {
+            *cache = None;
+        }
+        match r.online {
+            Err(error) => self.error = error,
+            Ok(Some(result)) => {
+                self.error.clear();
+                *cache = Some(Cache {
+                    key: self.key.clone(),
+                    at: db::now(),
+                    result,
+                });
+                return checking;
+            }
+            Ok(None) => {}
+        }
+        false
+    }
+}
+struct Report<L, T> {
+    local: Option<L>,
+    key: String,
+    online: Result<Option<T>, String>,
+}
+fn route(scope: Scope) -> Result<NetworkRoute, String> {
+    Settings::load()
+        .and_then(|s| s.route(scope))
+        .map_err(|_| "代理配置不可用，请在网络代理中重新选择".into())
+}
+fn identity(source: &str, r: &NetworkRoute) -> String {
+    let mut h = Sha256::new();
+    h.update(source);
+    h.update([0]);
+    h.update(serde_json::to_vec(r).expect("serializable route"));
+    format!("{:x}", h.finalize())
+}
+fn system_key(l: &os::Local) -> String {
+    format!(
+        "{}|{}|{}|{:?}|{:?}|{}",
+        l.repository, l.digest, l.channel, l.pending, l.pending_digest, l.rollback
+    )
+}
+fn probe<L, T>(
+    local: Result<L, String>,
+    scope: Scope,
+    source: impl Fn(&L) -> String,
+    req: Request,
+    check: impl FnOnce(&L, &NetworkRoute) -> Result<T, String>,
+) -> Report<L, T> {
+    let local = match local {
+        Ok(v) => v,
+        Err(e) => {
+            return Report {
+                local: None,
+                key: String::new(),
+                online: Err(e),
+            }
+        }
+    };
+    let mut key = String::new();
+    let online = route(scope).and_then(|r| {
+        key = identity(&source(&local), &r);
+        if req == Request::Local {
+            return Ok(None);
+        }
+        let result = check(&local, &r)?;
+        if route(scope)? != r {
+            return Err("代理已更改，请重新检查".into());
+        }
+        Ok(Some(result))
+    });
+    Report {
+        local: Some(local),
+        key,
+        online,
+    }
+}
+enum Reply {
+    System(Box<Report<os::Local, os::Candidate>>),
+    Steam(Report<steam::Local, u64>),
+    Accepted(Result<String, String>, Option<String>),
+    Job(Result<Option<os::Job>, String>, bool),
+    Log(u64, Option<Phase>),
+}
+pub(super) struct Center {
+    tx: Sender<Reply>,
+    rx: Receiver<Reply>,
+    pub system: Source<os::Local>,
+    pub client: Source<steam::Local>,
+    prefs: Preferences,
+    pub writable: bool,
+    warmup: bool,
+    last_receipt: Instant,
+    next_auto: Instant,
+    next_job: Option<Instant>,
+    polling: bool,
+    submitting: bool,
+    expected: Option<String>,
+    pub job: Option<os::Job>,
+    pub job_error: String,
+    watch: Option<Sender<()>>,
+    watch_generation: u64,
+    pub phase: Option<Phase>,
+    pub restart: Option<Instant>,
+}
+impl Center {
+    pub fn new(db: &rusqlite::Connection, managed: bool) -> Self {
+        let (tx, rx) = bounded(8);
+        let now = Instant::now();
+        let writable = managed && !enabled("WDECK_TRIAL");
+        Self {
+            tx,
+            rx,
+            prefs: db::preference(db, "update_center")
+                .ok()
+                .flatten()
+                .unwrap_or_default(),
+            system: Source::default(),
+            client: Source::default(),
+            writable,
+            warmup: true,
+            last_receipt: now,
+            next_auto: now + Duration::from_secs(12),
+            next_job: Some(now),
+            polling: false,
+            submitting: false,
+            expected: None,
+            job: None,
+            job_error: String::new(),
+            watch: None,
+            watch_generation: 0,
+            phase: None,
+            restart: None,
+        }
+    }
+    pub fn candidate(&self) -> Option<&os::Candidate> {
+        self.prefs
+            .system
+            .as_ref()
+            .filter(|c| c.key == self.system.key)
+            .map(|c| &c.result)
+    }
+    pub fn latest(&self) -> Option<u64> {
+        self.prefs
+            .client
+            .as_ref()
+            .filter(|c| c.key == self.client.key)
+            .map(|c| c.result)
+    }
+    pub fn last(&self, system: bool) -> Option<i64> {
+        if system {
+            self.prefs
+                .system
+                .as_ref()
+                .filter(|c| c.key == self.system.key)
+                .map(|c| c.at)
+        } else {
+            self.prefs
+                .client
+                .as_ref()
+                .filter(|c| c.key == self.client.key)
+                .map(|c| c.at)
+        }
+    }
+    pub fn schedule(&self) -> Schedule {
+        self.prefs.schedule
+    }
+    pub fn unverified_deployment(&self) -> bool {
+        self.prefs.deployment.as_ref().is_some_and(|target| {
+            self.system
+                .local
+                .as_ref()
+                .is_some_and(|l| l.pending.is_some() && l.pending_digest.as_ref() != Some(target))
+        })
+    }
+    pub fn notify(&self) -> bool {
+        self.prefs.notify
+    }
+    pub fn option(&mut self, db: &rusqlite::Connection, key: &str, value: &str) -> Result<()> {
+        let old = (self.prefs.notify, self.prefs.schedule);
+        match key {
+            "notify" => self.prefs.notify = value == "true",
+            "frequency" => {
+                if let Some(s) = value
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| Schedule::ALL.get(i))
+                {
+                    self.prefs.schedule = *s;
+                }
+            }
+            _ => return Ok(()),
+        }
+        if let Err(e) = db::set(db, "update_center", &self.prefs) {
+            (self.prefs.notify, self.prefs.schedule) = old;
+            return Err(e);
+        }
+        Ok(())
+    }
+    fn spawn(&self, task: impl FnOnce() -> Reply + Send + 'static) -> bool {
+        let tx = self.tx.clone();
+        thread::Builder::new()
+            .name("update-query".into())
+            .spawn(move || {
+                let _ = tx.send(task());
+            })
+            .is_ok()
+    }
+    pub fn active(&self) -> bool {
+        self.submitting
+            || self.expected.is_some()
+            || self.job.as_ref().is_some_and(|j| j.state == "running")
+    }
+    pub fn prevent_sleep(&self) -> bool {
+        self.active()
+            || self.restart.is_some()
+            || matches!(
+                self.phase,
+                Some(
+                    Phase::Downloading(_)
+                        | Phase::Installing
+                        | Phase::Verifying
+                        | Phase::Restarting
+                )
+            )
+    }
+    pub fn system_busy(&self) -> bool {
+        self.active() || self.system.busy()
+    }
+    pub fn system_status(&self) -> Option<String> {
+        if self.submitting {
+            return Some("正在提交".into());
+        }
+        if self.active() {
+            if !self.job_error.is_empty() {
+                return Some("正在核实更新状态".into());
+            }
+            return Some(match self.job.as_ref() {
+                Some(j) if j.state == "running" => match j.action.as_str() {
+                    "channel" => "正在切换通道".into(),
+                    "rollback" => "正在准备回退".into(),
+                    _ => j.progress.map_or("正在准备更新".into(), |p| {
+                        format!(
+                            "{} · {p}%",
+                            if p < 60 {
+                                "正在下载"
+                            } else if p < 80 {
+                                "正在导入"
+                            } else {
+                                "正在部署"
+                            }
+                        )
+                    }),
+                },
+                _ => "正在启动更新".into(),
+            });
+        }
+        None
+    }
+    pub fn steam_status(&self) -> Option<String> {
+        if self.restart.is_some() {
+            return Some("正在重启 Steam".into());
+        }
+        Some(match self.phase? {
+            Phase::Checking => "Steam 正在检查".into(),
+            Phase::Downloading(Some(n)) => format!("下载中 · {n}%"),
+            Phase::Downloading(None) => "下载中".into(),
+            Phase::Installing => "安装中".into(),
+            Phase::Verifying => "校验中".into(),
+            Phase::Restarting => "重启中".into(),
+            Phase::Pending => "等待重启 Steam".into(),
+            Phase::Failed => "客户端更新失败".into(),
+            Phase::Ready => return None,
+        })
+    }
+    pub fn os_probe(&mut self, req: Request) {
+        if self.active() || !self.system.begin(req) {
+            return;
+        }
+        self.next_job = Some(Instant::now());
+        if !self.spawn(move || {
+            Reply::System(Box::new(probe(
+                os::local(),
+                Scope::Armada,
+                system_key,
+                req,
+                |l, r| {
+                    let candidate = os::check(l, r)?;
+                    if os::local()? != *l {
+                        return Err("系统部署已变化，请重新检查".into());
+                    }
+                    Ok(candidate)
+                },
+            )))
+        }) {
+            self.system.pending = None;
+            self.system.error = "无法启动检查".into()
+        }
+    }
+    pub fn client_probe(&mut self, home: &std::path::Path, req: Request) {
+        if !self.client.begin(req) {
+            return;
+        }
+        let home = home.to_owned();
+        if !self.spawn(move || {
+            Reply::Steam(probe(
+                steam::local(&home),
+                Scope::Steam,
+                |l| format!("{}|{}", l.channel, l.version),
+                req,
+                |l, r| {
+                    let version = steam::check(l, r)?;
+                    if steam::local(&home)? != *l {
+                        return Err("Steam 版本或通道已变化，请重新检查".into());
+                    }
+                    Ok(version)
+                },
+            ))
+        }) {
+            self.client.pending = None;
+            self.client.error = "无法启动检查".into()
+        }
+    }
+    pub fn invalidate(&mut self, system: bool, client: bool) {
+        if system {
+            self.system.invalidate();
+        }
+        if client {
+            self.client.invalidate();
+        }
+    }
+    pub fn submit(&mut self, proposal: Proposal) {
+        if !self.writable
+            || self.system_busy()
+            || self.system.local.as_ref() != Some(&proposal.local)
+            || self.system.key != proposal.key
+        {
+            self.job_error = "系统状态已变化，请重新检查".into();
+            return;
+        }
+        self.job_error.clear();
+        let target = match &proposal.action {
+            os::Action::Install(c) => Some(c.digest.clone()),
+            _ => None,
+        };
+        self.submitting = self.spawn(move || {
+            Reply::Accepted(
+                (|| {
+                    update_guard::check().map_err(|e| run::reason(e).to_owned())?;
+                    let r = route(Scope::Armada)?;
+                    let local = os::local()?;
+                    if local != proposal.local || identity(&system_key(&local), &r) != proposal.key
+                    {
+                        return Err("更新目标或代理已变化，请重新检查".into());
+                    }
+                    os::submit(&local, &proposal.action, &r)
+                })(),
+                target,
+            )
+        });
+        if !self.submitting {
+            self.job_error = "无法提交系统更新".into()
+        }
+    }
+    fn auto(&mut self, home: &std::path::Path) {
+        let now = db::now();
+        let sched = self.schedule();
+        if sched.due(
+            self.last(true)
+                .unwrap_or_default()
+                .max(self.system.last_attempt),
+            now,
+            !self.system.checked_this_boot,
+        ) {
+            self.os_probe(Request::Automatic)
+        }
+        if sched.due(
+            self.last(false)
+                .unwrap_or_default()
+                .max(self.client.last_attempt),
+            now,
+            !self.client.checked_this_boot,
+        ) {
+            self.client_probe(home, Request::Automatic)
+        }
+    }
+    pub fn stop_watching(&mut self) {
+        self.watch = None;
+        self.watch_generation = self.watch_generation.wrapping_add(1);
+        self.phase = None;
+    }
+    pub fn watch_steam(&mut self, home: &std::path::Path) {
+        if self.watch.is_some() {
+            return;
+        }
+        self.stop_watching();
+        let generation = self.watch_generation;
+        let home = home.to_owned();
+        let tx = self.tx.clone();
+        // A single bounded observer per managed client. Dropping the sender
+        // on exit/restart interrupts the wait and retires all queued log hints.
+        let (stop, rx) = bounded::<()>(0);
+        if thread::Builder::new()
+            .name("steam-update-log".into())
+            .spawn(move || {
+                let mut watch = steam::Watch::start(&home);
+                let mut last = Instant::now();
+                while matches!(
+                    rx.recv_timeout(Duration::from_secs(2)),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout)
+                ) {
+                    if let Some(phase) = watch.poll() {
+                        last = Instant::now();
+                        if tx.send(Reply::Log(generation, Some(phase))).is_err() {
+                            return;
+                        }
+                        if matches!(phase, Phase::Failed | Phase::Ready) {
+                            break;
+                        }
+                    } else if last.elapsed() > Duration::from_secs(300) {
+                        break;
+                    }
+                }
+                let _ = tx.send(Reply::Log(generation, None));
+            })
+            .is_ok()
+        {
+            self.watch = Some(stop);
+        }
+    }
+    fn maintain(&mut self, home: &std::path::Path) {
+        let now = Instant::now();
+        if self.writable && now >= self.next_auto {
+            if self.warmup {
+                self.warmup = false;
+                if self.prefs.deployment.is_some() || self.schedule() != Schedule::Off {
+                    self.os_probe(Request::Local);
+                }
+                if self.schedule() != Schedule::Off {
+                    self.client_probe(home, Request::Local);
+                }
+                self.next_auto = now + Duration::from_secs(35);
+            } else {
+                self.next_auto = now + Duration::from_secs(300);
+                self.auto(home);
+            }
+        }
+        if self.writable
+            && !self.submitting
+            && !self.polling
+            && self.next_job.is_some_and(|t| now >= t)
+        {
+            let resuming = !self.active();
+            let verify = !resuming && self.last_receipt.elapsed() > Duration::from_secs(15);
+            if verify {
+                self.last_receipt = now;
+            }
+            self.next_job = Some(now + Duration::from_secs(3));
+            self.polling = self.spawn(move || {
+                let result = os::job();
+                let orphan = resuming && matches!(&result,Ok(Some(job)) if job.state=="running");
+                let stopped = (verify || orphan)
+                    && matches!(os::worker_active(), Ok(false))
+                    && update_guard::vendor_idle().is_ok();
+                Reply::Job(result, stopped)
+            });
+        }
+        if self.restart.is_some_and(|t| t <= now) {
+            self.restart = None;
+        }
+    }
+}
+
+impl Core {
+    pub(super) fn update_notice(&mut self, system: bool, body: &str) {
+        self.banner(Toast {
+            id: if system { SYSTEM } else { CLIENT }.into(),
+            title: if system {
+                "Armada 系统"
+            } else {
+                "Steam 客户端"
+            }
+            .into(),
+            body: body.into(),
+            ..Default::default()
+        });
+    }
+    pub(super) fn update_task(&mut self, system: bool) -> Result<()> {
+        if self
+            .pages
+            .view(Role::Home)
+            .is_some_and(|v| !matches!(v, View::Updates(_)))
+        {
+            self.inform("请先退出当前操作，再打开更新");
+            return Ok(());
+        }
+        let target = if system {
+            Screen::Armada
+        } else {
+            Screen::Steam
+        };
+        if let Some(View::Updates(current)) = self.pages.view(Role::Home) {
+            if matches!(current, Screen::Confirm(_) | Screen::OpenSteam(_)) {
+                return self.go("home");
+            }
+            if current != Screen::Hub && current != target {
+                self.pop(Role::Home)?;
+            }
+        }
+        if self.pages.view(Role::Home).is_none() {
+            self.push(Role::Home, View::Updates(Screen::Hub))?;
+        }
+        self.push(Role::Home, View::Updates(target))?;
+        self.go("home")
+    }
+    pub(super) fn update_tick(&mut self) -> Result<()> {
+        let mut render = false;
+        while let Ok(reply) = self.updater.rx.try_recv() {
+            let mut save = false;
+            let mut notice = None;
+            let u = &mut self.updater;
+            match reply {
+                Reply::System(r) => {
+                    let old = u.candidate().map(|c| c.digest.clone());
+                    save = u.system.accept(&mut u.prefs.system, *r);
+                    if let Some(req) = u.system.retry.take() {
+                        u.os_probe(req)
+                    }
+                    if !u.active() {
+                        if let (Some(target), Some(l)) = (&u.prefs.deployment, &u.system.local) {
+                            if l.pending.is_none() {
+                                if &l.digest == target {
+                                    notice = Some((true, format!("已启动 Armada {}", l.current)));
+                                } else if u.job_error.is_empty() {
+                                    u.job_error = "未启动预期的更新版本，请核对系统部署".into();
+                                }
+                                u.prefs.deployment = None;
+                                save = true;
+                            } else if l.pending_digest.as_ref() != Some(target) {
+                                u.job_error = "待重启版本与预期不符，请在 Armada 工具中核对".into();
+                            }
+                        }
+                    }
+                    if save
+                        && u.notify()
+                        && u.system.local.as_ref().is_some_and(|l| l.pending.is_none())
+                        && notice.is_none()
+                    {
+                        if let Some(c) = u
+                            .candidate()
+                            .filter(|c| c.available && Some(&c.digest) != old.as_ref())
+                        {
+                            notice = Some((true, format!("可更新至 {}", c.version)));
+                        }
+                    }
+                }
+                Reply::Steam(r) => {
+                    let old = u.latest();
+                    save = u.client.accept(&mut u.prefs.client, r);
+                    if let Some(req) = u.client.retry.take() {
+                        u.client_probe(&self.paths.home, req)
+                    }
+                    if save && u.notify() {
+                        if let Some(version) = u.latest().filter(|v| {
+                            Some(*v) != old
+                                && u.client.local.as_ref().is_some_and(|l| l.version < *v)
+                        }) {
+                            notice = Some((false, format!("可更新至 {version}")));
+                        }
+                    }
+                }
+                Reply::Accepted(result, target) => {
+                    u.submitting = false;
+                    u.next_job = Some(Instant::now());
+                    match result {
+                        Ok(id) => {
+                            u.last_receipt = Instant::now();
+                            u.expected = Some(id);
+                            u.job = None;
+                            u.prefs.system = None;
+                            u.prefs.deployment = target;
+                            save = true;
+                        }
+                        Err(e) => {
+                            notice = Some((true, e.clone()));
+                            u.job_error = e;
+                            u.os_probe(Request::Local)
+                        }
+                    }
+                    self.cards();
+                }
+                Reply::Job(result, stopped) => {
+                    match u.observe_job(result, stopped) {
+                        jobs::Change::None => continue,
+                        jobs::Change::Progress => {}
+                        jobs::Change::Finished { message, refresh } => {
+                            save = true;
+                            notice = Some((true, message));
+                            u.os_probe(refresh);
+                        }
+                    }
+                    self.cards();
+                }
+                Reply::Log(generation, phase) => {
+                    if generation != u.watch_generation {
+                        continue;
+                    }
+                    let Some(phase) = phase else {
+                        u.watch = None;
+                        if !matches!(u.phase, Some(Phase::Failed | Phase::Pending | Phase::Ready)) {
+                            u.phase = None;
+                            u.client_probe(&self.paths.home, Request::Local);
+                        }
+                        continue;
+                    };
+                    if u.phase == Some(phase) {
+                        continue;
+                    }
+                    u.phase = Some(phase);
+                    if matches!(phase, Phase::Ready | Phase::Failed | Phase::Restarting) {
+                        u.client_probe(&self.paths.home, Request::Local);
+                    }
+                    if phase == Phase::Pending {
+                        notice = Some((false, "更新已下载，请重启 Steam".into()))
+                    }
+                }
+            }
+            if save && db::set(&self.db, "update_center", &self.updater.prefs).is_err() {
+                self.inform("更新检查记录未能保存")
+            }
+            if let Some((system, text)) = notice {
+                self.update_notice(system, &text)
+            }
+            render = true;
+        }
+        if self.control.leaving.is_none() {
+            self.updater.maintain(&self.paths.home);
+        }
+        if render
+            && matches!(
+                self.pages.view(Role::Home),
+                Some(View::Updates(Screen::Hub | Screen::Steam | Screen::Armada))
+            )
+        {
+            self.render_page(Role::Home)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

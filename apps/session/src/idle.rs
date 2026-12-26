@@ -325,7 +325,7 @@ impl State {
     pub(super) fn finish_power_press(&mut self) -> Option<PowerPress> {
         self.power_press.take()
     }
-    fn sleep_in_progress(&self, now: Instant) -> bool {
+    pub(super) fn sleep_in_progress(&self, now: Instant) -> bool {
         self.sleeping.is_some() || self.explicit_sleep_pending(now)
     }
     pub(super) fn explicit_sleep_pending(&self, now: Instant) -> bool {
@@ -638,7 +638,8 @@ impl Core {
             .with(14, self.workflow.busy())
             .with(15, self.archives.busy())
             .with(16, probe.is_some_and(|(_, p)| !p.sleep_allowed))
-            .with(17, self.control.startup.writing());
+            .with(17, self.control.startup.writing())
+            .with(18, self.run.steam_starting || self.updater.prevent_sleep());
         let lit_blocked = display_blocks.any();
         let sleep_blocked = sleep_blocks.any() || probe.is_none();
         let developer = developer_dark(&self.paths.runtime);

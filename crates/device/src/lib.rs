@@ -1,3 +1,4 @@
+pub mod armada;
 mod command;
 mod pairing;
 mod system;
@@ -10,7 +11,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, fmt, thread, time::Duration};
 pub use system::{
     has_bottom_panel, AudioCommand, AudioLevel, AudioReading, AudioStatus, AudioTarget, Backlight,
-    PowerState, UpdateState,
+    PowerState,
 };
 use system::{BOTTOM, MAIN};
 use wdeck_protocol::{Control, Emphasis, Field, Page, Status, Style};
@@ -149,7 +150,6 @@ enum Section {
     Bluetooth,
     Audio,
     Display,
-    Update,
     Power,
 }
 
@@ -160,7 +160,6 @@ impl Section {
             "bluetooth" => Some(Self::Bluetooth),
             "audio" => Some(Self::Audio),
             "display" => Some(Self::Display),
-            "update" | "updates" => Some(Self::Update),
             "power" => Some(Self::Power),
             _ => None,
         }
@@ -172,7 +171,6 @@ impl Section {
             Self::Bluetooth => ("device.bluetooth", "蓝牙"),
             Self::Audio => ("device.audio", "音频"),
             Self::Display => ("device.display", "显示"),
-            Self::Update => ("device.update", "系统与运行器版本"),
             Self::Power => ("device.power", "电池与供电"),
         };
         Page::new(key, title)
@@ -538,7 +536,6 @@ impl Device {
             Section::Bluetooth => self.bluetooth_page(),
             Section::Audio => self.audio_page(),
             Section::Display => self.brightness_page(),
-            Section::Update => update_page(),
             Section::Power => power_page(),
         };
         self.publish(page)
@@ -962,40 +959,6 @@ fn backend_action(operation: &'static str, id: &str, toggle: bool) -> Action {
         toggle,
         args: json!({}),
     }
-}
-
-fn update_page() -> DevicePage {
-    let update = system::update();
-    let mut page = DevicePage::new(Section::Update.page().note("在线更新未检查"));
-    let show = |key, label, value: Option<String>| {
-        Field::new(key, label)
-            .value(value.unwrap_or_else(|| "未知".into()))
-            .readonly()
-    };
-    page.page
-        .push(show("device.update.current", "已安装版本", update.current));
-    page.page
-        .push(show("device.update.channel", "更新通道", update.channel));
-    page.page
-        .push(show("device.update.previous", "上一版本", update.previous));
-    page.page.push(show(
-        "device.update.pending",
-        "待重启",
-        update
-            .pending
-            .or_else(|| update.pending_known.then(|| "无待重启部署".into())),
-    ));
-    page.page.push(show(
-        "device.update.proton",
-        "Proton 11 ARM64",
-        update.proton,
-    ));
-    page.page.push(show(
-        "device.update.slr4",
-        "Steam Linux Runtime 4",
-        update.runtime,
-    ));
-    page
 }
 
 fn power_page() -> DevicePage {

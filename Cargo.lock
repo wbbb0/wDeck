@@ -4704,6 +4704,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "wdeck-protocol",
+ "wdeck-proxy",
 ]
 
 [[package]]

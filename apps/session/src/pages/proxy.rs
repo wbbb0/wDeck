@@ -2,10 +2,11 @@
 use super::*;
 use wdeck_proxy::{integration, Endpoint, Scope, Settings};
 
-const ASSIGNMENTS: [(Scope, &str, &str); 3] = [
+const ASSIGNMENTS: [(Scope, &str, &str); 4] = [
     (Scope::Wdeck, "proxy.wdeck", "wDeck 代理"),
     (Scope::System, "proxy.system", "系统应用代理"),
     (Scope::Steam, "proxy.steam", "Steam 客户端代理"),
+    (Scope::Armada, "proxy.armada", "Armada 更新代理"),
 ];
 
 pub(crate) struct Change {
@@ -207,6 +208,10 @@ fn overview(settings: &Settings) -> Page {
         );
         let field = Field::new(key, title).choice(choices, index);
         page.push(match scope {
+            Scope::Armada if selected.is_some() && index == 0 => {
+                field.note("配置已失效，更新已暂停，请重新选择")
+            }
+            Scope::Armada => field.note("从 wDeck 检查和下载系统更新"),
             Scope::Wdeck => field.section("分配代理").note("游戏资料服务"),
             Scope::System if !settings.managed(scope) => {
                 field.note("尚未接管 · 当前沿用用户会话设置")
@@ -387,6 +392,9 @@ impl State {
                         Some(profile.id.as_str())
                     }
                 };
+                if scope == Scope::Armada && settings.selected(scope) == id {
+                    return Ok(None);
+                }
                 let mut next = settings.clone();
                 next.assign(scope, id)?;
                 return Ok(save(next));
@@ -522,6 +530,13 @@ impl Core {
     pub(crate) fn proxy_complete(&mut self, ticket: u64, reply: Reply) -> Result<()> {
         // A temporarily covered editor still owns its reply. Leaving settings
         // entirely forfeits any request for approval but never masks a failed write.
+        if let Reply::Saved(after) = &reply {
+            let before = self.pages.proxy.settings.as_ref();
+            let changed =
+                |scope| before.and_then(|s| s.route(scope).ok()) != after.route(scope).ok();
+            self.updater
+                .invalidate(changed(Scope::Armada), changed(Scope::Steam));
+        }
         if !self.pages.proxy.complete(ticket, reply) {
             return Ok(());
         }

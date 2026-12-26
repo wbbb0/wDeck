@@ -71,6 +71,10 @@ pub struct SteamCatalog {
 
 pub fn default_steam_root() -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
+    steam_root(&home)
+}
+
+pub(crate) fn steam_root(home: &Path) -> Option<PathBuf> {
     [home.join(".local/share/Steam"), home.join(".steam/steam")]
         .into_iter()
         .find_map(|path| path.is_dir().then(|| path.canonicalize().ok()).flatten())

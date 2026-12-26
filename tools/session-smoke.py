@@ -153,6 +153,44 @@ def control_layout():
         assert cards() == [(card, True) for card in default_order]
     print("Control center drag, toggle, cancellation, controller reorder and reset passed")
 
+def update_center():
+    global p
+    package = home / ".local/share/Steam/package"
+    package.mkdir(parents=True)
+    (package / "beta").write_text("steamdeck_publicbeta\n")
+    for channel, version in (("publicbeta", 1793740892), ("stable", 1792618285)):
+        prefix = f"steam_client_steamdeck_{channel}_linuxarm64"
+        (package / (prefix+".installed")).write_text("steam,4096;1;1\nVERSION=3\n")
+        (package / (prefix+".manifest")).write_text('"linuxarm64" { "version" "%d" }' % version)
+    p = start()
+    wait("主页",12)
+    time.sleep(.35)
+    key("e","e","Right","Return")
+    snap("updates")
+    key("Menu")
+    time.sleep(.55)
+    snap("updates-checked")
+    key("Return")
+    snap("updates-armada")
+    key("Escape","Down","Return")
+    snap("updates-client")
+    key("Escape","Down","Down","Down","Down","Return")
+    snap("updates-options")
+    key("Down","Return")
+    snap("updates-disable")
+    with sqlite3.connect(home/".local/share/wdeck/library.sqlite") as db:
+        prefs = json.loads(db.execute("SELECT value FROM preferences WHERE name='update_center'").fetchone()[0])
+        assert prefs["notify"] is False and prefs["schedule"] == "Daily"
+        assert prefs["client"] is None, "offline check must not claim success"
+    key("Up", "Return", "Down", "Return")
+    time.sleep(.35)
+    with sqlite3.connect(home/".local/share/wdeck/library.sqlite") as db:
+        prefs = json.loads(db.execute("SELECT value FROM preferences WHERE name='update_center'").fetchone()[0])
+        assert prefs["schedule"] == "Weekly"
+    assert not (home/".config/wdeck/proxy.json").exists()
+    stop()
+    print("Update navigation, offline check, notifications and schedule passed")
+
 def preferences():
     global p
     config = home / ".config/wdeck/proxy.json"
@@ -258,7 +296,9 @@ with tempfile.TemporaryDirectory(prefix="wd-home-") as d, (out/"smoke.log").open
         SLINT_BACKEND=os.getenv("SLINT_BACKEND","winit-software"),WDECK_TIMING="1")
     env.pop("WDECK_MANAGED",None)
     try:
-        if "--preferences-only" in sys.argv:
+        if "--updates-only" in sys.argv:
+            update_center()
+        elif "--preferences-only" in sys.argv:
             preferences()
         elif "--motion-only" in sys.argv:
             motion()

@@ -175,8 +175,7 @@ fn local_candidate_requires_query_action_and_fourth_work_is_selectable() -> Resu
     assert_eq!(t.art.cover, "/cache/authorized.png");
     fixture.field("bind-vndb", "")?;
     fixture.field("tab-next", "")?;
-    fixture.field("field-name", "")?;
-    fixture.field("adopt-0-0", "")?;
+    fixture.field("field-name", "1")?;
     assert_eq!(fixture.workflow.tasks[DRAFT_TASK].name, "星の記憶");
     fixture.field("undo-fields", "")?;
     assert_eq!(fixture.workflow.tasks[DRAFT_TASK].name, "原有手填标题");
@@ -233,6 +232,38 @@ fn local_candidate_requires_query_action_and_fourth_work_is_selectable() -> Resu
         "手工填写・星の物語！"
     );
     fixture.no_request();
+    Ok(())
+}
+
+#[test]
+fn metadata_dropdowns_preserve_progress_and_keep_manual_management() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let mut w = work(2, vec![]);
+    w.aliases = vec!["别名一".into(), "别名二".into()];
+    f.workflow.task(DRAFT_TASK)?.match_work(w);
+    f.field("step-1", "")?;
+    let old = f.page();
+    f.workflow.task(DRAFT_TASK)?.bump();
+    let next = f.page();
+    for key in ["category", "field-name", "field-released", "field-aliases"] {
+        assert!(old.preserves_edit(&next, key), "{key}");
+    }
+    f.field("field-aliases", "2")?;
+    assert!(!next.preserves_edit(&f.page(), "field-aliases"));
+    f.field("field-aliases", "2")?;
+    assert_eq!(
+        f.workflow.tasks[DRAFT_TASK].details.aliases,
+        ["别名一", "别名二"]
+    );
+    f.field("field-aliases", "2")?;
+    f.field("drop-alias-0", "")?;
+    f.field("aliases", "手动")?;
+    assert_eq!(
+        f.workflow.tasks[DRAFT_TASK].details.aliases,
+        ["别名二", "手动"]
+    );
+    f.field("field-released", "1")?;
+    assert_eq!(f.workflow.tasks[DRAFT_TASK].details.released, "2002-01-01");
     Ok(())
 }
 
@@ -540,7 +571,12 @@ fn maker_clear_is_sticky_and_bad_lookup_cannot_relabel_results() -> Result<()> {
     t.maker = "old".into();
     let folder = t.destination_name.clone();
     f.field("step-1", "")?;
-    f.field("field-maker", "")?;
+    f.field("field-maker", "2")?;
+    f.field("add-maker", "")?;
+    f.field("field-maker", "1")?;
+    assert_eq!(f.workflow.tasks[DRAFT_TASK].details.makers.len(), 2);
+    f.field("undo-fields", "")?;
+    f.field("field-maker", "2")?;
     f.field("clear-field", "")?;
     f.field("fill", "")?;
     assert!(f.workflow.tasks[DRAFT_TASK].maker.is_empty());

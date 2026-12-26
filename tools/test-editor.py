@@ -110,6 +110,21 @@ with tempfile.TemporaryDirectory() as directory:
         navigate(link, "y")
         expect(link, 4, "name", "")
 
+        # An unchanged dropdown keeps its cursor and submits the new revision.
+        data = smoke.quick_page(15, 42, 40, 0, "editor/fixture/1", "category")["Page"]
+        choice = dict(data["fields"][4], key="category", keep_edit=True,
+                      control={"Choice": {"items": ["ADV", "RPG", "ACT"], "index": 0}})
+        data.update(fields=[choice], style="Wizard", progress="已复制 1 MiB")
+        smoke.send(link, {"Page": data})
+        ping(link, 15)
+        navigate(link, "a")
+        navigate(link, "down")
+        data.update(revision=16, progress="已复制 2 MiB")
+        smoke.send(link, {"Page": data})
+        ping(link, 16)
+        navigate(link, "a")
+        expect(link, 16, "category", "1")
+
         # An in-flight progress update must preserve only the same draft.
         page(link, 20, "name", keep=True)
         navigate(link, "a")

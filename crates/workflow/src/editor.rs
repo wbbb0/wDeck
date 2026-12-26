@@ -579,29 +579,79 @@ fn sources(page: &mut Page, t: &Task, busy: bool) {
     }
 }
 
+// Index zero displays the current value. Resolve picks against the same
+// projection used to render the page, preserving the original provider indices.
+enum FieldPick {
+    Edit,
+    Candidate(usize, usize),
+}
+
+fn field_picks(t: &Task, key: &str) -> Vec<(String, FieldPick)> {
+    let mut picks = Vec::new();
+    for (group, work) in provider_works(t).enumerate() {
+        for (index, value) in choices(work, key).into_iter().enumerate() {
+            if key == "aliases"
+                && (t.details.aliases.len() >= 32 || t.details.aliases.contains(&value))
+            {
+                continue;
+            }
+            let prefix = if key == "aliases" { "添加 " } else { "" };
+            picks.push((
+                format!("{prefix}{value} · {}", work.provider().label()),
+                FieldPick::Candidate(group, index),
+            ));
+        }
+    }
+    if !picks.is_empty() && t.editor.overlay == Overlay::None {
+        let label = match key {
+            "aliases" => "手动添加或管理别名…",
+            "maker" => "编辑或管理制作组…",
+            _ => "手动编辑…",
+        };
+        picks.push((label.into(), FieldPick::Edit));
+    }
+    picks
+}
+
+fn metadata_field(t: &Task, key: &str) -> Field {
+    let current = chosen(t, key);
+    let field = Field::new(format!("field-{key}"), field_name(key)).value(display(&current));
+    let picks = field_picks(t, key);
+    if picks.is_empty() {
+        return field.action();
+    }
+    field
+        .choice(
+            std::iter::once(display(&current).to_owned())
+                .chain(picks.into_iter().map(|(label, _)| label)),
+            0,
+        )
+        .keep_edit()
+}
+
 fn basic(page: &mut Page, t: &Task) {
     let index = GAME_CATEGORIES
         .iter()
         .position(|(c, _)| *c == t.category)
         .unwrap_or(GAME_CATEGORIES.len() - 1);
     page.row([
-        action("field-name", "游戏名称").value(display(&t.name)),
-        Field::new("category", "游戏分类").choice(
-            GAME_CATEGORIES.iter().map(|(id, s)| format!("{id} · {s}")),
-            index,
-        ),
+        metadata_field(t, "name"),
+        Field::new("category", "游戏分类")
+            .choice(
+                GAME_CATEGORIES.iter().map(|(id, s)| format!("{id} · {s}")),
+                index,
+            )
+            .keep_edit(),
     ]);
     page.row([
-        action("field-maker", "制作组")
-            .value(display(&t.maker))
-            .note(if t.details.makers.len() > 1 {
-                format!("共 {} 个制作组", t.details.makers.len())
-            } else {
-                "可选".into()
-            }),
-        action("field-released", "发行日期").value(display(&t.details.released)),
+        metadata_field(t, "maker").note(if t.details.makers.len() > 1 {
+            format!("共 {} 个制作组", t.details.makers.len())
+        } else {
+            "可选".into()
+        }),
+        metadata_field(t, "released"),
     ]);
-    page.push(action("field-aliases", "游戏别名").value(display(&t.details.aliases.join(" / "))));
+    page.push(metadata_field(t, "aliases"));
     if t.managed_target().is_ok_and(|p| p.is_some()) {
         page.note = "应用时需要核对游戏的安装位置".into();
     }
@@ -905,6 +955,9 @@ fn render_overlay(page: &mut Page, t: &Task, busy: bool) -> bool {
                             .off(editor.append),
                         );
                     }
+                    if editor.append && !field_picks(t, "maker").is_empty() {
+                        page.push(metadata_field(t, "maker"));
+                    }
                     for (i, m) in t.details.makers.iter().enumerate() {
                         page.push(action(
                             &format!("drop-maker-{i}"),
@@ -931,17 +984,6 @@ fn render_overlay(page: &mut Page, t: &Task, busy: bool) -> bool {
                     if let Some(v) = v {
                         page.push(action("adopt-pe", v).section("EXE"));
                     }
-                }
-                for (group, w) in provider_works(t).enumerate() {
-                    pages::rows(
-                        page,
-                        choices(w, k)
-                            .iter()
-                            .enumerate()
-                            .map(|(i, s)| action(&format!("adopt-{group}-{i}"), s)),
-                        2,
-                        Some(w.provider().label()),
-                    );
                 }
             }
             Overlay::Maker | Overlay::Library => {
@@ -1412,7 +1454,25 @@ impl Workflow {
                 if let Some(index) = index_of(field, "step-") {
                     t.switch(index);
                 } else if let Some(k) = field.strip_prefix("field-") {
-                    t.editor.overlay = Overlay::Field(k.into());
+                    let pick = if value.is_empty() {
+                        FieldPick::Edit
+                    } else {
+                        let Some(index) = value.parse::<usize>()?.checked_sub(1) else {
+                            return Ok(Some(vec![]));
+                        };
+                        field_picks(t, k)
+                            .into_iter()
+                            .nth(index)
+                            .ok_or_else(|| anyhow!("candidate expired"))?
+                            .1
+                    };
+                    match pick {
+                        FieldPick::Edit => t.editor.overlay = Overlay::Field(k.into()),
+                        FieldPick::Candidate(group, index) => {
+                            t.remember_fields();
+                            t.adopt_candidate(db, k, group, index)?;
+                        }
+                    }
                 } else if let Some(i) = index_of(field, "known-") {
                     if t.editor.proposed.is_some() {
                         t.editor.selected = i;
@@ -1434,14 +1494,6 @@ impl Workflow {
                     t.remember_fields();
                     t.details.aliases.remove(i);
                     t.details.provenance.insert("aliases".into(), "手动".into());
-                } else if let Some((group, index)) =
-                    field.strip_prefix("adopt-").and_then(|s| s.split_once('-'))
-                {
-                    let Overlay::Field(k) = t.editor.overlay.clone() else {
-                        return Ok(None);
-                    };
-                    t.remember_fields();
-                    t.adopt_candidate(db, &k, group.parse()?, index.parse()?)?;
                 } else if let Some(p) = split_id(field, "search-") {
                     t.clear_lookup();
                     t.editor.provider = Some(p);

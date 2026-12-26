@@ -806,7 +806,8 @@ pub(super) fn entry_fields(page: &mut Page, task: &Task) {
     page.primary = "entry-next".into();
     let entries: Vec<_> = task.entry_choices().collect();
     let runner = Field::new("runner", "运行器")
-        .choice(["Proton", "Linux 本地", "Java"], runner_index(task.runner));
+        .choice(["Proton", "Linux 本地", "Java"], runner_index(task.runner))
+        .keep_edit();
     if entries.is_empty() {
         page.push(runner.section("启动设置"));
     } else {
@@ -814,14 +815,17 @@ pub(super) fn entry_fields(page: &mut Page, task: &Task) {
             .iter()
             .position(|entry| Some(&entry.path) == task.entry.as_ref());
         page.row([
-            Field::new("entry", "启动入口").section("启动设置").choice(
-                std::iter::once("请选择".into()).chain(
-                    entries
-                        .iter()
-                        .map(|entry| entry.path.to_string_lossy().into_owned()),
-                ),
-                selected.map_or(0, |index| index + 1),
-            ),
+            Field::new("entry", "启动入口")
+                .section("启动设置")
+                .choice(
+                    std::iter::once("请选择".into()).chain(
+                        entries
+                            .iter()
+                            .map(|entry| entry.path.to_string_lossy().into_owned()),
+                    ),
+                    selected.map_or(0, |index| index + 1),
+                )
+                .keep_edit(),
             runner,
         ]);
     }

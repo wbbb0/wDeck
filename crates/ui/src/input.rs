@@ -139,8 +139,14 @@ impl Context {
         None
     }
 
-    fn toggle_password(&self) {
+    fn toggle_password(&mut self) {
         if self.active && self.edit.is_some() && self.w.get_secret() {
+            // Files is the only internal client with live task thumbnails.
+            // Keep the guard across toggles until the editor has been painted out.
+            if self.role == Role::Files && !self.private_surface {
+                self.private_surface = true;
+                self.send(Command::PrivateSurface(true));
+            }
             self.w.set_reveal_password(!self.w.get_reveal_password());
         }
     }
@@ -447,6 +453,7 @@ impl Context {
                 }
                 Action::Receive(Event::KeyboardReset { token }) => {
                     if *token == self.editor_token {
+                        self.w.set_reveal_password(false);
                         self.keyboard.reset();
                         self.editor_keyboard(false);
                     }

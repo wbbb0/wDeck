@@ -281,22 +281,24 @@ fn creation_smoke(ep: Endpoint, secret: &str) -> Result<()> {
     let list = Pool::probe(server.clone(), Some(secret.to_owned()), &|| false)?;
     ensure!(list.iter().any(|i| i.name == "fixture"));
     let pool = Pool::with_vault(root.to_owned());
-    let draft = ConnectionInfo {
+    let mut draft = ConnectionInfo {
         endpoint: server,
+        save_password: true,
         ..Default::default()
     };
     ensure!(matches!(
-        pool.prepare_new(draft.clone(), "invalid-fixture".into(), true, &|| false),
+        pool.prepare_new(draft.clone(), "invalid-fixture".into(), &|| false),
         Err(NetworkError::Denied)
     ));
     ensure!(matches!(
-        pool.prepare_new(draft.clone(), secret.into(), true, &|| true),
+        pool.prepare_new(draft.clone(), secret.into(), &|| true),
         Err(NetworkError::Cancelled)
     ));
-    drop(pool.prepare_new(draft.clone(), secret.into(), true, &|| false)?);
+    drop(pool.prepare_new(draft.clone(), secret.into(), &|| false)?);
     ensure!(fs::read_dir(root)?.next().is_none());
     for remember in [false, true] {
-        let prepared = pool.prepare_new(draft.clone(), secret.into(), remember, &|| false)?;
+        draft.save_password = remember;
+        let prepared = pool.prepare_new(draft.clone(), secret.into(), &|| false)?;
         let info = prepared.info().clone();
         pool.publish_new(prepared)?;
         ensure!(pool.summary(info.clone()).saved == remember);

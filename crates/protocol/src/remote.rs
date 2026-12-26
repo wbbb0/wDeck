@@ -7,6 +7,8 @@ pub struct ConnectionInfo {
     pub revision: u64,
     pub label: String,
     pub pinned: bool,
+    #[serde(default)]
+    pub save_password: bool,
     pub endpoint: Endpoint,
 }
 
@@ -86,7 +88,6 @@ pub enum NetworkQuery {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ConnectionLogin {
     pub password: String,
-    pub remember: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

@@ -210,6 +210,7 @@ impl Core {
                     .windows
                     .iter()
                     .find(|w| w.window == xid)
+                    .filter(|_| self.ui.preview_allowed(Role::Files))
                     .and_then(|w| crate::tasks::preview(w, self.blurred_apps.contains(":files"))),
                 title: "文件管理".into(),
                 subtitle: "文件和存储".into(),

@@ -71,6 +71,7 @@ pub const MAX_CONNECTIONS: usize = 128;
 
 pub fn save(items: &mut Vec<ConnectionInfo>, mut info: ConnectionInfo) -> Result<ConnectionInfo> {
     validate(&info.endpoint)?;
+    info.save_password &= !info.endpoint.user.is_empty();
     if info.label.trim().is_empty() {
         info.label = info.endpoint.host.clone()
     }
@@ -89,7 +90,8 @@ pub fn save(items: &mut Vec<ConnectionInfo>, mut info: ConnectionInfo) -> Result
             .iter_mut()
             .find(|i| i.key == info.key && i.revision == info.revision)
             .ok_or(NetworkError::Changed)?;
-        if !routes_match(&old.endpoint, &info.endpoint) {
+        // A policy change revokes stale prompts and discards the previous login.
+        if old.save_password != info.save_password || !routes_match(&old.endpoint, &info.endpoint) {
             info.revision = info.revision.checked_add(1).ok_or(NetworkError::Limit)?;
         }
         *old = info.clone();
@@ -139,6 +141,24 @@ mod tests {
         assert!(server.can_import(&path));
         path.revision += 1;
         assert!(!server.can_import(&path));
+    }
+    #[test]
+    fn changing_password_storage_invalidates_earlier_login_prompts() {
+        let mut items = vec![];
+        let mut info = fixture();
+        info.endpoint.user = "alice".into();
+        let first = save(&mut items, info).unwrap();
+        let mut edited = first.clone();
+        edited.save_password = true;
+        let saved = save(&mut items, edited).unwrap();
+        assert!(saved.save_password);
+        assert_ne!(first.root(), saved.root());
+        let mut edited = saved.clone();
+        edited.save_password = false;
+        let last = save(&mut items, edited).unwrap();
+        assert!(!last.save_password);
+        assert_ne!(last.root(), saved.root());
+        assert_eq!(save(&mut items, saved), Err(NetworkError::Changed));
     }
     #[test]
     fn a_handle_cannot_cross_accounts_or_revisions() {

@@ -282,6 +282,7 @@ pub struct Context {
     edit: Option<Edit>,
     editor_limit: usize,
     editor_token: u64,
+    private_surface: bool,
     pointer_action: bool,
     memory: HashMap<String, Bookmark>,
     exit_token: Option<u64>,

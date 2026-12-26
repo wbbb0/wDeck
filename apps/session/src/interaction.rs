@@ -7,6 +7,12 @@ impl Core {
         if !self.ui.valid(r, epoch, msg.seq) {
             return Ok(());
         }
+        // A hidden window may finish repainting after it loses input focus.
+        // Only the current client can change its own capture eligibility.
+        if let Command::PrivateSurface(private) = msg.command {
+            self.ui.private_surface(r, private);
+            return Ok(());
+        }
         // Home can already be mapped while one of the two exclusive device
         // grabs is still pending. No client may create work in this interval.
         if !self.monitor.accepts(self.managed, &msg.command) {

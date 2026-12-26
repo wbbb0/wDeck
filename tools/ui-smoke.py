@@ -456,7 +456,7 @@ def exercise_network(app, out, tmp):
             protocol={"Smb":{"share":"games","domain":""}})
     server=dict(ep,protocol={"Smb":{"share":"","domain":""}})
     shares=[dict(name=name,directory=True) for name in ("Archive","Library")]
-    info=dict(key="c1",revision=1,label="局域网游戏",pinned=True,endpoint=ep)
+    info=dict(key="c1",revision=1,label="局域网游戏",pinned=True,save_password=False,endpoint=ep)
     catalog={"Network":{"Catalog":[dict(info=info,connected=False,busy=False)]}}
     def nav(*directions):
         for direction in directions:
@@ -517,13 +517,13 @@ def exercise_network(app, out, tmp):
         nav("y")
         create=command()["Save"]
         assert create["info"]["label"]=="Atlas" and create["info"]["endpoint"]==endpoint
-        assert create["login"]==dict(password="fixture-only",remember=True)
+        assert create["login"]==dict(password="fixture-only") and create["info"]["save_password"]
         assert "fixture-only" not in json.dumps(create["info"])
         send(link,{"Network":{"Saved":dict(serial=create["serial"],result={"Err":"Vault"})}})
         browse_applied(link)
         nav("lt","down","right","a","y")
         retry=command()["Save"]
-        assert retry["login"]==dict(password="fixture-only",remember=False)
+        assert retry["login"]==dict(password="fixture-only") and not retry["info"]["save_password"]
         send(link,{"Network":{"Saved":dict(serial=retry["serial"],result={"Err":"Denied"})}})
         browse_applied(link)
         nav("b","b")
@@ -602,22 +602,21 @@ def exercise_network(app, out, tmp):
         assert save["from_import"] and created["endpoint"]==server and created["label"]=="fixture" and not created["key"],created
     with client(app,"files",tmp) as (link,win):
         link.settimeout(3)
-        login=dict(info=dict(info,endpoint=dict(ep,user="fixture-user")),connected=False,busy=False)
+        login=dict(info=dict(info,save_password=True,endpoint=dict(ep,user="fixture-user")),connected=False,busy=False)
         root({"Network":{"Catalog":[login]}})
         nav("down","a")
         q=command()["Query"]
         send(link,{"Network":{"Result":dict(serial=q["serial"],result={"Err":"Password"})}})
         browse_applied(link)
         screenshot(out,"network-login")
-        nav("a")
         xd("type","testonly")
         key("Return")
         q=command()["Query"]
-        assert not q["query"]["Authenticate"]["remember"] and q["password"]=="testonly"
+        assert q["query"]["Authenticate"]["remember"] and q["password"]=="testonly"
         send(link,{"Network":{"Result":dict(serial=q["serial"],result={"Err":"Denied"})}})
         browse_applied(link)
         screenshot(out,"network-denied")
-        nav("lt","down","down","a","down","a")
+        nav("lt","down","down","a")
         xd("type","replaced")
         key("Return")
         q=command()["Query"]
@@ -632,6 +631,19 @@ def exercise_network(app, out, tmp):
         answer(q,[folder])
         nav("a")
         assert command()["Query"]["query"]["List"]["parts"]==["Game"]
+    with client(app,"files",tmp) as (link,win):
+        link.settimeout(3)
+        login["info"]["save_password"]=False
+        root({"Network":{"Catalog":[login]}})
+        nav("down","y","down","a")
+        xd("type","temporary")
+        key("F2")
+        assert read(link)["command"] == {"PrivateSurface":True}
+        key("F2","F2")
+        key("Return")
+        q=command()["Query"]
+        assert not q["query"]["Authenticate"]["remember"] and q["password"]=="temporary"
+        assert read(link)["command"] == {"PrivateSurface":False}
     with client(app.with_name("wdeck-import"),"import",tmp) as (link,_):
         link.settimeout(3)
         send(link,{"Pick":dict(purpose="Source",path="")})

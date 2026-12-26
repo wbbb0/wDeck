@@ -25,6 +25,8 @@ pub enum Command {
         token: u64,
         visible: bool,
     },
+    /// Window-scoped, independent of the editor's focus and input lease.
+    PrivateSurface(bool),
     BottomOverride {
         token: u64,
     },

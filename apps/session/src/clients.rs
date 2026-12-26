@@ -27,6 +27,7 @@ struct Client {
     seq: u64,
     failed: Arc<AtomicBool>,
     window: u32,
+    private_surface: bool,
     spawned: Instant,
     probe: Option<(u64, Instant)>,
     healthy: Instant,
@@ -134,6 +135,7 @@ impl Clients {
                 epoch,
                 child,
                 window: 0,
+                private_surface: false,
                 tx,
                 socket,
                 seq: 0,
@@ -164,6 +166,14 @@ impl Clients {
             .get(&role)
             .map(|c| c.window)
             .filter(|id| *id != 0)
+    }
+    pub fn private_surface(&mut self, role: Role, private: bool) {
+        if let Some(c) = self.active.get_mut(&role) {
+            c.private_surface = private;
+        }
+    }
+    pub fn preview_allowed(&self, role: Role) -> bool {
+        self.active.get(&role).is_some_and(|c| !c.private_surface)
     }
     pub fn owns(&self, window: u32, pid: u32) -> bool {
         self.active

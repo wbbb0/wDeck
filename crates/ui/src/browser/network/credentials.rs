@@ -40,31 +40,6 @@ pub(super) fn status(item: &NetworkSummary) -> &'static str {
     }
 }
 
-fn login_page(item: &NetworkSummary, issue: Option<&AccessIssue>) -> Page {
-    let info = &item.info;
-    let title = match issue {
-        Some(issue) if item.saved || issue.login_attempt => "重新输入连接密码",
-        Some(_) => "连接登录",
-        None => "修改登录信息",
-    };
-    let mut page = Page::new("network-login", title)
-        .style(Style::Dialog)
-        .note(format!("{}  ·  {}", info.label, identity(&info.endpoint)));
-    if let Some(issue) = issue {
-        page.error = issue.message(item).into();
-    }
-    let session_note = if item.saved {
-        "保留已保存的密码"
-    } else {
-        "会话结束后清除"
-    };
-    page.push(action("password-session", "仅本次使用").note(session_note));
-    page.push(action("password-save", "记住密码").note("验证成功后保存到此设备"));
-    page.push(action("login-forget", "忘记密码"));
-    page.push(Field::new("login-cancel", "取消").cancel());
-    page
-}
-
 impl Network {
     pub(super) fn current(&self, path: &RemotePath) -> Option<&NetworkSummary> {
         self.find(&path.key)
@@ -80,7 +55,20 @@ impl Network {
 
     pub(super) fn challenge(&mut self, c: &mut Context, query: NetworkQuery) {
         let key = format!("net-password.{}", SERIAL.fetch_add(1, Ordering::Relaxed));
-        c.edit(&key, "连接密码", "", 255, true);
+        let title = match &query {
+            NetworkQuery::Authenticate { path, .. } => {
+                let Some(item) = self.current(path) else {
+                    return;
+                };
+                format!(
+                    "连接密码 · {} · {}",
+                    item.info.label,
+                    identity(&item.info.endpoint)
+                )
+            }
+            _ => "连接密码".into(),
+        };
+        c.edit(&key, &title, "", 255, true);
         self.challenge = Some(PasswordPrompt { key, query });
     }
 
@@ -95,7 +83,7 @@ impl Network {
         }
     }
 
-    pub(super) fn login_modes(&mut self, c: &mut Context, path: RemotePath, picker: bool) {
+    pub(super) fn prompt_login(&mut self, c: &mut Context, path: RemotePath, picker: bool) {
         let Some(item) = self.current(&path) else {
             self.error = NetworkError::Changed.message().into();
             return;
@@ -104,10 +92,8 @@ impl Network {
             self.change_account(c, &path, picker);
             return;
         }
-        let issue = self.issue.as_ref().filter(|issue| issue.path == path);
-        let page = login_page(item, issue);
-        self.login = Some(path);
-        c.show(page);
+        let remember = item.info.save_password;
+        self.challenge(c, NetworkQuery::Authenticate { path, remember });
     }
 
     pub(super) fn change_account(&mut self, c: &mut Context, path: &RemotePath, picker: bool) {
@@ -157,45 +143,31 @@ impl Network {
                 "清除「{}」在此设备保存的密码及本次会话。待处理的下载需要重新登录。",
                 item.info.label,
             ));
-        self.login = Some(path);
+        self.forget = Some(path);
         c.show(page.fields([
             Field::new("login-cancel", "取消").cancel(),
             Field::new("login-confirm-forget", "忘记密码").confirm(Emphasis::Danger),
         ]));
     }
 
-    pub(super) fn login_action(&mut self, c: &mut Context, key: &str) {
-        let Some(path) = self.login.take() else {
+    pub(super) fn finish_forget(&mut self, c: &mut Context, confirmed: bool) {
+        let Some(path) = self.forget.take() else {
             return;
         };
-        match key {
-            "password-session" | "password-save" => {
-                if self.current(&path).is_some() {
-                    self.challenge(
-                        c,
-                        NetworkQuery::Authenticate {
-                            path,
-                            remember: key == "password-save",
-                        },
-                    );
-                }
+        if !confirmed {
+            return;
+        }
+        if let Some(item) = self.current(&path) {
+            send(c, NetworkCommand::Forget(item.info.root()));
+            self.issue = None;
+            if self.path.as_ref().is_some_and(|p| p.key == path.key) {
+                self.entries.clear();
+                self.snapshot = 0;
+                self.page = 0;
+                self.error = "请在连接菜单中重新登录，或重新连接".into();
+            } else {
+                self.error.clear();
             }
-            "login-forget" => self.confirm_forget(c, path),
-            "login-confirm-forget" => {
-                if let Some(item) = self.current(&path) {
-                    send(c, NetworkCommand::Forget(item.info.root()));
-                    self.issue = None;
-                    if self.path.as_ref().is_some_and(|p| p.key == path.key) {
-                        self.entries.clear();
-                        self.snapshot = 0;
-                        self.page = 0;
-                        self.error = "请在连接菜单中重新登录，或重新连接".into();
-                    } else {
-                        self.error.clear();
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
@@ -224,7 +196,7 @@ impl Network {
         }
         self.issue = Some(issue);
         if !login_attempt && error == NetworkError::Password && visible && c.active && !c.busy() {
-            self.login_modes(c, path, picker);
+            self.prompt_login(c, path, picker);
         }
     }
 
@@ -263,7 +235,7 @@ impl Network {
             return;
         };
         match key {
-            "issue-login" => self.login_modes(c, path, picker),
+            "issue-login" => self.prompt_login(c, path, picker),
             "issue-session" => {
                 if self.current(&path).is_some() {
                     self.challenge(
@@ -286,25 +258,6 @@ impl Network {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn session_is_first_and_persistence_requires_an_explicit_choice() {
-        let item = NetworkSummary {
-            info: ConnectionInfo::default(),
-            connected: false,
-            remembered: false,
-            saved: true,
-            blocked: false,
-            busy: false,
-        };
-        let page = login_page(&item, None);
-        assert_eq!(page.fields[0].key, "password-session");
-        assert_eq!(page.fields[1].key, "password-save");
-        assert_eq!(page.fields[2].key, "login-forget");
-        assert_eq!(page.fields[3].key, "login-cancel");
-        assert_eq!(page.fields[0].detail, "保留已保存的密码");
-        assert!(page.fields.iter().all(|field| field.value.is_empty()));
-    }
 
     #[test]
     fn rejected_saved_password_and_access_denial_have_different_actions() {

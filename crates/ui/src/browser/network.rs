@@ -22,7 +22,7 @@ pub(super) struct Network {
     pending: Option<(u64, NetworkQuery)>,
     saving: Option<u64>,
     challenge: Option<PasswordPrompt>,
-    login: Option<RemotePath>,
+    forget: Option<RemotePath>,
     issue: Option<AccessIssue>,
     menu: Option<ConnectionInfo>,
     scope: Vec<RemoteSource>,
@@ -127,7 +127,7 @@ impl Network {
         self.edit = None;
         self.path = None;
         self.menu = None;
-        self.login = None;
+        self.forget = None;
         self.issue = None;
         self.scope.clear();
         self.entries.clear();
@@ -340,7 +340,14 @@ impl Network {
             credentials::status(item),
         );
         page.push(action("open", "打开"));
-        page.push(action("login-edit", "修改登录信息"));
+        page.push(action(
+            "login-edit",
+            if ep.user.is_empty() {
+                "更换账号"
+            } else {
+                "重新输入密码"
+            },
+        ));
         page.push(action("password-forget", "忘记密码"));
         if picker {
             self.menu = Some(info.clone());
@@ -607,11 +614,9 @@ impl Network {
             return;
         }
         match k {
-            "password-session"
-            | "password-save"
-            | "login-cancel"
-            | "login-forget"
-            | "login-confirm-forget" => self.login_action(c, k),
+            "login-cancel" | "login-confirm-forget" => {
+                self.finish_forget(c, k == "login-confirm-forget")
+            }
             "issue-login" | "issue-session" | "issue-check" | "issue-account" | "issue-manage" => {
                 self.issue_action(c, k, picker)
             }
@@ -649,7 +654,7 @@ impl Network {
                 };
                 match k {
                     "open" => self.list(c, self.manage_target(&info), picker),
-                    "login-edit" => self.login_modes(c, self.manage_target(&info), picker),
+                    "login-edit" => self.prompt_login(c, self.manage_target(&info), picker),
                     "password-forget" => self.confirm_forget(c, self.manage_target(&info)),
                     _ if picker => {}
                     "test" => self.probe(c, info.endpoint),

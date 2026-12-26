@@ -46,14 +46,37 @@ pub(super) struct State {
     browsing: HashSet<Ticket>,
     watch: Option<discovery::Watch>,
 }
+// Only pre-policy entries infer a default. An explicit opt-out always wins.
+fn load_connections(
+    db: &rusqlite::Connection,
+    saved: impl Fn(&ConnectionInfo) -> bool,
+) -> Result<Vec<ConnectionInfo>> {
+    let rows: Vec<serde_json::Value> = db::preference(db, KEY)?.unwrap_or_default();
+    let mut upgrade = false;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let legacy = row.get("save_password").is_none();
+        let mut info: ConnectionInfo = serde_json::from_value(row)?;
+        if legacy {
+            info.save_password = !info.endpoint.user.is_empty() && saved(&info);
+            upgrade = true;
+        }
+        items.push(info);
+    }
+    if upgrade {
+        db::set(db, KEY, &items)?;
+    }
+    Ok(items)
+}
+
 impl State {
     pub fn open(
         db: &rusqlite::Connection,
         workflow: &mut wdeck_workflow::Workflow,
         vault: PathBuf,
     ) -> Result<Self> {
-        let items: Vec<ConnectionInfo> = db::preference(db, KEY)?.unwrap_or_default();
         let pool = Pool::with_vault(vault);
+        let items = load_connections(db, |info| pool.summary(info.clone()).saved)?;
         workflow.set_connections(pool.clone(), items.clone());
         let (tx, rx) = bounded(24);
         Ok(Self {
@@ -337,6 +360,11 @@ impl Core {
         let (client, location) = match &query {
             NetworkQuery::List(path) | NetworkQuery::Authenticate { path, .. } => {
                 let info = network.find(path).map_err(|_| NetworkError::Changed)?;
+                if matches!(query, NetworkQuery::Authenticate { remember: true, .. })
+                    && !info.save_password
+                {
+                    return Err(NetworkError::Changed);
+                }
                 (Some(network.pool.access(info)), Some(path.clone()))
             }
             NetworkQuery::Probe { .. } if ticket.0 == Role::Files => (None, None),
@@ -569,6 +597,28 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn password_choice_is_inferred_once_and_never_overrides_opt_out() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE preferences (name TEXT PRIMARY KEY, value TEXT NOT NULL)")?;
+        let mut info = ConnectionInfo::default();
+        info.endpoint.user = "fixture".into();
+        let current = serde_json::to_value(&info)?;
+        let mut old = current.clone();
+        old.as_object_mut().unwrap().remove("save_password");
+        let mut no_record = old.clone();
+        no_record["key"] = "temporary".into();
+        db::set(&db, KEY, &[old, no_record, current])?;
+        let items = load_connections(&db, |i| i.key != "temporary")?;
+        assert!(items[0].save_password);
+        assert!(!items[1].save_password);
+        assert!(!items[2].save_password);
+        assert_eq!(
+            items,
+            load_connections(&db, |_| panic!("already upgraded"))?
+        );
+        Ok(())
+    }
     #[test]
     fn forgetting_a_login_discards_even_an_already_queued_success() {
         let mut request = Pending {

@@ -17,7 +17,6 @@ pub(super) struct Editor {
     pub port: String,
     account: bool,
     password: DraftPassword,
-    remember: bool,
     advanced: bool,
 }
 impl Editor {
@@ -32,6 +31,9 @@ impl Editor {
             info.endpoint.protocol = NetworkProtocol::default();
             info.endpoint.base.clear();
         }
+        if info.key.is_empty() || info.endpoint.user.is_empty() {
+            info.save_password = true;
+        }
         if info.endpoint.port == 0 {
             info.endpoint.port = 445
         }
@@ -41,7 +43,6 @@ impl Editor {
             port: info.endpoint.port.to_string(),
             account: !info.endpoint.user.is_empty(),
             password: DraftPassword::default(),
-            remember: true,
             info,
         }
     }
@@ -91,25 +92,28 @@ impl Editor {
             "身份",
             if self.account { "账号" } else { "访客" },
         );
-        if self.account && self.info.key.is_empty() {
+        if self.account {
             p.row([
                 account,
-                Field::new("remember", "保存密码").toggle(self.remember),
+                Field::new("remember", "保存密码").toggle(self.info.save_password),
             ]);
-            p.row([
-                field("user", "用户名", &ep.user),
-                field(
-                    "password",
-                    "密码",
-                    if self.password.0.is_empty() {
-                        "留空仅保存连接"
-                    } else {
-                        "••••••••"
-                    },
-                ),
-            ]);
-        } else if self.account {
-            p.row([account, field("user", "用户名", &ep.user)]);
+            let user = field("user", "用户名", &ep.user);
+            if self.info.key.is_empty() {
+                p.row([
+                    user,
+                    field(
+                        "password",
+                        "密码",
+                        if self.password.0.is_empty() {
+                            "留空仅保存连接"
+                        } else {
+                            "••••••••"
+                        },
+                    ),
+                ]);
+            } else {
+                p.push(user);
+            }
         } else {
             p.push(account);
         }
@@ -138,6 +142,7 @@ impl Editor {
             .filter(|p| *p > 0)
             .ok_or("端口应在 1 到 65535 之间")?;
         info.label = self.label().to_owned();
+        info.save_password &= self.account;
         if info.endpoint.host.is_empty() {
             return Err("请填写服务器");
         }
@@ -165,7 +170,6 @@ impl Editor {
     pub fn login(&self) -> Option<ConnectionLogin> {
         (!self.password.0.is_empty()).then(|| ConnectionLogin {
             password: self.password.0.clone(),
-            remember: self.remember,
         })
     }
     pub fn apply(&mut self, key: &str, text: &str) -> Result<(), &'static str> {
@@ -204,7 +208,7 @@ impl Editor {
                     domain.clear();
                 }
             }
-            "remember" => self.remember = !self.remember,
+            "remember" => self.info.save_password = !self.info.save_password,
             "advanced" => self.advanced = !self.advanced,
             "pin" => self.info.pinned = !self.info.pinned,
             "host" => {
@@ -273,10 +277,10 @@ mod tests {
         assert!(e.page().field("password").is_some());
         assert!(e.login().is_none());
         e.set_password(" sample ".into()).unwrap();
-        assert!(e.login().unwrap().remember);
+        assert!(e.value().unwrap().save_password);
         e.apply("label", "games").unwrap();
         e.apply("remember", "").unwrap();
-        assert!(!e.login().unwrap().remember);
+        assert!(!e.value().unwrap().save_password);
         assert!(e.login().unwrap().password == " sample ");
         assert!(!format!("{:?}", e.page()).contains("sample"));
         assert!(!format!("{:?}", e.value().unwrap()).contains("sample"));
@@ -296,6 +300,24 @@ mod tests {
     }
 
     #[test]
+    fn saved_policy_survives_an_offline_create_and_edit() {
+        let mut e = Editor::new(ConnectionInfo::default(), false);
+        e.apply("host", "server").unwrap();
+        e.apply("account", "1").unwrap();
+        e.apply("user", "user").unwrap();
+        assert!(e.login().is_none());
+        let mut info = e.value().unwrap();
+        assert!(info.save_password);
+        info.key = "existing".into();
+        let mut edit = Editor::new(info, false);
+        assert!(edit.page().field("remember").is_some());
+        assert!(edit.page().field("password").is_none());
+        edit.apply("remember", "").unwrap();
+        let reopened = Editor::new(edit.value().unwrap(), false);
+        assert!(!reopened.value().unwrap().save_password);
+    }
+
+    #[test]
     fn discovered_name_is_editable_and_falls_back_to_address() {
         let mut host = DiscoveredHost {
             host: "box.local".into(),
@@ -309,6 +331,7 @@ mod tests {
             editor.info,
             ConnectionInfo {
                 label: "Server".into(),
+                save_password: true,
                 endpoint: Endpoint {
                     host: "box.local".into(),
                     port: 2445,

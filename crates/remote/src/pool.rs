@@ -413,7 +413,6 @@ impl Pool {
         &self,
         info: ConnectionInfo,
         password: String,
-        remember: bool,
         stop: &dyn Fn() -> bool,
     ) -> Result<NewConnection> {
         let secret = Secret::new(password)?;
@@ -423,7 +422,7 @@ impl Pool {
         let info = crate::save(&mut Vec::new(), info)?;
         let mut pipe = Pipe::start(info.endpoint.clone(), Some(&secret), stop)?;
         pipe.list(&[], stop)?;
-        let staged = if remember {
+        let staged = if info.save_password {
             let vault = self.vault.as_ref().ok_or(NetworkError::Vault)?;
             let key = vault::Key::new(&info).ok_or(NetworkError::Invalid)?;
             Some(vault.seal(key, &info.endpoint, &secret, stop)?)

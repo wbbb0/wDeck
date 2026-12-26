@@ -35,7 +35,7 @@ impl Core {
         };
         let pool = self.network.pool.clone();
         self.queue_network(ticket, None, false, Some(request), move |stop| {
-            pool.prepare_new(info, login.password, login.remember, stop)
+            pool.prepare_new(info, login.password, stop)
                 .map(|connection| Reply::Created(Box::new(connection)))
         })
     }

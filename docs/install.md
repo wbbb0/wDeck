@@ -73,7 +73,7 @@ startup="$HOME/.local/share/wdeck/current/platform/armada/startup"
 
 1. 在 wDeck 的后台页退出游戏和 Steam，完成或取消导入。主页按 B 或 Esc，在 **电源选项** 选择 **返回原版 Steam**。也可选择 **进入桌面**。
 2. 手动启动创建的一次性预约在启动时消费，优先于开机选项。若正在准备切换时中断，可用 `bash ~/.local/share/wdeck/current/platform/armada/arm cancel` 撤销仍未消费的预约。它不会结束已在运行的应用。
-3. 关闭 wDeck 后，运行 `ls "$HOME/.local/share/wdeck/releases"` 查看已有版本。从本次交付目录运行 `python3 -I -B install-armada.py wd-input-25c` 可重新选择已安装的同版本程序。切到更早的库版本请按下文操作。
+3. 关闭 wDeck 后，运行 `ls "$HOME/.local/share/wdeck/releases"` 查看已有版本。如果保留了 M2.2 的 `wd-input-24f`，从本次交付的 `arm64` 目录运行 `python3 -I -B install-armada.py wd-input-24f` 即可回退。M2.2 与 M2.2.1 都使用版本 3 的库，无需还原数据库。重新选择本版使用 `python3 -I -B install-armada.py wd-input-25c`。切到更早的库版本请按下文操作。
 
 ### 回到升级前的游戏库
 

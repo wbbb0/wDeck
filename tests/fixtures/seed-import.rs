@@ -62,7 +62,8 @@ fn main() -> Result<()> {
         "art-next"
     };
     for _ in 0..64 {
-        if w.page(&key).unwrap().fields.iter().any(|f| f.key == review) {
+        let page = w.page(&key).unwrap();
+        if page.accepts(page.revision, review, "") {
             break;
         }
         let event = w.events().recv_timeout(Duration::from_secs(8))?;

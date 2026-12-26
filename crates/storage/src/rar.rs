@@ -115,7 +115,7 @@ impl ArchiveSource {
             }
             walk.visit_file(file, &volume.original, None)?;
         }
-        if !self.tree.matches_content(&walk.finish()) {
+        if !self.tree.matches_content(&walk.finish()?) {
             return Err(problem(Issue::SourceChanged, "RAR volume contents changed"));
         }
         Ok(())
@@ -141,7 +141,7 @@ pub(crate) fn synthetic_archive(parent: &Dir, leaves: &[PathBuf]) -> Result<Arch
         walk.visit_file(file, name, None)?;
     }
     Ok(ArchiveSource {
-        tree: walk.finish(),
+        tree: walk.finish()?,
         volumes,
     })
 }
@@ -344,7 +344,7 @@ pub(crate) fn extract(
             accessed: false,
         });
     }
-    let tree = walk.finish();
+    let tree = walk.finish()?;
     input.sync()?;
     room.sync()?;
     check_space(room, 1, options.limits.keep_free_bytes)?;

@@ -237,6 +237,41 @@ fn local_candidate_requires_query_action_and_fourth_work_is_selectable() -> Resu
 }
 
 #[test]
+fn gallery_timeout_leaves_local_actions_available_until_explicit_retry() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    fixture.workflow.task(DRAFT_TASK)?.match_work(work(
+        4,
+        vec![
+            image(10, Visibility::Visible),
+            image(11, Visibility::Visible),
+        ],
+    ));
+    fixture.field("tab-prev", "")?;
+    fixture.field("tab-prev", "")?;
+    let (token, action) = fixture.request();
+    let Action::Vndb(_, first, false, _) = action else {
+        panic!("auto preview")
+    };
+    fixture.reply(
+        DRAFT_TASK,
+        token,
+        Err(wdeck_metadata::MetadataError::TimedOut.into()),
+    )?;
+    fixture.no_request();
+    let page = fixture.page();
+    assert!(page.error.contains("图片下载超时"));
+    assert!(page.accepts(page.revision, "local-icon", ""));
+    fixture.field("picture-0", "")?;
+    let (token, action) = fixture.request();
+    assert!(matches!(action, Action::Vndb(_, ref image, false, _) if image == &first));
+    fixture.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &first)))?;
+    assert!(fixture.page().field("as-cover").is_some());
+    fixture.field("as-cover", "")?;
+    assert!(matches!(fixture.request().1, Action::Vndb(_, ref image, false, _) if image != &first));
+    Ok(())
+}
+
+#[test]
 fn hidden_candidates_require_individual_consents_and_preview_remains_reversible() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let sensitive = image(10, Visibility::Sensitive);

@@ -367,7 +367,7 @@ fn inspect_target(
     };
     let mut walk = TreeWalk::index(&options, cancel, WorkPhase::Scan);
     walk.visit_dir(&old, Path::new(""), None)?;
-    let inventory = walk.finish();
+    let inventory = walk.finish()?;
     let guard = DirectoryGuard::verify(&path, &old, binding.stamp, &inventory, cancel)?;
     let backup = trash_path(home)
         .join("files")

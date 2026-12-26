@@ -31,6 +31,9 @@ fn restore_art_origins(to: &mut BTreeMap<String, String>, from: &BTreeMap<String
 #[derive(Clone, Default)]
 pub(crate) struct Editor {
     pub tab: usize,
+    // Remember the actual user input across retries, including literal "(2024)".
+    pub numbered_from: Option<String>,
+    pub suggested_folder: Option<String>,
     pub editions_seen: usize,
     pub overlay: Overlay,
     pub provider: Option<Provider>,
@@ -58,6 +61,7 @@ pub(crate) struct Editor {
 pub(crate) enum Overlay {
     #[default]
     None,
+    Entry,
     Field(String),
     Maker,
     Library,
@@ -223,16 +227,23 @@ impl Task {
         if let Some(req) = &mut self.pending_meta {
             req.open_preview = false;
         }
+        if self.issue == Some(Issue::Conflict) {
+            self.issue = None;
+            self.editor.suggested_folder = None;
+        }
         self.editor.tab = tab;
-        self.step = if tab == 2 {
-            Step::Artwork
-        } else {
-            Step::Metadata
-        };
+        if !self.editing_during_prepare() {
+            self.step = if tab == 2 {
+                Step::Artwork
+            } else {
+                Step::Metadata
+            };
+        }
         self.editor.overlay = Overlay::None;
         self.message.clear();
     }
     pub(crate) fn finish_editor(&mut self) {
+        self.copied.clear();
         self.editor = Editor::default();
         self.query.clear();
         self.work = None;
@@ -454,7 +465,12 @@ pub(crate) fn render(mut page: Page, t: &Task, busy: bool) -> Page {
     page.tabs = true;
     page.steps = TABS.into_iter().map(String::from).collect();
     page.step = tab;
-    page.primary = "art-next".into();
+    page.primary = if t.needs_entry() {
+        "choose-entry"
+    } else {
+        "art-next"
+    }
+    .into();
     match tab {
         0 => sources(&mut page, t, busy),
         1 => basic(&mut page, t),
@@ -472,11 +488,13 @@ pub(crate) fn render(mut page: Page, t: &Task, busy: bool) -> Page {
             .show_hint(false),
     );
     page.push(action("back", "返回").cancel());
-    page.push(
+    let next = if t.needs_entry() {
+        action("choose-entry", "选择启动入口").off(t.pending_meta.is_some())
+    } else {
         action("art-next", "核对修改")
-            .footer(Nav::Y, Emphasis::Primary)
-            .off(t.name.trim().is_empty() || blocked(t)),
-    );
+            .off(t.editing_during_prepare() || t.name.trim().is_empty() || blocked(t))
+    };
+    page.push(next.footer(Nav::Y, Emphasis::Primary));
     page
 }
 
@@ -593,23 +611,6 @@ fn basic(page: &mut Page, t: &Task) {
     page.push(action("fill", "补充缺失").footer(Nav::X, Emphasis::Normal));
 }
 
-// Suggestions are purely lexical. Only the publication check can reserve a name.
-pub(super) fn suggest_folder(t: &Task) -> Option<String> {
-    if t.destination_name.trim().is_empty() {
-        return None;
-    }
-    let folder = t.destination_name.trim();
-    let (stem, n) = folder
-        .strip_suffix(')')
-        .and_then(|s| s.rsplit_once(" ("))
-        .and_then(|(stem, n)| n.parse::<u16>().ok()?.checked_add(1).map(|n| (stem, n)))
-        .unwrap_or((folder, 2));
-    let mut text = stem.to_owned();
-    while text.len() > 226 {
-        text.pop();
-    }
-    storage::game_folder(&format!("{text} ({n})")).ok()
-}
 fn location(page: &mut Page, t: &Task) {
     let editable = t
         .existing
@@ -617,9 +618,6 @@ fn location(page: &mut Page, t: &Task) {
         .map_or(t.mode != ImportMode::Reference, |g| g.managed.is_some());
     if editable {
         page.path("library", "所属游戏库", &t.root);
-        if let Some(suggested) = suggest_folder(t) {
-            page.push(action("suffix-folder", "使用带编号的文件夹名称").note(suggested));
-        }
         page.row([
             Field::new("destination", "文件夹名称")
                 .edit(240)
@@ -667,8 +665,21 @@ fn location(page: &mut Page, t: &Task) {
     {
         page.path("entry-path-info", "启动入口", entry);
     }
-    if t.existing.is_none() {
-        page.push(action("choose-entry", "重新选择启动入口"));
+    if t.existing.is_none()
+        && (!t.editing_during_prepare() || !t.copied.is_empty())
+        && !t.needs_entry()
+    {
+        page.push(
+            action(
+                "choose-entry",
+                if t.entry.is_some() {
+                    "重新选择启动入口"
+                } else {
+                    "选择启动入口"
+                },
+            )
+            .off(t.pending_meta.is_some()),
+        );
     }
 }
 
@@ -699,7 +710,29 @@ fn gallery(page: &mut Page, t: &Task, busy: bool) {
                 ),
             );
         }
+        if key == "icon" && t.can_inspect_pe() {
+            buttons.insert(2, action("inspect-pe", "从 EXE 选择").off(busy));
+        }
         page.row(buttons);
+    }
+    if t.can_inspect_pe() && t.pe.is_some() {
+        pages::rows(
+            page,
+            t.icon_choices().into_iter().enumerate().map(|(i, (g, f))| {
+                action(
+                    &format!("pe-icon-{i}"),
+                    &format!("{} × {}", f.width, f.height),
+                )
+                .note(if f.id == g.preferred_frame {
+                    format!("{} · 推荐", g.id)
+                } else {
+                    g.id.clone()
+                })
+                .off(busy)
+            }),
+            3,
+            Some("EXE 图标"),
+        );
     }
     if t.editor.art_undo.is_some() {
         page.push(action("undo-art", "撤销上次图片修改"));
@@ -758,26 +791,6 @@ fn gallery(page: &mut Page, t: &Task, busy: bool) {
                     .off((current + 1) * IMAGE_PAGE_SIZE >= count || busy),
             ]);
         }
-    }
-    if t.can_inspect_pe() {
-        page.push(
-            action("inspect-pe", "读取 EXE 图标")
-                .section("本地资源")
-                .off(busy),
-        );
-        pages::rows(
-            page,
-            t.icon_choices().into_iter().enumerate().map(|(i, (g, f))| {
-                action(
-                    &format!("pe-icon-{i}"),
-                    &format!("{} × {}", f.width, f.height),
-                )
-                .note(&g.id)
-                .off(busy)
-            }),
-            3,
-            None,
-        );
     }
     page.push(action("preview-all", "外观预览").footer(Nav::X, Emphasis::Normal));
 }
@@ -868,7 +881,8 @@ fn render_overlay(page: &mut Page, t: &Task, busy: bool) -> bool {
                         "手动填写"
                     },
                 )
-                .edit(if k == "released" { 10 } else { 240 });
+                .edit(if k == "released" { 10 } else { 240 })
+                .keep_edit();
                 if k != "aliases" {
                     edit = edit.value(chosen(t, k))
                 }
@@ -941,6 +955,7 @@ fn render_overlay(page: &mut Page, t: &Task, busy: bool) -> bool {
                     page.push(
                         Field::new("maker-query", "搜索制作组")
                             .edit(120)
+                            .keep_edit()
                             .value(&editor.catalog_query),
                     );
                 }
@@ -981,6 +996,12 @@ fn render_overlay(page: &mut Page, t: &Task, busy: bool) -> bool {
                 page.push(action("back", "返回").cancel());
                 page.push(action("close", "确认丢弃").confirm(Emphasis::Warning));
                 return true;
+            }
+            Overlay::Entry => {
+                page.style = Style::Wizard;
+                page.title = "启动入口".into();
+                pages::entry_fields(page, t);
+                page.push(pages::entry_next(t));
             }
             Overlay::Preview => {
                 page.title = "外观预览".into();
@@ -1227,7 +1248,8 @@ impl Workflow {
             }
             "discard" => t.editor.overlay = Overlay::Discard,
             "preview-all" => t.editor.overlay = Overlay::Preview,
-            "choose-entry" => return self.transition(db, key, Step::Entry).map(Some),
+            "choose-entry" => t.editor.overlay = Overlay::Entry,
+            "entry-next" if t.editor.overlay == Overlay::Entry => t.editor.overlay = Overlay::None,
             "revert-location" => {
                 if let Some(g) = &t.existing {
                     t.category = g.category.clone();
@@ -1240,7 +1262,10 @@ impl Workflow {
                 }
             }
             "category" => t.category = GAME_CATEGORIES[value.parse::<usize>()?].0.into(),
-            "use-title" => t.destination_name = storage::game_folder(&t.name)?,
+            "use-title" => {
+                t.destination_name = storage::game_folder(&t.name)?;
+                t.editor.numbered_from = None;
+            }
             "undo-fields" => {
                 if let Some((name, maker, mut details, auto)) = t.editor.undo.take() {
                     t.editor.auto_title = auto;
@@ -1534,7 +1559,7 @@ impl Workflow {
             return Ok(());
         }
         let t = self.task(key)?;
-        if t.step != Step::Artwork
+        if !t.in_gallery()
             || t.editor.overlay != Overlay::None
             || t.preview.is_some()
             || t.reveal.is_some()
@@ -1542,10 +1567,14 @@ impl Workflow {
         {
             return Ok(());
         }
-        if let Some(pic) = pictures(t).into_iter().find(|pic| {
-            pic.image.visibility() == Visibility::Visible
-                && !t.editor.images.contains_key(&pic.key)
-                && !t.editor.failed.contains(&pic.key)
+        let pics = pictures(t);
+        // Stop the current page at a failed request. Do not monopolize the
+        // metadata worker with retries while the user tries to use local art.
+        if pics.iter().any(|pic| t.editor.failed.contains(&pic.key)) {
+            return Ok(());
+        }
+        if let Some(pic) = pics.into_iter().find(|pic| {
+            pic.image.visibility() == Visibility::Visible && !t.editor.images.contains_key(&pic.key)
         }) {
             let path = t.cache_path()?;
             t.editor.loading = Some((pic.key, true));

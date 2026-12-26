@@ -30,6 +30,7 @@ pub struct Sink<'a> {
     options: &'a WorkOptions,
     cancel: &'a Cancellation,
     keys: HashSet<String>,
+    flush: crate::flush::FlushQueue,
     bytes: u64,
 }
 impl Sink<'_> {
@@ -59,6 +60,7 @@ impl Sink<'_> {
         let mut output = dir.create_file(&name, 0o600)?;
         let limits = self.options.limits;
         let mut reserved_remaining = 0;
+        let start = self.bytes;
         stream(&mut |chunk| {
             self.cancel.check()?;
             self.bytes = self
@@ -85,8 +87,8 @@ impl Sink<'_> {
                 .progress(WorkPhase::Copy, self.bytes, self.keys.len());
             Ok(())
         })?;
-        output.sync_all()?;
-        dir.sync()?;
+        self.options.copied_entry(path, &dir, &output);
+        self.flush.submit(output, Some(dir), self.bytes - start)?;
         Ok(())
     }
 }
@@ -145,9 +147,11 @@ pub fn prepare(
             options,
             cancel,
             keys: HashSet::new(),
+            flush: Default::default(),
             bytes: 0,
         };
         fetch(&mut sink)?;
+        sink.flush.finish()?;
         cancel.check()?;
         dir.sync()?;
         let manifest = scan_dir(&dir, options.limits, cancel)?;
@@ -248,6 +252,29 @@ mod tests {
         })
         .is_err());
         assert!(!source.parent().unwrap().join("received.complete").exists());
+        let (send, recv) = std::sync::mpsc::channel();
+        let watch = WorkOptions {
+            on_entry: Some(std::sync::Arc::new(move |preview| {
+                send.send(preview).unwrap()
+            })),
+            ..WorkOptions::default()
+        };
+        let altered = prepare(&job, &watch, &cancel, &[], |sink| {
+            sink.file(Path::new("game.exe"), |write| {
+                write(b"fixture")?;
+                assert!(recv.try_recv().is_err());
+                Ok(())
+            })?;
+            let preview = recv.try_recv()?;
+            let mut bytes = Vec::new();
+            preview.open()?.read_to_end(&mut bytes)?;
+            assert_eq!(bytes, b"fixture");
+            std::fs::write(source.join("game.exe"), b"replaced")?;
+            assert!(preview.open().is_err());
+            Err(anyhow::anyhow!("discard altered test stage"))
+        })
+        .unwrap_err();
+        assert_eq!(altered.to_string(), "discard altered test stage");
         prepare(&job, &opts, &cancel, &[], run)?;
         prepare(&job, &opts, &cancel, &[], |_| {
             panic!("complete input must not reconnect")

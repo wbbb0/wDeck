@@ -648,10 +648,12 @@ fn curl_arguments(command: &mut Command, route: &Route, url: &str, post: bool, l
         "=https",
         "--max-redirs",
         "0",
+        // CONNECT and the upstream TLS handshake share this budget. Keep the
+        // whole transfer bounded even if a proxy accepts but stalls.
         "--connect-timeout",
-        "5",
+        "12",
         "--max-time",
-        if post { "8" } else { "18" },
+        if post { "16" } else { "18" },
         "--max-filesize",
         &limit.to_string(),
         "--write-out",
@@ -797,6 +799,8 @@ mod proxy_tests {
                         .find(|pair| pair[0] == key)
                         .map(|pair| pair[1])
                 };
+                assert_eq!(option("--connect-timeout"), Some("12"));
+                assert_eq!(option("--max-time"), Some(if post { "16" } else { "18" }));
                 for key in ["no_proxy", "NO_PROXY"] {
                     assert!(command.get_envs().any(
                         |(k, v)| k == key && v == Some(std::ffi::OsStr::new(route.no_proxy()))

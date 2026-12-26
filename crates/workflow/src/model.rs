@@ -214,6 +214,8 @@ pub(crate) struct Task {
     #[serde(skip)]
     pub progress: Option<Progress>,
     #[serde(skip)]
+    pub copied: Vec<std::sync::Arc<wdeck_storage::EntryPreview>>,
+    #[serde(skip)]
     pub issue: Option<Issue>,
     #[serde(skip)]
     pub message: String,
@@ -279,6 +281,7 @@ impl Task {
             hidden: false,
             prepared: None,
             progress: None,
+            copied: Vec::new(),
             issue: None,
             message: String::new(),
             works: Vec::new(),
@@ -421,6 +424,77 @@ impl Task {
         }
     }
 
+    // The durable file phase stays Preparing while the transient editor is
+    // open. A failed transfer returns to the existing retry/password page.
+    pub fn editing_during_prepare(&self) -> bool {
+        self.step == Step::Preparing
+            && self.issue.is_none()
+            && self.relocation.is_none()
+            && matches!(self.mode, ImportMode::Copy | ImportMode::ExtractRar)
+            && self
+                .prepared
+                .as_ref()
+                .is_some_and(|job| job.state == wdeck_storage::JobState::Pending)
+    }
+
+    pub fn in_editor(&self) -> bool {
+        matches!(self.step, Step::Metadata | Step::Artwork) || self.editing_during_prepare()
+    }
+
+    pub fn in_gallery(&self) -> bool {
+        self.step == Step::Artwork || self.editing_during_prepare() && self.editor.tab == 2
+    }
+
+    pub fn clear_copied_entries(&mut self) {
+        self.copied.clear();
+        self.pe = None;
+        self.pending_meta = None;
+        if self.editor.overlay == crate::editor::Overlay::Entry {
+            self.editor.overlay = crate::editor::Overlay::None;
+        }
+    }
+
+    pub fn copied_entry(&self) -> Option<&std::sync::Arc<wdeck_storage::EntryPreview>> {
+        match self.entry.as_ref() {
+            Some(path) => self.copied.iter().find(|p| &p.candidate.path == path),
+            None if self.copied.len() == 1 => self.copied.first(),
+            None => None,
+        }
+    }
+
+    pub fn entry_choices(&self) -> impl Iterator<Item = &wdeck_storage::EntryCandidate> {
+        self.copied.iter().map(|p| &p.candidate).chain(
+            self.prepared
+                .as_ref()
+                .and_then(|job| job.prepared.as_ref())
+                .into_iter()
+                .flat_map(|p| &p.entries),
+        )
+    }
+
+    pub fn needs_entry(&self) -> bool {
+        self.existing.is_none()
+            && self.entry.is_none()
+            && (self.copied.len() > 1
+                || self
+                    .prepared
+                    .as_ref()
+                    .is_some_and(|job| job.state == wdeck_storage::JobState::Ready))
+    }
+
+    pub fn can_number_folder(&self) -> bool {
+        self.mode != ImportMode::Reference
+            && self.existing.is_none()
+            && self
+                .relocation
+                .as_ref()
+                .is_none_or(|game| game.managed.is_none())
+            && self
+                .prepared
+                .as_ref()
+                .is_some_and(|job| job.state == wdeck_storage::JobState::Ready)
+    }
+
     pub fn can_inspect_pe(&self) -> bool {
         if let Some(existing) = &self.existing {
             existing.runner != Runner::Steam
@@ -431,8 +505,17 @@ impl Task {
                     .entry
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        } else if self.editing_during_prepare() {
+            self.copied_entry()
+                .is_some_and(|p| p.candidate.kind == wdeck_storage::EntryKind::WindowsExe)
+                && (self.entry.is_none() || self.runner == Runner::Proton)
         } else {
-            self.runner == Runner::Proton && self.entry.is_some() && self.prepared.is_some()
+            self.runner == Runner::Proton
+                && self.entry.is_some()
+                && self
+                    .prepared
+                    .as_ref()
+                    .is_some_and(|job| job.state == wdeck_storage::JobState::Ready)
         }
     }
 

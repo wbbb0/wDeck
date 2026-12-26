@@ -563,7 +563,7 @@ impl Workflow {
         if self.tasks[key].editor.frozen {
             return Ok(vec![]);
         }
-        if matches!(self.tasks[key].step, Step::Metadata | Step::Artwork) {
+        if self.tasks[key].in_editor() {
             if let Some(result) = self.editor_action(db, key, field, &value)? {
                 return Ok(result);
             }
@@ -593,7 +593,13 @@ impl Workflow {
             "retry" => self.retry(db, key, None),
             "retry-create" => self.queue_creation(key),
             "entry-next" => self.transition(db, key, Step::Metadata),
-            "art-next" => self.transition(db, key, Step::Confirm),
+            "art-next" => {
+                ensure!(
+                    !self.tasks[key].editing_during_prepare() && !self.tasks[key].needs_entry(),
+                    "文件或启动入口尚未就绪"
+                );
+                self.transition(db, key, Step::Confirm)
+            }
             "back" => self.back(db, key),
             "close" => self.cancel(db, key),
             "replace" => self.replace(db, key),
@@ -675,11 +681,7 @@ impl Workflow {
                 self.changed(db, key)
             }
             Pick::Cover | Pick::Hero | Pick::Logo | Pick::Icon => {
-                if self
-                    .tasks
-                    .get(key)
-                    .is_none_or(|task| task.step != Step::Artwork)
-                {
+                if self.tasks.get(key).is_none_or(|task| !task.in_gallery()) {
                     return Ok(Vec::new());
                 }
                 let slot = match purpose {
@@ -741,6 +743,7 @@ impl Workflow {
             return self.reopen_managed(db, key);
         }
         match task.step {
+            _ if task.editing_during_prepare() => self.editor_back(db, key),
             Step::Entry
             | Step::Source
             | Step::Trashing
@@ -867,6 +870,23 @@ impl Workflow {
         F: FnOnce(&Transaction<'_>, &Installation, Option<&Installation>) -> Result<()>,
     {
         let WorkerEvent { key, completion } = event;
+        if let Completion::Entry(generation, preview) = completion {
+            let live = self
+                .active
+                .iter()
+                .chain(&self.network.active)
+                .any(|(id, _, epoch)| id == &key && *epoch == self.protection_epoch);
+            if let Some(t) = self.tasks.get_mut(&key).filter(|t| {
+                live && t.editing_during_prepare()
+                    && t.prepared
+                        .as_ref()
+                        .is_some_and(|job| job.generation == generation)
+            }) {
+                t.copied.push(preview);
+                t.bump();
+            }
+            return Ok(Vec::new());
+        }
         if let Completion::Progress(progress) = completion {
             if let Some(task) = self.tasks.get_mut(&key) {
                 if task.step == Step::Preparing {
@@ -943,6 +963,7 @@ impl Workflow {
                 self.dispatch();
                 return Ok(result);
             }
+            Completion::SuggestedFolder(_) if stale => Completion::SuggestedFolder(None),
             Completion::Retirement(_) if stale => {
                 Completion::Retirement(Err(anyhow!("retirement confirmation expired")))
             }
@@ -989,7 +1010,10 @@ impl Workflow {
                 });
             if let Some(work) = retry {
                 if matches!(&work, Work::Prepare(_, _)) {
-                    self.task(&key)?.progress = None;
+                    let t = self.task(&key)?;
+                    t.progress = None;
+                    t.clear_copied_entries();
+                    t.bump();
                 }
                 self.queue(&key, work);
                 return Ok(Vec::new());
@@ -1009,7 +1033,7 @@ impl Workflow {
     fn changed(&mut self, db: &Connection, key: &str) -> Result<Vec<Outcome>> {
         let task = self.task(key)?;
         task.bump();
-        if !matches!(task.step, Step::Metadata | Step::Artwork) {
+        if !task.in_editor() {
             save(db, key, task)?;
         }
         Ok(Vec::new())
@@ -1127,6 +1151,10 @@ impl Workflow {
         draft.category = old.category.clone();
         draft.details = old.details.clone();
         draft.editor = old.editor.clone();
+        draft.editor.tab = 0;
+        draft.editor.overlay = editor::Overlay::None;
+        draft.editor.suggested_folder = None;
+        draft.editor.loading = None;
         draft.name = old.name.clone();
         draft.maker = old.maker.clone();
         draft.destination_name = old.destination_name.clone();
@@ -1192,6 +1220,7 @@ impl Workflow {
             let mut next = task.clone();
             next.prepared = Some(job.clone());
             next.step = Step::Preparing;
+            next.init_folder();
             next.bump();
             save(&tx, key, &next)?;
             tx.commit()?;
@@ -1265,6 +1294,9 @@ impl Workflow {
     ) -> Vec<Outcome> {
         let issue = storage::issue(error);
         if let Some(task) = self.tasks.get_mut(key) {
+            if task.step == Step::Preparing {
+                task.clear_copied_entries();
+            }
             task.issue = Some(issue);
             task.progress = None;
             task.hidden = false;
@@ -1339,13 +1371,23 @@ impl Workflow {
             }
             let mut plan = job.plan.clone();
             plan.destination = Some(destination.clone());
-            self.check_reservation(key, &plan)?;
+            if let Err(error) = self.check_reservation(key, &plan) {
+                if !task.can_number_folder() {
+                    return Err(error);
+                }
+                // A reservation is not a successful claim. Keep the stored plan
+                // unchanged and check the requested leaf on the storage lane.
+                drop(tx);
+                return self.check_folder_conflict(db, key, job);
+            }
             storage::set_destination(&tx, task.id, &destination)?
         } else {
             job
         };
         let mut next = task.clone();
         next.prepared = Some(job.clone());
+        next.issue = None;
+        next.editor.suggested_folder = None;
         apply_step(&mut next, Step::Publishing);
         next.bump();
         save(&tx, key, &next)?;
@@ -1533,6 +1575,15 @@ impl Workflow {
                     }
                 }
             }
+            if task.step == Step::Creating {
+                if let Some(path) = initial_plan(task)
+                    .ok()
+                    .as_ref()
+                    .and_then(destination_for_plan)
+                {
+                    paths.push(path);
+                }
+            }
             if let Some(job) = &task.prepared {
                 if task.step == Step::Trashing {
                     paths.extend(storage::cleanup_sources(job, &self.move_roots));
@@ -1616,9 +1667,19 @@ impl Workflow {
             "maker" => {
                 task.maker = value.into();
             }
-            "destination" => task.destination_name = value.into(),
+            "destination" => {
+                task.destination_name = value.into();
+                task.editor.numbered_from = None;
+                task.editor.suggested_folder = None;
+                if task.issue == Some(Issue::Conflict) {
+                    task.issue = None;
+                }
+            }
             "suffix-folder" => {
-                if let Some(name) = editor::suggest_folder(task) {
+                if let Some(name) = task.editor.suggested_folder.take() {
+                    task.editor
+                        .numbered_from
+                        .get_or_insert_with(|| task.destination_name.clone());
                     task.destination_name = name;
                     task.issue = None;
                 }
@@ -1639,22 +1700,13 @@ impl Workflow {
             }
             "entry" => {
                 let number: usize = value.parse()?;
-                let job = task
-                    .prepared
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("files are not ready"))?;
-                let entries = &job
-                    .prepared
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("files are not ready"))?
-                    .entries;
-                task.entry = number
+                let selected = number
                     .checked_sub(1)
-                    .and_then(|index| entries.get(index))
-                    .map(|entry| {
-                        task.runner = runner_for(entry.kind);
-                        entry.path.clone()
-                    });
+                    .and_then(|index| task.entry_choices().nth(index).cloned());
+                task.entry = selected.map(|entry| {
+                    task.runner = runner_for(entry.kind);
+                    entry.path
+                });
                 task.pe = None;
                 task.pending_meta = None;
             }
@@ -1859,10 +1911,10 @@ impl Workflow {
             None
         };
         let auto = loading.as_ref().is_some_and(|(_, auto)| *auto);
-        let origin = if matches!(&action, Action::Vndb(..)) {
-            task.editor.selected_origin.clone()
-        } else {
-            "本地".into()
+        let origin = match &action {
+            Action::Vndb(..) => task.editor.selected_origin.clone(),
+            Action::Icon(..) => "EXE".into(),
+            _ => "本地".into(),
         };
         task.pending_meta = Some(PendingMetadata {
             token,
@@ -1919,6 +1971,7 @@ impl Workflow {
             task.bump();
             return Ok(Vec::new());
         }
+        let inspecting_pe = matches!(result, Ok(Metadata::Pe(_)));
         let pending = task.pending_meta.take().unwrap();
         task.message.clear();
         let detail = pending.detail;
@@ -1926,6 +1979,11 @@ impl Workflow {
         if result.is_err() {
             if let Some((id, _)) = &loading {
                 task.editor.failed.insert(id.clone());
+            } else if matches!(
+                pending.artwork.as_ref().map(|a| &a.source),
+                Some(ImageSource::PeIcon { .. })
+            ) {
+                task.pe = None;
             }
         }
         match result {
@@ -1992,7 +2050,7 @@ impl Workflow {
                 task.releases_page = page;
             }
             Ok(Metadata::Artwork(slot, image)) => {
-                if matches!(task.step, Step::Metadata | Step::Artwork)
+                if task.in_editor()
                     && pending.artwork.is_some_and(|expected| {
                         expected.slot == slot
                             && expected.source == image.source
@@ -2006,11 +2064,12 @@ impl Workflow {
                         .insert(path.clone(), image.original.to_string_lossy().into_owned());
                     let auto = loading.as_ref().is_some_and(|(_, auto)| *auto);
                     if let Some((id, _)) = loading {
+                        task.editor.failed.remove(&id);
                         task.editor.images.insert(id, path.clone());
                     }
                     if !auto
                         && pending.open_preview
-                        && task.step == Step::Artwork
+                        && task.in_gallery()
                         && task.editor.overlay == editor::Overlay::None
                         && task.preview.is_none()
                         && task.reveal.is_none()
@@ -2020,7 +2079,12 @@ impl Workflow {
                     }
                 }
             }
-            Ok(Metadata::Pe(evidence)) => task.pe = Some(evidence),
+            Ok(Metadata::Pe(evidence)) => {
+                if task.in_gallery() && evidence.evidence.icon_groups.is_empty() {
+                    task.message = "该 EXE 没有可用的图标".into();
+                }
+                task.pe = Some(evidence);
+            }
             Err(error) => {
                 task.message =
                     if let Some(error) = error.downcast_ref::<wdeck_metadata::MetadataError>() {
@@ -2033,6 +2097,9 @@ impl Workflow {
                             ProviderUnavailable | AccessDenied | ProviderResponseInvalid => {
                                 "来源暂不可用，可手动填写或稍后重试"
                             }
+                            TimedOut if loading.is_some() => {
+                                "图片下载超时，请检查 wDeck 代理设置或选择图片重试"
+                            }
                             TimedOut => "读取资料超时，请重试",
                             RateLimited => "请求过于频繁，请稍后重试",
                             ImageHidden => "显示前请先确认图片内容",
@@ -2040,7 +2107,7 @@ impl Workflow {
                             InvalidPe => "无法读取该程序的 Windows 资源",
                             IconUnavailable => "没有可用的 EXE 图标",
                             TooLarge => "文件超出处理上限",
-                            LocalFileUnavailable if task.step == Step::Artwork => {
+                            LocalFileUnavailable if task.in_gallery() => {
                                 "无法读取所选文件，可选择本地图标或图片"
                             }
                             LocalFileUnavailable => "无法读取所选文件",
@@ -2053,8 +2120,11 @@ impl Workflow {
                     };
             }
         }
+        let resume_gallery = task.message.is_empty() && !inspecting_pe;
         self.changed(db, key)?;
-        self.load_gallery(key)?;
+        if resume_gallery {
+            self.load_gallery(key)?;
+        }
         Ok(Vec::new())
     }
 
@@ -2116,6 +2186,11 @@ impl Workflow {
                         Err(issue) => storage::record_failure(&tx, id, job.generation, issue)?,
                     };
                     next.issue = storage_job.issue;
+                    if next.issue.is_some() {
+                        next.clear_copied_entries();
+                    } else {
+                        next.copied.clear();
+                    }
                     next.prepared = Some(storage_job);
                     next.progress = None;
                     next.bump();
@@ -2154,6 +2229,14 @@ impl Workflow {
                     )),
                 }
             }
+            Completion::SuggestedFolder(suggestion) => {
+                let out = self.publication_failed(db, key, Issue::Conflict)?;
+                let task = self.task(key)?;
+                if task.step == Step::Confirm {
+                    task.editor.suggested_folder = suggestion;
+                }
+                Ok(out)
+            }
             Completion::Replacement(candidate) => {
                 let task = self.task(key)?;
                 task.replacement = Some(*candidate);
@@ -2176,6 +2259,16 @@ impl Workflow {
             Completion::Publication(result) => {
                 match result.and_then(|operation| self.authorize_operation(db, key, *operation)) {
                     Ok(outcome) => Ok(outcome),
+                    Err(error)
+                        if storage::issue(&error) == Issue::Conflict
+                            && self.tasks[key].can_number_folder() =>
+                    {
+                        let job = self.tasks[key]
+                            .prepared
+                            .clone()
+                            .ok_or_else(|| anyhow!("missing prepared job"))?;
+                        self.check_folder_conflict(db, key, job)
+                    }
                     Err(error) => self.publication_failed(db, key, storage::issue(&error)),
                 }
             }
@@ -2252,6 +2345,31 @@ impl Workflow {
             }
             _ => Ok(Vec::new()),
         }
+    }
+
+    fn check_folder_conflict(
+        &mut self,
+        db: &Connection,
+        key: &str,
+        mut job: Job,
+    ) -> Result<Vec<Outcome>> {
+        let task = &self.tasks[key];
+        job.plan.destination = Some(pages::destination(task)?);
+        let original = task
+            .editor
+            .numbered_from
+            .as_ref()
+            .unwrap_or(&task.destination_name)
+            .clone();
+        if task.step != Step::Publishing {
+            self.transition(db, key, Step::Publishing)?;
+        }
+        let task = self.task(key)?;
+        task.issue = None;
+        task.editor.suggested_folder = None;
+        task.message.clear();
+        self.queue(key, Work::SuggestFolder(job, original));
+        Ok(vec![])
     }
 
     fn publication_failed(
@@ -2468,7 +2586,10 @@ fn advance_prepared(task: &mut Task, job: &Job) -> Result<()> {
 }
 
 fn advance_entry(task: &mut Task, prepared: &storage::Prepared) -> Result<(), Issue> {
-    task.init_folder();
+    let keep_editor = task.editing_during_prepare();
+    if !keep_editor {
+        task.init_folder();
+    }
     let selected = task
         .entry
         .as_deref()
@@ -2489,6 +2610,15 @@ fn advance_entry(task: &mut Task, prepared: &storage::Prepared) -> Result<(), Is
         task.runner = Runner::default();
         Step::Entry
     };
+    if keep_editor {
+        // An arrival must not close an editor/preview, discard a request, or
+        // move focus. Prompt for ambiguous entries from the footer instead.
+        task.step = if task.editor.tab == 2 {
+            Step::Artwork
+        } else {
+            Step::Metadata
+        };
+    }
     Ok(())
 }
 

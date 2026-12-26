@@ -232,7 +232,12 @@ fn tree(
 ) -> Result<()> {
     cancel.check()?;
     let listing = reader.list(source)?.complete()?;
-    for item in &listing {
+    // Preserve the unmodified listing for the source-change check below.
+    let mut order: Vec<_> = listing.iter().collect();
+    order.sort_by_key(|item| {
+        item.directory || storage::EntryKind::from_name(Path::new(&item.name)).is_none()
+    });
+    for item in order {
         let next = local.join(&item.name);
         let mut remote = source.to_vec();
         remote.push(item.name.clone());

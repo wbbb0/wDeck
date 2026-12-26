@@ -385,7 +385,7 @@ pub(crate) fn walk_source(
             dir.sync()?;
         }
     }
-    Ok(walk.finish())
+    walk.finish()
 }
 
 /// Run on an I/O thread. An incomplete preparation is safe to retry after
@@ -972,6 +972,75 @@ fn destination_parent(library: &Dir, path: &Path, expected: &[Stamp]) -> Result<
     Ok((destination, leaf))
 }
 
+/// Read-only hint for a failed classified import. Never create or claim a
+/// directory here. Publication must still check the chosen name atomically.
+pub fn suggest_game_folder(
+    job: &Job,
+    original: &str,
+    protected: &[PathBuf],
+    cancel: &Cancellation,
+) -> Result<Option<String>> {
+    let Some((root, dest)) = job
+        .plan
+        .library_root
+        .as_ref()
+        .zip(job.plan.destination.as_ref())
+    else {
+        return Ok(None);
+    };
+    let Some((category, leaf)) = dest.to_str().and_then(|path| path.split_once('/')) else {
+        return Ok(None);
+    };
+    crate::game_destination(category, leaf)?;
+    crate::game_destination(category, original)?;
+    let library = open_library(job)?;
+    crate::protection::check_library_container(root, &library, protected, cancel)?;
+    let parent = root.join(category);
+    let mut occupied = std::collections::HashSet::new();
+    let mut record = |name: &OsStr| {
+        if let Some(key) = name.to_str().and_then(|s| component_key(s).ok()) {
+            occupied.insert(key);
+        }
+    };
+    for path in protected {
+        cancel.check()?;
+        if parent.starts_with(path) {
+            return Ok(None);
+        }
+        if let Ok(rest) = path.strip_prefix(&parent) {
+            if let Some(name) = rest.iter().next() {
+                record(name);
+            }
+        }
+    }
+    protect_name(&library, OsStr::new(category), true, cancel)?;
+    match library.child(OsStr::new(category)) {
+        Ok(dir) => visit_names(&dir, cancel, |name| {
+            record(name);
+            Ok(())
+        })?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    if !occupied.contains(&component_key(leaf)?) {
+        return Ok(None);
+    }
+    // At most N+1 distinct candidates can be needed for N occupied names.
+    for n in 2..=occupied.len() + 2 {
+        cancel.check()?;
+        let suffix = format!(" ({n})");
+        let mut stem = original.to_owned();
+        while stem.len() + suffix.len() > 240 {
+            stem.pop();
+        }
+        let name = format!("{stem}{suffix}");
+        if !occupied.contains(&component_key(&name)?) {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn protect_name(
     parent: &Dir,
     chosen: &OsStr,
@@ -979,17 +1048,9 @@ pub(crate) fn protect_name(
     cancel: &Cancellation,
 ) -> Result<()> {
     let chosen_key = component_key(chosen.to_str().unwrap())?;
-    for (index, entry) in parent.read_dir()?.enumerate() {
-        if index == 250_000 {
-            return Err(problem(
-                Issue::Limit,
-                "publication directory has too many entries",
-            ));
-        }
-        cancel.check()?;
-        let existing = entry?.file_name();
+    visit_names(parent, cancel, |existing| {
         if existing == chosen && exact_directory_allowed {
-            continue;
+            return Ok(());
         }
         if existing == chosen
             || existing
@@ -999,6 +1060,24 @@ pub(crate) fn protect_name(
         {
             return Err(problem(Issue::Conflict, "publication name is occupied"));
         }
+        Ok(())
+    })
+}
+
+fn visit_names(
+    parent: &Dir,
+    cancel: &Cancellation,
+    mut visit: impl FnMut(&OsStr) -> Result<()>,
+) -> Result<()> {
+    for (index, entry) in parent.read_dir()?.enumerate() {
+        if index == 250_000 {
+            return Err(problem(
+                Issue::Limit,
+                "publication directory has too many entries",
+            ));
+        }
+        cancel.check()?;
+        visit(&entry?.file_name())?;
     }
     Ok(())
 }

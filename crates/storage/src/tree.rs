@@ -13,6 +13,63 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+impl EntryKind {
+    pub fn from_name(path: &Path) -> Option<Self> {
+        let extension = path.extension()?.to_str()?;
+        if extension.eq_ignore_ascii_case("exe") {
+            Some(Self::WindowsExe)
+        } else if extension.eq_ignore_ascii_case("jar") {
+            Some(Self::JavaJar)
+        } else {
+            None
+        }
+    }
+}
+
+/// Read-only access to one completed output, never to its unfinished siblings.
+/// The stage remains exclusively owned by the copy worker.
+pub struct EntryPreview {
+    pub candidate: EntryCandidate,
+    parent: Dir,
+    stamp: Stamp,
+}
+
+impl EntryPreview {
+    pub fn open(&self) -> Result<File> {
+        let name = self
+            .candidate
+            .path
+            .file_name()
+            .ok_or_else(|| problem(Issue::UnsafePath, "missing entry"))?;
+        let file = self.parent.read(name)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 || Stamp::of(&meta) != self.stamp {
+            return Err(problem(Issue::SourceChanged, "copied entry changed"));
+        }
+        Ok(file)
+    }
+}
+
+impl WorkOptions {
+    pub(crate) fn copied_entry(&self, path: &Path, parent: &Dir, output: &File) {
+        let Some(notify) = &self.on_entry else { return };
+        let Some(kind) = EntryKind::from_name(path) else {
+            return;
+        };
+        // A preview is optional. Handle pressure must not fail the copy.
+        if let (Ok(parent), Ok(meta)) = (parent.clone_handle(), output.metadata()) {
+            notify(EntryPreview {
+                candidate: EntryCandidate {
+                    path: path.into(),
+                    kind,
+                },
+                parent,
+                stamp: Stamp::of(&meta),
+            });
+        }
+    }
+}
+
 pub(crate) fn check_space(destination: &Dir, bytes: u64, reserve: u64) -> Result<()> {
     if destination.available()? < bytes.saturating_add(reserve) {
         return Err(problem(Issue::NoSpace, "insufficient staging space"));
@@ -83,18 +140,10 @@ impl Tree {
                 if !item.is_file() {
                     return None;
                 }
-                let extension = item.path.extension().and_then(OsStr::to_str);
-                let kind = if extension
-                    .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
-                {
-                    EntryKind::WindowsExe
-                } else if extension.is_some_and(|extension| extension.eq_ignore_ascii_case("jar")) {
-                    EntryKind::JavaJar
-                } else if item.mode & 0o111 != 0 && item.native_image {
-                    EntryKind::NativeExecutable
-                } else {
-                    return None;
-                };
+                let kind = EntryKind::from_name(&item.path).or_else(|| {
+                    (item.mode & 0o111 != 0 && item.native_image)
+                        .then_some(EntryKind::NativeExecutable)
+                })?;
                 Some(EntryCandidate {
                     path: item.path.clone(),
                     kind,
@@ -145,6 +194,7 @@ pub(crate) struct TreeWalk<'a> {
     tree: Tree,
     reported: u64,
     buffer: Vec<u8>,
+    flush: crate::flush::FlushQueue,
 }
 
 impl<'a> TreeWalk<'a> {
@@ -170,16 +220,18 @@ impl<'a> TreeWalk<'a> {
             tree: Tree::empty(),
             reported: 0,
             buffer: vec![0; 128 * 1024],
+            flush: Default::default(),
         }
     }
 
-    pub(crate) fn finish(mut self) -> Tree {
+    pub(crate) fn finish(mut self) -> Result<Tree> {
+        self.flush.finish()?;
         self.tree
             .items
             .sort_unstable_by(|left, right| left.path.cmp(&right.path));
         self.options
             .progress(self.phase, self.tree.bytes, self.tree.items.len());
-        self.tree
+        Ok(self.tree)
     }
 
     fn remaining_items(&self) -> usize {
@@ -195,7 +247,11 @@ impl<'a> TreeWalk<'a> {
         self.cancel.check()?;
         let before = Stamp::of(&source.metadata()?);
         let mut seen = HashSet::new();
-        for name in source.entries(self.remaining_items())? {
+        let mut names = source.entries(self.remaining_items())?;
+        if self.options.on_entry.is_some() && destination.is_some() {
+            names.sort_by_key(|name| EntryKind::from_name(Path::new(name)).is_none());
+        }
+        for name in names {
             self.cancel.check()?;
             let key = component_key(
                 name.to_str()
@@ -342,7 +398,10 @@ impl<'a> TreeWalk<'a> {
             // Set the intended execute bits even under a restrictive umask.
             use std::os::unix::fs::PermissionsExt;
             output.set_permissions(std::fs::Permissions::from_mode(mode))?;
-            output.sync_all()?;
+            if let Some((parent, _)) = destination {
+                self.options.copied_entry(path, parent, &output);
+            }
+            self.flush.submit(output, None, bytes)?;
         }
         self.tree.bytes = total;
         self.tree.items.push(Item {
@@ -364,5 +423,5 @@ pub(crate) fn scan_dir(dir: &Dir, limits: Limits, cancel: &Cancellation) -> Resu
     };
     let mut walk = TreeWalk::new(&options, cancel, WorkPhase::Verify);
     walk.visit_dir(dir, Path::new(""), None)?;
-    Ok(walk.finish())
+    walk.finish()
 }

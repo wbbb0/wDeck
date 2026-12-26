@@ -27,6 +27,7 @@ pub(crate) enum Work {
     Create(ImportPlan, Option<storage::SourceKind>),
     Prepare(Job, Vec<Arc<SessionPassword>>),
     Verify(Job),
+    SuggestFolder(Job, String),
     Replace(Job, Box<storage::Replacement>),
     Trash(Job),
     Recover(Job),
@@ -41,10 +42,12 @@ pub(crate) enum Work {
 pub(crate) enum Completion {
     Preview(u64, u64, Option<storage::ImportPreview>),
     Progress(Progress),
+    Entry(u64, Arc<storage::EntryPreview>),
     Create(ImportPlan, Result<storage::PreparedJobCreation>),
     Prepare(Box<Job>, Vec<Arc<SessionPassword>>, Result<Box<Prepared>>),
     Publication(Result<Box<storage::PreparedOperation>>),
     Replacement(Box<storage::Replacement>),
+    SuggestedFolder(Option<String>),
     Retirement(Result<Box<storage::PreparedOperation>>),
     Recover(Box<Job>, Result<Box<storage::LegacyRecovery>>),
     Abandon(Result<Box<storage::AbandonProof>>),
@@ -64,6 +67,7 @@ pub(crate) enum Action {
 }
 
 pub(crate) enum PeSource {
+    Copied(Arc<storage::EntryPreview>),
     Prepared(Box<Job>, PathBuf),
     Installed {
         root: PathBuf,
@@ -84,6 +88,9 @@ impl PeSource {
                 entry: existing.entry.clone(),
             });
         }
+        if task.editing_during_prepare() {
+            return task.copied_entry().cloned().map(Self::Copied);
+        }
         Some(Self::Prepared(
             Box::new(task.prepared.clone()?),
             task.entry.clone()?,
@@ -92,6 +99,7 @@ impl PeSource {
 
     fn open(&self) -> Result<File> {
         match self {
+            Self::Copied(entry) => entry.open(),
             Self::Installed {
                 root,
                 origin,
@@ -181,6 +189,21 @@ pub(crate) fn dispatch(
                     progress: Some(progress),
                     ..WorkOptions::default()
                 };
+                if job.plan.mode == storage::ImportMode::Copy {
+                    let sender = send.clone();
+                    let target = crate::task_key(job.id);
+                    let generation = job.generation;
+                    let count = std::sync::atomic::AtomicUsize::new(0);
+                    options.on_entry = Some(Arc::new(move |entry| {
+                        // Bound both queued events and retained directory handles.
+                        if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
+                            let _ = sender.send(WorkerEvent {
+                                key: target.clone(),
+                                completion: Completion::Entry(generation, Arc::new(entry)),
+                            });
+                        }
+                    }));
+                }
                 if download.is_some() {
                     options.limits.keep_free_bytes = 256 * 1024 * 1024;
                 }
@@ -218,6 +241,11 @@ pub(crate) fn dispatch(
                 };
                 Completion::Prepare(Box::new(job), passwords, result.map(Box::new))
             }
+            Work::SuggestFolder(job, original) => Completion::SuggestedFolder(
+                storage::suggest_game_folder(&job, &original, &protected, &cancel)
+                    .ok()
+                    .flatten(),
+            ),
             Work::Verify(job) => {
                 let result = check_roots(&job, &protected, &cancel, download.is_some())
                     .and_then(|()| storage::check_job_library(&job, &protected, &cancel))

@@ -265,7 +265,34 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
         .map(|failure| task_issue(task, failure))
         .unwrap_or(&task.message)
         .into();
-    if matches!(task.step, Step::Metadata | Step::Artwork) {
+    if task.step == Step::Preparing {
+        if let Some(progress) = task
+            .progress
+            .filter(|progress| progress.bytes != 0 || progress.entries != 0)
+        {
+            let label = match progress.phase {
+                WorkPhase::Scan if task.mode == ImportMode::Reference => "已索引文件大小",
+                WorkPhase::Scan => "已扫描",
+                WorkPhase::Copy if task.remote.is_some() => "已下载",
+                WorkPhase::Copy => "已复制",
+                WorkPhase::ReadVolumes => "已缓存",
+                WorkPhase::Extract => "已解包",
+                WorkPhase::Verify => "已校验",
+            };
+            page.progress = format!(
+                "{label} {} · {} 项",
+                byte_label(Some(progress.bytes)),
+                progress.entries
+            );
+        }
+    }
+    if task.in_editor() {
+        if task.editing_during_prepare() {
+            if page.progress.is_empty() {
+                page.progress = page.note.clone();
+            }
+            page.note.clear();
+        }
         return crate::editor::render(page, task, metadata_running);
     }
     page.steps = if task.relocation.is_some() {
@@ -458,25 +485,6 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
             }
         }
         Step::Preparing => {
-            if let Some(progress) = task
-                .progress
-                .filter(|progress| progress.bytes != 0 || progress.entries != 0)
-            {
-                let label = match progress.phase {
-                    WorkPhase::Scan if task.mode == ImportMode::Reference => "已索引文件大小",
-                    WorkPhase::Scan => "已扫描",
-                    WorkPhase::Copy if task.remote.is_some() => "已下载",
-                    WorkPhase::Copy => "已复制",
-                    WorkPhase::ReadVolumes => "已缓存",
-                    WorkPhase::Extract => "已解包",
-                    WorkPhase::Verify => "已校验",
-                };
-                page.progress = format!(
-                    "{label} {} · {} 项",
-                    byte_label(Some(progress.bytes)),
-                    progress.entries
-                );
-            }
             if matches!(
                 task.network_error,
                 Some(
@@ -520,49 +528,8 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
             }
         }
         Step::Entry => {
-            let entries = task
-                .prepared
-                .as_ref()
-                .and_then(|job| job.prepared.as_ref())
-                .map(|p| p.entries.as_slice())
-                .unwrap_or_default();
-            let runner = Field::new("runner", "运行器")
-                .choice(["Proton", "Linux 本地", "Java"], runner_index(task.runner));
-            if entries.is_empty() {
-                page.push(runner.section("启动设置"));
-            } else {
-                let selected = entries
-                    .iter()
-                    .position(|entry| Some(&entry.path) == task.entry.as_ref());
-                page.row([
-                    Field::new("entry", "启动入口").section("启动设置").choice(
-                        std::iter::once("请选择".into()).chain(
-                            entries
-                                .iter()
-                                .map(|entry| entry.path.to_string_lossy().into_owned()),
-                        ),
-                        selected.map_or(0, |index| index + 1),
-                    ),
-                    runner,
-                ]);
-            }
-            page.push(
-                Field::new("entry-path", "输入相对入口路径")
-                    .edit(1024)
-                    .keep_edit()
-                    .value(
-                        task.entry
-                            .as_ref()
-                            .map(|path| path.to_string_lossy())
-                            .unwrap_or_default(),
-                    ),
-            );
-            footer.push(
-                button("entry-next", "下一步")
-                    .primary()
-                    .off(task.entry.is_none()),
-            );
-            page.primary = "entry-next".into();
+            entry_fields(&mut page, task);
+            footer.push(entry_next(task));
         }
         Step::Metadata | Step::Artwork => unreachable!(),
         Step::Confirm => {
@@ -595,12 +562,9 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
                         .value(&task.destination_name),
                 );
             }
-            if task.issue == Some(Issue::Conflict)
-                && task.mode != ImportMode::Reference
-                && task.relocation.as_ref().is_none_or(|g| g.managed.is_none())
-            {
-                if let Some(next) = crate::editor::suggest_folder(task) {
-                    page.push(button("suffix-folder", "改用带编号的目录").note(next));
+            if task.issue == Some(Issue::Conflict) {
+                if let Some(next) = &task.editor.suggested_folder {
+                    page.push(button("suffix-folder", "使用自动编号").note(next));
                 }
             }
             crate::editor::review(&mut page, task);
@@ -836,6 +800,51 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
         page.cursor = "final-name".into();
     }
     page
+}
+
+pub(super) fn entry_fields(page: &mut Page, task: &Task) {
+    page.primary = "entry-next".into();
+    let entries: Vec<_> = task.entry_choices().collect();
+    let runner = Field::new("runner", "运行器")
+        .choice(["Proton", "Linux 本地", "Java"], runner_index(task.runner));
+    if entries.is_empty() {
+        page.push(runner.section("启动设置"));
+    } else {
+        let selected = entries
+            .iter()
+            .position(|entry| Some(&entry.path) == task.entry.as_ref());
+        page.row([
+            Field::new("entry", "启动入口").section("启动设置").choice(
+                std::iter::once("请选择".into()).chain(
+                    entries
+                        .iter()
+                        .map(|entry| entry.path.to_string_lossy().into_owned()),
+                ),
+                selected.map_or(0, |index| index + 1),
+            ),
+            runner,
+        ]);
+    }
+    if !task.editing_during_prepare() {
+        page.push(
+            Field::new("entry-path", "输入相对入口路径")
+                .edit(1024)
+                .keep_edit()
+                .value(
+                    task.entry
+                        .as_ref()
+                        .map(|path| path.to_string_lossy())
+                        .unwrap_or_default(),
+                ),
+        );
+    }
+}
+
+pub(super) fn entry_next(task: &Task) -> Field {
+    button("entry-next", "下一步")
+        .primary()
+        .off(task.entry.is_none())
+        .footer(Nav::Y, Emphasis::Primary)
 }
 
 pub(crate) fn mode_index(mode: ImportMode) -> usize {

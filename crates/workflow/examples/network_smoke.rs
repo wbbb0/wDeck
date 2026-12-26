@@ -194,6 +194,16 @@ fn main() -> Result<()> {
                 let ev = w.events().recv_timeout(Duration::from_secs(8))?;
                 w.handle(&db, ev, register)?;
             }
+            let page = w.page(key).unwrap();
+            ensure!(
+                page.tabs && !page.accepts(page.revision, "art-next", ""),
+                "expected editable transfer: {} {} {}",
+                page.id,
+                page.note,
+                page.error
+            );
+            run(&db, &mut w, key, "step-3", "")?;
+            run(&db, &mut w, key, "destination", "cancelled-draft")?;
             w.cancel(&db, key)?;
             drain(&db, &mut w)?;
             ensure!(fs::read_dir(library.join(".wdeck-staging"))?
@@ -201,6 +211,24 @@ fn main() -> Result<()> {
                 .is_none());
             println!("cancelled, clean");
             continue;
+        }
+        if dir {
+            loop {
+                let ev = w.events().recv_timeout(Duration::from_secs(8))?;
+                w.handle(&db, ev, register)?;
+                let page = w.page(key).unwrap();
+                ensure!(
+                    w.busy() && !page.accepts(page.revision, "art-next", ""),
+                    "expected early executable: {} {} {}",
+                    page.id,
+                    page.note,
+                    page.error
+                );
+                if page.field("inspect-pe").is_some() {
+                    println!("SMB executable available before transfer completion");
+                    break;
+                }
+            }
         }
         drain(&db, &mut w)?;
         if name == "single.exe" {
@@ -222,6 +250,9 @@ fn main() -> Result<()> {
                 run(&db, &mut w, key, "password", pass)?;
                 drain(&db, &mut w)?;
             }
+        }
+        if w.page(key).unwrap().primary == "choose-entry" {
+            run(&db, &mut w, key, "choose-entry", "")?;
         }
         if w.page(key).unwrap().primary == "entry-next" {
             run(&db, &mut w, key, "entry", "1")?;

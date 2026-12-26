@@ -7,6 +7,7 @@
 /// Descriptor-relative Linux filesystem operations shared with the save store.
 pub mod fs;
 pub use fs::RootIdentity;
+mod flush;
 mod jobs;
 mod names;
 mod operations;
@@ -44,11 +45,12 @@ pub use relocation::{MoveRoots, PathWatch};
 pub use trash::{
     cleanup_sources, replacement_candidate, trash_sources, verify_replacement, Replacement,
 };
+pub use tree::EntryPreview;
 pub use work::download;
 pub use work::{
     check_job_library, cleanup, cleanup_protected, inspect_recovery, open_installed_entry,
-    open_preview, prepare, prepare_move, prepare_protected, verify_for_publish,
-    verify_move_for_publish, Prepared, Verified,
+    open_preview, prepare, prepare_move, prepare_protected, suggest_game_folder,
+    verify_for_publish, verify_move_for_publish, Prepared, Verified,
 };
 
 use serde::{Deserialize, Serialize};
@@ -334,6 +336,7 @@ pub struct WorkOptions {
     pub rar: Option<RarBackend>,
     pub password: Option<Arc<SessionPassword>>,
     pub progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
+    pub on_entry: Option<Arc<dyn Fn(EntryPreview) + Send + Sync>>,
 }
 
 impl WorkOptions {

@@ -811,6 +811,22 @@ impl<'a> ListDrop<'a> {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CapacityItem {
+    /// References the matching field's key. Sizes are expressed in bytes.
+    pub key: String,
+    pub bytes: u64,
+    pub children: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Capacity {
+    pub available: u64,
+    pub total: u64,
+    pub reserved: u64,
+    pub items: Vec<CapacityItem>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     /// Stable across updates. Revision changes on every new authorization.
     pub id: String,
@@ -840,6 +856,8 @@ pub struct Page {
     pub settings: Option<SettingsPage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_map: Option<DeviceMap>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<Capacity>,
 }
 impl Page {
     /// On return the original operation may still complete. Keep a back

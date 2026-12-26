@@ -1,5 +1,10 @@
+mod detached;
 mod migration;
 use anyhow::{ensure, Context, Result};
+pub(super) use detached::{
+    detached, detached_get, directory_registration, fresh_imports, pristine, reattach,
+    verify_exclusive,
+};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
@@ -303,11 +308,18 @@ pub fn save(db: &Connection, v: &Record) -> Result<()> {
         !v.install.id.is_nil() && v.install.name.chars().any(|c| !c.is_whitespace()),
         "empty installation"
     );
-    db.execute(
-        "INSERT INTO library(id,steam,record) VALUES(?1,?2,?3)
-        ON CONFLICT(id) DO UPDATE SET steam=excluded.steam,record=excluded.record",
+    let updated = db.execute(
+        "INSERT INTO library(id,steam,record)
+         SELECT ?1,?2,?3
+         WHERE NOT EXISTS(SELECT 1 FROM detached_games WHERE id=?1)
+           AND NOT EXISTS(SELECT 1 FROM reattached_jobs WHERE job=?1)
+           AND NOT EXISTS(SELECT 1 FROM library_uninstalls WHERE id=?1 AND committed=0)
+         ON CONFLICT(id) DO UPDATE SET steam=excluded.steam,record=excluded.record
+         WHERE COALESCE(library.record ->> '$.install.position_version', 0)
+             <= COALESCE(excluded.record ->> '$.install.position_version', 0)",
         params![v.id(), v.steam, serde_json::to_string(v)?],
     )?;
+    ensure!(updated == 1, "安装记录已变更或卸载，请刷新游戏库");
     Ok(())
 }
 /// Hiding and restoring must preserve the current record, including changes
@@ -329,7 +341,9 @@ pub(super) fn register_workflow(
     previous: Option<&Installation>,
 ) -> Result<()> {
     let id = install.id.to_string();
-    let mut record = if let Some(mut r) = get(tx, &id)? {
+    let registered = get(tx, &id)?;
+    let fresh = registered.is_none() && install.managed_location();
+    let mut record = if let Some(mut r) = registered {
         if let Some(previous) = previous.filter(|_| r.steam.is_none()) {
             ensure!(
                 r.steam.is_none()
@@ -458,7 +472,13 @@ pub(super) fn register_workflow(
         );
     }
     wdeck_workflow::makers::save(tx, &record.install.developer, &mut record.install.details)?;
-    save(tx, &record)
+    save(tx, &record)?;
+    // Only new managed publications can replace an uninstalled record. We
+    // cannot infer that older registrations have never been customized.
+    if fresh {
+        tx.execute("INSERT INTO fresh_managed_imports(id) VALUES(?1)", [&id])?;
+    }
+    Ok(())
 }
 pub fn steam_id(app: &str) -> Option<Uuid> {
     let app = app.parse::<u32>().ok().filter(|x| *x > 0)?;

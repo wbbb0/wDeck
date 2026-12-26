@@ -135,7 +135,11 @@ impl LegacyView {
 }
 impl Core {
     pub(super) fn legacy_page(&self) -> Page {
-        self.monitor.legacy.page(&self.games)
+        let Ok(mut known) = db::detached(&self.db) else {
+            return Page::new("legacy", "未关联的本地数据").note("暂时无法核对已保留的游戏");
+        };
+        known.extend_from_slice(&self.games);
+        self.monitor.legacy.page(&known)
     }
     pub(super) fn legacy_request(&mut self, key: &str) {
         let view = &mut self.monitor.legacy;

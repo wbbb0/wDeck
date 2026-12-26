@@ -20,6 +20,7 @@ impl Metrics {
     pub fn new(p: &Page, width: f32, compact: bool, hide_title: bool) -> Self {
         let (height, gap, pad) = match p.style {
             _ if binding::is_picker(&p.id) => (42., 6., 36.),
+            _ if p.capacity.is_some() => (48., 7., 32.),
             Style::Tiles => (116., 16., 39.),
             Style::Appearance => (76., 16., 39.),
             Style::ControlCenter => (60., 9., 12.),
@@ -39,6 +40,7 @@ impl Metrics {
             };
         let (columns, grid) = match p.style {
             _ if binding::is_picker(&p.id) => (usize::MAX, false),
+            _ if p.capacity.is_some() => (1, false),
             Style::Tiles => (2, true),
             Style::Appearance => (4, true),
             Style::ControlCenter => (2, true),
@@ -69,7 +71,11 @@ impl Metrics {
             height,
             gap,
             pad,
-            head: title + note + steps,
+            head: if p.capacity.is_some() {
+                8.
+            } else {
+                title + note + steps
+            },
             columns,
             grid,
             control_center: p.style == Style::ControlCenter,

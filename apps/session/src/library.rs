@@ -269,9 +269,13 @@ impl Core {
     }
     pub(super) fn reload(&mut self) -> Result<()> {
         let games = db::list(&self.db)?;
+        let refresh_disk = self.disk.active && games != self.games;
         self.maker_aliases = wdeck_workflow::makers::aliases(&self.db)?;
         self.games = games;
         self.protect_roots()?;
+        if refresh_disk {
+            self.scan_disk(true)?;
+        }
         self.library();
         self.cards();
         Ok(())
@@ -687,6 +691,10 @@ impl Core {
     }
     pub(super) fn game_action(&mut self, id: &str, action: GameAction) -> Result<()> {
         let mut r = self.game(id)?;
+        if self.disk.blocks(r.install.id) {
+            self.inform("请先完成存储管理操作");
+            return Ok(());
+        }
         let home = Role::Home;
         if r.hidden && !matches!(action, GameAction::Restore) {
             self.inform("请先从已隐藏的游戏中恢复");
@@ -1468,6 +1476,7 @@ impl Core {
     }
 
     fn refresh_save_summary(&mut self, install: uuid::Uuid) -> Result<()> {
+        self.invalidate_usage(install)?;
         let id = install.to_string();
         for role in [Role::Home, Role::Shell] {
             if self.pages.view(role) == Some(View::Details(id.clone())) {

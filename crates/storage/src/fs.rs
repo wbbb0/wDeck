@@ -97,7 +97,7 @@ pub(crate) enum MountClass {
     Unsupported,
 }
 
-fn classify_filesystem(name: &str) -> MountClass {
+pub(crate) fn classify_filesystem(name: &str) -> MountClass {
     match name {
         "ext2" | "ext3" | "ext4" | "btrfs" | "f2fs" | "xfs" | "zfs" | "bcachefs" | "vfat"
         | "msdos" | "exfat" | "ntfs3" | "ntfs" | "tmpfs" | "overlay" => MountClass::Local,
@@ -108,38 +108,41 @@ fn classify_filesystem(name: &str) -> MountClass {
     }
 }
 
-struct MountRecord<'a> {
-    device: (u32, u32),
-    root: &'a [u8],
-    point: &'a [u8],
-    filesystem: &'a str,
+pub(crate) struct MountRecord<'a> {
+    pub device: (u32, u32),
+    pub root: &'a [u8],
+    pub point: &'a [u8],
+    pub filesystem: &'a str,
+    pub source: &'a [u8],
 }
 
-fn mount_record(table: &[u8], id: u64) -> Option<MountRecord<'_>> {
-    for line in table.split(|byte| *byte == b'\n') {
+pub(crate) fn mount_records(table: &[u8]) -> impl Iterator<Item = (u64, MountRecord<'_>)> {
+    table.split(|byte| *byte == b'\n').filter_map(|line| {
         let mut fields = line.split(|byte| *byte == b' ');
-        let mount_id = fields
-            .next()
-            .and_then(|field| std::str::from_utf8(field).ok())
-            .and_then(|field| field.parse::<u64>().ok());
-        if mount_id == Some(id) {
-            let _parent = fields.next()?;
-            let device = std::str::from_utf8(fields.next()?).ok()?.split_once(':')?;
-            let root = fields.next()?;
-            let point = fields.next()?;
-            fields.find(|field| *field == b"-")?;
-            return Some(MountRecord {
+        let id = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+        let _parent = fields.next()?;
+        let device = std::str::from_utf8(fields.next()?).ok()?.split_once(':')?;
+        let root = fields.next()?;
+        let point = fields.next()?;
+        fields.find(|field| *field == b"-")?;
+        Some((
+            id,
+            MountRecord {
                 device: (device.0.parse().ok()?, device.1.parse().ok()?),
                 root,
                 point,
                 filesystem: std::str::from_utf8(fields.next()?).ok()?,
-            });
-        }
-    }
-    None
+                source: fields.next()?,
+            },
+        ))
+    })
 }
 
-fn mount_id(fd: BorrowedFd<'_>) -> io::Result<u64> {
+fn mount_record(table: &[u8], id: u64) -> Option<MountRecord<'_>> {
+    mount_records(table).find_map(|(key, record)| (key == id).then_some(record))
+}
+
+pub(crate) fn mount_id(fd: BorrowedFd<'_>) -> io::Result<u64> {
     let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))?;
     info.lines()
         .find_map(|line| {
@@ -170,7 +173,7 @@ pub(crate) fn file_mount_class(file: &File) -> io::Result<MountClass> {
     with_mount(file, |record| Ok(classify_filesystem(record.filesystem)))
 }
 
-fn mount_path(value: &[u8]) -> io::Result<PathBuf> {
+pub(crate) fn mount_path(value: &[u8]) -> io::Result<PathBuf> {
     let mut output = Vec::with_capacity(value.len());
     let mut chars = value.iter().copied();
     while let Some(value) = chars.next() {
@@ -359,7 +362,7 @@ fn component(name: &OsStr) -> io::Result<CString> {
     CString::new(bytes).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))
 }
 
-fn open_component(
+pub(crate) fn open_component(
     parent: BorrowedFd<'_>,
     name: &OsStr,
     flags: i32,
@@ -479,6 +482,10 @@ impl Dir {
             0,
             true,
         )?))
+    }
+
+    pub(crate) fn probe_child(&self, name: &OsStr) -> io::Result<File> {
+        open_component(self.0.as_fd(), name, libc::O_PATH, 0, true)
     }
 
     pub fn read(&self, name: &OsStr) -> io::Result<File> {

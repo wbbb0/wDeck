@@ -52,8 +52,19 @@ export struct OrderView {
     ghost: int, holding: bool, width: float, handle: float, edge: bool,
     target-left: float, target-top: float, first-scroll: float, second-scroll: float,
 }
+export struct CapacityRect { x: float, y: float, width: float, height: float }
+export struct CapacityBlock {
+    rect: CapacityRect, parts: [CapacityRect], row: int, shade: int,
+    key: string, name: string, size: string, disabled: bool,
+}
+export struct CapacityView {
+    visible: bool, header: float, note-height: float, map-width: float, gutter: float,
+    available: string, used: string, reserved: string, total: string, used-share: float, reserved-share: float,
+    blocks: [CapacityBlock],
+}
 export struct SheetData {
     order: OrderView,
+    capacity: CapacityView,
     style: string, title: string, hide-title: bool, note: string, body: string, footer: string, waiting:bool,
     buttons: [Hint], selected-button:string, button-height:float,
     scroll: float, extent: float, ease: bool, row-height: float, gap: float, pad: float, head: float, foot: float,

@@ -8,6 +8,7 @@ mod snapshot;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::fs::File;
@@ -33,6 +34,7 @@ pub enum SaveIssue {
     NoSpace,
     Cancelled,
     RecoveryNeeded,
+    ProtectedSnapshot,
     Io,
 }
 
@@ -115,6 +117,8 @@ pub enum SnapshotKind {
     Automatic,
     BeforeRestore,
     UncertainExit,
+    BeforeClear,
+    BeforeUninstall,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -149,6 +153,86 @@ impl SnapshotReview {
             .iter()
             .map(|entry| (&entry.target, entry.content.is_some()))
     }
+}
+
+/// Exact retirement set reviewed for one confirmation.
+#[derive(Debug)]
+pub struct SnapshotRetirement(snapshot::RetirementPlan);
+
+impl SnapshotRetirement {
+    pub fn snapshots(&self) -> impl ExactSizeIterator<Item = &Snapshot> {
+        self.0.snapshots()
+    }
+}
+
+/// Save locations and physical roots authorized by a clear confirmation.
+pub struct ClearReview {
+    install: Uuid,
+    selected: Vec<SaveSelection>,
+    inventory: snapshot::Inventory,
+    clearance: Option<Clearance>,
+    // Keep the original directories open so a replacement cannot reuse their inodes.
+    roots: snapshot::Roots,
+}
+
+impl ClearReview {
+    pub fn targets(&self) -> impl ExactSizeIterator<Item = &SaveSelection> {
+        self.inventory.files.keys()
+    }
+}
+
+/// Session-owned proof that the installation includes a game directory.
+#[derive(Clone, Eq, PartialEq)]
+pub struct Clearance {
+    pub protected: Vec<PathBuf>,
+    pub entry: PathBuf,
+}
+
+fn check_clearance(
+    paths: &SaveRoots,
+    selected: &[SaveSelection],
+    clearance: Option<&Clearance>,
+    cancel: &Cancellation,
+) -> Result<()> {
+    let game_targets: Vec<_> = selected
+        .iter()
+        .filter(|selection| selection.base == SaveBase::Game)
+        .map(|selection| paths.game.join(&selection.relative))
+        .collect();
+    let check = |targets: &[PathBuf], protected: &[PathBuf]| -> Result<()> {
+        let result = wdeck_storage::check_disjoint(targets, protected, cancel);
+        check_cancel(cancel)?;
+        result.map_err(|_| {
+            fail(
+                SaveIssue::UnsafePath,
+                "selected save paths overlap protected data",
+            )
+        })
+    };
+    if !game_targets.is_empty() {
+        let clearance = clearance
+            .filter(|scope| scope.entry.is_absolute() && scope.entry.starts_with(&paths.game))
+            .ok_or_else(|| {
+                fail(
+                    SaveIssue::UnsafePath,
+                    "game save clearing requires a verified directory",
+                )
+            })?;
+        let mut protected = clearance.protected.clone();
+        protected.push(clearance.entry.clone());
+        check(&game_targets, &protected)?;
+    }
+    if let Some(prefix) = &paths.prefix {
+        let prefix_targets: Vec<_> = selected
+            .iter()
+            .filter(|selection| selection.base == SaveBase::Prefix)
+            .map(|selection| prefix.join(&selection.relative))
+            .collect();
+        if !prefix_targets.is_empty() {
+            check(&prefix_targets, std::slice::from_ref(&paths.game))?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -306,6 +390,18 @@ impl SaveStore {
         snapshot::discover(roots, &game)
     }
 
+    /// Fingerprint the exact candidate data observed on the worker.
+    pub fn candidate_proofs(
+        &self,
+        lock: &InstallGuard,
+        roots: &SaveRoots,
+        selected: &[SaveSelection],
+        cancel: &Cancellation,
+    ) -> Result<BTreeMap<SaveSelection, [u8; 32]>> {
+        self.check_guard(lock)?;
+        snapshot::candidate_proofs(self, lock, roots, selected, cancel)
+    }
+
     pub fn snapshot(
         &self,
         lock: &InstallGuard,
@@ -317,10 +413,88 @@ impl SaveStore {
     ) -> Result<Snapshot> {
         self.check_guard(lock)?;
         restore::require_clean(lock)?;
-        if kind == SnapshotKind::BeforeRestore {
+        if matches!(
+            kind,
+            SnapshotKind::BeforeRestore | SnapshotKind::BeforeClear | SnapshotKind::BeforeUninstall
+        ) {
             return Err(fail(SaveIssue::UnsafePath, "reserved snapshot kind"));
         }
         snapshot::capture(self, lock, roots, selected, kind, retain, cancel)
+    }
+
+    /// Capture only explicitly selected paths and verify the published data.
+    /// A valid but empty selection of directories requires no backup.
+    pub fn backup_before_uninstall(
+        &self,
+        lock: &InstallGuard,
+        roots: &SaveRoots,
+        selected: &[SaveSelection],
+        cancel: &Cancellation,
+    ) -> Result<Option<Snapshot>> {
+        self.check_guard(lock)?;
+        restore::require_clean(lock)?;
+        let Some(snapshot) = snapshot::capture_complete(
+            self,
+            lock,
+            roots,
+            selected,
+            SnapshotKind::BeforeUninstall,
+            cancel,
+        )?
+        else {
+            return Ok(None);
+        };
+        snapshot::verify_complete(self, lock, roots, (selected, None), snapshot.id, cancel)?;
+        Ok(Some(snapshot))
+    }
+
+    pub fn review_clear(
+        &self,
+        lock: &InstallGuard,
+        paths: &SaveRoots,
+        selected: &[SaveSelection],
+        clearance: Option<&Clearance>,
+        cancel: &Cancellation,
+    ) -> Result<ClearReview> {
+        self.check_guard(lock)?;
+        restore::require_clean(lock)?;
+        if selected.is_empty() || selected.len() > 128 {
+            return Err(fail(SaveIssue::Limit, "invalid save selection count"));
+        }
+        let roots = snapshot::Roots::open(paths, selected, lock)?;
+        check_clearance(paths, selected, clearance, cancel)?;
+        let inventory = snapshot::scan(&roots, selected, self.limits, cancel, true)?;
+        inventory.require_complete()?;
+        if inventory.files.is_empty() {
+            return Err(fail(
+                SaveIssue::Unavailable,
+                "no selected save files to clear",
+            ));
+        }
+        Ok(ClearReview {
+            install: lock.install,
+            roots,
+            selected: selected.to_vec(),
+            inventory,
+            clearance: clearance.cloned(),
+        })
+    }
+
+    pub fn clear_reviewed(
+        &self,
+        lock: &InstallGuard,
+        roots: &SaveRoots,
+        review: &ClearReview,
+        cancel: &Cancellation,
+    ) -> Result<Snapshot> {
+        self.check_guard(lock)?;
+        if review.install != lock.install {
+            return Err(fail(
+                SaveIssue::Changed,
+                "clear review belongs to another installation",
+            ));
+        }
+        restore::clear_reviewed(self, lock, roots, review, cancel)
     }
 
     pub fn list(&self, lock: &InstallGuard) -> Result<Vec<Snapshot>> {
@@ -336,6 +510,31 @@ impl SaveStore {
         self.check_guard(lock)?;
         let (_, manifest) = snapshot::open_snapshot(self, lock, id)?;
         Ok(SnapshotReview(manifest))
+    }
+
+    /// A missing ID selects the cleanup batch of superseded automatic copies.
+    pub fn review_retirement(
+        &self,
+        lock: &InstallGuard,
+        id: Option<SnapshotId>,
+    ) -> Result<SnapshotRetirement> {
+        self.check_guard(lock)?;
+        restore::require_clean(lock)?;
+        Ok(SnapshotRetirement(snapshot::plan_retirement(
+            self, lock, id,
+        )?))
+    }
+
+    pub fn retire_reviewed(
+        &self,
+        lock: &InstallGuard,
+        review: &SnapshotRetirement,
+        retired: &mut Vec<SnapshotId>,
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        self.check_guard(lock)?;
+        restore::require_clean(lock)?;
+        snapshot::retire_reviewed(self, lock, &review.0, retired, cancel)
     }
 
     /// Read already published manifests without acquiring the installation

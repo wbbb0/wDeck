@@ -5,7 +5,7 @@ import {Library, LibraryBackdrop} from "library.slint";
 import {AppGrid} from "appgrid.slint";
 import {OrderedList} from "ordered-list.slint";
 import {Sheet,Document} from "sheet.slint";
-import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds} from "theme.slint";
+import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect} from "theme.slint";
 import {Keycap, Editor, PrimaryKeyboard, TouchPanel} from "keyboard.slint";
 import {Sidebar,Switcher,TaskArt,NoticeCard} from "layers.slint";
 import {LaunchVisual,LaunchScreen} from "launch.slint";
@@ -14,7 +14,7 @@ import {DeviceMapView, MapData, MapFace} from "device-map.slint";
 import {MapKey} from "device-keys.slint";
 export {MapData, MapKey, MapFace}
 export {LaunchVisual}
-export {Palette, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, Keycap, ScrollInput, MotionPhase, HomeEntry, LaunchBounds}
+export {Palette, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, Keycap, ScrollInput, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect}
 
 export component Deck inherits Window {
     preferred-width: 1920px;preferred-height: 1080px; no-frame:true;
@@ -260,11 +260,12 @@ export component Deck inherits Window {
     private property <SheetData> source-sheet: dropdown-in-dialog ? dialog-data : data;
     private property <Line> source-row: source-sheet.lines[max(0,source-sheet.focus - source-sheet.offset)];
     private property <length> source-width: dropdown-in-dialog ? min(self.width - 38*Palette.u,466*Palette.u)
-        : !sheet-mode ? Palette.sidebar-content : self.width - (settings-page && settings-wide ? category-width*Palette.u : 0px);
+        : !sheet-mode ? Palette.sidebar-content : self.width - (settings-page && settings-wide ? category-width*Palette.u : 0px)
+            - (source-sheet.capacity.map-width + source-sheet.capacity.gutter)*Palette.u;
     private property <length> source-height: self.height - (dialog-buttons ? 0px : dialog-foot);
     private property <length> source-top: dropdown-in-dialog
         ? max(12*Palette.u,(source-height - (source-sheet.extent + source-sheet.foot + source-sheet.button-height)*Palette.u)/2)
-        : head;
+        : head + source-sheet.capacity.header*Palette.u;
     private property <length> row-y:source-top + (source-row.top - source-sheet.scroll)*Palette.u;
     private property <length> cell-pitch: (source-width - (source-sheet.pad*2 - source-sheet.gap)*Palette.u
         - (!dropdown-in-dialog && sheet-mode && source-sheet.image.width>0 ? source-width*0.31 + 24*Palette.u : 0px))

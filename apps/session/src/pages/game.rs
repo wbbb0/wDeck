@@ -378,6 +378,10 @@ impl Core {
         value: String,
     ) -> Result<()> {
         let mut g = self.game(id)?;
+        if self.disk.blocks(g.install.id) && key != "back" {
+            self.inform("请先完成存储管理操作");
+            return Ok(());
+        }
         match key {
             "repair-entry" => return self.start_repair(role, g, repair::Kind::Entry),
             "repair-relocate" => return self.start_repair(role, g, repair::Kind::Relocate),

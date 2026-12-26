@@ -170,6 +170,23 @@ pub(super) fn record_history(
     save(db, id, history)
 }
 
+pub(super) fn forget_retired(db: &Connection, id: Uuid, retired: &[SnapshotId]) -> Result<()> {
+    let mut history = read(db, id)?;
+    if history
+        .success
+        .as_ref()
+        .is_some_and(|saved| retired.contains(&saved.snapshot.id))
+    {
+        history.success = None;
+    }
+    if history.latest.as_ref().is_some_and(|report| {
+        matches!(&report.result, ResultKind::Saved(saved) if retired.contains(&saved.snapshot.id))
+    }) {
+        history.latest = None;
+    }
+    save(db, id, history)
+}
+
 fn update_success(history: &mut History, saved: Success) {
     if history.success.as_ref().is_none_or(|old| {
         (old.snapshot.created_unix_millis, old.snapshot.id)

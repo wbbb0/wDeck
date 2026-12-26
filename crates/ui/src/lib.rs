@@ -2,6 +2,7 @@
 //! the four front ends, persistent state belongs to the session.
 mod binding;
 pub mod browser;
+mod capacity;
 mod device_map;
 mod images;
 mod input;
@@ -622,7 +623,8 @@ impl Context {
             self.prepare_sidebar_page(page);
         }
         let identity = |page: &Page| {
-            (page.dialog() || page.list.is_some()).then(|| (page.id.clone(), page.revision))
+            (page.dialog() || page.list.is_some() || page.capacity.is_some())
+                .then(|| (page.id.clone(), page.revision))
         };
         if self.remote.as_ref().and_then(|old| identity(&old.page)) != p.as_ref().and_then(identity)
         {
@@ -1627,6 +1629,19 @@ impl Runtime {
                         add(hint(Nav::Left, "减小", Emphasis::Normal, false));
                         add(hint(Nav::Right, "增大", Emphasis::Normal, false));
                         add(hint(Nav::B, "退出调整", Emphasis::Normal, false));
+                    }
+                }
+                if p.page.capacity.is_some() {
+                    if let Some(field) = p.field() {
+                        let caption = match field.control {
+                            Control::Choice { .. } => Some("选择"),
+                            Control::Link | Control::Menu => Some("打开"),
+                            Control::Action => Some("执行"),
+                            _ => None,
+                        };
+                        if let Some(caption) = caption {
+                            add(hint(Nav::A, caption, Emphasis::Normal, field.disabled));
+                        }
                     }
                 }
                 for nav in [Nav::B, Nav::Lb, Nav::Rb, Nav::X, Nav::Y] {

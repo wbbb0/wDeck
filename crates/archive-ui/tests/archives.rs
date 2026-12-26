@@ -6,8 +6,9 @@ use std::time::Duration;
 use tempfile::TempDir;
 use uuid::Uuid;
 use wdeck_archive_ui::{
-    after_exit, after_uncertain_exit, before_launch, policy, record_backup, report_after_exit,
-    Archives, Outcome, Policy, SaveBase, SaveRoots, SaveSelection,
+    after_exit, after_uncertain_exit, backup_for_uninstall, before_launch, policy, record_backup,
+    report_after_exit, revoke_uninstall_review, Archives, Clearance, Outcome, Policy, RootIdentity,
+    SaveBase, SaveRoots, SaveSelection, UNINSTALL_REVIEW_REQUIRED,
 };
 use wdeck_protocol::Page;
 use wdeck_saves::{SaveStore, SnapshotKind};
@@ -66,6 +67,337 @@ fn edit(
 ) -> Result<Vec<Outcome>> {
     let revision = archives.page().unwrap().revision;
     archives.edit(&fixture.db, revision, field, value.into())
+}
+
+#[test]
+fn uninstall_requires_review_and_only_captures_explicit_paths_without_a_prefix() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let roots = SaveRoots {
+        prefix: None,
+        ..fixture.roots.clone()
+    };
+    let origin = RootIdentity::capture(&roots.game)?;
+    let backup = |policy: &Policy| {
+        backup_for_uninstall(
+            &fixture.store,
+            fixture.install,
+            &roots,
+            origin.clone(),
+            policy,
+        )
+    };
+    let mut archives = fixture.open()?;
+    assert!(
+        matches!(backup(&Policy::default()), Err(error) if error.to_string() == UNINSTALL_REVIEW_REQUIRED)
+    );
+    archives.view_with_origin(
+        &fixture.db,
+        fixture.install,
+        roots.clone(),
+        Some(origin.clone()),
+    )?;
+    finish(&mut archives, &fixture)?;
+    edit(&mut archives, &fixture, "review-unselected", "")?;
+    let reviewed = policy(&fixture.db, fixture.install)?;
+    assert!(!reviewed.reviewed_unselected.is_empty());
+    drop(backup(&reviewed)?);
+    let store = SaveStore::open(&fixture.store)?;
+    assert!(store.list(&store.lock(fixture.install)?)?.is_empty());
+    let mut old = reviewed.clone();
+    old.reviewed_unselected_proofs.clear();
+    assert!(matches!(backup(&old), Err(error) if error.to_string() == UNINSTALL_REVIEW_REQUIRED));
+    fs::write(roots.game.join("save/記録"), b"updated content")?;
+    assert!(
+        matches!(backup(&reviewed), Err(error) if error.to_string() == UNINSTALL_REVIEW_REQUIRED)
+    );
+    revoke_uninstall_review(&fixture.db, fixture.install)?;
+    let revoked = policy(&fixture.db, fixture.install)?;
+    assert_eq!(revoked, Policy::default());
+    assert!(
+        matches!(backup(&revoked), Err(error) if error.to_string() == UNINSTALL_REVIEW_REQUIRED)
+    );
+
+    edit(&mut archives, &fixture, "candidate-0", "true")?;
+    let selected = policy(&fixture.db, fixture.install)?;
+    let unexpected = roots.game.join("second.sav");
+    fs::write(&unexpected, b"unselected portable file")?;
+    assert!(
+        matches!(backup(&selected), Err(error) if error.to_string() == UNINSTALL_REVIEW_REQUIRED)
+    );
+    fs::remove_file(&unexpected)?;
+    let guard = backup(&selected)?;
+    let snapshots = store.list(&guard)?;
+    assert_eq!(snapshots.len(), 1);
+    assert_eq!(snapshots[0].kind, SnapshotKind::BeforeUninstall);
+    assert_eq!(snapshots[0].files, 1);
+    assert!(store.lock(fixture.install).is_err());
+    drop(guard);
+
+    fs::remove_dir_all(roots.game.join("save"))?;
+    let unused_install = Uuid::new_v4();
+    let guard = backup_for_uninstall(
+        &fixture.store,
+        unused_install,
+        &roots,
+        origin,
+        &Policy::default(),
+    )?;
+    assert!(store.list(&guard)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn uninstall_does_not_require_approval_for_retained_prefix_candidates() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let roots = &fixture.roots;
+    let origin = RootIdentity::capture(&roots.game)?;
+    let prefix = roots.prefix.as_ref().unwrap();
+    let app = prefix.join("drive_c/users/steamuser/AppData/Local/Publisher");
+    let cached = app.join("Cache/shader.bin");
+    fs::create_dir_all(cached.parent().unwrap())?;
+    fs::write(&cached, b"prefix cache")?;
+    fs::write(app.join("progress.dat"), b"prefix progress")?;
+    let backup = |policy: &Policy| {
+        backup_for_uninstall(
+            &fixture.store,
+            fixture.install,
+            roots,
+            origin.clone(),
+            policy,
+        )
+    };
+
+    let game_save = roots.game.join("save");
+    let parked = roots.game.join("renamed");
+    fs::rename(&game_save, &parked)?;
+    drop(backup(&Policy::default())?);
+    fs::rename(&parked, &game_save)?;
+
+    let mut archives = fixture.open()?;
+    archives.view_with_origin(
+        &fixture.db,
+        fixture.install,
+        roots.clone(),
+        Some(origin.clone()),
+    )?;
+    finish(&mut archives, &fixture)?;
+    let review = archives.page().unwrap();
+    assert!(review.accepts(review.revision, "review-unselected", ""));
+    edit(&mut archives, &fixture, "manual-base", "1")?;
+    edit(
+        &mut archives,
+        &fixture,
+        "manual-path",
+        "drive_c/users/steamuser/AppData/Local/Publisher/progress.dat",
+    )?;
+    edit(&mut archives, &fixture, "manual-add", "")?;
+    edit(&mut archives, &fixture, "review-unselected", "")?;
+    let approved = policy(&fixture.db, fixture.install)?;
+    assert_eq!(approved.reviewed_unselected.len(), 1);
+    assert_eq!(approved.reviewed_unselected[0].base, SaveBase::Game);
+    assert_eq!(approved.selected[0].base, SaveBase::Prefix);
+
+    let guard = backup(&approved)?;
+    let store = SaveStore::open(&fixture.store)?;
+    let snapshots = store.list(&guard)?;
+    assert_eq!(snapshots.len(), 1);
+    let snapshot = store.review_snapshot(&guard, snapshots[0].id)?;
+    assert_eq!(
+        snapshot.targets().collect::<Vec<_>>(),
+        [(&approved.selected[0], true)]
+    );
+    assert_eq!(fs::read(cached)?, b"prefix cache");
+    Ok(())
+}
+
+#[test]
+fn clear_confirmation_is_safe_and_clear_preserves_unselected_files() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut archives = fixture.open()?;
+    let unselected = fixture.roots.game.join("unselected.txt");
+    let selected = fixture.roots.game.join("save/記録");
+    let linked = fixture.roots.game.join("save/link");
+    fs::write(&unselected, b"unselected")?;
+    let clearance = Clearance {
+        protected: Vec::new(),
+        entry: fixture.roots.game.join("play.exe"),
+    };
+    archives.view_with_clearance(
+        &fixture.db,
+        fixture.install,
+        fixture.roots.clone(),
+        None,
+        Some(clearance.clone()),
+    )?;
+    finish(&mut archives, &fixture)?;
+    edit(&mut archives, &fixture, "candidate-0", "true")?;
+    edit(&mut archives, &fixture, "clear-saves", "")?;
+    finish(&mut archives, &fixture)?;
+    let canceled = archives.page().unwrap();
+    assert_eq!(canceled.cursor, "change-cancel");
+    assert_eq!(canceled.primary, "change-confirm");
+    assert!(archives.clearance_matches(fixture.install, Some(&clearance)));
+    assert!(!archives.clearance_matches(fixture.install, None));
+    edit(&mut archives, &fixture, "change-cancel", "")?;
+    assert!(archives
+        .edit(
+            &fixture.db,
+            canceled.revision,
+            "change-confirm",
+            String::new()
+        )?
+        .is_empty());
+    assert!(selected.is_file());
+
+    std::os::unix::fs::symlink(&unselected, &linked)?;
+    edit(&mut archives, &fixture, "clear-saves", "")?;
+    finish(&mut archives, &fixture)?;
+    assert!(archives.page().unwrap().error.contains("不能安全处理"));
+    assert!(selected.is_file());
+    fs::remove_file(linked)?;
+
+    edit(&mut archives, &fixture, "clear-saves", "")?;
+    finish(&mut archives, &fixture)?;
+    edit(&mut archives, &fixture, "change-confirm", "")?;
+    let outcomes = finish(&mut archives, &fixture)?;
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(
+                |outcome| matches!(outcome, Outcome::SummaryChanged(id) if *id == fixture.install)
+            )
+            .count(),
+        1
+    );
+    assert!(!selected.exists());
+    assert_eq!(fs::read(unselected)?, b"unselected");
+    let store = SaveStore::open(&fixture.store)?;
+    let guard = store.lock(fixture.install)?;
+    let protected = store.list(&guard)?.pop().unwrap();
+    assert_eq!(protected.kind, SnapshotKind::BeforeClear);
+    assert_eq!(protected.files, 1);
+    store.restore(&guard, &fixture.roots, protected.id, &Default::default())?;
+    assert_eq!(fs::read(selected)?, b"portable before");
+    Ok(())
+}
+
+#[test]
+fn clearing_without_directory_proof_only_offers_independent_prefix_targets() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut archives = fixture.open()?;
+    archives.view(&fixture.db, fixture.install, fixture.roots.clone())?;
+    finish(&mut archives, &fixture)?;
+    edit(&mut archives, &fixture, "candidate-0", "true")?;
+    assert!(
+        archives
+            .page()
+            .unwrap()
+            .field("clear-saves")
+            .unwrap()
+            .disabled
+    );
+    edit(&mut archives, &fixture, "candidate-1", "true")?;
+    edit(&mut archives, &fixture, "clear-saves", "")?;
+    finish(&mut archives, &fixture)?;
+    let confirm = archives.page().unwrap();
+    assert!(confirm.note.contains("1 个文件"));
+    assert!(confirm
+        .fields
+        .iter()
+        .any(|field| field.value.contains("config.dat")));
+    edit(&mut archives, &fixture, "change-confirm", "")?;
+    finish(&mut archives, &fixture)?;
+    assert!(fixture.roots.game.join("save/記録").is_file());
+    assert!(!fixture
+        .roots
+        .prefix
+        .as_ref()
+        .unwrap()
+        .join("drive_c/users/steamuser/AppData/Roaming/作品/config.dat")
+        .exists());
+    Ok(())
+}
+
+#[test]
+fn detached_view_retires_old_backups_and_invalidates_pending_summary() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let guard = || before_launch(&fixture.store, fixture.install, &fixture.roots);
+    let configured = Policy::default();
+    let old = after_exit(&fixture.store, guard()?, &fixture.roots, configured.clone())?.unwrap();
+    let normal = after_exit(&fixture.store, guard()?, &fixture.roots, configured.clone())?.unwrap();
+    let newest =
+        after_uncertain_exit(&fixture.store, guard()?, &fixture.roots, configured.clone())?
+            .unwrap();
+    let mut archives = fixture.open()?;
+    let opened = archives.detached_view(&fixture.db, fixture.install)?;
+    assert!(opened.fields.iter().all(|field| {
+        field.key != "snapshot" && field.key != "clear-saves" && !field.key.starts_with("restore-")
+    }));
+    finish(&mut archives, &fixture)?;
+    edit(
+        &mut archives,
+        &fixture,
+        &format!("delete-{}", normal.id),
+        "",
+    )?;
+    finish(&mut archives, &fixture)?;
+    assert!(archives.page().unwrap().error.contains("最近一次正常退出"));
+    edit(&mut archives, &fixture, "clean-backups", "")?;
+    finish(&mut archives, &fixture)?;
+    let confirm = archives.page().unwrap();
+    assert!(confirm.field(&format!("retire-{}", old.id)).is_some());
+    assert!(confirm.field(&format!("retire-{}", normal.id)).is_none());
+    assert!(confirm.field(&format!("retire-{}", newest.id)).is_none());
+    edit(&mut archives, &fixture, "change-confirm", "")?;
+    finish(&mut archives, &fixture)?;
+    let store = SaveStore::open(&fixture.store)?;
+    let lock = store.lock(fixture.install)?;
+    let left = store.list(&lock)?;
+    assert_eq!(left.len(), 2);
+    assert!(left.contains(&normal) && left.contains(&newest));
+    drop(lock);
+
+    // Put a manual success in the SQLite summary and capture its unlocked
+    // history response before deleting the corresponding snapshot.
+    archives.view(&fixture.db, fixture.install, fixture.roots.clone())?;
+    finish(&mut archives, &fixture)?;
+    edit(&mut archives, &fixture, "snapshot", "")?;
+    finish(&mut archives, &fixture)?;
+    let manual = store
+        .list(&store.lock(fixture.install)?)?
+        .into_iter()
+        .find(|snapshot| snapshot.kind == SnapshotKind::Manual)
+        .unwrap();
+    archives.details(
+        &fixture.db,
+        fixture.install,
+        &mut Page::new("details", "details"),
+    )?;
+    let old_response = archives.events().recv_timeout(Duration::from_secs(5))?;
+    archives.detached_view(&fixture.db, fixture.install)?;
+    finish(&mut archives, &fixture)?;
+    edit(
+        &mut archives,
+        &fixture,
+        &format!("delete-{}", manual.id),
+        "",
+    )?;
+    finish(&mut archives, &fixture)?;
+    edit(&mut archives, &fixture, "change-confirm", "")?;
+    finish(&mut archives, &fixture)?;
+    assert!(archives.handle(&fixture.db, old_response)?.is_empty());
+    let mut details = Page::new("details", "details");
+    archives.details(&fixture.db, fixture.install, &mut details)?;
+    assert!(details.field("save-attempt").is_none());
+    finish(&mut archives, &fixture)?;
+    let mut details = Page::new("details", "details");
+    archives.details(&fixture.db, fixture.install, &mut details)?;
+    assert!(details
+        .field("last-save")
+        .unwrap()
+        .value
+        .starts_with("自动备份"));
+    Ok(())
 }
 
 #[test]
@@ -281,7 +613,7 @@ fn later_history_can_restore_an_older_snapshot_and_revokes_previous_page_actions
         relative: "save".into(),
     }];
     let mut by_id = std::collections::HashMap::new();
-    for number in 0..42 {
+    for number in 0..22 {
         let data = format!("save version {number}").into_bytes();
         fs::write(&game_file, &data)?;
         let snapshot = store.snapshot(
@@ -299,7 +631,7 @@ fn later_history_can_restore_an_older_snapshot_and_revokes_previous_page_actions
     let current_key = format!("restore-{}", listing[0].id);
     let older = listing
         .iter()
-        .skip(40)
+        .skip(20)
         .find(|entry| by_id[&entry.id] != newest_state)
         .unwrap()
         .id;
@@ -316,7 +648,7 @@ fn later_history_can_restore_an_older_snapshot_and_revokes_previous_page_actions
             .iter()
             .filter(|f| f.key.starts_with("restore-"))
             .count(),
-        40
+        20
     );
     assert!(first
         .fields

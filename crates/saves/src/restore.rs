@@ -4,8 +4,9 @@ use crate::snapshot::{
     Roots, RootsIdentity,
 };
 use crate::{
-    check_cancel, fail, Cancellation, Failure, InstallGuard, RestoreOutcome, Result, SaveBase,
-    SaveIssue, SaveRoots, SaveStore, SnapshotId, SnapshotKind,
+    check_cancel, check_clearance, fail, Cancellation, ClearReview, Failure, InstallGuard,
+    RestoreOutcome, Result, SaveBase, SaveIssue, SaveRoots, SaveStore, Snapshot, SnapshotId,
+    SnapshotKind,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
@@ -30,6 +31,8 @@ struct Intent {
     next: SnapshotId,
     before: SnapshotId,
     roots: RootsIdentity,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    clear: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -141,13 +144,9 @@ fn begin(
         next: next_id,
         before: before.summary.id,
         roots: durable_roots,
+        clear: false,
     };
-    let temporary = format!(".intent-{}", intent.operation);
-    let journal = lock.room.mkdir(OsStr::new(&temporary), 0o700)?;
-    write_record(&journal, INTENT, &intent)?;
-    lock.room
-        .rename_noreplace(OsStr::new(&temporary), &lock.room, OsStr::new(ACTIVE))?;
-    lock.room.sync()?;
+    let journal = publish_intent(lock, &intent)?;
     Ok(Operation {
         journal,
         intent,
@@ -159,22 +158,105 @@ fn begin(
     })
 }
 
+fn publish_intent(lock: &InstallGuard, intent: &Intent) -> Result<Dir> {
+    let temporary = format!(".intent-{}", intent.operation);
+    let journal = lock.room.mkdir(OsStr::new(&temporary), 0o700)?;
+    write_record(&journal, INTENT, intent)?;
+    lock.room
+        .rename_noreplace(OsStr::new(&temporary), &lock.room, OsStr::new(ACTIVE))?;
+    lock.room.sync()?;
+    Ok(journal)
+}
+
+fn clear_manifest(before: &Manifest) -> Manifest {
+    let mut target = before.clone();
+    target.summary.files = 0;
+    target.summary.bytes = 0;
+    for entry in &mut target.entries {
+        entry.content = None;
+    }
+    target
+}
+
+fn begin_clear(
+    store: &SaveStore,
+    lock: &InstallGuard,
+    paths: &SaveRoots,
+    review: &ClearReview,
+    cancel: &Cancellation,
+) -> Result<Operation> {
+    require_clean(lock)?;
+    let selected = &review.selected;
+    let reviewed_roots = review.roots.identity()?;
+    if Roots::open(paths, selected, lock)?.identity()? != reviewed_roots {
+        return Err(fail(SaveIssue::Changed, "save roots changed since review"));
+    }
+    check_clearance(paths, selected, review.clearance.as_ref(), cancel)?;
+    let snapshot = crate::snapshot::capture_clear(store, lock, paths, review, cancel)?;
+    let (before_dir, before, roots) = crate::snapshot::verify_complete(
+        store,
+        lock,
+        paths,
+        (selected, Some(&review.inventory)),
+        snapshot.id,
+        cancel,
+    )?;
+    let (next_dir, manifest) = open_snapshot(store, lock, snapshot.id)?;
+    if roots.identity()? != reviewed_roots || manifest != before || before.summary != snapshot {
+        return Err(fail(
+            SaveIssue::Changed,
+            "backup changed before clearing saves",
+        ));
+    }
+    check_clearance(paths, selected, review.clearance.as_ref(), cancel)?;
+    let intent = Intent {
+        version: INTENT_VERSION,
+        operation: Uuid::new_v4(),
+        installation: lock.install,
+        next: snapshot.id,
+        before: snapshot.id,
+        roots: roots.durable_identity()?,
+        clear: true,
+    };
+    check_cancel(cancel)?;
+    let journal = publish_intent(lock, &intent)?;
+    Ok(Operation {
+        journal,
+        intent,
+        roots,
+        next_dir,
+        next: clear_manifest(&before),
+        before_dir,
+        before,
+    })
+}
+
 fn load_operation(store: &SaveStore, lock: &InstallGuard, paths: &SaveRoots) -> Result<Operation> {
     let journal = lock.room.child(OsStr::new(ACTIVE))?;
     journal.check_private()?;
     let intent: Intent = read_record(&journal, INTENT)?;
     if !matches!(intent.version, 1 | INTENT_VERSION)
         || intent.installation != lock.install
-        || intent.before == intent.next
+        || (intent.before == intent.next) != intent.clear
+        || (intent.clear && intent.version != INTENT_VERSION)
     {
         return Err(fail(
             SaveIssue::InvalidSnapshot,
             "restore journal identity or version mismatch",
         ));
     }
-    let (next_dir, next) = open_snapshot(store, lock, intent.next)?;
+    let (next_dir, mut next) = open_snapshot(store, lock, intent.next)?;
     let (before_dir, before) = open_snapshot(store, lock, intent.before)?;
-    if before.summary.kind != SnapshotKind::BeforeRestore
+    let required = if intent.clear {
+        if before != next || before.summary.skipped_entries != 0 || before.entries.is_empty() {
+            return Err(fail(SaveIssue::InvalidSnapshot, "invalid pre-clear backup"));
+        }
+        next = clear_manifest(&before);
+        SnapshotKind::BeforeClear
+    } else {
+        SnapshotKind::BeforeRestore
+    };
+    if before.summary.kind != required
         || next.entries.len() != before.entries.len()
         || next
             .entries
@@ -663,11 +745,33 @@ pub(crate) fn restore(
     cancel: &Cancellation,
 ) -> Result<RestoreOutcome> {
     let operation = begin(store, lock, paths, next, reviewed, cancel)?;
+    apply(store, lock, paths, &operation, cancel)
+}
+
+pub(crate) fn clear_reviewed(
+    store: &SaveStore,
+    lock: &InstallGuard,
+    paths: &SaveRoots,
+    review: &ClearReview,
+    cancel: &Cancellation,
+) -> Result<Snapshot> {
+    let operation = begin_clear(store, lock, paths, review, cancel)?;
+    apply(store, lock, paths, &operation, cancel)?;
+    Ok(operation.before.summary)
+}
+
+fn apply(
+    store: &SaveStore,
+    lock: &InstallGuard,
+    paths: &SaveRoots,
+    operation: &Operation,
+    cancel: &Cancellation,
+) -> Result<RestoreOutcome> {
     let result = (|| -> Result<()> {
         for index in 0..operation.next.entries.len() {
-            install(&operation, index, true, store.limits.max_bytes, cancel)?;
+            install(operation, index, true, store.limits.max_bytes, cancel)?;
         }
-        verify_targets(&operation, Done::Restored, store.limits.max_bytes, cancel)
+        verify_targets(operation, Done::Restored, store.limits.max_bytes, cancel)
     })();
     if let Err(error) = result {
         recover(store, lock, paths).map_err(|cause| {
@@ -678,7 +782,7 @@ pub(crate) fn restore(
         })?;
         return Err(error);
     }
-    finish(lock, &operation, Done::Restored, store.limits.max_bytes)
+    finish(lock, operation, Done::Restored, store.limits.max_bytes)
 }
 
 pub(crate) fn recover(
@@ -735,7 +839,7 @@ pub(crate) fn recover(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{issue, SaveSelection};
+    use crate::{issue, Clearance, SaveSelection};
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
@@ -806,6 +910,13 @@ mod tests {
                 .join("drive_c/users/steamuser/AppData/Roaming/Game/記録")
         }
 
+        fn clearance(&self) -> Clearance {
+            Clearance {
+                protected: Vec::new(),
+                entry: self.paths.game.join("play.exe"),
+            }
+        }
+
         fn stop_worker(&self, snapshot: SnapshotId, checkpoint: &str) -> Result<()> {
             let status = Command::new(std::env::current_exe()?)
                 .args(["--exact", "restore::tests::restore_crash_child"])
@@ -853,6 +964,138 @@ mod tests {
         assert_eq!(fs::read(fixture.prefix_file())?, b"new prefix");
         assert!(!fixture.paths.game.join("savedata/第一章").exists());
         assert_eq!(fixture.store.list(&lock)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn clear_review_rejects_a_replaced_prefix_before_backing_up_or_removing_files() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let lock = fixture.store.lock_for(fixture.id, &fixture.paths, None)?;
+        let review = fixture.store.review_clear(
+            &lock,
+            &fixture.paths,
+            &selections(),
+            Some(&fixture.clearance()),
+            &Cancellation::default(),
+        )?;
+        let prefix = fixture.paths.prefix.as_ref().unwrap();
+        fs::rename(prefix, prefix.with_file_name("old-pfx"))?;
+        let replacement = fixture.prefix_file();
+        fs::create_dir_all(replacement.parent().unwrap())?;
+        fs::write(&replacement, b"replacement")?;
+        let error = fixture
+            .store
+            .clear_reviewed(&lock, &fixture.paths, &review, &Cancellation::default())
+            .unwrap_err();
+        assert_eq!(issue(&error), SaveIssue::Changed);
+        assert!(fixture.store.list(&lock)?.is_empty());
+        assert_eq!(fs::read(replacement)?, b"replacement");
+        assert_eq!(
+            fs::read(fixture.paths.game.join("savedata/第一章"))?,
+            b"old portable"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_clear_restores_removed_files_and_keeps_the_backup() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let portable = fixture.paths.game.join("savedata/第一章");
+        let lock = fixture.store.lock_for(fixture.id, &fixture.paths, None)?;
+        let review = fixture.store.review_clear(
+            &lock,
+            &fixture.paths,
+            &selections(),
+            Some(&fixture.clearance()),
+            &Cancellation::default(),
+        )?;
+        let cancel = Cancellation::default();
+        let operation = begin_clear(&fixture.store, &lock, &fixture.paths, &review, &cancel)?;
+        let before = operation.before.summary.id;
+        install(&operation, 0, true, fixture.store.limits.max_bytes, &cancel)?;
+        assert!(!portable.exists());
+        assert_eq!(fs::read(fixture.prefix_file())?, b"old prefix");
+        drop(operation);
+        drop(lock);
+
+        let lock = fixture.store.lock_for(fixture.id, &fixture.paths, None)?;
+        assert_eq!(
+            fixture.store.recover(&lock, &fixture.paths)?,
+            RestoreOutcome::RolledBack { before }
+        );
+        assert_eq!(fs::read(portable)?, b"old portable");
+        assert_eq!(fs::read(fixture.prefix_file())?, b"old prefix");
+        assert_eq!(
+            fixture.store.list(&lock)?[0].kind,
+            SnapshotKind::BeforeClear
+        );
+        assert!(!fixture.store.needs_recovery(&lock)?);
+        Ok(())
+    }
+
+    #[test]
+    fn clear_rejects_an_added_file_or_replaced_subdirectory_after_review() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let lock = fixture.store.lock_for(fixture.id, &fixture.paths, None)?;
+        let cancel = Cancellation::default();
+        let selected = selections();
+        let review = || {
+            fixture.store.review_clear(
+                &lock,
+                &fixture.paths,
+                &selected,
+                Some(&fixture.clearance()),
+                &cancel,
+            )
+        };
+        let stale = |review| -> Result<()> {
+            let error = fixture
+                .store
+                .clear_reviewed(&lock, &fixture.paths, review, &cancel)
+                .unwrap_err();
+            assert_eq!(issue(&error), SaveIssue::Changed);
+            assert!(fixture.store.list(&lock)?.is_empty());
+            assert!(!fixture.store.needs_recovery(&lock)?);
+            Ok(())
+        };
+        let reviewed = review()?;
+        let directory = fixture.paths.game.join("savedata");
+        fs::write(directory.join("new.sav"), b"new save")?;
+        stale(&reviewed)?;
+        assert_eq!(fs::read(directory.join("new.sav"))?, b"new save");
+        let reviewed = review()?;
+        fs::rename(&directory, fixture.paths.game.join("former-savedata"))?;
+        fs::create_dir(&directory)?;
+        fs::write(directory.join("第一章"), b"old portable")?;
+        fs::write(directory.join("new.sav"), b"new save")?;
+        stale(&reviewed)?;
+        assert_eq!(fs::read(directory.join("第一章"))?, b"old portable");
+        Ok(())
+    }
+
+    #[test]
+    fn clear_rejects_the_entry_and_other_protected_paths() -> Result<()> {
+        let fixture = Fixture::new()?;
+        let lock = fixture.store.lock_for(fixture.id, &fixture.paths, None)?;
+        let cancel = Cancellation::default();
+        let mut clearance = fixture.clearance();
+        let path = fixture.paths.game.join("savedata/第一章");
+        for protected in [false, true] {
+            if protected {
+                clearance.protected.push(path.clone());
+            } else {
+                clearance.entry.clone_from(&path);
+            }
+            let result = fixture.store.review_clear(
+                &lock,
+                &fixture.paths,
+                &selections(),
+                Some(&clearance),
+                &cancel,
+            );
+            assert!(matches!(result, Err(error) if issue(&error) == SaveIssue::UnsafePath));
+            clearance.entry = fixture.clearance().entry;
+        }
         Ok(())
     }
 

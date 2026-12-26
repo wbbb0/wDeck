@@ -7,6 +7,7 @@ mod brightness;
 mod catalog;
 mod clients;
 mod db;
+mod disk;
 mod focus;
 mod handheld;
 mod hardware;
@@ -331,6 +332,7 @@ struct Core {
     network: network::State,
     repair: repair::State,
     archives: wdeck_archive_ui::Archives,
+    disk: disk::State,
     layouts: wdeck_layouts::Layouts,
     notices: notices::Notices,
     focus: Focus,
@@ -456,6 +458,7 @@ impl Core {
             workflow,
             network,
             archives,
+            disk: disk::State::default(),
             layouts: wdeck_layouts::Layouts::new(false)
                 .with_native(managed)
                 .with_device(handheld::detect()),
@@ -502,6 +505,7 @@ impl Core {
             bottom_events: 0,
             done: false,
         };
+        core.resume_uninstalls()?;
         core.library();
         core.go("home")?;
         Ok(core)
@@ -675,6 +679,8 @@ impl Core {
             let motion = self.monitor.motion.timer.as_ref().unwrap_or(&never);
             let keyboard = self.control.keyboard.events();
             crossbeam_channel::select! {
+                recv(self.disk.scan)->report=>self.disk_report(report.ok())?,
+                recv(self.disk.work)->event=>self.disk_completion(event.ok())?,
                 recv(keyboard)->event=>self.keyboard_hint(event.ok())?,
                 recv(motion)->_=>self.finish_motion()?,
                 recv(preview)->_=>self.capture_stable_preview(),

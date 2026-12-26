@@ -120,7 +120,7 @@ fn directory_install(db: &rusqlite::Connection, record: &Record) -> Result<bool>
     let Some(origin) = record.install.origin.as_ref() else {
         return Ok(false);
     };
-    wdeck_storage::directory_registration(db, record.install.id, origin)
+    db::directory_registration(db, record.install.id, origin)
 }
 
 fn validate_change(original: &Record, change: &Change, directory_install: bool) -> Result<()> {
@@ -148,7 +148,7 @@ fn validate_change(original: &Record, change: &Change, directory_install: bool) 
     Ok(())
 }
 
-fn compatible_entry(mut file: &File, path: &Path, runner: Runner) -> Result<()> {
+pub(super) fn compatible_entry(mut file: &File, path: &Path, runner: Runner) -> Result<()> {
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -174,7 +174,7 @@ fn compatible_entry(mut file: &File, path: &Path, runner: Runner) -> Result<()> 
     Ok(())
 }
 
-fn working_path(setup: &str, relative_entry: &Path) -> Result<PathBuf> {
+pub(super) fn working_path(setup: &str, relative_entry: &Path) -> Result<PathBuf> {
     let source = if setup.is_empty() {
         relative_entry.parent().unwrap_or(Path::new(""))
     } else {
@@ -191,7 +191,7 @@ fn working_path(setup: &str, relative_entry: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn working_dir(root: &Dir, path: &Path) -> Result<Dir> {
+pub(super) fn working_dir(root: &Dir, path: &Path) -> Result<Dir> {
     let mut current = root.clone_handle()?;
     for part in path.components() {
         current = current.child(part.as_os_str()).context("工作目录不可用")?;
@@ -569,6 +569,10 @@ impl Core {
     }
 
     fn repair_scope(&self, original: &Record, check_entry_scope: bool) -> Result<Scope> {
+        ensure!(
+            !self.disk.blocks(original.install.id),
+            "请先完成存储管理操作"
+        );
         let id = original.id();
         ensure!(
             db::get(&self.db, &id)?.as_ref() == Some(original),

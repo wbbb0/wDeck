@@ -259,7 +259,8 @@ impl Core {
         p
     }
     pub(crate) fn busy(&self) -> bool {
-        self.updater.active()
+        self.disk.busy()
+            || self.updater.active()
             || self.run.steam_starting
             || self.updater.restart.is_some()
             || self.control.startup.writing()

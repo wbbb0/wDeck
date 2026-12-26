@@ -1,17 +1,17 @@
 # Armada 机身按键桥接
 
-[`buttons.py`](../../platform/armada/buttons.py) 面向 AYANEO Pocket DS 的受管会话。它将机身按键和合盖事件转换为请求，实际音量、电源菜单和休眠由会话进程处理。
+[`buttons.py`](../../platform/armada/buttons.py) 面向 AYANEO Pocket DS 和 AYN Odin 3 的受管会话。它将机身按键和受支持的合盖事件转换为请求，实际音量、电源菜单和休眠由会话进程处理。
 
 ## 接入
 
 1. 监督进程用 `WDECK_MANAGED=1 /usr/bin/python3 -I -u <release>/platform/armada/buttons.py --probe --power` 检查电源与合盖。替换为 `--probe --volume` 检查两个音量键，也可组合两组参数。探测只检查身份、过滤、时钟和状态快照，全部可用返回 `0`，有缺项或拒绝权限返回 `2`，标准输出为空。探测使用普通会话用户的权限，失败时在标准错误标出设备、步骤及可用的 errno。
 2. 启用 `--lease` 时，桥接器验证电源键和合盖来源，为本次交接持有 logind 低层阻止锁，登记租约后暂停处于运行状态的 `armada-powerbuttond.service`。桥接器主动退出会恢复厂商服务。机身电源键或盖子来源丢失时也结束接管。遭遇强制结束时，会话先确认厂商服务恢复，然后至多重启桥接器一次。监督器在会话启动和清理时也检查遗留租约。[systemd-inhibit](https://www.freedesktop.org/software/systemd/man/latest/systemd-inhibit.html)
 3. 由会话进程直接启动 `/usr/bin/python3 -I -u <release>/platform/armada/buttons.py --parent-pid <会话进程的 PID> --power --volume --lease`，继承 `WDECK_MANAGED=1`。标准输入和输出各接一根私有管道，保持输入写端打开，持续读标准输出。正常结束关闭输入写端，桥接器在 EOF 时结束。父进程先退出时由 pidfd 唤醒回收。桥接器按非阻塞方式发送请求，输出读端长期阻塞或已关闭时会报错退出。
-4. 标准输出以 LF 分隔，包含下表的五个动作，以及接管未完成时发出的 `stock-power` 状态。标准错误用作诊断。正常结束返回 `0`，运行错误返回 `1`，授权参数或管道不满足时返回 `2`。
+4. 标准输出以 LF 分隔，包含下表的按键消息，以及接管未完成时发出的 `stock-power` 状态。标准错误用作诊断。正常结束返回 `0`，运行错误返回 `1`，授权参数或管道不满足时返回 `2`。
 
 | 设备和代码 | `id/bustype` | 输出 |
 | --- | --- | --- |
-| `pmic_pwrkey` / `KEY_POWER` | `0000` | 按下不足 1 秒后释放发 `suspend`。达到 1 秒发一次 `power-menu`，该次释放被消费。 |
+| `pmic_pwrkey` / `KEY_POWER` | `0000` | 确认按下后发 `power-down <微秒>`，时间直接来自 evdev 的 `CLOCK_BOOTTIME`。1 秒内释放发 `power-up`，长按发一次 `power-menu`。设备丢报、合盖或恢复使手势失效时发 `power-cancel`。唤醒时会话记录输入恢复的时间，晚到的按下仍按实际按下时的屏幕状态处理。旧 `power-down` 消息按到达时的状态处理。 |
 | `gpio-keys-lid` / `SW_LID` | `0019` | 从打开变为闭合发 `lid-close`，取消待发电源请求。电源键需要已知的打开状态。 |
 | `gpio-keys` / `KEY_VOLUMEUP` | `0019` | 新按下发 `volume-up`。 |
 | `pmic_resin` / `KEY_VOLUMEDOWN` | `0000` | 新按下发 `volume-down`。 |
@@ -25,6 +25,8 @@
 在仓库根目录的 Linux 环境运行 `python3 -I -B tests/buttons/test_buttons.py`。测试用合成 evdev 记录、临时目录、私有管道及真实 inotify 和 pidfd，覆盖短按和长按、合盖争用、音量重复、过滤错误、流掉报、持键时拔插、恢复抑制、父进程退出、EOF 和输出背压。模拟验证只读打开与 ioctl 参数。Pocket DS 上已通过 `--probe --power --volume`，实体事件和休眠恢复留待受管会话验收。
 
 实机验收依次检查两组 `--probe`、短按一次休眠、长按只打开一次菜单、合盖和重新开盖、通过实体电源键唤醒后保持清醒、分别按两个音量键只调整一次，以及启用 `pds-oled` 暗屏时音量键可同时恢复亮度。退出受管会话后，确认厂商会话重获电源和合盖处理。
+
+如果只验收超时熄屏后的实体短按，可先确认受管会话持有机身按键租约，并关闭空闲睡眠计时。用 SSH 查看当前系统的 `suspend.target` 状态。测试原本未屏蔽的设备时，可用 `sudo systemctl mask --runtime suspend.target` 临时阻止休眠，确认返回 `masked-runtime` 后再测试。等待空闲日志出现 `phase=dark`，只短按一次，核对主屏亮起、日志为 `short=wake-only`。随后亮屏短按一次可验证 `short=suspend-request` 分支，休眠目标仍受屏蔽。测试结束用 `sudo systemctl unmask --runtime suspend.target` 移除本次添加的屏蔽。开发暗屏的状态文件及恢复路径独立验证。[systemctl](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html)
 
 ## Pocket DS 控制器重连
 

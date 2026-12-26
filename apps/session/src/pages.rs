@@ -39,6 +39,30 @@ fn bottom_time_fields(page: &mut Page, timeout: u32) {
     );
 }
 
+fn keyboard_fields(page: &mut Page, keyboard: &osk::Keyboard, bottom: bool) {
+    page.fields.retain(|f| !f.key.starts_with("keyboard."));
+    page.push(
+        Field::new("keyboard.auto", "自动弹出主屏键盘")
+            .section("触摸键盘")
+            .toggle(keyboard.auto)
+            .note("点击可编辑的输入框时显示，Fn ＋ ↑ 可随时切换"),
+    );
+    if bottom && !keyboard.auto {
+        page.push(
+            Field::new("keyboard.bottom", "输入时切换到副屏键盘")
+                .section("触摸键盘")
+                .toggle(keyboard.bottom)
+                .note("结束输入时恢复副屏，手动切页后保留当前页"),
+        );
+    }
+    page.push(
+        Field::new("keyboard.shortcuts", "键盘操作")
+            .section("触摸键盘")
+            .readonly()
+            .note("LT 大写 · X 退格 · LB / RB 移动光标 · RT 功能键 · 按住 Select 查看提示"),
+    );
+}
+
 fn bottom_seconds(key: &str, value: &str, current: u32) -> Option<u32> {
     match key {
         "bottom.timeout" => {
@@ -472,17 +496,17 @@ impl Core {
             }
         }
         let p = self.pages.grant(r, view, page);
-        self.ui.emit(r, Event::Page(Some(Box::new(p))));
+        self.emit_page(r, Event::Page(Some(Box::new(p))));
     }
     pub(super) fn replay(&self, r: Role) {
         let p = self.pages.permits.get(&r).map(|p| p.wire.clone());
-        self.ui.emit(r, Event::Page(p.map(Box::new)));
+        self.emit_page(r, Event::Page(p.map(Box::new)));
     }
     fn clear(&mut self, r: Role) {
         self.pages.retire_device(r);
         self.pages.permits.remove(&r);
         self.pages.stacks.remove(&r);
-        self.ui.emit(r, Event::Page(None));
+        self.emit_page(r, Event::Page(None));
     }
     pub(super) fn push(&mut self, role: Role, view: View) -> Result<()> {
         let stack = self.pages.stacks.entry(role).or_default();
@@ -857,6 +881,13 @@ impl Core {
                     {
                         bottom_time_fields(&mut page, self.control.bottom_timeout);
                     }
+                    if page.id == "device.display" {
+                        keyboard_fields(
+                            &mut page,
+                            &self.control.keyboard,
+                            self.ui.window(Role::Bottom).is_some(),
+                        );
+                    }
                     if page.id == "device.update" {
                         self.updates_fields(&mut page);
                     }
@@ -921,7 +952,7 @@ impl Core {
         if self.pages.scope(role).is_some() {
             self.pages.retire_device(role);
             self.pages.permits.remove(&role);
-            self.ui.emit(role, Event::Page(None));
+            self.emit_page(role, Event::Page(None));
         }
     }
 
@@ -1028,6 +1059,32 @@ impl Core {
                 let Some(scope) = self.pages.scope(r).cloned() else {
                     return Ok(());
                 };
+                if section == "display" && matches!(key, "keyboard.auto" | "keyboard.bottom") {
+                    let enabled: bool = value.parse()?;
+                    if key == "keyboard.auto" {
+                        db::set(&self.db, "auto_keyboard", &enabled)?;
+                        self.control.keyboard.auto = enabled;
+                    } else {
+                        db::set(&self.db, "bottom_keyboard", &enabled)?;
+                        self.control.keyboard.bottom = enabled;
+                    }
+                    self.status();
+                    let mut updated = self
+                        .pages
+                        .permits
+                        .get(&r)
+                        .context("missing display page")?
+                        .wire
+                        .clone();
+                    updated.revision = inner;
+                    keyboard_fields(
+                        &mut updated,
+                        &self.control.keyboard,
+                        self.ui.window(Role::Bottom).is_some(),
+                    );
+                    self.present(r, view, updated);
+                    return Ok(());
+                }
                 if matches!(key, "bottom.timeout" | "bottom.seconds") {
                     let Some(timeout) = bottom_seconds(key, &value, self.control.bottom_timeout)
                     else {
@@ -1056,6 +1113,11 @@ impl Core {
                         .fields
                         .retain(|f| !matches!(f.key.as_str(), "bottom.timeout" | "bottom.seconds"));
                     bottom_time_fields(&mut updated, timeout);
+                    keyboard_fields(
+                        &mut updated,
+                        &self.control.keyboard,
+                        self.ui.window(Role::Bottom).is_some(),
+                    );
                     self.present(r, view, updated);
                     return Ok(());
                 }

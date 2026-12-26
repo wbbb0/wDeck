@@ -194,6 +194,7 @@ choices!(SystemAction {
     Switcher,
     Sidebar,
     PowerMenu,
+    ToggleKeyboard,
 });
 
 impl SystemAction {
@@ -284,9 +285,9 @@ pub struct Preset {
     pub left_stick: StickConfig,
     pub right_stick: StickConfig,
     pub triggers: TriggerConfig,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fn_button: Option<Button>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fn_bindings: BTreeMap<Button, Binding>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fn_left_stick: Option<StickConfig>,
@@ -338,8 +339,13 @@ impl Preset {
             left_stick: StickConfig::default(),
             right_stick: StickConfig::default(),
             triggers: TriggerConfig::default(),
-            fn_button: None,
-            fn_bindings: BTreeMap::new(),
+            fn_button: Some(Button::BackLeft),
+            fn_bindings: BTreeMap::from([(
+                Button::Up,
+                Binding::System {
+                    action: SystemAction::ToggleKeyboard,
+                },
+            )]),
             fn_left_stick: None,
             fn_right_stick: None,
             stick_directions: std::array::from_fn(|_| std::array::from_fn(|_| Binding::Disabled)),
@@ -435,15 +441,17 @@ impl Preset {
 
     pub fn validate(&self) -> Result<(), PresetError> {
         if self.mode == OutputMode::Native {
-            return if *self == Self::native() {
+            let mut fixed = Self::native();
+            fixed.fn_button = self.fn_button;
+            fixed.fn_bindings.clone_from(&self.fn_bindings);
+            return if self.safe_gamepad_fn() && *self == fixed {
                 Ok(())
             } else {
                 Err(PresetError("native controller mappings are fixed".into()))
             };
         }
         if self.mode != OutputMode::KeyboardMouse
-            && (self.fn_button.is_some()
-                || !self.fn_bindings.is_empty()
+            && (!self.safe_gamepad_fn()
                 || self.fn_left_stick.is_some()
                 || self.fn_right_stick.is_some()
                 || !no_fn_stick_directions(&self.fn_stick_directions))
@@ -527,6 +535,12 @@ impl Preset {
     fn valid_binding(&self, binding: &Binding, dpad: bool) -> bool {
         match (self.mode, binding) {
             (_, Binding::Disabled) => true,
+            (
+                OutputMode::Gamepad,
+                Binding::System {
+                    action: SystemAction::ToggleKeyboard,
+                },
+            ) => true,
             (OutputMode::Gamepad, Binding::GamepadButton { button }) => button.virtual_target(),
             (
                 OutputMode::KeyboardMouse,
@@ -553,6 +567,20 @@ impl Preset {
             (OutputMode::KeyboardMouse, Binding::Pointer) => dpad,
             _ => false,
         }
+    }
+
+    fn safe_gamepad_fn(&self) -> bool {
+        matches!(self.fn_button, None | Some(Button::BackLeft))
+            && self.fn_bindings.iter().all(|(button, binding)| {
+                *button == Button::Up
+                    && matches!(
+                        binding,
+                        Binding::Disabled
+                            | Binding::System {
+                                action: SystemAction::ToggleKeyboard
+                            }
+                    )
+            })
     }
 }
 

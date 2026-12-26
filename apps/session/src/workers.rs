@@ -137,11 +137,11 @@ pub enum Update {
     Audio(AudioStatus),
     Brightness(brightness::Readback),
     Main(Option<wdeck_device::Backlight>),
-    MainIdle(bool),
+    MainIdle(crate::idle::MainReply),
     IdleProbe(crate::idle::Probe),
-    AutoResumed(Option<bool>),
+    AutoSleepRequested(Option<bool>),
     Volume(audio::Readback),
-    Resumed {
+    SleepRequested {
         ok: bool,
         menu: bool,
     },
@@ -202,7 +202,7 @@ impl Workers {
                         },
                         action,
                     },
-                    Work::Sleep { lid, menu } => Update::Resumed {
+                    Work::Sleep { lid, menu } => Update::SleepRequested {
                         ok: device.active() && suspend(&runtime, lid).unwrap_or(false),
                         menu,
                     },
@@ -218,7 +218,7 @@ impl Workers {
                             && ready.power.plugged == Some(plugged)
                             && crate::idle::sleep_allowed()
                             && generation.load(Ordering::Acquire) == expected;
-                        Update::AutoResumed(
+                        Update::AutoSleepRequested(
                             allowed.then(|| suspend(&runtime, false).unwrap_or(false)),
                         )
                     }
@@ -245,6 +245,7 @@ impl Workers {
         let (main, main_commands) = bounded(8);
         let (runtime, main_seat, report) = (paths.runtime.clone(), seat.clone(), tx.clone());
         let main_thread = thread::spawn(move || {
+            use crate::idle::MainReply;
             let mut lease = backlight::Lease::with_journal(
                 backlight::MainPanel(open_device(main_seat)),
                 runtime.join("main-idle.json"),
@@ -252,17 +253,19 @@ impl Workers {
             {
                 let _guard = backlight::main_transaction();
                 let restored = lease.restore();
-                let _ = report.send(Update::MainIdle(lease.owns_override() && !restored));
+                let _ = report.send(Update::MainIdle(MainReply::Recovery(
+                    lease.owns_override() && !restored,
+                )));
             }
             for action in main_commands {
                 let _guard = backlight::main_transaction();
-                let dark = match action {
+                let reply = match action {
                     Work::SleepMain {
                         generation,
                         expected,
                         plugged,
                     } => {
-                        if lease.panel_active(plugged)
+                        let dark = if lease.panel_active(plugged)
                             && !crate::idle::developer_dark(&runtime)
                             && generation.load(Ordering::Acquire) == expected
                         {
@@ -270,15 +273,16 @@ impl Workers {
                         } else {
                             let restored = lease.restore();
                             lease.owns_override() && !restored
-                        }
+                        };
+                        MainReply::Blanked(dark)
                     }
                     Work::WakeMain => {
                         let restored = lease.restore();
-                        lease.owns_override() && !restored
+                        MainReply::Woke(lease.owns_override() && !restored)
                     }
                     _ => continue,
                 };
-                if report.send(Update::MainIdle(dark)).is_err() {
+                if report.send(Update::MainIdle(reply)).is_err() {
                     break;
                 }
             }

@@ -59,6 +59,101 @@ fn due(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MainReply {
+    Recovery(bool),
+    Blanked(bool),
+    Woke(bool),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Blank {
+    Gate { expected: u64, plugged: bool },
+    Running,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Wake {
+    RetryAt(Instant),
+    Running,
+}
+
+const WAKE_RETRY: Duration = Duration::from_millis(500);
+const RESUME_DELTA: Duration = Duration::from_millis(20);
+const SLEEP_REQUEST_GRACE: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct MainDisplay {
+    dark: bool,
+    blank: Option<Blank>,
+    wake: Option<Wake>,
+    gate_closed: bool,
+    lit_since: Option<Duration>,
+}
+impl MainDisplay {
+    fn blocked(&self) -> bool {
+        self.dark || self.blank.is_some() || self.wake.is_some()
+    }
+
+    fn set_gate(&mut self, closed: bool, boot_time: Option<Duration>) {
+        if self.gate_closed && !closed {
+            self.lit_since = boot_time;
+        }
+        self.gate_closed = closed;
+    }
+
+    fn power_press_needs_wake(&self, pressed_at: Option<Duration>) -> bool {
+        self.blocked()
+            || pressed_at
+                .zip(self.lit_since)
+                .is_some_and(|(at, lit)| at <= lit)
+    }
+
+    fn request_wake(&mut self, now: Instant) {
+        // While only the gate acknowledgment is pending, activity invalidates
+        // the generation and the blank worker will never run.
+        if self.dark || self.blank == Some(Blank::Running) {
+            self.wake.get_or_insert(Wake::RetryAt(now));
+        }
+    }
+
+    fn wake_due(&self, now: Instant) -> bool {
+        matches!(self.wake, Some(Wake::RetryAt(at)) if at <= now)
+    }
+
+    fn wake_dispatched(&mut self, queued: bool, now: Instant) {
+        self.wake = Some(if queued {
+            Wake::Running
+        } else {
+            Wake::RetryAt(now + WAKE_RETRY)
+        });
+    }
+
+    fn reply(&mut self, reply: MainReply, now: Instant) {
+        match reply {
+            MainReply::Recovery(dark) => self.dark = dark,
+            MainReply::Blanked(dark) => {
+                self.dark = dark;
+                self.blank = None;
+            }
+            MainReply::Woke(dark) => {
+                self.dark = dark;
+                self.wake = dark.then_some(Wake::RetryAt(now + WAKE_RETRY));
+            }
+        }
+        if !self.dark && self.blank.is_none() && matches!(self.wake, Some(Wake::RetryAt(_))) {
+            self.wake = None;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PowerPress {
+    Lit,
+    WakeOnly,
+    SleepInProgress,
+}
+
 pub(crate) struct State {
     pub settings: Settings,
     pub generation: Arc<AtomicU64>,
@@ -67,11 +162,11 @@ pub(crate) struct State {
     reliable: Option<Instant>,
     probe_at: Option<Instant>,
     probe: Option<(Instant, Probe)>,
-    pub dark: bool,
-    pending: bool,
-    gate_pending: Option<(u64, bool)>,
-    sleeping: bool,
-    wake_pending: bool,
+    display: MainDisplay,
+    sleeping: Option<Duration>,
+    explicit_sleeping: Option<Duration>,
+    accepted_sleep_until: Option<Instant>,
+    power_press: Option<PowerPress>,
     suspend_offset: Duration,
     diagnostic: Option<Diagnostic>,
 }
@@ -85,11 +180,11 @@ impl Default for State {
             reliable: None,
             probe_at: None,
             probe: None,
-            dark: false,
-            pending: false,
-            gate_pending: None,
-            sleeping: false,
-            wake_pending: false,
+            display: MainDisplay::default(),
+            sleeping: None,
+            explicit_sleeping: None,
+            accepted_sleep_until: None,
+            power_press: None,
             suspend_offset: suspend_offset(),
             diagnostic: None,
         }
@@ -149,18 +244,28 @@ struct Diagnostic {
     phase: &'static str,
     deadlines: (u32, u32),
 }
-fn suspend_offset() -> Duration {
-    fn read(clock: libc::clockid_t) -> Duration {
-        let mut t = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        if unsafe { libc::clock_gettime(clock, &mut t) } != 0 {
-            return Duration::ZERO;
-        }
-        Duration::new(t.tv_sec.max(0) as u64, t.tv_nsec as u32)
+fn clock_time(clock: libc::clockid_t) -> Option<Duration> {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(clock, &mut t) } != 0 {
+        return None;
     }
-    read(libc::CLOCK_BOOTTIME).saturating_sub(read(libc::CLOCK_MONOTONIC))
+    Some(Duration::new(t.tv_sec.max(0) as u64, t.tv_nsec as u32))
+}
+
+fn suspend_offset() -> Duration {
+    // Preemption between reads can only lower a sample.
+    (0..3)
+        .filter_map(|_| {
+            Some(
+                clock_time(libc::CLOCK_BOOTTIME)?
+                    .saturating_sub(clock_time(libc::CLOCK_MONOTONIC)?),
+            )
+        })
+        .max()
+        .unwrap_or_default()
 }
 impl State {
     fn diagnostic_changed(&mut self, diagnostic: Diagnostic) -> bool {
@@ -173,13 +278,13 @@ impl State {
     fn diagnose(&mut self, display: Blockers, sleep: Blockers) {
         let phase = if !self.settings.enabled {
             "disabled"
-        } else if self.sleeping {
+        } else if self.sleep_in_progress(Instant::now()) {
             "sleep-requested"
-        } else if self.wake_pending {
+        } else if self.display.wake.is_some() {
             "wake-requested"
-        } else if self.pending {
+        } else if self.display.blank.is_some() {
             "display-requested"
-        } else if self.dark {
+        } else if self.display.dark {
             "dark"
         } else {
             "armed"
@@ -205,17 +310,63 @@ impl State {
         }
     }
     pub fn input_blocked(&self) -> bool {
-        self.dark || self.pending
+        self.display.blocked()
+    }
+    pub(super) fn power_down(&mut self, now: Instant, pressed_at: Option<Duration>) {
+        let press = if self.sleep_in_progress(now) {
+            PowerPress::SleepInProgress
+        } else if self.display.power_press_needs_wake(pressed_at) {
+            PowerPress::WakeOnly
+        } else {
+            PowerPress::Lit
+        };
+        self.power_press.get_or_insert(press);
+    }
+    pub(super) fn finish_power_press(&mut self) -> Option<PowerPress> {
+        self.power_press.take()
+    }
+    fn sleep_in_progress(&self, now: Instant) -> bool {
+        self.sleeping.is_some() || self.explicit_sleep_pending(now)
+    }
+    pub(super) fn explicit_sleep_pending(&self, now: Instant) -> bool {
+        self.explicit_sleeping.is_some()
+            || self.accepted_sleep_until.is_some_and(|until| now < until)
+    }
+    pub(super) fn begin_explicit_sleep(&mut self) {
+        self.explicit_sleeping = Some(suspend_offset());
+    }
+    pub(super) fn finish_explicit_sleep(&mut self, accepted: bool) {
+        let requested = self.explicit_sleeping.take();
+        self.sleep_result(requested, accepted, suspend_offset(), Instant::now());
+    }
+    fn sleep_result(
+        &mut self,
+        requested: Option<Duration>,
+        accepted: bool,
+        offset: Duration,
+        now: Instant,
+    ) {
+        self.finish_power_press();
+        // systemctl only acknowledges queuing the operation. Retire the
+        // accepted state on real resume, or expire it if sleep never starts.
+        if accepted && requested.is_some_and(|before| offset.saturating_sub(before) < RESUME_DELTA)
+        {
+            self.accepted_sleep_until = Some(now + SLEEP_REQUEST_GRACE);
+        }
     }
     fn reset(&mut self) {
         self.last = Instant::now();
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
     fn observe_power(&mut self, plugged: Option<bool>, offset: Duration, now: Instant) -> bool {
-        let changed = self.plugged != plugged
-            || offset.abs_diff(self.suspend_offset) > Duration::from_secs(1);
+        let resumed = offset.saturating_sub(self.suspend_offset) >= RESUME_DELTA;
+        let changed = self.plugged != plugged || resumed;
+        if resumed {
+            self.accepted_sleep_until = None;
+            self.finish_power_press();
+        }
         self.plugged = plugged;
-        self.suspend_offset = offset;
+        self.suspend_offset = self.suspend_offset.max(offset);
         if changed {
             self.last = now;
             self.generation.fetch_add(1, Ordering::AcqRel);
@@ -326,30 +477,33 @@ impl Core {
     }
     pub(super) fn idle_activity(&mut self) -> Result<()> {
         self.control.idle.reset();
+        self.control.idle.display.request_wake(Instant::now());
         self.idle_wake();
         Ok(())
     }
     fn idle_wake(&mut self) {
-        if (self.control.idle.dark || self.control.idle.pending) && !self.control.idle.wake_pending
-        {
-            self.control.idle.wake_pending = self.workers.queue(Work::WakeMain);
+        let now = Instant::now();
+        if self.control.idle.display.wake_due(now) {
+            let queued = self.workers.queue(Work::WakeMain);
+            self.control.idle.display.wake_dispatched(queued, now);
         }
     }
     pub(super) fn idle_input(&mut self, event: &InputEvent) -> Result<()> {
         match event {
             InputEvent::MainGate { awake: false } => {
-                if let Some((expected, plugged)) = self.control.idle.gate_pending.take() {
+                if let Some(Blank::Gate { expected, plugged }) = self.control.idle.display.blank {
                     let generation = self.control.idle.generation.clone();
-                    if generation.load(Ordering::Acquire) == expected {
-                        if !self.workers.queue(Work::SleepMain {
+                    if generation.load(Ordering::Acquire) == expected
+                        && self.workers.queue(Work::SleepMain {
                             generation,
                             expected,
                             plugged,
-                        }) {
-                            self.idle_main(false)?;
-                        }
+                        })
+                    {
+                        self.control.idle.display.blank = Some(Blank::Running);
                     } else {
-                        self.idle_main(false)?;
+                        self.control.idle.display.blank = None;
+                        self.idle_sync_main()?;
                     }
                 }
             }
@@ -373,8 +527,14 @@ impl Core {
         self.control.snapshot.power = probe.power.clone();
         self.control.idle.probe = Some((Instant::now(), probe));
     }
-    pub(super) fn idle_resumed(&mut self, ok: Option<bool>) -> Result<()> {
-        self.control.idle.sleeping = false;
+    pub(super) fn idle_sleep_report(&mut self, ok: Option<bool>) -> Result<()> {
+        let requested = self.control.idle.sleeping.take();
+        self.control.idle.sleep_result(
+            requested,
+            ok == Some(true),
+            suspend_offset(),
+            Instant::now(),
+        );
         self.idle_activity()?;
         if ok == Some(false) {
             self.inform("系统未接受自动睡眠请求");
@@ -382,21 +542,28 @@ impl Core {
         self.workers.queue(Work::Status);
         Ok(())
     }
-    pub(super) fn idle_main(&mut self, dark: bool) -> Result<()> {
-        self.control.idle.dark = dark;
-        self.control.idle.pending = false;
-        self.control.idle.gate_pending = None;
-        self.control.idle.wake_pending = false;
+    pub(super) fn idle_main(&mut self, reply: MainReply) -> Result<()> {
+        self.control.idle.display.reply(reply, Instant::now());
+        self.idle_sync_main()
+    }
+    fn idle_sync_main(&mut self) -> Result<()> {
+        let blocked = self.control.idle.input_blocked();
         // A failed startup recovery must still have a physical wake path when
         // the policy itself is disabled. Stop that temporary observer on recovery.
         if !self.control.idle.settings.enabled {
-            self.send_input(Input::SetIdleTracking(dark))?;
+            self.send_input(Input::SetIdleTracking(blocked))?;
         }
-        if !dark {
+        if !blocked {
             self.control.idle.reset();
             self.workers.queue(Work::ReadMain);
         }
-        self.send_input(Input::SetMainAwake(!dark))?;
+        if self.control.idle.display.gate_closed != blocked {
+            self.send_input(Input::SetMainAwake(!blocked))?;
+            self.control
+                .idle
+                .display
+                .set_gate(blocked, clock_time(libc::CLOCK_BOOTTIME));
+        }
         Ok(())
     }
     pub(super) fn idle_tick(&mut self) -> Result<()> {
@@ -410,9 +577,10 @@ impl Core {
             .idle
             .observe_power(plugged, offset, Instant::now())
         {
-            self.idle_wake();
+            self.control.idle.display.request_wake(Instant::now());
             self.control.idle.probe = None;
         }
+        self.idle_wake();
         if !self.control.idle.settings.enabled {
             self.control.idle.diagnose(
                 Blockers::default().with(18, true),
@@ -475,7 +643,7 @@ impl Core {
             display_blocks.with(17, developer),
             Blockers(display_blocks.0 | sleep_blocks.0),
         );
-        if sleep_blocked && self.control.idle.sleeping {
+        if sleep_blocked && self.control.idle.sleeping.is_some() {
             self.control.idle.generation.fetch_add(1, Ordering::AcqRel);
         }
         if lit_blocked {
@@ -492,9 +660,9 @@ impl Core {
         );
         match action {
             Action::Sleep
-                if !self.control.idle.pending
-                    && !self.control.idle.wake_pending
-                    && !self.control.idle.sleeping =>
+                if self.control.idle.display.blank.is_none()
+                    && self.control.idle.display.wake.is_none()
+                    && !self.control.idle.sleep_in_progress(now) =>
             {
                 let generation = self.control.idle.generation.clone();
                 let expected = generation.load(Ordering::Acquire);
@@ -504,17 +672,21 @@ impl Core {
                     plugged: plugged.unwrap_or(false),
                 }) {
                     self.control.idle.last = now;
-                    self.control.idle.sleeping = true;
+                    self.control.idle.sleeping = Some(offset);
                 }
             }
             Action::Display
-                if !self.control.idle.dark && !self.control.idle.pending && !developer =>
+                if !self.control.idle.input_blocked()
+                    && !self.control.idle.sleep_in_progress(now)
+                    && !developer =>
             {
                 let generation = self.control.idle.generation.clone();
                 let expected = generation.load(Ordering::Acquire);
-                self.control.idle.gate_pending = Some((expected, plugged.unwrap_or(false)));
-                self.control.idle.pending = true;
-                self.send_input(Input::SetMainAwake(false))?;
+                self.control.idle.display.blank = Some(Blank::Gate {
+                    expected,
+                    plugged: plugged.unwrap_or(false),
+                });
+                self.idle_sync_main()?;
             }
             _ => {}
         }
@@ -693,6 +865,146 @@ mod tests {
         let expected = state.generation.load(Ordering::Acquire);
         state.reset();
         assert_ne!(expected, state.generation.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn power_short_latches_the_display_phase_until_release() {
+        let mut state = State::default();
+        let now = state.last;
+        assert_eq!(state.finish_power_press(), None);
+        state.power_down(now, None);
+        assert_eq!(state.finish_power_press(), Some(PowerPress::Lit));
+
+        state.display.blank = Some(Blank::Gate {
+            expected: 0,
+            plugged: true,
+        });
+        state.power_down(now, None);
+        state.reset();
+        assert_ne!(state.generation.load(Ordering::Acquire), 0);
+        state.display.request_wake(now);
+        assert!(state.display.wake.is_none());
+        // The stale gate acknowledgment canceled the blank before any work ran.
+        state.display.blank = None;
+        assert!(!state.input_blocked());
+        state.power_down(now, None); // A duplicate edge cannot reclassify the gesture.
+        assert_eq!(state.finish_power_press(), Some(PowerPress::WakeOnly));
+        assert_eq!(state.finish_power_press(), None);
+    }
+
+    #[test]
+    fn a_power_press_buffered_during_touch_wake_uses_the_kernel_edge_time() {
+        let mut state = State::default();
+        let now = state.last;
+        let lit_at = Duration::from_secs(40);
+        state.display.reply(MainReply::Recovery(true), now);
+        state.display.set_gate(true, Some(Duration::from_secs(39)));
+        state.display.request_wake(now);
+        state.display.wake_dispatched(true, now);
+        assert!(state.input_blocked());
+
+        // Touch has already requested wake. The physical power press occurs
+        // during that wake, but its pipe message arrives after the readback.
+        let pressed_at = lit_at - Duration::from_millis(20);
+        state.display.reply(MainReply::Woke(false), now);
+        state.display.set_gate(false, Some(lit_at));
+        assert!(!state.input_blocked());
+        state.power_down(now, Some(pressed_at));
+        assert_eq!(state.finish_power_press(), Some(PowerPress::WakeOnly));
+        state.power_down(now, Some(lit_at));
+        assert_eq!(state.finish_power_press(), Some(PowerPress::WakeOnly));
+
+        // A repeated lit readback must not move the boundary forward.
+        state
+            .display
+            .set_gate(false, Some(lit_at + Duration::from_secs(1)));
+        state.power_down(now, Some(lit_at + Duration::from_micros(1)));
+        assert_eq!(state.finish_power_press(), Some(PowerPress::Lit));
+        state.power_down(now, None);
+        assert_eq!(state.finish_power_press(), Some(PowerPress::Lit));
+    }
+
+    #[test]
+    fn late_blank_and_wake_retries_cannot_turn_the_same_press_into_sleep() {
+        let mut state = State::default();
+        let now = state.last;
+        state.display.blank = Some(Blank::Running);
+        state.power_down(now, None);
+        state.display.request_wake(now);
+        assert!(state.display.wake_due(now));
+        state.display.wake_dispatched(true, now);
+        state.display.reply(MainReply::Blanked(false), now);
+        assert!(state.input_blocked());
+        assert_eq!(state.display.wake, Some(Wake::Running));
+        state.display.reply(MainReply::Woke(true), now);
+        assert!(state.input_blocked());
+        assert!(!state.display.wake_due(now));
+        let retry = now + WAKE_RETRY;
+        assert!(state.display.wake_due(retry));
+        state.display.wake_dispatched(false, retry);
+        assert!(!state.display.wake_due(retry));
+        let next = retry + WAKE_RETRY;
+        assert!(state.display.wake_due(next));
+        state.display.wake_dispatched(true, next);
+        state.display.reply(MainReply::Woke(false), next);
+        assert!(!state.input_blocked());
+        assert_eq!(state.finish_power_press(), Some(PowerPress::WakeOnly));
+        state.power_down(next, None);
+        assert_eq!(state.finish_power_press(), Some(PowerPress::Lit));
+    }
+
+    #[test]
+    fn sleep_in_progress_and_resume_do_not_reuse_a_hardware_press() {
+        let mut state = State {
+            explicit_sleeping: Some(Duration::ZERO),
+            ..State::default()
+        };
+        let now = state.last;
+        state.power_down(now, None);
+        assert_eq!(
+            state.finish_power_press(),
+            Some(PowerPress::SleepInProgress)
+        );
+        state.explicit_sleeping = None;
+        state.sleeping = Some(Duration::ZERO);
+        state.power_down(now, None);
+        assert_eq!(
+            state.finish_power_press(),
+            Some(PowerPress::SleepInProgress)
+        );
+        state.sleeping = None;
+        state.display.reply(MainReply::Recovery(true), state.last);
+        state.power_down(now, None);
+        state.observe_power(
+            Some(false),
+            state.suspend_offset + Duration::from_secs(5),
+            state.last,
+        );
+        assert_eq!(state.finish_power_press(), None);
+        assert!(state.input_blocked());
+    }
+
+    #[test]
+    fn accepted_sleep_stays_busy_until_real_resume_or_timeout() {
+        let mut state = State::default();
+        let now = state.last;
+        let offset = state.suspend_offset;
+        state.sleep_result(Some(offset), true, offset, now);
+        state.power_down(now, None);
+        assert_eq!(
+            state.finish_power_press(),
+            Some(PowerPress::SleepInProgress)
+        );
+        assert!(state.sleep_in_progress(now + SLEEP_REQUEST_GRACE - Duration::from_millis(1)));
+        assert!(!state.sleep_in_progress(now + SLEEP_REQUEST_GRACE));
+
+        let resumed = offset + Duration::from_millis(100);
+        state.observe_power(Some(false), resumed, now + Duration::from_secs(1));
+        assert!(!state.sleep_in_progress(now + Duration::from_secs(1)));
+        // A sleep reply delivered after the actor observed the clock jump
+        // cannot re-arm the acceptance deadline for that completed request.
+        state.sleep_result(Some(offset), true, resumed, now + Duration::from_secs(1));
+        assert!(!state.sleep_in_progress(now + Duration::from_secs(1)));
     }
     #[test]
     fn blockers_log_only_on_changed_policy_source_or_reason() {

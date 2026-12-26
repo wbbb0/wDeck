@@ -20,6 +20,14 @@ state = Atspi.StateType
 screen = Atspi.CoordType.SCREEN
 
 
+def is_editor(node):
+    node.clear_cache()
+    flags = node.get_state_set()
+    return (all(flags.contains(k) for k in (state.FOCUSED, state.EDITABLE,
+                                             state.ENABLED, state.SHOWING))
+            and not flags.contains(state.READ_ONLY) and node.get_process_id() == pid)
+
+
 def editable_at(x, y):
     desktop = Atspi.get_desktop(0)
     for i in range(min(128, desktop.get_child_count())):
@@ -31,12 +39,8 @@ def editable_at(x, y):
             for _ in range(24):
                 if not node or not node.contains(x, y, screen):
                     break
-                node.clear_cache()
-                flags = node.get_state_set()
-                if all(flags.contains(k) for k in (state.FOCUSED, state.EDITABLE,
-                                                   state.ENABLED, state.SHOWING)):
-                    if not flags.contains(state.READ_ONLY) and node.get_process_id() == pid:
-                        return node
+                if is_editor(node):
+                    return node
                 child = node.get_accessible_at_point(x, y, screen)
                 if child == node:
                     break
@@ -106,9 +110,11 @@ def position():
 
 start = None
 revision = 0
+watch = 0
 
 
 def inspect(tap, point, retry=True):
+    global watch
     if tap != revision or position() is None:
         return False
     try:
@@ -116,8 +122,9 @@ def inspect(tap, point, retry=True):
     except GLib.Error:
         node = None
     if node and tap == revision and position() is not None:
+        watch += 1
         print(epoch, "show")
-        GLib.timeout_add(350, check_editor, node, epoch)
+        GLib.timeout_add(350, check_editor, node, watch)
     elif retry:
         GLib.timeout_add(130, inspect, tap, point, False)
     return False
@@ -125,14 +132,13 @@ def inspect(tap, point, retry=True):
 
 def check_editor(node, owner):
     # A short-lived AT-SPI listener can disturb GTK3 key snoopers when
-    # disconnected during a layer switch. Only recheck this one editor
-    # while the keyboard layer owns the pointer. No global subscription.
-    if owner != epoch or position() is not None:
+    # disconnected during a layer switch. Recheck only the clicked node.
+    # A secondary keyboard never owns the primary pointer. Older field
+    # watchers cannot hide a replacement, even within the same window.
+    if owner != watch:
         return False
     try:
-        node.clear_cache()
-        flags = node.get_state_set()
-        if flags.contains(state.FOCUSED) and flags.contains(state.EDITABLE):
+        if is_editor(node):
             return True
     except GLib.Error:
         pass
@@ -196,7 +202,7 @@ buffer = b""
 
 
 def retarget(*_):
-    global epoch, window, pid, revision, start, buffer
+    global epoch, window, pid, revision, start, buffer, watch
     chunk = os.read(0, 4096)
     if not chunk:
         sys.exit(0)
@@ -204,6 +210,7 @@ def retarget(*_):
     while b"\n" in buffer:
         line, buffer = buffer.split(b"\n", 1)
         revision += 1
+        watch += 1
         start = None
         epoch, window, pid = map(int, line.split())
         mask.length = 3 if window else 0

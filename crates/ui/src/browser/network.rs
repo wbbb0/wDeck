@@ -1,11 +1,17 @@
 use super::{connection::Editor, *};
 
+mod credentials;
+mod discovery;
+use credentials::{AccessIssue, PasswordPrompt};
+use discovery::AddPage;
+
 #[derive(Default)]
 pub(super) struct Network {
     pub catalog: Option<Vec<NetworkSummary>>,
     pub active: bool,
     pub panel: Panel,
     detail: Panel,
+    add: Option<AddPage>,
     edit: Option<Editor>,
     path: Option<RemotePath>,
     entries: Vec<RemoteItem>,
@@ -14,7 +20,10 @@ pub(super) struct Network {
     restore: Option<String>,
     filter: String,
     pending: Option<(u64, NetworkQuery)>,
-    challenge: Option<NetworkQuery>,
+    saving: Option<u64>,
+    challenge: Option<PasswordPrompt>,
+    login: Option<RemotePath>,
+    issue: Option<AccessIssue>,
     menu: Option<ConnectionInfo>,
     scope: Vec<RemoteSource>,
     shares: Vec<RemoteItem>,
@@ -81,17 +90,41 @@ impl Network {
         self.challenge = None;
     }
     pub fn close(&mut self, c: &mut Context) {
+        self.end_discovery(c);
         self.cancel(c);
-        if std::mem::take(&mut self.from_import) {
+        if self.take_add() {
             send(c, NetworkCommand::CancelAdd);
         }
     }
+    pub fn take_add(&mut self) -> bool {
+        std::mem::take(&mut self.from_import)
+    }
+    fn save(&mut self, c: &mut Context, info: ConnectionInfo, from_import: bool) {
+        if self.saving.is_none() {
+            let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+            self.saving = Some(serial);
+            send(
+                c,
+                NetworkCommand::Save {
+                    serial,
+                    info,
+                    from_import,
+                },
+            );
+        }
+    }
     fn reset(&mut self, c: &mut Context) {
+        self.saving = None;
+        self.end_discovery(c);
         self.cancel(c);
+        self.add = None;
         self.edit = None;
         self.path = None;
         self.menu = None;
+        self.login = None;
+        self.issue = None;
         self.scope.clear();
+        self.shares.clear();
         self.entries.clear();
         self.checkpoints.clear();
         self.restore = None;
@@ -107,8 +140,8 @@ impl Network {
         if let Some(id) = key.strip_prefix("net.") {
             self.panel.locate(key);
             if let Some(item) = self.find(id) {
-                if context && !picker {
-                    self.manage(c, id)
+                if context {
+                    self.manage(c, id, picker)
                 } else {
                     self.list(c, item.info.root(), picker)
                 }
@@ -118,6 +151,8 @@ impl Network {
     fn rebuild(&mut self, picker: bool) {
         let mut page = if let Some(edit) = &self.edit {
             edit.page()
+        } else if let Some(add) = &self.add {
+            add.page(self.pending.is_some(), !self.error.is_empty())
         } else if let Some(path) = &self.path {
             let mut p = Page::new("network-list", self.name()).style(Style::Browser);
             let label = self.find(&path.key).map_or("", |s| s.info.label.as_str());
@@ -132,8 +167,9 @@ impl Network {
                 .enumerate()
                 .filter(|(_, e)| filter.is_empty() || e.name.to_lowercase().contains(&filter))
                 .collect::<Vec<_>>();
-            if !self.error.is_empty() {
-                p.push(action("retry", "重新连接"))
+            self.recovery(&mut p, picker);
+            if self.issue.is_none() && !self.error.is_empty() {
+                p.push(action("retry", "重新连接"));
             }
             for (i, e) in matches.iter().skip(self.page * PAGE).take(PAGE) {
                 p.push(
@@ -160,11 +196,14 @@ impl Network {
             p
         } else {
             let mut p = Page::new("connections", "网络存储").style(Style::Browser);
+            self.recovery(&mut p, picker);
             for item in self.items() {
                 let info = &item.info;
                 let ep = &info.endpoint;
                 let NetworkProtocol::Smb { share, .. } = &ep.protocol;
-                let state = if item.busy {
+                let state = if item.blocked && !item.connected {
+                    "需要重新登录"
+                } else if item.busy {
                     "使用中"
                 } else if item.connected {
                     "已连接"
@@ -195,7 +234,7 @@ impl Network {
             ));
             p
         };
-        if self.pending.is_some() {
+        if self.pending.is_some() && (self.edit.is_some() || self.add.is_none()) {
             page.note = "连接中…".into()
         }
         page.error = self.error.clone();
@@ -205,7 +244,7 @@ impl Network {
             self.panel = Panel::new(page)
         }
     }
-    fn query(&mut self, c: &mut Context, query: NetworkQuery, password: Option<String>) {
+    fn query(&mut self, c: &mut Context, query: NetworkQuery, password: Option<String>) -> u64 {
         self.cancel(c);
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
         self.error.clear();
@@ -218,8 +257,10 @@ impl Network {
                 password,
             },
         );
+        serial
     }
     fn list(&mut self, c: &mut Context, path: RemotePath, picker: bool) {
+        self.issue = None;
         if self.path.as_ref() != Some(&path) {
             self.filter.clear();
             self.page = 0;
@@ -231,10 +272,6 @@ impl Network {
         self.query(c, NetworkQuery::List(path), None);
         self.rebuild(picker)
     }
-    fn challenge(&mut self, c: &mut Context, query: NetworkQuery) {
-        self.challenge = Some(query);
-        c.edit("net-password", "连接密码", "", 255, true);
-    }
     fn probe(&mut self, c: &mut Context, ep: Endpoint, shares: bool) {
         let user = !ep.user.is_empty();
         let query = NetworkQuery::Probe {
@@ -244,7 +281,7 @@ impl Network {
         if user {
             self.challenge(c, query)
         } else {
-            self.query(c, query, None)
+            self.query(c, query, None);
         }
     }
     fn edit(&mut self, c: &mut Context, info: ConnectionInfo, copy: bool) {
@@ -253,20 +290,28 @@ impl Network {
         self.edit = Some(Editor::new(info, copy));
         self.rebuild(false);
     }
-    fn manage(&mut self, c: &mut Context, id: &str) {
+    fn manage(&mut self, c: &mut Context, id: &str, picker: bool) {
         let Some(item) = self.find(id) else { return };
         let info = &item.info;
         let mut page = menu(&info.label);
         let ep = &info.endpoint;
         let NetworkProtocol::Smb { share, .. } = &ep.protocol;
         page.note = format!(
-            "SMB  ·  {} / {} / {}  ·  {}",
+            "SMB  ·  {} / {} / {}  ·  {}  ·  {}",
             ep.host,
             share,
             ep.base.join("/"),
-            identity(ep)
+            identity(ep),
+            credentials::status(item),
         );
         page.push(action("open", "打开"));
+        page.push(action("login-edit", "修改登录信息"));
+        page.push(action("password-forget", "忘记密码"));
+        if picker {
+            self.menu = Some(info.clone());
+            c.show(page);
+            return;
+        }
         page.push(action("test", "测试连接"));
         page.push(action("edit", "编辑"));
         page.push(action(
@@ -350,10 +395,42 @@ impl Network {
         }
         p.push(action("search", "搜索当前目录"));
         p.push(action("retry", "刷新"));
+        p.push(action("manage", "管理连接"));
         if !picker {
             p.push(action("close", "关闭标签页"))
         }
         c.show(p)
+    }
+    fn listed(&mut self, serial: u64, path: RemotePath, list: &[RemoteItem], picker: bool) {
+        if self.path.as_ref() != Some(&path) {
+            self.filter.clear();
+            self.page = 0;
+            self.checkpoints.clear();
+            self.restore = None;
+            self.panel = Panel::default();
+        }
+        let previous = self.chosen().and_then(|s| s.location.parts.last().cloned());
+        self.path = Some(path);
+        self.issue = None;
+        self.snapshot = serial;
+        self.entries = list.to_vec();
+        let filter = self.filter.to_lowercase();
+        let count = self
+            .entries
+            .iter()
+            .filter(|entry| filter.is_empty() || entry.name.to_lowercase().contains(&filter))
+            .count();
+        self.page = self.page.min(count.saturating_sub(1) / PAGE);
+        self.error.clear();
+        self.rebuild(picker);
+        if let Some(focus) = self.restore.take().or(previous) {
+            if let Some(i) = self.entries.iter().position(|entry| entry.name == focus) {
+                self.panel.locate(&format!("entry.{i}"));
+            }
+        }
+        if self.panel.field().is_none() {
+            self.panel.index = 0;
+        }
     }
     pub fn receive(&mut self, c: &mut Context, event: &NetworkEvent, picker: bool, visible: bool) {
         match event {
@@ -376,18 +453,34 @@ impl Network {
                     }
                     return;
                 }
+                if self
+                    .issue
+                    .as_ref()
+                    .is_some_and(|issue| self.current(&issue.path).is_none())
+                {
+                    self.issue = None;
+                    self.error.clear();
+                }
             }
             NetworkEvent::Add if visible => {
                 self.from_import = true;
-                self.edit(c, ConnectionInfo::default(), false)
+                self.add(c);
             }
-            NetworkEvent::Saved(id) if visible => {
-                self.from_import = false;
-                self.reset(c);
-                self.active = true;
-                self.rebuild(picker);
-                self.panel.locate(&format!("net.{id}"));
-                c.message("已保存连接");
+            NetworkEvent::Saved { serial, result } if self.saving == Some(*serial) => {
+                self.saving = None;
+                match result {
+                    Ok(id) => {
+                        self.from_import = false;
+                        self.reset(c);
+                        self.active = true;
+                        self.rebuild(picker);
+                        self.panel.locate(&format!("net.{id}"));
+                        if visible {
+                            c.message("已保存连接");
+                        }
+                    }
+                    Err(error) => self.error = error.message().into(),
+                }
             }
             NetworkEvent::AddFinished(Some(id)) if picker => {
                 self.open(c, "net", true, false);
@@ -397,46 +490,49 @@ impl Network {
                 self.error = text.clone();
                 c.message(text)
             }
+            NetworkEvent::Discovered { serial, result } => {
+                if !self.discovery_result(*serial, result) {
+                    return;
+                }
+            }
+            NetworkEvent::DiscoveryReset => {
+                if !self.reset_discovery(c) {
+                    return;
+                }
+            }
             NetworkEvent::Result { serial, result }
                 if self.pending.as_ref().is_some_and(|(id, _)| id == serial) =>
             {
                 let (_, query) = self.pending.take().unwrap();
                 match result {
-                    Err(NetworkError::Password) if visible && c.active => self.challenge(c, query),
-                    Err(error) => {
-                        self.error = error.message().into();
-                        if matches!(query, NetworkQuery::Probe { shares: true, .. }) {
-                            self.error += "，可直接填写共享名"
+                    Err(error) => match query {
+                        NetworkQuery::List(path) => {
+                            self.access_failed(c, path, *error, false, picker, visible)
                         }
-                    }
+                        NetworkQuery::Authenticate { path, .. } => {
+                            self.access_failed(c, path, *error, true, picker, visible)
+                        }
+                        _ => {
+                            self.error = error.message().into();
+                            if matches!(query, NetworkQuery::Probe { shares: true, .. }) {
+                                self.error += "，可直接填写共享名"
+                            }
+                        }
+                    },
                     Ok(list) => match query {
                         NetworkQuery::List(p) if self.path.as_ref() == Some(&p) => {
-                            let previous =
-                                self.chosen().and_then(|s| s.location.parts.last().cloned());
-                            self.snapshot = *serial;
-                            self.entries = list.clone();
-                            let count = self
-                                .entries
-                                .iter()
-                                .filter(|e| {
-                                    self.filter.is_empty()
-                                        || e.name
-                                            .to_lowercase()
-                                            .contains(&self.filter.to_lowercase())
-                                })
-                                .count();
-                            self.page = self.page.min(count.saturating_sub(1) / PAGE);
-                            self.error.clear();
-                            self.rebuild(picker);
-                            if let Some(focus) = self.restore.take().or(previous) {
-                                if let Some(i) =
-                                    self.entries.iter().position(|entry| entry.name == focus)
-                                {
-                                    self.panel.locate(&format!("entry.{i}"));
-                                }
-                            }
-                            if self.panel.field().is_none() {
-                                self.panel.index = 0
+                            self.listed(*serial, p, list, picker);
+                        }
+                        NetworkQuery::Authenticate { path, remember }
+                            if self.current(&path).is_some() =>
+                        {
+                            self.listed(*serial, path, list, picker);
+                            if visible && c.active {
+                                c.message(if remember {
+                                    "已保存密码"
+                                } else {
+                                    "已登录本次会话"
+                                });
                             }
                         }
                         NetworkQuery::Probe { shares: true, .. } if visible => {
@@ -484,22 +580,30 @@ impl Network {
             return;
         }
         match k {
-            "net-password" => {
-                if let Some(query) = self.challenge.take() {
-                    self.query(c, query, Some(v.into()))
-                }
+            "password-session"
+            | "password-save"
+            | "login-cancel"
+            | "login-forget"
+            | "login-confirm-forget" => self.login_action(c, k),
+            "issue-login" | "issue-session" | "issue-check" | "issue-account" | "issue-manage" => {
+                self.issue_action(c, k, picker)
             }
             "net-search" => {
                 self.page = 0;
                 self.filter = v.into();
                 self.panel = Panel::default();
             }
-            "new-smb" => self.edit(c, ConnectionInfo::default(), false),
+            "new-smb" => self.add(c),
             "pick" => self.select(c),
             "search" => c.edit("net-search", "搜索当前目录", &self.filter, 180, false),
             "retry" => {
                 if let Some(p) = self.path.clone() {
                     self.list(c, p, picker)
+                }
+            }
+            "manage" => {
+                if let Some(path) = self.path.clone() {
+                    self.manage(c, &path.key, picker)
                 }
             }
             _ if self.edit.is_some() => {
@@ -519,16 +623,24 @@ impl Network {
                 self.error = result.err().unwrap_or_default().into();
             }
             _ => {
-                let Some(mut info) = self.menu.clone() else {
+                let Some(mut info) = self
+                    .menu
+                    .as_ref()
+                    .and_then(|info| self.current(&info.root()))
+                    .map(|item| item.info.clone())
+                else {
                     return;
                 };
                 match k {
-                    "open" => self.list(c, info.root(), picker),
+                    "open" => self.list(c, self.manage_target(&info), picker),
+                    "login-edit" => self.login_modes(c, self.manage_target(&info), picker),
+                    "password-forget" => self.confirm_forget(c, self.manage_target(&info)),
+                    _ if picker => {}
                     "test" => self.probe(c, info.endpoint, false),
                     "edit" | "duplicate" => self.edit(c, info, k == "duplicate"),
                     "toggle" => {
                         info.pinned = !info.pinned;
-                        send(c, NetworkCommand::Save(info));
+                        self.save(c, info, false);
                     }
                     "disconnect" => send(c, NetworkCommand::Disconnect(info.root())),
                     "remove" => {
@@ -552,14 +664,7 @@ impl Network {
             let shares = key == "shares" && nav == Nav::A;
             match edit.value(shares) {
                 Err(message) => self.error = message.into(),
-                Ok(info) if nav == Nav::Y => send(
-                    c,
-                    if self.from_import {
-                        NetworkCommand::SaveForImport(info)
-                    } else {
-                        NetworkCommand::Save(info)
-                    },
-                ),
+                Ok(info) if nav == Nav::Y => self.save(c, info, self.from_import),
                 Ok(info) => self.probe(c, info.endpoint, shares),
             }
             return;
@@ -568,12 +673,8 @@ impl Network {
             return;
         };
         match key {
-            "account" | "remember" => {
-                let values = if key == "account" {
-                    ["访客", "账号"]
-                } else {
-                    ["每次连接询问", "仅本次会话"]
-                };
+            "account" => {
+                let values = ["访客", "账号"];
                 c.show(
                     menu(&field.label).fields(
                         values
@@ -594,6 +695,17 @@ impl Network {
         }
     }
     fn back(&mut self, c: &mut Context, picker: bool) {
+        if self.edit.is_none() && matches!(self.add, Some(AddPage::Discover { .. })) {
+            self.end_discovery(c);
+            self.add = Some(AddPage::Choose);
+            self.error.clear();
+            return;
+        }
+        if let Some((_, NetworkQuery::Authenticate { .. })) = self.pending {
+            self.cancel(c);
+            self.error = "已取消登录".into();
+            return;
+        }
         if self.pending.is_some() {
             self.cancel(c);
             if self.path.is_some() && self.entries.is_empty() {
@@ -603,7 +715,11 @@ impl Network {
             }
             return;
         }
-        if self.edit.is_some() {
+        if self.edit.is_some() && self.add.is_some() {
+            self.edit = None;
+            self.shares.clear();
+            self.error.clear();
+        } else if self.edit.is_some() || self.add.is_some() {
             self.close(c);
             self.reset(c);
         } else if !self.filter.is_empty() {
@@ -628,6 +744,9 @@ impl Network {
         }
     }
     pub fn handle(&mut self, c: &mut Context, event: Action, picker: bool) {
+        if self.saving.is_some() {
+            return;
+        }
         let nav = match event {
             Action::Nav(n) => n,
             Action::Wheel(_, dy) => {
@@ -645,7 +764,11 @@ impl Network {
                 }
             }
             Action::Change(key, value) => {
-                if let Some((k, v)) = key.strip_prefix("opt.").and_then(|s| s.split_once('.')) {
+                if key.starts_with("net-password.") {
+                    self.submit_password(c, &key, value);
+                } else if let Some((k, v)) =
+                    key.strip_prefix("opt.").and_then(|s| s.split_once('.'))
+                {
                     self.change(c, k, v, picker)
                 } else {
                     self.change(c, &key, &value, picker)
@@ -662,7 +785,8 @@ impl Network {
             .unwrap_or_default();
         match nav {
             Nav::B => self.back(c, picker),
-            _ if self.pending.is_some() => return,
+            Nav::A if self.add.is_some() && self.edit.is_none() => self.add_action(c, &key),
+            _ if self.pending.is_some() && (self.add.is_none() || self.edit.is_some()) => return,
             Nav::Up | Nav::Down | Nav::Left | Nav::Right | Nav::Lt | Nav::Rt => {
                 self.panel.step(nav);
                 return;
@@ -678,17 +802,18 @@ impl Network {
                 self.panel = Panel::default()
             }
             Nav::A if key == "retry" => self.change(c, "retry", "", picker),
+            Nav::A if key.starts_with("issue-") => self.change(c, &key, "", picker),
             Nav::A if key == "new" => {
                 if picker {
                     send(c, NetworkCommand::Add)
                 } else {
-                    c.show(menu("选择协议").fields([action("new-smb", "SMB  ·  Windows 文件共享")]))
+                    self.add(c);
                 }
             }
             Nav::A | Nav::Y if key.starts_with("net.") => {
                 let id = &key[4..];
-                if nav == Nav::Y && !picker {
-                    self.manage(c, id)
+                if nav == Nav::Y {
+                    self.manage(c, id, picker)
                 } else if let Some(item) = self.find(id) {
                     self.list(c, item.info.root(), picker)
                 }
@@ -720,7 +845,7 @@ impl Network {
         self.rebuild(picker)
     }
     pub fn editing(&self) -> bool {
-        self.edit.is_some()
+        self.edit.is_some() || self.add.is_some()
     }
     fn selected_detail(&self) -> Option<Page> {
         let key = &self.panel.field()?.key;
@@ -746,6 +871,7 @@ impl Network {
             .join("/");
         detail.push(row("path", "共享 / 目录", &path));
         detail.push(row("identity", "身份", identity(ep)));
+        detail.push(row("credential", "密码", credentials::status(summary)));
         detail.push(row(
             "pinned",
             "固定到位置",
@@ -764,13 +890,36 @@ impl Network {
         if self.edit.is_some() {
             hints(
                 &c.w,
-                &[(Nav::B, "取消"), (Nav::X, "测试"), (Nav::Y, "保存")],
+                &[
+                    (
+                        Nav::B,
+                        if self.add.is_some() {
+                            "返回"
+                        } else {
+                            "取消"
+                        },
+                    ),
+                    (Nav::X, "测试"),
+                    (Nav::Y, "保存"),
+                ],
             )
+        } else if self.add.is_some() {
+            hints(&c.w, &[(Nav::B, "返回")])
         } else if picker {
-            hints(
-                &c.w,
-                &[(Nav::B, "返回"), (Nav::X, "菜单"), (Nav::Y, "选择")],
-            )
+            if self.path.is_some() {
+                hints(
+                    &c.w,
+                    &[(Nav::B, "返回"), (Nav::X, "菜单"), (Nav::Y, "选择")],
+                )
+            } else if self
+                .panel
+                .field()
+                .is_some_and(|field| field.key.starts_with("net."))
+            {
+                hints(&c.w, &[(Nav::B, "返回"), (Nav::Y, "管理连接")])
+            } else {
+                hints(&c.w, &[(Nav::B, "返回")])
+            }
         } else {
             hints(
                 &c.w,

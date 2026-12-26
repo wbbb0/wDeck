@@ -14,13 +14,14 @@ pub struct Policy {
     pub groups: Option<SessionGroups>,
     bindings: HashMap<String, ResourceGroup>,
     selected: String,
+    keyboard: Option<Role>,
     sampled: Option<Instant>,
     pending: Option<u64>,
 }
 
 fn owner(scene: &Scene) -> &str {
-    if let Some(layer) = scene.layer.as_ref().filter(|l| !l.passive) {
-        layer.role.task()
+    if let Some(layer) = scene.layer.as_ref().filter(|l| !l.passive()) {
+        layer.host().task()
     } else {
         match scene.base.role {
             Some(role) => role.task(),
@@ -36,10 +37,7 @@ impl Policy {
             eprintln!("wDeck: CPU delegation unavailable; keeping normal scheduling");
         }
     }
-    pub fn prepare(&self, cmd: &mut Command, role: Role) -> Option<ResourceGroup> {
-        if role == Role::Bottom {
-            return None;
-        }
+    pub fn prepare(&self, cmd: &mut Command) -> Option<ResourceGroup> {
         let group = self.groups.as_ref()?.child()?;
         group.attach(cmd);
         Some(group)
@@ -49,14 +47,14 @@ impl Policy {
             return;
         }
         self.forget(id);
-        if self.selected == id {
+        if self.boosted(id) {
             group.foreground(true);
         }
         self.bindings.insert(id.to_owned(), group);
     }
     pub fn forget(&mut self, id: &str) -> Option<ResourceGroup> {
         let group = self.bindings.remove(id)?;
-        if self.selected == id {
+        if self.boosted(id) {
             group.foreground(false);
         }
         Some(group)
@@ -64,16 +62,31 @@ impl Policy {
     pub fn focus(&mut self, scene: &Scene) {
         self.select(owner(scene));
     }
-    pub fn select(&mut self, id: &str) {
-        if self.selected == id {
-            return;
-        }
-        if let Some(group) = self.bindings.get(&self.selected) {
-            group.foreground(false);
-        }
-        self.selected = id.into();
+    fn boosted(&self, id: &str) -> bool {
+        self.selected == id || self.keyboard.is_some_and(|r| r.task() == id)
+    }
+    fn update(&self, id: &str) {
         if let Some(group) = self.bindings.get(id) {
-            group.foreground(true);
+            group.foreground(self.boosted(id));
+        }
+    }
+    // A passive keyboard is concurrent with its text target. An ordinary
+    // notification, volume HUD or idle touchpad never receives this boost.
+    pub fn keyboard(&mut self, role: Option<Role>) {
+        if self.keyboard != role {
+            if let Some(old) = std::mem::replace(&mut self.keyboard, role) {
+                self.update(old.task());
+            }
+            if let Some(new) = role {
+                self.update(new.task());
+            }
+        }
+    }
+    pub fn select(&mut self, id: &str) {
+        if self.selected != id {
+            let old = std::mem::replace(&mut self.selected, id.to_owned());
+            self.update(&old);
+            self.update(id);
         }
     }
 }
@@ -194,7 +207,11 @@ impl Core {
             return;
         }
         self.ui.resources.pending = None;
-        if self.focus.valid(generation, Role::Switcher) {
+        if self
+            .focus
+            .page_receiver(generation, Role::Switcher)
+            .is_some()
+        {
             self.ui.emit(Role::Switcher, Event::TaskMemory(entries));
         }
     }
@@ -205,19 +222,29 @@ mod tests {
     use super::*;
     use crate::focus::{Layer, Target};
     #[test]
+    fn passive_keyboard_boost_is_additive_and_can_move_displays() {
+        let mut policy = Policy::default();
+        policy.select("game");
+        policy.keyboard(Some(Role::Shell));
+        assert!(policy.boosted("game") && policy.boosted("shell"));
+        policy.keyboard(Some(Role::Bottom));
+        assert!(!policy.boosted("shell") && policy.boosted("bottom"));
+        policy.select("home");
+        assert!(policy.boosted("home") && !policy.boosted("game"));
+        policy.keyboard(None);
+        assert!(policy.boosted("home") && !policy.boosted("bottom"));
+    }
+
+    #[test]
     fn keyboard_or_toast_does_not_steal_budget_from_an_interactive_app() {
         let mut scene = Scene {
             base: Target::ui(Role::Import, 42, "import:123".into()),
             layer: None,
         };
         assert_eq!(owner(&scene), Role::Import.task());
-        scene.layer = Some(Layer {
-            role: Role::Shell,
-            window: 44,
-            passive: true,
-        });
+        scene.layer = Some(Layer::new(Role::Shell, 44, true));
         assert_eq!(owner(&scene), Role::Import.task());
-        scene.layer.as_mut().unwrap().passive = false;
+        scene.layer = Some(Layer::new(Role::Shell, 44, false));
         assert_eq!(owner(&scene), "shell");
         scene.layer = None;
         scene.base.role = None;

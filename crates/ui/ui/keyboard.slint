@@ -1,100 +1,203 @@
 import {Palette,Label} from "theme.slint";
 
-export struct BottomKeycap {
+export struct Keycap {
     left: float, top: float, cap-width: float, cap-height: float,
     label: string, legend: string, command: bool, modifier: int,
+    shortcut: string, icon: string,
 }
 
-export component Keyboard inherits Rectangle {
-    in property <[string]> keys;
-    in property <int> index;
-    in property <bool> shifted;
-    callback hit(int,bool);
-    property <int> cols: 12;
-    property <length> gap:7*Palette.u;
-    property <length> pitch:(self.width + gap)/cols;
-    property <length> line:(self.height + gap)/5;
-    for name[i] in root.keys : Rectangle {
-        x:mod(i,root.cols)*root.pitch; y:floor(i/root.cols)*root.line;
-        width:root.pitch - root.gap; height:root.line - root.gap;
-        property <bool> fixed:i==36 || i==48 || i==49 || i==50 || name=="粘贴";
-        property <bool> hot:i==root.index || tap.pressed || (i==36 && root.shifted);
-        background:hot ? Palette.accent : tap.has-hover ? Palette.pick : fixed ? Palette.bg : Palette.raised;
-        border-color:hot ? Palette.accent-edge : Palette.line;border-width:1px;border-radius:9*Palette.u;
-        Label {horizontal-alignment:center;text:name; color:parent.hot ? Palette.on-accent : Palette.ink;
-            font-weight:i==59 ? 800 : 600; font-size:(name.character-count>2 ? 13 : 17)*Palette.u;}
-        tap:=TouchArea {
-            pointer-event(e)=>{
-                if e.kind==PointerEventKind.down && e.button==PointerEventButton.left {root.hit(i,true);}
-                if (e.kind==PointerEventKind.up && e.button==PointerEventButton.left) || e.kind==PointerEventKind.cancel {root.hit(i,false);}
+component KeySurface inherits Rectangle {
+    in property <[Keycap]> keys;
+    in property <int> key-down: -1;
+    in property <int> focused-key: -1;
+    in property <bool> shift;
+    in property <bool> ctrl;
+    in property <bool> alt;
+    in property <bool> shortcuts;
+    callback touch(string,float,float);
+    for cap[i] in root.keys : Rectangle {
+        x:cap.left*parent.width; y:cap.top*parent.height;
+        width:cap.cap-width*parent.width; height:cap.cap-height*parent.height;
+        property <bool> held: i==root.key-down;
+        property <bool> focused: i==root.focused-key;
+        property <string> shortcut: !root.shortcuts ? ""
+            : cap.shortcut!="" ? cap.shortcut : self.focused ? "A" : "";
+        accessible-role:button;
+        accessible-label:cap.label;
+        property <bool> armed: cap.modifier==1 ? root.shift : cap.modifier==2 ? root.ctrl : cap.modifier==3 && root.alt;
+        border-radius:9*Palette.u;
+        background:self.held || self.armed || self.focused ? Palette.accent-edge : Palette.line;
+        face:=Rectangle {
+            y:parent.held ? 3*Palette.u : parent.focused ? 2.5*Palette.u : 1px;
+            width:parent.width - 2*self.x;
+            x:parent.focused && !parent.held ? 2.5*Palette.u : 1px;
+            height:parent.height - self.y - (parent.held ? 1px : 5*Palette.u);
+            border-radius:8*Palette.u;
+            background:parent.held ? Palette.accent : parent.armed || parent.focused ? Palette.pick
+                : cap.command ? Palette.paper : Palette.raised;
+            property <string> shortcut:parent.shortcut;
+            property <color> text-color:parent.held ? Palette.on-accent : parent.armed ? Palette.accent-ink : Palette.ink;
+            if cap.icon=="" || face.shortcut!="" : Label {
+                y:cap.legend=="" || face.shortcut!="" ? 0px : parent.height*0.21;
+                height:parent.height - self.y;
+                text:face.shortcut!="" ? face.shortcut : cap.label; horizontal-alignment:center;
+                font-size:cap.command ? min(17*Palette.u,parent.width*0.22) : min(27*Palette.u,parent.height*0.52);
+                color:cap.legend!="" && face.shortcut=="" && root.shift && i!=root.key-down ? Palette.low : parent.text-color;
+                font-weight:cap.command ? 650 : 750;
+            }
+            if cap.legend!="" && face.shortcut=="" : Label {
+                y:parent.height*0.06; height:parent.height*0.32;
+                text:cap.legend; horizontal-alignment:center;
+                font-size:min(17*Palette.u,parent.height*0.30); font-weight:700;
+                color:i==root.key-down ? Palette.on-accent : root.shift ? Palette.accent-ink : Palette.subtle;
+            }
+            if cap.icon=="move" && face.shortcut=="" : Image {
+                width:min(23*Palette.u,parent.width*0.48); height:self.width;
+                source:@image-url("tabler/arrows-sort.svg");
+                colorize:parent.text-color;
+            }
+            if cap.icon=="hide" && face.shortcut=="" : Path {
+                width:min(17*Palette.u,parent.width*0.36); height:self.width*0.6;
+                x:(parent.width - self.width)/2; y:(parent.height - self.height)/2 + Palette.u;
+                viewbox-width:20; viewbox-height:12;
+                fill:parent.text-color;
+                commands:"M 1.5 0.5 H 18.5 Q 20 0.5 19 1.9 L 11 11 Q 10 12.2 9 11 L 1 1.9 Q 0 0.5 1.5 0.5 Z";
+            }
+            if cap.label=="F" || cap.label=="J" : Rectangle {
+                width:10*Palette.u; height:2*Palette.u;
+                x:(parent.width - self.width)/2; y:parent.height - 7*Palette.u;
+                border-radius:1px; background:i==root.key-down ? Palette.on-accent : Palette.low;
             }
         }
     }
+    // One surface retains capture when the preview or modifier colors change.
+    touch-keys:=TouchArea {
+        function x-fraction() -> float { return self.mouse-x / max(1px,self.width); }
+        function y-fraction() -> float { return self.mouse-y / max(1px,self.height); }
+        pointer-event(e)=>{
+            if e.kind==PointerEventKind.down && e.button==PointerEventButton.left {
+                root.touch("key-down",self.x-fraction(),self.y-fraction());
+            }
+            if e.kind==PointerEventKind.up && e.button==PointerEventButton.left {
+                root.touch("key-up",self.x-fraction(),self.y-fraction());
+            }
+            if e.kind==PointerEventKind.cancel {root.touch("key-cancel",0,0);}
+        }
+        moved=>{if self.pressed {root.touch("key-move",self.x-fraction(),self.y-fraction());}}
+    }
+}
+
+export component PrimaryKeyboard inherits Rectangle {
+    in property <[Keycap]> keys;
+    in property <int> key-down;
+    in property <int> focused-key;
+    in property <bool> shift;
+    in property <bool> ctrl;
+    in property <bool> alt;
+    in property <bool> shortcuts;
+    callback touch(string,float,float);
+    background:Palette.bg;
+    border-width:1px; border-color:Palette.line;
+    KeySurface {
+        x:20*Palette.u; y:14*Palette.u;
+        width:parent.width - 2*self.x; height:parent.height - self.y - 9*Palette.u;
+        keys:root.keys; key-down:root.key-down; focused-key:root.focused-key;
+        shift:root.shift; ctrl:root.ctrl; alt:root.alt; shortcuts:root.shortcuts;
+        touch(kind,x,y)=>{root.touch(kind,x,y);}
+    }
+}
+
+component EditorButton inherits Rectangle {
+    in property <string> caption;
+    in property <bool> primary;
+    callback pressed();
+    background:primary ? Palette.accent : Palette.pick;
+    border-radius:8*Palette.u;
+    border-width:1px; border-color:primary ? Palette.accent-edge : Palette.line;
+    accessible-role:button; accessible-label:caption; accessible-action-default=>{root.pressed();}
+    Label {
+        horizontal-alignment:center; text:root.caption;
+        font-size:14*Palette.u; font-weight:700;
+        color:root.primary ? Palette.on-accent : Palette.ink;
+    }
+    TouchArea {clicked=>{root.pressed();}}
 }
 
 export component Editor inherits Rectangle {
     in property <string> title;
-    in-out property <bool> expanded;
+    in property <bool> expanded;
+    in property <bool> at-top;
+    in property <length> keyboard-height;
     in property <bool> secret;
-    in property <bool> paste-request;
-    in property <[string]> keys;
-    in property <int> index;
-    in property <bool> shifted;
+    in property <bool> shortcuts;
     in-out property <string> value <=> input.text;
     callback action(string);
-    callback hit(int,bool);
     public function take-focus(){input.focus();input.select-all();}
-    changed paste-request => {
-        if !root.secret {
-            input.focus();
-            input.paste();
-        }
-    }
-    background:#000a;
+    changed expanded=>{input.focus();}
+    background:#0009;
     TouchArea {clicked=>{root.action("B");}}
     Rectangle {
-        width:min(parent.width - 54*Palette.u,840*Palette.u);height:min(parent.height - 24*Palette.u,(root.expanded ? 427 : 130)*Palette.u);
-        y:(parent.height - self.height)/2;x:(parent.width - self.width)/2;
-        background:Palette.paper;border-radius:18*Palette.u;border-width:1px;border-color:Palette.line;
+        width:min(parent.width - 40*Palette.u,840*Palette.u);
+        height:139*Palette.u;
+        x:(parent.width - self.width)/2;
+        y:!root.expanded ? (parent.height - self.height)/2
+            : root.at-top ? root.keyboard-height + 10*Palette.u
+            : parent.height - root.keyboard-height - self.height - 10*Palette.u;
+        background:Palette.paper; border-radius:14*Palette.u;
+        border-width:1px; border-color:Palette.line;
         TouchArea {}
-        Label {x:26*Palette.u; y:12*Palette.u; height:35*Palette.u;width:parent.width - 170*Palette.u;
-            font-size:18*Palette.u;font-weight:750;text:root.title;}
-        Rectangle {x:23*Palette.u; y:58*Palette.u;width:parent.width - 2*self.x;height:51*Palette.u;
-            border-radius:10*Palette.u;border-width:1.5*Palette.u;border-color:Palette.accent-edge;background:Palette.bg;
+        Label {
+            x:16*Palette.u; y:9*Palette.u; height:27*Palette.u; width:parent.width - self.x*2;
+            font-size:17*Palette.u; font-weight:750; text:root.title;
+        }
+        Rectangle {
+            x:16*Palette.u; y:41*Palette.u; width:parent.width - 2*self.x; height:43*Palette.u;
+            border-radius:9*Palette.u; border-width:1.5*Palette.u;
+            border-color:Palette.accent-edge; background:Palette.bg;
             input:=TextInput {
-                x:14*Palette.u;width:parent.width - self.x*2;height:parent.height;
-                font-size:18*Palette.u; color:Palette.ink;vertical-alignment:center;single-line:true;
+                x:12*Palette.u; width:parent.width - self.x*2; height:parent.height;
+                font-size:18*Palette.u; color:Palette.ink; vertical-alignment:center; single-line:true;
                 input-type:root.secret ? InputType.password : InputType.text;
-                selection-background-color:Palette.accent;selection-foreground-color:Palette.on-accent;
+                selection-background-color:Palette.accent; selection-foreground-color:Palette.on-accent;
                 accepted=>{root.action("Accept");}
                 key-pressed(e)=>{
+                    if e.text==Key.Tab {return accept;}
                     if root.secret && ((e.modifiers.control && (e.text=="v" || e.text=="V"))
                         || (e.modifiers.shift && e.text==Key.Insert)) {return accept;}
-                    if e.text==Key.Escape {root.action("B");return accept;}
-                    if e.text==Key.Menu || (e.modifiers.shift && e.text==Key.F10) {if !e.repeat {root.action("Y");}return accept;}
+                    if e.text==Key.Escape {if !e.repeat {root.action("B");}return accept;}
+                    if e.text==Key.Menu || (e.modifiers.shift && e.text==Key.F10) {
+                        if !e.repeat {root.action("Y");}return accept;
+                    }
                     return reject;
                 }
             }
-            if root.secret : TouchArea {
-                clicked => { input.focus(); }
-            }
         }
-        Rectangle {
-            x:parent.width - 138*Palette.u;y:9*Palette.u;width:115*Palette.u;height:40*Palette.u;
-            background:Palette.pick;border-radius:9*Palette.u;
-            Label {horizontal-alignment:center;text:root.expanded ? "收起键盘" : "显示键盘";color:Palette.accent-ink;}
-            TouchArea { clicked=>{root.expanded=!root.expanded;input.focus();} }
+        if !root.expanded : EditorButton {
+            x:16*Palette.u; y:94*Palette.u; width:108*Palette.u; height:32*Palette.u;
+            caption:"显示键盘"; pressed=>{root.action("EditorKeyboard");}
         }
-        if root.expanded : Keyboard {x:23*Palette.u;y:127*Palette.u;width:parent.width - self.x*2;height: parent.height - self.y - 23*Palette.u;
-            keys:root.keys;index:root.index;shifted:root.shifted;hit(i,b)=>{root.hit(i,b);}}
+        if !root.secret : EditorButton {
+            x:(root.expanded ? 16 : 134)*Palette.u;
+            y:94*Palette.u; width:72*Palette.u; height:32*Palette.u;
+            caption:"粘贴"; pressed=>{root.action("EditorPaste");}
+        }
+        EditorButton {
+            x:parent.width - 184*Palette.u; y:94*Palette.u;
+            width:78*Palette.u; height:32*Palette.u; caption:"取消";
+            pressed=>{root.action("EditorCancel");}
+        }
+        EditorButton {
+            x:parent.width - 96*Palette.u; y:94*Palette.u; width:80*Palette.u; height:32*Palette.u;
+            caption:root.shortcuts ? "Y" : "确定"; primary:true;
+            pressed=>{root.action("Accept");}
+        }
     }
 }
+
 export component TouchPanel inherits Rectangle {
-    in property <bool> overlay;
-    in property <bool> at-top;
     in property <bool> keyboard;
     in property <bool> functions;
-    in property <[BottomKeycap]> keys;
+    in property <[Keycap]> keys;
     in property <int> key-down;
     in property <bool> shift;
     in property <bool> ctrl;
@@ -104,17 +207,17 @@ export component TouchPanel inherits Rectangle {
     background:Palette.bg;
     HorizontalLayout {x:24*Palette.u;y:12*Palette.u;
         width:parent.width - self.x*2 - (root.keyboard ? 157*Palette.u : 0px);
-        height:(root.overlay ? 40 : 55)*Palette.u; spacing:10*Palette.u;
-        for label[i] in (root.overlay ? [root.at-top ? "移至下方" : "移至上方","键盘","功能键","收起"] : ["触摸板","键盘","功能键"]) : Rectangle {
+        height:55*Palette.u; spacing:10*Palette.u;
+        for label[i] in ["触摸板","键盘","功能键"] : Rectangle {
             property <bool> selected: i==0 ? !root.keyboard : i==1 ? root.keyboard && !root.functions : i==2 && root.functions;
             background:selected ? Palette.pick : Palette.paper;
             border-radius:12*Palette.u;border-color:selected ? Palette.accent-edge : Palette.line;border-width:2*Palette.u;
             Label {text:label;horizontal-alignment:center;font-size:17*Palette.u;color:parent.selected ? Palette.accent-ink : Palette.ink; font-weight:700;}
-            TouchArea {clicked=>{root.action(i==0 ? (root.overlay ? "MoveKeyboard" : "Pad") : i==1 ? "Keyboard" : i==2 ? "Functions" : "HideKeyboard");}}
+            TouchArea {clicked=>{root.action(i==0 ? "Pad" : i==1 ? "Keyboard" : "Functions");}}
         }
     }
     if keyboard : Rectangle {
-        width:147*Palette.u; height:(root.overlay ? 40 : 55)*Palette.u; x:parent.width - self.width - 24*Palette.u; y:12*Palette.u;
+        width:147*Palette.u; height:55*Palette.u; x:parent.width - self.width - 24*Palette.u; y:12*Palette.u;
         property <bool> armed:root.shift || root.ctrl || root.alt;
         background:armed ? Palette.pick : Palette.paper;
         border-radius:12*Palette.u; border-color:armed ? Palette.accent-edge : Palette.line; border-width:1px;
@@ -122,57 +225,10 @@ export component TouchPanel inherits Rectangle {
             font-weight:650;color:parent.armed ? Palette.accent-ink : Palette.low;}
         TouchArea {enabled:parent.armed;clicked=>{root.action("ReleaseModifiers");}}
     }
-    if keyboard : Rectangle {
-        x:24*Palette.u;y:(root.overlay ? 62 : 80)*Palette.u;width:parent.width - self.x*2; height:parent.height - self.y - 16*Palette.u;
-        for cap[i] in root.keys : Rectangle {
-            x:cap.left*parent.width; y:cap.top*parent.height;
-            width:cap.cap-width*parent.width; height:cap.cap-height*parent.height;
-            property <bool> held: i==root.key-down;
-            property <bool> armed: cap.modifier==1 ? root.shift : cap.modifier==2 ? root.ctrl : cap.modifier==3 && root.alt;
-            border-radius:9*Palette.u;
-            background:self.held || self.armed ? Palette.accent-edge : Palette.line;
-            face:=Rectangle {
-                x:1px; y:parent.held ? 3*Palette.u : 1px;
-                width:parent.width - 2px; height:parent.height - self.y - (parent.held ? 1px : 5*Palette.u);
-                border-radius:8*Palette.u;
-                background:parent.held ? Palette.accent : parent.armed ? Palette.pick : cap.command ? Palette.paper : Palette.raised;
-                property <color> text-color:parent.held ? Palette.on-accent : parent.armed ? Palette.accent-ink : Palette.ink;
-                Label {
-                    y:cap.legend=="" ? 0px : parent.height*0.21;
-                    height:parent.height - self.y;
-                    text:cap.label; horizontal-alignment:center;
-                    font-size:cap.command ? min(17*Palette.u,parent.width*0.22) : min(27*Palette.u,parent.height*0.52);
-                    color:cap.legend!="" && root.shift && i!=root.key-down ? Palette.low : parent.text-color;
-                    font-weight:cap.command ? 650 : 750;
-                }
-                if cap.legend!="" : Label {
-                    y:parent.height*0.06; height:parent.height*0.32;
-                    text:cap.legend; horizontal-alignment:center;
-                    font-size:min(17*Palette.u,parent.height*0.30); font-weight:700;
-                    color:i==root.key-down ? Palette.on-accent : root.shift ? Palette.accent-ink : Palette.subtle;
-                }
-                if cap.label=="F" || cap.label=="J" : Rectangle {
-                    width:10*Palette.u; height:2*Palette.u;
-                    x:(parent.width - self.width)/2; y:parent.height - 7*Palette.u;
-                    border-radius:1px; background:i==root.key-down ? Palette.on-accent : Palette.low;
-                }
-            }
-        }
-        // One surface retains capture when the preview or modifier colors change.
-        touch-keys:=TouchArea {
-            function x-fraction() -> float { return self.mouse-x / max(1px,self.width); }
-            function y-fraction() -> float { return self.mouse-y / max(1px,self.height); }
-            pointer-event(e)=>{
-                if e.kind==PointerEventKind.down && e.button==PointerEventButton.left {
-                    root.touch("key-down",self.x-fraction(),self.y-fraction());
-                }
-                if e.kind==PointerEventKind.up && e.button==PointerEventButton.left {
-                    root.touch("key-up",self.x-fraction(),self.y-fraction());
-                }
-                if e.kind==PointerEventKind.cancel {root.touch("key-cancel",0,0);}
-            }
-            moved=>{if self.pressed {root.touch("key-move",self.x-fraction(),self.y-fraction());}}
-        }
+    if keyboard : KeySurface {
+        x:24*Palette.u; y:80*Palette.u; width:parent.width - self.x*2; height:parent.height - self.y - 16*Palette.u;
+        keys:root.keys; key-down:root.key-down; shift:root.shift; ctrl:root.ctrl; alt:root.alt;
+        touch(kind,x,y)=>{root.touch(kind,x,y);}
     }
     if !keyboard : Rectangle {
         x:24*Palette.u;y:80*Palette.u;width:parent.width - self.x*2; height:parent.height - self.y - 23*Palette.u;

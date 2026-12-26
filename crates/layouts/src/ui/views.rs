@@ -403,13 +403,13 @@ impl Layouts {
             };
             let (lower, base) = store::resolve(db, &base)?;
             (
-                patch.apply(lower.clone())?,
+                lower.clone().apply(&patch)?,
                 name,
                 Some((lower, base, patch)),
             )
         };
         if !example && !builtin {
-            crate::speed::Speed::resolve(db, id)?.apply(&mut preset);
+            crate::speed::Speed::resolve(db, id)?.apply(&mut preset.value);
         }
         let mut model = Model::page("layout.preset", name);
         if !example && !builtin && preset.mode == OutputMode::KeyboardMouse {
@@ -484,7 +484,10 @@ impl Layouts {
                     base_override || layer_override || (modifier && patch.fn_button.is_some()),
                     || button_value(lower, button),
                 ));
-            } else if !defaults.contains(&button) {
+            } else if !defaults.contains(&button)
+                && preset.fn_button != Some(button)
+                && !preset.fn_bindings.contains_key(&button)
+            {
                 continue;
             }
             model.page.push(field);
@@ -870,5 +873,6 @@ pub(super) fn system_name(action: SystemAction) -> &'static str {
         SystemAction::Switcher => "后台",
         SystemAction::Sidebar => "侧栏",
         SystemAction::PowerMenu => "电源菜单",
+        SystemAction::ToggleKeyboard => "显示或收起主屏键盘",
     }
 }

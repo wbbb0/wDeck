@@ -503,7 +503,11 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
             }
             if matches!(
                 task.network_error,
-                Some(wdeck_protocol::NetworkError::Password | wdeck_protocol::NetworkError::Denied)
+                Some(
+                    wdeck_protocol::NetworkError::Password
+                        | wdeck_protocol::NetworkError::Denied
+                        | wdeck_protocol::NetworkError::Vault
+                )
             ) {
                 page.push(
                     Field::new("network-password", "输入连接密码并重试")
@@ -511,6 +515,7 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
                         .primary(),
                 );
                 page.cursor = "network-password".into();
+                page.push(button("retry", "使用当前连接重试").footer(Nav::Y, Emphasis::Normal));
             } else if matches!(task.issue, Some(Issue::NeedPassword | Issue::BadPassword)) {
                 page.push(
                     Field::new("remember", "本次会话记住密码").toggle(task.remember_password),

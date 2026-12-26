@@ -35,9 +35,17 @@ POWER, LID = buttons.POWER, buttons.LID
 UP, DOWN = buttons.VOLUME_UP, buttons.VOLUME_DOWN
 
 
-def ev(event_type, code, value, when):
+def event_us(when):
     sec = int(when)
-    micros = round((when - sec) * 1_000_000)
+    return sec * 1_000_000 + round((when - sec) * 1_000_000)
+
+
+def power_down(when):
+    return f"power-down {event_us(when)}\n".encode("ascii")
+
+
+def ev(event_type, code, value, when):
+    sec, micros = divmod(event_us(when), 1_000_000)
     return buttons.INPUT_EVENT.pack(sec, micros, event_type, code, value)
 
 
@@ -53,99 +61,102 @@ class PolicyTest(unittest.TestCase):
         for source in (POWER, LID, UP, DOWN):
             self.policy.replace(source, False)
 
+    def event(self, source, value, when):
+        self.policy.event(source, value, event_us(when))
+
     def test_short_power_requires_a_fresh_press_and_release(self):
-        self.policy.event(POWER, 0, 2)
-        self.policy.event(POWER, 2, 3)
-        self.policy.event(POWER, 1, 4)
-        self.policy.event(POWER, 1, 4.5)
-        self.assertEqual(self.actions, [])
-        self.policy.event(POWER, 0, 4.9)
+        self.event(POWER, 0, 2)
+        self.event(POWER, 2, 3)
+        self.event(POWER, 1, 4)
+        self.event(POWER, 1, 4.5)
+        self.assertEqual(self.actions, [power_down(4)])
+        self.event(POWER, 0, 4.9)
         self.policy.tick(8)
-        self.assertEqual(self.actions, [b"suspend\n"])
+        self.assertEqual(self.actions, [power_down(4), b"power-up\n"])
 
     def test_long_power_fires_once_and_consumes_release(self):
-        self.policy.event(POWER, 1, 2)
+        self.event(POWER, 1, 2)
         self.policy.tick(2.99)
-        self.assertEqual(self.actions, [])
+        self.assertEqual(self.actions, [power_down(2)])
         self.policy.tick(3)
-        self.policy.event(POWER, 2, 4)
+        self.event(POWER, 2, 4)
         self.policy.tick(5)
-        self.policy.event(POWER, 0, 6)
-        self.assertEqual(self.actions, [b"power-menu\n"])
+        self.event(POWER, 0, 6)
+        self.assertEqual(self.actions, [power_down(2), b"power-menu\n"])
 
     def test_buffered_long_release_uses_kernel_event_timestamp(self):
-        self.policy.event(POWER, 1, 2)
-        self.policy.event(POWER, 0, 3)
+        self.event(POWER, 1, 2)
+        self.event(POWER, 0, 3)
         self.policy.tick(4)
-        self.assertEqual(self.actions, [b"power-menu\n"])
+        self.assertEqual(self.actions, [power_down(2), b"power-menu\n"])
 
     def test_lid_close_cancels_power_and_requires_reopening(self):
-        self.policy.event(POWER, 1, 2)
-        self.policy.event(LID, 1, 2.5)
+        self.event(POWER, 1, 2)
+        self.event(LID, 1, 2.5)
         self.policy.tick(4)
-        self.policy.event(POWER, 0, 4)
-        self.policy.event(LID, 1, 5)
-        self.policy.event(POWER, 1, 6)
-        self.policy.event(POWER, 0, 7)
-        self.policy.event(LID, 0, 8)
-        self.policy.event(LID, 1, 9)
-        self.assertEqual(self.actions, [b"lid-close\n", b"lid-close\n"])
+        self.event(POWER, 0, 4)
+        self.event(LID, 1, 5)
+        self.event(POWER, 1, 6)
+        self.event(POWER, 0, 7)
+        self.event(LID, 0, 8)
+        self.event(LID, 1, 9)
+        self.assertEqual(self.actions, [power_down(2), b"power-cancel\n", b"lid-close\n", b"lid-close\n"])
 
     def test_lid_queue_processed_first_cannot_enable_an_older_power_press(self):
-        self.policy.event(LID, 1, 2)
-        self.policy.event(LID, 0, 5)
-        self.policy.event(POWER, 1, 3)
-        self.policy.event(POWER, 0, 4)
-        self.policy.event(POWER, 1, 6)
-        self.policy.event(POWER, 0, 6.5)
-        self.assertEqual(self.actions, [b"lid-close\n", b"suspend\n"])
+        self.event(LID, 1, 2)
+        self.event(LID, 0, 5)
+        self.event(POWER, 1, 3)
+        self.event(POWER, 0, 4)
+        self.event(POWER, 1, 6)
+        self.event(POWER, 0, 6.5)
+        self.assertEqual(self.actions, [b"lid-close\n", power_down(6), b"power-up\n"])
 
     def test_held_startup_and_disconnection_do_not_emit(self):
         self.policy.replace(POWER, True)
         self.policy.tick(2)
-        self.policy.event(POWER, 0, 3)
-        self.policy.event(POWER, 1, 4)
+        self.event(POWER, 0, 3)
+        self.event(POWER, 1, 4)
         self.policy.replace(POWER)
         self.policy.tick(5)
         self.policy.replace(POWER, True)
-        self.policy.event(POWER, 0, 6)
+        self.event(POWER, 0, 6)
         self.policy.replace(LID, True)
-        self.policy.event(LID, 1, 7)
-        self.assertEqual(self.actions, [])
+        self.event(LID, 1, 7)
+        self.assertEqual(self.actions, [power_down(4), b"power-cancel\n"])
 
     def test_unavailable_lid_blocks_power_without_blocking_volume(self):
         self.policy.replace(LID)
-        self.policy.event(POWER, 1, 2)
-        self.policy.event(POWER, 0, 3)
-        self.policy.event(DOWN, 1, 4)
+        self.event(POWER, 1, 2)
+        self.event(POWER, 0, 3)
+        self.event(DOWN, 1, 4)
         self.assertEqual(self.actions, [b"volume-down\n"])
 
     def test_volume_repeats_only_after_a_fresh_press_and_at_bounded_rate(self):
         self.policy.replace(UP, True)
-        self.policy.event(UP, 2, 2)
-        self.policy.event(UP, 0, 3)
-        self.policy.event(UP, 1, 4)
-        self.policy.event(UP, 2, 4.10)
-        self.policy.event(UP, 1, 4.15)
-        self.policy.event(DOWN, 1, 4.15)
-        self.policy.event(UP, 2, 4.20)
-        self.policy.event(UP, 0, 5)
-        self.policy.event(UP, 2, 6)
+        self.event(UP, 2, 2)
+        self.event(UP, 0, 3)
+        self.event(UP, 1, 4)
+        self.event(UP, 2, 4.10)
+        self.event(UP, 1, 4.15)
+        self.event(DOWN, 1, 4.15)
+        self.event(UP, 2, 4.20)
+        self.event(UP, 0, 5)
+        self.event(UP, 2, 6)
         self.assertEqual(self.actions, [b"volume-up\n", b"volume-down\n", b"volume-up\n"])
 
     def test_resume_consumes_wake_press_and_leaves_volume_live(self):
-        self.policy.event(POWER, 1, 2)
+        self.event(POWER, 1, 2)
         self.policy.resumed(3)
         self.policy.tick(3)
-        self.policy.event(POWER, 0, 3.1)
-        self.policy.event(POWER, 1, 3.2)
-        self.policy.event(POWER, 0, 4.2)
-        self.policy.event(LID, 1, 3.3)
-        self.policy.event(UP, 1, 3.4)
-        self.policy.event(LID, 0, 4.5)
-        self.policy.event(POWER, 1, 5)
-        self.policy.event(POWER, 0, 5.5)
-        self.assertEqual(self.actions, [b"volume-up\n", b"suspend\n"])
+        self.event(POWER, 0, 3.1)
+        self.event(POWER, 1, 3.2)
+        self.event(POWER, 0, 4.2)
+        self.event(LID, 1, 3.3)
+        self.event(UP, 1, 3.4)
+        self.event(LID, 0, 4.5)
+        self.event(POWER, 1, 5)
+        self.event(POWER, 0, 5.5)
+        self.assertEqual(self.actions, [power_down(2), b"power-cancel\n", b"volume-up\n", power_down(5), b"power-up\n"])
 
 
 class DeviceTest(unittest.TestCase):
@@ -254,6 +265,18 @@ class DeviceTest(unittest.TestCase):
 
 
 class StreamTest(unittest.TestCase):
+    def test_power_down_keeps_the_raw_kernel_microsecond_timestamp(self):
+        actions = []
+        policy = buttons.Buttons(actions.append, require_lid=False)
+        policy.replace(POWER, False)
+        rfd, wfd = os.pipe()
+        self.addCleanup(os.close, rfd)
+        self.addCleanup(os.close, wfd)
+        # At this uptime a conversion through float loses the original microsecond.
+        os.write(wfd, buttons.INPUT_EVENT.pack(9_000_000_000, 1, buttons.EV_KEY, POWER.code, 1))
+        buttons.EvdevStream(POWER, rfd, None).consume(policy)
+        self.assertEqual(actions, [b"power-down 9000000000000001\n"])
+
     def test_syn_dropped_snapshot_discards_the_rest_of_the_batch(self):
         actions = []
         policy = buttons.Buttons(actions.append)
@@ -271,7 +294,7 @@ class StreamTest(unittest.TestCase):
             snapshot.assert_called_once_with(rfd, POWER)
         os.write(wfd, record(POWER, 0, 4) + record(POWER, 1, 5) + record(POWER, 0, 5.2))
         stream.consume(policy)
-        self.assertEqual(actions, [b"suspend\n"])
+        self.assertEqual(actions, [power_down(2), b"power-cancel\n", power_down(5), b"power-up\n"])
 
     def test_unknown_events_do_not_contribute_to_the_action_stream(self):
         actions = []
@@ -393,10 +416,15 @@ class BridgeTest(unittest.TestCase):
         self.devices.insert(LID, "event2")
         self.start((POWER, LID))
         self.assertEqual({self.devices.opens.get(timeout=2), self.devices.opens.get(timeout=2)}, {POWER, LID})
-        os.write(write, record(POWER, 1))
+        pressed = buttons.boottime()
+        os.write(write, record(POWER, 1, pressed))
+        self.assertEqual(self.actions.get(timeout=2), power_down(pressed))
         self.assertEqual(self.actions.get(timeout=2), b"power-menu\n")
-        os.write(write, record(POWER, 0) + record(POWER, 1))
+        pressed = buttons.boottime()
+        os.write(write, record(POWER, 0, pressed) + record(POWER, 1, pressed))
+        self.assertEqual(self.actions.get(timeout=2), power_down(pressed))
         self.finish()
+        self.assertEqual(self.actions.get(timeout=2), b"power-cancel\n")
         self.assertTrue(self.actions.empty())
 
     def test_power_key_after_resume_is_consumed_by_the_event_loop(self):
@@ -434,9 +462,13 @@ class BridgeTest(unittest.TestCase):
         write = self.devices.insert(POWER, "event1", initial=True)
         self.start((POWER,), power_handoff=True, power_sources=(POWER,))
         self.assertIs(self.devices.opens.get(timeout=2), POWER)
-        os.write(write, record(POWER, 0) + record(POWER, 1) + record(POWER, 0))
-        self.assertEqual(self.actions.get(timeout=2), b"suspend\n")
-        os.write(write, record(POWER, 1))
+        pressed = buttons.boottime()
+        os.write(write, record(POWER, 0, pressed) + record(POWER, 1, pressed) + record(POWER, 0, pressed))
+        self.assertEqual(self.actions.get(timeout=2), power_down(pressed))
+        self.assertEqual(self.actions.get(timeout=2), b"power-up\n")
+        pressed = buttons.boottime()
+        os.write(write, record(POWER, 1, pressed))
+        self.assertEqual(self.actions.get(timeout=2), power_down(pressed))
         self.assertEqual(self.actions.get(timeout=2), b"power-menu\n")
         self.delta = 2.0
         os.write(write, record(POWER, 0) + record(POWER, 1) + record(POWER, 0))

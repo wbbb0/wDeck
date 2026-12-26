@@ -76,10 +76,16 @@ enum EditTarget {
 struct Draft {
     target: EditTarget,
     title: String,
-    lower: Preset,
+    lower: store::LayoutPreset,
     patch: LayoutPatch,
     revision: i64,
     fn_layer: bool,
+}
+
+impl Draft {
+    fn effective(&self) -> Result<store::LayoutPreset> {
+        self.lower.clone().apply(&self.patch)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -142,7 +148,7 @@ enum Action {
     Save,
     ClearTemporary,
     ChangeLayer,
-    FnSource(Vec<Option<Button>>),
+    FnSource(Vec<Option<Option<Button>>>),
     ConfirmReset(MapPart),
     Binding(BindingSource, Option<Binding>),
     Keys(BindingSource),
@@ -304,7 +310,7 @@ impl Layouts {
     }
 
     pub fn preset(&self, db: &Connection, owner: Option<&str>) -> Result<Preset> {
-        Ok(self.resolved(db, owner)?.1.preset)
+        Ok(self.resolved(db, owner)?.1.preset.value)
     }
 
     pub fn summary(&self, db: &Connection, owner: Option<&str>) -> Result<LayoutSummary> {
@@ -331,7 +337,7 @@ impl Layouts {
                 store::ResolvedLayout {
                     speed: None,
                     name: store::XBOX_NAME.to_owned(),
-                    preset: Preset::native(),
+                    preset: store::LayoutPreset::builtin(Preset::native()),
                     builtin: store::XBOX_NAME,
                     layers: vec![],
                     temporary_patch: LayoutPatch::default(),
@@ -343,9 +349,9 @@ impl Layouts {
             store::configured(db, owner.as_deref(), self.allow_virtual_gamepad)?;
         if let Some(patches) = self.temporary.get(&owner) {
             layout.temporary_patch = patches.for_mode(layout.preset.mode).clone();
-            layout.preset = layout.temporary_patch.apply(layout.preset)?;
+            layout.preset = layout.preset.apply(&layout.temporary_patch)?;
             if let Some(speed) = layout.speed {
-                speed.apply(&mut layout.preset);
+                speed.apply(&mut layout.preset.value);
             }
         }
         Ok((selection, layout))
@@ -429,7 +435,10 @@ impl Layouts {
             Action::NewName => {
                 let title = store::normalize_name(value)?;
                 let (lower, patch) = if self.base == store::VN_EXAMPLE_ID {
-                    (Preset::desktop(), store::vn_example())
+                    (
+                        store::LayoutPreset::builtin(Preset::desktop()),
+                        store::vn_example(),
+                    )
                 } else {
                     (store::resolve(db, &self.base)?.0, LayoutPatch::default())
                 };
@@ -491,8 +500,8 @@ impl Layouts {
             }
             Action::FnSource(choices) => {
                 let source = *choice(&choices, value)?;
-                self.change_patch(|patch, _, lower, _| {
-                    patch.fn_button = (source != lower.fn_button).then_some(source);
+                self.change_patch(|patch, _, _, _| {
+                    patch.fn_button = source;
                 })?;
             }
             Action::ConfirmReset(part) => {
@@ -741,8 +750,9 @@ impl Layouts {
                 ("游戏布局覆盖".into(), lower, patch, row.revision)
             }
             EditTarget::Temporary(owner) => {
-                let lower =
-                    store::preset_with_gamepad(db, owner.as_deref(), self.allow_virtual_gamepad)?;
+                let lower = store::configured(db, owner.as_deref(), self.allow_virtual_gamepad)?
+                    .1
+                    .preset;
                 let patch = self
                     .temporary
                     .get(owner)
@@ -774,11 +784,11 @@ impl Layouts {
         let mut candidate = draft.patch.clone();
         change(
             &mut candidate,
-            &draft.patch.apply(draft.lower.clone())?,
+            &draft.effective()?.value,
             &draft.lower,
             draft.fn_layer,
         );
-        candidate.apply(draft.lower.clone())?;
+        draft.lower.clone().apply(&candidate)?;
         draft.patch = candidate;
         Ok(())
     }
@@ -786,7 +796,9 @@ impl Layouts {
     fn check_reset_target(&self, db: &Connection, part: MapPart) -> Result<()> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
         let (revision, lower) = match &draft.target {
-            EditTarget::New(source) if source == store::VN_EXAMPLE_ID => (0, Preset::desktop()),
+            EditTarget::New(source) if source == store::VN_EXAMPLE_ID => {
+                (0, store::LayoutPreset::builtin(Preset::desktop()))
+            }
             EditTarget::New(source) => (0, store::resolve(db, source)?.0),
             EditTarget::Named(id) => {
                 let row = store::row(db, id)?;
@@ -798,12 +810,14 @@ impl Layouts {
             ),
             EditTarget::Temporary(owner) => (
                 0,
-                store::preset_with_gamepad(db, owner.as_deref(), self.allow_virtual_gamepad)?,
+                store::configured(db, owner.as_deref(), self.allow_virtual_gamepad)?
+                    .1
+                    .preset,
             ),
         };
         if revision != draft.revision
             || lower != draft.lower
-            || !part.overridden(draft, &draft.patch.apply(lower)?)
+            || !part.overridden(draft, &lower.apply(&draft.patch)?.value)
         {
             return Err(LayoutError::Changed);
         }
@@ -845,12 +859,13 @@ impl Layouts {
                 View::Main
             }
             EditTarget::Temporary(owner) => {
-                let current =
-                    store::preset_with_gamepad(db, owner.as_deref(), self.allow_virtual_gamepad)?;
+                let current = store::configured(db, owner.as_deref(), self.allow_virtual_gamepad)?
+                    .1
+                    .preset;
                 if current.mode != draft.lower.mode {
                     return Err(LayoutError::Changed);
                 }
-                draft.patch.apply(current)?;
+                current.apply(&draft.patch)?;
                 self.temporary
                     .entry(owner.clone())
                     .or_default()

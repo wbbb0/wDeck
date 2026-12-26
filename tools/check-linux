@@ -45,6 +45,7 @@ x=(xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp +extension RANDR +extensi
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/motion" --motion-only
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/ui-smoke.py "$bin/wdeck-home" "$scratch/out/home"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/controls-smoke.py "$bin/wdeck-import" "$bin/wdeck-shell"
+"${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/test-nested-sidebar.py "$bin/wdeck-switcher"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/home-hero-smoke.py "$bin/wdeck-home" "$scratch/out/hero"
 for size in 1024x768 1280x720; do
     "${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp +extension RANDR +extension GLX" \

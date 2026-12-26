@@ -17,9 +17,13 @@ CONTACT = {"Contacts": 1}
 RELEASE = {"Contacts": 0}
 
 
-def key_events(*codes):
+def legacy_key_events(*codes):
     return ([{"Key": {"code": code, "down": True}} for code in codes] +
             [{"Key": {"code": code, "down": False}} for code in reversed(codes)])
+
+
+def chord(code, token=0, ctrl=False, alt=False, shift=False):
+    return {"EditorKey": dict(token=token, code=code, ctrl=ctrl, alt=alt, shift=shift)}
 
 
 class Test:
@@ -47,6 +51,9 @@ class Test:
             if command == {"Pong": self.challenge}:
                 break
             assert request["generation"] == self.generation, request
+            if "BottomOverride" in command or "BottomSurface" in command:
+                events.append(command)
+                continue
             event = command["Bottom"]["event"]
             sequence = command["Bottom"]["sequence"]
             if event == CONTACT:
@@ -77,15 +84,22 @@ class Test:
         xd("mousemove", *point, "click", 1)
         self.exchange(expected)
 
-    def tab(self, index, was_pad=False):
+    def tab(self, index, was_pad=False, override=None):
         width = self.width - (48 + (0 if was_pad else 157)) * self.scale
         gap = 10 * self.scale
         button = (width - 2 * gap) / 3
         x = round(24 * self.scale + (button + gap) * index + button / 2)
-        self.click((x, round(39 * self.scale)), [CONTACT, RELEASE])
+        events = [] if override is None else [{"BottomOverride": {"token": override}}]
+        self.click((x, round(39 * self.scale)),
+                   [*events, {"BottomSurface": {"keyboard": index != 0}}, CONTACT, RELEASE])
 
-    def key(self, unit, row, *codes):
-        self.click(self.at(unit, row), [CONTACT, *key_events(*codes), RELEASE])
+    def target(self, token, editor=True, show=True, expected=None):
+        send(self.link, {"BottomKeyboard": dict(token=token, editor=editor, show=show)})
+        self.exchange([] if expected is None else expected)
+
+    def key(self, unit, row, code=None, **modifiers):
+        events = [] if code is None else [chord(code, **modifiers)]
+        self.click(self.at(unit, row), [CONTACT, *events, RELEASE])
 
     def shot(self, name, dark=False):
         frame = ImageGrab.grab().convert("RGB")
@@ -103,7 +117,7 @@ class Test:
         xd("mousemove", *first, "mousedown", 1)
         self.exchange([CONTACT])
         xd("mouseup", 1)
-        self.exchange([*key_events("q"), RELEASE])
+        self.exchange([chord("q"), RELEASE])
 
         self.key(13.4, 0, "backspace")
         self.key(0.6, 1, "tab")
@@ -120,7 +134,7 @@ class Test:
         self.key(0.6, 4)
         self.key(2.0, 4)
         self.shot("modifiers")
-        self.key(1.5, 0, "control", "alt", "shift", "num1")
+        self.key(1.5, 0, "num1", ctrl=True, alt=True, shift=True)
         self.key(2.2, 2, "a")
         self.key(1.1, 3)
         self.click((self.width - round(92 * self.scale), round(39 * self.scale)), [CONTACT, RELEASE])
@@ -171,8 +185,41 @@ class Test:
         self.tab(1)
         self.shot("qwerty-light")
         self.tab(0)
-        self.click(self.at(2, 4), [CONTACT, {"Mouse": {"button": 1, "down": True}},
-                                   {"Mouse": {"button": 1, "down": False}}, RELEASE])
+        pad_click = [CONTACT, {"Mouse": {"button": 1, "down": True}},
+                     {"Mouse": {"button": 1, "down": False}}, RELEASE]
+        self.click(self.at(2, 4), pad_click)
+
+        self.target(41, editor=False)
+        self.key(1.1, 3)
+        self.key(0.6, 4)
+        self.key(1.5, 0, "num1", token=41, shift=True, ctrl=True)
+        self.key(0.6, 4)
+        xd("mousemove", *first, "mousedown", 1)
+        self.exchange([CONTACT])
+        self.target(42, expected=[RELEASE])
+        xd("mouseup", 1)
+        self.exchange([])
+        self.key(2, 1, "q", token=42)
+        self.target(0, editor=False, show=False)
+        self.click(self.at(2, 4), pad_click)
+
+        self.target(43, editor=False)
+        self.tab(2, override=43)
+        self.key(.55, 0, "f1", token=43)
+        self.target(43, editor=False)  # Retain the user's surface.
+        self.key(.55, 0, "f1", token=43)
+        self.target(44, show=False)  # Manual keyboard can serve an editor.
+        self.key(.55, 0, "f1", token=44)
+        self.target(0, editor=False, show=False)
+        self.key(.55, 0, "f1")
+        self.tab(0)
+        self.click(self.at(2, 4), pad_click)
+
+        self.tab(1, was_pad=True)
+        send(self.link, {"Status": {"keyboard_routing": False}})
+        self.exchange([])
+        self.key(1.1, 3)
+        self.click(first, [CONTACT, *legacy_key_events("shift", "q"), RELEASE])
 
 
 def main():
@@ -189,7 +236,7 @@ def main():
             child.close()
             link.settimeout(4)
             try:
-                send(link, {"Hello": {"role": "bottom", "theme": {}, "status": {}}})
+                send(link, {"Hello": {"role": "bottom", "theme": {}, "status": {"keyboard_routing": True}}})
                 win = read(link)["command"]["Online"]["window"]
                 xd("windowmap", "--sync", win)
                 xd("windowfocus", "--sync", win)

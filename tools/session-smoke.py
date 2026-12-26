@@ -58,6 +58,23 @@ def motion():
     files_window=int(run("xdotool","getwindowfocus"))
     key("alt+Tab")
     wait("后台")
+    switcher=int(run("xdotool","getwindowfocus"))
+    time.sleep(.35)
+    def panel():
+        w,h=map(int,run("xdotool","getdisplaygeometry").split())
+        return ImageGrab.grab(bbox=(w*3//4, h//5, w-10, h*4//5)).convert("L")
+    def changed(first,second):
+        return sum(abs(a-b)>18 for a,b in zip(first.tobytes(),second.tobytes()))
+    before=panel()
+    key("ctrl+alt+q")
+    time.sleep(.4)
+    assert int(run("xdotool","getwindowfocus"))==switcher
+    opened=panel()
+    assert changed(before,opened)>before.width*before.height//12, "sidebar did not open over the cards"
+    key("Escape")
+    time.sleep(.4)
+    assert int(run("xdotool","getwindowfocus"))==switcher
+    assert changed(before,panel())<changed(before,opened)//3, "sidebar did not return to the grid"
     key("Escape")
     wait("文件管理")
     assert int(run("xdotool","getwindowfocus"))==files_window

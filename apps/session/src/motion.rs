@@ -27,6 +27,11 @@ struct Move {
 }
 
 impl Motion {
+    pub fn pending_for(&self, epoch: u64) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|(generation, _)| *generation == epoch)
+    }
     pub fn closing(&self, epoch: u64) -> bool {
         self.exit.as_ref().is_some_and(|e| e.generation == epoch)
     }
@@ -157,8 +162,11 @@ impl Core {
         direction: i8,
         visual: Option<TransitionSpec>,
     ) -> Result<()> {
-        if self.theme.reduced || !self.ui.alive(role) || self.control.leaving.is_some() {
-            return self.go(destination);
+        if self.theme.reduced
+            || !self.ui.alive(self.focus.page_host(role))
+            || self.control.leaving.is_some()
+        {
+            return self.complete_departure(destination);
         }
         let generation = self.focus.epoch;
         let token = self.monitor.motion.start(Exit {
@@ -168,7 +176,7 @@ impl Core {
             direction,
             visual: visual.clone(),
         });
-        self.ui.emit(
+        self.emit_page(
             role,
             Event::Transition {
                 generation,
@@ -191,7 +199,7 @@ impl Core {
             MotionKind::RevealHome => v.source == "home",
             _ => false,
         });
-        self.ui.emit(
+        self.emit_page(
             role,
             Event::Transition {
                 generation,
@@ -302,6 +310,7 @@ impl Core {
         self.ui.emit(
             Role::Home,
             Event::Activation {
+                sidebar: false,
                 generation: self.focus.epoch,
                 active: false,
                 visible: true,
@@ -313,11 +322,19 @@ impl Core {
         Ok(())
     }
 
+    fn complete_departure(&mut self, destination: &str) -> Result<()> {
+        if destination == Role::Switcher.task() && self.focus.nested_sidebar() {
+            return self.switcher_sidebar(false);
+        }
+        self.go(destination)
+    }
     pub(super) fn finish_motion(&mut self) -> Result<()> {
         let role = self.focus.active().and_then(|t| t.role);
         if let Some(exit) = self.monitor.motion.finish(self.focus.epoch, role) {
-            if self.known_task(&exit.destination) {
-                return self.go(&exit.destination);
+            if self.known_task(&exit.destination)
+                || exit.destination == Role::Switcher.task() && self.focus.nested_sidebar()
+            {
+                return self.complete_departure(&exit.destination);
             }
             if exit.role == Role::Home {
                 self.disarm_launch(&exit.destination);
@@ -338,6 +355,9 @@ impl Core {
         Ok(())
     }
     pub(super) fn return_from_layer(&mut self) -> Result<()> {
+        if self.focus.nested_sidebar() {
+            return self.motion_exit(Role::Shell, Role::Switcher.task(), 0, None);
+        }
         let key = self
             .owner_task()
             .filter(|k| self.known_task(k))

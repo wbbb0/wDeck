@@ -31,6 +31,22 @@ impl Editor {
             info,
         }
     }
+    pub fn discovered(host: &DiscoveredHost) -> Result<Self, &'static str> {
+        if host.host.is_empty() || !valid_host(&host.host) || host.port == 0 {
+            return Err("发现的服务器地址无效，请手动输入");
+        }
+        Ok(Self::new(
+            ConnectionInfo {
+                endpoint: Endpoint {
+                    host: host.host.clone(),
+                    port: host.port,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            false,
+        ))
+    }
     pub fn page(&self) -> Page {
         let ep = &self.info.endpoint;
         let NetworkProtocol::Smb { share, domain } = &ep.protocol;
@@ -61,18 +77,7 @@ impl Editor {
             ),
         ]);
         if self.account {
-            p.row([
-                field("user", "用户名", &ep.user),
-                field(
-                    "remember",
-                    "密码",
-                    if ep.remember_session {
-                        "仅本次会话"
-                    } else {
-                        "每次连接询问"
-                    },
-                ),
-            ]);
+            p.push(field("user", "用户名", &ep.user));
         }
         p.row([
             Field::new("pin", "固定到位置").toggle(self.info.pinned),
@@ -129,7 +134,6 @@ impl Editor {
                     domain.clear();
                 }
             }
-            "remember" => ep.remember_session = value == "1",
             "advanced" => self.advanced = !self.advanced,
             "pin" => self.info.pinned = !self.info.pinned,
             "host" => {
@@ -144,11 +148,7 @@ impl Editor {
                 let (host, port) = server
                     .split_once(':')
                     .map_or((server, None), |(h, p)| (h, Some(p)));
-                if !host
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-                    || port.is_some_and(|p| p.parse::<u16>().is_err())
-                {
+                if !valid_host(host) || port.is_some_and(|p| p.parse::<u16>().is_err()) {
                     return Err("服务器地址无效");
                 }
                 let parts = split(tail)?;
@@ -166,6 +166,13 @@ impl Editor {
         }
         Ok(())
     }
+}
+fn valid_host(host: &str) -> bool {
+    host.len() <= 253
+        && !host.starts_with('.')
+        && host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 fn split(text: &str) -> Result<Vec<String>, &'static str> {
     text.split(['\\', '/'])
@@ -193,5 +200,31 @@ mod tests {
         assert!(e.apply("host", "smb://bad:pass@box/foo").is_err());
         assert!(e.apply("base", "a/../b").is_err());
         assert!(Editor::new(e.info, true).info.endpoint.user.is_empty());
+    }
+
+    #[test]
+    fn discovery_only_prefills_address_and_port() {
+        let mut host = DiscoveredHost {
+            host: "box.local".into(),
+            port: 2445,
+            protocol: DiscoveryProtocol::Smb,
+            interface: "wlan0".into(),
+        };
+        let editor = Editor::discovered(&host).unwrap();
+        assert_eq!(
+            editor.info,
+            ConnectionInfo {
+                endpoint: Endpoint {
+                    host: "box.local".into(),
+                    port: 2445,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+        );
+        assert!(editor.advanced);
+        assert!(editor.value(false).is_err());
+        host.host = "box.local/share".into();
+        assert!(Editor::discovered(&host).is_err());
     }
 }

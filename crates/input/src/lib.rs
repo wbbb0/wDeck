@@ -119,7 +119,7 @@ pub struct DeviceInfo {
     pub axes: Vec<Axis>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Navigation {
     Confirm,
     Back,
@@ -132,6 +132,8 @@ pub enum Navigation {
     PreviousTab,
     NextTab,
     Top,
+    Select,
+    RightTrigger,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -190,6 +192,12 @@ pub enum InputCommand {
         generation: u64,
         enabled: bool,
     },
+    /// Intercept controller navigation while keeping the confirmed text target.
+    /// A zero token releases the current capture.
+    KeyboardCapture {
+        generation: u64,
+        token: u64,
+    },
     SetNotice(Option<Notice>),
     SetQuiet(bool),
     SetDoubleClick(bool),
@@ -217,6 +225,17 @@ pub enum InputCommand {
         sequence: u64,
         action: BottomAction,
     },
+    /// Forward an atomic lower-screen chord after accepting its touch sequence.
+    /// A zero token lets the session resolve the manual keyboard target.
+    BottomEditorKey {
+        generation: u64,
+        sequence: u64,
+        token: u64,
+        key: Key,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+    },
     Shutdown,
 }
 
@@ -242,6 +261,28 @@ pub enum InputEvent {
         generation: u64,
         action: Navigation,
         pressed: bool,
+    },
+    KeyboardPad {
+        generation: u64,
+        token: u64,
+        action: Navigation,
+        pressed: bool,
+    },
+    KeyboardPadReset {
+        generation: u64,
+        token: u64,
+    },
+    KeyboardCaptureReady {
+        generation: u64,
+        token: u64,
+    },
+    BottomEditorKey {
+        generation: u64,
+        token: u64,
+        key: Key,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
     },
     System {
         generation: u64,
@@ -293,6 +334,12 @@ pub enum PhysicalEvent {
     },
     Disconnect {
         device: u64,
+    },
+    /// Replace a grabbed device's state without interpreting the snapshot as edges.
+    Resync {
+        device: u64,
+        held: Vec<Button>,
+        axes: [f32; 6],
     },
     Button {
         device: u64,

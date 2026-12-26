@@ -67,6 +67,17 @@ fn main() -> Result<()> {
     };
     let password = std::io::stdin().lines().next().context("no secret")??;
     let started = Instant::now();
+    let mut info = wdeck_remote::save(
+        &mut items,
+        ConnectionInfo {
+            endpoint: ep.clone(),
+            ..Default::default()
+        },
+    )?;
+    if let Ok(stage) = std::env::var("WD_VAULT_PHASE") {
+        info.key = "a73df0b8-92b2-406b-9df2-476aa1b8cf68".into();
+        return vault_smoke(&stage, info, &password);
+    }
     let bad = Pool::probe(ep.clone(), false, Some("fixture-wrong".into()), &|| false);
     ensure!(
         matches!(bad, Err(NetworkError::Denied)),
@@ -83,13 +94,6 @@ fn main() -> Result<()> {
         names.iter().any(|i| i.name == "fixture"),
         "share names {names:?}"
     );
-    let info = wdeck_remote::save(
-        &mut items,
-        ConnectionInfo {
-            endpoint: ep.clone(),
-            ..Default::default()
-        },
-    )?;
     let first = pool.access(&info);
     let second = pool.access(&info);
     let now = Instant::now();
@@ -243,9 +247,11 @@ fn main() -> Result<()> {
         .is_none());
     if std::env::var_os("WD_IDLE").is_some() {
         let mut guest = info;
+        guest.key.clear();
         guest.endpoint.user.clear();
         let NetworkProtocol::Smb { share, .. } = &mut guest.endpoint.protocol;
         *share = "public".into();
+        let guest = wdeck_remote::save(&mut items, guest)?;
         pool.access(&guest)
             .use_reader(None, &|| false, |r| r.list(&[], false))?;
         std::thread::sleep(Duration::from_secs(61));
@@ -253,5 +259,92 @@ fn main() -> Result<()> {
         ensure!(!pool.summary(guest).connected);
         println!("idle release ok");
     }
+    Ok(())
+}
+
+/// Each phase runs in a fresh process against the fixture's throwaway passdb.
+fn vault_smoke(phase: &str, info: ConnectionInfo, secret: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = std::env::var_os("WD_VAULT_DIR").context("missing test vault")?;
+    let root = Path::new(&directory);
+    let pool = Pool::with_vault(root.to_owned());
+    let client = pool.access(&info);
+    let browse = || client.use_reader(None, &|| false, |r| r.list(&[], false));
+    let download = || client.transfer(None, &|| false, |r| r.list(&[], false));
+    let state = || pool.summary(info.clone());
+    let record = || -> Result<Vec<u8>> {
+        let files = fs::read_dir(root)?.collect::<std::io::Result<Vec<_>>>()?;
+        ensure!(files.len() == 1);
+        let path = files[0].path();
+        ensure!(fs::metadata(&path)?.permissions().mode() & 0o077 == 0);
+        let bytes = fs::read(path)?;
+        ensure!(!bytes.windows(secret.len()).any(|v| v == secret.as_bytes()));
+        Ok(bytes)
+    };
+    match phase {
+        "save" => {
+            ensure!(matches!(browse(), Err(NetworkError::Password)));
+            client.authenticate(secret.to_owned(), false, &|| false)?;
+            ensure!(state().remembered && !state().saved);
+            download()?;
+            client.authenticate(secret.to_owned(), true, &|| false)?;
+            ensure!(state().saved && !state().blocked);
+            let before = record()?;
+            ensure!(matches!(
+                client.authenticate("wrong-fixture".into(), true, &|| false),
+                Err(NetworkError::Denied)
+            ));
+            ensure!(matches!(
+                client.authenticate(secret.to_owned(), true, &|| true),
+                Err(NetworkError::Cancelled)
+            ));
+            ensure!(matches!(
+                client.authenticate_list(secret.to_owned(), true, &["missing".into()], &|| false),
+                Err(NetworkError::Missing)
+            ));
+            ensure!(before == record()?);
+            browse()?;
+        }
+        "cold" => {
+            ensure!(state().saved && !state().remembered);
+            std::thread::scope(|scope| -> Result<()> {
+                let transfer = scope.spawn(download);
+                browse()?;
+                transfer.join().unwrap()?;
+                Ok(())
+            })?;
+            ensure!(!state().blocked);
+        }
+        "stale" => {
+            ensure!(state().saved && !state().blocked);
+            ensure!(matches!(browse(), Err(NetworkError::Denied)));
+            ensure!(state().saved && state().blocked);
+            ensure!(matches!(download(), Err(NetworkError::Denied)));
+        }
+        "change" => {
+            ensure!(state().saved && state().blocked);
+            let previous = record()?;
+            client.authenticate(secret.to_owned(), false, &|| false)?;
+            ensure!(record()? == previous);
+            download()?;
+            client.authenticate(secret.to_owned(), true, &|| false)?;
+            ensure!(record()? != previous);
+            ensure!(state().saved && !state().blocked);
+        }
+        "forget" => {
+            browse()?;
+            pool.forget(&info)?;
+            ensure!(!client.matches(&info.root()));
+            ensure!(!state().saved && !state().remembered);
+            ensure!(fs::read_dir(root)?.next().is_none());
+            ensure!(matches!(
+                pool.access(&info)
+                    .use_reader(None, &|| false, |r| r.list(&[], false)),
+                Err(NetworkError::Password)
+            ));
+        }
+        _ => anyhow::bail!("unexpected phase"),
+    }
+    println!("credential {phase} ok");
     Ok(())
 }

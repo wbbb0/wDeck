@@ -8,9 +8,29 @@ pub struct Request {
     pub seq: u64,
     pub command: Command,
 }
+/// Return to the caller and retire the last picker in the same focus epoch.
+#[derive(Clone, Serialize, Deserialize)]
+pub enum FileTabResult {
+    Pick {
+        purpose: Pick,
+        selection: Option<PickedPath>,
+    },
+    CancelConnection,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Command {
     Network(Box<crate::NetworkCommand>),
+    Editor {
+        token: u64,
+        visible: bool,
+    },
+    BottomOverride {
+        token: u64,
+    },
+    BottomSurface {
+        keyboard: bool,
+    },
     HideKeyboard {
         token: u64,
     },
@@ -77,7 +97,10 @@ pub enum Command {
         #[serde(flatten)]
         selection: PickedPath,
     },
-    CancelRepairPick(Pick),
+    FinishFileTab {
+        last: bool,
+        result: FileTabResult,
+    },
     Shelf {
         tab: ShelfTab,
     },
@@ -103,8 +126,21 @@ pub enum Touch {
     Contacts(u8),
     Move(i16, i16),
     Scroll(i8, i8),
-    Mouse { button: u8, down: bool },
-    Key { code: String, down: bool },
+    Mouse {
+        button: u8,
+        down: bool,
+    },
+    Key {
+        code: String,
+        down: bool,
+    },
+    EditorKey {
+        token: u64,
+        code: String,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+    },
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum GameAction {
@@ -182,6 +218,27 @@ pub struct TaskMemory {
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Event {
     Network(crate::NetworkEvent),
+    ToggleKeyboard,
+    KeyboardPad {
+        token: u64,
+        nav: Nav,
+        pressed: bool,
+    },
+    KeyboardReset {
+        token: u64,
+    },
+    EditorKey {
+        token: u64,
+        code: String,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+    },
+    BottomKeyboard {
+        token: u64,
+        editor: bool,
+        show: bool,
+    },
     TouchKeyboard {
         token: u64,
     },
@@ -196,6 +253,9 @@ pub enum Event {
         active: bool,
         #[serde(default)]
         visible: bool,
+        // Only the switcher can present the shared sidebar over its own cards.
+        #[serde(default)]
+        sidebar: bool,
         task: String,
     },
     Theme(Theme),

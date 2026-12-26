@@ -300,6 +300,14 @@ impl Core {
         self.inform("正在检查 Steam 能否退出");
         Ok(())
     }
+    pub(super) fn retire_files(&mut self) {
+        self.monitor.motion.forget_anchor("files");
+        self.focus.forget("files");
+        self.pending_files = None;
+        self.network.forget_ui(Role::Files);
+        self.remove_after.insert(Role::Files);
+    }
+
     pub(super) fn close(&mut self, task: &str) -> Result<()> {
         if !self
             .card_list()
@@ -311,14 +319,12 @@ impl Core {
         match task {
             "steam" => self.shutdown_steam()?,
             "files" => {
-                self.monitor.motion.forget_anchor(task);
-                self.focus.forget(task);
-                self.pending_files = None;
-                self.network.forget_ui(Role::Files);
-                if self.owner_task().as_deref() == Some("files") {
-                    self.remove_after.insert(Role::Files);
-                    self.go("home")?;
+                let active = self.owner_task().as_deref() == Some("files");
+                self.retire_files();
+                if active {
+                    self.base_closed("files")?;
                 } else {
+                    self.remove_after.remove(&Role::Files);
                     self.ui.remove(Role::Files);
                     self.last_scene.remove(&Role::Files);
                 }
@@ -703,15 +709,7 @@ impl Core {
         if self.tasks.install(id).is_some() {
             let _ = self.layouts.clear_temporary(Some(id));
         }
-        if self.owner_task().as_deref() == Some(id)
-            || self
-                .focus
-                .target
-                .as_ref()
-                .is_some_and(|s| s.base.task == id)
-        {
-            self.go("home")?;
-        }
+        self.base_closed(id)?;
         self.library();
         self.cards();
         Ok(())
@@ -891,9 +889,7 @@ impl Core {
                     if !self.known_task(&id) {
                         self.focus.forget(&id);
                     }
-                    if self.owner_task().as_ref() == Some(&id) {
-                        self.go("home")?;
-                    }
+                    self.base_closed(&id)?;
                 }
                 Outcome::Notify(t) => {
                     let popup = self.focus.active().is_none_or(|a| a.task != t.id);

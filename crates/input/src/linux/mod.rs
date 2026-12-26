@@ -60,6 +60,9 @@ impl Backend for LinuxBackend {
     fn output(&mut self, event: OutputEvent) -> Result<(), String> {
         self.output.write(event)
     }
+    fn keyboard_output(&mut self, key: Key, pressed: bool) -> Result<(), String> {
+        self.output.write_keyboard(key, pressed)
+    }
     fn flush(&mut self) -> Result<(), String> {
         self.output.flush()
     }
@@ -82,6 +85,11 @@ impl Backend for LinuxBackend {
             self.output.stop_passthrough_watch();
             result
         }
+    }
+    fn reclaim_controller(&mut self) -> Result<Vec<PhysicalEvent>, String> {
+        let result = self.devices.revoke_passthrough(false);
+        self.output.stop_passthrough_watch();
+        result
     }
     fn take_output_fault(&mut self) -> Option<String> {
         self.output_fault.take()

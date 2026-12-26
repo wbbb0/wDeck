@@ -21,11 +21,49 @@ impl Target {
         }
     }
 }
+/// A scene has exactly one physical overlay host. The logical page receiver
+/// may differ from that client only while its task cards remain underneath.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Surface {
+    Passive,
+    Sidebar,
+    Switcher,
+    SidebarOverSwitcher,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layer {
-    pub role: Role,
     pub window: u32,
-    pub passive: bool,
+    surface: Surface,
+}
+impl Layer {
+    pub fn new(role: Role, window: u32, passive: bool) -> Self {
+        let surface = match (role, passive) {
+            (Role::Shell, true) => Surface::Passive,
+            (Role::Shell, false) => Surface::Sidebar,
+            (Role::Switcher, false) => Surface::Switcher,
+            _ => unreachable!("invalid overlay host"),
+        };
+        Self { window, surface }
+    }
+    pub fn host(&self) -> Role {
+        match self.surface {
+            Surface::Passive | Surface::Sidebar => Role::Shell,
+            Surface::Switcher | Surface::SidebarOverSwitcher => Role::Switcher,
+        }
+    }
+    fn receiver(&self) -> Role {
+        if self.nested() {
+            Role::Shell
+        } else {
+            self.host()
+        }
+    }
+    pub fn passive(&self) -> bool {
+        self.surface == Surface::Passive
+    }
+    fn nested(&self) -> bool {
+        self.surface == Surface::SidebarOverSwitcher
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Scene {
@@ -35,9 +73,39 @@ pub struct Scene {
 impl Scene {
     pub fn owner(&self) -> Target {
         match &self.layer {
-            Some(l) if !l.passive => Target::ui(l.role, l.window, l.role.task().into()),
+            Some(l) if !l.passive() => {
+                Target::ui(l.receiver(), l.window, l.receiver().task().into())
+            }
             _ => self.base.clone(),
         }
+    }
+    pub fn sidebar_over_switcher(&self) -> bool {
+        self.layer.as_ref().is_some_and(Layer::nested)
+    }
+    pub fn switcher(&self) -> Option<u32> {
+        self.layer
+            .as_ref()
+            .filter(|l| l.host() == Role::Switcher)
+            .map(|l| l.window)
+    }
+    pub fn with_sidebar(&self, show: bool) -> Option<Self> {
+        let window = self.switcher()?;
+        let surface = if show {
+            Surface::SidebarOverSwitcher
+        } else {
+            Surface::Switcher
+        };
+        Some(Self {
+            base: self.base.clone(),
+            layer: Some(Layer { window, surface }),
+        })
+    }
+    pub fn active_host(&self) -> Option<Role> {
+        self.layer
+            .as_ref()
+            .filter(|l| !l.passive())
+            .map(Layer::host)
+            .or(self.base.role)
     }
     pub fn command(&self, generation: u64) -> Command {
         if let Some(layer) = &self.layer {
@@ -46,7 +114,7 @@ impl Scene {
                 window: layer.window,
                 base: self.base.window,
                 app_id: self.base.app_id,
-                mode: if layer.passive {
+                mode: if layer.passive() {
                     LayerMode::Passthrough
                 } else {
                     LayerMode::Active
@@ -99,6 +167,32 @@ impl Focus {
     pub fn base(&self) -> Option<&Target> {
         self.current.as_ref().map(|s| &s.base)
     }
+    pub fn nested_sidebar(&self) -> bool {
+        self.confirmed
+            && self
+                .current
+                .as_ref()
+                .is_some_and(Scene::sidebar_over_switcher)
+    }
+    /// Translate only after checking the authenticated transport identity and
+    /// current generation. The standalone Shell cannot control a nested page.
+    pub fn page_receiver(&self, generation: u64, client: Role) -> Option<Role> {
+        if !self.confirmed || self.epoch != generation {
+            return None;
+        }
+        let scene = self.current.as_ref()?;
+        if scene.active_host() != Some(client) {
+            return None;
+        }
+        scene.owner().role
+    }
+    pub fn page_host(&self, role: Role) -> Role {
+        if role == Role::Shell && self.nested_sidebar() {
+            Role::Switcher
+        } else {
+            role
+        }
+    }
     pub fn valid(&self, epoch: u64, role: Role) -> bool {
         self.epoch == epoch && self.active().is_some_and(|t| t.role == Some(role))
     }
@@ -106,8 +200,8 @@ impl Focus {
         self.confirmed
             && self.passive_request.is_none()
             && self.overlay.as_ref().is_some_and(|layer| {
-                layer.role == Role::Shell
-                    && layer.passive
+                layer.host() == Role::Shell
+                    && layer.passive()
                     && self.current.as_ref().and_then(|scene| scene.layer.as_ref()) == Some(layer)
             })
     }
@@ -116,7 +210,7 @@ impl Focus {
         if self
             .overlay
             .as_ref()
-            .is_some_and(|layer| layer.passive && layer.role == Role::Shell)
+            .is_some_and(|layer| layer.passive() && layer.host() == Role::Shell)
         {
             self.overlay = None;
         }
@@ -124,7 +218,7 @@ impl Focus {
             if scene
                 .layer
                 .as_ref()
-                .is_some_and(|layer| layer.passive && layer.role == Role::Shell)
+                .is_some_and(|layer| layer.passive() && layer.host() == Role::Shell)
             {
                 scene.layer = None;
             }
@@ -136,7 +230,7 @@ impl Focus {
             && self.epoch == generation
             && scene.base.role.is_none()
             && !scene.base.task.starts_with("window:")
-            && scene.layer.as_ref().is_none_or(|layer| layer.passive))
+            && scene.layer.as_ref().is_none_or(|layer| layer.passive()))
         .then_some(&scene.base)
     }
 
@@ -203,16 +297,12 @@ impl Focus {
         let scene = self.current.as_ref()?;
         if !self.confirmed
             || self.phase != Phase::Idle
-            || scene.layer.as_ref().is_some_and(|l| !l.passive)
+            || scene.layer.as_ref().is_some_and(|l| !l.passive())
         {
             return None;
         }
         self.compositor += 1;
-        let layer = show.then_some(Layer {
-            role: Role::Shell,
-            window,
-            passive: true,
-        });
+        let layer = show.then_some(Layer::new(Role::Shell, window, true));
         self.passive_request = Some((self.compositor, layer.clone()));
         self.overlay = layer;
         Some(Command::Layer {
@@ -336,11 +426,7 @@ mod tests {
         assert!(lease.live());
         assert_eq!(f.game_target(epoch), Some(&game.base));
         let mut shell = game.clone();
-        shell.layer = Some(Layer {
-            role: Role::Shell,
-            window: 50,
-            passive: false,
-        });
+        shell.layer = Some(Layer::new(Role::Shell, 50, false));
         focus(&mut f, shell);
         assert!(!lease.live());
         assert_eq!(f.game_target(f.epoch), None);
@@ -442,6 +528,34 @@ mod tests {
         assert!(f.valid(epoch, Role::Home));
     }
     #[test]
+    fn sidebar_reuses_the_switcher_and_excludes_stale_or_foreign_commands() {
+        let mut focus_state = Focus::default();
+        let mut grid = scene("demo", 45);
+        grid.base.role = None;
+        grid.layer = Some(Layer::new(Role::Switcher, 77, false));
+        focus(&mut focus_state, grid.clone());
+        let before = focus_state.epoch;
+        let history = focus_state.history.clone();
+        let over = grid.with_sidebar(true).unwrap();
+        assert_eq!(over.base, grid.base);
+        assert_eq!(over.command(12), grid.command(12));
+        assert_eq!(over.with_sidebar(false).as_ref(), Some(&grid));
+        focus(&mut focus_state, over);
+        let open = focus_state.epoch;
+        assert_eq!(
+            focus_state.page_receiver(open, Role::Switcher),
+            Some(Role::Shell)
+        );
+        assert_eq!(focus_state.page_receiver(before, Role::Switcher), None);
+        assert_eq!(focus_state.page_receiver(open, Role::Shell), None);
+        assert_eq!(focus_state.page_host(Role::Shell), Role::Switcher);
+        assert!(focus_state.game_target(open).is_none());
+        focus(&mut focus_state, grid);
+        assert_eq!(focus_state.page_receiver(open, Role::Switcher), None);
+        assert_eq!(focus_state.page_host(Role::Shell), Role::Shell);
+        assert_eq!(focus_state.history, history);
+    }
+    #[test]
     fn stale_generation_and_history() {
         let mut f = Focus::default();
         focus(&mut f, scene("a", 20));
@@ -451,11 +565,7 @@ mod tests {
         focus(&mut f, scene("home", 1));
         assert_eq!(f.last(|_| true), "b");
         let mut s = scene("home", 1);
-        s.layer = Some(Layer {
-            role: Role::Shell,
-            window: 91,
-            passive: false,
-        });
+        s.layer = Some(Layer::new(Role::Shell, 91, false));
         focus(&mut f, s);
         assert!(!f.valid(a, Role::Home));
         assert!(f.valid(f.epoch, Role::Shell));

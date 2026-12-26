@@ -344,7 +344,24 @@ def exercise_files(app, out, tmp, brand):
             request = read(link)["command"]["Browse"]
             assert request["path"] == f"/new/{generation}", request
             browse_reply(link, request)
-        print("File tabs, location refresh, return focus, and EXE source scope passed")
+        send(link, {"Pick": dict(purpose="Root", path="/tmp")})
+        cancel = read(link)["command"]["Browse"]
+        send(link, {"Navigate":"close"})
+        assert read(link)["command"] == {"CancelBrowse":dict(browser=cancel["browser"],serial=cancel["serial"])}
+        assert read(link)["command"] == {"FinishFileTab":dict(
+            last=False,result={"Pick":dict(purpose="Root",selection=None)})}
+        print("File tabs, location refresh, pending picker cancellation, and EXE scope passed")
+    with client(app, "files", tmp) as (link, win):
+        link.settimeout(3)
+        request=read(link)["command"]["Browse"]
+        browse_reply(link, request, [])
+        browse_applied(link)
+        key("ctrl+t")
+        pending=read(link)["command"]["Browse"]
+        send(link, {"Navigate":"close"})
+        assert read(link)["command"]=={"CancelBrowse":dict(browser=pending["browser"],serial=pending["serial"])}
+        key("ctrl+w")
+        assert read(link)["command"]=="Exit"
 
 def exercise_network(app, out, tmp):
     ep=dict(host="fixture",port=445,base=[],user="",remember_session=False,
@@ -370,23 +387,47 @@ def exercise_network(app, out, tmp):
     with client(app,"files",tmp) as (link,win):
         link.settimeout(3)
         root({"Network":{"Catalog":[]}})
-        nav("a","a","a")
+        nav("a","a")
         screenshot(out,"network-new")
-        nav("b")
+        nav("a")
+        q=command()["Query"]
+        assert q["query"]=="Discover" and q["password"] is None
+        host=dict(host="192.0.2.10",port=1445,interface="wlan0",protocol="Smb")
+        send(link,{"Network":{"Discovered":dict(serial=q["serial"],result={"Ok":[host]})}})
+        browse_applied(link)
+        screenshot(out,"network-discovery")
+        nav("lt","a")
+        assert command()=={"EndDiscovery":q["serial"]}
+        send(link,{"Ping":811})
+        assert read(link)["command"]=={"Pong":811},"discovery connected without confirmation"
+        screenshot(out,"network-prefill")
+        nav("b","b")
         send(link,catalog)
         browse_applied(link)
         nav("lt")
         screenshot(out,"network-connections")
-        nav("y","down","down","a")
+        nav("y","down","down","down","down","a")
         screenshot(out,"network-editor")
         nav("x")
         probe=command()["Query"]
         assert probe["query"]=={"Probe":dict(endpoint=ep,shares=False)},probe
         answer(probe,[folder])
-        nav("y")
-        assert command()=={"Save":info}
-        send(link,{"Network":{"Saved":"c1"}})
-        browse_applied(link)
+        nav("y","y")
+        save=command()["Save"]
+        assert save["info"]==info and not save["from_import"]
+        send(link,{"Ping":817})
+        assert read(link)["command"]=={"Pong":817},"duplicate save"
+        nav("new")
+        root(catalog)
+        nav("down","a")
+        other=command()["Query"]
+        send(link,{"Network":{"Saved":dict(serial=save["serial"],result={"Ok":"c1"})}})
+        answer(other,[folder])
+        nav("a")
+        continued=command()["Query"]
+        assert continued["query"]["List"]["parts"]==["Game"]
+        nav("close")
+        assert command()=={"Cancel":continued["serial"]}
         nav("a")
         first=command()["Query"]
         assert first["query"]["List"]["parts"]==[]
@@ -418,12 +459,45 @@ def exercise_network(app, out, tmp):
         assert command()=="CancelAdd"
         send(link,{"Network":"Add"})
         browse_applied(link)
-        nav("right","a")
+        nav("down","a","right","a")
         xd("type","fixture/games")
         key("Return")
         nav("y")
-        created=command()["SaveForImport"]
-        assert created["endpoint"]==ep and not created["key"],created
+        save=command()["Save"]
+        created=save["info"]
+        assert save["from_import"] and created["endpoint"]==ep and not created["key"],created
+    with client(app,"files",tmp) as (link,win):
+        link.settimeout(3)
+        login=dict(info=dict(info,endpoint=dict(ep,user="fixture-user")),connected=False,busy=False)
+        root({"Network":{"Catalog":[login]}})
+        nav("down","a")
+        q=command()["Query"]
+        send(link,{"Network":{"Result":dict(serial=q["serial"],result={"Err":"Password"})}})
+        browse_applied(link)
+        screenshot(out,"network-login")
+        nav("a")
+        xd("type","testonly")
+        key("Return")
+        q=command()["Query"]
+        assert not q["query"]["Authenticate"]["remember"] and q["password"]=="testonly"
+        send(link,{"Network":{"Result":dict(serial=q["serial"],result={"Err":"Denied"})}})
+        browse_applied(link)
+        screenshot(out,"network-denied")
+        nav("lt","down","down","a","down","a")
+        xd("type","replaced")
+        key("Return")
+        q=command()["Query"]
+        assert q["query"]["Authenticate"]["remember"] and q["password"]=="replaced"
+        send(link,{"Network":{"Result":dict(serial=q["serial"],result={"Err":"Vault"})}})
+        browse_applied(link)
+        nav("lt","a")
+        xd("type","session")
+        key("Return")
+        q=command()["Query"]
+        assert not q["query"]["Authenticate"]["remember"] and q["password"]=="session"
+        answer(q,[folder])
+        nav("a")
+        assert command()["Query"]["query"]["List"]["parts"]==["Game"]
     with client(app.with_name("wdeck-import"),"import",tmp) as (link,_):
         link.settimeout(3)
         send(link,{"Pick":dict(purpose="Source",path="")})

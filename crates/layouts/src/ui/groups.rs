@@ -216,7 +216,7 @@ impl Layouts {
         binding: Option<Binding>,
     ) -> Result<()> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        let effective = draft.patch.apply(draft.lower.clone())?;
+        let effective = draft.effective()?;
         if let Some(button) = source.button() {
             if !self.has_editable_button(button) || effective.fn_button == Some(button) {
                 return Err(LayoutError::Changed);
@@ -268,7 +268,7 @@ impl Layouts {
         scheme: ButtonScheme,
     ) -> Result<()> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        let effective = draft.patch.apply(draft.lower.clone())?;
+        let effective = draft.effective()?;
         let group = ButtonGroup::of(source).ok_or(LayoutError::Changed)?;
         if effective.mode != OutputMode::KeyboardMouse
             || !group.schemes().any(|available| available == scheme)
@@ -324,7 +324,7 @@ impl Layouts {
 
     pub(super) fn enter_custom(&mut self, group: GroupSource) -> Result<()> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        let effective = draft.patch.apply(draft.lower.clone())?;
+        let effective = draft.effective()?;
         if effective.mode != OutputMode::KeyboardMouse {
             return Err(LayoutError::InvalidBinding);
         }
@@ -372,7 +372,7 @@ impl Layouts {
 
     pub(super) fn button_group_page(&self, source: Button, tab: BindingTab) -> Result<Model> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        let effective = draft.patch.apply(draft.lower.clone())?;
+        let effective = draft.effective()?;
         let group = ButtonGroup::of(source).ok_or(LayoutError::Changed)?;
         let active: Vec<_> = group.active(self, &effective).collect();
         let current = group.schemes().find(|&scheme| {
@@ -418,7 +418,7 @@ impl Layouts {
         focus: Option<Direction>,
     ) -> Result<Model> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        let effective = draft.patch.apply(draft.lower.clone())?;
+        let effective = draft.effective()?;
         let title = match group {
             GroupSource::Buttons(source, _) => {
                 ButtonGroup::of(source).ok_or(LayoutError::Changed)?.title()

@@ -134,6 +134,20 @@ force user = armada
                     WD_SMB_PORT=str(p),
                     WD_STALL_PORT=str(stall.getsockname()[1]),
                 )
+                if os.getenv("WD_VAULT"):
+                    for phase in ("save", "cold", "stale", "change", "cold", "forget"):
+                        if phase == "stale":
+                            secret = secrets.token_hex(18)
+                            sp.run(
+                                ["sudo", "-n", "smbpasswd", "-c", config, "-L", "-s", "armada"],
+                                input=(secret + "\n") * 2, text=True, check=True,
+                                stdout=sp.DEVNULL,
+                            )
+                        sp.run(
+                            [cwd / "network_smoke"],
+                            env=dict(env, WD_VAULT_DIR=str(temp / "vault"), WD_VAULT_PHASE=phase),
+                            input=secret + "\n", text=True, check=True, timeout=40,
+                        )
                 before = resource.getrusage(resource.RUSAGE_CHILDREN)
                 started = time.monotonic()
                 sp.run(

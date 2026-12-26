@@ -366,6 +366,7 @@ impl Core {
         let keyboard = osk::Keyboard::load(&db, handheld::detect())?;
         let status = Status {
             auto_keyboard: keyboard.auto,
+            keyboard_routing: managed,
             clock: clock(),
             ..Default::default()
         };
@@ -417,7 +418,8 @@ impl Core {
             library::protected_roots(&paths, &games, &steam_roots),
             move_roots,
         )?;
-        let network = network::State::open(&db, &mut workflow)?;
+        let network =
+            network::State::open(&db, &mut workflow, paths.data.join("network-credentials"))?;
         let archives = wdeck_archive_ui::Archives::open(paths.saves.clone())?;
         let run = run::Runtime::spawn(paths.clone(), ui.resources.groups.clone());
         let workers = workers::Workers::new(&paths, seat);
@@ -509,7 +511,7 @@ impl Core {
     fn inform(&mut self, text: impl Into<String>) {
         let text = text.into();
         if let Some(role) = self.focus.active().and_then(|t| t.role) {
-            self.ui.emit(role, Event::Message(text));
+            self.emit_page(role, Event::Message(text));
         } else {
             self.local_banner("wDeck", &text);
         }
@@ -539,6 +541,9 @@ impl Core {
         let mut s = self.control.snapshot.status();
         s.clock = clock();
         s.auto_keyboard = self.control.keyboard.auto;
+        s.keyboard_routing = self.managed;
+        s.bottom_keyboard =
+            self.control.keyboard.auto_bottom() && self.ui.window(Role::Bottom).is_some();
         s.unread = self.notices.unread();
         if self.status != s {
             self.status = s;
@@ -547,6 +552,7 @@ impl Core {
     }
     fn tick(&mut self) -> Result<()> {
         self.network_tick();
+        self.keyboard_tick()?;
         self.sample_memory(false);
         self.refresh_focus_guard()?;
         self.checkpoint()?;

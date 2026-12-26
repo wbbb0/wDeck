@@ -593,6 +593,15 @@ impl Display {
         };
         let mapped = mode != LayerMode::Hidden;
         let same_base = self.layers[&window].base == Some(base);
+        // Changing the interactive surface of a mapped overlay must not
+        // temporarily restore the game's keyboard. Revalidate the live XID
+        // and all leases even if we can retain its input focus throughout.
+        let keep_input = mode == LayerMode::Active
+            && initial
+            && self.layers[&window].base.is_some()
+            && self.layers[&window].shape.is_none()
+            && self.keyboard_focus()? == Some(window)
+            && (!self.gamescope || self.word(window, self.atoms.STEAM_INPUT_FOCUS) == Some(1));
         let restore_native = !self.gamescope
             && mode == LayerMode::Hidden
             && same_base
@@ -643,14 +652,18 @@ impl Display {
         }
         if self.gamescope {
             if mapped {
-                self.write_leased(window, self.atoms.STEAM_INPUT_FOCUS, &[0])?;
+                if !keep_input {
+                    self.write_leased(window, self.atoms.STEAM_INPUT_FOCUS, &[0])?;
+                }
                 self.write_leased(window, self.atoms.STEAM_OVERLAY, &[1])?;
                 self.write_leased(window, self.atoms.GAMESCOPE_EXTERNAL_OVERLAY, &[0])?;
                 self.write_leased(window, self.atoms._NET_WM_WINDOW_OPACITY, &[u32::MAX])?;
                 if app_id != 0 {
                     self.write_leased(window, self.atoms.STEAM_GAME, &[app_id])?;
                 }
-                self.map_layer(window, true)?;
+                if !keep_input {
+                    self.map_layer(window, true)?;
+                }
                 if mode == LayerMode::Active {
                     self.write_leased(window, self.atoms.STEAM_INPUT_FOCUS, &[1])?;
                 } else if mode == LayerMode::Keyboard {
@@ -658,14 +671,27 @@ impl Display {
                 }
             }
         } else {
-            if mapped {
+            if keep_input && !same_base {
+                // LT and task replacement change the underlay independently of
+                // keyboard focus. Move it directly below the retained host.
+                self.connection
+                    .configure_window(
+                        base,
+                        &ConfigureWindowAux::new()
+                            .sibling(window)
+                            .stack_mode(StackMode::BELOW),
+                    )
+                    .map_err(xerror)?
+                    .check()
+                    .map_err(xerror)?;
+            } else if mapped && !keep_input {
                 if mode == LayerMode::Active && !same_base {
                     self.raise(base)?;
                 }
                 self.map_layer(window, true)?;
                 self.raise(window)?;
             }
-            if mode == LayerMode::Active
+            if (mode == LayerMode::Active && !keep_input)
                 || (pass_from_overlay && self.keyboard_focus()? == Some(window))
                 || (restore_native && self.keyboard_focus()?.is_none())
             {

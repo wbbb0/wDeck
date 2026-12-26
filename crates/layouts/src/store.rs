@@ -335,7 +335,7 @@ pub fn preset_with_gamepad(
     owner: Option<&str>,
     allow_virtual_gamepad: bool,
 ) -> Result<Preset> {
-    Ok(configured(db, owner, allow_virtual_gamepad)?.1.preset)
+    Ok(configured(db, owner, allow_virtual_gamepad)?.1.preset.value)
 }
 
 pub fn name(db: &Connection, owner: Option<&str>) -> Result<String> {
@@ -351,7 +351,11 @@ pub fn name_with_gamepad(
     effective_named(db, &owner, allow_virtual_gamepad).map(|(_, layout)| layout.name)
 }
 
-pub(crate) fn effective_base(db: &Connection, owner: Option<&str>, allow: bool) -> Result<Preset> {
+pub(crate) fn effective_base(
+    db: &Connection,
+    owner: Option<&str>,
+    allow: bool,
+) -> Result<LayoutPreset> {
     let owner = load_owner(db, owner)?;
     effective_named(db, &owner, allow).map(|(_, layout)| layout.preset)
 }
@@ -363,10 +367,48 @@ pub(crate) enum Selection {
     Fallback,
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct LayoutPreset {
+    pub(crate) value: Preset,
+    pub(crate) inherits_builtin_fn_source: bool,
+}
+
+impl LayoutPreset {
+    pub(crate) fn builtin(value: Preset) -> Self {
+        Self {
+            value,
+            inherits_builtin_fn_source: true,
+        }
+    }
+
+    pub(crate) fn apply(mut self, patch: &LayoutPatch) -> Result<Self> {
+        self.inherits_builtin_fn_source &= patch.fn_button.is_none();
+        // Keep saved base bindings active when a built-in modifier starts using their button.
+        if self.inherits_builtin_fn_source
+            && self
+                .value
+                .fn_button
+                .is_some_and(|button| patch.bindings.contains_key(&button))
+        {
+            self.value.fn_button = None;
+        }
+        self.value = patch.apply(self.value)?;
+        Ok(self)
+    }
+}
+
+impl std::ops::Deref for LayoutPreset {
+    type Target = Preset;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
 pub(crate) struct ResolvedLayout {
     pub(crate) speed: Option<Speed>,
     pub(crate) name: String,
-    pub(crate) preset: Preset,
+    pub(crate) preset: LayoutPreset,
     pub(crate) builtin: &'static str,
     pub(crate) layers: Vec<(String, LayoutPatch)>,
     pub(crate) owner_patch: LayoutPatch,
@@ -388,9 +430,9 @@ pub(crate) fn configured(
     let owner = load_owner(db, owner)?;
     let (selection, mut layout) = effective_named(db, &owner, allow)?;
     layout.owner_patch = owner.patches.for_mode(layout.preset.mode).clone();
-    layout.preset = layout.owner_patch.apply(layout.preset)?;
+    layout.preset = layout.preset.apply(&layout.owner_patch)?;
     if let Some(speed) = layout.speed {
-        speed.apply(&mut layout.preset);
+        speed.apply(&mut layout.preset.value);
     }
     Ok((selection, layout))
 }
@@ -673,7 +715,7 @@ pub(crate) fn put_owner_patch(
     if base.mode != mode {
         return Err(LayoutError::Changed);
     }
-    patch.apply(base)?;
+    base.apply(&patch)?;
     let row = owner_row(db, owner)?;
     if row.revision != expected {
         return Err(LayoutError::Changed);
@@ -732,7 +774,7 @@ pub(crate) fn put_preset_patch(
 ) -> Result<()> {
     let tx = db.unchecked_transaction()?;
     let row = row(db, id)?;
-    patch.apply(resolve(db, &row.base)?.0)?;
+    resolve(db, &row.base)?.0.apply(&patch)?;
     validate_mode(db, id, allow)?;
     let changed = db.execute(
         "UPDATE wdeck_layout_presets SET patch=?2,revision=revision+1 WHERE id=?1 AND revision=?3",
@@ -745,7 +787,7 @@ pub(crate) fn put_preset_patch(
     Ok(())
 }
 
-pub(crate) fn resolve(db: &Connection, id: &str) -> Result<(Preset, String)> {
+pub(crate) fn resolve(db: &Connection, id: &str) -> Result<(LayoutPreset, String)> {
     let layout = resolve_layout(db, id)?;
     Ok((layout.preset, layout.name))
 }
@@ -754,7 +796,7 @@ fn resolve_layout(db: &Connection, id: &str) -> Result<ResolvedLayout> {
     let mut layout = resolve_layout_unscaled(db, id)?;
     if layout.preset.mode == OutputMode::KeyboardMouse {
         let speed = Speed::resolve(db, id)?;
-        speed.apply(&mut layout.preset);
+        speed.apply(&mut layout.preset.value);
         layout.speed = Some(speed);
     }
     Ok(layout)
@@ -766,8 +808,8 @@ fn resolve_layout_unscaled(db: &Connection, id: &str) -> Result<ResolvedLayout> 
     let mut layers = Vec::new();
     for _ in 0..=MAX_ANCESTORS {
         let mut preset = match current.as_str() {
-            DESKTOP_ID => Preset::desktop(),
-            GAMEPAD_ID => Preset::gamepad(),
+            DESKTOP_ID => LayoutPreset::builtin(Preset::desktop()),
+            GAMEPAD_ID => LayoutPreset::builtin(Preset::gamepad()),
             _ => {
                 if !visited.insert(current.clone()) {
                     return Err(LayoutError::Database);
@@ -779,7 +821,7 @@ fn resolve_layout_unscaled(db: &Connection, id: &str) -> Result<ResolvedLayout> 
             }
         };
         for (_, patch) in layers.iter().rev() {
-            preset = patch.apply(preset)?;
+            preset = preset.apply(patch)?;
         }
         let builtin = builtin_name(&current);
         let name = layers

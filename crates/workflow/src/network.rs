@@ -22,6 +22,16 @@ impl Workflow {
         self.network.pool = pool;
         self.network.connections = connections;
     }
+    /// Invalidate typed retries which have not acquired their transfer slot yet.
+    /// Running work already holds a revocable Client owned by the shared pool.
+    pub fn revoke_network_login(&mut self, connection: &str) {
+        self.network.credentials.retain(|id, _| {
+            self.tasks
+                .get(id)
+                .and_then(|task| task.remote.as_ref())
+                .is_some_and(|source| source.location.key != connection)
+        });
+    }
     pub fn transferring(&self, key: &str) -> bool {
         self.tasks.values().any(|t| {
             t.remote.as_ref().is_some_and(|r| r.location.key == key)
@@ -146,47 +156,61 @@ impl Download {
         );
         storage::download::prepare(job, options, cancel, protected, |sink| {
             let client = self.client.as_ref().ok_or(NetworkError::Changed)?;
-            ensure!(client.matches(&self.source.location), "connection changed");
-            client.transfer(self.password.take(), &|| cancel.is_cancelled(), |reader| {
-                if self.source.directory {
-                    tree(reader, sink, parts, Path::new(""), cancel)
-                } else if job.plan.mode == ImportMode::ExtractRar {
-                    let listing = reader.list(parent, false)?;
-                    let names = listing
-                        .iter()
-                        .filter(|item| !item.directory)
-                        .map(|i| i.name.as_str().into())
-                        .collect();
-                    let volumes = storage::volume_names(names, name.as_ref())?;
-                    ensure!(
-                        volumes
+            ensure!(
+                client.matches(&self.source.location),
+                NetworkError::Password
+            );
+            let result =
+                client.transfer(self.password.take(), &|| cancel.is_cancelled(), |reader| {
+                    if self.source.directory {
+                        tree(reader, sink, parts, Path::new(""), cancel)
+                    } else if job.plan.mode == ImportMode::ExtractRar {
+                        let listing = reader.list(parent, false)?;
+                        let names = listing
                             .iter()
-                            .any(|(original, _)| original.to_str() == Some(name.as_str())),
-                        "selected volume disappeared"
-                    );
-                    for (original, local) in volumes {
-                        let mut parts = parent.to_vec();
-                        parts.push(original.into_string().map_err(|_| NetworkError::Invalid)?);
-                        sink.file(Path::new(&local), |out| reader.stream(&parts, out))?;
+                            .filter(|item| !item.directory)
+                            .map(|i| i.name.as_str().into())
+                            .collect();
+                        let volumes = storage::volume_names(names, name.as_ref())?;
+                        ensure!(
+                            volumes
+                                .iter()
+                                .any(|(original, _)| original.to_str() == Some(name.as_str())),
+                            "selected volume disappeared"
+                        );
+                        for (original, local) in volumes {
+                            let mut parts = parent.to_vec();
+                            parts.push(original.into_string().map_err(|_| NetworkError::Invalid)?);
+                            sink.file(Path::new(&local), |out| reader.stream(&parts, out))?;
+                        }
+                        let group = storage::source_volume_group(Path::new(name));
+                        let family = |items: Vec<wdeck_protocol::RemoteItem>| {
+                            items
+                                .into_iter()
+                                .filter(|i| {
+                                    !i.directory
+                                        && storage::source_volume_group(Path::new(&i.name)) == group
+                                })
+                                .collect::<Vec<_>>()
+                        };
+                        if family(listing) != family(reader.list(parent, false)?) {
+                            return Err(NetworkError::Changed.into());
+                        }
+                        Ok(())
+                    } else {
+                        sink.file(Path::new(name), |out| reader.stream(parts, out))
                     }
-                    let group = storage::source_volume_group(Path::new(name));
-                    let family = |items: Vec<wdeck_protocol::RemoteItem>| {
-                        items
-                            .into_iter()
-                            .filter(|i| {
-                                !i.directory
-                                    && storage::source_volume_group(Path::new(&i.name)) == group
-                            })
-                            .collect::<Vec<_>>()
-                    };
-                    if family(listing) != family(reader.list(parent, false)?) {
-                        return Err(NetworkError::Changed.into());
-                    }
-                    Ok(())
-                } else {
-                    sink.file(Path::new(name), |out| reader.stream(parts, out))
-                }
-            })
+                });
+            if !cancel.is_cancelled()
+                && result
+                    .as_ref()
+                    .err()
+                    .and_then(|e: &anyhow::Error| e.downcast_ref::<NetworkError>())
+                    == Some(&NetworkError::Cancelled)
+            {
+                return Err(NetworkError::Password.into());
+            }
+            result
         })
     }
 }
@@ -219,6 +243,41 @@ fn tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn queued_password_is_not_resubmitted_after_forgetting_connection() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Connection::open_in_memory()?;
+        let mut w = Workflow::open(&db, tmp.path().join("games"), tmp.path().join("art"))?;
+        let mut items = Vec::new();
+        for id in ["busy", "queued", "also-queued"] {
+            let mut task = Task::new(w.root.clone());
+            let key = if id == "busy" { "a" } else { "b" };
+            task.remote = Some(RemoteSource {
+                location: wdeck_protocol::RemotePath {
+                    key: key.into(),
+                    revision: 1,
+                    parts: vec!["run.exe".into()],
+                },
+                directory: false,
+            });
+            w.tasks.insert(id.into(), task);
+            w.network.credentials.insert(id.into(), "test-only".into());
+            items.push(ConnectionInfo {
+                key: key.into(),
+                revision: 1,
+                ..Default::default()
+            });
+        }
+        w.set_connections(Pool::default(), items);
+        w.network.active = Some(("busy".into(), Cancellation::default(), 1));
+        w.revoke_network_login("b");
+        w.network.active = None;
+        for id in ["queued", "also-queued"] {
+            assert!(w.download(id).unwrap().password.is_none());
+        }
+        assert!(w.download("busy").unwrap().password.is_some());
+        Ok(())
+    }
     #[test]
     fn archive_password_follows_source_not_staging_or_basename() {
         let mut a = Task::new("/games".into());

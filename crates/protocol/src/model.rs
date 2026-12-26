@@ -65,6 +65,7 @@ pub enum Nav {
     Power,
     New,
     Close,
+    Select,
 }
 impl Nav {
     pub fn name(self) -> &'static str {
@@ -85,7 +86,7 @@ impl Nav {
             Self::Home => "Home",
             Self::Power => "⏻",
             Self::New => "Ctrl T",
-            Self::Close => "Ctrl W",
+            Self::Close | Self::Select => "Select",
         }
     }
 }
@@ -101,6 +102,8 @@ pub struct Theme {
 #[serde(default)]
 pub struct Status {
     pub auto_keyboard: bool,
+    pub bottom_keyboard: bool,
+    pub keyboard_routing: bool,
     pub clock: String,
     pub battery: String,
     pub plugged: bool,

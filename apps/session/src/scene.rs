@@ -3,6 +3,25 @@ use crate::focus::{Layer, Phase, Scene, Target};
 use platform::{Command as Display, Event as X, Shortcut, WindowInfo};
 use wdeck_input::{HomeAction, Navigation, Preset, Target as ReceiverTarget};
 
+fn navigation(action: Navigation) -> Nav {
+    use Navigation::*;
+    match action {
+        Confirm => Nav::A,
+        Back => Nav::B,
+        Menu => Nav::Y,
+        Options => Nav::X,
+        Up => Nav::Up,
+        Down => Nav::Down,
+        Left => Nav::Left,
+        Right => Nav::Right,
+        PreviousTab => Nav::Lb,
+        NextTab => Nav::Rb,
+        Top => Nav::Lt,
+        Select => Nav::Select,
+        RightTrigger => Nav::Rt,
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FocusGuard {
     menu: Option<(u64, Scene, tasks::WindowIdentity)>,
@@ -53,6 +72,20 @@ impl FocusGuard {
         self.recovery = None;
         self.scan_at = None;
     }
+}
+
+/// A fresh scan may resolve an entirely new XID for the base task. Never
+/// authorize that window as the input owner when we were showing task cards.
+fn recovered_scene(scene: &Scene, base: Target, switcher: Option<u32>) -> Option<Scene> {
+    let layer = if let Some(host) = scene.switcher() {
+        if Some(host) != switcher {
+            return None;
+        }
+        scene.layer.clone()
+    } else {
+        None
+    };
+    Some(Scene { base, layer })
 }
 
 fn same_task_menu(tasks: &Tasks, scene: &Scene, w: &WindowInfo) -> bool {
@@ -134,9 +167,9 @@ fn owns_scene(ui: &clients::Clients, tasks: &Tasks, scene: &Scene, windows: &[Wi
         && scene
             .layer
             .as_ref()
-            .filter(|layer| !layer.passive)
+            .filter(|layer| !layer.passive())
             .is_none_or(|layer| {
-                let target = Target::ui(layer.role, layer.window, layer.role.task().into());
+                let target = Target::ui(layer.host(), layer.window, layer.host().task().into());
                 owns_target(ui, tasks, &target, windows)
             })
 }
@@ -196,22 +229,32 @@ impl Core {
                 return self.pause_menu(recovery.scene, menu);
             }
         }
-        if let Some(base) = self
-            .tasks
-            .target(&recovery.scene.base.task, |w, p| self.ui.owns(w, p))
-            .filter(|base| self.focus.closing != Some(base.window))
-        {
-            self.request_focus(Scene { base, layer: None })?;
-            recovery.epoch = self.focus.epoch;
-            self.focus_guard.recovery = Some(recovery);
-            return Ok(());
+        let task = &recovery.scene.base.task;
+        let candidate = match recovery.scene.base.role {
+            Some(role) if self.known_task(task) => self
+                .window_for(role)
+                .map(|w| Target::ui(role, w, task.clone())),
+            Some(_) => None,
+            None => self.tasks.target(task, |w, p| self.ui.owns(w, p)),
         }
+        .filter(|base| self.focus.closing != Some(base.window));
         recovery.scans += 1;
-        if recovery.scans >= 2 {
-            return self.go("home");
+        if candidate.is_none() && recovery.scans < 2 {
+            self.focus_guard.recovery = Some(recovery);
+            return self.send_x(Display::Scan);
         }
+        let Some(base) = candidate.or_else(|| self.home_target()) else {
+            return self.go("home");
+        };
+        let Some(next) = recovered_scene(&recovery.scene, base, self.window_for(Role::Switcher))
+        else {
+            return self.go("home");
+        };
+        self.request_focus(next.clone())?;
+        recovery.scene = next;
+        recovery.epoch = self.focus.epoch;
         self.focus_guard.recovery = Some(recovery);
-        self.send_x(Display::Scan)
+        Ok(())
     }
 
     pub(super) fn sync_native(&mut self) -> Result<()> {
@@ -227,7 +270,7 @@ impl Core {
         let active = self.focus.current.as_ref().filter(|_| self.focus.confirmed);
         let owned = active.filter(|s| {
             s.base.role.is_none()
-                && s.layer.as_ref().is_none_or(|l| l.passive)
+                && s.layer.as_ref().is_none_or(|l| l.passive())
                 && owns_target(&self.ui, &self.tasks, &s.base, &self.tasks.windows)
         });
         let single =
@@ -259,6 +302,11 @@ impl Core {
             .send(cmd)
             .map_err(|_| anyhow::anyhow!("input closed"))
     }
+    // Page messages are logical. Transport setup, lifecycle, broadcasts and
+    // passive overlays always use the actual client, including its own epoch.
+    pub(super) fn emit_page(&self, role: Role, event: Event) {
+        self.ui.emit(self.focus.page_host(role), event);
+    }
     pub(super) fn owner_task(&self) -> Option<String> {
         self.focus.base().map(|b| b.task.clone())
     }
@@ -279,8 +327,43 @@ impl Core {
             None => self.tasks.target(id, |w, p| self.ui.owns(w, p)).is_some(),
         }
     }
+    fn home_target(&self) -> Option<Target> {
+        self.window_for(Role::Home)
+            .map(|w| Target::ui(Role::Home, w, "home".into()))
+    }
+    /// Between a failed handoff and the next scan, the recovery owns the
+    /// intended scene. The last committed one may still show a different UI.
+    fn intended_scene(&self) -> Option<&Scene> {
+        self.focus
+            .target
+            .as_ref()
+            .or_else(|| {
+                self.focus_guard
+                    .recovery
+                    .as_ref()
+                    .filter(|r| r.epoch == self.focus.epoch)
+                    .map(|r| &r.scene)
+            })
+            .or(self.focus.current.as_ref())
+    }
+    pub(super) fn base_closed(&mut self, task: &str) -> Result<()> {
+        let Some(scene) = self.intended_scene().filter(|s| s.base.task == task) else {
+            return Ok(());
+        };
+        if scene.switcher().is_some() {
+            if let Some(next) = self
+                .home_target()
+                .and_then(|base| recovered_scene(scene, base, self.window_for(Role::Switcher)))
+            {
+                return self.request_focus(next);
+            }
+        }
+        self.go("home")
+    }
     fn recover_scene(&mut self, scene: Scene) -> Result<()> {
-        if let Some(role) = scene.base.role {
+        // A failed compositor reply can precede the Windows event. Revalidate
+        // the host and base together on a fresh scan, even for a UI base.
+        if let Some(role) = scene.base.role.filter(|_| scene.switcher().is_none()) {
             if role == Role::Import && !self.known_task(&scene.base.task) {
                 return self.go("home");
             }
@@ -329,7 +412,7 @@ impl Core {
     }
 
     fn external_focus(&mut self, window: Option<u32>) -> Result<()> {
-        self.reset_keyboard();
+        self.reset_keyboard(true);
         let Some(mut scene) = self
             .focus_guard
             .menu
@@ -349,8 +432,8 @@ impl Core {
         };
         // A passive toast shares the app's focus. Remove it before following
         // a dialog instead of sending a new layer request to the old parent.
-        if scene.layer.as_ref().is_some_and(|l| l.passive)
-            || self.focus.overlay.as_ref().is_some_and(|l| l.passive)
+        if scene.layer.as_ref().is_some_and(|l| l.passive())
+            || self.focus.overlay.as_ref().is_some_and(|l| l.passive())
         {
             if self.notice.is_some() || self.deferred_toast.is_some() {
                 self.hide_toast()?;
@@ -456,7 +539,7 @@ impl Core {
         }
     }
     fn wait_for(&mut self, role: Role, task: &str, passive: bool) -> Result<()> {
-        self.reset_keyboard();
+        self.reset_keyboard(true);
         self.monitor.motion.cancel();
         self.focus_guard.cancel();
         self.device_surface(None)?;
@@ -479,11 +562,7 @@ impl Core {
         if let Some(window) = self.window_for(role) {
             self.request_focus(Scene {
                 base,
-                layer: Some(Layer {
-                    role,
-                    window,
-                    passive,
-                }),
+                layer: Some(Layer::new(role, window, passive)),
             })
         } else {
             self.wait_for(role, role.task(), passive)
@@ -503,11 +582,7 @@ impl Core {
         if let Some(window) = self.window_for(role) {
             self.request_focus(Scene {
                 base,
-                layer: Some(Layer {
-                    role,
-                    window,
-                    passive: false,
-                }),
+                layer: Some(Layer::new(role, window, false)),
             })
         } else {
             self.wait_for(role, id, false)
@@ -521,7 +596,37 @@ impl Core {
         }
         self.go("home")
     }
+    pub(super) fn switcher_sidebar(&mut self, show: bool) -> Result<()> {
+        if let Some(next) = self
+            .focus
+            .current
+            .as_ref()
+            .and_then(|s| s.with_sidebar(show))
+        {
+            self.request_focus(next)?;
+        }
+        Ok(())
+    }
     pub(super) fn toggle(&mut self, role: Role) -> Result<()> {
+        if self.focus.nested_sidebar() {
+            // A short Home reveals the existing switcher. A second quick
+            // press may reverse an in-progress close without leaving it.
+            if role == Role::Shell && self.reverse_exit(Role::Shell)? {
+                return Ok(());
+            }
+            if !self.monitor.motion.closing(self.focus.epoch) {
+                self.return_from_layer()?;
+            }
+            return Ok(());
+        }
+        if role == Role::Shell
+            && self
+                .focus
+                .active()
+                .is_some_and(|t| t.role == Some(Role::Switcher))
+        {
+            return self.switcher_sidebar(true);
+        }
         if self.focus.active().is_some_and(|t| t.role == Some(role)) {
             if self.reverse_exit(role)? {
                 return Ok(());
@@ -531,7 +636,7 @@ impl Core {
         self.layer(role, false)
     }
     pub(super) fn request_focus(&mut self, scene: Scene) -> Result<()> {
-        self.reset_keyboard();
+        self.reset_keyboard(true);
         if self.focus.current.as_ref().map(Scene::owner).as_ref() != Some(&scene.owner()) {
             self.idle_activity()?;
         }
@@ -560,6 +665,7 @@ impl Core {
                 self.ui.emit(
                     Role::Shell,
                     Event::Activation {
+                        sidebar: false,
                         generation: self.focus.epoch,
                         active: false,
                         visible: true,
@@ -698,7 +804,7 @@ impl Core {
             }
             X::Focused { generation, window } => {
                 if let Some(show) = self.focus.ack_banner(generation, window) {
-                    self.keyboard_ack(generation);
+                    self.keyboard_ack(generation)?;
                     if show {
                         if let Some(t) = self.deferred_toast.take() {
                             self.publish_toast(t)?;
@@ -768,8 +874,17 @@ impl Core {
                     }
                     return self.recover_scene(scene.clone());
                 }
+                let retained = scene.switcher().is_some()
+                    && self.focus.current.as_ref().and_then(Scene::switcher) == scene.switcher();
+                let same_sidebar = retained
+                    && scene.sidebar_over_switcher()
+                    && self
+                        .focus
+                        .current
+                        .as_ref()
+                        .is_some_and(Scene::sidebar_over_switcher);
                 if let Some(scene) = self.focus.commit(generation) {
-                    self.activated(scene)?;
+                    self.activated(scene, retained, same_sidebar)?;
                 }
             }
             X::Failed {
@@ -782,7 +897,7 @@ impl Core {
                 ) =>
             {
                 if let Some(cleanup) = self.focus.reject_banner(generation) {
-                    self.reset_keyboard();
+                    self.reset_keyboard(false);
                     self.cancel_passive_volume_indicator();
                     if self.notice.is_some() || self.deferred_toast.is_some() {
                         self.hide_toast()?;
@@ -865,6 +980,7 @@ impl Core {
     fn mapped_action(&mut self, action: wdeck_input::SystemAction) -> Result<()> {
         use wdeck_input::SystemAction as Action;
         match action {
+            Action::ToggleKeyboard => self.toggle_keyboard(),
             Action::Home => self.show_home(),
             Action::Previous => self.previous(),
             Action::Switcher => self.toggle(Role::Switcher),
@@ -893,6 +1009,8 @@ impl Core {
                     | InputEvent::System { .. }
                     | InputEvent::QuickAccess { .. }
                     | InputEvent::Navigate { .. }
+                    | InputEvent::KeyboardPad { .. }
+                    | InputEvent::BottomEditorKey { .. }
             )
         {
             return Ok(());
@@ -908,8 +1026,20 @@ impl Core {
                     self.send_x(Display::VerifyFocus { generation })?;
                 }
             }
+            InputEvent::System {
+                generation,
+                action: wdeck_input::SystemAction::ToggleKeyboard,
+            } if self.managed
+                && generation == self.focus.epoch
+                && self.focus.confirmed
+                && !self.control.idle.input_blocked()
+                && !self.monitor.motion.closing(generation) =>
+            {
+                self.toggle_keyboard()?;
+            }
             InputEvent::System { generation, action }
                 if self.managed
+                    && action != wdeck_input::SystemAction::ToggleKeyboard
                     && self.monitor.native_epoch != Some(generation)
                     && self.focus.game_target(generation).is_some_and(|owner| {
                         owns_target(&self.ui, &self.tasks, owner, &self.tasks.windows)
@@ -950,24 +1080,39 @@ impl Core {
                 action,
                 pressed: true,
             } if generation == self.focus.epoch && !self.monitor.motion.closing(generation) => {
-                use Navigation::*;
                 if let Some(role) = self.focus.active().and_then(|a| a.role) {
                     let nav = match action {
-                        Confirm => Nav::A,
-                        Back => Nav::B,
-                        Menu => Nav::Y,
-                        Options => Nav::X,
-                        Up => Nav::Up,
-                        Down => Nav::Down,
-                        Left => Nav::Left,
-                        Right => Nav::Right,
-                        PreviousTab => Nav::Lb,
-                        NextTab => Nav::Rb,
-                        Top => Nav::Lt,
+                        Navigation::Select if role == Role::Files => Nav::Close,
+                        Navigation::Select | Navigation::RightTrigger => return Ok(()),
+                        _ => navigation(action),
                     };
                     self.trace("nav");
-                    self.ui.emit(role, Event::Navigate(nav));
+                    self.emit_page(role, Event::Navigate(nav));
                 }
+            }
+            InputEvent::KeyboardPad {
+                generation,
+                token,
+                action,
+                pressed,
+            } => {
+                self.keyboard_pad(generation, token, navigation(action), pressed)?;
+            }
+            InputEvent::KeyboardCaptureReady { generation, token } => {
+                self.keyboard_ready(generation, token)?;
+            }
+            InputEvent::KeyboardPadReset { generation, token } => {
+                self.keyboard_reset(generation, token)?;
+            }
+            InputEvent::BottomEditorKey {
+                generation,
+                token,
+                key,
+                ctrl,
+                alt,
+                shift,
+            } => {
+                self.bottom_typed(generation, token, key, [ctrl, alt, shift])?;
             }
             InputEvent::BottomIdle => {
                 // The input thread suspends the touch gate before this event.
@@ -976,8 +1121,9 @@ impl Core {
                     && self.control.bottom_lit
                     && !self.control.bottom_requested
                 {
-                    self.control.bottom_requested =
-                        self.control.bottom_timeout != 0 && self.workers.queue(Work::SleepBottom);
+                    self.control.bottom_requested = self.control.bottom_timeout != 0
+                        && !self.bottom_keyboard_active()
+                        && self.workers.queue(Work::SleepBottom);
                     if !self.control.bottom_requested {
                         self.send_input(Input::SetBottomState(wdeck_input::BottomState::On))?;
                     }
@@ -1047,7 +1193,7 @@ impl Core {
         }
         Ok(())
     }
-    fn activated(&mut self, s: Scene) -> Result<()> {
+    fn activated(&mut self, s: Scene, retained: bool, same_sidebar: bool) -> Result<()> {
         self.focus_guard.cancel();
         self.trace("active");
         self.ui.resources.focus(&s);
@@ -1073,7 +1219,7 @@ impl Core {
         if expanding {
             self.open_shelf(popup)?;
         }
-        if !s.layer.as_ref().is_some_and(|l| l.passive) {
+        if !s.layer.as_ref().is_some_and(|l| l.passive()) {
             self.notice = None;
             if !expanding {
                 self.ui.emit(Role::Shell, Event::Toast(None));
@@ -1097,7 +1243,7 @@ impl Core {
             if self.ui.window(role).is_none() {
                 continue;
             }
-            let active = Some(role) == owner.role || role == Role::Bottom;
+            let active = Some(role) == s.active_host() || role == Role::Bottom;
             let task = if Some(role) == s.base.role {
                 s.base.task.clone()
             } else {
@@ -1119,6 +1265,7 @@ impl Core {
             self.ui.emit(
                 role,
                 Event::Activation {
+                    sidebar: role == Role::Switcher && s.sidebar_over_switcher(),
                     generation,
                     active,
                     visible: active || Some(role) == s.base.role,
@@ -1131,7 +1278,7 @@ impl Core {
             sequence: generation.saturating_mul(1 << 24),
             count: 0,
         })?;
-        if s.layer.as_ref().is_some_and(|l| l.passive) {
+        if s.layer.as_ref().is_some_and(|l| l.passive()) {
             if let Some(t) = self.deferred_toast.take() {
                 self.publish_toast(t)?;
             }
@@ -1164,13 +1311,21 @@ impl Core {
                 self.ui.emit(Role::Shell, Event::Toast(None));
             }
             Some(Role::Shell) => {
-                self.ui.emit(
+                self.emit_page(
                     Role::Shell,
                     Event::Tabs {
                         tab: self.pages.shelf,
                     },
                 );
-                self.open_shelf(None)?;
+                if same_sidebar && self.pages.view(Role::Shell).is_some() {
+                    self.render_page(Role::Shell)?;
+                } else {
+                    self.open_shelf(None)?;
+                }
+                if s.sidebar_over_switcher() {
+                    self.cards();
+                    self.sample_memory(true);
+                }
                 if std::mem::take(&mut self.control.power_menu) {
                     self.open(Role::Shell, Route::Power)?;
                 }
@@ -1178,7 +1333,9 @@ impl Core {
             Some(Role::Switcher) => {
                 self.cards();
                 self.sample_memory(true);
-                self.animate_switcher()?;
+                if !retained || self.monitor.motion.pending_for(generation) {
+                    self.animate_switcher()?;
+                }
             }
             None => self.mark_played(&owner.task)?,
             _ => {}
@@ -1218,11 +1375,26 @@ impl Core {
         if !self.ui.lost(role, epoch) {
             return Ok(());
         }
-        if role == Role::Shell {
-            self.reset_keyboard();
+        let intended = self.intended_scene().cloned();
+        let owns_input = intended.as_ref().and_then(Scene::active_host) == Some(role);
+        if (role == Role::Shell && self.control.keyboard.busy()) || owns_input {
+            self.reset_keyboard(false);
         }
         self.network.forget_ui(role);
-        self.revoke_device_view(role);
+        // A nested sidebar belongs to the switcher process, even though its
+        // page and pairing credentials are keyed by the logical Shell role.
+        let page = if intended.as_ref().is_some_and(Scene::sidebar_over_switcher) {
+            match role {
+                Role::Switcher => Some(Role::Shell),
+                Role::Shell => None,
+                _ => Some(role),
+            }
+        } else {
+            Some(role)
+        };
+        if let Some(page) = page {
+            self.revoke_device_view(page);
+        }
         eprintln!("wDeck: lost {role:?} UI");
         self.last_scene.remove(&role);
         if role == Role::Home {
@@ -1234,7 +1406,9 @@ impl Core {
             self.send_input(Input::SetBottomState(wdeck_input::BottomState::Suspended))?;
             self.start_bottom();
             if self.focus.confirmed {
-                self.resume()?;
+                if let Some(scene) = self.focus.current.clone() {
+                    self.request_focus(scene)?;
+                }
             }
             return Ok(());
         }
@@ -1243,17 +1417,16 @@ impl Core {
             .as_ref()
             .filter(|p| p.0 == role)
             .map(|x| x.1.clone());
-        let mut replace = None;
-        for s in [&self.focus.target, &self.focus.current]
-            .into_iter()
-            .flatten()
+        let replace = intended
+            .as_ref()
+            .filter(|s| s.base.role == Some(role))
+            .map(|s| s.base.task.clone());
+        if self
+            .focus
+            .overlay
+            .as_ref()
+            .is_some_and(|l| l.host() == role)
         {
-            if s.base.role == Some(role) {
-                replace = Some(s.base.task.clone());
-                break;
-            }
-        }
-        if self.focus.overlay.as_ref().is_some_and(|l| l.role == role) {
             self.focus.overlay = None;
         }
         if role.is_layer() {
@@ -1265,22 +1438,19 @@ impl Core {
                 }
                 self.deferred_toast = None;
             }
-            if waiting.is_some()
-                || self
-                    .focus
-                    .current
-                    .as_ref()
-                    .is_some_and(|s| s.layer.as_ref().is_some_and(|l| l.role == role))
-                || self
-                    .focus
-                    .target
-                    .as_ref()
-                    .is_some_and(|s| s.layer.as_ref().is_some_and(|l| l.role == role))
-            {
+            if waiting.is_some() || owns_input {
                 self.resume()?;
             }
         } else if let Some(task) = waiting.or(replace) {
-            self.go(&task)?;
+            if role != Role::Home
+                && intended
+                    .as_ref()
+                    .is_some_and(|s| s.switcher().is_some() && s.base.task == task)
+            {
+                self.base_closed(&task)?;
+            } else {
+                self.go(&task)?;
+            }
         } else if role == Role::Home {
             self.ui
                 .start(&self.paths.bin, role, &self.theme, &self.status)?;
@@ -1294,6 +1464,38 @@ impl Core {
 mod tests {
     use super::*;
     use wdeck_launcher::ProcessIdentity;
+
+    #[test]
+    fn recovering_application_and_ui_bases_never_grants_focus_through_the_cards() {
+        let mut scene = Scene {
+            base: Target {
+                task: "game".into(),
+                role: None,
+                window: 21,
+                app_id: 45,
+            },
+            layer: Some(Layer::new(Role::Switcher, 77, false)),
+        };
+        for sidebar in [false, true] {
+            scene = scene.with_sidebar(sidebar).unwrap();
+            for base in [
+                scene.base.clone(),
+                Target {
+                    window: 34,
+                    ..scene.base.clone()
+                },
+                Target::ui(Role::Home, 55, "home".into()),
+            ] {
+                let recovered = recovered_scene(&scene, base.clone(), Some(77)).unwrap();
+                assert_eq!(recovered.owner(), scene.owner());
+                assert_eq!(recovered.active_host(), Some(Role::Switcher));
+                assert_eq!(recovered.base, base);
+                assert!(recovered_scene(&scene, base.clone(), Some(78)).is_none());
+                assert!(recovered_scene(&scene, base, None).is_none());
+            }
+            scene.base = Target::ui(Role::Files, 22, "files".into());
+        }
+    }
 
     #[test]
     fn repeated_menu_focus_suspends_once_and_cannot_commit_a_stale_handoff() {
@@ -1403,11 +1605,7 @@ mod tests {
             assert!(!same_task_menu(&tasks, &scene, &unknown));
         }
         let mut layered = scene.clone();
-        layered.layer = Some(Layer {
-            role: Role::Shell,
-            window: 60,
-            passive: false,
-        });
+        layered.layer = Some(Layer::new(Role::Shell, 60, false));
         assert!(!same_task_menu(&tasks, &layered, &menu));
         // Native menus/dialogs on a switch-only task need no injected input,
         // but still require the selected parent and child to share an attested

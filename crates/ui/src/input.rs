@@ -1,4 +1,5 @@
 use super::{panel::Choice, Action, Context, Edit, Panel};
+use crate::keyboard::{editor, Modifiers, PopupAction};
 use wdeck_protocol::*;
 
 // System values may originate from a finer-grained control. Always send a
@@ -80,37 +81,77 @@ impl Context {
             Some(Action::Change(key, value))
         }
     }
-    fn edit_key(&mut self, i: usize) -> Option<Action> {
-        match i {
-            35 => {
-                let value = self.w.get_value().to_string();
-                if value.chars().count() > self.editor_limit || value.chars().any(char::is_control)
-                {
-                    self.message("输入太长或含有不可用的字符");
-                    return None;
-                }
-                let edit = self.edit.take();
-                self.end_edit();
-                match edit {
-                    Some(Edit::Field {
-                        revision,
-                        key,
-                        remote,
-                    }) => self.submit(revision, key, value, remote),
-                    Some(Edit::Custom(key)) => Some(Action::Change(key, value)),
-                    None => None,
-                }
-            }
-            48 => {
-                self.end_edit();
-                None
-            }
-            _ => {
-                self.keyboard.type_key(i, &self.w);
-                None
-            }
+    fn submit_editor(&mut self) -> Option<Action> {
+        let value = self.w.get_value().to_string();
+        if value.chars().count() > self.editor_limit || value.chars().any(char::is_control) {
+            self.message("输入太长或含有不可用的字符");
+            return None;
+        }
+        let edit = self.edit.take();
+        self.end_edit();
+        match edit {
+            Some(Edit::Field {
+                revision,
+                key,
+                remote,
+            }) => self.submit(revision, key, value, remote),
+            Some(Edit::Custom(key)) => Some(Action::Change(key, value)),
+            None => None,
         }
     }
+
+    fn apply_editor_key(&mut self, code: &str, modifiers: Modifiers) -> Option<Action> {
+        match code {
+            "enter" | "menu" => return self.submit_editor(),
+            "f10" if modifiers.shift => return self.submit_editor(),
+            "escape" => {
+                if self.w.get_editor_keys() {
+                    self.editor_keyboard(false);
+                } else {
+                    self.end_edit();
+                }
+            }
+            _ => editor::type_key(&self.w, code, modifiers),
+        }
+        None
+    }
+
+    fn popup_action(&mut self, action: Option<PopupAction>) -> Option<Action> {
+        match action {
+            Some(PopupAction::Type(chord)) => {
+                self.keyboard.render(&self.w);
+                return self.apply_editor_key(chord.key, chord.modifiers);
+            }
+            Some(PopupAction::Move) => {
+                self.keyboard.cancel_touch();
+                self.w.set_keyboard_top(!self.w.get_keyboard_top());
+            }
+            Some(PopupAction::Hide) => self.editor_keyboard(false),
+            Some(PopupAction::Submit) => return self.submit_editor(),
+            None => {}
+        }
+        self.keyboard.render(&self.w);
+        None
+    }
+
+    fn edit_pad(&mut self, nav: Nav, pressed: bool) -> Option<Action> {
+        if pressed && !self.w.get_editor_keys() {
+            match nav {
+                Nav::B => {
+                    self.end_edit();
+                    return None;
+                }
+                Nav::A | Nav::Up | Nav::Down | Nav::Left | Nav::Right => {
+                    self.editor_keyboard(true);
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        let action = self.keyboard.pad(nav, pressed);
+        self.popup_action(action)
+    }
+
     fn field(&mut self, amount: Option<f32>, delta: i32) -> Option<Action> {
         let remote = self.local.is_none();
         let input_epoch = self.input_epoch;
@@ -328,7 +369,7 @@ impl Context {
     }
 
     fn shell_panel(&self) -> bool {
-        self.role == Role::Shell
+        self.sidebar()
             && !self.w.get_wide_editor()
             && self.local.is_none()
             && self
@@ -369,6 +410,52 @@ impl Context {
         if matches!(event, Action::Dismiss | Action::Context(_)) {
             self.adjusting = None;
         }
+        if self.active && self.edit.is_some() {
+            match &event {
+                Action::Receive(Event::ToggleKeyboard) => {
+                    self.editor_keyboard(!self.w.get_editor_keys());
+                    return None;
+                }
+                Action::Receive(Event::KeyboardPad {
+                    token,
+                    nav,
+                    pressed,
+                }) => {
+                    return if *token == self.editor_token && self.w.get_editor_keys() {
+                        self.edit_pad(*nav, *pressed)
+                    } else {
+                        None
+                    };
+                }
+                Action::Receive(Event::KeyboardReset { token }) => {
+                    if *token == self.editor_token {
+                        self.keyboard.reset();
+                        self.editor_keyboard(false);
+                    }
+                    return None;
+                }
+                Action::Receive(Event::EditorKey {
+                    token,
+                    code,
+                    ctrl,
+                    alt,
+                    shift,
+                }) => {
+                    if *token == self.editor_token {
+                        return self.apply_editor_key(
+                            code,
+                            Modifiers {
+                                ctrl: *ctrl,
+                                alt: *alt,
+                                shift: *shift,
+                            },
+                        );
+                    }
+                    return None;
+                }
+                _ => {}
+            }
+        }
         if matches!(
             event,
             Action::Receive(_) | Action::Render | Action::Resize | Action::Dismiss
@@ -377,7 +464,26 @@ impl Context {
         }
         if let Action::Custom(text) = &event {
             event = match text.as_str() {
-                "Accept" if self.edit.is_some() => return self.edit_key(35),
+                "Accept" if self.edit.is_some() => return self.submit_editor(),
+                "EditorCancel" if self.edit.is_some() => {
+                    self.end_edit();
+                    return None;
+                }
+                "EditorKeyboard" if self.edit.is_some() => {
+                    self.editor_keyboard(true);
+                    return None;
+                }
+                "EditorPaste" if self.edit.is_some() && !self.w.get_secret() => {
+                    editor::type_key(
+                        &self.w,
+                        "v",
+                        Modifiers {
+                            ctrl: true,
+                            ..Modifiers::default()
+                        },
+                    );
+                    return None;
+                }
                 "Exit" => {
                     self.adjusting = None;
                     return Some(event);
@@ -386,7 +492,7 @@ impl Context {
                     self.adjusting = None;
                     self.end_edit();
                     self.local = None;
-                    self.send(if self.role == Role::Shell {
+                    self.send(if self.sidebar() {
                         Command::Quick
                     } else {
                         Command::Back
@@ -425,20 +531,20 @@ impl Context {
             };
         }
         if self.edit.is_some() {
-            match event {
-                Action::Nav(n) => {
-                    if !self.w.get_editor_keys()
-                        && matches!(n, Nav::A | Nav::Up | Nav::Down | Nav::Left | Nav::Right)
-                    {
-                        self.w.set_editor_keys(true);
-                        return None;
+            return match event {
+                Action::Nav(nav) => {
+                    let result = self.edit_pad(nav, true);
+                    if self.edit.is_some() {
+                        self.edit_pad(nav, false);
                     }
-                    let i = self.keyboard.navigate(n, &self.w)?;
-                    return self.edit_key(i);
+                    result
                 }
-                Action::Key(i, true) => return self.edit_key(i),
-                _ => return None,
-            }
+                Action::Touch(kind, x, y) if self.w.get_editor_keys() => {
+                    let action = self.keyboard.touch(&kind, x, y);
+                    self.popup_action(action)
+                }
+                _ => None,
+            };
         }
         if let Action::Nav(Nav::Home) = event {
             self.adjusting = None;
@@ -601,6 +707,7 @@ pub fn navigation(name: &str) -> Option<Nav> {
         "Power" => Power,
         "New" => New,
         "Close" => Close,
+        "Select" => Select,
         _ => return None,
     })
 }

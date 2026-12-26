@@ -1,116 +1,474 @@
-use crate::{strings, Deck};
+pub(crate) mod editor;
+mod layout;
+
+pub use layout::Layout;
+
+use crate::{model, Deck, Keycap};
+use slint::ModelRc;
 use wdeck_protocol::Nav;
 
-pub(crate) const PASTE_KEY: usize = 51;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Modifier {
+    Shift,
+    Ctrl,
+    Alt,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyAction {
+    Key(&'static str),
+    Modifier(Modifier),
+    Layer,
+    Move,
+    Hide,
+    Gap,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Modifiers {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+impl Modifiers {
+    fn toggle(&mut self, modifier: Modifier) {
+        let active = match modifier {
+            Modifier::Shift => &mut self.shift,
+            Modifier::Ctrl => &mut self.ctrl,
+            Modifier::Alt => &mut self.alt,
+        };
+        *active = !*active;
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Chord {
+    pub key: &'static str,
+    pub modifiers: Modifiers,
+}
+
+impl Chord {
+    pub fn events(self) -> impl Iterator<Item = (&'static str, bool)> {
+        let mods = [
+            self.modifiers.ctrl.then_some("control"),
+            self.modifiers.alt.then_some("alt"),
+            self.modifiers.shift.then_some("shift"),
+        ];
+        mods.into_iter()
+            .flatten()
+            .map(|key| (key, true))
+            .chain([(self.key, true), (self.key, false)])
+            .chain(mods.into_iter().rev().flatten().map(|key| (key, false)))
+    }
+}
 
 #[derive(Default)]
-pub struct Keyboard {
-    pub shifted: bool,
-    pub index: usize,
+pub struct TouchKeys {
+    pub modifiers: Modifiers,
+    pub pressed: Option<usize>,
 }
-pub const KEYS: [&str; 60] = [
-    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "⌫", "q", "w", "e", "r", "t", "y", "u",
-    "i", "o", "p", "[", "]", "a", "s", "d", "f", "g", "h", "j", "k", "l", ";", "'", "↵", "⇧", "z",
-    "x", "c", "v", "b", "n", "m", ",", ".", "/", "\\", "Esc", "Ctrl", "Alt", "Tab", "空格", "空格",
-    "=", "\u{60}", "←", "↑", "↓", "→",
-];
-fn text(i: usize, shift: bool) -> String {
-    match i {
-        52 | 53 => " ".into(),
-        _ if !shift => KEYS[i].into(),
-        _ if KEYS[i].len() == 1 => {
-            let k = KEYS[i].chars().next().unwrap();
-            if let Some(n) = "1234567890-[];',./\\=\u{60}".find(k) {
-                "!@#$%^&*()_{}:\"<>?|+~".chars().nth(n).unwrap().to_string()
-            } else {
-                k.to_ascii_uppercase().to_string()
-            }
+
+impl TouchKeys {
+    pub fn down(&mut self, layout: &Layout, x: f32, y: f32) {
+        self.pressed = layout.hit(x, y);
+    }
+
+    pub fn moved(&mut self, layout: &Layout, x: f32, y: f32) {
+        if self.pressed.is_some() && self.pressed != layout.hit(x, y) {
+            self.pressed = None;
         }
-        _ => KEYS[i].into(),
+    }
+
+    fn release(&mut self, layout: &Layout, x: f32, y: f32) -> Option<usize> {
+        self.moved(layout, x, y);
+        self.pressed.take()
+    }
+
+    pub fn up(&mut self, layout: &Layout, x: f32, y: f32) -> Option<Chord> {
+        match layout.action(self.release(layout, x, y)?)? {
+            KeyAction::Key(key) => Some(self.chord(key, false)),
+            KeyAction::Modifier(modifier) => {
+                self.modifiers.toggle(modifier);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn chord(&mut self, key: &'static str, lock_shift: bool) -> Chord {
+        let modifiers = std::mem::take(&mut self.modifiers);
+        self.modifiers.shift = lock_shift && modifiers.shift;
+        Chord { key, modifiers }
     }
 }
-impl Keyboard {
-    pub fn show(&self, w: &Deck) {
-        let keys: Vec<_> = (0..60)
-            .map(|i| match i {
-                PASTE_KEY if !w.get_secret() => "粘贴".to_owned(),
-                51..=53 => "空格".to_owned(),
-                35 => "确定".to_owned(),
-                48 => "取消".to_owned(),
-                49 => "清空".to_owned(),
-                50 => "删除".to_owned(),
-                _ => text(i, self.shifted),
-            })
-            .collect();
-        w.set_shifted(self.shifted);
-        w.set_keys(strings(&keys));
-        w.set_key_index(self.index as i32);
+
+pub enum PopupAction {
+    Type(Chord),
+    Move,
+    Hide,
+    Submit,
+}
+
+pub struct Keyboard {
+    layouts: [Layout; 2],
+    caps: [ModelRc<Keycap>; 2],
+    focus: [usize; 2],
+    functions: bool,
+    keys: TouchKeys,
+    contact: bool,
+    lt: bool,
+    select: bool,
+    a: bool,
+    b: bool,
+    y: bool,
+    rt: bool,
+}
+
+impl Default for Keyboard {
+    fn default() -> Self {
+        let layouts = [Layout::primary(false), Layout::primary(true)];
+        let focus = [
+            layouts[0].find(KeyAction::Key("f")).unwrap(),
+            layouts[1].find(KeyAction::Key("f1")).unwrap(),
+        ];
+        let caps = layouts.each_ref().map(|l| model(l.caps()));
+        Self {
+            layouts,
+            caps,
+            focus,
+            functions: false,
+            keys: TouchKeys::default(),
+            contact: false,
+            lt: false,
+            select: false,
+            a: false,
+            b: false,
+            y: false,
+            rt: false,
+        }
     }
-    pub fn navigate(&mut self, nav: Nav, w: &Deck) -> Option<usize> {
-        let i = self.index;
-        self.index = match nav {
-            Nav::Left => i / 12 * 12 + (i % 12 + 11) % 12,
-            Nav::Right => i / 12 * 12 + (i % 12 + 1) % 12,
-            Nav::Up => (i + 48) % 60,
-            Nav::Down => (i + 12) % 60,
-            Nav::A => return Some(i),
-            Nav::B => return Some(48),
-            Nav::X => return Some(11),
-            Nav::Y => return Some(35),
-            Nav::Rb => return Some(36),
-            Nav::Lb => return Some(52),
-            Nav::Lt if !w.get_secret() => return Some(PASTE_KEY),
-            _ => return None,
-        };
-        w.set_key_index(self.index as i32);
+}
+
+impl Keyboard {
+    pub fn render(&self, w: &Deck) {
+        let layer = usize::from(self.functions);
+        w.set_main_keys(self.caps[layer].clone());
+        w.set_main_key_down(self.keys.pressed.map_or(-1, |key| key as i32));
+        w.set_main_key_focus(self.focus[layer] as i32);
+        w.set_main_shift(self.keys.modifiers.shift || self.lt);
+        w.set_main_ctrl(self.keys.modifiers.ctrl);
+        w.set_main_alt(self.keys.modifiers.alt);
+        w.set_main_shortcuts(self.select);
+    }
+
+    pub fn cancel_touch(&mut self) {
+        self.contact = false;
+        self.keys.pressed = None;
+    }
+
+    pub fn reset(&mut self) {
+        self.contact = false;
+        self.keys = TouchKeys::default();
+        self.lt = false;
+        self.select = false;
+        self.a = false;
+        self.b = false;
+        self.y = false;
+        self.rt = false;
+    }
+
+    fn type_key(&mut self, key: &'static str) -> PopupAction {
+        let mut chord = self.keys.chord(key, true);
+        chord.modifiers.shift |= self.lt;
+        PopupAction::Type(chord)
+    }
+
+    fn switch_layer(&mut self) {
+        self.cancel_touch();
+        self.functions = !self.functions;
+    }
+
+    fn activate(&mut self, action: KeyAction) -> Option<PopupAction> {
+        match action {
+            KeyAction::Key(key) => Some(self.type_key(key)),
+            KeyAction::Modifier(modifier) => {
+                self.keys.modifiers.toggle(modifier);
+                None
+            }
+            KeyAction::Layer => {
+                self.switch_layer();
+                None
+            }
+            KeyAction::Move => Some(PopupAction::Move),
+            KeyAction::Hide => Some(PopupAction::Hide),
+            KeyAction::Gap => None,
+        }
+    }
+
+    pub fn touch(&mut self, operation: &str, x: f32, y: f32) -> Option<PopupAction> {
+        let layout = &self.layouts[usize::from(self.functions)];
+        match operation {
+            "key-down" if !self.contact => {
+                self.contact = true;
+                self.keys.down(layout, x, y);
+            }
+            "key-move" => self.keys.moved(layout, x, y),
+            "key-cancel" => self.cancel_touch(),
+            "key-up" if std::mem::take(&mut self.contact) => {
+                let index = self.keys.release(layout, x, y)?;
+                return self.activate(layout.action(index)?);
+            }
+            _ => {}
+        }
         None
     }
-    pub fn type_key(&mut self, i: usize, w: &Deck) {
-        use slint::platform::{Key, WindowEvent};
-        use slint::ComponentHandle;
-        if i >= 60 {
-            return;
-        }
-        let k: slint::SharedString = match i {
-            PASTE_KEY if !w.get_secret() => {
-                w.set_paste_request(!w.get_paste_request());
-                return;
-            }
-            36 => {
-                self.shifted = !self.shifted;
-                self.show(w);
-                return;
-            }
-            49 => {
-                w.set_value("".into());
-                return;
-            }
-            11 => Key::Backspace.into(),
-            50 => Key::Delete.into(),
-            51 => " ".into(),
-            56 => Key::LeftArrow.into(),
-            57 => Key::Home.into(),
-            58 => Key::End.into(),
-            59 => Key::RightArrow.into(),
-            _ => text(i, self.shifted).into(),
+
+    pub fn pad(&mut self, nav: Nav, pressed: bool) -> Option<PopupAction> {
+        use Nav::*;
+        let edge = match nav {
+            A => Some(&mut self.a),
+            B => Some(&mut self.b),
+            Y => Some(&mut self.y),
+            Rt => Some(&mut self.rt),
+            _ => None,
         };
-        w.window()
-            .dispatch_event(WindowEvent::KeyPressed { text: k.clone() });
-        w.window()
-            .dispatch_event(WindowEvent::KeyReleased { text: k });
+        if let Some(held) = edge {
+            if std::mem::replace(held, pressed) {
+                return None;
+            }
+        }
+        let layer = usize::from(self.functions);
+        let layout = &self.layouts[layer];
+        match (nav, pressed) {
+            (Lt, down) => self.lt = down,
+            (Select, down) => self.select = down,
+            (Left | Right | Up | Down, true) => {
+                self.focus[layer] = layout.step(self.focus[layer], nav);
+            }
+            (A, true) => return self.activate(layout.action(self.focus[layer])?),
+            (X, true) => return Some(self.type_key("backspace")),
+            (Lb, true) => return Some(self.type_key("left")),
+            (Rb, true) => return Some(self.type_key("right")),
+            (Y, true) => return Some(PopupAction::Submit),
+            (B, true) => return Some(PopupAction::Hide),
+            (Rt, true) => self.switch_layer(),
+            _ => {}
+        }
+        None
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use KeyAction::Key;
+
+    fn center(layout: &Layout, label: &str) -> (f32, f32) {
+        let cap = layout
+            .caps()
+            .into_iter()
+            .find(|cap| cap.label == label)
+            .unwrap();
+        (cap.left + cap.cap_width / 2., cap.top + cap.cap_height / 2.)
+    }
+
+    fn tap(keyboard: &mut TouchKeys, layout: &Layout, label: &str) -> Option<Chord> {
+        let (x, y) = center(layout, label);
+        keyboard.down(layout, x, y);
+        keyboard.up(layout, x, y)
+    }
+
     #[test]
-    fn soft_keys_match() {
-        for i in 0..60 {
-            assert!(!text(i, true).is_empty());
+    fn keycaps_are_disjoint_and_hit_tests_follow_their_rendered_bounds() {
+        for layout in [Layout::bottom(false), Layout::bottom(true)] {
+            for (i, cap) in layout.caps().into_iter().enumerate() {
+                assert_eq!(
+                    layout.hit(cap.left + cap.cap_width / 2., cap.top + cap.cap_height / 2.),
+                    Some(i),
+                    "{}",
+                    cap.label
+                );
+                assert_eq!(layout.hit(cap.left + cap.cap_width + 0.001, cap.top), None);
+                assert!(cap.left >= 0. && cap.left + cap.cap_width <= 1.);
+            }
         }
-        assert_eq!(text(10, true), "_");
-        assert_eq!(text(45, true), ">");
-        assert_eq!(text(54, true), "+");
-        assert_eq!(text(55, true), "~");
+    }
+
+    #[test]
+    fn sliding_out_cancels_even_after_returning_and_never_switches_keys() {
+        let layout = Layout::bottom(false);
+        let mut keyboard = TouchKeys::default();
+        let (x, y) = center(&layout, "Q");
+        let (nx, ny) = center(&layout, "W");
+        keyboard.down(&layout, x, y);
+        keyboard.moved(&layout, nx, ny);
+        assert_eq!(keyboard.up(&layout, x, y), None);
+        keyboard.down(&layout, x, y);
+        assert_eq!(keyboard.up(&layout, nx, ny), None);
+        assert_eq!(keyboard.up(&layout, x, y), None);
+    }
+
+    #[test]
+    fn arrows_are_full_size_in_an_inverted_t() {
+        let layout = Layout::bottom(false);
+        let caps = layout.caps();
+        let arrow = |label| caps.iter().find(|cap| cap.label == label).unwrap();
+        let left = arrow("←");
+        let up = arrow("↑");
+        let down = arrow("↓");
+        let right = arrow("→");
+        assert_eq!(left.cap_height, right.cap_height);
+        assert_eq!(up.cap_height, down.cap_height);
+        assert_eq!(up.cap_height, left.cap_height);
+        assert_eq!(up.left, down.left);
+        assert_eq!(caps.iter().filter(|cap| cap.label == "Shift").count(), 1);
+        assert_eq!(arrow("Del").left, right.left);
+        assert!(up.top + up.cap_height < down.top);
+        let gap = (up.top + up.cap_height + down.top) / 2.;
+        assert_eq!(layout.hit(up.left + up.cap_width / 2., gap), None);
+    }
+
+    #[test]
+    fn modifiers_are_local_until_a_key_commits_and_release_in_reverse_order() {
+        let layout = Layout::bottom(false);
+        let mut keyboard = TouchKeys::default();
+        for label in ["Shift", "Ctrl", "Alt"] {
+            assert_eq!(tap(&mut keyboard, &layout, label), None);
+        }
+        let chord = tap(&mut keyboard, &layout, "1").unwrap();
+        assert_eq!(
+            chord.events().collect::<Vec<_>>(),
+            [
+                ("control", true),
+                ("alt", true),
+                ("shift", true),
+                ("num1", true),
+                ("num1", false),
+                ("shift", false),
+                ("alt", false),
+                ("control", false),
+            ]
+        );
+        assert_eq!(
+            tap(&mut keyboard, &layout, "A").unwrap().modifiers,
+            Modifiers::default()
+        );
+        assert_eq!(
+            tap(&mut keyboard, &Layout::bottom(true), "F12")
+                .unwrap()
+                .key,
+            "f12"
+        );
+    }
+
+    #[test]
+    fn primary_controls_stay_in_place_across_layers() {
+        let letters = Layout::primary(false);
+        let functions = Layout::primary(true);
+        for action in [
+            KeyAction::Layer,
+            KeyAction::Move,
+            KeyAction::Hide,
+            KeyAction::Modifier(Modifier::Ctrl),
+            KeyAction::Modifier(Modifier::Alt),
+            KeyAction::Modifier(Modifier::Shift),
+            Key("space"),
+            Key("left"),
+            Key("right"),
+            Key("up"),
+            Key("down"),
+        ] {
+            let a = &letters.caps()[letters.find(action).unwrap()];
+            let b = &functions.caps()[functions.find(action).unwrap()];
+            assert_eq!(
+                (a.left, a.top, a.cap_width, a.cap_height),
+                (b.left, b.top, b.cap_width, b.cap_height)
+            );
+        }
+    }
+
+    #[test]
+    fn primary_space_uses_the_extra_room_and_hide_sits_beside_left() {
+        for layer in [false, true] {
+            let layout = Layout::primary(layer);
+            let caps = layout.caps();
+            let space = &caps[layout.find(Key("space")).unwrap()];
+            let hide = &caps[layout.find(KeyAction::Hide).unwrap()];
+            let left = &caps[layout.find(Key("left")).unwrap()];
+            assert!(space.cap_width > 0.31);
+            assert_eq!(hide.icon, "hide");
+            assert_eq!(hide.label, "收起");
+            assert_eq!(hide.shortcut, "B");
+            assert!((left.left - hide.left - left.cap_width).abs() < 0.007);
+        }
+    }
+
+    fn popup_tap(keyboard: &mut Keyboard, label: &str) -> Option<PopupAction> {
+        let (x, y) = center(&keyboard.layouts[usize::from(keyboard.functions)], label);
+        keyboard.touch("key-down", x, y);
+        keyboard.touch("key-up", x, y)
+    }
+
+    fn typed(action: Option<PopupAction>, key: &str, shift: bool) {
+        let Some(PopupAction::Type(chord)) = action else {
+            panic!("expected key {key}");
+        };
+        assert_eq!((chord.key, chord.modifiers.shift), (key, shift));
+    }
+
+    #[test]
+    fn pad_focus_is_geographic_per_layer_and_ignores_taps() {
+        let mut keyboard = Keyboard::default();
+        typed(popup_tap(&mut keyboard, "A"), "a", false);
+        typed(keyboard.pad(Nav::A, true), "f", false);
+        assert!(keyboard.pad(Nav::A, true).is_none());
+        keyboard.pad(Nav::A, false);
+        keyboard.pad(Nav::Up, true);
+        typed(keyboard.pad(Nav::A, true), "r", false);
+        keyboard.pad(Nav::A, false);
+        keyboard.pad(Nav::Rt, true);
+        keyboard.pad(Nav::Rt, true);
+        keyboard.pad(Nav::Right, true);
+        typed(keyboard.pad(Nav::A, true), "f2", false);
+        keyboard.pad(Nav::A, false);
+        keyboard.pad(Nav::Rt, false);
+        popup_tap(&mut keyboard, "ABC");
+        typed(keyboard.pad(Nav::A, true), "r", false);
+        keyboard.pad(Nav::A, false);
+        popup_tap(&mut keyboard, "Fn");
+        typed(keyboard.pad(Nav::A, true), "f2", false);
+    }
+
+    #[test]
+    fn held_shift_and_tapped_shift_are_independent_until_reset() {
+        let mut keyboard = Keyboard::default();
+        keyboard.pad(Nav::Lt, true);
+        typed(popup_tap(&mut keyboard, "A"), "a", true);
+        popup_tap(&mut keyboard, "Shift");
+        keyboard.pad(Nav::Lt, false);
+        typed(keyboard.pad(Nav::Rb, true), "right", true);
+        typed(keyboard.pad(Nav::Rb, true), "right", true);
+        keyboard.pad(Nav::Rt, true);
+        popup_tap(&mut keyboard, "Shift");
+        typed(keyboard.pad(Nav::X, true), "backspace", false);
+        keyboard.pad(Nav::Select, true);
+        keyboard.pad(Nav::Lt, true);
+        let (x, y) = center(&keyboard.layouts[1], "F2");
+        keyboard.touch("key-down", x, y);
+        keyboard.reset();
+        assert!(keyboard.touch("key-up", x, y).is_none());
+        assert!(!keyboard.select);
+        typed(keyboard.pad(Nav::Lb, true), "left", false);
+    }
+
+    #[test]
+    fn direct_text_uses_the_same_symbols_displayed_on_caps() {
+        assert_eq!(layout::text_key("q", false), Some('q'));
+        assert_eq!(layout::text_key("q", true), Some('Q'));
+        assert_eq!(layout::text_key("num1", true), Some('!'));
+        assert_eq!(layout::text_key("backslash", true), Some('|'));
+        assert_eq!(layout::text_key("enter", false), None);
+        assert_eq!(layout::text_key("invalid", false), None);
     }
 }

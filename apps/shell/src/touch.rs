@@ -1,11 +1,11 @@
-mod keyboard;
-
-use keyboard::{Keyboard, Layout};
 use std::time::{Duration, Instant};
 use wdeck_protocol::*;
-use wdeck_ui::{Action, Context};
+use wdeck_ui::{
+    keyboard::{Keyboard, Layout, PopupAction, TouchKeys},
+    Action, Context,
+};
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Surface {
     #[default]
     Pad,
@@ -17,9 +17,17 @@ pub struct Bottom {
     seq: u64,
     contact: Option<Contact>,
     surface: Surface,
-    keys: Keyboard,
+    keys: TouchKeys,
     layouts: [Layout; 2],
     lit: bool,
+    target: BottomTarget,
+}
+
+#[derive(Default)]
+struct BottomTarget {
+    token: u64,
+    restore: Option<Surface>,
+    overridden: bool,
 }
 
 impl Default for Bottom {
@@ -28,9 +36,10 @@ impl Default for Bottom {
             seq: 0,
             contact: None,
             surface: Surface::default(),
-            keys: Keyboard::default(),
-            layouts: [Layout::new(false), Layout::new(true)],
+            keys: TouchKeys::default(),
+            layouts: [Layout::bottom(false), Layout::bottom(true)],
             lit: false,
+            target: BottomTarget::default(),
         }
     }
 }
@@ -101,6 +110,48 @@ impl Bottom {
         self.emit(c, Touch::Contacts(0));
     }
 
+    fn target(&mut self, c: &mut Context, token: u64, show: bool) {
+        let changed = self.target.token != token;
+        let was_auto = self.target.restore.is_some();
+        let overridden = !changed && self.target.overridden;
+        let surface = if show && token != 0 && !overridden {
+            if self.target.restore.is_none() {
+                self.target.restore = Some(self.surface);
+            }
+            // A repeated notification for the same target keeps its current layer.
+            if changed || self.surface == Surface::Pad {
+                Surface::Keyboard
+            } else {
+                self.surface
+            }
+        } else {
+            self.target.restore.take().unwrap_or(self.surface)
+        };
+        if changed || self.surface != surface || was_auto != self.target.restore.is_some() {
+            self.end(c, false);
+            self.keys = TouchKeys::default();
+        }
+        self.surface = surface;
+        self.target.token = token;
+        self.target.overridden = overridden;
+    }
+
+    fn select(&mut self, c: &mut Context, surface: Surface) {
+        self.surface = surface;
+        self.target.restore = None;
+        if self.target.token != 0 && !self.target.overridden {
+            self.target.overridden = true;
+            c.send(Command::BottomOverride {
+                token: self.target.token,
+            });
+        }
+        if c.status.keyboard_routing {
+            c.send(Command::BottomSurface {
+                keyboard: surface != Surface::Pad,
+            });
+        }
+    }
+
     fn keyboard(&mut self, c: &mut Context, kind: &str, x: f32, y: f32) {
         if !self.lit || matches!(self.surface, Surface::Pad) {
             return;
@@ -118,14 +169,28 @@ impl Bottom {
             }
             "key-up" if matches!(self.contact, Some(Contact::Key)) => {
                 if let Some(chord) = self.keys.up(layout, x, y) {
-                    for (code, down) in chord.events() {
+                    if c.status.keyboard_routing {
+                        let m = chord.modifiers;
                         self.emit(
                             c,
-                            Touch::Key {
-                                code: code.into(),
-                                down,
+                            Touch::EditorKey {
+                                token: self.target.token,
+                                code: chord.key.into(),
+                                ctrl: m.ctrl,
+                                alt: m.alt,
+                                shift: m.shift,
                             },
                         );
+                    } else {
+                        for (code, down) in chord.events() {
+                            self.emit(
+                                c,
+                                Touch::Key {
+                                    code: code.into(),
+                                    down,
+                                },
+                            );
+                        }
                     }
                 }
                 self.end(c, true);
@@ -221,7 +286,11 @@ impl wdeck_ui::Application for Bottom {
                 // The session releases the previous generation before announcing this one.
                 self.contact = None;
                 self.seq = self.seq.max(generation.saturating_mul(1 << 24));
-                self.keys = Keyboard::default();
+                self.keys = TouchKeys::default();
+                self.target(c, 0, false);
+            }
+            Action::Receive(Event::BottomKeyboard { token, show, .. }) => {
+                self.target(c, token, show);
             }
             Action::Receive(Event::Bottom { lit, .. }) => {
                 self.lit = lit;
@@ -229,7 +298,7 @@ impl wdeck_ui::Application for Bottom {
                     if !matches!(self.contact, Some(Contact::Wake)) {
                         self.end(c, false);
                     }
-                    self.keys = Keyboard::default();
+                    self.keys = TouchKeys::default();
                 }
             }
             Action::Custom(t)
@@ -240,15 +309,12 @@ impl wdeck_ui::Application for Bottom {
                     ) =>
             {
                 self.end(c, false);
-                self.keys = Keyboard::default();
-                self.surface = match t.as_str() {
-                    "Keyboard" => Surface::Keyboard,
-                    "Pad" => Surface::Pad,
-                    "Functions" => Surface::Functions,
-                    _ => {
-                        self.tap(c, None);
-                        return;
-                    }
+                self.keys = TouchKeys::default();
+                match t.as_str() {
+                    "Keyboard" => self.select(c, Surface::Keyboard),
+                    "Pad" => self.select(c, Surface::Pad),
+                    "Functions" => self.select(c, Surface::Functions),
+                    _ => {}
                 };
                 self.tap(c, None);
             }
@@ -275,79 +341,84 @@ impl wdeck_ui::Application for Bottom {
     }
 }
 
-/// Reuse the lower display's layout and hit testing, but never its contact
-/// sequence or power gate. The session grants this surface one focus token.
 #[derive(Default)]
 pub(super) struct Overlay {
     token: u64,
     keys: Keyboard,
-    layout: Option<Layout>,
 }
+
 impl Overlay {
     fn reset(&mut self, c: &mut Context, token: u64) {
-        *self = Self {
-            token,
-            ..Self::default()
-        };
+        if self.token == token {
+            return;
+        }
+        self.token = token;
         c.w.set_main_keyboard(token != 0);
         c.w.set_keyboard_top(false);
         if token != 0 {
             c.set_page(None);
             c.clear();
-            self.select(c, false);
+            self.keys = Keyboard::default();
+            self.keys.render(&c.w);
+        } else {
+            self.keys.reset();
         }
     }
-    fn select(&mut self, c: &mut Context, functions: bool) {
-        self.keys.pressed = None;
 
-        let layout = Layout::new(functions);
-        c.w.set_bottom_keys(wdeck_ui::model(layout.caps()));
-        self.layout = Some(layout);
-        c.w.set_functions(functions);
-    }
     pub(super) fn handle(&mut self, c: &mut Context, event: &Action) -> bool {
-        match event {
+        let action = match event {
             Action::Receive(Event::Activation { .. }) => {
                 self.reset(c, 0);
                 return false;
             }
-            Action::Receive(Event::TouchKeyboard { token }) if !c.active => self.reset(c, *token),
+            Action::Receive(Event::TouchKeyboard { token }) if !c.active => {
+                self.reset(c, *token);
+                return true;
+            }
             _ if self.token == 0 => return false,
-            Action::Custom(s) => match s.as_str() {
-                "HideKeyboard" => c.send(Command::HideKeyboard { token: self.token }),
-                "Functions" | "Keyboard" => self.select(c, s == "Functions"),
-                "ReleaseModifiers" => self.keys = Keyboard::default(),
-                _ => return false,
-            },
-            Action::Touch(op, x, y) => {
-                let Some(layout) = &self.layout else {
-                    return true;
-                };
-                match op.as_str() {
-                    "key-down" => self.keys.down(layout, *x, *y),
-                    "key-move" => self.keys.moved(layout, *x, *y),
-                    "key-cancel" => self.keys.pressed = None,
-                    "key-up" => {
-                        if let Some(chord) = self.keys.up(layout, *x, *y) {
-                            let m = chord.modifiers;
-                            c.send(Command::TypeKey {
-                                token: self.token,
-                                code: chord.key.into(),
-                                ctrl: m.ctrl,
-                                alt: m.alt,
-                                shift: m.shift,
-                            });
-                        }
-                    }
-                    _ => {}
-                }
+            Action::Custom(s) if s == "HideKeyboard" => Some(PopupAction::Hide),
+            Action::Touch(op, x, y) => self.keys.touch(op, *x, *y),
+            Action::Receive(Event::KeyboardPad {
+                token,
+                nav,
+                pressed,
+            }) if *token == self.token => self.keys.pad(*nav, *pressed),
+            Action::Receive(Event::KeyboardReset { token }) if *token == self.token => {
+                self.keys.reset();
+                None
+            }
+            Action::Resize => {
+                self.keys.cancel_touch();
+                None
+            }
+            Action::WindowBlur => {
+                self.keys.reset();
+                None
             }
             _ => return false,
+        };
+        match action {
+            Some(PopupAction::Type(chord)) => {
+                let m = chord.modifiers;
+                c.send(Command::TypeKey {
+                    token: self.token,
+                    code: chord.key.into(),
+                    ctrl: m.ctrl,
+                    alt: m.alt,
+                    shift: m.shift,
+                });
+            }
+            Some(PopupAction::Move) => {
+                self.keys.cancel_touch();
+                c.w.set_keyboard_top(!c.w.get_keyboard_top());
+            }
+            Some(PopupAction::Hide) => {
+                c.send(Command::HideKeyboard { token: self.token });
+                self.reset(c, 0);
+            }
+            Some(PopupAction::Submit) | None => {}
         }
-        c.w.set_bottom_key_down(self.keys.pressed.map_or(-1, |key| key as i32));
-        c.w.set_bottom_shift(self.keys.modifiers.shift);
-        c.w.set_bottom_ctrl(self.keys.modifiers.ctrl);
-        c.w.set_bottom_alt(self.keys.modifiers.alt);
+        self.keys.render(&c.w);
         true
     }
 }

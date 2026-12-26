@@ -5,6 +5,8 @@ use std::{
 };
 
 const REPEAT_DELAY: Duration = Duration::from_millis(360);
+const NAV_REPEAT_INTERVAL: Duration = Duration::from_millis(70);
+const KEYBOARD_REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
 const SYSTEM_REPEAT_INTERVAL: Duration = Duration::from_millis(150);
 const DPAD_POINTER_SPEED: f32 = 1000.0;
 const DOUBLE: Duration = Duration::from_millis(230);
@@ -13,6 +15,7 @@ const HOLD: Duration = Duration::from_millis(520);
 pub(crate) enum Effect {
     Event(InputEvent),
     Output(OutputEvent),
+    KeyboardOutput { key: Key, pressed: bool },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,12 +37,14 @@ impl Source {
 enum Destination {
     Output(OutputButton),
     Navigation(Navigation),
+    Keyboard(u64, Navigation),
     System(SystemAction),
 }
 
 struct Held {
     source: Source,
     destination: Destination,
+    exact_focus: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -141,6 +146,12 @@ pub(crate) struct Engine {
     devices: BTreeMap<u64, Device>,
     holds: Vec<Held>,
     repeat: Option<(Navigation, Instant)>,
+    keyboard_token: Option<u64>,
+    keyboard_pending_until: Option<Instant>,
+    latest_keyboard_token: u64,
+    keyboard_repeats: BTreeMap<Navigation, Instant>,
+    pub passthrough_requested: bool,
+    pub passthrough_active: bool,
     system_repeats: BTreeMap<SystemAction, Instant>,
     gamepad: Option<u64>,
     gamepad_axes: [f32; 6],
@@ -170,6 +181,12 @@ impl Default for Engine {
             devices: BTreeMap::new(),
             holds: Vec::new(),
             repeat: None,
+            keyboard_token: None,
+            keyboard_pending_until: None,
+            latest_keyboard_token: 0,
+            keyboard_repeats: BTreeMap::new(),
+            passthrough_requested: false,
+            passthrough_active: false,
             system_repeats: BTreeMap::new(),
             gamepad: None,
             gamepad_axes: [0.0; 6],
@@ -209,11 +226,20 @@ impl Engine {
         self.effects.push(Effect::Output(event));
     }
 
-    fn emit_hold(&mut self, destination: Destination, pressed: bool) {
+    fn emit_hold(&mut self, destination: Destination, pressed: bool, exact_focus: bool) {
         match destination {
+            Destination::Output(OutputButton::Key(key)) if exact_focus => {
+                self.effects.push(Effect::KeyboardOutput { key, pressed });
+            }
             Destination::Output(button) => self.out(OutputEvent::Button(button, pressed)),
             Destination::Navigation(action) => self.event(InputEvent::Navigate {
                 generation: self.generation,
+                action,
+                pressed,
+            }),
+            Destination::Keyboard(token, action) => self.event(InputEvent::KeyboardPad {
+                generation: self.generation,
+                token,
                 action,
                 pressed,
             }),
@@ -229,6 +255,20 @@ impl Engine {
         });
     }
 
+    fn toggle_keyboard(&mut self, now: Instant) {
+        if self.keyboard_token.is_none() && self.keyboard_pending_until.is_none() {
+            self.reset_pad_gate();
+            self.keyboard_pending_until = Some(now + KEYBOARD_REQUEST_TIMEOUT);
+        }
+        self.emit_system(SystemAction::ToggleKeyboard);
+    }
+
+    fn end_keyboard_request(&mut self) {
+        if self.keyboard_pending_until.take().is_some() {
+            self.reset_pad_gate();
+        }
+    }
+
     fn hold(&mut self, source: Source, destination: Destination) {
         if self
             .holds
@@ -237,16 +277,25 @@ impl Engine {
         {
             return;
         }
-        let already = self
+        let existing = self
             .holds
             .iter()
-            .any(|held| held.destination == destination);
+            .find(|held| held.destination == destination);
+        let exact_focus = existing.map_or(
+            matches!(
+                source,
+                Source::Keyboard | Source::Bottom(OutputButton::Key(_))
+            ),
+            |held| held.exact_focus,
+        );
+        let already = existing.is_some();
         self.holds.push(Held {
             source,
             destination,
+            exact_focus,
         });
         if !already {
-            self.emit_hold(destination, true);
+            self.emit_hold(destination, true, exact_focus);
         }
     }
 
@@ -256,22 +305,28 @@ impl Engine {
             if !remove(self.holds[index].source) {
                 continue;
             }
-            let destination = self.holds.remove(index).destination;
+            let Held {
+                destination,
+                exact_focus,
+                ..
+            } = self.holds.remove(index);
             if !self
                 .holds
                 .iter()
                 .any(|held| held.destination == destination)
             {
-                if self
-                    .repeat
-                    .is_some_and(|(a, _)| destination == Destination::Navigation(a))
-                {
+                if self.repeat.is_some_and(|(active, _)| {
+                    matches!(destination, Destination::Navigation(action) | Destination::Keyboard(_, action) if action == active)
+                }) {
                     self.repeat = None;
                 }
                 if let Destination::System(action) = destination {
                     self.system_repeats.remove(&action);
                 }
-                self.emit_hold(destination, false);
+                if let Destination::Keyboard(_, action) = destination {
+                    self.keyboard_repeats.remove(&action);
+                }
+                self.emit_hold(destination, false, exact_focus);
             }
         }
     }
@@ -286,6 +341,87 @@ impl Engine {
 
     pub fn native(&self) -> bool {
         self.preset.mode == OutputMode::Native
+    }
+
+    pub fn wants_passthrough(&self) -> bool {
+        self.passthrough_requested
+            && self.native()
+            && matches!(self.target, Target::Game { .. })
+            && self.main_awake
+            && self.keyboard_token.is_none()
+            && self.keyboard_pending_until.is_none()
+            && !self.devices.values().any(|device| {
+                device.controller == Controller::InputPlumber
+                    && (device.fn_active
+                        || !self.passthrough_active
+                            && (!device.held.is_empty()
+                                || device.stick_center.iter().any(Option::is_some)
+                                || device.trigger_blocked.into_iter().any(|blocked| blocked)))
+            })
+    }
+
+    pub fn keyboard_captured(&self) -> bool {
+        self.keyboard_token.is_some()
+    }
+
+    fn clear_keyboard_capture(&mut self, notify: bool) {
+        if let Some(token) = self.keyboard_token.take() {
+            self.reset_pad_gate();
+            if notify {
+                self.event(InputEvent::KeyboardPadReset {
+                    generation: self.generation,
+                    token,
+                });
+            }
+        }
+    }
+
+    pub fn keyboard_capture(&mut self, generation: u64, token: u64) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        if token == 0 {
+            self.end_keyboard_request();
+            self.clear_keyboard_capture(false);
+            return true;
+        }
+        if !self.main_awake || self.pending || self.target == Target::Disabled {
+            return false;
+        }
+        if self.keyboard_token == Some(token) {
+            return true;
+        }
+        if token <= self.latest_keyboard_token {
+            return false;
+        }
+        self.keyboard_pending_until = None;
+        self.reset_pad_gate();
+        self.keyboard_token = Some(token);
+        self.latest_keyboard_token = token;
+        true
+    }
+
+    fn reset_pad_gate(&mut self) {
+        self.repeat = None;
+        self.release(|_| true);
+        self.neutralize_gamepad();
+        self.gamepad = None;
+        self.motion = RelativeMotion::default();
+        self.scroll = RelativeMotion::default();
+        self.last_tick = None;
+        for device in self.devices.values_mut() {
+            let pass_globals =
+                [Button::Home, Button::QuickAccess].map(|button| !device.blocked.contains(&button));
+            block_device(device, &self.preset);
+            for (button, pass) in [Button::Home, Button::QuickAccess]
+                .into_iter()
+                .zip(pass_globals)
+            {
+                if pass {
+                    device.blocked.remove(&button);
+                }
+            }
+        }
     }
 
     fn direction(action: Navigation) -> bool {
@@ -304,7 +440,9 @@ impl Engine {
                 .iter()
                 .rev()
                 .find_map(|held| match held.destination {
-                    Destination::Navigation(action) if Self::direction(action) => {
+                    Destination::Navigation(action) | Destination::Keyboard(_, action)
+                        if Self::direction(action) =>
+                    {
                         Some((action, now + REPEAT_DELAY))
                     }
                     _ => None,
@@ -313,27 +451,59 @@ impl Engine {
     }
 
     fn navigate(&mut self, source: Source, action: Navigation, now: Instant) {
-        self.hold(source, Destination::Navigation(action));
+        self.hold(source, self.navigation_destination(action));
         if Self::direction(action) {
             if self.repeat.is_none_or(|(active, _)| active != action) {
                 self.repeat = Some((action, now + REPEAT_DELAY));
             }
-        } else {
+        } else if self.keyboard_token.is_none() {
             self.repeat = None;
+        } else if matches!(
+            action,
+            Navigation::Options | Navigation::PreviousTab | Navigation::NextTab
+        ) {
+            self.keyboard_repeats
+                .entry(action)
+                .or_insert(now + REPEAT_DELAY);
         }
+    }
+
+    fn navigation_destination(&self, action: Navigation) -> Destination {
+        self.keyboard_token
+            .map_or(Destination::Navigation(action), |token| {
+                Destination::Keyboard(token, action)
+            })
     }
 
     /// Poll after physical releases. A stalled loop must never replay a backlog.
     pub fn repeat_navigation(&mut self, now: Instant) {
+        if let Some(token) = self.keyboard_token {
+            for (&action, due) in &mut self.keyboard_repeats {
+                if now >= *due {
+                    self.effects.push(Effect::Event(InputEvent::KeyboardPad {
+                        generation: self.generation,
+                        token,
+                        action,
+                        pressed: true,
+                    }));
+                    *due = now + NAV_REPEAT_INTERVAL;
+                }
+            }
+        }
         if let Some((action, due)) = self.repeat {
-            if now >= due && matches!(self.target, Target::Ui { .. }) {
-                self.emit_hold(Destination::Navigation(action), true);
-                self.repeat = Some((action, now + Duration::from_millis(70)));
+            if now >= due
+                && (self.keyboard_token.is_some() || matches!(self.target, Target::Ui { .. }))
+            {
+                self.emit_hold(self.navigation_destination(action), true, false);
+                self.repeat = Some((action, now + NAV_REPEAT_INTERVAL));
             }
         }
     }
 
     pub fn close_gate(&mut self) {
+        self.keyboard_pending_until = None;
+        self.clear_keyboard_capture(true);
+        self.passthrough_requested = false;
         self.suspended = false;
         self.repeat = None;
         self.release(|_| true);
@@ -355,6 +525,7 @@ impl Engine {
         }
         self.close_gate();
         self.generation = generation;
+        self.latest_keyboard_token = 0;
         self.pending = true;
         true
     }
@@ -419,6 +590,8 @@ impl Engine {
             InputCommand::SetMainAwake(awake) => {
                 self.main_awake = awake;
                 if !awake {
+                    self.keyboard_pending_until = None;
+                    self.clear_keyboard_capture(true);
                     self.release(|_| true);
                     self.neutralize_gamepad();
                     self.home = None;
@@ -462,6 +635,7 @@ impl Engine {
             } if generation == self.generation
                 && !self.suspended
                 && self.main_awake
+                && !self.pending
                 && self.target != Target::Disabled =>
             {
                 // One atomic tap. Do not release keys still held by another source.
@@ -491,6 +665,29 @@ impl Engine {
                 && self.bottom.accepts(sequence) =>
             {
                 self.bottom_action(action)
+            }
+            InputCommand::BottomEditorKey {
+                generation,
+                sequence,
+                token,
+                key,
+                ctrl,
+                alt,
+                shift,
+            } if generation == self.generation
+                && self.target != Target::Disabled
+                && !self.pending
+                && self.main_awake
+                && self.bottom.accepts(sequence) =>
+            {
+                self.event(InputEvent::BottomEditorKey {
+                    generation,
+                    token,
+                    key,
+                    ctrl,
+                    alt,
+                    shift,
+                });
             }
             _ => (),
         }
@@ -547,7 +744,7 @@ impl Engine {
                     axes[axis.index()] = sanitize_axis(axis, axes[axis.index()]);
                 }
                 let controller = Controller::from_info(&info);
-                if self.preset.fn_button.is_some() && controller == Controller::InputPlumber {
+                if controller == Controller::InputPlumber {
                     if let Some((&peer, _)) = self
                         .devices
                         .iter()
@@ -582,12 +779,34 @@ impl Engine {
                 if !self.devices.contains_key(&device) {
                     return;
                 }
+                self.end_keyboard_request();
+                self.clear_keyboard_capture(true);
                 self.stop_controller(device);
                 self.devices.remove(&device);
                 if self.observe == Some(device) {
                     self.observe = None;
                 }
                 self.event(InputEvent::DeviceRemoved { device });
+            }
+            PhysicalEvent::Resync { device, held, axes } => {
+                self.release(|source| source.belongs(device));
+                if let Some(state) = self.devices.get_mut(&device) {
+                    state.held = held.into_iter().collect();
+                    state.blocked.clear();
+                    for &axis in Axis::ALL {
+                        let value = sanitize_axis(axis, axes[axis.index()]);
+                        state.axes[axis.index()] = value;
+                        if axis.trigger() && value >= self.preset.triggers.press {
+                            state.held.insert(trigger_button(axis));
+                        }
+                    }
+                    block_device(state, &self.preset);
+                }
+                if let Some(modifier) = self.preset.fn_button.filter(|_| self.native()) {
+                    if self.devices.contains_key(&device) {
+                        self.update_fn(device, modifier);
+                    }
+                }
             }
             PhysicalEvent::Button {
                 device,
@@ -606,11 +825,10 @@ impl Engine {
     // The verified InputPlumber keyboard and Xbox nodes belong to one handheld.
     fn shares_controller(&self, first: u64, second: u64) -> bool {
         first == second
-            || self.preset.fn_button.is_some()
-                && matches!(
-                    (self.devices.get(&first), self.devices.get(&second)),
-                    (Some(first), Some(second)) if first.controller == second.controller
-                )
+            || matches!(
+                (self.devices.get(&first), self.devices.get(&second)),
+                (Some(first), Some(second)) if first.controller == second.controller
+            )
     }
 
     fn observing(&self, id: u64) -> bool {
@@ -660,6 +878,12 @@ impl Engine {
                 continue;
             }
             let was_active = std::mem::replace(&mut device.fn_active, active);
+            if self.keyboard_token.is_some()
+                || !matches!(self.target, Target::Game { .. })
+                || self.preset.mode != OutputMode::KeyboardMouse
+            {
+                continue;
+            }
             for index in 0..2 {
                 let before = self.preset.stick_for_layer(index, was_active);
                 let after = self.preset.stick_for_layer(index, active);
@@ -752,14 +976,19 @@ impl Engine {
                     generation: self.generation,
                 });
             }
-        } else if matches!(self.target, Target::Game { .. })
-            && self.preset.mode == OutputMode::KeyboardMouse
-            && self.preset.fn_button == Some(button)
-        {
+        } else if self.modifier() == Some(button) {
             self.update_fn(id, button);
         } else if pressed {
             let source = Source::Pad(id, button);
-            if matches!(self.target, Target::Ui { .. }) {
+            if self.keyboard_shortcut(button, fn_layer) {
+                self.toggle_keyboard(now);
+            } else if self.keyboard_pending_until.is_some() {
+                self.devices
+                    .get_mut(&id)
+                    .expect("existing device")
+                    .blocked
+                    .insert(button);
+            } else if self.keyboard_token.is_some() || matches!(self.target, Target::Ui { .. }) {
                 if let Some(action) = navigation(button) {
                     self.navigate(source, action, now);
                 }
@@ -773,6 +1002,32 @@ impl Engine {
             }
         } else {
             self.release_navigation(Source::Pad(id, button), now);
+        }
+    }
+
+    fn modifier(&self) -> Option<Button> {
+        if matches!(self.target, Target::Ui { .. }) {
+            Some(Button::BackLeft)
+        } else if self.native() && !self.keyboard_shortcut(Button::Up, true) {
+            None
+        } else {
+            self.preset.fn_button
+        }
+    }
+
+    fn keyboard_shortcut(&self, button: Button, fn_layer: bool) -> bool {
+        match self.target {
+            Target::Ui { .. } => fn_layer && button == Button::Up,
+            Target::Game { .. } => matches!(
+                fn_layer
+                    .then(|| self.preset.fn_bindings.get(&button))
+                    .flatten()
+                    .or_else(|| self.preset.bindings.get(&button)),
+                Some(Binding::System {
+                    action: SystemAction::ToggleKeyboard
+                })
+            ),
+            Target::Disabled => false,
         }
     }
 
@@ -796,7 +1051,9 @@ impl Engine {
                 return;
             }
             Binding::System { action } => {
-                if matches!(self.target, Target::Game { .. })
+                if action == SystemAction::ToggleKeyboard {
+                    self.toggle_keyboard(now);
+                } else if matches!(self.target, Target::Game { .. })
                     && self.preset.mode == OutputMode::KeyboardMouse
                 {
                     if action.repeats() {
@@ -945,6 +1202,8 @@ impl Engine {
         if self.main_awake
             && matches!(self.target, Target::Game { .. })
             && !observed
+            && self.keyboard_token.is_none()
+            && self.keyboard_pending_until.is_none()
             && self.preset.mode == OutputMode::Gamepad
         {
             self.update_gamepad(id);
@@ -953,8 +1212,24 @@ impl Engine {
 
     fn update_stick(&mut self, id: u64, index: usize, now: Instant) {
         let observed = self.observing(id);
+        let keyboard = self.keyboard_token.is_some();
         let device = self.devices.get_mut(&id).expect("existing device");
-        let config = self.preset.stick_for_layer(index, device.fn_active);
+        if self.keyboard_pending_until.is_some() {
+            let deadzone = self
+                .preset
+                .stick_for_layer(index, device.fn_active)
+                .deadzone;
+            block_stick(device, index, deadzone);
+            return;
+        }
+        let config = if keyboard {
+            StickConfig::for_mode(StickMode::Directions)
+        } else {
+            self.preset.stick_for_layer(
+                index,
+                device.fn_active && matches!(self.target, Target::Game { .. }),
+            )
+        };
         let (x, y) = vector(device, index);
         let magnitude = x.hypot(y);
         if device.stick_center[index].is_some_and(|center| magnitude <= center) {
@@ -965,8 +1240,11 @@ impl Engine {
         } else if magnitude >= config.deadzone + config.hysteresis {
             device.stick_active[index] = true;
         }
-        let direction = if matches!(self.target, Target::Ui { .. })
-            && !observed
+        let direction = if (if keyboard {
+            index == 0
+        } else {
+            matches!(self.target, Target::Ui { .. })
+        }) && !observed
             && device.stick_active[index]
             && device.stick_center[index].is_none()
         {
@@ -988,6 +1266,7 @@ impl Engine {
         let fn_layer = device.fn_active;
         let previous = device.stick_directions[index];
         let digital = if matches!(self.target, Target::Game { .. })
+            && !keyboard
             && self.preset.mode == OutputMode::KeyboardMouse
             && config.mode == StickMode::Directions
             && !observed
@@ -1024,6 +1303,9 @@ impl Engine {
                     let binding =
                         self.preset.directions_for_layer(index, fn_layer)[direction].clone();
                     self.bind(Source::StickDirection(id, index, direction), binding, now);
+                    if self.keyboard_pending_until.is_some() {
+                        break;
+                    }
                 }
             }
         }
@@ -1079,6 +1361,9 @@ impl Engine {
     }
 
     pub fn tick_timeouts(&mut self, now: Instant) {
+        if self.keyboard_pending_until.is_some_and(|due| due <= now) {
+            self.end_keyboard_request();
+        }
         if self
             .devices
             .values()
@@ -1108,7 +1393,10 @@ impl Engine {
 
     /// Run after receiving physical releases, including releases detected on this tick.
     pub fn tick_game_output(&mut self, now: Instant) {
-        if !self.main_awake {
+        if !self.main_awake
+            || self.keyboard_token.is_some()
+            || self.keyboard_pending_until.is_some()
+        {
             return;
         }
         if !matches!(self.target, Target::Game { .. })
@@ -1271,6 +1559,8 @@ fn navigation(button: Button) -> Option<Navigation> {
         Button::LeftShoulder => Navigation::PreviousTab,
         Button::RightShoulder => Navigation::NextTab,
         Button::LeftTrigger => Navigation::Top,
+        Button::Select => Navigation::Select,
+        Button::RightTrigger => Navigation::RightTrigger,
         _ => return None,
     })
 }

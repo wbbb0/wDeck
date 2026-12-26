@@ -1,7 +1,7 @@
 use super::*;
 use anyhow::{ensure, Context as _, Result};
 use i_slint_backend_winit::{
-    winit::event::{ElementState, KeyEvent, Touch, TouchPhase, WindowEvent},
+    winit::event::{ElementState, KeyEvent, MouseButton, Touch, TouchPhase, WindowEvent},
     EventResult, WinitWindowAccessor,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -52,7 +52,6 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     w.on_context(|s| dispatch(Action::Context(s.to_string())));
     w.on_amount(|s, q| dispatch(Action::Range(s.to_string(), q)));
     w.on_gesture(|op, x, y| dispatch(Action::Gesture(op.to_string(), x, y)));
-    w.on_press(|n, b| dispatch(Action::Key(n as usize, b)));
     w.on_touch(|op, x, y| dispatch(Action::Touch(op.to_string(), x, y)));
     w.on_wheel(|x, y| dispatch(Action::Wheel(x, y)));
     w.on_scroll_input(|surface, phase, delta| {
@@ -76,6 +75,16 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     let weak = w.as_weak();
     w.window().on_winit_window_event(move |_, event| {
         match event {
+            // Slint's X11 TextInput uses the primary selection on middle click.
+            WindowEvent::MouseInput {
+                button: MouseButton::Middle,
+                ..
+            } if weak
+                .upgrade()
+                .is_some_and(|w| w.get_editing() && w.get_secret()) =>
+            {
+                return EventResult::PreventDefault;
+            }
             WindowEvent::Focused(false) => dispatch(Action::WindowBlur),
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -172,6 +181,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         art: Cache::new(),
         edit: None,
         editor_limit: 0,
+        editor_token: 0,
         pointer_action: false,
         memory: HashMap::new(),
         keyboard: Keyboard::default(),

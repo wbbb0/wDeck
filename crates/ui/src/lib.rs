@@ -117,7 +117,7 @@ impl<'a> OperationHint<'a> {
         self.show_hint = show;
         self
     }
-    fn render(self) -> Option<Hint> {
+    pub fn render(self) -> Option<Hint> {
         (self.show_hint && self.nav != Nav::Home && !self.label.is_empty())
             .then(|| hint(self.nav, self.label, self.emphasis, self.disabled))
     }
@@ -156,6 +156,7 @@ fn hint(nav: Nav, label: &str, tone: Emphasis, disabled: bool) -> Hint {
 pub trait Application: 'static {
     fn handle(&mut self, c: &mut Context, event: Action);
     fn render(&mut self, c: &mut Context);
+    fn render_underlay(&mut self, _c: &mut Context) {}
     /// Apply a drag or animation step, returning whether the viewport moved.
     fn scroll(&mut self, _surface: Surface, _delta: f32) -> bool {
         false
@@ -182,7 +183,6 @@ pub enum Action {
     StopScroll,
     ScrollPress,
     WindowBlur,
-    Key(usize, bool),
     Touch(String, f32, f32),
     Resize,
     Render,
@@ -201,7 +201,11 @@ impl Action {
                     | Event::HomeTab(_)
                     | Event::Library { .. }
                     | Event::Tasks(_)
-                    | Event::Network(NetworkEvent::Result { .. })
+                    | Event::Network(
+                        NetworkEvent::Result { .. }
+                            | NetworkEvent::Discovered { .. }
+                            | NetworkEvent::DiscoveryReset
+                    )
                     | Event::Browse(_)
                     | Event::Pick { .. }
                     | Event::OpenPath(_)
@@ -260,7 +264,7 @@ pub struct Context {
     adjusting: Option<input::Adjustment>,
     input_epoch: u64,
     pub task: String,
-    pub keyboard: Keyboard,
+    keyboard: Keyboard,
     pub remote: Option<Panel>,
     underlay: Option<Panel>,
     categories: Option<settings::Categories>,
@@ -270,6 +274,7 @@ pub struct Context {
     art: Cache,
     edit: Option<Edit>,
     editor_limit: usize,
+    editor_token: u64,
     pointer_action: bool,
     memory: HashMap<String, Bookmark>,
     exit_token: Option<u64>,
@@ -285,6 +290,23 @@ pub struct Context {
     pub status: Status,
 }
 impl Context {
+    pub fn sidebar(&self) -> bool {
+        self.role == Role::Shell || self.w.get_nested_sidebar()
+    }
+
+    fn reset_nested_sidebar(&mut self, nested: bool) {
+        self.clear();
+        self.set_page(None);
+        self.adjusting = None;
+        self.w.set_on_rail(false);
+        self.w.set_restart_dialog(true);
+        self.show_dialog(None);
+        self.w.set_dialog_data(Default::default());
+        self.w.set_restart_dialog(false);
+        let _ = self.w.get_sidebar_progress();
+        self.w.set_nested_sidebar(nested);
+    }
+
     fn renders_underlay(&self) -> bool {
         self.role == Role::Home && self.w.get_scene_visible()
     }
@@ -294,6 +316,7 @@ impl Context {
     fn layer_state(&self, active: bool, closing: bool, direction: i32) {
         let sample = || {
             let _ = self.w.get_layer_progress();
+            let _ = self.w.get_sidebar_progress();
             let _ = self.w.get_slide_progress();
             let _ = self.w.get_enter_progress();
         };
@@ -483,21 +506,51 @@ impl Context {
     fn editor(&mut self, title: &str, initial: &str, limit: usize, secret: bool, edit: Edit) {
         self.edit = Some(edit);
         self.editor_limit = limit;
+        self.editor_token = self.editor_token.wrapping_add(1).max(1);
         self.w.set_secret(secret);
         self.keyboard = Keyboard::default();
-        self.keyboard.show(&self.w);
+        self.keyboard.render(&self.w);
+        self.w.set_keyboard_top(false);
         self.w.set_editor_title(title.into());
         self.w
             .set_value(if secret { "".into() } else { initial.into() });
-        self.w
-            .set_editor_keys(!self.pointer_action || self.status.auto_keyboard);
+        self.w.set_editor_keys(
+            self.status.auto_keyboard || (!self.pointer_action && !self.status.bottom_keyboard),
+        );
         self.w.set_editing(true);
+        self.publish_editor();
+    }
+    fn publish_editor(&mut self) {
+        if self.active && self.status.keyboard_routing {
+            self.send(Command::Editor {
+                token: if self.edit.is_some() {
+                    self.editor_token
+                } else {
+                    0
+                },
+                visible: self.edit.is_some() && self.w.get_editor_keys(),
+            });
+        }
+    }
+    fn editor_keyboard(&mut self, show: bool) {
+        if self.w.get_editor_keys() != show {
+            self.keyboard.reset();
+            self.keyboard.render(&self.w);
+            self.w.set_editor_keys(show);
+            self.publish_editor();
+        }
     }
     fn end_edit(&mut self) {
+        if !self.w.get_editing() {
+            return;
+        }
         self.edit = None;
         self.w.set_value("".into());
         self.w.set_secret(false);
         self.w.set_editing(false);
+        self.w.set_editor_keys(false);
+        self.keyboard.reset();
+        self.publish_editor();
     }
     pub fn set_page(&mut self, p: Option<Page>) {
         let identity = |page: &Page| page.dialog().then(|| (page.id.clone(), page.revision));
@@ -614,13 +667,8 @@ impl Context {
         );
     }
     pub fn render_panel(&mut self, p: &mut Panel, focused: bool) -> SheetData {
-        p.render(
-            &mut self.art,
-            &self.w,
-            self.role == Role::Shell,
-            focused,
-            self.input_epoch,
-        )
+        let sidebar = self.sidebar();
+        p.render(&mut self.art, &self.w, sidebar, focused, self.input_epoch)
     }
 
     /// A read-only companion to the active sheet. On narrow displays callers
@@ -809,6 +857,7 @@ impl Runtime {
                     && !self.c.w.get_motion_busy()
                     && self.c.w.get_motion_mode() != MotionPhase::LaunchWaiting
                     && !self.c.w.get_editing()
+                    && !(surface == Surface::Switcher && self.c.sidebar())
                     && (surface == Surface::Sheet
                         || !self.c.w.get_modal() && !self.c.w.get_dropdown()) =>
             {
@@ -869,7 +918,7 @@ impl Runtime {
                 self.stop_scroll();
             }
             Action::Receive(event @ Event::Tasks(_))
-                if scrolling && self.app.scroll_target_changed(event) =>
+                if scrolling && !self.c.sidebar() && self.app.scroll_target_changed(event) =>
             {
                 self.stop_scroll();
             }
@@ -878,14 +927,17 @@ impl Runtime {
                 | Event::HomeTab(_)
                 | Event::OpenPath(_)
                 | Event::Pick { .. }
-                | Event::Network(NetworkEvent::Result { .. })
+                | Event::Network(
+                    NetworkEvent::Result { .. }
+                    | NetworkEvent::Discovered { .. }
+                    | NetworkEvent::DiscoveryReset,
+                )
                 | Event::Browse(_)
                 | Event::LocationsChanged,
             )
             | Action::Nav(_)
             | Action::Receive(Event::Navigate(_))
             | Action::Tab(_)
-            | Action::Key(..)
             | Action::Wheel(..)
             | Action::Resize
             | Action::Click(_)
@@ -993,7 +1045,7 @@ impl Runtime {
                     } else {
                         c.waiting_art.clear();
                     }
-                    if c.role == Role::Switcher {
+                    if c.role == Role::Switcher && !c.sidebar() {
                         self.app.handle(c, event);
                         self.render();
                     }
@@ -1014,7 +1066,11 @@ impl Runtime {
                 event = Action::Render;
             }
             Action::Receive(Event::Status(status)) => {
+                let routing_started = status.keyboard_routing && !c.status.keyboard_routing;
                 c.status = status;
+                if routing_started && c.edit.is_some() {
+                    c.publish_editor();
+                }
                 window::status(&c.w, &c.status);
                 return;
             }
@@ -1047,10 +1103,24 @@ impl Runtime {
                 generation,
                 active,
                 visible,
+                sidebar,
                 ref task,
             }) => {
+                let nested = c.role == Role::Switcher && active && sidebar;
+                let sidebar_changed = c.w.get_nested_sidebar() != nested;
+                if sidebar_changed {
+                    c.reset_nested_sidebar(nested);
+                }
                 let switched = c.task != *task;
-                if generation != c.link.generation || active != c.active || switched {
+                let changed = generation != c.link.generation
+                    || active != c.active
+                    || switched
+                    || sidebar_changed;
+                if changed {
+                    c.keyboard.reset();
+                    if c.edit.is_some() {
+                        c.keyboard.render(&c.w);
+                    }
                     c.input_epoch = c.input_epoch.saturating_add(1);
                     c.invalidate_dialog_press();
                     c.adjusting = None;
@@ -1080,6 +1150,9 @@ impl Runtime {
                     c.layer_state(active, false, 0);
                 } else {
                     c.w.set_active(active);
+                }
+                if changed && active && !switched && c.edit.is_some() {
+                    c.publish_editor();
                 }
                 if !active || switched {
                     c.adjusting = None;
@@ -1113,6 +1186,7 @@ impl Runtime {
                                         c.w.set_application_items(Default::default());
                                         c.w.set_recent(Default::default());
                                         c.w.set_data(Default::default());
+                                        c.w.set_switcher_data(Default::default());
                                         c.w.set_dialog_data(Default::default());
                                     }
                                 }
@@ -1154,10 +1228,21 @@ impl Runtime {
         {
             return;
         }
+        if c.edit.is_some() && matches!(event, Action::WindowBlur | Action::Resize) {
+            if matches!(event, Action::WindowBlur) {
+                c.keyboard.reset();
+            } else {
+                c.keyboard.cancel_touch();
+            }
+            c.keyboard.render(&c.w);
+        }
         if !c.active
             && c.role == Role::Shell
             && c.w.get_main_keyboard()
-            && matches!(event, Action::Touch(..) | Action::Custom(_))
+            && matches!(
+                event,
+                Action::Touch(..) | Action::Custom(_) | Action::WindowBlur
+            )
         {
             self.app.handle(c, event);
             return;
@@ -1192,17 +1277,19 @@ impl Runtime {
                 )
         });
         c.w.set_show_detail(false);
+        let sidebar = c.sidebar();
         c.w.set_floating_reader(
-            c.role == Role::Shell && c.remote.as_ref().is_some_and(|p| p.page.floating_reader()),
+            sidebar && c.remote.as_ref().is_some_and(|p| p.page.floating_reader()),
         );
         c.w.set_wide_editor(editor);
         c.w.set_subpage(full && (c.role == Role::Home || editor));
         let settings_preview = c.render_categories();
         let map_visible = c.render_device_map();
-        if !full || (c.role == Role::Shell && !editor) {
+        self.app.render_underlay(c);
+        let compact = sidebar && !editor;
+        if !full || compact {
             self.app.render(c);
         }
-        let compact = c.role == Role::Shell && !editor;
         let dropdown = c.local.as_ref().is_some_and(|p| p.choice.is_some());
         if c.w.get_dropdown() != dropdown {
             c.cancel_scroll(Surface::Sheet);
@@ -1243,17 +1330,7 @@ impl Runtime {
             }
         }
         if c.edit.is_some() {
-            let mut actions = vec![
-                (Nav::B, "取消"),
-                (Nav::A, "按键"),
-                (Nav::X, "退格"),
-                (Nav::Rb, "切换大小写"),
-                (Nav::Y, "确定"),
-            ];
-            if !c.w.get_secret() {
-                actions.insert(3, (Nav::Lt, "粘贴"));
-            }
-            hints(&c.w, &actions);
+            hints(&c.w, &[]);
         } else if dropdown {
             hints(&c.w, &[(Nav::B, "取消"), (Nav::A, "选择")]);
         } else if map_visible && !dialog {

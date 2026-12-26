@@ -288,4 +288,65 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
         InputEvent::Error { .. }
     ));
     assert!(route.observed.try_recv().is_err());
+
+    // The passive keyboard retains the original native game's X11 focus lease.
+    focus(windows[0]);
+    generation += 1;
+    route.begin(generation);
+    route.confirm(generation, windows[0], &Preset::native());
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::FocusReady { generation }
+    );
+    let token = 87;
+    route.command(InputCommand::KeyboardCapture { generation, token });
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::KeyboardCaptureReady { generation, token }
+    );
+    route.pad_button(Button::LeftTrigger, true);
+    let pad = |pressed| InputEvent::KeyboardPad {
+        generation,
+        token,
+        action: Navigation::Top,
+        pressed,
+    };
+    assert_eq!(route.observed.try_recv().unwrap(), pad(true));
+    assert!(keys().is_empty());
+    let touch = |generation| InputCommand::TouchKey {
+        generation,
+        key: Key::A,
+        ctrl: true,
+        alt: false,
+        shift: false,
+    };
+    route.command(touch(generation - 1));
+    assert!(keys().is_empty());
+    route.command(touch(generation));
+    let (modifier, key) = chord_codes[0];
+    assert_eq!(
+        keys(),
+        [
+            (windows[0], modifier, true),
+            (windows[0], key, true),
+            (windows[0], key, false),
+            (windows[0], modifier, false),
+        ]
+    );
+    focus(windows[1]);
+    route.command(touch(generation));
+    assert!(keys().is_empty());
+    assert_eq!(route.observed.try_recv().unwrap(), pad(false));
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::KeyboardPadReset { generation, token }
+    );
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::OutputLost { generation }
+    );
+    assert!(matches!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::Error { .. }
+    ));
 }

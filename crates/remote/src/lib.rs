@@ -1,18 +1,14 @@
 //! A credential and its connection are scoped to one immutable endpoint.
 //! Neither browsing nor a worker receives a mount point or a library path.
 mod pipe;
+mod pool;
+mod private_io;
 mod reader;
 mod smb;
-use pipe::Pipe;
+mod vault;
+
+pub use pool::{Client, Pool, Reader};
 pub use reader::reader_main;
-use std::{
-    collections::HashMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
-    time::{Duration, Instant},
-};
 use wdeck_protocol::{
     ConnectionInfo, Endpoint, NetworkError, NetworkProtocol, NetworkSummary, RemoteItem, RemotePath,
 };
@@ -59,6 +55,14 @@ fn validate(endpoint: &Endpoint, shares: bool) -> Result<()> {
     }
     check_parts(&endpoint.base)
 }
+fn routes_match(a: &Endpoint, b: &Endpoint) -> bool {
+    a.host == b.host
+        && a.port == b.port
+        && a.base == b.base
+        && a.user == b.user
+        && a.protocol == b.protocol
+}
+
 pub fn save(items: &mut Vec<ConnectionInfo>, mut info: ConnectionInfo) -> Result<ConnectionInfo> {
     validate(&info.endpoint, false)?;
     if info.label.trim().is_empty() {
@@ -80,236 +84,13 @@ pub fn save(items: &mut Vec<ConnectionInfo>, mut info: ConnectionInfo) -> Result
             .iter_mut()
             .find(|i| i.key == info.key && i.revision == info.revision)
             .ok_or(NetworkError::Changed)?;
-        if old.endpoint != info.endpoint {
-            info.revision += 1
+        if !routes_match(&old.endpoint, &info.endpoint) {
+            info.revision = info.revision.checked_add(1).ok_or(NetworkError::Limit)?;
         }
         *old = info.clone();
     }
     Ok(info)
 }
-#[derive(Default, Clone)]
-pub struct Pool(Arc<Mutex<HashMap<String, Arc<Slot>>>>);
-struct Slot {
-    key: String,
-    endpoint: Endpoint,
-    revision: u64,
-    revoked: AtomicBool,
-    // Two lanes prevent an active transfer from blocking explicit directory
-    // requests. Both borrow the same login, never another connection's.
-    browse: Mutex<State>,
-    transfer: Mutex<State>,
-    password: Mutex<Option<Secret>>,
-}
-#[derive(Default)]
-struct State {
-    pipe: Option<Pipe>,
-    last: Option<Instant>,
-}
-struct Secret(String);
-impl Drop for Secret {
-    fn drop(&mut self) {
-        for b in unsafe { self.0.as_bytes_mut() } {
-            unsafe { std::ptr::write_volatile(b, 0) }
-        }
-    }
-}
-impl Slot {
-    fn new(info: &ConnectionInfo) -> Self {
-        Self {
-            key: info.key.clone(),
-            endpoint: info.endpoint.clone(),
-            revision: info.revision,
-            revoked: AtomicBool::new(false),
-            browse: Mutex::default(),
-            transfer: Mutex::default(),
-            password: Mutex::default(),
-        }
-    }
-}
-impl Pool {
-    pub fn summary(&self, info: ConnectionInfo) -> NetworkSummary {
-        let pool = self.0.lock().unwrap();
-        let slot = pool.get(&info.key);
-        let busy = slot.is_some_and(|s| Arc::strong_count(s) > 1);
-        let connected = slot.is_some_and(|s| {
-            [&s.browse, &s.transfer]
-                .iter()
-                .any(|lane| lane.try_lock().is_ok_and(|v| v.pipe.is_some()))
-        });
-        let remembered = slot.is_some_and(|s| s.password.lock().unwrap().is_some());
-        NetworkSummary {
-            remembered,
-            info,
-            connected,
-            busy,
-        }
-    }
-    pub fn expire(&self) {
-        let mut pool = self.0.lock().unwrap();
-        pool.retain(|_, slot| {
-            let mut used = Arc::strong_count(slot) > 1;
-            for lane in [&slot.browse, &slot.transfer] {
-                if let Ok(mut state) = lane.try_lock() {
-                    if state
-                        .last
-                        .is_some_and(|t| t.elapsed() >= Duration::from_secs(60))
-                    {
-                        state.pipe = None;
-                    }
-                    used |= state.pipe.is_some();
-                } else {
-                    used = true
-                }
-            }
-            if !used && !slot.endpoint.remember_session {
-                slot.password.lock().unwrap().take();
-            }
-            used || slot.password.lock().unwrap().is_some()
-        });
-    }
-    pub fn disconnect(&self, key: &str) {
-        if let Some(slot) = self.0.lock().unwrap().remove(key) {
-            slot.revoked.store(true, Ordering::Release)
-        }
-    }
-    pub fn access(&self, info: &ConnectionInfo) -> Client {
-        let mut pool = self.0.lock().unwrap();
-        let slot = pool
-            .entry(info.key.clone())
-            .or_insert_with(|| Arc::new(Slot::new(info)));
-        if slot.revision != info.revision || slot.endpoint != info.endpoint {
-            slot.revoked.store(true, Ordering::Release);
-            *slot = Arc::new(Slot::new(info));
-        }
-        Client(slot.clone())
-    }
-    pub fn probe(
-        endpoint: Endpoint,
-        shares: bool,
-        password: Option<String>,
-        cancel: &dyn Fn() -> bool,
-    ) -> Result<Vec<RemoteItem>> {
-        validate(&endpoint, shares)?;
-        let client = Client(Arc::new(Slot::new(&ConnectionInfo {
-            endpoint,
-            ..Default::default()
-        })));
-        client.use_reader(password, cancel, |reader| reader.list(&[], shares))
-    }
-}
-#[derive(Clone)]
-pub struct Client(Arc<Slot>);
-impl Client {
-    pub fn matches(&self, path: &RemotePath) -> bool {
-        self.0.key == path.key
-            && self.0.revision == path.revision
-            && !self.0.revoked.load(Ordering::Acquire)
-    }
-    pub fn use_reader<T, E: From<NetworkError>>(
-        &self,
-        password: Option<String>,
-        cancel: &dyn Fn() -> bool,
-        action: impl FnOnce(&mut Reader) -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E> {
-        self.use_lane(&self.0.browse, password, cancel, action)
-    }
-    pub fn transfer<T, E: From<NetworkError>>(
-        &self,
-        password: Option<String>,
-        cancel: &dyn Fn() -> bool,
-        action: impl FnOnce(&mut Reader) -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E> {
-        self.use_lane(&self.0.transfer, password, cancel, action)
-    }
-    fn use_lane<T, E: From<NetworkError>>(
-        &self,
-        lane: &Mutex<State>,
-        password: Option<String>,
-        cancel: &dyn Fn() -> bool,
-        action: impl FnOnce(&mut Reader) -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E> {
-        let slot = &self.0;
-        let stopped = || slot.revoked.load(Ordering::Acquire) || cancel();
-        let mut state = loop {
-            if stopped() {
-                return Err(NetworkError::Cancelled.into());
-            }
-            if let Ok(s) = lane.try_lock() {
-                break s;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        };
-        let endpoint = &slot.endpoint;
-        let submitted = password.map(Secret);
-        if let Some(secret) = &submitted {
-            if secret.0.len() > 255 || secret.0.contains('\0') {
-                return Err(NetworkError::Invalid.into());
-            }
-            state.pipe = None;
-        }
-        let pass = if endpoint.user.is_empty() || state.pipe.is_some() {
-            String::new()
-        } else if let Some(secret) = &submitted {
-            secret.0.clone()
-        } else if let Some(secret) = slot.password.lock().unwrap().as_ref() {
-            secret.0.clone()
-        } else {
-            return Err(NetworkError::Password.into());
-        };
-        let mut reader = Reader {
-            pipe: match state.pipe.take() {
-                Some(pipe) => pipe,
-                None => match Pipe::start(endpoint.clone(), pass, &stopped) {
-                    Ok(pipe) => pipe,
-                    Err(e) => {
-                        return Err(e.into());
-                    }
-                },
-            },
-            stopped: &stopped,
-            denied: false,
-        };
-        let result = action(&mut reader);
-        if result.is_ok() && !stopped() {
-            if submitted.is_some() {
-                *slot.password.lock().unwrap() = submitted;
-            }
-            state.pipe = Some(reader.pipe);
-            state.last = Some(Instant::now());
-        } else if reader.denied {
-            slot.password.lock().unwrap().take();
-        }
-        result
-    }
-}
-pub struct Reader<'a> {
-    pipe: Pipe,
-    stopped: &'a dyn Fn() -> bool,
-    denied: bool,
-}
-impl Reader<'_> {
-    pub fn list(&mut self, path: &[String], shares: bool) -> Result<Vec<RemoteItem>> {
-        check_parts(path)?;
-        let r = self.pipe.list(path, shares, self.stopped);
-        self.denied |= matches!(r, Err(NetworkError::Denied));
-        r
-    }
-    pub fn stream(
-        &mut self,
-        path: &[String],
-        sink: impl FnMut(&[u8]) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        check_parts(path)?;
-        let r = self.pipe.stream(path, self.stopped, sink);
-        self.denied |= r
-            .as_ref()
-            .err()
-            .and_then(|e| e.downcast_ref::<NetworkError>())
-            == Some(&NetworkError::Denied);
-        r
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

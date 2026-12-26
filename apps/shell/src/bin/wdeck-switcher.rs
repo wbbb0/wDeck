@@ -2,18 +2,30 @@
 mod memory;
 #[path = "wdeck-switcher/preview.rs"]
 mod preview;
+#[path = "../sidebar.rs"]
+mod sidebar;
 use wdeck_protocol::*;
 use wdeck_ui::{
     hints,
     scroll::{Axis, Surface},
-    sync_rows, Action, Context, Line, SheetData, Size,
+    sync_rows, Action, Context, Line, OperationHint, SheetData, Size,
 };
 
 fn main() -> anyhow::Result<()> {
     wdeck_ui::run(Role::Switcher, Switcher::default())
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Presentation {
+    #[default]
+    Hidden,
+    Tasks,
+    Sidebar,
+}
+
 #[derive(Default)]
 struct Switcher {
+    sidebar: sidebar::Sidebar,
+    presented: Presentation,
     previews: preview::Previews,
     memory: memory::Memory,
     cards: Vec<Card>,
@@ -60,6 +72,36 @@ fn task_line(card: &Card, c: &mut Context) -> Line {
     }
 }
 impl Switcher {
+    fn begin_previews(&mut self, c: &mut Context) {
+        self.previews.activate(true);
+        c.w.set_preview_fade_task(Default::default());
+        let _ = c.w.get_preview_progress();
+        self.dragging = true;
+    }
+
+    fn cancel_pending(&mut self) {
+        self.pending.clear();
+        self.pending_run = None;
+        self.pending_action.clear();
+    }
+
+    fn footer_hints(&self) -> [(Nav, &str); 4] {
+        let selected = self.cards.get(self.index);
+        [
+            (Nav::Lt, "主页"),
+            (Nav::X, selected.and_then(actionable_close).unwrap_or("")),
+            (Nav::B, if self.cards.is_empty() { "返回" } else { "" }),
+            (
+                Nav::Y,
+                if selected.is_some_and(|card| card.terminate_run.is_some()) {
+                    "任务操作"
+                } else {
+                    ""
+                },
+            ),
+        ]
+    }
+
     fn with_preview(&self, mut line: Line, card: Option<&Card>) -> Line {
         line.value = self.memory.label(line.id.as_str()).into();
         line.snapshot = card
@@ -159,6 +201,38 @@ impl wdeck_ui::Application for Switcher {
     }
 
     fn handle(&mut self, c: &mut Context, event: Action) {
+        if let Action::Receive(Event::Activation { active, .. }) = &event {
+            let next = match (*active, c.sidebar()) {
+                (false, _) => Presentation::Hidden,
+                (true, true) => Presentation::Sidebar,
+                (true, false) => Presentation::Tasks,
+            };
+            let previous = std::mem::replace(&mut self.presented, next);
+            if previous == Presentation::Sidebar && next != Presentation::Sidebar {
+                self.sidebar.close(c);
+                c.w.set_on_rail(false);
+            }
+            if *active && (previous == Presentation::Sidebar || next == Presentation::Sidebar) {
+                if previous == Presentation::Hidden {
+                    self.begin_previews(c);
+                }
+                self.cancel_pending();
+                self.transition = None;
+                if next == Presentation::Sidebar {
+                    self.sidebar.handle(c, event);
+                }
+                return;
+            }
+        }
+        if self.presented == Presentation::Sidebar
+            && !matches!(
+                event,
+                Action::Receive(Event::Tasks(_) | Event::TaskMemory(_))
+            )
+        {
+            self.sidebar.handle(c, event);
+            return;
+        }
         match event {
             Action::Receive(Event::Transition { visual, .. }) => {
                 self.transition = visual.map(|spec| {
@@ -206,8 +280,7 @@ impl wdeck_ui::Application for Switcher {
                             }
                     })
                 {
-                    self.pending.clear();
-                    self.pending_run = None;
+                    self.cancel_pending();
                     c.clear();
                 }
             }
@@ -220,15 +293,11 @@ impl wdeck_ui::Application for Switcher {
                 self.transition = None;
                 c.w.set_origin_card(Line::default());
                 c.w.set_anchor_card(Line::default());
-                c.w.set_data(SheetData::default());
+                c.w.set_switcher_data(SheetData::default());
             }
             Action::Receive(Event::Activation { active: true, .. }) => {
-                self.previews.activate(true);
-                c.w.set_preview_fade_task(Default::default());
-                let _ = c.w.get_preview_progress();
-                self.dragging = true;
-                self.pending.clear();
-                self.pending_run = None;
+                self.begin_previews(c);
+                self.cancel_pending();
                 self.transition = None;
                 c.clear();
             }
@@ -291,15 +360,15 @@ impl wdeck_ui::Application for Switcher {
         self.index = self.index.min(self.cards.len().saturating_sub(1));
         self.scroll = self.rows().reveal(self.scroll, self.index / 3);
     }
-    fn render(&mut self, c: &mut Context) {
+    fn render_underlay(&mut self, c: &mut Context) {
         if let Some(task) = self.previews.update() {
             c.w.set_preview_fade_task(task.into());
             let _ = c.w.get_preview_progress();
         }
-        self.pitch = (c.dimensions().1 / 2.).max(1.);
+        self.pitch = (c.w.get_switcher_height().max(300.) / 2.).max(1.);
         let rows = self.rows().window(self.scroll, 1);
         let first = rows.start * 3;
-        let lines = c.w.get_data().lines;
+        let lines = c.w.get_switcher_data().lines;
         let mut data = SheetData {
             lines: lines.clone(),
             focus: self.index as i32,
@@ -334,32 +403,25 @@ impl wdeck_ui::Application for Switcher {
             c.w.set_origin_index(-1);
             c.w.set_origin_scroll(0.);
         }
-        c.w.set_data(data);
-        let close = self
-            .cards
-            .get(self.index)
-            .and_then(actionable_close)
-            .unwrap_or("");
-        hints(
-            &c.w,
-            &[
-                (Nav::Lt, "主页"),
-                (Nav::X, close),
-                (Nav::B, if self.cards.is_empty() { "返回" } else { "" }),
-                (
-                    Nav::Y,
-                    if self
-                        .cards
-                        .get(self.index)
-                        .is_some_and(|card| card.terminate_run.is_some())
-                    {
-                        "任务操作"
-                    } else {
-                        ""
-                    },
-                ),
-            ],
-        );
+        c.w.set_switcher_data(data);
+        if self.presented == Presentation::Sidebar {
+            sync_rows(
+                c.w.get_switcher_hints(),
+                self.footer_hints()
+                    .into_iter()
+                    .filter_map(|(nav, label)| OperationHint::new(nav, label).render())
+                    .collect(),
+                |rows| c.w.set_switcher_hints(rows),
+            );
+        }
+    }
+
+    fn render(&mut self, c: &mut Context) {
+        if self.presented == Presentation::Sidebar {
+            self.sidebar.render(c);
+        } else {
+            hints(&c.w, &self.footer_hints());
+        }
     }
 }
 

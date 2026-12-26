@@ -34,6 +34,7 @@ pub(super) struct Output {
     next_focus_check: Option<Instant>,
     gamescope_seen: Cell<bool>,
     pending: Vec<OutputEvent>,
+    pending_exact_focus: bool,
 }
 
 impl Output {
@@ -50,6 +51,7 @@ impl Output {
             next_focus_check: None,
             gamescope_seen: Cell::new(false),
             pending: Vec::new(),
+            pending_exact_focus: false,
         }
     }
 
@@ -79,10 +81,10 @@ impl Output {
         let x11 = self.x11.as_mut().expect("connected");
         x11.follow_menus = game_target && mode == OutputMode::KeyboardMouse;
         let check = if game_target {
-            x11.check_focus(window, Some(&self.gamescope_seen))
+            x11.check_focus(window, Some(&self.gamescope_seen), true)
         } else {
             x11.observe_base(&self.gamescope_seen)
-                .and_then(|_| x11.check_focus(window, None))
+                .and_then(|_| x11.check_focus(window, None, true))
         };
         if let Err(message) = check {
             self.window = None;
@@ -113,7 +115,7 @@ impl Output {
         self.x11
             .as_ref()
             .ok_or("main Xwayland connection unavailable")?
-            .check_focus(window, Some(&self.gamescope_seen))
+            .check_focus(window, Some(&self.gamescope_seen), true)
     }
 
     pub fn watch_passthrough(&mut self) -> Result<(), String> {
@@ -192,7 +194,11 @@ impl Output {
             self.x11
                 .as_ref()
                 .ok_or("main Xwayland connection unavailable")?
-                .check_focus(window, self.game_target.then_some(&self.gamescope_seen))?;
+                .check_focus(
+                    window,
+                    self.game_target.then_some(&self.gamescope_seen),
+                    true,
+                )?;
         }
         Ok(())
     }
@@ -202,6 +208,12 @@ impl Output {
             return Err("no confirmed main-screen output target".into());
         }
         self.pending.push(event);
+        Ok(())
+    }
+
+    pub fn write_keyboard(&mut self, key: Key, pressed: bool) -> Result<(), String> {
+        self.write(OutputEvent::Button(OutputButton::Key(key), pressed))?;
+        self.pending_exact_focus = true;
         Ok(())
     }
 
@@ -221,8 +233,9 @@ impl Output {
                 )
             });
         let base_scope = self.game_target.then_some(&self.gamescope_seen);
+        let allow_menus = !std::mem::take(&mut self.pending_exact_focus);
         if !gamepad.is_empty() {
-            x11.check_focus(window, base_scope)?;
+            x11.check_focus(window, base_scope, true)?;
             self.gamepad
                 .as_mut()
                 .ok_or("virtual controller unavailable")?
@@ -230,13 +243,14 @@ impl Output {
                 .map_err(|error| format!("output to wDeck controller: {error}"))?;
         }
         if !keyboard_mouse.is_empty() {
-            x11.emit(window, base_scope, keyboard_mouse)?;
+            x11.emit(window, base_scope, allow_menus, keyboard_mouse)?;
         }
         Ok(())
     }
 
     pub fn fence(&mut self) {
         self.pending.clear();
+        self.pending_exact_focus = false;
         self.window = None;
         self.game_target = false;
         self.native = false;
@@ -350,7 +364,12 @@ impl X11 {
         Ok(reply.value32().and_then(|mut values| values.next()))
     }
 
-    fn check_focus(&self, target: u32, base_scope: Option<&Cell<bool>>) -> Result<(), String> {
+    fn check_focus(
+        &self,
+        target: u32,
+        base_scope: Option<&Cell<bool>>,
+        allow_menus: bool,
+    ) -> Result<(), String> {
         if let Some(seen) = base_scope {
             let base = self.observe_base(seen)?;
             if seen.get() && base != Some(target) {
@@ -382,6 +401,7 @@ impl X11 {
                 .map_err(xerror)?
                 .parent;
             if parent == self.root
+                && allow_menus
                 && self.follow_menus
                 && base_scope.is_some_and(Cell::get)
                 && self.menus.contains(&self.connection, target, focused)
@@ -397,6 +417,7 @@ impl X11 {
         &mut self,
         target: u32,
         base_scope: Option<&Cell<bool>>,
+        allow_menus: bool,
         events: Vec<OutputEvent>,
     ) -> Result<(), String> {
         // Keep a checked X11 focus stable through the short XTest batch.
@@ -405,7 +426,7 @@ impl X11 {
             .map_err(xerror)?
             .check()
             .map_err(xerror)?;
-        let result = self.emit_grabbed(target, base_scope, events);
+        let result = self.emit_grabbed(target, base_scope, allow_menus, events);
         let ungrab = self
             .connection
             .ungrab_server()
@@ -418,9 +439,10 @@ impl X11 {
         &mut self,
         target: u32,
         base_scope: Option<&Cell<bool>>,
+        allow_menus: bool,
         events: Vec<OutputEvent>,
     ) -> Result<(), String> {
-        self.check_focus(target, base_scope)?;
+        self.check_focus(target, base_scope, allow_menus)?;
         for event in events {
             match event {
                 OutputEvent::Button(OutputButton::Key(key), pressed) => {
@@ -774,6 +796,9 @@ mod tests {
         let main = create(root, 300, 0u32);
         let menu = create(root, 120, 1u32);
         let child = create(menu, 90, 0u32);
+        let main_child = create(main, 90, 0u32);
+        prop(main, b"_NET_WM_PID", std::process::id());
+        prop(menu, b"_NET_WM_PID", std::process::id());
         let focus = |w| {
             c.set_input_focus(InputFocus::PARENT, w, CURRENT_TIME)
                 .unwrap()
@@ -824,6 +849,29 @@ mod tests {
             }
         }
         assert_eq!(received, [child, child]);
+        // The same process owns both windows. The OSK still belongs to the
+        // original window and its children while the override-redirect menu is focused.
+        output.write_keyboard(Key::A, true).unwrap();
+        output.write_keyboard(Key::A, false).unwrap();
+        assert!(output.flush().is_err());
+        c.get_input_focus().unwrap().reply().unwrap();
+        assert!(!std::iter::from_fn(|| c.poll_for_event().unwrap())
+            .any(|event| matches!(event, Event::KeyPress(_) | Event::KeyRelease(_))));
+        focus(main_child);
+        output.write_keyboard(Key::A, true).unwrap();
+        output.write_keyboard(Key::A, false).unwrap();
+        output.flush().unwrap();
+        c.get_input_focus().unwrap().reply().unwrap();
+        assert_eq!(
+            std::iter::from_fn(|| c.poll_for_event().unwrap())
+                .filter_map(|event| match event {
+                    Event::KeyPress(event) => Some(event.event),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [main_child]
+        );
+        focus(child);
         prop(menu, b"STEAM_GAME", 99);
         assert!(output.verify_focus().is_err());
         prop(menu, b"STEAM_GAME", 88);

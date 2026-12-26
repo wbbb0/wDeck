@@ -53,14 +53,25 @@ impl Files {
         self.index = self.tabs.len();
         self.tabs.push(b);
     }
-    fn close(&mut self, c: &mut Context) {
-        self.tabs[self.index].cancel(c);
-        if self.tabs.len() > 1 {
-            self.tabs.remove(self.index);
-            self.index = self.index.min(self.tabs.len() - 1);
+    fn close(&mut self, c: &mut Context, selection: Option<PickedPath>) {
+        let tab = &mut self.tabs[self.index];
+        let result = if tab.take_network_add() {
+            Some(FileTabResult::CancelConnection)
         } else {
+            tab.picker
+                .take()
+                .map(|purpose| FileTabResult::Pick { purpose, selection })
+        };
+        // Cancel pending reads while this process still holds its focus lease.
+        tab.cancel(c);
+        let last = self.tabs.len() == 1;
+        if let Some(result) = result {
+            c.send(Command::FinishFileTab { last, result });
+        } else if last {
             c.send(Command::Exit);
         }
+        self.tabs.remove(self.index);
+        self.index = self.index.min(self.tabs.len().saturating_sub(1));
     }
 }
 impl wdeck_ui::Application for Files {
@@ -78,6 +89,11 @@ impl wdeck_ui::Application for Files {
                 if matches!(event, NetworkEvent::Add)
                     && (self.tabs.is_empty() || self.tabs[self.index].picker.is_some())
                 {
+                    if self.tabs.len() >= 9 {
+                        c.send(Command::Network(Box::new(NetworkCommand::CancelAdd)));
+                        c.message("标签页已满，请先关闭一个标签");
+                        return;
+                    }
                     self.open(c, PathBuf::new(), true, None)
                 }
                 for (index, tab) in self.tabs.iter_mut().enumerate() {
@@ -136,7 +152,7 @@ impl wdeck_ui::Application for Files {
                 self.open(c, PathBuf::new(), true, None)
             }
             Action::Nav(Nav::New) => self.open(c, PathBuf::new(), true, None),
-            Action::Nav(Nav::Close) => self.close(c),
+            Action::Nav(Nav::Close) => self.close(c, None),
             Action::Tab(i) if i < self.tabs.len() => self.index = i,
             Action::Change(id, _) if id.starts_with("scope-") => {
                 if let Some(selection) = self.source_scope.accept(&id) {
@@ -146,7 +162,7 @@ impl wdeck_ui::Application for Files {
                     });
                 }
             }
-            Action::Change(id, _) if id == "close" => self.close(c),
+            Action::Change(id, _) if id == "close" => self.close(c, None),
             Action::Dismiss => {
                 self.source_scope.dismiss();
             }
@@ -162,20 +178,12 @@ impl wdeck_ui::Application for Files {
                     _ => tab.handle(c, ev),
                 };
                 match action {
-                    Operation::Back if tab.picker.is_some() => {
-                        if let Some(purpose) = tab.picker.filter(|purpose| purpose.is_repair()) {
-                            c.send(Command::CancelRepairPick(purpose));
-                        } else {
-                            c.send(Command::Back);
-                        }
-                        self.close(c);
-                    }
+                    Operation::Back if tab.picker.is_some() => self.close(c, None),
                     Operation::Back => c.send(Command::Open(Route::Library)),
                     Operation::Menu => tab.menu(c, tab.picker.is_none()),
                     Operation::Select(selection) => {
-                        if let Some(purpose) = tab.picker.take() {
-                            c.send(Command::Select { purpose, selection });
-                            self.close(c);
+                        if tab.picker.is_some() {
+                            self.close(c, Some(selection));
                         } else {
                             self.send_to_import(c, selection);
                         }
@@ -204,7 +212,12 @@ impl wdeck_ui::Application for Files {
         if tab.picker.is_none() && !tab.network_active() {
             hints(
                 &c.w,
-                &[(Nav::X, "新建标签"), (Nav::Y, "菜单"), (Nav::B, "上一级")],
+                &[
+                    (Nav::X, "新建标签"),
+                    (Nav::Close, "关标签"),
+                    (Nav::Y, "菜单"),
+                    (Nav::B, "上一级"),
+                ],
             );
         }
     }

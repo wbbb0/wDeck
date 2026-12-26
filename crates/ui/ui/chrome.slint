@@ -1,4 +1,5 @@
 import { Palette, Glyph, Label, Hint, HintTone, ButtonPrompt } from "theme.slint";
+import { MemoryBar, MemoryMeter } from "memory.slint";
 
 export component Pill inherits Rectangle {
     in property <string> label;
@@ -131,6 +132,8 @@ component Action inherits Rectangle {
 }
 export component Footer inherits Rectangle {
     in property <[Hint]> actions;
+    in property <MemoryBar> memory;
+    in property <bool> interactive:true;
     in property <int> context;
     in property <bool> compact;
     callback hit(string,int);
@@ -158,7 +161,7 @@ export component Footer inherits Rectangle {
         x:root.start; width:self.preferred-width; y:5*Palette.u; height:parent.height - 10*Palette.u;
         for hint in root.actions : Action {
             hint:hint;context:root.context;
-            hit(action,context)=>{root.hit(action,context);}
+            hit(action,context)=>{if root.interactive {root.hit(action,context);}}
         }
     }
     if overflow : HorizontalLayout {
@@ -166,12 +169,12 @@ export component Footer inherits Rectangle {
         for hint in root.actions : Action {
             hint:hint; included:root.keep-priority && hint.priority;
             context:root.context;
-            hit(action,context)=>{root.hit(action,context);}
+            hit(action,context)=>{if root.interactive {root.hit(action,context);}}
         }
         Action {
             hint:{key:"",label:"更多",action:"",tone:HintTone.normal,disabled:false,priority:true};
             context:root.context;
-            hit(action,context)=>{more.show();}
+            hit(action,context)=>{if root.interactive {more.show();}}
         }
     }
     more:=PopupWindow {
@@ -193,6 +196,12 @@ export component Footer inherits Rectangle {
                 }
             }
         }
+    }
+    if root.memory.available!="" : MemoryMeter {
+        visible:self.width <= root.free-space;
+        summary:root.memory;
+        x:parent.width - self.width - 20*Palette.u;
+        y:(parent.height - self.height)/2;
     }
 }
 

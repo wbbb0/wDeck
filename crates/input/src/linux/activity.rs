@@ -1,7 +1,7 @@
 //! Read-only physical input observation, off the output thread. No key content
 //! crosses this module; uinput and compositor-injected events are excluded.
 use crate::PhysicalEvent;
-use evdev::{raw_stream::RawDevice, EventSummary};
+use evdev::{raw_stream::RawDevice, EventSummary, KeyCode};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -75,7 +75,9 @@ impl Monitor {
                         Ok(events) => {
                             for event in events {
                                 match event.destructure() {
-                                    EventSummary::Key(_, _, 1 | 2) => active = true,
+                                    EventSummary::Key(_, key, 1 | 2) if activity_key(key) => {
+                                        active = true
+                                    }
                                     EventSummary::RelativeAxis(_, _, value) if value != 0 => {
                                         active = true
                                     }
@@ -97,7 +99,7 @@ impl Monitor {
                     // EVIOCGKEY still observes held state when another process
                     // owns an evdev grab. Holding a control is real activity.
                     match device.get_key_state() {
-                        Ok(keys) => active |= keys.iter().next().is_some(),
+                        Ok(keys) => active |= keys.iter().any(activity_key),
                         Err(_) => reliable = false,
                     }
                     let controller = device
@@ -125,6 +127,12 @@ impl Monitor {
         Self { stop, events }
     }
 }
+fn activity_key(key: KeyCode) -> bool {
+    // The chassis bridge classifies the accepted power-down edge before it
+    // wakes the screen. A copy here would make the press look already lit.
+    key != KeyCode::KEY_POWER
+}
+
 fn axis_active(code: u16, value: i32, min: i32, max: i32) -> bool {
     if (0x10..=0x17).contains(&code) {
         return value != 0;
@@ -384,6 +392,13 @@ fn bits(path: &Path) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_the_chassis_power_key_is_excluded_from_idle_activity() {
+        assert!(!activity_key(KeyCode::KEY_POWER));
+        assert!(activity_key(KeyCode::KEY_VOLUMEUP));
+        assert!(activity_key(KeyCode::KEY_ENTER));
+        assert!(activity_key(KeyCode::BTN_SOUTH));
+    }
     #[test]
     fn rejects_drift_and_recognizes_sticks_triggers_and_hats() {
         assert!(!axis_active(0, 2500, -32768, 32767));

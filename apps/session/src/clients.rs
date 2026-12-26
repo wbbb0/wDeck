@@ -97,7 +97,7 @@ impl Clients {
         let output = input.try_clone()?;
         let socket = input.try_clone()?;
         output.set_write_timeout(Some(Duration::from_secs(3)))?;
-        let group = self.resources.prepare(&mut cmd, role);
+        let group = self.resources.prepare(&mut cmd);
         let child = cmd.spawn()?;
         if let Some(group) = group {
             self.resources.bind(role.task(), group);

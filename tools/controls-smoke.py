@@ -209,29 +209,74 @@ def exercise_keyboard(app, temporary):
         ping(link, 801)
         time.sleep(.25)
 
-        def click(x, y):
-            smoke.xd("mousemove", x, y, "click", 1)
+        scale = min(1280 / 960, 720 / 536)
+        height = 720 * .51
+        at_top = False
+
+        def click(unit, row):
+            x = 20 * scale + (1280 - 40 * scale) * unit / 15
+            y = (0 if at_top else 720 - height) + 14 * scale
+            y += (height - 23 * scale) * (row / 5 + .09)
+            smoke.xd("mousemove", round(x), round(y), "click", 1)
+
+        def pad(nav, pressed=True, token=71):
+            smoke.send(link, {"KeyboardPad": dict(token=token, nav=nav, pressed=pressed)})
 
         def chord(code, **modifiers):
             values = dict(token=71, code=code, ctrl=False, alt=False, shift=False)
             expect(link, {"TypeKey": dict(values, **modifiers)})
 
-        click(115, 605)
-        click(210, 545)
+        click(1.1, 3)
+        click(2.2, 2)
         chord("a", shift=True)
-        for x, y, code in [(1090, 604, "up"), (1090, 665, "down"), (1190, 604, "delete")]:
-            click(x, y)
+        pad("lt")
+        click(1.1, 3)
+        click(2.2, 2)
+        chord("a", shift=True)
+        pad("lt", False)
+        pad("a")
+        chord("f")  # Touch typing does not move the controller cursor.
+        pad("a")
+        pad("a", False)
+        pad("a", token=70)
+        pad("y")
+        pad("y", False)
+        ping(link, 804)
+
+        for unit, row, code in [(13.0, 3, "up"), (13.0, 4, "down"), (14.3, 3, "delete")]:
+            click(unit, row)
             chord(code)
-        click(660, 360)
-        click(173, 425)
+        pad("x")
+        pad("x")
+        chord("backspace")
+        chord("backspace")
+        pad("lb")
+        pad("rb")
+        chord("left")
+        chord("right")
+        click(9.3, 4)
+        at_top = True
+        click(2.2, 2)
+        chord("a")
+        pad("rt")
+        pad("rt")
+        pad("rt", False)
+        click(1.7, 0)
         chord("f2")
-        click(900, 360)
+        click(8.0, 4)
+        click(9.3, 4)
+        at_top = False
+        pad("lt")
+        smoke.send(link, {"KeyboardReset": {"token": 71}})
+        click(2.2, 2)
+        chord("a")
+        click(10.6, 4)
         expect(link, {"HideKeyboard": {"token": 71}})
         smoke.send(link, {"TouchKeyboard": {"token": 0}})
         ping(link, 802)
-        click(210, 545)
+        click(2.2, 2)
         ping(link, 803)
-        print("Passive keyboard taps, modifiers, full arrows, functions and dismissal passed")
+        print("Passive keyboard touch, pad, both layers, repeat, moves and dismissal passed")
 
 
 def main():

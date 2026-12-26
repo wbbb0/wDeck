@@ -188,8 +188,6 @@ struct Device {
     hat: [Option<Button>; 2],
     has_hat: [bool; 2],
     selector: usize,
-    reset_keys: BTreeSet<u16>,
-    reset_axes: BTreeMap<u16, AxisReset>,
 }
 
 impl Device {
@@ -323,14 +321,21 @@ impl Device {
             hat: [None; 2],
             has_hat,
             selector: selector_index,
-            reset_keys: BTreeSet::new(),
-            reset_axes: BTreeMap::new(),
         };
         device.raw.grab()?;
         Ok(device)
     }
 
     fn snapshot(&mut self) -> io::Result<PhysicalEvent> {
+        let (held, axes) = self.read_state()?;
+        Ok(PhysicalEvent::Connect {
+            info: self.info.clone(),
+            held,
+            axes,
+        })
+    }
+
+    fn read_state(&mut self) -> io::Result<(Vec<Button>, [f32; 6])> {
         let keys = self.raw.get_key_state()?;
         let mut held = Vec::new();
         for (&code, &button) in &self.keys {
@@ -353,11 +358,7 @@ impl Device {
                 axes[axis.index()] = calibration.normalize(axis, abs[usize::from(code)].value);
             }
         }
-        Ok(PhysicalEvent::Connect {
-            info: self.info.clone(),
-            held,
-            axes,
-        })
+        Ok((held, axes))
     }
 
     fn discard_events(&mut self) -> io::Result<()> {
@@ -378,19 +379,6 @@ impl Device {
         match event {
             EventSummary::Key(_, code, value @ (0 | 1)) => {
                 if let Some(&button) = self.keys.get(&code.0) {
-                    if self.reset_keys.contains(&code.0) {
-                        if value == 0 {
-                            return;
-                        }
-                        // A new down edge follows the kernel's reset. Retire the old
-                        // held state before delivering the new physical press.
-                        self.reset_keys.remove(&code.0);
-                        output(PhysicalEvent::Button {
-                            device,
-                            button,
-                            pressed: false,
-                        });
-                    }
                     output(PhysicalEvent::Button {
                         device,
                         button,
@@ -399,22 +387,6 @@ impl Device {
                 }
             }
             EventSummary::AbsoluteAxis(_, code, raw) => {
-                if let Some(reset) = self.reset_axes.get_mut(&code.0) {
-                    if reset.suppress(raw) {
-                        return;
-                    }
-                    if matches!(code.0, HAT_X | HAT_Y) {
-                        let index = usize::from(code.0 == HAT_Y);
-                        if let Some(button) = self.hat[index].take() {
-                            output(PhysicalEvent::Button {
-                                device,
-                                button,
-                                pressed: false,
-                            });
-                        }
-                    }
-                    self.reset_axes.remove(&code.0);
-                }
                 if let Some(&(axis, calibration)) = self.axes.get(&code.0) {
                     let normalized = calibration.normalize(axis, raw);
                     output(PhysicalEvent::Axis {
@@ -451,17 +423,6 @@ impl Device {
             }
             _ => (),
         }
-    }
-}
-
-struct AxisReset {
-    neutral: i32,
-    echo_pending: bool,
-}
-
-impl AxisReset {
-    fn suppress(&mut self, raw: i32) -> bool {
-        raw == self.neutral && std::mem::take(&mut self.echo_pending)
     }
 }
 
@@ -558,8 +519,11 @@ impl Devices {
     }
 
     pub fn request_passthrough(&mut self) -> Result<(), String> {
-        if self.passthrough.is_some() || self.recovering_xbox {
+        if self.passthrough.is_some() {
             return Ok(());
+        }
+        if self.recovering_xbox {
+            return Err("Xbox target has not recovered its exclusive grab".into());
         }
         let targets = Targets::load(&self.selectors);
         let target = targets
@@ -613,11 +577,33 @@ impl Devices {
         let Some(lease) = &mut self.passthrough else {
             return Ok(());
         };
+        let keyboard = self
+            .opened
+            .get(&lease.keyboard.node)
+            .ok_or("InputPlumber keyboard disconnected")?;
+        let modifier = keyboard
+            .keys
+            .iter()
+            .find_map(|(&code, &button)| (button == Button::BackLeft).then_some(KeyCode(code)));
+        let modifier_idle = if !lease.released {
+            if let Some(code) = modifier {
+                !keyboard
+                    .raw
+                    .get_key_state()
+                    .map_err(|error| format!("read keyboard state: {error}"))?
+                    .contains(code)
+            } else {
+                true
+            }
+        } else {
+            true
+        };
         let device = self
             .opened
             .get_mut(&lease.target.node)
             .ok_or("Xbox target disconnected")?;
         let release = !lease.released
+            && modifier_idle
             && Controls::read(&device.raw)
                 .map_err(|e| format!("read Xbox state: {e}"))?
                 .idle();
@@ -662,47 +648,30 @@ impl Devices {
             return Err("released Xbox target disconnected".into());
         };
         let deadline = Instant::now() + if wait { RELEASE_WAIT } else { Duration::ZERO };
-        let reset = (|| -> io::Result<_> {
+        let reset = (|| -> io::Result<()> {
             let mut controls = Controls::read(&device.raw)?;
             while !controls.idle() && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(4));
                 controls = Controls::read(&device.raw)?;
             }
-            if controls.idle() {
-                return Ok(None);
-            }
-            let verified = Targets::load(&self.selectors).0.get("xb360") == Some(&lease.target)
-                && lease
-                    .target
-                    .present(&lease.target.node, Path::new(SYS_INPUT));
+            let targets = Targets::load(&self.selectors);
+            let sys = Path::new(SYS_INPUT);
+            let verified = targets.0.get("xb360") == Some(&lease.target)
+                && targets.0.get("keyboard") == Some(&lease.keyboard)
+                && lease.target.present(&lease.target.node, sys)
+                && lease.keyboard.present(&lease.keyboard.node, sys);
             if !verified {
                 return Err(io::Error::other(
                     "Xbox identity changed before neutralization",
                 ));
             }
-            // Retire old events. Seed the engine with real held state and ignore
-            // the artificial report that the same fd receives back from evdev.
-            device.discard_events()?;
-            let snapshot = device.snapshot()?;
+            // Refresh after verifying the two device identities and neutralize
+            // while the old owner can still receive the report.
             controls = Controls::read(&device.raw)?;
-            if controls.idle() {
-                return Ok(None);
+            if !controls.idle() {
+                device.raw.send_events(&controls.release_events())?;
             }
-            let events = controls.release_events();
-            device.reset_keys.extend(controls.keys);
-            device
-                .reset_axes
-                .extend(controls.axes.into_iter().map(|(code, neutral)| {
-                    (
-                        code,
-                        AxisReset {
-                            neutral,
-                            echo_pending: true,
-                        },
-                    )
-                }));
-            device.raw.send_events(&events)?;
-            Ok(Some(snapshot))
+            Ok(())
         })();
         // Reacquire even if inspection or neutralization failed.
         if let Err(error) = device.raw.grab() {
@@ -710,22 +679,21 @@ impl Devices {
             self.forget_failed_xbox(lease.target.node, id);
             return Err(format!("reacquire Xbox grab: {error}"));
         }
-        let mut snapshot = reset
-            .and_then(|snapshot| match snapshot {
-                Some(snapshot) => Ok(snapshot),
-                None => {
-                    device.discard_events()?;
-                    device.snapshot()
-                }
-            })
+        // Everything queued before the exclusive grab may have reached the
+        // game, including the artificial report. Never route those copies.
+        let drained = device.discard_events();
+        // The kernel can coalesce a later release for a control we reset above.
+        // Synchronize keys, axes and hat state from the post-grab device so an
+        // already neutralized control cannot keep ownership suspended.
+        let (held, axes) = reset
+            .and(drained)
+            .and_then(|()| device.read_state())
             .map_err(|e| format!("neutralize Xbox handoff: {e}"))?;
-        let prior = device.info.id;
-        self.generation += 1;
-        device.info.id = self.generation;
-        if let PhysicalEvent::Connect { info, .. } = &mut snapshot {
-            info.id = self.generation;
-        }
-        Ok(vec![PhysicalEvent::Disconnect { device: prior }, snapshot])
+        Ok(vec![PhysicalEvent::Resync {
+            device: device.info.id,
+            held,
+            axes,
+        }])
     }
 
     fn forget_failed_xbox(&mut self, node: PathBuf, id: u64) {
@@ -833,6 +801,15 @@ impl Devices {
                         false
                     }
                 };
+            }
+            if self
+                .passthrough
+                .as_ref()
+                .is_some_and(|lease| lease.released && lease.target.node == *path)
+            {
+                // This fd sees a copy of the stream that the game already owns.
+                // Drain the copy without treating any of its edges as OSK input.
+                return true;
             }
             let managed = managed_kind(&self.selectors[device.selector]).is_some();
             for event in batch {
@@ -1084,7 +1061,7 @@ mod filter_tests {
     fn failed_xbox_regrab_reports_disconnect_once_and_blocks_early_reenable() {
         let mut devices = Devices::new(Vec::new());
         devices.forget_failed_xbox(PathBuf::from("/dev/input/event8"), 7);
-        assert!(devices.request_passthrough().is_ok());
+        assert!(devices.request_passthrough().is_err());
         assert!(!devices.has_passthrough());
         let now = Instant::now();
         assert!(matches!(
@@ -1094,16 +1071,6 @@ mod filter_tests {
         assert!(devices.poll(now).is_empty());
     }
 
-    #[test]
-    fn only_the_synthetic_neutral_echo_is_suppressed() {
-        let mut reset = AxisReset {
-            neutral: -1,
-            echo_pending: true,
-        };
-        assert!(reset.suppress(-1));
-        assert!(!reset.suppress(-1));
-        assert!(!reset.suppress(4));
-    }
     #[test]
     fn forced_neutralization_encodes_only_releases_and_a_report_boundary() {
         let controls = Controls {

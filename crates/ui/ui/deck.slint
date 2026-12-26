@@ -1,17 +1,17 @@
 import {Header, Banner, Footer} from "chrome.slint";
-import {MemoryBar,MemoryMeter} from "memory.slint";
+import {MemoryBar} from "memory.slint";
 export {MemoryBar}
 import {Library, LibraryBackdrop} from "library.slint";
 import {AppGrid} from "appgrid.slint";
 import {Sheet,Document} from "sheet.slint";
 import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, Cover, ShelfItem, MotionPhase, HomeEntry, LaunchBounds} from "theme.slint";
-import {BottomKeycap, Editor, TouchPanel} from "keyboard.slint";
+import {Keycap, Editor, PrimaryKeyboard, TouchPanel} from "keyboard.slint";
 import {Sidebar,Switcher,TaskArt,NoticeCard} from "layers.slint";
 import {ScrollInput} from "scroll.slint";
 import {DeviceMapView, MapData, MapFace} from "device-map.slint";
 import {MapKey} from "device-keys.slint";
 export {MapData, MapKey, MapFace}
-export {Palette, Hint, HintTone, Line, SheetData, Cover, ShelfItem, BottomKeycap, ScrollInput, MotionPhase, HomeEntry, LaunchBounds}
+export {Palette, Hint, HintTone, Line, SheetData, Cover, ShelfItem, Keycap, ScrollInput, MotionPhase, HomeEntry, LaunchBounds}
 
 export component Deck inherits Window {
     preferred-width: 1920px;preferred-height: 1080px; no-frame:true;
@@ -22,6 +22,8 @@ export component Deck inherits Window {
     in property <string> caption;
     in property <MemoryBar> memory;
     in property <bool> active;
+    in property <bool> nested-sidebar;
+    private property <bool> sidebar-view:role=="shell" || nested-sidebar;
     in property <bool> scene-visible;
     in property <bool> closing;
     in property <int> origin-index;
@@ -50,9 +52,14 @@ export component Deck inherits Window {
     }
     out property <float> layer-progress: active && !closing ? 1 : 0;
     animate layer-progress {
-        duration: !root.active || Palette.reduced || (root.role!="shell" && root.role!="switcher") ? 0ms
-            : root.role=="shell" ? root.closing ? 150ms : 195ms : root.closing ? 190ms : 215ms;
+        duration: !root.active || Palette.reduced || root.role!="switcher" ? 0ms
+            : root.closing ? 190ms : 215ms;
         easing: cubic-bezier(0.2,0.78,0.23,1);
+    }
+    out property <float> sidebar-progress:sidebar-view && active && !closing ? 1 : 0;
+    animate sidebar-progress {
+        duration:!root.active || !root.sidebar-view || Palette.reduced ? 0ms : root.closing ? 150ms : 195ms;
+        easing:cubic-bezier(0.2,0.78,0.23,1);
     }
     out property <float> slide-progress: motion-mode!=MotionPhase.idle && closing ? 1 : 0;
     animate slide-progress {
@@ -62,7 +69,8 @@ export component Deck inherits Window {
             : root.motion-mode==MotionPhase.expand-from-home ? 240ms : root.motion-mode==MotionPhase.slide ? 155ms : 200ms;
         easing:cubic-bezier(0.2,0.78,0.23,1);
     }
-    out property <bool> exit-painted: closing && (motion-mode!=MotionPhase.idle ? slide-progress>=1 : layer-progress<=0);
+    out property <bool> exit-painted:closing && (motion-mode!=MotionPhase.idle ? slide-progress>=1
+        : sidebar-view ? sidebar-progress<=0 : layer-progress<=0);
     out property <bool> motion-busy: closing || (motion-reversing && slide-progress>0);
     in property <bool> library-focus-direct;
     in property <bool> favorite-focus-direct;
@@ -73,6 +81,7 @@ export component Deck inherits Window {
     in property <[string]> tabs;
     in property <int> tab;
     in property <[Hint]> hints;
+    in property <[Hint]> switcher-hints;
     in property <int> footer-context;
     in property <bool> on-rail;
     in property <bool> modal;
@@ -94,6 +103,7 @@ export component Deck inherits Window {
     in property <MapData> map-data;
     in property <bool> subpage;
     in property <SheetData> data;
+    in property <SheetData> switcher-data;
     in property <SheetData> category-data;
     in property <SheetData> detail-data;
     in property <bool> show-detail;
@@ -174,20 +184,24 @@ export component Deck inherits Window {
     in property <bool> volume-visible;
     in property <int> volume-percent;
     in property <bool> volume-muted;
-    in-out property <bool> editor-keys;
+    in property <bool> editor-keys;
     in property <bool> main-keyboard;
-    in-out property <bool> keyboard-top;
+    in property <bool> keyboard-top;
     in property <bool> editing;
     in-out property <string> value;
     in property <string> editor-title;
     in property <bool> secret;
-    in property <bool> paste-request;
-    in property <[string]> keys;
-    in property <int> key-index;
-    in property <bool> shifted;
+    in property <[Keycap]> main-keys;
+    in property <int> main-key-down:-1;
+    in property <int> main-key-focus:-1;
+    in property <bool> main-shift;
+    in property <bool> main-ctrl;
+    in property <bool> main-alt;
+    in property <bool> main-shortcuts;
+    private property <length> keyboard-height:self.height*0.51;
     in property <bool> keyboard;
     in property <bool> functions;
-    in property <[BottomKeycap]> bottom-keys;
+    in property <[Keycap]> bottom-keys;
     in property <int> bottom-key-down:-1;
     in property <bool> bottom-shift;
     in property <bool> bottom-ctrl;
@@ -195,12 +209,14 @@ export component Deck inherits Window {
     in property <bool> awake:true;
     property <bool> sheet-mode:wide-editor || (role!="shell" && role!="bottom" && role!="switcher");
     property <length> head:sheet-mode ? 60*Palette.u : 0px;
-    property <length> foot:(role=="shell" && !wide-editor) || role=="bottom" ? 0px : 54*Palette.u;
+    private property <length> switcher-footer:54*Palette.u;
+    out property <float> switcher-height:(self.height - switcher-footer)/Palette.u;
+    property <length> foot:(sidebar-view && !wide-editor) || role=="bottom" ? 0px : 54*Palette.u;
     property <length> content:self.height - head - foot;
     out property <float> view-w:self.width/Palette.u;
     private property <bool> dialog-buttons:dialog-data.buttons.length>0 && !dialog-footer;
     out property <float> full-h:self.height/Palette.u;
-    private property <length> dialog-foot:role=="shell" ? 53*Palette.u : foot;
+    private property <length> dialog-foot:sidebar-view ? 53*Palette.u : foot;
     out property <float> dialog-h:(self.height - dialog-foot)/Palette.u;
     out property <float> view-h:content/Palette.u;
 
@@ -243,7 +259,6 @@ export component Deck inherits Window {
     callback gesture(string,float,float);
     callback wheel(float,float);
     callback scroll-input(string,string,float);
-    callback press(int,bool);
     callback touch(string,float,float);
     callback resized();
     private property <length> unit:min(self.width/960,self.height/536);
@@ -280,6 +295,31 @@ export component Deck inherits Window {
         hero:root.hero;previous:root.previous;blend:root.blend;
         grid-hero:root.grid-hero;grid-previous:root.grid-previous;grid-blend:root.grid-blend;
         displacement:root.displacement;dragging:root.dragging;
+    }
+    if role=="switcher" : Switcher {
+        y:0px;width:root.width;height:root.height;data:root.switcher-data;
+        closing:root.motion-busy && !root.nested-sidebar;direction:root.direction;footer-height:root.switcher-footer;
+        motion-mode:root.motion-mode;entry:root.enter-progress;travel:root.slide-progress;
+        origin-card:root.origin-card;anchor-card:root.anchor-card;
+        preview-fade-task:root.preview-fade-task;preview-progress:root.preview-progress;
+        home-x:root.motion-x;home-y:root.motion-y;home-width:root.motion-width;home-height:root.motion-height;
+        home-anchored:root.motion-anchored;
+        origin-index:root.origin-index;origin-scroll:root.origin-scroll;
+        focus-active:root.active && (root.nested-sidebar || (!root.modal && !root.editing && !root.motion-busy));
+        interactive:root.active && !root.nested-sidebar && !root.modal && !root.editing && !root.motion-busy;
+        input-context:root.dialog-context;
+        click(id)=>{if self.interactive {root.click(id);}}
+        menu(id)=>{if self.interactive {root.context(id);}}
+        outside=>{if self.interactive {root.action("B");}}
+        wheel(n)=>{if self.interactive {root.wheel(0,n);}}
+        pan(phase,dy)=>{if self.interactive {root.scroll-input("switcher",phase,dy);}}
+    }
+    if nested-sidebar : Footer {
+        y:parent.height - self.height; height:root.switcher-footer;
+        actions:root.switcher-hints; memory:root.memory; interactive:false;
+    }
+    if nested-sidebar : TouchArea {
+        scroll-event(e)=>{return accept;}
     }
     if wide-editor : Rectangle { background:Palette.bg; }
     if sheet-mode : Header {
@@ -371,31 +411,16 @@ export component Deck inherits Window {
         wheel(n)=>{root.gesture("categories-wheel",0,n);}
         if root.settings-wide : Rectangle {x:parent.width - 1px;width:1px;background:Palette.line;}
     }
-    if role=="switcher" : Switcher {
-        y:0px;width:root.width;height:root.height;data:root.data;
-        closing:root.motion-busy;direction:root.direction;footer-height:root.foot;
-        motion-mode:root.motion-mode;entry:root.enter-progress;travel:root.slide-progress;
-        origin-card:root.origin-card;anchor-card:root.anchor-card;
-        preview-fade-task:root.preview-fade-task;preview-progress:root.preview-progress;
-        home-x:root.motion-x;home-y:root.motion-y;home-width:root.motion-width;home-height:root.motion-height;
-        home-anchored:root.motion-anchored;
-        origin-index:root.origin-index;origin-scroll:root.origin-scroll;
-        focus-active:root.active && !root.modal && !root.editing && !root.motion-busy;
-        interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
-        input-context:root.dialog-context;
-        click(id)=>{root.click(id);} menu(id)=>{root.context(id);} outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
-        pan(phase,dy)=>{root.scroll-input("switcher",phase,dy);}
-    }
-    if role=="shell" && floating-reader && active : NoticeCard {
-        data:root.data;hints:root.hints;progress:root.layer-progress;
+    if sidebar-view && floating-reader && active : NoticeCard {
+        data:root.data;hints:root.hints;progress:root.sidebar-progress;
         opened:!root.closing;input-context:root.dialog-context;footer-context:root.footer-context;
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
         click(id)=>{root.click(id);}dismiss=>{root.action("B");}
         hit(id,context)=>{root.footer-action(id,context);}wheel(n)=>{root.wheel(0,n);}
     }
-    if role=="shell" && !wide-editor && !floating-reader : Sidebar {
+    if sidebar-view && !wide-editor && !floating-reader : Sidebar {
         tabs:root.shelf-tabs;
-        progress:root.layer-progress;
+        progress:root.sidebar-progress;
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
         opened:root.active && !root.closing && !root.dropdown;modal:root.modal;backed-dialog:root.backed-dialog; tab:root.tab;on-rail:root.on-rail;data:root.data;hints:root.hints;
         input-context:root.dialog-context;
@@ -454,42 +479,36 @@ export component Deck inherits Window {
             wheel(n)=>{root.wheel(0,n);}
         }
     }
-    if role=="shell" && root.main-keyboard : Rectangle {
-        TouchArea {clicked=>{root.action("HideKeyboard");}}
-        TouchPanel {
-            overlay:true; at-top:root.keyboard-top;
-            height:parent.height * 0.56;
-            y:root.keyboard-top ? 0px : parent.height - self.height;
-            keyboard:true; functions:root.functions; keys:root.bottom-keys;
-            key-down:root.bottom-key-down;shift:root.bottom-shift;ctrl:root.bottom-ctrl;alt:root.bottom-alt;
-            touch(op,px,py)=>{root.touch(op,px,py);}
-            action(n)=>{if n=="MoveKeyboard" {root.keyboard-top=!root.keyboard-top;} else {root.action(n);}}
-        }
-    }
     if editing : Editor {
-        expanded <=> root.editor-keys;
-        x:0px;y:0px;width:parent.width;height:parent.height - root.foot;title:root.editor-title;secret:root.secret;value<=>root.value;
-        keys:root.keys;index:root.key-index;shifted:root.shifted;paste-request:root.paste-request;
+        x:0px; y:0px; width:parent.width; height:parent.height;
+        title:root.editor-title; secret:root.secret; value<=>root.value;
+        expanded:root.editor-keys; at-top:root.keyboard-top;
+        keyboard-height:root.keyboard-height; shortcuts:root.editor-keys && root.main-shortcuts;
         init=>{self.take-focus();}
-        action(s)=>{root.action(s);}hit(i,b)=>{root.press(i,b);}
+        action(s)=>{root.action(s);}
     }
-    if (active || (role=="home" && scene-visible)) && (!closing || role=="switcher" || role=="home")
+    if role=="shell" && root.main-keyboard : TouchArea {
+        clicked=>{root.action("HideKeyboard");}
+    }
+    if root.main-keyboard || (root.editing && root.editor-keys) : PrimaryKeyboard {
+        x:0px; width:parent.width; height:root.keyboard-height;
+        y:root.keyboard-top ? 0px : parent.height - self.height;
+        keys:root.main-keys; key-down:root.main-key-down; focused-key:root.main-key-focus;
+        shift:root.main-shift; ctrl:root.main-ctrl; alt:root.main-alt; shortcuts:root.main-shortcuts;
+        touch(kind,x,y)=>{root.touch(kind,x,y);}
+    }
+    if !editing && (active || (role=="home" && scene-visible)) && (!closing || role=="switcher" || role=="home")
         && (role!="switcher" || motion-mode!=MotionPhase.shrink-home)
-        && (dropdown || !modal || !dialog-buttons || editing) && (foot>0px || (role=="shell" && (editing || modal))) : Footer {
+        && (dropdown || !modal || !dialog-buttons || editing) && (foot>0px || (sidebar-view && modal)) : Footer {
         y:parent.height - self.height;height:max(root.foot,53*Palette.u);actions:root.hints;
-        opacity:root.role!="switcher" ? 1 : root.motion-mode==MotionPhase.enter && root.anchor-card.id==""
+        opacity:root.role!="switcher" || root.nested-sidebar ? 1 : root.motion-mode==MotionPhase.enter && root.anchor-card.id==""
             ? clamp((root.enter-progress - 0.45)/0.55,0,1)
             : root.motion-busy ? max(0,1-root.slide-progress*2) : 1;
         over-art:root.artwork && !root.editing && !root.modal;
         art-progress:root.have-recent ? root.displacement : 1;dragging:root.dragging;
         context:root.footer-context;
         hit(id,context)=>{root.footer-action(id,context);}
-        if root.role=="switcher" && !root.modal && !root.editing && root.memory.available!="" : MemoryMeter {
-            visible:self.width <= parent.free-space;
-            summary:root.memory;
-            x:parent.width - self.width - 20*Palette.u;
-            y:(parent.height - self.height)/2;
-        }
+        memory:root.role=="switcher" && !root.nested-sidebar && !root.modal ? root.memory : {};
     }
     if (message!="" && active) || (toast!="" && !active && role=="shell") : Banner {
         x:root.width - self.width - Palette.notice-margin;y:root.active ? root.height - self.height - 63*Palette.u : Palette.notice-margin;

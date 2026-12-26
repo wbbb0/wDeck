@@ -59,6 +59,9 @@ pub(crate) trait Backend: Send + 'static {
     fn poll(&mut self, now: Instant) -> Vec<Result<PhysicalEvent, String>>;
     fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), String>;
     fn output(&mut self, event: OutputEvent) -> Result<(), String>;
+    fn keyboard_output(&mut self, key: Key, pressed: bool) -> Result<(), String> {
+        self.output(OutputEvent::Button(OutputButton::Key(key), pressed))
+    }
     fn flush(&mut self) -> Result<(), String> {
         Ok(())
     }
@@ -68,6 +71,9 @@ pub(crate) trait Backend: Send + 'static {
     fn fence(&mut self) {}
     fn passthrough(&mut self, _enabled: bool) -> Result<Vec<PhysicalEvent>, String> {
         Ok(Vec::new())
+    }
+    fn reclaim_controller(&mut self) -> Result<Vec<PhysicalEvent>, String> {
+        self.passthrough(false)
     }
     fn take_output_fault(&mut self) -> Option<String> {
         None
@@ -113,6 +119,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
         .spawn(move || {
             let mut engine = Engine::default();
             let mut next_command = None;
+            let mut next_keyboard_focus_check = Instant::now();
             loop {
                 let now = Instant::now();
                 let mut commands = next_command
@@ -131,11 +138,11 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                     break;
                 }
                 let batch = backend.poll(now);
-                let output_fault = backend.take_output_fault();
+                let mut output_fault = backend.take_output_fault();
                 if output_fault.is_some() {
                     engine.close_gate();
                 }
-                let disconnected: std::collections::BTreeSet<_> = batch
+                let mut retired: std::collections::BTreeSet<_> = batch
                     .iter()
                     .filter_map(|event| {
                         if let Ok(PhysicalEvent::Disconnect { device }) = event {
@@ -145,7 +152,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                         }
                     })
                     .collect();
-                for &device in &disconnected {
+                for &device in &retired {
                     engine.physical(PhysicalEvent::Disconnect { device }, now);
                 }
                 engine.tick_timeouts(now);
@@ -153,20 +160,40 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                     match event {
                         Ok(PhysicalEvent::Disconnect { .. }) => (),
                         Ok(PhysicalEvent::Connect { ref info, .. })
-                            if disconnected.contains(&info.id) => {}
+                            if retired.contains(&info.id) => {}
                         Ok(
                             PhysicalEvent::Button { device, .. }
                             | PhysicalEvent::Axis { device, .. },
-                        ) if disconnected.contains(&device) => (),
+                        ) if retired.contains(&device) => (),
                         Ok(event) => engine.physical(event, now),
                         Err(message) => engine.event(InputEvent::Error { message }),
+                    }
+                    if engine.passthrough_active && !engine.wants_passthrough() {
+                        match reclaim_controller(&mut engine, &mut backend, now) {
+                            Ok(Some(device)) => {
+                                // This batch was read before the grab. Only subsequent
+                                // polls can supply new edges for the reclaimed device.
+                                retired.insert(device);
+                            }
+                            Ok(None) => (),
+                            Err(message) => {
+                                output_fault = Some(message);
+                                break;
+                            }
+                        }
                     }
                 }
                 engine.tick_game_output(now);
                 engine.repeat_navigation(now);
-                if let Some(message) = output_fault {
-                    fault(&mut engine, &mut backend, &event_tx, message);
-                } else if let Err(message) = drain(&mut engine, &mut backend, &event_tx) {
+                let result = output_fault.map_or(Ok(()), Err).and_then(|()| {
+                    if engine.keyboard_captured() && now >= next_keyboard_focus_check {
+                        backend.verify_focus()?;
+                        next_keyboard_focus_check = now + Duration::from_millis(50);
+                    }
+                    refresh_passthrough(&mut engine, &mut backend, now)?;
+                    drain(&mut engine, &mut backend, &event_tx)
+                });
+                if let Err(message) = result {
                     fault(&mut engine, &mut backend, &event_tx, message);
                 }
                 match command_rx.recv_timeout(backend.poll_interval()) {
@@ -237,6 +264,7 @@ fn handle(
         }
         InputCommand::SetPreset(preset) => {
             if let Err(error) = preset.validate() {
+                engine.passthrough_requested = false;
                 if let Err(message) = change_passthrough(engine, backend, false, now) {
                     fault(engine, backend, events, message);
                 }
@@ -246,15 +274,19 @@ fn handle(
                 return;
             }
             let target = engine.target;
+            let keep_passthrough =
+                engine.passthrough_requested && preset.mode == OutputMode::Native;
             engine.close_gate();
             change_passthrough(engine, backend, false, now)
                 .and_then(|()| drain(engine, backend, events))
                 .and_then(|()| backend.prepare(target, preset.mode))
                 .map(|()| {
                     engine.apply_preset(preset, target);
+                    engine.passthrough_requested = keep_passthrough;
                 })
         }
         InputCommand::ConfigureDevices(selectors) => {
+            engine.passthrough_requested = false;
             change_passthrough(engine, backend, false, now).map(|()| {
                 for event in backend.devices(selectors) {
                     engine.physical(event, now);
@@ -270,7 +302,25 @@ fn handle(
                     && matches!(engine.target, Target::Game { .. })
                     && engine.native()) =>
         {
-            change_passthrough(engine, backend, enabled, now)
+            engine.passthrough_requested = enabled;
+            if enabled {
+                refresh_passthrough(engine, backend, now)
+            } else {
+                change_passthrough(engine, backend, false, now)
+            }
+        }
+        InputCommand::KeyboardCapture { generation, token } => {
+            let accepted = engine.keyboard_capture(generation, token);
+            if token == 0 {
+                Ok(())
+            } else if accepted {
+                refresh_passthrough(engine, backend, now).map(|()| {
+                    engine.event(InputEvent::KeyboardCaptureReady { generation, token });
+                })
+            } else {
+                engine.event(InputEvent::KeyboardPadReset { generation, token });
+                Ok(())
+            }
         }
         InputCommand::SetIdleTracking(enabled) => {
             backend.idle_tracking(enabled);
@@ -297,7 +347,13 @@ fn handle(
             Ok(())
         }
     };
-    if let Err(message) = result.and_then(|()| drain(engine, backend, events)) {
+    let result = result.and_then(|()| {
+        if engine.passthrough_active && !engine.wants_passthrough() {
+            refresh_passthrough(engine, backend, now)?;
+        }
+        drain(engine, backend, events)
+    });
+    if let Err(message) = result {
         fault(engine, backend, events, message);
     }
 }
@@ -308,10 +364,44 @@ fn change_passthrough(
     enabled: bool,
     now: Instant,
 ) -> Result<(), String> {
-    for event in backend.passthrough(enabled)? {
+    engine.passthrough_active = false;
+    let physical = backend.passthrough(enabled)?;
+    engine.passthrough_active = enabled;
+    for event in physical {
         engine.physical(event, now);
     }
     Ok(())
+}
+
+fn refresh_passthrough(
+    engine: &mut Engine,
+    backend: &mut impl Backend,
+    now: Instant,
+) -> Result<(), String> {
+    let wanted = engine.wants_passthrough();
+    if wanted == engine.passthrough_active {
+        return Ok(());
+    }
+    if wanted {
+        return change_passthrough(engine, backend, true, now);
+    }
+    reclaim_controller(engine, backend, now).map(|_| ())
+}
+
+fn reclaim_controller(
+    engine: &mut Engine,
+    backend: &mut impl Backend,
+    now: Instant,
+) -> Result<Option<u64>, String> {
+    engine.passthrough_active = false;
+    let mut reclaimed = None;
+    for event in backend.reclaim_controller()? {
+        if let PhysicalEvent::Resync { device, .. } = event {
+            reclaimed = Some(device);
+        }
+        engine.physical(event, now);
+    }
+    Ok(reclaimed)
 }
 
 fn drain(
@@ -329,7 +419,11 @@ fn drain(
                 result = backend.output(event);
                 wrote = true;
             }
-            Effect::Output(_) => (),
+            Effect::KeyboardOutput { key, pressed } if result.is_ok() => {
+                result = backend.keyboard_output(key, pressed);
+                wrote = true;
+            }
+            Effect::Output(_) | Effect::KeyboardOutput { .. } => (),
         }
     }
     if wrote && result.is_ok() {
@@ -339,7 +433,11 @@ fn drain(
         && outgoing.iter().any(|event| {
             matches!(
                 event,
-                InputEvent::Navigate { pressed: true, .. } | InputEvent::System { .. }
+                InputEvent::Navigate { pressed: true, .. }
+                    | InputEvent::KeyboardPad { pressed: true, .. }
+                    | InputEvent::KeyboardCaptureReady { .. }
+                    | InputEvent::BottomEditorKey { .. }
+                    | InputEvent::System { .. }
             )
         })
     {
@@ -350,6 +448,8 @@ fn drain(
             || matches!(
                 event,
                 InputEvent::Navigate { pressed: false, .. }
+                    | InputEvent::KeyboardPad { pressed: false, .. }
+                    | InputEvent::KeyboardPadReset { .. }
                     | InputEvent::DeviceAdded(_)
                     | InputEvent::DeviceRemoved { .. }
                     // The backlight handshake is independent of the current
@@ -375,6 +475,23 @@ fn fault(
 ) {
     engine.close_gate();
     engine.pending = false;
+    // These actions may have been queued before a failed native reclaim or focus check.
+    engine.effects.retain(|effect| match effect {
+        Effect::Event(event) => !matches!(
+            event,
+            InputEvent::Navigate { pressed: true, .. }
+                | InputEvent::KeyboardPad { pressed: true, .. }
+                | InputEvent::KeyboardCaptureReady { .. }
+                | InputEvent::BottomEditorKey { .. }
+                | InputEvent::System { .. }
+                | InputEvent::Stopped { .. }
+                | InputEvent::FocusReady { .. }
+        ),
+        Effect::Output(OutputEvent::Button(_, false)) => true,
+        Effect::Output(OutputEvent::Axis(_, center)) => *center == 0.0,
+        Effect::Output(_) => false,
+        Effect::KeyboardOutput { pressed, .. } => !pressed,
+    });
     if let Err(error) = change_passthrough(engine, backend, false, Instant::now()) {
         message.push_str(&format!(". {error}"));
     }
@@ -538,6 +655,27 @@ mod fault_tests {
                 enabled: false,
             },
             now,
+        );
+        assert_eq!(backend.passthrough, [true]);
+        handle(
+            &mut engine,
+            &mut backend,
+            &send,
+            InputCommand::TouchKey {
+                generation: 7,
+                key: Key::A,
+                ctrl: false,
+                alt: false,
+                shift: false,
+            },
+            now,
+        );
+        assert_eq!(
+            backend.sent,
+            [
+                OutputEvent::Button(OutputButton::Key(Key::A), true),
+                OutputEvent::Button(OutputButton::Key(Key::A), false),
+            ]
         );
         assert_eq!(backend.passthrough, [true]);
         let _ = events.try_iter().count();
@@ -711,5 +849,374 @@ mod fault_tests {
             now,
         );
         (engine, FailingOutput::default())
+    }
+
+    #[test]
+    fn failed_native_reclaim_fences_capture_and_never_delivers_its_queued_actions() {
+        let now = Instant::now();
+        let (send, events) = mpsc::channel();
+        let mut engine = Engine::default();
+        let mut backend = FailingOutput::default();
+        assert!(engine.begin_focus(7));
+        engine.confirm_focus(7, Target::Game { window: 46 }, Preset::native());
+        handle(
+            &mut engine,
+            &mut backend,
+            &send,
+            InputCommand::PassThrough {
+                generation: 7,
+                enabled: true,
+            },
+            now,
+        );
+        let _ = events.try_iter().count();
+        backend.reject_next_revoke = true;
+        handle(
+            &mut engine,
+            &mut backend,
+            &send,
+            InputCommand::KeyboardCapture {
+                generation: 7,
+                token: 14,
+            },
+            now,
+        );
+        let observed: Vec<_> = events.try_iter().collect();
+        assert!(observed.contains(&InputEvent::OutputLost { generation: 7 }));
+        assert!(observed.contains(&InputEvent::KeyboardPadReset {
+            generation: 7,
+            token: 14
+        }));
+        assert!(observed.contains(&InputEvent::Error {
+            message: "Xbox regrab failed".into()
+        }));
+        assert!(!observed
+            .iter()
+            .any(|event| matches!(event, InputEvent::KeyboardCaptureReady { .. })));
+        assert_eq!(engine.target, Target::Disabled);
+        assert!(!engine.passthrough_requested);
+        assert!(!engine.keyboard_captured());
+    }
+}
+
+#[cfg(test)]
+mod controller_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    struct NativeLease {
+        physical: Receiver<Vec<PhysicalEvent>>,
+        ownership: Sender<bool>,
+        game: Sender<OutputEvent>,
+        game_held: BTreeSet<Button>,
+        game_axes: [f32; 6],
+        released: bool,
+    }
+
+    impl Backend for NativeLease {
+        fn poll(&mut self, _: Instant) -> Vec<Result<PhysicalEvent, String>> {
+            let Ok(batch) = self.physical.try_recv() else {
+                return vec![];
+            };
+            // Exercise the worker's batch boundary by returning raw copies for
+            // the batch containing the modifier, even though Linux drops them.
+            let mirror = batch
+                .iter()
+                .any(|event| matches!(event, PhysicalEvent::Button { device: 1, .. }));
+            batch
+                .into_iter()
+                .filter_map(|event| {
+                    if self.released {
+                        match event {
+                            PhysicalEvent::Button {
+                                device: 2,
+                                button,
+                                pressed,
+                            } => {
+                                if pressed {
+                                    self.game_held.insert(button);
+                                } else {
+                                    self.game_held.remove(&button);
+                                }
+                                self.game
+                                    .send(OutputEvent::Button(
+                                        OutputButton::Gamepad(button),
+                                        pressed,
+                                    ))
+                                    .unwrap();
+                                return mirror.then_some(Ok(event));
+                            }
+                            PhysicalEvent::Axis {
+                                device: 2,
+                                axis,
+                                normalized,
+                                ..
+                            } => {
+                                self.game_axes[axis.index()] = normalized;
+                                self.game.send(OutputEvent::Axis(axis, normalized)).unwrap();
+                                return mirror.then_some(Ok(event));
+                            }
+                            _ => (),
+                        }
+                    }
+                    Some(Ok(event))
+                })
+                .collect()
+        }
+
+        fn prepare(&mut self, _: Target, _: OutputMode) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn output(&mut self, event: OutputEvent) -> Result<(), String> {
+            panic!("unexpected output {event:?} during test");
+        }
+
+        fn passthrough(&mut self, enabled: bool) -> Result<Vec<PhysicalEvent>, String> {
+            let old = std::mem::replace(&mut self.released, enabled);
+            if old != enabled {
+                self.ownership.send(enabled).unwrap();
+            }
+            Ok(if old && !enabled {
+                for button in std::mem::take(&mut self.game_held) {
+                    self.game
+                        .send(OutputEvent::Button(OutputButton::Gamepad(button), false))
+                        .unwrap();
+                }
+                for &axis in Axis::ALL {
+                    if std::mem::take(&mut self.game_axes[axis.index()]) != 0.0 {
+                        self.game.send(OutputEvent::Axis(axis, 0.0)).unwrap();
+                    }
+                }
+                vec![PhysicalEvent::Resync {
+                    device: 2,
+                    held: vec![],
+                    axes: [0.; 6],
+                }]
+            } else {
+                vec![]
+            })
+        }
+    }
+
+    #[test]
+    fn native_worker_reclaims_before_the_shortcut_and_restores_only_after_neutral() {
+        let (physical, physical_rx) = mpsc::channel();
+        let (ownership_tx, ownership) = mpsc::channel();
+        let (game_tx, game) = mpsc::channel();
+        let worker = start(NativeLease {
+            physical: physical_rx,
+            ownership: ownership_tx,
+            game: game_tx,
+            game_held: BTreeSet::new(),
+            game_axes: [0.; 6],
+            released: false,
+        })
+        .unwrap();
+        let deadline = Duration::from_secs(2);
+        let poll_budget = Duration::from_millis(100);
+        let wait = |expected| loop {
+            let event = worker.events.recv_timeout(deadline).unwrap();
+            assert!(
+                !matches!(
+                    event,
+                    InputEvent::Error { .. } | InputEvent::OutputLost { .. }
+                ),
+                "{event:?}"
+            );
+            if event == expected {
+                break;
+            }
+        };
+        physical
+            .send(
+                vec![(1, "keyboard"), (2, "xb360")]
+                    .into_iter()
+                    .map(|(id, name)| PhysicalEvent::Connect {
+                        info: DeviceInfo {
+                            id,
+                            name: name.into(),
+                            path: format!("inputplumber:{name}"),
+                            buttons: vec![],
+                            axes: vec![],
+                        },
+                        held: vec![],
+                        axes: [0.; 6],
+                    })
+                    .collect(),
+            )
+            .unwrap();
+        worker
+            .send(InputCommand::BeginFocus { generation: 7 })
+            .unwrap();
+        wait(InputEvent::Stopped { generation: 7 });
+        worker
+            .send(InputCommand::ConfirmFocus {
+                generation: 7,
+                target: Target::Game { window: 46 },
+                preset: Preset::native(),
+            })
+            .unwrap();
+        wait(InputEvent::FocusReady { generation: 7 });
+        worker
+            .send(InputCommand::PassThrough {
+                generation: 7,
+                enabled: true,
+            })
+            .unwrap();
+        assert!(ownership.recv_timeout(deadline).unwrap());
+
+        let pad = |device, button, pressed| PhysicalEvent::Button {
+            device,
+            button,
+            pressed,
+        };
+        let game_pad =
+            |button, pressed| OutputEvent::Button(OutputButton::Gamepad(button), pressed);
+        let axis = |axis, normalized| PhysicalEvent::Axis {
+            device: 2,
+            axis,
+            raw: 32767,
+            normalized,
+        };
+        let toggle = InputEvent::System {
+            generation: 7,
+            action: SystemAction::ToggleKeyboard,
+        };
+        // An Xbox edge copied to this fd before the reclaim already belongs to the game.
+        physical
+            .send(vec![
+                pad(1, Button::BackLeft, true),
+                pad(2, Button::Up, true),
+                pad(2, Button::Up, false),
+            ])
+            .unwrap();
+        assert!(!ownership.recv_timeout(poll_budget).unwrap());
+        assert_eq!(
+            game.recv_timeout(deadline).unwrap(),
+            game_pad(Button::Up, true)
+        );
+        assert_eq!(
+            game.recv_timeout(deadline).unwrap(),
+            game_pad(Button::Up, false)
+        );
+        assert!(worker.events.try_iter().all(|event| event != toggle));
+        physical
+            .send(vec![pad(1, Button::BackLeft, false)])
+            .unwrap();
+        assert!(ownership.recv_timeout(poll_budget).unwrap());
+
+        // Reclaim a controller with native A, hat, LT and stick held. The
+        // synthetic releases set kernel state to neutral and real repeats of
+        // those releases can be coalesced. Resume without relying on them.
+        physical
+            .send(vec![
+                pad(2, Button::South, true),
+                pad(2, Button::Left, true),
+                axis(Axis::LeftTrigger, 1.),
+                axis(Axis::LeftX, 0.7),
+            ])
+            .unwrap();
+        for expected in [
+            game_pad(Button::South, true),
+            game_pad(Button::Left, true),
+            OutputEvent::Axis(Axis::LeftTrigger, 1.),
+            OutputEvent::Axis(Axis::LeftX, 0.7),
+        ] {
+            assert_eq!(game.recv_timeout(deadline).unwrap(), expected);
+        }
+        physical.send(vec![pad(1, Button::BackLeft, true)]).unwrap();
+        assert!(!ownership.recv_timeout(poll_budget).unwrap());
+        for expected in [
+            game_pad(Button::South, false),
+            game_pad(Button::Left, false),
+            OutputEvent::Axis(Axis::LeftX, 0.),
+            OutputEvent::Axis(Axis::LeftTrigger, 0.),
+        ] {
+            assert_eq!(game.recv_timeout(deadline).unwrap(), expected);
+        }
+        physical
+            .send(vec![pad(1, Button::BackLeft, false)])
+            .unwrap();
+        assert!(ownership.recv_timeout(poll_budget).unwrap());
+        physical
+            .send(vec![
+                pad(2, Button::North, true),
+                pad(2, Button::North, false),
+            ])
+            .unwrap();
+        assert_eq!(
+            game.recv_timeout(deadline).unwrap(),
+            game_pad(Button::North, true)
+        );
+        assert_eq!(
+            game.recv_timeout(deadline).unwrap(),
+            game_pad(Button::North, false)
+        );
+
+        physical.send(vec![pad(1, Button::BackLeft, true)]).unwrap();
+        assert!(!ownership.recv_timeout(poll_budget).unwrap());
+        physical
+            .send(vec![
+                pad(2, Button::Up, true),
+                pad(1, Button::BackLeft, false),
+                pad(2, Button::Up, false),
+            ])
+            .unwrap();
+        wait(toggle.clone());
+        assert!(ownership.recv_timeout(Duration::from_millis(30)).is_err());
+        worker
+            .send(InputCommand::KeyboardCapture {
+                generation: 7,
+                token: 12,
+            })
+            .unwrap();
+        wait(InputEvent::KeyboardCaptureReady {
+            generation: 7,
+            token: 12,
+        });
+        physical
+            .send(vec![pad(2, Button::LeftTrigger, true)])
+            .unwrap();
+        let lt = |pressed| InputEvent::KeyboardPad {
+            generation: 7,
+            token: 12,
+            action: Navigation::Top,
+            pressed,
+        };
+        wait(lt(true));
+        assert!(game.try_recv().is_err());
+        physical
+            .send(vec![
+                pad(1, Button::BackLeft, true),
+                pad(2, Button::Up, true),
+            ])
+            .unwrap();
+        wait(toggle);
+        worker
+            .send(InputCommand::KeyboardCapture {
+                generation: 7,
+                token: 0,
+            })
+            .unwrap();
+        wait(lt(false));
+        physical
+            .send(vec![
+                pad(1, Button::BackLeft, false),
+                pad(2, Button::Up, false),
+            ])
+            .unwrap();
+        assert!(ownership.recv_timeout(Duration::from_millis(30)).is_err());
+        physical
+            .send(vec![pad(2, Button::LeftTrigger, false)])
+            .unwrap();
+        assert!(ownership.recv_timeout(poll_budget).unwrap());
+        physical.send(vec![pad(2, Button::South, true)]).unwrap();
+        assert_eq!(
+            game.recv_timeout(deadline).unwrap(),
+            game_pad(Button::South, true)
+        );
+        worker.send(InputCommand::Shutdown).unwrap();
+        worker.thread.join().unwrap();
     }
 }

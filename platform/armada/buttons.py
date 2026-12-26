@@ -46,7 +46,7 @@ class Source:
     action: bytes
 
 
-POWER = Source("pmic_pwrkey", 0, EV_KEY, KEY_POWER, b"suspend\n")
+POWER = Source("pmic_pwrkey", 0, EV_KEY, KEY_POWER, b"power-up\n")
 LID = Source("gpio-keys-lid", 0x19, EV_SW, SW_LID, b"lid-close\n")
 VOLUME_UP = Source("gpio-keys", 0x19, EV_KEY, KEY_VOLUMEUP, b"volume-up\n")
 VOLUME_DOWN = Source("pmic_resin", 0, EV_KEY, KEY_VOLUMEDOWN, b"volume-down\n")
@@ -180,21 +180,27 @@ class Buttons:
         else:
             self.states[source] = state
         if source in (POWER, LID):
-            self.power_deadline = None
+            self.cancel_power()
         self.repeat_at.pop(source, None)
 
     def resumed(self, now):
-        self.power_deadline = None
+        self.cancel_power()
         self.resume_until = now + RESUME_GUARD_SECONDS
+
+    def cancel_power(self):
+        if self.power_deadline is not None:
+            self.power_deadline = None
+            self.emit(b"power-cancel\n")
 
     def tick(self, now):
         if self.power_deadline is not None and now >= self.power_deadline:
             self.power_deadline = None
             self.emit(b"power-menu\n")
 
-    def event(self, source, value, when):
+    def event(self, source, value, event_us):
         if source not in self.states:
             return
+        when = event_us / 1_000_000
         previous = self.states[source]
         if value in (0, 1):
             self.states[source] = bool(value)
@@ -204,17 +210,19 @@ class Buttons:
             return
         if source == LID:
             self.lid_changed_at = when
+            self.cancel_power()
             if value and when >= self.resume_until:
                 self.emit(source.action)
-            self.power_deadline = None
         elif source == POWER:
             if value:
                 lid_open = not self.require_lid or self.states.get(LID) is False
                 if lid_open and when >= max(self.resume_until, self.lid_changed_at):
                     self.power_deadline = when + LONG_SECONDS
+                    self.emit(f"power-down {event_us}\n".encode("ascii"))
             elif self.power_deadline is not None:
-                self.emit(b"power-menu\n" if when >= self.power_deadline else source.action)
+                action = b"power-menu\n" if when >= self.power_deadline else source.action
                 self.power_deadline = None
+                self.emit(action)
         elif value == 0:
             self.repeat_at.pop(source, None)
         elif value == 1 or (previous and when >= self.repeat_at.get(source, float("inf"))):
@@ -247,7 +255,7 @@ class EvdevStream:
                     # The snapshot also covers changes in the rest of this read.
                     break
             elif not self.desynced and (event_type, code) == (self.source.event_type, self.source.code):
-                buttons.event(self.source, value, seconds + micros / 1_000_000)
+                buttons.event(self.source, value, seconds * 1_000_000 + micros)
 
 
 IN_ATTRIB, IN_MOVED_FROM, IN_MOVED_TO = 0x00000004, 0x00000040, 0x00000080

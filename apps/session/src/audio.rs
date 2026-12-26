@@ -126,6 +126,7 @@ impl Core {
         let surface = self.focus.active().and_then(|owner| {
             owner
                 .role
+                .map(|role| self.focus.page_host(role))
                 .or_else(|| self.focus.passive_shell_visible().then_some(Role::Shell))
         });
         let next = surface.zip(value);

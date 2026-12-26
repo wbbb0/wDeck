@@ -1,6 +1,6 @@
 //! One isolated Samba context per process. Resolve the public libsmbclient ABI
 //! at runtime so local browsing still works on distributions without Samba.
-use super::{check_parts, reader::Provider, NetworkError as Error, Result};
+use super::{check_parts, private_io::Secret, reader::Provider, NetworkError as Error, Result};
 use libc::{c_char, c_int, c_void};
 use std::{
     ffi::{CStr, CString},
@@ -24,7 +24,7 @@ struct Login {
     host: String,
     domain: String,
     user: String,
-    password: String,
+    password: Secret,
 }
 static LOGIN: OnceLock<Login> = OnceLock::new();
 unsafe extern "C" fn login(
@@ -52,9 +52,9 @@ unsafe extern "C" fn login(
         return;
     }
     for (dst, n, value) in [
-        (domain, dl, &auth.domain),
-        (user, ul, &auth.user),
-        (pass, pl, &auth.password),
+        (domain, dl, auth.domain.as_bytes()),
+        (user, ul, auth.user.as_bytes()),
+        (pass, pl, auth.password.as_bytes()),
     ] {
         if !dst.is_null() && n > 0 && value.len() < n as usize {
             ptr::copy_nonoverlapping(value.as_ptr(), dst.cast(), value.len());
@@ -128,7 +128,7 @@ fn encoded(value: &str) -> String {
     out
 }
 impl Smb {
-    pub fn connect(endpoint: Endpoint, password: String) -> Result<Self> {
+    pub fn connect(endpoint: Endpoint, password: Secret) -> Result<Self> {
         let NetworkProtocol::Smb { share, domain } = endpoint.protocol;
         let guest = endpoint.user.is_empty();
         LOGIN

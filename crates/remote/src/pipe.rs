@@ -1,66 +1,80 @@
 use super::{
+    private_io::{nonblocking, Deadline, Secret},
     reader::{Reply, Request},
     *,
 };
 use std::{
     io::{self, Read},
-    os::fd::AsRawFd,
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::mpsc,
+    time::Duration,
 };
+
+const IO_TIME: Duration = Duration::from_secs(6);
+
 struct Input<'a> {
-    child: &'a mut Child,
-    stop: &'a dyn Fn() -> bool,
-    deadline: Instant,
+    out: &'a mut ChildStdout,
+    deadline: Deadline<'a>,
 }
 impl Read for Input<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let out = self.child.stdout.as_mut().unwrap();
-        while !(self.stop)() && Instant::now() < self.deadline {
-            let mut fd = libc::pollfd {
-                fd: out.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            match unsafe { libc::poll(&mut fd, 1, 50) } {
-                0 => continue,
-                -1 => return Err(io::Error::last_os_error()),
-                _ => return out.read(buf),
-            }
-        }
-        Err(io::ErrorKind::TimedOut.into())
+        self.deadline.read(self.out, buf).map_err(io::Error::other)
     }
 }
-// Linux delivers the parent-death signal when the spawning *thread* exits.
-// Queries and imports use short-lived threads. Keep a small, sleeping owner
-// alive for exactly the cached process lifetime, including between queries.
+
+// Linux delivers the parent-death signal when the spawning thread exits.
+// The owner reaps the child when the pipes are dropped, letting the session
+// invalidate and release cached processes without waiting for child exit.
 pub(super) struct Pipe {
-    child: Child,
-    _owner: std::sync::mpsc::Sender<()>,
+    stdin: ChildStdin,
+    stdout: ChildStdout,
+    _owner: mpsc::Sender<()>,
 }
-impl Drop for Pipe {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+
 impl Pipe {
-    pub fn start(ep: Endpoint, pass: String, stop: &dyn Fn() -> bool) -> Result<Self> {
-        let (ready, child) = std::sync::mpsc::sync_channel(0);
-        let (owner, released) = std::sync::mpsc::channel();
+    pub fn start(ep: Endpoint, pass: Option<&Secret>, stop: &dyn Fn() -> bool) -> Result<Self> {
+        if stop() {
+            return Err(NetworkError::Cancelled);
+        }
+        let (ready, child) = mpsc::sync_channel(0);
+        let (owner, released) = mpsc::channel();
         std::thread::Builder::new()
             .name("network-reader".into())
             .stack_size(256 * 1024)
-            .spawn(move || {
-                if ready.send(Self::spawn()).is_ok() {
-                    let _ = released.recv();
+            .spawn(move || match Self::spawn() {
+                Ok(mut child) => {
+                    let fds = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+                    if ready.send(Ok(fds)).is_ok() {
+                        let _ = released.recv();
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                Err(err) => {
+                    let _ = ready.send(Err(err));
                 }
             })
             .map_err(|_| NetworkError::Unavailable)?;
+        let deadline = Deadline::new(IO_TIME, stop);
+        let (stdin, stdout) = loop {
+            deadline.check()?;
+            match child.recv_timeout(Duration::from_millis(25)) {
+                Ok(fds) => break fds?,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => return Err(NetworkError::Unavailable),
+            }
+        };
+        nonblocking(&stdin).map_err(|_| NetworkError::Unavailable)?;
+        nonblocking(&stdout).map_err(|_| NetworkError::Unavailable)?;
         let mut child = Self {
-            child: child.recv().map_err(|_| NetworkError::Unavailable)??,
+            stdin,
+            stdout,
             _owner: owner,
         };
-        child.send(&Request::Connect(ep, pass))?;
+        child.send(&Request::Connect(ep), stop)?;
+        let bytes = pass.map_or(&[][..], Secret::as_bytes);
+        deadline.write(&mut child.stdin, &[bytes.len() as u8])?;
+        deadline.write(&mut child.stdin, bytes)?;
         match child.read(stop)? {
             Reply::Ok => Ok(child),
             _ => Err(NetworkError::Unavailable),
@@ -109,29 +123,27 @@ impl Pipe {
             .spawn()
             .map_err(|_| NetworkError::Unavailable)
     }
-    fn send(&mut self, request: &Request) -> Result<()> {
-        wdeck_protocol::send(
-            self.child.stdin.as_mut().unwrap(),
-            request,
-            wdeck_protocol::REQUEST_LIMIT,
-        )
-        .map_err(|_| NetworkError::Offline)
+    fn send(&mut self, request: &Request, stop: &dyn Fn() -> bool) -> Result<()> {
+        let mut frame = Vec::new();
+        wdeck_protocol::send(&mut frame, request, wdeck_protocol::REQUEST_LIMIT)
+            .map_err(|_| NetworkError::Invalid)?;
+        Deadline::new(IO_TIME, stop).write(&mut self.stdin, &frame)
     }
-    fn input<'a>(&'a mut self, stop: &'a dyn Fn() -> bool) -> Input<'a> {
-        Input {
-            child: &mut self.child,
-            stop,
-            deadline: Instant::now() + Duration::from_secs(6),
-        }
-    }
+
     fn read(&mut self, stop: &dyn Fn() -> bool) -> Result<Reply> {
-        let mut input = self.input(stop);
+        let mut input = Input {
+            out: &mut self.stdout,
+            deadline: Deadline::new(IO_TIME, stop),
+        };
         match wdeck_protocol::receive(&mut input, wdeck_protocol::EVENT_LIMIT) {
             Ok(Reply::Error(error)) => Err(error),
             Ok(reply) => Ok(reply),
-            Err(_) if stop() => Err(NetworkError::Cancelled),
-            Err(_) if Instant::now() >= input.deadline => Err(NetworkError::Timeout),
-            Err(_) => Err(NetworkError::Offline),
+            Err(error) => Err(error
+                .downcast_ref::<io::Error>()
+                .and_then(|error| error.get_ref())
+                .and_then(|error| error.downcast_ref::<NetworkError>())
+                .copied()
+                .unwrap_or(NetworkError::Offline)),
         }
     }
     pub fn list(
@@ -140,7 +152,7 @@ impl Pipe {
         shares: bool,
         stop: &dyn Fn() -> bool,
     ) -> Result<Vec<RemoteItem>> {
-        self.send(&Request::List(path.to_owned(), shares))?;
+        self.send(&Request::List(path.to_owned(), shares), stop)?;
         match self.read(stop)? {
             Reply::List(items) if items.len() <= MAX_LIST => {
                 for item in &items {
@@ -157,12 +169,20 @@ impl Pipe {
         stop: &dyn Fn() -> bool,
         mut sink: impl FnMut(&[u8]) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        self.send(&Request::Read(path.to_owned()))?;
+        self.send(&Request::Read(path.to_owned()), stop)?;
         let mut buf = vec![0; CHUNK];
         loop {
             match self.read(stop)? {
                 Reply::Chunk(n) if n > 0 && n <= buf.len() => {
-                    self.input(stop).read_exact(&mut buf[..n])?;
+                    let deadline = Deadline::new(IO_TIME, stop);
+                    let mut offset = 0;
+                    while offset < n {
+                        let received = deadline.read(&mut self.stdout, &mut buf[offset..n])?;
+                        if received == 0 {
+                            return Err(NetworkError::Offline.into());
+                        }
+                        offset += received;
+                    }
                     sink(&buf[..n])?;
                 }
                 Reply::Ok => return Ok(()),

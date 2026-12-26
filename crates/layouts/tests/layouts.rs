@@ -145,7 +145,14 @@ fn device_map_and_fn_settings_only_authorize_available_controls() {
         let Control::Choice { items, index } = &field(&page, "layout.fn.source").control else {
             panic!("Fn source must be a choice");
         };
-        assert_eq!(items[*index], "未分配");
+        assert_eq!(
+            items[*index],
+            match device {
+                DeviceKind::PocketDs => "LC",
+                DeviceKind::Odin3 => "左背键",
+                DeviceKind::Generic => "未分配",
+            }
+        );
         assert!(!items
             .iter()
             .any(|item| ["Home", "快速访问"].contains(&item.as_str())));
@@ -163,6 +170,14 @@ fn fn_modifier_hotspot_opens_its_option_and_keeps_dormant_bindings() {
     let mut ui = Layouts::default().with_device(DeviceKind::PocketDs);
     let mut page = ui.open(&db, None).unwrap().page.unwrap();
     edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
+    edit(&mut ui, &db, &mut page, "layout.button.BackLeft", "");
+    let Control::Choice { items, index } = &field(&page, "layout.fn.source").control else {
+        panic!("Fn source must be a choice");
+    };
+    assert_eq!(items[*index], "LC");
+    let rc = items.iter().position(|item| item == "RC").unwrap();
+    edit(&mut ui, &db, &mut page, "layout.fn.source", &rc.to_string());
+    edit(&mut ui, &db, &mut page, "layout.back", "");
     edit(&mut ui, &db, &mut page, "layout.button.BackLeft", "");
     edit(&mut ui, &db, &mut page, "layout.binding.keys", "Escape");
     edit(&mut ui, &db, &mut page, "layout.layer", "");
@@ -195,6 +210,127 @@ fn fn_modifier_hotspot_opens_its_option_and_keeps_dormant_bindings() {
     assert_eq!(map_item(&page, "layout.button.BackLeft").other, "Escape");
     edit(&mut ui, &db, &mut page, "layout.button.BackLeft", "");
     assert_eq!(page.id, "layout.binding");
+}
+
+#[test]
+fn keyboard_shortcut_inherits_through_named_owner_and_temporary_layouts() {
+    let db = db();
+    let keyboard = Binding::System {
+        action: SystemAction::ToggleKeyboard,
+    };
+    for (source, allow_gamepad) in [(DESKTOP_ID, false), (GAMEPAD_ID, true)] {
+        associate(&db, None, Some(source), allow_gamepad).unwrap();
+        let builtin = preset_with_gamepad(&db, None, allow_gamepad).unwrap();
+        assert_eq!(builtin.fn_button, Some(Button::BackLeft));
+        assert_eq!(builtin.binding_for_layer(Button::Up, true), keyboard);
+
+        let named = copy(&db, source, &format!("Copy of {source}"), allow_gamepad).unwrap();
+        let owner = Uuid::new_v4().to_string();
+        associate(&db, Some(&owner), Some(&named), allow_gamepad).unwrap();
+        let layout = preset_with_gamepad(&db, Some(&owner), allow_gamepad).unwrap();
+        assert_eq!(layout.fn_button, builtin.fn_button);
+        assert_eq!(layout.binding_for_layer(Button::Up, true), keyboard);
+    }
+
+    let named = copy(&db, DESKTOP_ID, "Temporary shortcut", false).unwrap();
+    let owner = Uuid::new_v4().to_string();
+    associate(&db, Some(&owner), Some(&named), false).unwrap();
+    let mut ui = Layouts::default().with_device(DeviceKind::PocketDs);
+    let mut page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
+    for key in [
+        "layout.temporary_edit",
+        "layout.layer",
+        "layout.button.Up",
+        "layout.binding.tab.system",
+    ] {
+        edit(&mut ui, &db, &mut page, key, "");
+    }
+    let action = "layout.binding.system.ToggleKeyboard";
+    assert_eq!(field(&page, action).label, "显示或收起主屏键盘");
+    assert_eq!(field(&page, action).value, "selected");
+    edit(&mut ui, &db, &mut page, "layout.binding.inherit", "");
+    assert_eq!(field(&page, "layout.button.Up").value, "Up");
+    edit(&mut ui, &db, &mut page, "layout.button.Up", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.tab.system", "");
+    edit(&mut ui, &db, &mut page, action, "");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    let layout = ui.preset(&db, Some(&owner)).unwrap();
+    assert_eq!(layout.fn_button, Some(Button::BackLeft));
+    assert_eq!(layout.binding(Button::Up), Binding::Key { key: Key::Up });
+    assert_eq!(layout.binding_for_layer(Button::Up, true), keyboard);
+}
+
+#[test]
+fn saved_layout_overrides_take_precedence_over_the_builtin_shortcut() {
+    let db = db();
+    let parent = copy(&db, DESKTOP_ID, "Existing parent", false).unwrap();
+    let child = copy(&db, &parent, "Existing child", false).unwrap();
+    let owner = Uuid::new_v4().to_string();
+    associate(&db, Some(&owner), Some(&child), false).unwrap();
+    let update = |id: &str, patch: &str| {
+        db.execute(
+            "UPDATE wdeck_layout_presets SET patch=?2 WHERE id=?1",
+            [id, patch],
+        )
+        .unwrap();
+    };
+    update(
+        &child,
+        r#"{"bindings":{"back_left":{"kind":"key","key":"tab"}}}"#,
+    );
+    let layout = preset(&db, Some(&owner)).unwrap();
+    assert_eq!(layout.fn_button, None);
+    assert_eq!(
+        layout.binding(Button::BackLeft),
+        Binding::Key { key: Key::Tab }
+    );
+
+    update(&parent, r#"{"fn_button":"back_left"}"#);
+    assert_eq!(
+        preset(&db, Some(&owner)).unwrap().fn_button,
+        Some(Button::BackLeft)
+    );
+
+    update(
+        &parent,
+        r#"{"fn_button":"back_right","fn_bindings":{"up":{"kind":"key","key":"escape"}}}"#,
+    );
+    let layout = preset(&db, Some(&owner)).unwrap();
+    assert_eq!(layout.fn_button, Some(Button::BackRight));
+    assert_eq!(
+        layout.binding_for_layer(Button::Up, true),
+        Binding::Key { key: Key::Escape }
+    );
+
+    db.execute(
+        "UPDATE wdeck_layout_owners SET patches=?2 WHERE owner=?1",
+        [
+            owner.as_str(),
+            r#"{"keyboard":{"fn_button":null,"fn_bindings":{"up":{"kind":"disabled"}}}}"#,
+        ],
+    )
+    .unwrap();
+    let layout = preset(&db, Some(&owner)).unwrap();
+    assert_eq!(layout.fn_button, None);
+    assert_eq!(
+        layout.binding_for_layer(Button::Up, true),
+        Binding::Disabled
+    );
+
+    db.execute(
+        "UPDATE wdeck_layout_owners SET patches=?2 WHERE owner=?1",
+        [
+            owner.as_str(),
+            r#"{"keyboard":{"fn_bindings":{"up":null}}}"#,
+        ],
+    )
+    .unwrap();
+    let layout = preset(&db, Some(&owner)).unwrap();
+    assert_eq!(layout.fn_button, Some(Button::BackRight));
+    assert_eq!(
+        layout.binding_for_layer(Button::Up, true),
+        Binding::Key { key: Key::Up }
+    );
 }
 
 #[test]

@@ -70,6 +70,9 @@ impl Browser {
     pub fn editing_connection(&self) -> bool {
         self.net.active && self.net.editing()
     }
+    pub fn take_network_add(&mut self) -> bool {
+        self.net.take_add()
+    }
     pub fn name(&self) -> String {
         if self.net.active {
             return self.net.name();

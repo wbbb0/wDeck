@@ -1,0 +1,782 @@
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
+    time::{Duration, Instant},
+};
+
+use crate::{
+    check_parts, pipe::Pipe, private_io::Secret, routes_match, validate, vault, ConnectionInfo,
+    Endpoint, NetworkError, NetworkSummary, RemoteItem, RemotePath, Result,
+};
+
+#[derive(Clone, Default)]
+pub struct Pool {
+    slots: Arc<Mutex<HashMap<String, Entry>>>,
+    vault: Option<Arc<vault::Vault>>,
+}
+
+struct Entry {
+    slot: Arc<Slot>,
+    forgetting: bool,
+}
+
+impl Entry {
+    fn replace(&mut self, info: &ConnectionInfo) {
+        let same_revision = info.revision == self.slot.revision;
+        let mut slot = Slot::new(info, self.slot.vault.clone(), self.slot.login_gate.clone());
+        let blocked = self.slot.revoke();
+        if same_revision {
+            slot.login.get_mut().unwrap().blocked = blocked;
+        }
+        *self = Self {
+            slot: Arc::new(slot),
+            forgetting: false,
+        };
+    }
+}
+
+struct Slot {
+    key: String,
+    endpoint: Endpoint,
+    revision: u64,
+    vault: Option<Arc<vault::Vault>>,
+    vault_key: Option<vault::Key>,
+    revoked: AtomicBool,
+    generation: AtomicU64,
+    remember_session: AtomicBool,
+    // One cold verification, explicit login, or vault change per connection.
+    // The gate also spans replacement slots during disconnect/reconnect.
+    login_gate: Arc<Mutex<()>>,
+    login: Mutex<Login>,
+    browse: Mutex<Lane>,
+    transfer: Mutex<Lane>,
+}
+
+#[derive(Default)]
+struct Login {
+    password: Option<Password>,
+    blocked: bool,
+}
+
+#[derive(Clone)]
+struct Password {
+    secret: Arc<Secret>,
+    saved: Option<Arc<vault::Record>>,
+    keep_for_session: bool,
+}
+
+#[derive(Default)]
+struct Lane {
+    cached: Option<Cached>,
+}
+
+struct Cached {
+    pipe: Pipe,
+    generation: u64,
+    last: Instant,
+}
+
+impl Slot {
+    fn new(
+        info: &ConnectionInfo,
+        vault: Option<Arc<vault::Vault>>,
+        login_gate: Arc<Mutex<()>>,
+    ) -> Self {
+        Self {
+            key: info.key.clone(),
+            endpoint: info.endpoint.clone(),
+            revision: info.revision,
+            vault,
+            vault_key: vault::Key::new(info),
+            revoked: AtomicBool::new(false),
+            generation: AtomicU64::new(1),
+            remember_session: AtomicBool::new(info.endpoint.remember_session),
+            login_gate,
+            login: Mutex::default(),
+            browse: Mutex::default(),
+            transfer: Mutex::default(),
+        }
+    }
+
+    fn matches(&self, info: &ConnectionInfo) -> bool {
+        self.revision == info.revision && routes_match(&self.endpoint, &info.endpoint)
+    }
+
+    fn stopped(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn revoke(&self) -> bool {
+        self.revoked.store(true, Ordering::Release);
+        let blocked = {
+            let mut login = self.login.lock().unwrap();
+            login.password = None;
+            login.blocked
+        };
+        self.reset_lanes();
+        blocked
+    }
+
+    fn reset_lanes(&self) {
+        for lane in [&self.browse, &self.transfer] {
+            if let Ok(mut lane) = lane.try_lock() {
+                lane.cached = None;
+            }
+        }
+    }
+
+    fn vault(&self) -> Option<(&vault::Vault, vault::Key)> {
+        Some((self.vault.as_deref()?, self.vault_key?))
+    }
+
+    fn cache(&self, lane: &mut Lane, pipe: Pipe, generation: u64) {
+        lane.cached = Some(Cached {
+            pipe,
+            generation,
+            last: Instant::now(),
+        });
+    }
+
+    fn expire(&self, mut busy: bool) {
+        if self.stopped() {
+            return;
+        }
+        for lane in [&self.browse, &self.transfer] {
+            if let Ok(mut lane) = lane.try_lock() {
+                if lane.cached.as_ref().is_some_and(|cached| {
+                    cached.generation != self.generation()
+                        || cached.last.elapsed() >= Duration::from_secs(60)
+                }) {
+                    lane.cached = None;
+                }
+                busy |= lane.cached.is_some();
+            } else {
+                busy = true;
+            }
+        }
+        if !busy && !self.remember_session.load(Ordering::Relaxed) {
+            let mut login = self.login.lock().unwrap();
+            if !login
+                .password
+                .as_ref()
+                .is_some_and(|password| password.keep_for_session)
+            {
+                login.password = None;
+            }
+        }
+    }
+
+    fn password(&self, stopped: &dyn Fn() -> bool) -> Result<Password> {
+        {
+            let login = self.login.lock().unwrap();
+            if login.blocked {
+                return Err(NetworkError::Denied);
+            }
+            if let Some(password) = &login.password {
+                return Ok(password.clone());
+            }
+        }
+        let (vault, key) = self.vault().ok_or(NetworkError::Password)?;
+        let saved = vault
+            .lookup(key, &self.endpoint)?
+            .ok_or(NetworkError::Password)?;
+        if saved.blocked {
+            return Err(NetworkError::Denied);
+        }
+        let secret = Arc::new(vault.unseal(key, &self.endpoint, &saved, stopped)?);
+        Ok(Password {
+            secret,
+            saved: Some(saved),
+            keep_for_session: false,
+        })
+    }
+
+    fn open(&self, stopped: &dyn Fn() -> bool) -> Result<(Pipe, Option<Vec<RemoteItem>>, u64)> {
+        // All permission checks on an already-open pipe are directory/file
+        // errors. On cold authenticated connections, check the configured
+        // root first so a descendant ACL never marks the password as refused.
+        if self.endpoint.user.is_empty() {
+            let generation = self.generation();
+            let pipe = Pipe::start(self.endpoint.clone(), None, stopped)?;
+            return Ok((pipe, None, generation));
+        }
+        let _gate = lock_until(&self.login_gate, stopped)?;
+        let generation = self.generation();
+        let password = self.password(stopped)?;
+        let mut pipe = Pipe::start(self.endpoint.clone(), Some(&password.secret), stopped)?;
+        let root = pipe.list(&[], false, stopped);
+        if stopped() {
+            return Err(NetworkError::Cancelled);
+        }
+        {
+            let mut login = self.login.lock().unwrap();
+            if self.stopped() {
+                return Err(NetworkError::Cancelled);
+            }
+            match &root {
+                Ok(_) => login.password = Some(password.clone()),
+                Err(NetworkError::Denied) => {
+                    // libsmbclient reports EACCES for both login and root ACL
+                    // failures. A manual login can retry either case.
+                    login.blocked = true;
+                    login.password = None;
+                }
+                Err(_) => (),
+            }
+        }
+        if matches!(root, Err(NetworkError::Denied)) {
+            if let (Some((vault, key)), Some(saved)) = (self.vault(), password.saved) {
+                // Keep the encrypted value even if recording the failure is
+                // unavailable. The in-memory gate still stops both lanes.
+                let _ = vault.block(key, &saved, stopped);
+            }
+        }
+        Ok((pipe, Some(root?), generation))
+    }
+}
+
+impl Pool {
+    pub fn with_vault(path: PathBuf) -> Self {
+        Self {
+            vault: Some(Arc::new(vault::Vault::open(path))),
+            ..Self::default()
+        }
+    }
+
+    pub fn summary(&self, info: ConnectionInfo) -> NetworkSummary {
+        let slots = self.slots.lock().unwrap();
+        let slot = slots
+            .get(&info.key)
+            .map(|entry| &entry.slot)
+            .filter(|slot| slot.matches(&info));
+        let active = slot.filter(|slot| !slot.stopped());
+        let busy = active.is_some_and(|slot| Arc::strong_count(slot) > 1);
+        let connected = active.is_some_and(|slot| {
+            [&slot.browse, &slot.transfer].iter().any(|lane| {
+                lane.try_lock().is_ok_and(|lane| {
+                    lane.cached
+                        .as_ref()
+                        .is_some_and(|pipe| pipe.generation == slot.generation())
+                })
+            })
+        });
+        let (remembered, blocked) = slot.map_or((false, false), |slot| {
+            let login = slot.login.lock().unwrap();
+            (login.password.is_some(), login.blocked)
+        });
+        let (saved, saved_blocked) = if info.endpoint.user.is_empty() {
+            (false, false)
+        } else {
+            self.vault
+                .as_ref()
+                .zip(vault::Key::new(&info))
+                .map_or((false, false), |(vault, key)| {
+                    vault.summary(key, &info.endpoint)
+                })
+        };
+        NetworkSummary {
+            info,
+            connected,
+            busy,
+            remembered,
+            saved,
+            blocked: blocked || (!remembered && saved_blocked),
+        }
+    }
+
+    pub fn expire(&self) {
+        for entry in self.slots.lock().unwrap().values() {
+            entry.slot.expire(Arc::strong_count(&entry.slot) > 1);
+        }
+    }
+
+    pub fn disconnect(&self, key: &str) {
+        if let Some(entry) = self.slots.lock().unwrap().get(key) {
+            entry.slot.revoke();
+        }
+    }
+
+    pub fn forget(&self, info: &ConnectionInfo) -> Result<()> {
+        self.clear(info, false)
+    }
+
+    pub fn remove(&self, info: &ConnectionInfo) -> Result<()> {
+        self.clear(info, true)
+    }
+
+    fn clear(&self, info: &ConnectionInfo, remove: bool) -> Result<()> {
+        let slot = {
+            let mut slots = self.slots.lock().unwrap();
+            let entry = slots
+                .entry(info.key.clone())
+                .or_insert_with(|| self.entry(info));
+            if info.revision < entry.slot.revision {
+                // A new revision may already have been opened. Only remove
+                // data for the old key/revision, never revoke the new client.
+                let gate = entry.slot.login_gate.clone();
+                drop(slots);
+                let _gate = gate.lock().unwrap();
+                return self.remove_saved(info);
+            }
+            if info.revision > entry.slot.revision {
+                entry.replace(info);
+            } else if !entry.slot.matches(info) {
+                return Err(NetworkError::Changed);
+            }
+            if entry.forgetting {
+                return Err(NetworkError::Busy);
+            }
+            entry.forgetting = true;
+            entry.slot.revoke();
+            entry.slot.clone()
+        };
+        let _gate = slot.login_gate.lock().unwrap();
+        let removed = self.remove_saved(info);
+        let mut slots = self.slots.lock().unwrap();
+        if let Some(entry) = slots
+            .get_mut(&info.key)
+            .filter(|entry| Arc::ptr_eq(&entry.slot, &slot))
+        {
+            if removed.is_ok() && remove {
+                slots.remove(&info.key);
+            } else {
+                entry.forgetting = false;
+                if removed.is_ok() {
+                    slot.login.lock().unwrap().blocked = false;
+                }
+            }
+        }
+        removed
+    }
+
+    fn remove_saved(&self, info: &ConnectionInfo) -> Result<()> {
+        if let Some(vault) = &self.vault {
+            vault.remove(vault::Key::new(info).ok_or(NetworkError::Invalid)?)?;
+        }
+        Ok(())
+    }
+
+    fn entry(&self, info: &ConnectionInfo) -> Entry {
+        Entry {
+            slot: Arc::new(Slot::new(info, self.vault.clone(), Arc::default())),
+            forgetting: false,
+        }
+    }
+
+    pub fn access(&self, info: &ConnectionInfo) -> Client {
+        let mut slots = self.slots.lock().unwrap();
+        let entry = slots
+            .entry(info.key.clone())
+            .or_insert_with(|| self.entry(info));
+        if info.revision < entry.slot.revision
+            || (info.revision == entry.slot.revision && !entry.slot.matches(info))
+        {
+            let stale = self.entry(info);
+            stale.slot.revoke();
+            return Client(stale.slot);
+        }
+        if info.revision > entry.slot.revision || (entry.slot.stopped() && !entry.forgetting) {
+            entry.replace(info);
+        }
+        entry
+            .slot
+            .remember_session
+            .store(info.endpoint.remember_session, Ordering::Relaxed);
+        Client(entry.slot.clone())
+    }
+
+    pub fn probe(
+        endpoint: Endpoint,
+        shares: bool,
+        password: Option<String>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<RemoteItem>> {
+        let submitted = password.map(Secret::new).transpose()?;
+        validate(&endpoint, shares)?;
+        let password = if endpoint.user.is_empty() {
+            None
+        } else {
+            Some(submitted.as_ref().ok_or(NetworkError::Password)?)
+        };
+        let mut pipe = Pipe::start(endpoint, password, cancel)?;
+        pipe.list(&[], shares, cancel)
+    }
+}
+
+fn lock_until<'a, T>(lock: &'a Mutex<T>, stop: &dyn Fn() -> bool) -> Result<MutexGuard<'a, T>> {
+    loop {
+        if stop() {
+            return Err(NetworkError::Cancelled);
+        }
+        if let Ok(guard) = lock.try_lock() {
+            return Ok(guard);
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[derive(Clone)]
+pub struct Client(Arc<Slot>);
+
+impl Client {
+    pub fn matches(&self, path: &RemotePath) -> bool {
+        self.0.key == path.key && self.0.revision == path.revision && !self.0.stopped()
+    }
+
+    pub fn authenticate(
+        &self,
+        password: String,
+        remember: bool,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        self.authenticate_list(password, remember, &[], cancel)
+            .map(|_| ())
+    }
+
+    pub fn authenticate_list(
+        &self,
+        password: String,
+        remember: bool,
+        parts: &[String],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Vec<RemoteItem>> {
+        self.authenticate_secret(Secret::new(password)?, remember, !remember, parts, cancel)
+            .map(|(_, items)| items)
+    }
+
+    fn authenticate_secret(
+        &self,
+        secret: Secret,
+        remember: bool,
+        keep_for_session: bool,
+        parts: &[String],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(u64, Vec<RemoteItem>)> {
+        let slot = &self.0;
+        let stopped = || slot.stopped() || cancel();
+        validate(&slot.endpoint, false)?;
+        check_parts(parts)?;
+        if slot.endpoint.user.is_empty() {
+            return Err(NetworkError::Invalid);
+        }
+        let _gate = lock_until(&slot.login_gate, &stopped)?;
+        let mut pipe = Pipe::start(slot.endpoint.clone(), Some(&secret), &stopped)?;
+        let root = pipe.list(&[], false, &stopped)?;
+        let items = if parts.is_empty() {
+            root
+        } else {
+            pipe.list(parts, false, &stopped)?
+        };
+        let saved = if remember {
+            let (vault, key) = slot.vault().ok_or(NetworkError::Vault)?;
+            let staged = vault.seal(key, &slot.endpoint, &secret, &stopped)?;
+            Some(vault.install(staged, &stopped)?)
+        } else {
+            if stopped() {
+                return Err(NetworkError::Cancelled);
+            }
+            None
+        };
+        let generation = {
+            let mut login = slot.login.lock().unwrap();
+            if slot.stopped() {
+                // A durable rename already committed this login, even if
+                // disconnect or forget won the race against the memory cache.
+                return if remember {
+                    Ok((slot.generation(), items))
+                } else {
+                    Err(NetworkError::Cancelled)
+                };
+            }
+            *login = Login {
+                password: Some(Password {
+                    secret: Arc::new(secret),
+                    saved,
+                    keep_for_session,
+                }),
+                blocked: false,
+            };
+            slot.generation.fetch_add(1, Ordering::AcqRel) + 1
+        };
+        slot.reset_lanes();
+        if let Ok(mut lane) = slot.browse.try_lock() {
+            if !slot.stopped() {
+                slot.cache(&mut lane, pipe, generation);
+            }
+        }
+        Ok((generation, items))
+    }
+
+    pub fn use_reader<T, E: From<NetworkError>>(
+        &self,
+        password: Option<String>,
+        cancel: &dyn Fn() -> bool,
+        action: impl FnOnce(&mut Reader) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        self.use_lane(&self.0.browse, password, cancel, action)
+    }
+
+    pub fn transfer<T, E: From<NetworkError>>(
+        &self,
+        password: Option<String>,
+        cancel: &dyn Fn() -> bool,
+        action: impl FnOnce(&mut Reader) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        self.use_lane(&self.0.transfer, password, cancel, action)
+    }
+
+    fn use_lane<T, E: From<NetworkError>>(
+        &self,
+        lane: &Mutex<Lane>,
+        password: Option<String>,
+        cancel: &dyn Fn() -> bool,
+        action: impl FnOnce(&mut Reader) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let slot = &self.0;
+        let stopped = || slot.stopped() || cancel();
+        let submitted = password.map(Secret::new).transpose()?;
+        let authenticated = if !slot.endpoint.user.is_empty() {
+            submitted
+                .map(|secret| {
+                    self.authenticate_secret(secret, false, false, &[], cancel)
+                        .map(|(generation, _)| generation)
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let mut state = lock_until(lane, &stopped)?;
+        if authenticated.is_some_and(|generation| generation != slot.generation()) {
+            return Err(NetworkError::Cancelled.into());
+        }
+        let (pipe, root, generation) = match state.cached.take() {
+            Some(cached) if cached.generation == slot.generation() => {
+                (cached.pipe, None, cached.generation)
+            }
+            _ => slot.open(&stopped)?,
+        };
+        let stopped = || {
+            stopped()
+                || generation != slot.generation()
+                || authenticated.is_some_and(|expected| expected != generation)
+        };
+        if stopped() {
+            return Err(NetworkError::Cancelled.into());
+        }
+        let mut reader = Reader {
+            pipe,
+            root,
+            stopped: &stopped,
+            failed: false,
+        };
+        let result = action(&mut reader);
+        if stopped() {
+            return Err(NetworkError::Cancelled.into());
+        }
+        if result.is_ok() && !reader.failed {
+            slot.cache(&mut state, reader.pipe, generation);
+        }
+        result
+    }
+}
+
+pub struct Reader<'a> {
+    pipe: Pipe,
+    root: Option<Vec<RemoteItem>>,
+    stopped: &'a dyn Fn() -> bool,
+    failed: bool,
+}
+
+impl Reader<'_> {
+    pub fn list(&mut self, path: &[String], shares: bool) -> Result<Vec<RemoteItem>> {
+        check_parts(path)?;
+        let root = self.root.take();
+        if path.is_empty() && !shares {
+            if let Some(items) = root {
+                return Ok(items);
+            }
+        }
+        let result = self.pipe.list(path, shares, self.stopped);
+        self.failed |= result.is_err();
+        result
+    }
+
+    pub fn stream(
+        &mut self,
+        path: &[String],
+        sink: impl FnMut(&[u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        check_parts(path)?;
+        self.root = None;
+        let result = self.pipe.stream(path, self.stopped, sink);
+        self.failed |= result.is_err();
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info() -> ConnectionInfo {
+        crate::save(
+            &mut Vec::new(),
+            ConnectionInfo {
+                endpoint: Endpoint {
+                    host: "fixture".into(),
+                    port: 445,
+                    user: "wdeck".into(),
+                    protocol: crate::NetworkProtocol::Smb {
+                        share: "games".into(),
+                        domain: String::new(),
+                    },
+                    ..Endpoint::default()
+                },
+                ..ConnectionInfo::default()
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn stale_revisions_cannot_replace_the_current_slot() {
+        let original = info();
+        let mut next = original.clone();
+        next.revision += 1;
+        next.endpoint.user = "other".into();
+        let pool = Pool::default();
+        let previous = pool.access(&original);
+        let current = pool.access(&next);
+        assert!(!previous.matches(&original.root()));
+        assert!(current.matches(&next.root()));
+        assert!(!pool.access(&original).matches(&original.root()));
+
+        let mut mismatched = next.clone();
+        mismatched.endpoint.host = "wrong-device".into();
+        assert!(!pool.access(&mismatched).matches(&mismatched.root()));
+        assert_eq!(pool.forget(&mismatched), Err(NetworkError::Changed));
+        pool.forget(&original).unwrap();
+        assert!(current.matches(&next.root()));
+        assert!(Arc::ptr_eq(&pool.access(&next).0, &current.0));
+    }
+
+    #[test]
+    fn forget_advances_unopened_revisions() {
+        let original = info();
+        let pool = Pool::default();
+        pool.forget(&original).unwrap();
+
+        let mut catalog = vec![original.clone()];
+        let mut next = original.clone();
+        next.endpoint.user = "second".into();
+        let next = crate::save(&mut catalog, next).unwrap();
+        pool.forget(&next).unwrap();
+        assert!(!pool.access(&original).matches(&original.root()));
+
+        let mut last = next.clone();
+        last.endpoint.user = "third".into();
+        let last = crate::save(&mut catalog, last).unwrap();
+        pool.forget(&last).unwrap();
+        assert!(!pool.access(&next).matches(&next.root()));
+        assert!(pool.access(&last).matches(&last.root()));
+    }
+
+    #[test]
+    fn permanent_removal_evicts_the_slot_and_revokes_existing_handles() {
+        let info = info();
+        let pool = Pool::default();
+        let handle = pool.access(&info);
+        assert!(handle.matches(&info.root()));
+        pool.remove(&info).unwrap();
+        assert!(!handle.matches(&info.root()));
+        assert!(!pool.slots.lock().unwrap().contains_key(&info.key));
+    }
+
+    #[test]
+    fn one_time_explicit_login_survives_pipe_expiry_but_not_disconnection() {
+        let original = info();
+        let mut catalog = vec![original.clone()];
+        let mut edited = original.clone();
+        edited.endpoint.remember_session = true;
+        let edited = crate::save(&mut catalog, edited).unwrap();
+        let pool = Pool::default();
+        let client = pool.access(&original);
+        assert_eq!(edited.root(), original.root());
+        assert!(Arc::ptr_eq(&pool.access(&edited).0, &client.0));
+        assert!(client.0.remember_session.load(Ordering::Relaxed));
+        drop(client);
+
+        let set_secret = |client: &Client, keep_for_session| {
+            client.0.login.lock().unwrap().password = Some(Password {
+                secret: Arc::new(Secret::new("session-only fixture".into()).unwrap()),
+                saved: None,
+                keep_for_session,
+            });
+        };
+
+        let client = pool.access(&original);
+        set_secret(&client, false);
+        drop(client);
+        pool.expire();
+        assert!(!pool.summary(original.clone()).remembered);
+
+        let client = pool.access(&original);
+        set_secret(&client, true);
+        drop(client);
+        pool.expire();
+        assert!(pool.summary(original.clone()).remembered);
+        pool.disconnect(&original.key);
+        let summary = pool.summary(original);
+        assert!(!summary.remembered && !summary.saved);
+    }
+
+    #[test]
+    fn forget_revokes_before_waiting_for_inflight_login() {
+        let info = info();
+        let pool = Pool::default();
+        let client = pool.access(&info);
+        let guard = client.0.login_gate.lock().unwrap();
+        let root = info.root();
+        std::thread::scope(|threads| {
+            let forgetting = threads.spawn(|| pool.forget(&info));
+            let timeout = Instant::now() + Duration::from_secs(2);
+            while client.matches(&root) && Instant::now() < timeout {
+                std::thread::yield_now();
+            }
+            let old_revoked = !client.matches(&root);
+            let concurrent_revoked = !pool.access(&info).matches(&root);
+            drop(guard);
+            forgetting.join().unwrap().unwrap();
+            assert!(old_revoked && concurrent_revoked);
+        });
+        assert!(pool.access(&info).matches(&root));
+        assert!(!client.matches(&root));
+        assert_eq!(
+            client.transfer(None, &|| false, |_| Ok::<_, NetworkError>(())),
+            Err(NetworkError::Cancelled)
+        );
+    }
+
+    #[test]
+    fn default_pool_and_guests_keep_no_saved_state() {
+        let mut info = info();
+        info.endpoint.user.clear();
+        let pool = Pool::default();
+        let client = pool.access(&info);
+        assert_eq!(
+            client.authenticate("dummy".into(), true, &|| false),
+            Err(NetworkError::Invalid)
+        );
+        assert!(!pool.summary(info.clone()).saved);
+        pool.forget(&info).unwrap();
+        assert!(!client.matches(&info.root()));
+    }
+}

@@ -1,4 +1,6 @@
-//! Pointer-only overlay. The base retains its original keyboard output lease.
+//! The text target keeps its original output lease. A separate short-lived
+//! controller capture can serve an internal editor or a passive overlay.
+mod routing;
 use super::*;
 use focus::Scene;
 use std::io::{BufRead, BufReader, Write};
@@ -7,6 +9,9 @@ use std::process::{Child, Stdio};
 #[derive(Default)]
 pub(super) struct Keyboard {
     pub auto: bool,
+    pub bottom: bool,
+    dual: bool,
+    routing: routing::Routes,
     pending: Option<(u64, u32)>,
     opening: Option<u64>,
     visible: Option<u64>,
@@ -18,8 +23,13 @@ impl Keyboard {
     pub fn load(db: &rusqlite::Connection, device: DeviceKind) -> Result<Self> {
         Ok(Self {
             auto: db::preference(db, "auto_keyboard")?.unwrap_or(device == DeviceKind::Odin3),
+            bottom: db::preference(db, "bottom_keyboard")?.unwrap_or(true),
+            dual: device == DeviceKind::PocketDs,
             ..Self::default()
         })
+    }
+    pub fn auto_bottom(&self) -> bool {
+        self.dual && !self.auto && self.bottom
     }
     pub fn busy(&self) -> bool {
         self.pending.is_some() || self.opening.is_some() || self.visible.is_some()
@@ -83,7 +93,7 @@ impl Probe {
 }
 
 impl Core {
-    pub(super) fn reset_keyboard(&mut self) {
+    pub(super) fn reset_keyboard(&mut self, handing_off: bool) {
         if self.control.keyboard.busy() {
             self.ui.emit(Role::Shell, Event::TouchKeyboard { token: 0 });
         }
@@ -93,13 +103,20 @@ impl Core {
             .probe
             .take()
             .and_then(|mut probe| probe.target(0, 0, 0).ok().map(|_| probe));
-        self.control.keyboard = Keyboard {
-            probe,
-            auto: self.control.keyboard.auto,
-            ..Keyboard::default()
-        };
+        self.end_keyboard_routes(handing_off);
+        let kb = &mut self.control.keyboard;
+        kb.probe = probe;
+        kb.pending = None;
+        kb.opening = None;
+        kb.visible = None;
+        kb.automatic = false;
     }
     pub(super) fn open_keyboard(&mut self) -> Result<()> {
+        if self.focus.nested_sidebar() {
+            // The cards have no text target. Never send simulated keys to
+            // the application underneath this overlay.
+            return Ok(());
+        }
         let Some(base) = self.focus.base().cloned() else {
             return Ok(());
         };
@@ -113,7 +130,7 @@ impl Core {
         Ok(())
     }
     pub(super) fn keyboard_focus(&mut self, scene: &Scene) -> Result<()> {
-        if self.control.keyboard.auto
+        if (self.control.keyboard.auto || self.control.keyboard.auto_bottom())
             && scene.owner().role.is_none()
             && !scene.base.task.starts_with("window:")
             && self.focus.confirmed
@@ -141,10 +158,17 @@ impl Core {
     pub(super) fn keyboard_hint(&mut self, hint: Option<(u64, bool)>) -> Result<()> {
         let Some((epoch, show)) = hint else {
             self.control.keyboard.probe = None;
+            self.end_auto_bottom()?;
             eprintln!("wDeck keyboard: accessibility detection unavailable");
             return Ok(());
         };
-        if epoch == 0 || epoch != self.focus.epoch || !self.control.keyboard.auto {
+        if epoch == 0 || epoch != self.focus.epoch || !self.focus.confirmed {
+            return Ok(());
+        }
+        if self.control.keyboard.auto_bottom() && !self.control.keyboard.busy() {
+            return self.auto_bottom_hint(show);
+        }
+        if !self.control.keyboard.auto {
             return Ok(());
         }
         if !show {
@@ -182,7 +206,9 @@ impl Core {
             return Ok(());
         }
         if epoch != self.focus.epoch || !self.focus.active().is_some_and(|w| w.window == window) {
-            self.control.keyboard.pending = None;
+            return self.hide_keyboard();
+        }
+        if !self.claim_overlay()? {
             return Ok(());
         }
         let Some(shell) = self.window_for(Role::Shell) else {
@@ -197,6 +223,7 @@ impl Core {
             self.ui.emit(
                 Role::Shell,
                 Event::Activation {
+                    sidebar: false,
                     generation: epoch,
                     active: false,
                     visible: true,
@@ -207,14 +234,22 @@ impl Core {
         }
         Ok(())
     }
-    pub(super) fn keyboard_ack(&mut self, token: u64) {
+    pub(super) fn keyboard_ack(&mut self, token: u64) -> Result<()> {
         if self.control.keyboard.opening == Some(token) {
+            if !self.attach_overlay(token) {
+                return self.hide_keyboard();
+            }
             self.control.keyboard.opening = None;
             self.control.keyboard.visible = Some(token);
+            self.end_auto_bottom()?;
+            self.ui.resources.keyboard(Some(Role::Shell));
             self.ui.emit(Role::Shell, Event::TouchKeyboard { token });
         }
+        Ok(())
     }
     fn hide_keyboard(&mut self) -> Result<()> {
+        self.set_keyboard_capture(None)?;
+        self.ui.resources.keyboard(None);
         let kb = &mut self.control.keyboard;
         kb.pending = None;
         kb.opening = None;
@@ -225,7 +260,7 @@ impl Core {
             || self.deferred_toast.is_some()
             || self.volume_needs_passive_shell()
         {
-            if let Some(layer) = self.focus.overlay.as_ref().filter(|l| l.passive) {
+            if let Some(layer) = self.focus.overlay.as_ref().filter(|l| l.passive()) {
                 if let Some(cmd) = self.focus.banner(layer.window, true) {
                     self.services.display.send(cmd)?;
                 }
@@ -275,7 +310,11 @@ mod tests {
         let db = rusqlite::Connection::open_in_memory()?;
         db::configure(&db)?;
         assert!(!Keyboard::load(&db, DeviceKind::PocketDs)?.auto);
+        assert!(Keyboard::load(&db, DeviceKind::PocketDs)?.auto_bottom());
         assert!(Keyboard::load(&db, DeviceKind::Odin3)?.auto);
+        assert!(!Keyboard::load(&db, DeviceKind::Odin3)?.auto_bottom());
+        db::set(&db, "bottom_keyboard", &false)?;
+        assert!(!Keyboard::load(&db, DeviceKind::PocketDs)?.auto_bottom());
         for enabled in [true, false] {
             db::set(&db, "auto_keyboard", &enabled)?;
             for device in [DeviceKind::PocketDs, DeviceKind::Odin3] {

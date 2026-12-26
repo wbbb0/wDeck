@@ -65,6 +65,8 @@ pub struct RemoteItem {
 #[derive(Clone, Serialize, Deserialize)]
 pub enum NetworkQuery {
     List(RemotePath),
+    Discover,
+    Authenticate { path: RemotePath, remember: bool },
     Probe { endpoint: Endpoint, shares: bool },
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -75,9 +77,14 @@ pub enum NetworkCommand {
         password: Option<String>,
     },
     Cancel(u64),
-    Save(ConnectionInfo),
-    SaveForImport(ConnectionInfo),
+    EndDiscovery(u64),
+    Save {
+        serial: u64,
+        info: ConnectionInfo,
+        from_import: bool,
+    },
     Disconnect(RemotePath),
+    Forget(RemotePath),
     Remove(RemotePath),
     Select {
         snapshot: u64,
@@ -92,16 +99,28 @@ pub struct NetworkSummary {
     pub connected: bool,
     #[serde(default)]
     pub remembered: bool,
+    #[serde(default)]
+    pub saved: bool,
+    #[serde(default)]
+    pub blocked: bool,
     pub busy: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub enum NetworkEvent {
     Catalog(Vec<NetworkSummary>),
+    Discovered {
+        serial: u64,
+        result: Result<Vec<DiscoveredHost>, NetworkError>,
+    },
+    DiscoveryReset,
     Result {
         serial: u64,
         result: Result<Vec<RemoteItem>, NetworkError>,
     },
-    Saved(String),
+    Saved {
+        serial: u64,
+        result: Result<String, NetworkError>,
+    },
     Add,
     AddFinished(Option<String>),
     Selected,
@@ -110,6 +129,7 @@ pub enum NetworkEvent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum NetworkError {
     Password,
+    Vault,
     Denied,
     Invalid,
     Missing,
@@ -125,6 +145,7 @@ impl NetworkError {
     pub fn message(self) -> &'static str {
         match self {
             Self::Password => "请输入连接密码",
+            Self::Vault => "无法使用系统凭据存储，可选择仅本次使用",
             Self::Denied => "登录失败或无权访问，请检查账号、密码和共享权限",
             Self::Invalid => "地址或文件名无效，请检查主机、共享和目录",
             Self::Missing => "共享或目录不存在，请检查路径",
@@ -144,3 +165,17 @@ impl std::fmt::Display for NetworkError {
     }
 }
 impl std::error::Error for NetworkError {}
+
+/// Untrusted service advertisements are hints, never connection identities.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiscoveredHost {
+    pub host: String,
+    pub port: u16,
+    pub interface: String,
+    pub protocol: DiscoveryProtocol,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DiscoveryProtocol {
+    Smb,
+}

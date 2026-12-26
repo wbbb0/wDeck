@@ -26,10 +26,10 @@ def clipboard(text, expected_reads):
         assert len(reads) == expected_reads, reads
 
 
-def page(link, revision, name, value="", secret=False, identity="import:fixture", keep=False):
+def page(link, revision, name, value="", secret=False, identity="import:fixture", keep=False, limit=1024):
     data = smoke.quick_page(revision, 42, 40, 0, identity, name)["Page"]
     item = dict(data["fields"][0], key=name, label=name, icon="", value=value)
-    item["control"] = {"Text": {"limit": 1024, "secret": secret}}
+    item["control"] = {"Text": {"limit": limit, "secret": secret}}
     item["keep_edit"] = keep
     data.update(fields=[item], style="List")
     smoke.send(link, {"Page": data})
@@ -46,6 +46,26 @@ def ping(link, value):
     assert smoke.read(link)["command"] == {"Pong": value}
 
 
+def pad(link, token, nav, pressed=True):
+    smoke.send(link, {"KeyboardPad": dict(token=token, nav=nav, pressed=pressed)})
+
+
+def editor_state(link, visible, token=None):
+    state = smoke.read(link)["command"]["Editor"]
+    assert state["visible"] == visible, state
+    if token is None:
+        assert state["token"] > 0, state
+    else:
+        assert state["token"] == token, state
+    return state["token"]
+
+
+def editor_key(link, token, code, **modifiers):
+    options = dict(ctrl=False, alt=False, shift=False)
+    options.update(modifiers)
+    smoke.send(link, {"EditorKey": dict(token=token, code=code, **options)})
+
+
 def expect(link, revision, name, value):
     actual = smoke.read(link)["command"]
     assert actual == {"Field": {"revision": revision, "key": name, "value": value}}, actual
@@ -58,29 +78,29 @@ with tempfile.TemporaryDirectory() as directory:
         page(link, 1, "name", "untouched")
         with clipboard(title, 2):
             navigate(link, "a")
-            navigate(link, "lt")
+            smoke.key("ctrl+v")
+            navigate(link, "b")
             navigate(link, "b")
             ping(link, 11)
             navigate(link, "a")
             navigate(link, "y")
             expect(link, 1, "name", "untouched")
             navigate(link, "a")
-            navigate(link, "lt")
+            smoke.key("ctrl+v")
             navigate(link, "y")
             expect(link, 1, "name", title)
         name = "長いファイル名・" * 48 + "【最終版】.exe"
         page(link, 2, "entry-path")
         with clipboard(name, 1):
             navigate(link, "a")
-            navigate(link, "lt")
+            smoke.key("ctrl+v")
             navigate(link, "y")
             expect(link, 2, "entry-path", name)
         page(link, 3, "password", secret=True)
         with clipboard("fixture-clipboard-sentinel", 0):
             navigate(link, "a")
-            navigate(link, "lt")
-            smoke.key("ctrl+v", "shift+Insert")
-            smoke.xd("mousemove", 540, 147, "click", 2)
+            smoke.key("ctrl+v", "ctrl+shift+v", "shift+Insert")
+            smoke.xd("mousemove", 540, 260, "click", 2)
             smoke.xd("type", "typed-fixture")
             navigate(link, "y")
             expect(link, 3, "password", "typed-fixture")
@@ -103,6 +123,7 @@ with tempfile.TemporaryDirectory() as directory:
             smoke.xd("type", "private-fixture")
             if operation == "cancel":
                 navigate(link, "b")
+                navigate(link, "b")
             else:
                 for active in (False, True):
                     smoke.send(link, {"Activation": dict(generation=rev + active, active=active,
@@ -122,4 +143,81 @@ with tempfile.TemporaryDirectory() as directory:
             expect(link, 5, "name", "入力法漢字かな！")
             print("Real X11 XIM Compose Unicode commit passed without clipboard")
 
-print("Real X11 Unicode clipboard, long filenames, cancellation, and password isolation passed")
+        # Route a collapsed Pocket DS editor through the real command envelope.
+        smoke.send(link, {"Status": dict(keyboard_routing=True, bottom_keyboard=True)})
+        page(link, 50, "primary", "untouched")
+        navigate(link, "a")
+        token = editor_state(link, False)
+        # A key from the current lower screen replaces the selected draft.
+        editor_key(link, token - 1, "escape")
+        editor_key(link, token, "a", shift=True)
+        editor_key(link, token, "b")
+        # The explicit main-keyboard button is available with automatic showing disabled.
+        smoke.xd("mousemove", 174, 421, "click", 1)
+        editor_state(link, True, token)
+        pad(link, token, "rt")
+        pad(link, token, "rt")  # Hold must not switch back.
+        pad(link, token, "rt", False)
+        pad(link, token, "rt")
+        pad(link, token, "rt", False)
+        pad(link, token, "lt")
+        pad(link, token, "lb")  # Select b.
+        pad(link, token, "lt", False)
+        pad(link, token - 1, "x")  # Stale capability cannot erase the selection.
+        pad(link, token, "a")  # F position is unchanged by lower display input.
+        pad(link, token, "a", False)
+        pad(link, token, "b")
+        editor_state(link, False, token)
+        pad(link, token, "right")  # A press queued just before capture ended cannot reopen it.
+        ping(link, 501)
+        smoke.send(link, "ToggleKeyboard")
+        editor_state(link, True, token)
+        pad(link, token, "lt")
+        smoke.send(link, {"KeyboardReset": {"token": token}})
+        editor_state(link, False, token)
+        navigate(link, "a")
+        editor_state(link, True, token)
+        editor_key(link, token, "num1")
+        pad(link, token, "rb")
+        pad(link, token, "rb")
+        pad(link, token, "x")
+        pad(link, token, "x")
+        pad(link, token, "y")
+        editor_state(link, False, 0)
+        expect(link, 50, "primary", "A")
+
+        page(link, 51, "password", secret=True)
+        navigate(link, "a")
+        token = editor_state(link, False)
+        with clipboard("must-stay-in-clipboard", 0):
+            editor_key(link, token, "v", ctrl=True)
+            editor_key(link, token, "insert", shift=True)
+            editor_key(link, token, "x", shift=True)
+        editor_key(link, token, "enter")
+        editor_state(link, False, 0)
+        expect(link, 51, "password", "X")
+
+        page(link, 52, "limited", limit=3)
+        navigate(link, "a")
+        token = editor_state(link, False)
+        smoke.xd("type", "four")
+        editor_key(link, token, "enter")
+        ping(link, 520)
+        editor_key(link, token, "backspace")
+        editor_key(link, token, "enter")
+        editor_state(link, False, 0)
+        expect(link, 52, "limited", "fou")
+
+        page(link, 53, "moved", "untouched")
+        navigate(link, "a")
+        token = editor_state(link, False)
+        smoke.send(link, "ToggleKeyboard")
+        editor_state(link, True, token)
+        smoke.xd("mousemove", 780, 670, "click", 1)
+        smoke.key("ctrl+a")
+        smoke.xd("type", "moved")
+        smoke.xd("mousemove", 1130, 528, "click", 1)
+        editor_state(link, False, 0)
+        expect(link, 53, "moved", "moved")
+
+print("Real X11 clipboard, long names, password isolation, direct keys, and popup routing passed")

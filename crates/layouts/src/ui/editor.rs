@@ -48,7 +48,7 @@ impl BindingTab {
 impl Layouts {
     pub(super) fn editor_page(&self, db: &Connection) -> Result<Model> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        let mut preset = draft.patch.apply(draft.lower.clone())?;
+        let mut preset = draft.effective()?.value;
         if let Some(speed) = self.editor_speed(db, draft)? {
             speed.apply(&mut preset);
         }
@@ -152,8 +152,18 @@ impl Layouts {
 
     pub(super) fn editor_options(&self) -> Result<Model> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        let preset = draft.patch.apply(draft.lower.clone())?;
+        let preset = draft.effective()?;
         let mut model = Model::page("layout.options", "布局选项");
+        let current_source = preset.fn_button.filter(|&button| {
+            !preset.inherits_builtin_fn_source || self.has_editable_button(button)
+        });
+        let source_label = |source: &Option<Button>| match source {
+            Some(button) if self.has_editable_button(*button) => {
+                self.device_button_name(*button).into()
+            }
+            Some(button) => format!("{}（此机型不可用）", button_name(*button)),
+            None => "未分配".into(),
+        };
         if preset.mode == OutputMode::KeyboardMouse {
             if self
                 .active
@@ -164,30 +174,29 @@ impl Layouts {
             }
             let mut sources = vec![None];
             sources.extend(self.editable_buttons().map(Some));
-            if preset.fn_button.is_some() && !sources.contains(&preset.fn_button) {
-                sources.push(preset.fn_button);
+            if !sources.contains(&current_source) {
+                sources.push(current_source);
             }
             let index = sources
                 .iter()
-                .position(|source| *source == preset.fn_button)
+                .position(|source| *source == current_source)
                 .unwrap_or(0);
-            let source_label = |source: &Option<Button>| match source {
-                Some(button) if self.has_editable_button(*button) => {
-                    self.device_button_name(*button).into()
-                }
-                Some(button) => format!("{}（此机型不可用）", button_name(*button)),
-                None => "未分配".into(),
-            };
+            let labels = sources.iter().map(source_label);
+            let mut choices: Vec<_> = sources.iter().copied().map(Some).collect();
+            let inherit = draft.patch.fn_button.is_some();
+            if inherit {
+                choices.push(None);
+            }
             model.add(
                 Field::new("layout.fn.source", "Fn 修饰键")
                     .note("按住时使用 Fn 层。")
-                    .choice(sources.iter().map(source_label), index),
-                Action::FnSource(sources),
+                    .choice(labels.chain(inherit.then(|| "继承上一级".into())), index),
+                Action::FnSource(choices),
             );
         } else {
             model.page.push(
                 Field::new("layout.fn.source", "Fn 修饰键")
-                    .value("Fn 仅可用于键鼠输出")
+                    .value(source_label(&current_source))
                     .readonly(),
             );
         }
@@ -238,13 +247,13 @@ impl Layouts {
 
     pub(super) fn reset_page(&self, db: &Connection, part: MapPart) -> Result<Model> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        let mut current = draft.patch.apply(draft.lower.clone())?;
+        let mut current = draft.effective()?.value;
         if !part.overridden(draft, &current) {
             return Err(LayoutError::Changed);
         }
         let mut patch = draft.patch.clone();
         part.reset(&mut patch, &draft.lower, draft.fn_layer);
-        let mut restored = patch.apply(draft.lower.clone())?;
+        let mut restored = draft.lower.clone().apply(&patch)?.value;
         if let Some(speed) = self.editor_speed(db, draft)? {
             speed.apply(&mut current);
             speed.apply(&mut restored);
@@ -267,8 +276,8 @@ impl Layouts {
         };
         let (old_value, restored_value) = match part {
             MapPart::Button(_) => (
-                part.value(&current, draft.fn_layer),
-                part.value(&restored, draft.fn_layer),
+                part.map_value(&current, draft.fn_layer),
+                part.map_value(&restored, draft.fn_layer),
             ),
             MapPart::Stick(right) => {
                 let index = usize::from(right);
@@ -308,7 +317,7 @@ impl Layouts {
 
     pub(super) fn binding_page(&self, source: BindingSource, tab: BindingTab) -> Result<Model> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        let preset = draft.patch.apply(draft.lower.clone())?;
+        let preset = draft.effective()?;
         let current = source.binding(&preset, draft.fn_layer);
         let mut model = Model::page("layout.binding", format!("{}的绑定", source.title(self)));
         model.page.note = format!(
@@ -397,7 +406,7 @@ impl Layouts {
 
     pub(super) fn stick_page(&self, right: bool) -> Result<Model> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
-        let effective = draft.patch.apply(draft.lower.clone())?;
+        let effective = draft.effective()?;
         let stick = effective.stick_for_layer(usize::from(right), draft.fn_layer);
         let mut model = Model::page("layout.stick", stick_title(right));
         model.page.note = layer_name(draft.fn_layer).into();
@@ -803,6 +812,7 @@ const SYSTEM_TARGETS: &[&[SystemAction]] = {
         &[VolumeUp, VolumeDown, Mute],
         &[BrightnessUp, BrightnessDown, DoNotDisturb],
         &[Home, Previous, Switcher, Sidebar, PowerMenu],
+        &[ToggleKeyboard],
     ]
 };
 

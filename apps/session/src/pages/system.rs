@@ -522,7 +522,11 @@ impl Core {
             QuickControl::Quiet => (Some(self.theme.quiet), true),
             QuickControl::Light => (Some(self.theme.light), true),
             QuickControl::Keyboard => {
-                return Field::new(key, label).glyph(glyph).span(1).value("打开")
+                return Field::new(key, label)
+                    .glyph(glyph)
+                    .span(1)
+                    .value("打开")
+                    .unavailable_if(self.focus.nested_sidebar(), "请先切换到应用")
             }
             QuickControl::AutoKeyboard => (Some(self.control.keyboard.auto), true),
             QuickControl::Reduced => (Some(self.theme.reduced), true),

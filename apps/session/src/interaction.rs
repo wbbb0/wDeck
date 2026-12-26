@@ -35,6 +35,7 @@ impl Core {
                 self.ui.emit(
                     r,
                     Event::Activation {
+                        sidebar: false,
                         generation: self.focus.epoch,
                         active: true,
                         visible: true,
@@ -48,6 +49,8 @@ impl Core {
                         timeout: self.control.bottom_timeout,
                     },
                 );
+                self.status();
+                self.publish_bottom_target();
             } else {
                 self.services.display.send(platform::Command::Scan)?;
                 self.ready_window()?;
@@ -61,8 +64,13 @@ impl Core {
         }
         if r == Role::Bottom {
             if self.focus.confirmed && self.focus.epoch == generation {
-                if let Command::Bottom { sequence, event } = msg.command {
-                    self.bottom(generation, sequence, event)?;
+                match msg.command {
+                    Command::Bottom { sequence, event } => {
+                        self.bottom(generation, sequence, event)?
+                    }
+                    Command::BottomOverride { token } => self.bottom_keyboard_override(token),
+                    Command::BottomSurface { keyboard } => self.manual_bottom_keyboard(keyboard),
+                    _ => {}
                 }
             }
             return Ok(());
@@ -94,9 +102,9 @@ impl Core {
             }
             return Ok(());
         }
-        if !self.focus.valid(generation, r) {
+        let Some(r) = self.focus.page_receiver(generation, r) else {
             return Ok(());
-        }
+        };
         if let Command::TransitionDone(token) = msg.command {
             if self.monitor.motion.accepts(generation, r, token) {
                 self.finish_motion()?;
@@ -115,6 +123,7 @@ impl Core {
             return Ok(());
         }
         match msg.command {
+            Command::Editor { token, visible } => self.editor_target(r, token, visible)?,
             Command::Home => self.home_shortcut()?,
             Command::ShowHome if r == Role::Switcher => self.show_home()?,
             Command::LaunchAnchor { task, rect } if r == Role::Home => {
@@ -185,7 +194,7 @@ impl Core {
                 value,
             } => {
                 let result = self.adjust_range(r, revision, control_generation, &key, value);
-                self.ui.emit(r, Event::Adjusted(msg.seq));
+                self.emit_page(r, Event::Adjusted(msg.seq));
                 result?;
             }
             Command::Network(request) if matches!(r, Role::Import | Role::Files) => {
@@ -217,11 +226,36 @@ impl Core {
             {
                 self.workers.cancel_browse(r, epoch, browser, serial);
             }
-            Command::Select { purpose, selection } if r == Role::Files && purpose.is_repair() => {
-                self.repair_selection(purpose, Some(selection))?;
-            }
-            Command::CancelRepairPick(purpose) if r == Role::Files && purpose.is_repair() => {
-                self.repair_selection(purpose, None)?;
+            Command::FinishFileTab { last, result } if r == Role::Files => {
+                let previous = self.focus.epoch;
+                match result {
+                    FileTabResult::CancelConnection => self.finish_add(None)?,
+                    FileTabResult::Pick { purpose, selection } if purpose.is_repair() => {
+                        self.repair_selection(purpose, selection)?;
+                    }
+                    FileTabResult::Pick {
+                        purpose: Pick::Root,
+                        selection: Some(selection),
+                    } if self.pages.root_picker => self.choose_root(selection.path)?,
+                    FileTabResult::Pick {
+                        purpose: Pick::Source,
+                        selection: Some(selection),
+                    } => {
+                        let result = self.workflow.add_from(&self.db, selection)?;
+                        self.import_result(result, true)?;
+                    }
+                    FileTabResult::Pick {
+                        selection: None, ..
+                    } => self.back(r)?,
+                    _ => {}
+                }
+                if last {
+                    if self.focus.epoch == previous {
+                        self.close("files")?;
+                    } else {
+                        self.retire_files();
+                    }
+                }
             }
             Command::Select { purpose, selection } if r == Role::Import => {
                 if let Some(key) = self.owner_task() {
@@ -229,10 +263,6 @@ impl Core {
                     self.import_result(result, true)?;
                 }
             }
-            Command::Select {
-                purpose: Pick::Root,
-                selection,
-            } if r == Role::Files && self.pages.root_picker => self.choose_root(selection.path)?,
             Command::Select {
                 purpose: Pick::Source,
                 selection,
@@ -252,11 +282,14 @@ impl Core {
         self.bottom_events = sequence;
         let action = match event {
             Touch::Contacts(n) if n <= 10 => {
+                if n != 0 {
+                    self.bottom_input_activity();
+                }
                 return self.send_input(Input::BottomContacts {
                     generation,
                     sequence,
                     count: n as usize,
-                })
+                });
             }
             Touch::Move(dx, dy) => B::Move {
                 dx: dx.clamp(-700, 700),
@@ -277,6 +310,29 @@ impl Core {
                     button,
                     pressed: down,
                 }
+            }
+            Touch::EditorKey {
+                token,
+                code,
+                ctrl,
+                alt,
+                shift,
+            } => {
+                let Ok(key) = serde_json::from_value(serde_json::Value::String(code)) else {
+                    return Ok(());
+                };
+                return self.send_input(Input::BottomEditorKey {
+                    generation,
+                    sequence,
+                    token,
+                    key,
+                    ctrl,
+                    alt,
+                    shift,
+                });
+            }
+            Touch::Key { down: true, .. } if self.has_internal_editor() || self.managed => {
+                return Ok(())
             }
             Touch::Key { code, down } => {
                 let Ok(key) =
@@ -345,9 +401,9 @@ impl Core {
                 self.update_quick()?;
             }
             Update::Startup(result) => self.startup_done(result)?,
-            Update::MainIdle(dark) => self.idle_main(dark)?,
+            Update::MainIdle(reply) => self.idle_main(reply)?,
             Update::IdleProbe(probe) => self.idle_probe(probe),
-            Update::AutoResumed(ok) => self.idle_resumed(ok)?,
+            Update::AutoSleepRequested(ok) => self.idle_sleep_report(ok)?,
             Update::Brightness(reply) => {
                 // The same FIFO delivers status samples, settings and writes.
                 // Only the final write may retire the selected value.
@@ -401,7 +457,8 @@ impl Core {
                     self.show_volume_indicator(indicator)?;
                 }
             }
-            Update::Resumed { ok, menu } => {
+            Update::SleepRequested { ok, menu } => {
+                self.control.idle.finish_explicit_sleep(ok);
                 self.idle_activity()?;
                 if !ok {
                     self.inform("系统未接受休眠请求");
@@ -433,7 +490,8 @@ impl Core {
             Update::Sleeping(slept) => {
                 self.control.bottom_requested = false;
                 self.control.bottom_lit = !slept;
-                if slept && self.control.bottom_timeout == 0 {
+                self.keyboard_priority();
+                if slept && (self.control.bottom_timeout == 0 || self.bottom_keyboard_active()) {
                     self.control.bottom_requested =
                         self.workers.queue(Work::WakeBottom { request: 0 });
                 }
@@ -454,6 +512,7 @@ impl Core {
             Update::Awakened { request, ok } => {
                 self.control.bottom_requested = false;
                 self.control.bottom_lit = ok;
+                self.keyboard_priority();
                 if request == 0 {
                     self.send_input(Input::SetBottomState(if ok {
                         Light::On
@@ -618,7 +677,7 @@ impl Core {
                 .focus
                 .current
                 .as_ref()
-                .is_some_and(|s| s.layer.as_ref().is_some_and(|l| !l.passive))
+                .is_some_and(|s| s.layer.as_ref().is_some_and(|l| !l.passive()))
         {
             return;
         }
@@ -666,7 +725,7 @@ impl Core {
         {
             return Ok(());
         }
-        if let Some(layer) = self.focus.overlay.as_ref().filter(|l| l.passive) {
+        if let Some(layer) = self.focus.overlay.as_ref().filter(|l| l.passive()) {
             if let Some(cmd) = self.focus.banner(layer.window, false) {
                 self.services.display.send(cmd)?;
             }

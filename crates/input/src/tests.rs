@@ -96,7 +96,9 @@ fn main_wake_consumes_button_until_release_and_ignores_stick_drift() {
         .any(|e| matches!(e, Effect::Event(InputEvent::Activity))));
     assert!(!engine.effects.iter().any(|e| matches!(
         e,
-        Effect::Event(InputEvent::Navigate { .. }) | Effect::Output(_)
+        Effect::Event(InputEvent::Navigate { .. })
+            | Effect::Output(_)
+            | Effect::KeyboardOutput { .. }
     )));
     engine.configure(InputCommand::SetMainAwake(true), now);
     engine.effects.clear();
@@ -215,6 +217,9 @@ fn take(engine: &mut Engine) -> (Vec<InputEvent>, Vec<OutputEvent>) {
         match effect {
             Effect::Event(event) => events.push(event),
             Effect::Output(event) => output.push(event),
+            Effect::KeyboardOutput { key, pressed } => {
+                output.push(OutputEvent::Button(OutputButton::Key(key), pressed))
+            }
         }
     }
     (events, output)
@@ -366,7 +371,7 @@ fn fn_overrides_can_be_saved_before_a_source_is_selected() {
         assert!(gamepad.validate().is_err());
     }
     let mut gamepad = Preset::gamepad();
-    gamepad.fn_button = Some(Button::BackLeft);
+    gamepad.fn_button = Some(Button::BackRight);
     assert!(gamepad.validate().is_err());
     gamepad.fn_button = None;
     gamepad.fn_right_stick = Some(StickConfig::for_mode(StickMode::Disabled));
@@ -701,6 +706,7 @@ fn dpad_pointer_cancels_opposites_normalizes_diagonals_and_stops_on_release() {
     let mut engine = Engine::default();
     let mut preset = Preset::desktop();
     preset.fn_button = Some(Button::Extra);
+    preset.fn_bindings.remove(&Button::Up);
     preset.fn_bindings.insert(Button::Right, Binding::Disabled);
     for source in [Button::Up, Button::Right, Button::Down, Button::Left] {
         preset.bindings.insert(source, Binding::Pointer);
@@ -1097,6 +1103,7 @@ fn ui_receives_fixed_navigational_actions_independent_of_game_preset() {
         (Button::LeftShoulder, Navigation::PreviousTab),
         (Button::RightShoulder, Navigation::NextTab),
         (Button::LeftTrigger, Navigation::Top),
+        (Button::Select, Navigation::Select),
     ];
     for (button_code, action) in controls {
         button(&mut engine, 1, button_code, true, now);
@@ -1211,8 +1218,22 @@ fn bottom_wake_consumes_all_first_group_and_ui_accepts_next_group() {
     assert!(take(&mut engine).1.is_empty());
     engine.configure(contacts(2, 1), now);
     engine.configure(shift(1, 2, true), now);
+    assert!(matches!(
+        &engine.effects[..],
+        [Effect::KeyboardOutput {
+            key: Key::Shift,
+            pressed: true
+        }]
+    ));
     assert_eq!(take(&mut engine).1, [key(Key::Shift, true)]);
     focus(&mut engine, GAME, Preset::default());
+    assert!(engine.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::KeyboardOutput {
+            key: Key::Shift,
+            pressed: false
+        }
+    )));
     assert_eq!(take(&mut engine).1, [key(Key::Shift, false)]);
     engine.configure(shift(1, 2, true), now);
     engine.configure(shift(2, 2, true), now);
@@ -1382,6 +1403,14 @@ fn overlay_chords_are_scoped_to_an_awake_confirmed_target() {
         assert!(take(&mut engine).1.is_empty());
         engine.configure(chord(epoch), now);
         assert_eq!(
+            engine
+                .effects
+                .iter()
+                .filter(|effect| matches!(effect, Effect::KeyboardOutput { .. }))
+                .count(),
+            6
+        );
+        assert_eq!(
             take(&mut engine).1,
             [
                 key(Key::Control, true),
@@ -1398,4 +1427,312 @@ fn overlay_chords_are_scoped_to_an_awake_confirmed_target() {
         assert!(take(&mut engine).1.is_empty());
         engine.configure(InputCommand::SetMainAwake(true), now);
     }
+}
+
+#[test]
+fn default_shortcut_uses_paired_nodes_in_each_mode_and_fixed_ui_navigation() {
+    let now = Instant::now();
+    for (target, preset) in [
+        (GAME, Preset::desktop()),
+        (GAME, Preset::gamepad()),
+        (GAME, Preset::native()),
+        (
+            UI,
+            Preset {
+                fn_button: Some(Button::South),
+                ..Preset::desktop()
+            },
+        ),
+    ] {
+        let mut engine = Engine::default();
+        attach_at(
+            &mut engine,
+            1,
+            "inputplumber:keyboard",
+            vec![],
+            [0.; 6],
+            now,
+        );
+        attach_at(&mut engine, 2, "inputplumber:xb360", vec![], [0.; 6], now);
+        attach(&mut engine, 3, vec![], [0.; 6], now);
+        assert!(preset.validate().is_ok());
+        focus(&mut engine, target, preset);
+        take(&mut engine);
+
+        // A remains ordinary UI navigation even when it is the game's modifier.
+        if target == UI {
+            button(&mut engine, 2, Button::South, true, now);
+            button(&mut engine, 2, Button::South, false, now);
+            assert!(take(&mut engine).0.contains(&InputEvent::Navigate {
+                generation: 1,
+                action: Navigation::Confirm,
+                pressed: true,
+            }));
+        }
+        button(&mut engine, 1, Button::BackLeft, true, now);
+        button(&mut engine, 3, Button::Up, true, now);
+        assert!(!take(&mut engine)
+            .0
+            .iter()
+            .any(|event| matches!(event, InputEvent::System { .. })));
+        button(&mut engine, 3, Button::Up, false, now);
+        take(&mut engine);
+        button(&mut engine, 2, Button::Up, true, now);
+        engine.repeat_navigation(at(now, 800));
+        assert_eq!(
+            take(&mut engine),
+            (
+                vec![InputEvent::System {
+                    generation: 1,
+                    action: SystemAction::ToggleKeyboard,
+                }],
+                vec![]
+            )
+        );
+    }
+}
+
+#[test]
+fn capture_flushes_game_outputs_and_gates_held_controls_in_both_directions() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.; 6], now);
+    focus(&mut engine, GAME, Preset::gamepad());
+    take(&mut engine);
+    button(&mut engine, 1, Button::South, true, now);
+    axis(&mut engine, 1, Axis::LeftX, 1., now);
+    assert_eq!(
+        take(&mut engine).1,
+        [
+            OutputEvent::Button(OutputButton::Gamepad(Button::South), true),
+            OutputEvent::Axis(Axis::LeftX, 1.0),
+        ]
+    );
+    assert!(engine.keyboard_capture(1, 42));
+    assert_eq!(engine.target, GAME);
+    assert_eq!(
+        take(&mut engine).1,
+        [
+            OutputEvent::Button(OutputButton::Gamepad(Button::South), false),
+            OutputEvent::Axis(Axis::LeftX, 0.0),
+        ]
+    );
+    button(&mut engine, 1, Button::South, false, now);
+    axis(&mut engine, 1, Axis::LeftX, 0.8, now);
+    assert_eq!(take(&mut engine), (vec![], vec![]));
+    axis(&mut engine, 1, Axis::LeftX, 0., now);
+    axis(&mut engine, 1, Axis::LeftY, 1., now);
+    button(&mut engine, 1, Button::South, true, now);
+    axis(&mut engine, 1, Axis::LeftTrigger, 1., now);
+    let nav = |action, pressed| InputEvent::KeyboardPad {
+        generation: 1,
+        token: 42,
+        action,
+        pressed,
+    };
+    assert_eq!(
+        take(&mut engine),
+        (
+            vec![
+                nav(Navigation::Down, true),
+                nav(Navigation::Confirm, true),
+                nav(Navigation::Top, true)
+            ],
+            vec![]
+        )
+    );
+    assert!(engine.keyboard_capture(1, 0));
+    assert_eq!(
+        take(&mut engine).0,
+        [
+            nav(Navigation::Top, false),
+            nav(Navigation::Confirm, false),
+            nav(Navigation::Down, false)
+        ]
+    );
+    assert!(!engine.keyboard_capture(1, 42));
+    button(&mut engine, 1, Button::South, false, now);
+    axis(&mut engine, 1, Axis::LeftY, 0.8, now);
+    axis(&mut engine, 1, Axis::LeftTrigger, 0.9, now);
+    assert_eq!(take(&mut engine), (vec![], vec![]));
+    axis(&mut engine, 1, Axis::LeftY, 0., now);
+    axis(&mut engine, 1, Axis::LeftTrigger, 0., now);
+    button(&mut engine, 1, Button::South, true, now);
+    assert_eq!(
+        take(&mut engine).1,
+        [OutputEvent::Button(
+            OutputButton::Gamepad(Button::South),
+            true
+        )]
+    );
+}
+
+#[test]
+fn capture_repeats_only_editing_keys_and_routes_globals_shortcut_and_reset() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.; 6], now);
+    focus(&mut engine, GAME, Preset::native());
+    assert!(engine.keyboard_capture(1, 54));
+    take(&mut engine);
+    let nav = |action, pressed| InputEvent::KeyboardPad {
+        generation: 1,
+        token: 54,
+        action,
+        pressed,
+    };
+    for (source, action) in [
+        (Button::West, Navigation::Options),
+        (Button::LeftShoulder, Navigation::PreviousTab),
+        (Button::RightShoulder, Navigation::NextTab),
+        (Button::RightTrigger, Navigation::RightTrigger),
+        (Button::LeftTrigger, Navigation::Top),
+        (Button::Select, Navigation::Select),
+    ] {
+        button(&mut engine, 1, source, true, now);
+        assert_eq!(take(&mut engine).0, [nav(action, true)]);
+    }
+    engine.repeat_navigation(at(now, 359));
+    assert!(take(&mut engine).0.is_empty());
+    engine.repeat_navigation(at(now, 360));
+    assert_eq!(
+        take(&mut engine).0,
+        [
+            nav(Navigation::Options, true),
+            nav(Navigation::PreviousTab, true),
+            nav(Navigation::NextTab, true)
+        ]
+    );
+    button(&mut engine, 1, Button::BackLeft, true, at(now, 361));
+    button(&mut engine, 1, Button::Up, true, at(now, 361));
+    button(&mut engine, 1, Button::QuickAccess, true, at(now, 362));
+    button(&mut engine, 1, Button::QuickAccess, false, at(now, 363));
+    assert_eq!(
+        take(&mut engine).0,
+        [
+            InputEvent::System {
+                generation: 1,
+                action: SystemAction::ToggleKeyboard
+            },
+            InputEvent::QuickAccess { generation: 1 },
+        ]
+    );
+    engine.physical(PhysicalEvent::Disconnect { device: 1 }, at(now, 364));
+    let events = take(&mut engine).0;
+    assert!(events.contains(&nav(Navigation::Top, false)));
+    assert!(events.contains(&nav(Navigation::Select, false)));
+    assert!(events.contains(&InputEvent::KeyboardPadReset {
+        generation: 1,
+        token: 54
+    }));
+    assert!(!engine.keyboard_captured());
+    assert!(engine.begin_focus(2));
+    assert!(!engine.keyboard_capture(1, 55));
+    assert!(!engine.keyboard_capture(2, 55));
+}
+
+#[test]
+fn bottom_editor_keys_require_a_live_target_and_an_accepted_touch_sequence() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    let key = |generation, sequence, token| InputCommand::BottomEditorKey {
+        generation,
+        sequence,
+        token,
+        key: Key::A,
+        ctrl: true,
+        alt: false,
+        shift: true,
+    };
+    let contacts = |generation, sequence, count| InputCommand::BottomContacts {
+        generation,
+        sequence,
+        count,
+    };
+    focus(&mut engine, UI, Preset::desktop());
+    engine.configure(InputCommand::SetBottomState(BottomState::On), now);
+    take(&mut engine);
+    engine.configure(key(1, 1, 15), now);
+    assert_eq!(take(&mut engine), (vec![], vec![]));
+    engine.configure(contacts(1, 1, 1), now);
+    engine.configure(contacts(1, 1, 0), now);
+    engine.configure(key(1, 1, 15), now);
+    assert_eq!(
+        take(&mut engine),
+        (
+            vec![InputEvent::BottomEditorKey {
+                generation: 1,
+                token: 15,
+                key: Key::A,
+                ctrl: true,
+                alt: false,
+                shift: true,
+            }],
+            vec![]
+        )
+    );
+    focus(&mut engine, GAME, Preset::native());
+    take(&mut engine);
+    engine.configure(contacts(2, 2, 1), now);
+    engine.configure(key(1, 1, 15), now);
+    assert_eq!(take(&mut engine), (vec![], vec![]));
+    for token in [0, 16] {
+        engine.configure(key(2, 2, token), now);
+        assert_eq!(
+            take(&mut engine),
+            (
+                vec![InputEvent::BottomEditorKey {
+                    generation: 2,
+                    token,
+                    key: Key::A,
+                    ctrl: true,
+                    alt: false,
+                    shift: true,
+                }],
+                vec![]
+            )
+        );
+    }
+    assert!(engine.begin_focus(3));
+    engine.configure(contacts(3, 3, 1), now);
+    engine.configure(key(3, 3, 0), now);
+    assert_eq!(take(&mut engine), (vec![], vec![]));
+}
+
+#[test]
+fn shortcut_pauses_controller_output_until_capture_or_a_bounded_timeout() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.; 6], now);
+    focus(&mut engine, GAME, Preset::desktop());
+    take(&mut engine);
+    button(&mut engine, 1, Button::BackLeft, true, now);
+    button(&mut engine, 1, Button::Up, true, now);
+    button(&mut engine, 1, Button::BackLeft, false, now);
+    button(&mut engine, 1, Button::Up, false, now);
+    button(&mut engine, 1, Button::South, true, now);
+    axis(&mut engine, 1, Axis::LeftX, 1., now);
+    button(&mut engine, 1, Button::QuickAccess, true, now);
+    button(&mut engine, 1, Button::QuickAccess, false, now);
+    engine.tick(at(now, 499));
+    assert_eq!(
+        take(&mut engine),
+        (
+            vec![
+                InputEvent::System {
+                    generation: 1,
+                    action: SystemAction::ToggleKeyboard
+                },
+                InputEvent::QuickAccess { generation: 1 },
+            ],
+            vec![]
+        )
+    );
+    engine.tick(at(now, 500));
+    engine.tick(at(now, 510));
+    assert_eq!(take(&mut engine), (vec![], vec![]));
+    button(&mut engine, 1, Button::South, false, at(now, 511));
+    axis(&mut engine, 1, Axis::LeftX, 0., at(now, 511));
+    button(&mut engine, 1, Button::South, true, at(now, 512));
+    assert_eq!(take(&mut engine).1, [key(Key::Enter, true)]);
 }

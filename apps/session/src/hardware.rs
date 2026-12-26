@@ -12,7 +12,10 @@ pub enum Button {
     Up,
     Down,
     Power,
-    Sleep,
+    PowerDown(Option<Duration>),
+    PowerUp,
+    PowerMenu,
+    PowerCancel,
     Lid,
     StockPower,
     Disconnected,
@@ -23,11 +26,19 @@ impl Button {
         Some(match s {
             "volume-up" => Self::Up,
             "volume-down" => Self::Down,
-            "power-menu" => Self::Power,
-            "suspend" => Self::Sleep,
+            "power-down" => Self::PowerDown(None),
+            "power-up" => Self::PowerUp,
+            "power-menu" => Self::PowerMenu,
+            "power-cancel" => Self::PowerCancel,
             "lid-close" => Self::Lid,
             "stock-power" => Self::StockPower,
-            _ => return None,
+            _ => {
+                let micros = s.strip_prefix("power-down ")?;
+                if micros.len() > 20 || !micros.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                Self::PowerDown(Some(Duration::from_micros(micros.parse().ok()?)))
+            }
         })
     }
 }
@@ -72,6 +83,10 @@ fn monitor(script: &Path, stop: &crossbeam_channel::Receiver<()>, tx: &Sender<Si
     }
     for attempt in 0..2 {
         let stopping = run_bridge(script, stop, tx);
+        if !stopping {
+            // Retire a half gesture before recovery or a replacement bridge.
+            let _ = tx.send(Signal::Chassis(Button::PowerCancel));
+        }
         let restored = recover(script) || recover(script);
         if stopping {
             if !restored {
@@ -179,28 +194,47 @@ fn finish(child: &mut Child) {
 
 impl Core {
     pub(super) fn chassis(&mut self, button: Button) -> Result<()> {
+        use crate::idle::PowerPress;
         if self.control.leaving.is_some() {
+            self.control.idle.finish_power_press();
             return Ok(());
         }
-        if matches!(
-            button,
-            Button::Up | Button::Down | Button::Power | Button::Sleep | Button::Lid
-        ) {
-            self.idle_activity()?;
-        }
         match button {
+            Button::PowerDown(pressed_at) => {
+                // Classify before activity can wake the panel or cancel blanking.
+                self.control.idle.power_down(Instant::now(), pressed_at);
+                self.idle_activity()?;
+            }
+            Button::PowerUp => match self.control.idle.finish_power_press() {
+                Some(PowerPress::Lit) => {
+                    eprintln!("wDeck chassis power short=suspend-request");
+                    self.sleep_request(false, false)?;
+                }
+                Some(PowerPress::WakeOnly) => {
+                    eprintln!("wDeck chassis power short=wake-only");
+                    self.idle_activity()?;
+                }
+                Some(PowerPress::SleepInProgress) | None => (),
+            },
+            Button::PowerCancel => {
+                self.control.idle.finish_power_press();
+            }
             Button::Disconnected => {
+                self.control.idle.finish_power_press();
                 eprintln!("wDeck: chassis input bridge stopped");
                 self.inform("机身按键接管已停止，已恢复系统电源控制");
             }
             Button::StockPower => {
+                self.control.idle.finish_power_press();
                 self.inform("电源控制由原厂服务处理");
             }
             Button::RecoveryFailed => {
+                self.control.idle.finish_power_press();
                 eprintln!("wDeck: stock power handler recovery pending");
                 self.inform("机身按键接管已停止，原厂电源服务恢复待确认");
             }
             Button::Up | Button::Down => {
+                self.idle_activity()?;
                 let target = self
                     .control
                     .snapshot
@@ -220,7 +254,16 @@ impl Core {
                     self.inform("音量调节暂不可用");
                 }
             }
-            Button::Power => {
+            Button::Power | Button::PowerMenu => {
+                if button == Button::PowerMenu
+                    && !matches!(
+                        self.control.idle.finish_power_press(),
+                        Some(PowerPress::Lit | PowerPress::WakeOnly)
+                    )
+                {
+                    return Ok(());
+                }
+                self.idle_activity()?;
                 if self
                     .focus
                     .active()
@@ -232,7 +275,7 @@ impl Core {
                     self.toggle(Role::Shell)?;
                 }
             }
-            Button::Sleep | Button::Lid => self.sleep_request(button == Button::Lid, false)?,
+            Button::Lid => self.sleep_request(true, false)?,
         }
         Ok(())
     }
@@ -240,16 +283,19 @@ impl Core {
     pub(super) fn sleep_request(&mut self, lid: bool, menu: bool) -> Result<()> {
         ensure!(self.managed, "requires managed seat");
         self.idle_activity()?;
-        if self
-            .control
-            .suspended_at
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
+        if self.control.idle.explicit_sleep_pending(Instant::now())
+            || self
+                .control
+                .suspended_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
         {
             return Ok(());
         }
+        self.control.idle.begin_explicit_sleep();
         if self.workers.queue(Work::Sleep { lid, menu }) {
             self.control.suspended_at = Some(Instant::now());
         } else {
+            self.control.idle.finish_explicit_sleep(false);
             self.inform("暂时无法休眠");
         }
         Ok(())
@@ -264,11 +310,25 @@ mod tests {
         assert_eq!(Button::parse("lid-close"), Some(Button::Lid));
         assert_eq!(Button::parse("volume-up"), Some(Button::Up));
         assert_eq!(Button::parse("stock-power"), Some(Button::StockPower));
+        assert_eq!(Button::parse("power-down"), Some(Button::PowerDown(None)));
+        assert_eq!(
+            Button::parse("power-down 1234567"),
+            Some(Button::PowerDown(Some(Duration::from_micros(1_234_567))))
+        );
+        assert_eq!(Button::parse("power-up"), Some(Button::PowerUp));
+        assert_eq!(Button::parse("power-cancel"), Some(Button::PowerCancel));
         for raw in [
             "KEY_A",
             "shutdown",
             "sleep",
+            "suspend",
             "power-menu power-off",
+            "power-down ",
+            "power-down +12",
+            "power-down -12",
+            "power-down 12.5",
+            "power-down 12 34",
+            "power-down 18446744073709551616",
             "lid-close\n",
         ] {
             assert_eq!(Button::parse(raw), None);
@@ -298,6 +358,12 @@ if "--lease" in sys.argv:
         let (_shutdown, stop) = crossbeam_channel::bounded(1);
         let (tx, events) = crossbeam_channel::unbounded();
         monitor(&script, &stop, &tx);
+        for _ in 0..2 {
+            assert!(matches!(
+                events.try_recv().unwrap(),
+                Signal::Chassis(Button::PowerCancel)
+            ));
+        }
         assert!(matches!(
             events.try_recv().unwrap(),
             Signal::Chassis(Button::Disconnected)

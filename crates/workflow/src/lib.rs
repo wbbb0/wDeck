@@ -40,7 +40,9 @@ use wdeck_storage::{
     self as storage, Cancellation, ImportMode, ImportPlan, Issue, Job, JobState, RarBackend,
     SessionPassword,
 };
-use worker::{Action, Completion, Metadata, PeSource, Work};
+use worker::{Action, Active, Completion, Metadata, PeSource, Work};
+
+const MAX_STAGING_RECHECKS: u8 = 3;
 
 const MAX_METADATA_WORKERS: usize = 4;
 const SAVE_IMAGES_FAILED: &str = "保存图片失败，已保留选择，请检查空间后重试";
@@ -81,7 +83,7 @@ pub struct Workflow {
     send: Sender<WorkerEvent>,
     receive: Receiver<WorkerEvent>,
     pending: VecDeque<(String, Work)>,
-    active: Option<(String, Cancellation, u64)>,
+    active: Option<Active>,
     metadata_workers: BTreeMap<String, u64>,
     previews: previews::Previews,
     #[cfg(test)]
@@ -273,20 +275,23 @@ impl Workflow {
         })
     }
 
+    fn invalidate_protection(&mut self) {
+        self.protection_epoch = self.protection_epoch.saturating_add(1);
+        self.invalidate_operation_protection();
+        for active in self.active.iter().chain(&self.network.active) {
+            if active.staging_pass.is_none() {
+                active.cancel.cancel();
+            }
+        }
+    }
+
     /// Refresh protected installs, runtime prefixes and externally-managed
     /// roots. A writable library container is not an installed game root.
     pub fn set_protected_roots(&mut self, mut roots: Vec<PathBuf>) -> Result<()> {
         normalize_protected(&mut roots)?;
         if self.protected_roots != roots {
-            self.protection_epoch = self.protection_epoch.saturating_add(1);
             self.protected_roots = roots;
-            self.invalidate_operation_protection();
-            if let Some((_, cancel, _)) = &self.network.active {
-                cancel.cancel();
-            }
-            if let Some((_, cancel, _)) = &self.active {
-                cancel.cancel();
-            }
+            self.invalidate_protection();
         }
         Ok(())
     }
@@ -297,14 +302,7 @@ impl Workflow {
         if self.move_roots != roots {
             self.move_roots = roots;
             self.previews.invalidate();
-            self.protection_epoch = self.protection_epoch.saturating_add(1);
-            self.invalidate_operation_protection();
-            if let Some((_, cancel, _)) = &self.network.active {
-                cancel.cancel();
-            }
-            if let Some((_, cancel, _)) = &self.active {
-                cancel.cancel();
-            }
+            self.invalidate_protection();
             for task in self.tasks.values_mut() {
                 task.preview_plan = None;
                 task.plan_check = None;
@@ -374,16 +372,10 @@ impl Workflow {
                 } else {
                     task.title()
                 },
-                subtitle: if self.storage_waiting(key) {
-                    if task.step == Step::Cancelling {
-                        "取消中 · 等待清理暂存"
-                    } else {
-                        "等待存储任务"
-                    }
-                } else {
-                    pages::status(task)
-                }
-                .into(),
+                subtitle: self
+                    .storage_status(key, task)
+                    .unwrap_or_else(|| pages::status(task))
+                    .into(),
                 art: task.art.icon.clone(),
                 close: Some(wdeck_protocol::TaskClose::Internal {
                     label: if matches!(task.step, Step::Done | Step::Review) {
@@ -464,31 +456,37 @@ impl Workflow {
         if task.editor.frozen {
             return Some(page.waiting("正在保存选中的图片"));
         }
-        if self.storage_waiting(task_key) {
-            page.note.clear();
-            page.progress = if self.tasks[task_key].step == Step::Cancelling {
-                "取消中 · 等待清理暂存"
+        if let Some(status) = self.storage_status(task_key, task) {
+            if task.progress.is_some() && !page.progress.is_empty() {
+                page.progress = format!("{status} · {}", page.progress);
             } else {
-                "等待存储任务"
+                page.progress = status.into();
             }
-            .into();
         } else if metadata_running && task.pending_meta.is_none() && page.progress.is_empty() {
             page.progress = "等待上一次资料读取结束".into();
         }
         Some(page)
     }
 
-    fn storage_waiting(&self, key: &str) -> bool {
-        self.tasks.get(key).is_some_and(|task| {
-            matches!(
-                task.step,
-                Step::Creating
-                    | Step::Preparing
-                    | Step::Publishing
-                    | Step::Trashing
-                    | Step::Cancelling
-            )
-        }) && self.pending.iter().any(|(pending, _)| pending == key)
+    fn storage_status(&self, key: &str, task: &Task) -> Option<&'static str> {
+        if task.step == Step::Preparing
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.key == key && matches!(a.staging_pass, Some(1..)))
+        {
+            return Some("正在复核导入位置");
+        }
+        let (_, work) = self.pending.iter().find(|(id, _)| id == key)?;
+        match (task.step, work) {
+            (Step::Cancelling, _) => Some("取消中 · 等待清理暂存"),
+            (Step::Preparing, Work::Recheck(..)) => Some("等待复核导入位置"),
+            (Step::Preparing, Work::Prepare(..)) if task.remote.is_some() => Some("等待网络传输"),
+            (Step::Creating | Step::Preparing | Step::Publishing | Step::Trashing, _) => {
+                Some("等待存储任务")
+            }
+            _ => None,
+        }
     }
 
     /// Called only by the confirmed foreground import host.
@@ -859,16 +857,14 @@ impl Workflow {
         if task.step == Step::Creating {
             self.erase(db, key)?;
             self.pending.retain(|(other, _)| other != key);
-            if let Some((active, cancel, _)) = &self.active {
-                if active == key {
-                    cancel.cancel();
-                }
+            if let Some(active) = self.active.as_ref().filter(|a| a.key == key) {
+                active.cancel.cancel();
             }
             return Ok(vec![Outcome::Dismiss(key.into())]);
         }
         if matches!(task.step, Step::Done | Step::TrashConfirm) {
             if task.issue.is_some()
-                || self.active.as_ref().is_some_and(|(id, _, _)| id == key)
+                || self.active.as_ref().is_some_and(|a| a.key == key)
                 || self.pending.iter().any(|(id, _)| id == key)
             {
                 self.parked.insert(key.into());
@@ -880,10 +876,8 @@ impl Workflow {
         if key == DRAFT_TASK || task.existing.is_some() {
             self.erase(db, key)?;
             self.pending.retain(|(other, _)| other != key);
-            if let Some((active, cancel, _)) = &self.active {
-                if active == key {
-                    cancel.cancel();
-                }
+            if let Some(active) = self.active.as_ref().filter(|a| a.key == key) {
+                active.cancel.cancel();
             }
             return Ok(vec![Outcome::Dismiss(key.into())]);
         }
@@ -906,18 +900,18 @@ impl Workflow {
         tx.commit()?;
         self.tasks.insert(key.into(), next);
         self.pending.retain(|(other, _)| other != key);
-        let wait_for_worker =
-            self.active
-                .iter()
-                .chain(self.network.active.iter())
-                .any(|(active_id, cancel, _)| {
-                    if active_id == key {
-                        cancel.cancel();
-                        true
-                    } else {
-                        false
-                    }
-                });
+        let wait_for_worker = self
+            .active
+            .iter()
+            .chain(self.network.active.iter())
+            .any(|active| {
+                if active.key == key {
+                    active.cancel.cancel();
+                    true
+                } else {
+                    false
+                }
+            });
         if !wait_for_worker {
             self.queue(key, Work::Cleanup(job));
         }
@@ -939,7 +933,7 @@ impl Workflow {
                 .active
                 .iter()
                 .chain(&self.network.active)
-                .any(|(id, _, epoch)| id == &key && *epoch == self.protection_epoch);
+                .any(|a| a.live(&key, self.protection_epoch));
             if let Some(t) = self.tasks.get_mut(&key).filter(|t| {
                 live && t.editing_during_prepare()
                     && t.prepared
@@ -957,9 +951,7 @@ impl Workflow {
                     .active
                     .iter()
                     .chain(&self.network.active)
-                    .any(|(id, current, epoch)| {
-                        id == &key && *epoch == self.protection_epoch && current.same_work(&token)
-                    });
+                    .any(|a| a.live(&key, self.protection_epoch) && a.cancel.same_work(&token));
             if let Some(task) = self.tasks.get_mut(&key).filter(|task| {
                 live && matches!(task.step, Step::Preparing | Step::Publishing)
                     && task.issue.is_none()
@@ -1023,24 +1015,62 @@ impl Workflow {
             }
             return Ok(Vec::new());
         }
-        let epoch = if self.active.as_ref().is_some_and(|(id, _, _)| id == &key) {
-            self.active.take().map(|(_, _, epoch)| epoch)
-        } else if self
-            .network
-            .active
-            .as_ref()
-            .is_some_and(|(id, _, _)| id == &key)
-        {
-            self.network.active.take().map(|(_, _, epoch)| epoch)
-        } else {
-            None
-        };
-        if epoch.is_some() {
-            if let Some(task) = self.tasks.get_mut(&key) {
-                task.progress = None;
+        // A late prepare must never consume a different job generation's slot.
+        if let Completion::Prepare(job, _, _) = &completion {
+            if self.tasks.get(&key).is_none_or(|t| {
+                t.step != Step::Cancelling
+                    && t.prepared.as_ref().is_none_or(|current| {
+                        current.id != job.id || current.generation != job.generation
+                    })
+            }) || !self
+                .active
+                .iter()
+                .chain(&self.network.active)
+                .any(|a| a.key == key)
+            {
+                return Ok(Vec::new());
             }
         }
-        let stale = epoch != Some(self.protection_epoch);
+        let active = self
+            .active
+            .take_if(|a| a.key == key)
+            .or_else(|| self.network.active.take_if(|a| a.key == key));
+        let stale = active
+            .as_ref()
+            .is_none_or(|a| a.epoch != self.protection_epoch);
+        let staging = active.as_ref().and_then(|a| a.staging_pass);
+        // A changed reservation invalidates authorization, not bytes. Defer
+        // only successful payloads. Real failures and cancellation go through
+        // the normal reporting and cleanup paths without an automatic retry.
+        let completion = match (completion, staging) {
+            (Completion::Prepare(job, _, Ok(prepared)), Some(pass))
+                if stale
+                    && self
+                        .tasks
+                        .get(&key)
+                        .is_some_and(|t| t.step == Step::Preparing) =>
+            {
+                if pass < MAX_STAGING_RECHECKS {
+                    self.queue(&key, Work::Recheck(job, prepared, pass + 1));
+                    return Ok(Vec::new());
+                }
+                Completion::Prepare(
+                    job,
+                    Vec::new(),
+                    Err(anyhow!(diagnostics::Recheck::Changing)),
+                )
+            }
+            (Completion::Prepare(job, _, Err(error)), Some(1..)) => Completion::Prepare(
+                job,
+                Vec::new(),
+                Err(error.context(diagnostics::Recheck::Failed)),
+            ),
+            (other, _) => other,
+        };
+        let stale = stale && staging.is_none();
+        if let Some(task) = self.tasks.get_mut(&key).filter(|_| active.is_some()) {
+            task.progress = None;
+        }
         if !stale {
             if let Some(task) = self.tasks.get(&key).filter(|t| t.step != Step::Cancelling) {
                 failure_log::worker(task, &completion);
@@ -1223,16 +1253,9 @@ impl Workflow {
         );
         ensure!(
             !self.operations.contains_key(key)
-                && self
-                    .network
-                    .active
-                    .as_ref()
-                    .is_none_or(|(id, _, _)| id != key)
+                && self.network.active.as_ref().is_none_or(|a| a.key != key)
                 && !self.pending.iter().any(|(other, _)| other == key)
-                && self
-                    .active
-                    .as_ref()
-                    .is_none_or(|(active, _, _)| active != key),
+                && self.active.as_ref().is_none_or(|a| a.key != key),
             "task is busy"
         );
         let mut draft = Task::new(old.root.clone());
@@ -1629,20 +1652,25 @@ impl Workflow {
                         .active
                         .iter()
                         .chain(self.active.iter())
-                        .all(|(id, _, _)| id != key)
+                        .all(|a| a.key != *key)
             }) else {
                 continue;
             };
             let (key, work) = self.pending.remove(index).unwrap();
-            let cancel = Cancellation::default();
+            let active = Active::new(key.clone(), &work, self.protection_epoch);
+            let cancel = active.cancel.clone();
             let protected = self.protected_for(&key);
-            let active = Some((key.clone(), cancel.clone(), self.protection_epoch));
+            let active = Some(active);
             if remote {
                 self.network.active = active
             } else {
                 self.active = active
             }
-            let download = self.download(&key);
+            let download = if matches!(work, Work::Recheck(..)) {
+                None
+            } else {
+                self.download(&key)
+            };
             worker::dispatch(
                 self.send.clone(),
                 key,
@@ -2276,6 +2304,9 @@ impl Workflow {
             Completion::Create(plan, result) => self.finish_creation(db, key, &plan, result),
             Completion::Prepare(job, _, result) => {
                 let mut next = task.clone();
+                next.recheck_failed = result
+                    .as_ref()
+                    .is_err_and(|e| e.is::<diagnostics::Recheck>());
                 next.failure_detail = result.as_ref().err().and_then(diagnostics::detail);
                 next.network_error = result
                     .as_ref()
@@ -2893,6 +2924,7 @@ fn save(db: &Connection, key: &str, task: &Task) -> Result<()> {
 
 #[cfg(test)]
 mod protection_tests {
+    mod staging;
     use super::*;
     use std::{fs, time::Duration};
 
@@ -2929,7 +2961,12 @@ mod protection_tests {
         let key = task_key(task.id);
         wizard.tasks.insert(key.clone(), task);
         let token = Cancellation::default();
-        wizard.active = Some((key.clone(), token.clone(), wizard.protection_epoch));
+        wizard.active = Some(Active {
+            key: key.clone(),
+            cancel: token.clone(),
+            epoch: wizard.protection_epoch,
+            staging_pass: None,
+        });
         let report = |wizard: &mut Workflow, token, bytes| {
             let progress = storage::Progress {
                 phase: storage::WorkPhase::Verify,

@@ -51,7 +51,59 @@ pub struct Prepared {
     approved_move: bool,
 }
 
+impl Job {
+    pub fn check_roots(
+        &self,
+        protected: &[PathBuf],
+        cancel: &Cancellation,
+        downloaded: bool,
+    ) -> Result<()> {
+        let mut paths = Vec::new();
+        if !downloaded {
+            paths.push(crate::source_scope_with_kind(&self.plan, self.source_kind)?);
+        }
+        if let (Some(root), Some(destination)) = (&self.plan.library_root, &self.plan.destination) {
+            paths.push(root.join(destination));
+        }
+        crate::check_disjoint(&paths, protected, cancel)
+    }
+}
+
 impl Prepared {
+    /// Revalidate a private payload after a reservation change. This does not
+    /// grant publication rights or replace the full verification at publish.
+    pub fn recheck_staging(
+        &self,
+        job: &Job,
+        protected: &[PathBuf],
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        cancel.check()?;
+        if self.strategy != Strategy::Payload
+            || self.job_id != job.id
+            || self.generation != job.generation
+        {
+            return Err(problem(Issue::Review, "stale staging result"));
+        }
+        let library = open_library(job)?;
+        let root = job.plan.library_root.as_deref().unwrap();
+        crate::protection::check_library_container(root, &library, protected, cancel)?;
+        job.check_roots(protected, cancel, self.downloaded)?;
+        let stage = Stage::open(&library, job.id, false)?;
+        let (payload, binding) = stage.payload()?;
+        if self.library != Some(library.identity()?)
+            || binding != self.artifact
+            || !matches_prepared_directory(&payload, self)?
+        {
+            return Err(problem(
+                Issue::SourceChanged,
+                "private staging directory changed",
+            ));
+        }
+        check_source(job, self)?;
+        cancel.check()
+    }
+
     pub fn source_is_directory(&self) -> bool {
         self.source.directory
     }

@@ -32,7 +32,7 @@ pub(super) struct Network {
     pub connections: Vec<ConnectionInfo>,
     pub credentials: HashMap<String, String>,
     pub replacement: Option<(Uuid, RemoteSource, Option<String>)>,
-    pub active: Option<(String, Cancellation, u64)>,
+    pub active: Option<Active>,
 }
 pub(super) struct Download {
     pub source: RemoteSource,
@@ -517,7 +517,12 @@ mod tests {
             });
         }
         w.set_connections(Pool::default(), items);
-        w.network.active = Some(("busy".into(), Cancellation::default(), 1));
+        w.network.active = Some(Active {
+            key: "busy".into(),
+            cancel: Cancellation::default(),
+            epoch: 1,
+            staging_pass: Some(0),
+        });
         w.revoke_network_login("b");
         w.network.active = None;
         for id in ["queued", "also-queued"] {

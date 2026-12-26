@@ -150,6 +150,9 @@ pub(crate) fn issue(issue: Issue) -> &'static str {
 }
 
 pub(crate) fn task_issue(task: &Task, failure: Issue) -> &'static str {
+    if task.recheck_failed {
+        return "导入位置复核未通过，文件尚未入库";
+    }
     if failure == Issue::SourceUnavailable {
         if let Some(error) = task.network_error {
             return error.message();
@@ -216,6 +219,7 @@ pub(crate) fn failure(task: &Task) -> Page {
         .note(task_issue(task, issue));
     page.revision = task.revision;
     let phase = match task.step {
+        Step::Preparing if task.recheck_failed => "复核导入位置",
         Step::Creating => "核对导入位置",
         Step::Preparing => match task.mode {
             ImportMode::Reference => "检查来源文件",

@@ -228,6 +228,8 @@ pub(crate) struct Task {
     #[serde(skip)]
     pub failure_detail: Option<String>,
     #[serde(skip)]
+    pub recheck_failed: bool,
+    #[serde(skip)]
     pub failure_summary: Option<String>,
     #[serde(skip)]
     pub failure_presentation: FailurePresentation,
@@ -298,6 +300,7 @@ impl Task {
             copied: Vec::new(),
             issue: None,
             failure_detail: None,
+            recheck_failed: false,
             failure_summary: None,
             failure_presentation: Default::default(),
             message: String::new(),
@@ -379,6 +382,7 @@ impl Task {
     pub fn clear_issue(&mut self) {
         self.issue = None;
         self.failure_detail = None;
+        self.recheck_failed = false;
         self.failure_summary = None;
         self.failure_presentation = FailurePresentation::Pending;
     }

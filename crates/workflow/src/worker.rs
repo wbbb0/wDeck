@@ -26,6 +26,7 @@ pub struct WorkerEvent {
 pub(crate) enum Work {
     Create(ImportPlan, Option<storage::SourceKind>),
     Prepare(Job, Vec<Arc<SessionPassword>>),
+    Recheck(Box<Job>, Box<Prepared>, u8),
     Verify(Job),
     SuggestFolder(Job, String),
     Replace(Job, Box<storage::Replacement>),
@@ -37,6 +38,44 @@ pub(crate) enum Work {
     Inspect(storage::OperationIntent),
     PrepareRestore(storage::OperationIntent),
     Restore(Box<storage::AuthorizedRestore>),
+}
+
+/// A private copy can finish under an old reservation snapshot. Only an
+/// up-to-date check may release its result to the editor. All destructive
+/// work and in-place scans keep their original strict invalidation policy.
+pub(super) struct Active {
+    pub key: String,
+    pub cancel: Cancellation,
+    pub epoch: u64,
+    pub staging_pass: Option<u8>,
+}
+
+impl Active {
+    pub fn new(key: String, work: &Work, epoch: u64) -> Self {
+        let staging_pass = match work {
+            Work::Prepare(job, _)
+                if matches!(
+                    job.plan.mode,
+                    storage::ImportMode::Copy | storage::ImportMode::ExtractRar
+                ) =>
+            {
+                Some(0)
+            }
+            Work::Recheck(_, _, pass) => Some(*pass),
+            _ => None,
+        };
+        Self {
+            key,
+            cancel: Cancellation::default(),
+            epoch,
+            staging_pass,
+        }
+    }
+    pub fn live(&self, key: &str, epoch: u64) -> bool {
+        self.key == key
+            && !self.cancel.is_cancelled()
+            && (self.epoch == epoch || self.staging_pass == Some(0))
+    }
 }
 
 pub(crate) enum Completion {
@@ -212,7 +251,8 @@ pub(crate) fn dispatch(
                 let mut attempts = passwords.iter().cloned();
                 options.password = attempts.next();
                 let result = loop {
-                    let result = check_roots(&job, &protected, &cancel, download.is_some())
+                    let result = job
+                        .check_roots(&protected, &cancel, download.is_some())
                         .and_then(|()| {
                             if let Some(download) = &mut download {
                                 download.prepare(&job, &options, &cancel, &protected)
@@ -243,13 +283,20 @@ pub(crate) fn dispatch(
                 };
                 Completion::Prepare(Box::new(job), passwords, result.map(Box::new))
             }
+            Work::Recheck(job, prepared, _) => {
+                let result = prepared
+                    .recheck_staging(&job, &protected, &cancel)
+                    .map(|()| prepared);
+                Completion::Prepare(job, Vec::new(), result)
+            }
             Work::SuggestFolder(job, original) => Completion::SuggestedFolder(
                 storage::suggest_game_folder(&job, &original, &protected, &cancel)
                     .ok()
                     .flatten(),
             ),
             Work::Verify(job) => {
-                let result = check_roots(&job, &protected, &cancel, download.is_some())
+                let result = job
+                    .check_roots(&protected, &cancel, download.is_some())
                     .and_then(|()| storage::check_job_library(&job, &protected, &cancel))
                     .and_then(|()| {
                         if job.plan.mode == storage::ImportMode::Move {
@@ -298,7 +345,8 @@ pub(crate) fn dispatch(
                 }
             }
             Work::Replace(job, approval) => {
-                let result = check_roots(&job, &protected, &cancel, download.is_some())
+                let result = job
+                    .check_roots(&protected, &cancel, download.is_some())
                     .and_then(|()| storage::check_job_library(&job, &protected, &cancel))
                     .and_then(|()| {
                         storage::verify_replacement(
@@ -323,7 +371,8 @@ pub(crate) fn dispatch(
                 storage::prepare_retirement(&job, &cancel, &protected, &move_roots).map(Box::new),
             ),
             Work::Recover(job) => {
-                let checks = check_roots(&job, &protected, &cancel, download.is_some())
+                let checks = job
+                    .check_roots(&protected, &cancel, download.is_some())
                     .and_then(|()| storage::check_job_library(&job, &protected, &cancel));
                 let result = checks.and_then(|()| storage::check_legacy_recovery(&job, &cancel));
                 Completion::Recover(Box::new(job), result.map(Box::new))
@@ -352,23 +401,6 @@ pub(crate) fn dispatch(
         };
         let _ = send.send(WorkerEvent { key, completion });
     });
-}
-
-fn check_roots(
-    job: &Job,
-    protected: &[PathBuf],
-    cancel: &Cancellation,
-    downloaded: bool,
-) -> Result<()> {
-    let mut paths = if downloaded {
-        Vec::new()
-    } else {
-        vec![storage::source_scope_with_kind(&job.plan, job.source_kind)?]
-    };
-    if let (Some(library), Some(destination)) = (&job.plan.library_root, &job.plan.destination) {
-        paths.push(library.join(destination));
-    }
-    storage::check_disjoint(&paths, protected, cancel)
 }
 
 pub(crate) fn dispatch_metadata(

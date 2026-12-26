@@ -171,7 +171,7 @@ impl Workflow {
         ensure!(
             previous.managed.is_some()
                 && !self.operations.contains_key(key)
-                && !self.active.as_ref().is_some_and(|a| a.0 == key)
+                && !self.active.as_ref().is_some_and(|a| a.key == key)
                 && !self.pending.iter().any(|(k, _)| k == key),
             "正在处理文件，请稍候"
         );

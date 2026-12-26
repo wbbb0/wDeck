@@ -152,7 +152,36 @@ fn stamp_text(value: Option<(i64, i64)>) -> String {
     )
 }
 
+#[derive(Debug)]
+pub(crate) enum Recheck {
+    Changing,
+    Failed,
+}
+
+impl fmt::Display for Recheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Changing => "reservations changing",
+            Self::Failed => "staging recheck failed",
+        })
+    }
+}
+
 pub(crate) fn detail(error: &Error) -> Option<String> {
+    if let Some(check) = error.downcast_ref::<Recheck>() {
+        return Some(
+            match check {
+                Recheck::Changing => "游戏库持续变化，请等其他任务结束后重试",
+                Recheck::Failed
+                    if wdeck_storage::issue(error) == wdeck_storage::Issue::Conflict =>
+                {
+                    "来源或游戏库与受保护目录重叠，请检查导入位置"
+                }
+                Recheck::Failed => "请检查来源、游戏库和暂存目录是否仍可访问",
+            }
+            .into(),
+        );
+    }
     let failure = error.downcast_ref::<Failure>()?;
     let operation = failure.phase.label();
     let name = failure

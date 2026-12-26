@@ -22,7 +22,7 @@ pub use query::{
 };
 pub use vndb::{
     Developer, LanguageTitle, MatchBasis, Release, ReleaseHints, ReleasePage, ReleaseTitle,
-    ReleaseWork, VndbClient, WorkCandidate, WorkPage,
+    ReleaseWork, VndbClient, WorkCandidate, WorkPage, IMAGE_DOWNLOAD_BUDGET,
 };
 pub use worker::{handle_request, WorkerRequest, WorkerResponse};
 

@@ -315,7 +315,7 @@ pub fn cache_vndb_image(
     // Storefront dimensions are layout hints. CDNs may select a different
     // resolution, so enforce image bounds on the decoded bytes instead.
     if matches!(source, ImageSource::Provider { .. }) {
-        let bytes = client.https_request(&candidate.url, None, MAX_IMAGE_BYTES)?;
+        let bytes = client.download_image(&candidate.url, MAX_IMAGE_BYTES)?;
         let (image, format) = decode_image(&bytes)?;
         return cache_image(bytes, image, format, source, cache_dir);
     }
@@ -334,7 +334,7 @@ pub fn cache_vndb_image(
             }
         }
     }
-    let bytes = client.https_request(&candidate.url, None, MAX_IMAGE_BYTES)?;
+    let bytes = client.download_image(&candidate.url, MAX_IMAGE_BYTES)?;
     let (image, format) = decode_image(&bytes)?;
     if image.dimensions() != (candidate.width, candidate.height) {
         return Err(MetadataError::InvalidImage);

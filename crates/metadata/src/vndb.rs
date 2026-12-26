@@ -561,7 +561,24 @@ impl Endpoint {
     }
 }
 
+const IMAGE_SECONDS: u64 = 120;
+const BACKOFF: Duration = Duration::from_millis(800);
+/// Two attempts plus the retry delay. The sandbox separately budgets decoding.
+pub const IMAGE_DOWNLOAD_BUDGET: Duration =
+    Duration::from_secs(2 * IMAGE_SECONDS).saturating_add(BACKOFF);
+
+#[derive(Clone, Copy)]
+enum RequestKind {
+    Get,
+    Post,
+    Artwork,
+}
+
 impl VndbClient {
+    pub(crate) fn download_image(&self, url: &str, limit: usize) -> Result<Vec<u8>> {
+        self.request_with_retry(url, None, limit, RequestKind::Artwork)
+    }
+
     // Callers use fixed provider endpoints or validated canonical CDN URLs.
     pub(crate) fn https_request(
         &self,
@@ -569,7 +586,27 @@ impl VndbClient {
         body: Option<&[u8]>,
         limit: usize,
     ) -> Result<Vec<u8>> {
-        let first = curl_request(&self.route, url, body, limit);
+        let kind = if body.is_some() {
+            RequestKind::Post
+        } else {
+            RequestKind::Get
+        };
+        self.request_with_retry(url, body, limit, kind)
+    }
+
+    fn request_with_retry(
+        &self,
+        url: &str,
+        body: Option<&[u8]>,
+        limit: usize,
+        kind: RequestKind,
+    ) -> Result<Vec<u8>> {
+        let attempt = || {
+            let mut command = curl()?;
+            curl_arguments(&mut command, &self.route, url, kind, limit);
+            run_curl(command, body, limit)
+        };
+        let first = attempt();
         if matches!(
             first,
             Err(MetadataError::NetworkUnavailable
@@ -577,8 +614,8 @@ impl VndbClient {
                 | MetadataError::RateLimited
                 | MetadataError::ProviderUnavailable)
         ) {
-            thread::sleep(Duration::from_millis(800));
-            return curl_request(&self.route, url, body, limit);
+            thread::sleep(BACKOFF);
+            return attempt();
         }
         first
     }
@@ -591,7 +628,7 @@ impl VndbClient {
             &mut command,
             &self.route,
             "https://store.steampowered.com/api/storesearch/?l=schinese&cc=us",
-            false,
+            RequestKind::Get,
             MAX_METADATA_BYTES,
         );
         run_curl(command, Some(term.as_bytes()), MAX_METADATA_BYTES)
@@ -606,7 +643,7 @@ impl VndbClient {
             &mut command,
             &self.route,
             "https://api.igdb.com/v4/games",
-            false,
+            RequestKind::Get,
             MAX_METADATA_BYTES,
         );
         run_curl(command, Some(config), MAX_METADATA_BYTES)
@@ -637,7 +674,14 @@ fn curl() -> Result<Command> {
     Ok(command)
 }
 
-fn curl_arguments(command: &mut Command, route: &Route, url: &str, post: bool, limit: usize) {
+fn curl_arguments(
+    command: &mut Command,
+    route: &Route,
+    url: &str,
+    kind: RequestKind,
+    limit: usize,
+) {
+    let image = matches!(kind, RequestKind::Artwork);
     command.args([
         "--disable",
         "--silent",
@@ -651,9 +695,14 @@ fn curl_arguments(command: &mut Command, route: &Route, url: &str, post: bool, l
         // CONNECT and the upstream TLS handshake share this budget. Keep the
         // whole transfer bounded even if a proxy accepts but stalls.
         "--connect-timeout",
-        "12",
+        if image { "25" } else { "12" },
         "--max-time",
-        if post { "16" } else { "18" },
+        &match kind {
+            RequestKind::Get => 18,
+            RequestKind::Post => 16,
+            RequestKind::Artwork => IMAGE_SECONDS,
+        }
+        .to_string(),
         "--max-filesize",
         &limit.to_string(),
         "--write-out",
@@ -670,7 +719,10 @@ fn curl_arguments(command: &mut Command, route: &Route, url: &str, post: bool, l
             command.args(["--proxy", endpoint.url(), "--noproxy", no_proxy])
         }
     };
-    if post {
+    if image {
+        command.args(["--speed-limit", "1", "--speed-time", "30"]);
+    }
+    if matches!(kind, RequestKind::Post) {
         command.args([
             "--header",
             "Content-Type: application/json",
@@ -679,12 +731,6 @@ fn curl_arguments(command: &mut Command, route: &Route, url: &str, post: bool, l
         ]);
     }
     command.arg("--").arg(url);
-}
-
-fn curl_request(route: &Route, url: &str, body: Option<&[u8]>, limit: usize) -> Result<Vec<u8>> {
-    let mut command = curl()?;
-    curl_arguments(&mut command, route, url, body.is_some(), limit);
-    run_curl(command, body, limit)
 }
 
 fn run_curl(mut command: Command, body: Option<&[u8]>, limit: usize) -> Result<Vec<u8>> {
@@ -778,13 +824,16 @@ mod proxy_tests {
             endpoint: "http://127.0.0.1:7890".parse().unwrap(),
             no_proxy: "localhost,127.0.0.1".into(),
         };
-        for (post, url) in [
-            (true, Endpoint::Work.url()),
-            (false, "https://t.vndb.org/cv/63/47663.jpg"),
+        for (kind, url) in [
+            (RequestKind::Post, Endpoint::Work.url()),
+            (RequestKind::Get, "https://store.steampowered.com/"),
+            (RequestKind::Artwork, "https://t.vndb.org/cv/63/47663.jpg"),
         ] {
             for route in [&Route::default(), &route] {
                 let mut command = Command::new("curl");
-                curl_arguments(&mut command, route, url, post, 8192);
+                let post = matches!(kind, RequestKind::Post);
+                let image = matches!(kind, RequestKind::Artwork);
+                curl_arguments(&mut command, route, url, kind, 8192);
                 let args: Vec<_> = command
                     .get_args()
                     .map(|arg| arg.to_str().unwrap())
@@ -799,8 +848,22 @@ mod proxy_tests {
                         .find(|pair| pair[0] == key)
                         .map(|pair| pair[1])
                 };
-                assert_eq!(option("--connect-timeout"), Some("12"));
-                assert_eq!(option("--max-time"), Some(if post { "16" } else { "18" }));
+                assert_eq!(
+                    option("--connect-timeout"),
+                    Some(if image { "25" } else { "12" })
+                );
+                assert_eq!(
+                    option("--max-time"),
+                    Some(if image {
+                        "120"
+                    } else if post {
+                        "16"
+                    } else {
+                        "18"
+                    })
+                );
+                assert_eq!(option("--speed-limit"), image.then_some("1"));
+                assert_eq!(option("--speed-time"), image.then_some("30"));
                 for key in ["no_proxy", "NO_PROXY"] {
                     assert!(command.get_envs().any(
                         |(k, v)| k == key && v == Some(std::ffi::OsStr::new(route.no_proxy()))

@@ -22,8 +22,7 @@ const IMAGE_INPUT_MAX: u64 = 24 * 1024 * 1024;
 const PE_INPUT_MAX: u64 = 4 * 1024 * 1024 * 1024;
 const OUTPUT_MAX: u64 = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
-// Images may take two 18 s attempts plus the bounded backoff and decode.
-const REMOTE_TIMEOUT: Duration = Duration::from_secs(43);
+const REMOTE_TIMEOUT: Duration = wdeck_metadata::IMAGE_DOWNLOAD_BUDGET.saturating_add(TIMEOUT);
 const REQUEST_MAX: u64 = 8192;
 const THUMBNAIL_MAX: u64 = 2 * 1024 * 1024;
 

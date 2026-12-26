@@ -774,6 +774,61 @@ def exercise_dialog(app, out, tmp):
         print("Dialog shortcuts, nested dropdown, disabled state and fixed buttons passed")
 
 
+def exercise_sidebar_focus(app, out, tmp):
+    with client(app, "shell", tmp) as (link, win):
+        link.settimeout(3)
+        def nav(*buttons):
+            for button in buttons:
+                send(link, {"Navigate": button})
+        def expect(command):
+            actual = read(link)["command"]
+            assert actual == command, (command, actual)
+        def fence():
+            send(link, {"Ping": 332})
+            expect({"Pong": 332})
+        page = quick_page(1, 55, 40, 0, "rail.quick", "brightness")["Page"]
+        send(link, {"Page": page})
+        fence()
+        time.sleep(.38)
+        screenshot(out, "sidebar-content")
+        nav("left")
+        fence()
+        time.sleep(.22)
+        screenshot(out, "sidebar-current-tab")
+        nav("up")
+        fence()  # Power receives focus without opening a page.
+        time.sleep(.2)
+        screenshot(out, "sidebar-power-focus")
+        nav("a")
+        expect({"Open": "Power"})
+        power = dict(page, id="power", title="电源选项", revision=2, style="Dialog",
+                     fields=[dict(page["fields"][2], key="sleep", label="睡眠")], cursor="sleep")
+        send(link, {"Page": power})
+        fence()
+        time.sleep(.2)
+        screenshot(out, "sidebar-power-dialog")
+        nav("lb", "rb", "b")
+        expect("Back")
+        send(link, {"Page": page})
+        nav("a")
+        expect({"Open": "Power"})  # Closing the dialog restores the button.
+        nav("right", "left", "down")
+        expect({"Shelf": {"tab": "device"}})
+        nav("lb", "lb", "rb")
+        for tab in ("controls", "notices", "controls"):
+            expect({"Shelf": {"tab": tab}})
+        nav("up", "lb", "rb")
+        expect({"Shelf": {"tab": "notices"}})
+        expect({"Shelf": {"tab": "controls"}})
+        nav("right", "a", "right")
+        expect({"Field": {"revision": 1, "key": "brightness", "value": "56"}})
+        # A pointer click opens Power even during a slider adjustment.
+        xd("mousemove", "--window", win, 786, 660, "click", 1)
+        expect({"Open": "Power"})
+        fence()
+        print("Sidebar power button, controller, shoulder cycle and content focus passed")
+
+
 def exercise_shell(app, out, tmp):
     with client(app, "shell", tmp) as (link, win):
         check_volume_indicator(link, "shell")
@@ -2209,6 +2264,7 @@ if __name__=="__main__":
             exercise_home_tab_handoff(home, Path(path))
             exercise_motion(home.with_name("wdeck-switcher"), Path(path))
             exercise_switcher(home.with_name("wdeck-switcher"), Path(path))
+        exercise_sidebar_focus(home.with_name("wdeck-shell"), args.out, Path(path))
         exercise_shell(home.with_name("wdeck-shell"), args.out, Path(path))
         exercise_range_bursts(home.with_name("wdeck-shell"), Path(path), "shell")
         exercise_deferred_range(home.with_name("wdeck-shell"), Path(path), "shell")

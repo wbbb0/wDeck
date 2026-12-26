@@ -758,10 +758,6 @@ impl Core {
                 ShelfTab::Device => self.quick_device_page(),
                 ShelfTab::Game => self.playing_page(),
                 ShelfTab::Notices => self.notices.page(None, false),
-                ShelfTab::Power => {
-                    Page::new("power", "电源")
-                        .fields([Field::new("power", "电源选项").glyph("power")])
-                }
             },
             View::Notice(id) => {
                 let live = self

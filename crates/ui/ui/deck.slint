@@ -4,14 +4,14 @@ export {MemoryBar}
 import {Library, LibraryBackdrop} from "library.slint";
 import {AppGrid} from "appgrid.slint";
 import {Sheet,Document} from "sheet.slint";
-import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, Cover, ShelfItem, MotionPhase, HomeEntry, LaunchBounds} from "theme.slint";
+import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds} from "theme.slint";
 import {Keycap, Editor, PrimaryKeyboard, TouchPanel} from "keyboard.slint";
 import {Sidebar,Switcher,TaskArt,NoticeCard} from "layers.slint";
 import {ScrollInput} from "scroll.slint";
 import {DeviceMapView, MapData, MapFace} from "device-map.slint";
 import {MapKey} from "device-keys.slint";
 export {MapData, MapKey, MapFace}
-export {Palette, Hint, HintTone, Line, SheetData, Cover, ShelfItem, Keycap, ScrollInput, MotionPhase, HomeEntry, LaunchBounds}
+export {Palette, Hint, HintTone, Line, SheetData, Cover, SidebarFocus, ShelfItem, Keycap, ScrollInput, MotionPhase, HomeEntry, LaunchBounds}
 
 export component Deck inherits Window {
     preferred-width: 1920px;preferred-height: 1080px; no-frame:true;
@@ -83,7 +83,8 @@ export component Deck inherits Window {
     in property <[Hint]> hints;
     in property <[Hint]> switcher-hints;
     in property <int> footer-context;
-    in property <bool> on-rail;
+    in property <SidebarFocus> sidebar-focus;
+    out property <bool> on-rail:sidebar-focus!=SidebarFocus.content;
     in property <bool> modal;
     in property <bool> dialog-footer;
     in property <string> dialog-id;
@@ -430,10 +431,10 @@ export component Deck inherits Window {
         hit(id,context)=>{root.footer-action(id,context);}wheel(n)=>{root.wheel(0,n);}
     }
     if sidebar-view && active && !wide-editor && !floating-reader : Sidebar {
-        tabs:root.shelf-tabs;
+        tabs:root.shelf-tabs;power=>{root.action("Power");}
         progress:root.sidebar-progress;
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
-        opened:root.active && !root.closing && !root.dropdown;modal:root.modal;backed-dialog:root.backed-dialog; tab:root.tab;on-rail:root.on-rail;data:root.data;hints:root.hints;
+        opened:root.active && !root.closing && !root.dropdown;modal:root.modal;backed-dialog:root.backed-dialog; tab:root.tab;on-rail:root.on-rail;power-focused:root.sidebar-focus==SidebarFocus.power;data:root.data;hints:root.hints;
         input-context:root.dialog-context;
         select(i)=>{root.select(i);} click(id)=>{root.click(id);} menu(id)=>{root.context(id);}
         details(id)=>{root.action("Details:" + id);}

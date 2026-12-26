@@ -210,7 +210,7 @@ impl wdeck_ui::Application for Switcher {
             let previous = std::mem::replace(&mut self.presented, next);
             if previous == Presentation::Sidebar && next != Presentation::Sidebar {
                 self.sidebar.close(c);
-                c.w.set_on_rail(false);
+                c.w.set_sidebar_focus(wdeck_ui::SidebarFocus::Content);
             }
             if *active && (previous == Presentation::Sidebar || next == Presentation::Sidebar) {
                 if previous == Presentation::Hidden {

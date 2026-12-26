@@ -654,16 +654,9 @@ pub enum ShelfTab {
     Device,
     Game,
     Notices,
-    Power,
 }
 impl ShelfTab {
-    pub const ALL: [Self; 5] = [
-        Self::Controls,
-        Self::Device,
-        Self::Game,
-        Self::Notices,
-        Self::Power,
-    ];
+    pub const ALL: [Self; 4] = [Self::Controls, Self::Device, Self::Game, Self::Notices];
 
     pub fn index(self) -> usize {
         self as usize
@@ -675,7 +668,6 @@ impl ShelfTab {
             Self::Device => "device",
             Self::Game => "game",
             Self::Notices => "notices",
-            Self::Power => "power",
         }
     }
 
@@ -685,7 +677,6 @@ impl ShelfTab {
             Self::Device => "设备调整",
             Self::Game => "当前游戏",
             Self::Notices => "通知",
-            Self::Power => "电源",
         }
     }
 
@@ -695,7 +686,6 @@ impl ShelfTab {
             Self::Device => "settings",
             Self::Game => "gamepad",
             Self::Notices => "bell",
-            Self::Power => "power",
         }
     }
 }

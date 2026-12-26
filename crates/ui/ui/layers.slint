@@ -45,11 +45,32 @@ export component NoticeCard inherits Rectangle {
     }
 }
 
+component RailButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> title;
+    in property <bool> current;
+    in property <bool> interactive;
+    callback activate();
+    x:6*Palette.u; width:53*Palette.u;
+    height:60*Palette.u; border-radius:10*Palette.u;
+    background:current || area.has-hover ? Palette.pick : transparent;
+    accessible-role:button;
+    accessible-label:title;
+    Glyph {
+        ink:root.current ? Palette.accent-edge : Palette.ink;
+        x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
+        width:26*Palette.u;kind:root.icon;
+    }
+    area:=TouchArea {enabled:root.interactive;clicked=>{root.activate();}}
+}
+
 export component Sidebar inherits Rectangle {
     in property <float> progress;
     in property <int> tab;
     in property <[ShelfItem]> tabs;
     in property <bool> on-rail;
+    in property <bool> power-focused;
+    callback power();
     in property <bool> opened;
     in property <SheetData> data;
     in property <[Hint]> hints;
@@ -73,33 +94,40 @@ export component Sidebar inherits Rectangle {
         width:Palette.sidebar-content + 65*Palette.u;
         x:root.width - root.progress*self.width;
         background:Palette.paper;
-        Rectangle {x:0px;width:65*Palette.u;background:Palette.bg;
+        property <bool> interactive:root.opened && !root.modal;
+        rail:=Rectangle {x:0px;width:65*Palette.u;background:Palette.bg;
+            property <length> start:12*Palette.u;
+            property <length> stride:69*Palette.u;
             Rectangle {x:parent.width - 1px;width:1px;background:Palette.line;}
-            for item[i] in root.tabs : Rectangle {
-                x:6*Palette.u; y:item.id=="power" ? parent.height - self.height - 10*Palette.u : (12 + i*69)*Palette.u;
-                width:parent.width - 2*self.x; height:60*Palette.u;border-radius:10*Palette.u;
-                property <bool> here:i==root.tab;
-                background:here || area.has-hover ? Palette.pick : transparent;
-                border-color:here && !root.on-rail ? Palette.accent-edge : transparent;border-width:1px;
-                accessible-role:button;
-                accessible-label:item.title;
-                Glyph {ink:parent.here ? Palette.accent-edge : Palette.ink;
-                    x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;width:26*Palette.u;
-                    kind:item.icon;}
-                area:=TouchArea {clicked=>{root.select(i);}}
+            for item[i] in root.tabs : RailButton {
+                y:rail.start + i*rail.stride;
+                icon:item.icon;title:item.title;current:i==root.tab;
+                interactive:panel.interactive;
+                activate=>{root.select(i);}
             }
-            if root.opened && root.on-rail && !root.modal && root.tabs.length>root.tab : FocusRing {
-                x:2*Palette.u; width:parent.width - self.x*2;height:68*Palette.u;radius:14*Palette.u;
-                y:root.tabs[root.tab].id=="power" ? parent.height - self.height - 6*Palette.u : (8 + root.tab*69)*Palette.u;
+            power-button:=RailButton {
+                y:parent.height - self.height - 10*Palette.u;
+                icon:"power";title:"电源选项";interactive:panel.interactive;
+                activate=>{root.power();}
             }
         }
-        if !root.modal || root.backed-dialog : Sheet {x:65*Palette.u;y:0px;width:parent.width - self.x; height:parent.height - 53*Palette.u;
-            focus-active:root.opened && !root.on-rail && !root.modal;
-            interactive:root.opened && !root.modal;input-context:root.input-context;
+        content:=Sheet {x:rail.width;y:0px;width:parent.width - self.x; height:parent.height - 53*Palette.u;
+            visible:!root.modal || root.backed-dialog;
+            external-focus:true;
+            focus-active:panel.interactive && !root.on-rail;
+            interactive:panel.interactive;input-context:root.input-context;
             compact:true; data:root.data;pan(phase,dy)=>{root.pan(phase,dy);} click(id)=>{root.click(id);} menu(id)=>{root.menu(id);}
             details(id)=>{root.details(id);}
             amount(id,n)=>{root.amount(id,n);} outside=>{root.outside();} wheel(n)=>{root.wheel(n);}}
-        if root.modal && !root.backed-dialog : Rectangle {x:65*Palette.u;width:parent.width - self.x;}
+        if panel.interactive && (root.on-rail || content.has-focus-target) : FocusRing {
+            property <length> margin:4*Palette.u;
+            x:root.on-rail ? power-button.x - self.margin : content.x + content.focus-x;
+            y:root.on-rail ? (root.power-focused ? power-button.y : rail.start + root.tab*rail.stride) - self.margin : content.focus-y;
+            width:root.on-rail ? power-button.width + 2*self.margin : content.focus-width;
+            height:root.on-rail ? power-button.height + 2*self.margin : content.focus-height;
+            radius:root.on-rail ? 14*Palette.u : content.focus-radius;
+            direct:!root.on-rail && !root.data.ease;
+        }
         if !root.modal : Footer {x:65*Palette.u; width:parent.width - self.x; height:53*Palette.u; y:parent.height - self.height;
             actions:root.hints;compact:true;context:root.footer-context;
             hit(action,context)=>{root.hit(action,context);}}

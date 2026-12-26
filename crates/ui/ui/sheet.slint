@@ -365,6 +365,19 @@ export component Sheet inherits Rectangle {
     private property <int> position:data.focus - data.offset;
     private property <bool> pointing:focus-active && data.focus>=0 && position>=0 && position<data.lines.length;
     private property <Line> target:data.lines[max(0,position)];
+    // The sidebar also moves to controls outside the scroll clip. Share the
+    // same row geometry and project its destination into the parent panel.
+    in property <bool> external-focus;
+    out property <bool> has-focus-target:pointing;
+    private property <length> cell:(list.width + root.gap)/max(1,root.target.columns);
+    private property <length> outset:(root.data.binding ? 3 : 4)*Palette.u;
+    private property <length> ring-left:(data.binding ? target.left*Palette.u : target.column*cell) - outset;
+    private property <length> ring-top:target.top*Palette.u - outset;
+    out property <length> focus-x:canvas.x + body.x + list.x + ring-left;
+    out property <length> focus-y:canvas.y + ring-top - data.scroll*Palette.u;
+    out property <length> focus-width:(data.binding ? target.width*Palette.u : cell - gap) + 2*outset;
+    out property <length> focus-height:data.row-height*Palette.u + 2*outset;
+    out property <length> focus-radius:(data.binding ? 12 : feed ? 15 : compact ? 13 : tile ? 20 : 16)*Palette.u;
     in property <bool> compact;
     in property <bool> dropdown;
     in property <string> scroll-surface:"sheet";
@@ -504,14 +517,10 @@ export component Sheet inherits Rectangle {
                                 menu(key)=>{root.menu(key);} amount(key,value)=>{root.amount(key,value);}
                             }
                         }
-                        if root.pointing : FocusRing {
-                            property <length> cell:(list.width + root.gap)/max(1,root.target.columns);
-                            property <length> outset:(root.data.binding ? 3 : 4)*Palette.u;
-                            x:(root.data.binding ? root.target.left*Palette.u : root.target.column*self.cell) - self.outset;
-                            y:root.target.top*Palette.u - self.outset;
-                            width:(root.data.binding ? root.target.width*Palette.u : self.cell - root.gap) + 2*self.outset;
-                            height:root.data.row-height*Palette.u + 2*self.outset;
-                            radius:(root.data.binding ? 12 : root.feed ? 15 : root.compact ? 13 : root.tile ? 20 : 16)*Palette.u;
+                        if root.pointing && !root.external-focus : FocusRing {
+                            x:root.ring-left; y:root.ring-top;
+                            width:root.focus-width; height:root.focus-height;
+                            radius:root.focus-radius;
                             direct:!root.data.ease;
                         }
                     }

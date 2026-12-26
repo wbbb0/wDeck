@@ -1,5 +1,6 @@
 use super::{panel::Choice, Action, Context, Edit, Panel};
 use crate::keyboard::{editor, Modifiers, PopupAction};
+use crate::SidebarFocus;
 use wdeck_protocol::*;
 
 // System values may originate from a finer-grained control. Always send a
@@ -345,7 +346,7 @@ impl Context {
         }
         self.focus_settings_content();
         if shell {
-            self.w.set_on_rail(false);
+            self.w.set_sidebar_focus(SidebarFocus::Content);
         }
         if amount.is_none()
             && self
@@ -576,8 +577,10 @@ impl Context {
         let shell = self.shell_panel() && !floating;
         let rail = shell && self.w.get_on_rail();
         if shell
-            && (matches!(event, Action::Tab(_) | Action::Nav(Nav::Lb | Nav::Rb))
-                || (rail && matches!(event, Action::Nav(_))))
+            && (matches!(
+                event,
+                Action::Tab(_) | Action::Nav(Nav::Lb | Nav::Rb | Nav::Power)
+            ) || (rail && matches!(event, Action::Nav(_))))
         {
             self.adjusting = None;
             return Some(event);
@@ -603,7 +606,7 @@ impl Context {
             if let Some((revision, key)) = detail {
                 self.remote.as_mut()?.locate(&key);
                 self.adjusting = None;
-                self.w.set_on_rail(false);
+                self.w.set_sidebar_focus(SidebarFocus::Content);
                 self.send(Command::Details { revision, key });
                 return None;
             }
@@ -679,7 +682,7 @@ impl Context {
                 // reaches the tab rail, never a modal or an active slider.
                 let moved = self.panel_mut()?.step(n);
                 if shell && n == Nav::Left && !moved {
-                    self.w.set_on_rail(true);
+                    self.w.set_sidebar_focus(SidebarFocus::Tab);
                 }
                 None
             }

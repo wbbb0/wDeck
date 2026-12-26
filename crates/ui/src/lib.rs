@@ -304,7 +304,7 @@ impl Context {
         self.clear();
         self.set_page(None);
         self.adjusting = None;
-        self.w.set_on_rail(false);
+        self.w.set_sidebar_focus(SidebarFocus::Content);
         self.w.set_restart_dialog(true);
         self.show_dialog(None);
         self.w.set_dialog_data(Default::default());
@@ -634,6 +634,7 @@ impl Context {
         // but only the top page owns a live input capability.
         if p.as_ref().is_some_and(|p| {
             p.style == Style::Menu
+                || (self.sidebar() && p.dialog())
                 || p.id.starts_with("confirm.quick.")
                 || matches!(p.id.as_str(), "layout.reset" | "layout.group.confirm")
         }) && self.remote.as_ref().is_some_and(|v| !v.page.dialog())

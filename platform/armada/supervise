@@ -122,6 +122,9 @@ cleanup_supervisor() {
     trap - EXIT INT TERM HUP
     finish_controller_watch
     finish_child
+    if [[ -n ${core:-} && -f "${HOME:-}/.local/state/wdeck/audio-recovery.json" ]]; then
+        timeout 16s "$core" --recover-audio || say 'audio profile recovery pending'
+    fi
     recover_stock_power || { clean=0; say 'stock power handler recovery is pending'; }
     if [[ -f "$run_state/main-idle.json" && ! -L "$run_state/main-idle.json" ]]; then
         timeout 8s "$core" --recover-main-idle || { clean=0; say 'main idle backlight recovery pending'; }

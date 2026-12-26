@@ -263,6 +263,8 @@ fn pactl_json<T: serde::de::DeserializeOwned>(args: &[&str]) -> Result<T> {
     serde_json::from_slice(&bytes).map_err(|_| DeviceError::Unavailable)
 }
 
+pub(crate) mod recovery;
+
 fn audio_server() -> Result<AudioServer> {
     let server: AudioServer = pactl_json(&["--format=json", "info"])?;
     if server.is_local != "yes" || server.cookie.is_empty() || server.server_string.is_empty() {

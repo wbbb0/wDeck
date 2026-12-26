@@ -796,6 +796,16 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
     if managed && std::env::args().nth(1).as_deref() == Some("--recover-main-idle") {
         return workers::recover_main(&paths, std::env::var("WDECK_SESSION_ID")?);
     }
+    if managed {
+        let cleanup = std::env::args().nth(1).as_deref() == Some("--recover-audio");
+        let recovered = wdeck_device::recover_interrupted_audio();
+        if cleanup {
+            return recovered.map_err(Into::into);
+        }
+        if let Err(e) = recovered {
+            eprintln!("wDeck: audio recovery pending: {e}");
+        }
+    }
     paths.verify_selection()?;
     let (tx, rx) = bounded(512);
     let (update, clients) = bounded(192);

@@ -121,6 +121,7 @@ pub(super) enum QuickReadback {
 }
 
 pub enum Update {
+    AudioReset(String),
     Memory(u64, Vec<TaskMemory>),
     Startup(crate::startup::Readback),
     Listed {
@@ -370,6 +371,9 @@ impl Workers {
             bottom_thread,
             main_thread: Some(main_thread),
         }
+    }
+    pub fn finish_audio_reset(&self) {
+        self.devices.finish_audio_reset();
     }
     pub fn queue(&self, w: Work) -> bool {
         let tx = match &w {

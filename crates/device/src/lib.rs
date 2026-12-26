@@ -3,6 +3,8 @@ mod command;
 mod pairing;
 mod system;
 mod wireless;
+pub use system::recovery::recover_interrupted_audio;
+pub const RESET_AUDIO: &str = "device.audio.reset.apply";
 
 pub use command::PairingScope;
 use pairing::Pairing;
@@ -294,6 +296,7 @@ enum Action {
         description: String,
         args: Value,
     },
+    ResetAudio(system::recovery::Plan),
     AudioNode {
         current: Option<AudioTarget>,
         choices: Vec<AudioTarget>,
@@ -374,6 +377,7 @@ impl DevicePage {
             } => field.while_running(Pending::Disconnect),
             Action::Backend { .. } => field.while_running(Pending::Apply),
             Action::Pair { .. } => field.while_running(Pending::Pair),
+            Action::ResetAudio(_) => field.while_running(Pending::ResetAudio),
             Action::AudioNode { .. } => field.while_running(Pending::SwitchAudio),
             Action::AudioLevel { mute: true, .. } => field.while_running(Pending::MuteAudio),
             _ => field,
@@ -611,6 +615,18 @@ impl Device {
                     return self.wifi_write_result(result);
                 }
                 result?;
+            }
+            Action::ResetAudio(plan) => {
+                self.ensure_active()?;
+                let complete = system::recovery::run(&plan)?;
+                let mut page = self.reload();
+                page.note = if complete {
+                    "已重新初始化音频设备"
+                } else {
+                    "声卡配置已恢复，请检查音量、静音和默认设备"
+                }
+                .into();
+                return Ok(page);
             }
             Action::AudioNode { current, choices } => {
                 self.ensure_active()?;
@@ -912,6 +928,29 @@ impl Device {
                 } else {
                     page.audio.output = Some(reading);
                 }
+            }
+        }
+        if !read_only {
+            if let Ok(plan) = system::recovery::plan(page.audio.output.as_ref().map(|r| &r.target))
+            {
+                let title = "重新初始化音频设备";
+                let mut confirm = DevicePage::new(
+                    Page::new("device.confirm", title)
+                        .style(Style::Confirm)
+                        .note("内置声卡将暂时断开约 6 秒，同一声卡上的播放和录音可能中断。"),
+                );
+                confirm.audio = page.audio.clone();
+                confirm.add(
+                    Field::new(RESET_AUDIO, "重新初始化").confirm(Emphasis::Warning),
+                    Action::ResetAudio(plan),
+                );
+                confirm.add(Field::new("device.cancel", "取消").cancel(), Action::Cancel);
+                page.add(
+                    Field::new("device.audio.reset", title)
+                        .section("设备维护")
+                        .action(),
+                    Action::Open(Box::new(confirm)),
+                );
             }
         }
         if page.page.fields.is_empty() {

@@ -430,6 +430,11 @@ impl Core {
                     self.update_quick()?;
                 }
             }
+            Update::AudioReset(message) => {
+                self.control.audio = Default::default();
+                self.workers.finish_audio_reset();
+                self.local_banner("音频设备", &message);
+            }
             Update::Page {
                 role,
                 ticket,

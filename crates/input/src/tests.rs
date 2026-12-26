@@ -753,6 +753,33 @@ fn dpad_pointer_cancels_opposites_normalizes_diagonals_and_stops_on_release() {
 }
 
 #[test]
+fn continuous_pointer_motion_starts_at_the_first_edge_after_an_idle_wait() {
+    let now = Instant::now();
+    for stick in [false, true] {
+        let mut engine = Engine::default();
+        let mut preset = Preset::desktop();
+        preset.bindings.insert(Button::Right, Binding::Pointer);
+        preset.left_stick.speed = 1000.0;
+        attach(&mut engine, 1, vec![], [0.0; 6], now);
+        focus(&mut engine, GAME, preset);
+        engine.tick(now);
+
+        let first = at(now, 750);
+        if stick {
+            axis(&mut engine, 1, Axis::LeftX, 1.0, first);
+        } else {
+            button(&mut engine, 1, Button::Right, true, first);
+        }
+        engine.tick(first);
+        assert!(take(&mut engine).1.is_empty());
+        for delay in [5, 10] {
+            engine.tick(at(first, delay));
+            assert_eq!(take(&mut engine).1, [OutputEvent::Move(5, 0)]);
+        }
+    }
+}
+
+#[test]
 fn system_actions_repeat_only_while_held_in_a_live_game_context() {
     let now = Instant::now();
     let mut engine = Engine::default();
@@ -1397,6 +1424,48 @@ fn native_pad_never_translates_to_mouse_or_keys_and_preserves_reserved_buttons()
 }
 
 #[test]
+fn private_xbox_gate_closes_before_a_same_batch_fn_shortcut_and_waits_for_release() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    let keyboard = 1;
+    let xbox = 2;
+    attach_at(
+        &mut engine,
+        keyboard,
+        "inputplumber:keyboard",
+        vec![],
+        [0.; 6],
+        now,
+    );
+    attach_at(
+        &mut engine,
+        xbox,
+        "inputplumber:xb360",
+        vec![],
+        [0.; 6],
+        now,
+    );
+    focus(&mut engine, GAME, Preset::native());
+    take(&mut engine);
+    assert!(engine.wants_private_gamepad());
+    assert!(engine.private_gamepad_released());
+    button(&mut engine, keyboard, Button::BackLeft, true, now);
+    assert!(!engine.wants_private_gamepad());
+    button(&mut engine, xbox, Button::Up, true, now);
+    assert!(take(&mut engine).0.contains(&InputEvent::System {
+        generation: 1,
+        action: SystemAction::ToggleKeyboard,
+    }));
+    assert!(engine.keyboard_capture(1, 1));
+    button(&mut engine, keyboard, Button::BackLeft, false, now);
+    assert!(engine.keyboard_capture(1, 0));
+    assert!(engine.wants_private_gamepad());
+    assert!(!engine.private_gamepad_released());
+    button(&mut engine, xbox, Button::Up, false, now);
+    assert!(engine.private_gamepad_released());
+}
+
+#[test]
 fn overlay_chords_are_scoped_to_an_awake_confirmed_target() {
     let mut engine = Engine::default();
     let now = Instant::now();
@@ -1748,3 +1817,6 @@ fn shortcut_pauses_controller_output_until_capture_or_a_bounded_timeout() {
     button(&mut engine, 1, Button::South, true, at(now, 512));
     assert_eq!(take(&mut engine).1, [key(Key::Enter, true)]);
 }
+
+#[cfg(target_os = "linux")]
+mod native;

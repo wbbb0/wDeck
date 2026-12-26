@@ -119,6 +119,15 @@ impl State {
             self.runs.insert(task, run);
         }
     }
+    pub(super) fn registered(&self, task: &str) -> Option<Uuid> {
+        self.runs.get(task).map(|r| r.id)
+    }
+    pub(super) fn observe_foreground(&mut self, task: &str) {
+        if let Some(run) = self.runs.get_mut(task) {
+            run.foreground = true;
+            run.visited = true;
+        }
+    }
     pub fn awaiting_close(&self, task: &str) -> bool {
         self.runs.get(task).is_some_and(|r| r.close.is_some())
     }
@@ -168,13 +177,20 @@ impl State {
     }
 }
 
-fn can_pause_window(tasks: &Tasks, task: &str) -> bool {
-    tasks.owned_window(task).is_some_and(|w| !w.dialog())
+pub(super) fn can_pause_window(tasks: &Tasks, task: &str) -> bool {
+    tasks.owned_window(task).is_some_and(|w| {
+        !w.dialog()
+            && (!tasks.steam_games.contains(task)
+                || tasks
+                    .pads
+                    .get(task)
+                    .is_some_and(|pad| pad.can_freeze && pad.owns(w)))
+    })
 }
 
 fn resolve(mode: PauseMode, runner: Runner, category: &str) -> PauseMode {
     match (mode, runner) {
-        (_, Runner::Steam) | (PauseMode::Keep, _) => PauseMode::Keep,
+        (PauseMode::Keep, _) => PauseMode::Keep,
         (_, Runner::Java) => PauseMode::Manual,
         (PauseMode::Smart, Runner::Proton) if category == "VN" => PauseMode::Auto,
         (PauseMode::Smart, _) => PauseMode::Manual,
@@ -186,10 +202,7 @@ fn policy(games: &[db::Record], default: PauseMode, id: &str) -> PauseMode {
     let Ok(id) = Uuid::parse_str(id) else {
         return PauseMode::Keep;
     };
-    let Some(g) = games
-        .iter()
-        .find(|g| g.install.id == id && g.steam.is_none())
-    else {
+    let Some(g) = games.iter().find(|g| g.install.id == id) else {
         return PauseMode::Keep;
     };
     resolve(

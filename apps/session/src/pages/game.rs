@@ -73,38 +73,37 @@ pub(super) fn pause_label(mode: PauseMode) -> &'static str {
     }
 }
 
-fn pause_modes(runner: Runner) -> Option<&'static [PauseMode]> {
+fn pause_modes(runner: Runner) -> &'static [PauseMode] {
     match runner {
-        Runner::Steam => None,
-        Runner::Java => Some(&[PauseMode::Keep, PauseMode::Manual]),
-        Runner::Native | Runner::Proton => {
-            Some(&[PauseMode::Keep, PauseMode::Auto, PauseMode::Manual])
+        Runner::Java => &[PauseMode::Keep, PauseMode::Manual],
+        Runner::Steam | Runner::Native | Runner::Proton => {
+            &[PauseMode::Keep, PauseMode::Auto, PauseMode::Manual]
         }
     }
 }
 
-fn game_pause_field(runner: Runner, mode: Option<PauseMode>) -> Option<Field> {
-    let modes = pause_modes(runner)?;
+fn game_pause_field(runner: Runner, mode: Option<PauseMode>) -> Field {
+    let modes = pause_modes(runner);
     let mode = match (runner, mode) {
         (Runner::Java, Some(PauseMode::Auto | PauseMode::Smart)) => Some(PauseMode::Manual),
         (_, mode) => mode,
     };
-    let note = if runner == Runner::Java {
+    let note = if runner == Runner::Steam {
+        "仅在能确认本次游戏的独立运行环境时可暂停。暂停可能中断联网。"
+    } else if runner == Runner::Java {
         "Java 游戏只支持手动暂停。暂停可能中断联网。"
     } else {
         "自动暂停在游戏切到后台后生效。切回游戏会恢复运行。暂停可能中断联网。"
     };
-    Some(
-        select(
-            "game-pause",
-            "后台暂停",
-            "跟随全局",
-            modes,
-            mode,
-            |mode| pause_label(mode).into(),
-        )
-        .note(note),
+    select(
+        "game-pause",
+        "后台暂停",
+        "跟随全局",
+        modes,
+        mode,
+        |mode| pause_label(mode).into(),
     )
+    .note(note)
 }
 
 const PERCENT: &[u8] = &[50, 60, 67, 75, 80, 90, 100];
@@ -159,9 +158,7 @@ impl Core {
                 .toggle(options.blur_task_preview)
                 .note("只模糊多任务中的卡片画面。"),
         );
-        if let Some(field) = game_pause_field(game.runner, options.pause) {
-            p.push(field);
-        }
+        p.push(game_pause_field(game.runner, options.pause));
         if !self.control.capabilities.profiles.is_empty() {
             p.push(self.profile_field(options.performance.profile));
         }
@@ -465,7 +462,7 @@ impl Core {
             "profile" => settings.performance.profile = selected(&caps.profiles, &value)?,
             "blur-task-preview" => settings.blur_task_preview = value.parse()?,
             "game-pause" => {
-                let modes = pause_modes(g.install.runner).context("pause is unavailable")?;
+                let modes = pause_modes(g.install.runner);
                 settings.pause = selected(modes, &value)?;
             }
             "fps" => settings.performance.frame_limit = selected(&caps.frame_limits, &value)?,
@@ -527,22 +524,22 @@ mod tests {
 
     #[test]
     fn pause_choices_follow_the_launchers_supported_modes() {
-        assert!(game_pause_field(Runner::Steam, None).is_none());
-        let choice = |runner, mode| match game_pause_field(runner, mode).unwrap().control {
+        assert_eq!(pause_modes(Runner::Steam), pause_modes(Runner::Proton));
+        let choice = |runner, mode| match game_pause_field(runner, mode).control {
             Control::Choice { items, index } => (items, index),
             _ => panic!("expected pause choices"),
         };
         let (items, index) = choice(Runner::Java, Some(PauseMode::Auto));
         assert_eq!(items, ["跟随全局", "保持运行", "仅手动"]);
         assert_eq!(index, 2);
-        let (items, index) = choice(Runner::Proton, None);
+        let (items, index) = choice(Runner::Steam, None);
         assert_eq!(items, ["跟随全局", "保持运行", "自动暂停", "仅手动"]);
         assert_eq!(index, 0);
         assert_eq!(
-            selected(pause_modes(Runner::Proton).unwrap(), "2").unwrap(),
+            selected(pause_modes(Runner::Steam), "2").unwrap(),
             Some(PauseMode::Auto),
         );
-        assert!(selected(pause_modes(Runner::Java).unwrap(), "3").is_err());
+        assert!(selected(pause_modes(Runner::Java), "3").is_err());
     }
 
     #[test]

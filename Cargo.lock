@@ -4752,6 +4752,7 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
+ "tempfile",
  "wdeck-platform",
  "x11rb",
 ]
@@ -4766,6 +4767,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "uuid",
+ "wdeck-input",
  "wdeck-performance",
  "wdeck-proxy",
 ]

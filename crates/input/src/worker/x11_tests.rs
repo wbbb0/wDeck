@@ -237,12 +237,12 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
     route.button(true);
     assert_eq!(
         route.observed.try_recv().unwrap(),
-        InputEvent::OutputLost { generation }
+        InputEvent::OutputLost {
+            generation,
+            reason: OutputLoss::FocusChanged,
+        }
     );
-    assert!(matches!(
-        route.observed.try_recv().unwrap(),
-        InputEvent::Error { .. }
-    ));
+    assert!(route.observed.try_recv().is_err());
     route.button(false);
     assert!(keys().is_empty());
     assert_eq!(
@@ -282,12 +282,11 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
     route.pad_button(Button::North, true);
     assert_eq!(
         route.observed.try_recv().unwrap(),
-        InputEvent::OutputLost { generation }
+        InputEvent::OutputLost {
+            generation,
+            reason: OutputLoss::FocusChanged,
+        }
     );
-    assert!(matches!(
-        route.observed.try_recv().unwrap(),
-        InputEvent::Error { .. }
-    ));
     assert!(route.observed.try_recv().is_err());
 
     // The passive keyboard retains the original native game's X11 focus lease.
@@ -348,10 +347,82 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
     );
     assert_eq!(
         route.observed.try_recv().unwrap(),
-        InputEvent::OutputLost { generation }
+        InputEvent::OutputLost {
+            generation,
+            reason: OutputLoss::FocusChanged,
+        }
     );
-    assert!(matches!(
+    assert!(route.observed.try_recv().is_err());
+
+    // An unmapped target loses its active lease immediately, releasing any XTest keys.
+    generation += 1;
+    focus(windows[0]);
+    route.begin(generation);
+    route.confirm(generation, windows[0], &presets[0]);
+    assert_eq!(
         route.observed.try_recv().unwrap(),
-        InputEvent::Error { .. }
-    ));
+        InputEvent::FocusReady { generation },
+    );
+    route.button(true);
+    assert_eq!(keys().len(), 2);
+    connection
+        .unmap_window(windows[0])
+        .unwrap()
+        .check()
+        .unwrap();
+    focus(windows[1]);
+    route.button(false);
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::OutputLost {
+            generation,
+            reason: OutputLoss::TargetGone,
+        },
+    );
+    assert!(route.observed.try_recv().is_err());
+    assert!(keys().iter().all(|(_, _, pressed)| !pressed));
+    assert_eq!(
+        connection.query_keymap().unwrap().reply().unwrap().keys,
+        [0; 32]
+    );
+
+    // Destroying the old target while releasing it still allows a fresh handoff.
+    connection.map_window(windows[0]).unwrap().check().unwrap();
+    focus(windows[0]);
+    generation += 1;
+    route.begin(generation);
+    route.confirm(generation, windows[0], &presets[0]);
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::FocusReady { generation },
+    );
+    route.button(true);
+    assert_eq!(keys().len(), 2);
+    connection
+        .destroy_window(windows[0])
+        .unwrap()
+        .check()
+        .unwrap();
+    focus(windows[1]);
+    generation += 1;
+    route.begin(generation);
+    assert!(keys().iter().all(|(_, _, pressed)| !pressed));
+    assert_eq!(
+        connection.query_keymap().unwrap().reply().unwrap().keys,
+        [0; 32]
+    );
+    route.confirm(generation, windows[1], &presets[1]);
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::FocusReady { generation },
+    );
+    route.button(false);
+    assert!(keys().is_empty());
+    route.button(true);
+    let (modifier, key) = chord_codes[1];
+    assert_eq!(
+        keys(),
+        [(windows[1], modifier, true), (windows[1], key, true)]
+    );
+    route.button(false);
 }

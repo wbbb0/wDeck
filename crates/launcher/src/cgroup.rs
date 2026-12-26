@@ -60,7 +60,7 @@ impl OwnedScope {
         })
     }
 
-    fn still_owned(&self) -> bool {
+    pub(crate) fn still_owned(&self) -> bool {
         fs::symlink_metadata(&self.path).is_ok_and(|metadata| {
             metadata.is_dir()
                 && metadata.dev() == self.device
@@ -77,7 +77,30 @@ impl OwnedScope {
         self.still_owned() && unpopulated(&self.pinned_path())
     }
 
+    pub(crate) fn create_steam(run_id: Uuid) -> Option<Self> {
+        Self::create(&delegated_root()?, run_id)
+    }
+
+    pub(crate) fn member_file(&self) -> Option<PathBuf> {
+        (self.still_owned() && is_cgroup2(&self.pinned_path()))
+            .then(|| self.path.join("cgroup.procs"))
+    }
+
+    pub(crate) fn remove_if_empty(&self) -> bool {
+        self.empty_and_owned() && fs::remove_dir(&self.path).is_ok()
+    }
+
     pub(crate) fn members(&self, run: &process::RunIdentity) -> Result<(String, BTreeSet<u32>)> {
+        let group = scope_path(&self.path).ok_or(LauncherError::CgroupUnavailable)?;
+        if run.dedicated_cgroup.as_deref() != Some(group.as_str())
+            || run.cgroup.as_deref() != Some(group.as_str())
+        {
+            return Err(LauncherError::CgroupUnavailable);
+        }
+        self.members_for(run.run_id)
+    }
+
+    pub(crate) fn members_for(&self, run_id: Uuid) -> Result<(String, BTreeSet<u32>)> {
         let group = scope_path(&self.path).ok_or(LauncherError::CgroupUnavailable)?;
         let parent = Path::new(&group)
             .parent()
@@ -86,10 +109,8 @@ impl OwnedScope {
         let current = process::cgroup_for_proc(Path::new("/proc/self/cgroup"))
             .ok_or(LauncherError::CgroupUnavailable)?;
         let pinned = self.pinned_path();
-        if run.dedicated_cgroup.as_deref() != Some(group.as_str())
-            || run.cgroup.as_deref() != Some(group.as_str())
-            || self.path.file_name().and_then(|name| name.to_str())
-                != Some(format!("wdeck-{}.scope", run.run_id).as_str())
+        if self.path.file_name().and_then(|name| name.to_str())
+            != Some(format!("wdeck-{run_id}.scope").as_str())
             || !process::cgroup_contains(parent, &current)
             || process::cgroup_contains(&group, &current)
             || !self.still_owned()
@@ -107,10 +128,8 @@ impl OwnedScope {
 
 impl Drop for OwnedScope {
     fn drop(&mut self) {
-        if self.empty_and_owned() {
-            // A cgroup becoming populated after the check causes rmdir to fail.
-            let _ = fs::remove_dir(&self.path);
-        }
+        // A cgroup becoming populated after the check causes rmdir to fail.
+        let _ = self.remove_if_empty();
     }
 }
 

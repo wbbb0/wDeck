@@ -12,7 +12,11 @@ mod locale;
 mod nested;
 mod process;
 mod steam;
+#[cfg(target_os = "linux")]
+mod steam_game;
 pub mod steam_update;
+#[cfg(target_os = "linux")]
+pub use steam_game::{game_bwrap, SteamRun};
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -58,6 +62,7 @@ pub enum LauncherError {
     InvalidGraphics,
     PrefixUnavailable,
     InstallBusy,
+    ControllerIsolation,
     CgroupUnavailable,
     LaunchFailed,
     ProcessUnavailable,
@@ -94,6 +99,7 @@ impl fmt::Display for LauncherError {
                 "The installation's independent Proton prefix is unavailable"
             }
             Self::InstallBusy => "This installation is already using its Proton prefix",
+            Self::ControllerIsolation => "The game controller isolation tool is unavailable",
             Self::CgroupUnavailable => "The requested game process scope is unavailable",
             Self::LaunchFailed => "The game launch process could not start",
             Self::ProcessUnavailable => "The process identity could not be verified",

@@ -9,6 +9,7 @@ mod clients;
 mod db;
 mod disk;
 mod focus;
+mod gamepads;
 mod handheld;
 mod hardware;
 mod idle;
@@ -84,7 +85,7 @@ fn forward<T: Send + 'static>(
 struct Services {
     _chassis: Option<hardware::Chassis>,
     display: mpsc::Sender<platform::Command>,
-    input: mpsc::Sender<Input>,
+    input: wdeck_input::InputCommands,
     power: mpsc::Sender<perf::Command>,
     handles: Vec<thread::JoinHandle<()>>,
 }
@@ -192,7 +193,7 @@ struct Monitoring {
     controller_notified: bool,
     native_epoch: Option<u64>,
     native_active: bool,
-    native_warned: bool,
+    route: gamepads::Route,
     power_failed: bool,
 }
 impl Monitoring {
@@ -768,6 +769,9 @@ fn clock() -> String {
     }
 }
 fn main() -> Result<std::process::ExitCode> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--game-bwrap")) {
+        wdeck_launcher::game_bwrap()
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--guard-freeze")) {
         return Ok(std::process::ExitCode::from(u8::from(
             !wdeck_launcher::guard_freeze(),

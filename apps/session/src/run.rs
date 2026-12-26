@@ -46,6 +46,7 @@ pub enum Start {
 }
 pub enum Update {
     Freezer(String, Uuid, Box<launch::GameFreezer>),
+    Controller(String, crate::gamepads::Binding),
     Resources(String, wdeck_launcher::ResourceGroup),
     Nested(String, Uuid),
     StopOffer(String, Option<Uuid>),
@@ -56,6 +57,7 @@ pub enum Update {
         result: launch::Result<launch::EndDelivery>,
     },
     Warning(&'static str),
+    SteamProofLost,
     SteamStarting,
     SteamRestartReady(Instant),
     SteamCloseFailed(&'static str),
@@ -69,6 +71,7 @@ pub enum Update {
         ready: bool,
         clients: Vec<Process>,
         games: HashMap<String, Vec<Process>>,
+        isolated: Vec<launch::SteamRun>,
     },
     Backup {
         task: String,
@@ -88,11 +91,30 @@ struct Native {
     policy: wdeck_archive_ui::Policy,
     empty: Option<Instant>,
     last: Vec<Process>,
+    controller_members: Vec<Process>,
     exit: ExitEvidence,
     offer: Option<Uuid>,
     retry_offer: Option<Instant>,
 }
 impl Native {
+    fn publish_controller(&mut self, key: &str, members: Vec<Process>, tx: &Sender<Update>) {
+        if members == self.controller_members {
+            return;
+        }
+        self.controller_members.clone_from(&members);
+        if let Some(pad) = self.handle.gamepad() {
+            let _ = tx.send(Update::Controller(
+                key.to_owned(),
+                crate::gamepads::Binding {
+                    run: self.handle.identity().run_id,
+                    pad,
+                    members,
+                    can_freeze: false,
+                },
+            ));
+        }
+    }
+
     // A transient membership race must not make a stable game permanently
     // unmanageable. Retry once per change, never once per polling cycle.
     fn refresh_offer(&mut self, key: &str, changed: bool, tx: &Sender<Update>) {
@@ -116,8 +138,22 @@ struct ExitEvidence {
     root_ok: Option<bool>,
     uncertain: bool,
     last_live_root_only: bool,
+    wrapped_child: Option<Process>,
 }
 impl ExitEvidence {
+    // With --dev-bind and no PID namespace Bubblewrap waits for exactly
+    // one direct child and mirrors its status. Count that child as the
+    // original launcher, never a grandchild, a replacement or a survivor.
+    fn observe_with_wrapper(&mut self, root: Process, members: &[Process], child: Option<Process>) {
+        self.observe(root, members);
+        if let Some(child) = child.filter(|_| members.contains(&root)) {
+            if *self.wrapped_child.get_or_insert(child) != child {
+                self.uncertain = true;
+            } else if members.len() == 2 && members.contains(&child) {
+                self.last_live_root_only = true;
+            }
+        }
+    }
     fn observe(&mut self, root: Process, members: &[Process]) {
         // An empty census does not tell us which process exited last. If
         // wrapper and writer vanish together, preserve the prior normal slot.
@@ -160,6 +196,7 @@ struct Steam {
     restart: Option<Instant>,
     pending: Option<SteamOpen>,
     last: Option<SteamGroups>,
+    verified: HashMap<Uuid, (Vec<Process>, bool)>,
 }
 
 // A wedged inner X server must not stall process tracking or backup. Run a
@@ -204,6 +241,7 @@ pub(super) fn deliver_inner_close() -> anyhow::Result<()> {
 pub(crate) fn reason(e: launch::LauncherError) -> &'static str {
     use launch::LauncherError::*;
     match e {
+        ControllerIsolation => "无法建立独立手柄环境，请检查 Bubblewrap",
         RuntimeUnavailable => "未找到可用的 Proton ARM64 和 Steam Linux Runtime 4",
         RuntimeUpdating => "运行器正在更新，请稍后重试",
         RuntimeChanged => "运行器版本已变化，请在游戏设置中重新确认",
@@ -297,6 +335,7 @@ fn start_game(
         policy,
         empty: None,
         last: vec![],
+        controller_members: vec![],
         exit: ExitEvidence::default(),
         retry_offer: None,
         offer: None,
@@ -345,7 +384,14 @@ impl Steam {
         }
         Ok(())
     }
+    fn invalidate(&mut self, tx: &Sender<Update>) {
+        if !self.verified.is_empty() {
+            self.verified.clear();
+            let _ = tx.send(Update::SteamProofLost);
+        }
+    }
     fn starting(&mut self, tx: &Sender<Update>) {
+        self.invalidate(tx);
         if !self.live || self.ready {
             self.ready = false;
             let _ = tx.send(Update::SteamStarting);
@@ -402,6 +448,7 @@ impl Steam {
     // A background census or close request does not own a pending launch.
     // Only an explicit detach can invalidate the old client's game groups.
     fn monitor_failed(&mut self, tx: &Sender<Update>, error: launch::LauncherError) {
+        self.invalidate(tx);
         if error == launch::LauncherError::SteamExternalClient {
             self.detach(tx);
         }
@@ -442,7 +489,10 @@ impl Steam {
                 self.starting(tx);
                 return Ok(());
             }
-            SteamStatus::Stopping => return Ok(()),
+            SteamStatus::Stopping => {
+                self.invalidate(tx);
+                return Ok(());
+            }
             SteamStatus::External => return Err(launch::LauncherError::SteamExternalClient),
             SteamStatus::Stopped => {
                 self.detach(tx);
@@ -481,17 +531,29 @@ impl Steam {
         }
         let mut clients = vec![];
         let mut games = HashMap::<String, Vec<Process>>::new();
-        for p in client.owned_processes()? {
+        let (owned, isolated) = client.owned_processes_with_runs()?;
+        for p in owned {
             if p.evidence.matched_by == ProcessMatch::SteamClient {
                 clients.push(p.evidence.identity);
             } else if let Some(app) = p.app_id {
                 games.entry(app).or_default().push(p.evidence.identity);
             }
         }
-        if self
-            .last
-            .as_ref()
-            .is_none_or(|(a, b)| *a != clients || *b != games)
+        let changed = isolated.len() != self.verified.len()
+            || isolated.iter().any(|run| {
+                run.freezer.is_some()
+                    || self
+                        .verified
+                        .get(&run.run_id)
+                        .is_none_or(|(members, can_freeze)| {
+                            *members != run.members || *can_freeze != run.can_freeze
+                        })
+            });
+        if changed
+            || self
+                .last
+                .as_ref()
+                .is_none_or(|(a, b)| *a != clients || *b != games)
             || !self.ready
         {
             if crate::enabled("WDECK_TIMING") {
@@ -501,12 +563,17 @@ impl Steam {
                     games.len()
                 );
             }
+            self.verified = isolated
+                .iter()
+                .map(|r| (r.run_id, (r.members.clone(), r.can_freeze)))
+                .collect();
             self.last = Some((clients.clone(), games.clone()));
             self.ready = true;
             let _ = tx.send(Update::Steam {
                 ready: true,
                 clients,
                 games,
+                isolated,
             });
         }
         Ok(())
@@ -802,12 +869,25 @@ impl Runtime {
                     }
                 }
                 let Ok(snapshot) = launch::ProcessSnapshot::capture() else {
+                    for (key, game) in &mut active {
+                        game.publish_controller(key, vec![], &tx);
+                    }
                     continue;
                 };
                 for (key, game) in &mut active {
                     let group = game.handle.processes_in(&snapshot);
-                    let ids: Vec<_> = group.into_iter().map(|p| p.identity).collect();
-                    game.exit.observe(game.handle.identity().root, &ids);
+                    let ids: Vec<_> = group.iter().map(|p| p.identity).collect();
+                    let root = game.handle.identity().root;
+                    let mut direct = group
+                        .iter()
+                        .filter(|p| p.parent_pid == root.pid)
+                        .map(|p| p.identity);
+                    let child = direct
+                        .next()
+                        .filter(|_| direct.next().is_none() && game.handle.has_input_wrapper());
+                    game.exit.observe_with_wrapper(root, &ids, child);
+                    let members = game.handle.controller_members(&ids);
+                    game.publish_controller(key, members, &tx);
                     let changed = ids != game.last;
                     if changed {
                         game.last = ids.clone();
@@ -1020,6 +1100,27 @@ exit 0
         Ok(())
     }
 
+    #[test]
+    fn bubblewrap_propagates_only_the_original_direct_child_status() {
+        let id = |pid| Process {
+            pid,
+            start_ticks: pid.into(),
+        };
+        let (root, child, writer) = (id(1), id(2), id(3));
+        for (last, expected) in [
+            (vec![root, child], true),
+            (vec![root, child, writer], false),
+            (vec![root, writer], false),
+            (vec![writer], false),
+        ] {
+            let mut proof = ExitEvidence::default();
+            proof.observe_with_wrapper(root, &[root, child], Some(child));
+            proof.observe_with_wrapper(root, &last, last.get(1).copied());
+            proof.root_ok = Some(true);
+            proof.observe_with_wrapper(root, &[], None);
+            assert_eq!(proof.successful(), expected);
+        }
+    }
     #[test]
     fn the_successful_wrapper_does_not_vouch_for_a_detached_child() {
         let root = Process {

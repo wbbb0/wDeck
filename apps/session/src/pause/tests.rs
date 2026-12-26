@@ -11,7 +11,9 @@ fn smart_only_selects_direct_proton_visual_novels() {
     }
     assert_eq!(resolve(Smart, Runner::Native, "VN"), Manual);
     assert_eq!(resolve(Auto, Runner::Java, "VN"), Manual);
-    assert_eq!(resolve(Auto, Runner::Steam, "VN"), Keep);
+    assert_eq!(resolve(Auto, Runner::Steam, "VN"), Auto);
+    assert_eq!(resolve(Smart, Runner::Steam, "VN"), Manual);
+    assert_eq!(resolve(Keep, Runner::Steam, "OTHER"), Keep);
 }
 
 #[test]

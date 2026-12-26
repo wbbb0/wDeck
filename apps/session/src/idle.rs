@@ -514,9 +514,10 @@ impl Core {
                     self.idle_activity()?;
                 }
             }
-            InputEvent::DeviceAdded(_)
-            | InputEvent::DeviceRemoved { .. }
-            | InputEvent::OutputLost { .. } => {
+            InputEvent::DeviceAdded(_) | InputEvent::DeviceRemoved { .. } => {
+                self.idle_activity()?;
+            }
+            InputEvent::OutputLost { generation, .. } if *generation == self.focus.epoch => {
                 self.idle_activity()?;
             }
             _ => {}

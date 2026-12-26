@@ -10,7 +10,7 @@ use std::{
     io,
     os::{
         fd::{AsFd, AsRawFd, OwnedFd},
-        unix::fs::{FileTypeExt, MetadataExt},
+        unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
     sync::{
@@ -258,7 +258,10 @@ fn find_event_node(device: &mut VirtualDevice) -> io::Result<(PathBuf, NodeIdent
                 if let Ok(meta) = fs::symlink_metadata(&node) {
                     let kernel_id = fs::read_to_string(entry.path().join("dev"))?;
                     let id = format!("{}:{}", libc::major(meta.rdev()), libc::minor(meta.rdev()));
-                    if meta.file_type().is_char_device() && kernel_id.trim() == id {
+                    if meta.file_type().is_char_device()
+                        && kernel_id.trim() == id
+                        && node_ready(&node, &meta)?
+                    {
                         return Ok((node, (meta.dev(), meta.ino(), meta.rdev())));
                     }
                 }
@@ -272,6 +275,34 @@ fn find_event_node(device: &mut VirtualDevice) -> io::Result<(PathBuf, NodeIdent
         }
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+// devtmpfs publishes the node before udev grants the session access. A
+// game's first enumeration may be its only one. Probe as the session user
+// within NODE_WAIT and verify the opened object before handing out the path.
+fn node_ready(path: &Path, expected: &fs::Metadata) -> io::Result<bool> {
+    let file = match File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::NotFound
+            ) =>
+        {
+            return Ok(false)
+        }
+        Err(e) => return Err(e),
+    };
+    let actual = file.metadata()?;
+    Ok(actual.file_type().is_char_device()
+        && actual.dev() == expected.dev()
+        && actual.ino() == expected.ino()
+        && actual.rdev() == expected.rdev())
 }
 
 #[derive(Default)]

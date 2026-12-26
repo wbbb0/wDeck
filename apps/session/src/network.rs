@@ -1,4 +1,5 @@
 //! The actor owns the catalog. Only explicit queries acquire a reader.
+mod creation;
 mod discovery;
 use super::*;
 use std::sync::Arc;
@@ -8,6 +9,7 @@ type Ticket = (Role, u64, u64);
 pub(super) enum Reply {
     Entries(Vec<RemoteItem>),
     Hosts(Vec<DiscoveredHost>),
+    Created(Box<wdeck_remote::NewConnection>),
 }
 type Response = (Ticket, std::result::Result<Reply, NetworkError>);
 const QUERY_LIMIT: Duration = Duration::from_secs(8);
@@ -16,6 +18,7 @@ struct Pending {
     cancel: Arc<AtomicBool>,
     location: Option<RemotePath>,
     discovering: bool,
+    creating: Option<creation::Request>,
     revoked: bool,
 }
 impl Pending {
@@ -198,23 +201,16 @@ impl Core {
                 serial,
                 info,
                 from_import,
+                login,
             } if r == Role::Files => {
-                let result = self.save_network(info).map_err(|err| {
-                    err.downcast_ref::<NetworkError>()
-                        .copied()
-                        .unwrap_or(NetworkError::Unavailable)
-                });
-                self.ui.emit(
-                    r,
-                    Event::Network(NetworkEvent::Saved {
-                        serial,
-                        result: result.clone(),
-                    }),
-                );
-                if from_import {
-                    if let Ok(key) = result {
-                        self.finish_add(Some(key))?;
+                let ticket = (r, epoch, serial);
+                if let Some(login) = login {
+                    if let Err(error) = self.create_network(ticket, info, login, from_import) {
+                        self.saved_network(serial, Err(error), false)?;
                     }
+                } else {
+                    let result = self.save_network(info).map_err(creation::network_error);
+                    self.saved_network(serial, result, from_import)?;
                 }
             }
             Forget(path) => {
@@ -313,10 +309,13 @@ impl Core {
     }
     fn store_network(&mut self, items: Vec<ConnectionInfo>) -> Result<()> {
         db::set(&self.db, KEY, &items)?;
+        self.update_network_catalog(items);
+        Ok(())
+    }
+    fn update_network_catalog(&mut self, items: Vec<ConnectionInfo>) {
         self.workflow
             .set_connections(self.network.pool.clone(), items.clone());
         self.network.items = items;
-        Ok(())
     }
     fn start_query(
         &mut self,
@@ -351,6 +350,22 @@ impl Core {
             }
             _ => return Err(NetworkError::Invalid),
         };
+        self.queue_network(ticket, location, discovering, None, move |stop| {
+            query_remote(client, query, password, stop)
+        })
+    }
+    fn queue_network(
+        &mut self,
+        ticket: Ticket,
+        location: Option<RemotePath>,
+        discovering: bool,
+        creating: Option<creation::Request>,
+        work: impl FnOnce(&dyn Fn() -> bool) -> wdeck_remote::Result<Reply> + Send + 'static,
+    ) -> wdeck_remote::Result<()> {
+        let network = &mut self.network;
+        if network.pending.len() >= 12 || network.pending.contains_key(&ticket) {
+            return Err(NetworkError::Busy);
+        }
         let started = Instant::now();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
@@ -359,7 +374,7 @@ impl Core {
             .name("network-browser".into())
             .spawn(move || {
                 let stopped = || stop.load(Ordering::Acquire) || started.elapsed() >= QUERY_LIMIT;
-                let mut result = query_remote(client, query, password, &stopped);
+                let mut result = work(&stopped);
                 // A successful login may already have committed its encrypted
                 // record. A late consumer cannot turn that commit into a timeout.
                 if result.is_err() && started.elapsed() >= QUERY_LIMIT {
@@ -380,6 +395,7 @@ impl Core {
                 cancel,
                 location,
                 discovering,
+                creating,
                 revoked: false,
             },
         );
@@ -392,6 +408,14 @@ impl Core {
         };
         if self.ui.epoch(ticket.0) != Some(ticket.1) {
             return;
+        }
+        if let Some(request) = p.creating {
+            return self.complete_creation(
+                ticket,
+                request,
+                p.cancel.load(Ordering::Acquire),
+                result,
+            );
         }
         if p.discard(&result)
             || p.location
@@ -546,6 +570,7 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             location: Some(view(&[]).path),
             discovering: false,
+            creating: None,
             revoked: false,
         };
         let success = Ok(Reply::Entries(vec![]));

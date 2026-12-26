@@ -69,6 +69,9 @@ fn main() -> Result<()> {
         ..Default::default()
     };
     let password = std::io::stdin().lines().next().context("no secret")??;
+    if std::env::var_os("WD_CREATE_ONLY").is_some() {
+        return creation_smoke(ep, &password);
+    }
     let started = Instant::now();
     let mut info = wdeck_remote::save(
         &mut items,
@@ -266,6 +269,56 @@ fn main() -> Result<()> {
 }
 
 /// Each phase runs in a fresh process against the fixture's throwaway passdb.
+fn creation_smoke(ep: Endpoint, secret: &str) -> Result<()> {
+    let directory = std::env::var_os("WD_VAULT_DIR").context("missing test vault")?;
+    let root = Path::new(&directory);
+    let mut server = ep.clone();
+    let NetworkProtocol::Smb { share, .. } = &mut server.protocol;
+    share.clear();
+    let mut guest = server.clone();
+    guest.user.clear();
+    ensure!(!Pool::probe(guest, true, None, &|| false)
+        .is_ok_and(|names| names.iter().any(|i| i.name == "fixture")));
+    let list = Pool::probe(server, true, Some(secret.to_owned()), &|| false)?;
+    ensure!(list.iter().any(|i| i.name == "fixture"));
+    let pool = Pool::with_vault(root.to_owned());
+    let draft = ConnectionInfo {
+        endpoint: ep,
+        ..Default::default()
+    };
+    ensure!(matches!(
+        pool.prepare_new(draft.clone(), "invalid-fixture".into(), true, &|| false),
+        Err(NetworkError::Denied)
+    ));
+    ensure!(matches!(
+        pool.prepare_new(draft.clone(), secret.into(), true, &|| true),
+        Err(NetworkError::Cancelled)
+    ));
+    drop(pool.prepare_new(draft.clone(), secret.into(), true, &|| false)?);
+    ensure!(fs::read_dir(root)?.next().is_none());
+    for remember in [false, true] {
+        let prepared = pool.prepare_new(draft.clone(), secret.into(), remember, &|| false)?;
+        let info = prepared.info().clone();
+        pool.publish_new(prepared)?;
+        ensure!(pool.summary(info.clone()).saved == remember);
+        let browse = |p: &Pool| {
+            p.access(&info)
+                .use_reader(None, &|| false, |r| r.list(&[], false))
+        };
+        ensure!(browse(&pool)?.iter().any(|i| i.name == "single.exe"));
+        let cold = Pool::with_vault(root.to_owned());
+        if remember {
+            ensure!(browse(&cold)?.iter().any(|i| i.name == "single.exe"));
+        } else {
+            ensure!(matches!(browse(&cold), Err(NetworkError::Password)));
+        }
+        pool.remove(&info)?;
+        ensure!(fs::read_dir(root)?.next().is_none());
+    }
+    println!("Restricted SMB listing, retry, cancel, session and encrypted cold login passed");
+    Ok(())
+}
+
 fn vault_smoke(phase: &str, info: ConnectionInfo, secret: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let directory = std::env::var_os("WD_VAULT_DIR").context("missing test vault")?;

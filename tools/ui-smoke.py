@@ -436,6 +436,14 @@ def exercise_files(app, out, tmp, brand):
         request=read(link)["command"]["Browse"]
         browse_reply(link, request, [])
         browse_applied(link)
+        key("Escape")
+        screenshot(out, "files-back-confirm")
+        browse_applied(link)
+        key("Escape")
+        browse_applied(link)
+        send(link, {"Navigate":"b"})
+        send(link, {"Navigate":"y"})
+        assert read(link)["command"] == {"Open":"Library"}
         key("ctrl+t")
         pending=read(link)["command"]["Browse"]
         send(link, {"Navigate":"close"})
@@ -469,19 +477,53 @@ def exercise_network(app, out, tmp):
         root({"Network":{"Catalog":[]}})
         nav("a","a")
         screenshot(out,"network-new")
-        nav("a")
         q=command()["Query"]
         assert q["query"]=="Discover" and q["password"] is None
-        host=dict(host="192.0.2.10",port=1445,interface="wlan0",protocol="Smb")
-        send(link,{"Network":{"Discovered":dict(serial=q["serial"],result={"Ok":[host]})}})
+        host=dict(host="192.0.2.10",port=1445,name="Atlas",details="Linux · DiskStation",protocol="Smb")
+        other=dict(host,host="192.0.2.11",port=445,name="Studio",details="Mac mini")
+        send(link,{"Network":{"Discovered":dict(serial=q["serial"],result={"Ok":[host,other]})}})
         browse_applied(link)
         screenshot(out,"network-discovery")
-        nav("lt","a")
+        nav("lt","down","a")
         assert command()=={"EndDiscovery":q["serial"]}
         send(link,{"Ping":811})
         assert read(link)["command"]=={"Pong":811},"discovery connected without confirmation"
         screenshot(out,"network-prefill")
+        nav("down","a","down","a","down","a")
+        xd("type","fixture-user")
+        key("Return")
+        nav("right","a")
+        xd("type","fixture-only")
+        key("Return")
+        screenshot(out,"network-account")
+        nav("down","a")
+        listing=command()["Query"]
+        endpoint=listing["query"]["Probe"]["endpoint"]
+        assert endpoint["host"]==host["host"] and endpoint["port"]==1445
+        assert endpoint["user"]=="fixture-user" and listing["password"]=="fixture-only"
+        assert listing["query"]["Probe"]["shares"] and not endpoint["protocol"]["Smb"]["share"]
+        answer(listing,[dict(name="Library",directory=True)])
+        nav("a","x")
+        test=command()["Query"]
+        assert test["password"]=="fixture-only" and not test["query"]["Probe"]["shares"]
+        assert test["query"]["Probe"]["endpoint"]["protocol"]["Smb"]["share"]=="Library"
+        answer(test,[folder])
+        nav("y")
+        create=command()["Save"]
+        assert create["login"]==dict(password="fixture-only",remember=True)
+        assert "fixture-only" not in json.dumps(create["info"])
+        send(link,{"Network":{"Saved":dict(serial=create["serial"],result={"Err":"Vault"})}})
+        browse_applied(link)
+        nav("lt","down","right","a","y")
+        retry=command()["Save"]
+        assert retry["login"]==dict(password="fixture-only",remember=False)
+        send(link,{"Network":{"Saved":dict(serial=retry["serial"],result={"Err":"Denied"})}})
+        browse_applied(link)
         nav("b","b")
+        again=command()["Query"]
+        assert again["query"]=="Discover"
+        assert command()=={"Cancel":again["serial"]}
+        assert command()=={"EndDiscovery":again["serial"]}
         send(link,catalog)
         browse_applied(link)
         nav("lt")
@@ -534,12 +576,17 @@ def exercise_network(app, out, tmp):
         answer(child,[exe])
         screenshot(out,"network-list")
         send(link,{"Network":"Add"})
-        browse_applied(link)
+        first=command()["Query"]
+        assert first["query"]=="Discover"
         nav("x","b")
+        assert command()=={"Cancel":first["serial"]}
+        assert command()=={"EndDiscovery":first["serial"]}
         assert command()=="CancelAdd"
         send(link,{"Network":"Add"})
-        browse_applied(link)
-        nav("down","a","right","a")
+        second=command()["Query"]
+        nav("a","right","a")
+        assert command()=={"Cancel":second["serial"]}
+        assert command()=={"EndDiscovery":second["serial"]}
         xd("type","fixture/games")
         key("Return")
         nav("y")

@@ -1,51 +1,47 @@
 use super::*;
 
-pub(super) enum AddPage {
-    Choose,
-    Discover {
-        serial: Option<u64>,
-        hosts: Vec<DiscoveredHost>,
-    },
+#[derive(Default)]
+pub(super) struct AddPage {
+    serial: Option<u64>,
+    hosts: Vec<DiscoveredHost>,
 }
 
 impl AddPage {
     pub(super) fn page(&self, pending: bool, failed: bool) -> Page {
-        let mut page = match self {
-            Self::Choose => {
-                return Page::new("network-add", "添加连接")
-                    .style(Style::Browser)
-                    .fields([
-                        action("discover", "发现局域网设备").note("查找已广播的 SMB 服务"),
-                        action("manual", "手动输入").note("填写 SMB 服务器与共享路径"),
-                    ]);
-            }
-            Self::Discover { hosts, .. } => {
-                let mut page =
-                    Page::new("network-discovery", "发现局域网设备").style(Style::Browser);
-                page.note = if pending {
-                    "正在查找 SMB 服务…"
-                } else if failed {
-                    ""
-                } else if hosts.is_empty() {
-                    "没有发现已广播的 SMB 服务，可以手动输入地址"
-                } else {
-                    "选择设备后填写共享路径"
-                }
-                .into();
-                for (index, host) in hosts.iter().enumerate() {
-                    page.push(
-                        action(&format!("discovered.{index}"), &host.host)
-                            .value(host.port.to_string())
-                            .note(format!("SMB  ·  {}", host.interface)),
-                    );
-                }
-                page
-            }
-        };
+        let mut page = Page::new("network-discovery", "添加 SMB 连接")
+            .style(Style::Browser)
+            .fields([action("manual", "手动添加连接")]);
+        page.note = if pending {
+            "正在查找局域网共享…"
+        } else if failed {
+            ""
+        } else if self.hosts.is_empty() {
+            "未发现 SMB 服务，可手动添加连接"
+        } else {
+            "选择服务器"
+        }
+        .into();
+        for (index, host) in self.hosts.iter().enumerate() {
+            let address = if host.port == 445 {
+                host.host.clone()
+            } else {
+                format!("{}:{}", host.host, host.port)
+            };
+            let (title, detail) = if host.name.is_empty() {
+                (address.as_str(), host.details.clone())
+            } else if host.details.is_empty() {
+                (host.name.as_str(), address.clone())
+            } else {
+                (
+                    host.name.as_str(),
+                    format!("{address}  ·  {}", host.details),
+                )
+            };
+            page.push(action(&format!("discovered.{index}"), title).note(detail));
+        }
         if !pending {
             page.push(action("discover", "重新发现"));
         }
-        page.push(action("manual", "手动输入"));
         page
     }
 }
@@ -54,22 +50,24 @@ impl Network {
     pub(super) fn add(&mut self, c: &mut Context) {
         self.reset(c);
         self.active = true;
-        self.add = Some(AddPage::Choose);
+        self.discover(c);
+    }
+
+    pub(super) fn discover(&mut self, c: &mut Context) {
+        self.end_discovery(c);
+        let serial = self.query(c, NetworkQuery::Discover, None);
+        self.add = Some(AddPage {
+            serial: Some(serial),
+            hosts: Vec::new(),
+        });
     }
 
     pub(super) fn add_action(&mut self, c: &mut Context, key: &str) {
         match key {
-            "discover" => {
-                self.end_discovery(c);
-                let serial = self.query(c, NetworkQuery::Discover, None);
-                self.add = Some(AddPage::Discover {
-                    serial: Some(serial),
-                    hosts: Vec::new(),
-                });
-            }
+            "discover" => self.discover(c),
             "manual" => self.add_editor(c, Editor::new(ConnectionInfo::default(), false)),
             _ => {
-                let Some(AddPage::Discover { hosts, .. }) = self.add.as_ref() else {
+                let Some(AddPage { hosts, .. }) = self.add.as_ref() else {
                     return;
                 };
                 let Some(host) = key
@@ -89,8 +87,6 @@ impl Network {
 
     fn add_editor(&mut self, c: &mut Context, editor: Editor) {
         self.end_discovery(c);
-        self.cancel(c);
-        self.add = Some(AddPage::Choose);
         self.edit = Some(editor);
         self.error.clear();
     }
@@ -100,7 +96,7 @@ impl Network {
         serial: u64,
         result: &Result<Vec<DiscoveredHost>, NetworkError>,
     ) -> bool {
-        let Some(AddPage::Discover { hosts, .. }) = self.add.as_mut() else {
+        let Some(AddPage { hosts, .. }) = self.add.as_mut() else {
             return false;
         };
         if !self.pending.as_ref().is_some_and(|(pending, query)| {
@@ -117,10 +113,12 @@ impl Network {
     }
 
     pub(super) fn reset_discovery(&mut self, c: &mut Context) -> bool {
-        let Some(AddPage::Discover { serial, hosts }) = self.add.as_mut() else {
+        let Some(AddPage { serial, hosts }) = self.add.as_mut() else {
             return false;
         };
-        *serial = None;
+        if serial.take().is_none() {
+            return false;
+        }
         hosts.clear();
         self.cancel(c);
         self.error = "网络已更改，请重新发现或手动输入地址".into();
@@ -128,7 +126,7 @@ impl Network {
     }
 
     pub(super) fn end_discovery(&mut self, c: &mut Context) {
-        if let Some(AddPage::Discover { serial, hosts }) = self.add.as_mut() {
+        if let Some(AddPage { serial, hosts }) = self.add.as_mut() {
             hosts.clear();
             if let Some(serial) = serial.take() {
                 self.cancel(c);
@@ -143,20 +141,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn discovery_is_opt_in_and_late_results_do_not_repopulate_a_page() {
+    fn discovery_starts_on_add_and_late_results_do_not_repopulate_a_page() {
         let mut network = Network {
-            add: Some(AddPage::Choose),
+            add: Some(AddPage::default()),
             ..Default::default()
         };
         let found = Ok(vec![DiscoveredHost {
-            host: "nas.local".into(),
+            host: "192.0.2.8".into(),
             port: 1445,
-            interface: "wlan0".into(),
+            name: "My NAS".into(),
+            details: "Linux".into(),
             protocol: DiscoveryProtocol::Smb,
         }]);
         assert!(!network.discovery_result(1, &found));
         assert!(network.pending.is_none());
-        network.add = Some(AddPage::Discover {
+        network.add = Some(AddPage {
             serial: Some(2),
             hosts: Vec::new(),
         });
@@ -166,9 +165,10 @@ mod tests {
         assert_eq!(page.fields[0].key, "manual");
         assert!(network.discovery_result(2, &found));
         let page = network.add.as_ref().unwrap().page(false, false);
-        assert_eq!(page.fields[0].label, "nas.local");
-        assert_eq!(page.fields[0].value, "1445");
-        assert_eq!(page.fields[0].detail, "SMB  ·  wlan0");
+        assert_eq!(page.fields[0].key, "manual");
+        assert_eq!(page.fields[1].label, "My NAS");
+        assert_eq!(page.fields[1].detail, "192.0.2.8:1445  ·  Linux");
+        assert_eq!(page.fields[2].key, "discover");
         assert!(!network.discovery_result(2, &found));
     }
 }

@@ -70,6 +70,12 @@ pub enum NetworkQuery {
     Probe { endpoint: Endpoint, shares: bool },
 }
 #[derive(Clone, Serialize, Deserialize)]
+pub struct ConnectionLogin {
+    pub password: String,
+    pub remember: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub enum NetworkCommand {
     Query {
         serial: u64,
@@ -82,6 +88,8 @@ pub enum NetworkCommand {
         serial: u64,
         info: ConnectionInfo,
         from_import: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<ConnectionLogin>,
     },
     Disconnect(RemotePath),
     Forget(RemotePath),
@@ -171,7 +179,10 @@ impl std::error::Error for NetworkError {}
 pub struct DiscoveredHost {
     pub host: String,
     pub port: u16,
-    pub interface: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub details: String,
     pub protocol: DiscoveryProtocol,
 }
 

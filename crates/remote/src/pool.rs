@@ -13,6 +13,21 @@ use crate::{
     Endpoint, NetworkError, NetworkSummary, RemoteItem, RemotePath, Result,
 };
 
+/// An unpublished, root-verified connection. Discarding it releases the
+/// reader, clears the secret and removes any staged ciphertext.
+pub struct NewConnection {
+    info: ConnectionInfo,
+    secret: Secret,
+    pipe: Pipe,
+    staged: Option<vault::Staged>,
+}
+
+impl NewConnection {
+    pub fn info(&self) -> &ConnectionInfo {
+        &self.info
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Pool {
     slots: Arc<Mutex<HashMap<String, Entry>>>,
@@ -391,6 +406,74 @@ impl Pool {
             .remember_session
             .store(info.endpoint.remember_session, Ordering::Relaxed);
         Client(entry.slot.clone())
+    }
+
+    /// Generate the key here, never accept a caller-supplied key for an insert.
+    pub fn prepare_new(
+        &self,
+        info: ConnectionInfo,
+        password: String,
+        remember: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<NewConnection> {
+        let secret = Secret::new(password)?;
+        if !info.key.is_empty() || info.revision != 0 || info.endpoint.user.is_empty() {
+            return Err(NetworkError::Invalid);
+        }
+        let info = crate::save(&mut Vec::new(), info)?;
+        let mut pipe = Pipe::start(info.endpoint.clone(), Some(&secret), stop)?;
+        pipe.list(&[], false, stop)?;
+        let staged = if remember {
+            let vault = self.vault.as_ref().ok_or(NetworkError::Vault)?;
+            let key = vault::Key::new(&info).ok_or(NetworkError::Invalid)?;
+            Some(vault.seal(key, &info.endpoint, &secret, stop)?)
+        } else {
+            None
+        };
+        if stop() {
+            return Err(NetworkError::Cancelled);
+        }
+        Ok(NewConnection {
+            info,
+            secret,
+            pipe,
+            staged,
+        })
+    }
+
+    /// Only called by the catalog owner after rechecking cancellation and capacity.
+    pub fn publish_new(&self, prepared: NewConnection) -> Result<()> {
+        let NewConnection {
+            info,
+            secret,
+            pipe,
+            staged,
+        } = prepared;
+        let mut entry = self.entry(&info);
+        let slot = Arc::get_mut(&mut entry.slot).expect("unpublished slot");
+        let mut slots = self.slots.lock().unwrap();
+        if slots.contains_key(&info.key) {
+            return Err(NetworkError::Changed);
+        }
+        let saved = if let Some(staged) = staged {
+            Some(
+                self.vault
+                    .as_ref()
+                    .ok_or(NetworkError::Vault)?
+                    .install(staged, &|| false)?,
+            )
+        } else {
+            None
+        };
+        let keep_for_session = saved.is_none();
+        slot.login.get_mut().unwrap().password = Some(Password {
+            secret: Arc::new(secret),
+            saved,
+            keep_for_session,
+        });
+        slot.cache(&mut slot.browse.lock().unwrap(), pipe, slot.generation());
+        slots.insert(info.key, entry);
+        Ok(())
     }
 
     pub fn probe(

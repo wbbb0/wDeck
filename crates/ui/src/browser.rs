@@ -67,6 +67,9 @@ impl Browser {
     pub fn network_active(&self) -> bool {
         self.net.active
     }
+    pub fn clear_connection_password(&mut self) {
+        self.net.clear_password();
+    }
     pub fn editing_connection(&self) -> bool {
         self.net.active && self.net.editing()
     }

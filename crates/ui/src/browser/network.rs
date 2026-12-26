@@ -89,9 +89,13 @@ impl Network {
         }
         self.challenge = None;
     }
+    pub fn clear_password(&mut self) {
+        if self.edit.as_mut().is_some_and(Editor::clear_password) {
+            self.rebuild(false);
+        }
+    }
     pub fn close(&mut self, c: &mut Context) {
-        self.end_discovery(c);
-        self.cancel(c);
+        self.reset(c);
         if self.take_add() {
             send(c, NetworkCommand::CancelAdd);
         }
@@ -107,6 +111,7 @@ impl Network {
                 c,
                 NetworkCommand::Save {
                     serial,
+                    login: self.edit.as_ref().and_then(Editor::login),
                     info,
                     from_import,
                 },
@@ -114,7 +119,9 @@ impl Network {
         }
     }
     fn reset(&mut self, c: &mut Context) {
-        self.saving = None;
+        if let Some(serial) = self.saving.take() {
+            send(c, NetworkCommand::Cancel(serial));
+        }
         self.end_discovery(c);
         self.cancel(c);
         self.add = None;
@@ -237,6 +244,9 @@ impl Network {
         if self.pending.is_some() && (self.edit.is_some() || self.add.is_none()) {
             page.note = "连接中…".into()
         }
+        if self.saving.is_some() {
+            page.note = "正在保存连接…".into();
+        }
         page.error = self.error.clone();
         if self.panel.page.id == page.id {
             self.panel.replace(page)
@@ -278,10 +288,20 @@ impl Network {
             endpoint: ep,
             shares,
         };
-        if user {
-            self.challenge(c, query)
+        let password = self
+            .edit
+            .as_ref()
+            .and_then(Editor::login)
+            .map(|l| l.password);
+        if user && password.is_none() {
+            if self.edit.as_ref().is_some_and(|e| e.info.key.is_empty()) {
+                self.panel.locate("password");
+                self.error = "请先填写密码".into();
+            } else {
+                self.challenge(c, query)
+            }
         } else {
-            self.query(c, query, None);
+            self.query(c, query, password);
         }
     }
     fn edit(&mut self, c: &mut Context, info: ConnectionInfo, copy: bool) {
@@ -684,7 +704,11 @@ impl Network {
                     ),
                 );
             }
-            "pin" | "advanced" => self.change(c, key, "", false),
+            "password" => match edit.value(true) {
+                Ok(_) => c.edit("password", "连接密码", "", 255, true),
+                Err(message) => self.error = message.into(),
+            },
+            "pin" | "advanced" | "remember" => self.change(c, key, "", false),
             _ => c.edit(
                 key,
                 &field.label,
@@ -695,10 +719,8 @@ impl Network {
         }
     }
     fn back(&mut self, c: &mut Context, picker: bool) {
-        if self.edit.is_none() && matches!(self.add, Some(AddPage::Discover { .. })) {
-            self.end_discovery(c);
-            self.add = Some(AddPage::Choose);
-            self.error.clear();
+        if self.edit.is_none() && self.add.is_some() {
+            self.close(c);
             return;
         }
         if let Some((_, NetworkQuery::Authenticate { .. })) = self.pending {
@@ -718,10 +740,9 @@ impl Network {
         if self.edit.is_some() && self.add.is_some() {
             self.edit = None;
             self.shares.clear();
-            self.error.clear();
+            self.discover(c);
         } else if self.edit.is_some() || self.add.is_some() {
             self.close(c);
-            self.reset(c);
         } else if !self.filter.is_empty() {
             self.filter.clear();
             self.page = 0
@@ -744,7 +765,11 @@ impl Network {
         }
     }
     pub fn handle(&mut self, c: &mut Context, event: Action, picker: bool) {
-        if self.saving.is_some() {
+        if let Some(serial) = self.saving {
+            if matches!(event, Action::Nav(Nav::B)) {
+                // Wait for the authoritative reply in case publication already completed.
+                send(c, NetworkCommand::Cancel(serial));
+            }
             return;
         }
         let nav = match event {
@@ -764,7 +789,11 @@ impl Network {
                 }
             }
             Action::Change(key, value) => {
-                if key.starts_with("net-password.") {
+                if key == "password" {
+                    if let Some(edit) = self.edit.as_mut() {
+                        self.error = edit.set_password(value).err().unwrap_or_default().into();
+                    }
+                } else if key.starts_with("net-password.") {
                     self.submit_password(c, &key, value);
                 } else if let Some((k, v)) =
                     key.strip_prefix("opt.").and_then(|s| s.split_once('.'))

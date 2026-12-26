@@ -1,7 +1,7 @@
 //! A service advertisement is used only to pre-fill the manual connection form.
 use super::*;
 use std::{
-    io::Read,
+    io::{self, Read},
     net::Ipv4Addr,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     process::{Command, Stdio},
@@ -24,65 +24,85 @@ pub(super) fn browse(stop: &dyn Fn() -> bool) -> Hosts {
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|_| NetworkError::Unavailable)?;
+    let result = collect(&mut child, stop);
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result
+}
+
+// Drain while the helper runs. Names and TXT summaries can exceed a pipe buffer.
+const MAX_OUTPUT: usize = 48 * 1024;
+fn collect(child: &mut std::process::Child, stop: &dyn Fn() -> bool) -> Hosts {
+    let mut pipe = child.stdout.take().ok_or(NetworkError::Unavailable)?;
+    // SAFETY: the child stdout descriptor stays open for the entire call.
+    if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        return Err(NetworkError::Unavailable);
+    }
+    let mut bytes = Vec::new();
+    let mut buf = [0; 4096];
     loop {
         if stop() {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err(NetworkError::Cancelled);
         }
-        match child.try_wait() {
-            Ok(None) => thread::sleep(Duration::from_millis(40)),
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => return Err(NetworkError::Unavailable),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(NetworkError::Unavailable);
+        match pipe.read(&mut buf) {
+            Ok(0) => match child.try_wait() {
+                Ok(Some(status)) if status.success() => return decode(&bytes),
+                Ok(None) => (),
+                _ => return Err(NetworkError::Unavailable),
+            },
+            Ok(n) => {
+                if bytes.len() + n > MAX_OUTPUT {
+                    return Err(NetworkError::Limit);
+                }
+                bytes.extend_from_slice(&buf[..n]);
+                continue;
             }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => return Err(NetworkError::Unavailable),
         }
+        thread::sleep(Duration::from_millis(40));
     }
-    // The helper emits at most 48 IPv4/port/interface tuples, below PIPE_BUF.
-    let mut bytes = Vec::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .take(4097)
-        .read_to_end(&mut bytes)
-        .map_err(|_| NetworkError::Unavailable)?;
-    decode(&bytes)
 }
 
 fn decode(bytes: &[u8]) -> Hosts {
-    if bytes.len() > 4096 {
+    if bytes.len() > MAX_OUTPUT {
         return Err(NetworkError::Limit);
     }
-    let rows: Vec<(Ipv4Addr, u16, String)> =
+    let rows: Vec<(Ipv4Addr, u16, String, String)> =
         serde_json::from_slice(bytes).map_err(|_| NetworkError::Unavailable)?;
+    if rows.len() > 48 {
+        return Err(NetworkError::Limit);
+    }
     let mut seen = HashSet::new();
     let mut results = Vec::new();
-    for (ip, port, interface) in rows {
+    for (ip, port, name, details) in rows {
         if port == 0
             || ip.is_unspecified()
             || ip.is_loopback()
             || ip.is_multicast()
             || ip.is_broadcast()
-            || interface.is_empty()
-            || interface.len() >= libc::IFNAMSIZ
-            || !interface
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-            || !seen.insert((ip, port, interface.clone()))
+            || name.chars().count() > 64
+            || details.chars().count() > 96
+            || name.chars().chain(details.chars()).any(char::is_control)
+            || !seen.insert((ip, port))
         {
             continue;
         }
         results.push(DiscoveredHost {
             host: ip.to_string(),
             port,
-            interface,
+            name,
+            details,
             protocol: DiscoveryProtocol::Smb,
         });
     }
+    results.sort_by_cached_key(|row| row.name.to_lowercase());
     Ok(results)
 }
 
@@ -142,18 +162,45 @@ fn changes() -> Option<OwnedFd> {
 mod tests {
     use super::*;
     #[test]
+    fn display_metadata_is_restricted_to_the_matching_smb_server() {
+        let tests = r#"
+key = (2, IPV4, "Studio", SERVICE, "local")
+host, ip = "studio.LOCAL.", "192.0.2.1"
+reply = [2, IPV4, "Studio", DEVICE_INFO, "local", host, IPV4, ip, 0,
+         [b"model=MyNAS", b"secret=omitted"], 0]
+extra = device_metadata(key, host, ip, reply)
+assert describe(host, "Studio", extra + [b"OS=Linux"]) == ("studio", "Linux · MyNAS")
+assert describe("", "NAS\u202e\nA", []) == ("NASA", "")
+for i in (0, 1, 2, 3, 4, 5, 6, 7):
+    other = reply.copy()
+    other[i] = None
+    assert not device_metadata(key, host, ip, other)
+"#;
+        assert!(Command::new("/usr/bin/python3")
+            .args([
+                "-I",
+                "-B",
+                "-c",
+                &format!("__name__ = 'fixture'\n{AVAHI}\n{tests}")
+            ])
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[test]
     fn only_concrete_unique_service_endpoints_survive() {
         let hosts = decode(
-            br#"[["192.168.1.2",445,"wlan0"],["192.168.1.2",445,"wlan0"],
-          ["192.168.1.2",1445,"eth0"],["0.0.0.0",445,"eth0"],["127.0.0.1",445,"lo"],
-          ["10.0.0.3",0,"eth0"],["10.0.0.5",445,"bad\\nname"]]"#,
+            br#"[["192.168.1.2",445,"Alpha","NAS"],["192.168.1.2",445,"Alpha","NAS"],
+          ["192.168.1.2",1445,"Beta",""],["0.0.0.0",445,"Beta",""],["127.0.0.1",445,"Beta",""],
+          ["10.0.0.3",0,"Beta",""],["10.0.0.5",445,"bad\nname",""]]"#,
         )
         .unwrap();
         assert_eq!(hosts.len(), 2);
         assert_eq!(hosts[1].port, 1445);
-        assert_eq!(hosts[0].interface, "wlan0");
-        assert!(decode(br#"[["a@b",445,"wlan0"]]"#).is_err());
-        assert_eq!(decode(&[0; 4097]), Err(NetworkError::Limit));
+        assert_eq!(hosts[0].name, "Alpha");
+        assert!(decode(br#"[["a@b",445,"Alpha","NAS"]]"#).is_err());
+        assert_eq!(decode(&[0; MAX_OUTPUT + 1]), Err(NetworkError::Limit));
         assert!(Watch::new(Some("wifi1".into())).changed(&Some("wifi2".into())));
         assert_eq!(browse(&|| true), Err(NetworkError::Cancelled));
     }

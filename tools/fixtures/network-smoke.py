@@ -57,15 +57,16 @@ def main():
         socket.socket() as stall,
     ):
         temp = pathlib.Path(name)
+        create_only = bool(os.getenv("WD_CREATE_ONLY"))
         share = temp / "share"
         game = share / "目录 #1%"
         (game / "nested").mkdir(parents=True)
-        (game / "nested/data.bin").write_bytes(b"0123456789abcdef" * (2 * 1024 * 1024))
+        (game / "nested/data.bin").write_bytes(b"0123456789abcdef" * (1 if create_only else 2 * 1024 * 1024))
         (share / "baseline.bin").hardlink_to(game / "nested/data.bin")
         (game / "game.exe").write_bytes(b"fixture")
         (share / "single.exe").write_bytes(b"synthetic")
-        files = glob.glob("wdeck-synthetic.part*.rar")
-        assert len(files) == 4
+        files = [] if create_only else glob.glob("wdeck-synthetic.part*.rar")
+        assert create_only or len(files) == 4
         for f in files:
             shutil.copy(f, share / f)
         for d in ("private", "lock", "state", "cache", "pid", "ncalrpc", "logs"):
@@ -103,6 +104,10 @@ read only = yes
 guest ok = yes
 force user = armada
 """)
+        if create_only:
+            config.write_text(config.read_text().split("[public]")[0].replace(
+                "map to guest = Bad User", "map to guest = Never\nrestrict anonymous = 2"
+            ))
         stall.bind(("127.0.0.1", 0))
         stall.listen()
         secret = secrets.token_hex(18)
@@ -134,6 +139,13 @@ force user = armada
                     WD_SMB_PORT=str(p),
                     WD_STALL_PORT=str(stall.getsockname()[1]),
                 )
+                if create_only:
+                    sp.run(
+                        [cwd / "network_smoke"],
+                        env=dict(env, WD_VAULT_DIR=str(temp / "vault")),
+                        input=secret + "\n", text=True, check=True, timeout=60,
+                    )
+                    return
                 if os.getenv("WD_VAULT"):
                     for phase in ("save", "cold", "stale", "change", "cold", "forget"):
                         if phase == "stale":

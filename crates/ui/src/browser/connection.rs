@@ -1,11 +1,23 @@
-//! Presentation and validation of connection fields. Passwords are deliberately
-//! absent: the separate challenge is discarded after one request.
+//! The password stays in a short-lived, tab-local draft, outside page data and connection records.
 use wdeck_protocol::*;
+
+#[derive(Default)]
+struct DraftPassword(String);
+impl Drop for DraftPassword {
+    fn drop(&mut self) {
+        // SAFETY: replacing the entire string with zero bytes leaves valid UTF-8.
+        for byte in unsafe { self.0.as_bytes_mut() } {
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+    }
+}
 
 pub(super) struct Editor {
     pub info: ConnectionInfo,
     pub port: String,
     account: bool,
+    password: DraftPassword,
+    remember: bool,
     advanced: bool,
 }
 impl Editor {
@@ -28,6 +40,8 @@ impl Editor {
             advanced: !domain.is_empty() || info.endpoint.port != 445,
             port: info.endpoint.port.to_string(),
             account: !info.endpoint.user.is_empty(),
+            password: DraftPassword::default(),
+            remember: true,
             info,
         }
     }
@@ -64,21 +78,38 @@ impl Editor {
             field("label", "显示名称", &self.info.label),
             field("host", "服务器", &ep.host),
         ]);
+        let account = field(
+            "account",
+            "身份",
+            if self.account { "账号" } else { "访客" },
+        );
+        if self.account && self.info.key.is_empty() {
+            p.row([
+                account,
+                Field::new("remember", "保存密码").toggle(self.remember),
+            ]);
+            p.row([
+                field("user", "用户名", &ep.user),
+                field(
+                    "password",
+                    "密码",
+                    if self.password.0.is_empty() {
+                        "留空仅保存连接"
+                    } else {
+                        "••••••••"
+                    },
+                ),
+            ]);
+        } else if self.account {
+            p.row([account, field("user", "用户名", &ep.user)]);
+        } else {
+            p.push(account);
+        }
         p.row([
             field("share", "共享名", share),
             field("shares", "列出可用共享", ""),
         ]);
-        p.row([
-            field("base", "起始目录", &ep.base.join("/")),
-            field(
-                "account",
-                "身份",
-                if self.account { "账号" } else { "访客" },
-            ),
-        ]);
-        if self.account {
-            p.push(field("user", "用户名", &ep.user));
-        }
+        p.push(field("base", "起始目录", &ep.base.join("/")));
         p.row([
             Field::new("pin", "固定到位置").toggle(self.info.pinned),
             field(
@@ -115,8 +146,49 @@ impl Editor {
         }
         Ok(info)
     }
+    pub fn clear_password(&mut self) -> bool {
+        let had = !self.password.0.is_empty();
+        self.password = DraftPassword::default();
+        had
+    }
+    pub fn set_password(&mut self, text: String) -> Result<(), &'static str> {
+        let password = DraftPassword(text);
+        if !self.account || !self.info.key.is_empty() {
+            return Err("请选择账号");
+        }
+        if password.0.len() > 255 || password.0.chars().any(char::is_control) {
+            return Err("密码最多 255 字节，不能包含控制字符");
+        }
+        self.password = password;
+        Ok(())
+    }
+    pub fn login(&self) -> Option<ConnectionLogin> {
+        (!self.password.0.is_empty()).then(|| ConnectionLogin {
+            password: self.password.0.clone(),
+            remember: self.remember,
+        })
+    }
     pub fn apply(&mut self, key: &str, text: &str) -> Result<(), &'static str> {
         let value = text.trim();
+        if matches!(key, "host" | "port" | "user" | "domain" | "account") {
+            let previous = self.info.endpoint.clone();
+            let port = self.port.clone();
+            self.update(key, value)?;
+            let NetworkProtocol::Smb { domain: old, .. } = previous.protocol;
+            let NetworkProtocol::Smb { domain, .. } = &self.info.endpoint.protocol;
+            if previous.host != self.info.endpoint.host
+                || previous.user != self.info.endpoint.user
+                || old != *domain
+                || port != self.port
+                || !self.account
+            {
+                self.clear_password();
+            }
+            return Ok(());
+        }
+        self.update(key, value)
+    }
+    fn update(&mut self, key: &str, value: &str) -> Result<(), &'static str> {
         let ep = &mut self.info.endpoint;
         let NetworkProtocol::Smb { share, domain } = &mut ep.protocol;
         match key {
@@ -134,6 +206,7 @@ impl Editor {
                     domain.clear();
                 }
             }
+            "remember" => self.remember = !self.remember,
             "advanced" => self.advanced = !self.advanced,
             "pin" => self.info.pinned = !self.info.pinned,
             "host" => {
@@ -203,12 +276,45 @@ mod tests {
     }
 
     #[test]
+    fn creation_password_is_private_and_bound_to_the_server_and_account() {
+        let mut e = Editor::new(ConnectionInfo::default(), false);
+        assert!(e.page().field("password").is_none());
+        e.apply("account", "1").unwrap();
+        e.apply("host", "box").unwrap();
+        e.apply("user", "alice").unwrap();
+        assert!(e.page().field("password").is_some());
+        assert!(e.login().is_none());
+        e.set_password(" sample ".into()).unwrap();
+        assert!(e.login().unwrap().remember);
+        e.apply("share", "games").unwrap();
+        e.apply("remember", "").unwrap();
+        assert!(!e.login().unwrap().remember);
+        assert!(e.login().unwrap().password == " sample ");
+        assert!(!format!("{:?}", e.page()).contains("sample"));
+        assert!(!format!("{:?}", e.value(false).unwrap()).contains("sample"));
+        for (k, v) in [
+            ("host", "newhost"),
+            ("port", "1445"),
+            ("domain", "team"),
+            ("user", "bob"),
+            ("account", "0"),
+        ] {
+            e.set_password("temporary".into()).unwrap();
+            e.apply(k, v).unwrap();
+            assert!(e.login().is_none());
+        }
+        assert!(e.page().field("remember").is_none());
+        assert!(e.set_password("guest".into()).is_err());
+    }
+
+    #[test]
     fn discovery_only_prefills_address_and_port() {
         let mut host = DiscoveredHost {
             host: "box.local".into(),
             port: 2445,
             protocol: DiscoveryProtocol::Smb,
-            interface: "wlan0".into(),
+            name: "Server".into(),
+            details: "Linux".into(),
         };
         let editor = Editor::discovered(&host).unwrap();
         assert_eq!(

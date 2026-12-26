@@ -84,6 +84,7 @@ impl wdeck_ui::Application for Files {
     }
 
     fn handle(&mut self, c: &mut Context, event: Action) {
+        let previous = self.index;
         match event {
             Action::Receive(Event::Network(event)) => {
                 if matches!(event, NetworkEvent::Add)
@@ -120,6 +121,11 @@ impl wdeck_ui::Application for Files {
                 self.open(c, path, false, Some(purpose))
             }
             Action::Receive(Event::Activation { active, .. }) => {
+                if !active {
+                    for tab in &mut self.tabs {
+                        tab.clear_connection_password();
+                    }
+                }
                 if !active && self.source_scope.dismiss() {
                     c.clear();
                 } else if active && self.tabs.is_empty() {
@@ -162,6 +168,7 @@ impl wdeck_ui::Application for Files {
                     });
                 }
             }
+            Action::Change(id, _) if id == "files-home" => c.send(Command::Open(Route::Library)),
             Action::Change(id, _) if id == "close" => self.close(c, None),
             Action::Dismiss => {
                 self.source_scope.dismiss();
@@ -179,7 +186,14 @@ impl wdeck_ui::Application for Files {
                 };
                 match action {
                     Operation::Back if tab.picker.is_some() => self.close(c, None),
-                    Operation::Back => c.send(Command::Open(Route::Library)),
+                    Operation::Back => c.show(
+                        Page::new("files-home", "返回主页？")
+                            .style(Style::Confirm)
+                            .fields([
+                                Field::new("cancel", "取消").cancel(),
+                                Field::new("files-home", "返回主页").confirm(Emphasis::Primary),
+                            ]),
+                    ),
                     Operation::Menu => tab.menu(c, tab.picker.is_none()),
                     Operation::Select(selection) => {
                         if tab.picker.is_some() {
@@ -190,6 +204,11 @@ impl wdeck_ui::Application for Files {
                     }
                     _ => {}
                 }
+            }
+        }
+        if previous != self.index {
+            if let Some(tab) = self.tabs.get_mut(previous) {
+                tab.clear_connection_password();
             }
         }
     }
@@ -216,7 +235,14 @@ impl wdeck_ui::Application for Files {
                     (Nav::X, "新建标签"),
                     (Nav::Close, "关标签"),
                     (Nav::Y, "菜单"),
-                    (Nav::B, "上一级"),
+                    (
+                        Nav::B,
+                        if tab.path.as_os_str().is_empty() {
+                            "返回"
+                        } else {
+                            "上一级"
+                        },
+                    ),
                 ],
             );
         }

@@ -7,7 +7,7 @@ mod reader;
 mod smb;
 mod vault;
 
-pub use pool::{Client, Pool, Reader};
+pub use pool::{Client, NewConnection, Pool, Reader};
 pub use reader::reader_main;
 use wdeck_protocol::{
     ConnectionInfo, Endpoint, NetworkError, NetworkProtocol, NetworkSummary, RemoteItem, RemotePath,
@@ -63,6 +63,8 @@ fn routes_match(a: &Endpoint, b: &Endpoint) -> bool {
         && a.protocol == b.protocol
 }
 
+pub const MAX_CONNECTIONS: usize = 128;
+
 pub fn save(items: &mut Vec<ConnectionInfo>, mut info: ConnectionInfo) -> Result<ConnectionInfo> {
     validate(&info.endpoint, false)?;
     if info.label.trim().is_empty() {
@@ -73,7 +75,7 @@ pub fn save(items: &mut Vec<ConnectionInfo>, mut info: ConnectionInfo) -> Result
         return Err(NetworkError::Invalid);
     }
     if info.key.is_empty() {
-        if items.len() >= 128 {
+        if items.len() >= MAX_CONNECTIONS {
             return Err(NetworkError::Limit);
         }
         info.key = uuid::Uuid::new_v4().to_string();

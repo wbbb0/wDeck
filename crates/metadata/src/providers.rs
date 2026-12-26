@@ -3,6 +3,7 @@
 mod bangumi;
 mod igdb;
 mod steam;
+mod steamcmd;
 
 use crate::query::QueryKind;
 use crate::{
@@ -24,30 +25,36 @@ pub enum Provider {
     #[default]
     Vndb,
     Steam,
+    SteamCmd,
     Bangumi,
     Igdb,
 }
 
 impl Provider {
-    pub const ALL: [Self; 4] = [Self::Vndb, Self::Steam, Self::Bangumi, Self::Igdb];
+    pub const CATALOGUES: [Self; 4] = [Self::Vndb, Self::Steam, Self::Bangumi, Self::Igdb];
 
     pub const fn key(self) -> &'static str {
         match self {
             Self::Vndb => "vndb",
             Self::Steam => "steam",
+            Self::SteamCmd => "steamcmd",
             Self::Bangumi => "bangumi",
             Self::Igdb => "igdb",
         }
     }
 
     pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|p| p.key() == key)
+        Self::CATALOGUES
+            .into_iter()
+            .chain([Self::SteamCmd])
+            .find(|p| p.key() == key)
     }
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Vndb => "VNDB",
             Self::Steam => "Steam",
+            Self::SteamCmd => "SteamCMD.net",
             Self::Bangumi => "Bangumi",
             Self::Igdb => "IGDB",
         }
@@ -65,7 +72,7 @@ impl Provider {
     /// Bare numeric titles like 2048 remain searchable by name.
     pub(crate) fn parse_identifier(self, text: &str) -> Result<Option<String>> {
         let urls: &[&str] = match self {
-            Self::Steam => &["https://store.steampowered.com/app/"],
+            Self::Steam | Self::SteamCmd => &["https://store.steampowered.com/app/"],
             Self::Bangumi => &[
                 "https://bgm.tv/subject/",
                 "https://bangumi.tv/subject/",
@@ -78,6 +85,14 @@ impl Provider {
             .find_map(|prefix| text.strip_prefix(prefix))
             .and_then(|path| path.split(['/', '?', '#']).next())
             .or_else(|| text.strip_prefix(self.key())?.strip_prefix(':'));
+        if self == Self::SteamCmd {
+            let raw = digits
+                .or_else(|| text.strip_prefix("steam:"))
+                .unwrap_or(text);
+            return Ok(Some(
+                self.identifier(number(raw).ok_or(MetadataError::InvalidId)?),
+            ));
+        }
         if let Some(digits) = digits {
             let id = number(digits).ok_or(MetadataError::InvalidId)?;
             return Ok(Some(self.identifier(id)));
@@ -99,7 +114,9 @@ impl Provider {
             QueryKind::Title(text) => (text, None),
         };
         match (self, id) {
-            (Self::Steam, Some(id)) => format!("https://store.steampowered.com/app/{id}/"),
+            (Self::Steam | Self::SteamCmd, Some(id)) => {
+                format!("https://store.steampowered.com/app/{id}/")
+            }
             (Self::Bangumi, Some(id)) => format!("https://bgm.tv/subject/{id}"),
             (Self::Steam, _) => format!(
                 "https://store.steampowered.com/search/?term={}",
@@ -152,6 +169,7 @@ pub(super) fn lookup(client: &VndbClient, query: &ApprovedQuery, page: u16) -> R
     let offset = (usize::from(page) - 1) * PAGE_SIZE;
     let mut result = match query.provider() {
         Provider::Steam => steam::lookup(client, query.text(), id, offset),
+        Provider::SteamCmd => steamcmd::lookup(client, id.ok_or(MetadataError::InvalidId)?),
         Provider::Bangumi => bangumi::lookup(client, query.text(), id, offset),
         Provider::Igdb => igdb::lookup(client, query.text(), id, offset),
         Provider::Vndb => Err(MetadataError::InvalidRequest),
@@ -274,7 +292,7 @@ pub(crate) fn valid_image(image: &ImageCandidate) -> bool {
     }
     match provider {
         Provider::Vndb => false,
-        Provider::Steam => steam::valid_asset(&image.url, number, image.kind),
+        Provider::Steam | Provider::SteamCmd => steam::valid_asset(&image.url, number, image.kind),
         Provider::Bangumi => bangumi::valid_asset(&image.url, number, image.kind),
         Provider::Igdb => igdb::valid_asset(&image.url, image.kind),
     }

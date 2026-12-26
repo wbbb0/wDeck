@@ -61,7 +61,7 @@ fn steam_distinguishes_publisher_from_developer_and_rejects_arbitrary_assets() {
     assert_eq!(work.developers.len(), 1);
     assert_eq!(work.developers[0].id, "steam:developer:4");
     let art = work.artwork(None);
-    assert_eq!(art.logos.len(), 1);
+    assert!(art.logos.is_empty());
     assert_eq!(art.landscape.len(), 1);
     assert_eq!(art.portrait.len(), 1);
     let temporary = tempfile::tempdir().unwrap();
@@ -70,10 +70,7 @@ fn steam_distinguishes_publisher_from_developer_and_rejects_arbitrary_assets() {
     image.violence = Some(0.0);
     image.votes = Some(1);
     assert_eq!(image.visibility(), Visibility::Unknown);
-    assert_eq!(
-        cache_vndb_image(&VndbClient::default(), &image, false, temporary.path()).unwrap_err(),
-        MetadataError::ImageHidden
-    );
+    assert!(!image.visibility().requires_consent());
     image.url = image.url.replace("/620/", "/1/");
     assert_eq!(
         cache_vndb_image(&VndbClient::default(), &image, true, temporary.path()).unwrap_err(),
@@ -109,6 +106,48 @@ fn igdb_excludes_screenshots_and_non_developers() {
     assert_eq!(w.developers.len(), 1);
 }
 
+fn public_test_client() -> VndbClient {
+    let route =
+        std::env::var("WDECK_TEST_METADATA_PROXY").map_or(wdeck_proxy::Route::default(), |url| {
+            wdeck_proxy::Route::Http {
+                endpoint: url.parse().expect("test proxy"),
+                no_proxy: String::new(),
+            }
+        });
+    VndbClient::with_route(route)
+}
+
+#[test]
+#[ignore = "queries SteamCMD.net and VNDB and downloads three public artwork samples"]
+fn live_library_artwork() {
+    let client = public_test_client();
+    let dir = tempfile::tempdir().unwrap();
+    let works = client
+        .lookup(&ApprovedQuery::for_provider(Provider::SteamCmd, "2492660").unwrap())
+        .unwrap();
+    let art = works[0].artwork(None);
+    let releases = client.releases("v62721", 1).unwrap();
+    let cover = |id: &str| {
+        releases
+            .releases
+            .iter()
+            .flat_map(|r| &r.images)
+            .find(|i| i.id == id)
+            .unwrap()
+    };
+    for image in [&art.logos[0], cover("cv128609"), cover("cv136197")] {
+        let cached = cache_vndb_image(&client, image, false, dir.path()).unwrap();
+        assert!(cached.original.is_file() && cached.thumbnail.is_file());
+        println!(
+            "{:?} {:?} {}x{}",
+            image.kind,
+            image.visibility(),
+            cached.width,
+            cached.height
+        );
+    }
+}
+
 #[test]
 #[ignore = "public provider metadata only; requires network access"]
 fn live_public_catalogues() {
@@ -116,14 +155,7 @@ fn live_public_catalogues() {
         (Provider::Steam, "Portal 2", "steam:620"),
         (Provider::Bangumi, "Portal", "bangumi:10038"),
     ] {
-        let route = std::env::var("WDECK_TEST_METADATA_PROXY").map_or(
-            wdeck_proxy::Route::default(),
-            |url| wdeck_proxy::Route::Http {
-                endpoint: url.parse().expect("test proxy"),
-                no_proxy: String::new(),
-            },
-        );
-        let client = VndbClient::with_route(route);
+        let client = public_test_client();
         let candidates = client
             .lookup(&ApprovedQuery::for_provider(p, term).unwrap())
             .unwrap();

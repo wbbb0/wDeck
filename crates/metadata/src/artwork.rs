@@ -37,6 +37,12 @@ pub enum Visibility {
     Spoiler,
 }
 
+impl Visibility {
+    pub fn requires_consent(self) -> bool {
+        matches!(self, Self::Sensitive | Self::Spoiler)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ImageCandidate {
     pub id: String,
@@ -55,22 +61,22 @@ pub struct ImageCandidate {
 
 impl ImageCandidate {
     pub fn visibility(&self) -> Visibility {
+        // Missing votes or a missing second score cannot cancel risk evidence.
+        if [self.sexual, self.violence]
+            .into_iter()
+            .flatten()
+            .any(|score| score != 0.0)
+        {
+            return Visibility::Sensitive;
+        }
+        if self.kind == ImageKind::Screenshot {
+            return Visibility::Spoiler;
+        }
         if crate::providers::image_provider(self).is_some() {
             return Visibility::Unknown;
         }
-        let known_vote = |score: f32| (0.0..=2.0).contains(&score);
         match (self.votes, self.sexual, self.violence) {
-            (Some(votes), Some(sexual), Some(violence))
-                if votes > 0 && known_vote(sexual) && known_vote(violence) =>
-            {
-                if sexual > 0.0 || violence > 0.0 {
-                    Visibility::Sensitive
-                } else if self.kind == ImageKind::Screenshot {
-                    Visibility::Spoiler
-                } else {
-                    Visibility::Visible
-                }
-            }
+            (Some(votes), Some(_), Some(_)) if votes > 0 => Visibility::Visible,
             _ => Visibility::Unknown,
         }
     }
@@ -119,15 +125,24 @@ pub struct ArtworkList {
 
 impl ArtworkList {
     pub(crate) fn for_work(work: &WorkCandidate, release: Option<&Release>) -> Self {
-        let related = release.filter(|release| release.contains_work(&work.id));
-        let release_images = related.into_iter().flat_map(|release| {
-            release.images.iter().filter(|image| {
-                image
-                    .work_id
-                    .as_ref()
-                    .map_or(release.vns.len() == 1, |id| id == &work.id)
-            })
-        });
+        Self::for_releases(work, release)
+    }
+
+    fn for_releases<'a>(
+        work: &'a WorkCandidate,
+        releases: impl IntoIterator<Item = &'a Release>,
+    ) -> Self {
+        let release_images = releases
+            .into_iter()
+            .filter(|release| release.contains_work(&work.id))
+            .flat_map(|release| {
+                release.images.iter().filter(|image| {
+                    image
+                        .work_id
+                        .as_ref()
+                        .map_or(release.vns.len() == 1, |id| id == &work.id)
+                })
+            });
         let mut candidates: Vec<ImageCandidate> = Vec::new();
         let mut by_id = HashMap::new();
         for image in release_images.chain(&work.images) {
@@ -181,6 +196,14 @@ impl ArtworkList {
     }
 }
 
+impl WorkCandidate {
+    /// Combine the work and the fetched editions, keeping selected edition
+    /// provenance for duplicates and preserving the strictest known rating.
+    pub fn artwork_with_releases(&self, releases: &[Release]) -> ArtworkList {
+        ArtworkList::for_releases(self, self.selected_release.iter().chain(releases))
+    }
+}
+
 fn rating_strictness(image: &ImageCandidate) -> u8 {
     match image.visibility() {
         Visibility::Visible => 0,
@@ -191,7 +214,7 @@ fn rating_strictness(image: &ImageCandidate) -> u8 {
 }
 
 fn visibility_rank(image: &ImageCandidate) -> u8 {
-    u8::from(image.visibility() != Visibility::Visible)
+    u8::from(image.visibility().requires_consent())
 }
 
 #[derive(Deserialize)]
@@ -308,7 +331,7 @@ pub fn cache_vndb_image(
     if !candidate.valid_reference() {
         return Err(MetadataError::InvalidImageReference);
     }
-    if !reveal && candidate.visibility() != Visibility::Visible {
+    if !reveal && candidate.visibility().requires_consent() {
         return Err(MetadataError::ImageHidden);
     }
     let source = candidate.source();

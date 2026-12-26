@@ -807,7 +807,10 @@ impl Core {
                 self.save_game(&r)?;
             }
             GameAction::Metadata => {
-                let out = self.workflow.edit(&self.db, r.install)?;
+                let out = self.workflow.edit_with_steam_app(
+                    r.install,
+                    r.steam.as_deref().and_then(|id| id.parse().ok()),
+                )?;
                 self.import_result(out, true)?;
             }
             GameAction::Settings => self.push(home, View::Game(id.into()))?,

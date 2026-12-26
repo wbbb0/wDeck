@@ -2,7 +2,7 @@ use super::*;
 use serde_json::json;
 
 const DETAILS: &str = "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/";
-const CDN: &str = "https://shared.steamstatic.com/store_item_assets/steam/apps/";
+pub(super) const CDN: &str = "https://shared.steamstatic.com/store_item_assets/steam/apps/";
 
 pub(super) fn lookup(
     client: &VndbClient,
@@ -79,10 +79,7 @@ pub(super) fn details(item: &Value, appid: u32) -> Option<WorkCandidate> {
     ] {
         // Current store items can include a per-asset hash before the filename.
         // Never accept an alternate origin or an arbitrary asset_url_format.
-        let Some(filename) = assets[key]
-            .as_str()
-            .or_else(|| (kind == ImageKind::Logo).then_some("logo.png"))
-        else {
+        let Some(filename) = assets[key].as_str() else {
             continue;
         };
         push_image(
@@ -114,13 +111,30 @@ pub(super) fn valid_asset(url: &str, appid: u32, kind: ImageKind) -> bool {
     if !matches!(ext, "jpg" | "jpeg" | "png" | "webp") {
         return false;
     }
-    let stem = stem.strip_suffix("_2x").unwrap_or(stem);
-    let stem = stem.strip_suffix("_schinese").unwrap_or(stem);
+    let language = |name: &str| {
+        ["_schinese", "_tchinese", "_english"]
+            .into_iter()
+            .find(|suffix| name.ends_with(suffix))
+    };
+    let stem = if let Some(base) = stem.strip_suffix("_2x") {
+        language(base)
+            .and_then(|suffix| base.strip_suffix(suffix))
+            .unwrap_or(base)
+    } else if let Some(base) = language(stem).and_then(|suffix| stem.strip_suffix(suffix)) {
+        base.strip_suffix("_2x").unwrap_or(base)
+    } else {
+        stem
+    };
     match kind {
         ImageKind::WorkCover => matches!(stem, "library_600x900" | "library_capsule"),
         ImageKind::DigitalCover => matches!(
             stem,
-            "library_hero" | "header" | "capsule_616x353" | "capsule_616x353_alt" | "main_capsule"
+            "library_hero"
+                | "library_header"
+                | "header"
+                | "capsule_616x353"
+                | "capsule_616x353_alt"
+                | "main_capsule"
         ),
         ImageKind::Logo => matches!(stem, "library_logo" | "logo"),
         _ => false,

@@ -2,7 +2,8 @@
 //! Views are projections of a draft, never separate owners of the field values.
 use super::*;
 use crate::local_worker::DraftCache;
-use wdeck_metadata::{ImageCandidate, Provider, WorkCandidate};
+use std::borrow::Cow;
+use wdeck_metadata::{ArtworkList, ImageCandidate, Provider, WorkCandidate};
 use wdeck_protocol::{
     category_name, match_makers, Emphasis, Field, Maker, Nav, Style, GAME_CATEGORIES,
 };
@@ -34,10 +35,15 @@ pub(crate) struct Editor {
     // Remember the actual user input across retries, including literal "(2024)".
     pub numbered_from: Option<String>,
     pub suggested_folder: Option<String>,
-    pub editions_seen: usize,
+    pub vndb_artwork: Option<Arc<ArtworkList>>,
     pub overlay: Overlay,
     pub provider: Option<Provider>,
     pub other: Vec<WorkCandidate>,
+    pub native_steam: Option<u32>,
+    pub typed_app_id: Option<u32>,
+    pub gallery_paused: bool,
+    // An artwork-only source cannot bind a catalogue entry or supply field picks.
+    pub supplemental: Option<WorkCandidate>,
     pub detail: Option<String>,
     pub cache: Option<Arc<DraftCache>>,
     // A bounded gallery of only the images actually requested by this draft.
@@ -119,6 +125,53 @@ fn chosen(t: &Task, k: &str) -> String {
 fn provider_works(t: &Task) -> impl Iterator<Item = &WorkCandidate> {
     t.work.iter().chain(t.editor.other.iter())
 }
+fn gallery_sources(t: &Task) -> impl Iterator<Item = &WorkCandidate> {
+    t.editor.supplemental.iter().chain(provider_works(t))
+}
+
+// Present the exact ID before issuing the optional third-party request. In
+// particular, a Steam name search alone never sends a title to SteamCMD.net.
+fn steam_art_query(t: &Task) -> Option<ApprovedQuery> {
+    let query = |s: &str| ApprovedQuery::for_provider(Provider::SteamCmd, s).ok();
+    let typed = query(&t.query);
+    // A numeric game title (e.g. 2048) must not override a confirmed match.
+    let explicit = t
+        .editor
+        .typed_app_id
+        .is_some_and(|id| t.query.trim() == id.to_string());
+    if (explicit || !t.query.trim().bytes().all(|b| b.is_ascii_digit())) && typed.is_some() {
+        return typed;
+    }
+    provider_works(t)
+        .find(|w| w.provider() == Provider::Steam)
+        .and_then(|w| query(&w.id))
+        .or_else(|| t.editor.native_steam.and_then(|id| query(&id.to_string())))
+        .or_else(|| t.details.sources.get("steam").and_then(|s| query(s)))
+        .or(typed)
+}
+
+fn steam_art_button(page: &mut Page, t: &Task, busy: bool) {
+    let query = steam_art_query(t);
+    let id = query
+        .as_ref()
+        .map(|q| q.text().trim_start_matches("steamcmd:"));
+    let label = match id {
+        Some(number) => format!("获取库素材 · AppID {number}"),
+        None => "输入 AppID 或选择 Steam 条目".into(),
+    };
+    let mut controls = vec![action("library-assets", &label)
+        .section(Provider::SteamCmd.label())
+        .off(busy || id.is_none())];
+    if let Some(w) = &t.editor.supplemental {
+        controls.push(
+            action("remove-library-assets", "移除素材候选")
+                .note(&w.title)
+                .off(busy),
+        );
+    }
+    page.row(controls);
+}
+
 fn title_choices(w: &WorkCandidate) -> Vec<String> {
     let mut result = Vec::new();
     for s in w
@@ -367,10 +420,24 @@ impl Task {
     }
     pub(crate) fn match_work(&mut self, w: WorkCandidate) {
         let provider = w.provider();
+        if provider == Provider::Steam {
+            self.editor.typed_app_id = None;
+        }
         self.editor.gallery_page.remove(provider.key());
+        if provider == Provider::SteamCmd {
+            self.message = if w.images.is_empty() {
+                "此条目没有可用的库素材".into()
+            } else if self.in_gallery() {
+                String::new()
+            } else {
+                "已获取库素材，请在游戏外观中选择".into()
+            };
+            self.editor.supplemental = Some(w);
+            return;
+        }
         if provider == Provider::Vndb {
             self.clear_release_results();
-            self.editor.editions_seen = 0;
+            self.editor.vndb_artwork = None;
             self.release = w.selected_release.clone();
             self.work = Some(w);
         } else if let Some(old) = self
@@ -383,7 +450,11 @@ impl Task {
         } else {
             self.editor.other.push(w);
         }
-        self.message = "候选已更新，在基本资料和游戏外观中选择要采用的内容".into();
+        self.message = if self.in_gallery() {
+            String::new()
+        } else {
+            "候选已更新，在基本资料和游戏外观中选择要采用的内容".into()
+        };
     }
     fn remember_art(&mut self) {
         let mut origins = BTreeMap::new();
@@ -416,26 +487,36 @@ struct Picture {
     key: String,
     label: String,
 }
+
+fn catalogue_artwork<'a>(t: &'a Task, work: &'a WorkCandidate) -> Cow<'a, ArtworkList> {
+    if work.provider() == Provider::Vndb {
+        if let Some(artwork) = t.editor.vndb_artwork.as_deref() {
+            return Cow::Borrowed(artwork);
+        }
+    }
+    Cow::Owned(work.artwork(work.selected_release.as_ref()))
+}
+
 fn pictures(t: &Task) -> Vec<Picture> {
     let mut result = Vec::new();
-    for w in provider_works(t) {
-        let a = w.artwork(w.selected_release.as_ref());
-        let mut images = a.portrait;
-        images.extend(a.landscape);
-        images.extend(a.logos);
-        let source = source_label(w);
+    for w in gallery_sources(t) {
+        let a = catalogue_artwork(t, w);
         let page = *t.editor.gallery_page.get(w.provider().key()).unwrap_or(&0);
-        for image in images
-            .into_iter()
+        for image in a
+            .logos
+            .iter()
+            .chain(&a.portrait)
+            .chain(&a.landscape)
             .skip(page * IMAGE_PAGE_SIZE)
             .take(IMAGE_PAGE_SIZE)
         {
             let key = format!(
-                "{}|{}|{}|{}",
-                source,
-                image.release_id.as_deref().unwrap_or(""),
+                "{}|{}|{}|{}|{}",
+                w.provider().key(),
+                w.id,
                 image.id,
-                image.url
+                image.url,
+                image.visibility().requires_consent(),
             );
             let edition = image.release_id.as_deref().unwrap_or_default();
             result.push(Picture {
@@ -448,7 +529,7 @@ fn pictures(t: &Task) -> Vec<Picture> {
                     image.id
                 ),
                 key,
-                image,
+                image: image.clone(),
             });
         }
     }
@@ -499,7 +580,7 @@ pub(crate) fn render(mut page: Page, t: &Task, busy: bool) -> Page {
 
 fn sources(page: &mut Page, t: &Task, busy: bool) {
     pages::search(page, t, busy);
-    for p in Provider::ALL {
+    for p in Provider::CATALOGUES {
         let current = provider_works(t).find(|w| w.provider() == p);
         let key = p.key();
         let mut lookup = action(&format!("search-{key}"), &format!("搜索 {}", p.label()))
@@ -567,6 +648,9 @@ fn sources(page: &mut Page, t: &Task, busy: bool) {
             if !more.is_empty() {
                 page.row(more);
             }
+        }
+        if p == Provider::Steam {
+            steam_art_button(page, t, busy);
         }
     }
     if t.can_inspect_pe() {
@@ -743,6 +827,9 @@ fn art_slots(a: &wdeck_protocol::Artwork) -> [(&'static str, &'static str, &str)
 
 fn gallery(page: &mut Page, t: &Task, busy: bool) {
     let a = &t.art;
+    if steam_art_query(t).is_some() || t.editor.supplemental.is_some() {
+        steam_art_button(page, t, busy);
+    }
     for (key, label, path) in art_slots(a) {
         let mut buttons =
             vec![action(&format!("local-{key}"), &format!("选择本地{label}")).off(busy)];
@@ -790,11 +877,29 @@ fn gallery(page: &mut Page, t: &Task, busy: bool) {
     if t.editor.art_undo.is_some() {
         page.push(action("undo-art", "撤销上次图片修改"));
     }
+    if t.work.is_some() {
+        let mut controls = vec![action("releases", "获取 VNDB 发行版封面").off(busy)];
+        if t.releases_more {
+            controls.push(action("more-releases", "获取更多发行版封面").off(busy));
+        }
+        page.row(controls);
+    } else if let Some(bound) = t.details.sources.get(Provider::Vndb.key()) {
+        page.push(
+            action("reload-vndb", "按关联获取 VNDB 图片")
+                .note(
+                    t.details
+                        .releases
+                        .get(Provider::Vndb.key())
+                        .unwrap_or(bound),
+                )
+                .off(busy),
+        );
+    }
     let pics = pictures(t);
-    for w in provider_works(t) {
+    for w in gallery_sources(t) {
         let p = w.provider();
         let current = *t.editor.gallery_page.get(p.key()).unwrap_or(&0);
-        let list = w.artwork(w.selected_release.as_ref());
+        let list = catalogue_artwork(t, w);
         let count = list.portrait.len() + list.landscape.len() + list.logos.len();
         if count == 0 {
             continue;
@@ -815,17 +920,22 @@ fn gallery(page: &mut Page, t: &Task, busy: bool) {
                         format!("{} × {}", image.width, image.height)
                     };
                     if let Some(path) = t.editor.images.get(&pic.key) {
-                        let badge = art_slots(a)
+                        let badge = (image.visibility() == Visibility::Unknown)
+                            .then_some("未评级")
                             .into_iter()
-                            .filter_map(|(_, label, used)| (used == path).then_some(label))
+                            .chain(
+                                art_slots(a)
+                                    .into_iter()
+                                    .filter_map(|(_, label, used)| (used == path).then_some(label)),
+                            )
                             .collect::<Vec<_>>()
                             .join(" · ");
                         Field::new(key, label).image(path).note(badge)
                     } else {
                         let note = match image.visibility() {
-                            Visibility::Visible if t.editor.failed.contains(&pic.key) => "重试",
+                            _ if t.editor.failed.contains(&pic.key) => "重试",
                             Visibility::Visible => "预览",
-                            Visibility::Unknown => "未评级",
+                            Visibility::Unknown => "未评级 · 预览",
                             Visibility::Sensitive => "敏感内容",
                             Visibility::Spoiler => "剧透",
                         };
@@ -1113,7 +1223,7 @@ pub(crate) fn review(page: &mut Page, t: &Task) {
             ),
         ));
     }
-    for p in Provider::ALL {
+    for p in Provider::CATALOGUES {
         let id = |d: &wdeck_protocol::GameDetails| {
             d.sources
                 .get(p.key())
@@ -1258,10 +1368,20 @@ impl Workflow {
         let t = self.task(key)?;
         t.message.clear();
         match field {
+            "library-assets" => {
+                let query = steam_art_query(t).ok_or_else(|| anyhow!("invalid Steam AppID"))?;
+                t.editor.detail = Some(query.text().to_owned());
+                return self.metadata(key, Action::Lookup(query, 1)).map(Some);
+            }
+            "remove-library-assets" => {
+                t.editor.supplemental = None;
+                t.editor.gallery_page.remove(Provider::SteamCmd.key());
+            }
             "tab-prev" | "tab-next" => {
                 t.switch((t.editor.tab + if field == "tab-prev" { 3 } else { 1 }) % 4)
             }
             "park" => {
+                t.editor.gallery_paused = true;
                 t.editor.overlay = Overlay::None;
                 t.bump();
                 return Ok(Some(vec![Outcome::Dismiss(key.into())]));
@@ -1495,6 +1615,7 @@ impl Workflow {
                     if p == Provider::Vndb {
                         t.work = None;
                         t.release = None;
+                        t.editor.vndb_artwork = None;
                         t.clear_release_results();
                     }
                     t.editor.other.retain(|w| w.provider() != p);
@@ -1514,6 +1635,8 @@ impl Workflow {
                     if let Some(w) = t.work.as_mut().filter(|w| r.contains_work(&w.id)) {
                         w.selected_release = Some(r.clone());
                         t.release = Some(r);
+                        t.editor.vndb_artwork =
+                            Some(Arc::new(w.artwork_with_releases(&t.releases)));
                         t.editor.gallery_page.remove("vndb");
                     }
                 } else if let Some(slot) = field.strip_prefix("as-").and_then(art_slot) {
@@ -1557,7 +1680,7 @@ impl Workflow {
                         t.preview = Some((slot, path.clone()))
                     } else {
                         t.editor.loading = Some((pic.key, false));
-                        if pic.image.visibility() != Visibility::Visible {
+                        if pic.image.visibility().requires_consent() {
                             t.reveal = Some((slot, pic.image))
                         } else {
                             let path = t.cache_path()?;
@@ -1575,6 +1698,14 @@ impl Workflow {
         self.load_gallery(key)?;
         Ok(Some(vec![]))
     }
+    /// Resume queued previews only when the saved draft actually regains focus.
+    pub fn resume_gallery(&mut self, key: &str) -> Result<()> {
+        if let Some(t) = self.tasks.get_mut(key).filter(|t| t.editor.gallery_paused) {
+            t.editor.gallery_paused = false;
+            self.load_gallery(key)?;
+        }
+        Ok(())
+    }
     pub(crate) fn load_gallery(&mut self, key: &str) -> Result<()> {
         if self.metadata_workers.contains_key(key)
             || self.metadata_workers.len() >= MAX_METADATA_WORKERS
@@ -1583,6 +1714,7 @@ impl Workflow {
         }
         let t = self.task(key)?;
         if !t.in_gallery()
+            || t.editor.gallery_paused
             || t.editor.overlay != Overlay::None
             || t.preview.is_some()
             || t.reveal.is_some()
@@ -1591,13 +1723,10 @@ impl Workflow {
             return Ok(());
         }
         let pics = pictures(t);
-        // Stop the current page at a failed request. Do not monopolize the
-        // metadata worker with retries while the user tries to use local art.
-        if pics.iter().any(|pic| t.editor.failed.contains(&pic.key)) {
-            return Ok(());
-        }
         if let Some(pic) = pics.into_iter().find(|pic| {
-            pic.image.visibility() == Visibility::Visible && !t.editor.images.contains_key(&pic.key)
+            !pic.image.visibility().requires_consent()
+                && !t.editor.images.contains_key(&pic.key)
+                && !t.editor.failed.contains(&pic.key)
         }) {
             let path = t.cache_path()?;
             t.editor.loading = Some((pic.key, true));

@@ -559,13 +559,22 @@ impl Workflow {
     }
 
     pub fn edit(&mut self, _db: &Connection, existing: Installation) -> Result<Vec<Outcome>> {
+        self.edit_with_steam_app(existing, None)
+    }
+
+    pub fn edit_with_steam_app(
+        &mut self,
+        existing: Installation,
+        native: Option<u32>,
+    ) -> Result<Vec<Outcome>> {
         if self.relocating(&existing.id) {
             return Ok(vec![Outcome::Inform("请先完成或取消移动")]);
         }
         if let Some(key) = self.editing_key(&existing.id) {
             return Ok(vec![Outcome::Show(key.into())]);
         }
-        let task = Task::edit(existing, self.root.clone());
+        let mut task = Task::edit(existing, self.root.clone());
+        task.editor.native_steam = native.filter(|id| *id > 0);
         let key = task_key(task.id);
         self.tasks.insert(key.clone(), task);
         Ok(vec![Outcome::Show(key)])
@@ -1248,6 +1257,9 @@ impl Workflow {
         draft.query = old.query.clone();
         draft.work = old.work.clone();
         draft.release = old.release.clone();
+        draft.releases = old.releases.clone();
+        draft.releases_more = old.releases_more;
+        draft.releases_page = old.releases_page;
         draft.entry = old.entry.clone();
         draft.runner = old.runner;
         save(db, DRAFT_TASK, &draft)?;
@@ -1800,6 +1812,7 @@ impl Workflow {
                 }
             }
             "query" => {
+                task.editor.typed_app_id = value.trim().parse().ok();
                 task.query = value.into();
                 task.clear_lookup();
             }
@@ -2090,6 +2103,18 @@ impl Workflow {
         task.message.clear();
         let detail = pending.detail;
         let loading = pending.loading;
+        let try_next_image = loading.as_ref().is_some_and(|(_, auto)| *auto)
+            && result.as_ref().is_err_and(|error| {
+                matches!(
+                    error.downcast_ref::<wdeck_metadata::MetadataError>(),
+                    Some(
+                        wdeck_metadata::MetadataError::ProviderResponseInvalid
+                            | wdeck_metadata::MetadataError::InvalidImageReference
+                            | wdeck_metadata::MetadataError::InvalidImage
+                            | wdeck_metadata::MetadataError::TooLarge
+                    )
+                )
+            });
         if result.is_err() {
             if let Some((id, _)) = &loading {
                 task.editor.failed.insert(id.clone());
@@ -2124,6 +2149,9 @@ impl Workflow {
             Ok(Metadata::Releases(page, releases)) => {
                 if page == 1 {
                     task.releases.clear();
+                    task.editor
+                        .gallery_page
+                        .remove(wdeck_metadata::Provider::Vndb.key());
                 }
                 if let Some(work) = &task.work {
                     task.releases.extend(
@@ -2133,33 +2161,10 @@ impl Workflow {
                             .filter(|release| release.contains_work(&work.id)),
                     );
                 }
-                // Include covers of all fetched editions of this work. A
-                // compilation without an explicit per-image work is ambiguous.
-                if let Some(w) = task.work.as_mut() {
-                    if page == 1 {
-                        w.images.retain(|image| image.release_id.is_none());
-                    }
-                    let start = if page == 1 {
-                        0
-                    } else {
-                        task.editor.editions_seen.min(task.releases.len())
-                    };
-                    for release in &task.releases[start..] {
-                        w.images.extend(
-                            release
-                                .images
-                                .iter()
-                                .filter(|im| {
-                                    im.work_id
-                                        .as_ref()
-                                        .map_or(release.vns.len() == 1, |id| id == &w.id)
-                                })
-                                .take(256usize.saturating_sub(w.images.len()))
-                                .cloned(),
-                        );
-                    }
-                }
-                task.editor.editions_seen = task.releases.len();
+                task.editor.vndb_artwork = task
+                    .work
+                    .as_ref()
+                    .map(|work| Arc::new(work.artwork_with_releases(&task.releases)));
                 task.releases_more = releases.more && page < 20;
                 task.releases_page = page;
             }
@@ -2208,6 +2213,7 @@ impl Workflow {
                             ProxyInvalid => "无法读取 wDeck 代理配置，请检查网络代理设置",
                             ProxyUnavailable => "代理连接失败，请检查 wDeck 代理地址和网络",
                             NetworkUnavailable => "无法连接资料来源，请检查网络和代理设置",
+                            ProviderResponseInvalid if loading.is_some() => "无法读取这张图片",
                             ProviderUnavailable | AccessDenied | ProviderResponseInvalid => {
                                 "来源暂不可用，可手动填写或稍后重试"
                             }
@@ -2234,7 +2240,7 @@ impl Workflow {
                     };
             }
         }
-        let resume_gallery = task.message.is_empty() && !inspecting_pe;
+        let resume_gallery = try_next_image || task.message.is_empty() && !inspecting_pe;
         self.changed(db, key)?;
         if resume_gallery {
             self.load_gallery(key)?;

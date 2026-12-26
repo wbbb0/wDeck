@@ -1367,6 +1367,7 @@ impl Core {
                 }
             }
             Some(Role::Import) => {
+                self.workflow.resume_gallery(&owner.task)?;
                 self.refresh_import()?;
                 self.replay(Role::Import);
             }

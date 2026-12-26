@@ -1,5 +1,8 @@
 use super::*;
-use wdeck_metadata::{CachedImage, ImageCandidate, ImageKind, MatchBasis, WorkCandidate, WorkPage};
+use wdeck_metadata::{
+    CachedImage, ImageCandidate, ImageKind, MatchBasis, Release, ReleasePage, ReleaseWork,
+    WorkCandidate, WorkPage,
+};
 
 struct Fixture {
     workflow: Workflow,
@@ -67,6 +70,60 @@ impl Fixture {
         )?;
         Ok(())
     }
+}
+
+#[test]
+fn steam_library_images_require_an_explicit_request_and_never_bind_metadata() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let t = f.workflow.task(DRAFT_TASK)?;
+    t.editor.native_steam = Some(2492660);
+    t.query = "2048".into();
+    f.field("tab-prev", "")?;
+    f.field("tab-prev", "")?;
+    f.no_request();
+    f.field("library-assets", "")?;
+    let (token, action) = f.request();
+    assert!(matches!(action,Action::Lookup(q,1) if q.text()=="steamcmd:2492660"));
+    let candidate = ImageCandidate {
+        id: "steamcmd:2492660:5148b10f26f7629a0ca35ba26138e9fa205a7469d24dc988bc01fe261cc70fc6"
+            .into(),
+        url: "https://shared.steamstatic.com/store_item_assets/steam/apps/2492660/logo_2x.png"
+            .into(),
+        kind: ImageKind::Logo,
+        work_id: Some("steamcmd:2492660".into()),
+        ..image(17, Visibility::Unknown)
+    };
+    let mut w = work(4, vec![candidate.clone()]);
+    w.id = "steamcmd:2492660".into();
+    w.matched_by = MatchBasis::ExplicitWorkId;
+    f.reply(
+        DRAFT_TASK,
+        token,
+        Ok(Metadata::Works(
+            1,
+            WorkPage {
+                works: vec![w],
+                more: false,
+            },
+        )),
+    )?;
+    let (token, action) = f.request();
+    assert!(matches!(action,Action::Vndb(_,ref i,false,_) if i==&candidate));
+    f.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &candidate)))?;
+    f.field("picture-0", "")?;
+    f.field("as-logo", "")?;
+    f.field("remove-library-assets", "")?;
+    assert!(f.page().field("picture-0").is_none());
+    let t = f.workflow.task(DRAFT_TASK)?;
+    assert!(t.details.sources.is_empty() && t.editor.other.is_empty() && t.work.is_none());
+    assert!(!t.art.logo.is_empty());
+    f.no_request();
+    f.field("tab-next", "")?;
+    f.field("tab-next", "")?;
+    f.field("query", "620")?;
+    f.field("library-assets", "")?;
+    assert!(matches!(f.request().1,Action::Lookup(q,1) if q.text()=="steamcmd:620"));
+    Ok(())
 }
 
 #[test]
@@ -175,10 +232,235 @@ fn image_reply(slot: Slot, candidate: &ImageCandidate) -> Metadata {
             source: candidate.source(),
             width: candidate.width,
             height: candidate.height,
-            original: "/cache/original.png".into(),
-            thumbnail: "/cache/preview.png".into(),
+            original: format!("/cache/{}/original.png", candidate.id).into(),
+            thumbnail: format!("/cache/{}/preview.png", candidate.id).into(),
         },
     )
+}
+
+fn release(number: u32, work_id: &str, mut images: Vec<ImageCandidate>) -> Release {
+    let id = format!("r{number}");
+    for candidate in &mut images {
+        candidate.kind = ImageKind::DigitalCover;
+        candidate.work_id = Some(work_id.into());
+        candidate.release_id = Some(id.clone());
+    }
+    Release {
+        id,
+        title: "发行版".into(),
+        alttitle: None,
+        released: "2024-01-01".into(),
+        platforms: Vec::new(),
+        languages: Vec::new(),
+        vns: vec![ReleaseWork {
+            id: work_id.into(),
+            rtype: "complete".into(),
+        }],
+        official: true,
+        patch: false,
+        producers: Vec::new(),
+        images,
+    }
+}
+
+#[test]
+fn gallery_loads_vndb_editions_from_bound_import_and_continues_after_a_missing_cover() -> Result<()>
+{
+    let mut fixture = Fixture::new()?;
+    let source = tempfile::tempdir()?;
+    let local = source.path().join("game.exe");
+    let library = source.path().join("library");
+    std::fs::create_dir(&library)?;
+    std::fs::write(&local, b"fixture")?;
+    let task = fixture.workflow.task(DRAFT_TASK)?;
+    let plan = ImportPlan {
+        source: local,
+        mode: ImportMode::Copy,
+        library_root: Some(library),
+        destination: None,
+    };
+    task.mode = ImportMode::Copy;
+    task.prepared = Some(storage::create_idempotent(&fixture.db, task.id, &plan)?);
+    task.step = Step::Preparing;
+    task.details.sources.insert("vndb".into(), "v62721".into());
+    fixture.field("tab-prev", "")?;
+    fixture.field("tab-prev", "")?;
+    fixture.field("reload-vndb", "")?;
+    let (token, action) = fixture.request();
+    assert!(matches!(action, Action::Lookup(query, 1) if query.text() == "v62721"));
+    let cover = |id: u32| ImageCandidate {
+        id: format!("cv{id}"),
+        url: format!("https://t.vndb.org/cv/{:02}/{id}.jpg", id % 100),
+        work_id: Some("v62721".into()),
+        ..image(10, Visibility::Unknown)
+    };
+    let original = cover(128609);
+    let newer = cover(136197);
+    fixture.reply(
+        DRAFT_TASK,
+        token,
+        Ok(Metadata::Works(
+            1,
+            WorkPage {
+                works: vec![work(62721, vec![original.clone()])],
+                more: false,
+            },
+        )),
+    )?;
+    let (token, action) = fixture.request();
+    assert!(matches!(action, Action::Vndb(_, candidate, false, _) if candidate == original));
+    fixture.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &original)))?;
+
+    fixture.field("releases", "")?;
+    let (token, action) = fixture.request();
+    assert!(matches!(action, Action::Releases(id, 1) if id == "v62721"));
+    assert!(fixture.page().field("releases").unwrap().disabled);
+    fixture.reply(
+        DRAFT_TASK,
+        token + 1,
+        Ok(Metadata::Releases(
+            1,
+            ReleasePage {
+                releases: Vec::new(),
+                more: false,
+            },
+        )),
+    )?;
+    assert!(fixture.page().field("releases").unwrap().disabled);
+    fixture.reply(
+        DRAFT_TASK,
+        token,
+        Ok(Metadata::Releases(
+            1,
+            ReleasePage {
+                releases: vec![
+                    release(149759, "v62721", vec![newer.clone()]),
+                    release(150049, "v62721", vec![original.clone()]),
+                    release(160001, "v1", vec![cover(99999)]),
+                ],
+                more: true,
+            },
+        )),
+    )?;
+    let (token, next) = fixture.request();
+    assert!(
+        matches!(next, Action::Vndb(_, candidate, false, _) if candidate.id == newer.id
+        && candidate.release_id.as_deref() == Some("r149759"))
+    );
+    fixture.reply(
+        DRAFT_TASK,
+        token,
+        Err(wdeck_metadata::MetadataError::ProviderResponseInvalid.into()),
+    )?;
+    fixture.no_request();
+    assert!(fixture.page().field("picture-2").is_none());
+    fixture.field("more-releases", "")?;
+    let (token, action) = fixture.request();
+    assert!(matches!(action, Action::Releases(id, 2) if id == "v62721"));
+    let later = cover(140000);
+    fixture.reply(
+        DRAFT_TASK,
+        token,
+        Ok(Metadata::Releases(
+            2,
+            ReleasePage {
+                releases: vec![release(160002, "v62721", vec![later.clone()])],
+                more: false,
+            },
+        )),
+    )?;
+    let (token, next) = fixture.request();
+    let Action::Vndb(_, candidate, false, _) = next else {
+        panic!("later cover not scheduled")
+    };
+    assert_eq!(candidate.id, later.id);
+    fixture.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &candidate)))?;
+    fixture.no_request();
+    assert_eq!(fixture.workflow.tasks[DRAFT_TASK].step, Step::Preparing);
+    Ok(())
+}
+
+#[test]
+fn invalid_cover_skips_to_the_next_unrated_candidate_then_allows_retry() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let first = image(10, Visibility::Unknown);
+    let second = image(11, Visibility::Unknown);
+    fixture
+        .workflow
+        .task(DRAFT_TASK)?
+        .match_work(work(4, vec![first.clone(), second.clone()]));
+    fixture.field("tab-prev", "")?;
+    fixture.field("tab-prev", "")?;
+    let (token, request) = fixture.request();
+    assert!(matches!(request, Action::Vndb(_, candidate, false, _) if candidate == first));
+    fixture.reply(
+        DRAFT_TASK,
+        token,
+        Err(wdeck_metadata::MetadataError::InvalidImage.into()),
+    )?;
+    let (token, request) = fixture.request();
+    assert!(matches!(request, Action::Vndb(_, candidate, false, _) if candidate == second));
+    fixture.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &second)))?;
+    fixture.no_request();
+    assert!(fixture
+        .page()
+        .field("picture-0")
+        .unwrap()
+        .detail
+        .contains("重试"));
+    fixture.field("picture-0", "")?;
+    assert!(
+        matches!(fixture.request().1, Action::Vndb(_, candidate, false, _) if candidate == first)
+    );
+    Ok(())
+}
+
+#[test]
+fn refreshing_releases_resets_gallery_and_upgraded_rating_hides_cached_thumbnail() -> Result<()> {
+    let mut fixture = Fixture::new()?;
+    let unknown = image(10, Visibility::Unknown);
+    let mut pictures = vec![unknown.clone()];
+    pictures.extend((11..22).map(|id| image(id, Visibility::Sensitive)));
+    fixture
+        .workflow
+        .task(DRAFT_TASK)?
+        .match_work(work(4, pictures));
+    fixture.field("tab-prev", "")?;
+    fixture.field("tab-prev", "")?;
+    let (token, request) = fixture.request();
+    assert!(matches!(request, Action::Vndb(_, candidate, false, _) if candidate == unknown));
+    fixture.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &unknown)))?;
+    fixture.field("next-vndb", "")?;
+    fixture.field("releases", "")?;
+    let (token, _) = fixture.request();
+    let stronger = ImageCandidate {
+        sexual: Some(0.4),
+        violence: None,
+        ..unknown
+    };
+    fixture.reply(
+        DRAFT_TASK,
+        token,
+        Ok(Metadata::Releases(
+            1,
+            ReleasePage {
+                releases: vec![release(9, "v4", vec![stronger])],
+                more: false,
+            },
+        )),
+    )?;
+    fixture.no_request();
+    assert!(fixture.page().field("prev-vndb").unwrap().disabled);
+    assert!(fixture
+        .page()
+        .field("picture-0")
+        .unwrap()
+        .detail
+        .contains("敏感"));
+    fixture.field("picture-0", "")?;
+    assert!(fixture.page().field("reveal-preview").is_some());
+    fixture.no_request();
+    Ok(())
 }
 
 #[test]
@@ -316,6 +598,32 @@ fn metadata_dropdowns_preserve_progress_and_keep_manual_management() -> Result<(
 }
 
 #[test]
+fn parked_gallery_waits_for_actual_resume_before_requesting_more_images() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.workflow.task(DRAFT_TASK)?.match_work(work(
+        4,
+        vec![
+            image(10, Visibility::Unknown),
+            image(11, Visibility::Unknown),
+        ],
+    ));
+    f.field("tab-prev", "")?;
+    f.field("tab-prev", "")?;
+    let (token, Action::Vndb(_, first, false, _)) = f.request() else {
+        panic!("first preview")
+    };
+    f.workflow.back(&f.db, DRAFT_TASK)?;
+    f.field("park", "")?;
+    f.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &first)))?;
+    f.no_request();
+    f.workflow.resume_gallery(DRAFT_TASK)?;
+    assert!(matches!(f.request().1,Action::Vndb(_,next,false,_) if next!=first));
+    f.workflow.resume_gallery(DRAFT_TASK)?;
+    f.no_request();
+    Ok(())
+}
+
+#[test]
 fn gallery_timeout_leaves_local_actions_available_until_explicit_retry() -> Result<()> {
     let mut fixture = Fixture::new()?;
     fixture.workflow.task(DRAFT_TASK)?.match_work(work(
@@ -363,16 +671,23 @@ fn hidden_candidates_require_individual_consents_and_preview_remains_reversible(
     fixture.field("tab-prev", "")?;
     fixture.field("tab-prev", "")?;
     assert!(fixture.page().field("picture-2").is_none());
+    let (token, action) = fixture.request();
+    assert!(
+        matches!(action, Action::Vndb(Slot::Cover, candidate, false, _) if candidate == unknown)
+    );
+    fixture.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &unknown)))?;
     fixture.no_request();
-    for i in 0..2 {
-        fixture.field(&format!("picture-{i}"), "")?;
-        assert!(fixture.page().field("reveal-preview").is_some());
-        assert!(fixture.page().field("tab-prev").is_none());
-        fixture.field("reveal-cancel", "")?;
-        assert!(fixture.workflow.tasks[DRAFT_TASK].editor.loading.is_none());
-        fixture.no_request();
-    }
     fixture.field("picture-0", "")?;
+    assert!(fixture.page().field("as-cover").is_some());
+    assert!(fixture.page().field("reveal-preview").is_none());
+    fixture.field("back", "")?;
+    fixture.field("picture-1", "")?;
+    assert!(fixture.page().field("reveal-preview").is_some());
+    assert!(fixture.page().field("tab-prev").is_none());
+    fixture.field("reveal-cancel", "")?;
+    assert!(fixture.workflow.tasks[DRAFT_TASK].editor.loading.is_none());
+    fixture.no_request();
+    fixture.field("picture-1", "")?;
     fixture.field("reveal-preview", "")?;
     let (token, action) = fixture.request();
     let Action::Vndb(_, candidate, true, _) = action else {
@@ -387,20 +702,20 @@ fn hidden_candidates_require_individual_consents_and_preview_remains_reversible(
     fixture.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &candidate)))?;
     assert!(fixture.page().field("as-cover").is_some());
     fixture.field("as-cover", "")?;
-    fixture.field("picture-0", "")?;
+    fixture.field("picture-1", "")?;
     fixture.no_request();
     fixture.field("as-hero", "")?;
     let art = &fixture.workflow.tasks[DRAFT_TASK].art;
     assert!(!art.cover.is_empty());
     assert_eq!(art.cover, art.hero);
     for key in ["as-logo", "as-icon"] {
-        fixture.field("picture-0", "")?;
+        fixture.field("picture-1", "")?;
         fixture.field(key, "")?;
     }
     let art = &fixture.workflow.tasks[DRAFT_TASK].art;
     assert_eq!(art.cover, art.logo);
     assert_eq!(art.cover, art.icon);
-    fixture.field("picture-0", "")?;
+    fixture.field("picture-1", "")?;
     fixture.field("unset-hero", "")?;
     assert!(fixture.workflow.tasks[DRAFT_TASK].art.hero.is_empty());
     assert!(!fixture.workflow.tasks[DRAFT_TASK].art.cover.is_empty());
@@ -414,7 +729,7 @@ fn hidden_candidates_require_individual_consents_and_preview_remains_reversible(
         .details
         .provenance
         .clone();
-    fixture.field("picture-0", "")?;
+    fixture.field("picture-1", "")?;
     fixture.field("unset-all", "")?;
     assert!(
         fixture.workflow.tasks[DRAFT_TASK].art.cover.is_empty()

@@ -5,11 +5,12 @@
 | 来源 | 查询 | 可用信息 |
 | --- | --- | --- |
 | [VNDB](https://api.vndb.org/kana) | 标题、作品或发行版编号、对应作品或发行版链接 | 名称、别名、制作组、发行资料、作品封面和发行版正面或数字封面。过滤其他作品的图片，不请求截图 |
-| [Steam 商店](https://store.steampowered.com/) | 标题、`steam:620` 或商店作品链接 | StoreSearch 检索，确认候选后调用 IStoreBrowseService/GetItems。读取开发商、发行日期、库封面、横图、商店图和 Logo。部分游戏没有单独的 Logo。图片由指定官方 CDN 按需提供 |
+| [Steam 商店](https://store.steampowered.com/) | 标题、`steam:620` 或商店作品链接 | StoreSearch 检索，确认候选后调用 IStoreBrowseService/GetItems。读取开发商、发行日期、库封面、横图和商店图。只使用接口明确提供的图片路径 |
+| [SteamCMD.net](https://www.steamcmd.net/) 库素材 | 点击「获取库素材」按显示的 AppID 查询。支持数字、Steam 编号或商店链接 | 独立第三方服务，仅发送数字 AppID。读取库标题图、竖图、横图和库头图，优先高清，同分辨率按简体中文、繁体中文、英语排序。只从 Steam 官方 CDN 获取图片，不改变基本资料、关联或启动方式 |
 | [Bangumi](https://bangumi.github.io/api/) | 标题、`bangumi:10038` 或条目链接 | 使用 v0 游戏条目，保留原名、中文名、别名、发行日期、开发和封面。缺少可信的开发者编号时只提供名称 |
 | [IGDB](https://api-docs.igdb.com/) | 标题或 `igdb:123` 形式的游戏编号 | 读取开发者、别名、首发日、封面和宣传图。需自行配置访问凭据 |
 
-纯数字输入作为游戏名称检索。Steam 商店接口及图片的可用性取决于商店地区、版本和条目，不要求登录 Steam 客户端。使用 Steam 元数据不改变本地游戏的安装方式。网络请求使用 wDeck 的代理设置，仅访问固定的 HTTPS 接口和按来源校验过的图片地址，不跟随重定向。缺少可用内容分级的图片需要先确认才读取。
+普通商店搜索把纯数字作为游戏名称检索。Steam 商店接口及图片的可用性取决于商店地区、版本和条目，不要求登录 Steam 客户端。使用 Steam 元数据不改变本地游戏的安装方式。网络请求使用 wDeck 的代理设置，仅访问固定的 HTTPS 接口和按来源校验过的图片地址，不跟随重定向。未评级图片可直接预览。敏感和剧透图片仍需确认。
 
 ## IGDB 配置
 
@@ -30,7 +31,7 @@
 
 在「游戏外观」的「启动图标」旁选择「从 EXE 选择」，读取已选入口的图标组和尺寸，预览后选择「选为启动图标」。读取时校验文件身份，程序文件不会上传。没有可读入口的条目仍可选本地图片。
 
-资料查询连接最多等待 12 秒，图片连接最多等待 25 秒，包含代理隧道和 TLS 握手。图片每次请求总时限 120 秒，连续 30 秒传输速率低于每秒 1 字节会提前结束，临时网络故障最多再试一次。当前页预览失败后暂停该页自动下载，可手动重试或直接选择本地图片。
+资料查询连接最多等待 12 秒，图片连接最多等待 25 秒，包含代理隧道和 TLS 握手。图片每次请求总时限 120 秒，连续 30 秒传输速率低于每秒 1 字节会提前结束，临时网络故障最多再试一次。单张图片缺失、无效或超限时跳过，网络超时时暂停自动预览。可以手动重试或直接选择本地图片。保留草稿返回后不再开始下一张预览，重新进入草稿后继续。
 
 解码器位于 Bubblewrap 内。它仅能写入当前请求的私有暂存目录，只有远端图片请求启用网络。草稿目录必须位于通过文件系统检查的 `/dev/shm` 临时内存文件系统中，不可用时拒绝图片操作。单张原始图片上限 24 MiB、单边 8192 像素、总像素 16 Mi，缩略图最长边 384 像素。每个草稿最多保留 64 组图和 96 MiB，会话合计上限 256 MiB。这些限额统计已接纳的图对，另有受并发限制的获取和解码过程。
 
@@ -42,6 +43,8 @@
 
 ```sh
 cargo test --locked -p wdeck-metadata live_public -- --ignored
+# 另向 SteamCMD.net 查询 2492660，向 VNDB 查询 v62721，临时下载三张样图
+cargo test --locked -p wdeck-metadata live_library_artwork -- --ignored --nocapture
 cargo build --locked -p wdeck-workflow --bin wdeck-workflow-metadata
 export WD_TEST_BWRAP=/usr/bin/bwrap
 export WD_TEST_METADATA_WORKER="$(pwd)/target/debug/wdeck-workflow-metadata"

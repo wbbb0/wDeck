@@ -120,6 +120,8 @@ fn duplicate_artwork_keeps_the_stricter_rating_from_either_record() {
         (Some(3), 0.0, Some(3), 0.4, Visibility::Sensitive),
         (None, 0.0, Some(3), 0.0, Visibility::Unknown),
         (Some(3), 0.4, None, 0.0, Visibility::Sensitive),
+        (None, 0.4, None, 0.0, Visibility::Sensitive),
+        (Some(3), 0.0, Some(0), 0.4, Visibility::Sensitive),
     ] {
         let mut release_image = candidate(103, ImageKind::PackageFront, Some("v1"), 640, 900);
         release_image.votes = release_votes;
@@ -137,10 +139,12 @@ fn duplicate_artwork_keeps_the_stricter_rating_from_either_record() {
         assert_eq!(portrait[0].visibility(), expected);
         assert_eq!(portrait[0].kind, ImageKind::PackageFront);
         assert_eq!(portrait[0].release_id.as_deref(), Some("r10"));
-        assert_eq!(
-            cache_vndb_image(&client, &portrait[0], false, temporary.path()).unwrap_err(),
-            MetadataError::ImageHidden,
-        );
+        if expected.requires_consent() {
+            assert_eq!(
+                cache_vndb_image(&client, &portrait[0], false, temporary.path()).unwrap_err(),
+                MetadataError::ImageHidden,
+            );
+        }
     }
 }
 
@@ -206,7 +210,7 @@ fn cover_urls_and_confirmation_are_validated_before_network_or_cache_writes() {
 }
 
 #[test]
-fn hidden_image_cache_is_gated_by_consent() {
+fn unrated_cache_previews_but_partial_risk_still_requires_consent() {
     let temporary = tempfile::tempdir().unwrap();
     let source = temporary.path().join("synthetic.png");
     let cache = temporary.path().join("cache");
@@ -215,13 +219,17 @@ fn hidden_image_cache_is_gated_by_consent() {
         .unwrap();
     let cached = cache_local_image(&source, &cache).unwrap();
     let client = VndbClient::default();
-    for (id, kind, votes, sexual) in [
-        (100, ImageKind::WorkCover, Some(12), Some(0.5)),
-        (101, ImageKind::WorkCover, None, Some(0.0)),
+    for (id, votes, sexual, violence, expected) in [
+        (100, Some(12), Some(0.5), Some(0.0), Visibility::Sensitive),
+        (101, None, Some(0.0), Some(0.0), Visibility::Unknown),
+        (102, Some(0), None, None, Visibility::Unknown),
+        (103, None, None, Some(0.5), Visibility::Sensitive),
+        (104, Some(12), Some(0.5), None, Visibility::Sensitive),
     ] {
-        let mut image = candidate(id, kind, Some("v1"), 400, 500);
+        let mut image = candidate(id, ImageKind::WorkCover, Some("v1"), 400, 500);
         image.votes = votes;
         image.sexual = sexual;
+        image.violence = violence;
         let record = serde_json::json!({
             "url": image.url,
             "digest": cached.digest,
@@ -234,11 +242,15 @@ fn hidden_image_cache_is_gated_by_consent() {
             serde_json::to_vec(&record).unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            cache_vndb_image(&client, &image, false, &cache).unwrap_err(),
-            MetadataError::ImageHidden,
-        );
+        assert_eq!(image.visibility(), expected);
+        let preview = cache_vndb_image(&client, &image, false, &cache);
+        if expected == Visibility::Sensitive {
+            assert_eq!(preview.unwrap_err(), MetadataError::ImageHidden);
+        } else {
+            assert_eq!(preview.unwrap().source, image.source());
+        }
     }
+    assert!(Visibility::Spoiler.requires_consent());
 }
 
 #[test]

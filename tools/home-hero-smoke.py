@@ -12,6 +12,28 @@ ui = runpy.run_path(str(Path(__file__).with_name("ui-smoke.py")))
 send, read, key, xd = (ui[k] for k in ("send", "read", "key", "xd"))
 
 
+def logo_shade(app, out, tmp):
+    games = ui["fixtures"](tmp)
+    with ui["client"](app, "home", tmp) as (link, _):
+        for light in (False, True):
+            color = "white" if light else "black"
+            logo = Image.new("RGBA", (240, 66))
+            draw = ImageDraw.Draw(logo)
+            for left in (0, 200):
+                draw.rectangle((left, 0, left + 39, 65), fill=color)
+            path = tmp / f"logo-{color}.png"
+            logo.save(path)
+            games[0]["art"] = dict(logo=str(path))
+            send(link, {"Theme": {"light": light, "reduced": True}})
+            send(link, {"Library": {"games": games, "apps": []}})
+            time.sleep(.8)
+            frame = ui["screenshot"](out, f"logo-{color}")
+            # Compare the transparent gap with the untouched far side.
+            center, far = [frame.getpixel(ui["header_coordinates"](frame, (x, 124)))[0]
+                           for x in (175, 780)]
+            assert (far - center if light else center - far) > 100, (light, center, far)
+
+
 def exercise(app, out, tmp):
     games = ui["fixtures"](tmp)
     cover = tmp / "cover.png"
@@ -266,6 +288,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     args.out.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(prefix="wdeck-hero-") as directory:
+        logo_shade(args.home.resolve(), args.out, Path(directory))
         exercise(args.home.resolve(), args.out, Path(directory))
         pause_updates(args.home.resolve(), args.out, Path(directory))
         grid_reuse(args.home.resolve(), args.out, Path(directory))

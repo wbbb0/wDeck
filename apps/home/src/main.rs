@@ -576,7 +576,9 @@ impl Home {
                     format!("{}   ·   {}", g.developer, g.origin()).into()
                 });
                 w.set_game_icon(c.image(&g.art.icon, Size::Icon));
-                w.set_game_logo(c.image(&g.art.logo, Size::Detail));
+                let (logo, contrast) = c.game_logo(&g.art.logo);
+                w.set_logo_contrast(contrast);
+                w.set_game_logo(logo);
             } else {
                 w.set_name("游戏库".into());
                 w.set_play("打开游戏库".into());
@@ -584,6 +586,7 @@ impl Home {
                 w.set_info(format!("{} 款游戏", l.grid.len()).into());
                 w.set_game_icon(Default::default());
                 w.set_game_logo(Default::default());
+                w.set_logo_contrast(0.0);
             }
             w.set_library_entry(l.library_entry());
             let blank = Artwork::default();

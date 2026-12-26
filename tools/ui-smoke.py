@@ -469,8 +469,8 @@ def exercise_network(app, out, tmp):
         browse_applied(link)
     def command():
         return read(link)["command"]["Network"]
-    def answer(q,items):
-        send(link,{"Network":{"Result":dict(serial=q["serial"], result={"Ok":items})}})
+    def answer(q,items,omitted=0):
+        send(link,{"Network":{"Result":dict(serial=q["serial"], omitted=omitted, result={"Ok":items})}})
         browse_applied(link)
     folder=dict(name="Game",directory=True)
     exe=dict(name="Start.exe",directory=False)
@@ -628,9 +628,15 @@ def exercise_network(app, out, tmp):
         key("Return")
         q=command()["Query"]
         assert not q["query"]["Authenticate"]["remember"] and q["password"]=="session"
-        answer(q,[folder])
+        answer(q,[folder],omitted=1)
         nav("a")
-        assert command()["Query"]["query"]["List"]["parts"]==["Game"]
+        child=command()["Query"]
+        assert child["query"]["List"]["parts"]==["Game"]
+        answer(child,[],omitted=2)
+        nav("a")
+        retry=command()["Query"]
+        assert retry["query"]==child["query"]
+        answer(retry,[exe])
     with client(app,"files",tmp) as (link,win):
         link.settimeout(3)
         login["info"]["save_password"]=False

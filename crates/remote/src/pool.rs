@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     check_parts, pipe::Pipe, private_io::Secret, routes_match, validate, vault, ConnectionInfo,
-    Endpoint, NetworkError, NetworkSummary, RemoteItem, RemotePath, Result,
+    DirectoryListing, Endpoint, NetworkError, NetworkSummary, RemotePath, Result,
 };
 
 /// An unpublished, root-verified connection. Discarding it releases the
@@ -214,7 +214,7 @@ impl Slot {
         })
     }
 
-    fn open(&self, stopped: &dyn Fn() -> bool) -> Result<(Pipe, Option<Vec<RemoteItem>>, u64)> {
+    fn open(&self, stopped: &dyn Fn() -> bool) -> Result<(Pipe, Option<DirectoryListing>, u64)> {
         // All permission checks on an already-open pipe are directory/file
         // errors. On cold authenticated connections, check the configured
         // root first so a descendant ACL never marks the password as refused.
@@ -225,7 +225,11 @@ impl Slot {
         }
         let _gate = lock_until(&self.login_gate, stopped)?;
         let generation = self.generation();
-        let password = self.password(stopped)?;
+        let password = self.password(stopped).inspect_err(|error| {
+            if !matches!(error, NetworkError::Cancelled | NetworkError::Password) {
+                eprintln!("wDeck network: stage=credentials error={error:?}");
+            }
+        })?;
         let mut pipe = Pipe::start(self.endpoint.clone(), Some(&password.secret), stopped)?;
         let root = pipe.list(&[], stopped);
         if stopped() {
@@ -479,7 +483,7 @@ impl Pool {
         endpoint: Endpoint,
         password: Option<String>,
         cancel: &dyn Fn() -> bool,
-    ) -> Result<Vec<RemoteItem>> {
+    ) -> Result<DirectoryListing> {
         let submitted = password.map(Secret::new).transpose()?;
         validate(&endpoint)?;
         let password = if endpoint.user.is_empty() {
@@ -528,7 +532,7 @@ impl Client {
         remember: bool,
         parts: &[String],
         cancel: &dyn Fn() -> bool,
-    ) -> Result<Vec<RemoteItem>> {
+    ) -> Result<DirectoryListing> {
         self.authenticate_secret(Secret::new(password)?, remember, !remember, parts, cancel)
             .map(|(_, items)| items)
     }
@@ -540,7 +544,7 @@ impl Client {
         keep_for_session: bool,
         parts: &[String],
         cancel: &dyn Fn() -> bool,
-    ) -> Result<(u64, Vec<RemoteItem>)> {
+    ) -> Result<(u64, DirectoryListing)> {
         let slot = &self.0;
         let stopped = || slot.stopped() || cancel();
         validate(&slot.endpoint)?;
@@ -671,13 +675,13 @@ impl Client {
 
 pub struct Reader<'a> {
     pipe: Pipe,
-    root: Option<Vec<RemoteItem>>,
+    root: Option<DirectoryListing>,
     stopped: &'a dyn Fn() -> bool,
     failed: bool,
 }
 
 impl Reader<'_> {
-    pub fn list(&mut self, path: &[String]) -> Result<Vec<RemoteItem>> {
+    pub fn list(&mut self, path: &[String]) -> Result<DirectoryListing> {
         check_parts(path)?;
         let root = self.root.take();
         if path.is_empty() {
@@ -688,6 +692,23 @@ impl Reader<'_> {
         let result = self.pipe.list(path, self.stopped);
         self.failed |= result.is_err();
         result
+    }
+
+    /// Revalidate a queued selection on the transfer lane, including every
+    /// parent. The listing is fresh, but does not lock the remote filesystem.
+    pub fn selected_parent(
+        &mut self,
+        path: &[String],
+        directory: bool,
+    ) -> Result<DirectoryListing> {
+        check_parts(path)?;
+        let (name, parent) = path.split_last().ok_or(NetworkError::Invalid)?;
+        for (i, part) in parent.iter().enumerate() {
+            self.list(&parent[..i])?.require(part, true)?;
+        }
+        let listing = self.list(parent)?;
+        listing.require(name, directory)?;
+        Ok(listing)
     }
 
     pub fn stream(

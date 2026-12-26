@@ -29,6 +29,8 @@ pub(super) struct Pipe {
     stdin: ChildStdin,
     stdout: ChildStdout,
     _owner: mpsc::Sender<()>,
+    server_root: bool,
+    login_pending: bool,
 }
 
 impl Pipe {
@@ -70,6 +72,8 @@ impl Pipe {
             stdin,
             stdout,
             _owner: owner,
+            server_root: ep.server_root(),
+            login_pending: !ep.user.is_empty(),
         };
         child.send(&Request::Connect(ep), stop)?;
         let bytes = pass.map_or(&[][..], Secret::as_bytes);
@@ -146,17 +150,42 @@ impl Pipe {
                 .unwrap_or(NetworkError::Offline)),
         }
     }
-    pub fn list(&mut self, path: &[String], stop: &dyn Fn() -> bool) -> Result<Vec<RemoteItem>> {
-        self.send(&Request::List(path.to_owned()), stop)?;
-        match self.read(stop)? {
-            Reply::List(items) if items.len() <= MAX_LIST => {
-                for item in &items {
-                    check_name(&item.name)?
-                }
-                Ok(items)
+    pub fn list(&mut self, path: &[String], stop: &dyn Fn() -> bool) -> Result<DirectoryListing> {
+        let stage = if self.server_root && path.is_empty() {
+            "shares"
+        } else {
+            "directory"
+        };
+        let result = self.read_listing(path, stop);
+        // Samba performs authentication on the first list. Denied there may
+        // also be a root ACL refusal. Do not report it as a bad password.
+        let login = std::mem::take(&mut self.login_pending);
+        // Do not forward Samba's free-form diagnostics, credentials or path components.
+        match &result {
+            Ok(list) if !list.omitted.is_empty() => eprintln!(
+                "wDeck network: stage={stage} omitted={} reason={:?}",
+                list.omitted.len(),
+                list.omitted[0].reason
+            ),
+            Err(error) if *error != NetworkError::Cancelled => {
+                eprintln!("wDeck network: stage={stage} login_check={login} error={error:?}");
             }
-            _ => Err(NetworkError::Invalid),
+            _ => {}
         }
+        result
+    }
+
+    fn read_listing(
+        &mut self,
+        path: &[String],
+        stop: &dyn Fn() -> bool,
+    ) -> Result<DirectoryListing> {
+        self.send(&Request::List(path.to_owned()), stop)?;
+        let Reply::List(list) = self.read(stop)? else {
+            return Err(NetworkError::Invalid);
+        };
+        list.validate()?;
+        Ok(list)
     }
     pub fn stream(
         &mut self,

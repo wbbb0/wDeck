@@ -15,6 +15,7 @@ pub(super) struct Network {
     edit: Option<Editor>,
     path: Option<RemotePath>,
     entries: Vec<RemoteItem>,
+    omitted: usize,
     page: usize,
     snapshot: u64,
     restore: Option<String>,
@@ -130,10 +131,9 @@ impl Network {
         self.forget = None;
         self.issue = None;
         self.scope.clear();
-        self.entries.clear();
+        self.clear_entries();
         self.checkpoints.clear();
         self.restore = None;
-        self.snapshot = 0;
         self.page = 0;
         self.filter.clear();
         self.error.clear();
@@ -175,6 +175,9 @@ impl Network {
             } else {
                 format!("只读  ·  {label} / {}", path.parts.join(" / "))
             };
+            if self.omitted != 0 {
+                p.note = format!("已略过 {} 个不支持的项目  ·  {}", self.omitted, p.note);
+            }
             if !self.filter.is_empty() {
                 p.note += &format!("  ·  搜索 {}", self.filter)
             }
@@ -215,6 +218,8 @@ impl Network {
                     "retry",
                     if !self.filter.is_empty() {
                         "没有匹配项，重新读取"
+                    } else if self.omitted > 0 {
+                        "没有可浏览的项目，重新读取"
                     } else if server {
                         "没有可列出的共享，重新读取"
                     } else {
@@ -294,8 +299,7 @@ impl Network {
         if self.path.as_ref() != Some(&path) {
             self.filter.clear();
             self.page = 0;
-            self.entries.clear();
-            self.snapshot = 0;
+            self.clear_entries();
             self.panel = Panel::default();
         }
         self.path = Some(path.clone());
@@ -452,7 +456,19 @@ impl Network {
         }
         c.show(p)
     }
-    fn listed(&mut self, serial: u64, path: RemotePath, list: &[RemoteItem], picker: bool) {
+    fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.omitted = 0;
+        self.snapshot = 0;
+    }
+    fn listed(
+        &mut self,
+        serial: u64,
+        path: RemotePath,
+        list: &[RemoteItem],
+        omitted: usize,
+        picker: bool,
+    ) {
         if self.path.as_ref() != Some(&path) {
             self.filter.clear();
             self.page = 0;
@@ -465,6 +481,7 @@ impl Network {
         self.issue = None;
         self.snapshot = serial;
         self.entries = list.to_vec();
+        self.omitted = omitted;
         let filter = self.filter.to_lowercase();
         let count = self
             .entries
@@ -551,9 +568,11 @@ impl Network {
                     return;
                 }
             }
-            NetworkEvent::Result { serial, result }
-                if self.pending.as_ref().is_some_and(|(id, _)| id == serial) =>
-            {
+            NetworkEvent::Result {
+                serial,
+                result,
+                omitted,
+            } if self.pending.as_ref().is_some_and(|(id, _)| id == serial) => {
                 let (_, query) = self.pending.take().unwrap();
                 match result {
                     Err(error) => match query {
@@ -569,12 +588,12 @@ impl Network {
                     },
                     Ok(list) => match query {
                         NetworkQuery::List(p) if self.path.as_ref() == Some(&p) => {
-                            self.listed(*serial, p, list, picker);
+                            self.listed(*serial, p, list, *omitted, picker);
                         }
                         NetworkQuery::Authenticate { path, remember }
                             if self.current(&path).is_some() =>
                         {
-                            self.listed(*serial, path, list, picker);
+                            self.listed(*serial, path, list, *omitted, picker);
                             if visible && c.active {
                                 c.message(if remember {
                                     "已保存密码"
@@ -970,4 +989,26 @@ impl Network {
             )
         }
     }
+}
+
+#[test]
+fn partial_results_do_not_create_selectable_rows_or_leak_into_the_next_listing() {
+    let mut browser = Network::default();
+    let path = RemotePath::default();
+    browser.listed(1, path.clone(), &[], 2, false);
+    assert!(browser.panel.page.note.contains("已略过 2"));
+    assert!(browser.panel.page.fields[0].label.contains("没有可浏览"));
+    assert!(browser.chosen().is_none());
+    let item = RemoteItem {
+        name: "visible".into(),
+        directory: true,
+        size: None,
+        modified: None,
+    };
+    browser.listed(2, path.clone(), &[item], 1, true);
+    assert_eq!(browser.panel.page.fields.len(), 1);
+    assert!(browser.panel.page.note.contains("已略过 1"));
+    browser.listed(3, path, &[], 0, false);
+    assert!(!browser.panel.page.note.contains("已略过"));
+    assert!(browser.panel.page.fields[0].label.contains("目录为空"));
 }

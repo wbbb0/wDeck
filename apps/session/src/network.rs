@@ -3,11 +3,11 @@ mod creation;
 mod discovery;
 use super::*;
 use std::sync::Arc;
-use wdeck_remote::{Client, Pool};
+use wdeck_remote::{Client, DirectoryListing, Pool};
 const KEY: &str = "network_connections";
 type Ticket = (Role, u64, u64);
 pub(super) enum Reply {
-    Entries(Vec<RemoteItem>),
+    Entries(DirectoryListing),
     Hosts(Vec<DiscoveredHost>),
     Created(Box<wdeck_remote::NewConnection>),
 }
@@ -463,9 +463,10 @@ impl Core {
             views.push_back(Snapshot {
                 ticket,
                 path,
-                entries: entries.clone(),
+                listing: entries.clone(),
             });
-            while views.len() > 24 || views.iter().map(|v| v.entries.len()).sum::<usize>() > 65_536
+            while views.len() > 24
+                || views.iter().map(|v| v.listing.total()).sum::<usize>() > 65_536
             {
                 views.pop_front();
             }
@@ -490,8 +491,12 @@ impl Core {
         } else {
             NetworkEvent::Result {
                 serial,
+                omitted: match &result {
+                    Ok(Reply::Entries(list)) => list.omitted.len(),
+                    _ => 0,
+                },
                 result: result.and_then(|v| match v {
-                    Reply::Entries(entries) => Ok(entries),
+                    Reply::Entries(entries) => Ok(entries.items),
                     _ => Err(NetworkError::Invalid),
                 }),
             }
@@ -532,7 +537,7 @@ fn query_remote(
 struct Snapshot {
     ticket: Ticket,
     path: RemotePath,
-    entries: Vec<RemoteItem>,
+    listing: DirectoryListing,
 }
 impl Snapshot {
     fn describe(&self, source: &RemoteSource) -> Result<String> {
@@ -545,7 +550,8 @@ impl Snapshot {
             && self.path.parts.starts_with(&path.parts)
             && self.path.parts.len() - path.parts.len() < 4
             && self
-                .entries
+                .listing
+                .items
                 .iter()
                 .any(|e| !e.directory && e.name.to_ascii_lowercase().ends_with(".exe"))
         {
@@ -556,7 +562,8 @@ impl Snapshot {
             return Err(NetworkError::Changed.into());
         }
         let item = self
-            .entries
+            .listing
+            .items
             .iter()
             .find(|i| i.name == *name && i.directory == source.directory)
             .ok_or(NetworkError::Changed)?;
@@ -572,18 +579,19 @@ impl Snapshot {
         if wdeck_storage::source_volume_group(std::path::Path::new(name)).is_none() {
             return Ok(bytes(item.size));
         }
-        let names = self
-            .entries
-            .iter()
-            .filter(|i| !i.directory)
-            .map(|i| i.name.as_str().into())
-            .collect();
+        let family = match wdeck_workflow::remote_volume_family(&self.listing, name) {
+            Ok(items) => items,
+            Err(NetworkError::UnsupportedEntry) => {
+                return Ok("包含无法读取的分卷，不能完整解包".into())
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let names = family.iter().map(|i| i.name.as_str().into()).collect();
         let volumes = match wdeck_storage::volume_names(names, name.as_ref()) {
             Ok(volumes) => volumes,
             Err(_) => return Ok("分卷缺失或编号冲突，请补齐后刷新".into()),
         };
-        let sizes = self
-            .entries
+        let sizes = family
             .iter()
             .map(|i| (i.name.as_str(), i.size))
             .collect::<HashMap<_, _>>();
@@ -628,7 +636,7 @@ mod tests {
             creating: None,
             revoked: false,
         };
-        let success = Ok(Reply::Entries(vec![]));
+        let success = Ok(Reply::Entries(DirectoryListing::default()));
         request.cancel.store(true, Ordering::Release);
         assert!(!request.discard(&success));
         assert!(request.discard(&Err(NetworkError::Timeout)));
@@ -644,16 +652,35 @@ mod tests {
                 revision: 2,
                 parts: vec!["games".into()],
             },
-            entries: names
-                .iter()
-                .map(|name| RemoteItem {
-                    name: (*name).into(),
-                    directory: false,
-                    size: Some(1048576),
-                    modified: None,
-                })
-                .collect(),
+            listing: DirectoryListing {
+                omitted: vec![],
+                items: names
+                    .iter()
+                    .map(|name| RemoteItem {
+                        name: (*name).into(),
+                        directory: false,
+                        size: Some(1048576),
+                        modified: None,
+                    })
+                    .collect(),
+            },
         }
+    }
+    #[test]
+    fn omitted_entries_are_not_sources_or_silently_lost_volumes() {
+        let mut snapshot = view(&["game.part1.rar"]);
+        snapshot.listing.omitted.push(wdeck_remote::OmittedEntry {
+            name: "game.part2.rar".into(),
+            reason: wdeck_remote::Omission::UnsupportedType,
+        });
+        let mut source = RemoteSource {
+            location: snapshot.path.clone(),
+            directory: false,
+        };
+        source.location.parts.push("game.part2.rar".into());
+        assert!(snapshot.describe(&source).is_err());
+        *source.location.parts.last_mut().unwrap() = "game.part1.rar".into();
+        assert!(snapshot.describe(&source).unwrap().contains("无法读取"));
     }
     #[test]
     fn directory_must_be_an_offered_non_root_exe_ancestor() {

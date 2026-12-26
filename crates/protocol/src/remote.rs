@@ -138,6 +138,8 @@ pub enum NetworkEvent {
     DiscoveryReset,
     Result {
         serial: u64,
+        #[serde(default)]
+        omitted: usize,
         result: Result<Vec<RemoteItem>, NetworkError>,
     },
     Saved {
@@ -155,6 +157,7 @@ pub enum NetworkError {
     Vault,
     Denied,
     Invalid,
+    UnsupportedEntry,
     Missing,
     Changed,
     Timeout,
@@ -171,6 +174,7 @@ impl NetworkError {
             Self::Vault => "无法使用系统凭据存储，可选择仅本次使用",
             Self::Denied => "登录失败或无权访问，请检查账号、密码和共享权限",
             Self::Invalid => "地址或文件名无效，请检查主机、共享和目录",
+            Self::UnsupportedEntry => "来源包含不支持的链接或特殊文件，请选择其他来源",
             Self::Missing => "共享或目录不存在，请检查路径",
             Self::Changed => "连接或来源已更改，请重新选择",
             Self::Timeout => "连接超时，请检查网络后重试",

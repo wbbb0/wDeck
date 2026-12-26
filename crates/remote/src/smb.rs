@@ -1,6 +1,9 @@
 //! One isolated Samba context per process. Resolve the public libsmbclient ABI
 //! at runtime so local browsing still works on distributions without Samba.
-use super::{check_parts, private_io::Secret, reader::Provider, NetworkError as Error, Result};
+use super::{
+    check_parts, private_io::Secret, reader::Provider, DirectoryListing, NetworkError as Error,
+    Omission, Result,
+};
 use libc::{c_char, c_int, c_void};
 use std::{
     ffi::{CStr, CString},
@@ -230,11 +233,16 @@ impl Smb {
         Ok((s.st_size as u64, s.st_mtime, s.st_mtime_nsec))
     }
 }
+fn omission(attrs: u16) -> Option<Omission> {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u16 = 0x400;
+    (attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0).then_some(Omission::UnsupportedType)
+}
+
 impl Provider for Smb {
-    fn list(&mut self, path: &[String]) -> Result<Vec<RemoteItem>> {
+    fn list(&mut self, path: &[String]) -> Result<DirectoryListing> {
         let shares = self.root.is_empty() && path.is_empty();
         let url = self.url(path)?;
-        let mut entries = Vec::new();
+        let mut listing = DirectoryListing::default();
         unsafe {
             let dir = (self.opendir)(self.ctx, url.as_ptr());
             if dir.is_null() {
@@ -242,7 +250,7 @@ impl Provider for Smb {
             }
             loop {
                 *libc::__errno_location() = 0;
-                let (name, directory, size, modified) = if shares {
+                let (name, directory, size, modified, omitted) = if shares {
                     let ptr = (self.readdir)(self.ctx, dir);
                     if ptr.is_null() {
                         if *libc::__errno_location() != 0 {
@@ -263,7 +271,7 @@ impl Provider for Smb {
                         n,
                     ))
                     .map_err(|_| Error::Invalid)?;
-                    (name, true, None, None)
+                    (name, true, None, None, None)
                 } else {
                     let ptr = (self.plus)(self.ctx, dir);
                     if ptr.is_null() {
@@ -273,7 +281,7 @@ impl Provider for Smb {
                         break;
                     }
                     let e = &*ptr;
-                    if e.name.is_null() || e.attrs & 0x400 != 0 {
+                    if e.name.is_null() {
                         return Err(Error::Invalid);
                     }
                     let name = CStr::from_ptr(e.name)
@@ -285,28 +293,30 @@ impl Provider for Smb {
                         directory,
                         (!directory).then_some(e.size),
                         Some((e.modified.tv_sec, e.modified.tv_nsec)),
+                        omission(e.attrs),
                     )
                 };
                 if matches!(name, "." | "..") {
                     continue;
                 }
-                super::check_name(name)?;
-                if entries.len() >= super::MAX_LIST {
-                    return Err(Error::Limit);
-                }
-                entries.push(RemoteItem {
-                    name: name.to_owned(),
-                    directory,
-                    size,
-                    modified,
-                });
+                listing.push(
+                    RemoteItem {
+                        name: name.to_owned(),
+                        directory,
+                        size,
+                        modified,
+                    },
+                    omitted,
+                )?;
             }
             if (self.closedir)(self.ctx, dir) != 0 {
                 return Err(last_error());
             }
         }
-        entries.sort_by_cached_key(|v| (!v.directory, v.name.to_lowercase()));
-        Ok(entries)
+        listing
+            .items
+            .sort_by_cached_key(|v| (!v.directory, v.name.to_lowercase()));
+        Ok(listing)
     }
     fn stream(&mut self, path: &[String], out: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         if self.root.is_empty() && path.len() < 2 {
@@ -343,5 +353,13 @@ impl Provider for Smb {
             }
         }
         Ok(())
+    }
+}
+
+#[test]
+fn classify_reparse_points_independently_of_file_type_and_other_attributes() {
+    for attrs in [0, 0x10, 0x20, 0x16] {
+        assert_eq!(omission(attrs), None);
+        assert_eq!(omission(attrs | 0x400), Some(Omission::UnsupportedType));
     }
 }

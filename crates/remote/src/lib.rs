@@ -1,5 +1,6 @@
 //! A credential and its connection are scoped to one immutable endpoint.
 //! Neither browsing nor a worker receives a mount point or a library path.
+mod listing;
 mod pipe;
 mod pool;
 mod private_io;
@@ -7,10 +8,11 @@ mod reader;
 mod smb;
 mod vault;
 
+pub use listing::{DirectoryListing, Omission, OmittedEntry};
 pub use pool::{Client, NewConnection, Pool, Reader};
 pub use reader::reader_main;
 use wdeck_protocol::{
-    ConnectionInfo, Endpoint, NetworkError, NetworkProtocol, NetworkSummary, RemoteItem, RemotePath,
+    ConnectionInfo, Endpoint, NetworkError, NetworkProtocol, NetworkSummary, RemotePath,
 };
 pub type Result<T> = std::result::Result<T, NetworkError>;
 const MAX_LIST: usize = 32_768;

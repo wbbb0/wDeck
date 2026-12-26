@@ -91,16 +91,16 @@ fn main() -> Result<()> {
     );
     let list = Pool::probe(ep.clone(), Some(password.clone()), &|| false)?;
     ensure!(
-        list.iter().any(|i| i.name == "目录 #1%"),
+        list.items.iter().any(|i| i.name == "目录 #1%"),
         "listing {list:?}"
     );
-    println!("probe {:?} {} entries", started.elapsed(), list.len());
+    println!("probe {:?} {} entries", started.elapsed(), list.items.len());
     let mut server = ep.clone();
     let NetworkProtocol::Smb { share, .. } = &mut server.protocol;
     share.clear();
     let names = Pool::probe(server, Some(password.clone()), &|| false)?;
     ensure!(
-        names.iter().any(|i| i.name == "fixture"),
+        names.items.iter().any(|i| i.name == "fixture"),
         "share names {names:?}"
     );
     let first = pool.access(&info);
@@ -277,9 +277,9 @@ fn creation_smoke(ep: Endpoint, secret: &str) -> Result<()> {
     let mut guest = server.clone();
     guest.user.clear();
     ensure!(!Pool::probe(guest, None, &|| false)
-        .is_ok_and(|names| names.iter().any(|i| i.name == "fixture")));
+        .is_ok_and(|names| names.items.iter().any(|i| i.name == "fixture")));
     let list = Pool::probe(server.clone(), Some(secret.to_owned()), &|| false)?;
-    ensure!(list.iter().any(|i| i.name == "fixture"));
+    ensure!(list.items.iter().any(|i| i.name == "fixture"));
     let pool = Pool::with_vault(root.to_owned());
     let mut draft = ConnectionInfo {
         endpoint: server,
@@ -305,18 +305,20 @@ fn creation_smoke(ep: Endpoint, secret: &str) -> Result<()> {
         let browse = |p: &Pool| p.access(&info).use_reader(None, &|| false, |r| r.list(&[]));
         let shares = browse(&pool)?;
         for name in ["fixture", "archive"] {
-            ensure!(shares.iter().any(|i| i.directory && i.name == name));
+            ensure!(shares.items.iter().any(|i| i.directory && i.name == name));
             let files = pool
                 .access(&info)
                 .use_reader(None, &|| false, |r| r.list(&[name.into()]))?;
-            ensure!(files.iter().any(|i| i.name == "single.exe"));
+            ensure!(files.items.iter().any(|i| i.name == "single.exe"));
         }
         let cold = Pool::with_vault(root.to_owned());
         if remember {
-            ensure!(browse(&cold)?.iter().any(|i| i.name == "archive"));
+            ensure!(browse(&cold)?.items.iter().any(|i| i.name == "archive"));
             let mut bytes = Vec::new();
             cold.access(&info).transfer(None, &|| false, |r| {
-                r.stream(&["archive".into(), "single.exe".into()], |data| {
+                let path = ["archive".into(), "single.exe".into()];
+                r.selected_parent(&path, false)?;
+                r.stream(&path, |data| {
                     bytes.extend_from_slice(data);
                     Ok(())
                 })

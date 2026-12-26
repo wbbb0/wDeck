@@ -18,6 +18,7 @@ mod worker;
 pub use local_worker::metadata_worker_main;
 pub use local_worker::LocalBackend;
 pub use model::{task_key, Installation, ManagedRoot, DRAFT_TASK};
+pub use network::remote_volume_family;
 pub use worker::WorkerEvent;
 
 use anyhow::{anyhow, ensure, Result};
@@ -2094,7 +2095,13 @@ impl Workflow {
                     let tx = db.unchecked_transaction()?;
                     let result = result
                         .map_err(|error| {
-                            if next.network_error.is_some() {
+                            // Keep persisted failures readable by older releases.
+                            if next.network_error
+                                == Some(wdeck_protocol::NetworkError::UnsupportedEntry)
+                            {
+                                next.network_error = None;
+                                Issue::UnsafePath
+                            } else if next.network_error.is_some() {
                                 Issue::SourceUnavailable
                             } else {
                                 storage::issue(&error)

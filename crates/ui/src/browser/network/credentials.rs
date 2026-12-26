@@ -161,8 +161,7 @@ impl Network {
             send(c, NetworkCommand::Forget(item.info.root()));
             self.issue = None;
             if self.path.as_ref().is_some_and(|p| p.key == path.key) {
-                self.entries.clear();
-                self.snapshot = 0;
+                self.clear_entries();
                 self.page = 0;
                 self.error = "请在连接菜单中重新登录，或重新连接".into();
             } else {
@@ -190,8 +189,7 @@ impl Network {
             .map_or_else(|| error.message(), |item| issue.message(item))
             .into();
         if self.path.as_ref() == Some(&path) {
-            self.entries.clear();
-            self.snapshot = 0;
+            self.clear_entries();
             self.page = 0;
         }
         self.issue = Some(issue);

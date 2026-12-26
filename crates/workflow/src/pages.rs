@@ -146,6 +146,9 @@ pub(crate) fn task_issue(task: &Task, failure: Issue) -> &'static str {
             return error.message();
         }
     }
+    if failure == Issue::UnsafePath && task.remote.is_some() {
+        return "来源包含不支持的链接、特殊文件或不安全的路径，请重新选择";
+    }
     match (task.mode, failure) {
         (ImportMode::Reference, Issue::Unsupported) => {
             "此来源不支持原地登记。请取消本次登记，重新添加时选择「复制到库」。"

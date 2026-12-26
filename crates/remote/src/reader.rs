@@ -8,7 +8,7 @@ use std::{
 };
 
 pub(super) trait Provider {
-    fn list(&mut self, path: &[String]) -> Result<Vec<RemoteItem>>;
+    fn list(&mut self, path: &[String]) -> Result<DirectoryListing>;
     fn stream(&mut self, path: &[String], sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>;
 }
 #[derive(Serialize, Deserialize)]
@@ -20,7 +20,7 @@ pub(super) enum Request {
 #[derive(Serialize, Deserialize)]
 pub(super) enum Reply {
     Ok,
-    List(Vec<RemoteItem>),
+    List(DirectoryListing),
     Chunk(usize),
     Error(NetworkError),
 }

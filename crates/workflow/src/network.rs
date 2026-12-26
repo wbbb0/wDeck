@@ -2,7 +2,27 @@
 //! always refers to its own local artifact, including during recovery.
 use super::*;
 use wdeck_protocol::{ConnectionInfo, NetworkError, RemoteSource};
-use wdeck_remote::{Client, Pool, Reader};
+use wdeck_remote::{Client, DirectoryListing, Pool, Reader};
+
+/// The preview and both download checks must agree about the selected family,
+/// including a blocked final volume that would otherwise look like a shorter set.
+pub fn remote_volume_family<'a>(
+    listing: &'a DirectoryListing,
+    name: &str,
+) -> wdeck_remote::Result<Vec<&'a wdeck_protocol::RemoteItem>> {
+    let group = storage::source_volume_group(Path::new(name)).ok_or(NetworkError::Invalid)?;
+    let belongs = |candidate: &str| {
+        storage::source_volume_group(Path::new(candidate)).as_ref() == Some(&group)
+    };
+    if listing.omitted.iter().any(|entry| belongs(&entry.name)) {
+        return Err(NetworkError::UnsupportedEntry);
+    }
+    Ok(listing
+        .items
+        .iter()
+        .filter(|entry| !entry.directory && belongs(&entry.name))
+        .collect())
+}
 
 #[derive(Default)]
 pub(super) struct Network {
@@ -162,15 +182,13 @@ impl Download {
             );
             let result =
                 client.transfer(self.password.take(), &|| cancel.is_cancelled(), |reader| {
+                    let listing = reader.selected_parent(parts, self.source.directory)?;
                     if self.source.directory {
+                        drop(listing);
                         tree(reader, sink, parts, Path::new(""), cancel)
                     } else if job.plan.mode == ImportMode::ExtractRar {
-                        let listing = reader.list(parent)?;
-                        let names = listing
-                            .iter()
-                            .filter(|item| !item.directory)
-                            .map(|i| i.name.as_str().into())
-                            .collect();
+                        let family = remote_volume_family(&listing, name)?;
+                        let names = family.iter().map(|i| i.name.as_str().into()).collect();
                         let volumes = storage::volume_names(names, name.as_ref())?;
                         ensure!(
                             volumes
@@ -183,21 +201,12 @@ impl Download {
                             parts.push(original.into_string().map_err(|_| NetworkError::Invalid)?);
                             sink.file(Path::new(&local), |out| reader.stream(&parts, out))?;
                         }
-                        let group = storage::source_volume_group(Path::new(name));
-                        let family = |items: Vec<wdeck_protocol::RemoteItem>| {
-                            items
-                                .into_iter()
-                                .filter(|i| {
-                                    !i.directory
-                                        && storage::source_volume_group(Path::new(&i.name)) == group
-                                })
-                                .collect::<Vec<_>>()
-                        };
-                        if family(listing) != family(reader.list(parent)?) {
+                        if family != remote_volume_family(&reader.list(parent)?, name)? {
                             return Err(NetworkError::Changed.into());
                         }
                         Ok(())
                     } else {
+                        drop(listing);
                         sink.file(Path::new(name), |out| reader.stream(parts, out))
                     }
                 });
@@ -222,7 +231,7 @@ fn tree(
     cancel: &Cancellation,
 ) -> Result<()> {
     cancel.check()?;
-    let listing = reader.list(source)?;
+    let listing = reader.list(source)?.complete()?;
     for item in &listing {
         let next = local.join(&item.name);
         let mut remote = source.to_vec();
@@ -234,7 +243,7 @@ fn tree(
             sink.file(&next, |out| reader.stream(&remote, out))?;
         }
     }
-    if listing != reader.list(source)? {
+    if listing != reader.list(source)?.complete()? {
         return Err(NetworkError::Changed.into());
     }
     Ok(())
@@ -243,6 +252,34 @@ fn tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blocked_volume_is_scoped_to_the_selected_archive() {
+        use wdeck_remote::{Omission, OmittedEntry};
+        for (selected, blocked) in [("A.part01.rar", "a.PART02.RAR"), ("B.rar", "b.r00")] {
+            let listing = DirectoryListing {
+                items: vec![wdeck_protocol::RemoteItem {
+                    name: selected.into(),
+                    directory: false,
+                    size: None,
+                    modified: None,
+                }],
+                omitted: vec![OmittedEntry {
+                    name: blocked.into(),
+                    reason: Omission::UnsupportedType,
+                }],
+            };
+            assert_eq!(
+                remote_volume_family(&listing, selected),
+                Err(NetworkError::UnsupportedEntry)
+            );
+            assert!(remote_volume_family(&listing, "other.rar")
+                .unwrap()
+                .is_empty());
+            let mut unrelated = listing;
+            unrelated.omitted[0].name = "other.rar".into();
+            assert_eq!(remote_volume_family(&unrelated, selected).unwrap().len(), 1);
+        }
+    }
     #[test]
     fn queued_password_is_not_resubmitted_after_forgetting_connection() -> Result<()> {
         let tmp = tempfile::tempdir()?;

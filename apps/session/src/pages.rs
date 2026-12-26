@@ -286,7 +286,7 @@ pub(super) struct Pages {
     pub(super) shelf: ShelfTab,
     pub(super) pending_notice: Option<(u64, String)>,
     sidebar_settings: Option<(u64, sidebar_settings::Destination)>,
-    retained_home_display: bool,
+    retained_home_device: bool,
     device_cursor: Option<(u64, String)>,
     pub(super) root_picker: bool,
 }
@@ -336,25 +336,21 @@ impl Pages {
         self.scopes.get(&role).map(|scope| &scope.0)
     }
 
-    /// Keep the painted display page for the UI's nonsecret timeout draft.
-    /// A fresh device scope and page revision are required before it can submit.
-    fn keep_home_display(&mut self) -> bool {
+    /// Preserve the client-side presentation while the sidebar owns input.
+    /// Neither a stale worker result nor a second overlay may restore authority.
+    fn suspend_home_device(&mut self) -> bool {
         let home = Role::Home;
-        if self.retained_home_display
-            || self.permits.get(&home).is_some_and(|permit| {
-                matches!(&permit.view, View::Device(section) if section == "display")
-                    && permit.wire.field("bottom.seconds").is_some_and(|field| {
-                        !field.disabled
-                            && field.keep_edit
-                            && matches!(field.control, Control::Text { secret: false, .. })
-                    })
+        if !self.retained_home_device
+            && !self.permits.get(&home).is_some_and(|p| {
+                matches!(p.view, View::Device(_)) && self.view(home).as_ref() == Some(&p.view)
             })
         {
-            self.retire_device(home);
-            self.permits.remove(&home);
-            self.retained_home_display = true;
+            return false;
         }
-        self.retained_home_display
+        self.retire_device(home);
+        self.permits.remove(&home);
+        self.retained_home_device = true;
+        true
     }
 
     fn retire_device(&mut self, role: Role) {
@@ -493,7 +489,7 @@ impl Core {
             return;
         }
         if r == Role::Home {
-            self.pages.retained_home_display = false;
+            self.pages.retained_home_device = false;
         }
         if r == Role::Shell {
             if matches!(view, View::Shelf(_)) {
@@ -536,7 +532,7 @@ impl Core {
         self.emit_page(r, Event::Page(Some(Box::new(p))));
     }
     pub(super) fn replay(&self, r: Role) {
-        if r == Role::Home && self.pages.retained_home_display {
+        if r == Role::Home && self.pages.retained_home_device {
             return;
         }
         let p = self.pages.permits.get(&r).map(|p| p.wire.clone());
@@ -544,7 +540,7 @@ impl Core {
     }
     fn clear(&mut self, r: Role) {
         if r == Role::Home {
-            self.pages.retained_home_display = false;
+            self.pages.retained_home_device = false;
         }
         self.pages.retire_device(r);
         self.pages.permits.remove(&r);
@@ -737,13 +733,13 @@ impl Core {
                         self.control.brightness.seal();
                     }
                     self.pages.device.insert(r, ticket);
-                    if r == Role::Home && section == "display" && self.pages.retained_home_display {
+                    if r == Role::Home && self.pages.retained_home_device {
                         return Ok(());
                     }
                     Page::new("loading", "正在读取设备…")
                 } else {
                     if r == Role::Home {
-                        self.pages.retained_home_display = false;
+                        self.pages.retained_home_device = false;
                     }
                     Page::new("busy", "系统忙，请稍后重试")
                 }
@@ -936,7 +932,7 @@ impl Core {
             .flatten()
             .filter(|(expected, _)| *expected == ticket)
             .map(|(_, key)| key);
-        let retained = r == Role::Home && std::mem::take(&mut self.pages.retained_home_display);
+        let retained = r == Role::Home && std::mem::take(&mut self.pages.retained_home_device);
         let previous = self.pages.busy.remove(&r);
         let again = self.pages.reread_display.remove(&r);
         if let Some(view @ View::Device(_)) = self.pages.view(r) {
@@ -982,7 +978,7 @@ impl Core {
                         self.present(
                             r,
                             view,
-                            Page::new("display.error", "无法读取屏幕设置").note(message),
+                            Page::new("device.error", "无法读取设备设置").note(message),
                         );
                     }
                 }
@@ -1034,7 +1030,7 @@ impl Core {
     }
 
     pub(super) fn revoke_device_view(&mut self, role: Role) {
-        let retained = role == Role::Home && std::mem::take(&mut self.pages.retained_home_display);
+        let retained = role == Role::Home && std::mem::take(&mut self.pages.retained_home_device);
         if retained || self.pages.scope(role).is_some() {
             self.pages.retire_device(role);
             self.pages.permits.remove(&role);
@@ -1058,7 +1054,7 @@ impl Core {
         for role in [Role::Home, Role::Shell] {
             if role == Role::Home && sidebar_over_home {
                 let revision = self.pages.permits.get(&role).map(|p| p.wire.revision);
-                if self.pages.keep_home_display() {
+                if self.pages.suspend_home_device() {
                     if let Some(revision) = revision {
                         self.emit_page(role, Event::SuspendPage { revision });
                     }

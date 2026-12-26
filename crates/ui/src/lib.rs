@@ -378,6 +378,10 @@ impl Context {
     }
 
     pub fn send(&mut self, cmd: Command) {
+        // Cover pointer, footer, keyboard and pad submissions during a reread.
+        if self.remote_suspended && matches!(cmd, Command::Field { .. }) {
+            return;
+        }
         if self.role == Role::Home {
             let task = match &cmd {
                 Command::Game {
@@ -647,22 +651,10 @@ impl Context {
                 }
             }
         }
-        // Item menus and nested confirmations keep the parent sheet visible,
-        // but only the top page owns a live input capability.
-        if p.as_ref().is_some_and(|p| {
-            p.style == Style::Menu
-                || (p.dialog()
-                    && self
-                        .remote
-                        .as_ref()
-                        .is_some_and(|panel| panel.order.is_some()))
-                || (self.sidebar() && p.dialog())
-                || p.id.starts_with("confirm.quick.")
-                || matches!(
-                    p.id.as_str(),
-                    "layout.reset" | "layout.group.confirm" | "proxy.delete" | "proxy.takeover"
-                )
-        }) && self.remote.as_ref().is_some_and(|v| !v.page.dialog())
+        // A dialog overlays the last full sheet. Replacing a dialog never
+        // nests another sheet or grants the parent input authority.
+        if p.as_ref().is_some_and(Page::dialog)
+            && self.remote.as_ref().is_some_and(|v| !v.page.dialog())
         {
             self.underlay = self.remote.take();
         } else if p.as_ref().is_none_or(|p| !p.dialog()) {

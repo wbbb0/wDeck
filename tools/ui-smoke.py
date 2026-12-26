@@ -199,6 +199,23 @@ def exercise_home_tab_handoff(app, tmp):
         destination("library", target(22, "library fixture"), 9)
         navigate("a")
         assert read(link)["command"] == {"Field": dict(revision=22, key="check", value="")}
+        page = target(23, "device.audio")
+        destination("system", page, 11)
+        time.sleep(.25)
+        header = (20, 6, 345, 60)
+        before = ImageGrab.grab().crop(header).tobytes()
+        send(link, {"SuspendPage": {"revision": 23}})
+        activation(12, False)
+        ping(23)
+        time.sleep(.15)
+        assert ImageGrab.grab().crop(header).tobytes() == before, "sidebar removed the settings sheet"
+        activation(13, True)
+        navigate("a")
+        ping(24)
+        send(link, {"Page": dict(page, revision=24)})
+        navigate("a")
+        assert read(link)["command"] == {"Field": dict(revision=24, key="check", value="")}
+        print("Suspended device page remained visible and accepted only renewed actions")
         print("Home focus return keeps its draft and explicit navigation clears old drafts and menus")
 
 

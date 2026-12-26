@@ -4,6 +4,47 @@ import {Footer} from "chrome.slint";
 import {Sheet} from "sheet.slint";
 import {ScrollSurface,ScrollViewport} from "scroll.slint";
 
+// The passive banner and its focused reader share an anchor. Clip only the
+// reveal, keeping text layout and the scroll viewport stable during motion.
+export component NoticeCard inherits Rectangle {
+    in property <float> progress;
+    in property <bool> opened;
+    in property <SheetData> data;
+    in property <[Hint]> hints;
+    in property <int> footer-context;
+    in property <int> input-context;
+    callback pan(string,float);
+    callback click(string);
+    callback hit(string,int);
+    callback wheel(float);
+    callback dismiss();
+    TouchArea {enabled:root.opened;clicked=>{root.dismiss();}}
+    card:=Rectangle {
+        x:parent.width - self.width - Palette.notice-margin;y:Palette.notice-margin;
+        width:Palette.notice-width;
+        private property <length> full-height:min(root.height - 2*Palette.notice-margin,
+            (root.data.extent + root.data.foot + 53)*Palette.u + 2px);
+        height:Palette.notice-height + (full-height - Palette.notice-height)*root.progress;
+        clip:true; border-radius:14*Palette.u;
+        background:Palette.paper; border-color:Palette.line; border-width:1px;
+        TouchArea {}
+        Sheet {
+            x:1px;y:1px;width:parent.width - 2px;
+            height:card.full-height - 53*Palette.u - 2px;
+            compact:true;data:root.data;interactive:root.opened;focus-active:root.opened;
+            input-context:root.input-context;
+            pan(phase,dy)=>{root.pan(phase,dy);}click(id)=>{root.click(id);}
+            wheel(n)=>{root.wheel(n);}
+        }
+        Footer {
+            x:1px;width:parent.width - 2px;
+            height:53*Palette.u;y:card.full-height - self.height - 1px;
+            actions:root.hints;compact:true;context:root.footer-context;
+            hit(action,context)=>{root.hit(action,context);}
+        }
+    }
+}
+
 export component Sidebar inherits Rectangle {
     in property <float> progress;
     in property <int> tab;

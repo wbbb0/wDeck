@@ -256,7 +256,7 @@ pub(super) struct Pages {
     reread_display: HashSet<Role>,
     layout: Option<Role>,
     pub(super) shelf: ShelfTab,
-    pub(super) detail: Option<String>,
+    pub(super) pending_notice: Option<(u64, String)>,
     pub(super) root_picker: bool,
 }
 
@@ -284,6 +284,18 @@ impl Drop for PairingView {
 impl Pages {
     pub(super) fn view(&self, r: Role) -> Option<View> {
         self.stacks.get(&r)?.last().cloned()
+    }
+    pub(super) fn notice_root(&self) -> bool {
+        matches!(
+            self.stacks.get(&Role::Shell).map(Vec::as_slice),
+            Some([View::Notice(_)])
+        )
+    }
+    pub(super) fn take_notice(&mut self, epoch: u64) -> Option<String> {
+        self.pending_notice
+            .take()
+            .filter(|(generation, _)| *generation == epoch)
+            .map(|(_, id)| id)
     }
     fn next(&mut self) -> u64 {
         self.serial += 1;
@@ -530,10 +542,6 @@ impl Core {
                 let out = self.workflow.back(&self.db, id)?;
                 self.import_result(out, true)
             }
-            Some(View::Notice(_)) => {
-                self.pages.detail = None;
-                self.pop(role)
-            }
             Some(_) => self.pop(role),
             None => match role {
                 Role::Shell | Role::Switcher => self.return_from_layer(),
@@ -566,23 +574,22 @@ impl Core {
             Route::Steam => self.steam(),
         }
     }
-    pub(super) fn open_shelf(&mut self) -> Result<()> {
+    pub(super) fn open_shelf(&mut self, notice: Option<String>) -> Result<()> {
         let role = Role::Shell;
         if self.pages.layout == Some(role) {
             self.leave_layouts()?;
         }
         self.clear(role);
+        if let Some(id) = notice {
+            return self.push(role, View::Notice(id));
+        }
         let tab = self.pages.shelf;
         if tab == ShelfTab::Controls {
             self.workers.queue(Work::ReadMain);
             self.workers
                 .queue(Work::Refresh(workers::DeviceLane::Audio));
         }
-        self.push(role, View::Shelf(tab))?;
-        if let Some(id) = self.pages.detail.clone() {
-            self.push(role, View::Notice(id))?;
-        }
-        Ok(())
+        self.push(role, View::Shelf(tab))
     }
     pub(super) fn render_page(&mut self, r: Role) -> Result<()> {
         let Some(view) = self.pages.view(r) else {
@@ -691,19 +698,36 @@ impl Core {
                     .notices
                     .task(id)
                     .is_some_and(|task| self.openable_task(&task));
-                self.notices.page(Some(id), live)
+                let mut page = self.notices.page(Some(id), live);
+                if self.pages.notice_root() {
+                    page.id = format!("popup.{}", page.id);
+                }
+                page
             }
         };
         self.present(r, view, p);
         self.status();
         Ok(())
     }
+    pub(super) fn system_notice(&mut self, event: notices::Wire) -> Result<()> {
+        let done = self.focus.valid(self.focus.epoch, Role::Shell)
+            && self.pages.notice_root()
+            && matches!(self.pages.view(Role::Shell), Some(View::Notice(id)) if self.notices.action_succeeded(&id, &event));
+        if let Some(toast) = self.notices.handle(event) {
+            self.toast(toast);
+        }
+        if done && !self.monitor.motion.closing(self.focus.epoch) {
+            return self.return_from_layer();
+        }
+        self.update_notices()
+    }
     pub(super) fn update_notices(&mut self) -> Result<()> {
         self.status();
-        if self
-            .focus
-            .active()
-            .is_some_and(|t| t.role == Some(Role::Shell))
+        if !self.monitor.motion.closing(self.focus.epoch)
+            && self
+                .focus
+                .active()
+                .is_some_and(|t| t.role == Some(Role::Shell))
             && matches!(
                 self.pages.view(Role::Shell),
                 Some(View::Shelf(ShelfTab::Notices) | View::Notice(_))
@@ -711,7 +735,6 @@ impl Core {
         {
             if matches!(self.pages.view(Role::Shell), Some(View::Notice(id)) if !self.notices.contains(&id))
             {
-                self.pages.detail = None;
                 self.pop(Role::Shell)?;
             } else {
                 self.render_page(Role::Shell)?;
@@ -1073,7 +1096,6 @@ impl Core {
                 };
                 match self.notices.action(detail, key)? {
                     notices::Effect::List => {
-                        self.pages.detail = None;
                         if detail.is_some() {
                             self.pop(r)?;
                         } else {
@@ -1081,7 +1103,6 @@ impl Core {
                         }
                     }
                     notices::Effect::Detail(id) => {
-                        self.pages.detail = Some(id.clone());
                         self.push(r, View::Notice(id))?;
                     }
                     notices::Effect::Task(id) => self.visit_task(&id)?,
@@ -1286,6 +1307,25 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn banner_promotion_is_one_shot_and_does_not_retarget_the_shelf() {
+        let mut pages = Pages {
+            pending_notice: Some((42, "old".into())),
+            ..Pages::default()
+        };
+        assert!(pages.take_notice(43).is_none());
+        assert!(pages.take_notice(42).is_none());
+        pages.pending_notice = Some((44, "live".into()));
+        let item = View::Notice(pages.take_notice(44).unwrap());
+        assert!(pages.take_notice(44).is_none());
+        pages.stacks.insert(Role::Shell, vec![item.clone()]);
+        assert!(pages.notice_root());
+        pages
+            .stacks
+            .insert(Role::Shell, vec![View::Shelf(ShelfTab::Notices), item]);
+        assert!(!pages.notice_root());
+    }
+
     #[test]
     fn speed_readback_keeps_adjustment_but_revokes_the_prior_write() {
         let db = rusqlite::Connection::open_in_memory().unwrap();

@@ -15,6 +15,7 @@ struct Sidebar {
     keyboard: touch::Overlay,
     tab: ShelfTab,
     page: Option<String>,
+    saved_rail: Option<bool>,
 }
 impl Sidebar {
     fn select(&mut self, c: &mut Context, tab: ShelfTab) {
@@ -49,6 +50,11 @@ impl wdeck_ui::Application for Sidebar {
             return;
         }
         match event {
+            Action::Receive(Event::Activation { active: false, .. }) => {
+                if let Some(rail) = self.saved_rail.take() {
+                    c.w.set_on_rail(rail);
+                }
+            }
             Action::Receive(Event::Tabs { tab }) => {
                 if self.tab != tab {
                     c.w.set_on_rail(false);
@@ -59,6 +65,11 @@ impl wdeck_ui::Application for Sidebar {
             Action::Receive(Event::Page(_)) => {
                 let next = c.remote.as_ref().map(|panel| &panel.page);
                 if next.map(|p| p.id.as_str()) != self.page.as_deref() {
+                    if next.is_some_and(|p| p.floating_reader()) {
+                        self.saved_rail.get_or_insert(c.w.get_on_rail());
+                    } else if let Some(rail) = self.saved_rail.take() {
+                        c.w.set_on_rail(rail);
+                    }
                     if next.is_some_and(|p| !p.shelf_root()) {
                         c.w.set_on_rail(false);
                     }
@@ -93,7 +104,9 @@ impl wdeck_ui::Application for Sidebar {
             c.w.set_shelf_tabs(model(tabs.collect()));
         }
         c.w.set_tab(self.tab.index() as i32);
-        let back = if c.remote.as_ref().is_some_and(|p| p.page.shelf_root()) {
+        let back = if c.w.get_floating_reader()
+            || c.remote.as_ref().is_some_and(|p| p.page.shelf_root())
+        {
             "收起"
         } else {
             "返回"

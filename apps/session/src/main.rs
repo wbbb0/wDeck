@@ -697,10 +697,7 @@ impl Core {
                 recv(saves)->ev=>match self.archives.handle(&self.db,ev?){
                     Ok(out)=>self.save_result(out)?,Err(_)=>self.inform("存档操作未完成，请检查备份位置"),
                 },
-                recv(system)->ev=>{
-                    if let Some(toast)=self.notices.handle(ev?){self.toast(toast);}
-                    self.update_notices()?;
-                },
+                recv(system)->ev=>self.system_notice(ev?)?,
             }
             if self.monitor.native_epoch.is_some() {
                 self.sync_native()?;

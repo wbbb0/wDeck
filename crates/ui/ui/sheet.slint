@@ -481,7 +481,7 @@ export component Sheet inherits Rectangle {
                     }
                 }
             }
-            if root.extent>self.height : Rectangle {
+            if root.extent>viewport.height + 0.5px : Rectangle {
                 x:parent.width - (root.compact ? 6 : 11)*Palette.u; y:8*Palette.u;
                 width:3*Palette.u;height:parent.height - 2*self.y;background:Palette.line; border-radius:self.width;
                 Rectangle {

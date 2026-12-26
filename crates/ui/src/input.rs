@@ -456,7 +456,11 @@ impl Context {
                 return self.page_shortcut(n);
             }
         }
-        let shell = self.shell_panel();
+        let floating = self.w.get_floating_reader();
+        if floating && matches!(event, Action::Tab(_) | Action::Nav(Nav::Lb | Nav::Rb)) {
+            return None;
+        }
+        let shell = self.shell_panel() && !floating;
         let rail = shell && self.w.get_on_rail();
         if shell
             && (matches!(event, Action::Tab(_) | Action::Nav(Nav::Lb | Nav::Rb))

@@ -80,13 +80,7 @@ impl Core {
             }
         }
         if let Command::Notice { id, revision } = msg.command {
-            if r == Role::Shell
-                && generation == self.focus.epoch
-                && self
-                    .notice
-                    .as_ref()
-                    .is_some_and(|n| n.id == id && n.generation == revision)
-            {
+            if r == Role::Shell && generation == self.focus.epoch {
                 self.open_notice(&id, revision)?;
             }
             return Ok(());
@@ -169,10 +163,9 @@ impl Core {
             Command::Terminate { id, run } if r == Role::Switcher => {
                 self.terminate_run(&id, &run)?
             }
-            Command::Shelf { tab } if r == Role::Shell => {
+            Command::Shelf { tab } if r == Role::Shell && !self.pages.notice_root() => {
                 self.pages.shelf = tab;
-                self.pages.detail = None;
-                self.open_shelf()?;
+                self.open_shelf(None)?;
             }
             Command::SettingsCategory(category) if r == Role::Home => {
                 self.settings_category(r, category)?
@@ -681,11 +674,18 @@ impl Core {
         Ok(())
     }
     pub(super) fn open_notice(&mut self, id: &str, revision: u64) -> Result<()> {
-        if !self.notices.exists(id, revision) {
+        // The passive banner owns no input. Only promote that exact live banner
+        // and bind its reader to the focus transaction that replaces it.
+        if !self.focus.passive_shell_visible()
+            || !self.notice.as_ref().is_some_and(|n| {
+                n.id == id && n.generation == revision && n.visible_until > Instant::now()
+            })
+            || !self.notices.active(id, revision)
+        {
             return Ok(());
         }
-        self.pages.shelf = ShelfTab::Notices;
-        self.pages.detail = Some(id.into());
-        self.layer(Role::Shell, false)
+        self.layer(Role::Shell, false)?;
+        self.pages.pending_notice = Some((self.focus.epoch, id.to_owned()));
+        Ok(())
     }
 }

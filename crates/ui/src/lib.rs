@@ -62,6 +62,12 @@ pub fn sync_rows<T: Clone + PartialEq + 'static>(
 mod row_tests {
     use super::*;
     #[test]
+    fn home_is_a_global_shortcut_without_a_footer_hint() {
+        assert!(OperationHint::new(Nav::Home, "后台").render().is_none());
+        assert!(OperationHint::new(Nav::Lt, "主页").render().is_some());
+    }
+
+    #[test]
     fn changed_rows_retain_the_model_identity_across_scroll_and_resize() {
         let input = model(vec![4, 5, 6]);
         for next in [
@@ -112,7 +118,7 @@ impl<'a> OperationHint<'a> {
         self
     }
     fn render(self) -> Option<Hint> {
-        (self.show_hint && !self.label.is_empty())
+        (self.show_hint && self.nav != Nav::Home && !self.label.is_empty())
             .then(|| hint(self.nav, self.label, self.emphasis, self.disabled))
     }
 }
@@ -1080,7 +1086,7 @@ impl Runtime {
                     if c.w.get_secret() || switched {
                         c.end_edit();
                     }
-                    if switched {
+                    if switched || (!active && c.w.get_floating_reader()) {
                         c.local = None;
                         c.set_page(None);
                     }
@@ -1186,6 +1192,9 @@ impl Runtime {
                 )
         });
         c.w.set_show_detail(false);
+        c.w.set_floating_reader(
+            c.role == Role::Shell && c.remote.as_ref().is_some_and(|p| p.page.floating_reader()),
+        );
         c.w.set_wide_editor(editor);
         c.w.set_subpage(full && (c.role == Role::Home || editor));
         let settings_preview = c.render_categories();

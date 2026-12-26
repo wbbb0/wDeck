@@ -633,6 +633,7 @@ impl Core {
         }
         self.launch_focused(&id);
         if self.owner_task().as_ref() != Some(&id) {
+            let (name, _) = self.task_identity(&id);
             self.banner(Toast {
                 id,
                 title: if decision == LaunchDecision::Notify {
@@ -641,7 +642,7 @@ impl Core {
                     "应用已就绪"
                 }
                 .into(),
-                body: "按 Home 查看".into(),
+                body: name,
                 ..Default::default()
             });
         }

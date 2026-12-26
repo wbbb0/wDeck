@@ -848,6 +848,11 @@ impl Page {
             index += 1;
         }
     }
+    /// An independent reader over the current app, without a sidebar rail.
+    pub fn floating_reader(&self) -> bool {
+        self.style == Style::Reader && self.id.starts_with("popup.")
+    }
+
     pub fn shelf_root(&self) -> bool {
         self.id.starts_with("rail.")
     }

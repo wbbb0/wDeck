@@ -354,7 +354,23 @@ impl Notices {
         })
     }
 
+    /// Match the acknowledgement before handle() retires its request. A
+    /// source can close the native notification before acknowledging it.
+    pub fn action_succeeded(&self, id: &str, wire: &Wire) -> bool {
+        let Wire::Result {
+            request: Some(request),
+            ok: true,
+            ..
+        } = wire
+        else {
+            return false;
+        };
+        self.get(id).is_some_and(|notice| matches!(&notice.source,
+            Source::System(native) if native.pending.is_some_and(|p| !p.remove && p.request == *request)))
+    }
+
     /// Captured IDs remain valid for historical detail after the native notice closes.
+    #[cfg(test)]
     pub fn exists(&self, id: &str, generation: u64) -> bool {
         self.get(id)
             .is_some_and(|notice| notice.toast.generation == generation)
@@ -1301,7 +1317,10 @@ for line in sys.stdin:
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
         assert!(matches!(result, Wire::Result { ok: true, .. }));
-        notices.handle(result);
+        assert!(notices.action_succeeded(id, &result));
+        assert!(!notices.action_succeeded("other", &result));
+        notices.handle(result.clone());
+        assert!(!notices.action_succeeded(id, &result));
         assert!(notices.contains(id));
         let next = |notices: &mut Notices| {
             let event = notices

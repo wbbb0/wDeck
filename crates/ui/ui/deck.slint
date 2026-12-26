@@ -6,7 +6,7 @@ import {AppGrid} from "appgrid.slint";
 import {Sheet,Document} from "sheet.slint";
 import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, Cover, ShelfItem, MotionPhase, HomeEntry, LaunchBounds} from "theme.slint";
 import {BottomKeycap, Editor, TouchPanel} from "keyboard.slint";
-import {Sidebar,Switcher,TaskArt} from "layers.slint";
+import {Sidebar,Switcher,TaskArt,NoticeCard} from "layers.slint";
 import {ScrollInput} from "scroll.slint";
 import {DeviceMapView, MapData, MapFace} from "device-map.slint";
 import {MapKey} from "device-keys.slint";
@@ -168,6 +168,9 @@ export component Deck inherits Window {
     in property <string> message;
     in property <string> toast;
     in property <string> toast-body;
+    in property <bool> floating-reader;
+    out property <float> notice-width:(Palette.notice-width - 2px)/Palette.u;
+    out property <float> notice-view-height:(self.height - 2*Palette.notice-margin - 2px)/Palette.u - 53;
     in property <bool> volume-visible;
     in property <int> volume-percent;
     in property <bool> volume-muted;
@@ -383,7 +386,14 @@ export component Deck inherits Window {
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);} outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
         pan(phase,dy)=>{root.scroll-input("switcher",phase,dy);}
     }
-    if role=="shell" && !wide-editor : Sidebar {
+    if role=="shell" && floating-reader && active : NoticeCard {
+        data:root.data;hints:root.hints;progress:root.layer-progress;
+        opened:!root.closing;input-context:root.dialog-context;footer-context:root.footer-context;
+        pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
+        click(id)=>{root.click(id);}dismiss=>{root.action("B");}
+        hit(id,context)=>{root.footer-action(id,context);}wheel(n)=>{root.wheel(0,n);}
+    }
+    if role=="shell" && !wide-editor && !floating-reader : Sidebar {
         tabs:root.shelf-tabs;
         progress:root.layer-progress;
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
@@ -472,7 +482,6 @@ export component Deck inherits Window {
             : root.motion-busy ? max(0,1-root.slide-progress*2) : 1;
         over-art:root.artwork && !root.editing && !root.modal;
         art-progress:root.have-recent ? root.displacement : 1;dragging:root.dragging;
-        show-home:root.sheet-mode && !root.modal && !root.editing && !root.dropdown;
         context:root.footer-context;
         hit(id,context)=>{root.footer-action(id,context);}
         if root.role=="switcher" && !root.modal && !root.editing && root.memory.available!="" : MemoryMeter {
@@ -483,7 +492,7 @@ export component Deck inherits Window {
         }
     }
     if (message!="" && active) || (toast!="" && !active && role=="shell") : Banner {
-        x:root.width - self.width - 18*Palette.u;y:root.active ? root.height - self.height - 63*Palette.u : 18*Palette.u;
+        x:root.width - self.width - Palette.notice-margin;y:root.active ? root.height - self.height - 63*Palette.u : Palette.notice-margin;
         heading:root.active ? "" : root.toast;
         message:root.active ? root.message : root.toast-body;
         hit=>{root.action(root.active ? "ClearMessage" : "Toast");}

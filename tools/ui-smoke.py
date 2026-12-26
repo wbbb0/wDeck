@@ -1437,7 +1437,52 @@ def exercise_notices(app, out, tmp):
         snap("empty")
         nav("a","x")
         fence()
-        print("Shell notification feed, reader, focus and actions passed")
+        # Promote the already mapped, passive shell without going via the shelf.
+        send(link,{"Theme":dict(light=False,accent=4)})
+        def activate(gen, active):
+            send(link,{"Activation":dict(generation=gen,active=active,visible=True,task="shell")})
+        activate(2,False)
+        send(link,{"Toast":dict(id="item",generation=7,title="等待确认入库",
+                                body="星空旅人 已完成解压。请核对游戏目录和启动入口。")})
+        banner=snap("banner")
+        xd("mousemove",1200,75,"click",1)
+        expect({"Notice":dict(id="item",revision=7)})
+        popup=dict(doc,id="popup.notices.detail.item",revision=39,title="等待确认入库",
+                   note="导入任务 · 17:40",body="星空旅人 已完成解压。\n\n请核对游戏目录和启动入口，确认后即可将游戏加入库。",
+                   fields=[action,dict(action,label="打开文件管理",key="folder"),remove])
+        send(link,{"Page":None})
+        show(popup)
+        activate(3,True)
+        send(link,{"Toast":None})
+        expanded=snap("popup")
+        # Top right only, no tab rail or background tint. The second action
+        # must be reachable after unhandled rail/shoulder inputs.
+        def extent(frame):
+            background=frame.getpixel((0,0))
+            return [y for y in range(720) if frame.getpixel((800,y)) != background]
+        compact,full=extent(banner),extent(expanded)
+        assert compact and full and abs(min(full)-min(compact))<=2
+        assert max(compact)+100 < max(full) < 680
+        assert expanded.getpixel((780,660))==expanded.getpixel((0,0))
+        nav("left","lb","rb","down","a")
+        field(39,"folder")
+        nav("up","a")
+        field(39,"open-task")
+        show(dict(popup,revision=40,body="第一行\n"+"这是较长的正文。\n"*70))
+        nav("a")
+        fence()
+        nav(*(["rt"]*14))
+        snap("popup-scroll")
+        nav("a")
+        field(40,"folder")
+        nav("b")
+        expect("Back")
+        activate(4,False)
+        activate(5,True)
+        show(page)
+        nav("a")
+        field(30,"open.0")
+        print("Shell notification feed, floating reader, focus and actions passed")
 
 def exercise_settings_categories(app, out, tmp):
     with client(app, "home", tmp) as (link, win):

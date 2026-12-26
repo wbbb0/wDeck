@@ -528,9 +528,6 @@ impl Core {
             }
             return self.return_from_layer();
         }
-        if role == Role::Shell {
-            self.pages.detail = None;
-        }
         self.layer(role, false)
     }
     pub(super) fn request_focus(&mut self, scene: Scene) -> Result<()> {
@@ -1067,9 +1064,20 @@ impl Core {
                 self.start_bottom();
             }
         }
+        // Prepare the document before the active frame. Keep the compact
+        // banner painted until the same window owns focus.
+        let popup = self.pages.take_notice(generation).filter(|id| {
+            owner.role == Some(Role::Shell) && self.notices.contains(id) && !self.control.power_menu
+        });
+        let expanding = popup.is_some();
+        if expanding {
+            self.open_shelf(popup)?;
+        }
         if !s.layer.as_ref().is_some_and(|l| l.passive) {
             self.notice = None;
-            self.ui.emit(Role::Shell, Event::Toast(None));
+            if !expanding {
+                self.ui.emit(Role::Shell, Event::Toast(None));
+            }
             self.send_input(Input::SetNotice(None))?;
         }
         if self.remove_after.contains(&Role::Files) && s.base.role != Some(Role::Files) {
@@ -1152,6 +1160,9 @@ impl Core {
                     );
                 }
             }
+            Some(Role::Shell) if expanding => {
+                self.ui.emit(Role::Shell, Event::Toast(None));
+            }
             Some(Role::Shell) => {
                 self.ui.emit(
                     Role::Shell,
@@ -1159,7 +1170,7 @@ impl Core {
                         tab: self.pages.shelf,
                     },
                 );
-                self.open_shelf()?;
+                self.open_shelf(None)?;
                 if std::mem::take(&mut self.control.power_menu) {
                     self.open(Role::Shell, Route::Power)?;
                 }

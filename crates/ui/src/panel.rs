@@ -351,6 +351,8 @@ impl Panel {
             w.get_detail_width()
         } else if w.get_show_detail() && !p.dialog() && self.choice.is_none() {
             w.get_view_w() - w.get_detail_width()
+        } else if compact && p.floating_reader() {
+            w.get_notice_width()
         } else if compact {
             w.get_sidebar_width()
         } else if p.id == "settings.categories" {
@@ -388,6 +390,8 @@ impl Panel {
             } else {
                 w.get_dialog_h()
             }) - 24.
+        } else if compact && p.floating_reader() {
+            w.get_notice_view_height()
         } else if compact {
             w.get_view_h() - 53.
         } else {

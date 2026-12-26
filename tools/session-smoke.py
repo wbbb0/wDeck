@@ -99,10 +99,24 @@ def motion():
         time.sleep(.16)
 
     return_home()
-    # Warm launch drives the Home exit animation. Reopening Home must restore
-    # its input before a repeat launch of the same preserved Files window.
-    key("Return")
+    # Warm resume uses the switcher's preview over Home. Cancel there,
+    # then retry and verify we reach the original window, not the grid.
+    run("xdotool","key","Return")
+    wait("后台")
+    run("xdotool","key","Escape")
+    wait("主页")
+    time.sleep(.16)
+    # An explicit Home request during expansion also returns directly.
+    run("xdotool","key","Return")
+    wait("后台")
+    run("xdotool","key","ctrl+alt+h")
+    wait("主页")
+    time.sleep(.16)
+    # Previous and a controller Home double-tap share previous().
+    run("xdotool","key","ctrl+alt+Left")
+    wait("后台")
     wait("文件管理")
+    assert int(run("xdotool","getwindowfocus"))==files_window
     return_home()
     width,height=map(int,run("xdotool","getdisplaygeometry").split())
     unit=min(width/960,height/536)
@@ -113,7 +127,7 @@ def motion():
     wait("文件管理")
     assert int(run("xdotool","getwindowfocus"))==files_window
     stop()
-    print("Home, Files and switcher focus, LT underlay, keyboard and pointer passed")
+    print("Home, Files, switcher focus, LT underlay, cancelled resume, Previous and pointer passed")
 
 def control_layout():
     # Return from the theme page to Appearance, then open the dual-column catalog.

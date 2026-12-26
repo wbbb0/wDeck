@@ -83,7 +83,8 @@ export component Deck inherits Window {
         duration:!root.active || !root.sidebar-view || Palette.reduced ? 0ms : root.closing ? 150ms : 195ms;
         easing:cubic-bezier(0.2,0.78,0.23,1);
     }
-    out property <bool> returning-task:motion-mode==MotionPhase.shrink-home && motion-reversing && closing;
+    private property <bool> resume-from-home:role=="switcher" && motion-mode==MotionPhase.expand-from-home;
+    out property <bool> returning-task:(motion-mode==MotionPhase.shrink-home || resume-from-home) && motion-reversing && closing;
     out property <float> slide-progress: !launch-handoff && motion-mode!=MotionPhase.idle
         && motion-mode!=MotionPhase.hold-task && closing && !returning-task ? 1 : 0;
     animate slide-progress {
@@ -340,7 +341,7 @@ export component Deck inherits Window {
         grid-hero:root.grid-hero;grid-previous:root.grid-previous;grid-blend:root.grid-blend;
         displacement:root.displacement;dragging:root.dragging;
     }
-    if switcher-visible && motion-mode!=MotionPhase.hold-task : Switcher {
+    if switcher-visible && !resume-from-home && motion-mode!=MotionPhase.hold-task : Switcher {
         y:0px;width:root.width;height:root.height;data:root.switcher-data;
         closing:root.motion-busy && !root.nested-sidebar;direction:root.direction;footer-height:root.switcher-footer;
         motion-mode:root.motion-mode;entry:root.enter-progress;travel:root.slide-progress;
@@ -569,7 +570,7 @@ export component Deck inherits Window {
         touch(kind,x,y)=>{root.touch(kind,x,y);}
     }
     if !editing && (active || (role=="home" && scene-visible)) && (!closing || role=="switcher" || role=="home")
-        && (role!="switcher" || (switcher-visible && motion-mode!=MotionPhase.shrink-home && motion-mode!=MotionPhase.hold-task))
+        && (role!="switcher" || (switcher-visible && !resume-from-home && motion-mode!=MotionPhase.shrink-home && motion-mode!=MotionPhase.hold-task))
         && (dropdown || !modal || !dialog-buttons || editing) && (foot>0px || (sidebar-view && modal)) : Footer {
         visible:root.home-chrome>0;
         y:parent.height - self.height;height:max(root.foot,53*Palette.u);actions:root.hints;
@@ -582,8 +583,9 @@ export component Deck inherits Window {
         hit(id,context)=>{root.footer-action(id,context);}
         memory:root.role=="switcher" && !root.nested-sidebar && !root.modal ? root.memory : {};
     }
-    if root.role=="home" && !root.launch-visible && !root.launch-handoff
-        && ((root.motion-mode==MotionPhase.expand-from-home && root.motion-busy) || root.motion-mode==MotionPhase.launch-waiting) : TaskArt {
+    if (root.switcher-visible && root.resume-from-home && (!root.returning-task || root.slide-progress>0))
+        || (root.role=="home" && !root.launch-visible && !root.launch-handoff
+            && ((root.motion-mode==MotionPhase.expand-from-home && root.motion-busy) || root.motion-mode==MotionPhase.launch-waiting)) : TaskArt {
         x:(1-root.slide-progress)*root.motion-x*root.width;
         y:(1-root.slide-progress)*root.motion-y*root.height;
         width:root.width*(root.motion-width + root.slide-progress*(1-root.motion-width));

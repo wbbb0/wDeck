@@ -133,6 +133,22 @@ impl Motion {
     pub fn closing(&self, epoch: u64) -> bool {
         self.exit.as_ref().is_some_and(|e| e.generation == epoch)
     }
+    // During direct resume the switcher is only a presentation layer.
+    // Repeated shortcuts must not treat it as an open task grid.
+    fn resuming_from_home(&self, epoch: u64) -> bool {
+        self.exit.as_ref().is_some_and(|exit| {
+            exit.generation == epoch
+                && exit.role == Role::Switcher
+                && match &exit.step {
+                    ExitStep::Prepared(motion) => motion.visual.kind == MotionKind::ExpandFromHome,
+                    ExitStep::Depart => exit
+                        .visual
+                        .as_ref()
+                        .is_some_and(|v| v.kind == MotionKind::ExpandFromHome),
+                    ExitStep::ReplaceBase { source } => source == "home",
+                }
+        })
+    }
     pub fn set_anchor(&mut self, task: String, rect: Option<LaunchRect>) {
         self.forget_anchor(&task);
         if let Some(rect) = rect.filter(|rect| rect.fits()) {
@@ -394,6 +410,17 @@ impl Core {
         let Some(exit) = self.monitor.motion.finish(generation, Some(role)) else {
             return Ok(false);
         };
+        // The grid is never shown during a direct resume. Retract the
+        // pinned frame to Home and wait for that paint before removing the layer.
+        if role == Role::Switcher
+            && exit
+                .visual
+                .as_ref()
+                .is_some_and(|v| v.kind == MotionKind::ExpandFromHome)
+        {
+            self.hold_for_base("home", "home".into());
+            return Ok(true);
+        }
         let source = match &exit.step {
             ExitStep::Prepared(motion) => Some(motion.visual.source.as_str()),
             ExitStep::ReplaceBase { source } => Some(source.as_str()),
@@ -485,11 +512,23 @@ impl Core {
                 .active()
                 .is_some_and(|t| t.role == Some(Role::Home))
         {
-            let (_, art) = self.task_identity(id);
-            let mut spec = visual(MotionKind::ExpandFromHome, "home", Some(id));
             self.monitor.motion.waiting_launch = None;
-            spec.art = art;
+            if self.theme.reduced || self.control.leaving.is_some() {
+                return self.go(id);
+            }
+            let mut spec = visual(MotionKind::ExpandFromHome, "home", Some(id));
             spec.rect = self.monitor.motion.anchor_for(id);
+            // Only a newly verified launch completes the Home waiting screen.
+            // Live tasks use the switcher's identity-checked preview, including
+            // when the user double-presses Home instead of selecting a tile.
+            if launch_target.is_none() {
+                return self.open_switcher(Move {
+                    destination: id.into(),
+                    direction: 0,
+                    visual: spec,
+                });
+            }
+            spec.art = self.task_identity(id).1;
             return self.motion_exit_to(Role::Home, id, 0, Some(spec), launch_target);
         }
         self.go(id)
@@ -515,6 +554,10 @@ impl Core {
         if source == "home" {
             if owner.role != Some(Role::Switcher) {
                 return self.go("home");
+            }
+            if self.monitor.motion.resuming_from_home(self.focus.epoch) {
+                self.reverse_exit(Role::Switcher)?;
+                return Ok(());
             }
             return self.motion_exit(
                 Role::Switcher,
@@ -711,6 +754,9 @@ impl Core {
             return self.show_home();
         }
         if self.focus.valid(self.focus.epoch, Role::Switcher) {
+            if self.monitor.motion.resuming_from_home(self.focus.epoch) {
+                return Ok(());
+            }
             return self.depart(id, 0);
         }
         if self.owner_task().as_deref() == Some("home") {
@@ -814,6 +860,42 @@ mod tests {
             direction: 0,
             visual: visual(MotionKind::ShrinkHome, "game", Some("game")),
         }
+    }
+
+    #[test]
+    fn direct_resume_is_not_a_task_grid_or_a_new_launch() {
+        let mut motion = Motion::default();
+        let expanding = visual(MotionKind::ExpandFromHome, "home", Some("game"));
+        let exit = |role, visual, step| Exit {
+            generation: 7,
+            role,
+            destination: "game".into(),
+            direction: 0,
+            visual: Some(visual),
+            launch_target: None,
+            step,
+        };
+        motion.start(exit(
+            Role::Switcher,
+            visual(MotionKind::HoldTask, "home", None),
+            ExitStep::Prepared(Move {
+                destination: "game".into(),
+                direction: 0,
+                visual: expanding.clone(),
+            }),
+        ));
+        assert!(motion.resuming_from_home(7));
+        motion.start(exit(Role::Switcher, expanding.clone(), ExitStep::Depart));
+        assert!(motion.resuming_from_home(7));
+        assert!(!motion.resuming_from_home(8));
+        motion.start(exit(Role::Home, expanding, ExitStep::Depart));
+        assert!(!motion.resuming_from_home(7));
+        motion.start(exit(
+            Role::Switcher,
+            visual(MotionKind::ExpandTask, "home", Some("game")),
+            ExitStep::Depart,
+        ));
+        assert!(!motion.resuming_from_home(7));
     }
 
     #[test]

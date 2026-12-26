@@ -1089,17 +1089,22 @@ impl Runtime {
                         Some(MotionKind::LaunchWaiting) => MotionPhase::LaunchWaiting,
                         None => MotionPhase::Idle,
                     };
-                    // Cancelling a shrink asks us to cover Home with the same
-                    // source again. Restore it from the current geometry before
-                    // acknowledging the replacement base, keeping its frame pinned.
+                    // A cancelled Home transition requests a hold at its
+                    // original endpoint. Reverse the same geometry and frame
+                    // before acknowledging the new token.
                     if c.role == Role::Switcher
                         && mode == MotionPhase::HoldTask
                         && token != 0
-                        && c.w.get_motion_mode() == MotionPhase::ShrinkHome
                         && c.w.get_closing()
                         && visual
                             .as_ref()
-                            .is_some_and(|v| v.source == c.w.get_origin_card().id.as_str())
+                            .is_some_and(|v| match c.w.get_motion_mode() {
+                                MotionPhase::ShrinkHome => {
+                                    v.source == c.w.get_origin_card().id.as_str()
+                                }
+                                MotionPhase::ExpandFromHome => v.source == "home",
+                                _ => false,
+                            })
                     {
                         c.exit_token = Some(token);
                         c.w.set_motion_reversing(true);
@@ -1160,10 +1165,12 @@ impl Runtime {
                     c.w.set_motion_anchored(rect.is_some());
                     c.w.set_motion_reversing(false);
                     c.exit_token = (token != 0).then_some(token);
-                    if matches!(
-                        mode,
-                        MotionPhase::ExpandFromHome | MotionPhase::LaunchWaiting
-                    ) {
+                    if c.role == Role::Home
+                        && matches!(
+                            mode,
+                            MotionPhase::ExpandFromHome | MotionPhase::LaunchWaiting
+                        )
+                    {
                         if let Some(v) = visual {
                             let pix = c.image(&v.art, Size::Cover);
                             let id = v.anchor.as_deref().unwrap_or_default();

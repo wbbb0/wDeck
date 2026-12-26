@@ -1163,8 +1163,31 @@ def exercise_preview(app, tmp):
             send(link, {"Activation": dict(active=False, visible=False, generation=2, task="switcher")})
             send(link, {"Tasks": [dict(card, paused=True, foreground=False)]})
             send(link, {"Activation": dict(active=True, visible=True, generation=3, task="switcher")})
-            switcher_motion(link, 3, "hold_task", card["id"], token=322)
+            # A direct resume from Home must grow the paused window, not
+            # the launch artwork or a grid. Home itself has no preview.
+            switcher_motion(link, 3, "hold_task", "home", token=322)
             assert read(link)["command"] == {"TransitionDone": 322}
+            expect_preview(False)
+            switcher_motion(link, 3, "expand_from_home", "home", card["id"],
+                            card["id"], 323, rect=dict(x=60, y=60, width=220, height=300))
+            end = time.monotonic() + 1
+            while time.monotonic() < end:
+                frame = ImageGrab.grab().convert("RGB")
+                y = frame.height // 5
+                width = frame.crop((0, y, frame.width, y+1)).getchannel("B").tobytes().count(64)
+                if frame.width * .15 < width < frame.width * .97:
+                    break
+            else:
+                raise AssertionError("cached preview missing during Home expansion")
+            switcher_motion(link, 3, "hold_task", "home", token=324)
+            assert read(link)["command"] == {"TransitionDone": 324}
+            expect_preview(False)
+            # Repeat without a tile, as when the user has scrolled away.
+            switcher_motion(link, 3, "expand_from_home", "home", card["id"], card["id"], 325)
+            assert read(link)["command"] == {"TransitionDone": 325}
+            expect_preview(True)
+            switcher_motion(link, 3, "hold_task", card["id"], token=326)
+            assert read(link)["command"] == {"TransitionDone": 326}
             expect_preview(True)
             send(link, {"ForgetPreview": dict(id=card["id"])})
             expect_preview(False)

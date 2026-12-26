@@ -73,7 +73,11 @@ impl Lane {
     }
 }
 
+fn reset_audio(job: &Work) -> bool {
+    matches!(job, Work::Apply { lane: DeviceLane::Audio, key, .. } if key == wdeck_device::RESET_AUDIO)
+}
 pub(super) struct DeviceWorkers {
+    resetting: AtomicBool,
     lanes: [Lane; DeviceLane::ALL.len()],
 }
 
@@ -95,9 +99,15 @@ impl DeviceWorkers {
                 status_queued,
             }
         });
-        Self { lanes }
+        Self {
+            lanes,
+            resetting: AtomicBool::new(false),
+        }
     }
 
+    pub fn finish_audio_reset(&self) {
+        self.resetting.store(false, Ordering::Release);
+    }
     pub fn queue(&self, job: Work) -> bool {
         if matches!(job, Work::Status) {
             let mut accepted = true;
@@ -109,10 +119,22 @@ impl DeviceWorkers {
         if let Work::Refresh(lane) = job {
             return DeviceLane::STATUS.contains(&lane) && self.lanes[lane as usize].queue_status();
         }
-        self.lanes[DeviceLane::for_work(&job) as usize]
-            .jobs
-            .try_send(job)
-            .is_ok()
+        let lane = DeviceLane::for_work(&job);
+        if lane == DeviceLane::Audio
+            && self.resetting.load(Ordering::Acquire)
+            && !matches!(job, Work::Devices { .. })
+        {
+            return false;
+        }
+        let reset = reset_audio(&job);
+        if self.lanes[lane as usize].jobs.try_send(job).is_err() {
+            return false;
+        }
+        // Only the session thread queues work and consumes the completion.
+        if reset {
+            self.resetting.store(true, Ordering::Release);
+        }
+        true
     }
 }
 
@@ -197,6 +219,7 @@ impl Worker {
                 Work::Brightness(_) => Some(super::backlight::main_transaction()),
                 _ => None,
             };
+            let reset = reset_audio(&action);
             let update = if let Work::VolumeStep { target, up } = action {
                 let mut steps = vec![up];
                 while steps.len() < 32 {
@@ -216,6 +239,20 @@ impl Worker {
             } else {
                 self.apply(action, runtime)
             };
+            if reset {
+                let message = match &update {
+                    Some(Update::Page {
+                        result: Ok(page), ..
+                    }) if !page.error.is_empty() => page.error.clone(),
+                    Some(Update::Page {
+                        result: Ok(page), ..
+                    }) => page.note.clone(),
+                    _ => "音频设备已变化，请重新打开声音设置".into(),
+                };
+                if self.report.send(Update::AudioReset(message)).is_err() {
+                    return;
+                }
+            }
             if let Some(update) = update {
                 if self.report.send(update).is_err() {
                     return;
@@ -279,7 +316,10 @@ impl Worker {
                 ..
             } => {
                 let panel = self.panels.get_mut(&role)?;
-                if panel.scope != scope || !scope.live() {
+                // Confirmation transfers ownership to the audio lane. Closing the
+                // panel revokes ordinary edits but cannot cancel a profile reset.
+                let confirmed = self.lane == DeviceLane::Audio && key == wdeck_device::RESET_AUDIO;
+                if panel.scope != scope || (!confirmed && !scope.live()) {
                     return None;
                 }
                 let start = Instant::now();
@@ -288,7 +328,7 @@ impl Worker {
                     Err(DeviceError::Busy)
                 } else {
                     panel.device.apply_scoped(revision, &key, &value, || {
-                        scope.live()
+                        (confirmed || scope.live())
                             && (key != "device.display.main"
                                 || !crate::idle::developer_dark(runtime))
                     })
@@ -411,6 +451,33 @@ fn reload_failed(device: &mut Device, section: &str, error: DeviceError) -> Page
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_owns_audio_writes_until_completion_even_if_the_panel_closes() {
+        let mut receivers = Vec::new();
+        let workers = DeviceWorkers::start(|_, rx, _| receivers.push(rx));
+        let scope = audio::Scope::default();
+        let reset = || Work::Apply {
+            role: Role::Home,
+            key: wdeck_device::RESET_AUDIO.into(),
+            value: String::new(),
+            revision: 1,
+            ticket: 1,
+            lane: DeviceLane::Audio,
+            scope: scope.clone(),
+        };
+        let step = || Work::VolumeStep {
+            target: audio::tests::target(47),
+            up: true,
+        };
+        assert!(workers.queue(reset()));
+        scope.revoke();
+        assert!(!workers.queue(reset()));
+        assert!(!workers.queue(step()));
+        assert!(workers.queue(Work::ReadMain));
+        workers.finish_audio_reset();
+        assert!(workers.queue(step()));
+    }
 
     #[test]
     fn blocked_wireless_lane_does_not_delay_short_controls_and_combines_status_requests() {

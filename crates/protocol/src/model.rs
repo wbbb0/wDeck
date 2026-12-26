@@ -328,6 +328,7 @@ pub enum PendingAction {
     Disconnect,
     MuteAudio,
     SwitchAudio,
+    ResetAudio,
 }
 impl PendingAction {
     pub fn label(self) -> &'static str {
@@ -339,6 +340,7 @@ impl PendingAction {
             Self::Pair => "正在请求配对…",
             Self::Apply => "正在应用…",
             Self::MuteAudio => "正在调整静音…",
+            Self::ResetAudio => "正在重新初始化音频设备…",
             Self::SwitchAudio => "正在切换音频设备…",
         }
     }

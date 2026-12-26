@@ -4926,8 +4926,11 @@ dependencies = [
  "image",
  "libc",
  "raw-window-handle",
+ "sha2",
  "slint",
  "slint-build",
+ "tempfile",
+ "uuid",
  "wdeck-protocol",
  "x11rb",
 ]

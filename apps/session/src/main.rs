@@ -377,6 +377,7 @@ impl Core {
             ..Default::default()
         };
         let mut ui = clients::Clients::new(updates);
+        ui.artwork = Some(paths.art.clone());
         if managed {
             ui.resources.enable();
         }

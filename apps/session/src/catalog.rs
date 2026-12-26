@@ -23,6 +23,7 @@ impl State {
 #[derive(Default)]
 pub(super) struct ScanState {
     visible: HashSet<uuid::Uuid>,
+    logo_times: HashMap<uuid::Uuid, std::time::SystemTime>,
     complete: bool,
     checking: bool,
     roots_unsaved: bool,
@@ -160,6 +161,18 @@ impl Core {
             &self.games,
             manual,
         );
+        let logo_change = if let Some(scan) = catalog.as_ref().filter(|_| outcome.is_ok()) {
+            let times = scan
+                .games
+                .iter()
+                .filter_map(|g| Some((db::steam_id(&g.app_id)?, g.artwork.logo_modified?)))
+                .collect();
+            let changed = self.monitor.catalog.logo_times != times;
+            self.monitor.catalog.logo_times = times;
+            changed
+        } else {
+            false
+        };
         let change = previous != self.monitor.catalog.visible
             || previously_complete != self.monitor.catalog.complete;
         let changed = outcome.as_ref().is_ok_and(|changed| *changed);
@@ -170,7 +183,7 @@ impl Core {
             self.reload()?;
         } else {
             self.protect_roots()?;
-            if change {
+            if change || logo_change || manual {
                 self.library();
             }
         }

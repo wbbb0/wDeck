@@ -33,6 +33,7 @@ struct Client {
     healthy: Instant,
 }
 pub struct Clients {
+    pub(super) artwork: Option<std::path::PathBuf>,
     pub resources: crate::resources::Policy,
     next: u64,
     active: HashMap<Role, Client>,
@@ -42,6 +43,7 @@ pub struct Clients {
 impl Clients {
     pub fn new(sink: Sender<Update>) -> Self {
         Self {
+            artwork: None,
             resources: Default::default(),
             next: 0,
             active: HashMap::new(),
@@ -71,6 +73,12 @@ impl Clients {
         } else {
             Process::new(&binary)
         };
+        cmd.env_remove("WDECK_LOGO_DIR");
+        if role == Role::Home {
+            if let Some(art) = &self.artwork {
+                cmd.env("WDECK_LOGO_DIR", art.join("logo-masks"));
+            }
+        }
         let fd: OwnedFd = peer.into();
         cmd.env("WDECK_PIPE", "stdin")
             .env_remove("WAYLAND_DISPLAY")

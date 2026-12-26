@@ -14,18 +14,18 @@ send, read, key, xd = (ui[k] for k in ("send", "read", "key", "xd"))
 
 def logo_shade(app, out, tmp):
     games = ui["fixtures"](tmp)
+    path = tmp / "logo-mixed.png"
+    logo = Image.new("RGBA", (240, 66))
+    draw = ImageDraw.Draw(logo)
+    draw.rectangle((0, 0, 39, 65), fill="black")
+    draw.rectangle((200, 0, 239, 65), fill="white")
+    logo.save(path)
+    games[0]["art"] = dict(logo=str(path))
     with ui["client"](app, "home", tmp) as (link, _):
+        send(link, {"Library": {"games": games, "apps": []}})
         for light in (False, True):
             color = "white" if light else "black"
-            logo = Image.new("RGBA", (240, 66))
-            draw = ImageDraw.Draw(logo)
-            for left in (0, 200):
-                draw.rectangle((left, 0, left + 39, 65), fill=color)
-            path = tmp / f"logo-{color}.png"
-            logo.save(path)
-            games[0]["art"] = dict(logo=str(path))
             send(link, {"Theme": {"light": light, "reduced": True}})
-            send(link, {"Library": {"games": games, "apps": []}})
             time.sleep(.8)
             frame = ui["screenshot"](out, f"logo-{color}")
             # The gap between strokes must stay clear even in a very wide logo.
@@ -34,8 +34,16 @@ def logo_shade(app, out, tmp):
 
             center, far = level(175), level(780)
             assert abs(center - far) < 12, (light, center, far)
-            edge = [level(x) for x in range(74, 124)]
-            assert max(edge) - min(edge) > 75, (light, edge)
+            gap = [level(x) for x in range(120, 220)]
+            assert max(gap) - min(gap) < 12, (light, gap)
+            # Only the low-contrast stroke needs a rim. Sample just outside
+            # each stroke, avoiding anti-aliased pixels inside the artwork.
+            left = [level(x) for x in range(92, 103)]
+            right = [level(x) for x in range(239, 249)]
+            if light:
+                assert min(right) < 180 and min(left) > 235, (left, right)
+            else:
+                assert max(left) > 75 and max(right) < 20, (left, right)
 
 
 def exercise(app, out, tmp):

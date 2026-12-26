@@ -11,6 +11,9 @@ slint.workspace = true
 # Match Slint's existing X11 backend without enabling its Wayland backend.
 i-slint-backend-winit = { version = "=1.19.1", default-features = false }
 image.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
 anyhow.workspace = true
 libc.workspace = true
 crossbeam-channel.workspace = true

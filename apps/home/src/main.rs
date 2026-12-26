@@ -576,9 +576,8 @@ impl Home {
                     format!("{}   ·   {}", g.developer, g.origin()).into()
                 });
                 w.set_game_icon(c.image(&g.art.icon, Size::Icon));
-                let (logo, shade, contrast) = c.game_logo(&g.art.logo);
+                let (logo, shade) = c.game_logo(g);
                 w.set_logo_shade(shade);
-                w.set_logo_contrast(contrast);
                 w.set_game_logo(logo);
             } else {
                 w.set_name("游戏库".into());
@@ -588,7 +587,6 @@ impl Home {
                 w.set_game_icon(Default::default());
                 w.set_game_logo(Default::default());
                 w.set_logo_shade(Default::default());
-                w.set_logo_contrast(0.0);
             }
             w.set_library_entry(l.library_entry());
             let blank = Artwork::default();
@@ -720,6 +718,7 @@ impl wdeck_ui::Application for Home {
                 apps,
                 blurred_apps,
             }) => {
+                c.sync_logo_assets(&games);
                 let library_interrupted = self.lib.reconcile(Some(games.clone()));
                 let favorites_interrupted = self.favorites.reconcile(Some(games));
                 self.apps = apps;

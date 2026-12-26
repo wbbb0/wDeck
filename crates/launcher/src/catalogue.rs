@@ -32,6 +32,8 @@ pub struct SteamArtwork {
     pub portrait: Option<PathBuf>,
     pub landscape: Option<PathBuf>,
     pub logo: Option<PathBuf>,
+    #[serde(default)]
+    pub logo_modified: Option<std::time::SystemTime>,
     pub icon: Option<PathBuf>,
 }
 
@@ -360,7 +362,11 @@ fn find_artwork(root: &Path, app: u32) -> SteamArtwork {
             .map(|ext| cache.join(format!("{app}{legacy_name}.{ext}")))
             .find(|path| image_file(path))
     };
+    let logo = choose(&["logo_schinese", "logo"], "_logo");
     SteamArtwork {
+        logo_modified: logo
+            .as_ref()
+            .and_then(|p| fs::symlink_metadata(p).ok()?.modified().ok()),
         portrait: choose(
             &[
                 "library_capsule_schinese",
@@ -370,7 +376,7 @@ fn find_artwork(root: &Path, app: u32) -> SteamArtwork {
             "_library_600x900",
         ),
         landscape: choose(&["library_hero_schinese", "library_hero"], "_library_hero"),
-        logo: choose(&["logo_schinese", "logo"], "_logo"),
+        logo,
         icon: choose(&["icon"], "_icon"),
     }
 }

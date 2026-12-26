@@ -4821,9 +4821,14 @@ dependencies = [
 name = "wdeck-proxy"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
+ "unicode-casefold",
+ "unicode-normalization",
+ "uuid",
 ]
 
 [[package]]

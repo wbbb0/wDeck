@@ -1,12 +1,19 @@
 use super::{system::QuickControl, *};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use wdeck_protocol::ListDrop;
 
 const PREFERENCE: &str = "quick_layout";
 const CARD_PREFIX: &str = "layout.card.";
 const RESTORE: &str = "layout.restore";
-const VISIBLE: &str = "layout.visible";
-const POSITION: &str = "layout.position";
+fn card_key(card: QuickControl) -> String {
+    format!("{CARD_PREFIX}{}", card.definition().0)
+}
+
+fn parse_card(key: &str) -> Option<QuickControl> {
+    key.strip_prefix(CARD_PREFIX)
+        .and_then(QuickControl::for_key)
+}
 
 #[derive(Deserialize, Serialize)]
 struct SavedCard {
@@ -34,7 +41,9 @@ impl QuickLayout {
             .chain(QuickControl::ALL.map(|id| (id, true)))
             .filter(|(id, _)| seen.insert(*id))
             .collect();
-        Self { cards }
+        let mut layout = Self { cards };
+        layout.normalize();
+        layout
     }
 
     pub(crate) fn load(db: &Connection) -> Result<Self> {
@@ -66,97 +75,96 @@ impl QuickLayout {
             .filter_map(|(id, visible)| visible.then_some(*id))
     }
 
-    fn index(&self, card: QuickControl) -> usize {
-        self.cards
-            .iter()
-            .position(|(id, _)| *id == card)
-            .expect("every quick control has a position")
+    fn normalize(&mut self) {
+        // Preserve the old visible order. Hidden cards always use catalog order.
+        self.cards.sort_by_key(|&(id, enabled)| {
+            if enabled {
+                0
+            } else {
+                1 + QuickControl::ALL.iter().position(|&c| c == id).unwrap()
+            }
+        });
     }
-
     pub(super) fn page(&self) -> Page {
         let mut page = Page::new("controls.layout", "控制中心布局")
-            .note("按列表顺序排列卡片，亮度和音量固定显示。");
-        for &(card, visible) in &self.cards {
-            let (id, label, icon, _) = card.definition();
-            page.push(
-                Field::new(format!("{CARD_PREFIX}{id}"), label)
-                    .glyph(icon)
-                    .value(if visible { "显示" } else { "隐藏" }),
+            .catalog_list(
+                self.visible().count(),
+                QuickControl::ALL.map(card_key).to_vec(),
             );
+        for &(card, _) in &self.cards {
+            let (_, label, icon, _) = card.definition();
+            page.push(Field::new(card_key(card), label).glyph(icon).action());
         }
         page.push(
             Field::new(RESTORE, "恢复默认布局")
                 .action()
-                .off(*self == Self::default()),
+                .off(*self == Self::default())
+                .footer(Nav::Y, Emphasis::Normal),
         );
         page
     }
 
-    pub(super) fn card_page(&self, card: QuickControl) -> Page {
-        let (id, label, icon, _) = card.definition();
-        let index = self.index(card);
-        Page::new(format!("controls.layout.{id}"), label).fields([
-            Field::new(VISIBLE, "在控制中心显示")
-                .glyph(icon)
-                .toggle(self.cards[index].1),
-            Field::new(POSITION, "排列位置").choice(
-                (1..=self.cards.len()).map(|position| format!("第 {position} 位")),
-                index,
-            ),
-        ])
-    }
-
-    fn edit(&mut self, card: Option<QuickControl>, key: &str, value: &str) {
-        match (card, key) {
-            (None, RESTORE) => *self = Self::default(),
-            (Some(card), VISIBLE) => {
-                if let Ok(visible) = value.parse() {
-                    let index = self.index(card);
-                    self.cards[index].1 = visible;
-                }
-            }
-            (Some(card), POSITION) => {
-                if let Some(position) = value
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|&n| n < self.cards.len())
-                {
-                    let index = self.index(card);
-                    let entry = self.cards.remove(index);
-                    self.cards.insert(position, entry);
-                }
-            }
-            _ => {}
+    fn edit(&mut self, key: &str, value: &str) {
+        if key == RESTORE && value.is_empty() {
+            *self = Self::default();
+            return;
         }
+        let Some(card) = parse_card(key) else { return };
+        let Some(index) = self.cards.iter().position(|(id, _)| *id == card) else {
+            return;
+        };
+        let target = if value.is_empty() {
+            if self.cards[index].1 {
+                ListDrop::Disable
+            } else {
+                ListDrop::End
+            }
+        } else if let Some(drop) = ListDrop::parse(value) {
+            drop
+        } else {
+            return;
+        };
+        let next = match target {
+            ListDrop::Disable => {
+                self.cards[index].1 = false;
+                self.normalize();
+                return;
+            }
+            ListDrop::End => self.visible().count(),
+            ListDrop::Before(other) => {
+                let Some(id) = parse_card(other).filter(|id| *id != card) else {
+                    return;
+                };
+                let Some(position) = self.visible().position(|c| c == id) else {
+                    return;
+                };
+                position
+            }
+        };
+        self.cards.remove(index);
+        self.cards
+            .insert(next - usize::from(index < next), (card, true));
     }
 }
 
 impl Core {
-    pub(super) fn quick_layout_field(
-        &mut self,
-        role: Role,
-        card: Option<QuickControl>,
-        key: &str,
-        value: &str,
-    ) -> Result<()> {
-        if let Some(card) = key
-            .strip_prefix(CARD_PREFIX)
-            .filter(|_| card.is_none())
-            .and_then(QuickControl::for_key)
-        {
-            return self.push(role, View::QuickLayoutCard(card));
-        }
+    pub(super) fn quick_layout_field(&mut self, role: Role, key: &str, value: &str) -> Result<()> {
         let mut next = self.control.quick_layout.clone();
-        next.edit(card, key, value);
+        if next.page().accepts(0, key, value) {
+            next.edit(key, value);
+        }
         if next != self.control.quick_layout {
             if let Err(error) = next.save(&self.db) {
                 eprintln!("wDeck could not save control center layout: {error}");
                 self.inform("无法保存控制中心布局");
+                self.replay(role);
                 return Ok(());
             }
             self.control.quick_layout = next;
+            return self.render_page(role);
         }
-        self.render_page(role)
+        self.replay(role);
+        Ok(())
     }
 }
 
@@ -181,7 +189,7 @@ mod tests {
             ]),
         )?;
         let layout = QuickLayout::load(&db)?;
-        assert_eq!(layout.cards[0], (QuickControl::Mute, false));
+        assert_eq!(layout.cards.last(), Some(&(QuickControl::Mute, false)));
         assert_eq!(
             layout.visible().collect::<Vec<_>>(),
             [
@@ -204,38 +212,40 @@ mod tests {
         let db = Connection::open_in_memory()?;
         db::configure(&db)?;
         let mut layout = QuickLayout::default();
-        for card in QuickControl::ALL {
-            layout.edit(Some(card), VISIBLE, "false");
+        for card in QuickControl::ALL.into_iter().rev() {
+            layout.edit(&card_key(card), "");
         }
         assert_eq!(layout.visible().count(), 0);
-        layout.edit(Some(QuickControl::Reduced), POSITION, "0");
-        layout.edit(
-            Some(QuickControl::Reduced),
-            POSITION,
-            &QuickControl::ALL.len().to_string(),
-        );
+        assert_eq!(layout.cards, QuickControl::ALL.map(|c| (c, false)));
         layout.save(&db)?;
         let mut layout = QuickLayout::load(&db)?;
         let page = layout.page();
-        let card_key = "layout.card.reduced";
-        assert_eq!(page.fields[0].key, card_key);
-        assert_eq!(page.fields[0].value, "隐藏");
         assert_eq!(page.fields.len(), QuickControl::ALL.len() + 1);
         assert!(page.field("brightness").is_none());
         assert!(page.field("volume").is_none());
-
-        let page = layout.card_page(QuickControl::Reduced);
-        assert_eq!(page.field(VISIBLE).unwrap().control, Control::Toggle(false));
-        assert!(matches!(
-            &page.field(POSITION).unwrap().control,
-            Control::Choice { index: 0, items } if items.len() == QuickControl::ALL.len()
-        ));
-        layout.edit(Some(QuickControl::Reduced), VISIBLE, "true");
+        layout.edit("layout.card.reduced", "");
+        layout.edit("layout.card.quick.wifi", "before:layout.card.reduced");
+        layout.edit("layout.card.quick.mute", "end");
+        layout.edit("layout.card.quick.wifi", "end");
         assert_eq!(
             layout.visible().collect::<Vec<_>>(),
-            [QuickControl::Reduced]
+            [
+                QuickControl::Reduced,
+                QuickControl::Mute,
+                QuickControl::Wifi
+            ]
         );
-        layout.edit(None, RESTORE, "");
+        let previous = layout.clone();
+        layout.edit("layout.card.reduced", "before:layout.card.quick.keyboard");
+        assert_eq!(layout, previous);
+        layout.edit("layout.card.quick.mute", "disable");
+        assert_eq!(
+            layout.visible().collect::<Vec<_>>(),
+            [QuickControl::Reduced, QuickControl::Wifi]
+        );
+        layout.save(&db)?;
+        assert_eq!(QuickLayout::load(&db)?, layout);
+        layout.edit(RESTORE, "");
         layout.save(&db)?;
         assert_eq!(QuickLayout::load(&db)?, QuickLayout::default());
         Ok(())

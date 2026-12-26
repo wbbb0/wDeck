@@ -43,6 +43,7 @@ export CARGO_NET_OFFLINE=true TMPDIR="$scratch"
 x=(xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp +extension RANDR +extension GLX')
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/session"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/motion" --motion-only
+"${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/preferences" --preferences-only
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/ui-smoke.py "$bin/wdeck-home" "$scratch/out/home"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/controls-smoke.py "$bin/wdeck-import" "$bin/wdeck-shell"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/test-nested-sidebar.py "$bin/wdeck-switcher"

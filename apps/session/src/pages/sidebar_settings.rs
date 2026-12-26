@@ -8,10 +8,14 @@ pub(super) const BOTTOM_TIMEOUT: &str = "sidebar.settings.display-timeout";
 pub(super) enum SidebarAction {
     Open,
     Layout,
+    Proxy,
 }
 
 impl SidebarAction {
     pub(super) fn from_key(key: &str) -> Option<Self> {
+        if key == "sidebar.settings.proxy" {
+            return Some(Self::Proxy);
+        }
         if key == BOTTOM_TIMEOUT {
             return Some(Self::Open);
         }
@@ -76,10 +80,20 @@ fn replacement(view: &View, field: &Field, index: usize) -> Option<Field> {
         (view, key),
         (View::Shelf(ShelfTab::Game) | View::Details(_), "settings")
     );
+    let proxy = matches!(view, View::System(SettingsCategory::Network)) && key == "proxy";
     let pair =
         matches!(view, View::Device(section) if section == "bluetooth") && key == "device.bt.pair";
-    if !matches!(field.control, Control::Text { .. }) && !layout && !game && !pair {
+    if !matches!(field.control, Control::Text { .. }) && !layout && !game && !pair && !proxy {
         return None;
+    }
+    if proxy {
+        return Some(
+            Field::new("sidebar.settings.proxy", &field.label)
+                .note("前往设置")
+                .glyph(&field.icon)
+                .off(field.disabled)
+                .action(),
+        );
     }
     let (key, label, note) = if key == "bottom.seconds" {
         (BOTTOM_TIMEOUT.into(), "自定义副屏熄灯时间", "前往设置")
@@ -173,8 +187,9 @@ fn destination(view: &View, action: SidebarAction, owner: Option<String>) -> Opt
         (View::Game(id) | View::Details(id), SidebarAction::Open) => Destination::Game(id.clone()),
         (View::System(_), SidebarAction::Layout) => Destination::Layout(None),
         (View::System(category), SidebarAction::Open) => Destination::System(*category),
+        (View::System(SettingsCategory::Network), SidebarAction::Proxy) => Destination::Proxy,
+        (_, SidebarAction::Proxy) => return None,
         (View::Device(section), _) => Destination::Device(section.clone(), None),
-        (View::Proxy, _) => Destination::Proxy,
         (View::Layout(owner), _) => Destination::Layout(owner.clone()),
         (View::Saves(id), _) => Destination::Saves(id.clone()),
         _ => Destination::System(SettingsCategory::Network),
@@ -301,6 +316,24 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_entry_opens_home_without_an_editor_or_old_permissions() {
+        let view = View::System(SettingsCategory::Network);
+        let mut page = Page::new("settings", "网络")
+            .fields([Field::new("proxy", "网络代理").glyph("settings")]);
+        project(&view, &mut page);
+        let key = "sidebar.settings.proxy";
+        assert!(page.field("proxy").is_none());
+        let field = page.field(key).unwrap();
+        assert!(field.checked("") && !field.checked("0") && field.value.is_empty());
+        let action = SidebarAction::from_key(key).unwrap();
+        assert_eq!(
+            destination(&view, action, None).unwrap().views(),
+            (Some(view.clone()), View::Proxy)
+        );
+        assert!(destination(&View::System(SettingsCategory::Input), action, None).is_none());
+    }
 
     #[test]
     fn wireless_dialog_exposes_only_a_new_empty_settings_action() {

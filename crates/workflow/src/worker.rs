@@ -1,17 +1,17 @@
 use crate::local_worker::{self, LocalBackend, ReadKind};
 use crate::model::{PeInspection, Slot, Task};
-use anyhow::{anyhow, ensure, Context, Result};
+use anyhow::{anyhow, ensure, Result};
 use crossbeam_channel::Sender;
 use std::fs::File;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use wdeck_metadata::network_route;
 use wdeck_metadata::{
     ApprovedQuery, CachedImage, ImageCandidate, MetadataError, ReleasePage, VndbClient, WorkPage,
     WorkerResponse,
 };
-use wdeck_proxy::{Route, Settings as ProxySettings, SystemProxy};
 use wdeck_storage::fs::Stamp;
 use wdeck_storage::{
     self as storage, Cancellation, ImportPlan, Issue, Job, Prepared, Progress, RarBackend,
@@ -362,21 +362,15 @@ pub(crate) fn dispatch_metadata(
         .map(drop)
 }
 
-fn vndb_route() -> Result<Route> {
-    ProxySettings::load()
-        .and_then(|settings| settings.wdeck_route(&SystemProxy::current()))
-        .context("无法读取 wDeck 网络代理设置")
-}
-
 fn metadata(action: Action, backend: Option<&LocalBackend>) -> Result<Metadata> {
     Ok(match action {
         Action::Lookup(query, page) => Metadata::Works(
             page,
-            VndbClient::with_route(vndb_route()?).lookup_page(&query, page)?,
+            VndbClient::with_route(network_route()?).lookup_page(&query, page)?,
         ),
         Action::Releases(work, page) => Metadata::Releases(
             page,
-            VndbClient::with_route(vndb_route()?).releases(&work, page)?,
+            VndbClient::with_route(network_route()?).releases(&work, page)?,
         ),
         Action::Local(slot, path, cache) => {
             let (parent, name) = storage::fs::Dir::follow_parent(&path)?;
@@ -388,7 +382,7 @@ fn metadata(action: Action, backend: Option<&LocalBackend>) -> Result<Metadata> 
         }
         Action::Vndb(slot, candidate, reveal, cache) => image(
             slot,
-            local_worker::remote(backend, candidate, reveal, &cache, vndb_route()?)?,
+            local_worker::remote(backend, candidate, reveal, &cache, network_route()?)?,
         )?,
         Action::Pe(source) => {
             let (response, stamp) = source.read(backend, ReadKind::Pe, None, None)?;

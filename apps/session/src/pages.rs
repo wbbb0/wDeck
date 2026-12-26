@@ -1,6 +1,7 @@
 //! Each UI gets a stack of typed views. A page revision is a short-lived
 //! capability scoped to its UI, route, owner and the module's own revision.
 mod game;
+pub(crate) mod proxy;
 mod quick_layout;
 mod sidebar_settings;
 mod system;
@@ -85,7 +86,6 @@ pub(super) enum View {
     Proxy,
     Theme,
     QuickLayout,
-    QuickLayoutCard(system::QuickControl),
     Device(String),
     Storage,
     Hidden,
@@ -279,6 +279,7 @@ pub(super) struct Pages {
     quick_toggles: HashMap<system::QuickControl, (u64, bool)>,
     pairing: HashMap<Role, PairingView>,
     reread_display: HashSet<Role>,
+    proxy: proxy::State,
     layout: Option<Role>,
     pub(super) shelf: ShelfTab,
     pub(super) pending_notice: Option<(u64, String)>,
@@ -546,6 +547,9 @@ impl Core {
         self.pages.retire_device(r);
         self.pages.permits.remove(&r);
         self.pages.stacks.remove(&r);
+        if r == Role::Home && self.pages.proxy.idle() {
+            self.pages.proxy = proxy::State::default();
+        }
         self.emit_page(r, Event::Page(None));
     }
     pub(super) fn push(&mut self, role: Role, view: View) -> Result<()> {
@@ -553,8 +557,12 @@ impl Core {
         let added = stack.last() != Some(&view);
         if added {
             ensure!(stack.len() < 12, "too many views");
-            stack.push(view);
+            stack.push(view.clone());
             self.pages.retire_device(role);
+        }
+        if added && view == View::Proxy {
+            self.pages.proxy = proxy::State::default();
+            self.proxy_request(proxy::Request::Load);
         }
         let prior = self.pages.layout;
         if let Err(error) = self.render_page(role) {
@@ -583,7 +591,9 @@ impl Core {
         if role == Role::Shell && stack.len() <= 1 {
             return self.return_from_layer();
         }
-        stack.pop();
+        if stack.pop() == Some(View::Proxy) && self.pages.proxy.idle() {
+            self.pages.proxy = proxy::State::default();
+        }
         if stack.is_empty() {
             self.clear(role);
         } else {
@@ -593,6 +603,7 @@ impl Core {
     }
     pub(super) fn back(&mut self, role: Role) -> Result<()> {
         match self.pages.view(role) {
+            Some(View::Proxy) if self.pages.proxy.back() => self.render_page(role),
             Some(View::Sensitivity | View::Layout(_) | View::LaunchLayout(_)) => {
                 let effect = self.layouts.back(&self.db)?;
                 self.layout_result(effect)
@@ -663,7 +674,7 @@ impl Core {
         let p = match &view {
             View::System(category) => self.system_page(*category)?,
             View::Idle => self.idle_page(),
-            View::Proxy => self.proxy_page(),
+            View::Proxy => self.pages.proxy.page(),
             View::Runtime(review) => self.review_page(review),
             View::Runtimes(n) => self.runtime_list(*n),
             View::Diagnostics => self.diagnostics(),
@@ -671,7 +682,6 @@ impl Core {
             View::BackgroundExit(id, exit) => self.background_page(id, exit),
             View::Theme => self.theme_page(),
             View::QuickLayout => self.control.quick_layout.page(),
-            View::QuickLayoutCard(control) => self.control.quick_layout.card_page(*control),
             View::Storage => self.storage_page()?,
             View::Hidden => self.hidden_page(),
             View::Legacy => self.legacy_page(),
@@ -1154,6 +1164,9 @@ impl Core {
                 match self.layouts.edit(&self.db, inner, key, &value) {
                     Ok(effect) => self.layout_result(effect),
                     Err(error) => {
+                        if ListDrop::parse(&value).is_some() {
+                            self.replay(r);
+                        }
                         self.inform(error.to_string());
                         Ok(())
                     }

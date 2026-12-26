@@ -655,12 +655,15 @@ fn curl_arguments(command: &mut Command, route: &Route, url: &str, post: bool, l
         "--max-filesize",
         &limit.to_string(),
         "--write-out",
-        "\n%{http_code}",
+        "\n%{http_code}\n%{http_connect}",
         "--user-agent",
         "wDeck/0.1 (Linux; handheld game library)",
     ]);
+    command
+        .env("no_proxy", route.no_proxy())
+        .env("NO_PROXY", route.no_proxy());
     match route {
-        Route::Direct => command.args(["--noproxy", "*"]),
+        Route::Direct { .. } => command.args(["--noproxy", "*"]),
         Route::Http { endpoint, no_proxy } => {
             command.args(["--proxy", endpoint.url(), "--noproxy", no_proxy])
         }
@@ -705,9 +708,9 @@ fn run_curl(mut command: Command, body: Option<&[u8]>, limit: usize) -> Result<V
         .stdout
         .take()
         .ok_or(MetadataError::NetworkUnavailable)?
-        .take((limit + 5) as u64)
+        .take((limit + 9) as u64)
         .read_to_end(&mut bytes);
-    if read.is_err() || bytes.len() > limit + 4 {
+    if read.is_err() || bytes.len() > limit + 8 {
         let _ = child.kill();
         let _ = child.wait();
         return Err(if read.is_err() {
@@ -716,12 +719,24 @@ fn run_curl(mut command: Command, body: Option<&[u8]>, limit: usize) -> Result<V
             MetadataError::TooLarge
         });
     }
-    match child
+    let code = child
         .wait()
         .map_err(|_| MetadataError::NetworkUnavailable)?
-        .code()
-    {
+        .code();
+    // A rejected HTTPS CONNECT reports the proxy's status separately from
+    // the origin status (often 000), even when curl itself exits with 56.
+    if let Some(cut) = bytes.len().checked_sub(4) {
+        if matches!(
+            &bytes[cut..],
+            [b'\n', b'4' | b'5', b'0'..=b'9', b'0'..=b'9']
+        ) {
+            return Err(MetadataError::ProxyUnavailable);
+        }
+        bytes.truncate(cut);
+    }
+    match code {
         Some(0) => {}
+        Some(5 | 97) => return Err(MetadataError::ProxyUnavailable),
         Some(28) => return Err(MetadataError::TimedOut),
         Some(63) => return Err(MetadataError::TooLarge),
         _ => return Err(MetadataError::NetworkUnavailable),
@@ -732,6 +747,7 @@ fn run_curl(mut command: Command, body: Option<&[u8]>, limit: usize) -> Result<V
         .ok_or(MetadataError::ProviderResponseInvalid)?;
     let status = match &bytes[cut..] {
         b"\n200" => Ok(()),
+        b"\n407" => Err(MetadataError::ProxyUnavailable),
         b"\n429" => Err(MetadataError::RateLimited),
         [b'\n', b'5', _, _] => Err(MetadataError::ProviderUnavailable),
         b"\n401" | b"\n403" => Err(MetadataError::AccessDenied),
@@ -764,7 +780,7 @@ mod proxy_tests {
             (true, Endpoint::Work.url()),
             (false, "https://t.vndb.org/cv/63/47663.jpg"),
         ] {
-            for route in [&Route::Direct, &route] {
+            for route in [&Route::default(), &route] {
                 let mut command = Command::new("curl");
                 curl_arguments(&mut command, route, url, post, 8192);
                 let args: Vec<_> = command
@@ -781,8 +797,13 @@ mod proxy_tests {
                         .find(|pair| pair[0] == key)
                         .map(|pair| pair[1])
                 };
+                for key in ["no_proxy", "NO_PROXY"] {
+                    assert!(command.get_envs().any(
+                        |(k, v)| k == key && v == Some(std::ffi::OsStr::new(route.no_proxy()))
+                    ));
+                }
                 match route {
-                    Route::Direct => {
+                    Route::Direct { .. } => {
                         assert_eq!(option("--proxy"), None);
                         assert_eq!(option("--noproxy"), Some("*"));
                     }

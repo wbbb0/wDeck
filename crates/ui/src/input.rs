@@ -569,6 +569,7 @@ impl Context {
             };
         }
         if let Action::Nav(Nav::Home) = event {
+            self.cancel_order();
             self.adjusting = None;
             self.send(Command::Home);
             return None;
@@ -578,6 +579,21 @@ impl Context {
         }
         if self.map_input(&event) {
             return None;
+        }
+        if let Some(p) = self.remote.as_mut().filter(|_| self.local.is_none()) {
+            if let Some(order) = &mut p.order {
+                if self.remote_suspended {
+                    return None;
+                }
+                match order.event(&event, &mut p.index, &p.page) {
+                    crate::order::Response::Pass => {}
+                    crate::order::Response::Handled => return None,
+                    crate::order::Response::Send(key, value) => {
+                        let revision = p.page.revision;
+                        return self.submit(revision, key, value, true);
+                    }
+                }
+            }
         }
         if let Action::Nav(n @ (Nav::Lb | Nav::Rb)) = event {
             if self.panel()?.footer(n).is_some() {

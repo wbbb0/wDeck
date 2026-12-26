@@ -96,7 +96,7 @@ impl Layouts {
             View::Launch | View::Reset(_) | View::ConfirmCustom(_) | View::ConfirmPointerEdit(..)
         ) {
             model.add(Field::new("layout.back", "取消").cancel(), Action::Back);
-        } else if model.page.style == Style::Menu {
+        } else if model.page.style == Style::Menu || matches!(self.view, View::Library) {
             model.add(Field::new("layout.back", "返回").cancel(), Action::Back);
         } else if matches!(self.view, View::Binding(..) | View::Stick(_)) {
             model.add(
@@ -155,9 +155,9 @@ impl Layouts {
     fn creation_page(&self, db: &Connection) -> Result<Model> {
         let mut m = Model::page("layout.create", "新增按键预设");
         m.page.style = Style::Dialog;
-        let mut names = vec![store::VN_EXAMPLE_NAME.to_owned()];
-        let mut ids = vec![store::VN_EXAMPLE_ID.to_owned()];
-        for layout in store::list(db, false)? {
+        let mut names = Vec::new();
+        let mut ids = Vec::new();
+        for layout in store::ordered_list(db, false, true)? {
             names.push(layout.name);
             ids.push(layout.id);
         }
@@ -352,22 +352,15 @@ impl Layouts {
 
     fn library_page(&self, db: &Connection) -> Result<Model> {
         let mut model = Model::page("layout.library", "预设库");
-        let layouts = store::list(db, self.allow_virtual_gamepad)?;
+        let layouts = store::ordered_list(db, self.allow_virtual_gamepad, true)?;
         let names: BTreeMap<_, _> = layouts
             .iter()
             .map(|layout| (layout.id.clone(), layout.name.clone()))
             .collect();
-        model.add(
-            Field::new(
-                format!("layout.preset.{}", store::VN_EXAMPLE_ID),
-                store::VN_EXAMPLE_NAME,
-            )
-            .note("复制后可编辑 · X/Y 滚轮 · 左摇杆精细移动")
-            .action(),
-            Action::Open(View::Preset(store::VN_EXAMPLE_ID.into())),
-        );
         for layout in layouts {
-            let detail = if let Some(base) = layout.base.as_ref() {
+            let detail = if layout.id == store::VN_EXAMPLE_ID {
+                "复制后可编辑 · X/Y 滚轮 · 左摇杆精细移动".into()
+            } else if let Some(base) = layout.base.as_ref() {
                 format!("继承自 {}", names.get(base).map_or(base, |name| name))
             } else if layout.mode == OutputMode::Gamepad {
                 "内置 · 手柄输出".into()
@@ -381,6 +374,11 @@ impl Layouts {
                 Action::Open(View::Preset(layout.id)),
             );
         }
+        model.add(
+            Field::new("layout.new", "新增预设").confirm(Emphasis::Primary),
+            Action::Open(View::NewLayout),
+        );
+        model.page = model.page.editable_list(true);
         Ok(model)
     }
 
@@ -449,9 +447,8 @@ impl Layouts {
                 "重命名",
                 Action::Open(View::Rename(id.to_owned())),
             );
-            model.button(
-                "layout.delete",
-                "删除",
+            model.add(
+                Field::new("layout.delete", "删除").action().danger(),
                 Action::Open(View::Delete(id.to_owned())),
             );
         }

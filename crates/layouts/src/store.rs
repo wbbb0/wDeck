@@ -274,6 +274,12 @@ pub fn install_schema(db: &Connection) -> Result<()> {
             patch TEXT NOT NULL,
             revision INTEGER NOT NULL DEFAULT 1
         );
+        CREATE TABLE IF NOT EXISTS wdeck_layout_order (
+            preset TEXT PRIMARY KEY,
+            position INTEGER NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS wdeck_layout_remove_order AFTER DELETE ON wdeck_layout_presets
+        BEGIN DELETE FROM wdeck_layout_order WHERE preset=OLD.id; END;
         CREATE TABLE IF NOT EXISTS wdeck_layout_mouse (
             preset TEXT PRIMARY KEY,
             speed INTEGER NOT NULL CHECK(speed BETWEEN 1 AND 4000),
@@ -459,6 +465,14 @@ fn effective_named(
 }
 
 pub fn list(db: &Connection, allow_virtual_gamepad: bool) -> Result<Vec<LayoutInfo>> {
+    ordered_list(db, allow_virtual_gamepad, false)
+}
+
+pub(crate) fn ordered_list(
+    db: &Connection,
+    allow_virtual_gamepad: bool,
+    example: bool,
+) -> Result<Vec<LayoutInfo>> {
     let mut layouts = vec![LayoutInfo {
         id: DESKTOP_ID.into(),
         name: builtin_name(DESKTOP_ID).into(),
@@ -494,7 +508,73 @@ pub fn list(db: &Connection, allow_virtual_gamepad: bool) -> Result<Vec<LayoutIn
             });
         }
     }
+    if example {
+        layouts.insert(
+            0,
+            LayoutInfo {
+                id: VN_EXAMPLE_ID.into(),
+                name: VN_EXAMPLE_NAME.into(),
+                base: None,
+                mode: OutputMode::KeyboardMouse,
+            },
+        );
+    }
+    let mut query = db.prepare("SELECT preset,position FROM wdeck_layout_order")?;
+    let order = query
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?
+        .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+    if !order.is_empty() {
+        layouts.sort_by_key(|layout| order.get(&layout.id).copied().unwrap_or(i64::MAX));
+    }
     Ok(layouts)
+}
+
+/// Reorder only the displayed slots, leaving unavailable gamepad rows in place.
+pub(crate) fn reorder(
+    db: &Connection,
+    gamepad: bool,
+    source: &str,
+    before: Option<&str>,
+) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    let all = ordered_list(&tx, true, true)?;
+    let visible = |layout: &LayoutInfo| gamepad || layout.mode == OutputMode::KeyboardMouse;
+    let mut ids: Vec<_> = all
+        .iter()
+        .filter(|p| visible(p))
+        .map(|p| p.id.as_str())
+        .collect();
+    let old = ids
+        .iter()
+        .position(|&id| id == source)
+        .ok_or(LayoutError::Changed)?;
+    let moved = ids.remove(old);
+    let at = match before {
+        Some(next) => ids
+            .iter()
+            .position(|&id| id == next)
+            .ok_or(LayoutError::Changed)?,
+        None => ids.len(),
+    };
+    ids.insert(at, moved);
+    let mut reordered = ids.into_iter();
+    tx.execute("DELETE FROM wdeck_layout_order", [])?;
+    {
+        let mut insert =
+            tx.prepare("INSERT INTO wdeck_layout_order(preset,position) VALUES(?1,?2)")?;
+        for (position, layout) in all.iter().enumerate() {
+            let id = if visible(layout) {
+                reordered.next().ok_or(LayoutError::Changed)?
+            } else {
+                &layout.id
+            };
+            insert.execute(params![id, position as i64])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 pub fn copy(

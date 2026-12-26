@@ -2026,10 +2026,12 @@ impl Workflow {
                         use wdeck_metadata::MetadataError::*;
                         match error {
                             InvalidQuery | InvalidId | InvalidPage => "请检查来源编号或查询词",
-                            NetworkUnavailable
-                            | ProviderUnavailable
-                            | AccessDenied
-                            | ProviderResponseInvalid => "来源暂不可用，可手动填写或稍后重试",
+                            ProxyInvalid => "无法读取 wDeck 代理配置，请检查网络代理设置",
+                            ProxyUnavailable => "代理连接失败，请检查 wDeck 代理地址和网络",
+                            NetworkUnavailable => "无法连接资料来源，请检查网络和代理设置",
+                            ProviderUnavailable | AccessDenied | ProviderResponseInvalid => {
+                                "来源暂不可用，可手动填写或稍后重试"
+                            }
                             TimedOut => "读取资料超时，请重试",
                             RateLimited => "请求过于频繁，请稍后重试",
                             ImageHidden => "显示前请先确认图片内容",

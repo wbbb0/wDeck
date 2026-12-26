@@ -28,6 +28,14 @@ pub use worker::{handle_request, WorkerRequest, WorkerResponse};
 
 pub type Result<T> = std::result::Result<T, MetadataError>;
 
+/// All catalogue and image requests use the wDeck assignment. No automatic
+/// environment fallback, including in the standalone metadata worker.
+pub fn network_route() -> Result<wdeck_proxy::Route> {
+    wdeck_proxy::Settings::load()
+        .and_then(|settings| settings.route(wdeck_proxy::Scope::Wdeck))
+        .map_err(|_| MetadataError::ProxyInvalid)
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MetadataError {
@@ -35,6 +43,8 @@ pub enum MetadataError {
     InvalidId,
     InvalidPage,
     AccessDenied,
+    ProxyInvalid,
+    ProxyUnavailable,
     NetworkUnavailable,
     TimedOut,
     RateLimited,
@@ -58,6 +68,8 @@ impl fmt::Display for MetadataError {
             Self::InvalidId => "Invalid provider identifier",
             Self::InvalidPage => "This release page is outside the supported range",
             Self::AccessDenied => "The provider declined the request",
+            Self::ProxyInvalid => "Cannot read the wDeck proxy configuration",
+            Self::ProxyUnavailable => "Cannot connect to the configured proxy",
             Self::NetworkUnavailable => "Could not connect to the provider",
             Self::TimedOut => "The provider request timed out",
             Self::RateLimited => "The provider is rate limiting requests. Please retry later",

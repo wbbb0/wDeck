@@ -501,7 +501,7 @@ impl Runtime {
             let mut last_tick = Instant::now();
             let mut last_steam = Instant::now();
             let (open_tx, open_rx) = bounded::<(String, Result<Native, &'static str>)>(4);
-            let (desk_tx, desk_rx) = bounded::<(String, Uuid, bool)>(16);
+            let (desk_tx, desk_rx) = bounded::<(String, Uuid, Result<(), &'static str>)>(16);
             let mut starting = HashSet::new();
             loop {
                 let idle =
@@ -593,12 +593,33 @@ impl Runtime {
                                 let _ = tx.send(Update::Resources(task.clone(), group.clone()));
                             }
                             thread::spawn(move || {
+                                let route = wdeck_proxy::Settings::load().and_then(|settings| {
+                                    settings
+                                        .managed(wdeck_proxy::Scope::System)
+                                        .then(|| settings.route(wdeck_proxy::Scope::System))
+                                        .transpose()
+                                });
+                                let Ok(route) = route else {
+                                    let _ = result.send((
+                                        task,
+                                        token,
+                                        Err("无法读取系统应用代理，请检查网络代理配置"),
+                                    ));
+                                    return;
+                                };
                                 let launched = app.launch_with(token, deadline, |cmd| {
+                                    if let Some(route) = route {
+                                        route.apply(cmd);
+                                    }
                                     if let Some(group) = group {
                                         group.attach(cmd);
                                     }
                                 });
-                                let _ = result.send((task, token, launched.is_ok()));
+                                let _ = result.send((
+                                    task,
+                                    token,
+                                    launched.map_err(|_| "无法打开该应用"),
+                                ));
                             });
                         }
                         Start::Client => {
@@ -638,15 +659,15 @@ impl Runtime {
                 } else if idle {
                     break;
                 }
-                for (task, token, success) in desk_rx.try_iter() {
+                for (task, token, result) in desk_rx.try_iter() {
                     let Some(app) = desktop.get_mut(&task).filter(|a| a.token == token) else {
                         continue;
                     };
                     app.opening = false;
                     app.start = Instant::now();
-                    if !success && !app.seen {
+                    if let (false, Err(reason)) = (app.seen, result) {
                         desktop.remove(&task);
-                        let _ = tx.send(Update::Error(task, "无法打开该应用"));
+                        let _ = tx.send(Update::Error(task, reason));
                     }
                 }
                 for (task, result) in open_rx.try_iter() {

@@ -1,0 +1,125 @@
+import {Palette, Label, Glyph, SheetData, Line} from "theme.slint";
+import {ScrollSurface} from "scroll.slint";
+
+component ListRow inherits Rectangle {
+    in property <Line> item;
+    in property <bool> holding;
+    in property <length> handle;
+    private property <bool> selected:item.on && !item.disabled;
+    private property <bool> picked:selected && holding;
+    private property <color> title-ink:picked ? Palette.on-accent : item.disabled ? Palette.low : item.danger ? Palette.danger : Palette.ink;
+    background:picked ? Palette.accent : selected ? Palette.pick : Palette.paper;
+    border-radius:11*Palette.u;
+    border-width: selected ? 2*Palette.u : 1px;
+    border-color:selected ? Palette.accent-edge : Palette.line;
+    if item.icon!="" : Glyph {
+        x:15*Palette.u;y:(root.height - self.height)/2;
+        kind:root.item.icon;width:22*Palette.u;
+        ink:root.picked ? Palette.on-accent : root.item.danger ? Palette.danger : Palette.accent-ink;
+    }
+    private property <length> inset:(item.icon=="" ? 16 : 49)*Palette.u;
+    private property <length> extra:max(0px,self.width - self.inset - self.handle);
+    private property <length> tail:item.value=="" ? 0px : min(self.extra * 0.4,trailing.preferred-width + 12*Palette.u);
+    Label {
+        text:root.item.title; x:root.inset; width:max(0px,root.extra - root.tail);
+        height:root.height; y:root.item.note!="" ? -9*Palette.u : 0px;
+        font-size:15*Palette.u;font-weight:650;color:root.title-ink;
+    }
+    if item.note!="" : Label {
+        text:root.item.note; x:root.inset;y:11*Palette.u;width:max(0px,root.extra - root.tail);height:root.height;
+        font-size:12*Palette.u;color:root.picked ? Palette.on-accent : Palette.subtle;
+    }
+    trailing:=Label {
+        text:root.item.value; x:parent.width - root.handle - self.width;width:root.tail;height:root.height;
+        font-size:13*Palette.u;color:root.picked ? Palette.on-accent : Palette.subtle;horizontal-alignment:right;
+    }
+    if item.can-drag : Rectangle {
+        x:parent.width - self.width; width:root.handle;height:parent.height;
+        for n in 3 : Rectangle {
+            x:(parent.width - self.width)/2; y:parent.height/2 + (n - 1) * 5*Palette.u - self.height/2;
+            width:18*Palette.u;height:2*Palette.u;border-radius:1*Palette.u;
+            background:root.picked ? Palette.on-accent : root.selected ? Palette.accent-ink : Palette.low;
+        }
+    }
+}
+
+// One stable input plane for both viewports. Recycled rows and the drag
+// overlay never own capture or reinterpret a release as a click.
+export component OrderedList inherits Rectangle {
+    in property <SheetData> data;
+    in property <bool> interactive;
+    in property <int> input-context;
+    callback gesture(string,float,float);
+    private property <length> pad:data.pad*Palette.u;
+    private property <length> column-width:data.order.width*Palette.u;
+    private property <length> pitch:data.row-height*Palette.u;
+    private property <length> list-h:self.height - (data.head + data.foot)*Palette.u;
+    private property <length> handle:data.order.handle*Palette.u;
+    if data.order.catalog : Label {
+        x:root.pad;y:0px;height:root.data.head*Palette.u;width:root.column-width;
+        text:"已启用  " + root.data.order.enabled-count;
+        color:Palette.accent-ink;font-size:16*Palette.u;font-weight:700;
+    }
+    if data.order.catalog : Label {
+        x:root.width - root.pad - root.column-width;y:0px;height:root.data.head*Palette.u;width:root.column-width;
+        text:"未启用  " + root.data.order.disabled-count;
+        color:Palette.subtle;font-size:16*Palette.u;font-weight:650;
+    }
+    if !data.order.catalog && data.note!="" : Label {
+        x:root.pad;y:0px;height:root.data.head*Palette.u;width:root.width - 2*root.pad;
+        text:root.data.note;color:Palette.subtle;
+    }
+    board:=Rectangle {
+        x:root.pad;y:root.data.head*Palette.u;width:root.width - 2*self.x;height:root.list-h;
+        clip:true;
+        for count[c] in [root.data.order.enabled-count,root.data.order.disabled-count] : Rectangle {
+            x:c==0 ? 0px : board.width - root.column-width; width:root.column-width;height:board.height;
+            visible:root.data.order.catalog || c==0;
+            if count==0 : Rectangle {
+                y:0px;background:Palette.paper; border-color:Palette.line; border-width:1px;
+                border-radius:11*Palette.u;width:parent.width;height:root.pitch - 6*Palette.u;
+                Label {text:root.data.order.catalog ? (c==0 ? "暂无启用项目" : "已全部启用") : "暂无项目";
+                    color:Palette.subtle;horizontal-alignment:center;}
+            }
+            if count*root.pitch>self.height : Rectangle {
+                width:3*Palette.u;x:!root.data.order.catalog ? parent.width - self.width : c==0 ? parent.width + self.width : -2*self.width;
+                height:max(12*Palette.u,parent.height * (parent.height / (count*root.pitch)));
+                y:(parent.height - self.height) * (c==0 ? root.data.order.first-scroll : root.data.order.second-scroll) * root.pitch / max(1px,count*root.pitch - parent.height);
+                background:Palette.low;border-radius:2*Palette.u;
+            }
+        }
+        if root.data.order.ghost>=0 : Rectangle {
+            x:root.data.order.target-left*Palette.u; y:root.data.order.target-top*Palette.u;
+            width:root.column-width;height:root.pitch - 6*Palette.u;
+            border-width:2*Palette.u;border-color:Palette.accent-edge;border-radius:11*Palette.u;background:Palette.pick;
+        }
+        for entry[i] in root.data.lines : ListRow {
+            item:entry;holding:root.data.order.holding;handle:root.handle;
+            private property <bool> ghost:root.data.order.ghost==i;
+            visible:entry.id!="";
+            opacity:self.ghost ? 0 : 1;
+            x:entry.left*Palette.u; y:entry.top*Palette.u;width:root.column-width;height:root.pitch - 6*Palette.u;
+            animate x,y {duration:self.ghost || !entry.animate-row ? 0ms : Palette.fast; easing:cubic-bezier(0.2,0.77,0.14,1);}
+        }
+        if root.data.order.ghost>=0 : ListRow {
+            item:root.data.lines[root.data.order.ghost];holding:true;handle:root.handle;
+            x:self.item.left*Palette.u;y:self.item.top*Palette.u;
+            width:root.column-width;height:root.pitch - 6*Palette.u;
+        }
+        surface:=ScrollSurface {
+            enabled:root.interactive;input-context:root.input-context;
+            x:0px;y:0px;width:parent.width;height:parent.height;
+            raw:true;surface:"order";
+            gesture(op,x,y)=>{root.gesture(op,x,y);}
+            wheel(dx,dy)=>{root.gesture("wheel",self.mouse-x/Palette.u,dy);}
+        }
+    }
+    if data.footer!="" : Label {
+        x:root.pad; width:root.width - 2*root.pad;y:root.height - self.height;height:root.data.foot*Palette.u;
+        text:root.data.footer;color:root.data.waiting ? Palette.subtle : Palette.danger;
+    }
+    Timer {
+        interval:16ms;running:root.interactive && root.data.order.edge;
+        triggered=>{root.gesture("tick",0,0);}
+    }
+}

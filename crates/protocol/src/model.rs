@@ -362,6 +362,9 @@ pub struct Field {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub default_label: String,
     pub primary: bool,
+    /// A destructive row is tinted before its separate confirmation opens.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub danger: bool,
     /// The value has a stable meaning across live refreshes of this page.
     /// Leave off for accounts, indexed resources and destructive actions.
     #[serde(default)]
@@ -400,6 +403,10 @@ impl Field {
     }
     pub fn note(mut self, detail: impl Into<String>) -> Self {
         self.detail = detail.into();
+        self
+    }
+    pub fn danger(mut self) -> Self {
+        self.danger = true;
         self
     }
     pub fn section(mut self, title: impl Into<String>) -> Self {
@@ -564,6 +571,11 @@ impl Field {
         };
         Some((value, unchanged))
     }
+    pub fn movable_row(&self) -> bool {
+        !self.disabled
+            && self.footer.is_none()
+            && matches!(self.control, Control::Action | Control::Link)
+    }
     pub fn checked(&self, value: &str) -> bool {
         if self.disabled {
             return false;
@@ -714,6 +726,46 @@ pub struct DeviceMap {
     pub items: Vec<MapItem>,
 }
 
+/// Content rows are ordered actions or links. Footer commands never move.
+/// The two-column form lists active rows first, then inactive rows in catalog order.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum EditableList {
+    Ordered,
+    Catalog {
+        enabled: usize,
+        defaults: Vec<String>,
+    },
+}
+
+/// A drop is anchored to a stable row key or a specific destination, never a
+/// client-supplied permutation. Empty field values retain the normal A action.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ListDrop<'a> {
+    Before(&'a str),
+    End,
+    Disable,
+}
+
+impl<'a> ListDrop<'a> {
+    pub fn parse(value: &'a str) -> Option<Self> {
+        match value {
+            "end" => Some(Self::End),
+            "disable" => Some(Self::Disable),
+            _ => value
+                .strip_prefix("before:")
+                .filter(|id| !id.is_empty())
+                .map(Self::Before),
+        }
+    }
+    pub fn encode(self) -> String {
+        match self {
+            Self::Before(key) => format!("before:{key}"),
+            Self::End => "end".into(),
+            Self::Disable => "disable".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     /// Stable across updates. Revision changes on every new authorization.
@@ -728,6 +780,8 @@ pub struct Page {
     pub logo: String,
     pub style: Style,
     pub fields: Vec<Field>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<EditableList>,
     pub cursor: String,
     pub primary: String,
     pub secondary: String,
@@ -865,9 +919,47 @@ impl Page {
     pub fn dialog(&self) -> bool {
         matches!(self.style, Style::Dialog | Style::Menu | Style::Confirm)
     }
+    /// A non-sortable list keeps normal row behavior and has no drag affordances.
+    pub fn editable_list(mut self, allow_sort: bool) -> Self {
+        self.list = allow_sort.then_some(EditableList::Ordered);
+        self
+    }
+    pub fn catalog_list(mut self, enabled: usize, defaults: Vec<String>) -> Self {
+        self.list = Some(EditableList::Catalog { enabled, defaults });
+        self
+    }
+    fn accepts_drop(&self, source: &Field, value: &str) -> bool {
+        let Some(list) = &self.list else { return false };
+        if !source.movable_row() {
+            return false;
+        }
+        let enabled = match list {
+            EditableList::Ordered => usize::MAX,
+            EditableList::Catalog { enabled, .. } => *enabled,
+        };
+        let active = |key: &str| {
+            self.fields
+                .iter()
+                .filter(|f| f.footer.is_none())
+                .take(enabled)
+                .any(|f| f.key == key)
+        };
+        match ListDrop::parse(value) {
+            Some(ListDrop::Before(key)) => {
+                key != source.key && active(key) && self.field(key).is_some_and(Field::movable_row)
+            }
+            Some(ListDrop::End) => true,
+            Some(ListDrop::Disable) => {
+                matches!(list, EditableList::Catalog { .. }) && active(&source.key)
+            }
+            None => false,
+        }
+    }
     pub fn accepts(&self, revision: u64, key: &str, value: &str) -> bool {
         self.revision == revision
-            && (self.field(key).is_some_and(|f| f.checked(value))
+            && (self
+                .field(key)
+                .is_some_and(|f| f.checked(value) || self.accepts_drop(f, value))
                 || self.tabs
                     && !self.dialog()
                     && value.is_empty()
@@ -1078,4 +1170,41 @@ pub enum HomeTab {
     Library,
     Favorites,
     System,
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+    #[test]
+    fn list_authorization_rejects_hidden_neighbors_stale_rows_and_footer_drops() {
+        let mut page = Page::new("layout", "位置").fields([
+            Field::new("a", "A"),
+            Field::new("b", "B").action(),
+            Field::new("c", "C"),
+            Field::new("new", "新增")
+                .action()
+                .footer(Nav::Y, Emphasis::Primary),
+        ]);
+        page.revision = 4;
+        assert!(!page.clone().editable_list(false).accepts(4, "a", "end"));
+        assert!(page.clone().editable_list(true).accepts(4, "b", "before:c"));
+        assert!(!page.clone().editable_list(true).accepts(4, "a", "disable"));
+        let p = page.catalog_list(2, vec!["a".into(), "b".into(), "c".into()]);
+        assert!(p.accepts(4, "a", "disable"));
+        assert!(p.accepts(4, "c", "before:a"));
+        assert!(p.accepts(4, "c", "end"));
+        assert!(p.accepts(4, "new", ""));
+        for (id, value) in [
+            ("a", "before:a"),
+            ("b", "before:c"),
+            ("a", "before:new"),
+            ("new", "end"),
+            ("c", "disable"),
+            ("a", "before:"),
+            ("a", "start"),
+        ] {
+            assert!(!p.accepts(4, id, value));
+        }
+        assert!(!p.accepts(3, "a", "disable"));
+    }
 }

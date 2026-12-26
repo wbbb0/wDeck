@@ -247,6 +247,7 @@ pub struct Layouts {
     allow_virtual_gamepad: bool,
     native: bool,
     device: DeviceKind,
+    launching: bool,
     selected: Option<String>,
     base: String,
     owner: Option<String>,
@@ -273,6 +274,7 @@ impl Layouts {
             allow_virtual_gamepad,
             native: false,
             device: DeviceKind::default(),
+            launching: false,
             selected: None,
             base: store::DESKTOP_ID.into(),
             owner: None,
@@ -304,6 +306,7 @@ impl Layouts {
         let owner = store::owner_id(owner)?;
         let mut effect = self.close();
         self.owner = Some(owner);
+        self.launching = true;
         self.view = View::Launch;
         effect.page = self.publish(db, false)?.page;
         Ok(effect)
@@ -382,6 +385,7 @@ impl Layouts {
     }
 
     pub fn close(&mut self) -> LayoutEffect {
+        self.launching = false;
         self.view = View::Closed;
         self.selected = None;
         self.base = store::DESKTOP_ID.into();
@@ -419,6 +423,20 @@ impl Layouts {
             .ok_or(LayoutError::InvalidBinding)?;
         let mut effect = LayoutEffect::default();
         match action {
+            Action::Open(View::Preset(id))
+                if matches!(self.view, View::Library) && !value.is_empty() =>
+            {
+                use wdeck_protocol::ListDrop;
+                let before = match ListDrop::parse(value) {
+                    Some(ListDrop::Before(key)) => Some(
+                        key.strip_prefix("layout.preset.")
+                            .ok_or(LayoutError::Changed)?,
+                    ),
+                    Some(ListDrop::End) => None,
+                    _ => return Err(LayoutError::Changed),
+                };
+                store::reorder(db, self.allow_virtual_gamepad, &id, before)?;
+            }
             Action::Open(view) => self.view = view,
             Action::Speed => {
                 self.change_speed(db, key, value)?;
@@ -630,7 +648,13 @@ impl Layouts {
     pub fn back(&mut self, db: &Connection) -> Result<LayoutEffect> {
         let mut effect = LayoutEffect::default();
         self.view = match &self.view {
-            View::NewLayout => View::Launch,
+            View::NewLayout => {
+                if self.launching {
+                    View::Launch
+                } else {
+                    View::Library
+                }
+            }
             View::Sensitivity(Some(id)) => View::Preset(id.clone()),
             View::Sensitivity(None) => View::Main,
             View::SystemSpeed | View::Closed | View::Main | View::Launch => {
@@ -834,14 +858,14 @@ impl Layouts {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
         let target = match &draft.target {
             EditTarget::New(source) => {
-                self.selected = Some(store::create(
-                    db,
-                    source,
-                    &draft.title,
-                    false,
-                    Some(&draft.patch),
-                )?);
-                View::Launch
+                let created = store::create(db, source, &draft.title, false, Some(&draft.patch))?;
+                if self.launching {
+                    self.selected = Some(created);
+                    View::Launch
+                } else {
+                    self.base = store::DESKTOP_ID.into();
+                    View::Library
+                }
             }
             EditTarget::Named(id) => {
                 store::put_preset_patch(

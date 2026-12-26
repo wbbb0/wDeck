@@ -13,6 +13,7 @@ pub struct Panel {
     pub index: usize,
     pub offset: usize,
     footer: Vec<Field>,
+    pub(crate) order: Option<crate::order::Order>,
     button: Option<Nav>,
     guard_until: Option<Instant>,
     flow: Flow,
@@ -226,6 +227,14 @@ impl Panel {
         let (width, compact, hide_title) = self.viewport.unwrap_or((960., false, false));
         self.flow
             .build(&page, Metrics::new(&page, width, compact, hide_title));
+        if !same || page.list.is_none() {
+            self.order = None;
+        }
+        if let Some(list) = &page.list {
+            self.order
+                .get_or_insert_with(Default::default)
+                .load(&page, list);
+        }
         self.page = page;
         if self.has_buttons() && self.button.is_none() && self.page.fields.is_empty() {
             self.button = Some(Nav::B);
@@ -283,6 +292,9 @@ impl Panel {
             self.flow.follow_focus();
             self.button = None;
             self.index = i;
+            if let Some(order) = &mut self.order {
+                order.reveal(i);
+            }
             true
         } else {
             false
@@ -352,6 +364,9 @@ impl Panel {
         input_epoch: u64,
         detail: bool,
     ) -> SheetData {
+        if let Some(order) = &mut self.order {
+            return order.render(&self.page, self.index, cache, w);
+        }
         let p = &self.page;
         let width = if detail {
             w.get_detail_width()
@@ -534,6 +549,7 @@ pub(crate) fn line(f: &Field, cache: &mut Cache) -> Line {
         icon: f.icon.as_str().into(),
         value: f.value.as_str().into(),
         primary: f.primary,
+        danger: f.danger,
         disabled: f.disabled,
         details: !f.details.is_empty(),
         ..Default::default()

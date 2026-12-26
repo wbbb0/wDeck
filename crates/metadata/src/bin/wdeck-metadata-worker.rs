@@ -12,6 +12,14 @@ fn main() -> io::Result<()> {
         && bytes.len() <= MAX_REQUEST_BYTES
     {
         match serde_json::from_slice::<WorkerRequest>(&bytes) {
+            Ok(
+                request @ (WorkerRequest::Lookup { .. }
+                | WorkerRequest::Releases { .. }
+                | WorkerRequest::Download { .. }),
+            ) => match wdeck_metadata::network_route() {
+                Ok(route) => handle_request(&VndbClient::with_route(route), request),
+                Err(error) => WorkerResponse::Error { error },
+            },
             Ok(request) => handle_request(&VndbClient::default(), request),
             Err(_) => WorkerResponse::Error {
                 error: MetadataError::InvalidRequest,

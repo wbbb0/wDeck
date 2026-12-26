@@ -42,11 +42,18 @@ export struct Line {
     kind: string, pix: image, snapshot: image, on: bool, disabled: bool, primary: bool, deferred: bool,
     fraction: float, shade: int, section: string, column: int, columns: int, top: float,
     left: float, width: float, binding-style: string,
+    danger: bool, animate-row: bool, can-drag: bool,
 }
 export struct Cover { index: int, id: string, title: string, detail: string, pix: image, favorite: bool, running: bool, }
 export enum SidebarFocus { content, tab, power }
 export struct ShelfItem { id: string, title: string, icon: string, }
+export struct OrderView {
+    active: bool, catalog: bool, enabled-count: int, disabled-count: int,
+    ghost: int, holding: bool, width: float, handle: float, edge: bool,
+    target-left: float, target-top: float, first-scroll: float, second-scroll: float,
+}
 export struct SheetData {
+    order: OrderView,
     style: string, title: string, hide-title: bool, note: string, body: string, footer: string, waiting:bool,
     buttons: [Hint], selected-button:string, button-height:float,
     scroll: float, extent: float, ease: bool, row-height: float, gap: float, pad: float, head: float, foot: float,

@@ -547,11 +547,12 @@ mod tests {
             worker: std::env::var_os("WD_TEST_METADATA_WORKER").unwrap().into(),
             bubblewrap: std::env::var_os("WD_TEST_BWRAP").unwrap().into(),
         };
-        let route =
-            std::env::var("WDECK_TEST_METADATA_PROXY").map_or(Route::Direct, |url| Route::Http {
+        let route = std::env::var("WDECK_TEST_METADATA_PROXY").map_or(Route::default(), |url| {
+            Route::Http {
                 endpoint: url.parse().unwrap(),
                 no_proxy: String::new(),
-            });
+            }
+        });
         for (provider, key) in [
             (Provider::Steam, "steam:620"),
             (Provider::Bangumi, "bangumi:10038"),
@@ -591,7 +592,7 @@ mod tests {
             votes: None,
         };
         for route in [
-            Route::Direct,
+            Route::default(),
             Route::Http {
                 endpoint: "http://127.0.0.1:7890".parse().unwrap(),
                 no_proxy: "localhost,127.0.0.1,::1".into(),

@@ -299,7 +299,7 @@ fn one_request_worker_returns_sanitized_errors() {
 #[ignore = "requires explicit permission to query public VNDB metadata"]
 fn live_public_vndb_search_ids_releases_and_artwork_catalogue() {
     let route =
-        std::env::var("WDECK_TEST_METADATA_PROXY").map_or(wdeck_proxy::Route::Direct, |url| {
+        std::env::var("WDECK_TEST_METADATA_PROXY").map_or(wdeck_proxy::Route::default(), |url| {
             wdeck_proxy::Route::Http {
                 endpoint: url.parse().expect("test proxy"),
                 no_proxy: String::new(),
@@ -337,4 +337,40 @@ fn live_public_vndb_search_ids_releases_and_artwork_catalogue() {
     assert!(first.more);
     let another = client.releases("v2002", 2).unwrap();
     assert_ne!(first.releases[0].id, another.releases[0].id);
+}
+
+#[test]
+fn standalone_worker_rejects_broken_proxy_before_any_lookup() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("wdeck");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(
+        config.join("proxy.json"),
+        br#"{"wdeck_mode":"custom","wdeck_endpoint":"http://secret@bad:88"}"#,
+    )
+    .unwrap();
+    let request = WorkerRequest::Lookup {
+        query: String::new(),
+    };
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wdeck-metadata-worker"))
+        .env("XDG_CONFIG_HOME", root.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(&request).unwrap())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(matches!(
+        serde_json::from_slice::<WorkerResponse>(&output.stdout).unwrap(),
+        WorkerResponse::Error {
+            error: MetadataError::ProxyInvalid
+        }
+    ));
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("secret"));
 }

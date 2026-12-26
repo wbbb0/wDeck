@@ -116,13 +116,13 @@ fn live_public_catalogues() {
         (Provider::Steam, "Portal 2", "steam:620"),
         (Provider::Bangumi, "Portal", "bangumi:10038"),
     ] {
-        let route =
-            std::env::var("WDECK_TEST_METADATA_PROXY").map_or(wdeck_proxy::Route::Direct, |url| {
-                wdeck_proxy::Route::Http {
-                    endpoint: url.parse().expect("test proxy"),
-                    no_proxy: String::new(),
-                }
-            });
+        let route = std::env::var("WDECK_TEST_METADATA_PROXY").map_or(
+            wdeck_proxy::Route::default(),
+            |url| wdeck_proxy::Route::Http {
+                endpoint: url.parse().expect("test proxy"),
+                no_proxy: String::new(),
+            },
+        );
         let client = VndbClient::with_route(route);
         let candidates = client
             .lookup(&ApprovedQuery::for_provider(p, term).unwrap())

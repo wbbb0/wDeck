@@ -7,6 +7,7 @@ mod images;
 mod input;
 pub mod keyboard;
 mod layout;
+mod order;
 mod panel;
 pub mod scroll;
 mod settings;
@@ -586,12 +587,20 @@ impl Context {
         self.keyboard.reset();
         self.publish_editor();
     }
+    fn cancel_order(&mut self) {
+        if let Some(order) = self.remote.as_mut().and_then(|p| p.order.as_mut()) {
+            order.cancel();
+        }
+    }
     pub fn set_page(&mut self, mut p: Option<Page>) {
+        self.cancel_order();
         self.remote_suspended = false;
         if let Some(page) = &mut p {
             self.prepare_sidebar_page(page);
         }
-        let identity = |page: &Page| page.dialog().then(|| (page.id.clone(), page.revision));
+        let identity = |page: &Page| {
+            (page.dialog() || page.list.is_some()).then(|| (page.id.clone(), page.revision))
+        };
         if self.remote.as_ref().and_then(|old| identity(&old.page)) != p.as_ref().and_then(identity)
         {
             self.invalidate_dialog_press();
@@ -636,9 +645,17 @@ impl Context {
         // but only the top page owns a live input capability.
         if p.as_ref().is_some_and(|p| {
             p.style == Style::Menu
+                || (p.dialog()
+                    && self
+                        .remote
+                        .as_ref()
+                        .is_some_and(|panel| panel.order.is_some()))
                 || (self.sidebar() && p.dialog())
                 || p.id.starts_with("confirm.quick.")
-                || matches!(p.id.as_str(), "layout.reset" | "layout.group.confirm")
+                || matches!(
+                    p.id.as_str(),
+                    "layout.reset" | "layout.group.confirm" | "proxy.delete" | "proxy.takeover"
+                )
         }) && self.remote.as_ref().is_some_and(|v| !v.page.dialog())
         {
             self.underlay = self.remote.take();
@@ -995,6 +1012,9 @@ impl Runtime {
             _ => {}
         }
         let c = &mut self.c;
+        if matches!(event, Action::WindowBlur | Action::Resize | Action::Dismiss) {
+            c.cancel_order();
+        }
         let validate_hidden_home = c.role == Role::Home
             && !c.launch_anchors.is_empty()
             && matches!(
@@ -1019,6 +1039,7 @@ impl Runtime {
                     && c.active
                     && (c.role.is_layer() || c.role == Role::Home)
                 {
+                    c.cancel_order();
                     let rect = visual
                         .as_ref()
                         .and_then(|visual| visual.rect)
@@ -1161,6 +1182,7 @@ impl Runtime {
                     || switched
                     || sidebar_changed;
                 if changed {
+                    c.cancel_order();
                     c.keyboard.reset();
                     if c.edit.is_some() {
                         c.keyboard.render(&c.w);
@@ -1244,6 +1266,7 @@ impl Runtime {
                     .as_ref()
                     .is_some_and(|panel| panel.page.revision == revision)
                 {
+                    c.cancel_order();
                     c.remote_suspended = true;
                     c.invalidate_dialog_press();
                     c.end_adjustment();
@@ -1327,6 +1350,7 @@ impl Runtime {
         let full = c.underlay.is_some() || c.remote.as_ref().is_some_and(|p| !p.page.dialog());
         let editor = c.underlay.as_ref().or(c.remote.as_ref()).is_some_and(|p| {
             p.page.device_map.is_some()
+                || p.order.is_some()
                 || matches!(
                     p.page.id.as_str(),
                     "layout.binding" | "layout.options" | "layout.stick"
@@ -1391,6 +1415,36 @@ impl Runtime {
             hints(&c.w, &[(Nav::B, "取消"), (Nav::A, "选择")]);
         } else if map_visible && !dialog {
             c.map_hints();
+        } else if let Some((p, order)) = c.panel().and_then(|p| p.order.as_ref().map(|o| (p, o))) {
+            let holding = order.holding();
+            let mut rows = vec![hint(
+                Nav::B,
+                if holding { "取消移动" } else { "返回" },
+                Emphasis::Normal,
+                false,
+            )];
+            if !holding {
+                if let Some(field) = p.field() {
+                    rows.push(hint(
+                        Nav::A,
+                        order.label(p.index),
+                        Emphasis::Normal,
+                        field.disabled,
+                    ));
+                }
+                if let Some((field, emphasis)) = p.footer(Nav::Y) {
+                    rows.push(hint(Nav::Y, &field.label, emphasis, field.disabled));
+                }
+            }
+            if holding || order.can_grab(&p.page, p.index) {
+                rows.push(hint(
+                    Nav::X,
+                    if holding { "放下" } else { "抓起" },
+                    Emphasis::Primary,
+                    false,
+                ));
+            }
+            render_hints(&c.w, rows);
         } else if let Some(p) = c.panel() {
             let menu = p
                 .field()

@@ -1,5 +1,6 @@
 //! Bounded I/O lanes. A busy network mount must not delay input, device
 //! brightness changes or a separate local directory read.
+use crate::pages::proxy;
 use crate::{audio, brightness, db::Paths};
 use anyhow::{Context, Result};
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -95,6 +96,7 @@ pub enum Work {
     Scan,
     ManualScan,
     RuntimeCheck(Role, u64),
+    Proxy(u64, proxy::Request),
     Legacy(u64),
     Apps,
     Status,
@@ -129,6 +131,7 @@ pub enum Update {
     Catalog(Option<SteamCatalog>, Option<RuntimeFingerprint>, bool),
     RuntimeChecked(Role, u64, Option<RuntimeFingerprint>),
     Applications(Vec<DesktopApp>),
+    Proxy(u64, proxy::Reply),
     Legacy(u64, crate::legacy::Inventory),
     Nested(wdeck_performance::NestedCapabilities),
     Local(LocalStatus),
@@ -340,6 +343,7 @@ impl Workers {
                             .and_then(|root| wdeck_launcher::resolve_runtime(root).ok());
                         Update::RuntimeChecked(role, ticket, fingerprint)
                     }
+                    Work::Proxy(ticket, request) => Update::Proxy(ticket, request.run()),
                     Work::Legacy(ticket) => {
                         Update::Legacy(ticket, crate::legacy::Inventory::scan(&prefixes, &saves))
                     }
@@ -379,6 +383,7 @@ impl Workers {
             | Work::Scan
             | Work::ManualScan
             | Work::RuntimeCheck(_, _)
+            | Work::Proxy(_, _)
             | Work::Legacy(_)
             | Work::Apps => &self.library,
             _ => return self.devices.queue(w),

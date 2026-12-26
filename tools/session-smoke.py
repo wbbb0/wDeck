@@ -116,11 +116,11 @@ def motion():
     print("Home, Files and switcher focus, LT underlay, keyboard and pointer passed")
 
 def control_layout():
-    # Return from the theme page to Appearance, then open the layout and Wi-Fi.
-    key("Escape", "Down", "Down", "Return", "Return")
+    # Return from the theme page to Appearance, then open the dual-column catalog.
+    key("Escape", "Down", "Down", "Return")
     width, height = map(int, run("xdotool", "getdisplaygeometry").split())
     unit = min(width / 960, height / 536)
-    run("xdotool", "mousemove", width // 2, round(99 * unit), "click", 1)
+    run("xdotool", "mousemove", round(200 * unit), round(135 * unit), "click", 1)
     time.sleep(.2)
 
     with sqlite3.connect(home / ".local/share/wdeck/library.sqlite") as db:
@@ -131,17 +131,87 @@ def control_layout():
 
         default_order = ["quick.wifi", "quick.bluetooth", "quiet", "quick.mute", "quick.light", "reduced",
                          "quick.keyboard", "quick.auto_keyboard"]
-        assert cards() == [(card, card != "quick.wifi") for card in default_order]
+        hidden = [(card, True) for card in default_order[1:]] + [("quick.wifi", False)]
+        assert cards() == hidden
+        # X grabs the focused inactive row. B cancels without leaving the page.
+        key("space", "Left", "Page_Up", "Escape")
+        assert cards() == hidden
+        key("space", "Left", "Page_Up", "Down", "Down", "space")
+        assert cards()[:3] == [("quick.bluetooth", True), ("quiet", True), ("quick.wifi", True)]
+        key("Return")
+        assert cards() == hidden
 
-        # Choose the third position and return. A should reopen the moved card.
-        key("Down", "Return", "Down", "Down", "Return")
-        assert cards()[:3] == [("quick.bluetooth", True), ("quiet", True), ("quick.wifi", False)]
-        key("Escape", "Return", "Up", "Return")
-        assert cards()[2] == ("quick.wifi", True)
-
-        key("Escape", "Page_Down", "Return")
+        # Drag the first enabled card to the top of the disabled column. Its
+        # only valid destination is below Wi-Fi in the fixed catalog order.
+        run("xdotool", "mousemove", round(444 * unit), round(135 * unit), "mousedown", 1)
+        run("xdotool", "mousemove", width - round(80 * unit), round(135 * unit))
+        time.sleep(.12)
+        run("xdotool", "mouseup", 1)
+        time.sleep(.2)
+        assert cards()[-2:] == [("quick.wifi", False), ("quick.bluetooth", False)]
+        key("Menu")
         assert cards() == [(card, True) for card in default_order]
-    print("Control center layout touch toggle, controller reorder, restored focus and reset passed")
+    print("Control center drag, toggle, cancellation, controller reorder and reset passed")
+
+def preferences():
+    global p
+    config = home / ".config/wdeck/proxy.json"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(json.dumps(dict(wdeck_mode="custom", wdeck_endpoint="http://test.example:7890",
+                                      steam_mode="direct")))
+    env_dir = home / ".config/environment.d"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    legacy = env_dir / "60-test.conf"
+    legacy.write_text("http_proxy=http://proxy.invalid:3128\n")
+    p = start()
+    wait("主页", 12)
+    time.sleep(.35)
+    key("e", "e", "Return")
+    time.sleep(.35)
+    key("Escape", "Right", "Return")
+    time.sleep(.35)
+    key("Escape", "Down", "Return")
+    time.sleep(.35)
+    key("Return", "Down", "Down", "Return")
+    snap("proxy")
+    key("Down", "Return")
+    snap("proxy-choice")
+    key("Up", "Return")
+    time.sleep(.4)
+    settings = json.loads(config.read_text())
+    assert settings["assignments"]["wdeck"] is None and not settings["managed"]
+    assert settings["profiles"][0]["endpoint"] == "http://test.example:7890"
+    key("Down", "Return", "Down", "Return")
+    snap("proxy-takeover")
+    time.sleep(.4)
+    key("Escape")
+    time.sleep(.35)
+    assert json.loads(config.read_text()) == settings
+    assert list(env_dir.iterdir()) == [legacy]
+    key("Up", "Up", "Return", "Down", "Return")
+    snap("proxy-editor")
+    key("Down", "Down", "Return")
+    snap("proxy-delete")
+    time.sleep(.35)
+    key("Escape")
+    snap("cancelled-delete")
+    key("Escape", "Escape", "Escape")
+    snap("proxy-back")
+    assert json.loads(config.read_text()) == settings
+    key("Escape")
+    time.sleep(.3)
+    key("Down", "Down", "Return", "Down", "Down", "Return")
+    snap("layout-management")
+    key("Down", "Down", "Down", "Return")
+    snap("preset-library")
+    key("space", "Down", "Escape")
+    with sqlite3.connect(home / ".local/share/wdeck/library.sqlite") as db:
+        assert db.execute("SELECT count(*) FROM wdeck_layout_order").fetchone() == (0,)
+        key("space", "Down", "space")
+        order = db.execute("SELECT preset FROM wdeck_layout_order ORDER BY position").fetchall()
+        assert order[:2] == [("desktop",), ("example-vn",)], order
+    stop()
+    print("Proxy migration, assignment menu, delete cancellation and preset ordering passed")
 
 def execute():
     global p
@@ -188,7 +258,9 @@ with tempfile.TemporaryDirectory(prefix="wd-home-") as d, (out/"smoke.log").open
         SLINT_BACKEND=os.getenv("SLINT_BACKEND","winit-software"),WDECK_TIMING="1")
     env.pop("WDECK_MANAGED",None)
     try:
-        if "--motion-only" in sys.argv:
+        if "--preferences-only" in sys.argv:
+            preferences()
+        elif "--motion-only" in sys.argv:
             motion()
         else:
             execute()

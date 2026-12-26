@@ -3,15 +3,16 @@ import {MemoryBar} from "memory.slint";
 export {MemoryBar}
 import {Library, LibraryBackdrop} from "library.slint";
 import {AppGrid} from "appgrid.slint";
+import {OrderedList} from "ordered-list.slint";
 import {Sheet,Document} from "sheet.slint";
-import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds} from "theme.slint";
+import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds} from "theme.slint";
 import {Keycap, Editor, PrimaryKeyboard, TouchPanel} from "keyboard.slint";
 import {Sidebar,Switcher,TaskArt,NoticeCard} from "layers.slint";
 import {ScrollInput} from "scroll.slint";
 import {DeviceMapView, MapData, MapFace} from "device-map.slint";
 import {MapKey} from "device-keys.slint";
 export {MapData, MapKey, MapFace}
-export {Palette, Hint, HintTone, Line, SheetData, Cover, SidebarFocus, ShelfItem, Keycap, ScrollInput, MotionPhase, HomeEntry, LaunchBounds}
+export {Palette, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, Keycap, ScrollInput, MotionPhase, HomeEntry, LaunchBounds}
 
 export component Deck inherits Window {
     preferred-width: 1920px;preferred-height: 1080px; no-frame:true;
@@ -395,7 +396,13 @@ export component Deck inherits Window {
         interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
         click(id)=>{root.click(id);}
     }
-    if sheet-mode && page && !map-visible && (!root.settings-page || root.settings-wide || !root.categories-focused) : Sheet {
+    if sheet-mode && page && !map-visible && data.order.active : OrderedList {
+        interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
+        input-context:root.dialog-context;
+        x:0px;y:root.head;width:parent.width;height:root.content;data:root.data;
+        gesture(op,px,py)=>{root.gesture("order:" + op,px,py);}
+    }
+    if sheet-mode && page && !map-visible && !data.order.active && (!root.settings-page || root.settings-wide || !root.categories-focused) : Sheet {
         focus-active:root.active && !root.modal && !root.editing && !root.dropdown && (!root.settings-page || !root.categories-focused);
         interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
         input-context:root.dialog-context;

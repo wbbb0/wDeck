@@ -73,7 +73,29 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     });
     w.on_resized(|| dispatch(Action::Resize));
     let weak = w.as_weak();
+    // Slint translates a second finger and TouchPhase::Cancelled into a
+    // release of the primary mouse button. Neither event is a list drop.
+    let list_contact = std::cell::Cell::new(None);
     w.window().on_winit_window_event(move |_, event| {
+        if let WindowEvent::Touch(touch) = event {
+            if let Some(id) = list_contact.get() {
+                if id != touch.id {
+                    return EventResult::PreventDefault;
+                }
+                if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+                    list_contact.set(None);
+                    if touch.phase == TouchPhase::Cancelled {
+                        dispatch(Action::Gesture("order:cancel".into(), 0., 0.));
+                    }
+                }
+            } else if touch.phase == TouchPhase::Started
+                && weak
+                    .upgrade()
+                    .is_some_and(|w| w.get_page() && !w.get_modal() && w.get_data().order.active)
+            {
+                list_contact.set(Some(touch.id));
+            }
+        }
         match event {
             // Slint's X11 TextInput uses the primary selection on middle click.
             WindowEvent::MouseInput {
@@ -85,7 +107,10 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
             {
                 return EventResult::PreventDefault;
             }
-            WindowEvent::Focused(false) => dispatch(Action::WindowBlur),
+            WindowEvent::Focused(false) => {
+                list_contact.set(None);
+                dispatch(Action::WindowBlur);
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 ..

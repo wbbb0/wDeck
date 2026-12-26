@@ -1555,3 +1555,45 @@ fn fine_mouse_step_survives_round_numbers_and_reset_until_page_exit() {
         wdeck_protocol::Control::Range { step: 50, .. }
     ));
 }
+
+#[test]
+fn library_order_survives_renames_and_preserves_hidden_rows_and_assignments() {
+    let db = db();
+    let z = copy(&db, DESKTOP_ID, "Z", false).unwrap();
+    let a = copy(&db, DESKTOP_ID, "A", false).unwrap();
+    let default_name = name(&db, None).unwrap();
+    let mut ui = Layouts::default();
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.library", "");
+    let source = format!("layout.preset.{z}");
+    let before = "before:layout.preset.desktop";
+    assert!(!page.accepts(page.revision, &source, "before:layout.new"));
+    assert!(!page.accepts(page.revision, &source, "disable"));
+    let revision = page.revision;
+    let result = edit(&mut ui, &db, &mut page, &source, before);
+    assert!(!result.changed);
+    assert!(ui.edit(&db, revision, &source, "end").is_err());
+    rename(&db, &z, "Z2").unwrap();
+    let order = || {
+        list(&db, true)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(order(), [z.as_str(), GAMEPAD_ID, DESKTOP_ID, a.as_str()]);
+    edit(&mut ui, &db, &mut page, "layout.new", "");
+    assert_eq!(ui.back(&db).unwrap().page.unwrap().id, "layout.library");
+    assert_eq!(name(&db, None).unwrap(), default_name);
+    delete(&db, &z).unwrap();
+    assert_eq!(order(), [GAMEPAD_ID, DESKTOP_ID, a.as_str()]);
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM wdeck_layout_order WHERE preset=?1",
+            [z],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}

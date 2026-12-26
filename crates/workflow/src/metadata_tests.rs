@@ -542,3 +542,19 @@ fn resume_source_and_refill_after_undo() -> Result<()> {
     assert_eq!(f.workflow.tasks[DRAFT_TASK].name, "星の記憶");
     Ok(())
 }
+
+#[test]
+fn bad_proxy_is_distinct_from_local_file_errors() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.field("term-0", "")?;
+    f.field("search-steam", "")?;
+    let (token, _) = f.request();
+    f.reply(
+        DRAFT_TASK,
+        token,
+        Err(wdeck_metadata::MetadataError::ProxyInvalid.into()),
+    )?;
+    let message = &f.workflow.tasks[DRAFT_TASK].message;
+    assert!(message.contains("代理配置") && !message.contains("本地"));
+    Ok(())
+}

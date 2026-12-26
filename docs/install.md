@@ -11,7 +11,7 @@
 ```sh
 cd /path/to/arm64
 sha256sum --check SHA256SUMS
-tag=wd-side-26b
+tag=wd-proxy-26b
 bundle="$tag.tar.xz"
 digest=$(sha256sum "$bundle" | cut -d' ' -f1)
 python3 -I -B install-armada.py "$tag" --archive "$bundle" --sha256 "$digest"
@@ -34,7 +34,7 @@ python3 -I -B desktop-shortcut.py
 
 ### 首次打开旧版本的游戏库
 
-M2.1 引入网络任务，数据库版本升级到 3。本版 `wd-side-26b` 与 `wd-smb-26a` 均使用版本 4。首次读取版本 1、2 或 3 时，核心在同目录写出独立副本 `library-v<原版本>-<UUID>.sqlite`，核对版本和完整性，保存 SHA-256 后在事务中升级。备份失败或存储空间不足会阻止升级。全新空库直接创建为版本 4。
+M2.1 引入网络任务，数据库版本升级到 3。本版 `wd-proxy-26b` 与 `wd-side-26b` 均使用版本 4。首次读取版本 1、2 或 3 时，核心在同目录写出独立副本 `library-v<原版本>-<UUID>.sqlite`，核对版本和完整性，保存 SHA-256 后在事务中升级。备份失败或存储空间不足会阻止升级。全新空库直接创建为版本 4。
 
 升级保留已有游戏目录、安装 ID、制作组和 VNDB 关联。能核实位于游戏目录内的本地启动入口会转换为相对路径。旧安装保留当前位置，默认分类为 OTHER。改分类不会自动整理旧目录。升级前请先完成资料编辑，旧版未确认的资料和图片选择需要重新核对。没有明确来源类型或原安装身份的旧导入任务需要重选文件或目录。
 
@@ -71,13 +71,13 @@ startup="$HOME/.local/share/wdeck/current/platform/armada/startup"
 
 将 `status` 换成 `wdeck` 即可开启，换成 `steam` 关闭。无需 sudo。备用入口仍可用 `enter` 手动进入。自动启动跟随安装器选中的版本，校验安装清单、已支持的厂商脚本、机型、手柄、活动座席和更新状态。预检失败时执行原版启动命令。wDeck 运行后退出或崩溃，由原会话管理器接续游戏模式。同一开机周期不会再次自动进入 wDeck，重启系统才会重试。
 
-若需要回到旧包，先关闭开关，再退出 wDeck 并用安装器选择旧包。若已回退，可从保留的 `~/.local/share/wdeck/releases/wd-side-26b/platform/armada/startup` 执行 `steam`。启动文件损坏时，在桌面或 SSH 中检查 `~/.config/systemd/user/gamescope-session-plus@steam.service.d/80-wdeck-startup.conf`。仅在确认为 wDeck 写入的文件时移走它，再执行 `systemctl --user daemon-reload`。采用自定义 XDG 配置目录时，将上述 `~/.config` 替换为该目录。
+若需要回到旧包，先关闭开关，再退出 wDeck 并用安装器选择旧包。若已回退，可从保留的 `~/.local/share/wdeck/releases/wd-proxy-26b/platform/armada/startup` 执行 `steam`。启动文件损坏时，在桌面或 SSH 中检查 `~/.config/systemd/user/gamescope-session-plus@steam.service.d/80-wdeck-startup.conf`。仅在确认为 wDeck 写入的文件时移走它，再执行 `systemctl --user daemon-reload`。采用自定义 XDG 配置目录时，将上述 `~/.config` 替换为该目录。
 
 ## 退出、回退与排查
 
 1. 在 wDeck 的后台页退出游戏和 Steam，完成或取消导入。主页按 B 或 Esc，在 **电源选项** 选择 **返回原版 Steam**。也可选择 **进入桌面**。
 2. 手动启动创建的一次性预约在启动时消费，优先于开机选项。若正在准备切换时中断，可用 `bash ~/.local/share/wdeck/current/platform/armada/arm cancel` 撤销仍未消费的预约。它不会结束已在运行的应用。
-3. 关闭 wDeck 后，运行 `ls "$HOME/.local/share/wdeck/releases"` 查看已有版本。重新选择已安装的本版时，在本次交付的 `arm64` 目录运行 `python3 -I -B install-armada.py wd-side-26b`。回退到已保留的 `wd-smb-26a` 时将命令中的版本名替换为该标签即可，无需恢复旧库。旧版本不支持设备级 SMB 连接，回退前可在文件管理器移除新建的连接并在回退后重新配置。M2.2 的 `wd-input-24f` 与 M2.2.1 的 `wd-input-25c` 都使用版本 3 的库。若库仍为版本 3，可用同一命令指定对应旧标签。库已升级到版本 4 时，请按下文操作。
+3. 关闭 wDeck 后，运行 `ls "$HOME/.local/share/wdeck/releases"` 查看已有版本。重新选择已安装的本版时，在本次交付的 `arm64` 目录运行 `python3 -I -B install-armada.py wd-proxy-26b`。回退到已保留的 `wd-side-26b` 时将命令中的版本名替换为该标签即可，无需恢复旧库。旧版本不支持设备级 SMB 连接，回退前可在文件管理器移除新建的连接并在回退后重新配置。M2.2 的 `wd-input-24f` 与 M2.2.1 的 `wd-input-25c` 都使用版本 3 的库。若库仍为版本 3，可用同一命令指定对应旧标签。库已升级到版本 4 时，请按下文操作。
 
 ### 回到升级前的游戏库
 
@@ -130,7 +130,7 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 ```sh
 cargo fetch --locked
 bash tools/check-linux
-bash tools/package-arm64 "$PWD/dist/wd-side-26b.tar.xz"
+bash tools/package-arm64 "$PWD/dist/wd-proxy-26b.tar.xz"
 ```
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。
@@ -138,3 +138,13 @@ bash tools/package-arm64 "$PWD/dist/wd-side-26b.tar.xz"
 在隔离 Linux 构建环境可用 `bash tools/check-linux --ui` 追加断网集成和双显示测试。需要能创建私有网络命名空间、Python Pillow、Xvfb、xauth、xdotool、setxkbmap、C 编译器、X11 开发头文件、D-Bus、X11/XTest、Mesa 软件渲染和中日韩字体。仅在自己的测试显示上运行。WSLg 若共享只读 X11 套接字目录，先在专用挂载命名空间为 Xvfb 准备可写的 `/tmp/.X11-unix`。同一检查不会自动请求特权。
 
 扩展测试依赖合成文件、联网查公开条目、委派的 cgroup 或临时 ext4，按 [M1.5 验收记录](validation/m1.5.md)分组运行。`enter --trial` 启动隔离诊断库，使用 `~/.local/share/wdeck-diagnostics`。诊断库仍然共享代理设置，能操作真实设备和用户选择的文件，必须只选可丢弃的测试目录。代码、合成夹具源码、匿名计数可以入库，账户、游戏、截图、凭据、诊断数据库和发布二进制保留在仓库外。
+
+## 用户代理与回退
+
+配置保存在 `$XDG_CONFIG_HOME/wdeck/proxy.json`。下列路径按默认 XDG 目录列出。系统应用和原版 Steam 入口在第一次由用户启用集成后共同维护，避免 Steam 意外继承系统应用代理。
+
+- 用户环境和 KDE 分别使用 `~/.config/environment.d/zz-wdeck-proxy.conf` 与 `~/.config/plasma-workspace/env/zz-wdeck-proxy.sh`。原有的低优先级文件保留在原处。
+- 检测到 Armada 厂商启动器时，原版游戏模式使用 `~/.config/gamescope-session-plus/sessions.d/steam`，桌面使用 `~/.local/share/applications/steam.desktop`。两者通过 `~/.local/share/wdeck/proxy/launch-steam` 交给厂商启动器。命令行中的其他 Steam 快捷方式可能绕过这些入口。
+- 可识别的旧 Steam 文件经确认后备份至 `~/.config/wdeck/proxy-backups/`。未知脚本、可疑链接、归属异常和被外部改写的受管文件会阻止保存。多文件写入失败时尝试恢复已写入的文件，意外中断后请核对各入口并重新选择当前代理以同步配置。
+
+日常停用时各项选择「不启用代理」即可，受管文件继续提供绕过规则。要彻底退出接管或回退至旧版，先退出 wDeck 和 Steam，备份现有代理文件。核对生成文件的 `# wDeck managed proxy` 标记和内容，移出仅由 wDeck 创建的文件，并将相应备份恢复到原位置。保留不属于 wDeck 的外部文件和更改。将新版 `proxy.json` 移至备份位置，有旧版配置副本时恢复该副本，重新登录后核对环境与 Steam 入口。

@@ -368,6 +368,7 @@ impl Core {
             Update::RuntimeChecked(role, ticket, fingerprint) => {
                 self.adoption_checked(role, ticket, fingerprint)?
             }
+            Update::Proxy(ticket, result) => self.proxy_complete(ticket, result)?,
             Update::Legacy(ticket, data) => self.legacy_complete(ticket, data)?,
             Update::Nested(n) => {
                 if self.managed {

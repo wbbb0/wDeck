@@ -1522,7 +1522,7 @@ def exercise_game_launch(app, out, tmp):
         assert r>180 and g>115 and b<75, "logo is missing"
         # A, scroll, pointer and keyboard must not operate the library underneath.
         send(link, {"Navigate": "a"})
-        xd("mousemove", 142, 264, "click", 1, "click", 5)
+        xd("mousemove", 142, 352, "click", 1, "click", 5)
         xd("key", "Right")
         send(link, {"Ping": 505})
         assert read(link)["command"] == {"Pong": 505}

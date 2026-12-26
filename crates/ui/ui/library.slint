@@ -141,23 +141,29 @@ export component Library inherits Rectangle {
         visible:root.have-recent;
         y: -root.y-offset; width: root.width; height: root.height; clip:true;
         stage:=Rectangle { x:0px;y:0px;
-            width:parent.width; height:parent.height - root.th - 99*Palette.u;
+            width:parent.width; height:parent.height - root.th - 36*Palette.u;
             clip:true;
             property <length> left: root.side + 14*Palette.u;
-            property <length> mid: self.height/2;
-            if root.icon.width>0 : Rectangle { x:stage.left;y:stage.mid - 75*Palette.u;
-                width:27*Palette.u;height:27*Palette.u; border-radius:6*Palette.u;clip:true;
+            property <length> info-height: 27*Palette.u;
+            property <length> info-gap: 5*Palette.u;
+            property <length> action-gap: 11*Palette.u;
+            property <length> fixed-height: info-height + info-gap + action-gap + play-btn.height;
+            property <length> title-height: clamp(self.height - fixed-height - 28*Palette.u, 0px, 122*Palette.u);
+            property <length> info-top: (self.height - fixed-height - title-height)/2;
+            property <length> title-top: info-top + info-height + info-gap;
+            if root.icon.width>0 : Rectangle { x:stage.left;y:stage.info-top;
+                width:stage.info-height;height:self.width; border-radius:6*Palette.u;clip:true;
                 Image {width:parent.width;height:parent.height;source:root.icon;image-fit:contain;}
             }
-            Label {x:stage.left + (root.icon.width>0 ? 36 : 0)*Palette.u; y:stage.mid - 75*Palette.u;
-                width:parent.width*0.73; height:27*Palette.u;color:Palette.ink;font-size:14*Palette.u;font-weight:650; text:root.info; }
-            property <length> logo-width:min(self.width*0.66, 66*Palette.u*root.logo.width/max(1, root.logo.height));
+            Label {x:stage.left + (root.icon.width>0 ? 36 : 0)*Palette.u; y:stage.info-top;
+                width:parent.width*0.73; height:stage.info-height;color:Palette.ink;font-size:14*Palette.u;font-weight:650; text:root.info; }
+            property <length> logo-width:min(self.width*0.66, title-height*root.logo.width/max(1, root.logo.height));
             // Keep the theme wash everywhere except under low-contrast lettering.
             if root.logo-shade.width > 0 : Image {
                 x:stage.left + (stage.logo-width - self.width)/2;
-                y:stage.mid - 11*Palette.u - self.height/2;
+                y:stage.title-top + (stage.title-height - self.height)/2;
                 // The mask has equal padding on all sides, with 48 rows of artwork.
-                property <length> art-height:min(66*Palette.u,stage.logo-width*root.logo.height/max(1,root.logo.width));
+                property <length> art-height:min(stage.title-height,stage.logo-width*root.logo.height/max(1,root.logo.width));
                 height:self.art-height*root.logo-shade.height/48;
                 width:stage.logo-width + self.height - self.art-height;
                 source:root.logo-shade;image-fit:fill;
@@ -165,19 +171,18 @@ export component Library inherits Rectangle {
                 opacity:0.94;
             }
             if root.logo.width > 0 : Image {
-                x:stage.left; y:stage.mid - 44*Palette.u;
+                x:stage.left; y:stage.title-top;
                 width:stage.logo-width;
-                height:66*Palette.u; source:root.logo; image-fit:contain;
+                height:stage.title-height; source:root.logo; image-fit:contain;
             }
-            if root.logo.width == 0 : Label {x:stage.left;y:stage.mid - 47*Palette.u;width:parent.width*0.85;
-                height:66*Palette.u;text:root.name;font-size:(root.name.character-count > 32 ? 28 : 40)*Palette.u;color:Palette.ink;font-weight:800;}
-            play-btn:=Pill {x:stage.left;y:stage.mid + 33*Palette.u;primary:true;
+            if root.logo.width == 0 : Label {x:stage.left;y:stage.title-top;width:parent.width*0.85;
+                height:stage.title-height;text:root.name;font-size:(root.name.character-count > 32 ? 28 : 40)*Palette.u;color:Palette.ink;font-weight:800;}
+            play-btn:=Pill {x:stage.left;y:stage.title-top + stage.title-height + stage.action-gap;primary:true;
                 prompt:"A";icon:root.paused ? "play" : "";label:root.play;hit=>{root.action("HeroPlay");}}
             more-btn:=Pill {visible:!root.library-entry;x:play-btn.x + play-btn.width + 12*Palette.u;y:play-btn.y;over-art:true;prompt:"Y";label:"更多操作";hit=>{root.action("HeroOptions");}}
         }
-        Label {x:root.side; y:stage.height; height:71*Palette.u; color:Palette.ink; text:"最近游玩";font-weight:700;width:260*Palette.u;}
         history-view:=ScrollViewport {
-            x:0px;y:stage.height + 63*Palette.u;width:root.width;height:root.th + 16*Palette.u;
+            x:0px;y:stage.height;width:root.width;height:root.th + 16*Palette.u;
             left:root.pitch*root.shift;direct:root.dragging || !root.visible;
             for item in root.recent : Tile {
                 x:root.side + item.index*root.pitch;
@@ -224,7 +229,7 @@ export component Library inherits Rectangle {
         FocusRing {
             direct:root.dragging || root.focus-direct || root.y-offset!=root.travel*root.displacement;
             x:(root.top ? root.hero-focus=="play" ? play-btn.x + history-view.offset-x : root.hero-focus=="options" ? more-btn.x + history-view.offset-x : root.side + root.last*root.pitch : root.side + mod(root.current,max(1,root.columns))*root.pitch) - 4*Palette.u;
-            y:(root.top ? root.hero-focus!="" ? play-btn.y : root.height - root.th - 28*Palette.u : 74*Palette.u + floor(root.current/max(1,root.columns))*root.line) - 4*Palette.u;
+            y:(root.top ? root.hero-focus!="" ? play-btn.y : history-view.y + 8*Palette.u : 74*Palette.u + floor(root.current/max(1,root.columns))*root.line) - 4*Palette.u;
             width:(root.top && root.hero-focus!="" ? root.hero-focus=="play" ? play-btn.width : more-btn.width : root.tw) + 8*Palette.u;
             height:(root.top && root.hero-focus!="" ? play-btn.height : root.th) + 8*Palette.u;
             radius:root.top && root.hero-focus!="" ? self.height/2 : 15*Palette.u;
@@ -232,13 +237,10 @@ export component Library inherits Rectangle {
     }
     ScrollSurface {
         surface:"library";
-        y:root.top && root.have-recent ? root.height - root.th - 99*Palette.u : 68*Palette.u;
+        y:root.top && root.have-recent ? history-view.y : 68*Palette.u;
         raw:true;origin-y:self.y;width:root.width;height:root.height - self.y;
         enabled:root.interactive && (root.top || root.count > 0);input-context:root.input-context;
         gesture(op,px,py)=>{root.gesture(op,px,py);}
         wheel(dx,dy)=>{root.wheel(dx,dy);}
     }
-    if top && have-recent : TouchArea {x:root.width - root.side - self.width;y:root.height - root.th - 99*Palette.u;
-        enabled:root.interactive;
-        width:104*Palette.u;height:70*Palette.u;clicked=>{root.action("Down");}}
 }

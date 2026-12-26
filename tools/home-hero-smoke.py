@@ -29,17 +29,21 @@ def logo_shade(app, out, tmp):
             time.sleep(.8)
             frame = ui["screenshot"](out, f"logo-{color}")
             # The gap between strokes must stay clear even in a very wide logo.
-            def level(x):
-                return frame.getpixel(ui["header_coordinates"](frame, (x, 124)))[0]
+            def level(x, y=170):
+                return frame.getpixel(ui["header_coordinates"](frame, (x, y)))[0]
 
-            center, far = level(175), level(780)
+            center, far = level(272), level(780)
+            # Measure the high-contrast stroke independently of its neighbour's rim.
+            stroke = 87 if light else 455
+            height = sum(abs(level(stroke, y) - far) > 185 for y in range(96, 238))
+            assert 118 <= height <= 125, (light, height)
             assert abs(center - far) < 12, (light, center, far)
-            gap = [level(x) for x in range(120, 220)]
+            gap = [level(x) for x in range(185, 352)]
             assert max(gap) - min(gap) < 12, (light, gap)
             # Only the low-contrast stroke needs a rim. Sample just outside
             # each stroke, avoiding anti-aliased pixels inside the artwork.
-            left = [level(x) for x in range(92, 103)]
-            right = [level(x) for x in range(239, 249)]
+            left = [level(x) for x in range(126, 145)]
+            right = [level(x) for x in range(398, 418)]
             if light:
                 assert min(right) < 180 and min(left) > 235, (left, right)
             else:
@@ -71,7 +75,7 @@ def exercise(app, out, tmp):
             return frame.crop(ui["header_coordinates"](frame, (535, 68, 955, 218)))
 
         def focus_outline(frame, left, right):
-            strip = frame.crop(ui["header_coordinates"](frame, (left, 175, right, 182)))
+            strip = frame.crop(ui["header_coordinates"](frame, (left, 234, right, 242)))
             return sum(g > 210 and g > r + 20 and r > b + 35 for r, g, b in strip.getdata()) > 45
 
         def expect(action):
@@ -95,7 +99,7 @@ def exercise(app, out, tmp):
         key("Return", "Return")
         expect("Favorite")
         # Clicking Play must not dispatch the focused Options action.
-        xd("mousemove", 142, 264, "click", 1)
+        xd("mousemove", *ui["header_coordinates"](play, (106, 264)), "click", 1)
         expect("Play")
         key("Escape", "Right")
         failed = banner(snap("broken-hero"))
@@ -147,7 +151,7 @@ def pause_updates(app, out, tmp):
         running = frame("home-game-running")
         pause(True)
         paused = frame("home-game-paused")
-        hero = (48, 174, 175, 218)
+        hero = (48, 242, 175, 286)
         recent = (45, 319, 87, 336)
         assert crop(running, hero) != crop(paused, hero)
         assert crop(running, recent) != crop(paused, recent)
@@ -155,7 +159,7 @@ def pause_updates(app, out, tmp):
         key("Up", "Return")
         play = {"Game": {"id": game["id"], "action": "Play"}}
         assert read(link)["command"] == play
-        xd("mousemove", 154, 264, "click", 1)
+        xd("mousemove", *ui["header_coordinates"](running, (115, 264)), "click", 1)
         assert read(link)["command"] == play
 
         send(link, {"HomeTab": "favorites"})

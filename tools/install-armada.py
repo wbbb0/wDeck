@@ -26,6 +26,7 @@ OPTIONAL = {"platform/armada/startup", "platform/armada/handheld.py", "platform/
 DIRS = {"bin", "licenses", "platform", "platform/armada"}
 EXECUTABLES = {name for name in FILES | OPTIONAL if name.startswith("bin/") or
                Path(name).name in ("arm", "entry", "enter", "supervise", "startup")}
+LIBRARY_VERSION = 5
 
 def check(condition, reason):
     if not condition:
@@ -119,7 +120,10 @@ def check_idle(db, expected):
     check({"library", "preferences"} <= tables, "not a wDeck library")
     if expected >= 2:
         check({"storage_operation_intents","library_upgrades"} <= tables, "missing upgrade information")
-    for table in ("workflow_tasks", "storage_operation_intents"):
+    if expected >= 5:
+        check({"detached_games", "library_uninstalls", "reattached_jobs", "fresh_managed_imports"} <= tables,
+              "missing storage management tables")
+    for table in ("workflow_tasks", "storage_operation_intents", "library_uninstalls"):
         if table in tables:
             check(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is None,
                   "pending tasks or file operations need review")
@@ -223,7 +227,8 @@ def select_release(release, base, restore):
     supported = 1
     if marker.exists():
         value = marker.read_bytes()
-        check(value in (b"2\n", b"3\n", b"4\n"), "unsupported database version marker")
+        check(value in {f"{schema}\n".encode() for schema in range(2, LIBRARY_VERSION + 1)},
+              "unsupported database version marker")
         supported = int(value)
     data = os.environ.get("XDG_DATA_HOME","")
     library = ((Path(data)/"wdeck") if os.path.isabs(data) else base) / "library.sqlite"
@@ -233,7 +238,7 @@ def select_release(release, base, restore):
     pending.symlink_to(release.relative_to(base))
     try:
         # Only the latest reader may be staged while another version is migrating.
-        with session_lock() if supported < 4 else nullcontext():
+        with session_lock() if supported < LIBRARY_VERSION else nullcontext():
             if os.path.lexists(library):
                 check(library.parent.resolve()==library.parent, "unexpected data directory")
                 private(library.parent)
@@ -241,7 +246,8 @@ def select_release(release, base, restore):
                 with closing(sqlite3.connect(library.as_uri()+"?mode=ro", uri=True, timeout=0.3)) as db:
                     found = version(db)
                 if restore:
-                    check(1 <= supported < found <= 4, "restore requires a matching earlier database snapshot")
+                    check(1 <= supported < found <= LIBRARY_VERSION,
+                          "restore requires a matching earlier database snapshot")
                     undo.symlink_to(current.readlink())
                     restore_previous(library, pending, current, undo, found, supported)
                     return

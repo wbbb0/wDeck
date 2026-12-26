@@ -30,9 +30,9 @@ class Installer(unittest.TestCase):
         self.runtime = self.home / "runtime"
         self.runtime.mkdir(mode=0o700)
 
-    def pack(self, omit=None, extra=None, forged=False, v2=False, v3=False, v4=False):
+    def pack(self, omit=None, extra=None, forged=False, library_version=1):
         names = (SPEC["FILES"] | SPEC["OPTIONAL"]) - {"SHA256SUMS", "platform/armada/library-version", omit}
-        if v2 or v3 or v4:
+        if library_version > 1:
             names.add("platform/armada/library-version")
         binary = Path("/usr/bin/true").read_bytes()
         manifest = []
@@ -44,7 +44,7 @@ class Installer(unittest.TestCase):
             for name in sorted(names):
                 data = binary if name.startswith("bin/") else b"#!/bin/sh\nexit 0\n"
                 if name=="platform/armada/library-version":
-                    data=b"4\n" if v4 else b"3\n" if v3 else b"2\n"
+                    data=f"{library_version}\n".encode("ascii")
                 add(name, data)
                 manifest.append(f"{hashlib.sha256(data).hexdigest()}  {name}\n")
             if forged:
@@ -54,10 +54,12 @@ class Installer(unittest.TestCase):
                 archive.addfile(extra)
         return hashlib.sha256(self.bundle.read_bytes()).hexdigest()
 
-    def run_cli(self, tag, sha=None, success=True):
+    def run_cli(self, tag, sha=None, success=True, restore=False):
         cmd = [sys.executable, "-I", "-B", str(INSTALL), tag]
         if sha is not None:
             cmd += ["--archive", str(self.bundle), "--sha256", sha]
+        if restore:
+            cmd.append("--restore-previous")
         result = subprocess.run(cmd, env={**os.environ, "HOME": str(self.home), "XDG_RUNTIME_DIR":str(self.runtime), "XDG_DATA_HOME":str(self.home/".local/share")},
                                 text=True, capture_output=True, timeout=30)
         self.assertEqual(success, result.returncode == 0, result.stderr[-500:])
@@ -66,7 +68,7 @@ class Installer(unittest.TestCase):
     def two_releases(self):
         sha = self.pack()
         self.run_cli("one", sha)
-        self.run_cli("two", self.pack(v2=True))
+        self.run_cli("two", self.pack(library_version=2))
         self.assertEqual(self.current.readlink(), Path("releases/two"))
         return self.root / "releases/one"
 
@@ -313,7 +315,7 @@ class Installer(unittest.TestCase):
 
     def test_restore_v2_from_v3_keeps_a_verified_copy(self):
         self.migration_fixture()
-        self.run_cli("three",self.pack(v3=True))
+        self.run_cli("three",self.pack(library_version=3))
         previous=self.root/"library-v2-00000000-0000-4000-8000-000000000002.sqlite"
         with closing(sqlite3.connect(self.library)) as db:
             with closing(sqlite3.connect(previous)) as old:
@@ -340,8 +342,8 @@ class Installer(unittest.TestCase):
 
     def test_v4_relative_entry_restores_matching_v3_only(self):
         self.migration_fixture()
-        self.run_cli("three",self.pack(v3=True))
-        self.run_cli("four",self.pack(v4=True))
+        self.run_cli("three",self.pack(library_version=3))
+        self.run_cli("four",self.pack(library_version=4))
         previous=self.root/"library-v3-00000000-0000-4000-8000-000000000003.sqlite"
         with closing(sqlite3.connect(self.library)) as db:
             db.execute("INSERT INTO library VALUES('a',null,?)",('{"install":{"root":"/game","entry":"/game/bin/a"}}',))
@@ -372,18 +374,75 @@ class Installer(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],3)
             self.assertIn("/game/bin/a",db.execute("SELECT record FROM library").fetchone()[0])
 
-    def test_v4_can_be_staged_while_core_is_active_without_touching_the_library(self):
+    def test_latest_can_be_staged_while_core_is_active_without_touching_the_library(self):
         self.migration_fixture()
+        self.run_cli("four", self.pack(library_version=4))
         with (self.runtime/"wdeck/core.lock").open("rb") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
-            self.run_cli("next",self.pack(v4=True))
+            self.run_cli("next", self.pack(library_version=5))
             self.assertEqual(self.current.readlink(),Path("releases/next"))
+            self.run_cli("four", success=False)
             self.run_cli("two",success=False)
             self.run_cli("one",success=False)
             self.assertEqual(self.current.readlink(),Path("releases/next"))
         with closing(sqlite3.connect(self.library)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],2)
             self.assertEqual(db.execute("SELECT value FROM preferences").fetchone()[0],"two")
+
+    def test_v5_can_restore_matching_v4_after_the_uninstall_journal_is_clear(self):
+        self.migration_fixture()
+        self.run_cli("four", self.pack(library_version=4))
+        self.run_cli("five", self.pack(library_version=5))
+        previous = self.root / "library-v4-00000000-0000-4000-8000-000000000004.sqlite"
+        game = '{"install":{"root":"/library/VN/Fixture","entry":"bin/play.exe"}}'
+        with closing(sqlite3.connect(self.library)) as db:
+            db.execute("PRAGMA user_version=4")
+            db.execute("INSERT INTO library VALUES('a',NULL,?)", (game,))
+            db.commit()
+            with closing(sqlite3.connect(previous)) as copy:
+                db.backup(copy)
+                copy.execute("PRAGMA journal_mode=DELETE")
+            previous.chmod(0o600)
+            db.executescript("""
+                PRAGMA user_version=5;
+                CREATE TABLE detached_games (id TEXT PRIMARY KEY, record TEXT);
+                CREATE TABLE library_uninstalls (id TEXT PRIMARY KEY, ticket TEXT,
+                                                 record TEXT, committed INTEGER);
+                CREATE TABLE reattached_jobs (job TEXT PRIMARY KEY, installation TEXT, active INTEGER);
+                CREATE TABLE fresh_managed_imports (id TEXT PRIMARY KEY);
+                UPDATE preferences SET value='five';
+            """)
+            db.execute("INSERT INTO library_upgrades VALUES(4,?,?)",
+                       (previous.name, hashlib.sha256(previous.read_bytes()).hexdigest()))
+            db.commit()
+
+        self.run_cli("four", success=False)
+        for committed in (0, 1):
+            with closing(sqlite3.connect(self.library)) as db, db:
+                db.execute("INSERT INTO library_uninstalls VALUES('a','ticket',?,?)", (game, committed))
+            result = self.run_cli("four", success=False, restore=True)
+            self.assertIn("pending tasks or file operations need review", result.stderr)
+            with closing(sqlite3.connect(self.library)) as db, db:
+                db.execute("DELETE FROM library_uninstalls")
+        with closing(sqlite3.connect(self.library)) as db, db:
+            db.execute("DELETE FROM library WHERE id='a'")
+            db.execute("INSERT INTO detached_games VALUES('a',?)", (game,))
+        result = self.run_cli("four", success=False, restore=True)
+        self.assertIn("paths or identities changed", result.stderr)
+        self.assertEqual(self.current.readlink(), Path("releases/five"))
+        with closing(sqlite3.connect(self.library)) as db, db:
+            db.execute("DELETE FROM detached_games WHERE id='a'")
+            db.execute("INSERT INTO library VALUES('a',NULL,?)", (game,))
+
+        self.run_cli("four", restore=True)
+        self.assertEqual(self.current.readlink(), Path("releases/four"))
+        with closing(sqlite3.connect(self.library)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
+            self.assertEqual(db.execute("SELECT record FROM library").fetchone()[0], game)
+        retained, = self.root.glob("library-v5-*.sqlite")
+        with closing(sqlite3.connect(retained)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 5)
+            self.assertEqual(db.execute("SELECT value FROM preferences").fetchone()[0], "five")
 
     def test_reject_active_session_changed_install_and_damaged_backup(self):
         self.migration_fixture()

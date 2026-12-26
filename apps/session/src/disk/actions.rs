@@ -1,0 +1,418 @@
+use super::*;
+use std::ffi::OsStr;
+use wdeck_saves::{InstallGuard, SaveStore};
+use wdeck_storage::{fs::Dir, uninstall::Verified, PathWatch};
+
+impl Intent {
+    pub(super) fn page(&self) -> Page {
+        let mut page = Page::new("disk.confirm", "").style(Style::Confirm);
+        let button = match self {
+            Self::Remove(r, policy) => {
+                page.title = format!("卸载《{}》？", r.install.name);
+                page.note = format!(
+                    "先备份已选的 {} 处存档，再删除整个目录。未选文件也会删除。",
+                    policy.selected.len()
+                );
+                page.path("root", "将删除", &r.install.root);
+                page.push(Field::new("kept", "保留备份、独立前缀、游戏资料和设置").readonly());
+                "备份并卸载"
+            }
+            Self::Attach(old, new) => {
+                page.title = format!("重新关联《{}》？", old.install.name);
+                page.note = "沿用原资料、前缀和设置。新条目将移除，存档需手动恢复。".into();
+                page.push(
+                    Field::new("new", &new.install.name)
+                        .note(new.id())
+                        .readonly(),
+                );
+                page.path(
+                    "entry",
+                    "新入口",
+                    &new.install.root.join(&new.install.entry),
+                );
+                "确认关联"
+            }
+            Self::Retry => {
+                page.title = "重试未完成的卸载？".into();
+                page.note = "未提交的安装将还原到原位置。已提交的卸载只清理原隔离目录。".into();
+                "重试"
+            }
+        };
+        page.cursor = "back".into();
+        page.push(Field::new("back", "取消").cancel());
+        page.push(Field::new("yes", button).confirm(Emphasis::Danger));
+        page
+    }
+}
+
+pub(crate) enum Completion {
+    Prepared(
+        Box<Uninstall>,
+        Vec<PathBuf>,
+        Result<(Verified, InstallGuard)>,
+    ),
+    Isolated(
+        Box<Uninstall>,
+        Vec<PathBuf>,
+        Result<transaction::Isolated>,
+        InstallGuard,
+    ),
+    Attachment(Vec<PathBuf>, Result<Box<Attachment>>),
+    Recovered(Box<Uninstall>, bool, Result<()>),
+}
+
+pub(crate) struct Attachment {
+    _original: InstallGuard,
+    _replacement: InstallGuard,
+    watch: PathWatch,
+    verified: Instant,
+}
+
+fn verify_attachment(
+    paths: &Paths,
+    old: &Record,
+    new: &Record,
+    protected: &[PathBuf],
+) -> Result<Box<Attachment>> {
+    let i = &new.install;
+    let origin = i.origin.as_ref().context("缺少安装标识")?;
+    let library = i.managed.as_ref().context("缺少库标识")?;
+    ensure!(
+        i.managed_location() && i.runner == old.install.runner && old.install.id != i.id,
+        "安装类型不匹配"
+    );
+    let store = SaveStore::open(&paths.saves)?;
+    let original = store.lock(old.install.id)?;
+    let replacement = store.lock_for(i.id, &new.roots(paths), Some(origin))?;
+    ensure!(
+        !store.needs_recovery(&original)? && !store.needs_recovery(&replacement)?,
+        "请先完成存档恢复"
+    );
+    let prefix = paths.prefixes.join(new.id());
+    let archive = paths.saves.join(new.id());
+    let entry = i.root.join(i.relative_entry()?);
+    let cwd = repair::working_path(&old.options.working_dir, i.relative_entry()?)?;
+    let working = if cwd.as_os_str().is_empty() {
+        i.root.clone()
+    } else {
+        i.root.join(&cwd)
+    };
+    let watch = PathWatch::new(&[
+        &entry,
+        &working,
+        &prefix,
+        &archive.join("snapshots"),
+        &archive.join("restore-active"),
+    ])?;
+    ensure!(
+        !Dir::open(&paths.prefixes)?.has_name(OsStr::new(&new.id()))?,
+        "新安装已有前缀"
+    );
+    let room = Dir::open(&archive)?;
+    for name in room.entries(4)? {
+        ensure!(
+            name == "install-lock"
+                || (name == "snapshots" && room.child(&name)?.entries(1)?.is_empty()),
+            "新安装已有存档"
+        );
+    }
+    library.origin.open_verified(&library.root)?;
+    wdeck_storage::check_disjoint(
+        std::slice::from_ref(&i.root),
+        protected,
+        &Default::default(),
+    )?;
+    repair::working_dir(&origin.open_verified(&i.root)?, &cwd)?;
+    let file = wdeck_storage::open_installed_entry(&i.root, origin, &entry)?;
+    repair::compatible_entry(&file, &entry, i.runner)?;
+    watch.check()?;
+    Ok(Box::new(Attachment {
+        _original: original,
+        _replacement: replacement,
+        watch,
+        verified: Instant::now(),
+    }))
+}
+
+fn prepare(
+    paths: &Paths,
+    op: &Uninstall,
+    protected: &[PathBuf],
+    policy: &Policy,
+) -> Result<(Verified, InstallGuard)> {
+    let r = &op.record;
+    let proof = op.target().prepare(protected)?;
+    let guard = wdeck_archive_ui::backup_for_uninstall(
+        &paths.saves,
+        r.install.id,
+        &r.roots(paths),
+        op.target().origin.clone(),
+        policy,
+    )?;
+    Ok((proof, guard))
+}
+
+impl State {
+    fn spawn(&mut self, job: impl FnOnce() -> Completion + Send + 'static) -> Result<()> {
+        let (tx, rx) = bounded(1);
+        thread::Builder::new()
+            .name("wdeck-disk-action".into())
+            .spawn(move || {
+                let _ = tx.send(job());
+            })?;
+        self.work = rx;
+        Ok(())
+    }
+}
+
+impl Core {
+    pub(super) fn disk_in_use(&self, r: &Record) -> bool {
+        let id = r.id();
+        self.tasks.present(&id)
+            || self.pending_launch.contains_key(&id)
+            || self.monitor.game_launches.contains_key(&id)
+            || self.dispatched.contains(&id)
+            || self.launching.as_deref() == Some(&id)
+            || self.pending_backups.contains(&id)
+            || self.archives.busy_for_repair(r.install.id)
+            || self.repairing(r.install.id)
+            || self.workflow.editing(&r.install.id)
+            || self.workflow.reserves_install(&r.install)
+            || self.move_guards.contains_key(&r.install.id)
+            || self.workflow.busy()
+            || self.updater.prevent_sleep()
+            || self.updater.system_busy()
+            || self.control.leaving.is_some()
+            || self.control.idle.sleep_in_progress(Instant::now())
+    }
+
+    fn action_scope(&self, intent: &Intent) -> Result<Vec<PathBuf>> {
+        let record = match intent {
+            Intent::Remove(r, policy) => {
+                ensure!(
+                    wdeck_archive_ui::policy(&self.db, r.install.id)? == *policy,
+                    "存档策略已变化"
+                );
+                r
+            }
+            Intent::Attach(old, new) => {
+                ensure!(
+                    old.install.runner == new.install.runner
+                        && !self.disk_in_use(old)
+                        && db::detached_get(&self.db, &old.id())?.as_ref() == Some(old)
+                        && db::pristine(&self.db, new)?,
+                    "新安装已有设置或正在使用"
+                );
+                new
+            }
+            Intent::Retry => return Ok(vec![]),
+        };
+        ensure!(
+            db::get(&self.db, &record.id())?.as_ref() == Some(record)
+                && !self.disk_in_use(record)
+                && record.available
+                && record.steam.is_none()
+                && record.install.managed_location(),
+            "安装已变化或正在使用"
+        );
+        db::verify_exclusive(&self.db, record)?;
+        let mut paths = self.workflow.repair_protected_paths(&record.install);
+        // Don't allow a new library container inside the tree being removed.
+        if self.workflow.root().starts_with(&record.install.root) {
+            anyhow::bail!("安装目录包含当前游戏库");
+        }
+        paths.sort_unstable();
+        paths.dedup();
+        Ok(paths)
+    }
+
+    pub(super) fn start_disk_action(&mut self, intent: &Intent) -> Result<()> {
+        let scope = self.action_scope(intent);
+        self.pop(Role::Home)?;
+        if self.disk.busy() || scope.is_err() {
+            self.inform("游戏、设置或任务状态已变化，请重新核对");
+            return Ok(());
+        }
+        let protected = scope?;
+        let paths = self.paths.clone();
+        let managed = self.managed;
+        match intent {
+            Intent::Remove(r, policy) => {
+                ensure!(!self.disk.blocks(r.install.id), "此安装已有未完成的卸载");
+                let op = Box::new(Uninstall::new(r)?);
+                let policy = policy.clone();
+                self.disk.spawn(move || {
+                    let result = (|| {
+                        if managed {
+                            update_guard::check()?;
+                        }
+                        prepare(&paths, &op, &protected, &policy)
+                    })();
+                    Completion::Prepared(op, protected, result)
+                })?;
+            }
+            Intent::Attach(old, new) => {
+                ensure!(
+                    !self.disk.blocks(old.install.id) && !self.disk.blocks(new.install.id),
+                    "未完成的卸载"
+                );
+                let (old, new) = (old.clone(), new.clone());
+                self.disk.spawn(move || {
+                    let result = (|| {
+                        if managed {
+                            update_guard::check()?;
+                        }
+                        verify_attachment(&paths, &old, &new, &protected)
+                    })();
+                    Completion::Attachment(protected, result)
+                })?;
+            }
+            Intent::Retry => {
+                self.resume_uninstalls()?;
+                return self.refresh_disk();
+            }
+        }
+        self.disk.running = Some(Box::new(intent.clone()));
+        self.refresh_disk()
+    }
+
+    pub(crate) fn resume_uninstalls(&mut self) -> Result<()> {
+        self.disk.pending = transaction::pending(&self.db)?;
+        self.disk.retry.clone_from(&self.disk.pending);
+        self.next_recovery()
+    }
+
+    fn next_recovery(&mut self) -> Result<()> {
+        if let Some((op, committed)) = self.disk.retry.pop() {
+            self.disk.running = Some(Box::new(Intent::Retry));
+            self.disk.spawn(move || {
+                let result = op.recover(committed);
+                Completion::Recovered(Box::new(op), committed, result)
+            })?;
+        } else {
+            self.disk.running = None;
+        }
+        Ok(())
+    }
+
+    fn unchanged(&self, protected: &[PathBuf]) -> Result<()> {
+        let current = self.disk.running.as_deref().context("操作已失效")?;
+        ensure!(
+            self.action_scope(current)? == protected,
+            "安装保护范围已变化"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn disk_completion(&mut self, event: Option<Completion>) -> Result<()> {
+        self.disk.work = crossbeam_channel::never();
+        if let Err(err) = self.apply_completion(event) {
+            self.disk.running = None;
+            self.disk.pending = transaction::pending(&self.db)?;
+            self.disk.retry.clear();
+            self.disk.message = if !self.disk.pending.is_empty() {
+                "卸载事务尚未完成，请检查存储卷并在存储管理中重试。".into()
+            } else if err.to_string() == wdeck_archive_ui::UNINSTALL_REVIEW_REQUIRED {
+                wdeck_archive_ui::UNINSTALL_REVIEW_REQUIRED.into()
+            } else {
+                "操作未完成，请核对安装目录、存档、前缀及运行状态。".into()
+            };
+            self.inform(self.disk.message.clone());
+        }
+        self.refresh_disk()
+    }
+
+    fn apply_completion(&mut self, event: Option<Completion>) -> Result<()> {
+        match event.context("工作线程已停止")? {
+            Completion::Prepared(op, protected, result) => {
+                let (proof, guard) = match result {
+                    Err(e) if e.to_string() == wdeck_archive_ui::UNINSTALL_REVIEW_REQUIRED => {
+                        self.disk.running = None;
+                        if self.pages.view(Role::Home)
+                            == Some(View::Disk(Screen::Body(op.record.install.id)))
+                        {
+                            self.push(Role::Home, View::Saves(op.record.id()))?;
+                        }
+                        return Err(e);
+                    }
+                    other => other?,
+                };
+                self.unchanged(&protected)?;
+                op.begin(&self.db)?;
+                let managed = self.managed;
+                self.disk.spawn(move || {
+                    let result = (|| {
+                        if managed {
+                            update_guard::check()?;
+                        }
+                        op.isolate(proof)
+                    })();
+                    Completion::Isolated(op, protected, result, guard)
+                })?;
+            }
+            Completion::Isolated(op, protected, result, guard) => {
+                // Even if COMMIT reports an I/O error, only the durable journal
+                // can decide the direction of filesystem recovery.
+                let _ = result.and_then(|proof| {
+                    self.unchanged(&protected)?;
+                    op.commit(&self.db, proof)
+                });
+                self.disk.pending = transaction::pending(&self.db)?;
+                let committed = self
+                    .disk
+                    .pending
+                    .iter()
+                    .find(|(pending, _)| pending.record == op.record)
+                    .map(|(_, done)| *done)
+                    .context("卸载记录已变化")?;
+                if committed {
+                    self.reload()?;
+                    self.inform("已卸载，存档、前缀和设置已保留");
+                } else {
+                    self.disk.message = "卸载未完成，正在还原安装目录。".into();
+                }
+                self.disk.spawn(move || {
+                    let result = op.recover(committed);
+                    drop(guard);
+                    Completion::Recovered(op, committed, result)
+                })?;
+            }
+            Completion::Recovered(op, committed, result) => {
+                let done = result.and_then(|()| op.finish(&self.db, committed));
+                self.disk.pending = transaction::pending(&self.db)?;
+                self.next_recovery()?;
+                if !committed && done.is_ok() {
+                    self.disk.message = "安装目录已还原，未卸载游戏。".into();
+                }
+                if done.is_err() {
+                    self.disk.message = "卸载事务尚未完成，请检查存储卷并在存储管理中重试。".into();
+                    self.inform(self.disk.message.clone());
+                }
+                self.invalidate_usage(op.record.install.id)?;
+            }
+            Completion::Attachment(protected, result) => {
+                let proof = result?;
+                self.unchanged(&protected)?;
+                let Some(Intent::Attach(old, new)) = self.disk.running.as_deref() else {
+                    anyhow::bail!("关联请求已失效")
+                };
+                let restored = db::reattach(&self.db, old, new, || {
+                    ensure!(
+                        proof.verified.elapsed() < Duration::from_secs(2),
+                        "核对已过期"
+                    );
+                    proof.watch.check()
+                })?;
+                self.disk.running = None;
+                self.reload()?;
+                self.invalidate_usage(restored.install.id)?;
+                self.inform("已关联原游戏，可在存档页选择要恢复的备份");
+                if matches!(self.pages.view(Role::Home), Some(View::Disk(Screen::Candidates(id,_))) if id==restored.install.id)
+                {
+                    self.pop(Role::Home)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

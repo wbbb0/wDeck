@@ -21,6 +21,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 INSTALL = HERE / "install-armada.py"
 FIXTURES = HERE.parent / "tests/fixtures"
+CANDIDATE_VERSION = 5
 
 
 def xd(*args):
@@ -118,7 +119,7 @@ class Home:
 
     def check_install(self):
         assert (self.destination / "game.exe").read_bytes() == b"not executed"
-        if self.value("pragma user_version") == 4:
+        if self.value("pragma user_version") >= 4:
             install = json.loads(self.value("select record from library"))["install"]
             assert install["entry"] == "game.exe" and install["category"] == "OTHER"
             assert Path(install["root"]) == self.destination
@@ -134,7 +135,7 @@ class Home:
         wait("导入游戏")
         time.sleep(.30)
         if review:
-            # v4 persists a prepared copy at Metadata. Open the review page
+            # Current sessions persist a prepared copy at Metadata. Open the review page
             # again and allow its confirmation guard to expire before applying.
             key("Menu")
             time.sleep(.60)
@@ -181,7 +182,7 @@ def slow(binary, delay, stage, baseline):
                 assert during > 0 and resumed * 1e6 < events["end"], (during, rows, beats)
                 assert h.value("select count(*) from storage_operation_intents") == 0
             h.check_install()
-            print("slow", "v1" if baseline else "v4", stage, delay,
+            print("slow", "v1" if baseline else f"v{CANDIDATE_VERSION}", stage, delay,
                   "open_ms=%.1f roundtrip_ms=%.1f" % ((opened-t0)*1000, (resumed-t0)*1000),
                   "checkpoints=" + ("n/a" if baseline else str(during)), "published=1", flush=True)
         assert h.value("pragma integrity_check") == "ok"
@@ -225,7 +226,7 @@ def install_pair(h, old, new):
     fixture.home, fixture.root, fixture.runtime = h.home, h.data, h.home / "runtime"
     fixture.current, fixture.bundle = h.data / "current", h.home / "fixture.tar.xz"
     fixture.run_cli("one", fixture.pack())
-    fixture.run_cli("two", fixture.pack(v4=True))
+    fixture.run_cli("two", fixture.pack(library_version=CANDIDATE_VERSION))
     for tag, binary in [("one", old), ("two", new)]:
         path = h.data / "releases" / tag
         manifest = path / "SHA256SUMS"
@@ -271,7 +272,7 @@ def upgrade(old, new):
                 key_before = h.value("select task_key from workflow_tasks")
             current = install_pair(h, old, new)
             with h.session(current):
-                assert h.value("pragma user_version") == 4
+                assert h.value("pragma user_version") == CANDIDATE_VERSION
                 if pending:
                     h.resume()
                     assert h.value("select task_key from workflow_tasks") == key_before
@@ -284,23 +285,23 @@ def upgrade(old, new):
             failed = sp.run([old / "wdeck-session", "--preview"], cwd=h.home, env=h.env,
                             timeout=7, text=True, capture_output=True)
             assert failed.returncode != 0 and "database requires a newer wDeck version" in failed.stderr, failed
-            assert h.value("pragma user_version") == 4
+            assert h.value("pragma user_version") == CANDIDATE_VERSION
             assert h.value("select value from preferences where name='fixture'") == "2"
             old_select(h, False, "release cannot open this database")
             if pending:
                 old_select(h, True, "pending tasks or file operations need review")
                 assert h.value("select task_key from workflow_tasks") == key_before
-                print("upgrade resumed original v1 task on v4, blocked incompatible launch + rollback")
+                print(f"upgrade resumed original v1 task on v{CANDIDATE_VERSION}, blocked incompatible launch + rollback")
             else:
                 old_select(h, True)
                 with h.session(current):
                     assert h.value("pragma user_version") == 1
                     assert h.value("select value from preferences where name='fixture'") == "1"
-                keep, = h.data.glob("library-v4-*.sqlite")
+                keep, = h.data.glob(f"library-v{CANDIDATE_VERSION}-*.sqlite")
                 assert h.value("pragma integrity_check", keep) == "ok"
-                assert h.value("pragma user_version", keep) == 4
+                assert h.value("pragma user_version", keep) == CANDIDATE_VERSION
                 assert h.value("select value from preferences where name='fixture'", keep) == "2"
-                print("upgrade v1/v4 backup, incompatible launch refused, v1 restored + v4 preserved")
+                print(f"upgrade v1/v{CANDIDATE_VERSION} backup, incompatible launch refused, v1 restored + v{CANDIDATE_VERSION} preserved")
 
 
 def interrupted(binary):
@@ -367,7 +368,7 @@ def migration_interrupt(old, new):
         original, = h.data.glob("library-v1-*.sqlite")
         ledger = hashlib.sha256(original.read_bytes()).hexdigest()
         with h.session(new):
-            assert h.value("pragma user_version") == 4
+            assert h.value("pragma user_version") == CANDIDATE_VERSION
             assert h.value("select task_key from workflow_tasks") == task
             h.resume(review=True)
             key("Menu")
@@ -379,7 +380,7 @@ def migration_interrupt(old, new):
             h.check_install()
         assert h.value("select backup from library_upgrades where previous=1") != original.name
         assert hashlib.sha256(original.read_bytes()).hexdigest() == ledger
-        print("migration SIGKILL during WAL write, v1 intact, v4 retry retained both backups and published original copy once")
+        print(f"migration SIGKILL during WAL write, v1 intact, v{CANDIDATE_VERSION} retry retained both backups and published original copy once")
 
 
 def changed_during_recovery(new):

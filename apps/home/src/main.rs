@@ -87,6 +87,9 @@ impl Default for Home {
                 Field::new("system", "系统设置")
                     .note("网络、显示、声音与电源")
                     .glyph("settings"),
+                Field::new("disk", "存储管理")
+                    .note("卷容量、游戏与存档占用")
+                    .glyph("storage"),
             ]),
         );
         let mut favorites = Library::default();
@@ -462,6 +465,7 @@ impl Home {
                 "updates" => Route::Updates,
                 "system" => Route::System,
                 "files" => Route::Files(None),
+                "disk" => Route::Disk,
                 _ => return,
             }));
         }

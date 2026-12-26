@@ -41,6 +41,7 @@ unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS XAUTHORITY
 export WD_ISOLATED=1 SLINT_BACKEND=winit-femtovg
 export CARGO_NET_OFFLINE=true TMPDIR="$scratch"
 x=(xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp +extension RANDR +extension GLX')
+"${ns[@]}" dbus-run-session -- "${x[@]}" env WD_STORAGE_BIN="$bin" cargo test --locked -p wdeck-session storage_actor -- --ignored
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/session"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/motion" --motion-only
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/preferences" --preferences-only
@@ -52,6 +53,8 @@ x=(xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp +extension RANDR +extensi
 for size in 1024x768 1280x720; do
     "${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp +extension RANDR +extension GLX" \
         python3 -B tools/test-bottom-keyboard.py "$bin/wdeck-shell"
+    "${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp +extension RANDR +extension GLX" \
+        python3 -B tools/storage-ui-smoke.py "$bin/wdeck-home" "$scratch/out/storage-$size"
 done
 cc -Wall -Wextra -Werror tests/fixtures/editor-clipboard.c -o "$scratch/clipboard" -lX11
 "${ns[@]}" dbus-run-session -- "${x[@]}" env XMODIFIERS=@im=none LC_ALL=C.UTF-8 \

@@ -1,0 +1,81 @@
+import {CapacityView, Label, Palette} from "theme.slint";
+import {ScrollSurface} from "scroll.slint";
+
+export component CapacitySummary inherits Rectangle {
+    in property <CapacityView> data;
+    Label {
+        x:0px;y:0px;width:parent.width*0.38;height:38*Palette.u;
+        text:root.data.available + " 可用";font-size:23*Palette.u;font-weight:750;
+    }
+    Label {
+        x:parent.width*0.38;y:0px;width:parent.width - self.x;height:38*Palette.u;
+        text:"已用 " + root.data.used + "  ·  保留 " + root.data.reserved + "  ·  共 " + root.data.total;
+        horizontal-alignment:right;color:Palette.subtle;font-size:13*Palette.u;
+    }
+    Rectangle {
+        x:0px;y:45*Palette.u;width:parent.width;height:9*Palette.u;
+        border-radius:4*Palette.u;clip:true;background:Palette.raised;
+        Rectangle {x:0px;width:parent.width*root.data.used-share;height:parent.height;background:Palette.accent-edge;}
+        Rectangle {
+            x:parent.width*root.data.used-share;width:parent.width*root.data.reserved-share;
+            height:parent.height;background:Palette.low;
+        }
+    }
+}
+
+export component CapacityMap inherits Rectangle {
+    in property <CapacityView> data;
+    in property <int> focused-row:-1;
+    in property <bool> interactive;
+    in property <int> input-context;
+    callback click(string);
+    callback pan(string,float);
+    callback wheel(float);
+    border-radius:9*Palette.u;
+    background:Palette.paper;
+    clip:true;
+    if data.blocks.length==0 : Label {
+        text:"暂无容量数据";color:Palette.subtle;
+        horizontal-alignment:center;vertical-alignment:center;
+    }
+    for block in data.blocks : Rectangle {
+        x:block.rect.x*root.width + 1*Palette.u;
+        y:block.rect.y*root.height + 1*Palette.u;
+        width:block.rect.width*root.width - 2*Palette.u;
+        height:block.rect.height*root.height - 2*Palette.u;
+        property <bool> chosen:root.focused-row==block.row;
+        property <bool> labeled:self.width>=52*Palette.u && self.height>=32*Palette.u;
+        property <bool> size-visible:self.width>=56*Palette.u && self.height>=54*Palette.u;
+        background:self.chosen || hit.has-hover
+            ? Palette.accent.mix(Palette.paper, self.chosen ? 25% : 17%)
+            : (Palette.light ? [#dedede,#e6e6e6,#d6d6d6,#eaeaea,#e3e3e3]
+                : [#414141,#353535,#2d2d2d,#292929,#393939])[block.shade];
+        border-radius:6*Palette.u;clip:true;
+        accessible-role:button;
+        accessible-label:block.name + " " + block.size;
+        for part in block.parts : Rectangle {
+            x:part.x*parent.width;y:part.y*parent.height;
+            width:part.width*parent.width;height:part.height*parent.height;
+            background:Palette.ink.with-alpha(0.045);
+            border-width:1px;border-color:Palette.bg.with-alpha(0.27);
+        }
+        if self.labeled : Label {
+            x:9*Palette.u;y:parent.height - (parent.size-visible ? 49 : 30)*Palette.u;
+            height:24*Palette.u;width:parent.width - 2*self.x;
+            text:block.name;font-size:15*Palette.u;font-weight:700;
+        }
+        if self.size-visible : Label {
+            x:9*Palette.u;y:parent.height - 27*Palette.u;height:21*Palette.u;
+            width:parent.width - 2*self.x;text:block.size;color:Palette.subtle;font-size:12*Palette.u;
+        }
+        if self.chosen : Rectangle {
+            border-radius:parent.border-radius;border-width:2*Palette.u;border-color:Palette.accent-edge;
+        }
+        hit:=ScrollSurface {
+            enabled:root.interactive && !block.disabled;input-context:root.input-context;
+            surface:"sheet";identity:block.key;
+            tap=>{root.click(block.key);}
+            pan(phase,dy)=>{root.pan(phase,dy);} wheel(dx,dy)=>{root.wheel(dy);}
+        }
+    }
+}

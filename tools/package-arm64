@@ -39,7 +39,7 @@ for binary in "$stage/bin/"*; do
     LC_ALL=C readelf -h "$binary" | grep -Eq 'Machine: +AArch64$'
 done
 install -m 755 platform/armada/{arm,entry,enter,supervise,startup} "$stage/platform/armada/"
-printf '4\n' > "$stage/platform/armada/library-version"
+printf '5\n' > "$stage/platform/armada/library-version"
 install -m 644 platform/armada/{notifications.py,handheld.py,controller.py,controller.sh,devices.json} "$stage/platform/armada/"
 if [[ -e platform/armada/buttons.py ]]; then
     install -m 644 platform/armada/buttons.py "$stage/platform/armada/"

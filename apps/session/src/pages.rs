@@ -1,5 +1,7 @@
 //! Each UI gets a stack of typed views. A page revision is a short-lived
 //! capability scoped to its UI, route, owner and the module's own revision.
+#[cfg(test)]
+mod disk_tests;
 mod game;
 pub(crate) mod proxy;
 mod quick_layout;
@@ -89,6 +91,7 @@ pub(super) enum View {
     QuickLayout,
     Device(String),
     Storage,
+    Disk(disk::Screen),
     Hidden,
     Legacy,
     Power,
@@ -483,6 +486,19 @@ impl Pages {
     }
 }
 impl Core {
+    pub(super) fn replace_disk_screen(&mut self, screen: disk::Screen) -> Result<()> {
+        if let Some(view @ View::Disk(_)) = self
+            .pages
+            .stacks
+            .get_mut(&Role::Home)
+            .and_then(|s| s.last_mut())
+        {
+            *view = View::Disk(screen);
+            self.render_page(Role::Home)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn present(&mut self, r: Role, view: View, mut page: Page) {
         if r == Role::Import {
             self.pages.stacks.insert(r, vec![view.clone()]);
@@ -542,6 +558,7 @@ impl Core {
     }
     fn clear(&mut self, r: Role) {
         if r == Role::Home {
+            self.disk.leave();
             self.pages.retained_home_device = false;
         }
         self.pages.retire_device(r);
@@ -605,7 +622,11 @@ impl Core {
         if role == Role::Shell && stack.len() <= 1 {
             return self.return_from_layer();
         }
-        if stack.pop() == Some(View::Proxy) && self.pages.proxy.idle() {
+        let removed = stack.pop();
+        if removed == Some(View::Disk(disk::Screen::Overview)) {
+            self.disk.leave();
+        }
+        if removed == Some(View::Proxy) && self.pages.proxy.idle() {
             self.pages.proxy = proxy::State::default();
         }
         if stack.is_empty() {
@@ -657,6 +678,11 @@ impl Core {
             Route::Updates => self.push(r, View::Updates(updater::Screen::Hub)),
             Route::System => self.push(r, View::System(SettingsCategory::Network)),
             Route::Storage => self.push(r, View::Storage),
+            Route::Disk if r == Role::Home && self.pages.view(r).is_none() => {
+                self.scan_disk(false)?;
+                self.push(r, View::Disk(disk::Screen::Overview))
+            }
+            Route::Disk => Ok(()),
             Route::Hidden => self.push(r, View::Hidden),
             Route::Library => self.go("home"),
             Route::Appearance => self.push(r, View::Theme),
@@ -698,6 +724,7 @@ impl Core {
             View::Theme => self.theme_page(),
             View::QuickLayout => self.control.quick_layout.page(),
             View::Storage => self.storage_page()?,
+            View::Disk(screen) => self.disk_page(screen)?,
             View::Hidden => self.hidden_page(),
             View::Legacy => self.legacy_page(),
             View::Power => self.power_page(),
@@ -746,19 +773,7 @@ impl Core {
                     Page::new("busy", "系统忙，请稍后重试")
                 }
             }
-            View::Saves(id) => {
-                let g = self.game(id)?;
-                ensure!(
-                    g.install.origin.is_some(),
-                    "旧版条目缺少目录标识，请确认文件并重新添加"
-                );
-                self.archives.view_with_origin(
-                    &self.db,
-                    g.install.id,
-                    g.roots(&self.paths),
-                    g.install.origin.clone(),
-                )?
-            }
+            View::Saves(id) => self.archive_page(id)?,
             View::LaunchLayout(id) => {
                 self.pages.layout = Some(r);
                 let effect = self.layouts.open_launch(&self.db, id)?;
@@ -1085,6 +1100,7 @@ impl Core {
             }
         }
         match &view {
+            View::Disk(screen) => self.disk_field(screen, key, &value),
             View::Runtime(review) => self.review_action(r, review, key),
             View::Runtimes(n) => self.runtime_list_action(r, *n, key),
             View::Updates(screen) => self.update_field(r, screen, key, &value),
@@ -1092,6 +1108,10 @@ impl Core {
             View::BackgroundExit(id, exit) => self.background_action(r, id, exit, key),
             View::Import(id) => {
                 if self.owner_task().as_ref() != Some(id) {
+                    return Ok(());
+                }
+                if self.disk.busy() {
+                    self.inform("请等待存储管理操作完成");
                     return Ok(());
                 }
                 if let Some(publication) = self.workflow.cleanup_target(id, key)? {
@@ -1169,11 +1189,30 @@ impl Core {
                 }
             }
             View::Saves(id) => {
-                let game = self.game(id)?;
-                if self.workflow.reserves_install(&game.install) || self.repairing(game.install.id)
-                {
+                if !self.archive_available(id)? {
                     self.inform("请先完成此游戏的文件操作");
                     return Ok(());
+                }
+                if key == "change-confirm" {
+                    let scope = self
+                        .game(id)
+                        .ok()
+                        .map(|g| self.clear_scope(&g))
+                        .transpose()?
+                        .flatten();
+                    if !self
+                        .archives
+                        .clearance_matches(uuid::Uuid::parse_str(id)?, scope.as_ref())
+                        || self.tasks.present(id)
+                        || self.pending_launch.contains_key(id)
+                        || self.dispatched.contains(id)
+                        || self.pending_backups.contains(id)
+                        || self.updater.prevent_sleep()
+                        || self.workflow.busy()
+                    {
+                        self.inform("游戏或文件操作状态已变化，请重新核对");
+                        return self.render_page(r);
+                    }
                 }
                 let outcome = self.archives.edit(&self.db, inner, key, value)?;
                 self.save_result(outcome)

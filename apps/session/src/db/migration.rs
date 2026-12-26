@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use wdeck_storage::fs::Dir;
 
-pub(super) const VERSION: i64 = 4;
+pub(super) const VERSION: i64 = 5;
 fn version(db: &Connection) -> Result<i64> {
     Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
@@ -30,7 +30,16 @@ fn check_schema(db: &Connection) -> Result<i64> {
             "unversioned library is not empty"
         );
     } else {
-        for table in ["library", "preferences"] {
+        let mut tables = vec!["library", "preferences"];
+        if current >= 5 {
+            tables.extend([
+                "detached_games",
+                "library_uninstalls",
+                "reattached_jobs",
+                "fresh_managed_imports",
+            ]);
+        }
+        for table in tables {
             ensure!(
                 db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
@@ -268,6 +277,7 @@ pub(super) fn configure(db: &Connection) -> Result<()> {
     }
     wdeck_storage::install_schema(&tx)?;
     wdeck_workflow::makers::init(&tx)?;
+    detached::install_schema(&tx)?;
     if (1..4).contains(&version) {
         upgrade_installations(&tx)?;
     }
@@ -411,6 +421,61 @@ mod tests {
         let copy = Connection::open(tmp.path().join(file))?;
         assert_eq!(version(&copy)?, 2);
         assert_eq!(version(&db)?, VERSION);
+        Ok(())
+    }
+
+    #[test]
+    fn v4_backup_keeps_installation_evidence_and_no_import_is_marked_fresh() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        private(tmp.path())?;
+        let db = legacy(&tmp.path().join("library.sqlite"))?;
+        let library = tmp.path().join("Games");
+        let root = library.join("VN/Fixture");
+        fs::create_dir_all(root.join("bin"))?;
+        fs::write(root.join("bin/play.exe"), b"fixture")?;
+        let id = Uuid::new_v4().to_string();
+        let original: Record = serde_json::from_value(serde_json::json!({
+            "install": {
+                "id": id,
+                "name": "Fixture",
+                "developer": "Fixture Developer",
+                "root": root,
+                "entry": "bin/play.exe",
+                "runner": "proton",
+                "art": {},
+                "category": "VN",
+                "origin": wdeck_storage::RootIdentity::capture(&root)?,
+                "managed": {"root": library, "origin": wdeck_storage::RootIdentity::capture(&library)?},
+                "position_version": 6,
+            },
+            "available":true, "added":100, "favorite":true,
+        }))?;
+        db.pragma_update(None, "user_version", 4)?;
+        db.execute(
+            "INSERT INTO library VALUES(?1,NULL,?2)",
+            params![id, serde_json::to_string(&original)?],
+        )?;
+
+        configure(&db)?;
+        assert_eq!(version(&db)?, VERSION);
+        assert_eq!(get(&db, &id)?.as_ref(), Some(&original));
+        assert!(!pristine(&db, &original)?);
+        let fresh: i64 = db.query_row("SELECT COUNT(*) FROM fresh_managed_imports", [], |r| {
+            r.get(0)
+        })?;
+        assert_eq!(fresh, 0);
+        let (filename, digest): (String, String) = db.query_row(
+            "SELECT backup,sha256 FROM library_upgrades WHERE previous=4",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let backup = tmp.path().join(filename);
+        assert_eq!(format!("{:x}", Sha256::digest(fs::read(&backup)?)), digest);
+        let old = Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert_eq!(version(&old)?, 4);
+        assert_eq!(get(&old, &id)?.as_ref(), Some(&original));
+        assert!(!old.table_exists(None, "library_uninstalls")?);
+        assert_eq!(fs::read(root.join("bin/play.exe"))?, b"fixture");
         Ok(())
     }
 

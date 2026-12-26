@@ -1,6 +1,6 @@
 use crate::{
-    check_cancel, fail, Cancellation, InstallGuard, Result, SaveBase, SaveCandidate, SaveIssue,
-    SaveLimits, SaveRoots, SaveSelection, SaveStore, Snapshot, SnapshotId, SnapshotKind,
+    check_cancel, fail, Cancellation, ClearReview, InstallGuard, Result, SaveBase, SaveCandidate,
+    SaveIssue, SaveLimits, SaveRoots, SaveSelection, SaveStore, Snapshot, SnapshotId, SnapshotKind,
     SnapshotListing,
 };
 use serde::{Deserialize, Serialize};
@@ -223,17 +223,21 @@ fn system_directory(name: &str) -> bool {
 fn portable(game: &Dir, base: &Path, candidates: &mut Vec<SaveCandidate>) -> Result<()> {
     for entry in game.entries(8192)? {
         let Some(name) = entry.to_str() else { continue };
-        if ["save", "saves", "savedata", "savegames"]
+        let known = ["save", "saves", "savedata", "savegames"]
             .iter()
-            .any(|known| known.eq_ignore_ascii_case(name))
-            && game.child(&entry).is_ok()
-        {
+            .any(|known| known.eq_ignore_ascii_case(name));
+        let save_extension = Path::new(name).extension().is_some_and(|extension| {
+            ["sav", "save", "rpgsave", "rmmzsave", "rvdata2"]
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        });
+        if known || save_extension {
             candidates.push(SaveCandidate {
                 selection: SaveSelection {
                     base: SaveBase::Game,
-                    relative: base.join(entry),
+                    relative: base.join(&entry),
                 },
-                recommended: true,
+                recommended: known && game.child(&entry).is_ok(),
             });
         }
     }
@@ -378,12 +382,31 @@ pub(crate) fn current_content(
         .transpose()
 }
 
+#[derive(Default, Eq, PartialEq)]
+pub(crate) struct Inventory {
+    pub(crate) files: BTreeMap<SaveSelection, Stamp>,
+    directories: BTreeMap<SaveSelection, Stamp>,
+    skipped: usize,
+}
+
+impl Inventory {
+    pub(crate) fn require_complete(&self) -> Result<()> {
+        if self.skipped != 0 {
+            return Err(fail(
+                SaveIssue::UnsafePath,
+                "selected save paths cannot be backed up completely",
+            ));
+        }
+        Ok(())
+    }
+}
+
 struct Scanner<'a> {
     limits: SaveLimits,
     cancel: &'a Cancellation,
-    files: BTreeMap<SaveSelection, Stamp>,
+    inventory: Inventory,
+    record_directories: bool,
     visited: usize,
-    skipped: usize,
 }
 
 impl Scanner<'_> {
@@ -400,7 +423,9 @@ impl Scanner<'_> {
         }
         let metadata = file.metadata()?;
         if metadata.is_file() && metadata.nlink() == 1 {
-            self.files.insert(selection.clone(), Stamp::of(&metadata));
+            self.inventory
+                .files
+                .insert(selection.clone(), Stamp::of(&metadata));
             return Ok(());
         }
         if !metadata.is_dir() {
@@ -411,16 +436,19 @@ impl Scanner<'_> {
         }
         let dir = Dir::from_file(file)?;
         let before = Stamp::of(&metadata);
+        if self.record_directories {
+            self.inventory.directories.insert(selection.clone(), before);
+        }
         for name in dir.entries(self.limits.max_files)? {
             check_cancel(self.cancel)?;
             let Some(text) = name.to_str() else {
-                self.skipped += 1;
+                self.inventory.skipped += 1;
                 continue;
             };
             if text.starts_with(".wdeck-save-")
                 || (selection.base == SaveBase::Prefix && system_directory(text))
             {
-                self.skipped += 1;
+                self.inventory.skipped += 1;
                 continue;
             }
             let child = SaveSelection {
@@ -434,7 +462,7 @@ impl Scanner<'_> {
                     if error.kind() == io::ErrorKind::InvalidData
                         || matches!(error.raw_os_error(), Some(libc::ELOOP | libc::EXDEV)) =>
                 {
-                    self.skipped += 1
+                    self.inventory.skipped += 1
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -449,18 +477,19 @@ impl Scanner<'_> {
     }
 }
 
-fn scan(
+pub(crate) fn scan(
     roots: &Roots,
     selected: &[SaveSelection],
     limits: SaveLimits,
     cancel: &Cancellation,
-) -> Result<(BTreeMap<SaveSelection, Stamp>, usize)> {
+    record_directories: bool,
+) -> Result<Inventory> {
     let mut scanner = Scanner {
         limits,
         cancel,
-        files: BTreeMap::new(),
+        inventory: Inventory::default(),
+        record_directories,
         visited: 0,
-        skipped: 0,
     };
     for selection in selected {
         let duplicate = selected.iter().any(|other| {
@@ -473,7 +502,76 @@ fn scan(
             scanner.visit(selection, file)?;
         }
     }
-    Ok((scanner.files, scanner.skipped))
+    Ok(scanner.inventory)
+}
+
+pub(crate) fn candidate_proofs(
+    store: &SaveStore,
+    lock: &InstallGuard,
+    paths: &SaveRoots,
+    selected: &[SaveSelection],
+    cancel: &Cancellation,
+) -> Result<BTreeMap<SaveSelection, [u8; 32]>> {
+    if selected.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let roots = Roots::open(paths, selected, lock)?;
+    let inventory = scan(&roots, selected, store.limits, cancel, true)?;
+    inventory.require_complete()?;
+    let mut contents = BTreeMap::new();
+    let mut remaining = store.limits.max_bytes;
+    for (target, stamp) in &inventory.files {
+        let file = open_file(&roots, target)?.ok_or_else(|| {
+            fail(
+                SaveIssue::Changed,
+                "candidate disappeared while being reviewed",
+            )
+        })?;
+        if Stamp::of(&file.metadata()?) != *stamp {
+            return Err(fail(
+                SaveIssue::Changed,
+                "candidate changed while being reviewed",
+            ));
+        }
+        let content = transfer(file, None, remaining, cancel)?;
+        remaining -= content.bytes;
+        contents.insert(target.clone(), content);
+    }
+    if Roots::open(paths, selected, lock)?.identity()? != roots.identity()?
+        || scan(&roots, selected, store.limits, cancel, true)? != inventory
+    {
+        return Err(fail(
+            SaveIssue::Changed,
+            "candidate set changed while being reviewed",
+        ));
+    }
+    let mut proofs = BTreeMap::new();
+    for selection in selected {
+        check_cancel(cancel)?;
+        let belongs = |target: &SaveSelection| {
+            target.base == selection.base && target.relative.starts_with(&selection.relative)
+        };
+        let mut digest = Sha256::new();
+        for (target, stamp) in inventory
+            .directories
+            .range(selection.clone()..)
+            .take_while(|(target, _)| belongs(target))
+        {
+            digest.update(serde_json::to_vec(&(target, stamp))?);
+        }
+        for (target, content) in contents
+            .range(selection.clone()..)
+            .take_while(|(target, _)| belongs(target))
+        {
+            digest.update(serde_json::to_vec(&(
+                target,
+                inventory.files[target],
+                content,
+            ))?);
+        }
+        proofs.insert(selection.clone(), digest.finalize().into());
+    }
+    Ok(proofs)
 }
 
 pub(crate) fn write_record<T: Serialize>(directory: &Dir, name: &str, value: &T) -> Result<()> {
@@ -658,6 +756,24 @@ fn retirement_names(id: SnapshotId) -> (String, String) {
     (format!(".retired-{id}"), format!(".retirement-{id}.json"))
 }
 
+fn retirement_payload(dir: &Dir) -> Result<Vec<std::ffi::OsString>> {
+    let entries = dir.entries(100_001)?;
+    for name in &entries {
+        let blob = name
+            .to_str()
+            .and_then(|name| name.strip_prefix("blob-"))
+            .is_some_and(|index| index.len() == 6 && index.bytes().all(|c| c.is_ascii_digit()));
+        let metadata = dir.read(name)?.metadata()?;
+        if (name != MANIFEST && !blob) || !metadata.is_file() || metadata.nlink() != 1 {
+            return Err(fail(
+                SaveIssue::InvalidSnapshot,
+                "unrecognized retired snapshot payload retained",
+            ));
+        }
+    }
+    Ok(entries)
+}
+
 fn reclaim_retired(root: &Dir, lock: &InstallGuard, id: SnapshotId) -> Result<()> {
     let (retired, receipt) = retirement_names(id);
     let proof: Retirement = read_record(root, &receipt)?;
@@ -677,23 +793,7 @@ fn reclaim_retired(root: &Dir, lock: &InstallGuard, id: SnapshotId) -> Result<()
                     "retired snapshot directory changed",
                 ));
             }
-            let entries = dir.entries(100_001)?;
-            for name in &entries {
-                let blob = name
-                    .to_str()
-                    .and_then(|name| name.strip_prefix("blob-"))
-                    .is_some_and(|index| {
-                        index.len() == 6 && index.bytes().all(|c| c.is_ascii_digit())
-                    });
-                let metadata = dir.read(name)?.metadata()?;
-                if (name != MANIFEST && !blob) || !metadata.is_file() || metadata.nlink() != 1 {
-                    return Err(fail(
-                        SaveIssue::InvalidSnapshot,
-                        "unrecognized retired snapshot payload retained",
-                    ));
-                }
-            }
-            for name in entries {
+            for name in retirement_payload(&dir)? {
                 dir.unlink(&name, false)?;
             }
             dir.sync()?;
@@ -716,25 +816,18 @@ fn reclaim_retired(root: &Dir, lock: &InstallGuard, id: SnapshotId) -> Result<()
     Ok(())
 }
 
-fn retire(store: &SaveStore, lock: &InstallGuard, root: &Dir, snapshot: &Snapshot) -> Result<()> {
-    let (dir, manifest) = open_snapshot_at(store, lock.install, root, snapshot.id)?;
-    if manifest.summary != *snapshot {
-        return Err(fail(
-            SaveIssue::Changed,
-            "snapshot changed before retirement",
-        ));
-    }
-    let (retired, receipt) = retirement_names(snapshot.id);
+fn publish_retirement(lock: &InstallGuard, root: &Dir, id: SnapshotId, dir: &Dir) -> Result<()> {
+    let (retired, receipt) = retirement_names(id);
     write_record(
         root,
         &receipt,
         &Retirement {
             installation: lock.install,
-            snapshot: snapshot.id,
-            directory: RootIdentity::from_dir(&dir)?,
+            snapshot: id,
+            directory: RootIdentity::from_dir(dir)?,
         },
     )?;
-    let name = snapshot.id.to_string();
+    let name = id.to_string();
     let name = OsStr::new(&name);
     if root.child(name)?.identity()? != dir.identity()? {
         return Err(fail(
@@ -743,8 +836,24 @@ fn retire(store: &SaveStore, lock: &InstallGuard, root: &Dir, snapshot: &Snapsho
         ));
     }
     root.rename_noreplace(name, root, OsStr::new(&retired))?;
+    Ok(())
+}
+
+fn finish_retirement(root: &Dir, lock: &InstallGuard, id: SnapshotId) -> Result<()> {
     root.sync()?;
-    reclaim_retired(root, lock, snapshot.id)
+    reclaim_retired(root, lock, id)
+}
+
+fn retire(store: &SaveStore, lock: &InstallGuard, root: &Dir, snapshot: &Snapshot) -> Result<()> {
+    let (dir, manifest) = open_snapshot_at(store, lock.install, root, snapshot.id)?;
+    if manifest.summary != *snapshot {
+        return Err(fail(
+            SaveIssue::Changed,
+            "snapshot changed before retirement",
+        ));
+    }
+    publish_retirement(lock, root, snapshot.id, &dir)?;
+    finish_retirement(root, lock, snapshot.id)
 }
 
 fn retry_retirements(root: &Dir, lock: &InstallGuard) {
@@ -800,6 +909,181 @@ fn rotate_automatic(store: &SaveStore, lock: &InstallGuard, committed: &Snapshot
             let _ = retire(store, lock, &root, &old);
         }
     }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct RetirementTarget {
+    identity: RootIdentity,
+    record: [u8; 32],
+    summary: Snapshot,
+}
+
+impl RetirementTarget {
+    fn capture(directory: &Dir, manifest: Manifest) -> Result<Self> {
+        struct HashWriter(Sha256);
+        impl Write for HashWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.update(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut writer = HashWriter(Sha256::new());
+        serde_json::to_writer(&mut writer, &manifest)?;
+        Ok(Self {
+            identity: RootIdentity::from_dir(directory)?,
+            record: writer.0.finalize().into(),
+            summary: manifest.summary,
+        })
+    }
+
+    fn open(&self, store: &SaveStore, lock: &InstallGuard, root: &Dir) -> Result<Dir> {
+        let (dir, manifest) = open_snapshot_at(store, lock.install, root, self.summary.id)?;
+        if Self::capture(&dir, manifest)? != *self {
+            return Err(fail(
+                SaveIssue::Changed,
+                "snapshot changed before retirement",
+            ));
+        }
+        Ok(dir)
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct RetirementPlan {
+    requested: Option<SnapshotId>,
+    candidates: Vec<RetirementTarget>,
+}
+
+impl RetirementPlan {
+    pub(crate) fn snapshots(&self) -> impl ExactSizeIterator<Item = &Snapshot> {
+        self.candidates.iter().map(|target| &target.summary)
+    }
+}
+
+pub(crate) fn plan_retirement(
+    store: &SaveStore,
+    lock: &InstallGuard,
+    requested: Option<SnapshotId>,
+) -> Result<RetirementPlan> {
+    let root = store_dir(lock)?;
+    let (listing, _) = catalog(store, lock, &root, true)?;
+    let newest_normal = listing
+        .snapshots
+        .iter()
+        .find(|entry| entry.kind == SnapshotKind::Automatic)
+        .map(|entry| entry.id);
+    let selected = match requested {
+        Some(id) => {
+            let snapshot = listing
+                .snapshots
+                .iter()
+                .find(|entry| entry.id == id)
+                .ok_or_else(|| {
+                    fail(
+                        SaveIssue::Changed,
+                        "the selected snapshot is no longer available",
+                    )
+                })?;
+            if Some(id) == newest_normal
+                || (snapshot.files > 0
+                    && listing
+                        .snapshots
+                        .iter()
+                        .all(|other| other.id == id || other.files == 0))
+            {
+                return Err(fail(
+                    SaveIssue::ProtectedSnapshot,
+                    "snapshot must be retained",
+                ));
+            }
+            vec![snapshot]
+        }
+        None => listing
+            .snapshots
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.kind,
+                    SnapshotKind::Automatic | SnapshotKind::UncertainExit
+                )
+            })
+            .skip(1)
+            .filter(|entry| Some(entry.id) != newest_normal)
+            .collect(),
+    };
+    let candidates = selected
+        .into_iter()
+        .map(|snapshot| {
+            let (dir, manifest) = open_snapshot_at(store, lock.install, &root, snapshot.id)?;
+            if manifest.summary != *snapshot {
+                return Err(fail(
+                    SaveIssue::Changed,
+                    "snapshot changed before retirement",
+                ));
+            }
+            RetirementTarget::capture(&dir, manifest)
+        })
+        .collect::<Result<_>>()?;
+    Ok(RetirementPlan {
+        requested,
+        candidates,
+    })
+}
+
+pub(crate) fn retire_reviewed(
+    store: &SaveStore,
+    lock: &InstallGuard,
+    review: &RetirementPlan,
+    retired: &mut Vec<SnapshotId>,
+    cancel: &Cancellation,
+) -> Result<()> {
+    let root = store_dir(lock)?;
+    retry_retirements(&root, lock);
+    let current = plan_retirement(store, lock, review.requested)?;
+    if current != *review {
+        return Err(fail(SaveIssue::Changed, "snapshot retirement set changed"));
+    }
+    let removes_data = review.snapshots().any(|snapshot| snapshot.files > 0);
+    let ids: BTreeSet<_> = review.snapshots().map(|snapshot| snapshot.id).collect();
+    if removes_data {
+        let (listing, _) = catalog(store, lock, &root, true)?;
+        let mut usable = false;
+        for keeper in listing
+            .snapshots
+            .iter()
+            .filter(|snapshot| snapshot.files > 0 && !ids.contains(&snapshot.id))
+        {
+            check_cancel(cancel)?;
+            let (dir, manifest) = open_snapshot_at(store, lock.install, &root, keeper.id)?;
+            if verify_payload(&dir, &manifest, cancel).is_ok() {
+                usable = true;
+                break;
+            }
+        }
+        if !usable {
+            check_cancel(cancel)?;
+            return Err(fail(
+                SaveIssue::ProtectedSnapshot,
+                "no verified backup would remain",
+            ));
+        }
+    }
+    for candidate in &review.candidates {
+        check_cancel(cancel)?;
+        // Reject unrecognized payload before any rename.
+        retirement_payload(&candidate.open(store, lock, &root)?)?;
+    }
+    for candidate in &review.candidates {
+        check_cancel(cancel)?;
+        let dir = candidate.open(store, lock, &root)?;
+        publish_retirement(lock, &root, candidate.summary.id, &dir)?;
+        retired.push(candidate.summary.id);
+        finish_retirement(&root, lock, candidate.summary.id)?;
+    }
+    Ok(())
 }
 
 pub(crate) struct Builder {
@@ -916,6 +1200,57 @@ pub(crate) fn capture(
     retain: usize,
     cancel: &Cancellation,
 ) -> Result<Snapshot> {
+    capture_optional(store, lock, paths, selected, (kind, retain), None, cancel)?.ok_or_else(|| {
+        fail(
+            SaveIssue::Unavailable,
+            "no files found in the selected save locations",
+        )
+    })
+}
+
+pub(crate) fn capture_complete(
+    store: &SaveStore,
+    lock: &InstallGuard,
+    paths: &SaveRoots,
+    selected: &[SaveSelection],
+    kind: SnapshotKind,
+    cancel: &Cancellation,
+) -> Result<Option<Snapshot>> {
+    check_cancel(cancel)?;
+    if selected.is_empty() {
+        return Ok(None);
+    }
+    capture_optional(store, lock, paths, selected, (kind, 1), None, cancel)
+}
+
+pub(crate) fn capture_clear(
+    store: &SaveStore,
+    lock: &InstallGuard,
+    paths: &SaveRoots,
+    review: &ClearReview,
+    cancel: &Cancellation,
+) -> Result<Snapshot> {
+    capture_optional(
+        store,
+        lock,
+        paths,
+        &review.selected,
+        (SnapshotKind::BeforeClear, 1),
+        Some(&review.inventory),
+        cancel,
+    )?
+    .ok_or_else(|| fail(SaveIssue::Unavailable, "no selected save files to clear"))
+}
+
+fn capture_optional(
+    store: &SaveStore,
+    lock: &InstallGuard,
+    paths: &SaveRoots,
+    selected: &[SaveSelection],
+    (kind, retain): (SnapshotKind, usize),
+    reviewed: Option<&Inventory>,
+    cancel: &Cancellation,
+) -> Result<Option<Snapshot>> {
     if selected.is_empty() || selected.len() > 128 || retain == 0 || retain > 1000 {
         return Err(fail(
             SaveIssue::Limit,
@@ -929,14 +1264,23 @@ pub(crate) fn capture(
         .into_iter()
         .cloned()
         .collect();
-    let (files, skipped) = scan(&roots, &selected, store.limits, cancel)?;
-    if files.is_empty() {
+    let inventory = scan(&roots, &selected, store.limits, cancel, reviewed.is_some())?;
+    check_cancel(cancel)?;
+    if reviewed.is_some_and(|expected| expected != &inventory) {
         return Err(fail(
-            SaveIssue::Unavailable,
-            "no files found in the selected save locations",
+            SaveIssue::Changed,
+            "save inventory changed since review",
         ));
     }
-    check_cancel(cancel)?;
+    if matches!(
+        kind,
+        SnapshotKind::BeforeClear | SnapshotKind::BeforeUninstall
+    ) {
+        inventory.require_complete()?;
+    }
+    if inventory.files.is_empty() {
+        return Ok(None);
+    }
     let automatic = matches!(kind, SnapshotKind::Automatic | SnapshotKind::UncertainExit);
     let order = if automatic {
         // Reclaim only previously retired directories before allocating new blobs.
@@ -950,9 +1294,9 @@ pub(crate) fn capture(
     };
     let mut builder = Builder::open(lock)?;
     builder.automatic_order = order;
-    let mut entries = Vec::with_capacity(files.len());
+    let mut entries = Vec::with_capacity(inventory.files.len());
     let mut remaining = store.limits.max_bytes;
-    for (index, (target, stamp)) in files.iter().enumerate() {
+    for (index, (target, stamp)) in inventory.files.iter().enumerate() {
         let file = open_file(&roots, target)?
             .ok_or_else(|| fail(SaveIssue::Changed, "save disappeared during snapshot"))?;
         if Stamp::of(&file.metadata()?) != *stamp {
@@ -966,16 +1310,69 @@ pub(crate) fn capture(
         });
     }
     if Roots::open(paths, &selected, lock)?.identity()? != roots.identity()?
-        || scan(&roots, &selected, store.limits, cancel)? != (files, skipped)
+        || scan(&roots, &selected, store.limits, cancel, reviewed.is_some())? != inventory
     {
         return Err(fail(SaveIssue::Changed, "save set changed during snapshot"));
     }
     check_cancel(cancel)?;
-    let snapshot = builder.commit(lock, kind, entries, skipped)?;
+    let snapshot = builder.commit(lock, kind, entries, inventory.skipped)?;
     if automatic {
         rotate_automatic(store, lock, &snapshot, retain);
     }
-    Ok(snapshot)
+    Ok(Some(snapshot))
+}
+
+fn verify_payload(dir: &Dir, manifest: &Manifest, cancel: &Cancellation) -> Result<()> {
+    for (index, entry) in manifest.entries.iter().enumerate() {
+        check_cancel(cancel)?;
+        if let Some(content) = entry.content {
+            ensure_content(dir, index, content, cancel)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_complete(
+    store: &SaveStore,
+    lock: &InstallGuard,
+    paths: &SaveRoots,
+    (selected, reviewed): (&[SaveSelection], Option<&Inventory>),
+    id: SnapshotId,
+    cancel: &Cancellation,
+) -> Result<(Dir, Manifest, Roots)> {
+    let (dir, manifest) = open_snapshot(store, lock, id)?;
+    verify_payload(&dir, &manifest, cancel)?;
+    let roots = Roots::open(paths, selected, lock)?;
+    let inventory = scan(&roots, selected, store.limits, cancel, reviewed.is_some())?;
+    if inventory.skipped != 0
+        || inventory.files.len() != manifest.entries.len()
+        || reviewed.is_some_and(|expected| expected != &inventory)
+    {
+        return Err(fail(
+            SaveIssue::Changed,
+            "selected saves changed before verification",
+        ));
+    }
+    for entry in &manifest.entries {
+        if !inventory.files.contains_key(&entry.target)
+            || current_content(&roots, &entry.target, store.limits.max_bytes, cancel)?
+                != entry.content
+        {
+            return Err(fail(
+                SaveIssue::Changed,
+                "selected saves no longer match their backup",
+            ));
+        }
+    }
+    if Roots::open(paths, selected, lock)?.identity()? != roots.identity()?
+        || scan(&roots, selected, store.limits, cancel, reviewed.is_some())? != inventory
+    {
+        return Err(fail(
+            SaveIssue::Changed,
+            "selected save set changed during verification",
+        ));
+    }
+    Ok((dir, manifest, roots))
 }
 
 pub(crate) fn list(store: &SaveStore, lock: &InstallGuard, root: &Dir) -> Result<SnapshotListing> {
@@ -1099,6 +1496,59 @@ mod tests {
         manifest.summary.created_unix_millis = millis;
         directory.unlink(OsStr::new(MANIFEST), false)?;
         write_record(&directory, MANIFEST, &manifest)
+    }
+
+    #[test]
+    fn retirement_preserves_the_only_usable_copy_and_rejects_changed_reviews() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let game = temp.path().join("game");
+        fs::create_dir(&game)?;
+        fs::write(game.join("save.dat"), b"save")?;
+        let paths = SaveRoots {
+            game,
+            entry_dir: None,
+            prefix: None,
+        };
+        let store = SaveStore::open(&temp.path().join("store"))?;
+        let lock = store.lock_for(Uuid::new_v4(), &paths, None)?;
+        let selected = [SaveSelection {
+            base: SaveBase::Game,
+            relative: "save.dat".into(),
+        }];
+        let cancel = Cancellation::default();
+        let capture = || store.snapshot(&lock, &paths, &selected, SnapshotKind::Manual, 5, &cancel);
+        let good = capture()?;
+        let broken = capture()?;
+        let root = store_dir(&lock)?;
+        let directory = root.child(OsStr::new(&broken.id.to_string()))?;
+        directory.unlink(OsStr::new(&blob_name(0)), false)?;
+        let mut retired = Vec::new();
+        let preview = store.review_retirement(&lock, Some(good.id))?;
+        let error = store
+            .retire_reviewed(&lock, &preview, &mut retired, &cancel)
+            .unwrap_err();
+        assert_eq!(issue(&error), SaveIssue::ProtectedSnapshot);
+        assert!(retired.is_empty());
+
+        let preview = store.review_retirement(&lock, Some(broken.id))?;
+        let mut changed: Manifest = read_record(&directory, MANIFEST)?;
+        changed.entries[0].content.as_mut().unwrap().digest[0] ^= 1;
+        directory.unlink(OsStr::new(MANIFEST), false)?;
+        write_record(&directory, MANIFEST, &changed)?;
+        let error = store
+            .retire_reviewed(&lock, &preview, &mut retired, &cancel)
+            .unwrap_err();
+        assert_eq!(issue(&error), SaveIssue::Changed);
+        assert_eq!(store.list(&lock)?.len(), 2);
+        assert!(retired.is_empty());
+
+        let preview = store.review_retirement(&lock, Some(broken.id))?;
+        store.retire_reviewed(&lock, &preview, &mut retired, &cancel)?;
+        assert_eq!(retired, [broken.id]);
+        assert_eq!(store.list(&lock)?.as_slice(), std::slice::from_ref(&good));
+        let error = store.review_retirement(&lock, Some(good.id)).unwrap_err();
+        assert_eq!(issue(&error), SaveIssue::ProtectedSnapshot);
+        Ok(())
     }
 
     #[test]

@@ -250,6 +250,7 @@ impl Core {
             return false;
         };
         review.matches(&game, self.control.fingerprint.as_ref())
+            && !self.disk.blocks(game.install.id)
             && !self.workflow.reserves_install(&game.install)
             && !self.repairing(game.install.id)
             && !self.pending_backups.contains(&review.id)

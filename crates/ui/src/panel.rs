@@ -1,5 +1,5 @@
 use crate::{
-    binding,
+    binding, capacity,
     images::{Cache, Size},
     layout::{Flow, Metrics},
     strings, sync_rows, Deck, Line, SheetData,
@@ -24,6 +24,7 @@ pub struct Panel {
     button: Option<Nav>,
     guard_until: Option<Instant>,
     flow: Flow,
+    capacity: capacity::Layout,
     viewport: Option<(f32, bool, bool)>,
     pub choice: Option<Choice>,
     range: Option<RangeIntent>,
@@ -125,6 +126,8 @@ impl Panel {
             });
         if old.id != next.id
             || old.style != next.style
+            || old.capacity.is_some() != next.capacity.is_some()
+            || (old.capacity.is_some() && old.note.is_empty() != next.note.is_empty())
             || (!next.cursor.is_empty() && next.cursor != old.cursor)
             || old.art.is_empty() != next.art.is_empty()
             || (old.error.is_empty() && old.progress.is_empty())
@@ -186,13 +189,13 @@ impl Panel {
         // A double click or second button press must not approve a newly
         // presented destructive action. Refreshes of the same action keep
         // the existing deadline.
-        if !same
+        let new_dialog = !same
             || self.footer != footer
             || (page.dialog()
                 && (page.title != self.page.title
                     || page.note != self.page.note
-                    || page.fields != self.page.fields))
-        {
+                    || page.fields != self.page.fields));
+        if new_dialog {
             self.button = None;
             self.guard_until = Some(Instant::now() + DOUBLE_PRESS);
         }
@@ -242,8 +245,23 @@ impl Panel {
                 .get_or_insert_with(Default::default)
                 .load(&page, list);
         }
+        if !same
+            || self.page.capacity != page.capacity
+            || (page.capacity.is_some()
+                && (self.page.fields != page.fields
+                    || self.page.note.is_empty() != page.note.is_empty()))
+        {
+            self.capacity = capacity::Layout::default();
+        }
         self.page = page;
-        if self.has_buttons() && self.button.is_none() && self.page.fields.is_empty() {
+        let cancel_requested = new_dialog
+            && self
+                .footer(Nav::B)
+                .is_some_and(|(field, _)| field.key == self.page.cursor);
+        if self.has_buttons()
+            && self.button.is_none()
+            && (self.page.fields.is_empty() || cancel_requested)
+        {
             self.button = Some(Nav::B);
         }
     }
@@ -439,10 +457,19 @@ impl Panel {
             &p.error
         };
         let footer = if message.is_empty() { 0. } else { 36. };
+        let capacity = p.capacity.as_ref().map_or_else(Default::default, |data| {
+            self.capacity.update(
+                data,
+                &p.fields,
+                width - 2. * metrics.pad,
+                height - footer - button_height,
+                !p.note.is_empty(),
+            )
+        });
         let (window, ease) = self.flow.reveal(
             self.index,
             &mut self.offset,
-            height - footer - button_height,
+            height - footer - button_height - capacity.header - capacity.note_height,
         );
         let rows = &self.flow.rows[window];
         let offset = rows.first().map_or(0, |r| r.fields.start);
@@ -466,6 +493,11 @@ impl Panel {
                 } else {
                     line(field, cache)
                 };
+                if item.value.is_empty() {
+                    if let Some(size) = self.capacity.size(i) {
+                        item.value = size.clone();
+                    }
+                }
                 item.section = field.section.as_str().into();
                 item.column = column as i32;
                 item.columns = if matches!(p.style, Style::Tiles | Style::Appearance)
@@ -506,6 +538,7 @@ impl Panel {
         }
         sync_rows(lines.clone(), items, |updated| lines = updated);
         SheetData {
+            capacity,
             lines,
             gap: metrics.gap,
             pad: metrics.pad,
@@ -687,6 +720,26 @@ mod tests {
         assert_eq!(p.footer_command(Nav::Y, Instant::now(), false), None);
         p.replace(Page::new("draft", "").fields([next, side("other", Nav::Y, Emphasis::Danger)]));
         assert!(p.footer(Nav::Y).is_none());
+    }
+
+    #[test]
+    fn explicit_cancel_cursor_keeps_destructive_path_review_on_cancel() {
+        let mut page = Page::new("confirm", "卸载").style(Style::Confirm).fields([
+            Field::new("back", "取消").cancel(),
+            Field::new("yes", "卸载").confirm(Emphasis::Danger),
+        ]);
+        page.path(
+            "root",
+            "安装目录",
+            std::path::Path::new("/Games/VN/Example"),
+        );
+        page.cursor = "back".into();
+        let mut panel = Panel::new(page.clone());
+        assert_eq!(panel.focused_button(), Some(Nav::B));
+        assert!(panel.step(Nav::Up));
+        assert_eq!(panel.field().unwrap().key, "root-0");
+        panel.replace(page);
+        assert_eq!(panel.focused_button(), None);
     }
 
     #[test]

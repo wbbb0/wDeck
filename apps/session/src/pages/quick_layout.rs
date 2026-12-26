@@ -86,11 +86,10 @@ impl QuickLayout {
         });
     }
     pub(super) fn page(&self) -> Page {
-        let mut page = Page::new("controls.layout", "控制中心布局")
-            .catalog_list(
-                self.visible().count(),
-                QuickControl::ALL.map(card_key).to_vec(),
-            );
+        let mut page = Page::new("controls.layout", "控制中心布局").catalog_list(
+            self.visible().count(),
+            QuickControl::ALL.map(card_key).to_vec(),
+        );
         for &(card, _) in &self.cards {
             let (_, label, icon, _) = card.definition();
             page.push(Field::new(card_key(card), label).glyph(icon).action());

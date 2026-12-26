@@ -7,7 +7,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-const AVAHI: &str = include_str!("avahi.py");
+const DISCOVERY: &str = concat!(include_str!("avahi.py"), "\n", include_str!("wsd.py"));
 type Hosts = std::result::Result<Vec<DiscoveredHost>, NetworkError>;
 
 pub(super) fn browse(stop: &dyn Fn() -> bool) -> Hosts {
@@ -15,7 +15,7 @@ pub(super) fn browse(stop: &dyn Fn() -> bool) -> Hosts {
         return Err(NetworkError::Cancelled);
     }
     let mut child = Command::new("/usr/bin/python3")
-        .args(["-I", "-B", "-c", AVAHI])
+        .args(["-I", "-B", "-c", DISCOVERY])
         .env_remove("DBUS_SYSTEM_BUS_ADDRESS")
         .env_remove("LD_PRELOAD")
         .env_remove("LD_AUDIT")
@@ -175,13 +175,27 @@ for i in (0, 1, 2, 3, 4, 5, 6, 7):
     other = reply.copy()
     other[i] = None
     assert not device_metadata(key, host, ip, other)
+
+token, endpoint, path = uuid.uuid4().urn, uuid.uuid4().urn, "/" + str(uuid.uuid4())
+body = (f'<d:ProbeMatches><d:ProbeMatch><a:EndpointReference><a:Address>{endpoint}</a:Address>'
+        f'</a:EndpointReference><d:Types>p:Computer</d:Types><d:XAddrs>http://{ip}:5357{path}</d:XAddrs>'
+        '</d:ProbeMatch></d:ProbeMatches>')
+packet = envelope(DISCOVERY + "/ProbeMatches", "local", token, body).replace(b"MessageID", b"RelatesTo")
+assert computer(packet, token, ip) == (endpoint, path)
+assert computer(packet, token, "192.0.2.2") == (endpoint, None)
+assert not computer(packet, "unrelated", ip)
+assert not computer(packet.replace(b"Computer", b"Printer"), token, ip)
+for bad in [b"<!DOCTYPE test>" + packet, b"<bad", packet + bytes(MAX_XML), b"\x00"]:
+    assert not computer(bad, token, ip)
+assert merge_services([(ip, 445, "A", "model"), (ip, 1445, "B", "")], {ip: "A", "192.0.2.2": "C"}) == [
+    (ip, 445, "A", "model"), (ip, 1445, "B", ""), ("192.0.2.2", 445, "C", "")]
 "#;
         assert!(Command::new("/usr/bin/python3")
             .args([
                 "-I",
                 "-B",
                 "-c",
-                &format!("__name__ = 'fixture'\n{AVAHI}\n{tests}")
+                &format!("__name__ = 'fixture'\n{DISCOVERY}\n{tests}")
             ])
             .status()
             .unwrap()

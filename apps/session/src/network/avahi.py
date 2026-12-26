@@ -48,7 +48,7 @@ def device_metadata(key, host, address, reply):
     return []
 
 
-def discover():
+def dns_sd():
     import dbus
     from dbus.mainloop.glib import DBusGMainLoop
     from gi.repository import GLib
@@ -125,9 +125,5 @@ def discover():
     loop.run()
     # The transient bus connection owns and releases the browser on exit.
     if failed:
-        raise SystemExit(1)
+        raise OSError("DNS-SD unavailable")
     return sorted(set(resolved.values()))
-
-
-if __name__ == "__main__":
-    print(json.dumps(discover(), ensure_ascii=False, separators=(",", ":")))

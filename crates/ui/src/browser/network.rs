@@ -815,6 +815,11 @@ impl Network {
         match nav {
             Nav::B => self.back(c, picker),
             Nav::A if self.add.is_some() && self.edit.is_none() => self.add_action(c, &key),
+            Nav::X if self.add.is_some() && self.edit.is_none() => {
+                if self.pending.is_none() {
+                    self.discover(c);
+                }
+            }
             _ if self.pending.is_some() && (self.add.is_none() || self.edit.is_some()) => return,
             Nav::Up | Nav::Down | Nav::Left | Nav::Right | Nav::Lt | Nav::Rt => {
                 self.panel.step(nav);
@@ -933,7 +938,7 @@ impl Network {
                 ],
             )
         } else if self.add.is_some() {
-            hints(&c.w, &[(Nav::B, "返回")])
+            hints(&c.w, &[(Nav::B, "返回"), (Nav::X, "重新扫描")])
         } else if picker {
             if self.path.is_some() {
                 hints(

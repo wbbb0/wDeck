@@ -39,9 +39,6 @@ impl AddPage {
             };
             page.push(action(&format!("discovered.{index}"), title).note(detail));
         }
-        if !pending {
-            page.push(action("discover", "重新发现"));
-        }
         page
     }
 }
@@ -64,7 +61,6 @@ impl Network {
 
     pub(super) fn add_action(&mut self, c: &mut Context, key: &str) {
         match key {
-            "discover" => self.discover(c),
             "manual" => self.add_editor(c, Editor::new(ConnectionInfo::default(), false)),
             _ => {
                 let Some(AddPage { hosts, .. }) = self.add.as_ref() else {
@@ -121,7 +117,7 @@ impl Network {
         }
         hosts.clear();
         self.cancel(c);
-        self.error = "网络已更改，请重新发现或手动输入地址".into();
+        self.error = "网络已更改，请重新扫描或手动输入地址".into();
         true
     }
 
@@ -168,7 +164,7 @@ mod tests {
         assert_eq!(page.fields[0].key, "manual");
         assert_eq!(page.fields[1].label, "My NAS");
         assert_eq!(page.fields[1].detail, "192.0.2.8:1445  ·  Linux");
-        assert_eq!(page.fields[2].key, "discover");
+        assert_eq!(page.fields.len(), 2);
         assert!(!network.discovery_result(2, &found));
     }
 }

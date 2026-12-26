@@ -484,6 +484,16 @@ def exercise_network(app, out, tmp):
         send(link,{"Network":{"Discovered":dict(serial=q["serial"],result={"Ok":[host,other]})}})
         browse_applied(link)
         screenshot(out,"network-discovery")
+        for retry in (lambda: nav("x"), lambda: key("space")):
+            retry()
+            assert command()=={"EndDiscovery":q["serial"]}
+            old=q
+            q=command()["Query"]
+            assert q["query"]=="Discover" and q["serial"]!=old["serial"]
+            nav("x")  # Coalesce repeats while discovery is pending.
+            send(link,{"Network":{"Discovered":dict(serial=old["serial"],result={"Ok":[]})}})
+            send(link,{"Network":{"Discovered":dict(serial=q["serial"],result={"Ok":[host,other]})}})
+            browse_applied(link)
         nav("lt","down","a")
         assert command()=={"EndDiscovery":q["serial"]}
         send(link,{"Ping":811})

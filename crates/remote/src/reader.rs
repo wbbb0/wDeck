@@ -8,13 +8,13 @@ use std::{
 };
 
 pub(super) trait Provider {
-    fn list(&mut self, path: &[String], shares: bool) -> Result<Vec<RemoteItem>>;
+    fn list(&mut self, path: &[String]) -> Result<Vec<RemoteItem>>;
     fn stream(&mut self, path: &[String], sink: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>;
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Request {
     Connect(Endpoint),
-    List(Vec<String>, bool),
+    List(Vec<String>),
     Read(Vec<String>),
 }
 #[derive(Serialize, Deserialize)]
@@ -41,7 +41,7 @@ fn run(out: &mut std::fs::File) -> Result<()> {
     else {
         return Err(NetworkError::Invalid);
     };
-    validate(&endpoint, true)?;
+    validate(&endpoint)?;
     let mut size = [0; 1];
     input
         .read_exact(&mut size)
@@ -64,9 +64,7 @@ fn run(out: &mut std::fs::File) -> Result<()> {
     while let Ok(request) = wdeck_protocol::receive(&mut input, wdeck_protocol::REQUEST_LIMIT) {
         match request {
             Request::Connect(..) => return Err(NetworkError::Invalid),
-            Request::List(parts, shares) => {
-                reply(out, &Reply::List(provider.list(&parts, shares)?))?
-            }
+            Request::List(parts) => reply(out, &Reply::List(provider.list(&parts)?))?,
             Request::Read(parts) => {
                 provider.stream(&parts, &mut |data| {
                     reply(out, &Reply::Chunk(data.len()))?;

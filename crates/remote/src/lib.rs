@@ -32,7 +32,7 @@ pub fn check_parts(parts: &[String]) -> Result<()> {
     }
     parts.iter().try_for_each(|p| check_name(p))
 }
-fn validate(endpoint: &Endpoint, shares: bool) -> Result<()> {
+fn validate(endpoint: &Endpoint) -> Result<()> {
     let NetworkProtocol::Smb { share, domain } = &endpoint.protocol;
     if endpoint.host.is_empty()
         || endpoint.host.len() > 253
@@ -50,7 +50,11 @@ fn validate(endpoint: &Endpoint, shares: bool) -> Result<()> {
     {
         return Err(NetworkError::Invalid);
     }
-    if !shares {
+    if share.is_empty() {
+        if !endpoint.base.is_empty() {
+            return Err(NetworkError::Invalid);
+        }
+    } else {
         check_name(share)?
     }
     check_parts(&endpoint.base)
@@ -66,10 +70,9 @@ fn routes_match(a: &Endpoint, b: &Endpoint) -> bool {
 pub const MAX_CONNECTIONS: usize = 128;
 
 pub fn save(items: &mut Vec<ConnectionInfo>, mut info: ConnectionInfo) -> Result<ConnectionInfo> {
-    validate(&info.endpoint, false)?;
+    validate(&info.endpoint)?;
     if info.label.trim().is_empty() {
-        let NetworkProtocol::Smb { share, .. } = &info.endpoint.protocol;
-        info.label = format!("{} · {share}", info.endpoint.host)
+        info.label = info.endpoint.host.clone()
     }
     if info.label.len() > 512 || info.label.chars().any(char::is_control) {
         return Err(NetworkError::Invalid);
@@ -118,6 +121,24 @@ mod tests {
         let mut info = fixture();
         info.endpoint.host = "name:pass@host".into();
         assert_eq!(save(&mut Vec::new(), info), Err(NetworkError::Invalid));
+    }
+    #[test]
+    fn server_connection_imports_only_items_inside_a_share() {
+        let mut info = fixture();
+        info.endpoint.protocol = NetworkProtocol::default();
+        info.endpoint.base.push("ambiguous".into());
+        assert_eq!(save(&mut vec![], info.clone()), Err(NetworkError::Invalid));
+        info.endpoint.base.clear();
+        let server = save(&mut vec![], info).unwrap();
+        assert_eq!(server.label, "fixture");
+        let mut path = server.root();
+        assert!(!server.can_import(&path));
+        path.parts.push("Games".into());
+        assert!(!server.can_import(&path));
+        path.parts.push("Novel".into());
+        assert!(server.can_import(&path));
+        path.revision += 1;
+        assert!(!server.can_import(&path));
     }
     #[test]
     fn a_handle_cannot_cross_accounts_or_revisions() {

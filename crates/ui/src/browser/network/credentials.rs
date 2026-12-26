@@ -133,7 +133,7 @@ impl Network {
         let mut folder = ep.base.clone();
         folder.extend(path.parts.iter().cloned());
         let location = std::iter::once(ep.host.as_str())
-            .chain(std::iter::once(share.as_str()))
+            .chain(std::iter::once(share.as_str()).filter(|s| !s.is_empty()))
             .chain(folder.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join("/");

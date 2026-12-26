@@ -39,7 +39,21 @@ pub struct RemotePath {
     pub revision: u64,
     pub parts: Vec<String>,
 }
+impl Endpoint {
+    /// A server connection lists shares first. Older scoped connections keep their root.
+    pub fn server_root(&self) -> bool {
+        matches!(&self.protocol, NetworkProtocol::Smb { share, .. } if share.is_empty())
+    }
+}
+
 impl ConnectionInfo {
+    /// Neither the server nor a whole share is an import source.
+    pub fn can_import(&self, path: &RemotePath) -> bool {
+        self.key == path.key
+            && self.revision == path.revision
+            && path.parts.len() > usize::from(self.endpoint.server_root())
+    }
+
     pub fn root(&self) -> RemotePath {
         RemotePath {
             key: self.key.clone(),
@@ -67,7 +81,7 @@ pub enum NetworkQuery {
     List(RemotePath),
     Discover,
     Authenticate { path: RemotePath, remember: bool },
-    Probe { endpoint: Endpoint, shares: bool },
+    Probe { endpoint: Endpoint },
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ConnectionLogin {

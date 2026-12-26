@@ -29,8 +29,8 @@ impl Editor {
             info.pinned = false;
             info.endpoint.user.clear();
             info.endpoint.remember_session = false;
-            let NetworkProtocol::Smb { domain, .. } = &mut info.endpoint.protocol;
-            domain.clear();
+            info.endpoint.protocol = NetworkProtocol::default();
+            info.endpoint.base.clear();
         }
         if info.endpoint.port == 0 {
             info.endpoint.port = 445
@@ -51,6 +51,7 @@ impl Editor {
         }
         Ok(Self::new(
             ConnectionInfo {
+                label: host.name.trim().to_owned(),
                 endpoint: Endpoint {
                     host: host.host.clone(),
                     port: host.port,
@@ -61,9 +62,16 @@ impl Editor {
             false,
         ))
     }
+    fn label(&self) -> &str {
+        if self.info.label.trim().is_empty() {
+            &self.info.endpoint.host
+        } else {
+            self.info.label.trim()
+        }
+    }
     pub fn page(&self) -> Page {
         let ep = &self.info.endpoint;
-        let NetworkProtocol::Smb { share, domain } = &ep.protocol;
+        let NetworkProtocol::Smb { domain, .. } = &ep.protocol;
         let mut p = Page::new(
             "storage-edit",
             if self.info.key.is_empty() {
@@ -75,7 +83,7 @@ impl Editor {
         .style(Style::Wizard);
         let field = |k: &str, n: &str, v: &str| Field::new(k, n).value(v).action();
         p.row([
-            field("label", "显示名称", &self.info.label),
+            field("label", "显示名称", self.label()),
             field("host", "服务器", &ep.host),
         ]);
         let account = field(
@@ -106,11 +114,6 @@ impl Editor {
             p.push(account);
         }
         p.row([
-            field("share", "共享名", share),
-            field("shares", "列出可用共享", ""),
-        ]);
-        p.push(field("base", "起始目录", &ep.base.join("/")));
-        p.row([
             Field::new("pin", "固定到位置").toggle(self.info.pinned),
             field(
                 "advanced",
@@ -126,7 +129,7 @@ impl Editor {
         }
         p
     }
-    pub fn value(&self, shares: bool) -> Result<ConnectionInfo, &'static str> {
+    pub fn value(&self) -> Result<ConnectionInfo, &'static str> {
         let mut info = self.info.clone();
         info.endpoint.port = self
             .port
@@ -134,12 +137,9 @@ impl Editor {
             .ok()
             .filter(|p| *p > 0)
             .ok_or("端口应在 1 到 65535 之间")?;
-        let NetworkProtocol::Smb { share, .. } = &info.endpoint.protocol;
+        info.label = self.label().to_owned();
         if info.endpoint.host.is_empty() {
             return Err("请填写服务器");
-        }
-        if !shares && share.is_empty() {
-            return Err("请填写共享名或列出可用共享");
         }
         if self.account && info.endpoint.user.is_empty() {
             return Err("请填写用户名");
@@ -190,14 +190,12 @@ impl Editor {
     }
     fn update(&mut self, key: &str, value: &str) -> Result<(), &'static str> {
         let ep = &mut self.info.endpoint;
-        let NetworkProtocol::Smb { share, domain } = &mut ep.protocol;
+        let NetworkProtocol::Smb { domain, .. } = &mut ep.protocol;
         match key {
             "label" => self.info.label = value.into(),
             "port" => self.port = value.into(),
             "user" => ep.user = value.into(),
-            "share" => *share = value.into(),
             "domain" => *domain = value.into(),
-            "base" => ep.base = split(value)?,
             "account" => {
                 self.account = value == "1";
                 if !self.account {
@@ -224,15 +222,16 @@ impl Editor {
                 if !valid_host(host) || port.is_some_and(|p| p.parse::<u16>().is_err()) {
                     return Err("服务器地址无效");
                 }
-                let parts = split(tail)?;
+                if tail
+                    .split(['\\', '/'])
+                    .any(|p| matches!(p, "." | "..") || p.contains(':'))
+                {
+                    return Err("服务器地址无效");
+                }
                 ep.host = host.into();
                 if let Some(port) = port {
                     self.port = port.into();
                     self.advanced = true
-                }
-                if let Some((name, base)) = parts.split_first() {
-                    *share = name.clone();
-                    ep.base = base.to_vec()
                 }
             }
             _ => return Err("未知字段"),
@@ -247,18 +246,6 @@ fn valid_host(host: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
-fn split(text: &str) -> Result<Vec<String>, &'static str> {
-    text.split(['\\', '/'])
-        .filter(|p| !p.is_empty())
-        .map(|p| {
-            if matches!(p, "." | "..") || p.contains(':') {
-                Err("请填写共享内的相对路径")
-            } else {
-                Ok(p.to_owned())
-            }
-        })
-        .collect()
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,10 +255,11 @@ mod tests {
         e.apply("host", "smb://box:1445/资源/VN/Inbox").unwrap();
         e.apply("account", "1").unwrap();
         e.apply("user", "me").unwrap();
-        assert_eq!(e.value(false).unwrap().endpoint.port, 1445);
-        assert_eq!(e.info.endpoint.base, ["VN", "Inbox"]);
+        assert_eq!(e.value().unwrap().endpoint.port, 1445);
+        assert!(e.info.endpoint.base.is_empty() && e.info.endpoint.server_root());
+        assert_eq!(e.value().unwrap().label, "box");
         assert!(e.apply("host", "smb://bad:pass@box/foo").is_err());
-        assert!(e.apply("base", "a/../b").is_err());
+        assert!(e.apply("host", "box/a/../b").is_err());
         assert!(Editor::new(e.info, true).info.endpoint.user.is_empty());
     }
 
@@ -286,12 +274,12 @@ mod tests {
         assert!(e.login().is_none());
         e.set_password(" sample ".into()).unwrap();
         assert!(e.login().unwrap().remember);
-        e.apply("share", "games").unwrap();
+        e.apply("label", "games").unwrap();
         e.apply("remember", "").unwrap();
         assert!(!e.login().unwrap().remember);
         assert!(e.login().unwrap().password == " sample ");
         assert!(!format!("{:?}", e.page()).contains("sample"));
-        assert!(!format!("{:?}", e.value(false).unwrap()).contains("sample"));
+        assert!(!format!("{:?}", e.value().unwrap()).contains("sample"));
         for (k, v) in [
             ("host", "newhost"),
             ("port", "1445"),
@@ -308,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_only_prefills_address_and_port() {
+    fn discovered_name_is_editable_and_falls_back_to_address() {
         let mut host = DiscoveredHost {
             host: "box.local".into(),
             port: 2445,
@@ -316,10 +304,11 @@ mod tests {
             name: "Server".into(),
             details: "Linux".into(),
         };
-        let editor = Editor::discovered(&host).unwrap();
+        let mut editor = Editor::discovered(&host).unwrap();
         assert_eq!(
             editor.info,
             ConnectionInfo {
+                label: "Server".into(),
                 endpoint: Endpoint {
                     host: "box.local".into(),
                     port: 2445,
@@ -329,7 +318,16 @@ mod tests {
             }
         );
         assert!(editor.advanced);
-        assert!(editor.value(false).is_err());
+        assert_eq!(editor.value().unwrap().label, "Server");
+        assert!(editor.page().field("share").is_none());
+        editor.apply("label", "Office").unwrap();
+        assert_eq!(editor.value().unwrap().label, "Office");
+        host.name.clear();
+        host.host = "192.0.2.5".into();
+        assert_eq!(
+            Editor::discovered(&host).unwrap().value().unwrap().label,
+            host.host
+        );
         host.host = "box.local/share".into();
         assert!(Editor::discovered(&host).is_err());
     }

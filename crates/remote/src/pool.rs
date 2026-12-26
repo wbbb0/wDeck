@@ -227,7 +227,7 @@ impl Slot {
         let generation = self.generation();
         let password = self.password(stopped)?;
         let mut pipe = Pipe::start(self.endpoint.clone(), Some(&password.secret), stopped)?;
-        let root = pipe.list(&[], false, stopped);
+        let root = pipe.list(&[], stopped);
         if stopped() {
             return Err(NetworkError::Cancelled);
         }
@@ -422,7 +422,7 @@ impl Pool {
         }
         let info = crate::save(&mut Vec::new(), info)?;
         let mut pipe = Pipe::start(info.endpoint.clone(), Some(&secret), stop)?;
-        pipe.list(&[], false, stop)?;
+        pipe.list(&[], stop)?;
         let staged = if remember {
             let vault = self.vault.as_ref().ok_or(NetworkError::Vault)?;
             let key = vault::Key::new(&info).ok_or(NetworkError::Invalid)?;
@@ -478,19 +478,18 @@ impl Pool {
 
     pub fn probe(
         endpoint: Endpoint,
-        shares: bool,
         password: Option<String>,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Vec<RemoteItem>> {
         let submitted = password.map(Secret::new).transpose()?;
-        validate(&endpoint, shares)?;
+        validate(&endpoint)?;
         let password = if endpoint.user.is_empty() {
             None
         } else {
             Some(submitted.as_ref().ok_or(NetworkError::Password)?)
         };
         let mut pipe = Pipe::start(endpoint, password, cancel)?;
-        pipe.list(&[], shares, cancel)
+        pipe.list(&[], cancel)
     }
 }
 
@@ -545,18 +544,18 @@ impl Client {
     ) -> Result<(u64, Vec<RemoteItem>)> {
         let slot = &self.0;
         let stopped = || slot.stopped() || cancel();
-        validate(&slot.endpoint, false)?;
+        validate(&slot.endpoint)?;
         check_parts(parts)?;
         if slot.endpoint.user.is_empty() {
             return Err(NetworkError::Invalid);
         }
         let _gate = lock_until(&slot.login_gate, &stopped)?;
         let mut pipe = Pipe::start(slot.endpoint.clone(), Some(&secret), &stopped)?;
-        let root = pipe.list(&[], false, &stopped)?;
+        let root = pipe.list(&[], &stopped)?;
         let items = if parts.is_empty() {
             root
         } else {
-            pipe.list(parts, false, &stopped)?
+            pipe.list(parts, &stopped)?
         };
         let saved = if remember {
             let (vault, key) = slot.vault().ok_or(NetworkError::Vault)?;
@@ -679,15 +678,15 @@ pub struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    pub fn list(&mut self, path: &[String], shares: bool) -> Result<Vec<RemoteItem>> {
+    pub fn list(&mut self, path: &[String]) -> Result<Vec<RemoteItem>> {
         check_parts(path)?;
         let root = self.root.take();
-        if path.is_empty() && !shares {
+        if path.is_empty() {
             if let Some(items) = root {
                 return Ok(items);
             }
         }
-        let result = self.pipe.list(path, shares, self.stopped);
+        let result = self.pipe.list(path, self.stopped);
         self.failed |= result.is_err();
         result
     }

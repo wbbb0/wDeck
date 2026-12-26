@@ -454,6 +454,8 @@ def exercise_files(app, out, tmp, brand):
 def exercise_network(app, out, tmp):
     ep=dict(host="fixture",port=445,base=[],user="",remember_session=False,
             protocol={"Smb":{"share":"games","domain":""}})
+    server=dict(ep,protocol={"Smb":{"share":"","domain":""}})
+    shares=[dict(name=name,directory=True) for name in ("Archive","Library")]
     info=dict(key="c1",revision=1,label="局域网游戏",pinned=True,endpoint=ep)
     catalog={"Network":{"Catalog":[dict(info=info,connected=False,busy=False)]}}
     def nav(*directions):
@@ -506,20 +508,15 @@ def exercise_network(app, out, tmp):
         xd("type","fixture-only")
         key("Return")
         screenshot(out,"network-account")
-        nav("down","a")
+        nav("x")
         listing=command()["Query"]
         endpoint=listing["query"]["Probe"]["endpoint"]
-        assert endpoint["host"]==host["host"] and endpoint["port"]==1445
-        assert endpoint["user"]=="fixture-user" and listing["password"]=="fixture-only"
-        assert listing["query"]["Probe"]["shares"] and not endpoint["protocol"]["Smb"]["share"]
-        answer(listing,[dict(name="Library",directory=True)])
-        nav("a","x")
-        test=command()["Query"]
-        assert test["password"]=="fixture-only" and not test["query"]["Probe"]["shares"]
-        assert test["query"]["Probe"]["endpoint"]["protocol"]["Smb"]["share"]=="Library"
-        answer(test,[folder])
+        assert endpoint==dict(server,host=host["host"],port=1445,user="fixture-user")
+        assert listing["password"]=="fixture-only"
+        answer(listing,shares)
         nav("y")
         create=command()["Save"]
+        assert create["info"]["label"]=="Atlas" and create["info"]["endpoint"]==endpoint
         assert create["login"]==dict(password="fixture-only",remember=True)
         assert "fixture-only" not in json.dumps(create["info"])
         send(link,{"Network":{"Saved":dict(serial=create["serial"],result={"Err":"Vault"})}})
@@ -542,7 +539,7 @@ def exercise_network(app, out, tmp):
         screenshot(out,"network-editor")
         nav("x")
         probe=command()["Query"]
-        assert probe["query"]=={"Probe":dict(endpoint=ep,shares=False)},probe
+        assert probe["query"]=={"Probe":dict(endpoint=ep)},probe
         answer(probe,[folder])
         nav("y","y")
         save=command()["Save"]
@@ -602,7 +599,7 @@ def exercise_network(app, out, tmp):
         nav("y")
         save=command()["Save"]
         created=save["info"]
-        assert save["from_import"] and created["endpoint"]==ep and not created["key"],created
+        assert save["from_import"] and created["endpoint"]==server and created["label"]=="fixture" and not created["key"],created
     with client(app,"files",tmp) as (link,win):
         link.settimeout(3)
         login=dict(info=dict(info,endpoint=dict(ep,user="fixture-user")),connected=False,busy=False)
@@ -641,12 +638,27 @@ def exercise_network(app, out, tmp):
         root(catalog)
         nav("a","down","a")
         assert command()=="Add"
+        send(link,{"Network":{"Catalog":[dict(info=dict(info,endpoint=server),connected=False,busy=False)]}})
+        browse_applied(link)
         send(link,{"Network":{"AddFinished":"c1"}})
         browse_applied(link)
         nav("a")
-        answer(command()["Query"],[folder])
+        first=command()["Query"]
+        assert first["query"]["List"]["parts"]==[]
+        answer(first,shares)
+        screenshot(out,"network-shares")
+        nav("y","down","a")  # Y cannot import the entire share.
+        child=command()["Query"]
+        assert child["query"]["List"]["parts"]==["Library"]
+        answer(child,[folder])
+        nav("b")
+        answer(command()["Query"],shares)
+        nav("a")
+        child=command()["Query"]
+        assert child["query"]["List"]["parts"]==["Library"]
+        answer(child,[folder])
         nav("y")
-        assert command()["Select"]["source"]==dict(location=dict(key="c1",revision=1,parts=["Game"]),directory=True)
+        assert command()["Select"]["source"]==dict(location=dict(key="c1",revision=1,parts=["Library","Game"]),directory=True)
     print("Network editor, manual test, tabs, late replies, EXE scope and remote picker passed")
 
 def exercise_import(app, out, tmp, brand):

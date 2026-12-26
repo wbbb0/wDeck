@@ -64,8 +64,8 @@ impl Workflow {
             .network
             .connections
             .iter()
-            .any(|i| i.key == source.location.key && i.revision == source.location.revision);
-        ensure!(!source.location.parts.is_empty() && valid, "连接已更改");
+            .any(|i| i.can_import(&source.location));
+        ensure!(valid, "连接已更改");
         if let Some(key) = picker {
             ensure!(self.picking_network_source(key), "来源选择已结束");
         } else if !replace {
@@ -118,7 +118,7 @@ impl Workflow {
             .network
             .connections
             .iter()
-            .find(|i| i.key == source.location.key && i.revision == source.location.revision)
+            .find(|i| i.can_import(&source.location))
             .map(|i| self.network.pool.access(i));
         Some(Download {
             source,
@@ -165,7 +165,7 @@ impl Download {
                     if self.source.directory {
                         tree(reader, sink, parts, Path::new(""), cancel)
                     } else if job.plan.mode == ImportMode::ExtractRar {
-                        let listing = reader.list(parent, false)?;
+                        let listing = reader.list(parent)?;
                         let names = listing
                             .iter()
                             .filter(|item| !item.directory)
@@ -193,7 +193,7 @@ impl Download {
                                 })
                                 .collect::<Vec<_>>()
                         };
-                        if family(listing) != family(reader.list(parent, false)?) {
+                        if family(listing) != family(reader.list(parent)?) {
                             return Err(NetworkError::Changed.into());
                         }
                         Ok(())
@@ -222,7 +222,7 @@ fn tree(
     cancel: &Cancellation,
 ) -> Result<()> {
     cancel.check()?;
-    let listing = reader.list(source, false)?;
+    let listing = reader.list(source)?;
     for item in &listing {
         let next = local.join(&item.name);
         let mut remote = source.to_vec();
@@ -234,7 +234,7 @@ fn tree(
             sink.file(&next, |out| reader.stream(&remote, out))?;
         }
     }
-    if listing != reader.list(source, false)? {
+    if listing != reader.list(source)? {
         return Err(NetworkError::Changed.into());
     }
     Ok(())
@@ -256,7 +256,7 @@ mod tests {
                 location: wdeck_protocol::RemotePath {
                     key: key.into(),
                     revision: 1,
-                    parts: vec!["run.exe".into()],
+                    parts: vec!["Library".into(), "run.exe".into()],
                 },
                 directory: false,
             });
@@ -286,7 +286,7 @@ mod tests {
             location: wdeck_protocol::RemotePath {
                 key: "one".into(),
                 revision: 1,
-                parts: vec!["game.rar".into()],
+                parts: vec!["Library".into(), "game.rar".into()],
             },
             directory: false,
         });

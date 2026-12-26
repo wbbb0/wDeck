@@ -65,6 +65,9 @@ def main():
         (share / "baseline.bin").hardlink_to(game / "nested/data.bin")
         (game / "game.exe").write_bytes(b"fixture")
         (share / "single.exe").write_bytes(b"synthetic")
+        archive = temp / "archive"
+        archive.mkdir()
+        (archive / "single.exe").write_bytes(b"archive only")
         files = [] if create_only else glob.glob("wdeck-synthetic.part*.rar")
         assert create_only or len(files) == 4
         for f in files:
@@ -96,6 +99,10 @@ passdb backend = tdbsam:{temp}/private/passdb.tdb
 log file = {temp}/logs/smb.log
 [fixture]
 path = {share}
+read only = yes
+valid users = armada
+[archive]
+path = {archive}
 read only = yes
 valid users = armada
 [public]

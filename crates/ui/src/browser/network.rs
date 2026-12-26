@@ -26,7 +26,6 @@ pub(super) struct Network {
     issue: Option<AccessIssue>,
     menu: Option<ConnectionInfo>,
     scope: Vec<RemoteSource>,
-    shares: Vec<RemoteItem>,
     error: String,
     from_import: bool,
     checkpoints: Vec<(usize, String, String)>,
@@ -131,7 +130,6 @@ impl Network {
         self.login = None;
         self.issue = None;
         self.scope.clear();
-        self.shares.clear();
         self.entries.clear();
         self.checkpoints.clear();
         self.restore = None;
@@ -155,6 +153,14 @@ impl Network {
             }
         }
     }
+    fn at_server(&self) -> bool {
+        self.path.as_ref().is_some_and(|p| {
+            p.parts.is_empty()
+                && self
+                    .current(p)
+                    .is_some_and(|item| item.info.endpoint.server_root())
+        })
+    }
     fn rebuild(&mut self, picker: bool) {
         let mut page = if let Some(edit) = &self.edit {
             edit.page()
@@ -163,7 +169,12 @@ impl Network {
         } else if let Some(path) = &self.path {
             let mut p = Page::new("network-list", self.name()).style(Style::Browser);
             let label = self.find(&path.key).map_or("", |s| s.info.label.as_str());
-            p.note = format!("只读  ·  {label} / {}", path.parts.join(" / "));
+            let server = self.at_server();
+            p.note = if server {
+                "只读  ·  全部共享".into()
+            } else {
+                format!("只读  ·  {label} / {}", path.parts.join(" / "))
+            };
             if !self.filter.is_empty() {
                 p.note += &format!("  ·  搜索 {}", self.filter)
             }
@@ -182,7 +193,9 @@ impl Network {
                 p.push(
                     action(&format!("entry.{i}"), &e.name)
                         .glyph(if e.directory { "folder" } else { "file" })
-                        .value(if e.directory {
+                        .value(if server {
+                            "共享".into()
+                        } else if e.directory {
                             "文件夹".into()
                         } else {
                             e.size
@@ -198,7 +211,16 @@ impl Network {
                 p.push(action("next", "下一页"))
             }
             if p.fields.is_empty() && self.pending.is_none() {
-                p.push(action("retry", "目录为空，重新读取"))
+                p.push(action(
+                    "retry",
+                    if !self.filter.is_empty() {
+                        "没有匹配项，重新读取"
+                    } else if server {
+                        "没有可列出的共享，重新读取"
+                    } else {
+                        "目录为空，重新读取"
+                    },
+                ))
             }
             p
         } else {
@@ -207,7 +229,6 @@ impl Network {
             for item in self.items() {
                 let info = &item.info;
                 let ep = &info.endpoint;
-                let NetworkProtocol::Smb { share, .. } = &ep.protocol;
                 let state = if item.blocked && !item.connected {
                     "需要重新登录"
                 } else if item.busy {
@@ -223,10 +244,9 @@ impl Network {
                         .glyph("folder")
                         .value(format!("{pin}{state}"))
                         .note(format!(
-                            "SMB  ·  {}:{}/{}  ·  {}",
+                            "SMB  ·  {}:{}  ·  {}",
                             ep.host,
                             ep.port,
-                            share,
                             identity(ep)
                         )),
                 );
@@ -282,12 +302,9 @@ impl Network {
         self.query(c, NetworkQuery::List(path), None);
         self.rebuild(picker)
     }
-    fn probe(&mut self, c: &mut Context, ep: Endpoint, shares: bool) {
+    fn probe(&mut self, c: &mut Context, ep: Endpoint) {
         let user = !ep.user.is_empty();
-        let query = NetworkQuery::Probe {
-            endpoint: ep,
-            shares,
-        };
+        let query = NetworkQuery::Probe { endpoint: ep };
         let password = self
             .edit
             .as_ref()
@@ -315,12 +332,10 @@ impl Network {
         let info = &item.info;
         let mut page = menu(&info.label);
         let ep = &info.endpoint;
-        let NetworkProtocol::Smb { share, .. } = &ep.protocol;
         page.note = format!(
-            "SMB  ·  {} / {} / {}  ·  {}  ·  {}",
+            "SMB  ·  {}:{}  ·  {}  ·  {}",
             ep.host,
-            share,
-            ep.base.join("/"),
+            ep.port,
             identity(ep),
             credentials::status(item),
         );
@@ -362,8 +377,14 @@ impl Network {
             directory: item.directory,
         })
     }
+    fn can_import(&self, path: &RemotePath) -> bool {
+        self.current(path)
+            .is_some_and(|item| item.info.can_import(path))
+    }
     fn select(&mut self, c: &mut Context) {
-        let Some(source) = self.chosen() else { return };
+        let Some(source) = self.chosen().filter(|s| self.can_import(&s.location)) else {
+            return;
+        };
         if source.directory
             || !source
                 .location
@@ -386,6 +407,9 @@ impl Network {
         let mut parent = source.location.clone();
         for _ in 0..4 {
             parent.parts.pop();
+            if !self.can_import(&parent) {
+                break;
+            }
             let Some(name) = parent.parts.last() else {
                 break;
             };
@@ -403,7 +427,7 @@ impl Network {
     }
     fn directory_menu(&self, c: &mut Context, picker: bool) {
         let mut p = menu(&self.name());
-        if self.chosen().is_some() {
+        if self.chosen().is_some_and(|s| self.can_import(&s.location)) {
             p.push(action(
                 "pick",
                 if picker {
@@ -534,9 +558,6 @@ impl Network {
                         }
                         _ => {
                             self.error = error.message().into();
-                            if matches!(query, NetworkQuery::Probe { shares: true, .. }) {
-                                self.error += "，可直接填写共享名"
-                            }
                         }
                     },
                     Ok(list) => match query {
@@ -553,20 +574,6 @@ impl Network {
                                 } else {
                                     "已登录本次会话"
                                 });
-                            }
-                        }
-                        NetworkQuery::Probe { shares: true, .. } if visible => {
-                            self.shares = list.clone();
-                            if list.is_empty() {
-                                self.error = "没有可列举的共享，可直接填写共享名".into()
-                            } else {
-                                c.show(
-                                    menu("可用共享").fields(
-                                        list.iter()
-                                            .enumerate()
-                                            .map(|(i, s)| action(&format!("share.{i}"), &s.name)),
-                                    ),
-                                )
                             }
                         }
                         NetworkQuery::Probe { .. } if visible => {
@@ -628,18 +635,7 @@ impl Network {
             }
             _ if self.edit.is_some() => {
                 let edit = self.edit.as_mut().unwrap();
-                let result = if let Some(i) = k
-                    .strip_prefix("share.")
-                    .and_then(|n| n.parse::<usize>().ok())
-                {
-                    if let Some(item) = self.shares.get(i) {
-                        edit.apply("share", &item.name)
-                    } else {
-                        return;
-                    }
-                } else {
-                    edit.apply(k, v)
-                };
+                let result = edit.apply(k, v);
                 self.error = result.err().unwrap_or_default().into();
             }
             _ => {
@@ -656,7 +652,7 @@ impl Network {
                     "login-edit" => self.login_modes(c, self.manage_target(&info), picker),
                     "password-forget" => self.confirm_forget(c, self.manage_target(&info)),
                     _ if picker => {}
-                    "test" => self.probe(c, info.endpoint, false),
+                    "test" => self.probe(c, info.endpoint),
                     "edit" | "duplicate" => self.edit(c, info, k == "duplicate"),
                     "toggle" => {
                         info.pinned = !info.pinned;
@@ -680,12 +676,11 @@ impl Network {
     }
     fn editor_action(&mut self, c: &mut Context, nav: Nav, key: &str) {
         let edit = self.edit.as_ref().unwrap();
-        if matches!(nav, Nav::X | Nav::Y) || key == "shares" {
-            let shares = key == "shares" && nav == Nav::A;
-            match edit.value(shares) {
+        if matches!(nav, Nav::X | Nav::Y) {
+            match edit.value() {
                 Err(message) => self.error = message.into(),
                 Ok(info) if nav == Nav::Y => self.save(c, info, self.from_import),
-                Ok(info) => self.probe(c, info.endpoint, shares),
+                Ok(info) => self.probe(c, info.endpoint),
             }
             return;
         }
@@ -704,7 +699,7 @@ impl Network {
                     ),
                 );
             }
-            "password" => match edit.value(true) {
+            "password" => match edit.value() {
                 Ok(_) => c.edit("password", "连接密码", "", 255, true),
                 Err(message) => self.error = message.into(),
             },
@@ -739,7 +734,6 @@ impl Network {
         }
         if self.edit.is_some() && self.add.is_some() {
             self.edit = None;
-            self.shares.clear();
             self.discover(c);
         } else if self.edit.is_some() || self.add.is_some() {
             self.close(c);
@@ -903,7 +897,15 @@ impl Network {
             .chain(ep.base.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join("/");
-        detail.push(row("path", "共享 / 目录", &path));
+        detail.push(row(
+            "path",
+            "范围",
+            if ep.server_root() {
+                "全部共享"
+            } else {
+                &path
+            },
+        ));
         detail.push(row("identity", "身份", identity(ep)));
         detail.push(row("credential", "密码", credentials::status(summary)));
         detail.push(row(
@@ -940,7 +942,9 @@ impl Network {
         } else if self.add.is_some() {
             hints(&c.w, &[(Nav::B, "返回"), (Nav::X, "重新扫描")])
         } else if picker {
-            if self.path.is_some() {
+            if self.at_server() {
+                hints(&c.w, &[(Nav::B, "返回"), (Nav::X, "菜单")])
+            } else if self.path.is_some() {
                 hints(
                     &c.w,
                     &[(Nav::B, "返回"), (Nav::X, "菜单"), (Nav::Y, "选择")],

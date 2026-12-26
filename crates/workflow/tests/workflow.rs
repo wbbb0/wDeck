@@ -2264,7 +2264,7 @@ fn remote_fixture(w: &mut Workflow) -> wdeck_protocol::RemoteSource {
         ..Default::default()
     };
     let mut location = info.root();
-    location.parts = vec!["new.exe".into()];
+    location.parts = vec!["Library".into(), "new.exe".into()];
     w.set_connections(Default::default(), vec![info]);
     RemoteSource {
         location,
@@ -2277,6 +2277,11 @@ fn remote_draft_needs_explicit_replacement_and_cannot_register_or_move() -> Resu
     let mut w = fixture.open()?;
     let source = remote_fixture(&mut w);
     let mut root = source.clone();
+    root.location.parts.pop();
+    root.directory = true;
+    assert!(w
+        .network_source(&fixture.db, None, root.clone(), None)
+        .is_err());
     root.location.parts.clear();
     assert!(w.network_source(&fixture.db, None, root, None).is_err());
     w.add_from(&fixture.db, folder(fixture.source.clone()))?;

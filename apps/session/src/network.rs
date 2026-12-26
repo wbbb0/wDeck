@@ -241,7 +241,12 @@ impl Core {
                 self.broadcast_network(remove);
             }
             Select { source, snapshot } => {
-                self.network.find(&source.location)?;
+                ensure!(
+                    self.network
+                        .find(&source.location)?
+                        .can_import(&source.location),
+                    NetworkError::Invalid
+                );
                 let view = self
                     .network
                     .snapshots
@@ -475,7 +480,7 @@ fn query_remote(
 ) -> std::result::Result<Reply, NetworkError> {
     let result = match query {
         NetworkQuery::Discover => return discovery::browse(stop).map(Reply::Hosts),
-        NetworkQuery::Probe { endpoint, shares } => Pool::probe(endpoint, shares, password, stop),
+        NetworkQuery::Probe { endpoint } => Pool::probe(endpoint, password, stop),
         NetworkQuery::Authenticate { path, remember } => {
             let client = client.ok_or(NetworkError::Changed)?;
             client.authenticate_list(
@@ -488,7 +493,7 @@ fn query_remote(
         NetworkQuery::List(path) => {
             client
                 .ok_or(NetworkError::Changed)?
-                .use_reader(password, stop, |reader| reader.list(&path.parts, false))
+                .use_reader(password, stop, |reader| reader.list(&path.parts))
         }
     };
     result.map(Reply::Entries)

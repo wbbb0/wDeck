@@ -84,18 +84,21 @@ fn main() -> Result<()> {
         info.key = "a73df0b8-92b2-406b-9df2-476aa1b8cf68".into();
         return vault_smoke(&stage, info, &password);
     }
-    let bad = Pool::probe(ep.clone(), false, Some("fixture-wrong".into()), &|| false);
+    let bad = Pool::probe(ep.clone(), Some("fixture-wrong".into()), &|| false);
     ensure!(
         matches!(bad, Err(NetworkError::Denied)),
         "wrong password: {bad:?}"
     );
-    let list = Pool::probe(ep.clone(), false, Some(password.clone()), &|| false)?;
+    let list = Pool::probe(ep.clone(), Some(password.clone()), &|| false)?;
     ensure!(
         list.iter().any(|i| i.name == "目录 #1%"),
         "listing {list:?}"
     );
     println!("probe {:?} {} entries", started.elapsed(), list.len());
-    let names = Pool::probe(ep.clone(), true, Some(password.clone()), &|| false)?;
+    let mut server = ep.clone();
+    let NetworkProtocol::Smb { share, .. } = &mut server.protocol;
+    share.clear();
+    let names = Pool::probe(server, Some(password.clone()), &|| false)?;
     ensure!(
         names.iter().any(|i| i.name == "fixture"),
         "share names {names:?}"
@@ -108,9 +111,7 @@ fn main() -> Result<()> {
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                first.use_reader(Some(password.clone()), &|| false, |reader| {
-                    reader.list(&[], false)
-                })
+                first.use_reader(Some(password.clone()), &|| false, |reader| reader.list(&[]))
             })
             .join()
             .unwrap()
@@ -118,11 +119,9 @@ fn main() -> Result<()> {
     println!("first {:?}", now.elapsed());
     std::thread::sleep(Duration::from_millis(150));
     let now = Instant::now();
-    second.use_reader(None, &|| false, |reader| reader.list(&[], false))?;
+    second.use_reader(None, &|| false, |reader| reader.list(&[]))?;
     println!("shared {:?}", now.elapsed());
-    second.use_reader(None, &|| false, |reader| {
-        reader.list(&["目录 #1%".into()], false)
-    })?;
+    second.use_reader(None, &|| false, |reader| reader.list(&["目录 #1%".into()]))?;
     let now = Instant::now();
     let mut bytes = 0;
     first.transfer(None, &|| false, |reader| {
@@ -142,7 +141,7 @@ fn main() -> Result<()> {
         stalled.port = port.parse()?;
         for cancel in [true, false] {
             let now = Instant::now();
-            let result = Pool::probe(stalled.clone(), false, Some(password.clone()), &|| {
+            let result = Pool::probe(stalled.clone(), Some(password.clone()), &|| {
                 cancel && now.elapsed() > Duration::from_millis(150)
             });
             println!("stalled {result:?} {:?}", now.elapsed());
@@ -156,7 +155,7 @@ fn main() -> Result<()> {
     let mut guest = ep.clone();
     let NetworkProtocol::Smb { share, .. } = &mut guest.protocol;
     *share = "public".into();
-    Pool::probe(guest, false, None, &|| false)?;
+    Pool::probe(guest, None, &|| false)?;
     for (name, dir, abort) in [
         ("目录 #1%", true, true),
         ("目录 #1%", true, false),
@@ -166,7 +165,7 @@ fn main() -> Result<()> {
         let started = Instant::now();
         w.set_connections(pool.clone(), items.clone());
         pool.access(&info)
-            .use_reader(Some(password.clone()), &|| false, |r| r.list(&[], false))?;
+            .use_reader(Some(password.clone()), &|| false, |r| r.list(&[]))?;
         let mut path = info.root();
         path.parts.push(name.into());
         w.network_source(
@@ -259,7 +258,7 @@ fn main() -> Result<()> {
         *share = "public".into();
         let guest = wdeck_remote::save(&mut items, guest)?;
         pool.access(&guest)
-            .use_reader(None, &|| false, |r| r.list(&[], false))?;
+            .use_reader(None, &|| false, |r| r.list(&[]))?;
         std::thread::sleep(Duration::from_secs(61));
         pool.expire();
         ensure!(!pool.summary(guest).connected);
@@ -277,13 +276,13 @@ fn creation_smoke(ep: Endpoint, secret: &str) -> Result<()> {
     share.clear();
     let mut guest = server.clone();
     guest.user.clear();
-    ensure!(!Pool::probe(guest, true, None, &|| false)
+    ensure!(!Pool::probe(guest, None, &|| false)
         .is_ok_and(|names| names.iter().any(|i| i.name == "fixture")));
-    let list = Pool::probe(server, true, Some(secret.to_owned()), &|| false)?;
+    let list = Pool::probe(server.clone(), Some(secret.to_owned()), &|| false)?;
     ensure!(list.iter().any(|i| i.name == "fixture"));
     let pool = Pool::with_vault(root.to_owned());
     let draft = ConnectionInfo {
-        endpoint: ep,
+        endpoint: server,
         ..Default::default()
     };
     ensure!(matches!(
@@ -301,21 +300,35 @@ fn creation_smoke(ep: Endpoint, secret: &str) -> Result<()> {
         let info = prepared.info().clone();
         pool.publish_new(prepared)?;
         ensure!(pool.summary(info.clone()).saved == remember);
-        let browse = |p: &Pool| {
-            p.access(&info)
-                .use_reader(None, &|| false, |r| r.list(&[], false))
-        };
-        ensure!(browse(&pool)?.iter().any(|i| i.name == "single.exe"));
+        let browse = |p: &Pool| p.access(&info).use_reader(None, &|| false, |r| r.list(&[]));
+        let shares = browse(&pool)?;
+        for name in ["fixture", "archive"] {
+            ensure!(shares.iter().any(|i| i.directory && i.name == name));
+            let files = pool
+                .access(&info)
+                .use_reader(None, &|| false, |r| r.list(&[name.into()]))?;
+            ensure!(files.iter().any(|i| i.name == "single.exe"));
+        }
         let cold = Pool::with_vault(root.to_owned());
         if remember {
-            ensure!(browse(&cold)?.iter().any(|i| i.name == "single.exe"));
+            ensure!(browse(&cold)?.iter().any(|i| i.name == "archive"));
+            let mut bytes = Vec::new();
+            cold.access(&info).transfer(None, &|| false, |r| {
+                r.stream(&["archive".into(), "single.exe".into()], |data| {
+                    bytes.extend_from_slice(data);
+                    Ok(())
+                })
+            })?;
+            ensure!(bytes == b"archive only");
         } else {
             ensure!(matches!(browse(&cold), Err(NetworkError::Password)));
         }
         pool.remove(&info)?;
         ensure!(fs::read_dir(root)?.next().is_none());
     }
-    println!("Restricted SMB listing, retry, cancel, session and encrypted cold login passed");
+    println!(
+        "Restricted SMB shares, retry, cancel, session and cold transfer from second share passed"
+    );
     Ok(())
 }
 
@@ -325,8 +338,8 @@ fn vault_smoke(phase: &str, info: ConnectionInfo, secret: &str) -> Result<()> {
     let root = Path::new(&directory);
     let pool = Pool::with_vault(root.to_owned());
     let client = pool.access(&info);
-    let browse = || client.use_reader(None, &|| false, |r| r.list(&[], false));
-    let download = || client.transfer(None, &|| false, |r| r.list(&[], false));
+    let browse = || client.use_reader(None, &|| false, |r| r.list(&[]));
+    let download = || client.transfer(None, &|| false, |r| r.list(&[]));
     let state = || pool.summary(info.clone());
     let record = || -> Result<Vec<u8>> {
         let files = fs::read_dir(root)?.collect::<std::io::Result<Vec<_>>>()?;
@@ -395,7 +408,7 @@ fn vault_smoke(phase: &str, info: ConnectionInfo, secret: &str) -> Result<()> {
             ensure!(fs::read_dir(root)?.next().is_none());
             ensure!(matches!(
                 pool.access(&info)
-                    .use_reader(None, &|| false, |r| r.list(&[], false)),
+                    .use_reader(None, &|| false, |r| r.list(&[])),
                 Err(NetworkError::Password)
             ));
         }

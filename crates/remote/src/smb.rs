@@ -139,7 +139,11 @@ impl Smb {
                 password,
             })
             .map_err(|_| Error::Invalid)?;
-        let mut root = vec![share];
+        let mut root = if share.is_empty() {
+            Vec::new()
+        } else {
+            vec![share]
+        };
         root.extend(endpoint.base);
         // Function signatures follow libsmbclient.h. The library and its context
         // live until exit of this single-purpose subprocess.
@@ -205,15 +209,13 @@ impl Smb {
             })
         }
     }
-    fn url(&self, path: &[String], shares: bool) -> Result<CString> {
+    fn url(&self, path: &[String]) -> Result<CString> {
         let mut url = format!("smb://{}", self.host);
-        if !shares {
-            check_parts(&self.root)?;
-            check_parts(path)?;
-            for part in self.root.iter().chain(path) {
-                url.push('/');
-                url.push_str(&encoded(part));
-            }
+        check_parts(&self.root)?;
+        check_parts(path)?;
+        for part in self.root.iter().chain(path) {
+            url.push('/');
+            url.push_str(&encoded(part));
         }
         CString::new(url).map_err(|_| Error::Invalid)
     }
@@ -229,8 +231,9 @@ impl Smb {
     }
 }
 impl Provider for Smb {
-    fn list(&mut self, path: &[String], shares: bool) -> Result<Vec<RemoteItem>> {
-        let url = self.url(path, shares)?;
+    fn list(&mut self, path: &[String]) -> Result<Vec<RemoteItem>> {
+        let shares = self.root.is_empty() && path.is_empty();
+        let url = self.url(path)?;
         let mut entries = Vec::new();
         unsafe {
             let dir = (self.opendir)(self.ctx, url.as_ptr());
@@ -306,7 +309,10 @@ impl Provider for Smb {
         Ok(entries)
     }
     fn stream(&mut self, path: &[String], out: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
-        let url = self.url(path, false)?;
+        if self.root.is_empty() && path.len() < 2 {
+            return Err(Error::Invalid);
+        }
+        let url = self.url(path)?;
         unsafe {
             let file = (self.open)(self.ctx, url.as_ptr(), libc::O_RDONLY, 0);
             if file.is_null() {

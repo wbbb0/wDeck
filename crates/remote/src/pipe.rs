@@ -146,13 +146,8 @@ impl Pipe {
                 .unwrap_or(NetworkError::Offline)),
         }
     }
-    pub fn list(
-        &mut self,
-        path: &[String],
-        shares: bool,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<Vec<RemoteItem>> {
-        self.send(&Request::List(path.to_owned(), shares), stop)?;
+    pub fn list(&mut self, path: &[String], stop: &dyn Fn() -> bool) -> Result<Vec<RemoteItem>> {
+        self.send(&Request::List(path.to_owned()), stop)?;
         match self.read(stop)? {
             Reply::List(items) if items.len() <= MAX_LIST => {
                 for item in &items {

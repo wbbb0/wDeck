@@ -186,6 +186,7 @@ export component Deck inherits Window {
     in property <bool> volume-muted;
     in property <bool> editor-keys;
     in property <bool> main-keyboard;
+    in property <bool> keyboard-backdrop;
     in property <bool> keyboard-top;
     in property <bool> editing;
     in-out property <string> value;
@@ -321,6 +322,15 @@ export component Deck inherits Window {
     if nested-sidebar : TouchArea {
         scroll-event(e)=>{return accept;}
     }
+    if keyboard-backdrop : PrimaryKeyboard {
+        x:0px; width:parent.width; height:root.keyboard-height;
+        y:root.keyboard-top ? 0px : parent.height - self.height;
+        keys:root.main-keys; key-down:-1; focused-key:root.main-key-focus;
+        interactive:false;
+    }
+    if keyboard-backdrop : TouchArea {
+        scroll-event(e)=>{return accept;}
+    }
     if wide-editor : Rectangle { background:Palette.bg; }
     if sheet-mode : Header {
         over-art:root.artwork;art-progress:root.have-recent ? root.displacement : 1;dragging:root.dragging;
@@ -418,7 +428,7 @@ export component Deck inherits Window {
         click(id)=>{root.click(id);}dismiss=>{root.action("B");}
         hit(id,context)=>{root.footer-action(id,context);}wheel(n)=>{root.wheel(0,n);}
     }
-    if sidebar-view && !wide-editor && !floating-reader : Sidebar {
+    if sidebar-view && active && !wide-editor && !floating-reader : Sidebar {
         tabs:root.shelf-tabs;
         progress:root.sidebar-progress;
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
@@ -479,22 +489,23 @@ export component Deck inherits Window {
             wheel(n)=>{root.wheel(0,n);}
         }
     }
-    if editing : Editor {
+    if editing && !sidebar-view : Editor {
         x:0px; y:0px; width:parent.width; height:parent.height;
-        title:root.editor-title; secret:root.secret; value<=>root.value;
+        title:root.editor-title; secret:root.secret; value<=>root.value; interactive:root.active;
         expanded:root.editor-keys; at-top:root.keyboard-top;
         keyboard-height:root.keyboard-height; shortcuts:root.editor-keys && root.main-shortcuts;
         init=>{self.take-focus();}
         action(s)=>{root.action(s);}
     }
-    if role=="shell" && root.main-keyboard : TouchArea {
+    if role=="shell" && root.main-keyboard && !root.active : TouchArea {
         clicked=>{root.action("HideKeyboard");}
     }
-    if root.main-keyboard || (root.editing && root.editor-keys) : PrimaryKeyboard {
+    if (root.main-keyboard && !root.active) || (root.editing && root.editor-keys && !root.sidebar-view) : PrimaryKeyboard {
         x:0px; width:parent.width; height:root.keyboard-height;
         y:root.keyboard-top ? 0px : parent.height - self.height;
         keys:root.main-keys; key-down:root.main-key-down; focused-key:root.main-key-focus;
         shift:root.main-shift; ctrl:root.main-ctrl; alt:root.main-alt; shortcuts:root.main-shortcuts;
+        interactive:root.active || root.main-keyboard;
         touch(kind,x,y)=>{root.touch(kind,x,y);}
     }
     if !editing && (active || (role=="home" && scene-visible)) && (!closing || role=="switcher" || role=="home")

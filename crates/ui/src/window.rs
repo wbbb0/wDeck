@@ -173,6 +173,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         active: false,
         link,
         remote: None,
+        remote_suspended: false,
         underlay: None,
         categories: None,
         map_focus: Default::default(),

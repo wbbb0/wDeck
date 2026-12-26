@@ -361,6 +361,8 @@ impl Core {
         self.go("home")
     }
     fn recover_scene(&mut self, scene: Scene) -> Result<()> {
+        self.pages.cancel_sidebar_settings();
+        self.reset_keyboard(true);
         // A failed compositor reply can precede the Windows event. Revalidate
         // the host and base together on a fresh scan, even for a UI base.
         if let Some(role) = scene.base.role.filter(|_| scene.switcher().is_none()) {
@@ -539,6 +541,7 @@ impl Core {
         }
     }
     fn wait_for(&mut self, role: Role, task: &str, passive: bool) -> Result<()> {
+        self.pages.cancel_sidebar_settings();
         self.reset_keyboard(true);
         self.monitor.motion.cancel();
         self.focus_guard.cancel();
@@ -635,8 +638,9 @@ impl Core {
         }
         self.layer(role, false)
     }
-    pub(super) fn request_focus(&mut self, scene: Scene) -> Result<()> {
-        self.reset_keyboard(true);
+    pub(super) fn request_focus(&mut self, mut scene: Scene) -> Result<()> {
+        self.pages.cancel_sidebar_settings();
+        self.keyboard_handoff(&mut scene);
         if self.focus.current.as_ref().map(Scene::owner).as_ref() != Some(&scene.owner()) {
             self.idle_activity()?;
         }
@@ -644,7 +648,11 @@ impl Core {
             && scene.owner().role == Some(Role::Switcher);
         let previous = self.focus.epoch;
         self.focus_guard.cancel();
-        self.device_surface(scene.owner().role)?;
+        if scene.base.role == Some(Role::Home) && scene.owner().role == Some(Role::Shell) {
+            self.device_surface_for_sidebar()?;
+        } else {
+            self.device_surface(scene.owner().role)?;
+        }
         self.trace("request");
         self.waiting = None;
         self.ui.resources.focus(&scene);
@@ -727,7 +735,9 @@ impl Core {
     pub(super) fn map(&mut self) -> Result<()> {
         if let Some(next) = &self.focus.target {
             if self.focus.current.as_ref().is_some_and(|s| {
-                s.base.task != next.base.task || s.owner().role != next.owner().role
+                s.base.task != next.base.task
+                    || s.owner().role != next.owner().role
+                        && (!s.covers_same_home(next) || self.layouts.observing_device())
             }) {
                 self.leave_layouts()?;
             }
@@ -854,8 +864,10 @@ impl Core {
                     .then_some(self.focus.epoch);
                     self.monitor.native_active = false;
                     self.monitor.native_warned = false;
+                    let keyboard_capture = self.reserve_keyboard_return();
                     self.send_input(Input::ConfirmFocus {
                         generation: self.focus.epoch,
+                        keyboard_capture,
                         target,
                         preset,
                     })?;
@@ -868,7 +880,9 @@ impl Core {
                 let Some(scene) = self.focus.target.as_ref() else {
                     return Ok(());
                 };
-                if !owns_scene(&self.ui, &self.tasks, scene, &windows) {
+                if !owns_scene(&self.ui, &self.tasks, scene, &windows)
+                    || !self.valid_keyboard_return(scene, &windows)
+                {
                     if self.launching.as_ref() == Some(&scene.base.task) {
                         self.monitor.launch_gate.failed(&scene.base);
                     }
@@ -1226,6 +1240,9 @@ impl Core {
             }
             self.send_input(Input::SetNotice(None))?;
         }
+        // A deep link retires Home's local dialogs and editor before Activation
+        // can republish their input lease. A normal dismissal leaves them alone.
+        let entering_settings = owner.role == Some(Role::Home) && self.enter_sidebar_settings()?;
         if self.remove_after.contains(&Role::Files) && s.base.role != Some(Role::Files) {
             self.network.forget_ui(Role::Files);
             self.ui.remove(Role::Files);
@@ -1268,7 +1285,9 @@ impl Core {
                     sidebar: role == Role::Switcher && s.sidebar_over_switcher(),
                     generation,
                     active,
-                    visible: active || Some(role) == s.base.role,
+                    visible: active
+                        || Some(role) == s.base.role
+                        || role == Role::Shell && s.keyboard_host().is_some(),
                     task,
                 },
             );
@@ -1287,8 +1306,10 @@ impl Core {
         }
         match owner.role {
             Some(Role::Home) => {
-                self.refresh_display(Role::Home);
-                self.replay(Role::Home);
+                if !entering_settings {
+                    self.restore_home_device_view()?;
+                    self.replay(Role::Home);
+                }
             }
             Some(Role::Import) => {
                 self.refresh_import()?;

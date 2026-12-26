@@ -9,9 +9,9 @@
 使用设备的普通登录用户执行。安装包包含按版本隔离的二进制、平台脚本、UnRAR 共享库、许可和内部校验清单。包外的安装器及快捷方式工具需来自同一份可信交付。先对照可信来源提供的 SHA-256，不能单靠同时收到的文件和清单判定来源可靠。
 
 ```sh
-cd /path/to/wDeck-M2.2/arm64
+cd /path/to/wDeck-M2.2.1/arm64
 sha256sum --check SHA256SUMS
-tag=wd-input-24f
+tag=wd-input-25c
 bundle="$tag.tar.xz"
 digest=$(sha256sum "$bundle" | cut -d' ' -f1)
 python3 -I -B install-armada.py "$tag" --archive "$bundle" --sha256 "$digest"
@@ -67,13 +67,13 @@ startup="$HOME/.local/share/wdeck/current/platform/armada/startup"
 
 将 `status` 换成 `wdeck` 即可开启，换成 `steam` 关闭。无需 sudo。备用入口仍可用 `enter` 手动进入。自动启动跟随安装器选中的版本，校验安装清单、已支持的厂商脚本、机型、手柄、活动座席和更新状态。预检失败时执行原版启动命令。wDeck 运行后退出或崩溃，由原会话管理器接续游戏模式。同一开机周期不会再次自动进入 wDeck，重启系统才会重试。
 
-若需要回到旧包，先关闭开关，再退出 wDeck 并用安装器选择旧包。若已回退，可从保留的 `~/.local/share/wdeck/releases/wd-input-24f/platform/armada/startup` 执行 `steam`。启动文件损坏时，在桌面或 SSH 中检查 `~/.config/systemd/user/gamescope-session-plus@steam.service.d/80-wdeck-startup.conf`。仅在确认为 wDeck 写入的文件时移走它，再执行 `systemctl --user daemon-reload`。采用自定义 XDG 配置目录时，将上述 `~/.config` 替换为该目录。
+若需要回到旧包，先关闭开关，再退出 wDeck 并用安装器选择旧包。若已回退，可从保留的 `~/.local/share/wdeck/releases/wd-input-25c/platform/armada/startup` 执行 `steam`。启动文件损坏时，在桌面或 SSH 中检查 `~/.config/systemd/user/gamescope-session-plus@steam.service.d/80-wdeck-startup.conf`。仅在确认为 wDeck 写入的文件时移走它，再执行 `systemctl --user daemon-reload`。采用自定义 XDG 配置目录时，将上述 `~/.config` 替换为该目录。
 
 ## 退出、回退与排查
 
 1. 在 wDeck 的后台页退出游戏和 Steam，完成或取消导入。主页按 B 或 Esc，在 **电源选项** 选择 **返回原版 Steam**。也可选择 **进入桌面**。
 2. 手动启动创建的一次性预约在启动时消费，优先于开机选项。若正在准备切换时中断，可用 `bash ~/.local/share/wdeck/current/platform/armada/arm cancel` 撤销仍未消费的预约。它不会结束已在运行的应用。
-3. 关闭 wDeck 后，运行 `ls "$HOME/.local/share/wdeck/releases"` 查看已有版本。从本次交付目录运行 `python3 -I -B install-armada.py wd-input-24f` 可重新选择已安装的同版本程序。切到更早的库版本请按下文操作。
+3. 关闭 wDeck 后，运行 `ls "$HOME/.local/share/wdeck/releases"` 查看已有版本。从本次交付目录运行 `python3 -I -B install-armada.py wd-input-25c` 可重新选择已安装的同版本程序。切到更早的库版本请按下文操作。
 
 ### 回到升级前的游戏库
 
@@ -124,7 +124,7 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 ```sh
 cargo fetch --locked
 bash tools/check-linux
-bash tools/package-arm64 "$PWD/dist/wd-input-24f.tar.xz"
+bash tools/package-arm64 "$PWD/dist/wd-input-25c.tar.xz"
 ```
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。

@@ -26,6 +26,7 @@ impl Target {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Surface {
     Passive,
+    Keyboard,
     Sidebar,
     Switcher,
     SidebarOverSwitcher,
@@ -47,7 +48,7 @@ impl Layer {
     }
     pub fn host(&self) -> Role {
         match self.surface {
-            Surface::Passive | Surface::Sidebar => Role::Shell,
+            Surface::Passive | Surface::Keyboard | Surface::Sidebar => Role::Shell,
             Surface::Switcher | Surface::SidebarOverSwitcher => Role::Switcher,
         }
     }
@@ -59,7 +60,13 @@ impl Layer {
         }
     }
     pub fn passive(&self) -> bool {
-        self.surface == Surface::Passive
+        matches!(self.surface, Surface::Passive | Surface::Keyboard)
+    }
+    fn keyboard(window: u32) -> Self {
+        Self {
+            window,
+            surface: Surface::Keyboard,
+        }
     }
     fn nested(&self) -> bool {
         self.surface == Surface::SidebarOverSwitcher
@@ -88,6 +95,30 @@ impl Scene {
             .filter(|l| l.host() == Role::Switcher)
             .map(|l| l.window)
     }
+    pub fn keyboard_host(&self) -> Option<u32> {
+        self.layer
+            .as_ref()
+            .filter(|l| l.surface == Surface::Keyboard)
+            .map(|l| l.window)
+    }
+    pub fn sidebar_host(&self) -> Option<u32> {
+        self.layer
+            .as_ref()
+            .filter(|l| l.surface == Surface::Sidebar)
+            .map(|l| l.window)
+    }
+    pub fn covers_same_home(&self, other: &Self) -> bool {
+        self.base == other.base
+            && self.base.role == Some(Role::Home)
+            && ((self.sidebar_host().is_some() && other.active_host() == Some(Role::Home))
+                || (other.sidebar_host().is_some() && self.active_host() == Some(Role::Home)))
+    }
+    pub fn return_to_keyboard(&self) -> Option<Self> {
+        Some(Self {
+            base: self.base.clone(),
+            layer: Some(Layer::keyboard(self.sidebar_host()?)),
+        })
+    }
     pub fn with_sidebar(&self, show: bool) -> Option<Self> {
         let window = self.switcher()?;
         let surface = if show {
@@ -114,10 +145,10 @@ impl Scene {
                 window: layer.window,
                 base: self.base.window,
                 app_id: self.base.app_id,
-                mode: if layer.passive() {
-                    LayerMode::Passthrough
-                } else {
-                    LayerMode::Active
+                mode: match layer.surface {
+                    Surface::Passive => LayerMode::Passthrough,
+                    Surface::Keyboard => LayerMode::Keyboard,
+                    _ => LayerMode::Active,
                 },
             }
         } else {
@@ -302,7 +333,10 @@ impl Focus {
             return None;
         }
         self.compositor += 1;
-        let layer = show.then_some(Layer::new(Role::Shell, window, true));
+        let layer = show.then(|| match mode {
+            LayerMode::Keyboard => Layer::keyboard(window),
+            _ => Layer::new(Role::Shell, window, true),
+        });
         self.passive_request = Some((self.compositor, layer.clone()));
         self.overlay = layer;
         Some(Command::Layer {
@@ -442,6 +476,54 @@ mod tests {
         assert_eq!(f.game_target(f.epoch), None);
     }
 
+    #[test]
+    fn sidebar_returns_to_the_same_keyboard_in_one_compositor_transaction() {
+        let mut f = Focus::default();
+        let base = scene("home", 42);
+        focus(&mut f, base.clone());
+        f.passive_layer(50, LayerMode::Keyboard).unwrap();
+        let original = f.compositor;
+        assert_eq!(f.ack_banner(original, 42), Some(true));
+        let first = f.current.clone().unwrap();
+        assert_eq!(first.keyboard_host(), Some(50));
+        let mut side = base.clone();
+        side.layer = Some(Layer::new(Role::Shell, 50, false));
+        assert!(first.covers_same_home(&side));
+        assert!(side.covers_same_home(&base));
+        assert!(!side.covers_same_home(&scene("home", 43)));
+        focus(&mut f, side.clone());
+        assert_eq!(f.active().unwrap().role, Some(Role::Shell));
+        assert!(!f.passive_shell_visible());
+        let next = side.return_to_keyboard().unwrap();
+        assert_eq!(next, first);
+        assert!(side.covers_same_home(&next));
+        let generation = f.request(next);
+        assert!(matches!(
+            f.commands().as_slice(),
+            [Command::Layer {
+                window: 50,
+                base: 42,
+                mode: LayerMode::Keyboard,
+                ..
+            }]
+        ));
+        assert!(f.ack_window(original, 42).is_none());
+        assert!(f.ack_window(f.compositor, 50).is_none());
+        assert!(f.ack_window(f.compositor, 42).is_some());
+        let token = f.output_ready(generation).unwrap();
+        assert!(!f.passive_shell_visible());
+        assert!(f.commit(token).is_some());
+        assert!(f.passive_shell_visible());
+        assert!(f.valid(generation, Role::Home));
+        assert!(!f.valid(generation, Role::Shell));
+        let mut switcher = base;
+        switcher.layer = Some(Layer::new(Role::Switcher, 51, false));
+        assert!(switcher
+            .with_sidebar(true)
+            .unwrap()
+            .return_to_keyboard()
+            .is_none());
+    }
     #[test]
     fn keyboard_is_pointer_only_and_cannot_survive_a_task_switch() {
         let mut f = Focus::default();

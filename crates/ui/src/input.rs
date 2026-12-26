@@ -82,6 +82,10 @@ impl Context {
         }
     }
     fn submit_editor(&mut self) -> Option<Action> {
+        if self.remote_suspended && matches!(self.edit, Some(Edit::Field { remote: true, .. })) {
+            self.message("正在更新设置，请稍后确认");
+            return None;
+        }
         let value = self.w.get_value().to_string();
         if value.chars().count() > self.editor_limit || value.chars().any(char::is_control) {
             self.message("输入太长或含有不可用的字符");
@@ -154,6 +158,9 @@ impl Context {
 
     fn field(&mut self, amount: Option<f32>, delta: i32) -> Option<Action> {
         let remote = self.local.is_none();
+        if remote && self.remote_suspended {
+            return None;
+        }
         let input_epoch = self.input_epoch;
         let p = self.panel_mut()?;
         let revision = p.page.revision;

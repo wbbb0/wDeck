@@ -213,17 +213,20 @@ def exercise_keyboard(app, temporary):
         height = 720 * .51
         at_top = False
 
-        def click(unit, row):
+        def point(unit, row):
             x = 20 * scale + (1280 - 40 * scale) * unit / 15
             y = (0 if at_top else 720 - height) + 14 * scale
             y += (height - 23 * scale) * (row / 5 + .09)
-            smoke.xd("mousemove", round(x), round(y), "click", 1)
+            return round(x), round(y)
+
+        def click(unit, row):
+            smoke.xd("mousemove", *point(unit, row), "click", 1)
 
         def pad(nav, pressed=True, token=71):
             smoke.send(link, {"KeyboardPad": dict(token=token, nav=nav, pressed=pressed)})
 
-        def chord(code, **modifiers):
-            values = dict(token=71, code=code, ctrl=False, alt=False, shift=False)
+        def chord(code, token=71, **modifiers):
+            values = dict(token=token, code=code, ctrl=False, alt=False, shift=False)
             expect(link, {"TypeKey": dict(values, **modifiers)})
 
         click(1.1, 3)
@@ -254,7 +257,7 @@ def exercise_keyboard(app, temporary):
         pad("rb")
         chord("left")
         chord("right")
-        click(9.3, 4)
+        click(9.75, 4)
         at_top = True
         click(2.2, 2)
         chord("a")
@@ -263,20 +266,137 @@ def exercise_keyboard(app, temporary):
         pad("rt", False)
         click(1.7, 0)
         chord("f2")
-        click(8.0, 4)
-        click(9.3, 4)
+        click(8.75, 4)
+        click(9.75, 4)
         at_top = False
         pad("lt")
         smoke.send(link, {"KeyboardReset": {"token": 71}})
         click(2.2, 2)
         chord("a")
-        click(10.6, 4)
+        click(10.75, 4)
         expect(link, {"HideKeyboard": {"token": 71}})
         smoke.send(link, {"TouchKeyboard": {"token": 0}})
         ping(link, 802)
         click(2.2, 2)
         ping(link, 803)
         print("Passive keyboard touch, pad, both layers, repeat, moves and dismissal passed")
+
+        def active_shell(generation, active):
+            smoke.send(link, {"Activation": dict(activation, generation=generation, active=active)})
+
+        def grant(token):
+            smoke.send(link, {"TouchKeyboard": {"token": token}})
+
+        def restore(token):
+            smoke.send(link, {"RestoreKeyboard": {"token": token}})
+
+        def frame():
+            time.sleep(.24)
+            return ImageGrab.grab().convert("RGB")
+
+        grant(72)
+        ping(link, 805)
+        click(9.75, 4)
+        at_top = True
+        pad("rt", token=72)
+        pad("rt", False, token=72)
+        pad("right", token=72)
+        ping(link, 806)
+        clean = frame()
+        keyboard_area = (0, 0, 620, 355)
+        pad("lt", token=72)
+        pad("select", token=72)
+        smoke.xd("mousemove", *point(1.7, 0), "mousedown", 1)
+        ping(link, 807)
+        assert frame().crop(keyboard_area).tobytes() != clean.crop(keyboard_area).tobytes()
+
+        smoke.send(link, "KeyboardBackdrop")
+        pad("a", token=72)
+        ping(link, 808)
+        smoke.xd("mouseup", 1)
+        click(1.7, 0)
+        ping(link, 809)
+        assert frame().crop(keyboard_area).tobytes() == clean.crop(keyboard_area).tobytes()
+
+        active_shell(3, True)
+        smoke.send(link, {"Status": {"keyboard_routing": True}})
+        page = smoke.quick_page(80, 63, 70, 0, "rail.controls", "secret")["Page"]
+        text = dict(page["fields"][0], key="secret", label="旧文本字段", value="discard-fixture",
+                    control={"Text": {"limit": 64, "secret": True}})
+        page.update(style="List", fields=[text])
+        show(link, page)
+        sidebar = frame()
+        assert sidebar.crop(keyboard_area).tobytes() == clean.crop(keyboard_area).tobytes()
+        right = (850, 0, 1280, 355)
+        assert sidebar.crop(right).tobytes() != clean.crop(right).tobytes()
+        navigate(link, "a")
+        smoke.xd("mousemove", 975, 50, "click", 1)
+        ping(link, 810)
+        assert frame().crop(keyboard_area).tobytes() == clean.crop(keyboard_area).tobytes()
+
+        approve = dict(text, key="continue", label="继续", value="", control="Action")
+        show(link, dict(page, id="overlay.confirm", revision=81, title="确认", style="Confirm",
+                        fields=[approve], cursor="continue"))
+        modal = frame()
+        center = (350, 255, 630, 350)
+        assert modal.crop(center).tobytes() != sidebar.crop(center).tobytes()
+        navigate(link, "a")
+        expect_field(link, 81, "continue", "")
+        show(link, page)
+
+        click(1.7, 0)
+        expect(link, "Quick")  # Clicking the visual keyboard closes only the sidebar.
+        restore(73)  # Authorization can arrive before the deactivation notice.
+        pad("a", token=73)
+        ping(link, 811)
+        active_shell(4, False)
+        ping(link, 812)
+        pad("a", token=72)
+        ping(link, 813)
+        pad("a", token=73)
+        chord("f2", token=73)
+        pad("a", False, token=73)
+        click(2.9, 0)
+        chord("f3", token=73)
+
+        smoke.send(link, "KeyboardBackdrop")
+        active_shell(5, True)
+        active_shell(6, False)
+        ping(link, 814)
+        click(1.7, 0)
+        ping(link, 815)
+        assert frame().crop(keyboard_area).tobytes() == clean.crop(keyboard_area).tobytes()
+        restore(74)  # Also restore when the deactivation notice precedes authorization.
+        pad("a", token=74)
+        chord("f2", token=74)
+        smoke.send(link, "KeyboardBackdrop")
+        active_shell(7, True)
+        grant(0)
+        active_shell(8, False)
+        ping(link, 816)
+        click(1.7, 0)
+        ping(link, 817)
+        assert frame().crop(keyboard_area).tobytes() != clean.crop(keyboard_area).tobytes()
+
+        grant(75)
+        ping(link, 818)
+        at_top = False
+        click(10.75, 4)
+        expect(link, {"HideKeyboard": {"token": 75}})
+        # The user's hide can cross the session's request to suspend it for Quick.
+        smoke.send(link, "KeyboardBackdrop")
+        active_shell(9, True)
+        active_shell(10, False)
+        restore(76)
+        expect(link, {"HideKeyboard": {"token": 76}})
+        pad("a", token=76)
+        click(2.2, 2)
+        ping(link, 819)
+        grant(77)
+        ping(link, 820)
+        click(2.2, 2)
+        chord("a", token=77)
+        print("Sidebar covers the inert keyboard, restores only suspended grants and honors local Hide")
 
 
 def main():

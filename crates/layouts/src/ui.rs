@@ -375,6 +375,12 @@ impl Layouts {
         Ok(effect)
     }
 
+    /// A modal overlay may cover a draft, but must never leave a hardware
+    /// test or calibration recording the buttons used in that overlay.
+    pub fn observing_device(&self) -> bool {
+        self.observed.is_some()
+    }
+
     pub fn close(&mut self) -> LayoutEffect {
         self.view = View::Closed;
         self.selected = None;

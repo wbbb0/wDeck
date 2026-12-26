@@ -249,18 +249,23 @@ fn handle(
             generation,
             target,
             preset,
+            keyboard_capture,
         } if engine.pending && generation == engine.generation => {
-            match preset
+            let confirmed = preset
                 .validate()
                 .map_err(|error| error.to_string())
                 .and_then(|()| backend.prepare(target, preset.mode))
-            {
-                Ok(()) => {
-                    engine.confirm_focus(generation, target, preset);
-                    Ok(())
+                .and_then(|()| {
+                    engine
+                        .confirm_focus(generation, target, preset, keyboard_capture)
+                        .map_err(str::to_owned)
+                });
+            if confirmed.is_err() {
+                if let Some(token) = keyboard_capture.filter(|&token| token != 0) {
+                    engine.event(InputEvent::KeyboardPadReset { generation, token });
                 }
-                Err(message) => Err(message),
             }
+            confirmed
         }
         InputCommand::SetPreset(preset) => {
             if let Err(error) = preset.validate() {
@@ -511,6 +516,7 @@ mod fault_tests {
     #[derive(Default)]
     struct FailingOutput {
         reject_prepare: bool,
+        reject_verify: bool,
         reject_next_flush: bool,
         fences: usize,
         sent: Vec<OutputEvent>,
@@ -534,6 +540,14 @@ mod fault_tests {
         fn output(&mut self, event: OutputEvent) -> Result<(), String> {
             self.sent.push(event);
             Ok(())
+        }
+
+        fn verify_focus(&self) -> Result<(), String> {
+            if self.reject_verify {
+                Err("focus changed after prepare".into())
+            } else {
+                Ok(())
+            }
         }
 
         fn flush(&mut self) -> Result<(), String> {
@@ -638,7 +652,9 @@ mod fault_tests {
         };
         handle(&mut engine, &mut backend, &send, enable(), now);
         assert!(backend.passthrough.is_empty());
-        engine.confirm_focus(7, Target::Game { window: 46 }, Preset::desktop());
+        engine
+            .confirm_focus(7, Target::Game { window: 46 }, Preset::desktop(), None)
+            .unwrap();
         handle(&mut engine, &mut backend, &send, enable(), now);
         assert!(backend.passthrough.is_empty());
         engine.apply_preset(Preset::native(), Target::Ui { window: 94 });
@@ -699,8 +715,249 @@ mod fault_tests {
         }));
         assert!(!events.iter().any(|e| matches!(
             e,
-            InputEvent::Stopped { .. } | InputEvent::FocusReady { .. }
+            InputEvent::Stopped { .. }
+                | InputEvent::FocusReady { .. }
+                | InputEvent::KeyboardCaptureReady { .. }
         )));
+    }
+
+    #[test]
+    fn atomic_capture_failure_keeps_the_game_route_closed() {
+        let now = Instant::now();
+        for (token, awake, reject_prepare, reject_verify, diagnostic) in [
+            (
+                0,
+                true,
+                false,
+                false,
+                "keyboard capture is unavailable for the confirmed target",
+            ),
+            (
+                18,
+                false,
+                false,
+                false,
+                "keyboard capture is unavailable for the confirmed target",
+            ),
+            (18, true, true, false, "prepare failed"),
+            (18, true, false, true, "focus changed after prepare"),
+        ] {
+            let (send, events) = mpsc::channel();
+            let mut engine = Engine::default();
+            let mut backend = FailingOutput {
+                reject_prepare,
+                reject_verify,
+                ..Default::default()
+            };
+            assert!(engine.begin_focus(7));
+            engine.configure(InputCommand::SetMainAwake(awake), now);
+            handle(
+                &mut engine,
+                &mut backend,
+                &send,
+                InputCommand::ConfirmFocus {
+                    generation: 7,
+                    target: Target::Game { window: 46 },
+                    preset: Preset::native(),
+                    keyboard_capture: Some(token),
+                },
+                now,
+            );
+            let observed: Vec<_> = events.try_iter().collect();
+            assert_eq!(engine.target, Target::Disabled);
+            assert!(!engine.pending && !engine.keyboard_captured());
+            assert_eq!(backend.fences, 1);
+            assert!(observed.contains(&InputEvent::OutputLost { generation: 7 }));
+            assert!(observed.contains(&InputEvent::Error {
+                message: diagnostic.into()
+            }));
+            if token != 0 {
+                assert!(observed.contains(&InputEvent::KeyboardPadReset {
+                    generation: 7,
+                    token
+                }));
+            }
+            assert!(!observed.iter().any(|event| matches!(
+                event,
+                InputEvent::FocusReady { .. } | InputEvent::KeyboardCaptureReady { .. }
+            )));
+            handle(
+                &mut engine,
+                &mut backend,
+                &send,
+                InputCommand::SetMainAwake(true),
+                now,
+            );
+            handle(
+                &mut engine,
+                &mut backend,
+                &send,
+                InputCommand::PassThrough {
+                    generation: 7,
+                    enabled: true,
+                },
+                now,
+            );
+            assert!(backend.passthrough.iter().all(|enabled| !enabled));
+        }
+    }
+
+    #[test]
+    fn atomic_capture_handoff_routes_fresh_buttons_and_gates_held_controls() {
+        let now = Instant::now();
+        let device = 1;
+        let game = Target::Game { window: 46 };
+        let pad = |button, pressed| PhysicalEvent::Button {
+            device,
+            button,
+            pressed,
+        };
+        let stick = |normalized| PhysicalEvent::Axis {
+            device,
+            axis: Axis::LeftX,
+            raw: 0,
+            normalized,
+        };
+        let capture_event = |action, pressed| InputEvent::KeyboardPad {
+            generation: 2,
+            token: 18,
+            action,
+            pressed,
+        };
+        for preset in [Preset::desktop(), Preset::native()] {
+            let native = preset.mode == OutputMode::Native;
+            let (send, events) = mpsc::channel();
+            let mut engine = Engine::default();
+            let mut backend = FailingOutput::default();
+            assert!(engine.begin_focus(1));
+            engine
+                .confirm_focus(1, Target::Ui { window: 47 }, Preset::desktop(), None)
+                .unwrap();
+            engine.physical(
+                PhysicalEvent::Connect {
+                    info: DeviceInfo {
+                        id: device,
+                        name: "Xbox".into(),
+                        path: "inputplumber:xb360".into(),
+                        buttons: vec![],
+                        axes: vec![],
+                    },
+                    held: vec![],
+                    axes: [0.0; 6],
+                },
+                now,
+            );
+            engine.physical(pad(Button::South, true), now);
+            engine.physical(stick(1.0), now);
+            drain(&mut engine, &mut backend, &send).unwrap();
+            let _ = events.try_iter().count();
+
+            handle(
+                &mut engine,
+                &mut backend,
+                &send,
+                InputCommand::BeginFocus { generation: 2 },
+                now,
+            );
+            assert!(events
+                .try_iter()
+                .any(|event| event == InputEvent::Stopped { generation: 2 }));
+            engine.physical(pad(Button::East, true), now);
+            handle(
+                &mut engine,
+                &mut backend,
+                &send,
+                InputCommand::ConfirmFocus {
+                    generation: 2,
+                    target: game,
+                    preset,
+                    keyboard_capture: Some(18),
+                },
+                now,
+            );
+            assert_eq!(
+                events.try_iter().collect::<Vec<_>>(),
+                [
+                    InputEvent::KeyboardCaptureReady {
+                        generation: 2,
+                        token: 18
+                    },
+                    InputEvent::FocusReady { generation: 2 },
+                ]
+            );
+            handle(
+                &mut engine,
+                &mut backend,
+                &send,
+                InputCommand::PassThrough {
+                    generation: 2,
+                    enabled: true,
+                },
+                now,
+            );
+            assert!(backend.passthrough.iter().all(|enabled| !enabled));
+            handle(
+                &mut engine,
+                &mut backend,
+                &send,
+                InputCommand::KeyboardCapture {
+                    generation: 1,
+                    token: 0,
+                },
+                now,
+            );
+            engine.physical(stick(0.9), now);
+            engine.physical(pad(Button::South, false), now);
+            engine.physical(pad(Button::East, false), now);
+            engine.physical(pad(Button::South, true), now);
+            engine.physical(stick(0.0), now);
+            engine.physical(stick(1.0), now);
+            drain(&mut engine, &mut backend, &send).unwrap();
+            assert_eq!(
+                events.try_iter().collect::<Vec<_>>(),
+                [
+                    capture_event(Navigation::Confirm, true),
+                    capture_event(Navigation::Right, true),
+                ]
+            );
+            assert!(backend.sent.is_empty());
+
+            handle(
+                &mut engine,
+                &mut backend,
+                &send,
+                InputCommand::KeyboardCapture {
+                    generation: 2,
+                    token: 0,
+                },
+                now,
+            );
+            refresh_passthrough(&mut engine, &mut backend, now).unwrap();
+            assert!(backend.passthrough.iter().all(|enabled| !enabled));
+            assert_eq!(
+                events.try_iter().collect::<Vec<_>>(),
+                [
+                    capture_event(Navigation::Right, false),
+                    capture_event(Navigation::Confirm, false),
+                ]
+            );
+            engine.physical(stick(0.9), now);
+            engine.tick_game_output(now + Duration::from_millis(10));
+            engine.physical(pad(Button::South, false), now);
+            drain(&mut engine, &mut backend, &send).unwrap();
+            assert!(backend.sent.is_empty());
+            engine.physical(stick(0.0), now);
+            refresh_passthrough(&mut engine, &mut backend, now).unwrap();
+            assert_eq!(backend.passthrough.last(), Some(&native));
+            if !native {
+                engine.physical(pad(Button::South, true), now);
+                drain(&mut engine, &mut backend, &send).unwrap();
+                assert_eq!(
+                    backend.sent,
+                    [OutputEvent::Button(OutputButton::Key(Key::Enter), true)]
+                );
+            }
+        }
     }
 
     #[test]
@@ -721,6 +978,7 @@ mod fault_tests {
                 generation: 7,
                 target: Target::Game { window: 46 },
                 preset: Preset::desktop(),
+                keyboard_capture: None,
             },
             now,
         );
@@ -765,7 +1023,9 @@ mod fault_tests {
         assert_eq!(events.try_recv().unwrap(), InputEvent::BottomIdle);
         assert_loss(&events, 7, "flush failed");
         assert!(engine.begin_focus(8));
-        engine.confirm_focus(8, Target::Game { window: 46 }, Preset::desktop());
+        engine
+            .confirm_focus(8, Target::Game { window: 46 }, Preset::desktop(), None)
+            .unwrap();
         let contacts = |sequence, count| InputCommand::BottomContacts {
             generation: 8,
             sequence,
@@ -824,7 +1084,9 @@ mod fault_tests {
     fn held_button(now: Instant) -> (Engine, FailingOutput) {
         let mut engine = Engine::default();
         assert!(engine.begin_focus(7));
-        engine.confirm_focus(7, Target::Game { window: 46 }, Preset::desktop());
+        engine
+            .confirm_focus(7, Target::Game { window: 46 }, Preset::desktop(), None)
+            .unwrap();
         engine.physical(
             PhysicalEvent::Connect {
                 info: DeviceInfo {
@@ -858,7 +1120,9 @@ mod fault_tests {
         let mut engine = Engine::default();
         let mut backend = FailingOutput::default();
         assert!(engine.begin_focus(7));
-        engine.confirm_focus(7, Target::Game { window: 46 }, Preset::native());
+        engine
+            .confirm_focus(7, Target::Game { window: 46 }, Preset::native(), None)
+            .unwrap();
         handle(
             &mut engine,
             &mut backend,
@@ -1055,6 +1319,7 @@ mod controller_tests {
                 generation: 7,
                 target: Target::Game { window: 46 },
                 preset: Preset::native(),
+                keyboard_capture: None,
             })
             .unwrap();
         wait(InputEvent::FocusReady { generation: 7 });

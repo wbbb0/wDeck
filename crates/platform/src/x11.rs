@@ -703,7 +703,10 @@ impl Display {
         }
         Ok(ExpectedFocus {
             keyboard: expected,
-            visibility_only: mode != LayerMode::Active,
+            // Releasing an active sidebar to the keyboard changes keyboard
+            // focus back to the base. Do not report intermediate compositor
+            // states from this handoff as unrelated external focus changes.
+            visibility_only: mode != LayerMode::Active && !pass_from_overlay,
             base,
             app_id,
             layer: mapped.then_some(window),

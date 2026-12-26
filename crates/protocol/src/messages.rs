@@ -239,6 +239,12 @@ pub enum Event {
         editor: bool,
         show: bool,
     },
+    /// Retain the visible keyboard behind the sidebar, with no input authority.
+    /// Only an explicit restoration can reauthorize this visual layer.
+    KeyboardBackdrop,
+    RestoreKeyboard {
+        token: u64,
+    },
     TouchKeyboard {
         token: u64,
     },
@@ -276,6 +282,11 @@ pub enum Event {
         direction: i8,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         visual: Option<TransitionSpec>,
+    },
+    /// Keep a draft visible but do not submit to the retired page. The next
+    /// Page message either rebinds the editor or cancels it.
+    SuspendPage {
+        revision: u64,
     },
     Page(Option<Box<Page>>),
     Adjusted(u64),

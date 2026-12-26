@@ -84,33 +84,23 @@ def exercise(link, window, output):
     navigate("b", "rb")
     expect(link, {"Shelf": {"tab": "device"}}, 2)
 
-    # A changed base task advances generation while the overlay and card ID survive.
+    # Rebase without exposing an editor, even if a stale page still describes text controls.
     reordered = cards[1:3] + [cards[7]] + cards[3:7] + cards[8:]
     send(link, {"Status": {"keyboard_routing": True}})
-    text = dict(page["fields"][0], key="label", label="编辑名称", value="unchanged",
+    text = dict(page["fields"][0], key="label", label="旧文本字段", value="uneditable",
                 control={"Text": {"limit": 64, "secret": False}})
     send(link, {"Page": dict(page, revision=21, id="rail.device", style="List", fields=[text], cursor="label")})
     ping(4)
-    navigate("a")
-    editor = read(link)
-    assert editor["generation"] == 2 and editor["command"]["Editor"]["visible"], editor
-    token = editor["command"]["Editor"]["token"]
-    main = shot("nested-editor")
-    send(link, {"KeyboardPad": dict(token=token, nav="select", pressed=True)})
-    ping(5)
-    keys = (0, 400, 1280, 720)
-    assert shot("nested-controller-hints").crop(keys).tobytes() != main.crop(keys).tobytes()
-    send(link, {"KeyboardPad": dict(token=token, nav="select", pressed=False)})
-    ping(6)
-    assert shot("nested-controller-restored").crop(keys).tobytes() == main.crop(keys).tobytes()
-    xd("type", "same-window")
     activation(3, True)
     send(link, {"Tasks": reordered})
-    expect(link, {"Editor": {"token": token, "visible": True}}, 3)
-    ping(61)
-    navigate("y")
-    expect(link, {"Editor": {"token": 0, "visible": False}}, 3)
-    expect(link, {"Field": dict(revision=21, key="label", value="same-window")}, 3)
+    ping(41)
+    text_page = shot("nested-no-editor")
+    navigate("a")
+    xd("mousemove", 975, 50, "click", 1)
+    ping(42)
+    assert shot("nested-text-ignored").crop((0, 210, 1280, 720)).tobytes() == (
+        text_page.crop((0, 210, 1280, 720)).tobytes()
+    )
 
     action = dict(text, key="test-action", label="菜单操作", control="Action")
     send(link, {"Page": dict(page, revision=22, id="nested.menu", style="Menu", fields=[action], cursor="test-action")})
@@ -175,7 +165,7 @@ def main():
         with client(options.switcher.resolve(), "switcher", Path(work)) as (link, window):
             link.settimeout(4)
             exercise(link, window, options.screenshots)
-    print("Nested sidebar input, card selection, editor, and same-window transitions passed")
+    print("Nested sidebar input, card selection, old text rejection, and same-window transitions passed")
 
 
 if __name__ == "__main__":

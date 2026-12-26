@@ -122,6 +122,86 @@ def client(app, role, tmp):
         if p.returncode: print("client status",p.returncode,file=sys.stderr)
 
 
+def exercise_home_tab_handoff(app, tmp):
+    with client(app, "home", tmp) as (link, _):
+        link.settimeout(4)
+
+        def activation(generation, active):
+            send(link, {"Activation": dict(generation=generation, active=active,
+                                           visible=True, task="home")})
+
+        def ping(serial):
+            send(link, {"Ping": serial})
+            assert read(link)["command"] == {"Pong": serial}
+
+        def navigate(button):
+            send(link, {"Navigate": button})
+
+        def editor(visible, token=None):
+            command = read(link)["command"]["Editor"]
+            assert command["visible"] == visible, command
+            assert command["token"] == token if token is not None else command["token"] > 0
+            return command["token"]
+
+        def destination(tab, page, generation):
+            activation(generation - 1, False)
+            send(link, {"HomeTab": tab})
+            send(link, {"Page": page})
+            activation(generation, True)
+            ping(generation)
+
+        def target(revision, name):
+            result = quick_page(revision, 42, 40, 0, name, "check")["Page"]
+            action = dict(result["fields"][0], key="check", label=name, icon="", control="Action")
+            return dict(result, style="List", fields=[action])
+
+        send(link, {"Library": dict(games=fixtures(tmp), apps=[])})
+        send(link, {"Status": {"keyboard_routing": True}})
+        send(link, {"HomeTab": "library"})
+        navigate("search")
+        token = editor(True)
+        xd("type", "unsent-draft")
+        ping(10)
+        time.sleep(.18)
+        text_area = (119, 220, 193, 251)
+        draft = ImageGrab.grab().crop(text_area)
+        activation(2, False)
+        ping(11)
+        activation(3, True)
+        editor(True, token)
+        ping(12)
+        time.sleep(.18)
+        assert ImageGrab.grab().crop(text_area).tobytes() == draft.tobytes()
+
+        destination("system", target(21, "system fixture"), 5)
+        send(link, {"KeyboardPad": dict(token=token, nav="a", pressed=True)})
+        navigate("a")
+        assert read(link)["command"] == {"Field": dict(revision=21, key="check", value="")}
+
+        destination("library", None, 7)
+        navigate("search")
+        editor(True)
+        ping(13)
+        time.sleep(.18)
+        assert ImageGrab.grab().crop(text_area).tobytes() != draft.tobytes()
+        navigate("b")
+        editor(False)
+        navigate("b")
+        editor(False, 0)
+
+        time.sleep(.18)
+        modal_area = (365, 235, 915, 485)
+        before = ImageGrab.grab().crop(modal_area)
+        navigate("y")
+        ping(14)
+        time.sleep(.24)
+        assert ImageGrab.grab().crop(modal_area).tobytes() != before.tobytes()
+        destination("library", target(22, "library fixture"), 9)
+        navigate("a")
+        assert read(link)["command"] == {"Field": dict(revision=22, key="check", value="")}
+        print("Home focus return keeps its draft and explicit navigation clears old drafts and menus")
+
+
 def exercise(app,dir,tmp):
     with client(app, "home", tmp) as (link, win):
         assert xd("getwindowname", win).strip()=="wDeck · 主页"
@@ -1939,10 +2019,15 @@ def exercise_binding_picker(app, out, tmp, role):
         show("system", system)
         click(110, 119)
         time.sleep(.25)
-        key("ctrl+a")
-        xd("type", "Ctrl+Shift+S")
-        key("Return")
-        expect("keys", "Ctrl+Shift+S")
+        if role == "home":
+            key("ctrl+a")
+            xd("type", "Ctrl+Shift+S")
+            key("Return")
+            expect("keys", "Ctrl+Shift+S")
+        else:
+            # A stale binding picker cannot create a text editor in the
+            # sidebar. Clicking that row leaves Back at the page level.
+            fence()
         nav("b")
         assert read(link)["command"] == "Back"
 
@@ -2047,6 +2132,7 @@ if __name__=="__main__":
             exercise_home_motion(home, Path(path))
             exercise_home_anchors(home, Path(path))
             exercise_dialog_handoff(home, Path(path))
+            exercise_home_tab_handoff(home, Path(path))
             exercise_motion(home.with_name("wdeck-switcher"), Path(path))
             exercise_switcher(home.with_name("wdeck-switcher"), Path(path))
             raise SystemExit(0)
@@ -2063,6 +2149,7 @@ if __name__=="__main__":
             exercise_home_motion(home, Path(path))
             exercise_home_anchors(home, Path(path))
             exercise_dialog_handoff(home, Path(path))
+            exercise_home_tab_handoff(home, Path(path))
             exercise_motion(home.with_name("wdeck-switcher"), Path(path))
             exercise_switcher(home.with_name("wdeck-switcher"), Path(path))
         exercise_shell(home.with_name("wdeck-shell"), args.out, Path(path))

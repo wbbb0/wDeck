@@ -326,6 +326,9 @@ impl Core {
         if destination == Role::Switcher.task() && self.focus.nested_sidebar() {
             return self.switcher_sidebar(false);
         }
+        if let Some(next) = self.keyboard_return_scene(destination) {
+            return self.request_focus(next);
+        }
         self.go(destination)
     }
     pub(super) fn finish_motion(&mut self) -> Result<()> {

@@ -819,13 +819,7 @@ impl Core {
                     selected(&self.control.capabilities.profiles, &value)?;
                 self.update_performance()?;
             }
-            (View::Shelf(ShelfTab::Game), "layout") => {
-                let owner = self
-                    .owner_task()
-                    .filter(|id| self.tasks.install(id).is_some());
-                return self.push(r, View::Layout(owner));
-            }
-            (View::Shelf(ShelfTab::Game), "settings" | "fps" | "profile") => {
+            (View::Shelf(ShelfTab::Game), "fps" | "profile") => {
                 if let Some(id) = self.owner_task() {
                     return self.game_field(r, &id, key, value);
                 }

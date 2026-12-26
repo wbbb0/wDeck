@@ -7,6 +7,7 @@ export struct Keycap {
 }
 
 component KeySurface inherits Rectangle {
+    in property <bool> interactive:true;
     in property <[Keycap]> keys;
     in property <int> key-down: -1;
     in property <int> focused-key: -1;
@@ -72,6 +73,7 @@ component KeySurface inherits Rectangle {
     }
     // One surface retains capture when the preview or modifier colors change.
     touch-keys:=TouchArea {
+        enabled:root.interactive;
         function x-fraction() -> float { return self.mouse-x / max(1px,self.width); }
         function y-fraction() -> float { return self.mouse-y / max(1px,self.height); }
         pointer-event(e)=>{
@@ -88,6 +90,7 @@ component KeySurface inherits Rectangle {
 }
 
 export component PrimaryKeyboard inherits Rectangle {
+    in property <bool> interactive:true;
     in property <[Keycap]> keys;
     in property <int> key-down;
     in property <int> focused-key;
@@ -101,7 +104,7 @@ export component PrimaryKeyboard inherits Rectangle {
     KeySurface {
         x:20*Palette.u; y:14*Palette.u;
         width:parent.width - 2*self.x; height:parent.height - self.y - 9*Palette.u;
-        keys:root.keys; key-down:root.key-down; focused-key:root.focused-key;
+        interactive:root.interactive; keys:root.keys; key-down:root.key-down; focused-key:root.focused-key;
         shift:root.shift; ctrl:root.ctrl; alt:root.alt; shortcuts:root.shortcuts;
         touch(kind,x,y)=>{root.touch(kind,x,y);}
     }
@@ -124,6 +127,7 @@ component EditorButton inherits Rectangle {
 }
 
 export component Editor inherits Rectangle {
+    in property <bool> interactive:true;
     in property <string> title;
     in property <bool> expanded;
     in property <bool> at-top;
@@ -133,7 +137,8 @@ export component Editor inherits Rectangle {
     in-out property <string> value <=> input.text;
     callback action(string);
     public function take-focus(){input.focus();input.select-all();}
-    changed expanded=>{input.focus();}
+    changed expanded=>{if root.interactive {input.focus();}}
+    changed interactive=>{if root.interactive {input.focus();}}
     background:#0009;
     TouchArea {clicked=>{root.action("B");}}
     Rectangle {
@@ -155,6 +160,7 @@ export component Editor inherits Rectangle {
             border-radius:9*Palette.u; border-width:1.5*Palette.u;
             border-color:Palette.accent-edge; background:Palette.bg;
             input:=TextInput {
+                enabled:root.interactive;
                 x:12*Palette.u; width:parent.width - self.x*2; height:parent.height;
                 font-size:18*Palette.u; color:Palette.ink; vertical-alignment:center; single-line:true;
                 input-type:root.secret ? InputType.password : InputType.text;

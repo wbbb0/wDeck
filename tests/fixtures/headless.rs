@@ -216,6 +216,7 @@ fn run() -> Result<()> {
             .find(|event| matches!(event, InputEvent::Stopped { generation: 1 }))
     })?;
     input.send(InputCommand::ConfirmFocus {
+        keyboard_capture: None,
         generation: 1,
         target: Target::Game { window: xid },
         preset: Preset::desktop(),

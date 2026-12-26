@@ -266,6 +266,7 @@ pub struct Context {
     pub task: String,
     keyboard: Keyboard,
     pub remote: Option<Panel>,
+    remote_suspended: bool,
     underlay: Option<Panel>,
     categories: Option<settings::Categories>,
     map_focus: device_map::MapFocus,
@@ -490,8 +491,31 @@ impl Context {
             },
         );
     }
-    pub fn show(&mut self, page: Page) {
+    pub fn show(&mut self, mut page: Page) {
+        self.prepare_sidebar_page(&mut page);
         self.local = Some(Panel::new(page));
+    }
+
+    fn prepare_sidebar_page(&self, page: &mut Page) {
+        if !self.sidebar() {
+            return;
+        }
+        let fields = page.fields.iter_mut().chain(
+            page.settings
+                .iter_mut()
+                .flat_map(|settings| settings.categories.iter_mut())
+                .flat_map(|(_, fields)| fields.iter_mut()),
+        );
+        for field in fields {
+            if let Control::Text { secret, .. } = field.control {
+                if secret {
+                    field.value.clear();
+                }
+                field.control = Control::Read;
+                field.disabled = true;
+                field.footer = None;
+            }
+        }
     }
     pub fn clear(&mut self) {
         self.local = None;
@@ -504,6 +528,9 @@ impl Context {
         self.editor(title, initial, limit, secret, Edit::Custom(key.into()));
     }
     fn editor(&mut self, title: &str, initial: &str, limit: usize, secret: bool, edit: Edit) {
+        if self.sidebar() {
+            return;
+        }
         self.edit = Some(edit);
         self.editor_limit = limit;
         self.editor_token = self.editor_token.wrapping_add(1).max(1);
@@ -552,7 +579,11 @@ impl Context {
         self.keyboard.reset();
         self.publish_editor();
     }
-    pub fn set_page(&mut self, p: Option<Page>) {
+    pub fn set_page(&mut self, mut p: Option<Page>) {
+        self.remote_suspended = false;
+        if let Some(page) = &mut p {
+            self.prepare_sidebar_page(page);
+        }
         let identity = |page: &Page| page.dialog().then(|| (page.id.clone(), page.revision));
         if self.remote.as_ref().and_then(|old| identity(&old.page)) != p.as_ref().and_then(identity)
         {
@@ -1194,6 +1225,17 @@ impl Runtime {
                         });
                     }
                 }
+            }
+            Action::Receive(Event::SuspendPage { revision }) => {
+                if c.remote
+                    .as_ref()
+                    .is_some_and(|panel| panel.page.revision == revision)
+                {
+                    c.remote_suspended = true;
+                    c.invalidate_dialog_press();
+                    c.end_adjustment();
+                }
+                return;
             }
             Action::Receive(Event::Page(ref mut page)) => {
                 c.set_page(page.take().map(|p| *p));

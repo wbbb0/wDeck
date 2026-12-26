@@ -341,49 +341,125 @@ impl wdeck_ui::Application for Bottom {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum OverlayMode {
+    #[default]
+    Hidden,
+    Live(u64),
+    Backdrop {
+        grant: Option<u64>,
+    },
+}
+
 #[derive(Default)]
 pub(super) struct Overlay {
-    token: u64,
+    mode: OverlayMode,
     keys: Keyboard,
 }
 
 impl Overlay {
-    fn reset(&mut self, c: &mut Context, token: u64) {
-        if self.token == token {
+    fn present(&self, c: &Context) {
+        self.keys.render(&c.w);
+        c.w.set_main_keyboard(matches!(self.mode, OverlayMode::Live(_)));
+        c.w.set_keyboard_backdrop(matches!(self.mode, OverlayMode::Backdrop { .. }));
+    }
+
+    fn hide(&mut self, c: &Context) {
+        if self.mode == OverlayMode::Hidden {
             return;
         }
-        self.token = token;
-        c.w.set_main_keyboard(token != 0);
+        self.mode = OverlayMode::Hidden;
+        self.keys.reset();
         c.w.set_keyboard_top(false);
-        if token != 0 {
-            c.set_page(None);
-            c.clear();
-            self.keys = Keyboard::default();
-            self.keys.render(&c.w);
-        } else {
+        self.present(c);
+    }
+
+    fn suspend(&mut self, c: &Context) {
+        if matches!(self.mode, OverlayMode::Live(_)) {
+            self.mode = OverlayMode::Backdrop { grant: None };
             self.keys.reset();
+            self.present(c);
+        }
+    }
+
+    fn activate(&mut self, c: &mut Context, token: u64) {
+        c.set_page(None);
+        c.clear();
+        self.mode = OverlayMode::Live(token);
+        self.present(c);
+    }
+
+    fn open(&mut self, c: &mut Context, token: u64) {
+        if token == 0 {
+            self.hide(c);
+        } else if !c.active && self.mode != OverlayMode::Live(token) {
+            self.keys = Keyboard::default();
+            c.w.set_keyboard_top(false);
+            self.activate(c, token);
+        }
+    }
+
+    fn restore(&mut self, c: &mut Context, token: u64) {
+        if token == 0 {
+            return;
+        }
+        match self.mode {
+            OverlayMode::Backdrop { .. } if c.active => {
+                self.mode = OverlayMode::Backdrop { grant: Some(token) };
+            }
+            OverlayMode::Backdrop { .. } => self.activate(c, token),
+            OverlayMode::Live(current) if token == current => {}
+            _ => c.send(Command::HideKeyboard { token }),
         }
     }
 
     pub(super) fn handle(&mut self, c: &mut Context, event: &Action) -> bool {
-        let action = match event {
+        match event {
             Action::Receive(Event::Activation { .. }) => {
-                self.reset(c, 0);
+                match self.mode {
+                    OverlayMode::Backdrop { grant } if !c.active => {
+                        if let Some(token) = grant {
+                            self.activate(c, token);
+                        } else {
+                            c.set_page(None);
+                            c.clear();
+                        }
+                    }
+                    OverlayMode::Backdrop { .. } => {}
+                    _ => self.hide(c),
+                }
                 return false;
             }
-            Action::Receive(Event::TouchKeyboard { token }) if !c.active => {
-                self.reset(c, *token);
+            Action::Receive(Event::KeyboardBackdrop) => {
+                self.suspend(c);
                 return true;
             }
-            _ if self.token == 0 => return false,
+            Action::Receive(Event::TouchKeyboard { token }) => {
+                self.open(c, *token);
+                return true;
+            }
+            Action::Receive(Event::RestoreKeyboard { token }) => {
+                self.restore(c, *token);
+                return true;
+            }
+            _ => {}
+        }
+
+        let OverlayMode::Live(token) = self.mode else {
+            return false;
+        };
+        if c.active {
+            return false;
+        }
+        let action = match event {
             Action::Custom(s) if s == "HideKeyboard" => Some(PopupAction::Hide),
             Action::Touch(op, x, y) => self.keys.touch(op, *x, *y),
             Action::Receive(Event::KeyboardPad {
-                token,
+                token: source,
                 nav,
                 pressed,
-            }) if *token == self.token => self.keys.pad(*nav, *pressed),
-            Action::Receive(Event::KeyboardReset { token }) if *token == self.token => {
+            }) if *source == token => self.keys.pad(*nav, *pressed),
+            Action::Receive(Event::KeyboardReset { token: source }) if *source == token => {
                 self.keys.reset();
                 None
             }
@@ -401,7 +477,7 @@ impl Overlay {
             Some(PopupAction::Type(chord)) => {
                 let m = chord.modifiers;
                 c.send(Command::TypeKey {
-                    token: self.token,
+                    token,
                     code: chord.key.into(),
                     ctrl: m.ctrl,
                     alt: m.alt,
@@ -413,8 +489,9 @@ impl Overlay {
                 c.w.set_keyboard_top(!c.w.get_keyboard_top());
             }
             Some(PopupAction::Hide) => {
-                c.send(Command::HideKeyboard { token: self.token });
-                self.reset(c, 0);
+                c.send(Command::HideKeyboard { token });
+                self.hide(c);
+                return true;
             }
             Some(PopupAction::Submit) | None => {}
         }

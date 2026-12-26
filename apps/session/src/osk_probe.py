@@ -111,10 +111,12 @@ def position():
 start = None
 revision = 0
 watch = 0
+editor = None
+parked = None
 
 
 def inspect(tap, point, retry=True):
-    global watch
+    global watch, editor
     if tap != revision or position() is None:
         return False
     try:
@@ -123,6 +125,7 @@ def inspect(tap, point, retry=True):
         node = None
     if node and tap == revision and position() is not None:
         watch += 1
+        editor = node
         print(epoch, "show")
         GLib.timeout_add(350, check_editor, node, watch)
     elif retry:
@@ -131,6 +134,7 @@ def inspect(tap, point, retry=True):
 
 
 def check_editor(node, owner):
+    global editor
     # A short-lived AT-SPI listener can disturb GTK3 key snoopers when
     # disconnected during a layer switch. Recheck only the clicked node.
     # A secondary keyboard never owns the primary pointer. Older field
@@ -142,6 +146,7 @@ def check_editor(node, owner):
             return True
     except GLib.Error:
         pass
+    editor = None
     print(epoch, "hide")
     return False
 
@@ -201,8 +206,25 @@ def drain(*_):
 buffer = b""
 
 
+def resume_editor(saved):
+    # Keep a single AT-SPI object, never its text or coordinates. No polling
+    # while the sidebar owns input. A new focus lease rechecks that exact node.
+    global editor
+    current = W()
+    focus(display, ref(current), ref(I()))
+    if saved and saved[:2] == (window, pid) and current.value == window:
+        try:
+            if is_editor(saved[2]):
+                editor = saved[2]
+                GLib.timeout_add(350, check_editor, editor, watch)
+                return True
+        except GLib.Error:
+            pass
+    return False
+
+
 def retarget(*_):
-    global epoch, window, pid, revision, start, buffer, watch
+    global epoch, window, pid, revision, start, buffer, watch, editor, parked
     chunk = os.read(0, 4096)
     if not chunk:
         sys.exit(0)
@@ -212,7 +234,14 @@ def retarget(*_):
         revision += 1
         watch += 1
         start = None
-        epoch, window, pid = map(int, line.split())
+        fields = line.split()
+        mode = fields[3] if len(fields) == 4 else b""
+        saved = parked
+        parked = (window, pid, editor) if mode == b"park" and editor else None
+        editor = None
+        epoch, window, pid = map(int, fields[:3])
+        if mode == b"resume":
+            print(epoch, "resumed" if resume_editor(saved) else "expired")
         mask.length = 3 if window else 0
         if select(display, root, ref(mask), 1) != 0:
             sys.exit(1)

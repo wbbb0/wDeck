@@ -389,18 +389,28 @@ mod tests {
     }
 
     #[test]
-    fn primary_space_uses_the_extra_room_and_hide_sits_beside_left() {
+    fn primary_controls_match_the_letter_width_and_remainder_goes_to_space() {
+        let letters = Layout::primary(false);
+        let letter_width = letters.caps()[letters.find(Key("q")).unwrap()].cap_width;
+        assert_eq!(
+            letter_width,
+            letters.caps()[letters.find(Key("num1")).unwrap()].cap_width,
+        );
         for layer in [false, true] {
             let layout = Layout::primary(layer);
             let caps = layout.caps();
-            let space = &caps[layout.find(Key("space")).unwrap()];
-            let hide = &caps[layout.find(KeyAction::Hide).unwrap()];
-            let left = &caps[layout.find(Key("left")).unwrap()];
-            assert!(space.cap_width > 0.31);
+            let cap = |action| &caps[layout.find(action).unwrap()];
+            let space = cap(Key("space"));
+            let hide = cap(KeyAction::Hide);
+            let left = cap(Key("left"));
+            for action in [KeyAction::Layer, KeyAction::Move, KeyAction::Hide] {
+                assert_eq!(cap(action).cap_width, letter_width);
+            }
+            assert_eq!(space.cap_width, (5.75 - 0.095) / 15.);
             assert_eq!(hide.icon, "hide");
             assert_eq!(hide.label, "收起");
             assert_eq!(hide.shortcut, "B");
-            assert!((left.left - hide.left - left.cap_width).abs() < 0.007);
+            assert!((left.left - hide.left - letter_width - 0.095 / 15.).abs() < 0.0001);
         }
     }
 

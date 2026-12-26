@@ -56,7 +56,9 @@ fn at(start: Instant, millis: u64) -> Instant {
 fn focus(engine: &mut Engine, target: Target, preset: Preset) {
     let generation = engine.generation + 1;
     assert!(engine.begin_focus(generation));
-    engine.confirm_focus(generation, target, preset);
+    engine
+        .confirm_focus(generation, target, preset, None)
+        .unwrap();
 }
 
 #[test]
@@ -278,10 +280,14 @@ fn menu_suspension_keeps_global_controls_but_never_emits_application_output() {
     button(&mut engine, 1, Button::Home, false, now);
     assert_eq!(home(&mut engine), vec![HomeAction::ToggleSwitcher]);
     // A stale confirmation cannot prepare a menu as an application target.
-    engine.confirm_focus(generation, GAME, Preset::desktop());
+    engine
+        .confirm_focus(generation, GAME, Preset::desktop(), None)
+        .unwrap();
     assert_eq!(engine.target, Target::Disabled);
     assert!(engine.begin_focus(generation + 1));
-    engine.confirm_focus(generation + 1, GAME, Preset::desktop());
+    engine
+        .confirm_focus(generation + 1, GAME, Preset::desktop(), None)
+        .unwrap();
     assert_eq!(engine.target, GAME);
 }
 fn key(key: Key, pressed: bool) -> OutputEvent {
@@ -961,15 +967,20 @@ fn source_reference_counts_and_128_focus_handoffs_release_once() {
         assert_eq!(take(&mut engine).1, [mouse(true)], "switch {index}");
         assert!(engine.begin_focus(generation));
         button(&mut engine, 1, Button::South, true, base);
-        engine.confirm_focus(generation - 1, GAME, Preset::default());
+        engine
+            .confirm_focus(generation - 1, GAME, Preset::default(), None)
+            .unwrap();
         assert_eq!(engine.target, Target::Disabled);
-        engine.confirm_focus(
-            generation,
-            Target::Game {
-                window: 11 + index % 2,
-            },
-            Preset::default(),
-        );
+        engine
+            .confirm_focus(
+                generation,
+                Target::Game {
+                    window: 11 + index % 2,
+                },
+                Preset::default(),
+                None,
+            )
+            .unwrap();
         button(&mut engine, 1, Button::LeftShoulder, true, base);
         button(&mut engine, 1, Button::LeftShoulder, false, base);
         button(&mut engine, 1, Button::RightShoulder, false, base);
@@ -1272,6 +1283,7 @@ fn worker_acknowledges_stop_after_releasing_output() {
             generation: 1,
             target: GAME,
             preset: Preset::default(),
+            keyboard_capture: None,
         })
         .unwrap();
     read(&InputEvent::FocusReady { generation: 1 });

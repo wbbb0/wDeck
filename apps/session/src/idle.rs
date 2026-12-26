@@ -559,6 +559,9 @@ impl Core {
         }
         if self.control.idle.display.gate_closed != blocked {
             self.send_input(Input::SetMainAwake(!blocked))?;
+            if blocked {
+                self.discard_covered_keyboard();
+            }
             self.control
                 .idle
                 .display

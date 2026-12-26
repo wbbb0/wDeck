@@ -2,6 +2,7 @@
 //! capability scoped to its UI, route, owner and the module's own revision.
 mod game;
 mod quick_layout;
+mod sidebar_settings;
 mod system;
 mod updates;
 use super::*;
@@ -281,6 +282,9 @@ pub(super) struct Pages {
     layout: Option<Role>,
     pub(super) shelf: ShelfTab,
     pub(super) pending_notice: Option<(u64, String)>,
+    sidebar_settings: Option<(u64, sidebar_settings::Destination)>,
+    retained_home_display: bool,
+    device_cursor: Option<(u64, String)>,
     pub(super) root_picker: bool,
 }
 
@@ -329,7 +333,31 @@ impl Pages {
         self.scopes.get(&role).map(|scope| &scope.0)
     }
 
+    /// Keep the painted display page for the UI's nonsecret timeout draft.
+    /// A fresh device scope and page revision are required before it can submit.
+    fn keep_home_display(&mut self) -> bool {
+        let home = Role::Home;
+        if self.retained_home_display
+            || self.permits.get(&home).is_some_and(|permit| {
+                matches!(&permit.view, View::Device(section) if section == "display")
+                    && permit.wire.field("bottom.seconds").is_some_and(|field| {
+                        !field.disabled
+                            && field.keep_edit
+                            && matches!(field.control, Control::Text { secret: false, .. })
+                    })
+            })
+        {
+            self.retire_device(home);
+            self.permits.remove(&home);
+            self.retained_home_display = true;
+        }
+        self.retained_home_display
+    }
+
     fn retire_device(&mut self, role: Role) {
+        if role == Role::Home {
+            self.device_cursor = None;
+        }
         self.scopes.remove(&role);
         self.pairing.remove(&role);
         self.device.remove(&role);
@@ -461,8 +489,14 @@ impl Core {
         if self.pages.view(r).as_ref() != Some(&view) {
             return;
         }
-        if r == Role::Shell && matches!(view, View::Shelf(_)) {
-            page.id = format!("rail.{}", page.id);
+        if r == Role::Home {
+            self.pages.retained_home_display = false;
+        }
+        if r == Role::Shell {
+            if matches!(view, View::Shelf(_)) {
+                page.id = format!("rail.{}", page.id);
+            }
+            sidebar_settings::project(&view, &mut page);
         }
         if let Some(main) = page
             .fields
@@ -499,10 +533,16 @@ impl Core {
         self.emit_page(r, Event::Page(Some(Box::new(p))));
     }
     pub(super) fn replay(&self, r: Role) {
+        if r == Role::Home && self.pages.retained_home_display {
+            return;
+        }
         let p = self.pages.permits.get(&r).map(|p| p.wire.clone());
         self.emit_page(r, Event::Page(p.map(Box::new)));
     }
     fn clear(&mut self, r: Role) {
+        if r == Role::Home {
+            self.pages.retained_home_display = false;
+        }
         self.pages.retire_device(r);
         self.pages.permits.remove(&r);
         self.pages.stacks.remove(&r);
@@ -670,8 +710,14 @@ impl Core {
                         self.control.brightness.seal();
                     }
                     self.pages.device.insert(r, ticket);
+                    if r == Role::Home && section == "display" && self.pages.retained_home_display {
+                        return Ok(());
+                    }
                     Page::new("loading", "正在读取设备…")
                 } else {
+                    if r == Role::Home {
+                        self.pages.retained_home_display = false;
+                    }
                     Page::new("busy", "系统忙，请稍后重试")
                 }
             }
@@ -862,6 +908,12 @@ impl Core {
             return;
         }
         self.pages.device.remove(&r);
+        let cursor = (r == Role::Home)
+            .then(|| self.pages.device_cursor.take())
+            .flatten()
+            .filter(|(expected, _)| *expected == ticket)
+            .map(|(_, key)| key);
+        let retained = r == Role::Home && std::mem::take(&mut self.pages.retained_home_display);
         let previous = self.pages.busy.remove(&r);
         let again = self.pages.reread_display.remove(&r);
         if let Some(view @ View::Device(_)) = self.pages.view(r) {
@@ -891,6 +943,13 @@ impl Core {
                     if page.id == "device.update" {
                         self.updates_fields(&mut page);
                     }
+                    if let Some(key) = cursor {
+                        if page.field(&key).is_some_and(|field| !field.disabled) {
+                            page.cursor = key;
+                        } else {
+                            page.note = "列表已更新，请重新选择".into();
+                        }
+                    }
                     self.present(r, view, page);
                 }
                 Err(message) => {
@@ -899,6 +958,12 @@ impl Core {
                         prior.wire.revision = prior.original;
                         prior.wire.error = message;
                         self.present(r, view, prior.wire);
+                    } else if retained {
+                        self.present(
+                            r,
+                            view,
+                            Page::new("display.error", "无法读取屏幕设置").note(message),
+                        );
                     }
                 }
             }
@@ -949,24 +1014,61 @@ impl Core {
     }
 
     pub(super) fn revoke_device_view(&mut self, role: Role) {
-        if self.pages.scope(role).is_some() {
+        let retained = role == Role::Home && std::mem::take(&mut self.pages.retained_home_display);
+        if retained || self.pages.scope(role).is_some() {
             self.pages.retire_device(role);
             self.pages.permits.remove(&role);
             self.emit_page(role, Event::Page(None));
         }
     }
 
+    pub(super) fn device_surface_for_sidebar(&mut self) -> Result<()> {
+        self.update_device_surface(Some(Role::Shell), true)
+    }
+
     pub(super) fn device_surface(&mut self, visible: Option<Role>) -> Result<()> {
+        self.update_device_surface(visible, false)
+    }
+
+    fn update_device_surface(
+        &mut self,
+        visible: Option<Role>,
+        sidebar_over_home: bool,
+    ) -> Result<()> {
         for role in [Role::Home, Role::Shell] {
+            if role == Role::Home && sidebar_over_home {
+                let revision = self.pages.permits.get(&role).map(|p| p.wire.revision);
+                if self.pages.keep_home_display() {
+                    if let Some(revision) = revision {
+                        self.emit_page(role, Event::SuspendPage { revision });
+                    }
+                    continue;
+                }
+            }
             if Some(role) != visible {
                 self.revoke_device_view(role);
-            } else if matches!(
-                self.pages.view(role),
-                Some(View::Device(_) | View::Shelf(ShelfTab::Controls))
-            ) && !self.pages.permits.contains_key(&role)
-            {
+            } else if role == Role::Shell && self.needs_device_page(role) {
                 self.render_page(role)?;
             }
+        }
+        Ok(())
+    }
+
+    fn needs_device_page(&self, role: Role) -> bool {
+        matches!(
+            self.pages.view(role),
+            Some(View::Device(_) | View::Shelf(ShelfTab::Controls))
+        ) && !self.pages.permits.contains_key(&role)
+            && !self.pages.device.contains_key(&role)
+    }
+
+    /// Home may be opening a different settings route after focus is confirmed.
+    /// Restore the previous device page only when that handoff did not happen.
+    pub(super) fn restore_home_device_view(&mut self) -> Result<()> {
+        if self.needs_device_page(Role::Home) {
+            self.render_page(Role::Home)?;
+        } else {
+            self.refresh_display(Role::Home);
         }
         Ok(())
     }
@@ -975,6 +1077,11 @@ impl Core {
         let Some((view, inner)) = self.pages.authorize(r, revision, key, &value) else {
             return Ok(());
         };
+        if r == Role::Shell {
+            if let Some(action) = sidebar_settings::SidebarAction::from_key(key) {
+                return self.open_sidebar_settings(revision, &view, action, &value);
+            }
+        }
         match &view {
             View::Runtime(review) => self.review_action(r, review, key),
             View::Runtimes(n) => self.runtime_list_action(r, *n, key),
@@ -1045,7 +1152,14 @@ impl Core {
                 if let Some(input) = self.pages.volume_action(r, key) {
                     return self.set_volume(r, input, value.parse()?);
                 }
-                if self.pages.device.contains_key(&r) {
+                // The timeout is a session preference. An unrelated hardware
+                // read must not drop a verified edit after the UI submitted it.
+                let local_preference = section == "display"
+                    && matches!(
+                        key,
+                        "bottom.timeout" | "bottom.seconds" | "keyboard.auto" | "keyboard.bottom"
+                    );
+                if self.pages.device.contains_key(&r) && !local_preference {
                     if self.pages.busy.contains_key(&r)
                         && action.footer.is_some_and(|f| f.nav == Nav::B)
                     {
@@ -1109,9 +1223,12 @@ impl Core {
                         .wire
                         .clone();
                     updated.revision = inner;
-                    updated
-                        .fields
-                        .retain(|f| !matches!(f.key.as_str(), "bottom.timeout" | "bottom.seconds"));
+                    updated.fields.retain(|f| {
+                        !matches!(
+                            f.key.as_str(),
+                            "bottom.timeout" | "bottom.seconds" | sidebar_settings::BOTTOM_TIMEOUT
+                        )
+                    });
                     bottom_time_fields(&mut updated, timeout);
                     keyboard_fields(
                         &mut updated,

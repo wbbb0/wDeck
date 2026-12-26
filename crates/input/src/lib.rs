@@ -185,6 +185,9 @@ pub enum InputCommand {
         generation: u64,
         target: Target,
         preset: Preset,
+        /// Reserve the new target for keyboard navigation before opening its input route.
+        /// The token must be nonzero and valid within this generation.
+        keyboard_capture: Option<u64>,
     },
     SetPreset(Preset),
     /// Activate only after the compositor and task owner have both been verified.

@@ -48,6 +48,18 @@ impl Routes {
             .expect("keyboard lease exhausted");
         self.serial
     }
+    pub(super) fn reserve(&mut self, target: Option<(Role, u64)>) -> u64 {
+        self.capture = target.map(|(role, token)| Grant {
+            id: self.next(),
+            destination: Destination { role, token },
+            ready: false,
+        });
+        self.opening_since = self.capture.map(|_| Instant::now());
+        self.capture.map_or(0, |grant| grant.id)
+    }
+    pub(super) fn ready(&self) -> bool {
+        self.capture.is_some_and(|g| g.ready)
+    }
     fn editor_target(&self, id: u64) -> Option<Destination> {
         self.bottom
             .filter(|b| b.id == id && self.restore_at.is_none())?
@@ -101,21 +113,18 @@ impl Core {
         &mut self,
         target: Option<(Role, u64)>,
     ) -> Result<()> {
-        let target = target.map(|(role, token)| Destination { role, token });
         let routes = &mut self.control.keyboard.routing;
-        if routes.capture.map(|c| c.destination) == target {
+        if routes
+            .capture
+            .map(|c| (c.destination.role, c.destination.token))
+            == target
+        {
             return Ok(());
         }
-        let capture = target.map(|destination| Grant {
-            id: routes.next(),
-            destination,
-            ready: false,
-        });
-        routes.capture = capture;
-        routes.opening_since = capture.map(|_| Instant::now());
+        let token = routes.reserve(target);
         self.send_input(Input::KeyboardCapture {
             generation: self.focus.epoch,
-            token: capture.map_or(0, |grant| grant.id),
+            token,
         })
     }
 
@@ -123,12 +132,7 @@ impl Core {
         // Reserve the controller before waiting for a cold Shell window. Never
         // route pad events to an as-yet uncommitted compositor surface.
         self.set_keyboard_capture(Some((Role::Shell, 0)))?;
-        Ok(self
-            .control
-            .keyboard
-            .routing
-            .capture
-            .is_some_and(|g| g.ready))
+        Ok(self.control.keyboard.routing.ready())
     }
     pub(in crate::osk) fn attach_overlay(&mut self, token: u64) -> bool {
         let routes = &mut self.control.keyboard.routing;
@@ -153,7 +157,7 @@ impl Core {
         Ok(())
     }
     pub(crate) fn editor_target(&mut self, role: Role, token: u64, visible: bool) -> Result<()> {
-        if !matches!(role, Role::Home | Role::Shell | Role::Import | Role::Files) {
+        if !matches!(role, Role::Home | Role::Import | Role::Files) {
             return Ok(());
         }
         let target = (token != 0).then_some(Destination { role, token });
@@ -185,6 +189,18 @@ impl Core {
     }
 
     pub(crate) fn toggle_keyboard(&mut self) -> Result<()> {
+        if self
+            .focus
+            .active()
+            .is_some_and(|o| o.role.is_some_and(Role::is_layer))
+        {
+            // Fn+Up must not reopen the keyboard over a modal, nor leave
+            // the input worker waiting for a capture until its timeout.
+            return self.send_input(Input::KeyboardCapture {
+                generation: self.focus.epoch,
+                token: 0,
+            });
+        }
         if self.control.keyboard.busy() {
             return self.hide_keyboard();
         }
@@ -197,10 +213,6 @@ impl Core {
         let Some(owner) = self.focus.active() else {
             return Ok(());
         };
-        if owner.role.is_some_and(Role::is_layer) {
-            // Never focus the application behind a modal surface.
-            return Ok(());
-        }
         if owner.task.starts_with("window:") {
             self.inform("当前窗口不支持模拟输入");
             return Ok(());

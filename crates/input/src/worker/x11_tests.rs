@@ -63,6 +63,7 @@ impl InputRoute {
             generation,
             target: Target::Game { window },
             preset: preset.clone(),
+            keyboard_capture: None,
         });
     }
 }
@@ -293,16 +294,20 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
     focus(windows[0]);
     generation += 1;
     route.begin(generation);
-    route.confirm(generation, windows[0], &Preset::native());
-    assert_eq!(
-        route.observed.try_recv().unwrap(),
-        InputEvent::FocusReady { generation }
-    );
     let token = 87;
-    route.command(InputCommand::KeyboardCapture { generation, token });
+    route.command(InputCommand::ConfirmFocus {
+        generation,
+        target: Target::Game { window: windows[0] },
+        preset: Preset::native(),
+        keyboard_capture: Some(token),
+    });
     assert_eq!(
         route.observed.try_recv().unwrap(),
         InputEvent::KeyboardCaptureReady { generation, token }
+    );
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::FocusReady { generation }
     );
     route.pad_button(Button::LeftTrigger, true);
     let pad = |pressed| InputEvent::KeyboardPad {

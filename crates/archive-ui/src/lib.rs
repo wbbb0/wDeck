@@ -585,6 +585,12 @@ impl Archives {
         Ok(self.updated())
     }
 
+    /// Drop the view and any unsent confirmations. A worker already doing
+    /// a backup or restore remains owned by the archive service.
+    pub fn leave_view(&mut self) {
+        self.active = None;
+    }
+
     pub fn back(&mut self) -> Vec<Outcome> {
         if let Some(view) = &mut self.active {
             if view.checking_restore {
@@ -596,7 +602,7 @@ impl Archives {
                 return self.updated();
             }
         }
-        self.active = None;
+        self.leave_view();
         vec![Outcome::Close]
     }
 

@@ -1,10 +1,19 @@
 //! The text target keeps its original output lease. A separate short-lived
 //! controller capture can serve an internal editor or a passive overlay.
+mod backdrop;
 mod routing;
 use super::*;
 use focus::Scene;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Stdio};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Hint {
+    Show,
+    Hide,
+    Resumed,
+    Expired,
+}
 
 #[derive(Default)]
 pub(super) struct Keyboard {
@@ -15,6 +24,7 @@ pub(super) struct Keyboard {
     pending: Option<(u64, u32)>,
     opening: Option<u64>,
     visible: Option<u64>,
+    backdrop: Option<backdrop::Backdrop>,
     probe: Option<Probe>,
     automatic: bool,
 }
@@ -32,9 +42,12 @@ impl Keyboard {
         self.dual && !self.auto && self.bottom
     }
     pub fn busy(&self) -> bool {
-        self.pending.is_some() || self.opening.is_some() || self.visible.is_some()
+        self.pending.is_some()
+            || self.opening.is_some()
+            || self.visible.is_some()
+            || self.backdrop.is_some()
     }
-    pub fn events(&self) -> Receiver<(u64, bool)> {
+    pub fn events(&self) -> Receiver<(u64, Hint)> {
         self.probe
             .as_ref()
             .map_or_else(crossbeam_channel::never, |p| p.events.clone())
@@ -46,7 +59,7 @@ impl Keyboard {
 // A revoked lease disables XI2 and carries no right to display the keyboard.
 struct Probe {
     child: Child,
-    events: Receiver<(u64, bool)>,
+    events: Receiver<(u64, Hint)>,
 }
 impl Drop for Probe {
     fn drop(&mut self) {
@@ -58,6 +71,20 @@ impl Probe {
     fn target(&mut self, epoch: u64, window: u32, pid: u32) -> std::io::Result<()> {
         let input = self.child.stdin.as_mut().expect("piped");
         input.write_all(format!("{epoch} {window} {pid}\n").as_bytes())
+    }
+    fn park(&mut self) -> std::io::Result<()> {
+        self.child
+            .stdin
+            .as_mut()
+            .expect("piped")
+            .write_all(b"0 0 0 park\n")
+    }
+    fn resume(&mut self, epoch: u64, window: u32, pid: u32) -> std::io::Result<()> {
+        self.child
+            .stdin
+            .as_mut()
+            .expect("piped")
+            .write_all(format!("{epoch} {window} {pid} resume\n").as_bytes())
     }
     fn start() -> std::io::Result<Self> {
         let mut child = std::process::Command::new("/usr/bin/python3")
@@ -79,8 +106,10 @@ impl Probe {
                     };
                     let Ok(epoch) = epoch.parse() else { break };
                     let show = match action {
-                        "show" => true,
-                        "hide" => false,
+                        "show" => Hint::Show,
+                        "hide" => Hint::Hide,
+                        "resumed" => Hint::Resumed,
+                        "expired" => Hint::Expired,
                         _ => break,
                     };
                     if tx.send((epoch, show)).is_err() {
@@ -93,6 +122,20 @@ impl Probe {
 }
 
 impl Core {
+    pub(super) fn discard_covered_keyboard(&mut self) {
+        // The normal sleep gate resets a live controller capture. While
+        // covered there is no such capture, so discard the picture directly.
+        if self.control.keyboard.backdrop.is_some()
+            && !self.focus.passive_shell_visible()
+            && self
+                .focus
+                .target
+                .as_ref()
+                .is_none_or(|s| s.keyboard_host().is_none())
+        {
+            self.reset_keyboard(false);
+        }
+    }
     pub(super) fn reset_keyboard(&mut self, handing_off: bool) {
         if self.control.keyboard.busy() {
             self.ui.emit(Role::Shell, Event::TouchKeyboard { token: 0 });
@@ -109,9 +152,13 @@ impl Core {
         kb.pending = None;
         kb.opening = None;
         kb.visible = None;
+        kb.backdrop = None;
         kb.automatic = false;
     }
     pub(super) fn open_keyboard(&mut self) -> Result<()> {
+        if self.control.keyboard.backdrop.is_some() {
+            return self.return_from_layer();
+        }
         if self.focus.nested_sidebar() {
             // The cards have no text target. Never send simulated keys to
             // the application underneath this overlay.
@@ -130,6 +177,9 @@ impl Core {
         Ok(())
     }
     pub(super) fn keyboard_focus(&mut self, scene: &Scene) -> Result<()> {
+        if scene.keyboard_host().is_some() && self.control.keyboard.automatic {
+            return self.recheck_keyboard_editor(scene);
+        }
         if (self.control.keyboard.auto || self.control.keyboard.auto_bottom())
             && scene.owner().role.is_none()
             && !scene.base.task.starts_with("window:")
@@ -155,9 +205,12 @@ impl Core {
         }
         self.ready_keyboard()
     }
-    pub(super) fn keyboard_hint(&mut self, hint: Option<(u64, bool)>) -> Result<()> {
-        let Some((epoch, show)) = hint else {
+    pub(super) fn keyboard_hint(&mut self, hint: Option<(u64, Hint)>) -> Result<()> {
+        let Some((epoch, hint)) = hint else {
             self.control.keyboard.probe = None;
+            if self.control.keyboard.automatic && self.control.keyboard.busy() {
+                self.hide_keyboard()?;
+            }
             self.end_auto_bottom()?;
             eprintln!("wDeck keyboard: accessibility detection unavailable");
             return Ok(());
@@ -165,6 +218,17 @@ impl Core {
         if epoch == 0 || epoch != self.focus.epoch || !self.focus.confirmed {
             return Ok(());
         }
+        if matches!(hint, Hint::Resumed | Hint::Expired) {
+            if !self.awaiting_keyboard_editor() {
+                return Ok(());
+            }
+            if hint == Hint::Expired {
+                return self.hide_keyboard();
+            }
+            self.keyboard_editor_confirmed();
+            return self.ready_keyboard();
+        }
+        let show = hint == Hint::Show;
         if self.control.keyboard.auto_bottom() && !self.control.keyboard.busy() {
             return self.auto_bottom_hint(show);
         }
@@ -199,6 +263,9 @@ impl Core {
         Ok(())
     }
     pub(super) fn ready_keyboard(&mut self) -> Result<()> {
+        if self.control.keyboard.backdrop.is_some() {
+            return self.finish_keyboard_return();
+        }
         let Some((epoch, window)) = self.control.keyboard.pending else {
             return Ok(());
         };
@@ -243,7 +310,12 @@ impl Core {
             self.control.keyboard.visible = Some(token);
             self.end_auto_bottom()?;
             self.ui.resources.keyboard(Some(Role::Shell));
-            self.ui.emit(Role::Shell, Event::TouchKeyboard { token });
+            let event = if self.control.keyboard.backdrop.take().is_some() {
+                Event::RestoreKeyboard { token }
+            } else {
+                Event::TouchKeyboard { token }
+            };
+            self.ui.emit(Role::Shell, event);
         }
         Ok(())
     }
@@ -254,6 +326,7 @@ impl Core {
         kb.pending = None;
         kb.opening = None;
         kb.visible = None;
+        kb.backdrop = None;
         kb.automatic = false;
         self.ui.emit(Role::Shell, Event::TouchKeyboard { token: 0 });
         if self.notice.is_some()

@@ -604,7 +604,11 @@ impl wdeck_ui::Application for Home {
                     _ => {}
                 }
             }
-            Action::Receive(Event::HomeTab(tab)) => self.go(tab as usize),
+            Action::Receive(Event::HomeTab(tab)) => {
+                c.clear();
+                self.pending.clear();
+                self.go(tab as usize);
+            }
             Action::Receive(Event::Activation { active: false, .. } | Event::Page(_))
             | Action::WindowBlur => {
                 self.current().cancel();

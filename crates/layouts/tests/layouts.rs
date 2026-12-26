@@ -1182,6 +1182,7 @@ fn vn_keys_pointer_and_scroll_follow_the_focused_receiver() {
     let confirm = |generation, target, owner| {
         worker
             .send(InputCommand::ConfirmFocus {
+                keyboard_capture: None,
                 generation,
                 target,
                 preset: ui.preset(&db, owner).unwrap(),

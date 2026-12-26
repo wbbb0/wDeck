@@ -391,14 +391,22 @@ impl Engine {
         if self.keyboard_token == Some(token) {
             return true;
         }
-        if token <= self.latest_keyboard_token {
+        if !self.can_start_keyboard_capture(self.target, token) {
             return false;
         }
+        self.start_keyboard_capture(token);
+        true
+    }
+
+    fn can_start_keyboard_capture(&self, target: Target, token: u64) -> bool {
+        self.main_awake && target != Target::Disabled && token > self.latest_keyboard_token
+    }
+
+    fn start_keyboard_capture(&mut self, token: u64) {
         self.keyboard_pending_until = None;
         self.reset_pad_gate();
         self.keyboard_token = Some(token);
         self.latest_keyboard_token = token;
-        true
     }
 
     fn reset_pad_gate(&mut self) {
@@ -530,17 +538,32 @@ impl Engine {
         true
     }
 
-    pub fn confirm_focus(&mut self, generation: u64, target: Target, preset: Preset) {
+    pub fn confirm_focus(
+        &mut self,
+        generation: u64,
+        target: Target,
+        preset: Preset,
+        keyboard_capture: Option<u64>,
+    ) -> Result<(), &'static str> {
         if !self.pending || generation != self.generation {
-            return;
+            return Ok(());
+        }
+        if keyboard_capture.is_some_and(|token| !self.can_start_keyboard_capture(target, token)) {
+            return Err("keyboard capture is unavailable for the confirmed target");
         }
         self.preset = preset;
-        for device in self.devices.values_mut() {
-            block_device(device, &self.preset);
+        if let Some(token) = keyboard_capture {
+            self.start_keyboard_capture(token);
+            self.event(InputEvent::KeyboardCaptureReady { generation, token });
+        } else {
+            for device in self.devices.values_mut() {
+                block_device(device, &self.preset);
+            }
         }
         self.target = target;
         self.pending = false;
         self.event(InputEvent::FocusReady { generation });
+        Ok(())
     }
 
     pub fn suspend_controls(&mut self) {

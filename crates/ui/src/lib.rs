@@ -6,6 +6,7 @@ mod device_map;
 mod images;
 mod input;
 pub mod keyboard;
+mod launch;
 mod layout;
 mod order;
 mod panel;
@@ -263,6 +264,7 @@ impl Bookmark {
             .cloned()
     }
 }
+
 pub struct Context {
     pub w: Deck,
     pub role: Role,
@@ -289,6 +291,7 @@ pub struct Context {
     exit_token: Option<u64>,
     launch_anchors: VecDeque<(String, HomeEntry, LaunchRect)>,
     waiting_art: String,
+    game_launch: Option<launch::GameLaunch>,
     msg_timer: slint::Timer,
     pub current_toast: Option<Toast>,
     scroll_timer: slint::Timer,
@@ -480,6 +483,7 @@ impl Context {
             valid
         });
     }
+
     pub fn image(&mut self, path: &str, size: Size) -> slint::Image {
         self.art.get(path, size)
     }
@@ -918,6 +922,7 @@ impl Runtime {
             Action::Scroll(surface, phase)
                 if self.c.active
                     && !self.c.w.get_motion_busy()
+                    && !self.c.w.get_launch_visible()
                     && self.c.w.get_motion_mode() != MotionPhase::LaunchWaiting
                     && !self.c.w.get_editing()
                     && !(surface == Surface::Switcher && self.c.sidebar())
@@ -948,6 +953,12 @@ impl Runtime {
     }
 
     fn handle_action(&mut self, mut event: Action) {
+        if matches!(&event, Action::Custom(action) if action == "LaunchRetired") {
+            if !self.c.w.get_launch_visible() {
+                self.c.clear_game_launch();
+            }
+            return;
+        }
         if let Action::Footer(action, context) = event {
             if context != self.c.w.get_footer_context() {
                 return;
@@ -1046,6 +1057,10 @@ impl Runtime {
                     && (c.role.is_layer() || c.role == Role::Home)
                 {
                     c.cancel_order();
+                    if c.role == Role::Home && c.game_transition(visual.as_ref(), token, direction)
+                    {
+                        return;
+                    }
                     let rect = visual
                         .as_ref()
                         .and_then(|visual| visual.rect)
@@ -1210,18 +1225,21 @@ impl Runtime {
                 c.active = active;
                 c.w.set_scene_visible(visible);
                 c.task = task.clone();
-                c.exit_token = None;
-                c.waiting_art.clear();
-                c.w.set_motion_entered(false);
-                c.w.set_motion_reversing(false);
-                c.w.set_motion_mode(MotionPhase::Idle);
-                if c.role == Role::Home {
-                    c.w.set_anchor_card(Line::default());
-                }
-                if c.role.is_layer() || c.role == Role::Home {
-                    c.layer_state(active, false, 0);
-                } else {
-                    c.w.set_active(active);
+                if changed || !active || c.game_launch.is_none() {
+                    c.exit_token = None;
+                    c.waiting_art.clear();
+                    if c.role == Role::Home {
+                        c.clear_game_launch();
+                        c.w.set_anchor_card(Line::default());
+                    }
+                    c.w.set_motion_entered(false);
+                    c.w.set_motion_reversing(false);
+                    c.w.set_motion_mode(MotionPhase::Idle);
+                    if c.role.is_layer() || c.role == Role::Home {
+                        c.layer_state(active, false, 0);
+                    } else {
+                        c.w.set_active(active);
+                    }
                 }
                 if changed && active && !switched && c.edit.is_some() {
                     c.publish_editor();
@@ -1287,6 +1305,15 @@ impl Runtime {
                 c.w.set_message("".into());
                 return;
             }
+            Action::Custom(ref s) if s == "LaunchBack" => {
+                if !c.w.get_launch_visible() {
+                    return;
+                }
+                event = Action::Nav(Nav::B);
+            }
+            Action::Custom(ref s) if s == "Home" && c.w.get_launch_visible() => {
+                event = Action::Nav(Nav::Home);
+            }
             Action::Custom(ref s) if s == "Toast" => {
                 if let Some(t) = &c.current_toast {
                     c.send(Command::Notice {
@@ -1297,6 +1324,23 @@ impl Runtime {
                 return;
             }
             _ => {}
+        }
+        if c.active && c.w.get_launch_visible() {
+            match event {
+                Action::Nav(Nav::B) => {
+                    if c.w.get_launch_can_back() {
+                        c.w.set_launch_can_back(false);
+                        c.send(Command::Back);
+                    }
+                    return;
+                }
+                Action::Nav(Nav::Home) => {
+                    c.send(Command::Home);
+                    return;
+                }
+                Action::Receive(_) | Action::Render | Action::Resize | Action::WindowBlur => {}
+                _ => return,
+            }
         }
         if c.active
             && (c.w.get_closing() || c.w.get_motion_mode() == MotionPhase::LaunchWaiting)
@@ -1560,7 +1604,9 @@ impl Runtime {
         };
         c.show_dialog(dialog_id);
         if c.role == Role::Home && !c.w.get_closing() {
-            if c.w.get_motion_mode() == MotionPhase::LaunchWaiting {
+            if c.game_launch.is_some() {
+                c.refresh_game_launch_art();
+            } else if c.w.get_motion_mode() == MotionPhase::LaunchWaiting {
                 let mut card = c.w.get_anchor_card();
                 if card.pix.size().width == 0 && !c.waiting_art.is_empty() {
                     card.pix = c.art.get(&c.waiting_art, Size::Cover);

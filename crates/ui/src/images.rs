@@ -61,16 +61,8 @@ impl super::Context {
         }
     }
     pub fn game_logo(&mut self, game: &wdeck_protocol::Game) -> (Image, Image) {
-        let id = game.id.parse().unwrap_or_default();
-        let frame = self
-            .art
-            .request_frame(&game.art.logo, Size::Logo(id))
-            .unwrap_or_default();
-        let [dark, light] = frame.shades;
-        (
-            frame.image,
-            (if self.theme.light { light } else { dark }).unwrap_or_default(),
-        )
+        self.art
+            .game_logo(&game.id, &game.art.logo, self.theme.light)
     }
 
     /// Pending work leaves the current frame in place for a single crossfade.
@@ -109,6 +101,16 @@ fn refresh_logos(changed: Vec<uuid::Uuid>) {
 }
 
 impl Cache {
+    pub(super) fn game_logo(&mut self, id: &str, path: &str, light_theme: bool) -> (Image, Image) {
+        let id = id.parse().unwrap_or_default();
+        let frame = self.request_frame(path, Size::Logo(id)).unwrap_or_default();
+        let [dark, light] = frame.shades;
+        (
+            frame.image,
+            if light_theme { light } else { dark }.unwrap_or_default(),
+        )
+    }
+
     pub(crate) fn new() -> Self {
         let (work, rx) = bounded::<Job>(52);
         let (writer, completed) = bounded(5);

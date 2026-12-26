@@ -147,6 +147,11 @@ impl Core {
         let preparing = present
             && self.pending_launch.contains_key(id)
             && !self.dispatched.contains(id)
+            && !self
+                .monitor
+                .game_launches
+                .get(id)
+                .is_some_and(|launch| launch.started)
             && !self.tasks.nested.contains_key(id)
             && self.tasks.groups.get(id).is_some_and(Vec::is_empty);
         self.activity.stage(

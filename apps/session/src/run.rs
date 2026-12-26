@@ -54,6 +54,7 @@ pub enum Update {
     SteamRestartReady(Instant),
     SteamCloseFailed(&'static str),
     Dispatched(String),
+    GameStarted(String),
     InstallSubmitted(Option<&'static str>),
     Processes(String, Vec<Process>),
     Finished(String),
@@ -732,6 +733,7 @@ impl Runtime {
                             if let Some(group) = game.handle.resources() {
                                 let _ = tx.send(Update::Resources(task.clone(), group));
                             }
+                            let _ = tx.send(Update::GameStarted(task.clone()));
                             active.insert(task, game);
                             force = true;
                         }

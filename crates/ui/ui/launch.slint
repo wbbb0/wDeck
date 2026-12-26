@@ -1,0 +1,152 @@
+import { ButtonPrompt, Label, LaunchBounds, Palette } from "theme.slint";
+
+export struct LaunchVisual {
+    title: string,
+    status: string,
+    hero: image,
+    cover: image,
+    logo: image,
+    shade: image,
+}
+
+export component LaunchScreen inherits Rectangle {
+    in property <LaunchVisual> art;
+    in property <LaunchBounds> origin;
+    in property <float> progress;
+    in property <bool> recent;
+    in property <bool> waiting;
+    in property <bool> can-back;
+    in property <int> context;
+    callback back();
+
+    // The whole window is the input surface, including during the first
+    // frame when the artwork still occupies only the selected tile.
+    TouchArea { scroll-event(event) => { return accept; } }
+
+    private property <float> remaining: 1 - progress;
+    private property <bool> portrait: art.hero.width == 0 && art.cover.width > 0;
+    art-stage := Rectangle {
+        x: root.origin.visible ? root.width * root.origin.x * root.remaining : 0px;
+        y: root.origin.visible ? root.height * root.origin.y * root.remaining : 0px;
+        width: root.origin.visible ? root.width * (1 - (1 - root.origin.width) * root.remaining) : root.width;
+        height: root.origin.visible ? root.height * (1 - (1 - root.origin.height) * root.remaining) : root.height;
+        border-radius: root.origin.visible ? 11*Palette.u * root.remaining : 0px;
+        clip: true;
+
+        // Recent and Play crossfade from Home's existing full-window canvas
+        // to the launch task's image, using the same screen coordinates.
+        Rectangle {
+            background: Palette.bg;
+            opacity: root.origin.visible ? 1 : root.progress;
+            Image {
+                width: parent.width; height: parent.height;
+                source: root.art.hero;
+                image-fit: cover;
+                opacity: root.art.hero.width > 0 ? 1 : 0;
+                animate opacity { duration: root.recent && root.waiting ? Palette.fast : 0ms; easing: ease-out; }
+            }
+        }
+        if root.art.hero.width > 0 : Rectangle {
+            background: Palette.bg.with-alpha(Palette.light ? 0.34 : 0.42);
+            opacity: root.progress;
+        }
+        if root.portrait : Image {
+            width: parent.width * (0.30 + 0.70 * root.remaining);
+            height: parent.height * (0.48 + 0.52 * root.remaining);
+            x: (parent.width - self.width) / 2;
+            y: parent.height * 0.13 * root.progress;
+            source: root.art.cover;
+            image-fit: contain;
+        }
+        if root.origin.visible && root.art.hero.width > 0 && root.art.cover.width > 0 && root.progress < 0.45 : Image {
+            width: parent.width; height: parent.height;
+            source: root.art.cover;
+            image-fit: cover;
+            opacity: 1 - root.progress / 0.45;
+        }
+        Rectangle {
+            y: parent.height - self.height;
+            height: min(128*Palette.u, parent.height * 0.28);
+            opacity: root.progress;
+            background: @linear-gradient(0deg, Palette.bg.with-alpha(0.94) 0%, Palette.bg.with-alpha(0.65) 50%, transparent 100%);
+        }
+        Rectangle {
+            opacity: root.origin.visible ? clamp((root.progress - 0.32) / 0.68, 0, 1) : root.progress;
+            property <length> mid: parent.height * (root.portrait ? 0.72 : 0.5);
+            property <length> logo-height: min(99*Palette.u, min(parent.height * 0.28,
+                parent.width * 0.62 * root.art.logo.height / max(1, root.art.logo.width)));
+            property <length> logo-width: logo-height * root.art.logo.width / max(1, root.art.logo.height);
+            if root.art.shade.width > 0 : Image {
+                // The mask has the same padding on all sides and 48 rows of logo art.
+                height: parent.logo-height * root.art.shade.height / 48;
+                width: parent.logo-width + self.height - parent.logo-height;
+                x: (parent.width - self.width) / 2;
+                y: parent.mid - self.height / 2;
+                source: root.art.shade;
+                image-fit: fill;
+                colorize: Palette.light ? #000 : #fff;
+                opacity: 0.94;
+            }
+            if root.art.logo.width > 0 : Image {
+                width: parent.logo-width; height: parent.logo-height;
+                x: (parent.width - self.width) / 2; y: parent.mid - self.height / 2;
+                source: root.art.logo; image-fit: contain;
+                accessible-role: image; accessible-label: root.art.title;
+            }
+            if root.art.logo.width == 0 : Label {
+                width: parent.width * 0.75; height: 108*Palette.u;
+                x: (parent.width - self.width) / 2; y: parent.mid - self.height / 2;
+                text: root.art.title;
+                font-size: (root.art.title.character-count > 32 ? 30 : 45)*Palette.u;
+                font-weight: 800;
+                horizontal-alignment: center; wrap: word-wrap;
+            }
+        }
+    }
+
+    Rectangle {
+        x: 27*Palette.u; y: parent.height - self.height - 19*Palette.u;
+        width: parent.width - 2*self.x; height: 44*Palette.u;
+        opacity: root.waiting ? 1 : root.progress;
+        property <int> dot;
+        Timer {
+            interval: 170ms; running: root.waiting && !Palette.reduced;
+            triggered => { parent.dot = mod(parent.dot + 1, 3); }
+        }
+        for i in 3 : Rectangle {
+            x: i*9*Palette.u; y: (parent.height - self.height) / 2;
+            width: 5*Palette.u; height: self.width; border-radius: self.width / 2;
+            background: Palette.accent-edge;
+            opacity: Palette.reduced || i == parent.dot ? 1 : 0.38;
+        }
+        Label {
+            x: 31*Palette.u; width: max(0px, back-button.x - self.x - 12*Palette.u);
+            height: parent.height; text: root.art.status; font-size: 15*Palette.u; font-weight: 650;
+        }
+        back-button := Rectangle {
+            x: parent.width - self.width; height: parent.height;
+            width: min(parent.width, 128*Palette.u);
+            border-radius: self.height / 2; border-width: 1px;
+            border-color: tap.has-hover ? Palette.accent-edge : Palette.line;
+            background: tap.pressed ? Palette.pick : Palette.paper;
+            accessible-role: button; accessible-label: "返回主页";
+            accessible-action-default => { if root.can-back { root.back(); } }
+            ButtonPrompt {
+                x: 11*Palette.u; y: (parent.height - self.height)/2;
+                code: "B"; ink: Palette.ink;
+            }
+            Label {
+                x: 43*Palette.u; width: parent.width - self.x; height: parent.height;
+                text: "返回主页"; font-weight: 650;
+            }
+            tap := TouchArea {
+                enabled: root.can-back;
+                property <int> pressed-context;
+                pointer-event(event) => {
+                    if event.kind == PointerEventKind.down { self.pressed-context = root.context; }
+                }
+                clicked => { if self.pressed-context == root.context { root.back(); } }
+            }
+        }
+    }
+}

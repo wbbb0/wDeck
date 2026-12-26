@@ -59,7 +59,6 @@ pub(super) fn protected_roots(
 pub(super) struct LaunchGate {
     candidate: Option<(focus::Target, Instant)>,
     attempts: u8,
-    pub(super) timer: Option<Receiver<Instant>>,
 }
 #[derive(Debug, PartialEq, Eq)]
 enum LaunchDecision {
@@ -71,7 +70,6 @@ impl LaunchGate {
     fn observe(&mut self, target: Option<focus::Target>, now: Instant) -> LaunchDecision {
         let Some(target) = target else {
             self.candidate = None;
-            self.timer = None;
             return LaunchDecision::Wait;
         };
         if self.attempts >= 3 {
@@ -82,20 +80,93 @@ impl LaunchGate {
                 if now < *deadline {
                     return LaunchDecision::Wait;
                 }
-                self.timer = None;
                 return LaunchDecision::Focus;
             }
         }
         let deadline = now + Duration::from_millis(100);
         self.candidate = Some((target, deadline));
-        self.timer = Some(crossbeam_channel::at(deadline));
         LaunchDecision::Wait
     }
+    fn ready(&self, target: Option<&focus::Target>, now: Instant) -> bool {
+        self.candidate
+            .as_ref()
+            .is_some_and(|(candidate, deadline)| Some(candidate) == target && *deadline <= now)
+    }
+
+    fn next_check(&self, now: Instant) -> Option<Instant> {
+        self.candidate
+            .as_ref()
+            .map(|(_, deadline)| *deadline)
+            .filter(|deadline| *deadline > now)
+    }
+
     pub(super) fn failed(&mut self, target: &focus::Target) {
         if self.candidate.as_ref().is_some_and(|(t, _)| t == target) {
             self.attempts = self.attempts.saturating_add(1);
             self.candidate = None;
-            self.timer = None;
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct GameLaunch {
+    gate: LaunchGate,
+    pub(super) started: bool,
+    steam: Option<SteamLaunch>,
+}
+
+struct SteamLaunch {
+    existing_windows: HashMap<tasks::WindowIdentity, bool>,
+    prompt_seen: bool,
+}
+
+impl SteamLaunch {
+    fn new(tasks: &Tasks) -> Self {
+        Self {
+            existing_windows: tasks
+                .windows
+                .iter()
+                .filter(|w| w.mapped && tasks.owner(w) == Some("steam"))
+                .map(|w| (tasks::WindowIdentity::from(w), w.dialog()))
+                .collect(),
+            prompt_seen: false,
+        }
+    }
+
+    fn needs_prompt(&self, tasks: &Tasks, waiting: bool, dispatched: bool) -> bool {
+        // Suppress repeat notifications only. Reopening a pending game should
+        // still take the user to the verified dialog that blocks its launch.
+        (waiting || (dispatched && !self.prompt_seen)) && self.has_new_dialog(tasks)
+    }
+
+    fn has_new_dialog(&self, tasks: &Tasks) -> bool {
+        let mut dialogs = tasks.windows.iter().filter(|w| {
+            w.dialog()
+                && tasks.steam_prompt(w)
+                && self.existing_windows.get(&tasks::WindowIdentity::from(*w)) != Some(&true)
+        });
+        let Some(dialog) = dialogs.next() else {
+            return false;
+        };
+        dialogs.next().is_none()
+            && tasks.owned_window("steam").map(|w| w.window) == Some(dialog.window)
+    }
+}
+
+impl GameLaunch {
+    fn status(&self, steam_ready: bool) -> &'static str {
+        if self.gate.candidate.is_some() {
+            "正在确认游戏窗口"
+        } else if self.started {
+            "正在等待游戏窗口"
+        } else if self.steam.is_some() {
+            if steam_ready {
+                "正在等待 Steam 启动游戏"
+            } else {
+                "正在启动 Steam"
+            }
+        } else {
+            "正在准备启动"
         }
     }
 }
@@ -116,6 +187,7 @@ impl Core {
                 let id = r.id();
                 let mut game = r.game(self.tasks.present(&id));
                 game.paused = self.pause.paused(&id);
+                game.starting = self.monitor.game_launches.contains_key(&id);
                 for maker in &mut game.makers {
                     if let Some(aliases) = self.maker_aliases.get(&maker.id) {
                         maker.aliases.clone_from(aliases);
@@ -153,6 +225,16 @@ impl Core {
             },
         );
     }
+    pub(super) fn emit_game_starting(&self, id: &str, starting: bool) {
+        self.ui.emit(
+            Role::Home,
+            Event::GameStarting {
+                id: id.into(),
+                starting,
+            },
+        );
+    }
+
     pub(super) fn set_preview_blur(&mut self, id: &str, blurred: bool) -> Result<()> {
         anyhow::ensure!(
             matches!(id, ":files" | ":steam") || self.apps.iter().any(|a| a.id == id),
@@ -416,6 +498,16 @@ impl Core {
                 ..
             }
         );
+        let game_launch = match &action {
+            Start::Game(..) => Some(GameLaunch::default()),
+            Start::Steam {
+                installed: true, ..
+            } => Some(GameLaunch {
+                steam: Some(SteamLaunch::new(&self.tasks)),
+                ..Default::default()
+            }),
+            _ => None,
+        };
         let already_open = self.known_task(id);
         if self.tasks.present(id) && !install_request {
             if already_open {
@@ -444,26 +536,40 @@ impl Core {
             .try_send(action)
             .map_err(|_| anyhow::anyhow!("launch queue full"))?;
         self.activity.begin(id);
-        if self.notices.retire_task(id) {
-            self.update_notices()?;
-        }
         // Focusing an existing Steam window may finish the UI launch before
         // the runtime submits the URI. Only its acknowledgement releases this guard.
         self.monitor.install_pending |= install_request;
         self.tasks.bind(id, app);
         self.tasks.groups.entry(id.into()).or_default();
+        if !already_open {
+            self.pending_launch.insert(id.into(), Instant::now());
+            self.monitor.launch_gate = Default::default();
+            if let Some(game) = game_launch {
+                self.monitor.game_launches.insert(id.into(), game);
+                self.launching = None;
+            } else {
+                self.launching = Some(id.into());
+            }
+        }
+        if self.notices.retire_task(id) {
+            self.update_notices()?;
+        }
         if install_request {
             self.refresh_steam_details()?;
         }
         if already_open {
             return self.open_task(id);
         }
-        self.pending_launch.insert(id.into(), Instant::now());
-        self.monitor.launch_gate = Default::default();
-        self.launching = Some(id.into());
-        self.library();
+        let shown = if self.monitor.game_launches.contains_key(id) {
+            let shown = self.wait_for_game(id)?;
+            self.emit_game_starting(id, true);
+            shown
+        } else {
+            self.library();
+            self.show_launch_card(id, None)
+        };
         self.cards();
-        if !self.show_launch_card(id) {
+        if !shown {
             self.inform("正在启动…");
         }
         Ok(())
@@ -562,6 +668,21 @@ impl Core {
                 }
             }
             GameAction::Play => {
+                if self.monitor.game_launches.contains_key(id)
+                    && !self.game_launch_active(id, Instant::now())
+                {
+                    self.expire_launches()?;
+                }
+                if let Some(launch) = self.monitor.game_launches.get(id) {
+                    let target = self.tasks.target(id, |w, p| self.ui.owns(w, p));
+                    if let Some(target) =
+                        target.filter(|target| launch.gate.ready(Some(target), Instant::now()))
+                    {
+                        return self.open_ready_game(target);
+                    }
+                    self.wait_for_game(id)?;
+                    return Ok(());
+                }
                 if self.known_task(id) {
                     return self.open_task(id);
                 }
@@ -642,7 +763,7 @@ impl Core {
         }
         Ok(())
     }
-    pub(super) fn launch_focused(&mut self, task: &str) {
+    pub(super) fn launch_focused(&mut self, task: &str) -> bool {
         self.clear_launch_card(task);
         self.pending_launch.remove(task);
         self.dispatched.remove(task);
@@ -650,8 +771,137 @@ impl Core {
             self.launching = None;
             self.monitor.launch_gate = Default::default();
         }
+        self.monitor.game_launches.remove(task).is_some()
     }
+
+    pub(super) fn game_launch_active(&self, id: &str, now: Instant) -> bool {
+        self.monitor.game_launches.contains_key(id)
+            && self
+                .pending_launch
+                .get(id)
+                .is_some_and(|start| now.saturating_duration_since(*start) < run::LAUNCH_TIMEOUT)
+    }
+
+    pub(super) fn wait_for_game(&mut self, id: &str) -> Result<bool> {
+        let Some(launch) = self.monitor.game_launches.get(id) else {
+            return Ok(false);
+        };
+        let status = launch.status(self.tasks.steam_ready);
+        if !self.show_launch_card(id, Some(status)) {
+            return Ok(false);
+        }
+        self.find_launch()?;
+        Ok(true)
+    }
+
+    pub(super) fn launch_focus_failed(&mut self, target: &focus::Target) {
+        if let Some(launch) = self.monitor.game_launches.get_mut(&target.task) {
+            launch.gate.failed(target);
+        } else if self.launching.as_ref() == Some(&target.task) {
+            self.monitor.launch_gate.failed(target);
+        }
+    }
+
+    pub(super) fn launch_steam_prompt(&mut self, window: &platform::WindowInfo) -> bool {
+        if !self.tasks.steam_prompt(window)
+            || self.monitor.motion.closing(self.focus.epoch)
+            || self.control.idle.input_blocked()
+            || self.control.leaving.is_some()
+        {
+            return false;
+        }
+        let Some(id) = self.waiting_game().map(str::to_owned) else {
+            return false;
+        };
+        if !self.game_launch_active(&id, Instant::now()) {
+            return false;
+        }
+        let Some(steam) = self
+            .monitor
+            .game_launches
+            .get_mut(&id)
+            .and_then(|launch| launch.steam.as_mut())
+        else {
+            return false;
+        };
+        // Steam can render a decision inside an ordinary client window.
+        // For a pre-existing window, require a dispatched URI and give a
+        // verified game window precedence over incidental focus changes.
+        if !window.dialog()
+            && steam
+                .existing_windows
+                .contains_key(&tasks::WindowIdentity::from(window))
+            && (!self.dispatched.contains(&id) || self.tasks.owned_window(&id).is_some())
+        {
+            return false;
+        }
+        steam.prompt_seen = true;
+        true
+    }
+
+    fn find_game_launches(&mut self, now: Instant) -> Result<bool> {
+        let foreground = self.waiting_game().map(str::to_owned);
+        let ids: Vec<_> = self.monitor.game_launches.keys().cloned().collect();
+        for id in ids {
+            if !self.game_launch_active(&id, now) {
+                continue;
+            }
+            let target = self.tasks.target(&id, |w, p| self.ui.owns(w, p));
+            let launch = self.monitor.game_launches.get_mut(&id).expect("launch");
+            let decision = launch.gate.observe(target.clone(), now);
+            let status = launch.status(self.tasks.steam_ready);
+            let waiting = foreground.as_ref() == Some(&id)
+                && !self.control.idle.input_blocked()
+                && self.control.leaving.is_none();
+            if let Some(target) = target.filter(|_| decision != LaunchDecision::Wait) {
+                if waiting && decision == LaunchDecision::Focus {
+                    self.open_ready_game(target)?;
+                    return Ok(true);
+                }
+                self.launch_focused(&id);
+                self.emit_game_starting(&id, false);
+                self.cards();
+                if self.owner_task().as_ref() != Some(&id) {
+                    let (name, _) = self.task_identity(&id);
+                    self.banner(Toast {
+                        id,
+                        title: if decision == LaunchDecision::Notify {
+                            "无法自动切换到游戏"
+                        } else {
+                            "游戏已就绪"
+                        }
+                        .into(),
+                        body: name,
+                        ..Default::default()
+                    });
+                }
+            } else if let Some(steam) = launch.steam.as_mut().filter(|steam| {
+                steam.needs_prompt(&self.tasks, waiting, self.dispatched.contains(&id))
+            }) {
+                steam.prompt_seen = true;
+                if waiting {
+                    self.go("steam")?;
+                    return Ok(true);
+                }
+                if self.owner_task().as_deref() != Some("steam") {
+                    let (name, _) = self.task_identity(&id);
+                    self.banner(Toast {
+                        id: "steam".into(),
+                        title: "Steam 需要操作".into(),
+                        body: name,
+                        ..Default::default()
+                    });
+                }
+            } else if waiting {
+                self.show_launch_card(&id, Some(status));
+            }
+        }
+        Ok(foreground.is_some())
+    }
+
     pub(super) fn find_launch(&mut self) -> Result<()> {
+        let now = Instant::now();
+        self.monitor.launch_timer = None;
         if self.focus.target.is_some()
             || self.waiting.is_some()
             || !self.focus.confirmed
@@ -659,10 +909,29 @@ impl Core {
         {
             return Ok(());
         }
+        if !self.find_game_launches(now)? {
+            self.find_application_launch(now)?;
+        }
+        let deadline = self
+            .monitor
+            .game_launches
+            .values()
+            .filter_map(|launch| launch.gate.next_check(now))
+            .chain(self.monitor.launch_gate.next_check(now))
+            .min();
+        self.monitor.launch_timer = deadline.map(crossbeam_channel::at);
+        Ok(())
+    }
+
+    fn find_application_launch(&mut self, now: Instant) -> Result<()> {
         let superseded = self
             .pending_launch
             .keys()
-            .filter(|k| self.launching.as_ref() != Some(*k) && self.known_task(k))
+            .filter(|k| {
+                self.launching.as_ref() != Some(*k)
+                    && !self.monitor.game_launches.contains_key(*k)
+                    && self.known_task(k)
+            })
             .cloned()
             .collect::<Vec<_>>();
         for id in superseded {
@@ -672,7 +941,7 @@ impl Core {
             return Ok(());
         };
         let target = self.tasks.target(&id, |w, p| self.ui.owns(w, p));
-        let decision = self.monitor.launch_gate.observe(target, Instant::now());
+        let decision = self.monitor.launch_gate.observe(target, now);
         if decision == LaunchDecision::Wait {
             return Ok(());
         }
@@ -702,9 +971,6 @@ impl Core {
         Ok(())
     }
     pub(super) fn expire_launches(&mut self) -> Result<()> {
-        if !self.pending_launch.is_empty() {
-            self.find_launch()?;
-        }
         let expired = self
             .pending_launch
             .iter()
@@ -712,7 +978,11 @@ impl Core {
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         for id in expired {
-            if self.launching.as_ref() == Some(&id) {
+            let game = self.monitor.game_launches.remove(&id).is_some();
+            if game {
+                self.clear_launch_card(&id);
+                self.inform("启动等待超时，仍在核对进程");
+            } else if self.launching.as_ref() == Some(&id) {
                 self.clear_launch_card(&id);
                 self.launching = None;
                 self.monitor.launch_gate = Default::default();
@@ -736,8 +1006,17 @@ impl Core {
                 )?;
             } else if self.tasks.groups.get(&id).is_some_and(|g| !g.is_empty()) {
                 self.pending_launch.remove(&id);
-                self.inform("应用仍在运行，尚未发现窗口");
+                if !game {
+                    self.inform("应用仍在运行，尚未发现窗口");
+                }
             }
+            if game && self.tasks.present(&id) {
+                self.emit_game_starting(&id, false);
+                self.cards();
+            }
+        }
+        if !self.pending_launch.is_empty() {
+            self.find_launch()?;
         }
         Ok(())
     }
@@ -839,7 +1118,17 @@ impl Core {
             }
             Update::Dispatched(task) => {
                 if self.pending_launch.contains_key(&task) {
+                    if let Some(launch) = self.monitor.game_launches.get_mut(&task) {
+                        launch.started = true;
+                    }
                     self.dispatched.insert(task);
+                    self.find_launch()?;
+                }
+            }
+            Update::GameStarted(task) => {
+                if let Some(launch) = self.monitor.game_launches.get_mut(&task) {
+                    launch.started = true;
+                    self.find_launch()?;
                 }
             }
             Update::Processes(id, list) => {
@@ -919,10 +1208,13 @@ impl Core {
                 {
                     self.forget_run(&key)?;
                 }
+                let discovered = fresh
+                    .difference(&before)
+                    .any(|id| !self.monitor.game_launches.contains_key(id));
                 self.tasks.steam_games = fresh;
                 self.find_launch()?;
                 self.cards();
-                if !present || before != self.tasks.steam_games {
+                if !present || discovered {
                     self.library();
                 }
             }
@@ -1074,12 +1366,98 @@ mod launch_tests {
         let at = |ms| base + Duration::from_millis(ms);
         assert_eq!(g.observe(Some(target(2)), at(0)), LaunchDecision::Wait);
         assert_eq!(g.observe(None, at(50)), LaunchDecision::Wait);
-        assert!(g.timer.is_none());
+        assert!(g.next_check(at(50)).is_none());
         assert_eq!(g.observe(Some(target(2)), at(60)), LaunchDecision::Wait);
         assert_eq!(g.observe(Some(target(3)), at(155)), LaunchDecision::Wait);
         assert_eq!(g.observe(Some(target(3)), at(245)), LaunchDecision::Wait);
         assert_eq!(g.observe(Some(target(3)), at(255)), LaunchDecision::Focus);
     }
+    #[test]
+    fn a_reopened_wait_cannot_switch_to_a_replacement_splash() {
+        let mut gate = LaunchGate::default();
+        let now = Instant::now();
+        let first = target(10);
+        let replacement = target(11);
+        assert_eq!(gate.observe(Some(first.clone()), now), LaunchDecision::Wait);
+        assert!(!gate.ready(Some(&first), now));
+        let stable = now + Duration::from_millis(100);
+        assert!(gate.ready(Some(&first), stable));
+        assert!(!gate.ready(Some(&replacement), stable));
+        assert_eq!(
+            gate.observe(Some(replacement.clone()), stable),
+            LaunchDecision::Wait
+        );
+        assert!(!gate.ready(Some(&first), stable));
+        assert!(!gate.ready(Some(&replacement), stable));
+        assert!(gate.ready(Some(&replacement), stable + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn background_steam_notice_requires_a_new_dialog_the_task_action_opens() {
+        let mut tasks = Tasks::default();
+        tasks.steam_ready = true;
+        let window = platform::WindowInfo {
+            window: 10,
+            pid: 4,
+            start_time: Some(6),
+            pid_verified: true,
+            transient_for: None,
+            kind: platform::WindowKind::Normal,
+            override_redirect: false,
+            modal: false,
+            app_id: 769,
+            class: String::new(),
+            title: String::new(),
+            mapped: true,
+            overlay: false,
+            supports_delete: true,
+        };
+        tasks.bind("steam", Some(window.app_id));
+        tasks.groups.insert(
+            "steam".into(),
+            vec![wdeck_launcher::ProcessIdentity {
+                pid: window.pid,
+                start_ticks: window.start_time.unwrap(),
+            }],
+        );
+        let old = platform::WindowInfo {
+            window: 20,
+            kind: platform::WindowKind::Dialog,
+            ..window.clone()
+        };
+        tasks.windows = vec![window.clone(), old];
+        let mut launch = SteamLaunch::new(&tasks);
+        assert!(!launch.has_new_dialog(&tasks));
+        let prompt = platform::WindowInfo {
+            window: 11,
+            modal: true,
+            ..window.clone()
+        };
+        tasks.windows.push(prompt.clone());
+        assert!(!launch.has_new_dialog(&tasks));
+        tasks.windows.remove(1);
+        assert!(launch.has_new_dialog(&tasks));
+        assert!(!launch.needs_prompt(&tasks, false, false));
+        assert!(launch.needs_prompt(&tasks, false, true));
+        launch.prompt_seen = true;
+        assert!(!launch.needs_prompt(&tasks, false, true));
+        assert!(launch.needs_prompt(&tasks, true, true));
+        assert_eq!(
+            tasks.target("steam", |_, _| false).unwrap().window,
+            prompt.window
+        );
+
+        tasks.windows.push(platform::WindowInfo {
+            window: 12,
+            ..prompt
+        });
+        assert!(!launch.has_new_dialog(&tasks));
+        tasks.windows[1].pid_verified = false;
+        assert!(launch.has_new_dialog(&tasks));
+        tasks.windows[2].app_id = 0;
+        assert!(!launch.has_new_dialog(&tasks));
+    }
+
     #[test]
     fn a_failing_program_has_a_bounded_automatic_handoff_budget() {
         let mut g = LaunchGate::default();
@@ -1092,6 +1470,6 @@ mod launch_tests {
             g.failed(&t);
         }
         assert_eq!(g.observe(Some(target(5)), now), LaunchDecision::Notify);
-        assert!(g.timer.is_none());
+        assert!(g.next_check(now).is_none());
     }
 }

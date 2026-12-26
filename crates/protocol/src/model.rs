@@ -151,6 +151,8 @@ pub struct Game {
     pub last_played: i64,
     pub added: i64,
     pub running: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub starting: bool,
     pub paused: bool,
     pub profile: String,
 }
@@ -158,7 +160,12 @@ impl Game {
     /// Keep the command paired with the label even if a background scan
     /// finishes between selecting the tile and handling its request.
     pub fn primary_action(&self) -> crate::GameAction {
-        if !self.running && !self.paused && !self.available && self.runner == Runner::Steam {
+        if !self.running
+            && !self.starting
+            && !self.paused
+            && !self.available
+            && self.runner == Runner::Steam
+        {
             crate::GameAction::Details
         } else {
             crate::GameAction::Play
@@ -167,6 +174,8 @@ impl Game {
     pub fn action(&self) -> &'static str {
         if self.paused {
             "唤醒"
+        } else if self.starting {
+            "正在启动…"
         } else if self.running {
             "切回"
         } else if self.primary_action() == crate::GameAction::Details {

@@ -205,6 +205,12 @@ impl LaunchRect {
     }
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LaunchArt {
+    pub title: String,
+    pub art: Artwork,
+    pub status: String,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TransitionSpec {
     pub kind: MotionKind,
     pub source: String,
@@ -213,6 +219,8 @@ pub struct TransitionSpec {
     pub rect: Option<LaunchRect>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub art: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<Box<LaunchArt>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TaskMemory {
@@ -278,6 +286,11 @@ pub enum Event {
         apps: Vec<Application>,
         #[serde(default)]
         blurred_apps: Vec<String>,
+    },
+    /// The session still owns this run while its first window is pending.
+    GameStarting {
+        id: String,
+        starting: bool,
     },
     GamePaused {
         id: String,

@@ -79,6 +79,7 @@ impl Record {
             last_played: self.last_played,
             added: self.added,
             running,
+            starting: false,
             paused: false,
             profile: String::new(),
         }

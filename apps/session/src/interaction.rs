@@ -128,6 +128,14 @@ impl Core {
         if self.control.idle.input_blocked() {
             return Ok(());
         }
+        // Home can have queued another action before it received the launch
+        // visual. Keep the waiting screen exclusive even across that IPC gap.
+        if r == Role::Home
+            && self.waiting_game().is_some()
+            && !matches!(msg.command, Command::Back | Command::Home)
+        {
+            return Ok(());
+        }
         match msg.command {
             Command::Editor { token, visible } => self.editor_target(r, token, visible)?,
             Command::Home => self.home_shortcut()?,

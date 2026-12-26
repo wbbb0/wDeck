@@ -36,7 +36,8 @@ export component LibraryBackdrop inherits Rectangle {
 
 component Tile inherits Rectangle {
     in property <Cover> data;
-    private property <bool> has-status:root.data.running || root.data.paused;
+    private property <bool> has-status:root.data.running || root.data.starting || root.data.paused;
+    private property <bool> status-icon:root.data.paused || root.data.starting;
     private property <bool> has-badge:root.data.favorite || root.has-status;
     border-radius:11*Palette.u;
     Rectangle {border-radius:parent.border-radius;clip:true;background:Palette.paper;
@@ -51,11 +52,18 @@ component Tile inherits Rectangle {
         if root.has-badge : Rectangle {
             x:6*Palette.u; y:self.x; height:22*Palette.u; width:(root.data.favorite && root.has-status ? 49 : 24)*Palette.u;
             background:#000b; border-radius:9*Palette.u;
-            if root.data.favorite || (root.data.running && !root.data.paused) : Label {
-                x:root.data.paused ? 4*Palette.u : 0px;
-                width:root.data.paused ? 24*Palette.u : parent.width;height:parent.height;
-                text:(root.data.favorite ? "★" : "") + (root.data.running && !root.data.paused ? " ▶" : ""); color:#fff;
+            if root.data.favorite || (root.data.running && !root.status-icon) : Label {
+                x:root.status-icon ? 4*Palette.u : 0px;
+                width:root.status-icon ? 24*Palette.u : parent.width;height:parent.height;
+                text:(root.data.favorite ? "★" : "") + (root.data.running && !root.status-icon ? " ▶" : ""); color:#fff;
                 font-size:13*Palette.u;horizontal-alignment:center;
+            }
+            if root.data.starting && !root.data.paused : Rectangle {
+                x:parent.width - 19*Palette.u;y:(parent.height - self.height)/2;width:14*Palette.u;height:4*Palette.u;
+                accessible-role:text;accessible-label:"正在启动";
+                for i in 3 : Rectangle {
+                    x:i*5*Palette.u;width:4*Palette.u;height:self.width;border-radius:self.width/2;background:white;
+                }
             }
             if root.data.paused : Rectangle {
                 x:parent.width - 16*Palette.u;y:(parent.height - self.height)/2;width:8*Palette.u;height:10*Palette.u;

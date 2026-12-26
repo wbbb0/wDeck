@@ -457,11 +457,7 @@ impl Core {
             // the normal focus handoff, without completing the game's launch.
             if scene.layer.is_none()
                 && scene.base.role == Some(Role::Home)
-                && self
-                    .launching
-                    .as_ref()
-                    .is_some_and(|id| self.game(id).is_ok_and(|game| game.steam.is_some()))
-                && self.tasks.steam_prompt(&w)
+                && self.launch_steam_prompt(&w)
             {
                 return self.request_focus(Scene {
                     base: Target {
@@ -507,7 +503,22 @@ impl Core {
         if self.focus.closing != Some(scene.base.window)
             && owns_scene(&self.ui, &self.tasks, &scene, &self.tasks.windows)
         {
-            return self.request_focus(scene);
+            // A new game window may take X focus before passing the launch
+            // gate. Reconfirm the same Home and reissue its wait to the new
+            // input generation. Explicit navigation uses request_focus alone.
+            let launch = (scene.layer.is_none()
+                && scene.base.role == Some(Role::Home)
+                && self.focus.base() == Some(&scene.base))
+            .then(|| self.monitor.motion.game_to_refocus(self.focus.epoch))
+            .flatten()
+            .map(str::to_owned);
+            self.request_focus(scene)?;
+            if let Some(id) = launch {
+                self.monitor
+                    .motion
+                    .restore_launch_after_refocus(self.focus.epoch, id);
+            }
+            return Ok(());
         }
         self.recover_scene(scene)
     }
@@ -893,10 +904,9 @@ impl Core {
                 if !owns_scene(&self.ui, &self.tasks, scene, &windows)
                     || !self.valid_keyboard_return(scene, &windows)
                 {
-                    if self.launching.as_ref() == Some(&scene.base.task) {
-                        self.monitor.launch_gate.failed(&scene.base);
-                    }
-                    return self.recover_scene(scene.clone());
+                    let scene = scene.clone();
+                    self.launch_focus_failed(&scene.base);
+                    return self.recover_scene(scene);
                 }
                 let retained = scene.switcher().is_some()
                     && self.focus.current.as_ref().and_then(Scene::switcher) == scene.switcher();
@@ -942,8 +952,9 @@ impl Core {
                         failures.retain(|t| t.elapsed() < Duration::from_secs(15));
                         failures.push_back(Instant::now());
                         ensure!(failures.len() < 6, "compositor failed to acknowledge Home");
-                    } else if self.launching.as_ref() == Some(&s.base.task) {
-                        self.monitor.launch_gate.failed(&s.base);
+                    } else {
+                        let target = s.base.clone();
+                        self.launch_focus_failed(&target);
                     }
                 }
                 if let Some(scene) = self
@@ -1101,6 +1112,15 @@ impl Core {
             }
             InputEvent::Navigate {
                 generation,
+                action: Navigation::Back,
+                pressed: true,
+            } if self.focus.valid(generation, Role::Home) && self.waiting_game().is_some() => {
+                if !self.control.idle.input_blocked() {
+                    self.dismiss_launch_card();
+                }
+            }
+            InputEvent::Navigate {
+                generation,
                 action,
                 pressed: true,
             } if generation == self.focus.epoch && !self.monitor.motion.closing(generation) => {
@@ -1227,7 +1247,9 @@ impl Core {
         if s.base.role.is_none() {
             self.tasks.select(&s.base.task, s.base.window);
         }
-        self.launch_focused(&s.base.task);
+        if self.launch_focused(&s.base.task) {
+            self.emit_game_starting(&s.base.task, false);
+        }
         if !self.monitor.home_focused && owner.role == Some(Role::Home) {
             self.monitor.home_focused = true;
             self.checkpoint()?;
@@ -1388,6 +1410,13 @@ impl Core {
             }
         }
         self.refresh_volume_surface()?;
+        if self.focus.valid(generation, Role::Home) {
+            if let Some(id) = self.monitor.motion.take_restored_launch(generation) {
+                if self.game_launch_active(&id, Instant::now()) {
+                    self.wait_for_game(&id)?;
+                }
+            }
+        }
         Ok(())
     }
     fn start_bottom(&mut self) {

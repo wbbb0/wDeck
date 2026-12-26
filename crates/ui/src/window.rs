@@ -223,6 +223,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         exit_token: None,
         launch_anchors: VecDeque::new(),
         waiting_art: String::new(),
+        game_launch: None,
         msg_timer: slint::Timer::default(),
         current_toast: None,
         scroll_timer: slint::Timer::default(),

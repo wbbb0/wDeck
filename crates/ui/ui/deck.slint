@@ -8,10 +8,12 @@ import {Sheet,Document} from "sheet.slint";
 import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds} from "theme.slint";
 import {Keycap, Editor, PrimaryKeyboard, TouchPanel} from "keyboard.slint";
 import {Sidebar,Switcher,TaskArt,NoticeCard} from "layers.slint";
+import {LaunchVisual,LaunchScreen} from "launch.slint";
 import {ScrollInput} from "scroll.slint";
 import {DeviceMapView, MapData, MapFace} from "device-map.slint";
 import {MapKey} from "device-keys.slint";
 export {MapData, MapKey, MapFace}
+export {LaunchVisual}
 export {Palette, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, Keycap, ScrollInput, MotionPhase, HomeEntry, LaunchBounds}
 
 export component Deck inherits Window {
@@ -46,6 +48,24 @@ export component Deck inherits Window {
     in property <float> motion-width:0.08;
     in property <float> motion-height:0.08;
     in property <bool> motion-anchored;
+    in property <LaunchVisual> launch-art;
+    in property <LaunchBounds> launch-origin;
+    in property <bool> launch-recent;
+    in property <bool> launch-present;
+    in property <bool> launch-open;
+    in property <bool> launch-can-back;
+    in property <bool> launch-handoff;
+    in property <bool> launch-resetting;
+    in property <int> launch-context;
+    out property <float> launch-progress:launch-open ? 1 : 0;
+    animate launch-progress {
+        duration: Palette.reduced || root.launch-resetting ? 0ms : !root.launch-open ? 150ms
+            : root.launch-origin.visible ? 240ms : 180ms;
+        easing:cubic-bezier(0.2,0.78,0.23,1);
+    }
+    out property <bool> launch-visible:role=="home" && active && launch-present && (launch-open || launch-progress>0);
+    private property <float> home-chrome:launch-visible ? 1-launch-progress : 1;
+    changed launch-visible=>{if !root.launch-visible {root.action("LaunchRetired");}}
     out property <float> enter-progress: motion-entered ? 1 : 0;
     animate enter-progress {
         duration: Palette.reduced || !root.motion-entered ? 0ms : 195ms;
@@ -62,7 +82,7 @@ export component Deck inherits Window {
         duration:!root.active || !root.sidebar-view || Palette.reduced ? 0ms : root.closing ? 150ms : 195ms;
         easing:cubic-bezier(0.2,0.78,0.23,1);
     }
-    out property <float> slide-progress: motion-mode!=MotionPhase.idle && closing ? 1 : 0;
+    out property <float> slide-progress: !launch-handoff && motion-mode!=MotionPhase.idle && closing ? 1 : 0;
     animate slide-progress {
         duration:Palette.reduced || (!root.closing && !root.motion-reversing) ? 0ms
             : root.motion-reversing && !root.closing ? 150ms
@@ -70,8 +90,8 @@ export component Deck inherits Window {
             : root.motion-mode==MotionPhase.expand-from-home ? 240ms : root.motion-mode==MotionPhase.slide ? 155ms : 200ms;
         easing:cubic-bezier(0.2,0.78,0.23,1);
     }
-    out property <bool> exit-painted:closing && (motion-mode!=MotionPhase.idle ? slide-progress>=1
-        : sidebar-view ? sidebar-progress<=0 : layer-progress<=0);
+    out property <bool> exit-painted:closing && (launch-handoff || (motion-mode!=MotionPhase.idle ? slide-progress>=1
+        : sidebar-view ? sidebar-progress<=0 : layer-progress<=0));
     out property <bool> motion-busy: closing || (motion-reversing && slide-progress>0);
     in property <bool> library-focus-direct;
     in property <bool> favorite-focus-direct;
@@ -275,8 +295,15 @@ export component Deck inherits Window {
     forward-focus:focus;
     changed editing=>{if !root.editing {focus.focus();}}
     focus:=FocusScope {
+        property <bool> launch-escape;
         key-pressed(e)=>{
-            if e.text==Key.Escape {root.action("B");return accept;}
+            if e.text==Key.Escape {
+                if !e.repeat {self.launch-escape=root.launch-visible;}
+                if !e.repeat || (!self.launch-escape && !root.launch-visible) {
+                    root.action(root.launch-visible ? "LaunchBack" : "B");
+                }
+                return accept;
+            }
             if root.editing {return reject;}
             if e.repeat && (e.text==Key.Return || e.text==" " || e.text==Key.Menu || (e.modifiers.shift && e.text==Key.F10)) {return accept;}
             if e.text==Key.Return {root.action("A");return accept;}
@@ -299,6 +326,7 @@ export component Deck inherits Window {
     }
     private property <bool> artwork:role=="home" && tab==1 && !page;
     if artwork : LibraryBackdrop {
+        visible:root.home-chrome>0;
         width:root.width;height:root.height;
         hero:root.hero;previous:root.previous;blend:root.blend;
         grid-hero:root.grid-hero;grid-previous:root.grid-previous;grid-blend:root.grid-blend;
@@ -340,6 +368,8 @@ export component Deck inherits Window {
     }
     if wide-editor : Rectangle { background:Palette.bg; }
     if sheet-mode : Header {
+        visible:root.home-chrome>0;
+        opacity:root.home-chrome;
         over-art:root.artwork;art-progress:root.have-recent ? root.displacement : 1;dragging:root.dragging;
         x:0px;y:0px;width:parent.width;height:root.head;
         show-brand:root.role=="home" && !root.subpage && root.tabs.length>0;
@@ -351,7 +381,8 @@ export component Deck inherits Window {
         notice:root.unread;status:root.status;select(index)=>{root.select(index);}
     }
     library:=Library {
-        visible:root.role=="home" && !root.page && root.tab==1;
+        opacity:root.home-chrome;
+        visible:root.role=="home" && !root.page && root.tab==1 && root.home-chrome>0;
         x:0px;width:parent.width;y:root.head;height:root.content;
         recent:root.recent;grid:root.grid;count:root.count;columns:root.columns;current:root.current;last:root.last;
         top:root.top;have-recent:root.have-recent;dragging:root.dragging;
@@ -361,17 +392,18 @@ export component Deck inherits Window {
         hero-focus:root.hero-focus;library-entry:root.library-entry;
         focus-direct:root.library-focus-direct;
         focus-active:root.active && !root.modal && !root.editing && !root.page && root.tab==1;
-        interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
+        interactive:root.active && !root.modal && !root.editing && !root.motion-busy && !root.launch-visible;
         input-context:root.dialog-context;
         action(name)=>{root.action(name);} gesture(op,px,py)=>{root.gesture(op,px,py);}
         wheel(dx,dy)=>{root.wheel(dx,dy);}
     }
     favorites:=Library {
-        visible:root.role=="home" && !root.page && root.tab==2;
+        opacity:root.home-chrome;
+        visible:root.role=="home" && !root.page && root.tab==2 && root.home-chrome>0;
         x:0px;width:parent.width;y:root.head;height:root.content;favorites:true;
         focus-direct:root.favorite-focus-direct;
         focus-active:root.active && !root.modal && !root.editing && !root.page && root.tab==2;
-        interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
+        interactive:root.active && !root.modal && !root.editing && !root.motion-busy && !root.launch-visible;
         input-context:root.dialog-context;
         grid:root.favorite-grid;count:root.favorite-count;columns:root.favorite-columns;current:root.favorite-current;
         dragging:root.favorite-dragging;scroll:root.favorite-scroll;sort:root.favorite-sort;filter:root.favorite-filter;
@@ -525,8 +557,9 @@ export component Deck inherits Window {
     if !editing && (active || (role=="home" && scene-visible)) && (!closing || role=="switcher" || role=="home")
         && (role!="switcher" || motion-mode!=MotionPhase.shrink-home)
         && (dropdown || !modal || !dialog-buttons || editing) && (foot>0px || (sidebar-view && modal)) : Footer {
+        visible:root.home-chrome>0;
         y:parent.height - self.height;height:max(root.foot,53*Palette.u);actions:root.hints;
-        opacity:root.role!="switcher" || root.nested-sidebar ? 1 : root.motion-mode==MotionPhase.enter && root.anchor-card.id==""
+        opacity:root.role!="switcher" || root.nested-sidebar ? root.home-chrome : root.motion-mode==MotionPhase.enter && root.anchor-card.id==""
             ? clamp((root.enter-progress - 0.45)/0.55,0,1)
             : root.motion-busy ? max(0,1-root.slide-progress*2) : 1;
         over-art:root.artwork && !root.editing && !root.modal;
@@ -534,6 +567,26 @@ export component Deck inherits Window {
         context:root.footer-context;
         hit(id,context)=>{root.footer-action(id,context);}
         memory:root.role=="switcher" && !root.nested-sidebar && !root.modal ? root.memory : {};
+    }
+    if root.role=="home" && !root.launch-visible
+        && ((root.motion-mode==MotionPhase.expand-from-home && root.motion-busy) || root.motion-mode==MotionPhase.launch-waiting) : TaskArt {
+        x:(1-root.slide-progress)*root.motion-x*root.width;
+        y:(1-root.slide-progress)*root.motion-y*root.height;
+        width:root.width*(root.motion-width + root.slide-progress*(1-root.motion-width));
+        height:root.height*(root.motion-height + root.slide-progress*(1-root.motion-height));
+        border-radius:(1-root.slide-progress)*12*Palette.u;
+        decoration:1-root.slide-progress;item:root.anchor-card;
+        if root.motion-mode==MotionPhase.launch-waiting : Label {
+            x:0px;y:parent.height - self.height;width:parent.width;height:min(32*Palette.u,parent.height);
+            horizontal-alignment:center;color:#fff;text:"正在启动…";
+            Rectangle {width:parent.width;height:1px;background:Palette.accent-edge;}
+        }
+    }
+    if root.launch-visible : LaunchScreen {
+        width:root.width;height:root.height;
+        art:root.launch-art;origin:root.launch-origin;progress:root.launch-progress;recent:root.launch-recent && root.artwork;
+        waiting:root.launch-open;can-back:root.launch-can-back;context:root.launch-context;
+        back=>{root.action("LaunchBack");}
     }
     if (message!="" && active) || (toast!="" && !active && role=="shell") : Banner {
         x:root.width - self.width - Palette.notice-margin;y:root.active ? root.height - self.height - 63*Palette.u : Palette.notice-margin;
@@ -561,19 +614,6 @@ export component Deck inherits Window {
             x:track.x + track.width + 5*Palette.u; width:44*Palette.u; height:parent.height;
             horizontal-alignment:right; font-weight:700;
             text:root.volume-muted ? "静音" : "\{root.volume-percent}%";
-        }
-    }
-    if root.role=="home" && ((root.motion-mode==MotionPhase.expand-from-home && root.motion-busy) || root.motion-mode==MotionPhase.launch-waiting) : TaskArt {
-        x:(1-root.slide-progress)*root.motion-x*root.width;
-        y:(1-root.slide-progress)*root.motion-y*root.height;
-        width:root.width*(root.motion-width + root.slide-progress*(1-root.motion-width));
-        height:root.height*(root.motion-height + root.slide-progress*(1-root.motion-height));
-        border-radius:(1-root.slide-progress)*12*Palette.u;
-        decoration:1-root.slide-progress;item:root.anchor-card;
-        if root.motion-mode==MotionPhase.launch-waiting : Label {
-            x:0px;y:parent.height - self.height;width:parent.width;height:min(32*Palette.u,parent.height);
-            horizontal-alignment:center;color:#fff;text:"正在启动…";
-            Rectangle {width:parent.width;height:1px;background:Palette.accent-edge;}
         }
     }
 }

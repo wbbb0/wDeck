@@ -1276,6 +1276,104 @@ def exercise_home_motion(app, tmp):
         print("Home anchored launch card, dismissal and full-screen expansion passed")
 
 
+def exercise_game_launch(app, out, tmp):
+    games = fixtures(tmp)
+    game = games[0]
+    cover, hero, logo = (tmp / f"launch-{kind}.png" for kind in ("cover", "hero", "logo"))
+    Image.new("RGB", (240, 360), "#19c7f0").save(cover)
+    Image.new("RGB", (640, 360), "#e93228").save(hero)
+    Image.new("RGBA", (200, 70), "#ffc900").save(logo)
+    launch = dict(title=game["name"], status="正在启动…",
+                  art=dict(hero=str(hero), cover=str(cover), logo=str(logo)))
+    with client(app, "home", tmp) as (link, _):
+        send(link, {"Library": dict(games=games, apps=[])})
+        time.sleep(.5)
+
+        def play():
+            send(link, {"Navigate": "a"})
+            assert read(link)["command"] == {"Game": {"id": game["id"], "action": "Play"}}
+
+        def phase(data, token=0):
+            visual = dict(kind="expand_from_home" if token else "launch_waiting",
+                          source="home", anchor=game["id"], art=str(cover),
+                          rect=dict(x=80, y=350, width=150, height=410))
+            if data:
+                visual["launch"] = data
+            send(link, {"Transition": dict(generation=1, token=token,
+                  destination=game["id"] if token else "", direction=0, visual=visual)})
+
+        def dismiss():
+            assert read(link)["command"] == "Back"
+            switcher_motion(link, 1)
+            time.sleep(.27)
+
+        def is_wide(frame):
+            for x in (.06, .94):
+                r, g, b = frame.getpixel((int(frame.width*x), frame.height//2))
+                if r < 70 or r < max(g,b) + 48:
+                    return False
+            return True
+
+        play()
+        phase(launch)
+        send(link, {"GameStarting": dict(id=game["id"], starting=True)})
+        time.sleep(.06)
+        send(link, {"Navigate": "b"})
+        dismiss()
+        play()  # Same tile, no second Back or leaked navigation.
+        phase(launch)
+        time.sleep(.48)
+        frame = screenshot(out, "launch-wide")
+        assert is_wide(frame), "launch artwork did not fill the screen"
+        r,g,b = frame.getpixel((frame.width//2,frame.height//2))
+        assert r>180 and g>115 and b<75, "logo is missing"
+        # A, scroll, pointer and keyboard must not operate the library underneath.
+        send(link, {"Navigate": "a"})
+        xd("mousemove", 142, 264, "click", 1, "click", 5)
+        xd("key", "Right")
+        send(link, {"Ping": 505})
+        assert read(link)["command"] == {"Pong": 505}
+        xd("mousemove", 1170, 665, "click", 1)
+        dismiss()
+        play()
+        send(link, {"Theme": {"light": True, "reduced": True}})
+        phase(dict(launch, art=dict(hero=str(tmp/"missing.png"), cover=str(cover))))
+        time.sleep(.35)
+        frame = screenshot(out, "launch-cover")
+        assert not is_wide(frame)
+        mid = frame.height // 2
+        line = frame.crop((0, mid, frame.width, mid + 1))
+        cyan = sum(b > 145 and g > r + 70 for r, g, b in line.getdata())
+        assert frame.width*.06 < cyan < frame.width*.5, "cover stretched or missing"
+        key("Escape")
+        dismiss()
+        play()
+        send(link, {"Theme": {"reduced": False}})
+        phase(launch)
+        time.sleep(.4)
+        # The target can disappear after Home acknowledges its last frame.
+        phase(None, token=43)
+        assert read(link)["command"] == {"TransitionDone": 43}
+        phase(dict(launch, status="等待游戏窗口…"))
+        time.sleep(.25)
+        assert is_wide(ImageGrab.grab().convert("RGB"))
+        send(link, {"Navigate": "b"})
+        dismiss()
+        play()
+        phase(launch)
+        time.sleep(.35)
+        phase(None, token=44)
+        # Same anchor. The first painted handoff must keep the full-screen image.
+        assert read(link)["command"] == {"TransitionDone": 44}
+        assert is_wide(ImageGrab.grab().convert("RGB"))
+        send(link, {"Activation": dict(generation=2, active=False, visible=False, task="home")})
+        send(link, {"Activation": dict(generation=3, active=True, visible=True, task="home")})
+        time.sleep(.3)
+        assert not is_wide(ImageGrab.grab().convert("RGB"))
+        play()
+        print("Game launch, B during expansion, touch, reduced motion, re-entry and handoff passed")
+
+
 def exercise_home_anchors(app, tmp):
     with client(app, "home", tmp) as (link, _):
         def application(id):
@@ -2282,6 +2380,7 @@ if __name__=="__main__":
             raise SystemExit(0)
         if args.motion_only:
             exercise_home_motion(home, Path(path))
+            exercise_game_launch(home, args.out, Path(path))
             exercise_home_anchors(home, Path(path))
             exercise_dialog_handoff(home, Path(path))
             exercise_home_tab_handoff(home, Path(path))
@@ -2299,6 +2398,7 @@ if __name__=="__main__":
             exercise_network(home.with_name("wdeck-files"), args.out, Path(path))
             exercise_import(home.with_name("wdeck-import"), args.out, Path(path), brand)
             exercise_home_motion(home, Path(path))
+            exercise_game_launch(home, args.out, Path(path))
             exercise_home_anchors(home, Path(path))
             exercise_dialog_handoff(home, Path(path))
             exercise_home_tab_handoff(home, Path(path))

@@ -604,6 +604,7 @@ impl Home {
                 pix: c.image(&game.art.cover, Size::Cover),
                 favorite: game.favorite,
                 running: game.running,
+                starting: game.starting,
                 paused: game.paused,
             }
         };
@@ -733,6 +734,10 @@ impl wdeck_ui::Application for Home {
                     2 if favorites_interrupted => c.cancel_scroll(Surface::LibraryGrid),
                     _ => {}
                 }
+            }
+            Action::Receive(Event::GameStarting { id, starting }) => {
+                self.lib.set_starting(&id, starting);
+                self.favorites.set_starting(&id, starting);
             }
             Action::Receive(Event::GamePaused { id, paused }) => {
                 self.lib.set_paused(&id, paused);
@@ -874,6 +879,22 @@ mod tests {
         g.available = false;
         assert_eq!(g.action(), "切回");
         assert_eq!(g.primary_action(), GameAction::Play);
+    }
+
+    #[test]
+    fn a_pending_steam_game_stays_selectable_when_the_catalog_changes() {
+        let mut game = Game {
+            runner: Runner::Steam,
+            starting: true,
+            ..Default::default()
+        };
+        for running in [false, true] {
+            game.running = running;
+            assert_eq!(game.action(), "正在启动…");
+            assert_eq!(game.primary_action(), GameAction::Play);
+        }
+        game.starting = false;
+        assert_eq!(game.action(), "切回");
     }
 
     #[test]

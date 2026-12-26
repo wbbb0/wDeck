@@ -174,6 +174,8 @@ struct Monitoring {
     input_failures: VecDeque<Instant>,
     home_failures: VecDeque<Instant>,
     launch_gate: library::LaunchGate,
+    launch_timer: Option<Receiver<Instant>>,
+    game_launches: HashMap<String, library::GameLaunch>,
     last_scan: Option<Instant>,
     catalog: catalog::ScanState,
     legacy: legacy::LegacyView,
@@ -661,7 +663,7 @@ impl Core {
         let never = crossbeam_channel::never();
         while !self.done && !STOP.load(Ordering::Acquire) {
             let pause_due = self.pause.timer.as_ref().unwrap_or(&never);
-            let launched = self.monitor.launch_gate.timer.as_ref().unwrap_or(&never);
+            let launched = self.monitor.launch_timer.as_ref().unwrap_or(&never);
             let motion = self.monitor.motion.timer.as_ref().unwrap_or(&never);
             let keyboard = self.control.keyboard.events();
             crossbeam_channel::select! {
@@ -671,7 +673,6 @@ impl Core {
                 recv(pause_due)->_=>self.pause_due(),
                 recv(self.pause.events())->event=>self.pause_reply(event?)?,
                 recv(launched)->_=>{
-                    self.monitor.launch_gate.timer = None;
                     self.find_launch()?;
                 },
                 recv(clients)->event=>match event?{

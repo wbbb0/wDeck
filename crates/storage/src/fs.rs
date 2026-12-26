@@ -82,6 +82,10 @@ impl Stamp {
                 ..previous
             }
     }
+
+    pub(crate) fn object(&self) -> (u64, u64) {
+        (self.device, self.inode)
+    }
 }
 
 pub struct Dir(File);
@@ -455,6 +459,18 @@ impl Dir {
         self.0.metadata()
     }
 
+    /// Only filesystems with locally maintained inode times and identities
+    /// qualify for a live stamp proof. This is narrower than MountClass::Local.
+    pub(crate) fn supports_live_stamps(&self) -> bool {
+        with_mount(&self.0, |record| {
+            Ok(matches!(
+                record.filesystem,
+                "ext4" | "btrfs" | "f2fs" | "xfs" | "tmpfs"
+            ))
+        })
+        .unwrap_or(false)
+    }
+
     pub fn child(&self, name: &OsStr) -> io::Result<Self> {
         Ok(Self(open_component(
             self.0.as_fd(),
@@ -597,6 +613,11 @@ impl Dir {
     pub fn read_path(&self, path: &Path) -> io::Result<File> {
         let (parent, name) = self.path_parent(path, false)?;
         parent.read(&name)
+    }
+
+    pub(crate) fn metadata_path(&self, path: &Path) -> io::Result<Metadata> {
+        let (parent, name) = self.path_parent(path, false)?;
+        open_component(parent.0.as_fd(), &name, libc::O_PATH, 0, true)?.metadata()
     }
 
     pub fn entries(&self, max: usize) -> io::Result<Vec<OsString>> {

@@ -135,6 +135,62 @@ fn start(db: &Connection, home: &Path, job: &Job, operation: &str) -> Result<Aut
 }
 
 #[test]
+fn a_live_copy_publish_skips_rereading_only_the_unchanged_verified_payload() -> Result<()> {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    for changed in [false, true] {
+        let home = tempfile::tempdir()?;
+        if !Dir::open(home.path())?.supports_live_stamps() {
+            return Ok(());
+        }
+        let job = setup(home.path(), "copy")?;
+        let db = database(home.path())?;
+        let verified = Arc::new(AtomicUsize::new(0));
+        let recorded = verified.clone();
+        let progress: crate::ProgressSink = Arc::new(move |value| {
+            if value.phase == crate::WorkPhase::Verify {
+                recorded.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let authorized = start(&db, home.path(), &job, "copy")?;
+        let staged = home
+            .path()
+            .join("Games/.wdeck-staging")
+            .join(job.id.to_string());
+        let callbacks = Cell::new(0);
+        let report = execute_operation_with_progress(
+            authorized,
+            || {
+                callbacks.set(callbacks.get() + 1);
+                if changed && callbacks.get() == 3 {
+                    // Edit bytes without changing the directory stamp or file size.
+                    fs::write(staged.join("payload/new.exe"), b"bad data")?;
+                }
+                Ok(())
+            },
+            Some(progress.clone()),
+        );
+        assert_eq!(callbacks.get(), 4);
+        if changed {
+            assert_eq!(report.outcome, OperationOutcome::Review);
+            assert_eq!(report.issue(), Some(Issue::SourceChanged));
+            assert!(verified.load(Ordering::Relaxed) > 0);
+        } else {
+            assert!(matches!(report.outcome, OperationOutcome::Published(_)));
+            assert_eq!(verified.load(Ordering::Relaxed), 0);
+            let cancel = Cancellation::default().with_progress(Some(progress));
+            let recovery = inspect_operation(report.intent(), &cancel, &[]);
+            assert_eq!(report.outcome, recovery.outcome);
+            assert!(verified.load(Ordering::Relaxed) > 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn child_process() -> Result<()> {
     let Some(home) = std::env::var_os("WD_OP_TEST_HOME") else {
         return Ok(());

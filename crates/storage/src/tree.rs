@@ -1,5 +1,6 @@
 use crate::fs::{Dir, Identity, Stamp};
 use crate::names::{component_key, path_key};
+use crate::relocation::{check_payload_activity, Changes};
 use crate::{
     problem, Cancellation, EntryCandidate, EntryKind, Issue, Limits, Result, WorkOptions, WorkPhase,
 };
@@ -7,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -110,9 +111,40 @@ pub(crate) struct Item {
 }
 
 impl Item {
+    pub(crate) fn directory(path: &Path, metadata: &Metadata) -> Self {
+        Self {
+            path: path.into(),
+            bytes: 0,
+            digest: None,
+            mode: 0,
+            native_image: false,
+            stamp: Some(Stamp::of(metadata)),
+        }
+    }
+
+    pub(crate) fn downloaded_file(
+        path: &Path,
+        metadata: &Metadata,
+        digest: [u8; 32],
+        header: [u8; 4],
+    ) -> Self {
+        Self {
+            path: path.into(),
+            bytes: metadata.len(),
+            digest: Some(digest),
+            mode: 0o644 | (metadata.mode() & 0o111),
+            native_image: is_native_image(header),
+            stamp: Some(Stamp::of(metadata)),
+        }
+    }
+
     pub(crate) fn is_file(&self) -> bool {
         self.mode != 0
     }
+}
+
+fn is_native_image(header: [u8; 4]) -> bool {
+    header == *b"\x7fELF" || header.starts_with(b"#!")
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -168,6 +200,38 @@ impl Tree {
             })
     }
 
+    pub(crate) fn verify_download(&mut self, observed: &Self) -> Result<()> {
+        self.items
+            .sort_unstable_by(|left, right| left.path.cmp(&right.path));
+        let same_inventory = self.bytes == observed.bytes
+            && self.items.len() == observed.items.len()
+            && self
+                .items
+                .iter_mut()
+                .zip(&observed.items)
+                .all(|(written, actual)| {
+                    if written.path != actual.path || written.is_file() != actual.is_file() {
+                        return false;
+                    }
+                    if written.is_file() {
+                        written.stamp == actual.stamp
+                            && written.bytes == actual.bytes
+                            && (observed.indexed || written.digest == actual.digest)
+                    } else {
+                        let same_directory = written
+                            .stamp
+                            .zip(actual.stamp)
+                            .is_some_and(|(written, actual)| written.object() == actual.object());
+                        written.stamp = actual.stamp;
+                        same_directory
+                    }
+                });
+        if !same_inventory {
+            return Err(problem(Issue::SourceChanged, "download contents changed"));
+        }
+        Ok(())
+    }
+
     /// Compact recovery evidence. A rename changes the root ctime, while the
     /// digest still covers the complete directory contents and entry names.
     pub(crate) fn content_digest(&self) -> [u8; 32] {
@@ -195,6 +259,7 @@ pub(crate) struct TreeWalk<'a> {
     reported: u64,
     buffer: Vec<u8>,
     flush: crate::flush::FlushQueue,
+    changes: Option<Changes>,
 }
 
 impl<'a> TreeWalk<'a> {
@@ -221,6 +286,7 @@ impl<'a> TreeWalk<'a> {
             reported: 0,
             buffer: vec![0; 128 * 1024],
             flush: Default::default(),
+            changes: None,
         }
     }
 
@@ -245,6 +311,13 @@ impl<'a> TreeWalk<'a> {
         destination: Option<&Dir>,
     ) -> Result<()> {
         self.cancel.check()?;
+        if self.changes.as_mut().is_some_and(|changes| {
+            changes
+                .watch_publication(source, path.as_os_str().is_empty())
+                .is_err()
+        }) {
+            self.changes = None;
+        }
         let before = Stamp::of(&source.metadata()?);
         let mut seen = HashSet::new();
         let mut names = source.entries(self.remaining_items())?;
@@ -292,14 +365,7 @@ impl<'a> TreeWalk<'a> {
         }
         let metadata = file.metadata()?;
         if metadata.is_dir() {
-            self.tree.items.push(Item {
-                path: path.into(),
-                bytes: 0,
-                digest: None,
-                mode: 0,
-                native_image: false,
-                stamp: Some(Stamp::of(&metadata)),
-            });
+            self.tree.items.push(Item::directory(path, &metadata));
             let output = destination
                 .map(|(dir, name)| dir.mkdir(name, 0o755))
                 .transpose()?;
@@ -341,7 +407,7 @@ impl<'a> TreeWalk<'a> {
                 bytes,
                 digest: None,
                 mode,
-                native_image: header == *b"\x7fELF" || header.starts_with(b"#!"),
+                native_image: is_native_image(header),
                 stamp: Some(stamp),
             });
             if self.tree.items.len().is_multiple_of(128) {
@@ -409,7 +475,7 @@ impl<'a> TreeWalk<'a> {
             bytes,
             digest: Some(hasher.finalize().into()),
             mode,
-            native_image: header == *b"\x7fELF" || header.starts_with(b"#!"),
+            native_image: is_native_image(header),
             stamp: Some(stamp),
         });
         Ok(())
@@ -417,11 +483,81 @@ impl<'a> TreeWalk<'a> {
 }
 
 pub(crate) fn scan_dir(dir: &Dir, limits: Limits, cancel: &Cancellation) -> Result<Tree> {
+    scan_contents(dir, limits, cancel, None).map(|(tree, _)| tree)
+}
+
+pub(crate) fn scan_inventory(
+    dir: &Dir,
+    options: &WorkOptions,
+    cancel: &Cancellation,
+) -> Result<Tree> {
+    let mut walk = TreeWalk::index(options, cancel, WorkPhase::Verify);
+    walk.visit_dir(dir, Path::new(""), None)?;
+    walk.finish()
+}
+
+pub(crate) fn scan_for_publication(
+    dir: &Dir,
+    limits: Limits,
+    cancel: &Cancellation,
+) -> Result<(Tree, Option<Changes>)> {
+    let changes = if dir.supports_live_stamps() {
+        Changes::new().ok()
+    } else {
+        None
+    };
+    scan_contents(dir, limits, cancel, changes)
+}
+
+fn scan_contents(
+    dir: &Dir,
+    limits: Limits,
+    cancel: &Cancellation,
+    changes: Option<Changes>,
+) -> Result<(Tree, Option<Changes>)> {
     let options = WorkOptions {
         limits,
+        progress: cancel.progress.clone(),
         ..WorkOptions::default()
     };
     let mut walk = TreeWalk::new(&options, cancel, WorkPhase::Verify);
+    walk.changes = changes;
     walk.visit_dir(dir, Path::new(""), None)?;
-    walk.finish()
+    let changes = walk.changes.take();
+    Ok((walk.finish()?, changes))
+}
+
+/// In-memory evidence from the current full scan of the private payload.
+/// Recovery has only the durable manifest and must always reread contents.
+pub(crate) struct LivePayload {
+    pub(crate) tree: Tree,
+    pub(crate) changes: Changes,
+}
+
+impl LivePayload {
+    pub(crate) fn verify(&self, dir: &Dir, cancel: &Cancellation) -> Result<()> {
+        self.changes.check()?;
+        if !dir.supports_live_stamps() {
+            return Err(problem(
+                Issue::Unsupported,
+                "filesystem requires content verification",
+            ));
+        }
+        for item in &self.tree.items {
+            cancel.check()?;
+            let meta = dir.metadata_path(&item.path)?;
+            let expected_type = if item.is_file() {
+                meta.is_file() && meta.nlink() == 1
+            } else {
+                meta.is_dir()
+            };
+            if !expected_type || item.stamp != Some(Stamp::of(&meta)) {
+                return Err(problem(Issue::SourceChanged, "verified payload changed"));
+            }
+        }
+        // Inotify does not see writes through an existing memory mapping.
+        // Check for other processes using any of the verified entries once.
+        check_payload_activity(&self.tree, cancel)?;
+        self.changes.check()
+    }
 }

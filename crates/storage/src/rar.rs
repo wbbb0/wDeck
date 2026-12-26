@@ -94,6 +94,7 @@ impl ArchiveSource {
 
     pub(crate) fn verify(&self, source: &Dir, limits: Limits, cancel: &Cancellation) -> Result<()> {
         let options = WorkOptions {
+            progress: cancel.progress.clone(),
             limits,
             ..WorkOptions::default()
         };

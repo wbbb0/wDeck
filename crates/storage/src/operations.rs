@@ -8,8 +8,8 @@ mod worker;
 pub use persistence::{begin_operation, begin_restore, finish_operation, pending_operations};
 pub(crate) use persistence::{has_pending, install_schema};
 pub use worker::{
-    execute_operation, execute_restore, inspect_operation, prepare_publication,
-    prepare_publication_protected, prepare_restore, prepare_retirement,
+    execute_operation, execute_operation_with_progress, execute_restore, inspect_operation,
+    prepare_publication, prepare_publication_protected, prepare_restore, prepare_retirement,
 };
 
 use crate::trash::PreparedTrash;

@@ -4,7 +4,7 @@ use crate::names::{absolute_path, component_key, path_key, target_key};
 use crate::rar::{extract, ArchiveSource};
 use crate::relocation::{owned, reject_steam_tree, same_mount, MoveGuard, MoveRoots};
 use crate::trash::Retirement;
-use crate::tree::{scan_dir, Binding, Tree, TreeWalk};
+use crate::tree::{scan_dir, scan_for_publication, Binding, LivePayload, Tree, TreeWalk};
 use crate::{
     problem, Cancellation, EntryCandidate, ImportMode, ImportPlan, Issue, Job, JobId, JobState,
     Limits, Published, Result, RootIdentity, SourceKind, WorkOptions, WorkPhase,
@@ -75,6 +75,7 @@ pub struct Verified {
     destination_parents: Vec<Stamp>,
     move_guard: Option<MoveGuard>,
     pub(crate) replacement: Option<Box<Retirement>>,
+    live_payload: Option<LivePayload>,
 }
 
 struct Stage {
@@ -743,11 +744,13 @@ pub(crate) fn verify_with_move(
     } else {
         Vec::new()
     };
+    let mut payload_changes = None;
     let (artifact, tree, origin) = if prepared.strategy == Strategy::Payload {
         if let Some(archive) = &prepared.archive {
             archive.verify(&source_parent, prepared.limits, cancel)?;
         } else if !prepared.downloaded {
             let options = WorkOptions {
+                progress: cancel.progress.clone(),
                 limits: prepared.limits,
                 ..WorkOptions::default()
             };
@@ -770,11 +773,14 @@ pub(crate) fn verify_with_move(
         let library = open_library(job)?;
         let stage = Stage::open(&library, job.id, false)?;
         let (payload, artifact) = stage.payload()?;
-        (
-            artifact,
-            scan_dir(&payload, prepared.limits, cancel)?,
-            RootIdentity::from_dir(&payload)?,
-        )
+        let tree = if replacing {
+            scan_dir(&payload, prepared.limits, cancel)?
+        } else {
+            let (tree, changes) = scan_for_publication(&payload, prepared.limits, cancel)?;
+            payload_changes = changes;
+            tree
+        };
+        (artifact, tree, RootIdentity::from_dir(&payload)?)
     } else {
         let origin = if source.directory {
             RootIdentity::from_dir(&Dir::from_file(source_file.try_clone()?)?)?
@@ -782,6 +788,7 @@ pub(crate) fn verify_with_move(
             RootIdentity::from_dir(&source_parent)?
         };
         let options = WorkOptions {
+            progress: cancel.progress.clone(),
             limits: prepared.limits,
             ..WorkOptions::default()
         };
@@ -841,6 +848,7 @@ pub(crate) fn verify_with_move(
         destination_parents,
         move_guard,
         replacement: None,
+        live_payload: payload_changes.map(|changes| LivePayload { tree, changes }),
     })
 }
 
@@ -854,6 +862,7 @@ pub(crate) struct Rename {
     _stage: Option<Stage>,
     move_guard: Option<(MoveGuard, Stamp)>,
     pub(crate) replacement: Option<Box<Retirement>>,
+    pub(crate) live_payload: Option<LivePayload>,
 }
 
 impl Rename {
@@ -1178,6 +1187,7 @@ pub(crate) fn publication(job: &Job, verified: Verified) -> Result<(Published, O
             _stage: stage,
             move_guard,
             replacement: verified.replacement,
+            live_payload: verified.live_payload,
         }),
     ))
 }

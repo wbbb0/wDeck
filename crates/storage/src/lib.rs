@@ -30,11 +30,11 @@ pub use jobs::{
 };
 pub use names::{equivalent_destination, game_destination, game_folder};
 pub use operations::{
-    begin_operation, begin_restore, execute_operation, execute_restore, finish_operation,
-    inspect_operation, pending_operations, prepare_publication, prepare_publication_protected,
-    prepare_restore, prepare_retirement, AuthorizedOperation, AuthorizedRestore, LocationReport,
-    LocationState, OperationIntent, OperationKind, OperationOutcome, OperationReport,
-    PreparedOperation, PreparedRestore,
+    begin_operation, begin_restore, execute_operation, execute_operation_with_progress,
+    execute_restore, finish_operation, inspect_operation, pending_operations, prepare_publication,
+    prepare_publication_protected, prepare_restore, prepare_retirement, AuthorizedOperation,
+    AuthorizedRestore, LocationReport, LocationState, OperationIntent, OperationKind,
+    OperationOutcome, OperationReport, PreparedOperation, PreparedRestore,
 };
 pub use preview::{preview_import, preview_import_with_source_kind, ImportPreview, PlanBlock};
 pub use protection::{check_disjoint, lexical_overlap, source_scope, source_scope_with_kind};
@@ -204,6 +204,14 @@ fn problem(issue: Issue, message: &'static str) -> anyhow::Error {
     StorageError { issue, message }.into()
 }
 
+/// The closed set of fixed storage diagnostics. Never format caller context
+/// here: it can contain user paths or details supplied by a remote service.
+pub fn diagnostic(error: &anyhow::Error) -> Option<&'static str> {
+    error
+        .downcast_ref::<StorageError>()
+        .map(|problem| problem.message)
+}
+
 /// Stable public classification for UI and persistent failure records.
 pub fn issue(error: &anyhow::Error) -> Issue {
     if let Some(error) = error.downcast_ref::<StorageError>() {
@@ -235,15 +243,30 @@ pub fn issue(error: &anyhow::Error) -> Issue {
 }
 
 #[derive(Default, Clone)]
-pub struct Cancellation(Arc<AtomicBool>);
+pub struct Cancellation {
+    cancelled: Arc<AtomicBool>,
+    progress: Option<ProgressSink>,
+}
+
+pub type ProgressSink = Arc<dyn Fn(Progress) + Send + Sync>;
 
 impl Cancellation {
+    /// Attach a reporter only to the worker's copy. The actor keeps the bare token.
+    pub fn with_progress(mut self, progress: Option<ProgressSink>) -> Self {
+        self.progress = progress;
+        self
+    }
+
+    pub fn same_work(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cancelled, &other.cancelled)
+    }
+
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire)
     }
 
     pub fn check(&self) -> Result<()> {
@@ -335,7 +358,7 @@ pub struct WorkOptions {
     pub limits: Limits,
     pub rar: Option<RarBackend>,
     pub password: Option<Arc<SessionPassword>>,
-    pub progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
+    pub progress: Option<ProgressSink>,
     pub on_entry: Option<Arc<dyn Fn(EntryPreview) + Send + Sync>>,
 }
 

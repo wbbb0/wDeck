@@ -1,9 +1,9 @@
-use super::evidence::changed;
+use super::evidence::{changed, ContentCheck};
 use super::*;
 use crate::fs::{Dir, Stamp};
 use crate::relocation::{check_files, owned, same_mount, DirectoryGuard};
 use crate::trash::{prepare_trash, trash_info, trash_path, Retirement as LiveRetirement};
-use crate::tree::{scan_dir, Binding};
+use crate::tree::{scan_dir, Binding, LivePayload};
 use crate::work::{need_prepared, protect_name, publication};
 use crate::{
     check_disjoint, issue, lexical_overlap, problem, verify_for_publish, Cancellation, ImportMode,
@@ -219,9 +219,18 @@ pub fn execute_operation(
     value: AuthorizedOperation,
     before_change: impl Fn() -> Result<()>,
 ) -> OperationReport {
+    execute_operation_with_progress(value, before_change, None)
+}
+
+pub fn execute_operation_with_progress(
+    value: AuthorizedOperation,
+    before_change: impl Fn() -> Result<()>,
+    progress: Option<crate::ProgressSink>,
+) -> OperationReport {
     let prepared = value.0;
     let intent = &prepared.intent;
-    let cancel = Cancellation::default();
+    // Revocation can prevent the rename, but may never interrupt evidence collection.
+    let cancel = Cancellation::default().with_progress(progress);
     let protection = intent.check_protection(&prepared.protected, &cancel);
     if matches!(prepared.work, Work::Reference) {
         let result = protection.and_then(|()| {
@@ -256,9 +265,25 @@ pub fn execute_operation(
             &authorize,
         ),
     });
-    let mut report = inspect_operation(intent, &cancel, &prepared.protected);
-    if let Err(error) = result.and_then(|()| authorize()) {
-        report.issue = Some(issue(&error));
+    let proof = match (&result, &prepared.work) {
+        (Ok(()), Work::Publish(rename)) if intent.kind == OperationKind::Publish => {
+            rename.live_payload.as_ref()
+        }
+        _ => None,
+    };
+    let mut report =
+        inspect_operation_using(intent, &cancel, &prepared.protected, proof, &mut Dir::sync);
+    match result.and_then(|()| authorize()) {
+        Err(error) => {
+            if proof.is_some() {
+                report = inspect_operation(intent, &cancel, &prepared.protected);
+            }
+            report.issue = Some(issue(&error));
+        }
+        Ok(()) if proof.is_some_and(|proof| proof.changes.check().is_err()) => {
+            report = inspect_operation(intent, &cancel, &prepared.protected);
+        }
+        Ok(()) => {}
     }
     if inhibited.get() && report.outcome != OperationOutcome::Unchanged {
         report.outcome = OperationOutcome::Review;
@@ -435,7 +460,17 @@ pub(super) fn inspect_operation_with_sync(
     intent: &OperationIntent,
     cancel: &Cancellation,
     protected: &[PathBuf],
-    sync: impl FnMut(&Dir) -> std::io::Result<()>,
+    mut sync: impl FnMut(&Dir) -> std::io::Result<()>,
+) -> OperationReport {
+    inspect_operation_using(intent, cancel, protected, None, &mut sync)
+}
+
+fn inspect_operation_using(
+    intent: &OperationIntent,
+    cancel: &Cancellation,
+    protected: &[PathBuf],
+    proof: Option<&LivePayload>,
+    sync: &mut impl FnMut(&Dir) -> std::io::Result<()>,
 ) -> OperationReport {
     if intent.plan.mode == ImportMode::Reference {
         // Startup cannot prove the old index is still current. No rename could
@@ -448,7 +483,7 @@ pub(super) fn inspect_operation_with_sync(
             can_restore: false,
         };
     }
-    let initial = inspect_evidence(intent, cancel, false).outcome;
+    let initial = inspect_evidence(intent, cancel, ContentCheck::Skip).outcome;
     let needs_sync = matches!(
         initial,
         OperationOutcome::Published(_) | OperationOutcome::Retired(_) | OperationOutcome::Restored
@@ -459,7 +494,7 @@ pub(super) fn inspect_operation_with_sync(
         // slow syncs before collecting the final content proof.
         cancel
             .check()
-            .and_then(|()| sync_observed_parents(intent, sync))
+            .and_then(|()| sync_observed_parents(intent, &mut *sync))
     } else {
         Ok(())
     };
@@ -470,14 +505,24 @@ pub(super) fn inspect_operation_with_sync(
             Ok(())
         }
     });
-    let mut report = inspect_evidence(intent, cancel, true);
+    let proof =
+        proof.filter(|_| guarded.is_ok() && matches!(initial, OperationOutcome::Published(_)));
+    let mut report = inspect_evidence(
+        intent,
+        cancel,
+        proof.map_or(ContentCheck::Read, ContentCheck::Live),
+    );
+    let stable = report.outcome == initial
+        && (!needs_sync || inspect_evidence(intent, cancel, ContentCheck::Skip).outcome == initial);
+    if proof.is_some_and(|proof| !stable || proof.changes.check().is_err()) {
+        // Any doubt about the live proof returns to the full recovery checks.
+        return inspect_operation_using(intent, cancel, protected, None, sync);
+    }
     if let Err(error) = guarded {
         report.outcome = OperationOutcome::Review;
         report.can_restore = false;
         report.issue = Some(issue(&error));
-    } else if report.outcome != initial
-        || needs_sync && inspect_evidence(intent, cancel, false).outcome != initial
-    {
+    } else if !stable {
         report.outcome = OperationOutcome::Review;
         report.can_restore = false;
         report.issue = Some(Issue::SourceChanged);
@@ -490,7 +535,7 @@ pub(super) fn inspect_operation_with_sync(
 fn inspect_evidence(
     intent: &OperationIntent,
     cancel: &Cancellation,
-    check_content: bool,
+    content: ContentCheck<'_>,
 ) -> OperationReport {
     let mut report = OperationReport {
         intent: intent.clone(),
@@ -506,6 +551,10 @@ fn inspect_evidence(
         });
         state
     };
+    let other_content = match content {
+        ContentCheck::Live(_) => ContentCheck::Read,
+        other => other,
+    };
     let published = intent.publication.as_ref().map(|publication| {
         let from = observed(
             &publication.from,
@@ -514,7 +563,7 @@ fn inspect_evidence(
                 intent.limits,
                 cancel,
                 false,
-                check_content,
+                other_content,
             ),
         );
         let to = publication.to.as_ref().map(|at| {
@@ -522,7 +571,7 @@ fn inspect_evidence(
                 at,
                 publication
                     .evidence
-                    .observe(at, intent.limits, cancel, true, check_content),
+                    .observe(at, intent.limits, cancel, true, content),
             )
         });
         (from, to)
@@ -538,7 +587,7 @@ fn inspect_evidence(
                     intent.limits,
                     cancel,
                     intent.restoring(),
-                    check_content,
+                    other_content,
                 ),
             ),
             trash: observed(
@@ -548,7 +597,7 @@ fn inspect_evidence(
                     intent.limits,
                     cancel,
                     true,
-                    check_content,
+                    other_content,
                 ),
             ),
             info: observed(&retirement.info.location, retirement.info.observe()),
@@ -562,7 +611,7 @@ fn inspect_evidence(
                 intent.limits,
                 cancel,
                 false,
-                check_content,
+                other_content,
             ),
         ) == LocationState::Expected
     });

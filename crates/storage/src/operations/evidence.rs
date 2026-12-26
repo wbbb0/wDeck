@@ -1,6 +1,6 @@
 use super::LocationState;
 use crate::fs::{Dir, Stamp};
-use crate::tree::scan_dir;
+use crate::tree::{scan_dir, LivePayload};
 use crate::{issue, problem, Cancellation, Issue, Limits, Result, RootIdentity};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -88,6 +88,13 @@ pub(super) struct Evidence {
     digest: Option<[u8; 32]>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ContentCheck<'a> {
+    Skip,
+    Read,
+    Live(&'a LivePayload),
+}
+
 impl Evidence {
     pub(super) fn capture(file: &File, digest: Option<[u8; 32]>) -> Result<Self> {
         let metadata = file.metadata()?;
@@ -139,7 +146,7 @@ impl Evidence {
         limits: Limits,
         cancel: &Cancellation,
         renamed: bool,
-        check_content: bool,
+        content: ContentCheck<'_>,
     ) -> LocationState {
         observe((|| {
             cancel.check()?;
@@ -148,17 +155,22 @@ impl Evidence {
                 return Ok(false);
             };
             self.check(&file, renamed)?;
-            if !check_content {
+            if matches!(content, ContentCheck::Skip) {
                 return Ok(true);
             }
             let snapshot = Stamp::of(&file.metadata()?);
             if self.digest.is_some() {
-                let digest = if self.directory {
-                    scan_dir(&Dir::from_file(file.try_clone()?)?, limits, cancel)?.content_digest()
+                if self.directory {
+                    let payload = Dir::from_file(file.try_clone()?)?;
+                    if let ContentCheck::Live(proof) = content {
+                        self.check_digest(proof.tree.content_digest())?;
+                        proof.verify(&payload, cancel)?;
+                    } else {
+                        self.check_digest(scan_dir(&payload, limits, cancel)?.content_digest())?;
+                    }
                 } else {
-                    digest_file(file.try_clone()?, limits, cancel)?
-                };
-                self.check_digest(digest)?;
+                    self.check_file_digest(file.try_clone()?, limits, cancel)?;
+                }
             }
             self.check(&file, renamed)?;
             at.validate_handle(&dir)?;

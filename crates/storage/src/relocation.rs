@@ -349,15 +349,45 @@ pub(crate) fn check_files(files: &[Metadata], cancel: &Cancellation) -> Result<(
     check_activity(None, &identities, cancel)
 }
 
-struct Changes(File);
+pub(crate) fn check_payload_activity(tree: &Tree, cancel: &Cancellation) -> Result<()> {
+    let identities = tree
+        .items
+        .iter()
+        .filter_map(|item| item.stamp)
+        .map(|stamp| {
+            let (device, inode) = stamp.object();
+            (libc::major(device), libc::minor(device), inode)
+        })
+        .collect();
+    check_activity(None, &identities, cancel)
+}
+
+pub(crate) struct Changes {
+    events: File,
+    import_directories: usize,
+}
+
+const CHANGE_EVENTS: u32 = libc::IN_ONLYDIR
+    | libc::IN_MODIFY
+    | libc::IN_ATTRIB
+    | libc::IN_CLOSE_WRITE
+    | libc::IN_CREATE
+    | libc::IN_DELETE
+    | libc::IN_MOVED_FROM
+    | libc::IN_MOVED_TO
+    | libc::IN_DELETE_SELF
+    | libc::IN_MOVE_SELF;
 
 impl Changes {
-    fn new() -> Result<Self> {
+    pub(crate) fn new() -> Result<Self> {
         let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
         if fd < 0 {
             return Err(watch_unavailable());
         }
-        Ok(Self(unsafe { File::from_raw_fd(fd) }))
+        Ok(Self {
+            events: unsafe { File::from_raw_fd(fd) },
+            import_directories: 0,
+        })
     }
 
     fn watch(&self, directory: &Path) -> Result<()> {
@@ -365,27 +395,71 @@ impl Changes {
     }
 
     fn watch_id(&self, directory: &Path) -> Result<i32> {
-        const EVENTS: u32 = libc::IN_ONLYDIR
-            | libc::IN_MODIFY
-            | libc::IN_ATTRIB
-            | libc::IN_CLOSE_WRITE
-            | libc::IN_CREATE
-            | libc::IN_DELETE
-            | libc::IN_MOVED_FROM
-            | libc::IN_MOVED_TO
-            | libc::IN_DELETE_SELF
-            | libc::IN_MOVE_SELF;
+        self.add_watch(directory, CHANGE_EVENTS)
+    }
+
+    pub(crate) fn watch_publication(&mut self, directory: &Dir, root: bool) -> Result<()> {
+        let events = if root {
+            CHANGE_EVENTS & !libc::IN_MOVE_SELF
+        } else {
+            CHANGE_EVENTS
+        };
+        self.watch_import_directory(directory, events)
+    }
+
+    pub(crate) fn watch_download(&mut self, directory: &Dir) -> Result<()> {
+        // The sink links completed files and then lets the flush queue close
+        // them. The inventory independently accounts for any created names.
+        let events = CHANGE_EVENTS & !(libc::IN_CREATE | libc::IN_CLOSE_WRITE);
+        self.watch_import_directory(directory, events)
+    }
+
+    pub(crate) fn finish_download(
+        &self,
+        root: &Dir,
+        tree: &Tree,
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        // After all flush workers close their outputs, creation and close-write
+        // become unexpected too. Add those events without dropping the old watch.
+        let expand = |directory: &Dir| {
+            self.add_watch(
+                &directory.descriptor_location(),
+                CHANGE_EVENTS | libc::IN_MASK_ADD,
+            )
+        };
+        expand(root)?;
+        for item in tree.items.iter().filter(|item| !item.is_file()) {
+            cancel.check()?;
+            expand(&Dir::from_file(root.read_path(&item.path)?)?)?;
+        }
+        self.check()
+    }
+
+    fn watch_import_directory(&mut self, directory: &Dir, events: u32) -> Result<()> {
+        // Bound kernel watches held by an import while its intent is committed.
+        // Larger trees retain the full content verification path.
+        if self.import_directories == 4096 {
+            return Err(watch_unavailable());
+        }
+        self.add_watch(&directory.descriptor_location(), events)?;
+        self.import_directories += 1;
+        Ok(())
+    }
+
+    fn add_watch(&self, directory: &Path, events: u32) -> Result<i32> {
         let path = CString::new(directory.as_os_str().as_bytes())?;
-        let watch = unsafe { libc::inotify_add_watch(self.0.as_raw_fd(), path.as_ptr(), EVENTS) };
+        let watch =
+            unsafe { libc::inotify_add_watch(self.events.as_raw_fd(), path.as_ptr(), events) };
         if watch < 0 {
             return Err(watch_unavailable());
         }
         Ok(watch)
     }
 
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         // A nonempty queue, including overflow or unmount, invalidates the proof.
-        let mut events = &self.0;
+        let mut events = &self.events;
         match events.read(&mut [0; 4096]) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(()),
             Ok(count) if count > 0 => Err(problem(Issue::SourceChanged, "move source changed")),
@@ -432,7 +506,7 @@ impl PathWatch {
     pub fn check(&self) -> Result<()> {
         let changed = || problem(Issue::SourceChanged, "a verified path changed");
         let mut bytes = [0; 4096];
-        let mut queue = &self.changes.0;
+        let mut queue = &self.changes.events;
         for _ in 0..8 {
             let count = match queue.read(&mut bytes) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),

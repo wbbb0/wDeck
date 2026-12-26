@@ -129,6 +129,10 @@ class Test:
         self.key(13.0, 4, "down")
         self.key(14.3, 4, "right")
         self.key(14.1, 1, "backslash")
+        self.key(1.1, 3)
+        self.shot("shift")
+        self.key(11.5, 0, "minus", shift=True)
+        self.key(11.5, 0, "minus")
 
         self.key(1.1, 3)
         self.key(0.6, 4)

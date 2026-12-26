@@ -539,6 +539,7 @@ impl Context {
         self.edit = Some(edit);
         self.editor_limit = limit;
         self.editor_token = self.editor_token.wrapping_add(1).max(1);
+        self.w.set_reveal_password(false);
         self.w.set_secret(secret);
         self.keyboard = Keyboard::default();
         self.keyboard.render(&self.w);
@@ -578,6 +579,7 @@ impl Context {
         }
         self.edit = None;
         self.w.set_value("".into());
+        self.w.set_reveal_password(false);
         self.w.set_secret(false);
         self.w.set_editing(false);
         self.w.set_editor_keys(false);
@@ -1283,6 +1285,7 @@ impl Runtime {
         }
         if c.edit.is_some() && matches!(event, Action::WindowBlur | Action::Resize) {
             if matches!(event, Action::WindowBlur) {
+                c.w.set_reveal_password(false);
                 c.keyboard.reset();
             } else {
                 c.keyboard.cancel_touch();

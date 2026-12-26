@@ -299,8 +299,8 @@ mod tests {
     fn sliding_out_cancels_even_after_returning_and_never_switches_keys() {
         let layout = Layout::bottom(false);
         let mut keyboard = TouchKeys::default();
-        let (x, y) = center(&layout, "Q");
-        let (nx, ny) = center(&layout, "W");
+        let (x, y) = center(&layout, "q");
+        let (nx, ny) = center(&layout, "w");
         keyboard.down(&layout, x, y);
         keyboard.moved(&layout, nx, ny);
         assert_eq!(keyboard.up(&layout, x, y), None);
@@ -351,7 +351,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            tap(&mut keyboard, &layout, "A").unwrap().modifiers,
+            tap(&mut keyboard, &layout, "a").unwrap().modifiers,
             Modifiers::default()
         );
         assert_eq!(
@@ -430,7 +430,7 @@ mod tests {
     #[test]
     fn pad_focus_is_geographic_per_layer_and_ignores_taps() {
         let mut keyboard = Keyboard::default();
-        typed(popup_tap(&mut keyboard, "A"), "a", false);
+        typed(popup_tap(&mut keyboard, "a"), "a", false);
         typed(keyboard.pad(Nav::A, true), "f", false);
         assert!(keyboard.pad(Nav::A, true).is_none());
         keyboard.pad(Nav::A, false);
@@ -454,7 +454,7 @@ mod tests {
     fn held_shift_and_tapped_shift_are_independent_until_reset() {
         let mut keyboard = Keyboard::default();
         keyboard.pad(Nav::Lt, true);
-        typed(popup_tap(&mut keyboard, "A"), "a", true);
+        typed(popup_tap(&mut keyboard, "a"), "a", true);
         popup_tap(&mut keyboard, "Shift");
         keyboard.pad(Nav::Lt, false);
         typed(keyboard.pad(Nav::Rb, true), "right", true);
@@ -470,6 +470,33 @@ mod tests {
         assert!(keyboard.touch("key-up", x, y).is_none());
         assert!(!keyboard.select);
         typed(keyboard.pad(Nav::Lb, true), "left", false);
+    }
+
+    #[test]
+    fn both_surfaces_show_the_character_the_editor_will_insert() {
+        for layout in [Layout::primary(false), Layout::bottom(false)] {
+            let keys = layout.caps();
+            let pairs = keys
+                .iter()
+                .enumerate()
+                .filter(|(_, cap)| !cap.shifted.is_empty());
+            let mut normal = String::new();
+            let mut shifted = String::new();
+            for (i, cap) in pairs {
+                let Some(Key(code)) = layout.action(i) else {
+                    panic!()
+                };
+                normal.push_str(&cap.label);
+                shifted.push_str(&cap.shifted);
+                assert_eq!(layout::text_key(code, false), cap.label.chars().next());
+                assert_eq!(layout::text_key(code, true), cap.shifted.chars().next());
+            }
+            assert_eq!(normal, r#"`1234567890-=qwertyuiop[]\asdfghjkl;'zxcvbnm,./"#);
+            assert_eq!(
+                shifted,
+                r#"~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:"ZXCVBNM<>?"#
+            );
+        }
     }
 
     #[test]

@@ -2,13 +2,14 @@ import {Palette,Label} from "theme.slint";
 
 export struct Keycap {
     left: float, top: float, cap-width: float, cap-height: float,
-    label: string, legend: string, command: bool, modifier: int,
+    label: string, shifted: string, command: bool, modifier: int,
     shortcut: string, icon: string,
 }
 
 component KeySurface inherits Rectangle {
     in property <bool> interactive:true;
     in property <[Keycap]> keys;
+    in property <bool> confirm-shortcut:true;
     in property <int> key-down: -1;
     in property <int> focused-key: -1;
     in property <bool> shift;
@@ -22,9 +23,10 @@ component KeySurface inherits Rectangle {
         property <bool> held: i==root.key-down;
         property <bool> focused: i==root.focused-key;
         property <string> shortcut: !root.shortcuts ? ""
-            : cap.shortcut!="" ? cap.shortcut : self.focused ? "A" : "";
+            : cap.shortcut!="" ? cap.shortcut : self.focused && root.confirm-shortcut ? "A" : "";
         accessible-role:button;
-        accessible-label:cap.label;
+        property <string> current-label: root.shift && cap.shifted!="" ? cap.shifted : cap.label;
+        accessible-label:self.current-label;
         property <bool> armed: cap.modifier==1 ? root.shift : cap.modifier==2 ? root.ctrl : cap.modifier==3 && root.alt;
         border-radius:9*Palette.u;
         background:self.held || self.armed || self.focused ? Palette.accent-edge : Palette.line;
@@ -37,20 +39,14 @@ component KeySurface inherits Rectangle {
             background:parent.held ? Palette.accent : parent.armed || parent.focused ? Palette.pick
                 : cap.command ? Palette.paper : Palette.raised;
             property <string> shortcut:parent.shortcut;
+            property <string> current-label:parent.current-label;
             property <color> text-color:parent.held ? Palette.on-accent : parent.armed ? Palette.accent-ink : Palette.ink;
             if cap.icon=="" || face.shortcut!="" : Label {
-                y:cap.legend=="" || face.shortcut!="" ? 0px : parent.height*0.21;
-                height:parent.height - self.y;
-                text:face.shortcut!="" ? face.shortcut : cap.label; horizontal-alignment:center;
+                text:face.shortcut!="" ? face.shortcut : face.current-label;
+                horizontal-alignment:center;
                 font-size:cap.command ? min(17*Palette.u,parent.width*0.22) : min(27*Palette.u,parent.height*0.52);
-                color:cap.legend!="" && face.shortcut=="" && root.shift && i!=root.key-down ? Palette.low : parent.text-color;
+                color:parent.text-color;
                 font-weight:cap.command ? 650 : 750;
-            }
-            if cap.legend!="" && face.shortcut=="" : Label {
-                y:parent.height*0.06; height:parent.height*0.32;
-                text:cap.legend; horizontal-alignment:center;
-                font-size:min(17*Palette.u,parent.height*0.30); font-weight:700;
-                color:i==root.key-down ? Palette.on-accent : root.shift ? Palette.accent-ink : Palette.subtle;
             }
             if cap.icon=="move" && face.shortcut=="" : Image {
                 width:min(23*Palette.u,parent.width*0.48); height:self.width;
@@ -64,7 +60,7 @@ component KeySurface inherits Rectangle {
                 fill:parent.text-color;
                 commands:"M 1.5 0.5 H 18.5 Q 20 0.5 19 1.9 L 11 11 Q 10 12.2 9 11 L 1 1.9 Q 0 0.5 1.5 0.5 Z";
             }
-            if cap.label=="F" || cap.label=="J" : Rectangle {
+            if cap.label=="f" || cap.label=="j" : Rectangle {
                 width:10*Palette.u; height:2*Palette.u;
                 x:(parent.width - self.width)/2; y:parent.height - 7*Palette.u;
                 border-radius:1px; background:i==root.key-down ? Palette.on-accent : Palette.low;
@@ -90,6 +86,7 @@ component KeySurface inherits Rectangle {
 }
 
 export component PrimaryKeyboard inherits Rectangle {
+    in property <bool> confirm-shortcut:true;
     in property <bool> interactive:true;
     in property <[Keycap]> keys;
     in property <int> key-down;
@@ -104,7 +101,7 @@ export component PrimaryKeyboard inherits Rectangle {
     KeySurface {
         x:20*Palette.u; y:14*Palette.u;
         width:parent.width - 2*self.x; height:parent.height - self.y - 9*Palette.u;
-        interactive:root.interactive; keys:root.keys; key-down:root.key-down; focused-key:root.focused-key;
+        interactive:root.interactive; confirm-shortcut:root.confirm-shortcut; keys:root.keys; key-down:root.key-down; focused-key:root.focused-key;
         shift:root.shift; ctrl:root.ctrl; alt:root.alt; shortcuts:root.shortcuts;
         touch(kind,x,y)=>{root.touch(kind,x,y);}
     }
@@ -133,6 +130,8 @@ export component Editor inherits Rectangle {
     in property <bool> at-top;
     in property <length> keyboard-height;
     in property <bool> secret;
+    in property <bool> reveal;
+    private property <bool> preview: root.secret && root.interactive && root.reveal;
     in property <bool> shortcuts;
     in-out property <string> value <=> input.text;
     callback action(string);
@@ -143,7 +142,8 @@ export component Editor inherits Rectangle {
     TouchArea {clicked=>{root.action("B");}}
     Rectangle {
         width:min(parent.width - 40*Palette.u,840*Palette.u);
-        height:139*Palette.u;
+        property <length> preview-height:root.preview ? 36*Palette.u : 0px;
+        height:139*Palette.u + self.preview-height;
         x:(parent.width - self.width)/2;
         y:!root.expanded ? (parent.height - self.height)/2
             : root.at-top ? root.keyboard-height + 10*Palette.u
@@ -168,6 +168,9 @@ export component Editor inherits Rectangle {
                 accepted=>{root.action("Accept");}
                 key-pressed(e)=>{
                     if e.text==Key.Tab {return accept;}
+                    if root.secret && e.text==Key.F2 {
+                        if !e.repeat {root.action("EditorReveal");}return accept;
+                    }
                     if root.secret && ((e.modifiers.control && (e.text=="v" || e.text=="V"))
                         || (e.modifiers.shift && e.text==Key.Insert)) {return accept;}
                     if e.text==Key.Escape {if !e.repeat {root.action("B");}return accept;}
@@ -178,22 +181,34 @@ export component Editor inherits Rectangle {
                 }
             }
         }
+        // Keep the native password input masked so selections never reach X11's clipboard.
+        if root.preview : Flickable {
+            x:28*Palette.u; y:86*Palette.u; width:parent.width - 2*self.x; height:parent.preview-height;
+            content-width:max(self.width,plain.preferred-width); content-height:self.height;
+            content-x:self.width - self.content-width;
+            plain:=Text {
+                accessible-role:none;
+                x:0px; y:0px; width:self.preferred-width; height:parent.height;
+                font-size:18*Palette.u; color:Palette.ink; text:root.value; vertical-alignment:center;
+            }
+        }
         if !root.expanded : EditorButton {
-            x:16*Palette.u; y:94*Palette.u; width:108*Palette.u; height:32*Palette.u;
+            x:16*Palette.u; y:94*Palette.u + parent.preview-height; width:108*Palette.u; height:32*Palette.u;
             caption:"显示键盘"; pressed=>{root.action("EditorKeyboard");}
         }
-        if !root.secret : EditorButton {
+        EditorButton {
             x:(root.expanded ? 16 : 134)*Palette.u;
-            y:94*Palette.u; width:72*Palette.u; height:32*Palette.u;
-            caption:"粘贴"; pressed=>{root.action("EditorPaste");}
+            y:94*Palette.u + parent.preview-height; width:(root.secret ? 108 : 72)*Palette.u; height:32*Palette.u;
+            caption:!root.secret ? "粘贴" : root.shortcuts ? "A" : root.preview ? "隐藏密码" : "显示密码";
+            pressed=>{root.action(root.secret ? "EditorReveal" : "EditorPaste");}
         }
         EditorButton {
-            x:parent.width - 184*Palette.u; y:94*Palette.u;
+            x:parent.width - 184*Palette.u; y:94*Palette.u + parent.preview-height;
             width:78*Palette.u; height:32*Palette.u; caption:"取消";
             pressed=>{root.action("EditorCancel");}
         }
         EditorButton {
-            x:parent.width - 96*Palette.u; y:94*Palette.u; width:80*Palette.u; height:32*Palette.u;
+            x:parent.width - 96*Palette.u; y:94*Palette.u + parent.preview-height; width:80*Palette.u; height:32*Palette.u;
             caption:root.shortcuts ? "Y" : "确定"; primary:true;
             pressed=>{root.action("Accept");}
         }

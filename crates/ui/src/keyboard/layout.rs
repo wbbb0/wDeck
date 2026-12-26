@@ -20,7 +20,7 @@ const fn command(legend: &'static str, code: &'static str, width: f32) -> Cap {
 }
 
 const fn letter(legend: &'static str, code: &'static str) -> Cap {
-    command(legend, code, 1.)
+    symbol(code, legend, code)
 }
 
 const fn symbol(legend: &'static str, shifted: &'static str, code: &'static str) -> Cap {
@@ -263,7 +263,7 @@ impl Key {
                     _ => "",
                 }
                 .into(),
-                legend: cap.shifted.into(),
+                shifted: cap.shifted.into(),
                 modifier: match cap.action {
                     KeyAction::Modifier(Modifier::Shift) => 1,
                     KeyAction::Modifier(Modifier::Ctrl) => 2,
@@ -367,13 +367,10 @@ pub(super) fn text_key(code: &str, shifted: bool) -> Option<char> {
         .iter()
         .flat_map(|row| row.iter())
         .find(|cap| matches!(cap.action, KeyAction::Key(key) if key == code))?;
-    let c = cap.legend.as_bytes();
-    if c.len() != 1 || !c[0].is_ascii() {
-        return None;
-    }
-    match (shifted, cap.shifted.chars().next()) {
-        (true, Some(symbol)) => Some(symbol),
-        (true, None) => Some((c[0] as char).to_ascii_uppercase()),
-        (false, _) => Some((c[0] as char).to_ascii_lowercase()),
-    }
+    let label = if shifted && !cap.shifted.is_empty() {
+        cap.shifted
+    } else {
+        cap.legend
+    };
+    (label.len() == 1).then(|| label.as_bytes()[0] as char)
 }

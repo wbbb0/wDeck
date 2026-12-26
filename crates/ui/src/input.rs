@@ -139,7 +139,17 @@ impl Context {
         None
     }
 
+    fn toggle_password(&self) {
+        if self.active && self.edit.is_some() && self.w.get_secret() {
+            self.w.set_reveal_password(!self.w.get_reveal_password());
+        }
+    }
+
     fn edit_pad(&mut self, nav: Nav, pressed: bool) -> Option<Action> {
+        if pressed && nav == Nav::A && self.w.get_main_shortcuts() && self.w.get_secret() {
+            self.toggle_password();
+            return None;
+        }
         if pressed && !self.w.get_editor_keys() {
             match nav {
                 Nav::B => {
@@ -473,6 +483,10 @@ impl Context {
         if let Action::Custom(text) = &event {
             event = match text.as_str() {
                 "Accept" if self.edit.is_some() => return self.submit_editor(),
+                "EditorReveal" => {
+                    self.toggle_password();
+                    return None;
+                }
                 "EditorCancel" if self.edit.is_some() => {
                     self.end_edit();
                     return None;

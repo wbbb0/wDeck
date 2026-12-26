@@ -194,6 +194,7 @@ export component Deck inherits Window {
     in-out property <string> value;
     in property <string> editor-title;
     in property <bool> secret;
+    in property <bool> reveal-password;
     in property <[Keycap]> main-keys;
     in property <int> main-key-down:-1;
     in property <int> main-key-focus:-1;
@@ -493,7 +494,7 @@ export component Deck inherits Window {
     }
     if editing && !sidebar-view : Editor {
         x:0px; y:0px; width:parent.width; height:parent.height;
-        title:root.editor-title; secret:root.secret; value<=>root.value; interactive:root.active;
+        title:root.editor-title; secret:root.secret; reveal:root.reveal-password; value<=>root.value; interactive:root.active;
         expanded:root.editor-keys; at-top:root.keyboard-top;
         keyboard-height:root.keyboard-height; shortcuts:root.editor-keys && root.main-shortcuts;
         init=>{self.take-focus();}
@@ -507,6 +508,7 @@ export component Deck inherits Window {
         y:root.keyboard-top ? 0px : parent.height - self.height;
         keys:root.main-keys; key-down:root.main-key-down; focused-key:root.main-key-focus;
         shift:root.main-shift; ctrl:root.main-ctrl; alt:root.main-alt; shortcuts:root.main-shortcuts;
+        confirm-shortcut:!(root.editing && root.secret);
         interactive:root.active || root.main-keyboard;
         touch(kind,x,y)=>{root.touch(kind,x,y);}
     }

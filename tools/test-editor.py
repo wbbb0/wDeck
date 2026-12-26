@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import importlib.util
 import os
 from pathlib import Path
+from PIL import ImageGrab
 import subprocess
 import sys
 import tempfile
@@ -197,6 +198,48 @@ with tempfile.TemporaryDirectory() as directory:
         editor_state(link, False, 0)
         expect(link, 51, "password", "X")
 
+        # Only synthetic input. Compare the visible preview, never save a password screenshot.
+        page(link, 511, "password", secret=True)
+        navigate(link, "a")
+        token = editor_state(link, False)
+        def region(box):
+            time.sleep(.16)
+            return ImageGrab.grab().crop(box).tobytes()
+        def toggle():
+            for button in ("select", "a"):
+                pad(link, token, button)
+            for button in ("a", "select"):
+                pad(link, token, button, False)
+        editor_key(link, token, "minus", shift=True)
+        editor_key(link, token, "a")
+        smoke.xd("mousemove", 320, 414, "click", 1)
+        # Dialog expands with a separate preview. The password input remains protected.
+        visible = region((112, 365, 194, 399))
+        with clipboard("not-a-password", 0):
+            smoke.key("ctrl+a", "ctrl+c", "ctrl+x", "ctrl+v", "End")
+            smoke.key("F2")
+            assert region((112, 365, 194, 399)) != visible
+            smoke.key("F2")
+            assert region((112, 365, 194, 399)) == visible
+        smoke.send(link, "ToggleKeyboard")
+        editor_state(link, True, token)
+        opened = region((112, 227, 194, 263))
+        toggle()
+        assert region((112, 227, 194, 263)) != opened
+        toggle()
+        assert region((112, 227, 194, 263)) == opened
+        plain = region((951, 377, 995, 422))
+        pad(link, token, "lt")
+        assert region((951, 377, 995, 422)) != plain
+        smoke.xd("mousemove", 967, 401, "click", 1)
+        pad(link, token, "lt", False)
+        assert region((951, 377, 995, 422)) == plain
+        smoke.xd("mousemove", 967, 401, "click", 1)
+        for code in ["grave", *["num"+n for n in "1234567890"], "minus", "equal"]:
+            editor_key(link, token, code, shift=True)
+        editor_key(link, token, "enter")
+        editor_state(link, False, 0)
+        expect(link, 511, "password", "_a_-~!@#$%^&*()_+")
         page(link, 52, "limited", limit=3)
         navigate(link, "a")
         token = editor_state(link, False)

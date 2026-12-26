@@ -362,12 +362,17 @@ fn run() -> Result<()> {
     verify_touch(&delivered, &secondary_report)?;
     input.send(InputCommand::Shutdown)?;
     input.thread.join().expect("input thread completes");
-    platform
-        .commands
-        .send(PlatformCommand::Close { window: xid, pid })?;
+    platform.commands.send(PlatformCommand::Close {
+        window: xid,
+        pid,
+        start_time: evidence.identity.start_ticks,
+    })?;
     secondary.commands.send(PlatformCommand::Close {
         window: bottom_xid,
         pid: bottom_child.0.id(),
+        start_time: monitor_window
+            .start_time
+            .context("missing bottom window identity")?,
     })?;
     let closed = until("WM_DELETE_WINDOW closes the detached main window", || {
         let value = report(&game)?;

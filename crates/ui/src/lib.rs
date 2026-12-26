@@ -284,6 +284,7 @@ pub struct Context {
     editor_token: u64,
     private_surface: bool,
     pointer_action: bool,
+    last_y: Option<Instant>,
     memory: HashMap<String, Bookmark>,
     exit_token: Option<u64>,
     launch_anchors: VecDeque<(String, HomeEntry, LaunchRect)>,
@@ -1337,7 +1338,17 @@ impl Runtime {
             return;
         }
         c.pointer_action = matches!(event, Action::Click(_) | Action::Custom(_));
-        if let Some(ev) = c.filter(event) {
+        // Only a distinct physical shortcut may bypass the new-dialog guard.
+        // Pointer callbacks and A on a focused button also resolve to Y later.
+        let fresh_y = match event {
+            Action::Nav(Nav::Y) => panel::fresh_y(&mut c.last_y, Instant::now()),
+            Action::Nav(Nav::A | Nav::B | Nav::X) => {
+                c.last_y = None;
+                false
+            }
+            _ => false,
+        };
+        if let Some(ev) = c.filter(event, fresh_y) {
             self.app.handle(c, ev);
         }
         if c.active

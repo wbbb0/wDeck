@@ -745,7 +745,13 @@ def exercise_dialog(app, out, tmp):
         send(link, {"Page":page})
         send(link, {"Navigate":"y"})
         send(link, {"Ping":20})
-        assert read(link)["command"]=={"Pong":20}, "new dialog accepted held Y"
+        assert read(link)["command"]=={"Field":dict(revision=37,key="commit",value="")}, "fresh Y lost on new dialog"
+        assert read(link)["command"]=={"Pong":20}
+        page.update(revision=137, note="另一项危险操作")
+        send(link, {"Page":page})
+        send(link, {"Navigate":"y"})
+        send(link, {"Ping":120})
+        assert read(link)["command"]=={"Pong":120}, "double Y approved the next dialog"
         time.sleep(.5)
         screenshot(out, "confirm-dialog")
 
@@ -1566,7 +1572,11 @@ def exercise_wireless(app, out, tmp, role="shell"):
                        fields=[dict(row("device.confirm.apply","忘记网络"),footer=dict(nav="y",emphasis="Danger")),
                                dict(cancel,label="取消")])
         show(confirm)
-        send(link,{"Navigate":"y"})
+        if role == "home":
+            key("Menu")
+            trigger(43,confirm["fields"][0])
+        else:
+            trigger(43,confirm["fields"][0],"y")
         fence()
         time.sleep(.5)
         screenshot(out,("radio-" if role=="shell" else "radio-home-")+"confirm")

@@ -45,6 +45,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     );
     theme(&w, &appearance);
     status(&w, &indicators);
+    w.on_menu_key(|| dispatch(Action::Nav(Nav::Y)));
     w.on_action(|s| dispatch(Action::Custom(s.to_string())));
     w.on_footer_action(|s, context| dispatch(Action::Footer(s.to_string(), context)));
     w.on_select(|i| dispatch(Action::Tab(i.max(0) as usize)));
@@ -214,6 +215,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         editor_token: 0,
         private_surface: false,
         pointer_action: false,
+        last_y: None,
         memory: HashMap::new(),
         keyboard: Keyboard::default(),
         status: indicators,

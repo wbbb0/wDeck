@@ -348,10 +348,10 @@ impl Context {
         )
     }
 
-    fn page_shortcut(&mut self, nav: Nav) -> Option<Action> {
-        let (revision, key) = self
-            .panel()?
-            .footer_command(nav, std::time::Instant::now())?;
+    fn page_shortcut(&mut self, nav: Nav, fresh_y: bool) -> Option<Action> {
+        let (revision, key) =
+            self.panel()?
+                .footer_command(nav, std::time::Instant::now(), fresh_y)?;
         let remote = self.local.take().is_none();
         self.submit(revision, key, String::new(), remote)
     }
@@ -430,7 +430,7 @@ impl Context {
             .is_some_and(|panel| panel.pan(dy, dragging))
     }
 
-    pub(crate) fn filter(&mut self, mut event: Action) -> Option<Action> {
+    pub(crate) fn filter(&mut self, mut event: Action, fresh_y: bool) -> Option<Action> {
         if matches!(event, Action::Dismiss | Action::Context(_)) {
             self.adjusting = None;
         }
@@ -546,7 +546,7 @@ impl Context {
                     }
                     let (field, _) = self.panel()?.footer(Nav::X)?;
                     if self.focus_action("PageX", &field.key).as_deref() == Some(s) {
-                        return self.page_shortcut(Nav::X);
+                        return self.page_shortcut(Nav::X, false);
                     }
                     return None;
                 }
@@ -604,7 +604,7 @@ impl Context {
         }
         if let Action::Nav(n @ (Nav::Lb | Nav::Rb)) = event {
             if self.panel()?.footer(n).is_some() {
-                return self.page_shortcut(n);
+                return self.page_shortcut(n, false);
             }
         }
         let floating = self.w.get_floating_reader();
@@ -697,7 +697,7 @@ impl Context {
         }
         match event {
             Action::Nav(n @ (Nav::B | Nav::X | Nav::Y)) if self.panel()?.footer(n).is_some() => {
-                self.page_shortcut(n)
+                self.page_shortcut(n, fresh_y)
             }
             Action::Nav(Nav::B) => {
                 if let Some(local) = self.local.take() {

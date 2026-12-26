@@ -7,6 +7,13 @@ use crate::{
 use std::time::{Duration, Instant};
 use wdeck_protocol::{Control, Emphasis, Field, Nav, Page, Style};
 
+const DOUBLE_PRESS: Duration = Duration::from_millis(450);
+
+pub(crate) fn fresh_y(last: &mut Option<Instant>, now: Instant) -> bool {
+    last.replace(now)
+        .is_none_or(|previous| now.duration_since(previous) >= DOUBLE_PRESS)
+}
+
 #[derive(Default)]
 pub struct Panel {
     pub page: Page,
@@ -187,7 +194,7 @@ impl Panel {
                     || page.fields != self.page.fields))
         {
             self.button = None;
-            self.guard_until = Some(Instant::now() + Duration::from_millis(450));
+            self.guard_until = Some(Instant::now() + DOUBLE_PRESS);
         }
         self.footer = footer;
         let binding_changed = binding::is_picker(&page.id)
@@ -271,10 +278,16 @@ impl Panel {
         (fields.next().is_none() && matches!(field.control, Control::Action))
             .then_some((field, emphasis))
     }
-    pub(crate) fn footer_command(&self, nav: Nav, now: Instant) -> Option<(u64, String)> {
+    pub(crate) fn footer_command(
+        &self,
+        nav: Nav,
+        now: Instant,
+        fresh_y: bool,
+    ) -> Option<(u64, String)> {
         let (field, emphasis) = self.footer(nav)?;
         if !field.checked("")
             || (matches!(emphasis, Emphasis::Warning | Emphasis::Danger)
+                && !(nav == Nav::Y && fresh_y)
                 && self.guard_until.is_some_and(|deadline| now < deadline))
         {
             return None;
@@ -633,9 +646,12 @@ mod tests {
         assert!(!p.has_siblings());
         let p = Panel::new(p.into_page());
         for (nav, key) in [(Nav::X, "prev"), (Nav::Y, "next")] {
-            assert_eq!(p.footer_command(nav, Instant::now()), Some((7, key.into())));
+            assert_eq!(
+                p.footer_command(nav, Instant::now(), false),
+                Some((7, key.into()))
+            );
         }
-        assert_eq!(p.footer_command(Nav::A, Instant::now()), None);
+        assert_eq!(p.footer_command(Nav::A, Instant::now(), false), None);
     }
 
     #[test]
@@ -668,7 +684,7 @@ mod tests {
         assert!(p.footer(Nav::Y).unwrap().0.disabled);
         assert!(p.field().is_none());
         assert!(!p.step(Nav::Down));
-        assert_eq!(p.footer_command(Nav::Y, Instant::now()), None);
+        assert_eq!(p.footer_command(Nav::Y, Instant::now(), false), None);
         p.replace(Page::new("draft", "").fields([next, side("other", Nav::Y, Emphasis::Danger)]));
         assert!(p.footer(Nav::Y).is_none());
     }
@@ -693,7 +709,7 @@ mod tests {
         page.fields[0].label = "different path".into();
         p.replace(page);
         assert_eq!(p.focused_button(), None);
-        assert_eq!(p.footer_command(Nav::Y, Instant::now()), None);
+        assert_eq!(p.footer_command(Nav::Y, Instant::now(), false), None);
         let only = Panel::new(
             Page::new("test", "")
                 .style(Style::Confirm)
@@ -714,12 +730,30 @@ mod tests {
             let mut p = Panel::new(page.clone());
             let deadline = p.guard_until.unwrap();
             assert!(p.field().unwrap().disabled);
+            let shown = deadline - DOUBLE_PRESS;
+            let mut last = None;
+            assert!(fresh_y(&mut last, shown));
+            assert_eq!(
+                p.footer_command(Nav::Y, shown, true),
+                Some((0, "yes".into()))
+            );
+            let fast = shown + Duration::from_millis(80);
+            assert_eq!(
+                p.footer_command(Nav::Y, fast, fresh_y(&mut last, fast)),
+                None
+            );
             let early = deadline - Duration::from_millis(1);
-            assert_eq!(p.footer_command(Nav::Y, early), None);
-            assert_eq!(p.footer_command(Nav::X, early), Some((0, "prev".into())));
+            assert_eq!(p.footer_command(Nav::Y, early, false), None);
+            assert_eq!(
+                p.footer_command(Nav::X, early, false),
+                Some((0, "prev".into()))
+            );
             page.revision = 15;
             p.replace(page);
-            assert_eq!(p.footer_command(Nav::Y, deadline), Some((15, "yes".into())));
+            assert_eq!(
+                p.footer_command(Nav::Y, deadline, false),
+                Some((15, "yes".into()))
+            );
         }
     }
 

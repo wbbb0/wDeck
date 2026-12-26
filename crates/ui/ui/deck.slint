@@ -258,6 +258,7 @@ export component Deck inherits Window {
                     : self.tab==1 && recent==self.top && (!recent || self.have-recent)) };
     }
     callback action(string);
+    callback menu-key();
     callback footer-action(string,int);
     callback click(string);
     callback context(string);
@@ -280,7 +281,7 @@ export component Deck inherits Window {
             if e.repeat && (e.text==Key.Return || e.text==" " || e.text==Key.Menu || (e.modifiers.shift && e.text==Key.F10)) {return accept;}
             if e.text==Key.Return {root.action("A");return accept;}
             if e.text==" " {root.action("X");return accept;}
-            if e.text==Key.Menu || (e.modifiers.shift && e.text==Key.F10) {root.action("Y");return accept;}
+            if e.text==Key.Menu || (e.modifiers.shift && e.text==Key.F10) {root.menu-key();return accept;}
             if e.text==Key.UpArrow {root.action("Up");return accept;}
             if e.text==Key.DownArrow {root.action("Down");return accept;}
             if e.text==Key.LeftArrow {root.action("Left");return accept;}

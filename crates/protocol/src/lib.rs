@@ -75,7 +75,7 @@ mod tests {
             "attention": false
         }))
         .unwrap();
-        assert_eq!(card.terminate_run.as_deref(), Some("run"));
+        assert_eq!(card.close, None);
         assert_eq!(card.pause_run, None);
         assert!(!card.paused);
     }

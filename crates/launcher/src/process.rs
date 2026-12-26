@@ -351,8 +351,11 @@ pub(crate) fn termination_targets(
     // the process belongs to this run. Both also have to remain exclusive.
     if snapshot.processes.values().any(|process| {
         !process.dead()
-            && process.pgrp == run.process_group
             && !members.contains(&process.identity.pid)
+            && (process.pgrp == run.process_group
+                || (process.identity.start_ticks >= run.root.start_ticks
+                    && (is_descendant(&snapshot.processes, process, run.root)
+                        || snapshot.game_token(process) == Some(run.run_id))))
     }) {
         return Err(LauncherError::ProcessUnavailable);
     }
@@ -384,6 +387,8 @@ pub(crate) fn termination_targets(
             run.process_group
         };
         if pgid <= 1
+            || crate::steam::main_candidate(process)
+            || environment(process).is_some_and(|env| env.get(STEAM_TOKEN).is_some())
             || process.identity.start_ticks < run.root.start_ticks
             || !in_termination_scope(process, process.identity, pgid, group)
             || !(is_descendant(&snapshot.processes, process, run.root)
@@ -456,7 +461,7 @@ impl TerminationTarget {
         Ok(target)
     }
 
-    pub(crate) fn terminate(&self, group: &str) -> Result<()> {
+    pub(crate) fn terminate(&self, group: &str, deadline: std::time::Instant) -> Result<()> {
         match info(self.identity.pid) {
             Some(process) if in_termination_scope(&process, self.identity, self.pgid, group) => (),
             Some(process) if process.identity == self.identity && process.dead() => return Ok(()),
@@ -467,7 +472,10 @@ impl TerminationTarget {
                 }
             }
         }
-        match self.signal(libc::SIGTERM) {
+        if std::time::Instant::now() >= deadline {
+            return Err(LauncherError::ProcessUnavailable);
+        }
+        match self.signal(libc::SIGKILL) {
             Ok(()) => Ok(()),
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
             Err(_) => Err(LauncherError::ProcessUnavailable),
@@ -531,8 +539,16 @@ mod tests {
         );
         assert!(child.try_wait().unwrap().is_none());
         let target = TerminationTarget::open(current.identity, current.pgrp, group).unwrap();
-        target.terminate(group).unwrap();
-        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGTERM));
+        let now = std::time::Instant::now();
+        assert_eq!(
+            target.terminate(group, now),
+            Err(LauncherError::ProcessUnavailable)
+        );
+        assert!(child.try_wait().unwrap().is_none());
+        target
+            .terminate(group, now + std::time::Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 
     #[test]

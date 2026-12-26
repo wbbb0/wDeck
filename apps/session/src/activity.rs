@@ -28,6 +28,7 @@ enum Stage {
     Waiting,
     Running,
     Closing,
+    Ending,
     Backup,
     Failed(Failure),
     Finished,
@@ -39,6 +40,7 @@ impl Stage {
             Self::Waiting => "等待窗口",
             Self::Running => "运行中",
             Self::Closing => "已请求退出",
+            Self::Ending => "正在结束",
             Self::Backup => "检查并备份存档",
             Self::Failed(reason) => reason.label(),
             Self::Finished => "任务已结束",
@@ -49,6 +51,7 @@ impl Stage {
             Self::Preparing => "正在准备启动环境，请稍候",
             Self::Waiting => "还没有可切换的窗口。可以返回主页，窗口就绪后再切换。",
             Self::Running => "窗口已就绪",
+            Self::Ending => "正在等待游戏进程结束",
             Self::Closing => "应用尚未退出。如有保存提示，请切回应用处理。",
             Self::Backup => "完成后可以再次启动",
             Self::Failed(reason) => reason.message(),
@@ -57,11 +60,15 @@ impl Stage {
     }
 }
 
+struct ExitRequest {
+    deadline: Instant,
+    run: Option<uuid::Uuid>,
+}
 #[derive(Default)]
 pub(super) struct History {
     // Bounded session history. A failed task is not a live process.
     issues: VecDeque<(String, Failure)>,
-    closing: HashMap<String, Instant>,
+    closing: HashMap<String, ExitRequest>,
     attempts_failed: u32,
 }
 impl History {
@@ -85,13 +92,37 @@ impl History {
     pub(super) fn mark_closing(&self, cards: &mut [Card]) {
         for card in cards {
             if self.closing.contains_key(&card.id) {
-                card.subtitle = Stage::Closing.label().into();
-                card.close_label.clear();
+                card.ending = self.ending(&card.id);
+                card.subtitle = if card.ending {
+                    "正在结束"
+                } else {
+                    Stage::Closing.label()
+                }
+                .into();
+                card.close = None;
+                card.pause_run = None;
             }
         }
     }
     pub(super) fn closing(&self, id: &str) -> bool {
         self.closing.contains_key(id)
+    }
+    pub(super) fn ending(&self, id: &str) -> bool {
+        self.closing.get(id).is_some_and(|r| r.run.is_some())
+    }
+    pub(super) fn ending_run(&self, id: &str, run: uuid::Uuid, deadline: Instant) -> bool {
+        self.closing
+            .get(id)
+            .is_some_and(|r| r.run == Some(run) && r.deadline == deadline)
+    }
+    pub(super) fn end_game(&mut self, id: &str, run: uuid::Uuid, deadline: Instant) {
+        self.closing.insert(
+            id.into(),
+            ExitRequest {
+                deadline,
+                run: Some(run),
+            },
+        );
     }
     pub(super) fn clear_exit(&mut self, id: &str) {
         self.closing.remove(id);
@@ -104,7 +135,13 @@ impl History {
         } else {
             Duration::from_secs(12)
         };
-        self.closing.insert(id.into(), Instant::now() + timeout);
+        self.closing.insert(
+            id.into(),
+            ExitRequest {
+                deadline: Instant::now() + timeout,
+                run: None,
+            },
+        );
     }
     fn record(&mut self, id: &str, failure: Failure) {
         self.attempts_failed = self.attempts_failed.saturating_add(1);
@@ -112,17 +149,24 @@ impl History {
         self.issues.push_front((id.into(), failure));
         self.issues.truncate(16);
     }
-    pub(super) fn expire(&mut self) -> bool {
-        self.expire_at(Instant::now())
+    pub(super) fn expire(&mut self) -> (bool, bool) {
+        let now = Instant::now();
+        let timed_out = self
+            .closing
+            .values()
+            .any(|r| r.run.is_some() && r.deadline <= now);
+        (self.expire_at(now), timed_out)
     }
     fn expire_at(&mut self, now: Instant) -> bool {
         let n = self.closing.len();
-        self.closing.retain(|_, deadline| *deadline > now);
+        self.closing.retain(|_, request| request.deadline > now);
         self.closing.len() != n
     }
     fn stage(&self, id: &str, present: bool, preparing: bool, window: bool, backup: bool) -> Stage {
         if present {
-            if self.closing.contains_key(id) {
+            if self.ending(id) {
+                Stage::Ending
+            } else if self.closing.contains_key(id) {
                 Stage::Closing
             } else if window {
                 Stage::Running
@@ -179,7 +223,9 @@ impl Core {
         )
     }
     fn background_exit(&self, id: &str) -> Option<tasks::BackgroundExit> {
-        if self.activity.closing.contains_key(id) || (id == "steam" && self.monitor.install_pending)
+        if self.activity.closing(id)
+            || self.pause.awaiting_close(id)
+            || (id == "steam" && self.monitor.install_pending)
         {
             return None;
         }
@@ -277,7 +323,7 @@ impl Core {
     }
     pub(super) fn openable_task(&self, id: &str) -> bool {
         matches!(id, updater::SYSTEM | updater::CLIENT)
-            || self.known_task(id)
+            || self.switchable_task(id)
             || self.tasks.present(id)
             || self.pending_backups.contains(id)
             || self.activity.failure(id).is_some()
@@ -286,7 +332,7 @@ impl Core {
         if matches!(id, updater::SYSTEM | updater::CLIENT) {
             return self.update_task(id == updater::SYSTEM);
         }
-        if self.known_task(id) {
+        if self.switchable_task(id) {
             return self.go(id);
         }
         if self.openable_task(id) {
@@ -314,7 +360,7 @@ impl Core {
         let mut page = Page::new(format!("task.{id}"), name).note(stage.label());
         page.art = art;
         page.push(Field::new("status", stage.detail()).readonly());
-        if self.known_task(id) {
+        if self.switchable_task(id) {
             page.push(Field::new("visit", "切换到窗口").action());
         } else if let Some(exit) = self.background_exit(id) {
             let label = match exit {
@@ -356,7 +402,7 @@ impl Core {
         page
     }
     pub(super) fn activity_action(&mut self, id: &str, action: &str) -> Result<()> {
-        if action == "visit" && self.known_task(id) {
+        if action == "visit" && self.switchable_task(id) {
             self.pop(Role::Home)?;
             return self.go(id);
         }
@@ -408,6 +454,33 @@ mod tests {
         assert_eq!(h.stage("a", false, false, false, false), Stage::Finished);
     }
     #[test]
+    fn ending_blocks_both_shortcuts_and_rejects_a_previous_run() {
+        let mut h = History::default();
+        let run = uuid::Uuid::new_v4();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        h.end_game("game", run, deadline);
+        let mut cards = [Card {
+            id: "game".into(),
+            close: Some(TaskClose::EndGame {
+                run: run.to_string(),
+            }),
+            pause_run: Some(run.to_string()),
+            ..Default::default()
+        }];
+        h.mark_closing(&mut cards);
+        assert!(cards[0].ending && cards[0].close.is_none() && cards[0].pause_run.is_none());
+        assert!(h.ending_run("game", run, deadline));
+        h.end_game("game", run, deadline + Duration::from_millis(1));
+        assert!(!h.ending_run("game", run, deadline));
+        assert_eq!(h.stage("game", true, true, false, false), Stage::Ending);
+        h.begin("game");
+        h.end_game("game", uuid::Uuid::new_v4(), deadline);
+        assert!(!h.ending_run("game", run, deadline));
+        assert!(h.expire_at(Instant::now() + Duration::from_secs(9)));
+        assert!(!h.closing("game"));
+    }
+
+    #[test]
     fn steam_exit_stays_pending_until_a_reply_or_the_worker_deadline() {
         let mut h = History::default();
         h.requested_exit("steam");
@@ -432,7 +505,7 @@ mod tests {
         h.requested_exit("missing");
         let mut cards = [Card {
             id: "running".into(),
-            close_label: "关闭窗口".into(),
+            close: Some(TaskClose::Steam),
             ..Default::default()
         }];
         let before = cards.clone();
@@ -440,7 +513,7 @@ mod tests {
         assert_eq!(cards, before);
         h.requested_exit("running");
         h.mark_closing(&mut cards);
-        assert!(cards[0].close_label.is_empty());
+        assert!(cards[0].close.is_none());
         assert_eq!(cards[0].subtitle, Stage::Closing.label());
     }
     #[test]

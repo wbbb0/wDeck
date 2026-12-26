@@ -69,10 +69,7 @@ pub enum Command {
     },
     Close {
         id: String,
-    },
-    Terminate {
-        id: String,
-        run: String,
+        action: TaskClose,
     },
     Pause {
         id: String,

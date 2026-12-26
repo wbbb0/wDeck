@@ -38,6 +38,9 @@ fn only_a_committed_departure_arms_the_timer() {
     r.close = Some((start + WAIT, Close::Terminate));
     r.scene(false, start, true, false);
     assert!(r.due.is_none());
+    assert!(s.awaiting_close("game"));
+    s.forget("game");
+    assert!(!s.awaiting_close("game"));
 }
 
 #[test]

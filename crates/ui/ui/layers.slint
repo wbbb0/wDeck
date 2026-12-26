@@ -198,9 +198,9 @@ export component Switcher inherits Rectangle {
     private property <length> line:max(1px, root.card-area/2);
     private property <length> card-width:max(1px, root.pitch - 16*Palette.u);
     private property <length> art-height:max(1px,root.line - 46*Palette.u);
-    private property <length> menu-size:38*Palette.u;
-    private property <length> menu-inset:7*Palette.u;
-    private property <length> menu-x:root.card-width - root.menu-size - root.menu-inset;
+    private property <length> close-size:38*Palette.u;
+    private property <length> close-inset:7*Palette.u;
+    private property <length> close-x:root.card-width - root.close-size - root.close-inset;
     private property <bool> home-entry:root.motion-mode==MotionPhase.enter && root.anchor-card.id=="";
     private property <bool> reveal:root.motion-mode==MotionPhase.reveal-home;
     private property <bool> shrink-home:root.motion-mode==MotionPhase.shrink-home;
@@ -226,33 +226,37 @@ export component Switcher inherits Rectangle {
         track:=ScrollViewport {
             width:parent.width;height:parent.height;top:root.data.scroll*root.line;direct:true;
             for task[i] in root.data.lines : Rectangle {
-                property <bool> paused:task.kind=="task-paused";
+                property <bool> show-status:task.kind=="task-paused" || task.kind=="task-ending";
                 x:32*Palette.u + mod(i + root.data.offset,3)*root.pitch;
                 y:6*Palette.u + floor((i + root.data.offset)/3)*root.line + root.shift;
                 width:root.card-width; height:root.art-height + 34*Palette.u;
                 opacity:root.cards-opacity;
-                accessible-role:button;accessible-label:self.paused ? task.title + " · " + task.note : task.title;
+                accessible-role:button;accessible-label:self.show-status ? task.title + " · " + task.note : task.title;
                 if !root.task-move || task.id!=root.anchor-card.id : TaskArt {
                     y:0px;x:0px;width:parent.width;height:root.art-height;item:task;border-radius:14*Palette.u;
                     preview-opacity:root.snapshot-opacity(task.id);
                 }
                 if task.details && (!root.task-move || task.id!=root.anchor-card.id) : Rectangle {
-                    x:root.menu-x;y:root.menu-inset;width:root.menu-size;height:self.width;
+                    x:root.close-x;y:root.close-inset;width:root.close-size;height:self.width;
                     border-radius:9*Palette.u;background:Palette.paper;border-width:1px;border-color:Palette.line;
-                    accessible-role:button;accessible-label:"任务操作";
-                    Glyph {kind:"more";ink:Palette.ink;width:20*Palette.u;
-                        x:(parent.width - self.width)/2;y:self.x;}
+                    accessible-role:button;accessible-label:"关闭任务";
+                    Path {
+                        width:14*Palette.u;height:self.width;x:(parent.width - self.width)/2;y:self.x;
+                        viewbox-width:14;viewbox-height:14;stroke:Palette.ink;stroke-width:2*Palette.u;
+                        commands:"M 2 2 L 12 12 M 12 2 L 2 12";
+                    }
                 }
                 Rectangle {
                     y:root.art-height;width:parent.width;height:34*Palette.u;
+                    property <bool> show-status:parent.show-status;
                     property <length> title-width:max(0px, usage.x - 39*Palette.u);
                     opacity:root.task-move && task.id==root.anchor-card.id ? root.shape : 1;
                     Glyph {x:8*Palette.u;y:8*Palette.u;width:17*Palette.u;kind:task.icon;
                         ink:task.on ? Palette.accent-edge : Palette.subtle;}
                     Label {x:32*Palette.u;y:0px;width:parent.title-width;
-                        height:task.kind=="task-paused" ? 19*Palette.u : parent.height;text:task.title;
+                        height:parent.show-status ? 19*Palette.u : parent.height;text:task.title;
                         font-size:14*Palette.u;font-weight:700;}
-                    if task.kind=="task-paused" : Label {
+                    if self.show-status : Label {
                         x:32*Palette.u;y:18*Palette.u;width:parent.title-width;height:14*Palette.u;
                         text:task.note;font-size:11*Palette.u;font-weight:700;color:Palette.accent-ink;
                     }
@@ -282,13 +286,13 @@ export component Switcher inherits Rectangle {
                 && self.card-x<root.card-width && self.card-y<root.art-height + 34*Palette.u
                 && self.index>=0 && self.index<root.data.lines.length;
             property <string> card-id:self.on-card ? root.data.lines[self.index].id : "";
-            property <bool> on-menu:self.on-card && root.data.lines[self.index].details
-                && self.card-x>=root.menu-x && self.card-x<root.menu-x + root.menu-size
-                && self.card-y>=root.menu-inset && self.card-y<root.menu-inset + root.menu-size;
-            identity:self.on-card ? (self.on-menu ? "menu:" : "card:") + self.card-id : "";
+            property <bool> on-close:self.on-card && root.data.lines[self.index].details
+                && self.card-x>=root.close-x && self.card-x<root.close-x + root.close-size
+                && self.card-y>=root.close-inset && self.card-y<root.close-inset + root.close-size;
+            identity:self.on-card ? (self.on-close ? "close:" : "card:") + self.card-id : "";
             pan(phase,dy)=>{root.pan(phase,dy);}
             tap=>{
-                if self.on-menu {root.menu(self.card-id);}
+                if self.on-close {root.menu(self.card-id);}
                 else if self.on-card {root.click(self.card-id);}
                 else {root.outside();}
             }

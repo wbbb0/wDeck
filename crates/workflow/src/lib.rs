@@ -385,19 +385,21 @@ impl Workflow {
                 }
                 .into(),
                 art: task.art.icon.clone(),
-                close_label: if matches!(task.step, Step::Done | Step::Review) {
-                    "关闭".into()
-                } else if task.step == Step::Cancelling {
-                    "关闭面板".into()
-                } else if task.existing.is_some() {
-                    "取消编辑".into()
-                } else if task.relocation.is_some() {
-                    "取消移动".into()
-                } else if matches!(task.step, Step::TrashConfirm | Step::Trashing) {
-                    "关闭".into()
-                } else {
-                    "取消导入".into()
-                },
+                close: Some(wdeck_protocol::TaskClose::Internal {
+                    label: if matches!(task.step, Step::Done | Step::Review) {
+                        "关闭".into()
+                    } else if task.step == Step::Cancelling {
+                        "关闭面板".into()
+                    } else if task.existing.is_some() {
+                        "取消编辑".into()
+                    } else if task.relocation.is_some() {
+                        "取消移动".into()
+                    } else if matches!(task.step, Step::TrashConfirm | Step::Trashing) {
+                        "关闭".into()
+                    } else {
+                        "取消导入".into()
+                    },
+                }),
                 attention: task.issue.is_some()
                     || matches!(
                         task.step,

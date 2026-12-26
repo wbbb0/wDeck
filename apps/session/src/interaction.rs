@@ -152,10 +152,10 @@ impl Core {
             Command::Back if r == Role::Home && self.dismiss_launch_card() => {}
             Command::Back => self.back(r)?,
             Command::Exit => match r {
-                Role::Files => self.close("files")?,
+                Role::Files => self.close_internal("files")?,
                 Role::Import => {
                     if let Some(key) = self.owner_task() {
-                        self.close(&key)?;
+                        self.close_internal(&key)?;
                     }
                 }
                 Role::Home => self.open(r, Route::Power)?,
@@ -188,14 +188,11 @@ impl Core {
             {
                 self.update_task(true)?
             }
-            Command::Switch { id } if r == Role::Switcher && self.known_task(&id) => {
+            Command::Switch { id } if r == Role::Switcher && self.switchable_task(&id) => {
                 self.depart(&id, 0)?
             }
             Command::Switch { .. } if r == Role::Switcher => self.cards(),
-            Command::Close { id } if r == Role::Switcher => self.close(&id)?,
-            Command::Terminate { id, run } if r == Role::Switcher => {
-                self.terminate_run(&id, &run)?
-            }
+            Command::Close { id, action } if r == Role::Switcher => self.close(&id, action)?,
             Command::Pause { id, run, paused } if r == Role::Switcher => {
                 self.manual_pause(&id, &run, paused)?
             }
@@ -278,7 +275,7 @@ impl Core {
                 }
                 if last {
                     if self.focus.epoch == previous {
-                        self.close("files")?;
+                        self.close_internal("files")?;
                     } else {
                         self.retire_files();
                     }

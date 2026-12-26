@@ -278,6 +278,11 @@ fn termination_signals_only_owned_run_in_a_delegated_unit() {
         .any(|member| member.identity.pid == game_child));
     assert!(requested.can_terminate());
     assert!(sibling.can_terminate());
+    assert_eq!(
+        requested.terminate_owned(std::time::Instant::now()),
+        Err(LauncherError::ProcessUnavailable)
+    );
+    assert!(requested.try_wait().unwrap().is_none());
 
     // This child belongs to the test, not either launched run. Simulate an
     // external process mistakenly migrated into the game's delegated scope.
@@ -289,7 +294,7 @@ fn termination_signals_only_owned_run_in_a_delegated_unit() {
     fs::write(scope.join("cgroup.procs"), foreign.id().to_string()).unwrap();
     assert!(!requested.can_terminate());
     assert_eq!(
-        requested.terminate_owned(),
+        requested.terminate_owned(std::time::Instant::now() + std::time::Duration::from_secs(3)),
         Err(LauncherError::ProcessUnavailable)
     );
     assert!(foreign.try_wait().unwrap().is_none());
@@ -311,23 +316,33 @@ fn termination_signals_only_owned_run_in_a_delegated_unit() {
     assert!(!requested.can_terminate());
     fs::write(scope.join("cgroup.procs"), borrowed_group.id().to_string()).unwrap();
     assert_eq!(
-        requested.terminate_owned(),
+        requested.terminate_owned(std::time::Instant::now() + std::time::Duration::from_secs(3)),
         Err(LauncherError::ProcessUnavailable)
     );
     assert!(requested.try_wait().unwrap().is_none());
     assert!(borrowed_group.wait().unwrap().success());
 
-    requested.terminate_owned().unwrap();
+    assert_eq!(
+        requested
+            .terminate_owned(std::time::Instant::now() + std::time::Duration::from_secs(3))
+            .unwrap(),
+        wdeck_launcher::EndDelivery::Complete
+    );
     let status = wait_for(|| requested.try_wait().unwrap());
-    assert!(status.signal() == Some(libc::SIGTERM) || status.code() == Some(128 + libc::SIGTERM));
+    assert!(status.signal() == Some(libc::SIGKILL) || status.code() == Some(128 + libc::SIGKILL));
     wait_for(|| requested.processes().unwrap().is_empty().then_some(()));
     assert!(!requested.can_terminate());
     assert!(sibling.try_wait().unwrap().is_none());
     assert!(foreign.try_wait().unwrap().is_none());
-    sibling.terminate_owned().unwrap();
+    assert_eq!(
+        sibling
+            .terminate_owned(std::time::Instant::now() + std::time::Duration::from_secs(3))
+            .unwrap(),
+        wdeck_launcher::EndDelivery::Complete
+    );
     assert_eq!(
         wait_for(|| sibling.try_wait().unwrap()).signal(),
-        Some(libc::SIGTERM)
+        Some(libc::SIGKILL)
     );
 
     // An explicit caller-created scope is valid for launch but cannot grant
@@ -347,7 +362,7 @@ fn termination_signals_only_owned_run_in_a_delegated_unit() {
     assert!(borrowed.freezer().is_none());
     assert!(!borrowed.can_terminate());
     assert_eq!(
-        borrowed.terminate_owned(),
+        borrowed.terminate_owned(std::time::Instant::now() + std::time::Duration::from_secs(3)),
         Err(LauncherError::CgroupUnavailable)
     );
     assert!(borrowed.wait().unwrap().success());

@@ -58,6 +58,13 @@ pub struct LaunchedGame {
     scope: Option<std::sync::Arc<crate::cgroup::OwnedScope>>,
 }
 
+/// Signal delivery is distinct from observing the end of the process tree.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EndDelivery {
+    Complete,
+    Partial,
+}
+
 impl LaunchedGame {
     /// Take the exclusive freezer handle for a directly launched game.
     /// Perform freezer operations on a worker, where membership can be verified.
@@ -119,16 +126,30 @@ impl LaunchedGame {
         }
     }
 
-    /// Request a graceful exit through pidfds for this launch's verified scope.
-    /// Successful delivery does not imply that the application has exited.
-    pub fn terminate_owned(&self) -> Result<()> {
+    /// End only the verified game members through pinned pidfds. The host
+    /// and compositor of a nested launch must be allowed to reap the game.
+    /// An error means that authorization failed or no target was reached.
+    pub fn terminate_owned(&self, deadline: std::time::Instant) -> Result<EndDelivery> {
         #[cfg(target_os = "linux")]
         {
             let (group, targets) = self.termination_targets()?;
-            for target in targets {
-                target.terminate(&group)?;
+            // The membership census may have outlived the session's request.
+            if std::time::Instant::now() >= deadline {
+                return Err(LauncherError::ProcessUnavailable);
             }
-            Ok(())
+            let total = targets.len();
+            let delivered = targets
+                .into_iter()
+                .filter(|target| target.terminate(&group, deadline).is_ok())
+                .count();
+            if delivered == 0 {
+                return Err(LauncherError::ProcessUnavailable);
+            }
+            Ok(if delivered == total {
+                EndDelivery::Complete
+            } else {
+                EndDelivery::Partial
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -748,7 +769,7 @@ printf 'host %s' "$?" > orderly
         fs::write(scope.join("cgroup.procs"), other.id().to_string()).unwrap();
         assert!(!game.can_terminate());
         assert_eq!(
-            game.terminate_owned(),
+            game.terminate_owned(std::time::Instant::now() + std::time::Duration::from_secs(3)),
             Err(LauncherError::ProcessUnavailable)
         );
         assert!(other.try_wait().unwrap().is_none());
@@ -758,7 +779,11 @@ printf 'host %s' "$?" > orderly
             other.id().to_string(),
         )
         .unwrap();
-        game.terminate_owned().unwrap();
+        assert_eq!(
+            game.terminate_owned(std::time::Instant::now() + std::time::Duration::from_secs(3))
+                .unwrap(),
+            EndDelivery::Complete
+        );
         while game.try_wait().unwrap().is_none() {
             wait();
         }

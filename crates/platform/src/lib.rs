@@ -111,6 +111,7 @@ pub enum Command {
     Close {
         window: u32,
         pid: u32,
+        start_time: u64,
     },
     /// Allow verified native popup menus during this keyboard/mouse lease.
     FollowMenus {
@@ -186,7 +187,11 @@ pub fn close_inner_window(display: &str, owners: &[(u32, u64)]) -> Result<(), St
     if inner.keyboard_focus()? != focused {
         return Err("nested focus changed".into());
     }
-    inner.close(picked.window, picked.pid)
+    inner.close(
+        picked.window,
+        picked.pid,
+        picked.start_time.ok_or("no process identity")?,
+    )
 }
 
 pub fn spawn(display: Option<String>) -> io::Result<Platform> {

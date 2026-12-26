@@ -4,7 +4,7 @@ use crate::{db::Record, focus::Target};
 use std::collections::{HashMap, HashSet};
 use wdeck_launcher::ProcessIdentity as Process;
 use wdeck_platform::WindowInfo;
-use wdeck_protocol::{Card, Role, WindowPreview};
+use wdeck_protocol::{Card, Role, TaskClose, WindowPreview};
 
 pub(super) fn preview(w: &WindowInfo, blurred: bool) -> Option<WindowPreview> {
     if !w.previewable() {
@@ -46,7 +46,7 @@ pub(super) enum BackgroundExit {
 pub struct Tasks {
     pub windows: Vec<WindowInfo>,
     pub groups: HashMap<String, Vec<Process>>,
-    pub stoppable: HashMap<String, crate::run::StopOffer>,
+    pub stoppable: HashMap<String, uuid::Uuid>,
     pub nested: HashMap<String, uuid::Uuid>,
     pub steam_games: HashSet<String>,
     pub steam_ready: bool,
@@ -91,7 +91,7 @@ impl Tasks {
         }
         let offer = self.stoppable.get(id)?;
         (!self.steam_games.contains(id) && games.iter().any(|r| r.steam.is_none() && r.id() == id))
-            .then_some(BackgroundExit::Local(offer.run))
+            .then_some(BackgroundExit::Local(*offer))
     }
     pub fn sole_game(&self, id: &str, pending: &HashMap<String, std::time::Instant>) -> bool {
         self.install(id).is_some()
@@ -289,17 +289,21 @@ impl Tasks {
                 subtitle: "运行中".into(),
                 ..Default::default()
             };
-            if w.supports_delete {
-                card.close_label = "关闭窗口".into();
+            if w.supports_delete && w.pid != 0 {
+                card.close = w.start_time.map(|start_time| TaskClose::Window {
+                    window: w.window,
+                    pid: w.pid,
+                    start_time,
+                });
             }
             if key == "steam" {
                 card.title = "Steam".into();
                 card.preview = preview(w, blurred_apps.contains(":steam"));
                 let busy = self.steam_busy(games, pending);
                 if self.steam_ready && !busy {
-                    card.close_label = "退出 Steam".into()
+                    card.close = Some(TaskClose::Steam)
                 } else {
-                    card.close_label.clear()
+                    card.close = None
                 }
                 if !self.steam_games.is_empty() {
                     card.subtitle = "游戏运行中".into();
@@ -310,12 +314,10 @@ impl Tasks {
                 card.title = r.install.name.clone();
                 card.preview = preview(w, r.options.blur_task_preview);
                 if r.steam.is_none() {
-                    if let Some(offer) = self
-                        .stoppable
-                        .get(key)
-                        .filter(|o| o.after_close || card.close_label.is_empty())
-                    {
-                        card.terminate_run = Some(offer.run.to_string());
+                    if let Some(run) = self.stoppable.get(key) {
+                        card.close = Some(TaskClose::EndGame {
+                            run: run.to_string(),
+                        });
                     }
                 }
                 card.art = r.install.art.cover.clone();
@@ -386,7 +388,7 @@ mod tests {
                 .into_iter()
                 .find(|c| c.id == "steam")
                 .unwrap();
-            assert_eq!(c.close_label.is_empty(), busy);
+            assert_eq!(c.close.is_none(), busy);
         };
         let mut pending = HashMap::new();
         check(&tasks, &pending, false);
@@ -504,6 +506,49 @@ mod tests {
     }
 
     #[test]
+    fn only_a_verified_local_run_replaces_window_close() {
+        let mut t = Tasks::default();
+        let mut record = steam_record();
+        let id = record.id();
+        let run = uuid::Uuid::new_v4();
+        t.groups.insert(id.clone(), vec![process()]);
+        t.windows.push(window());
+        let action = |t: &Tasks, r: &Record| {
+            t.cards(
+                std::slice::from_ref(r),
+                &[],
+                &HashSet::new(),
+                &HashMap::new(),
+                |_, _| false,
+            )[0]
+            .close
+            .clone()
+        };
+        let window_close = Some(TaskClose::Window {
+            window: 501,
+            pid: 12,
+            start_time: 48,
+        });
+        t.stoppable.insert(id.clone(), run);
+        assert_eq!(action(&t, &record), window_close);
+        record.steam = None;
+        record.install.runner = wdeck_protocol::Runner::Native;
+        let end = Some(TaskClose::EndGame {
+            run: run.to_string(),
+        });
+        assert_eq!(action(&t, &record), end);
+        t.windows[0].supports_delete = false;
+        assert_eq!(action(&t, &record), end);
+        t.stoppable.clear();
+        assert_eq!(action(&t, &record), None);
+        t.windows[0].supports_delete = true;
+        assert_eq!(action(&t, &record), window_close);
+        t.windows[0].window += 1;
+        assert_ne!(action(&t, &record), window_close);
+        t.windows[0].start_time = None;
+        assert!(action(&t, &record).is_none());
+    }
+    #[test]
     fn background_exit_is_bound_to_the_current_headless_instance() {
         let mut t = Tasks {
             steam_ready: true,
@@ -526,19 +571,13 @@ mod tests {
         let id = games[0].id();
         t.groups.insert(id.clone(), vec![process()]);
         let run = uuid::Uuid::new_v4();
-        t.stoppable.insert(
-            id.clone(),
-            crate::run::StopOffer {
-                run,
-                after_close: false,
-            },
-        );
+        t.stoppable.insert(id.clone(), run);
         assert!(t.background_exit(&id, &games, &pending).is_none());
         games[0].steam = None;
         games[0].install.runner = wdeck_protocol::Runner::Native;
         let offer = t.background_exit(&id, &games, &pending);
         assert_eq!(offer, Some(BackgroundExit::Local(run)));
-        t.stoppable.get_mut(&id).unwrap().run = uuid::Uuid::new_v4();
+        *t.stoppable.get_mut(&id).unwrap() = uuid::Uuid::new_v4();
         assert_ne!(offer, t.background_exit(&id, &games, &pending));
         t.windows.push(window());
         assert!(t.background_exit(&id, &games, &pending).is_none());
@@ -739,7 +778,7 @@ mod tests {
         assert!(t.owner(&w).is_none());
         t.windows.push(w.clone());
         let cards = t.cards(&[], &[], &HashSet::new(), &HashMap::new(), |_, _| false);
-        assert!(cards.iter().all(|c| c.close_label.is_empty()));
+        assert!(cards.iter().all(|c| c.close.is_none()));
         w.pid_verified = true;
         t.groups.insert("second".into(), vec![p]);
         assert!(t.owner(&w).is_none());

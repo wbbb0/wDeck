@@ -316,6 +316,12 @@ impl Core {
             .verified(role, self.ui.pid(role)?, window)
             .then_some(window)
     }
+    pub(super) fn ending_task(&self, id: &str) -> bool {
+        self.activity.ending(id) || self.pause.awaiting_close(id)
+    }
+    pub(super) fn switchable_task(&self, id: &str) -> bool {
+        !self.ending_task(id) && self.known_task(id)
+    }
     pub(super) fn known_task(&self, id: &str) -> bool {
         match role_of(id) {
             Some(Role::Home) => true,
@@ -523,6 +529,9 @@ impl Core {
         self.recover_scene(scene)
     }
     pub(super) fn go(&mut self, id: &str) -> Result<()> {
+        if self.ending_task(id) {
+            return Ok(());
+        }
         if let Some(role) = role_of(id) {
             if role == Role::Import && !self.known_task(id) {
                 return Ok(());
@@ -604,7 +613,7 @@ impl Core {
     }
     pub(super) fn resume(&mut self) -> Result<()> {
         if let Some(base) = self.focus.base().cloned() {
-            if self.known_task(&base.task) {
+            if self.switchable_task(&base.task) {
                 return self.go(&base.task);
             }
         }
@@ -984,7 +993,7 @@ impl Core {
         Ok(())
     }
     fn previous(&mut self) -> Result<()> {
-        let key = self.focus.last(|k| self.known_task(k));
+        let key = self.focus.last(|k| self.switchable_task(k));
         self.slide_task(&key)
     }
     fn shortcut(&mut self, action: Shortcut) -> Result<()> {

@@ -119,6 +119,9 @@ impl State {
             self.runs.insert(task, run);
         }
     }
+    pub fn awaiting_close(&self, task: &str) -> bool {
+        self.runs.get(task).is_some_and(|r| r.close.is_some())
+    }
     pub fn forget(&mut self, task: &str) {
         if self.runs.remove(task).is_some() {
             self.worker.signal();
@@ -222,6 +225,12 @@ impl Core {
         let Some(run) = self.pause.runs.get(&card.id) else {
             return;
         };
+        if run.close.is_some() {
+            card.close = None;
+            card.ending = true;
+            card.subtitle = "正在结束".into();
+            return;
+        }
         card.paused = run.paused;
         if card.paused {
             card.subtitle = "已暂停".into();
@@ -433,7 +442,7 @@ impl Core {
         match action {
             Close::Terminate => {
                 ensure!(
-                    self.tasks.stoppable.get(task).is_some_and(|s| s.run == run),
+                    self.tasks.stoppable.get(task) == Some(&run),
                     "expired exit offer"
                 );
                 self.stop_local_run(task, run)
@@ -449,6 +458,7 @@ impl Core {
                         task: task.into(),
                         window: w.window,
                         pid: w.pid,
+                        start_time: w.start_time.context("missing process identity")?,
                     },
                     false,
                 )

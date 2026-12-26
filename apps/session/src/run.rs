@@ -19,12 +19,12 @@ use wdeck_protocol::Runner;
 pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(90);
 const EXPIRED: &str = "启动准备超时，已取消";
 pub enum Start {
-    RequestedClose(String),
     CloseNested {
         task: String,
         run: Uuid,
     },
     Terminate {
+        deadline: Instant,
         task: String,
         run: Uuid,
     },
@@ -48,7 +48,13 @@ pub enum Update {
     Freezer(String, Uuid, Box<launch::GameFreezer>),
     Resources(String, wdeck_launcher::ResourceGroup),
     Nested(String, Uuid),
-    StopOffer(String, Option<StopOffer>),
+    StopOffer(String, Option<Uuid>),
+    EndResult {
+        deadline: Instant,
+        task: String,
+        run: Uuid,
+        result: launch::Result<launch::EndDelivery>,
+    },
     Warning(&'static str),
     SteamStarting,
     SteamRestartReady(Instant),
@@ -83,33 +89,21 @@ struct Native {
     empty: Option<Instant>,
     last: Vec<Process>,
     exit: ExitEvidence,
-    closing: Option<Instant>,
-    offer: Option<StopOffer>,
-}
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub struct StopOffer {
-    pub run: Uuid,
-    pub after_close: bool,
+    offer: Option<Uuid>,
+    retry_offer: Option<Instant>,
 }
 impl Native {
+    // A transient membership race must not make a stable game permanently
+    // unmanageable. Retry once per change, never once per polling cycle.
     fn refresh_offer(&mut self, key: &str, changed: bool, tx: &Sender<Update>) {
-        let after_close = self
-            .closing
-            .is_some_and(|t| t.elapsed() >= Duration::from_secs(4));
-        let due = after_close && !self.offer.is_some_and(|o| o.after_close);
-        // Check on membership changes or once when normal close times out.
-        // Opening pidfds is not part of the normal polling path.
-        if !changed && !due {
+        if !changed && self.retry_offer.is_none_or(|due| due > Instant::now()) {
             return;
         }
-        if due {
-            self.closing = None;
-        }
-        let next = (!self.last.is_empty() && self.handle.can_terminate()).then(|| StopOffer {
-            run: self.handle.identity().run_id,
-            after_close: after_close || self.offer.is_some_and(|o| o.after_close),
-        });
-        if next != self.offer {
+        let eligible = !self.last.is_empty() && self.handle.resources().is_some();
+        let next = (eligible && self.handle.can_terminate()).then(|| self.handle.identity().run_id);
+        self.retry_offer = (changed && eligible && next.is_none())
+            .then(|| Instant::now() + Duration::from_secs(1));
+        if self.offer != next {
             self.offer = next;
             let _ = tx.send(Update::StopOffer(key.to_owned(), next));
         }
@@ -304,7 +298,7 @@ fn start_game(
         empty: None,
         last: vec![],
         exit: ExitEvidence::default(),
-        closing: None,
+        retry_offer: None,
         offer: None,
     })
 }
@@ -561,18 +555,12 @@ impl Runtime {
                 let mut force = false;
                 if let Some(action) = incoming {
                     match action {
-                        Start::RequestedClose(task) => {
-                            if let Some(game) = active.get_mut(&task) {
-                                game.closing = Some(Instant::now());
-                            }
-                        }
                         Start::CloseNested { task, run } => {
                             let Some(game) = active.get_mut(&task).filter(|g| {
                                 g.handle.identity().run_id == run && g.handle.is_nested()
                             }) else {
                                 continue;
                             };
-                            game.closing = Some(Instant::now());
                             let target = game.handle.nested_windows();
                             let report = tx.clone();
                             thread::spawn(move || {
@@ -582,17 +570,34 @@ impl Runtime {
                                 }
                             });
                         }
-                        Start::Terminate { task, run } => {
-                            if let Some(game) = active
+                        Start::Terminate {
+                            task,
+                            run,
+                            deadline,
+                        } => {
+                            if Instant::now() >= deadline {
+                                continue;
+                            }
+                            let Some(game) = active
                                 .get_mut(&task)
                                 .filter(|g| g.handle.identity().run_id == run)
-                            {
+                            else {
+                                continue;
+                            };
+                            let result = game.handle.terminate_owned(deadline);
+                            if result.is_ok() {
                                 game.exit.uncertain = true;
-                                if game.handle.terminate_owned().is_err() {
-                                    let _ = tx
-                                        .send(Update::Warning("无法确认全部进程均已收到退出请求"));
-                                }
                             }
+                            if !matches!(result, Ok(launch::EndDelivery::Complete)) {
+                                game.refresh_offer(&task, true, &tx);
+                            }
+                            let _ = tx.send(Update::EndResult {
+                                task,
+                                run,
+                                deadline,
+                                result,
+                            });
+                            force = true;
                         }
                         Start::Stop => break,
                         Start::Windows(ids) => {
@@ -857,6 +862,17 @@ mod tests {
     use super::*;
     #[test]
     fn delayed_writer_after_wrapper_exit_is_archived_separately() -> anyhow::Result<()> {
+        exercise_game_exit(false)
+    }
+
+    #[test]
+    #[ignore = "requires an isolated cgroup-v2 delegated unit and WDECK_MANAGED=1"]
+    fn ending_a_managed_game_reaps_before_backup_and_protects_the_last_clean_save(
+    ) -> anyhow::Result<()> {
+        exercise_game_exit(true)
+    }
+
+    fn exercise_game_exit(end: bool) -> anyhow::Result<()> {
         use wdeck_saves::{RootIdentity, SaveStore, SnapshotKind};
         let temp = tempfile::tempdir()?;
         let base = temp.path().canonicalize()?;
@@ -876,7 +892,15 @@ mod tests {
         let entry = game.join("入口/start");
         // Have a separate process install the script. Descriptors held by a
         // concurrent fork in this test binary can otherwise cause ETXTBSY.
-        let wrapper = r#"#!/bin/sh
+        let wrapper = if end {
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 2
+trap '' TERM
+printf late > save/記録
+exec /bin/sleep 18
+"#
+        } else {
+            r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 2
 /usr/bin/setsid /bin/sh -c '
   echo $$ > writer
@@ -887,7 +911,8 @@ cd "$(dirname "$0")" || exit 2
   exit 9
 ' &
 exit 0
-"#;
+"#
+        };
         assert!(std::process::Command::new("/bin/sh")
             .args([
                 "-c",
@@ -945,7 +970,25 @@ exit 0
         let mut finished = false;
         loop {
             match runtime.messages.recv_deadline(deadline)? {
-                Update::Processes(_, ids) if !saw_writer => {
+                Update::StopOffer(task, Some(run)) if end => {
+                    assert_eq!(task, id.to_string());
+                    assert_eq!(fs::read(game.join("入口/save/記録"))?, b"late");
+                    assert!(store.lock(id).is_err());
+                    runtime
+                        .requests
+                        .send(Start::Terminate {
+                            task,
+                            run,
+                            deadline,
+                        })
+                        .unwrap();
+                }
+                Update::EndResult { task, result, .. } if end => {
+                    assert_eq!(task, id.to_string());
+                    assert_eq!(result, Ok(launch::EndDelivery::Complete));
+                    saw_writer = true;
+                }
+                Update::Processes(_, ids) if !end && !saw_writer => {
                     if let Ok(writer) = fs::read_to_string(game.join("入口/writer")) {
                         if ids.iter().any(|p| p.pid.to_string() == writer.trim()) {
                             saw_writer = true;

@@ -16,7 +16,9 @@ client, read, send, xd, quick_page = (
 
 def card(index):
     return dict(id=f"app:fixture-{index}", title=f"Task {index}", subtitle="Fixture",
-                art="", close_label="关闭窗口", foreground=index == 0, attention=False)
+                art="", close={"Window": dict(window=100 + index, pid=200 + index,
+                                               start_time=30 + index)},
+                foreground=index == 0, attention=False)
 
 
 def expect(link, command, generation=None):
@@ -48,14 +50,15 @@ def exercise(link, window, output):
         return frame
 
     game = dict(card(1), id="game:pause-fixture", title="Pause fixture",
-                subtitle="运行中", pause_run="run-1", terminate_run="run-1", foreground=True)
+                subtitle="运行中", pause_run="run-1", close={"EndGame": dict(run="run-1")},
+                foreground=True)
     other = dict(card(0), foreground=False)
 
     def tasks(game_card):
         send(link, {"Tasks": [other, game_card]})
 
     tasks(game)
-    navigate("right", "y", "a")
+    navigate("right", "y")
     expect(link, {"Pause": dict(id=game["id"], run="run-1", paused=True)}, 1)
 
     paused = dict(game, paused=True, subtitle="已暂停")
@@ -70,39 +73,51 @@ def exercise(link, window, output):
     tasks(paused)
     navigate("a")
     expect(link, {"Switch": dict(id=game["id"])}, 1)
-
-    # A right click on the card offers a background resume.
-    xd("mousemove", 620, 125, "click", 3)
-    shot("pause-context")
-    navigate("a")
+    navigate("y")
     expect(link, {"Pause": dict(id=game["id"], run="run-1", paused=False)}, 1)
 
-    # Tapping the other card's menu glyph selects it without switching to it.
+    # A right click selects the card and opens the same confirmation as X.
     tasks(game)
-    navigate("left")
+    navigate("left", "y")
     ping(103)
-    xd("mousemove", 811, 30, "click", 1)
-    shot("pause-touch-menu")
-    xd("mousemove", 640, 323, "click", 1)
-    expect(link, {"Pause": dict(id=game["id"], run="run-1", paused=True)}, 1)
-
-    # A reused task id cannot act on the run targeted by an open old menu.
+    xd("mousemove", 620, 125, "click", 3)
+    shot("task-close-context")
+    time.sleep(.25)
     navigate("y")
-    game = dict(game, pause_run="run-2", terminate_run="run-2")
-    tasks(game)
+    expect(link, {"Close": dict(id=game["id"], action=game["close"])}, 1)
     navigate("a")
     expect(link, {"Switch": dict(id=game["id"])}, 1)
 
-    navigate("y", "down", "down", "a")
+    # The corner hit area and the confirmation's button both accept a pointer tap.
+    navigate("left")
     ping(104)
-    time.sleep(.5)
-    navigate("y")
-    expect(link, {"Terminate": dict(id=game["id"], run="run-2")}, 1)
+    xd("mousemove", 811, 30, "click", 1)
+    shot("task-close-corner")
+    time.sleep(.25)
+    xd("mousemove", 785, 420, "click", 1)
+    expect(link, {"Close": dict(id=game["id"], action=game["close"])}, 1)
+
+    # A reused task id invalidates an open confirmation and its queued Y.
     navigate("x")
-    ping(105)
-    time.sleep(.5)
+    game = dict(game, pause_run="run-2", close={"EndGame": dict(run="run-2")})
+    tasks(game)
     navigate("y")
-    expect(link, {"Close": dict(id=game["id"])}, 1)
+    ping(105)
+    navigate("a")
+    expect(link, {"Switch": dict(id=game["id"])}, 1)
+
+    navigate("x", "y")
+    expect(link, {"Close": dict(id=game["id"], action=game["close"])}, 1)
+
+    # A press on the corner cannot open a confirmation for a replacement run.
+    xd("mousemove", 811, 30, "mousedown", 1)
+    game = dict(game, pause_run="run-3", close={"EndGame": dict(run="run-3")})
+    tasks(game)
+    ping(106)
+    xd("mouseup", 1)
+    ping(107)
+    navigate("y")
+    expect(link, {"Pause": dict(id=game["id"], run="run-3", paused=True)}, 1)
     navigate("left")
 
     cards = [card(i) for i in range(14)]
@@ -227,7 +242,7 @@ def main():
         with client(options.switcher.resolve(), "switcher", Path(work)) as (link, window):
             link.settimeout(4)
             exercise(link, window, options.screenshots)
-    print("Task pause, nested sidebar input, card selection, old text rejection, and same-window transitions passed")
+    print("Task close and pause, nested sidebar input, card selection, old text rejection, and same-window transitions passed")
 
 
 if __name__ == "__main__":

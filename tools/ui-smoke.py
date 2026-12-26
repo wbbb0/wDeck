@@ -1097,7 +1097,7 @@ def switcher_motion(link, generation, kind=None, source="", anchor=None,
 
 def exercise_motion(app, tmp):
     with client(app, "switcher", tmp) as (link, _):
-        cards = [dict(id=name, title=name, subtitle="", art="", close_label="",
+        cards = [dict(id=name, title=name, subtitle="", art="",
                       foreground=i == 0, attention=False)
                  for i, name in enumerate(["fixture-game", "files"])]
 
@@ -1178,13 +1178,12 @@ def exercise_switcher(app, tmp):
     with client(app, "switcher", tmp) as (link, _):
         link.settimeout(3)
         cards = [
-            dict(id=f"task-{i}", title=f"Task {i}", subtitle="", art="", close_label="",
+            dict(id=f"task-{i}", title=f"Task {i}", subtitle="", art="",
                  foreground=i == 0, attention=False)
             for i in range(30)
         ]
-        cards[0]["close_label"] = "关闭窗口"
-        cards[0]["terminate_run"] = "run-0"
-        cards[1]["terminate_run"] = "run-1"
+        cards[0]["close"] = {"Window": dict(window=107, pid=201, start_time=63)}
+        cards[1]["close"] = {"EndGame": dict(run="run-1")}
         send(link, {"Tasks": cards})
         time.sleep(.45)
         check_volume_indicator(link, "switcher")
@@ -1203,16 +1202,15 @@ def exercise_switcher(app, tmp):
         xd("mouseup", 1)
         time.sleep(.035)
         fence(24, "release after the confirmation activated the held card")
-        key("space")
-        time.sleep(.48)
-        key("Menu")
-        assert read(link)["command"] == {"Close": {"id": "task-0"}}
-        key("Right", "space")
-        fence(20, "X must not fall back to terminating a process")
-        key("Menu", "Return")
-        time.sleep(.48)
-        key("Menu")
-        assert read(link)["command"] == {"Terminate": {"id": "task-1", "run": "run-1"}}
+        xd("key", "space", "Menu")
+        assert read(link)["command"] == {"Close": dict(id="task-0", action=cards[0]["close"])}
+        for button in ("right", "x", "x", "y", "y"):
+            send(link, {"Navigate": button})
+        assert read(link)["command"] == {"Close": dict(id="task-1", action=cards[1]["close"])}
+        fence(25, "repeated shortcuts submitted the confirmation twice")
+        for button in ("right", "x", "y"):
+            send(link, {"Navigate": button})
+        fence(20, "a task without permission emitted a close or pause command")
 
         def swipe(linger, brake=False, refresh=False):
             switcher_motion(link, 1, "enter", "task-0", "task-0")

@@ -38,6 +38,9 @@ pub(crate) struct Entry {
 pub(crate) struct Manifest {
     pub version: u32,
     pub summary: Snapshot,
+    // Monotone within one installation lock. Legacy manifests sort by wall clock.
+    #[serde(default)]
+    automatic_order: u64,
     pub entries: Vec<Entry>,
 }
 
@@ -762,12 +765,50 @@ fn retry_retirements(root: &Dir, lock: &InstallGuard) {
     }
 }
 
+fn rotate_automatic(store: &SaveStore, lock: &InstallGuard, committed: &Snapshot, retain: usize) {
+    // A cleanup failure cannot undo an already committed snapshot.
+    let Ok(root) = store_dir(lock) else {
+        return;
+    };
+    let Ok((listing, _)) = catalog(store, lock, &root, true) else {
+        return;
+    };
+    // Never retire an older usable copy unless the new publication can be
+    // opened under the same lock with its original identity and summary.
+    if !listing.snapshots.contains(committed) {
+        return;
+    }
+    let latest_trusted = if committed.kind == SnapshotKind::Automatic {
+        Some(committed.id)
+    } else {
+        listing
+            .snapshots
+            .iter()
+            .find(|entry| entry.kind == SnapshotKind::Automatic)
+            .map(|entry| entry.id)
+    };
+    let older = listing.snapshots.into_iter().filter(|entry| {
+        entry.id != committed.id
+            && matches!(
+                entry.kind,
+                SnapshotKind::Automatic | SnapshotKind::UncertainExit
+            )
+    });
+    // The published ID uses one slot even when its timestamp sorts behind earlier backups.
+    for old in older.skip(retain - 1) {
+        if Some(old.id) != latest_trusted {
+            let _ = retire(store, lock, &root, &old);
+        }
+    }
+}
+
 pub(crate) struct Builder {
     pub parent: Dir,
     pub dir: Dir,
     pub id: SnapshotId,
     scratch: String,
     committed: bool,
+    automatic_order: u64,
 }
 
 impl Builder {
@@ -782,6 +823,7 @@ impl Builder {
             id,
             scratch,
             committed: false,
+            automatic_order: 0,
         })
     }
 
@@ -832,6 +874,7 @@ impl Builder {
             &Manifest {
                 version: 1,
                 summary: summary.clone(),
+                automatic_order: self.automatic_order,
                 entries,
             },
         )?;
@@ -879,10 +922,6 @@ pub(crate) fn capture(
             "invalid save selection or retention count",
         ));
     }
-    let rotate = matches!(kind, SnapshotKind::Automatic | SnapshotKind::UncertainExit);
-    if rotate {
-        retry_retirements(&store_dir(lock)?, lock);
-    }
     let roots = Roots::open(paths, selected, lock)?;
     let selected: Vec<_> = selected
         .iter()
@@ -897,7 +936,20 @@ pub(crate) fn capture(
             "no files found in the selected save locations",
         ));
     }
-    let builder = Builder::open(lock)?;
+    check_cancel(cancel)?;
+    let automatic = matches!(kind, SnapshotKind::Automatic | SnapshotKind::UncertainExit);
+    let order = if automatic {
+        // Reclaim only previously retired directories before allocating new blobs.
+        let root = store_dir(lock)?;
+        retry_retirements(&root, lock);
+        let (_, last) = catalog(store, lock, &root, true)?;
+        last.checked_add(1)
+            .ok_or_else(|| fail(SaveIssue::Limit, "automatic backup sequence exhausted"))?
+    } else {
+        0
+    };
+    let mut builder = Builder::open(lock)?;
+    builder.automatic_order = order;
     let mut entries = Vec::with_capacity(files.len());
     let mut remaining = store.limits.max_bytes;
     for (index, (target, stamp)) in files.iter().enumerate() {
@@ -920,35 +972,44 @@ pub(crate) fn capture(
     }
     check_cancel(cancel)?;
     let snapshot = builder.commit(lock, kind, entries, skipped)?;
-    if rotate {
-        // A cleanup failure cannot undo an already committed snapshot.
-        if let Ok(root) = store_dir(lock) {
-            if let Ok(listing) = list(store, lock, &root) {
-                let older = listing
-                    .snapshots
-                    .into_iter()
-                    .filter(|entry| entry.kind == kind && entry.id != snapshot.id);
-                for old in older.skip(retain - 1) {
-                    let _ = retire(store, lock, &root, &old);
-                }
-            }
-        }
+    if automatic {
+        rotate_automatic(store, lock, &snapshot, retain);
     }
     Ok(snapshot)
 }
 
 pub(crate) fn list(store: &SaveStore, lock: &InstallGuard, root: &Dir) -> Result<SnapshotListing> {
+    Ok(catalog(store, lock, root, false)?.0)
+}
+
+fn catalog(
+    store: &SaveStore,
+    lock: &InstallGuard,
+    root: &Dir,
+    by_order: bool,
+) -> Result<(SnapshotListing, u64)> {
     let mut entries = SnapshotListing::default();
+    let mut ordered = Vec::new();
+    let mut last = 0;
     for id in published_ids(root)? {
         match open_snapshot_at(store, lock.install, root, id) {
-            Ok((_, manifest)) => entries.snapshots.push(manifest.summary),
+            Ok((_, manifest)) => {
+                let order = if by_order {
+                    manifest.automatic_order
+                } else {
+                    0
+                };
+                last = last.max(order);
+                ordered.push((order, manifest.summary));
+            }
             Err(_) => entries.unavailable.push(id),
         }
     }
-    entries.snapshots.sort_by(|left, right| {
-        (right.created_unix_millis, right.id).cmp(&(left.created_unix_millis, left.id))
+    ordered.sort_unstable_by_key(|(order, s)| {
+        std::cmp::Reverse((*order, s.created_unix_millis, s.id))
     });
-    Ok(entries)
+    entries.snapshots = ordered.into_iter().map(|(_, s)| s).collect();
+    Ok((entries, last))
 }
 
 fn published_ids(root: &Dir) -> Result<impl Iterator<Item = SnapshotId>> {
@@ -1032,6 +1093,98 @@ mod tests {
     use serde::ser::SerializeSeq;
     use std::fs;
 
+    fn set_snapshot_time(root: &Dir, id: SnapshotId, millis: u64) -> Result<()> {
+        let directory = root.child(OsStr::new(&id.to_string()))?;
+        let mut manifest: Manifest = read_record(&directory, MANIFEST)?;
+        manifest.summary.created_unix_millis = millis;
+        directory.unlink(OsStr::new(MANIFEST), false)?;
+        write_record(&directory, MANIFEST, &manifest)
+    }
+
+    #[test]
+    fn rotation_shares_slots_and_keeps_the_committed_id_across_clock_changes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let game = temp.path().join("game");
+        fs::create_dir(&game)?;
+        fs::write(game.join("save.dat"), b"first")?;
+        let paths = SaveRoots {
+            game,
+            entry_dir: None,
+            prefix: None,
+        };
+        let store = SaveStore::open(&temp.path().join("store"))?;
+        let lock = store.lock(Uuid::new_v4())?;
+        let selection = [SaveSelection {
+            base: SaveBase::Game,
+            relative: "save.dat".into(),
+        }];
+        let capture = |kind, retain, cancel: &Cancellation| {
+            store.snapshot(&lock, &paths, &selection, kind, retain, cancel)
+        };
+        let cancel = Cancellation::default();
+        let old_trusted = capture(SnapshotKind::Automatic, 20, &cancel)?;
+        let latest_trusted = capture(SnapshotKind::Automatic, 20, &cancel)?;
+        let old_uncertain = capture(SnapshotKind::UncertainExit, 20, &cancel)?;
+        let newest_uncertain = capture(SnapshotKind::UncertainExit, 20, &cancel)?;
+        let unreadable = capture(SnapshotKind::Automatic, 20, &cancel)?;
+        let root = store_dir(&lock)?;
+        for (snapshot, millis) in [
+            (&old_trusted, u64::MAX - 1),
+            (&latest_trusted, u64::MAX - 2),
+            (&old_uncertain, u64::MAX - 3),
+            (&newest_uncertain, u64::MAX),
+        ] {
+            set_snapshot_time(&root, snapshot.id, millis)?;
+        }
+        root.child(OsStr::new(&unreadable.id.to_string()))?
+            .unlink(OsStr::new(MANIFEST), false)?;
+        let before = store.list_with_issues(&lock)?;
+        assert_eq!(before.snapshots.len(), 4);
+        assert_eq!(before.unavailable, [unreadable.id]);
+        rotate_automatic(&store, &lock, &unreadable, 1);
+        assert_eq!(store.list_with_issues(&lock)?, before);
+        let cancelled = Cancellation::default();
+        cancelled.cancel();
+        let error = capture(SnapshotKind::UncertainExit, 1, &cancelled).unwrap_err();
+        assert_eq!(issue(&error), SaveIssue::Cancelled);
+        assert_eq!(store.list_with_issues(&lock)?, before);
+
+        let committed = capture(SnapshotKind::UncertainExit, 2, &cancel)?;
+        let listing = store.list_with_issues(&lock)?;
+        let ids: Vec<_> = listing
+            .snapshots
+            .iter()
+            .map(|snapshot| snapshot.id)
+            .collect();
+        assert_eq!(ids, [newest_uncertain.id, latest_trusted.id, committed.id]);
+        assert_eq!(listing.unavailable, [unreadable.id]);
+
+        // When timestamps tie, a smaller committed ID would otherwise sort second.
+        set_snapshot_time(&root, committed.id, u64::MAX)?;
+        let keep = if committed.id < newest_uncertain.id {
+            &committed
+        } else {
+            &newest_uncertain
+        };
+        let mut tied = keep.clone();
+        tied.created_unix_millis = u64::MAX;
+        rotate_automatic(&store, &lock, &tied, 1);
+        let listing = store.list_with_issues(&lock)?;
+        let ids: Vec<_> = listing
+            .snapshots
+            .iter()
+            .map(|snapshot| snapshot.id)
+            .collect();
+        assert_eq!(ids, [keep.id, latest_trusted.id]);
+        assert_eq!(listing.unavailable, [unreadable.id]);
+
+        let trusted = capture(SnapshotKind::Automatic, 1, &cancel)?;
+        let listing = store.list_with_issues(&lock)?;
+        assert_eq!(listing.snapshots, [trusted]);
+        assert_eq!(listing.unavailable, [unreadable.id]);
+        Ok(())
+    }
+
     #[test]
     fn rotation_recovers_retired_directory_after_manifest_removal_and_preserves_replacements(
     ) -> Result<()> {
@@ -1104,6 +1257,20 @@ mod tests {
         assert_eq!(visible.snapshots.as_slice(), std::slice::from_ref(&manual));
         assert!(visible.unavailable.is_empty());
         fs::write(paths.game.join("save.dat"), b"next")?;
+        // Fail after recovery but before publication by limiting the payload.
+        let mut small = SaveStore::open(&temp.path().join("store"))?;
+        small.limits.max_bytes = 1;
+        assert!(small
+            .snapshot(
+                &lock,
+                &paths,
+                &selection,
+                SnapshotKind::Automatic,
+                1,
+                &Cancellation::default()
+            )
+            .is_err());
+        assert!(!root.has_name(OsStr::new(&retired))?);
         let good = capture(SnapshotKind::Automatic)?;
         assert!(!root.has_name(OsStr::new(&retired))?);
         assert!(!root.has_name(OsStr::new(&receipt))?);

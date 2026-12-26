@@ -183,8 +183,12 @@ impl Actor {
             } if generation > self.generation => {
                 (generation, self.display.layer(window, base, app_id, mode))
             }
-            Command::Close { window, pid } => {
-                if let Err(message) = self.display.close(window, pid) {
+            Command::Close {
+                window,
+                pid,
+                start_time,
+            } => {
+                if let Err(message) = self.display.close(window, pid, start_time) {
                     self.report(Event::Error(message));
                 }
                 return;

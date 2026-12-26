@@ -446,7 +446,7 @@ impl Display {
         Ok(result)
     }
 
-    pub fn close(&self, window: Window, pid: u32) -> Result<(), String> {
+    pub fn close(&self, window: Window, pid: u32, start_time: u64) -> Result<(), String> {
         let (current, verified) = self.pid(window);
         let cached = self
             .windows
@@ -455,7 +455,7 @@ impl Display {
         let start = process_start(pid);
         if pid == 0
             || current != pid
-            || start.is_none()
+            || start != Some(start_time)
             || !cached.is_some_and(|info| {
                 info.pid == current && info.start_time == start && (!info.pid_verified || verified)
             })

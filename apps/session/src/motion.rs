@@ -315,7 +315,7 @@ impl Core {
         if let Some(v) = exit.visual {
             if v.source != "home"
                 && self.owner_task().as_deref() == Some("home")
-                && self.known_task(&v.source)
+                && self.switchable_task(&v.source)
             {
                 if v.kind == MotionKind::RevealHome {
                     self.switcher_over(&v.source)?;
@@ -364,7 +364,7 @@ impl Core {
 
     fn open_task_to(&mut self, id: &str, game_target: Option<focus::Target>) -> Result<()> {
         if id != "home"
-            && self.known_task(id)
+            && self.switchable_task(id)
             && self
                 .focus
                 .active()
@@ -462,7 +462,7 @@ impl Core {
                     return Ok(());
                 }
             }
-            if self.known_task(&exit.destination)
+            if self.switchable_task(&exit.destination)
                 || exit.destination == Role::Switcher.task() && self.focus.nested_sidebar()
             {
                 return self.complete_departure(&exit.destination);
@@ -491,7 +491,7 @@ impl Core {
         }
         let key = self
             .owner_task()
-            .filter(|k| self.known_task(k))
+            .filter(|k| self.switchable_task(k))
             .unwrap_or_else(|| "home".into());
         self.depart(&key, 0)
     }
@@ -526,7 +526,7 @@ impl Core {
     }
     pub(super) fn animate_switcher(&mut self) -> Result<()> {
         if let Some((epoch, mut pending)) = self.monitor.motion.pending.take() {
-            if epoch == self.focus.epoch && self.known_task(&pending.destination) {
+            if epoch == self.focus.epoch && self.switchable_task(&pending.destination) {
                 if pending.visual.kind == MotionKind::ShrinkHome {
                     pending.visual.rect = self.monitor.motion.anchor_for(&pending.visual.source);
                 }

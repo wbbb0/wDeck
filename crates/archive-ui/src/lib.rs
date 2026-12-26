@@ -982,8 +982,8 @@ fn render(view: &View) -> Page {
             .toggle(view.policy.discover_portable),
     );
     page.push(
-        Field::new("retain", "每类自动备份的保留份数")
-            .note("正常退出与退出状态未确认的备份分别保留")
+        Field::new("retain", "自动备份保留份数")
+            .note("最近一次正常退出的自动备份可额外保留一份")
             .range(1, 20, 1, view.policy.retain as i32),
     );
     for (index, candidate) in view.candidates.iter().take(60).enumerate() {
@@ -1076,9 +1076,8 @@ fn render(view: &View) -> Page {
 fn summary(snapshot: &Snapshot) -> String {
     let kind = match snapshot.kind {
         SnapshotKind::Manual => "手动快照",
-        SnapshotKind::Automatic => "自动快照",
+        SnapshotKind::Automatic | SnapshotKind::UncertainExit => "自动备份",
         SnapshotKind::BeforeRestore => "恢复前副本",
-        SnapshotKind::UncertainExit => "退出状态未确认",
     };
     format!(
         "{kind} · {} · {} 项",

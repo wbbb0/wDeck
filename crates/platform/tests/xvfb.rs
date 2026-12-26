@@ -409,7 +409,8 @@ fn x11_focus_layer_close_and_shortcut() {
         .commands
         .send(Command::Close {
             window: first,
-            pid: 0,
+            pid: std::process::id(),
+            start_time: info.start_time.unwrap() + 1,
         })
         .unwrap();
     wait_event(
@@ -421,6 +422,7 @@ fn x11_focus_layer_close_and_shortcut() {
         .send(Command::Close {
             window: first,
             pid: std::process::id(),
+            start_time: info.start_time.unwrap(),
         })
         .unwrap();
     let XEvent::ClientMessage(event) = wait_x11(&connection, |event| {
@@ -1038,7 +1040,7 @@ fn mapped_dialog_is_cataloged_before_external_focus_and_retires_old_confirmation
     let fresh = wait_event(&platform, |event| {
         matches!(event, Event::FocusVerified { generation: 2, .. })
     });
-    assert!(matches!(fresh, Event::FocusVerified { windows, .. }
+    assert!(matches!(&fresh, Event::FocusVerified { windows, .. }
         if windows[0].window == dialog && windows[0].pid_verified && windows[0].mapped));
 
     platform
@@ -1046,6 +1048,10 @@ fn mapped_dialog_is_cataloged_before_external_focus_and_retires_old_confirmation
         .send(Command::Close {
             window: dialog,
             pid: std::process::id(),
+            start_time: match fresh {
+                Event::FocusVerified { windows, .. } => windows[0].start_time.unwrap(),
+                _ => unreachable!(),
+            },
         })
         .unwrap();
     let message = wait_x11(

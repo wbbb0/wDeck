@@ -95,7 +95,7 @@ fn launch_guard_and_default_exit_capture_only_portable_save_data() -> Result<()>
 }
 
 #[test]
-fn uncertain_exit_retention_leaves_normal_and_independent_snapshots_intact() -> Result<()> {
+fn automatic_retention_shares_one_slot_and_preserves_the_latest_normal_backup() -> Result<()> {
     let fixture = Fixture::new()?;
     let configured = Policy {
         retain: 1,
@@ -140,12 +140,27 @@ fn uncertain_exit_retention_leaves_normal_and_independent_snapshots_intact() -> 
     assert!(list.iter().any(|snapshot| snapshot.id == second.id));
     assert!(!list.iter().any(|snapshot| snapshot.id == first.id));
     drop(lock);
+
+    let mut archives = fixture.open()?;
+    archives.view(&fixture.db, fixture.install, fixture.roots.clone())?;
+    finish(&mut archives, &fixture)?;
+    let page = archives.page().unwrap();
+    assert!(page
+        .fields
+        .iter()
+        .any(|field| field.key == "retain" && field.label == "自动备份保留份数"));
+    for id in [normal.id, second.id] {
+        assert!(page.fields.iter().any(|field| {
+            field.key == format!("restore-{id}") && field.label.starts_with("自动备份 · ")
+        }));
+    }
+
     let newer = after_exit(&fixture.store, guard()?, &fixture.roots, configured)?.unwrap();
     let list = store.list(&guard()?)?;
-    assert_eq!(list.len(), 4);
+    assert_eq!(list.len(), 3);
     assert!(!list.iter().any(|snapshot| snapshot.id == normal.id));
     assert!(list.iter().any(|snapshot| snapshot.id == newer.id));
-    assert!(list.iter().any(|snapshot| snapshot.id == second.id));
+    assert!(!list.iter().any(|snapshot| snapshot.id == second.id));
     Ok(())
 }
 
@@ -179,7 +194,7 @@ fn unavailable_snapshot_is_reported_beside_the_usable_one() -> Result<()> {
         .fields
         .iter()
         .any(|field| field.key == format!("restore-{}", good.id)
-            && field.label.contains("退出状态未确认")));
+            && field.label.starts_with("自动备份 · ")));
     assert!(!page
         .fields
         .iter()
@@ -401,13 +416,17 @@ fn backup_report_and_restore_show_only_manifest_paths_and_keep_unselected_files(
         before_launch(&fixture.store, fixture.install, &fixture.roots)?,
         &fixture.roots,
         configured.clone(),
-        true,
+        false,
     );
     assert!(!report.failed());
     record_backup(&fixture.db, fixture.install, &report)?;
     let mut archives = fixture.open()?;
     let mut detail = Page::new("details", "details");
     archives.details(&fixture.db, fixture.install, &mut detail)?;
+    assert!(detail
+        .fields
+        .iter()
+        .any(|f| f.key == "last-save" && f.value.starts_with("自动备份 · ")));
     assert!(detail
         .fields
         .iter()

@@ -611,7 +611,11 @@ impl Core {
             self.monitor.last_scan = Some(Instant::now());
         }
         self.expire_launches()?;
-        if self.activity.expire() {
+        let (expired, end_timeout) = self.activity.expire();
+        if end_timeout {
+            self.inform("游戏尚未结束，请检查任务状态");
+        }
+        if expired {
             self.cards();
             self.refresh_activity()?;
         }

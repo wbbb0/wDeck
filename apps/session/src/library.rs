@@ -31,8 +31,16 @@ pub(super) fn pin_for_launch(
 }
 
 pub(super) enum CloseRequest {
-    Window { task: String, window: u32, pid: u32 },
-    Nested { task: String, run: uuid::Uuid },
+    Window {
+        task: String,
+        window: u32,
+        pid: u32,
+        start_time: u64,
+    },
+    Nested {
+        task: String,
+        run: uuid::Uuid,
+    },
 }
 
 pub(super) fn protected_roots(
@@ -298,7 +306,9 @@ impl Core {
                     .and_then(|w| crate::tasks::preview(w, self.blurred_apps.contains(":files"))),
                 title: "文件管理".into(),
                 subtitle: "文件和存储".into(),
-                close_label: "关闭".into(),
+                close: Some(TaskClose::Internal {
+                    label: "关闭".into(),
+                }),
                 ..Default::default()
             });
         }
@@ -318,12 +328,12 @@ impl Core {
             &self.pending_launch,
             |w, p| self.ui.owns(w, p),
         ));
-        self.activity.mark_closing(&mut list);
         let task = self.owner_task();
         for c in &mut list {
             c.foreground = Some(&c.id) == task.as_ref();
             self.pause_card(c);
         }
+        self.activity.mark_closing(&mut list);
         list.sort_by_key(|c| {
             (
                 self.focus
@@ -341,43 +351,61 @@ impl Core {
             self.ui.emit(Role::Switcher, Event::Tasks(self.card_list()));
         }
     }
-    pub(super) fn terminate_run(&mut self, task: &str, run: &str) -> Result<()> {
-        let Some(card) = self.card_list().into_iter().find(|c| c.id == task) else {
-            return Ok(());
-        };
-        if card.terminate_run.as_deref() != Some(run) {
+    pub(super) fn stop_local_run(&mut self, task: &str, run: uuid::Uuid) -> Result<()> {
+        if self.activity.closing(task)
+            || self.pause.awaiting_close(task)
+            || self.tasks.stoppable.get(task) != Some(&run)
+        {
             return Ok(());
         }
-        self.stop_local_run(task, uuid::Uuid::try_parse(run)?)
-    }
-    pub(super) fn stop_local_run(&mut self, task: &str, run: uuid::Uuid) -> Result<()> {
         if self.wake_before_close(task, None) {
             self.cards();
             return Ok(());
         }
-        self.run
+        let deadline = Instant::now() + Duration::from_secs(8);
+        if self
+            .run
             .requests
             .try_send(Start::Terminate {
+                deadline,
                 task: task.into(),
                 run,
             })
-            .map_err(|_| anyhow::anyhow!("launch queue full"))?;
-        self.activity.requested_exit(task);
+            .is_err()
+        {
+            self.inform("任务繁忙，请稍后重试");
+            return Ok(());
+        }
+        self.activity.end_game(task, run, deadline);
         self.cards();
-        self.inform("已请求应用退出");
         Ok(())
     }
     pub(super) fn send_close(&mut self, request: CloseRequest, foreground: bool) -> Result<()> {
         match request {
-            CloseRequest::Window { task, window, pid } => {
+            CloseRequest::Window {
+                task,
+                window,
+                pid,
+                start_time,
+            } => {
+                if !self.tasks.owned_window(&task).is_some_and(|w| {
+                    w.window == window
+                        && w.pid == pid
+                        && w.start_time == Some(start_time)
+                        && w.supports_delete
+                }) {
+                    self.inform("窗口已变化，请重新选择");
+                    return Ok(());
+                }
                 if self.wake_before_close(&task, Some(window)) {
                     return Ok(());
                 }
-                self.services
-                    .display
-                    .send(platform::Command::Close { window, pid })?;
+                self.services.display.send(platform::Command::Close {
+                    window,
+                    pid,
+                    start_time,
+                })?;
                 self.activity.requested_exit(&task);
-                let _ = self.run.requests.try_send(Start::RequestedClose(task));
                 if foreground {
                     self.focus.closing = Some(window);
                 }
@@ -431,16 +459,62 @@ impl Core {
         self.remove_after.insert(Role::Files);
     }
 
-    pub(super) fn close(&mut self, task: &str) -> Result<()> {
+    pub(super) fn close(&mut self, task: &str, action: TaskClose) -> Result<()> {
         if !self
             .card_list()
             .iter()
-            .any(|c| c.id == task && !c.close_label.is_empty())
+            .any(|c| c.id == task && c.close.as_ref() == Some(&action))
+        {
+            self.cards();
+            return Ok(());
+        }
+        match action {
+            TaskClose::EndGame { run } => {
+                self.stop_local_run(task, uuid::Uuid::try_parse(&run)?)?
+            }
+            TaskClose::Steam => self.shutdown_steam()?,
+            TaskClose::Internal { .. } => return self.close_internal(task),
+            TaskClose::Window {
+                window,
+                pid,
+                start_time,
+            } => {
+                let close = if let Some(&run) = self.tasks.nested.get(task) {
+                    CloseRequest::Nested {
+                        task: task.into(),
+                        run,
+                    }
+                } else {
+                    CloseRequest::Window {
+                        task: task.into(),
+                        window,
+                        pid,
+                        start_time,
+                    }
+                };
+                // Only the explicit window fallback can produce a save dialog.
+                if self.owner_task().as_deref() == Some(task) {
+                    self.resume()?;
+                    self.control.close_after_focus = Some((self.focus.epoch, close));
+                } else {
+                    self.send_close(close, false)?;
+                }
+            }
+        }
+        self.cards();
+        Ok(())
+    }
+
+    // Internal clients can retire their own UI, never end an external game.
+    pub(super) fn close_internal(&mut self, task: &str) -> Result<()> {
+        if !self
+            .card_list()
+            .iter()
+            .any(|c| c.id == task && matches!(c.close, Some(TaskClose::Internal { .. })))
         {
             return Ok(());
         }
         match task {
-            "steam" => self.shutdown_steam()?,
             "files" => {
                 let active = self.owner_task().as_deref() == Some("files");
                 self.retire_files();
@@ -456,30 +530,7 @@ impl Core {
                 let outcomes = self.workflow.cancel(&self.db, k)?;
                 self.import_result(outcomes, true)?;
             }
-            _ => {
-                if let Some(w) = self.tasks.owned_window(task).filter(|w| w.supports_delete) {
-                    let close = if let Some(&run) = self.tasks.nested.get(task) {
-                        CloseRequest::Nested {
-                            task: task.into(),
-                            run,
-                        }
-                    } else {
-                        CloseRequest::Window {
-                            task: task.into(),
-                            window: w.window,
-                            pid: w.pid,
-                        }
-                    };
-                    // Keep an already foreground game visible for a save dialog.
-                    // Never refocus the window after asking it to disappear.
-                    if self.owner_task().as_deref() == Some(task) {
-                        self.resume()?;
-                        self.control.close_after_focus = Some((self.focus.epoch, close));
-                    } else {
-                        self.send_close(close, false)?;
-                    }
-                }
-            }
+            _ => return Ok(()),
         }
         self.cards();
         Ok(())
@@ -668,6 +719,9 @@ impl Core {
                 }
             }
             GameAction::Play => {
+                if self.ending_task(id) {
+                    return self.push(home, View::Activity(id.into()));
+                }
                 if self.monitor.game_launches.contains_key(id)
                     && !self.game_launch_active(id, Instant::now())
                 {
@@ -843,7 +897,10 @@ impl Core {
         let foreground = self.waiting_game().map(str::to_owned);
         let ids: Vec<_> = self.monitor.game_launches.keys().cloned().collect();
         for id in ids {
-            if !self.game_launch_active(&id, now) {
+            if self.activity.ending(&id)
+                || self.pause.awaiting_close(&id)
+                || !self.game_launch_active(&id, now)
+            {
                 continue;
             }
             let target = self.tasks.target(&id, |w, p| self.ui.owns(w, p));
@@ -978,6 +1035,9 @@ impl Core {
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         for id in expired {
+            if self.ending_task(&id) {
+                continue;
+            }
             let game = self.monitor.game_launches.remove(&id).is_some();
             if game {
                 self.clear_launch_card(&id);
@@ -1081,6 +1141,30 @@ impl Core {
                     self.cards();
                 }
             }
+            Update::EndResult {
+                task,
+                run,
+                deadline,
+                result,
+            } => {
+                if !self.activity.ending_run(&task, run, deadline) {
+                    return Ok(());
+                }
+                // Only retire the launch UI after a verified delivery. The game
+                // keeps its install lock until the process census and backup finish.
+                if result.is_ok() && self.launch_focused(&task) {
+                    self.emit_game_starting(&task, false);
+                }
+                if !matches!(result, Ok(wdeck_launcher::EndDelivery::Complete)) {
+                    self.activity.clear_exit(&task);
+                    self.inform(if result.is_ok() {
+                        "部分游戏进程未能结束，请重试"
+                    } else {
+                        "无法确认游戏进程，请重新选择任务"
+                    });
+                }
+                self.cards();
+            }
             Update::Warning(message) => self.inform(message),
             Update::SteamStarting => {
                 self.updater.watch_steam(&self.paths.home);
@@ -1138,8 +1222,10 @@ impl Core {
                 self.cards();
             }
             Update::Finished(id) => {
-                let missed =
-                    self.pending_launch.contains_key(&id) && id != "steam" && !self.known_task(&id);
+                let missed = self.pending_launch.contains_key(&id)
+                    && id != "steam"
+                    && !self.ending_task(&id)
+                    && !self.known_task(&id);
                 if id == "steam" {
                     self.run.steam_starting = false;
                     self.updater.restart = None;

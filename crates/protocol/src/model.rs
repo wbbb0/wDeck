@@ -210,21 +210,47 @@ pub struct WindowPreview {
     pub pid: u32,
     pub start_time: u64,
 }
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TaskClose {
+    EndGame {
+        run: String,
+    },
+    Window {
+        window: u32,
+        pid: u32,
+        start_time: u64,
+    },
+    Steam,
+    Internal {
+        label: String,
+    },
+}
+impl TaskClose {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::EndGame { .. } => "结束游戏",
+            Self::Window { .. } => "关闭窗口",
+            Self::Steam => "退出 Steam",
+            Self::Internal { label } => label,
+        }
+    }
+}
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Card {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<WindowPreview>,
     pub id: String,
     #[serde(default)]
-    pub terminate_run: Option<String>,
+    pub close: Option<TaskClose>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_run: Option<String>,
     #[serde(default)]
     pub paused: bool,
+    #[serde(default)]
+    pub ending: bool,
     pub title: String,
     pub subtitle: String,
     pub art: String,
-    pub close_label: String,
     pub foreground: bool,
     pub attention: bool,
 }

@@ -452,10 +452,17 @@ impl X11 {
                     self.button(xproto::KEY_PRESS_EVENT, code, pressed)?;
                 }
                 OutputEvent::Button(OutputButton::Mouse(button), pressed) => {
-                    if pressed {
-                        self.check_pointer(target, base_scope.is_some_and(Cell::get))?;
+                    let code = mouse_code(button);
+                    // A blocked press must not release a physical pointer button later.
+                    // A drag we started must still end even after leaving the window.
+                    let deliver = if pressed {
+                        self.pointer_allowed(target, base_scope.is_some_and(Cell::get))?
+                    } else {
+                        self.held.contains(&(xproto::BUTTON_PRESS_EVENT, code))
+                    };
+                    if deliver {
+                        self.button(xproto::BUTTON_PRESS_EVENT, code, pressed)?;
                     }
-                    self.button(xproto::BUTTON_PRESS_EVENT, mouse_code(button), pressed)?;
                 }
                 OutputEvent::Move(dx, dy) => {
                     if dx != 0 || dy != 0 {
@@ -467,9 +474,10 @@ impl X11 {
                     }
                 }
                 OutputEvent::Scroll(horizontal, vertical) => {
-                    self.check_pointer(target, base_scope.is_some_and(Cell::get))?;
-                    self.wheel(horizontal, 7, 6)?;
-                    self.wheel(vertical, 5, 4)?;
+                    if self.pointer_allowed(target, base_scope.is_some_and(Cell::get))? {
+                        self.wheel(horizontal, 7, 6)?;
+                        self.wheel(vertical, 5, 4)?;
+                    }
                 }
                 _ => return Err("native gamepad event entered XTest output".into()),
             }
@@ -477,7 +485,7 @@ impl X11 {
         Ok(())
     }
 
-    fn check_pointer(&self, target: u32, gamescope: bool) -> Result<(), String> {
+    fn pointer_allowed(&self, target: u32, gamescope: bool) -> Result<bool, String> {
         // X11 mouse buttons go to the pointer's window, not necessarily keyboard focus.
         let geometry = self
             .connection
@@ -497,7 +505,7 @@ impl X11 {
             || pointer.win_x as u16 >= geometry.width
             || pointer.win_y as u16 >= geometry.height
         {
-            return Err("pointer is outside the confirmed main-screen target".into());
+            return Ok(false);
         }
         let root_pointer = self
             .connection
@@ -505,6 +513,9 @@ impl X11 {
             .map_err(xerror)?
             .reply()
             .map_err(xerror)?;
+        if !root_pointer.same_screen || root_pointer.root != self.root {
+            return Ok(false);
+        }
         let mut top = target;
         for _ in 0..16 {
             let parent = self
@@ -515,17 +526,7 @@ impl X11 {
                 .map_err(xerror)?
                 .parent;
             if parent == self.root {
-                return if root_pointer.child == top
-                    || (gamescope
-                        && self.follow_menus
-                        && self
-                            .menus
-                            .contains(&self.connection, target, root_pointer.child))
-                {
-                    Ok(())
-                } else {
-                    Err("pointer targets a different main-screen window".into())
-                };
+                return self.pointer_hits(target, top, gamescope, &root_pointer);
             }
             if parent <= 1 {
                 break;
@@ -533,6 +534,34 @@ impl X11 {
             top = parent;
         }
         Err("cannot confirm pointer ownership".into())
+    }
+
+    fn pointer_hits(
+        &self,
+        target: u32,
+        top: u32,
+        gamescope: bool,
+        pointer: &xproto::QueryPointerReply,
+    ) -> Result<bool, String> {
+        if pointer.child != 0 {
+            return Ok(pointer.child == top
+                || (gamescope
+                    && self.follow_menus
+                    && self.menus.contains(&self.connection, target, pointer.child)));
+        }
+        // Xwayland can report no child after a game captures the pointer.
+        // Re-hit-test the same pixel under the existing server grab, only for
+        // the verified Gamescope base. Never infer ownership from bounds alone.
+        if !gamescope || top != target {
+            return Ok(false);
+        }
+        let hit = self
+            .connection
+            .translate_coordinates(self.root, self.root, pointer.root_x, pointer.root_y)
+            .map_err(xerror)?
+            .reply()
+            .map_err(xerror)?;
+        Ok(hit.same_screen && hit.child == target)
     }
 
     fn button(&mut self, kind: u8, code: u8, pressed: bool) -> Result<(), String> {
@@ -895,13 +924,60 @@ mod tests {
         kind(b"_NET_WM_WINDOW_TYPE_DIALOG");
         assert!(output.verify_focus().is_err());
         focus(main);
-        output
-            .write(OutputEvent::Button(
-                OutputButton::Mouse(MouseButton::Left),
-                true,
-            ))
+        // A real foreign hit, even from the same process, blocks delivery
+        // without reporting a broken focus lease to the session.
+        let left = OutputButton::Mouse(MouseButton::Left);
+        for _ in 0..4 {
+            output.write(OutputEvent::Button(left, true)).unwrap();
+            output.write(OutputEvent::Button(left, false)).unwrap();
+            output.write(OutputEvent::Scroll(0, 1)).unwrap();
+            output.flush().unwrap();
+        }
+        c.get_input_focus().unwrap().reply().unwrap();
+        assert!(!std::iter::from_fn(|| c.poll_for_event().unwrap())
+            .any(|event| matches!(event, Event::ButtonPress(_))));
+        let mut pointer = c.query_pointer(root).unwrap().reply().unwrap();
+        assert_eq!(pointer.child, menu);
+        let x = output.x11.as_ref().unwrap();
+        let foreign = pointer;
+        pointer.child = 0;
+        assert!(!x.pointer_hits(main, main, true, &pointer).unwrap());
+        c.unmap_window(menu).unwrap().check().unwrap();
+        assert!(x.pointer_hits(main, main, true, &pointer).unwrap());
+        assert!(!x.pointer_hits(main, main, false, &pointer).unwrap());
+        assert!(!x.pointer_hits(main_child, main, true, &pointer).unwrap());
+        assert!(!x.pointer_hits(main, main, true, &foreign).unwrap());
+        // A release paired with a rejected press must not clear a real button.
+        c.xtest_fake_input(xproto::BUTTON_PRESS_EVENT, 1, 0, 0, 0, 0, 0)
+            .unwrap()
+            .check()
             .unwrap();
-        assert!(output.flush().is_err());
+        output.write(OutputEvent::Button(left, false)).unwrap();
+        output.flush().unwrap();
+        let down = || {
+            c.query_pointer(root)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .mask
+                .contains(xproto::KeyButMask::BUTTON1)
+        };
+        assert!(down());
+        c.xtest_fake_input(xproto::BUTTON_RELEASE_EVENT, 1, 0, 0, 0, 0, 0)
+            .unwrap()
+            .check()
+            .unwrap();
+        output.write(OutputEvent::Button(left, true)).unwrap();
+        output.flush().unwrap();
+        assert!(down());
+        c.warp_pointer(0u32, root, 0, 0, 0, 0, 350, 350)
+            .unwrap()
+            .check()
+            .unwrap();
+        output.write(OutputEvent::Button(left, false)).unwrap();
+        output.flush().unwrap();
+        assert!(!down());
+        c.map_window(menu).unwrap().check().unwrap();
         kind(b"_NET_WM_WINDOW_TYPE_POPUP_MENU");
         output
             .prepare(Target::Game { window: main }, OutputMode::Native)

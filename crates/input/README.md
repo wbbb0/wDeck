@@ -8,6 +8,12 @@
 - 副屏控制端发送 `BottomContacts`，其中 `count` 是完整帧的触点数，同一接触组始终发送同一 `sequence`，下一组使用更大的序号。软键盘和触摸板发的 `BottomAction` 使用对应序号及当前焦点代次。亮度协调端收到 `BottomWake` 后只恢复副屏临时亮度，再按请求号回传 `BottomBrightness`。等待期间的整个接触组都被消费。`BottomIdle` 默认在 60 秒无接触后请求熄灯，`SetBottomTimeout` 可改为 5 到 3600 秒，0 表示始终开启。请求发出前封闭新接触，熄灯成功后回写 `SetBottomState(Off)`。恢复时用硬件实际读数核实亮度，未确认时继续阻止触摸输出。锁屏、合盖或副屏断开改用 `Suspended`。
 - 预设编辑用 `Preset::desktop`、`Preset::gamepad`、`Preset::binding`、`Preset::validate`、`StickConfig::for_mode`，并使用各枚举的 `ALL`。缺省按钮继承对应模式的映射，`Disabled` 显式关闭。轴和扳机阈值都在归一化后的范围内。`ObserveDevice(Some(id))` 提供按键和轴原始读数并截住该设备的普通映射，结束时传 `None`。设备校准保存到选择器的 `calibration`，使重连后沿用。
 
+### 鼠标命中与焦点
+
+鼠标按下和滚轮在同一次 X11 服务器抓取中核对键盘焦点、Gamescope 底层窗口、窗口边界与指针命中。若 Xwayland 的根窗口查询未返回子窗口，仅在 Gamescope 已确认目标为顶层游戏窗口时，使用同一根坐标做一次 `TranslateCoordinates` 命中检查。必须精确命中目标才能发送，不把空结果视为授权。明确命中别的窗口时仍按原有菜单归属规则判断。
+
+单次越界或未获授权的点击、滚轮只丢弃该次操作，不触发输入设备重连。松开事件仅释放已注入的按键，拖动离开原窗口也能结束。真实焦点变化、目标销毁或 X11 通信错误仍走输出失效流程。
+
 ## Linux 设备选择
 
 默认空选择列表。先用实机只读枚举确认设备名、sysfs 路径及可见按键，再为独立 wDeck 会话配置精确选择器。指定 `name` 或稳定的 `path`，可再约束 `vendor`、`product`。同一物理设备只选择一个 InputPlumber 输出节点，wDeck 的自有虚拟手柄始终被排除。`buttons` 和 `axes` 允许以经校准的数字 Linux 事件码覆盖默认值，`null` 表示关闭该映射。

@@ -16,4 +16,5 @@ x11rb.workspace = true
 wdeck-platform.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 serde_json.workspace = true

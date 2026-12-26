@@ -1495,9 +1495,15 @@ impl Core {
             self.library();
         }
         if effect.changed || effect.speed_changed {
-            if let Some(t) = self.focus.active().filter(|t| t.role.is_none()) {
-                let owner = self.tasks.install(&t.task);
-                self.send_input(Input::SetPreset(self.layouts.preset(&self.db, owner)?))?;
+            // Changing output mode must renew the route and the X11 menu
+            // policy together, including Native -> Native preset edits.
+            if let Some(scene) = self
+                .focus
+                .current
+                .clone()
+                .filter(|scene| self.focus.confirmed && scene.owner().role.is_none())
+            {
+                self.request_focus(scene)?;
             }
         }
         if let Some(role) = self.pages.layout {

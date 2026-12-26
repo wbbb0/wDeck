@@ -1,7 +1,9 @@
 use super::*;
 use crate::focus::{Layer, Phase, Scene, Target};
 use platform::{Command as Display, Event as X, Shortcut, WindowInfo};
-use wdeck_input::{HomeAction, Navigation, Preset, Target as ReceiverTarget};
+use wdeck_input::{
+    HomeAction, InputErrorKind, Navigation, OutputLoss, Preset, Target as ReceiverTarget,
+};
 
 fn navigation(action: Navigation) -> Nav {
     use Navigation::*;
@@ -128,7 +130,7 @@ fn role_of(task: &str) -> Option<Role> {
     }
 }
 
-fn owns_target(
+pub(super) fn owns_target(
     ui: &clients::Clients,
     tasks: &Tasks,
     target: &Target,
@@ -257,39 +259,6 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn sync_native(&mut self) -> Result<()> {
-        let Some(generation) = self.monitor.native_epoch else {
-            return Ok(());
-        };
-        if generation != self.focus.epoch {
-            // BeginFocus reclaims the device before acknowledging Stopped.
-            self.monitor.native_epoch = None;
-            self.monitor.native_active = false;
-            return Ok(());
-        }
-        let active = self.focus.current.as_ref().filter(|_| self.focus.confirmed);
-        let owned = active.filter(|s| {
-            s.base.role.is_none()
-                && s.layer.as_ref().is_none_or(|l| l.passive())
-                && owns_target(&self.ui, &self.tasks, &s.base, &self.tasks.windows)
-        });
-        let single =
-            owned.is_some_and(|s| self.tasks.sole_game(&s.base.task, &self.pending_launch));
-        let enabled =
-            single && self.monitor.controls_ready() && self.control.leaving.is_none() && !self.done;
-        if enabled != self.monitor.native_active {
-            self.send_input(Input::PassThrough {
-                generation,
-                enabled,
-            })?;
-            self.monitor.native_active = enabled;
-        }
-        if owned.is_some() && !single && !self.monitor.native_warned {
-            self.monitor.native_warned = true;
-            self.inform("Xbox 手柄已暂停，请先退出其他运行中的游戏");
-        }
-        Ok(())
-    }
     fn send_x(&self, x: Display) -> Result<()> {
         self.services
             .display
@@ -905,7 +874,7 @@ impl Core {
                         && w.role.is_none())
                     .then_some(self.focus.epoch);
                     self.monitor.native_active = false;
-                    self.monitor.native_warned = false;
+                    self.monitor.route.reset();
                     let keyboard_capture = self.reserve_keyboard_return();
                     self.send_input(Input::ConfirmFocus {
                         generation: self.focus.epoch,
@@ -1072,6 +1041,18 @@ impl Core {
             return Ok(());
         }
         match ev {
+            InputEvent::GamepadState {
+                generation,
+                request,
+                active,
+            } => {
+                if self.focus.epoch == generation
+                    && self.monitor.native_epoch == Some(generation)
+                    && self.monitor.route.accepts(request, active)
+                {
+                    self.monitor.native_active = active;
+                }
+            }
             InputEvent::Stopped { generation }
                 if generation == self.focus.epoch && self.focus.phase == Phase::Release =>
             {
@@ -1206,22 +1187,54 @@ impl Core {
                     })?;
                 }
             }
-            InputEvent::Error { message } => {
-                if self.monitor.errors.insert("input") {
-                    eprintln!("Input: {message}");
-                    self.inform("输入设备暂不可用，正在重新连接");
+            InputEvent::Error { kind, message } => match kind {
+                InputErrorKind::Device => {
+                    if self.monitor.errors.insert("input devices") {
+                        eprintln!("wDeck input devices: {message}");
+                    }
+                    self.check_controls();
                 }
-            }
-            InputEvent::OutputLost { generation } if generation == self.focus.epoch => {
-                self.monitor
-                    .input_failures
-                    .retain(|at| at.elapsed() < Duration::from_secs(10));
-                self.monitor.input_failures.push_back(Instant::now());
-                ensure!(
-                    self.monitor.input_failures.len() <= 6,
-                    "input repeatedly unavailable"
-                );
-                if self.monitor.input_failures.len() >= 3 {
+                InputErrorKind::Preset => {
+                    eprintln!("wDeck input preset: {message}");
+                    self.inform("手柄布局无效，未应用更改");
+                }
+                InputErrorKind::Calibration => {
+                    eprintln!("wDeck input calibration: {message}");
+                    self.inform("未能更新手柄校准，请检查设备连接");
+                }
+            },
+            InputEvent::OutputLost { generation, reason } if generation == self.focus.epoch => {
+                let return_home = match reason {
+                    OutputLoss::TargetGone | OutputLoss::FocusChanged => {
+                        return match self.intended_scene().cloned() {
+                            Some(scene) => self.recover_scene(scene),
+                            None => self.go("home"),
+                        };
+                    }
+                    OutputLoss::Device(message) => {
+                        if self.monitor.errors.insert("input devices") {
+                            eprintln!("wDeck input devices: {message}");
+                        }
+                        self.check_controls();
+                        false
+                    }
+                    OutputLoss::Backend(message) => {
+                        if self.monitor.errors.insert("input output") {
+                            eprintln!("wDeck input output: {message}");
+                            self.inform("输入控制暂不可用，正在恢复");
+                        }
+                        self.monitor
+                            .input_failures
+                            .retain(|at| at.elapsed() < Duration::from_secs(10));
+                        self.monitor.input_failures.push_back(Instant::now());
+                        ensure!(
+                            self.monitor.input_failures.len() <= 6,
+                            "input repeatedly unavailable"
+                        );
+                        self.monitor.input_failures.len() >= 3
+                    }
+                };
+                if return_home {
                     self.go("home")?;
                 } else if let Some((role, id, passive, _)) = self.waiting.clone() {
                     self.wait_for(role, &id, passive)?;

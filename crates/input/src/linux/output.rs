@@ -8,14 +8,16 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     io,
+    os::fd::{AsRawFd, RawFd},
     time::{Duration, Instant},
 };
 use x11rb::{
     connection::Connection,
+    errors::ReplyError,
     protocol::{
         xproto::{self, ConnectionExt as _},
         xtest::ConnectionExt as _,
-        Event,
+        ErrorKind, Event,
     },
     rust_connection::RustConnection,
 };
@@ -55,8 +57,8 @@ impl Output {
         }
     }
 
-    pub fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), String> {
-        self.stop_passthrough_watch();
+    pub fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), OutputLoss> {
+        self.stop_native_watch();
         self.native = false;
         if mode == OutputMode::Native {
             self.gamepad = None;
@@ -107,7 +109,7 @@ impl Output {
         Ok(())
     }
 
-    pub fn verify_passthrough(&self) -> Result<(), String> {
+    pub fn verify_native_focus(&self) -> Result<(), OutputLoss> {
         let window = self
             .window
             .filter(|_| self.native)
@@ -118,7 +120,7 @@ impl Output {
             .check_focus(window, Some(&self.gamescope_seen), true)
     }
 
-    pub fn watch_passthrough(&mut self) -> Result<(), String> {
+    pub fn watch_native(&mut self) -> Result<(), OutputLoss> {
         let window = self
             .window
             .filter(|_| self.native)
@@ -128,23 +130,29 @@ impl Output {
                 .x11
                 .as_ref()
                 .ok_or("main Xwayland connection unavailable")?;
-            x11.select_events(x11.root, xproto::EventMask::PROPERTY_CHANGE)?;
+            x11.select_events(x11.root, xproto::EventMask::PROPERTY_CHANGE, xerror)?;
             self.watch = Some(window);
             x11.select_events(
                 window,
                 xproto::EventMask::FOCUS_CHANGE | xproto::EventMask::STRUCTURE_NOTIFY,
+                target_error,
             )?;
         }
-        self.maintain_passthrough(Instant::now(), true)
+        self.check_native_focus(Instant::now(), true)
     }
 
-    pub fn maintain_passthrough(&mut self, now: Instant, releasing: bool) -> Result<(), String> {
+    pub fn focus_fd(&self) -> Option<RawFd> {
+        self.watch?;
+        Some(self.x11.as_ref()?.connection.stream().as_raw_fd())
+    }
+
+    pub fn check_native_focus(&mut self, now: Instant, immediate: bool) -> Result<(), OutputLoss> {
         let window = self.watch.ok_or("native focus watch unavailable")?;
         let x11 = self
             .x11
             .as_ref()
             .ok_or("main Xwayland connection unavailable")?;
-        let mut check_focus = releasing || self.next_focus_check.is_none_or(|due| now >= due);
+        let mut check_focus = immediate || self.next_focus_check.is_none_or(|due| now >= due);
         for index in 0..64 {
             let Some(event) = x11.connection.poll_for_event().map_err(xerror)? else {
                 break;
@@ -158,22 +166,22 @@ impl Output {
                 }
                 Event::FocusOut(event) if event.event == window => check_focus = true,
                 Event::DestroyNotify(event) if event.window == window => {
-                    return Err("native game window disappeared".into())
+                    return Err(OutputLoss::TargetGone)
                 }
                 Event::UnmapNotify(event) if event.window == window => {
-                    return Err("native game window is no longer mapped".into())
+                    return Err(OutputLoss::TargetGone)
                 }
                 _ => (),
             }
         }
         if check_focus {
-            self.verify_passthrough()?;
+            self.verify_native_focus()?;
             self.next_focus_check = Some(now + FOCUS_RECHECK);
         }
         Ok(())
     }
 
-    pub fn stop_passthrough_watch(&mut self) {
+    pub fn stop_native_watch(&mut self) {
         if let (Some(window), Some(x11)) = (self.watch.take(), self.x11.as_ref()) {
             for window in [window, x11.root] {
                 if let Ok(change) = x11.connection.change_window_attributes(
@@ -189,7 +197,7 @@ impl Output {
         self.next_focus_check = None;
     }
 
-    pub fn verify_focus(&self) -> Result<(), String> {
+    pub fn verify_focus(&self) -> Result<(), OutputLoss> {
         if let Some(window) = self.window {
             self.x11
                 .as_ref()
@@ -203,7 +211,7 @@ impl Output {
         Ok(())
     }
 
-    pub fn write(&mut self, event: OutputEvent) -> Result<(), String> {
+    pub fn write(&mut self, event: OutputEvent) -> Result<(), OutputLoss> {
         if self.window.is_none() {
             return Err("no confirmed main-screen output target".into());
         }
@@ -211,13 +219,13 @@ impl Output {
         Ok(())
     }
 
-    pub fn write_keyboard(&mut self, key: Key, pressed: bool) -> Result<(), String> {
+    pub fn write_keyboard(&mut self, key: Key, pressed: bool) -> Result<(), OutputLoss> {
         self.write(OutputEvent::Button(OutputButton::Key(key), pressed))?;
         self.pending_exact_focus = true;
         Ok(())
     }
 
-    pub fn flush(&mut self) -> Result<(), String> {
+    pub fn flush(&mut self) -> Result<(), OutputLoss> {
         let window = self
             .window
             .ok_or("no confirmed main-screen output target")?;
@@ -248,7 +256,7 @@ impl Output {
         Ok(())
     }
 
-    pub fn fence(&mut self) {
+    pub fn fence(&mut self) -> Result<(), OutputLoss> {
         self.pending.clear();
         self.pending_exact_focus = false;
         self.window = None;
@@ -256,16 +264,22 @@ impl Output {
         self.native = false;
         self.watch = None;
         self.next_focus_check = None;
-        if let Some(mut x11) = self.x11.take() {
-            x11.release_injected();
-        }
-        self.gamepad = None;
+        let x11 = self
+            .x11
+            .take()
+            .map_or(Ok(()), |mut x11| x11.release_injected());
+        let gamepad = self.gamepad.take().map_or(Ok(()), |mut gamepad| {
+            gamepad.neutralize().map_err(|error| {
+                OutputLoss::Backend(format!("neutralize wDeck controller: {error}"))
+            })
+        });
+        x11.and(gamepad)
     }
 }
 
 impl Drop for Output {
     fn drop(&mut self) {
-        self.fence();
+        let _ = self.fence();
     }
 }
 
@@ -280,7 +294,12 @@ struct X11 {
 }
 
 impl X11 {
-    fn select_events(&self, window: u32, mask: xproto::EventMask) -> Result<(), String> {
+    fn select_events(
+        &self,
+        window: u32,
+        mask: xproto::EventMask,
+        classify: impl FnOnce(ReplyError) -> OutputLoss,
+    ) -> Result<(), OutputLoss> {
         self.connection
             .change_window_attributes(
                 window,
@@ -288,10 +307,10 @@ impl X11 {
             )
             .map_err(xerror)?
             .check()
-            .map_err(xerror)
+            .map_err(classify)
     }
 
-    fn connect(display: &str) -> Result<Self, String> {
+    fn connect(display: &str) -> Result<Self, OutputLoss> {
         let (connection, screen) = x11rb::connect(Some(display))
             .map_err(|error| format!("open main Xwayland: {error}"))?;
         connection
@@ -343,7 +362,7 @@ impl X11 {
         })
     }
 
-    fn observe_base(&self, seen: &Cell<bool>) -> Result<Option<u32>, String> {
+    fn observe_base(&self, seen: &Cell<bool>) -> Result<Option<u32>, OutputLoss> {
         let reply = self
             .connection
             .get_property(
@@ -369,11 +388,14 @@ impl X11 {
         target: u32,
         base_scope: Option<&Cell<bool>>,
         allow_menus: bool,
-    ) -> Result<(), String> {
+    ) -> Result<(), OutputLoss> {
+        if target <= 1 || target == self.root {
+            return Err("main output target is not an application window".into());
+        }
         if let Some(seen) = base_scope {
             let base = self.observe_base(seen)?;
             if seen.get() && base != Some(target) {
-                return Err("Gamescope base window changed before game input delivery".into());
+                return self.focus_mismatch(target);
             }
         }
         let mut focused = self
@@ -383,9 +405,6 @@ impl X11 {
             .reply()
             .map_err(xerror)?
             .focus;
-        if target <= 1 || target == self.root {
-            return Err("main output target is not an application window".into());
-        }
         for _ in 0..16 {
             if focused == target {
                 return Ok(());
@@ -393,13 +412,12 @@ impl X11 {
             if focused <= 1 || focused == self.root {
                 break;
             }
-            let parent = self
-                .connection
-                .query_tree(focused)
-                .map_err(xerror)?
-                .reply()
-                .map_err(xerror)?
-                .parent;
+            let tree = self.connection.query_tree(focused).map_err(xerror)?.reply();
+            let parent = match tree {
+                Ok(tree) => tree.parent,
+                Err(error) if invalid_window(&error) => return self.focus_mismatch(target),
+                Err(error) => return Err(xerror(error)),
+            };
             if parent == self.root
                 && allow_menus
                 && self.follow_menus
@@ -410,7 +428,21 @@ impl X11 {
             }
             focused = parent;
         }
-        Err("main Xwayland focus changed before input delivery".into())
+        self.focus_mismatch(target)
+    }
+
+    fn focus_mismatch(&self, target: u32) -> Result<(), OutputLoss> {
+        let attributes = self
+            .connection
+            .get_window_attributes(target)
+            .map_err(xerror)?
+            .reply()
+            .map_err(target_error)?;
+        Err(if attributes.map_state == xproto::MapState::VIEWABLE {
+            OutputLoss::FocusChanged
+        } else {
+            OutputLoss::TargetGone
+        })
     }
 
     fn emit(
@@ -419,7 +451,7 @@ impl X11 {
         base_scope: Option<&Cell<bool>>,
         allow_menus: bool,
         events: Vec<OutputEvent>,
-    ) -> Result<(), String> {
+    ) -> Result<(), OutputLoss> {
         // Keep a checked X11 focus stable through the short XTest batch.
         self.connection
             .grab_server()
@@ -432,7 +464,7 @@ impl X11 {
             .ungrab_server()
             .map_err(xerror)
             .and_then(|_| self.connection.flush().map_err(xerror));
-        result.and(ungrab)
+        ungrab.and(result)
     }
 
     fn emit_grabbed(
@@ -441,7 +473,7 @@ impl X11 {
         base_scope: Option<&Cell<bool>>,
         allow_menus: bool,
         events: Vec<OutputEvent>,
-    ) -> Result<(), String> {
+    ) -> Result<(), OutputLoss> {
         self.check_focus(target, base_scope, allow_menus)?;
         for event in events {
             match event {
@@ -485,20 +517,20 @@ impl X11 {
         Ok(())
     }
 
-    fn pointer_allowed(&self, target: u32, gamescope: bool) -> Result<bool, String> {
+    fn pointer_allowed(&self, target: u32, gamescope: bool) -> Result<bool, OutputLoss> {
         // X11 mouse buttons go to the pointer's window, not necessarily keyboard focus.
         let geometry = self
             .connection
             .get_geometry(target)
             .map_err(xerror)?
             .reply()
-            .map_err(xerror)?;
+            .map_err(target_error)?;
         let pointer = self
             .connection
             .query_pointer(target)
             .map_err(xerror)?
             .reply()
-            .map_err(xerror)?;
+            .map_err(target_error)?;
         if !pointer.same_screen
             || pointer.win_x < 0
             || pointer.win_y < 0
@@ -542,7 +574,7 @@ impl X11 {
         top: u32,
         gamescope: bool,
         pointer: &xproto::QueryPointerReply,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, OutputLoss> {
         if pointer.child != 0 {
             return Ok(pointer.child == top
                 || (gamescope
@@ -564,7 +596,7 @@ impl X11 {
         Ok(hit.same_screen && hit.child == target)
     }
 
-    fn button(&mut self, kind: u8, code: u8, pressed: bool) -> Result<(), String> {
+    fn button(&mut self, kind: u8, code: u8, pressed: bool) -> Result<(), OutputLoss> {
         if pressed {
             self.held.insert((kind, code));
         }
@@ -579,7 +611,7 @@ impl X11 {
         Ok(())
     }
 
-    fn wheel(&mut self, amount: i8, positive: u8, negative: u8) -> Result<(), String> {
+    fn wheel(&mut self, amount: i8, positive: u8, negative: u8) -> Result<(), OutputLoss> {
         let code = if amount > 0 { positive } else { negative };
         for _ in 0..amount.unsigned_abs().min(32) {
             self.button(xproto::BUTTON_PRESS_EVENT, code, true)?;
@@ -588,19 +620,35 @@ impl X11 {
         Ok(())
     }
 
-    fn release_injected(&mut self) {
+    fn release_injected(&mut self) -> Result<(), OutputLoss> {
         // Emergency global release. XTest has no per-window key state. The route remains fenced.
+        let mut result = Ok(());
         for (kind, code) in std::mem::take(&mut self.held).into_iter().rev() {
-            let _ = self
+            let released = self
                 .connection
-                .xtest_fake_input(kind + 1, code, 0, 0, 0, 0, 0);
+                .xtest_fake_input(kind + 1, code, 0, 0, 0, 0, 0)
+                .map_err(xerror)
+                .and_then(|cookie| cookie.check().map_err(xerror));
+            result = result.and(released);
         }
-        let _ = self.connection.flush();
+        result
     }
 }
 
-fn xerror(error: impl std::fmt::Display) -> String {
-    format!("main Xwayland input: {error}")
+fn xerror(error: impl std::fmt::Display) -> OutputLoss {
+    OutputLoss::Backend(format!("main Xwayland input: {error}"))
+}
+
+fn invalid_window(error: &ReplyError) -> bool {
+    matches!(error, ReplyError::X11Error(error) if matches!(error.error_kind, ErrorKind::Window | ErrorKind::Drawable))
+}
+
+fn target_error(error: ReplyError) -> OutputLoss {
+    if invalid_window(&error) {
+        OutputLoss::TargetGone
+    } else {
+        xerror(error)
+    }
 }
 
 fn mouse_code(button: MouseButton) -> u8 {
@@ -668,6 +716,19 @@ struct Gamepad {
 }
 
 impl Gamepad {
+    fn neutralize(&mut self) -> io::Result<()> {
+        let events = Axis::ALL
+            .iter()
+            .map(|&axis| OutputEvent::Axis(axis, 0.0))
+            .chain(
+                Button::ALL
+                    .iter()
+                    .map(|&button| OutputEvent::Button(OutputButton::Gamepad(button), false)),
+            )
+            .collect();
+        self.emit(events)
+    }
+
     fn create() -> io::Result<Self> {
         let mut keys = AttributeSet::new();
         for &button in Button::ALL {
@@ -983,7 +1044,7 @@ mod tests {
             .prepare(Target::Game { window: main }, OutputMode::Native)
             .unwrap();
         focus(child);
-        assert!(output.verify_passthrough().is_err());
+        assert!(output.verify_native_focus().is_err());
     }
 
     #[test]
@@ -1047,30 +1108,36 @@ mod tests {
         output
             .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
             .unwrap();
-        assert!(output.verify_passthrough().is_err());
+        assert!(output.verify_native_focus().is_err());
         output
             .prepare(Target::Game { window }, OutputMode::Native)
             .unwrap();
-        output.verify_passthrough().unwrap();
+        output.verify_native_focus().unwrap();
         assert!(output.gamepad.is_none());
-        output.watch_passthrough().unwrap();
+        output.watch_native().unwrap();
         let before_fallback = output.next_focus_check.unwrap() - FOCUS_RECHECK;
         connection
             .set_input_focus(InputFocus::NONE, 0u32, CURRENT_TIME)
             .unwrap()
             .check()
             .unwrap();
-        assert!(output.maintain_passthrough(before_fallback, false).is_err());
+        assert_eq!(
+            output.check_native_focus(before_fallback, false),
+            Err(OutputLoss::FocusChanged),
+        );
         connection
             .set_input_focus(InputFocus::PARENT, window, CURRENT_TIME)
             .unwrap()
             .check()
             .unwrap();
-        output.watch_passthrough().unwrap();
+        output.watch_native().unwrap();
         let before_fallback = output.next_focus_check.unwrap() - FOCUS_RECHECK;
         set_base(window + 1);
-        assert!(output.maintain_passthrough(before_fallback, false).is_err());
-        assert!(output.verify_passthrough().is_err());
+        assert_eq!(
+            output.check_native_focus(before_fallback, false),
+            Err(OutputLoss::FocusChanged),
+        );
+        assert!(output.verify_native_focus().is_err());
         let down = OutputEvent::Button(OutputButton::Key(Key::Enter), true);
         output.write(down).unwrap();
         assert!(output.flush().is_err());
@@ -1082,7 +1149,7 @@ mod tests {
             .unwrap()
             .check()
             .unwrap();
-        output.fence();
+        output.fence().unwrap();
         assert!(output
             .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
             .is_err());

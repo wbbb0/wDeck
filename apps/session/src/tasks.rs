@@ -44,6 +44,7 @@ pub(super) enum BackgroundExit {
 
 #[derive(Default)]
 pub struct Tasks {
+    pub(super) pads: HashMap<String, crate::gamepads::Binding>,
     pub windows: Vec<WindowInfo>,
     pub groups: HashMap<String, Vec<Process>>,
     pub stoppable: HashMap<String, uuid::Uuid>,
@@ -93,15 +94,26 @@ impl Tasks {
         (!self.steam_games.contains(id) && games.iter().any(|r| r.steam.is_none() && r.id() == id))
             .then_some(BackgroundExit::Local(*offer))
     }
-    pub fn sole_game(&self, id: &str, pending: &HashMap<String, std::time::Instant>) -> bool {
-        self.install(id).is_some()
-            && self.present(id)
-            && self
-                .groups
-                .keys()
-                .chain(pending.keys())
-                .chain(self.steam_games.iter())
-                .all(|other| other == id || self.install(other).is_none())
+    // A private pad is safe only when no other known game can also read
+    // it. Include launches whose first process scan is still pending.
+    pub(super) fn unisolated_game<'a>(
+        &'a self,
+        id: &str,
+        pending: &'a HashMap<String, std::time::Instant>,
+    ) -> Option<&'a str> {
+        self.groups
+            .keys()
+            .chain(pending.keys())
+            .chain(self.steam_games.iter())
+            .find(|other| {
+                other.as_str() != id
+                    && self.install(other).is_some()
+                    && self
+                        .pads
+                        .get(*other)
+                        .is_none_or(|binding| binding.members.is_empty())
+            })
+            .map(String::as_str)
     }
 
     pub fn present(&self, id: &str) -> bool {
@@ -123,6 +135,7 @@ impl Tasks {
             .insert(id.into(), app.unwrap_or(903000 + self.serial));
     }
     pub fn remove(&mut self, id: &str) {
+        self.pads.remove(id);
         self.groups.remove(id);
         self.stoppable.remove(id);
         self.nested.remove(id);
@@ -349,25 +362,33 @@ impl Tasks {
 mod tests {
     use super::*;
     #[test]
-    fn native_requires_one_known_game_and_no_second_launch() {
+    fn unverified_peers_block_private_input_even_during_launch() {
         let mut tasks = Tasks::default();
         let mut pending = HashMap::new();
         let first = uuid::Uuid::new_v4().to_string();
         let other = uuid::Uuid::new_v4().to_string();
         tasks.groups.insert("steam".into(), vec![]);
-        assert!(!tasks.sole_game("steam", &pending));
-        assert!(!tasks.sole_game(&first, &pending));
+
         tasks.groups.insert(first.clone(), vec![]);
         tasks.steam_games.insert(first.clone());
-        assert!(tasks.sole_game(&first, &pending));
+        assert_eq!(tasks.unisolated_game(&first, &pending), None);
         pending.insert(other.clone(), std::time::Instant::now());
-        assert!(!tasks.sole_game(&first, &pending));
+        assert_eq!(
+            tasks.unisolated_game(&first, &pending),
+            Some(other.as_str())
+        );
         pending.clear();
         tasks.steam_games.insert(other.clone());
-        assert!(!tasks.sole_game(&first, &pending));
+        assert_eq!(
+            tasks.unisolated_game(&first, &pending),
+            Some(other.as_str())
+        );
         tasks.steam_games.remove(&other);
-        tasks.groups.insert(other, vec![]);
-        assert!(!tasks.sole_game(&first, &pending));
+        tasks.groups.insert(other.clone(), vec![]);
+        assert_eq!(
+            tasks.unisolated_game(&first, &pending),
+            Some(other.as_str())
+        );
     }
 
     #[test]
@@ -455,6 +476,58 @@ mod tests {
             overlay: false,
             supports_delete: true,
         }
+    }
+    #[test]
+    #[ignore = "requires isolated Linux uinput and WDECK_TEST_UINPUT=1"]
+    fn kernel_xbox_isolation_and_freeze_are_independent() {
+        if std::env::var("WDECK_TEST_UINPUT").as_deref() != Ok("1") {
+            return;
+        }
+        let mut tasks = Tasks::default();
+        let active = uuid::Uuid::new_v4().to_string();
+        let other = uuid::Uuid::new_v4().to_string();
+        let pending = HashMap::new();
+        tasks.groups.insert(active.clone(), vec![process()]);
+        tasks.steam_games.insert(active.clone());
+        tasks.windows.push(window());
+        let eligible = |t: &Tasks| crate::pause::can_pause_window(t, &active);
+        assert!(!eligible(&tasks));
+        let make = || crate::gamepads::Binding {
+            run: uuid::Uuid::new_v4(),
+            members: vec![process()],
+            pad: wdeck_input::Gamepad::create().unwrap(),
+            can_freeze: false,
+        };
+        tasks.pads.insert(active.clone(), make());
+        assert!(tasks.pads[&active].owns(&window()));
+        assert!(!eligible(&tasks));
+        tasks.pads.get_mut(&active).unwrap().can_freeze = true;
+        assert!(eligible(&tasks));
+        tasks.groups.insert(other.clone(), vec![]);
+        assert!(tasks.unisolated_game(&active, &pending).is_some());
+        let mut second = make();
+        second.members[0].pid += 1;
+        tasks.groups.insert(other.clone(), second.members.clone());
+        tasks.pads.insert(other.clone(), second);
+        assert_eq!(tasks.unisolated_game(&active, &pending), None);
+        tasks.pads.get_mut(&other).unwrap().members.clear();
+        assert!(tasks.unisolated_game(&active, &pending).is_some());
+        tasks.pads.get_mut(&active).unwrap().members[0].start_ticks += 1;
+        assert!(!eligible(&tasks));
+    }
+    #[test]
+    fn private_pad_requires_exact_mapped_process_instance() {
+        use crate::gamepads::proven;
+        let mut target = window();
+        assert!(proven(&[process()], &target));
+        target.pid_verified = false;
+        assert!(!proven(&[process()], &target));
+        target.pid_verified = true;
+        target.start_time = Some(49);
+        assert!(!proven(&[process()], &target));
+        target.start_time = Some(48);
+        target.mapped = false;
+        assert!(!proven(&[process()], &target));
     }
     #[test]
     fn cards_require_live_surfaces_and_follow_the_same_selection_as_focus() {

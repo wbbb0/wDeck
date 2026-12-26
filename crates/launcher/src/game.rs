@@ -48,7 +48,14 @@ pub struct RuntimeFingerprint {
     pub digest: String,
 }
 
+#[cfg(target_os = "linux")]
+mod pad;
+
 pub struct LaunchedGame {
+    #[cfg(target_os = "linux")]
+    gamepad: Option<pad::LocalPad>,
+    #[cfg(target_os = "linux")]
+    input_wrapper: bool,
     nested_host: Option<PathBuf>,
     identity: RunIdentity,
     child: Child,
@@ -448,6 +455,17 @@ fn launch_with(
     } else {
         None
     };
+    #[cfg(target_os = "linux")]
+    let input_wrapper =
+        std::env::var_os("WDECK_MANAGED").as_deref() == Some(std::ffi::OsStr::new("1"));
+    #[cfg(target_os = "linux")]
+    let gamepad = if input_wrapper {
+        let pad = pad::LocalPad::create();
+        command = pad::isolate(command, pad.as_ref().map(|p| p.device.node()))?;
+        pad
+    } else {
+        None
+    };
     sanitize_environment(&mut command);
     command
         .current_dir(working_dir)
@@ -499,6 +517,10 @@ fn launch_with(
         runtime,
     };
     Ok(LaunchedGame {
+        #[cfg(target_os = "linux")]
+        gamepad,
+        #[cfg(target_os = "linux")]
+        input_wrapper,
         nested_host,
         identity,
         child,

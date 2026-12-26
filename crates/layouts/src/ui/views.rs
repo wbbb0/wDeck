@@ -136,7 +136,7 @@ impl Layouts {
             .position(|id| *id == self.selected)
             .ok_or(LayoutError::Changed)?;
         m.page.note = if self.selected.as_deref() == Some(store::XBOX_ID) {
-            "直通内置手柄，Home 和侧栏键保留。仅限单游戏，后台程序也可能读取手柄。".into()
+            "仅向已确认的前台游戏发送输入。Home 和侧栏键保留给系统。".into()
         } else {
             "记住本次选择。以后可在游戏菜单中更改。".into()
         };
@@ -219,7 +219,7 @@ impl Layouts {
         );
         if native {
             model.page.note =
-                "原样传递内置 Xbox 手柄，不应用键鼠覆盖。仅限单游戏，后台程序也可能读取手柄。"
+                "每次启动使用独立的 Xbox 手柄，不应用键鼠覆盖。切回游戏后请松开按键并让摇杆回中。"
                     .into();
             model.button(
                 "layout.devices",
@@ -702,7 +702,7 @@ pub(super) fn difference(patched: bool, inherited: impl FnOnce() -> String) -> S
 
 fn mode_name(mode: OutputMode) -> &'static str {
     match mode {
-        OutputMode::Native => "Xbox 手柄直通",
+        OutputMode::Native => "Xbox 手柄",
         OutputMode::Gamepad => "手柄输出",
         OutputMode::KeyboardMouse => "键鼠输出",
     }

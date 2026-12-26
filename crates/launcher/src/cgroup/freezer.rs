@@ -1,5 +1,6 @@
 use super::{OwnedScope, CGROUP2_SUPER_MAGIC};
 use crate::process::{self, ProcessIdentity, RunIdentity, GAME_TOKEN, STEAM_TOKEN};
+use crate::steam_game::SteamFreezeProof;
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -24,22 +25,35 @@ const PROGRESS_FD: &str = "WDECK_FREEZER_PROGRESS_FD";
 const ARMED: u8 = b'A';
 const FROZEN: u8 = b'F';
 
-/// Exclusive freezer for the directly launched processes in one owned scope.
+/// Exclusive freezer for the verified game processes in one owned scope.
 /// Its operations perform blocking I/O and must run on a worker.
 pub struct GameFreezer {
     scope: Arc<OwnedScope>,
-    run: RunIdentity,
+    authority: Authority,
     active: Option<ActiveFreeze>,
+}
+
+enum Authority {
+    Local(RunIdentity),
+    Steam(SteamFreezeProof),
 }
 
 impl GameFreezer {
     pub(crate) fn claim(scope: Arc<OwnedScope>, run: RunIdentity) -> Option<Self> {
+        Self::claim_with(scope, Authority::Local(run))
+    }
+
+    pub(crate) fn claim_steam(scope: Arc<OwnedScope>, proof: SteamFreezeProof) -> Option<Self> {
+        Self::claim_with(scope, Authority::Steam(proof))
+    }
+
+    fn claim_with(scope: Arc<OwnedScope>, authority: Authority) -> Option<Self> {
         if scope.freezer_claimed.swap(true, Ordering::AcqRel) {
             return None;
         }
         Some(Self {
             scope,
-            run,
+            authority,
             active: None,
         })
     }
@@ -103,7 +117,7 @@ impl GameFreezer {
         };
         if active.confirmed
             && active.guard.as_mut().is_some_and(Guard::running)
-            && members_intact(&self.scope, &self.run, &active.members)
+            && self.authority.members_intact(&self.scope, &active.members)
             && active.files.is_frozen()
         {
             return true;
@@ -146,42 +160,56 @@ impl GameFreezer {
     }
 
     fn verified_members(&self) -> Option<Vec<ProcessIdentity>> {
-        let (group, pids) = self.scope.members(&self.run).ok()?;
-        let processes = process::snapshot().ok()?;
-        let mut members = Vec::with_capacity(pids.len());
-        for process in processes
-            .values()
-            .filter(|p| !p.dead() && p.identity.start_ticks >= self.run.root.start_ticks)
-        {
-            let listed = pids.contains(&process.identity.pid);
-            let environment = process::environment(process);
-            let belongs = process::is_descendant(&processes, process, self.run.root)
+        match &self.authority {
+            Authority::Local(run) => verified_local_members(&self.scope, run),
+            Authority::Steam(proof) => proof.verified_members(&self.scope),
+        }
+    }
+}
+
+impl Authority {
+    fn members_intact(&self, scope: &OwnedScope, members: &[ProcessIdentity]) -> bool {
+        match self {
+            Self::Local(run) => members_intact(scope, run, members),
+            Self::Steam(proof) => proof.verified_members(scope).as_deref() == Some(members),
+        }
+    }
+}
+
+fn verified_local_members(scope: &OwnedScope, run: &RunIdentity) -> Option<Vec<ProcessIdentity>> {
+    let (group, pids) = scope.members(run).ok()?;
+    let processes = process::snapshot().ok()?;
+    let mut members = Vec::with_capacity(pids.len());
+    for process in processes
+        .values()
+        .filter(|p| !p.dead() && p.identity.start_ticks >= run.root.start_ticks)
+    {
+        let listed = pids.contains(&process.identity.pid);
+        let environment = process::environment(process);
+        let belongs = process::is_descendant(&processes, process, run.root)
+            || environment
+                .as_ref()
+                .and_then(|env| env.get(GAME_TOKEN))
+                .and_then(|token| uuid::Uuid::parse_str(token).ok())
+                == Some(run.run_id);
+        if listed {
+            if !belongs
+                || process.cgroup.as_deref() != Some(group.as_str())
+                || crate::steam::main_candidate(process)
                 || environment
                     .as_ref()
-                    .and_then(|env| env.get(GAME_TOKEN))
-                    .and_then(|token| uuid::Uuid::parse_str(token).ok())
-                    == Some(self.run.run_id);
-            if listed {
-                if !belongs
-                    || process.cgroup.as_deref() != Some(group.as_str())
-                    || crate::steam::main_candidate(process)
-                    || environment
-                        .as_ref()
-                        .is_some_and(|env| env.get(STEAM_TOKEN).is_some())
-                {
-                    return None;
-                }
-                members.push(process.identity);
-            } else if belongs {
-                // A root, descendant or token-bearing helper escaped this scope.
+                    .is_some_and(|env| env.get(STEAM_TOKEN).is_some())
+            {
                 return None;
             }
+            members.push(process.identity);
+        } else if belongs {
+            // A root, descendant or token-bearing helper escaped this scope.
+            return None;
         }
-        (!members.is_empty()
-            && members.len() == pids.len()
-            && members_intact(&self.scope, &self.run, &members))
-        .then_some(members)
     }
+    (!members.is_empty() && members.len() == pids.len() && members_intact(scope, run, &members))
+        .then_some(members)
 }
 
 impl Drop for GameFreezer {

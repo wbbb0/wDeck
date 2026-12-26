@@ -7,11 +7,42 @@ mod linux;
 mod preset;
 #[cfg(test)]
 mod tests;
+#[cfg(target_os = "linux")]
+mod wake;
 mod worker;
 
+#[cfg(target_os = "linux")]
+pub use linux::Gamepad;
 pub use preset::*;
 use serde::{Deserialize, Serialize};
-pub use worker::{spawn, spawn_simulated, InputWorker};
+pub use worker::{spawn, spawn_simulated, InputCommands, InputWorker};
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+pub struct Gamepad(());
+
+#[cfg(not(target_os = "linux"))]
+impl Gamepad {
+    pub fn create() -> std::io::Result<std::sync::Arc<Self>> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "gamepads require Linux",
+        ))
+    }
+
+    pub fn node(&self) -> &std::path::Path {
+        unreachable!("private gamepads cannot be created on this platform")
+    }
+
+    pub fn is_live(&self) -> bool {
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_handle() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self(()))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Target {
@@ -190,10 +221,11 @@ pub enum InputCommand {
         keyboard_capture: Option<u64>,
     },
     SetPreset(Preset),
-    /// Activate only after the compositor and task owner have both been verified.
-    PassThrough {
+    /// Route the verified native source to this isolated device. `None` revokes it.
+    RouteGamepad {
         generation: u64,
-        enabled: bool,
+        request: u64,
+        pad: Option<std::sync::Arc<Gamepad>>,
     },
     /// Intercept controller navigation while keeping the confirmed text target.
     /// A zero token releases the current capture.
@@ -242,6 +274,39 @@ pub enum InputCommand {
     Shutdown,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OutputLoss {
+    TargetGone,
+    FocusChanged,
+    Device(String),
+    Backend(String),
+}
+
+impl OutputLoss {
+    fn target_invalid(&self) -> bool {
+        matches!(self, Self::TargetGone | Self::FocusChanged)
+    }
+}
+
+impl From<String> for OutputLoss {
+    fn from(message: String) -> Self {
+        Self::Backend(message)
+    }
+}
+
+impl From<&str> for OutputLoss {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputErrorKind {
+    Device,
+    Preset,
+    Calibration,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
     MainGate {
@@ -254,11 +319,18 @@ pub enum InputEvent {
     Stopped {
         generation: u64,
     },
+    /// The acknowledged request has reached a neutral or forwarding state.
+    GamepadState {
+        generation: u64,
+        request: u64,
+        active: bool,
+    },
     FocusReady {
         generation: u64,
     },
     OutputLost {
         generation: u64,
+        reason: OutputLoss,
     },
     Navigate {
         generation: u64,
@@ -318,6 +390,7 @@ pub enum InputEvent {
     },
     BottomIdle,
     Error {
+        kind: InputErrorKind,
         message: String,
     },
 }
@@ -325,6 +398,14 @@ pub enum InputEvent {
 /// Synthetic events are available through `spawn_simulated`, without Linux devices.
 #[derive(Clone, Debug)]
 pub enum PhysicalEvent {
+    /// Raw Xbox report, ordered after its decoded controls on the input thread.
+    #[doc(hidden)]
+    NativeControl {
+        device: u64,
+        kind: u16,
+        code: u16,
+        value: i32,
+    },
     /// Physical evdev only; virtual/program-injected nodes excluded.
     LocalActivity {
         active: bool,
@@ -337,12 +418,6 @@ pub enum PhysicalEvent {
     },
     Disconnect {
         device: u64,
-    },
-    /// Replace a grabbed device's state without interpreting the snapshot as edges.
-    Resync {
-        device: u64,
-        held: Vec<Button>,
-        axes: [f32; 6],
     },
     Button {
         device: u64,

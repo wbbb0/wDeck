@@ -1161,6 +1161,18 @@ impl Core {
             _ => false,
         };
         match event {
+            Update::SteamProofLost => {
+                self.steam_bindings(vec![]);
+                self.pause.verify_windows(&self.tasks);
+                self.cards();
+                return Ok(());
+            }
+            Update::Controller(task, binding) => {
+                if self.tasks.present(&task) {
+                    self.tasks.pads.insert(task, binding);
+                }
+                return Ok(());
+            }
             Update::Freezer(task, run, freezer) => {
                 self.pause.register(task, run, freezer);
                 return Ok(());
@@ -1312,6 +1324,7 @@ impl Core {
                 ready,
                 clients,
                 games,
+                isolated,
             } => {
                 let present = self.tasks.present("steam");
                 self.run.steam_starting = false;
@@ -1341,6 +1354,8 @@ impl Core {
                     .difference(&before)
                     .any(|id| !self.monitor.game_launches.contains_key(id));
                 self.tasks.steam_games = fresh;
+                self.steam_bindings(isolated);
+                self.pause.verify_windows(&self.tasks);
                 self.find_launch()?;
                 self.cards();
                 if !present || discovered {

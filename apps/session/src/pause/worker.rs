@@ -2,7 +2,7 @@
 //! Each run has one latest value. A full signal queue already guarantees
 //! another reconciliation, so even a burst cannot drop a wake-up request.
 use super::*;
-use std::sync::{atomic::AtomicU64, Arc, Weak};
+use std::sync::{atomic::AtomicU64, Arc, Mutex, Weak};
 
 #[derive(Default)]
 pub(super) struct Intent(Arc<AtomicU64>);
@@ -38,41 +38,49 @@ struct Lease {
     last: Actual,
 }
 
-enum Command {
-    Register(Lease),
-    Changed,
-}
+// Registration transfers the only guard for a launch. Coalesce wakeups,
+// never guards. Pending leases are bounded by the number of live runs.
+type Pending = Arc<Mutex<Vec<Lease>>>;
 
 pub(super) struct Worker {
-    tx: Sender<Command>,
+    tx: Sender<()>,
+    pending: Pending,
     pub events: Receiver<Reply>,
 }
 
 impl Worker {
     pub fn new() -> Self {
-        let (tx, rx) = bounded(16);
+        let (tx, rx) = bounded(1);
+        let pending = Pending::default();
+        let inbox = pending.clone();
         let (events, replies) = bounded(32);
-        thread::spawn(move || serve(rx, events));
+        thread::spawn(move || serve(rx, events, inbox));
         Self {
             tx,
+            pending,
             events: replies,
         }
     }
     pub fn register(&self, run: Uuid, freezer: Box<GameFreezer>, intent: &Intent) -> bool {
-        self.tx
-            .try_send(Command::Register(Lease {
-                run,
-                intent: Arc::downgrade(&intent.0),
-                freezer,
-                seen: 0,
-                check: None,
-                retiring: false,
-                last: Actual::Running,
-            }))
-            .is_ok()
+        let mut pending = self.pending.lock().unwrap();
+        pending.retain(|lease| lease.intent.strong_count() != 0);
+        pending.push(Lease {
+            run,
+            intent: Arc::downgrade(&intent.0),
+            freezer,
+            seen: 0,
+            check: None,
+            retiring: false,
+            last: Actual::Running,
+        });
+        drop(pending);
+        !matches!(
+            self.tx.try_send(()),
+            Err(crossbeam_channel::TrySendError::Disconnected(_))
+        )
     }
     pub fn signal(&self) {
-        let _ = self.tx.try_send(Command::Changed);
+        let _ = self.tx.try_send(());
     }
 }
 
@@ -119,7 +127,7 @@ impl Lease {
     }
 }
 
-fn serve(rx: Receiver<Command>, events: Sender<Reply>) {
+fn serve(rx: Receiver<()>, events: Sender<Reply>, pending: Pending) {
     let mut leases = Vec::<Lease>::new();
     loop {
         let now = Instant::now();
@@ -156,8 +164,7 @@ fn serve(rx: Receiver<Command>, events: Sender<Reply>) {
             None => rx.recv().ok(),
         };
         match command {
-            Some(Command::Register(lease)) => leases.push(lease),
-            Some(Command::Changed) => (),
+            Some(()) => leases.append(&mut pending.lock().unwrap()),
             None => break,
         }
     }

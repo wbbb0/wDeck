@@ -150,8 +150,7 @@ pub(crate) struct Engine {
     keyboard_pending_until: Option<Instant>,
     latest_keyboard_token: u64,
     keyboard_repeats: BTreeMap<Navigation, Instant>,
-    pub passthrough_requested: bool,
-    pub passthrough_active: bool,
+    pub(crate) private_route: crate::worker::GamepadRoute,
     system_repeats: BTreeMap<SystemAction, Instant>,
     gamepad: Option<u64>,
     gamepad_axes: [f32; 6],
@@ -185,8 +184,7 @@ impl Default for Engine {
             keyboard_pending_until: None,
             latest_keyboard_token: 0,
             keyboard_repeats: BTreeMap::new(),
-            passthrough_requested: false,
-            passthrough_active: false,
+            private_route: crate::worker::GamepadRoute::default(),
             system_repeats: BTreeMap::new(),
             gamepad: None,
             gamepad_axes: [0.0; 6],
@@ -343,25 +341,40 @@ impl Engine {
         self.preset.mode == OutputMode::Native
     }
 
-    pub fn wants_passthrough(&self) -> bool {
-        self.passthrough_requested
-            && self.native()
-            && matches!(self.target, Target::Game { .. })
+    pub(crate) fn can_route_gamepad(&self) -> bool {
+        !self.pending && self.native() && matches!(self.target, Target::Game { .. })
+    }
+
+    pub(crate) fn wants_private_gamepad(&self) -> bool {
+        self.can_route_gamepad()
             && self.main_awake
             && self.keyboard_token.is_none()
             && self.keyboard_pending_until.is_none()
-            && !self.devices.values().any(|device| {
+            && !self.devices.iter().any(|(&id, device)| {
                 device.controller == Controller::InputPlumber
-                    && (device.fn_active
-                        || !self.passthrough_active
-                            && (!device.held.is_empty()
-                                || device.stick_center.iter().any(Option::is_some)
-                                || device.trigger_blocked.into_iter().any(|blocked| blocked)))
+                    && (self.observing(id)
+                        || device.fn_active
+                        || device
+                            .held
+                            .iter()
+                            .any(|&button| button.reserved() || self.modifier() == Some(button)))
             })
+    }
+
+    pub(crate) fn private_gamepad_released(&self) -> bool {
+        self.devices
+            .values()
+            .all(|device| device.controller != Controller::InputPlumber || device.held.is_empty())
     }
 
     pub fn keyboard_captured(&self) -> bool {
         self.keyboard_token.is_some()
+    }
+
+    pub(crate) fn hold_keyboard_request(&mut self, now: Instant) {
+        if self.keyboard_pending_until.is_some() {
+            self.keyboard_pending_until = Some(now + KEYBOARD_REQUEST_TIMEOUT);
+        }
     }
 
     fn clear_keyboard_capture(&mut self, notify: bool) {
@@ -511,7 +524,6 @@ impl Engine {
     pub fn close_gate(&mut self) {
         self.keyboard_pending_until = None;
         self.clear_keyboard_capture(true);
-        self.passthrough_requested = false;
         self.suspended = false;
         self.repeat = None;
         self.release(|_| true);
@@ -746,7 +758,13 @@ impl Engine {
     }
 
     pub fn physical(&mut self, event: PhysicalEvent, now: Instant) {
+        let control_edge = matches!(
+            event,
+            PhysicalEvent::Button { .. } | PhysicalEvent::Axis { .. }
+        );
+        let was_moving = control_edge && self.continuous_game_output();
         match event {
+            PhysicalEvent::NativeControl { .. } => {}
             PhysicalEvent::LocalActivity { active, reliable } => {
                 if self.idle_tracking {
                     self.event(InputEvent::ActivityCoverage { reliable });
@@ -811,26 +829,6 @@ impl Engine {
                 }
                 self.event(InputEvent::DeviceRemoved { device });
             }
-            PhysicalEvent::Resync { device, held, axes } => {
-                self.release(|source| source.belongs(device));
-                if let Some(state) = self.devices.get_mut(&device) {
-                    state.held = held.into_iter().collect();
-                    state.blocked.clear();
-                    for &axis in Axis::ALL {
-                        let value = sanitize_axis(axis, axes[axis.index()]);
-                        state.axes[axis.index()] = value;
-                        if axis.trigger() && value >= self.preset.triggers.press {
-                            state.held.insert(trigger_button(axis));
-                        }
-                    }
-                    block_device(state, &self.preset);
-                }
-                if let Some(modifier) = self.preset.fn_button.filter(|_| self.native()) {
-                    if self.devices.contains_key(&device) {
-                        self.update_fn(device, modifier);
-                    }
-                }
-            }
             PhysicalEvent::Button {
                 device,
                 button,
@@ -842,6 +840,11 @@ impl Engine {
                 raw,
                 normalized,
             } => self.axis(device, axis, raw, normalized, now),
+        }
+        if control_edge && !was_moving && self.continuous_game_output() {
+            // Idle waits can be much longer than a motion tick. Start timing
+            // a new gesture at its edge so it cannot integrate that idle time.
+            self.last_tick = Some(now);
         }
     }
 
@@ -1406,6 +1409,52 @@ impl Engine {
             self.release(|source| matches!(source, Source::Bottom(_)));
             self.event(InputEvent::BottomIdle);
         }
+    }
+
+    fn continuous_game_output(&self) -> bool {
+        self.main_awake
+            && self.keyboard_token.is_none()
+            && self.keyboard_pending_until.is_none()
+            && matches!(self.target, Target::Game { .. })
+            && self.preset.mode == OutputMode::KeyboardMouse
+            && self.devices.iter().any(|(&id, device)| {
+                let [up, right, down, left] = device.dpad_pointer;
+                !self.observing(id)
+                    && (up != down
+                        || right != left
+                        || (0..2).any(|index| {
+                            device.stick_active[index]
+                                && device.stick_center[index].is_none()
+                                && matches!(
+                                    self.preset.stick_for_layer(index, device.fn_active).mode,
+                                    StickMode::Mouse | StickMode::Scroll
+                                )
+                        }))
+            })
+    }
+
+    pub fn next_tick(&self, now: Instant) -> Duration {
+        let deadlines = [
+            self.keyboard_pending_until,
+            self.home.as_ref().map(|press| press.due),
+            self.repeat.map(|(_, due)| due),
+            self.bottom.deadline(),
+            self.keyboard_captured()
+                .then_some(now + Duration::from_millis(50)),
+            self.continuous_game_output()
+                .then_some(now + Duration::from_millis(5)),
+            self.idle_tracking
+                .then_some(now + Duration::from_millis(200)),
+        ];
+        deadlines
+            .into_iter()
+            .flatten()
+            .chain(self.keyboard_repeats.values().copied())
+            .chain(self.system_repeats.values().copied())
+            .min()
+            .map_or(Duration::from_millis(750), |due| {
+                due.saturating_duration_since(now)
+            })
     }
 
     #[cfg(test)]

@@ -1,0 +1,831 @@
+use super::devices::VIRTUAL_NAME;
+use crate::wake::{readable, wait, Wake};
+use evdev::{
+    raw_stream::RawDevice, uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AttributeSet, BusType,
+    EventSummary, FFEffect, FFEffectCode, FFEffectData, FFEffectKind, FFReplay, FFTrigger,
+    InputEvent, InputId, KeyCode, UInputCode, UinputAbsSetup,
+};
+use std::{
+    fs::{self, File},
+    io,
+    os::{
+        fd::{AsFd, AsRawFd, OwnedFd},
+        unix::fs::{FileTypeExt, MetadataExt},
+    },
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+const MAX_PADS: usize = 16;
+const MAX_EFFECTS: usize = 16;
+const MAX_RUMBLE_MS: u16 = 500;
+const MAX_MAGNITUDE: u16 = 49151;
+const UI_DEV_DESTROY: libc::Ioctl = 0x5502;
+const NODE_WAIT: Duration = Duration::from_millis(650);
+const RETIRE_WAIT: Duration = Duration::from_millis(750);
+const XBOX_KEYS: [u16; 10] = [
+    0x130, 0x131, 0x133, 0x134, 0x136, 0x137, 0x13a, 0x13b, 0x13d, 0x13e,
+];
+const XBOX_AXES: [u16; 8] = [0, 1, 2, 3, 4, 5, 16, 17];
+const KEY: u16 = 1;
+const ABS: u16 = 3;
+static PAD_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug)]
+struct PadSlot;
+
+impl PadSlot {
+    fn reserve() -> io::Result<Self> {
+        PAD_COUNT
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_PADS).then_some(count + 1)
+            })
+            .map_err(|_| io::Error::other("private Xbox controller limit reached"))?;
+        Ok(Self)
+    }
+}
+
+impl Drop for PadSlot {
+    fn drop(&mut self) {
+        PAD_COUNT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// The lifetime of an Xbox-compatible uinput device exposed to one launch.
+/// Construct it on a launch worker, before the game enumerates inputs.
+#[derive(Debug)]
+pub struct Gamepad {
+    node: PathBuf,
+    identity: (u64, u64, u64),
+    writer: OwnedFd,
+    feedback: Arc<Feedback>,
+    slot: Arc<PadSlot>,
+}
+
+impl Gamepad {
+    pub fn create() -> io::Result<Arc<Self>> {
+        let slot = Arc::new(PadSlot::reserve()?);
+        let mut keys = AttributeSet::new();
+        for code in XBOX_KEYS {
+            keys.insert(KeyCode(code));
+        }
+        let mut feedback = AttributeSet::new();
+        feedback.insert(FFEffectCode::FF_RUMBLE);
+        let mut builder = VirtualDevice::builder()?
+            .name(VIRTUAL_NAME)
+            .input_id(InputId::new(BusType::BUS_USB, 0x045e, 0x028e, 0x0114))
+            .with_keys(&keys)?
+            .with_ff(&feedback)?
+            .with_ff_effects_max(MAX_EFFECTS as u32);
+        for (index, code) in XBOX_AXES.into_iter().enumerate() {
+            let (minimum, maximum) = match index {
+                2 | 5 => (0, 255),
+                6 | 7 => (-1, 1),
+                _ => (-32768, 32767),
+            };
+            builder = builder.with_absolute_axis(&UinputAbsSetup::new(
+                AbsoluteAxisCode(code),
+                AbsInfo::new(0, minimum, maximum, 0, 0, 0),
+            ))?;
+        }
+        let mut device = builder.build()?;
+        set_nonblocking(device.as_raw_fd())?;
+        let (node, identity) = find_event_node(&mut device)?;
+        let writer = device.as_fd().try_clone_to_owned()?;
+        let feedback = Arc::new(Feedback::new()?);
+        let worker = feedback.clone();
+        let worker_slot = slot.clone();
+        thread::Builder::new()
+            .name("wdeck-rumble".into())
+            .spawn(move || {
+                let _slot = worker_slot;
+                service_feedback(&mut device, &worker);
+                // The input writer may still be held by the session after a
+                // failed neutralization. Disconnect it before retiring this worker.
+                destroy(device.as_raw_fd());
+                worker.alive.store(false, Ordering::Release);
+                worker.notify_input();
+            })?;
+        Ok(Arc::new(Self {
+            node,
+            identity,
+            writer,
+            feedback,
+            slot,
+        }))
+    }
+
+    pub fn node(&self) -> &Path {
+        &self.node
+    }
+
+    /// Check whether the worker can still serve this device without touching the filesystem.
+    pub fn is_live(&self) -> bool {
+        !self.feedback.done.load(Ordering::Acquire) && self.feedback.alive.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_handle() -> Arc<Self> {
+        Arc::new(Self {
+            node: PathBuf::from("/dev/null"),
+            identity: (0, 0, 0),
+            writer: File::open("/dev/null").unwrap().into(),
+            feedback: Arc::new(Feedback::new().unwrap()),
+            slot: Arc::new(PadSlot::reserve().unwrap()),
+        })
+    }
+
+    pub(super) fn usable(&self) -> bool {
+        self.is_live()
+            && fs::symlink_metadata(&self.node).is_ok_and(|meta| {
+                meta.file_type().is_char_device()
+                    && self.identity == (meta.dev(), meta.ino(), meta.rdev())
+            })
+    }
+
+    pub(super) fn emit(&self, report: &[InputEvent]) -> io::Result<()> {
+        let len = std::mem::size_of_val(report);
+        loop {
+            // InputEvent is transparent over the Linux input_event ABI.
+            let written =
+                unsafe { libc::write(self.writer.as_raw_fd(), report.as_ptr().cast(), len) };
+            if written == len as isize {
+                return Ok(());
+            }
+            if written >= 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "partial Xbox report",
+                ));
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    pub(super) fn play_on(&self, source: Option<Arc<OwnedFd>>, wake: Arc<Wake>) {
+        if let Some(source) = source {
+            self.feedback.change(Some(source), wake);
+        }
+    }
+
+    pub(super) fn stop_feedback(self: &Arc<Self>, wake: Arc<Wake>) -> Option<Retiring> {
+        let mut request = self.feedback.request.lock().unwrap();
+        request.input_wake = Some(wake);
+        if request.source.take().is_some() {
+            request.serial += 1;
+            self.feedback.wake.notify();
+        }
+        let serial = request.serial;
+        (serial != self.feedback.settled.load(Ordering::Acquire)).then(|| Retiring {
+            pad: self.clone(),
+            serial,
+            deadline: Instant::now() + RETIRE_WAIT,
+        })
+    }
+
+    pub(super) fn invalidate(&self) {
+        if !self.stop_worker() {
+            return;
+        }
+        // A physical FF ioctl may be waiting on InputPlumber. Retire the
+        // broken output independently so the game sees a disconnect.
+        let Ok(writer) = self.writer.try_clone() else {
+            return;
+        };
+        let slot = self.slot.clone();
+        let _ = thread::Builder::new()
+            .name("wdeck-pad-close".into())
+            .spawn(move || {
+                let _slot = slot;
+                destroy(writer.as_raw_fd());
+            });
+    }
+
+    fn stop_worker(&self) -> bool {
+        if self.feedback.done.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        self.feedback.wake.notify();
+        true
+    }
+}
+
+impl Drop for Gamepad {
+    fn drop(&mut self) {
+        self.stop_worker();
+    }
+}
+
+fn destroy(fd: libc::c_int) {
+    let _ = unsafe { libc::ioctl(fd, UI_DEV_DESTROY) };
+}
+
+pub(super) fn set_nonblocking(fd: libc::c_int) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+type NodeIdentity = (u64, u64, u64);
+
+fn find_event_node(device: &mut VirtualDevice) -> io::Result<(PathBuf, NodeIdentity)> {
+    let sys = device.get_syspath()?;
+    let deadline = Instant::now() + NODE_WAIT;
+    loop {
+        if let Ok(entries) = fs::read_dir(&sys) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if !name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix("event"))
+                    .is_some_and(|suffix| {
+                        !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                    })
+                {
+                    continue;
+                }
+                let node = Path::new("/dev/input").join(name);
+                if let Ok(meta) = fs::symlink_metadata(&node) {
+                    let kernel_id = fs::read_to_string(entry.path().join("dev"))?;
+                    let id = format!("{}:{}", libc::major(meta.rdev()), libc::minor(meta.rdev()));
+                    if meta.file_type().is_char_device() && kernel_id.trim() == id {
+                        return Ok((node, (meta.dev(), meta.ino(), meta.rdev())));
+                    }
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "private Xbox event node unavailable",
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Controls {
+    keys: [bool; XBOX_KEYS.len()],
+    axes: [i32; XBOX_AXES.len()],
+}
+
+impl Controls {
+    pub fn read(raw: &RawDevice) -> io::Result<Self> {
+        let keys = raw.get_key_state()?;
+        let axes = raw.get_abs_state()?;
+        Ok(Self {
+            keys: XBOX_KEYS.map(|code| keys.contains(KeyCode(code))),
+            axes: XBOX_AXES.map(|code| axes[usize::from(code)].value),
+        })
+    }
+
+    pub fn accepts(kind: u16, code: u16, value: i32) -> bool {
+        match kind {
+            KEY => matches!(value, 0 | 1) && XBOX_KEYS.contains(&code),
+            ABS => XBOX_AXES.contains(&code),
+            _ => false,
+        }
+    }
+
+    pub fn update(&mut self, kind: u16, code: u16, value: i32) -> bool {
+        if kind == KEY {
+            let Some(index) = XBOX_KEYS.iter().position(|&key| key == code) else {
+                return false;
+            };
+            return std::mem::replace(&mut self.keys[index], value != 0) != (value != 0);
+        }
+        let Some(index) = XBOX_AXES.iter().position(|&axis| axis == code) else {
+            return false;
+        };
+        std::mem::replace(&mut self.axes[index], value) != value
+    }
+
+    pub fn centered(&self) -> bool {
+        self.keys.iter().all(|&held| !held)
+            && self.axes.iter().enumerate().all(|(index, value)| {
+                let tolerance = if matches!(index, 0 | 1 | 3 | 4) {
+                    256
+                } else {
+                    0
+                };
+                value.unsigned_abs() <= tolerance
+            })
+    }
+
+    pub fn fence_all(&mut self) {
+        self.keys.fill(true);
+        self.axes.fill(1);
+    }
+
+    pub fn neutralize(&mut self, pad: &Gamepad) -> io::Result<()> {
+        let sync = InputEvent::new(0, 0, 0);
+        let mut report = [sync; XBOX_KEYS.len() + XBOX_AXES.len() + 1];
+        let mut events = report.iter_mut();
+        let mut count = 0;
+        for (code, &pressed) in XBOX_KEYS.iter().zip(&self.keys) {
+            if pressed {
+                *events.next().unwrap() = InputEvent::new(KEY, *code, 0);
+                count += 1;
+            }
+        }
+        for (code, &value) in XBOX_AXES.iter().zip(&self.axes) {
+            if value != 0 {
+                *events.next().unwrap() = InputEvent::new(ABS, *code, 0);
+                count += 1;
+            }
+        }
+        if count != 0 {
+            pad.emit(&report[..=count])?;
+            *self = Self::default();
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Feedback {
+    wake: Wake,
+    done: AtomicBool,
+    alive: AtomicBool,
+    settled: AtomicU64,
+    cleanup_failed: AtomicU64,
+    request: Mutex<FeedbackRequest>,
+}
+
+#[derive(Debug, Default)]
+struct FeedbackRequest {
+    serial: u64,
+    source: Option<Arc<OwnedFd>>,
+    input_wake: Option<Arc<Wake>>,
+}
+
+#[derive(Debug)]
+pub(super) struct Retiring {
+    pad: Arc<Gamepad>,
+    serial: u64,
+    deadline: Instant,
+}
+
+impl Retiring {
+    pub fn settled(&self, now: Instant) -> io::Result<bool> {
+        let feedback = &self.pad.feedback;
+        if feedback.cleanup_failed.load(Ordering::Acquire) == self.serial {
+            return Err(io::Error::other(
+                "physical Xbox rumble could not be stopped",
+            ));
+        }
+        if feedback.settled.load(Ordering::Acquire) >= self.serial {
+            return Ok(true);
+        }
+        if !feedback.alive.load(Ordering::Acquire) || now >= self.deadline {
+            self.pad.invalidate();
+            return Err(io::Error::other(
+                "physical Xbox rumble cleanup did not finish",
+            ));
+        }
+        Ok(false)
+    }
+}
+
+impl Feedback {
+    fn new() -> io::Result<Self> {
+        Ok(Self {
+            wake: Wake::new()?,
+            done: AtomicBool::new(false),
+            alive: AtomicBool::new(true),
+            settled: AtomicU64::new(0),
+            cleanup_failed: AtomicU64::new(0),
+            request: Mutex::default(),
+        })
+    }
+
+    fn change(&self, source: Option<Arc<OwnedFd>>, wake: Arc<Wake>) {
+        let mut request = self.request.lock().unwrap();
+        request.serial += 1;
+        request.source = source;
+        request.input_wake = Some(wake);
+        self.wake.notify();
+    }
+
+    fn notify_input(&self) {
+        if let Some(wake) = &self.request.lock().unwrap().input_wake {
+            wake.notify();
+        }
+    }
+
+    fn current(&self, serial: u64) -> bool {
+        !self.done.load(Ordering::Acquire) && self.request.lock().unwrap().serial == serial
+    }
+}
+
+fn service_feedback(device: &mut VirtualDevice, feedback: &Feedback) {
+    let mut effects = [None; MAX_EFFECTS];
+    let mut playing: Option<(usize, FFEffect)> = None;
+    let mut source = None;
+    let mut serial = 0;
+    let mut batch = Vec::new();
+    let mut fds = [readable(feedback.wake.fd()), readable(device.as_raw_fd())];
+    'service: while !feedback.done.load(Ordering::Acquire) && wait(&mut fds, None).is_ok() {
+        feedback.wake.clear();
+        if fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            break;
+        }
+        let (next, target) = {
+            let request = feedback.request.lock().unwrap();
+            (request.serial, request.source.clone())
+        };
+        if serial != next {
+            source = None;
+            let stopped = playing
+                .as_mut()
+                .is_none_or(|(_, effect)| effect.stop().is_ok());
+            if !stopped {
+                feedback.cleanup_failed.store(next, Ordering::Release);
+            }
+            // Erasing an effect can itself emit a stop. Finish that work before
+            // another private Xbox route may use this physical controller.
+            playing = None;
+            feedback.settled.store(next, Ordering::Release);
+            feedback.notify_input();
+        }
+        // On a route transition answer queued uploads/erases but drop stale play
+        // requests. Arm the new source only after the queue reaches EAGAIN.
+        let mut drained = false;
+        for _ in 0..8 {
+            match device.fetch_events() {
+                Ok(events) => batch.extend(events),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    drained = true;
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break 'service,
+            }
+            for event in batch.drain(..) {
+                match event.destructure() {
+                    EventSummary::UInput(request, UInputCode::UI_FF_UPLOAD, _) => {
+                        let Ok(mut upload) = device.process_ff_upload(request) else {
+                            continue;
+                        };
+                        let data = rumble(upload.effect());
+                        if let Some(slot) = usize::try_from(upload.effect_id())
+                            .ok()
+                            .and_then(|id| effects.get_mut(id))
+                        {
+                            if let Some(data) = data {
+                                *slot = Some(data);
+                            } else {
+                                upload.set_retval(-libc::EINVAL);
+                            }
+                        } else {
+                            upload.set_retval(-libc::EINVAL);
+                        }
+                    }
+                    EventSummary::UInput(request, UInputCode::UI_FF_ERASE, _) => {
+                        let Ok(mut erase) = device.process_ff_erase(request) else {
+                            continue;
+                        };
+                        let id = erase.effect_id() as usize;
+                        if let Some(slot) = effects.get_mut(id) {
+                            *slot = None;
+                            drop(erase);
+                            if playing
+                                .as_ref()
+                                .is_some_and(|(playing_id, _)| *playing_id == id)
+                            {
+                                if let Some((_, mut effect)) = playing.take() {
+                                    let _ = effect.stop();
+                                }
+                            }
+                        } else {
+                            erase.set_retval(-libc::EINVAL);
+                        }
+                    }
+                    EventSummary::ForceFeedback(_, code, value) if feedback.current(serial) => {
+                        let id = usize::from(code.0);
+                        let Some(data) = effects.get(id).copied().flatten() else {
+                            continue;
+                        };
+                        let Some(source) = source.as_mut() else {
+                            continue;
+                        };
+                        if value != 0 || playing.as_ref().is_some_and(|(live, _)| *live == id) {
+                            if let Some((_, mut effect)) = playing.take() {
+                                let _ = effect.stop();
+                            }
+                        }
+                        if value > 0 {
+                            if let Ok(mut effect) = RawDevice::upload_ff_effect(source, data) {
+                                if feedback.current(serial) && effect.play(1).is_ok() {
+                                    playing = Some((id, effect));
+                                }
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+        if serial != next && drained && feedback.current(next) {
+            source = target
+                .and_then(|fd| fd.as_fd().try_clone_to_owned().ok())
+                .and_then(|fd| RawDevice::try_from(File::from(fd)).ok());
+            serial = next;
+        }
+    }
+    let stopped = playing
+        .take()
+        .is_none_or(|(_, mut effect)| effect.stop().is_ok());
+    let serial = feedback.request.lock().unwrap().serial;
+    if !stopped {
+        feedback.cleanup_failed.store(serial, Ordering::Release);
+    }
+    feedback.settled.store(serial, Ordering::Release);
+}
+
+fn rumble(data: FFEffectData) -> Option<FFEffectData> {
+    let FFEffectKind::Rumble {
+        strong_magnitude,
+        weak_magnitude,
+    } = data.kind
+    else {
+        return None;
+    };
+    Some(FFEffectData {
+        direction: 0,
+        trigger: FFTrigger::default(),
+        replay: FFReplay {
+            length: data.replay.length.clamp(1, MAX_RUMBLE_MS),
+            delay: 0,
+        },
+        kind: FFEffectKind::Rumble {
+            strong_magnitude: strong_magnitude.min(MAX_MAGNITUDE),
+            weak_magnitude: weak_magnitude.min(MAX_MAGNITUDE),
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{self, Receiver};
+
+    #[test]
+    fn native_gate_uses_raw_center_and_excludes_guide() {
+        let mut controls = Controls::default();
+        assert!(controls.centered());
+        assert!(Controls::accepts(ABS, 0, 13));
+        assert!(controls.update(ABS, 0, 13));
+        assert!(controls.centered());
+        assert!(controls.update(ABS, 0, 257));
+        assert!(!controls.centered());
+        assert!(controls.update(ABS, 0, 0));
+        assert!(controls.update(ABS, 16, -1));
+        assert!(!controls.centered());
+        assert!(controls.update(ABS, 16, 0));
+        assert!(controls.update(ABS, 2, 1));
+        assert!(!controls.centered());
+        assert!(!Controls::accepts(KEY, 0x13c, 1));
+    }
+
+    #[test]
+    fn rumble_is_bounded_and_has_no_hardware_trigger() {
+        let data = FFEffectData {
+            direction: 4,
+            trigger: FFTrigger {
+                button: 1,
+                interval: 55,
+            },
+            replay: FFReplay {
+                length: 2000,
+                delay: 200,
+            },
+            kind: FFEffectKind::Rumble {
+                strong_magnitude: u16::MAX,
+                weak_magnitude: 7,
+            },
+        };
+        let bounded = rumble(data).unwrap();
+        assert_eq!(
+            bounded.replay,
+            FFReplay {
+                length: MAX_RUMBLE_MS,
+                delay: 0
+            }
+        );
+        assert_eq!(bounded.trigger, FFTrigger::default());
+        assert_eq!(
+            bounded.kind,
+            FFEffectKind::Rumble {
+                strong_magnitude: MAX_MAGNITUDE,
+                weak_magnitude: 7
+            }
+        );
+    }
+
+    #[derive(Debug)]
+    enum Motor {
+        Upload(FFEffectData),
+        Play(i32),
+    }
+
+    struct FakeMotor {
+        fd: Arc<OwnedFd>,
+        stop: Arc<Wake>,
+        events: Receiver<Motor>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    impl FakeMotor {
+        fn start() -> Self {
+            let mut capabilities = AttributeSet::new();
+            capabilities.insert(FFEffectCode::FF_RUMBLE);
+            let mut device = VirtualDevice::builder()
+                .unwrap()
+                .name("wDeck Test Rumble Sink")
+                .with_ff(&capabilities)
+                .unwrap()
+                .with_ff_effects_max(MAX_EFFECTS as u32)
+                .build()
+                .unwrap();
+            set_nonblocking(device.as_raw_fd()).unwrap();
+            let (path, _) = find_event_node(&mut device).unwrap();
+            let fd = Arc::new(
+                File::options()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .into(),
+            );
+            let stop = Arc::new(Wake::new().unwrap());
+            let stopped = stop.clone();
+            let (tx, events) = mpsc::channel();
+            let worker = thread::spawn(move || {
+                let mut fds = [readable(stopped.fd()), readable(device.as_raw_fd())];
+                let mut batch = Vec::new();
+                while wait(&mut fds, None).is_ok() && fds[0].revents == 0 {
+                    if let Ok(events) = device.fetch_events() {
+                        batch.extend(events);
+                    }
+                    for event in batch.drain(..) {
+                        match event.destructure() {
+                            EventSummary::UInput(request, UInputCode::UI_FF_UPLOAD, _) => {
+                                let upload = device.process_ff_upload(request).unwrap();
+                                let _ = tx.send(Motor::Upload(upload.effect()));
+                            }
+                            EventSummary::UInput(request, UInputCode::UI_FF_ERASE, _) => {
+                                drop(device.process_ff_erase(request).unwrap());
+                            }
+                            EventSummary::ForceFeedback(_, _, value) => {
+                                let _ = tx.send(Motor::Play(value));
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+            });
+            Self {
+                fd,
+                stop,
+                events,
+                worker: Some(worker),
+            }
+        }
+    }
+
+    impl Drop for FakeMotor {
+        fn drop(&mut self) {
+            self.stop.notify();
+            self.worker.take().unwrap().join().unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Linux uinput environment and WDECK_TEST_UINPUT=1"]
+    fn kernel_xbox_reports_and_foreground_rumble() {
+        if std::env::var("WDECK_TEST_UINPUT").as_deref() != Ok("1") {
+            return;
+        }
+        let pad = Gamepad::create().unwrap();
+        let mut game = RawDevice::open(pad.node()).unwrap();
+        assert_eq!(game.name(), Some(VIRTUAL_NAME));
+        assert_eq!(
+            (game.input_id().vendor(), game.input_id().product()),
+            (0x045e, 0x028e)
+        );
+        set_nonblocking(game.as_raw_fd()).unwrap();
+
+        let mut state = Controls::default();
+        let changes = [(KEY, 0x130, 1), (ABS, 0, 77), (ABS, 16, -1), (ABS, 2, 5)];
+        let report = changes.map(|(kind, code, value)| {
+            assert!(state.update(kind, code, value));
+            InputEvent::new(kind, code, value)
+        });
+        let sync = InputEvent::new(0, 0, 0);
+        let mut events = report.to_vec();
+        events.push(sync);
+        pad.emit(&events).unwrap();
+        let read_report = |game: &mut RawDevice| {
+            let mut poll = [readable(game.as_raw_fd())];
+            wait(&mut poll, Some(Duration::from_secs(1))).unwrap();
+            game.fetch_events()
+                .unwrap()
+                .map(|event| (event.event_type().0, event.code(), event.value()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            read_report(&mut game),
+            [changes.as_slice(), &[(0, 0, 0)]].concat()
+        );
+        state.neutralize(&pad).unwrap();
+        assert_eq!(
+            read_report(&mut game),
+            [
+                (KEY, 0x130, 0),
+                (ABS, 0, 0),
+                (ABS, 2, 0),
+                (ABS, 16, 0),
+                (0, 0, 0)
+            ]
+        );
+        assert!(state.centered());
+
+        let motor = FakeMotor::start();
+        let wake = Arc::new(Wake::new().unwrap());
+        let original = FFEffectData {
+            direction: 1,
+            trigger: FFTrigger::default(),
+            replay: FFReplay {
+                length: 900,
+                delay: 100,
+            },
+            kind: FFEffectKind::Rumble {
+                strong_magnitude: u16::MAX,
+                weak_magnitude: 234,
+            },
+        };
+        // The consumer can allocate a rumble effect in the background.
+        let mut effect = game.upload_ff_effect(original).unwrap();
+        effect.play(3).unwrap();
+        assert!(motor
+            .events
+            .recv_timeout(Duration::from_millis(50))
+            .is_err());
+        pad.play_on(Some(motor.fd.clone()), wake.clone());
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            // A request queued during the authorization transition is discarded.
+            effect.play(3).unwrap();
+            match motor.events.recv_timeout(Duration::from_millis(50)) {
+                Ok(Motor::Upload(data)) => {
+                    assert_eq!(Some(data), rumble(original));
+                    break;
+                }
+                unexpected => assert!(Instant::now() < until, "{unexpected:?}"),
+            }
+        }
+        assert!(matches!(
+            motor.events.recv_timeout(Duration::from_secs(1)),
+            Ok(Motor::Play(1))
+        ));
+        let retiring = pad.stop_feedback(wake.clone()).unwrap();
+        let mut fds = [readable(wake.fd())];
+        while !retiring.settled(Instant::now()).unwrap() {
+            wait(&mut fds, Some(Duration::from_millis(50))).unwrap();
+            wake.clear();
+        }
+        assert!(matches!(
+            motor.events.recv_timeout(Duration::from_secs(1)),
+            Ok(Motor::Play(0))
+        ));
+        effect.play(1).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while let Ok(event) = motor
+            .events
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            // EVIOCRMFF may deliver its own stop in addition to the explicit stop.
+            assert!(matches!(event, Motor::Play(0)), "{event:?}");
+        }
+        drop(effect);
+        pad.invalidate();
+        assert!(!pad.is_live());
+        let until = Instant::now() + RETIRE_WAIT;
+        while pad.node().exists() {
+            assert!(Instant::now() < until, "failed pad node was not removed");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}

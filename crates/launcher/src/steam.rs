@@ -3,7 +3,8 @@ use crate::{
     catalogue::{default_steam_root, scan_manifests, SteamLibrary},
     game::{executable, sanitize_environment},
     process::{
-        self, Process, ProcessEvidence, ProcessIdentity, ProcessMatch, GAME_TOKEN, STEAM_TOKEN,
+        self, Environment, Process, ProcessEvidence, ProcessIdentity, ProcessMatch, GAME_TOKEN,
+        STEAM_TOKEN,
     },
     LauncherError, Result,
 };
@@ -21,6 +22,9 @@ use wdeck_proxy::{Route, Scope, Settings as ProxySettings};
 const START_TIMEOUT: Duration = Duration::from_secs(180);
 pub const STEAM_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(60);
 const IDLE_LOG_WINDOW: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+use crate::steam_game::{SteamGameBroker, SteamRun};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SteamSettings {
@@ -95,6 +99,8 @@ pub struct SteamClient {
     relaunched: u8,
     helpers: Vec<ControlRequest>,
     stopping: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    game_broker: Option<SteamGameBroker>,
 }
 
 impl SteamClient {
@@ -117,6 +123,8 @@ impl SteamClient {
             relaunched: 0,
             helpers: Vec::new(),
             stopping: None,
+            #[cfg(target_os = "linux")]
+            game_broker: None,
         })
     }
 
@@ -204,6 +212,18 @@ impl SteamClient {
                 }
                 self.token = Uuid::new_v4().to_string();
                 self.relaunched = 0;
+                #[cfg(target_os = "linux")]
+                {
+                    self.game_broker = None;
+                    if std::env::var_os("WDECK_MANAGED").as_deref()
+                        == Some(std::ffi::OsStr::new("1"))
+                    {
+                        self.game_broker = Some(
+                            SteamGameBroker::start(self.settings.clone(), self.token.clone())
+                                .map_err(|_| LauncherError::ControllerIsolation)?,
+                        );
+                    }
+                }
                 self.bootstrap = Some(self.spawn_control(&[])?);
                 self.started = Some(Instant::now());
                 Ok(SteamStatus::Starting)
@@ -268,14 +288,22 @@ impl SteamClient {
     /// The compositor still decides which of these PIDs actually owns a window.
     pub fn owned_processes(&self) -> Result<Vec<SteamProcess>> {
         let (processes, state) = self.census()?;
-        let owner = if state == SteamStatus::Stopping {
+        self.owned_in(&processes, &state)
+    }
+
+    fn owned_in(
+        &self,
+        processes: &BTreeMap<u32, Process>,
+        state: &SteamStatus,
+    ) -> Result<Vec<SteamProcess>> {
+        let owner = if *state == SteamStatus::Stopping {
             processes
                 .values()
                 .find(|process| main_candidate(process))
                 .map(|process| process.identity)
                 .ok_or(LauncherError::SteamNotReady)?
         } else {
-            Self::owner_from(state)?
+            Self::owner_from(state.clone())?
         };
         Ok(processes
             .values()
@@ -285,7 +313,7 @@ impl SteamClient {
                 }
                 if process.identity == owner
                     || steam_helper(process)
-                        && (process::is_descendant(&processes, process, owner)
+                        && (process::is_descendant(processes, process, owner)
                             || process::environment(process)
                                 .is_some_and(|env| env.matches(STEAM_TOKEN, &self.token)))
                 {
@@ -295,10 +323,37 @@ impl SteamClient {
                         game_id: None,
                     })
                 } else {
-                    self.app_process(&processes, owner, process)
+                    self.app_process(processes, owner, process)
                 }
             })
             .collect())
+    }
+
+    /// Game windows eligible for per-instance input and pause, sampled by the run worker.
+    #[cfg(target_os = "linux")]
+    pub fn isolated_runs(&mut self) -> Vec<SteamRun> {
+        if !self
+            .game_broker
+            .as_ref()
+            .is_some_and(SteamGameBroker::has_runs)
+        {
+            return Vec::new();
+        }
+        self.owned_processes_with_runs()
+            .map(|(_, runs)| runs)
+            .unwrap_or_default()
+    }
+
+    /// Publish Steam window ownership and per-run authorities from the same procfs census.
+    #[cfg(target_os = "linux")]
+    pub fn owned_processes_with_runs(&mut self) -> Result<(Vec<SteamProcess>, Vec<SteamRun>)> {
+        let (processes, state) = self.census()?;
+        let rows = self.owned_in(&processes, &state)?;
+        let runs = match (&self.game_broker, state) {
+            (Some(broker), SteamStatus::Ready { client }) => broker.runs(client, &processes, &rows),
+            _ => Vec::new(),
+        };
+        Ok((rows, runs))
     }
 
     pub fn identify_app_process(&self, identity: ProcessIdentity) -> Result<Option<SteamProcess>> {
@@ -546,11 +601,7 @@ impl SteamClient {
     }
 
     fn owns(&self, client: &Process) -> bool {
-        client.exe().is_some_and(|binary| {
-            binary.starts_with(&self.settings.steam_root)
-                && binary.file_name().is_some_and(|name| name == "steam")
-        }) && client.has_args(&["-steamdeck", "-nojoy"])
-            && self.session_matches(client)
+        owns_client(&self.settings, &self.token, client)
     }
 
     fn session_matches(&self, client: &Process) -> bool {
@@ -591,17 +642,11 @@ impl SteamClient {
             .get("SteamAppId")
             .filter(|value| app_id(value).is_ok())
             .map(str::to_owned);
-        let game = env
-            .get("SteamGameId")
-            .filter(|value| decimal_game_id(value))
-            .map(str::to_owned);
+        let game = steam_game_id(&env).map(str::to_owned);
         if app.is_none() && game.is_none() {
             return None;
         }
-        if game
-            .as_ref()
-            .is_some_and(|game| app.as_ref().is_some_and(|app| app != game))
-        {
+        if app.as_ref().is_some_and(|app| !game_app_matches(&env, app)) {
             // Conflicting IDs do not establish a store-app association.
             return Some(SteamProcess {
                 evidence: process.evidence(ProcessMatch::SteamApp),
@@ -689,6 +734,10 @@ impl SteamClient {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if args.is_empty() {
+            #[cfg(target_os = "linux")]
+            if let Some(broker) = &self.game_broker {
+                broker.configure(&mut cmd);
+            }
             // Steam still blacklists Xbox hardware in its children's SDL
             // environment with -nojoy. Match the xb360 target leased by
             // Armada's controller.py. The session controls exclusive access.
@@ -1006,7 +1055,17 @@ pub(crate) fn main_candidate(process: &Process) -> bool {
     !process.dead() && process.comm == "steam"
 }
 
-fn steam_helper(process: &Process) -> bool {
+pub(crate) fn owns_client(settings: &SteamSettings, token: &str, client: &Process) -> bool {
+    client.exe().is_some_and(|binary| {
+        binary.starts_with(&settings.steam_root)
+            && binary.file_name().is_some_and(|name| name == "steam")
+    }) && client.has_args(&["-steamdeck", "-nojoy"])
+        && process::environment(client).is_some_and(|env| {
+            env.matches(STEAM_TOKEN, token) && env.matches("DISPLAY", &settings.display)
+        })
+}
+
+pub(crate) fn steam_helper(process: &Process) -> bool {
     matches!(
         process.comm.as_str(),
         "steamwebhelper"
@@ -1034,6 +1093,15 @@ fn decimal_game_id(id: &str) -> bool {
         && !id.starts_with('0')
         && id.bytes().all(|byte| byte.is_ascii_digit())
         && id.parse::<u64>().is_ok()
+}
+
+fn steam_game_id(env: &Environment) -> Option<&str> {
+    env.get("SteamGameId")
+        .filter(|value| decimal_game_id(value))
+}
+
+pub(crate) fn game_app_matches(env: &Environment, app: &str) -> bool {
+    env.matches("SteamAppId", app) && steam_game_id(env).is_none_or(|id| id == app)
 }
 
 pub fn verify_idle(steam_root: &Path) -> Result<()> {

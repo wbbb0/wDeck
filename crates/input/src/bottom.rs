@@ -146,6 +146,12 @@ impl BottomGate {
         }
         false
     }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        self.idle_since
+            .zip(self.timeout)
+            .map(|(at, timeout)| at + timeout)
+    }
 }
 
 #[cfg(test)]

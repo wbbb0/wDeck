@@ -1,15 +1,55 @@
 mod activity;
 mod devices;
+mod gamepad;
 mod output;
 
-use crate::{worker::Backend, *};
-use std::time::{Duration, Instant};
+use crate::{
+    wake::{readable, wait, Wake},
+    worker::Backend,
+    *,
+};
+pub use gamepad::Gamepad;
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const SOURCE_RECHECK: Duration = Duration::from_millis(750);
+const FOCUS_RECHECK: Duration = Duration::from_millis(50);
+
+struct PrivateGamepad {
+    pad: Arc<Gamepad>,
+    source: devices::NativeSource,
+    physical: gamepad::Controls,
+    emitted: gamepad::Controls,
+    active: bool,
+    check_at: Instant,
+}
+
+impl PrivateGamepad {
+    fn suspend(&mut self, wake: Arc<Wake>) -> (Option<gamepad::Retiring>, Result<(), OutputLoss>) {
+        self.active = false;
+        let retiring = self.pad.stop_feedback(wake);
+        let result = self
+            .emitted
+            .neutralize(&self.pad)
+            .map_err(|error| OutputLoss::Backend(format!("neutralize private Xbox: {error}")));
+        if result.is_err() {
+            self.pad.invalidate();
+        }
+        (retiring, result)
+    }
+}
 
 pub(crate) struct LinuxBackend {
     devices: devices::Devices,
     output: output::Output,
-    output_fault: Option<String>,
+    output_fault: Option<OutputLoss>,
     activity: Option<activity::Monitor>,
+    wake: Option<Arc<Wake>>,
+    poll_fds: Vec<libc::pollfd>,
+    private: Option<PrivateGamepad>,
+    retiring: Option<gamepad::Retiring>,
 }
 
 impl LinuxBackend {
@@ -19,79 +59,186 @@ impl LinuxBackend {
             output: output::Output::new(options.display, options.allow_virtual_gamepad),
             output_fault: None,
             activity: None,
+            wake: None,
+            poll_fds: Vec::new(),
+            private: None,
+            retiring: None,
         }
     }
 }
 
 impl Backend for LinuxBackend {
+    fn set_wake(&mut self, wake: Arc<Wake>) {
+        self.wake = Some(wake);
+    }
+
+    fn wait_for_input(&mut self, wake: &Wake, interval: Duration) -> bool {
+        self.poll_fds.clear();
+        self.poll_fds.push(readable(wake.fd()));
+        self.poll_fds.extend(self.devices.fds().map(readable));
+        self.poll_fds.extend(self.output.focus_fd().map(readable));
+        let timeout = interval.min(self.devices.scan_wait(Instant::now()));
+        if let Err(error) = wait(&mut self.poll_fds, Some(timeout)) {
+            self.output_fault = Some(OutputLoss::Backend(format!("wait for input: {error}")));
+        }
+        true
+    }
+
+    fn open_gamepad(&mut self, pad: Arc<Gamepad>) -> Result<(), OutputLoss> {
+        if !pad.usable() {
+            return Err("private Xbox device is unavailable".into());
+        }
+        let (source, physical) = self.devices.native_source()?;
+        self.output.watch_native()?;
+        self.private = Some(PrivateGamepad {
+            pad,
+            source,
+            physical,
+            emitted: gamepad::Controls::default(),
+            active: false,
+            check_at: Instant::now() + SOURCE_RECHECK,
+        });
+        self.devices.capture_private(true);
+        Ok(())
+    }
+
+    fn close_gamepad(&mut self) -> Result<(), OutputLoss> {
+        let Some(mut route) = self.private.take() else {
+            return Ok(());
+        };
+        self.devices.capture_private(false);
+        let (retiring, result) = route.suspend(self.wake.as_ref().expect("input wake").clone());
+        if retiring.is_some() {
+            self.retiring = retiring;
+        }
+        self.output.stop_native_watch();
+        result
+    }
+
+    fn gamepad_quiet(&self) -> bool {
+        self.retiring.is_none() && self.private.as_ref().is_none_or(|route| !route.active)
+    }
+
+    fn update_gamepad(
+        &mut self,
+        wanted: bool,
+        released: bool,
+        now: Instant,
+    ) -> Result<Option<bool>, OutputLoss> {
+        if let Some(retiring) = &self.retiring {
+            match retiring.settled(now) {
+                Ok(false) => return Ok(None),
+                Ok(true) => self.retiring = None,
+                Err(error) => {
+                    self.retiring = None;
+                    return Err(OutputLoss::Backend(error.to_string()));
+                }
+            }
+        }
+        let Some(route) = &mut self.private else {
+            return Ok(Some(false));
+        };
+        if route.active && !wanted {
+            let (retiring, result) = route.suspend(self.wake.as_ref().expect("input wake").clone());
+            self.retiring = retiring;
+            result?;
+        }
+        if !route.active && wanted && released && route.physical.centered() {
+            // The two grabbed nodes may have more data queued independently.
+            // Finish reading both before every first report and every rearm.
+            if !self.devices.native_queue_drained(&route.source)? {
+                return Ok(Some(false));
+            }
+            route.pad.play_on(
+                route.source.feedback.clone(),
+                self.wake.as_ref().expect("input wake").clone(),
+            );
+            route.active = true;
+        }
+        Ok(self.retiring.is_none().then_some(route.active))
+    }
+
+    fn native_control(
+        &mut self,
+        device: u64,
+        kind: u16,
+        code: u16,
+        value: i32,
+    ) -> Result<(), OutputLoss> {
+        let Some(route) = self
+            .private
+            .as_mut()
+            .filter(|route| route.source.xbox == device)
+        else {
+            return Ok(());
+        };
+        route.physical.update(kind, code, value);
+        if route.active && route.emitted.update(kind, code, value) {
+            if let Err(error) = route.pad.emit(&[
+                evdev::InputEvent::new(kind, code, value),
+                evdev::InputEvent::new(0, 0, 0),
+            ]) {
+                route.emitted.fence_all();
+                return Err(OutputLoss::Backend(format!(
+                    "write private Xbox report: {error}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn idle_tracking(&mut self, enabled: bool) {
         if self.activity.is_some() == enabled {
             return;
         }
-        self.activity = enabled.then(activity::Monitor::start);
+        self.activity = enabled.then(|| activity::Monitor::start(self.wake.clone()));
     }
     fn poll(&mut self, now: Instant) -> Vec<Result<PhysicalEvent, String>> {
-        if let Err(error) = self.devices.maintain_passthrough(now, |releasing| {
-            self.output.maintain_passthrough(now, releasing)
-        }) {
-            self.output_fault = Some(error);
-            return Vec::new();
-        }
+        let preceding_fault = self.output_fault.take();
         let mut batch = self.devices.poll(now);
         if let Some(activity) = &self.activity {
             batch.extend(activity.events.try_iter().map(Ok));
         }
-        if self.devices.has_passthrough()
-            && batch
-                .iter()
-                .any(|event| matches!(event, Err(_) | Ok(PhysicalEvent::Disconnect { .. })))
-        {
-            self.output_fault =
-                Some("controller connection changed during native passthrough".into());
+        if let Some(route) = &mut self.private {
+            let recheck = now >= route.check_at;
+            self.output_fault = self
+                .devices
+                .verify_native_source(&route.source, recheck)
+                .and_then(|()| {
+                    if recheck {
+                        route.check_at = now + SOURCE_RECHECK;
+                        if !route.pad.usable() {
+                            return Err("private Xbox device disappeared".into());
+                        }
+                    }
+                    self.output.check_native_focus(now, false)
+                })
+                .err();
+        }
+        if preceding_fault.is_some() {
+            self.output_fault = preceding_fault;
         }
         batch
     }
-    fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), String> {
-        if self.devices.has_passthrough() {
-            return Err("Xbox grab has not been reacquired".into());
-        }
+    fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), OutputLoss> {
         self.output.prepare(target, mode)
     }
-    fn output(&mut self, event: OutputEvent) -> Result<(), String> {
+    fn output(&mut self, event: OutputEvent) -> Result<(), OutputLoss> {
         self.output.write(event)
     }
-    fn keyboard_output(&mut self, key: Key, pressed: bool) -> Result<(), String> {
+    fn keyboard_output(&mut self, key: Key, pressed: bool) -> Result<(), OutputLoss> {
         self.output.write_keyboard(key, pressed)
     }
-    fn flush(&mut self) -> Result<(), String> {
+    fn flush(&mut self) -> Result<(), OutputLoss> {
         self.output.flush()
     }
-    fn verify_focus(&self) -> Result<(), String> {
+    fn verify_focus(&self) -> Result<(), OutputLoss> {
         self.output.verify_focus()
     }
-    fn fence(&mut self) {
-        self.output.fence();
+    fn fence(&mut self) -> Result<(), OutputLoss> {
+        self.output.fence()
     }
-    fn passthrough(&mut self, enabled: bool) -> Result<Vec<PhysicalEvent>, String> {
-        if enabled {
-            self.devices.request_passthrough()?;
-            if self.devices.has_passthrough() {
-                self.output.watch_passthrough()?;
-            }
-            Ok(Vec::new())
-        } else {
-            let wait = self.devices.has_passthrough() && self.output.verify_passthrough().is_ok();
-            let result = self.devices.revoke_passthrough(wait);
-            self.output.stop_passthrough_watch();
-            result
-        }
-    }
-    fn reclaim_controller(&mut self) -> Result<Vec<PhysicalEvent>, String> {
-        let result = self.devices.revoke_passthrough(false);
-        self.output.stop_passthrough_watch();
-        result
-    }
-    fn take_output_fault(&mut self) -> Option<String> {
+    fn take_output_fault(&mut self) -> Option<OutputLoss> {
         self.output_fault.take()
     }
     fn devices(&mut self, selectors: Vec<DeviceSelector>) -> Vec<PhysicalEvent> {
@@ -106,10 +253,9 @@ impl Backend for LinuxBackend {
         self.devices.calibrate(device, axis, calibration)
     }
     fn poll_interval(&self) -> Duration {
-        if self.devices.any() {
-            Duration::from_millis(5)
-        } else {
-            Duration::from_millis(35)
+        if self.private.is_some() || self.retiring.is_some() {
+            return FOCUS_RECHECK;
         }
+        SOURCE_RECHECK
     }
 }

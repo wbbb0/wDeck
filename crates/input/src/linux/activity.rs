@@ -30,7 +30,7 @@ impl Drop for Monitor {
     }
 }
 impl Monitor {
-    pub fn start() -> Self {
+    pub fn start(wake: Option<Arc<crate::wake::Wake>>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let (output, events) = mpsc::sync_channel(8);
@@ -118,8 +118,14 @@ impl Monitor {
                     }
                     true
                 });
-                if active || rescan {
-                    let _ = output.try_send(PhysicalEvent::LocalActivity { active, reliable });
+                if (active || rescan)
+                    && output
+                        .try_send(PhysicalEvent::LocalActivity { active, reliable })
+                        .is_ok()
+                {
+                    if let Some(wake) = &wake {
+                        wake.notify();
+                    }
                 }
                 thread::sleep(Duration::from_millis(100));
             }

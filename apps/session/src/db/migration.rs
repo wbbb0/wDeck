@@ -494,12 +494,32 @@ mod tests {
     }
 
     #[test]
-    fn six_to_seven_retains_the_exact_old_records_and_a_reopenable_snapshot() -> Result<()> {
+    fn direct_upgrade_retains_the_exact_old_records_and_a_reopenable_snapshot() -> Result<()> {
+        for previous in [5, 6] {
+            verify_direct_upgrade(previous)?;
+        }
+        Ok(())
+    }
+
+    fn verify_direct_upgrade(previous: i64) -> Result<()> {
         let tmp = tempfile::tempdir()?;
         private(tmp.path())?;
         let db = Connection::open(tmp.path().join("library.sqlite"))?;
         configure(&db)?;
-        db.pragma_update(None, "user_version", 6)?;
+        let added_in_six = [
+            "file_actions",
+            "library_transfers",
+            "current_directory_proofs",
+        ];
+        if previous == 5 {
+            db.execute_batch(
+                "DROP TRIGGER remove_current_directory_proof;
+                 DROP TABLE file_actions;
+                 DROP TABLE library_transfers;
+                 DROP TABLE current_directory_proofs;",
+            )?;
+        }
+        db.pragma_update(None, "user_version", previous)?;
         let old = serde_json::json!({
             "install": {
                 "id": Uuid::new_v4(), "name": "A game", "developer": "A studio",
@@ -516,13 +536,22 @@ mod tests {
         configure(&db)?;
         assert_eq!(version(&db)?, VERSION);
         let file: String = db.query_row(
-            "SELECT backup FROM library_upgrades WHERE previous=6",
-            [],
+            "SELECT backup FROM library_upgrades WHERE previous=?1",
+            [previous],
             |row| row.get(0),
         )?;
         let backup =
             Connection::open_with_flags(tmp.path().join(file), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        assert_eq!(version(&backup)?, 6);
+        assert_eq!(version(&backup)?, previous);
+        for table in added_in_six {
+            assert_eq!(backup.table_exists(None, table)?, previous >= 6);
+            assert!(db.table_exists(None, table)?);
+        }
+        configure(&db)?;
+        let sources: i64 = db.query_row("SELECT count(*) FROM library_upgrades", [], |row| {
+            row.get(0)
+        })?;
+        assert_eq!(sources, 1);
         for source in [&db, &backup] {
             assert_eq!(
                 source.query_row("SELECT record FROM library WHERE id='legacy'", [], |r| {

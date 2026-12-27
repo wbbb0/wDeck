@@ -9,23 +9,69 @@ use std::{
 
 pub(super) trait Provider {
     fn list(&mut self, path: &[String]) -> Result<DirectoryListing>;
+    fn stat(&mut self, path: &[String]) -> std::result::Result<FileStamp, ReadFailure>;
     fn stream(
         &mut self,
         path: &[String],
-        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> std::result::Result<(), ReadFailure>;
+        spec: ReadSpec,
+        sink: &mut dyn FnMut(ReadEvent<'_>) -> Result<bool>,
+    ) -> std::result::Result<bool, ReadFailure>;
+}
+
+const WINDOW: usize = 64 * 1024;
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct ReadSpec {
+    pub expected: Option<FileStamp>,
+    pub offset: u64,
+    pub probes: Vec<(u64, usize)>,
+}
+
+impl ReadSpec {
+    pub fn validate(&self, size: u64) -> Result<()> {
+        if self.offset > size
+            || size > i64::MAX as u64
+            || self.probes.len() > 4
+            || (self.offset != 0 && (self.probes.is_empty() || self.expected.is_none()))
+        {
+            return Err(NetworkError::Invalid);
+        }
+        let mut last = 0;
+        for &(offset, bytes) in &self.probes {
+            if bytes == 0 || bytes > WINDOW || offset < last {
+                return Err(NetworkError::Invalid);
+            }
+            last = offset
+                .checked_add(bytes as u64)
+                .filter(|end| *end <= self.offset)
+                .ok_or(NetworkError::Invalid)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) enum ReadEvent<'a> {
+    Start(FileStamp),
+    Probe(&'a [u8]),
+    Data(&'a [u8]),
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Request {
     Connect(Endpoint),
     List(Vec<String>),
-    Read(Vec<String>),
+    Stat(Vec<String>),
+    Read(Vec<String>, ReadSpec),
+    Resume(bool),
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Reply {
     Ok,
     List(DirectoryListing),
+    Stamp(FileStamp),
+    Start(FileStamp),
+    Probe(usize),
     Chunk(usize),
+    Restart,
     Error(NetworkError),
     ReadError(ReadFailure),
 }
@@ -68,17 +114,45 @@ fn run(out: &mut std::fs::File) -> Result<()> {
     out.flush().map_err(|_| NetworkError::Offline)?;
     while let Ok(request) = wdeck_protocol::receive(&mut input, wdeck_protocol::REQUEST_LIMIT) {
         match request {
-            Request::Connect(..) => return Err(NetworkError::Invalid),
+            Request::Connect(..) | Request::Resume(..) => return Err(NetworkError::Invalid),
             Request::List(parts) => reply(out, &Reply::List(provider.list(&parts)?))?,
-            Request::Read(parts) => {
-                if let Err(failure) = provider.stream(&parts, &mut |data| {
-                    reply(out, &Reply::Chunk(data.len()))?;
-                    out.write_all(data).map_err(|_| NetworkError::Offline)
-                }) {
+            Request::Stat(parts) => match provider.stat(&parts) {
+                Ok(stamp) => reply(out, &Reply::Stamp(stamp))?,
+                Err(failure) => {
                     reply(out, &Reply::ReadError(failure))?;
                     return Ok(());
                 }
-                reply(out, &Reply::Ok)?;
+            },
+            Request::Read(parts, spec) => {
+                let result = provider.stream(&parts, spec, &mut |event| match event {
+                    ReadEvent::Start(stamp) => {
+                        reply(out, &Reply::Start(stamp))?;
+                        Ok(true)
+                    }
+                    ReadEvent::Probe(data) => {
+                        reply(out, &Reply::Probe(data.len()))?;
+                        out.write_all(data).map_err(|_| NetworkError::Offline)?;
+                        let Ok(Request::Resume(accept)) =
+                            wdeck_protocol::receive(&mut input, wdeck_protocol::REQUEST_LIMIT)
+                        else {
+                            return Err(NetworkError::Invalid);
+                        };
+                        Ok(accept)
+                    }
+                    ReadEvent::Data(data) => {
+                        reply(out, &Reply::Chunk(data.len()))?;
+                        out.write_all(data).map_err(|_| NetworkError::Offline)?;
+                        Ok(true)
+                    }
+                });
+                match result {
+                    Ok(true) => reply(out, &Reply::Ok)?,
+                    Ok(false) => reply(out, &Reply::Restart)?,
+                    Err(failure) => {
+                        reply(out, &Reply::ReadError(failure))?;
+                        return Ok(());
+                    }
+                }
             }
         }
         out.flush().map_err(|_| NetworkError::Offline)?;
@@ -99,4 +173,28 @@ pub fn reader_main() -> std::process::ExitCode {
         let _ = reply(&mut out, &Reply::Error(e));
     }
     std::process::ExitCode::SUCCESS
+}
+
+#[test]
+fn range_windows_are_bounded_and_must_be_inside_the_read_offset() {
+    let stamp = FileStamp {
+        size: 6 * 1024 * 1024 * 1024,
+        modified: (100, 0),
+        changed: None,
+        file_number: std::num::NonZeroU64::new(5),
+    };
+    let boundary = 5 * 1024 * 1024 * 1024;
+    let mut spec = ReadSpec {
+        expected: Some(stamp),
+        offset: boundary,
+        probes: vec![(0, WINDOW), (boundary - WINDOW as u64, WINDOW)],
+    };
+    assert!(spec.validate(stamp.size).is_ok());
+    spec.probes.push((boundary, 1));
+    assert_eq!(spec.validate(stamp.size), Err(NetworkError::Invalid));
+    spec.probes.pop();
+    spec.probes[1].0 = u64::MAX - 1;
+    assert_eq!(spec.validate(stamp.size), Err(NetworkError::Invalid));
+    spec.probes[1].0 = 4;
+    assert_eq!(spec.validate(stamp.size), Err(NetworkError::Invalid));
 }

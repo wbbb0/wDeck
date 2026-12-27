@@ -179,6 +179,10 @@ pub(crate) struct Task {
     #[serde(default)]
     pub remote_summary: Option<String>,
     #[serde(default)]
+    pub download_status: Option<wdeck_storage::DownloadProgress>,
+    #[serde(skip)]
+    pub sample_prompt: bool,
+    #[serde(default)]
     pub source_directory: Option<bool>,
     pub root: PathBuf,
     #[serde(default)]
@@ -271,6 +275,8 @@ impl Task {
             remote: None,
             network_error: None,
             remote_summary: None,
+            download_status: None,
+            sample_prompt: false,
             source_directory: None,
             root,
             root_custom: false,

@@ -195,7 +195,15 @@ pub(crate) fn dispatch(
         let progress_key = key.clone();
         let token = cancel.clone();
         let last = Mutex::new(None);
+        let latest_download = Arc::new(Mutex::new(None));
+        let report = latest_download.clone();
+        let token_end = cancel.clone();
         let progress: storage::ProgressSink = Arc::new(move |progress: Progress| {
+            if progress.download.is_some() {
+                if let Ok(mut latest) = report.lock() {
+                    *latest = Some(progress);
+                }
+            }
             if let Ok(mut last) = last.lock() {
                 let now = Instant::now();
                 if last.is_none_or(|(phase, sent)| {
@@ -281,6 +289,14 @@ pub(crate) fn dispatch(
                     }
                     break result;
                 };
+                if result.is_err() {
+                    if let Some(progress) = latest_download.lock().ok().and_then(|latest| *latest) {
+                        let _ = send.send(WorkerEvent {
+                            key: key.clone(),
+                            completion: Completion::Progress(token_end.clone(), progress),
+                        });
+                    }
+                }
                 Completion::Prepare(Box::new(job), passwords, result.map(Box::new))
             }
             Work::Recheck(job, prepared, _) => {

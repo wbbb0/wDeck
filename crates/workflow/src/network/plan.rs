@@ -1,0 +1,337 @@
+//! Plan only the selected read-only source. Reuse the same bounded walk for
+//! the final comparison, without materializing a second copy of the plan.
+use super::*;
+use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
+use wdeck_remote::{FileStamp, Reader};
+
+const PLAN_NAMES: usize = 16 * 1024 * 1024;
+
+pub(super) struct Entry {
+    pub local: PathBuf,
+    pub item: RemoteItem,
+    pub evidence: Option<FileEvidence>,
+    pub directory: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize)]
+pub(super) struct FileEvidence {
+    pub stamp: FileStamp,
+    pub birth: Option<(i64, i64)>,
+}
+
+pub(super) struct Plan {
+    pub entries: Vec<Entry>,
+    pub files: usize,
+    pub total: Option<u64>,
+    pub key: [u8; 32],
+}
+
+#[derive(Debug)]
+pub(super) struct ChangedVolumeFamily;
+
+impl std::fmt::Display for ChangedVolumeFamily {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("archive volume family changed")
+    }
+}
+
+struct Scan<'a> {
+    entries: Vec<Entry>,
+    bytes: Option<u64>,
+    files: usize,
+    count: usize,
+    reserved_entries: usize,
+    names: usize,
+    hash: Sha256,
+    limits: storage::Limits,
+    previous: Option<&'a [Entry]>,
+    phase: Phase,
+    cancel: &'a Cancellation,
+}
+
+impl Plan {
+    pub fn read(
+        reader: &mut Reader,
+        source: &RemoteSource,
+        mode: ImportMode,
+        limits: storage::Limits,
+        previous: Option<&[Entry]>,
+        cancel: &Cancellation,
+    ) -> Result<Self> {
+        let parts = &source.location.parts;
+        let name = parts.last().ok_or(NetworkError::Invalid)?;
+        let listing = reader
+            .selected_parent(parts, source.directory)
+            .map_err(|error| {
+                diagnostics::attach(error, Phase::Selection, Some(name), Reason::Network)
+            })?;
+        let phase = match (previous.is_some(), mode) {
+            (true, ImportMode::ExtractRar) => Phase::ArchiveRecheck,
+            (true, _) => Phase::DirectoryRecheck,
+            (false, ImportMode::ExtractRar) => Phase::ArchiveScan,
+            (false, _) => Phase::DirectoryScan,
+        };
+        let mut scan = Scan {
+            entries: Vec::new(),
+            bytes: Some(0),
+            files: 0,
+            count: 0,
+            reserved_entries: 0,
+            names: 0,
+            hash: Sha256::new(),
+            limits,
+            previous,
+            phase,
+            cancel,
+        };
+        scan.hash.update(b"wDeck download plan 1");
+        scan.hash.update(serde_json::to_vec(&(source, mode))?);
+        if source.directory {
+            scan.tree(reader, parts, Path::new(""))?;
+        } else if mode == ImportMode::ExtractRar {
+            let family = volume_family(&listing, name, phase)?;
+            let names = family
+                .iter()
+                .map(|item| item.name.as_str().into())
+                .collect();
+            let volumes = storage::volume_names(names, name.as_ref()).map_err(|error| {
+                if matches!(
+                    storage::issue(&error),
+                    Issue::MissingVolume | Issue::Conflict
+                ) {
+                    error.context(ChangedVolumeFamily)
+                } else {
+                    error
+                }
+            })?;
+            ensure!(
+                volumes
+                    .iter()
+                    .any(|(original, _)| original == OsStr::new(name)),
+                diagnostics::attach(
+                    NetworkError::Changed,
+                    Phase::Selection,
+                    Some(name),
+                    Reason::Network
+                )
+            );
+            let mut indexed: HashMap<_, _> = listing
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, item)| (item.name.as_str(), (i, item)))
+                .collect();
+            for (original, local) in volumes {
+                let original = original.to_str().ok_or(NetworkError::Invalid)?;
+                let (index, item) = indexed.remove(original).ok_or(NetworkError::Changed)?;
+                scan.reserve(Path::new(""), std::iter::once(item), 1)?;
+                scan.push(Path::new(&local), item, evidence(&listing, index, item))?;
+            }
+        } else {
+            let (index, item) = listing
+                .items
+                .iter()
+                .enumerate()
+                .find(|(_, item)| item.name == *name)
+                .ok_or(NetworkError::Changed)?;
+            scan.reserve(Path::new(""), std::iter::once(item), 1)?;
+            scan.push(Path::new(name), item, evidence(&listing, index, item))?;
+        }
+        if let Some(missing) = previous.and_then(|entries| entries.get(scan.count)) {
+            verify_listing(&[&missing.item], &[], phase)?;
+        }
+        Ok(Self {
+            entries: scan.entries,
+            files: scan.files,
+            total: scan.bytes,
+            key: scan.hash.finalize().into(),
+        })
+    }
+}
+
+impl Scan<'_> {
+    fn tree(&mut self, reader: &mut Reader, source: &[String], local: &Path) -> Result<()> {
+        self.cancel.check()?;
+        let name = source.last().map(String::as_str);
+        let listing = reader
+            .list(source)
+            .map_err(|error| diagnostics::attach(error, self.phase, name, Reason::Network))?;
+        if let Some(entry) = listing.omitted.first() {
+            return Err(diagnostics::attach(
+                NetworkError::UnsupportedEntry,
+                self.phase,
+                Some(&entry.name),
+                Reason::Omitted {
+                    count: listing.omitted.len(),
+                },
+            ));
+        }
+        // Reserve every sibling before stacking another remote listing.
+        self.reserve(local, listing.items.iter(), listing.items.len())?;
+        let mut ordered: Vec<_> = listing.items.iter().enumerate().collect();
+        ordered.sort_unstable_by_key(|(_, item)| {
+            (
+                item.directory || storage::EntryKind::from_name(Path::new(&item.name)).is_none(),
+                item.name.as_str(),
+            )
+        });
+        for (i, item) in ordered {
+            let next = local.join(&item.name);
+            self.push(&next, item, evidence(&listing, i, item))?;
+            if item.directory {
+                let mut remote = source.to_vec();
+                remote.push(item.name.clone());
+                self.tree(reader, &remote, &next)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reserve<'a>(
+        &mut self,
+        local: &Path,
+        items: impl Iterator<Item = &'a RemoteItem>,
+        count: usize,
+    ) -> Result<()> {
+        self.reserved_entries = self
+            .reserved_entries
+            .checked_add(count)
+            .filter(|entries| *entries <= self.limits.entries)
+            .ok_or(NetworkError::Limit)?;
+        let parent = local.as_os_str().len() + 1;
+        for item in items {
+            self.names = self
+                .names
+                .checked_add(parent + 2 * item.name.len())
+                .filter(|bytes| *bytes <= PLAN_NAMES)
+                .ok_or(NetworkError::Limit)?;
+        }
+        Ok(())
+    }
+
+    fn push(
+        &mut self,
+        local: &Path,
+        item: &RemoteItem,
+        metadata: Option<FileEvidence>,
+    ) -> Result<()> {
+        self.cancel.check()?;
+        self.count += 1;
+        if local.components().count() > self.limits.depth {
+            return Err(NetworkError::Limit.into());
+        }
+        if !item.directory {
+            self.files += 1;
+            self.bytes = self
+                .bytes
+                .zip(item.size)
+                .map(|(total, size)| {
+                    total
+                        .checked_add(size)
+                        .filter(|bytes| *bytes <= self.limits.bytes)
+                        .ok_or(NetworkError::Limit)
+                })
+                .transpose()?;
+        }
+        let encoded = serde_json::to_vec(&(local, item, metadata))?;
+        self.hash.update((encoded.len() as u64).to_le_bytes());
+        self.hash.update(encoded);
+        if let Some(previous) = self.previous {
+            if let Some(entry) = previous.get(self.count - 1) {
+                verify_listing(&[&entry.item], &[item], self.phase)?;
+                if entry.local != local || entry.evidence != metadata {
+                    return Err(diagnostics::attach(
+                        NetworkError::Changed,
+                        self.phase,
+                        Some(&item.name),
+                        Reason::Network,
+                    ));
+                }
+            } else {
+                verify_listing(&[], &[item], self.phase)?;
+            }
+        } else {
+            self.entries.push(Entry {
+                local: local.into(),
+                item: item.clone(),
+                evidence: metadata,
+                directory: item.directory,
+            });
+        }
+        Ok(())
+    }
+}
+
+fn evidence(listing: &DirectoryListing, index: usize, item: &RemoteItem) -> Option<FileEvidence> {
+    let size = item.size?;
+    let modified = item.modified?;
+    let (changed, birth) = listing
+        .versions
+        .get(index)
+        .copied()
+        .flatten()
+        .unwrap_or_default();
+    Some(FileEvidence {
+        stamp: FileStamp {
+            size,
+            modified,
+            changed,
+            file_number: None,
+        },
+        birth,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserve_counts_unvisited_siblings_before_descending() {
+        let cancel = Cancellation::default();
+        let mut scan = Scan {
+            entries: Vec::new(),
+            bytes: Some(0),
+            files: 0,
+            count: 0,
+            reserved_entries: 0,
+            names: 0,
+            hash: Sha256::new(),
+            limits: storage::Limits {
+                entries: 4,
+                ..storage::Limits::default()
+            },
+            previous: None,
+            phase: Phase::DirectoryScan,
+            cancel: &cancel,
+        };
+        let item = RemoteItem {
+            name: "queued".into(),
+            directory: false,
+            size: Some(0),
+            modified: None,
+        };
+        scan.reserve(Path::new(""), std::iter::repeat_n(&item, 3), 3)
+            .unwrap();
+        assert_eq!(scan.count, 0);
+        assert!(scan
+            .reserve(Path::new("nested"), std::iter::repeat_n(&item, 2), 2)
+            .is_err());
+    }
+
+    #[test]
+    fn birth_changes_compare_as_new_evidence_even_when_mtime_and_change_are_constant() {
+        let item = RemoteItem {
+            name: "test.bin".into(),
+            directory: false,
+            size: Some(1),
+            modified: Some((100, 0)),
+        };
+        let mut listing = DirectoryListing::default();
+        listing.versions.push(Some((Some((999, 0)), Some((90, 0)))));
+        let before = evidence(&listing, 0, &item).unwrap();
+        listing.versions[0] = Some((Some((999, 0)), Some((91, 0))));
+        assert!(before != evidence(&listing, 0, &item).unwrap());
+    }
+}

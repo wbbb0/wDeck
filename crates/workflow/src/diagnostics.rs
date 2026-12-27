@@ -222,6 +222,11 @@ pub(crate) fn detail(error: &Error) -> Option<String> {
                 let after = stamp_text(Some(after.modified));
                 format!("读取前后修改时间从 {before} 变为 {after}，实际读取 {read} 字节。")
             }
+            ReadFailure::EndOfFile { before, after, .. }
+                if before.changed != after.changed || before.file_number != after.file_number =>
+            {
+                "文件在读取过程中被修改。".into()
+            }
             ReadFailure::EndOfFile { before, read, .. } => {
                 format!(
                     "预期读取 {} 字节，实际读取 {read} 字节后提前结束。",

@@ -58,18 +58,41 @@ def main():
     ):
         temp = pathlib.Path(name)
         create_only = bool(os.getenv("WD_CREATE_ONLY"))
+        resume_only = bool(os.getenv("WD_RESUME"))
         share = temp / "share"
         game = share / "目录 #1%"
         (game / "nested").mkdir(parents=True)
-        (game / "nested/data.bin").write_bytes(b"0123456789abcdef" * (1 if create_only else 2 * 1024 * 1024))
+        (game / "nested/data.bin").write_bytes(b"0123456789abcdef" * (1 if create_only or resume_only else 2 * 1024 * 1024))
         (share / "baseline.bin").hardlink_to(game / "nested/data.bin")
         (game / "game.exe").write_bytes(b"fixture")
         (share / "single.exe").write_bytes(b"synthetic")
         archive = temp / "archive"
         archive.mkdir()
         (archive / "single.exe").write_bytes(b"archive only")
-        files = [] if create_only else glob.glob("wdeck-synthetic.part*.rar")
-        assert create_only or len(files) == 4
+        files = [] if create_only or resume_only else glob.glob("wdeck-synthetic.part*.rar")
+        assert create_only or resume_only or len(files) == 4
+        if resume_only:
+            # Guest access is limited to this read-only fixture. The sparse
+            # probe exercises 64-bit offsets without reading the first 5 GiB.
+            temp.chmod(0o755)
+            share.chmod(0o755)
+            probe = share / "probe.bin"
+            with probe.open("wb") as output:
+                output.write(b"head")
+                output.seek(5 * 1024**3)
+                output.write(b">>")
+            recovery = share / "recovery"
+            recovery.mkdir(mode=0o755)
+            recovery.chmod(0o755)
+            (recovery / "game.exe").write_bytes(b"MZsynthetic fixture")
+            for index in range(1, 4):
+                (recovery / f"part{index}.bin").write_bytes(bytes([64 + index]) * 1024**2)
+            with (recovery / "part4.bin").open("wb") as output:
+                output.write(b"fixture-start")
+                output.seek(256 * 1024**2 - 3)
+                output.write(b"end")
+            for path in [probe, *recovery.iterdir()]:
+                path.chmod(0o644)
         for f in files:
             shutil.copy(f, share / f)
         for d in ("private", "lock", "state", "cache", "pid", "ncalrpc", "logs"):
@@ -111,6 +134,10 @@ read only = yes
 guest ok = yes
 force user = armada
 """)
+        if resume_only:
+            config.write_text(config.read_text().split("[archive]")[0].replace(
+                "valid users = armada", "guest ok = yes"
+            ))
         if create_only:
             config.write_text(config.read_text().split("[public]")[0].replace(
                 "map to guest = Bad User", "map to guest = Never\nrestrict anonymous = 2"
@@ -119,16 +146,20 @@ force user = armada
         stall.listen()
         secret = secrets.token_hex(18)
         try:
-            sp.run(
-                ["sudo", "-n", "smbpasswd", "-c", config, "-L", "-s", "-a", "armada"],
-                input=(secret + "\n") * 2,
-                text=True,
-                check=True,
-                stdout=sp.DEVNULL,
-            )
-            assert (temp / "private/passdb.tdb").is_file()
+            if not resume_only:
+                sp.run(
+                    ["sudo", "-n", "smbpasswd", "-c", config, "-L", "-s", "-a", "armada"],
+                    input=(secret + "\n") * 2,
+                    text=True,
+                    check=True,
+                    stdout=sp.DEVNULL,
+                )
+                assert (temp / "private/passdb.tdb").is_file()
+            command = ["sudo", "-n", "smbd", "-F"]
+            if resume_only:
+                command.append("--no-process-group")
             daemon = sp.Popen(
-                ["sudo", "-n", "smbd", "-F", "-s", config],
+                [*command, "-s", config],
                 stdin=sp.PIPE,
                 start_new_session=True,
             )
@@ -146,6 +177,13 @@ force user = armada
                     WD_SMB_PORT=str(p),
                     WD_STALL_PORT=str(stall.getsockname()[1]),
                 )
+                if resume_only:
+                    sp.run(
+                        [cwd / "network_smoke"],
+                        env=dict(env, WD_RESUME_SHARE=str(share)),
+                        input="loopback-only\n", text=True, check=True, timeout=90,
+                    )
+                    return
                 if create_only:
                     sp.run(
                         [cwd / "network_smoke"],
@@ -210,10 +248,12 @@ force user = armada
             assert temp.resolve().parent == pathlib.Path(
                 "/var/tmp"
             ) and temp.name.startswith("wdeck-smb-")
-            sp.run(
-                ["sudo", "-n", "chown", "-R", "--no-dereference", "armada:", temp],
-                check=True,
-            )
+            if os.geteuid() != 0:
+                owner = f"{os.getuid()}:{os.getgid()}"
+                sp.run(
+                    ["sudo", "-n", "chown", "-R", "--no-dereference", owner, temp],
+                    check=True,
+                )
 
 
 if __name__ == "__main__":

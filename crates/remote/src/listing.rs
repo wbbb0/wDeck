@@ -19,8 +19,11 @@ pub struct OmittedEntry {
 pub struct DirectoryListing {
     pub items: Vec<RemoteItem>,
     pub omitted: Vec<OmittedEntry>,
+    #[serde(default)]
+    pub versions: Vec<Option<ModificationTimes>>,
 }
 
+pub type ModificationTimes = (Option<(i64, i64)>, Option<(i64, i64)>);
 impl DirectoryListing {
     pub fn total(&self) -> usize {
         self.items.len() + self.omitted.len()
@@ -45,7 +48,9 @@ impl DirectoryListing {
     /// Recheck both sets at the isolated reader boundary. An ambiguous name
     /// must never reappear as a selectable sibling of a blocked entry.
     pub(super) fn validate(&self) -> Result<()> {
-        if self.total() > MAX_LIST {
+        if self.total() > MAX_LIST
+            || (!self.versions.is_empty() && self.versions.len() != self.items.len())
+        {
             return Err(NetworkError::Limit);
         }
         let mut seen = std::collections::HashSet::with_capacity(self.total());

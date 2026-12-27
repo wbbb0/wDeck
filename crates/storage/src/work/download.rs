@@ -3,8 +3,16 @@
 use super::*;
 use crate::relocation::{check_payload_activity, Changes};
 use crate::tree::{scan_inventory, Item};
+use crate::{DownloadProgress, Reread};
+use checkpoints::{Checkpoints, Index, Saved};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, io::Write};
+use std::{
+    collections::HashSet,
+    io::{Seek, SeekFrom, Write},
+    os::unix::fs::FileExt,
+};
+
+mod checkpoints;
 
 pub fn input_path(
     root: &Path,
@@ -28,17 +36,149 @@ pub fn input_path(
         )),
     }
 }
+struct Resume {
+    checkpoints: Checkpoints,
+    pending: Vec<(usize, Saved, u64, u64)>,
+    report: DownloadProgress,
+}
+
+#[derive(Clone, Copy)]
+pub struct RemoteFile {
+    pub index: usize,
+    pub size: u64,
+    pub version: Option<[u8; 32]>,
+    pub reuse: Reuse,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Reuse {
+    Disabled,
+    Verified,
+    Sampled,
+}
+
+type Probes = Vec<(u64, Vec<u8>)>;
+
+const CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
+const SYNC_FILES: usize = 16;
+const PROBE_BYTES: usize = 64 * 1024;
+
+struct Content {
+    hash: Sha256,
+    header: [u8; 4],
+    bytes: u64,
+}
+
+impl Content {
+    fn empty() -> Self {
+        Self {
+            hash: Sha256::new(),
+            header: [0; 4],
+            bytes: 0,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if self.bytes < self.header.len() as u64 {
+            let at = self.bytes as usize;
+            let size = (self.header.len() - at).min(chunk.len());
+            self.header[at..at + size].copy_from_slice(&chunk[..size]);
+        }
+        self.hash.update(chunk);
+        self.bytes += chunk.len() as u64;
+    }
+
+    fn digest(&self) -> [u8; 32] {
+        self.hash.clone().finalize().into()
+    }
+}
+
 pub struct Sink<'a> {
-    dir: &'a Dir,
-    room: &'a Dir,
+    dir: Dir,
+    stage: &'a Stage,
+    folder: &'a OsStr,
+    archive: bool,
     options: &'a WorkOptions,
     cancel: &'a Cancellation,
     keys: HashSet<String>,
     flush: crate::flush::FlushQueue,
     written: Tree,
     changes: Option<Changes>,
+    resume: Option<Resume>,
 }
+
 impl Sink<'_> {
+    /// Called once for a complete, deterministic plan before any remote body.
+    pub fn begin_resume(&mut self, key: [u8; 32], files: usize, total: Option<u64>) -> Result<()> {
+        if files > self.options.limits.entries
+            || total.is_some_and(|bytes| bytes > self.options.limits.bytes)
+            || !self.keys.is_empty()
+            || self.resume.is_some()
+        {
+            return Err(problem(Issue::Limit, "invalid download plan size"));
+        }
+        let room = &self.stage.room;
+        let mut report = DownloadProgress {
+            total,
+            ..DownloadProgress::default()
+        };
+        let checkpoints = match Checkpoints::open(room, &key, files)? {
+            Index::Found(index) => {
+                // Reused files were written before this attempt's watch was set.
+                self.changes = None;
+                index
+            }
+            status => {
+                report.restarted = match status {
+                    Index::Changed => Some(Reread::Source),
+                    Index::Damaged => Some(Reread::Local),
+                    Index::Missing if self.dir.read_dir()?.next().transpose()?.is_some() => {
+                        Some(Reread::NoCheckpoint)
+                    }
+                    _ => None,
+                };
+                self.stage.clear_payload()?;
+                self.dir = room.mkdir(self.folder, if self.archive { 0o700 } else { 0o755 })?;
+                self.changes = download_watch(&self.dir);
+                crate::tree::check_space(room, 4096, self.options.limits.keep_free_bytes)?;
+                Checkpoints::create(room, &key, files)?
+            }
+        };
+        self.resume = Some(Resume {
+            checkpoints,
+            pending: Vec::new(),
+            report,
+        });
+        self.progress();
+        Ok(())
+    }
+
+    pub fn invalidate_resume(&mut self) -> Result<()> {
+        Checkpoints::remove(&self.stage.room)?;
+        if let Some(resume) = self.resume.take() {
+            self.options.download_progress(
+                DownloadProgress {
+                    downloaded: resume.report.downloaded,
+                    total: resume.report.total,
+                    restarted: Some(Reread::Source),
+                    ..DownloadProgress::default()
+                },
+                self.keys.len(),
+            );
+        }
+        Ok(())
+    }
+
+    fn progress(&self) {
+        if let Some(resume) = &self.resume {
+            self.options
+                .download_progress(resume.report, self.keys.len());
+        } else {
+            self.options
+                .progress(WorkPhase::Copy, self.written.bytes, self.keys.len());
+        }
+    }
+
     fn claim(&mut self, path: &Path) -> Result<(Dir, OsString)> {
         self.cancel.check()?;
         let limits = self.options.limits;
@@ -50,9 +190,14 @@ impl Sink<'_> {
         }
         Ok(self.dir.path_parent(path, false)?)
     }
+
     pub fn directory(&mut self, path: &Path) -> Result<()> {
         let (dir, name) = self.claim(path)?;
-        let child = dir.mkdir(&name, 0o755)?;
+        let child = if self.resume.is_some() {
+            dir.ensure_child(&name, 0o755)?
+        } else {
+            dir.mkdir(&name, 0o755)?
+        };
         if self
             .changes
             .as_mut()
@@ -66,106 +211,413 @@ impl Sink<'_> {
         self.written.items.push(Item::directory(path, &metadata));
         Ok(())
     }
+
     pub fn file(
         &mut self,
         path: &Path,
         stream: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>,
     ) -> Result<()> {
+        let mut stream = Some(stream);
+        self.receive(path, None, |_, _, out| {
+            stream.take().unwrap()(out)?;
+            Ok(true)
+        })
+        .map(|_| ())
+    }
+
+    pub fn remote_file(
+        &mut self,
+        path: &Path,
+        info: RemoteFile,
+        stream: impl FnMut(u64, &[(u64, Vec<u8>)], &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<bool>,
+    ) -> Result<bool> {
+        if self.resume.is_none() {
+            return Err(problem(Issue::SourceChanged, "missing download plan"));
+        }
+        self.receive(path, Some(info), stream)
+    }
+
+    fn receive(
+        &mut self,
+        path: &Path,
+        remote: Option<RemoteFile>,
+        mut stream: impl FnMut(
+            u64,
+            &[(u64, Vec<u8>)],
+            &mut dyn FnMut(&[u8]) -> Result<()>,
+        ) -> Result<bool>,
+    ) -> Result<bool> {
         let (dir, name) = self.claim(path)?;
-        let private = if self.changes.is_some() {
-            // The anonymous inode starts outside the monitored payload. Some
-            // filesystems notify its creating directory while it is written.
-            match self.room.create_unnamed_file(0o600) {
-                Ok(file) => Some(file),
+        let start = self.written.bytes;
+        if let Some(file) = remote {
+            self.limit_bytes(start, file.size)?;
+        }
+        let source = remote.filter(|_| self.resume.is_some());
+        let (mut sequence, saved) = match source {
+            Some(file) => self.resume.as_ref().unwrap().checkpoints.read(file.index)?,
+            None => (0, None),
+        };
+        let existing = if source.is_some() {
+            checkpoints::reopen(&dir, &name)?
+        } else {
+            None
+        };
+        let mut body = Content::empty();
+        let mut boundary = Vec::new();
+        let mut restored = false;
+        if let Some(info) = source {
+            if let (Some(output), Some(record), Some(version)) = (&existing, saved, info.version) {
+                let can_check = info.reuse == Reuse::Verified
+                    || (info.reuse == Reuse::Sampled && record.bytes > 4 * PROBE_BYTES as u64);
+                if can_check
+                    && record.version == version
+                    && record.bytes <= info.size
+                    && (!record.complete || record.bytes == info.size)
+                {
+                    if let Some((verified, probes)) =
+                        self.verify_prefix(output, record, info.reuse)?
+                    {
+                        let complete = record.complete
+                            && (probes.is_empty()
+                                || stream(record.bytes, &probes, &mut |_| {
+                                    Err(problem(
+                                        Issue::SourceChanged,
+                                        "completed file probe returned a body",
+                                    ))
+                                })?);
+                        if !record.complete || complete {
+                            body = verified;
+                            boundary = probes;
+                            restored = true;
+                        }
+                        if complete {
+                            let metadata = output.metadata()?;
+                            self.written.bytes = self.limit_bytes(start, body.bytes)?;
+                            self.written.items.push(Item::downloaded_file(
+                                path,
+                                &metadata,
+                                body.digest(),
+                                body.header,
+                            ));
+                            self.options.copied_entry(path, &dir, output);
+                            let report = &mut self.resume.as_mut().unwrap().report;
+                            report.retained += body.bytes;
+                            report.durable += body.bytes;
+                            self.progress();
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            if !restored && (saved.is_some() || existing.is_some()) {
+                let reason = match (saved, info.version) {
+                    (_, None) => Reread::Unverified,
+                    (Some(saved), Some(version)) if saved.version != version => Reread::Source,
+                    _ if info.reuse != Reuse::Verified => Reread::Unverified,
+                    _ => Reread::Local,
+                };
+                self.resume.as_mut().unwrap().report.restarted = Some(reason);
+                if saved.is_some() {
+                    sequence = self.save_record(info.index, sequence, None)?;
+                }
+            }
+        }
+        let (mut output, mut named) = match existing {
+            Some(file) => {
+                self.changes = None;
+                // A stale final binding stays private and is reused only as an
+                // inode to write a new full file, after invalidating its record.
+                file.set_len(body.bytes)?;
+                (file, true)
+            }
+            None => self.new_output(&dir, &name)?,
+        };
+        output.seek(SeekFrom::Start(body.bytes))?;
+        let mut next = body.bytes.saturating_add(CHECKPOINT_BYTES);
+        let mut reserved_remaining = 0;
+        let mut durable_here = body.bytes;
+        let mut accepted = false;
+        for attempt in 0..2 {
+            let offset = body.bytes;
+            let complete = stream(offset, &boundary, &mut |chunk| {
+                self.cancel.check()?;
+                if offset != 0 && !accepted {
+                    self.keep_bytes(offset);
+                    accepted = true;
+                }
+                let bytes = self.limit_bytes(start, body.bytes + chunk.len() as u64)?;
+                if remote.is_some_and(|file| bytes - start > file.size) {
+                    return Err(problem(
+                        Issue::SourceChanged,
+                        "download exceeded expected size",
+                    ));
+                }
+                self.reserve(&dir, chunk.len() as u64, &mut reserved_remaining)?;
+                output.write_all(chunk)?;
+                body.push(chunk);
+                self.written.bytes = bytes;
+                if let Some(resume) = &mut self.resume {
+                    resume.report.downloaded += chunk.len() as u64;
+                }
+                if let Some(info) = remote
+                    .filter(|file| file.size > body.bytes)
+                    .filter(|_| body.bytes >= next)
+                {
+                    if let Some(version) = info.version {
+                        if !named {
+                            dir.link_unnamed_file(&output, &name)?;
+                            named = true;
+                        }
+                        self.changes = None;
+                        output.sync_all()?;
+                        dir.sync()?;
+                        sequence = self.save_record(
+                            info.index,
+                            sequence,
+                            Some(Saved {
+                                bytes: body.bytes,
+                                version,
+                                digest: body.digest(),
+                                complete: false,
+                            }),
+                        )?;
+                        self.durable_bytes(body.bytes - durable_here);
+                        durable_here = body.bytes;
+                    }
+                    next = body.bytes.saturating_add(CHECKPOINT_BYTES);
+                }
+                self.progress();
+                Ok(())
+            })?;
+            if complete {
+                if offset != 0 && !accepted {
+                    self.keep_bytes(offset);
+                    accepted = true;
+                }
+                break;
+            }
+            if attempt != 0 || offset == 0 || body.bytes != offset || accepted {
+                return Err(problem(Issue::SourceChanged, "invalid download restart"));
+            }
+            let info = remote.unwrap();
+            sequence = self.save_record(info.index, sequence, None)?;
+            self.resume.as_mut().unwrap().report.restarted = Some(Reread::Unverified);
+            output.set_len(0)?;
+            output.seek(SeekFrom::Start(0))?;
+            body = Content::empty();
+            boundary.clear();
+            durable_here = 0;
+            next = CHECKPOINT_BYTES;
+            self.progress();
+        }
+        if remote.is_some_and(|file| body.bytes != file.size) {
+            return Err(problem(
+                Issue::SourceChanged,
+                "download did not reach expected size",
+            ));
+        }
+        let before = output.metadata()?;
+        if !named {
+            dir.link_unnamed_file(&output, &name)?;
+        }
+        let metadata = output.metadata()?;
+        checkpoints::validate_file(&metadata)?;
+        if metadata.len() != body.bytes
+            || !Stamp::of(&metadata).same_after_rename(Stamp::of(&before))
+        {
+            return Err(problem(Issue::SourceChanged, "download output changed"));
+        }
+        let digest = body.digest();
+        self.written.bytes = self.limit_bytes(start, body.bytes)?;
+        self.written
+            .items
+            .push(Item::downloaded_file(path, &metadata, digest, body.header));
+        self.options.copied_entry(path, &dir, &output);
+        self.flush.submit(output, Some(dir), body.bytes)?;
+        if let Some((info, version)) = remote.and_then(|info| info.version.map(|v| (info, v))) {
+            let resume = self.resume.as_mut().unwrap();
+            resume.pending.push((
+                info.index,
+                Saved {
+                    bytes: body.bytes,
+                    version,
+                    digest,
+                    complete: true,
+                },
+                sequence,
+                durable_here,
+            ));
+            if resume.pending.len() >= SYNC_FILES || body.bytes >= CHECKPOINT_BYTES {
+                self.finish_batch()?;
+            }
+        }
+        Ok(accepted)
+    }
+
+    fn save_record(&self, index: usize, sequence: u64, entry: Option<Saved>) -> Result<u64> {
+        if entry.is_some() {
+            crate::tree::check_space(&self.stage.room, 4096, self.options.limits.keep_free_bytes)?;
+        }
+        let checkpoints = &self.resume.as_ref().unwrap().checkpoints;
+        let written = checkpoints.record(index, sequence, entry)?;
+        checkpoints.sync()?;
+        Ok(written)
+    }
+
+    fn keep_bytes(&mut self, bytes: u64) {
+        let report = &mut self.resume.as_mut().unwrap().report;
+        report.retained += bytes;
+        report.durable += bytes;
+    }
+
+    fn durable_bytes(&mut self, bytes: u64) {
+        self.resume.as_mut().unwrap().report.durable += bytes;
+    }
+
+    fn finish_batch(&mut self) -> Result<()> {
+        self.flush.finish()?;
+        if let Some(resume) = &mut self.resume {
+            if !resume.pending.is_empty() {
+                crate::tree::check_space(
+                    &self.stage.room,
+                    4096 * resume.pending.len() as u64,
+                    self.options.limits.keep_free_bytes,
+                )?;
+                let mut durable = 0;
+                for &(index, saved, sequence, already) in &resume.pending {
+                    resume.checkpoints.record(index, sequence, Some(saved))?;
+                    durable += saved.bytes - already;
+                }
+                resume.checkpoints.sync()?;
+                resume.pending.clear();
+                resume.report.durable += durable;
+            }
+        }
+        self.progress();
+        Ok(())
+    }
+
+    fn limit_bytes(&self, start: u64, size: u64) -> Result<u64> {
+        start
+            .checked_add(size)
+            .filter(|value| *value <= self.options.limits.bytes)
+            .ok_or_else(|| problem(Issue::Limit, "download too large"))
+    }
+
+    fn reserve(&self, dir: &Dir, chunk: u64, remaining: &mut u64) -> Result<()> {
+        if *remaining < chunk {
+            let window = chunk.max(4 * 1024 * 1024);
+            let floor = self.options.limits.keep_free_bytes;
+            *remaining = if crate::tree::check_space(dir, window, floor).is_ok() {
+                window
+            } else {
+                crate::tree::check_space(dir, chunk, floor)?;
+                chunk
+            };
+        }
+        *remaining -= chunk;
+        Ok(())
+    }
+
+    fn new_output(&mut self, dir: &Dir, name: &OsStr) -> Result<(File, bool)> {
+        if self.changes.is_some() {
+            match self.stage.room.create_unnamed_file(0o600) {
+                Ok(file) => return Ok((file, false)),
                 Err(error)
                     if matches!(
                         error.raw_os_error(),
                         Some(libc::EOPNOTSUPP | libc::EINVAL | libc::EISDIR | libc::ENOSYS)
                     ) =>
                 {
-                    self.changes = None;
-                    None
+                    self.changes = None
                 }
                 Err(error) => return Err(error.into()),
             }
-        } else {
-            None
-        };
-        let unnamed = private.is_some();
-        let mut output = match private {
-            Some(file) => file,
-            None => dir.create_file(&name, 0o600)?,
-        };
-        let limits = self.options.limits;
-        let mut reserved_remaining = 0;
-        let mut hash = Sha256::new();
-        let mut header = [0; 4];
-        let start = self.written.bytes;
-        stream(&mut |chunk| {
-            self.cancel.check()?;
-            let bytes = self
-                .written
-                .bytes
-                .checked_add(chunk.len() as u64)
-                .filter(|v| *v <= limits.bytes)
-                .ok_or_else(|| problem(Issue::Limit, "download too large"))?;
-            let chunk_size = chunk.len() as u64;
-            if reserved_remaining < chunk_size {
-                // Check a full window up front. Near the reserve, check each
-                // write individually so even a small final file can finish.
-                let window = chunk_size.max(4 * 1024 * 1024);
-                reserved_remaining =
-                    if crate::tree::check_space(&dir, window, limits.keep_free_bytes).is_ok() {
-                        window
-                    } else {
-                        crate::tree::check_space(&dir, chunk_size, limits.keep_free_bytes)?;
-                        chunk_size
-                    };
-            }
-            reserved_remaining -= chunk_size;
-            output.write_all(chunk)?;
-            hash.update(chunk);
-            let written = self.written.bytes - start;
-            if written < 4 {
-                let offset = written as usize;
-                let length = (header.len() - offset).min(chunk.len());
-                header[offset..offset + length].copy_from_slice(&chunk[..length]);
-            }
-            self.written.bytes = bytes;
-            self.options
-                .progress(WorkPhase::Copy, bytes, self.keys.len());
-            Ok(())
-        })?;
-        let bytes = self.written.bytes - start;
-        let before = output.metadata()?;
-        if unnamed {
-            dir.link_unnamed_file(&output, &name)?;
         }
-        let metadata = output.metadata()?;
-        if !metadata.is_file()
-            || metadata.nlink() != 1
-            || metadata.len() != bytes
-            || metadata.mode() & 0o111 != 0
-            || !Stamp::of(&metadata).same_after_rename(Stamp::of(&before))
-        {
-            return Err(problem(Issue::SourceChanged, "download output changed"));
-        }
-        self.written.items.push(Item::downloaded_file(
-            path,
-            &metadata,
-            hash.finalize().into(),
-            header,
-        ));
-        self.options.copied_entry(path, &dir, &output);
-        self.flush.submit(output, Some(dir), bytes)?;
-        Ok(())
+        Ok((dir.create_file(name, 0o600)?, true))
     }
+
+    fn verify_prefix(
+        &self,
+        mut file: &File,
+        record: Saved,
+        reuse: Reuse,
+    ) -> Result<Option<(Content, Probes)>> {
+        let before = file.metadata()?;
+        if before.len() < record.bytes || (record.complete && before.len() != record.bytes) {
+            return Ok(None);
+        }
+        let mut body = Content::empty();
+        let mut buf = vec![0; 256 * 1024];
+        let probes = self.probes(file, record, reuse)?;
+        while body.bytes < record.bytes {
+            self.cancel.check()?;
+            let size = (record.bytes - body.bytes).min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..size])?;
+            body.push(&buf[..size]);
+        }
+        if Stamp::of(&file.metadata()?) != Stamp::of(&before) || body.digest() != record.digest {
+            return Ok(None);
+        }
+        Ok(Some((body, probes)))
+    }
+
+    fn probes(&self, file: &File, record: Saved, reuse: Reuse) -> Result<Probes> {
+        if record.complete && reuse == Reuse::Verified {
+            return Ok(Vec::new());
+        }
+        let size = (PROBE_BYTES as u64).min(record.bytes);
+        let tail = record.bytes - size;
+        let offsets = if reuse == Reuse::Sampled {
+            vec![0, tail / 3, tail * 2 / 3, tail]
+        } else {
+            vec![tail]
+        };
+        let mut result = Vec::new();
+        for offset in offsets {
+            self.cancel.check()?;
+            let mut bytes = vec![0; size as usize];
+            file.read_exact_at(&mut bytes, offset)?;
+            result.push((offset, bytes));
+        }
+        Ok(result)
+    }
+}
+
+fn download_watch(dir: &Dir) -> Option<Changes> {
+    if !dir.supports_live_stamps() {
+        return None;
+    }
+    let mut changes = Changes::new().ok()?;
+    changes.watch_download(dir).ok()?;
+    Some(changes)
 }
 pub fn prepare(
     job: &Job,
     options: &WorkOptions,
     cancel: &Cancellation,
     protected: &[PathBuf],
+    fetch: impl FnOnce(&mut Sink) -> Result<()>,
+) -> Result<Prepared> {
+    prepare_download(job, options, cancel, protected, false, fetch)
+}
+
+pub fn prepare_resumable(
+    job: &Job,
+    options: &WorkOptions,
+    cancel: &Cancellation,
+    protected: &[PathBuf],
+    fetch: impl FnOnce(&mut Sink) -> Result<()>,
+) -> Result<Prepared> {
+    prepare_download(job, options, cancel, protected, true, fetch)
+}
+
+fn prepare_download(
+    job: &Job,
+    options: &WorkOptions,
+    cancel: &Cancellation,
+    protected: &[PathBuf],
+    resumable: bool,
     fetch: impl FnOnce(&mut Sink) -> Result<()>,
 ) -> Result<Prepared> {
     if !matches!(job.state, JobState::Pending | JobState::Waiting) {
@@ -207,30 +659,33 @@ pub fn prepare(
         }
         (dir, manifest)
     } else {
-        stage.clear_payload()?;
+        let resume = resumable && Checkpoints::exists(&stage.room)?;
+        if !resume && !resumable {
+            stage.clear_payload()?;
+        }
         let dir = stage
             .room
-            .mkdir(folder, if archive { 0o700 } else { 0o755 })?;
-        let changes = if dir.supports_live_stamps() {
-            Changes::new().ok().and_then(|mut changes| {
-                changes.watch_download(&dir).ok()?;
-                Some(changes)
-            })
-        } else {
-            None
-        };
+            .ensure_child(folder, if archive { 0o700 } else { 0o755 })?;
+        let changes = (!resume).then(|| download_watch(&dir)).flatten();
         let mut sink = Sink {
-            dir: &dir,
-            room: &stage.room,
+            dir,
+            stage: &stage,
+            folder,
+            archive,
             options,
             cancel,
             keys: HashSet::new(),
             flush: Default::default(),
             written: Tree::empty(),
             changes,
+            resume: None,
         };
-        fetch(&mut sink)?;
-        sink.flush.finish()?;
+        let fetched = fetch(&mut sink);
+        // Even on a failed read, join the data flushes and commit completed
+        // records before reporting any bytes as durable.
+        let flushed = sink.finish_batch();
+        flushed.and(fetched)?;
+        let dir = sink.dir;
         cancel.check()?;
         dir.sync()?;
         if sink.keys.len() != sink.written.items.len() {
@@ -252,6 +707,9 @@ pub fn prepare(
         manifest.verify_download(&observed)?;
         let digest = manifest.content_digest();
         let tmp = OsStr::new("received.tmp");
+        if stage.room.has_name(tmp)? {
+            stage.room.unlink(tmp, false)?;
+        }
         let mut f = stage.room.create_file(tmp, 0o600)?;
         f.write_all(&digest)?;
         f.sync_all()?;
@@ -267,8 +725,18 @@ pub fn prepare(
         stage.room.rename_noreplace(tmp, &stage.room, seal)?;
         stage.room.sync()?;
         stage.parent.sync()?;
+        Checkpoints::remove(&stage.room)?;
         (dir, manifest)
     };
+    if resumable {
+        options.download_progress(
+            DownloadProgress {
+                completed: true,
+                ..DownloadProgress::default()
+            },
+            0,
+        );
+    }
     let source = if directory {
         stage.payload()?.1
     } else {
@@ -327,6 +795,203 @@ mod tests {
         create_prepared_idempotent, install_schema, prepare_job_creation_with_source_kind,
         ImportPlan,
     };
+    #[test]
+    fn durable_files_and_prefix_survive_interruption_and_only_verified_bytes_are_used() -> Result<()>
+    {
+        let db = rusqlite::Connection::open_in_memory()?;
+        install_schema(&db)?;
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let id = JobId::new_v4();
+        let source = input_path(root, id, ImportMode::Copy, true, "game")?;
+        let pending = prepare_job_creation_with_source_kind(
+            ImportPlan {
+                source: source.clone(),
+                library_root: Some(root.into()),
+                destination: None,
+                mode: ImportMode::Copy,
+            },
+            None,
+            Some(SourceKind::Directory),
+        )?;
+        let job = create_prepared_idempotent(&db, id, pending)?;
+        let options = WorkOptions::default();
+        let cancel = Cancellation::default();
+        let small = b"small complete input";
+        let block = vec![b'b'; 1024 * 1024];
+        let keys = [("part1", 0), ("part2", 1), ("part3", 2)];
+        let total = CHECKPOINT_BYTES + (2 * block.len() + keys.len() * small.len()) as u64;
+        assert!(prepare_resumable(&job, &options, &cancel, &[], |sink| {
+            sink.begin_resume([1; 32], 4, Some(total))?;
+            for (name, index) in keys {
+                sink.remote_file(
+                    Path::new(name),
+                    RemoteFile {
+                        index,
+                        size: small.len() as u64,
+                        version: Some([index as u8; 32]),
+                        reuse: Reuse::Verified,
+                    },
+                    |offset, _, out| {
+                        assert_eq!(offset, 0);
+                        out(small)?;
+                        Ok(true)
+                    },
+                )?;
+            }
+            sink.remote_file(
+                Path::new("part4"),
+                RemoteFile {
+                    index: 3,
+                    size: CHECKPOINT_BYTES + 2 * block.len() as u64,
+                    version: Some([3; 32]),
+                    reuse: Reuse::Verified,
+                },
+                |offset, _, out| {
+                    assert_eq!(offset, 0);
+                    for _ in 0..(CHECKPOINT_BYTES / block.len() as u64 + 1) {
+                        out(&block)?;
+                    }
+                    anyhow::bail!("synthetic network interruption")
+                },
+            )?;
+            unreachable!()
+        })
+        .is_err());
+        assert!(!source.parent().unwrap().join("received.complete").exists());
+        // Write after the first committed checkpoint and corrupt only one
+        // completed file. The other completed files retain their records.
+        std::fs::write(source.join("part2"), vec![b'#'; small.len()])?;
+        let mut transferred = 0;
+        let result = prepare_resumable(&job, &options, &cancel, &[], |sink| {
+            sink.begin_resume([1; 32], 4, Some(total))?;
+            for (name, index) in keys {
+                let reused = sink.remote_file(
+                    Path::new(name),
+                    RemoteFile {
+                        index,
+                        size: small.len() as u64,
+                        version: Some([index as u8; 32]),
+                        reuse: Reuse::Verified,
+                    },
+                    |offset, _, out| {
+                        assert_eq!((index, offset), (1, 0));
+                        transferred += small.len();
+                        out(small)?;
+                        Ok(true)
+                    },
+                )?;
+                assert_eq!(reused, index != 1);
+            }
+            let reused = sink.remote_file(
+                Path::new("part4"),
+                RemoteFile {
+                    index: 3,
+                    size: CHECKPOINT_BYTES + 2 * block.len() as u64,
+                    version: Some([3; 32]),
+                    reuse: Reuse::Verified,
+                },
+                |offset, probe, out| {
+                    assert_eq!(offset, CHECKPOINT_BYTES);
+                    assert_eq!(probe.len(), 1);
+                    assert_eq!(probe[0].0, CHECKPOINT_BYTES - PROBE_BYTES as u64);
+                    assert!(probe[0].1.iter().all(|&byte| byte == b'b'));
+                    transferred += 2 * block.len();
+                    out(&block)?;
+                    out(&block)?;
+                    Ok(true)
+                },
+            )?;
+            assert!(reused);
+            Ok(())
+        })?;
+        assert_eq!(transferred, small.len() + 2 * block.len());
+        assert_eq!(result.bytes, total);
+        assert_eq!(std::fs::read(source.join("part2"))?, small);
+        assert_eq!(
+            std::fs::metadata(source.join("part4"))?.len(),
+            CHECKPOINT_BYTES + 2 * block.len() as u64
+        );
+        prepare_resumable(&job, &options, &cancel, &[], |_| {
+            panic!("opened network for sealed input")
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn weak_checks_need_opt_in_and_cannot_override_known_version_changes() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        install_schema(&db)?;
+        let temp = tempfile::tempdir()?;
+        let id = JobId::new_v4();
+        let source = input_path(temp.path(), id, ImportMode::Copy, true, "game")?;
+        let job = create_prepared_idempotent(
+            &db,
+            id,
+            prepare_job_creation_with_source_kind(
+                ImportPlan {
+                    source,
+                    library_root: Some(temp.path().into()),
+                    destination: None,
+                    mode: ImportMode::Copy,
+                },
+                None,
+                Some(SourceKind::Directory),
+            )?,
+        )?;
+        let options = WorkOptions::default();
+        let cancel = Cancellation::default();
+        let original = vec![b'x'; 512 * 1024];
+        let mut changed = original.clone();
+        changed[0] = b'z';
+        let remote = RemoteFile {
+            index: 0,
+            size: original.len() as u64,
+            version: Some([7; 32]),
+            reuse: Reuse::Disabled,
+        };
+        for (data, version, reuse, expected_probe, expect_reuse) in [
+            (original.as_slice(), [7; 32], Reuse::Disabled, false, false),
+            (changed.as_slice(), [7; 32], Reuse::Disabled, false, false),
+            (changed.as_slice(), [7; 32], Reuse::Sampled, true, true),
+            (original.as_slice(), [7; 32], Reuse::Sampled, true, false),
+            (original.as_slice(), [8; 32], Reuse::Sampled, false, false),
+        ] {
+            let mut called_probe = false;
+            let mut sent_data = false;
+            let result = prepare_resumable(&job, &options, &cancel, &[], |sink| {
+                sink.begin_resume([8; 32], 2, Some(2 * remote.size))?;
+                let reused = sink.remote_file(
+                    Path::new("game.exe"),
+                    RemoteFile {
+                        version: Some(version),
+                        reuse,
+                        ..remote
+                    },
+                    |offset, probes, out| {
+                        if offset == 0 {
+                            sent_data = true;
+                            out(data)?;
+                            return Ok(true);
+                        }
+                        called_probe = true;
+                        assert_eq!(offset, data.len() as u64);
+                        assert_eq!(probes.len(), 4);
+                        Ok(probes.iter().all(|(at, bytes)| {
+                            &data[*at as usize..*at as usize + bytes.len()] == bytes
+                        }))
+                    },
+                )?;
+                assert_eq!(reused, expect_reuse);
+                anyhow::bail!("interrupted before final file")
+            });
+            assert!(result.is_err());
+            assert_eq!(called_probe, expected_probe);
+            assert_eq!(sent_data, !expect_reuse);
+        }
+        Ok(())
+    }
+
     #[test]
     fn only_complete_unchanged_input_survives_retry() -> Result<()> {
         let db = rusqlite::Connection::open_in_memory()?;

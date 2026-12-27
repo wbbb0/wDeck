@@ -2,9 +2,12 @@
 //! always refers to its own local artifact, including during recovery.
 use super::*;
 use crate::diagnostics::{self, EntryChange, EntryMetadata, Phase, Reason};
+use sha2::{Digest, Sha256};
 use std::borrow::Borrow;
 use wdeck_protocol::{ConnectionInfo, NetworkError, RemoteItem, RemoteSource};
-use wdeck_remote::{Client, DirectoryListing, Pool, Reader};
+use wdeck_remote::{Client, DirectoryListing, LoginRevision, Pool};
+
+mod plan;
 
 /// The preview and both download checks must agree about the selected family,
 /// including a blocked final volume that would otherwise look like a shorter set.
@@ -31,6 +34,7 @@ pub(super) struct Network {
     pub pool: Pool,
     pub connections: Vec<ConnectionInfo>,
     pub credentials: HashMap<String, String>,
+    pub sampled: HashMap<String, (u64, RemoteSource, LoginRevision)>,
     pub replacement: Option<(Uuid, RemoteSource, Option<String>)>,
     pub active: Option<Active>,
 }
@@ -38,6 +42,7 @@ pub(super) struct Download {
     pub source: RemoteSource,
     client: Option<Client>,
     password: Option<String>,
+    sample: Option<LoginRevision>,
 }
 impl Workflow {
     pub fn set_connections(&mut self, pool: Pool, connections: Vec<ConnectionInfo>) {
@@ -47,6 +52,9 @@ impl Workflow {
     /// Invalidate typed retries which have not acquired their transfer slot yet.
     /// Running work already holds a revocable Client owned by the shared pool.
     pub fn revoke_network_login(&mut self, connection: &str) {
+        self.network
+            .sampled
+            .retain(|_, (_, source, _)| source.location.key != connection);
         self.network.credentials.retain(|id, _| {
             self.tasks
                 .get(id)
@@ -135,7 +143,20 @@ impl Workflow {
         Ok(vec![Outcome::Show(DRAFT_TASK.into())])
     }
     pub(super) fn download(&mut self, key: &str) -> Option<Download> {
-        let source = self.tasks.get(key)?.remote.clone()?;
+        let task = self.tasks.get(key)?;
+        let source = task.remote.clone()?;
+        let sample = self
+            .network
+            .sampled
+            .remove(key)
+            .and_then(|(generation, approved, login)| {
+                (approved == source
+                    && task
+                        .prepared
+                        .as_ref()
+                        .is_some_and(|job| job.generation == generation))
+                .then_some(login)
+            });
         let client = self
             .network
             .connections
@@ -146,6 +167,7 @@ impl Workflow {
             source,
             client,
             password: self.network.credentials.remove(key),
+            sample,
         })
     }
 }
@@ -176,7 +198,7 @@ impl Download {
                 )?,
             "wrong job input"
         );
-        storage::download::prepare(job, options, cancel, protected, |sink| {
+        storage::download::prepare_resumable(job, options, cancel, protected, |sink| {
             let client = self.client.as_ref().ok_or_else(|| {
                 diagnostics::attach(
                     NetworkError::Changed,
@@ -196,54 +218,139 @@ impl Download {
             );
             let result =
                 client.transfer(self.password.take(), &|| cancel.is_cancelled(), |reader| {
-                    let listing = reader
-                        .selected_parent(parts, self.source.directory)
-                        .map_err(|error| {
-                            diagnostics::attach(
-                                error,
-                                Phase::Selection,
-                                Some(name),
-                                Reason::Network,
-                            )
-                        })?;
-                    if self.source.directory {
-                        drop(listing);
-                        tree(reader, sink, parts, Path::new(""), cancel)
-                    } else if job.plan.mode == ImportMode::ExtractRar {
-                        let family = volume_family(&listing, name, Phase::ArchiveScan)?;
-                        let names = family.iter().map(|i| i.name.as_str().into()).collect();
-                        let volumes = storage::volume_names(names, name.as_ref())?;
-                        ensure!(
-                            volumes
-                                .iter()
-                                .any(|(original, _)| original.to_str() == Some(name.as_str())),
-                            diagnostics::attach(
-                                NetworkError::Changed,
-                                Phase::Selection,
-                                Some(name),
-                                Reason::Network
-                            )
-                        );
-                        for (original, local) in volumes {
-                            let mut parts = parent.to_vec();
-                            parts.push(original.into_string().map_err(|_| NetworkError::Invalid)?);
-                            copy_file(reader, sink, &parts, Path::new(&local))?;
+                    let sample = self
+                        .sample
+                        .as_ref()
+                        .is_some_and(|login| reader.same_login(login));
+                    let plan = plan::Plan::read(
+                        reader,
+                        &self.source,
+                        job.plan.mode,
+                        options.limits,
+                        None,
+                        cancel,
+                    )?;
+                    sink.begin_resume(plan.key, plan.files, plan.total)?;
+                    let mut file_index = 0;
+                    let mut reused = Vec::new();
+                    for (index, entry) in plan.entries.iter().enumerate() {
+                        cancel.check()?;
+                        if entry.directory {
+                            sink.directory(&entry.local)?;
+                            continue;
                         }
-                        let listing = reader.list(parent).map_err(|error| {
-                            diagnostics::attach(
-                                error,
-                                Phase::ArchiveRecheck,
-                                Some(name),
-                                Reason::Network,
-                            )
+                        let source = source_parts(parts, parent, entry, self.source.directory)?;
+                        let expected = reader.stat(&source).map_err(|error| {
+                            diagnostics::track(error, Phase::FileRead, Some(&entry.item.name))
                         })?;
-                        let after = volume_family(&listing, name, Phase::ArchiveRecheck)?;
-                        verify_listing(&family, &after, Phase::ArchiveRecheck)
-                    } else {
-                        drop(listing);
-                        copy_file(reader, sink, parts, Path::new(name))
+                        if entry.evidence.is_some_and(|evidence| {
+                            evidence.stamp.size != expected.size
+                                || !compatible_time(evidence.stamp.modified, expected.modified)
+                        }) {
+                            return Err(diagnostics::attach(
+                                NetworkError::Changed,
+                                Phase::FileRead,
+                                Some(&entry.item.name),
+                                Reason::Network,
+                            ));
+                        }
+                        let version = Sha256::digest(serde_json::to_vec(&(
+                            &source,
+                            expected,
+                            entry.evidence,
+                        ))?)
+                        .into();
+                        let comparable = entry.evidence.is_some_and(|evidence| {
+                            evidence.stamp.modified == expected.modified
+                                && evidence.stamp.changed == expected.changed
+                        });
+                        // SMB attributes can expose changes, but libsmbclient
+                        // does not prove that an unchanged value is independent.
+                        let reuse = if comparable && sample {
+                            storage::download::Reuse::Sampled
+                        } else {
+                            storage::download::Reuse::Disabled
+                        };
+                        let retained = sink.remote_file(
+                            &entry.local,
+                            storage::download::RemoteFile {
+                                index: file_index,
+                                size: expected.size,
+                                version: Some(version),
+                                reuse,
+                            },
+                            |offset, boundary, out| {
+                                reader
+                                    .read(&source, Some(expected), offset, boundary, out)
+                                    .map_err(|error| {
+                                        diagnostics::track(
+                                            error,
+                                            Phase::FileRead,
+                                            Some(&entry.item.name),
+                                        )
+                                    })
+                            },
+                        )?;
+                        if retained {
+                            reused.push((index, expected));
+                        }
+                        file_index += 1;
                     }
+                    let after = plan::Plan::read(
+                        reader,
+                        &self.source,
+                        job.plan.mode,
+                        options.limits,
+                        Some(&plan.entries),
+                        cancel,
+                    )?;
+                    let phase = if job.plan.mode == ImportMode::ExtractRar {
+                        Phase::ArchiveRecheck
+                    } else {
+                        Phase::DirectoryRecheck
+                    };
+                    if plan.key != after.key {
+                        return Err(diagnostics::attach(
+                            NetworkError::Changed,
+                            phase,
+                            Some(name),
+                            Reason::Network,
+                        ));
+                    }
+                    for (index, expected) in reused {
+                        let source = source_parts(
+                            parts,
+                            parent,
+                            &plan.entries[index],
+                            self.source.directory,
+                        )?;
+                        if reader.stat(&source).map_err(|error| {
+                            diagnostics::track(error, phase, source.last().map(String::as_str))
+                        })? != expected
+                        {
+                            return Err(diagnostics::attach(
+                                NetworkError::Changed,
+                                phase,
+                                source.last().map(String::as_str),
+                                Reason::Network,
+                            ));
+                        }
+                    }
+                    Ok(())
                 });
+            if result.as_ref().err().is_some_and(|e| {
+                e.is::<plan::ChangedVolumeFamily>()
+                    || e.downcast_ref::<NetworkError>().is_some_and(|e| {
+                        matches!(
+                            e,
+                            NetworkError::Changed
+                                | NetworkError::Missing
+                                | NetworkError::UnsupportedEntry
+                        )
+                    })
+            }) {
+                sink.invalidate_resume()?;
+            }
             if !cancel.is_cancelled()
                 && result
                     .as_ref()
@@ -272,68 +379,27 @@ fn volume_family<'a>(
         .map_err(|error| diagnostics::attach(error, phase, Some(name), Reason::Network))
 }
 
-fn copy_file(
-    reader: &mut Reader,
-    sink: &mut storage::download::Sink,
-    source: &[String],
-    local: &Path,
-) -> Result<()> {
-    sink.file(local, |out| {
-        reader.stream(source, out).map_err(|error| {
-            diagnostics::track(error, Phase::FileRead, source.last().map(String::as_str))
-        })
-    })
+fn compatible_time(listed: (i64, i64), opened: (i64, i64)) -> bool {
+    listed == opened || (listed.0 == opened.0 && (listed.1 == 0 || opened.1 == 0))
 }
 
-fn complete_listing(
-    reader: &mut Reader,
-    source: &[String],
-    phase: Phase,
-) -> Result<Vec<RemoteItem>> {
-    let name = source.last().map(String::as_str);
-    let listing = reader
-        .list(source)
-        .map_err(|error| diagnostics::attach(error, phase, name, Reason::Network))?;
-    if let Some(entry) = listing.omitted.first() {
-        return Err(diagnostics::attach(
-            NetworkError::UnsupportedEntry,
-            phase,
-            Some(&entry.name),
-            Reason::Omitted {
-                count: listing.omitted.len(),
-            },
-        ));
-    }
-    Ok(listing.complete()?)
-}
-
-fn tree(
-    reader: &mut Reader,
-    sink: &mut storage::download::Sink,
-    source: &[String],
-    local: &Path,
-    cancel: &Cancellation,
-) -> Result<()> {
-    cancel.check()?;
-    let listing = complete_listing(reader, source, Phase::DirectoryScan)?;
-    // Preserve the unmodified listing for the source-change check below.
-    let mut order: Vec<_> = listing.iter().collect();
-    order.sort_by_key(|item| {
-        item.directory || storage::EntryKind::from_name(Path::new(&item.name)).is_none()
-    });
-    for item in order {
-        let next = local.join(&item.name);
-        let mut remote = source.to_vec();
-        remote.push(item.name.clone());
-        if item.directory {
-            sink.directory(&next)?;
-            tree(reader, sink, &remote, &next, cancel)?;
-        } else {
-            copy_file(reader, sink, &remote, &next)?;
+fn source_parts(
+    directory_parts: &[String],
+    parent: &[String],
+    entry: &plan::Entry,
+    directory: bool,
+) -> Result<Vec<String>> {
+    if directory {
+        let mut source = directory_parts.to_vec();
+        for part in &entry.local {
+            source.push(part.to_str().ok_or(NetworkError::Invalid)?.to_owned());
         }
+        Ok(source)
+    } else {
+        let mut source = parent.to_vec();
+        source.push(entry.item.name.clone());
+        Ok(source)
     }
-    let after = complete_listing(reader, source, Phase::DirectoryRecheck)?;
-    verify_listing(&listing, &after, Phase::DirectoryRecheck)
 }
 
 fn verify_listing<T: Borrow<RemoteItem> + PartialEq>(
@@ -468,6 +534,7 @@ mod tests {
         use wdeck_remote::{Omission, OmittedEntry};
         for (selected, blocked) in [("A.part01.rar", "a.PART02.RAR"), ("B.rar", "b.r00")] {
             let listing = DirectoryListing {
+                versions: vec![],
                 items: vec![wdeck_protocol::RemoteItem {
                     name: selected.into(),
                     directory: false,

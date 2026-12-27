@@ -3,14 +3,14 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, Weak,
     },
     time::{Duration, Instant},
 };
 
 use crate::{
     check_parts, pipe::Pipe, private_io::Secret, routes_match, validate, vault, ConnectionInfo,
-    DirectoryListing, Endpoint, NetworkError, NetworkSummary, RemotePath, Result,
+    DirectoryListing, Endpoint, FileStamp, NetworkError, NetworkSummary, RemotePath, Result,
 };
 
 /// An unpublished, root-verified connection. Discarding it releases the
@@ -511,7 +511,30 @@ fn lock_until<'a, T>(lock: &'a Mutex<T>, stop: &dyn Fn() -> bool) -> Result<Mute
 #[derive(Clone)]
 pub struct Client(Arc<Slot>);
 
+/// The authenticated generation of a particular pool slot. A queued action
+/// may retain proof without keeping stale credentials or a connection alive.
+pub struct LoginRevision {
+    slot: Weak<Slot>,
+    generation: u64,
+}
+
+impl LoginRevision {
+    fn matches(&self, slot: &Arc<Slot>, generation: u64) -> bool {
+        self.generation == generation
+            && !slot.stopped()
+            && slot.generation() == generation
+            && self.slot.ptr_eq(&Arc::downgrade(slot))
+    }
+}
+
 impl Client {
+    pub fn login_revision(&self) -> LoginRevision {
+        LoginRevision {
+            slot: Arc::downgrade(&self.0),
+            generation: self.0.generation(),
+        }
+    }
+
     pub fn matches(&self, path: &RemotePath) -> bool {
         self.0.key == path.key && self.0.revision == path.revision && !self.0.stopped()
     }
@@ -661,6 +684,8 @@ impl Client {
             root,
             stopped: &stopped,
             failed: false,
+            slot,
+            generation,
         };
         let result = action(&mut reader);
         if stopped() {
@@ -678,9 +703,15 @@ pub struct Reader<'a> {
     root: Option<DirectoryListing>,
     stopped: &'a dyn Fn() -> bool,
     failed: bool,
+    slot: &'a Arc<Slot>,
+    generation: u64,
 }
 
 impl Reader<'_> {
+    pub fn same_login(&self, authorized: &LoginRevision) -> bool {
+        authorized.matches(self.slot, self.generation)
+    }
+
     pub fn list(&mut self, path: &[String]) -> Result<DirectoryListing> {
         check_parts(path)?;
         let root = self.root.take();
@@ -716,9 +747,37 @@ impl Reader<'_> {
         path: &[String],
         sink: impl FnMut(&[u8]) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
+        self.read(path, None, 0, &[], sink).map(|_| ())
+    }
+
+    pub fn stat(&mut self, path: &[String]) -> anyhow::Result<FileStamp> {
         check_parts(path)?;
         self.root = None;
-        let result = self.pipe.stream(path, self.stopped, sink);
+        let result = self.pipe.stat(path, self.stopped);
+        self.failed |= result.is_err();
+        result
+    }
+
+    pub fn read(
+        &mut self,
+        path: &[String],
+        expected: Option<FileStamp>,
+        offset: u64,
+        probes: &[(u64, Vec<u8>)],
+        sink: impl FnMut(&[u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<bool> {
+        check_parts(path)?;
+        self.root = None;
+        let spec = crate::reader::ReadSpec {
+            expected,
+            offset,
+            probes: probes
+                .iter()
+                .map(|(offset, bytes)| (*offset, bytes.len()))
+                .collect(),
+        };
+        spec.validate(expected.map_or(i64::MAX as u64, |s| s.size))?;
+        let result = self.pipe.stream(path, spec, probes, self.stopped, sink);
         self.failed |= result.is_err();
         result
     }
@@ -727,6 +786,23 @@ impl Reader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_revision_requires_the_same_slot_and_lane_generation() {
+        let pool = Pool::default();
+        let info = info();
+        let client = pool.access(&info);
+        let approved = client.login_revision();
+        let generation = client.0.generation();
+        assert!(approved.matches(&client.0, generation));
+        let newer = client.0.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        assert!(!approved.matches(&client.0, generation));
+        assert!(!approved.matches(&client.0, newer));
+        let verified = client.login_revision();
+        pool.disconnect(&info.key);
+        let replacement = pool.access(&info);
+        assert!(!verified.matches(&replacement.0, replacement.0.generation()));
+    }
 
     fn info() -> ConnectionInfo {
         crate::save(

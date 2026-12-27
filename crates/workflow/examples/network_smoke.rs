@@ -72,6 +72,10 @@ fn main() -> Result<()> {
     if std::env::var_os("WD_CREATE_ONLY").is_some() {
         return creation_smoke(ep, &password);
     }
+    let resume_share = std::env::var_os("WD_RESUME_SHARE");
+    if resume_share.is_some() {
+        ep.user.clear();
+    }
     let started = Instant::now();
     let mut info = wdeck_remote::save(
         &mut items,
@@ -80,6 +84,10 @@ fn main() -> Result<()> {
             ..Default::default()
         },
     )?;
+    if let Some(share) = resume_share {
+        w.set_connections(pool.clone(), items.clone());
+        return resume_smoke(&db, &mut w, &library, &pool, &info, Path::new(&share));
+    }
     if let Ok(stage) = std::env::var("WD_VAULT_PHASE") {
         info.key = "a73df0b8-92b2-406b-9df2-476aa1b8cf68".into();
         return vault_smoke(&stage, info, &password);
@@ -294,6 +302,168 @@ fn main() -> Result<()> {
         pool.expire();
         ensure!(!pool.summary(guest).connected);
         println!("idle release ok");
+    }
+    Ok(())
+}
+
+/// Loopback-only smoke entry. The launcher supplies its freshly generated
+/// read-only share path so the test can compare the disk and network results.
+fn resume_smoke(
+    db: &Connection,
+    workflow: &mut Workflow,
+    library: &Path,
+    pool: &Pool,
+    info: &ConnectionInfo,
+    share: &Path,
+) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    fn digest(path: &Path) -> Result<[u8; 32]> {
+        let mut input = fs::File::open(path)?;
+        let mut bytes = vec![0; 256 * 1024];
+        let mut hash = Sha256::new();
+        loop {
+            let read = input.read(&mut bytes)?;
+            if read == 0 {
+                return Ok(hash.finalize().into());
+            }
+            hash.update(&bytes[..read]);
+        }
+    }
+
+    let client = pool.access(info);
+    let large = vec!["probe.bin".into()];
+    client.transfer(None, &|| false, |reader| {
+        let stamp = reader.stat(&large)?;
+        let offset = 5 * 1024 * 1024 * 1024;
+        let mut suffix = Vec::new();
+        let probes = vec![(0, b"head".to_vec())];
+        ensure!(!reader.read(
+            &large,
+            Some(stamp),
+            offset,
+            &[(0, b"bad!".to_vec())],
+            |_| { anyhow::bail!("unexpected body after negative probe") }
+        )?);
+        ensure!(reader.read(&large, Some(stamp), offset, &probes, |data| {
+            suffix.extend_from_slice(data);
+            Ok(())
+        })?);
+        ensure!(suffix == b">>");
+        Ok(())
+    })?;
+    println!("5 GiB offset and rejected probe passed on the same SMB pipe");
+
+    for sample in [false, true] {
+        pool.access(info)
+            .use_reader(None, &|| false, |reader| reader.list(&[]))?;
+        let mut location = info.root();
+        location.parts.push("recovery".into());
+        workflow.network_source(
+            db,
+            None,
+            RemoteSource {
+                location,
+                directory: true,
+            },
+            None,
+        )?;
+        let actions = run(db, workflow, DRAFT_TASK, "start", "")?;
+        let [Outcome::Show(key)] = actions.as_slice() else {
+            anyhow::bail!("expected standalone import task");
+        };
+        let (_, id) = key.split_once(':').context("missing task identifier")?;
+        let local = library.join(".wdeck-staging").join(id).join("payload");
+        let partial = local.join("part4.bin");
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while partial.metadata().map_or(0, |meta| meta.len()) < 32 * 1024 * 1024 {
+            ensure!(
+                workflow.busy() && Instant::now() < deadline,
+                "did not reach the first checkpoint"
+            );
+            if let Ok(event) = workflow.events().recv_timeout(Duration::from_millis(2)) {
+                workflow.handle(db, event, register)?;
+            }
+        }
+        pool.disconnect(&info.key);
+        drain(db, workflow)?;
+        let failed = workflow.page(key).context("missing retry page")?;
+        ensure!(!failed.error.is_empty() || failed.field("failure-phase").is_some());
+        ensure!(
+            !local.parent().unwrap().join("received.complete").exists(),
+            "test must interrupt before seal"
+        );
+        // Use the existing connection management lane before returning to the
+        // task. The failed worker's authenticated generation stays revoked.
+        pool.access(info)
+            .use_reader(None, &|| false, |reader| reader.list(&[]))?;
+
+        let stale_confirm = run(db, workflow, key, "sample-retry", "")?;
+        ensure!(stale_confirm.is_empty());
+        let prompt = workflow.page(key).unwrap();
+        ensure!(prompt.field("sample-confirm").is_some() && prompt.note.contains("混在一起"));
+        workflow.back(db, key)?;
+        ensure!(workflow
+            .field(
+                db,
+                key,
+                prompt.revision,
+                "sample-confirm",
+                String::new(),
+                register
+            )?
+            .is_empty());
+        ensure!(!workflow.busy(), "a dismissed preview authorized a retry");
+
+        let mut edited = None;
+        if !sample {
+            // This edit is inside a completed file but outside the sample
+            // windows. Samba 4.19 maps change to mtime. Only a full read on the
+            // default route should detect it, and its final bytes must match.
+            let file = share.join("recovery/part1.bin");
+            let mut output = fs::OpenOptions::new().write(true).open(file)?;
+            let modified = output.metadata()?.modified()?;
+            output.seek(SeekFrom::Start(128 * 1024))?;
+            output.write_all(b"fresh")?;
+            output.sync_all()?;
+            output.set_times(fs::FileTimes::new().set_modified(modified))?;
+            edited = Some(128 * 1024);
+            run(db, workflow, key, "retry", "")?;
+        } else {
+            run(db, workflow, key, "sample-retry", "")?;
+            run(db, workflow, key, "sample-confirm", "")?;
+        }
+        let mut reported_retention = false;
+        while workflow.busy() {
+            let event = workflow.events().recv_timeout(Duration::from_secs(15))?;
+            workflow.handle(db, event, register)?;
+            let page = workflow.page(key).context("retry page disappeared")?;
+            reported_retention |=
+                page.progress.contains("已保留") && !page.progress.contains("已保留 0 ");
+        }
+        ensure!(
+            local.parent().unwrap().join("received.complete").exists(),
+            "retry never sealed"
+        );
+        if let Some(at) = edited {
+            let mut file = fs::File::open(local.join("part1.bin"))?;
+            file.seek(SeekFrom::Start(at))?;
+            let mut bytes = [0; 5];
+            file.read_exact(&mut bytes)?;
+            ensure!(bytes == *b"fresh");
+        } else {
+            ensure!(reported_retention, "sampled retry did not report retention");
+        }
+        let full = fs::read(local.join("part1.bin"))?;
+        ensure!(full == fs::read(share.join("recovery/part1.bin"))?);
+        ensure!(digest(&local.join("part4.bin"))? == digest(&share.join("recovery/part4.bin"))?);
+        workflow.cancel(db, key)?;
+        drain(db, workflow)?;
+        ensure!(!local.exists(), "cancel left task data behind");
+        println!(
+            "fixture retry sample={sample} retained={reported_retention}; local cleanup passed"
+        );
     }
     Ok(())
 }

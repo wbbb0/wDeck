@@ -416,6 +416,9 @@ impl Workflow {
 
     pub fn page(&self, task_key: &str) -> Option<Page> {
         let task = self.tasks.get(task_key);
+        if let Some(task) = task.filter(|task| task.sample_prompt) {
+            return Some(pages::sample_confirmation(task));
+        }
         if let Some(task) = task.filter(|task| {
             task.import_failed() && task.failure_presentation == FailurePresentation::Open
         }) {
@@ -595,6 +598,19 @@ impl Workflow {
             .is_some_and(|page| page.accepts(revision, field, &value))
         {
             return Ok(Vec::new());
+        }
+        if field == "sample-retry" {
+            let task = self.task(key)?;
+            task.sample_prompt = true;
+            task.bump();
+            return Ok(Vec::new());
+        }
+        if field == "sample-back" {
+            return self.back(db, key);
+        }
+        if field == "sample-confirm" {
+            self.task(key)?.sample_prompt = false;
+            return self.retry_input(db, key, None, true);
         }
         if field == "failure-details" {
             let task = self.task(key)?;
@@ -783,6 +799,11 @@ impl Workflow {
     }
 
     pub fn back(&mut self, db: &Connection, key: &str) -> Result<Vec<Outcome>> {
+        if let Some(task) = self.tasks.get_mut(key).filter(|task| task.sample_prompt) {
+            task.sample_prompt = false;
+            task.bump();
+            return Ok(Vec::new());
+        }
         if self.dismiss_failure(key) {
             return Ok(Vec::new());
         }
@@ -833,6 +854,10 @@ impl Workflow {
     }
 
     pub fn cancel(&mut self, db: &Connection, key: &str) -> Result<Vec<Outcome>> {
+        if self.tasks.get(key).is_some_and(|task| task.sample_prompt) {
+            return self.back(db, key);
+        }
+        self.network.sampled.remove(key);
         if let Some(view) = self.operations.get(key) {
             if view.is_reviewing() && self.tasks.contains_key(key) {
                 self.parked.insert(key.into());
@@ -956,6 +981,9 @@ impl Workflow {
                 live && matches!(task.step, Step::Preparing | Step::Publishing)
                     && task.issue.is_none()
             }) {
+                if let Some(download) = progress.download {
+                    task.download_status = Some(download);
+                }
                 task.progress = Some(progress);
             }
             return Ok(Vec::new());
@@ -1371,8 +1399,20 @@ impl Workflow {
         key: &str,
         password: Option<Arc<SessionPassword>>,
     ) -> Result<Vec<Outcome>> {
+        self.retry_input(db, key, password, false)
+    }
+
+    fn retry_input(
+        &mut self,
+        db: &Connection,
+        key: &str,
+        password: Option<Arc<SessionPassword>>,
+        sample: bool,
+    ) -> Result<Vec<Outcome>> {
+        self.network.sampled.remove(key);
         let result = (|| {
             let mut next = self.tasks[key].clone();
+            next.sample_prompt = false;
             let tx = db.unchecked_transaction()?;
             let job = storage::load(&tx, next.id)?.ok_or_else(|| anyhow!("missing storage job"))?;
             let job = bind_selected_source_kind(&tx, &next, job)?;
@@ -1406,6 +1446,21 @@ impl Workflow {
             Ok(next) => next,
             Err(error) => return Ok(self.storage_retry_needed(key, &error, None)),
         };
+        if sample && work.is_some() {
+            if let Some((source, job)) = next.remote.as_ref().zip(next.prepared.as_ref()) {
+                if let Some(info) = self
+                    .network
+                    .connections
+                    .iter()
+                    .find(|info| info.can_import(&source.location))
+                {
+                    let login = self.network.pool.access(info).login_revision();
+                    self.network
+                        .sampled
+                        .insert(key.into(), (job.generation, source.clone(), login));
+                }
+            }
+        }
         self.tasks.insert(key.into(), next);
         if let Some(work) = work {
             self.queue(key, work);
@@ -2342,6 +2397,7 @@ impl Workflow {
                         next.clear_copied_entries();
                     } else {
                         next.copied.clear();
+                        next.download_status = None;
                     }
                     next.prepared = Some(storage_job);
                     next.progress = None;
@@ -2828,6 +2884,8 @@ fn reference_file(task: &Task) -> bool {
 
 fn choose_source(task: &mut Task, PickedPath { path, directory }: PickedPath) {
     task.remote_summary = None;
+    task.download_status = None;
+    task.sample_prompt = false;
     task.network_error = None;
     if task.remote.take().is_some() {
         task.mode = ImportMode::Reference;
@@ -2972,6 +3030,7 @@ mod protection_tests {
                 phase: storage::WorkPhase::Verify,
                 bytes,
                 entries: 2,
+                download: None,
             };
             wizard.handle(
                 &db,

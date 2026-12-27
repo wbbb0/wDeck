@@ -1,6 +1,6 @@
 use super::{
     private_io::{nonblocking, Deadline, Secret},
-    reader::{Reply, Request},
+    reader::{ReadSpec, Reply, Request},
     *,
 };
 use std::{
@@ -187,29 +187,83 @@ impl Pipe {
         list.validate()?;
         Ok(list)
     }
+    pub fn stat(&mut self, path: &[String], stop: &dyn Fn() -> bool) -> anyhow::Result<FileStamp> {
+        self.send(&Request::Stat(path.to_owned()), stop)?;
+        match self.read(stop)? {
+            Reply::Stamp(stamp) => Ok(stamp),
+            Reply::ReadError(failure) => Err(failure.into_error()),
+            _ => Err(NetworkError::Invalid.into()),
+        }
+    }
+
+    fn bytes(&mut self, buf: &mut [u8], stop: &dyn Fn() -> bool) -> Result<()> {
+        let deadline = Deadline::new(IO_TIME, stop);
+        let mut at = 0;
+        while at < buf.len() {
+            let received = deadline.read(&mut self.stdout, &mut buf[at..])?;
+            if received == 0 {
+                return Err(NetworkError::Offline);
+            }
+            at += received;
+        }
+        Ok(())
+    }
+
     pub fn stream(
         &mut self,
         path: &[String],
+        spec: ReadSpec,
+        probes: &[(u64, Vec<u8>)],
         stop: &dyn Fn() -> bool,
         mut sink: impl FnMut(&[u8]) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        self.send(&Request::Read(path.to_owned()), stop)?;
+    ) -> anyhow::Result<bool> {
+        let offset = spec.offset;
+        let expected = spec.expected;
+        self.send(&Request::Read(path.to_owned(), spec), stop)?;
+        let stamp = match self.read(stop)? {
+            Reply::Start(stamp) => stamp,
+            Reply::ReadError(failure) => return Err(failure.into_error()),
+            _ => return Err(NetworkError::Invalid.into()),
+        };
+        if offset > stamp.size {
+            return Err(NetworkError::Invalid.into());
+        }
+        if expected.is_some_and(|expected| expected != stamp) {
+            return Err(NetworkError::Changed.into());
+        }
         let mut buf = vec![0; CHUNK];
+        if offset != 0 {
+            let size: usize = probes.iter().map(|(_, bytes)| bytes.len()).sum();
+            match self.read(stop)? {
+                Reply::Probe(n) if n == size && n <= buf.len() => {
+                    self.bytes(&mut buf[..n], stop)?;
+                    let accept = buf[..n]
+                        .iter()
+                        .eq(probes.iter().flat_map(|(_, bytes)| bytes));
+                    self.send(&Request::Resume(accept), stop)?;
+                    if !accept {
+                        return match self.read(stop)? {
+                            Reply::Restart => Ok(false),
+                            Reply::ReadError(failure) => Err(failure.into_error()),
+                            _ => Err(NetworkError::Invalid.into()),
+                        };
+                    }
+                }
+                Reply::Restart => return Ok(false),
+                Reply::ReadError(failure) => return Err(failure.into_error()),
+                _ => return Err(NetworkError::Invalid.into()),
+            }
+        }
+        let mut remaining = stamp.size - offset;
         loop {
             match self.read(stop)? {
-                Reply::Chunk(n) if n > 0 && n <= buf.len() => {
-                    let deadline = Deadline::new(IO_TIME, stop);
-                    let mut offset = 0;
-                    while offset < n {
-                        let received = deadline.read(&mut self.stdout, &mut buf[offset..n])?;
-                        if received == 0 {
-                            return Err(NetworkError::Offline.into());
-                        }
-                        offset += received;
-                    }
+                Reply::Chunk(n) if n > 0 && n <= buf.len() && n as u64 <= remaining => {
+                    self.bytes(&mut buf[..n], stop)?;
                     sink(&buf[..n])?;
+                    remaining -= n as u64;
                 }
-                Reply::Ok => return Ok(()),
+                Reply::Ok if remaining == 0 => return Ok(true),
+                Reply::Ok | Reply::Chunk(_) => return Err(NetworkError::Changed.into()),
                 Reply::ReadError(failure) => return Err(failure.into_error()),
                 _ => return Err(NetworkError::Invalid.into()),
             }

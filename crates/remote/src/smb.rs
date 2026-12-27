@@ -1,8 +1,10 @@
 //! One isolated Samba context per process. Resolve the public libsmbclient ABI
 //! at runtime so local browsing still works on distributions without Samba.
 use super::{
-    check_parts, private_io::Secret, reader::Provider, DirectoryListing, FileStamp,
-    NetworkError as Error, Omission, ReadFailure, ReadPhase, Result,
+    check_parts,
+    private_io::Secret,
+    reader::{Provider, ReadEvent, ReadSpec},
+    DirectoryListing, FileStamp, NetworkError as Error, Omission, ReadFailure, ReadPhase, Result,
 };
 use libc::{c_char, c_int, c_void};
 use std::{
@@ -96,6 +98,7 @@ type ReadDir = unsafe extern "C" fn(Ptr, Ptr) -> *const Dirent;
 type Close = unsafe extern "C" fn(Ptr, Ptr) -> c_int;
 type Open = unsafe extern "C" fn(Ptr, *const c_char, c_int, libc::mode_t) -> Ptr;
 type Read = unsafe extern "C" fn(Ptr, Ptr, Ptr, usize) -> isize;
+type Seek = unsafe extern "C" fn(Ptr, Ptr, libc::off_t, c_int) -> libc::off_t;
 type Stat = unsafe extern "C" fn(Ptr, Ptr, *mut libc::stat) -> c_int;
 pub struct Smb {
     ctx: Ptr,
@@ -107,11 +110,16 @@ pub struct Smb {
     closedir: Close,
     open: Open,
     read: Read,
+    seek: Option<Seek>,
     close: Close,
     stat: Stat,
 }
 fn last_error() -> Error {
-    match std::io::Error::last_os_error().raw_os_error() {
+    smb_error(std::io::Error::last_os_error().raw_os_error())
+}
+
+fn smb_error(errno: Option<c_int>) -> Error {
+    match errno {
         Some(libc::EACCES | libc::EPERM) => Error::Denied,
         Some(libc::ENOENT | libc::ENOTDIR) => Error::Missing,
         Some(libc::ETIMEDOUT) => Error::Timeout,
@@ -207,6 +215,18 @@ impl Smb {
                 closedir: method!("getFunctionClosedir", Close),
                 open: method!("getFunctionOpen", Open),
                 read: method!("getFunctionRead", Read),
+                seek: {
+                    let accessor = libc::dlsym(lib, c"smbc_getFunctionLseek".as_ptr());
+                    if accessor.is_null() {
+                        None
+                    } else {
+                        let accessor = std::mem::transmute::<
+                            Ptr,
+                            unsafe extern "C" fn(Ptr) -> Option<Seek>,
+                        >(accessor);
+                        accessor(ctx)
+                    }
+                },
                 close: method!("getFunctionClose", Close),
                 stat: method!("getFunctionFstat", Stat),
             })
@@ -233,20 +253,61 @@ impl Smb {
         Ok(FileStamp {
             size: s.st_size as u64,
             modified: (s.st_mtime, s.st_mtime_nsec),
+            changed: change_time(s.st_ctime, s.st_ctime_nsec),
+            file_number: std::num::NonZeroU64::new(s.st_ino),
         })
     }
 
     unsafe fn stream_open(
         &self,
         file: Ptr,
-        out: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> std::result::Result<(), ReadFailure> {
-        let before = self
-            .stamp(file)
-            .map_err(ReadFailure::operation(ReadPhase::StatBefore))?;
-        let mut total = 0;
-        let mut buf = vec![0u8; super::CHUNK];
+        spec: ReadSpec,
+        out: &mut dyn FnMut(ReadEvent<'_>) -> Result<bool>,
+    ) -> std::result::Result<bool, ReadFailure> {
+        let before_error = ReadFailure::operation(ReadPhase::StatBefore);
+        let before = self.stamp(file).map_err(before_error)?;
+        if spec.expected.is_some_and(|expected| expected != before) {
+            return Err(before_error(Error::Changed));
+        }
+        spec.validate(before.size).map_err(before_error)?;
         let read_error = ReadFailure::operation(ReadPhase::Read);
+        out(ReadEvent::Start(before)).map_err(read_error)?;
+        let mut buf = vec![0u8; super::CHUNK];
+        if spec.offset != 0 {
+            let mut at = 0;
+            let mut position = 0;
+            for (offset, bytes) in spec.probes {
+                let start = offset as libc::off_t;
+                if position != start && !self.seek_to(file, start).map_err(read_error)? {
+                    return Ok(false);
+                }
+                let end = at + bytes;
+                while at < end {
+                    let desired = &mut buf[at..end];
+                    let got =
+                        (self.read)(self.ctx, file, desired.as_mut_ptr().cast(), desired.len());
+                    if got < 0 {
+                        return Err(read_error(last_error()));
+                    }
+                    if got == 0 {
+                        return Err(read_error(Error::Changed));
+                    }
+                    if got as usize > desired.len() {
+                        return Err(read_error(Error::Invalid));
+                    }
+                    at += got as usize;
+                }
+                position = start + bytes as libc::off_t;
+            }
+            let offset = spec.offset as libc::off_t;
+            if position != offset && !self.seek_to(file, offset).map_err(read_error)? {
+                return Ok(false);
+            }
+            if !out(ReadEvent::Probe(&buf[..at])).map_err(read_error)? {
+                return Ok(false);
+            }
+        }
+        let mut total = spec.offset;
         loop {
             let size = (self.read)(self.ctx, file, buf.as_mut_ptr().cast(), buf.len());
             if size < 0 {
@@ -265,7 +326,7 @@ impl Smb {
                     read: total,
                 });
             }
-            out(chunk).map_err(ReadFailure::operation(ReadPhase::Read))?;
+            out(ReadEvent::Data(chunk)).map_err(read_error)?;
         }
         let after = self
             .stamp(file)
@@ -277,9 +338,54 @@ impl Smb {
                 read: total,
             });
         }
-        Ok(())
+        Ok(true)
+    }
+
+    unsafe fn seek_to(&self, file: Ptr, offset: libc::off_t) -> Result<bool> {
+        let Some(seek) = self.seek else {
+            return Ok(false);
+        };
+        let actual = seek(self.ctx, file, offset, libc::SEEK_SET);
+        if actual >= 0 {
+            return Ok(actual == offset);
+        }
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        match errno {
+            Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::ESPIPE) => Ok(false),
+            _ => Err(smb_error(errno)),
+        }
+    }
+
+    fn with_file<T>(
+        &self,
+        path: &[String],
+        read: impl FnOnce(Ptr) -> std::result::Result<T, ReadFailure>,
+    ) -> std::result::Result<T, ReadFailure> {
+        let open_error = ReadFailure::operation(ReadPhase::Open);
+        if self.root.is_empty() && path.len() < 2 {
+            return Err(open_error(Error::Invalid));
+        }
+        let url = self.url(path).map_err(open_error)?;
+        unsafe {
+            let file = (self.open)(self.ctx, url.as_ptr(), libc::O_RDONLY, 0);
+            if file.is_null() {
+                return Err(open_error(last_error()));
+            }
+            let result = read(file);
+            let closed = (self.close)(self.ctx, file);
+            let value = result?;
+            if closed != 0 {
+                return Err(ReadFailure::operation(ReadPhase::Close)(last_error()));
+            }
+            Ok(value)
+        }
     }
 }
+
+fn change_time(seconds: i64, nanos: i64) -> Option<(i64, i64)> {
+    (seconds > 0 && (0..1_000_000_000).contains(&nanos)).then_some((seconds, nanos))
+}
+
 fn omission(attrs: u16) -> Option<Omission> {
     const FILE_ATTRIBUTE_REPARSE_POINT: u16 = 0x400;
     (attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0).then_some(Omission::UnsupportedType)
@@ -297,7 +403,7 @@ impl Provider for Smb {
             }
             loop {
                 *libc::__errno_location() = 0;
-                let (name, directory, size, modified, omitted) = if shares {
+                let (name, directory, size, modified, changed, omitted) = if shares {
                     let ptr = (self.readdir)(self.ctx, dir);
                     if ptr.is_null() {
                         if *libc::__errno_location() != 0 {
@@ -318,7 +424,7 @@ impl Provider for Smb {
                         n,
                     ))
                     .map_err(|_| Error::Invalid)?;
-                    (name, true, None, None, None)
+                    (name, true, None, None, None, None)
                 } else {
                     let ptr = (self.plus)(self.ctx, dir);
                     if ptr.is_null() {
@@ -340,6 +446,10 @@ impl Provider for Smb {
                         directory,
                         (!directory).then_some(e.size),
                         Some((e.modified.tv_sec, e.modified.tv_nsec)),
+                        Some((
+                            change_time(e.changed.tv_sec, e.changed.tv_nsec),
+                            change_time(e.birth.tv_sec, e.birth.tv_nsec),
+                        )),
                         omission(e.attrs),
                     )
                 };
@@ -355,37 +465,33 @@ impl Provider for Smb {
                     },
                     omitted,
                 )?;
+                if omitted.is_none() {
+                    listing.versions.push(changed);
+                }
             }
             if (self.closedir)(self.ctx, dir) != 0 {
                 return Err(last_error());
             }
         }
-        listing
-            .items
-            .sort_by_cached_key(|v| (!v.directory, v.name.to_lowercase()));
+        let mut entries: Vec<_> = listing.items.into_iter().zip(listing.versions).collect();
+        entries.sort_by_cached_key(|(v, _)| (!v.directory, v.name.to_lowercase()));
+        (listing.items, listing.versions) = entries.into_iter().unzip();
         Ok(listing)
     }
+    fn stat(&mut self, path: &[String]) -> std::result::Result<FileStamp, ReadFailure> {
+        self.with_file(path, |file| unsafe {
+            self.stamp(file)
+                .map_err(ReadFailure::operation(ReadPhase::StatBefore))
+        })
+    }
+
     fn stream(
         &mut self,
         path: &[String],
-        out: &mut dyn FnMut(&[u8]) -> Result<()>,
-    ) -> std::result::Result<(), ReadFailure> {
-        let open_error = ReadFailure::operation(ReadPhase::Open);
-        if self.root.is_empty() && path.len() < 2 {
-            return Err(open_error(Error::Invalid));
-        }
-        let url = self.url(path).map_err(open_error)?;
-        unsafe {
-            let file = (self.open)(self.ctx, url.as_ptr(), libc::O_RDONLY, 0);
-            if file.is_null() {
-                return Err(open_error(last_error()));
-            }
-            self.stream_open(file, out)?;
-            if (self.close)(self.ctx, file) != 0 {
-                return Err(ReadFailure::operation(ReadPhase::Close)(last_error()));
-            }
-        }
-        Ok(())
+        spec: ReadSpec,
+        out: &mut dyn FnMut(ReadEvent<'_>) -> Result<bool>,
+    ) -> std::result::Result<bool, ReadFailure> {
+        self.with_file(path, |file| unsafe { self.stream_open(file, spec, out) })
     }
 }
 

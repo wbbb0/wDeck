@@ -349,11 +349,31 @@ pub enum WorkPhase {
     Verify,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Reread {
+    NoCheckpoint,
+    Source,
+    Local,
+    Unverified,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DownloadProgress {
+    pub total: Option<u64>,
+    pub retained: u64,
+    pub downloaded: u64,
+    pub durable: u64,
+    pub restarted: Option<Reread>,
+    #[serde(default)]
+    pub completed: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Progress {
     pub phase: WorkPhase,
     pub bytes: u64,
     pub entries: usize,
+    pub download: Option<DownloadProgress>,
 }
 
 #[derive(Default)]
@@ -366,12 +386,24 @@ pub struct WorkOptions {
 }
 
 impl WorkOptions {
+    fn download_progress(&self, value: DownloadProgress, entries: usize) {
+        if let Some(progress) = &self.progress {
+            progress(Progress {
+                phase: WorkPhase::Copy,
+                bytes: value.retained.saturating_add(value.downloaded),
+                entries,
+                download: Some(value),
+            });
+        }
+    }
+
     fn progress(&self, phase: WorkPhase, bytes: u64, entries: usize) {
         if let Some(progress) = &self.progress {
             progress(Progress {
                 phase,
                 bytes,
                 entries,
+                download: None,
             });
         }
     }

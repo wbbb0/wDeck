@@ -33,6 +33,8 @@ pub enum ReadPhase {
 pub struct FileStamp {
     pub size: u64,
     pub modified: (i64, i64),
+    pub changed: Option<(i64, i64)>,
+    pub file_number: Option<std::num::NonZeroU64>,
 }
 
 impl ReadFailure {
@@ -55,6 +57,11 @@ impl ReadFailure {
             }
             Self::EndOfFile { before, after, .. } if before.modified != after.modified => {
                 "file_mtime_changed"
+            }
+            Self::EndOfFile { before, after, .. }
+                if before.changed != after.changed || before.file_number != after.file_number =>
+            {
+                "file_version_changed"
             }
             Self::EndOfFile { .. } => "short_read",
         }
@@ -86,6 +93,8 @@ mod tests {
         let before = FileStamp {
             size: 50,
             modified: (10, 25),
+            changed: Some((10, 25)),
+            file_number: std::num::NonZeroU64::new(1),
         };
         for (failure, code, error) in [
             (

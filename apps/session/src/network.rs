@@ -654,6 +654,7 @@ mod tests {
             },
             listing: DirectoryListing {
                 omitted: vec![],
+                versions: vec![],
                 items: names
                     .iter()
                     .map(|name| RemoteItem {

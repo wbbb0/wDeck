@@ -22,6 +22,7 @@ pub(crate) fn status(task: &Task) -> &'static str {
         Step::Preparing if task.issue == Some(Issue::NoSpace) => "等待腾出空间",
         Step::Preparing if task.issue == Some(Issue::SourceUnavailable) => "等待来源可访问",
         Step::Preparing if task.issue.is_some() => "等待处理",
+        Step::Preparing if task.remote.is_some() && task.progress.is_none() => "正在检查来源",
         Step::Preparing => preparing(task.mode, task.progress.map(|progress| progress.phase)),
         Step::Entry => "条目与入口",
         Step::Metadata => "游戏资料",
@@ -201,7 +202,15 @@ fn prepare_retry(task: &Task) -> Field {
         .prepared
         .as_ref()
         .is_some_and(|job| job_source_kind(task, job).is_none());
-    button("retry", "重新准备文件").unavailable_if(missing_scope, RESELECT_SOURCE)
+    button(
+        "retry",
+        if task.remote.is_some() {
+            "重试导入"
+        } else {
+            "重新准备文件"
+        },
+    )
+    .unavailable_if(missing_scope, RESELECT_SOURCE)
 }
 
 pub(crate) fn failure_title(task: &Task) -> &'static str {
@@ -210,6 +219,74 @@ pub(crate) fn failure_title(task: &Task) -> &'static str {
     } else {
         "导入未完成"
     }
+}
+
+pub(crate) fn sample_confirmation(task: &Task) -> Page {
+    let mut page = Page::new(format!("network-resume/{}", task.id), "验证片段并继续？")
+        .style(Style::Confirm)
+        .note("SMB 无法确认整个文件版本，普通重试会完整读取。未抽到的改动可能让新旧数据混在一起。");
+    if let Some(progress) = task.download_status {
+        if progress.durable > 0 {
+            page.push(
+                Field::new("resume-retained", "预计可复用")
+                    .note(byte_label(Some(progress.durable)))
+                    .readonly(),
+            );
+        }
+        if let Some(total) = progress.total {
+            page.push(
+                Field::new("resume-needed", "预计至少读取")
+                    .note(byte_label(Some(total.saturating_sub(progress.durable))))
+                    .readonly(),
+            );
+        }
+    }
+    page.push(Field::new("sample-back", "返回").cancel());
+    page.push(Field::new("sample-confirm", "验证后继续").confirm(Emphasis::Warning));
+    page.revision = task.revision;
+    page
+}
+
+fn sample_retry(task: &Task) -> Option<Field> {
+    (task.remote.is_some()
+        && task.step == Step::Preparing
+        && task.issue.is_some()
+        && !task.recheck_failed
+        && task.download_status.is_none_or(|status| !status.completed)
+        && !matches!(task.issue, Some(Issue::NeedPassword | Issue::BadPassword))
+        && task.prepared.as_ref().is_some_and(|job| {
+            matches!(job.state, JobState::Pending | JobState::Waiting) && job.source_kind.is_some()
+        }))
+    .then(|| {
+        button("sample-retry", "验证片段并继续")
+            .note("来源需登录时，先在文件管理的原连接上重新登录")
+    })
+}
+
+fn retained_text(task: &Task) -> Option<String> {
+    task.download_status
+        .filter(|value| !value.completed && value.durable > 0)
+        .map(|value| format!("已保留 {}，重试时核对", byte_label(Some(value.durable))))
+}
+
+fn download_text(value: wdeck_storage::DownloadProgress) -> String {
+    use wdeck_storage::Reread;
+    let remaining = value
+        .total
+        .map(|total| total.saturating_sub(value.downloaded + value.retained));
+    let reason = match value.restarted {
+        Some(Reread::NoCheckpoint) => " · 暂存没有可用的续传记录，重新读取",
+        Some(Reread::Source) => " · 来源已改变，重新读取",
+        Some(Reread::Local) => " · 暂存校验失败，重新读取",
+        Some(Reread::Unverified) => " · 无法核对文件版本，重新读取",
+        None => "",
+    };
+    format!(
+        "已保留 {} · 本次已下载 {} · 剩余 {}{reason}",
+        byte_label(Some(value.retained)),
+        byte_label(Some(value.downloaded)),
+        byte_label(remaining),
+    )
 }
 
 pub(crate) fn failure(task: &Task) -> Page {
@@ -277,6 +354,12 @@ pub(crate) fn failure(task: &Task) -> Page {
     };
     if let Some(field) = retry.filter(|field| !field.disabled) {
         page.push(field.confirm(Emphasis::Primary));
+    }
+    if let Some(text) = retained_text(task) {
+        page.push(Field::new("download-retained", text).readonly());
+    }
+    if let Some(field) = sample_retry(task) {
+        page.push(field);
     }
     page.push(Field::new("failure-dismiss", "关闭").cancel());
     page
@@ -390,31 +473,36 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
         .unwrap_or(&task.message)
         .into();
     if matches!(task.step, Step::Preparing | Step::Publishing) {
-        if let Some(progress) = task
-            .progress
-            .filter(|progress| progress.bytes != 0 || progress.entries != 0)
-        {
-            let label = match progress.phase {
-                WorkPhase::Scan if task.mode == ImportMode::Reference => "已索引文件大小",
-                WorkPhase::Scan => "已扫描",
-                WorkPhase::Copy if task.remote.is_some() => "已下载",
-                WorkPhase::Copy => "已复制",
-                WorkPhase::ReadVolumes => "已缓存",
-                WorkPhase::Extract => "已解包",
-                WorkPhase::VerifySource if task.mode == ImportMode::ExtractRar => "已校验分卷",
-                WorkPhase::VerifySource => "已校验来源",
-                WorkPhase::Verify
-                    if matches!(task.mode, ImportMode::Copy | ImportMode::ExtractRar) =>
-                {
-                    "已校验暂存"
-                }
-                WorkPhase::Verify => "已校验",
-            };
-            page.progress = format!(
-                "{label} {} · {} 项",
-                byte_label(Some(progress.bytes)),
-                progress.entries
-            );
+        if let Some(progress) = task.progress.filter(|progress| {
+            progress.download.is_some() || progress.bytes != 0 || progress.entries != 0
+        }) {
+            if let Some(download) = progress.download.filter(|download| !download.completed) {
+                page.progress = download_text(download);
+            } else {
+                let label = match progress.phase {
+                    WorkPhase::Scan if task.mode == ImportMode::Reference => "已索引文件大小",
+                    WorkPhase::Scan => "已扫描",
+                    WorkPhase::Copy if task.remote.is_some() => "已下载",
+                    WorkPhase::Copy => "已复制",
+                    WorkPhase::ReadVolumes => "已缓存",
+                    WorkPhase::Extract => "已解包",
+                    WorkPhase::VerifySource if task.mode == ImportMode::ExtractRar => "已校验分卷",
+                    WorkPhase::VerifySource => "已校验来源",
+                    WorkPhase::Verify
+                        if matches!(task.mode, ImportMode::Copy | ImportMode::ExtractRar) =>
+                    {
+                        "已校验暂存"
+                    }
+                    WorkPhase::Verify => "已校验",
+                };
+                page.progress = format!(
+                    "{label} {} · {} 项",
+                    byte_label(Some(progress.bytes)),
+                    progress.entries
+                );
+            }
+        } else if let Some(text) = retained_text(task) {
+            page.progress = text;
         }
     }
     if task.in_editor() {
@@ -630,6 +718,9 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
                         .footer(Nav::Y, Emphasis::Primary),
                 );
                 page.primary = "retry".into();
+            }
+            if let Some(field) = sample_retry(task) {
+                page.push(field);
             }
             if task.relocation.is_none() {
                 search(&mut page, task, metadata_running);
@@ -1127,6 +1218,7 @@ mod tests {
                 phase,
                 bytes: 4096,
                 entries: 2,
+                download: None,
             });
             let rendered = page("import:test", &task, &roots, false);
             assert_eq!(rendered.note, note);

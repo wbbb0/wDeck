@@ -101,6 +101,7 @@ fn catalog_refresh_during_download_keeps_the_payload_and_editor() -> Result<()> 
                             phase: storage::WorkPhase::Copy,
                             bytes: 1048576,
                             entries: 1,
+                            download: None,
                         },
                     ),
                 },

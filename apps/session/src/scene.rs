@@ -803,8 +803,8 @@ impl Core {
     }
     pub(super) fn toggle(&mut self, role: Role) -> Result<()> {
         if self.focus.nested_sidebar() {
-            // A short Home reveals the existing switcher. A second quick
-            // press may reverse an in-progress close without leaving it.
+            // Closing the nested sidebar reveals the existing switcher.
+            // Quick Access can reverse an in-progress sidebar close.
             if role == Role::Shell && self.reverse_exit(Role::Shell)? {
                 return Ok(());
             }

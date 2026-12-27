@@ -916,6 +916,9 @@ impl Engine {
                 mut axes,
             } => {
                 self.release(|source| source.belongs(id));
+                if self.home.as_ref().is_some_and(|press| press.device == id) {
+                    self.home = None;
+                }
                 if let Some(device) = self.devices.get_mut(&id) {
                     for &axis in Axis::ALL {
                         axes[axis.index()] = sanitize_axis(axis, axes[axis.index()]);
@@ -1291,9 +1294,12 @@ impl Engine {
     }
 
     fn home_button(&mut self, id: u64, pressed: bool, now: Instant) {
+        // An edge can arrive before the timeout runs. Resolve the elapsed
+        // gesture before treating the edge as part of it.
+        self.settle_home(now);
         if pressed {
             if let Some(press) = self.home.as_mut() {
-                if press.device == id && press.phase == HomePhase::Between && now < press.due {
+                if press.device == id && press.phase == HomePhase::Between {
                     press.phase = HomePhase::Second;
                     press.due = now + HOLD;
                 } else if let Some(device) = self.devices.get_mut(&id) {
@@ -1324,13 +1330,20 @@ impl Engine {
         }
     }
 
+    fn settle_home(&mut self, now: Instant) {
+        if let Some(press) = self.home.as_ref().filter(|press| press.due <= now) {
+            let action = (press.phase != HomePhase::Between).then_some(HomeAction::ToggleSwitcher);
+            self.finish_home(action);
+        }
+    }
+
     fn finish_home(&mut self, action: Option<HomeAction>) {
         let Some(press) = self.home.take() else {
             return;
         };
         let action = match (action, press.notice) {
             (Some(action), _) => action,
-            (None, None) => HomeAction::ToggleSwitcher,
+            (None, None) => HomeAction::ShowHome,
             (None, Some(notice)) => {
                 if !self.notice.as_ref().is_some_and(|live| {
                     live.id == notice.id && live.generation == notice.generation
@@ -1590,14 +1603,7 @@ impl Engine {
         {
             self.activity(now);
         }
-        if let Some(phase) = self
-            .home
-            .as_ref()
-            .filter(|press| press.due <= now)
-            .map(|press| press.phase)
-        {
-            self.finish_home((phase != HomePhase::Between).then_some(HomeAction::ShowHome));
-        }
+        self.settle_home(now);
         if self.bottom.idle(now) {
             self.release(|source| matches!(source, Source::Bottom(_)));
             self.event(InputEvent::BottomIdle);

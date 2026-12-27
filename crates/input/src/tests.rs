@@ -382,7 +382,7 @@ fn menu_suspension_keeps_global_controls_but_never_emits_application_output() {
     engine.configure(InputCommand::SetDoubleClick(false), now);
     button(&mut engine, 1, Button::Home, true, now);
     button(&mut engine, 1, Button::Home, false, now);
-    assert_eq!(home(&mut engine), vec![HomeAction::ToggleSwitcher]);
+    assert_eq!(home(&mut engine), vec![HomeAction::ShowHome]);
     // A stale confirmation cannot prepare a menu as an application target.
     engine
         .confirm_focus(generation, GAME, Preset::desktop(), None)
@@ -539,7 +539,7 @@ fn paired_controller_fn_latches_button_outputs_and_keeps_other_devices_independe
         events.as_slice(),
         [
             InputEvent::Home {
-                action: HomeAction::ToggleSwitcher,
+                action: HomeAction::ShowHome,
                 ..
             },
             InputEvent::QuickAccess { .. }
@@ -1048,7 +1048,7 @@ fn reserves_safety_keys_and_only_consumes_one_home_terminal_action() {
     button(&mut engine, 1, Button::Home, true, at(base, 600));
     engine.tick(at(base, 1120));
     button(&mut engine, 1, Button::Home, false, at(base, 1130));
-    assert_eq!(home(&mut engine), [HomeAction::ShowHome]);
+    assert_eq!(home(&mut engine), [HomeAction::ToggleSwitcher]);
     button(&mut engine, 1, Button::QuickAccess, true, at(base, 1200));
     button(&mut engine, 1, Button::QuickAccess, false, at(base, 1210));
     assert_eq!(
@@ -1061,6 +1061,92 @@ fn reserves_safety_keys_and_only_consumes_one_home_terminal_action() {
             vec![]
         )
     );
+}
+
+#[test]
+fn home_tap_settles_before_a_press_at_the_double_click_deadline() {
+    let base = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.0; 6], base);
+    focus(&mut engine, GAME, Preset::default());
+    button(&mut engine, 1, Button::Home, true, base);
+    button(&mut engine, 1, Button::Home, false, at(base, 25));
+    engine.tick(at(base, 254));
+    assert!(home(&mut engine).is_empty());
+
+    // The new press belongs to a separate tap even before the timer runs.
+    button(&mut engine, 1, Button::Home, true, at(base, 255));
+    assert_eq!(home(&mut engine), [HomeAction::ShowHome]);
+    button(&mut engine, 1, Button::Home, false, at(base, 285));
+    engine.tick(at(base, 515));
+    assert_eq!(home(&mut engine), [HomeAction::ShowHome]);
+}
+
+#[test]
+fn home_hold_wins_at_the_deadline_even_on_the_second_press() {
+    let cases = [(false, false), (false, true), (true, false), (true, true)];
+    for (second_press, timer_first) in cases {
+        let base = Instant::now();
+        let mut engine = Engine::default();
+        attach(&mut engine, 1, vec![], [0.0; 6], base);
+        focus(&mut engine, GAME, Preset::default());
+        engine.configure(
+            InputCommand::SetNotice(Some(Notice {
+                id: "job".into(),
+                generation: 1,
+                visible_until: at(base, 1000),
+            })),
+            base,
+        );
+        let pressed_at = if second_press {
+            button(&mut engine, 1, Button::Home, true, base);
+            button(&mut engine, 1, Button::Home, false, at(base, 25));
+            at(base, 200)
+        } else {
+            base
+        };
+        button(&mut engine, 1, Button::Home, true, pressed_at);
+        button(&mut engine, 1, Button::Home, true, at(pressed_at, 260));
+        engine.tick(at(pressed_at, 519));
+        assert!(home(&mut engine).is_empty());
+
+        let deadline = at(pressed_at, 520);
+        if timer_first {
+            engine.tick(deadline);
+            assert_eq!(home(&mut engine), [HomeAction::ToggleSwitcher]);
+        }
+        button(&mut engine, 1, Button::Home, false, deadline);
+        if !timer_first {
+            assert_eq!(home(&mut engine), [HomeAction::ToggleSwitcher]);
+        }
+        engine.tick(at(pressed_at, 800));
+        assert!(home(&mut engine).is_empty());
+    }
+}
+
+#[test]
+fn home_resynchronization_cancels_a_hold_and_requires_a_fresh_press() {
+    let base = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.0; 6], base);
+    focus(&mut engine, GAME, Preset::default());
+    button(&mut engine, 1, Button::Home, true, base);
+    engine.physical(
+        PhysicalEvent::Resynchronized {
+            device: 1,
+            held: vec![Button::Home],
+            axes: [0.0; 6],
+        },
+        at(base, 300),
+    );
+    engine.tick(at(base, 520));
+    button(&mut engine, 1, Button::Home, false, at(base, 521));
+    assert!(home(&mut engine).is_empty());
+
+    button(&mut engine, 1, Button::Home, true, at(base, 550));
+    button(&mut engine, 1, Button::Home, false, at(base, 575));
+    engine.tick(at(base, 805));
+    assert_eq!(home(&mut engine), [HomeAction::ShowHome]);
 }
 
 #[test]

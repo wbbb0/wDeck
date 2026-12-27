@@ -4,7 +4,8 @@
 
 - 会话发送单调递增的 `BeginFocus { generation }`，等待 `Stopped`，再更改合成器焦点。合成器确认后发送相同代次的 `ConfirmFocus`。XTest 验证实际键盘焦点后返回 `FocusReady`。当收到故障事件或合成器报告外部切换时，以新代次重建上下文。`Target::Ui { window: 0 }` 可在 XID 尚未取得时提供 UI 导航。窗口 XID 明确后，副屏键盘和触摸板才能发送 XTest。
 - 从侧栏恢复主屏键盘时，`ConfirmFocus` 携带本代非零的 `keyboard_capture` 令牌。输入线程先接管手柄，再开放焦点，并发出同代的 `KeyboardCaptureReady`。失败时关闭输入目标。焦点和接管之间没有游戏输入窗口，已按住的控制仍要释放或回中才重新生效。
-- `SetNotice(Some(Notice))` 的 `visible_until` 是单调截止时间。自然过期保留该实例，以便已经等待结算的 Home 短按完成。主窗口撤回、替换或进入屏蔽浮动通知的模式时更新通知实例或设置免打扰。Home 双击间隔为 230 ms，长按为 520 ms。
+- 物理 Home 短按回主页，按住 520 ms 切换多任务。启用双击时，松开后等待 230 ms 判定是否切换到上一应用。关闭双击时，短按在松开时结算。
+- `SetNotice(Some(Notice))` 的 `visible_until` 是单调截止时间。Home 按下时若有可见通知，短按用于展开该通知。自然过期保留该实例，以便已经等待结算的短按完成。主窗口撤回、替换或进入屏蔽浮动通知的模式时更新通知实例或设置免打扰。
 - 副屏控制端发送 `BottomContacts`，其中 `count` 是完整帧的触点数，同一接触组始终发送同一 `sequence`，下一组使用更大的序号。软键盘和触摸板发的 `BottomAction` 使用对应序号及当前焦点代次。亮度协调端收到 `BottomWake` 后只恢复副屏临时亮度，再按请求号回传 `BottomBrightness`。等待期间的整个接触组都被消费。`BottomIdle` 默认在 60 秒无接触后请求熄灯，`SetBottomTimeout` 可改为 5 到 3600 秒，0 表示始终开启。请求发出前封闭新接触，熄灯成功后回写 `SetBottomState(Off)`。恢复时用硬件实际读数核实亮度，未确认时继续阻止触摸输出。锁屏、合盖或副屏断开改用 `Suspended`。
 - 预设编辑用 `Preset::desktop`、`Preset::gamepad`、`Preset::binding`、`Preset::validate`、`StickConfig::for_mode`，并使用各枚举的 `ALL`。缺省按钮继承对应模式的映射，`Disabled` 显式关闭。轴和扳机阈值都在归一化后的范围内。`ObserveDevice(Some(id))` 提供按键和轴原始读数并截住该设备的普通映射，结束时传 `None`。设备校准保存到选择器的 `calibration`，使重连后沿用。
 

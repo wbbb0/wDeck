@@ -19,6 +19,7 @@ impl Fixture {
         workflow.add_from(
             &db,
             PickedPath {
+                entry_hint: None,
                 path: "/fixtures/星の記憶　简体中文版/setup.exe".into(),
                 directory: false,
             },
@@ -121,6 +122,7 @@ fn steam_library_images_require_an_explicit_request_and_never_bind_metadata() ->
     f.field("tab-next", "")?;
     f.field("tab-next", "")?;
     f.field("query", "620")?;
+    f.field("source-steam", "")?;
     f.field("library-assets", "")?;
     assert!(matches!(f.request().1,Action::Lookup(q,1) if q.text()=="steamcmd:620"));
     Ok(())
@@ -280,7 +282,11 @@ fn gallery_loads_vndb_editions_from_bound_import_and_continues_after_a_missing_c
         destination: None,
     };
     task.mode = ImportMode::Copy;
-    task.prepared = Some(storage::create_idempotent(&fixture.db, task.id, &plan)?);
+    task.prepared = Some(std::sync::Arc::new(storage::create_idempotent(
+        &fixture.db,
+        task.id,
+        &plan,
+    )?));
     task.step = Step::Preparing;
     task.details.sources.insert("vndb".into(), "v62721".into());
     fixture.field("tab-prev", "")?;
@@ -467,6 +473,7 @@ fn refreshing_releases_resets_gallery_and_upgraded_rating_hides_cached_thumbnail
 fn local_candidate_requires_query_action_and_fourth_work_is_selectable() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let directory = "星の記憶 简体中文版";
+    fixture.field("source-local", "")?;
     assert!(fixture
         .page()
         .fields
@@ -474,6 +481,7 @@ fn local_candidate_requires_query_action_and_fourth_work_is_selectable() -> Resu
         .any(|field| field.label == directory));
     fixture.no_request();
     fixture.field("term-0", "")?;
+    fixture.field("source-vndb", "")?;
     fixture.no_request();
     fixture.field("search-vndb", "")?;
     let (token, action) = fixture.request();
@@ -490,9 +498,7 @@ fn local_candidate_requires_query_action_and_fourth_work_is_selectable() -> Resu
         )),
     )?;
     fixture.field("tab-next", "")?;
-    fixture.field("field-name", "")?;
     fixture.field("name", "原有手填标题")?;
-    fixture.field("field-maker", "")?;
     fixture.field("maker", "原有手填制作组")?;
     fixture.field("tab-prev", "")?;
     fixture.workflow.task(DRAFT_TASK)?.art.cover = "/cache/authorized.png".into();
@@ -503,13 +509,17 @@ fn local_candidate_requires_query_action_and_fourth_work_is_selectable() -> Resu
     assert_eq!(t.work.as_ref().unwrap().id, "v4");
     assert!(t.details.sources.is_empty());
     assert_eq!(t.art.cover, "/cache/authorized.png");
+    fixture.field("chosen-vndb", "")?;
     fixture.field("bind-vndb", "")?;
     fixture.field("tab-next", "")?;
-    fixture.field("field-name", "1")?;
+    fixture.field("pick-name", "")?;
+    fixture.field("value-0", "")?;
     assert_eq!(fixture.workflow.tasks[DRAFT_TASK].name, "星の記憶");
+    fixture.field("tab-prev", "")?;
+    fixture.field("chosen-vndb", "")?;
     fixture.field("undo-fields", "")?;
     assert_eq!(fixture.workflow.tasks[DRAFT_TASK].name, "原有手填标题");
-    fixture.field("tab-prev", "")?;
+    fixture.field("chosen-vndb", "")?;
     fixture.field("remove-vndb", "")?;
     assert!(fixture.workflow.tasks[DRAFT_TASK].work.is_none());
     fixture.field("search-vndb", "")?;
@@ -544,9 +554,19 @@ fn local_candidate_requires_query_action_and_fourth_work_is_selectable() -> Resu
             },
         )),
     )?;
-    assert!(fixture.workflow.tasks[DRAFT_TASK].works.is_empty());
+    assert_eq!(
+        fixture.workflow.tasks[DRAFT_TASK]
+            .current_results()
+            .unwrap()
+            .works[0]
+            .id,
+        "v4"
+    );
+    assert!(fixture.page().field("work-0").unwrap().disabled);
+    assert!(fixture.page().field("prior-query").is_some());
 
-    fixture.field("query-id", "https://vndb.org/r812/?from=fixture")?;
+    fixture.field("query", "https://vndb.org/r812/?from=fixture")?;
+    fixture.field("search-vndb", "")?;
     let (token, action) = fixture.request();
     assert!(matches!(action, Action::Lookup(query, 1) if query.text() == "r812"));
     fixture.reply(
@@ -555,7 +575,6 @@ fn local_candidate_requires_query_action_and_fourth_work_is_selectable() -> Resu
         Err(wdeck_metadata::MetadataError::NetworkUnavailable.into()),
     )?;
     fixture.field("tab-next", "")?;
-    fixture.field("field-name", "")?;
     fixture.field("name", "手工填写・星の物語！")?;
     assert_eq!(
         fixture.workflow.tasks[DRAFT_TASK].name,
@@ -575,24 +594,28 @@ fn metadata_dropdowns_preserve_progress_and_keep_manual_management() -> Result<(
     let old = f.page();
     f.workflow.task(DRAFT_TASK)?.bump();
     let next = f.page();
-    for key in ["category", "field-name", "field-released", "field-aliases"] {
+    for key in ["category", "name", "released", "aliases"] {
         assert!(old.preserves_edit(&next, key), "{key}");
     }
-    f.field("field-aliases", "2")?;
-    assert!(!next.preserves_edit(&f.page(), "field-aliases"));
-    f.field("field-aliases", "2")?;
+    f.field("pick-aliases", "")?;
+    f.field("value-1", "")?;
+    assert!(!next.preserves_edit(&f.page(), "aliases"));
+    f.field("pick-aliases", "")?;
+    f.field("value-1", "")?;
     assert_eq!(
         f.workflow.tasks[DRAFT_TASK].details.aliases,
         ["别名一", "别名二"]
     );
-    f.field("field-aliases", "2")?;
+    f.field("pick-aliases", "")?;
     f.field("drop-alias-0", "")?;
-    f.field("aliases", "手动")?;
+    f.field("back", "")?;
+    f.field("aliases", "别名二 / 手动 / 手动")?;
     assert_eq!(
         f.workflow.tasks[DRAFT_TASK].details.aliases,
         ["别名二", "手动"]
     );
-    f.field("field-released", "1")?;
+    f.field("pick-released", "")?;
+    f.field("value-0", "")?;
     assert_eq!(f.workflow.tasks[DRAFT_TASK].details.released, "2002-01-01");
     Ok(())
 }
@@ -612,8 +635,10 @@ fn parked_gallery_waits_for_actual_resume_before_requesting_more_images() -> Res
     let (token, Action::Vndb(_, first, false, _)) = f.request() else {
         panic!("first preview")
     };
-    f.workflow.back(&f.db, DRAFT_TASK)?;
-    f.field("park", "")?;
+    assert!(matches!(
+        f.workflow.back(&f.db, DRAFT_TASK)?.as_slice(),
+        [Outcome::Dismiss(_)]
+    ));
     f.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &first)))?;
     f.no_request();
     f.workflow.resume_gallery(DRAFT_TASK)?;
@@ -647,7 +672,7 @@ fn gallery_timeout_leaves_local_actions_available_until_explicit_retry() -> Resu
     fixture.no_request();
     let page = fixture.page();
     assert!(page.error.contains("图片下载超时"));
-    assert!(page.accepts(page.revision, "local-icon", ""));
+    assert!(page.accepts(page.revision, "local-cover", ""));
     fixture.field("picture-0", "")?;
     let (token, action) = fixture.request();
     assert!(matches!(action, Action::Vndb(_, ref image, false, _) if image == &first));
@@ -719,9 +744,9 @@ fn hidden_candidates_require_individual_consents_and_preview_remains_reversible(
     fixture.field("unset-hero", "")?;
     assert!(fixture.workflow.tasks[DRAFT_TASK].art.hero.is_empty());
     assert!(!fixture.workflow.tasks[DRAFT_TASK].art.cover.is_empty());
-    fixture.field("preview-all", "")?;
-    assert!(fixture.page().art.is_empty());
-    fixture.field("back", "")?;
+    fixture.field("step-3", "")?;
+    assert!(fixture.page().recent.unwrap().art.hero.is_empty());
+    fixture.field("step-2", "")?;
     fixture.field("undo-art", "")?;
     assert!(!fixture.workflow.tasks[DRAFT_TASK].art.hero.is_empty());
     let before = fixture.workflow.tasks[DRAFT_TASK].art.clone();
@@ -781,8 +806,8 @@ fn lookup_page_one_failed_return_retains_page_two_until_retry_succeeds() -> Resu
         Err(wdeck_metadata::MetadataError::NetworkUnavailable.into()),
     )?;
     let task = &fixture.workflow.tasks[DRAFT_TASK];
-    assert_eq!(task.works_page, 2);
-    assert_eq!(task.works[0].id, "v7");
+    assert_eq!(task.current_results().unwrap().page, 2);
+    assert_eq!(task.current_results().unwrap().works[0].id, "v7");
     fixture.field("works-prev", "")?;
     let (token, _) = fixture.request();
     fixture.reply(
@@ -796,7 +821,14 @@ fn lookup_page_one_failed_return_retains_page_two_until_retry_succeeds() -> Resu
             },
         )),
     )?;
-    assert_eq!(fixture.workflow.tasks[DRAFT_TASK].works[0].id, "v1");
+    assert_eq!(
+        fixture.workflow.tasks[DRAFT_TASK]
+            .current_results()
+            .unwrap()
+            .works[0]
+            .id,
+        "v1"
+    );
     assert!(fixture.page().field("works-next").is_some());
     Ok(())
 }
@@ -809,7 +841,7 @@ fn editing_and_replacing_draft_cannot_dispatch_past_its_blocked_worker() -> Resu
     let assert_blocked = |fixture: &mut Fixture| -> Result<()> {
         let page = fixture.page();
         assert!(page.field("search-vndb").unwrap().disabled);
-        assert!(page.field("query-id").unwrap().disabled);
+        assert!(page.field("query-id").is_none());
         fixture.workflow.field(
             &fixture.db,
             DRAFT_TASK,
@@ -900,17 +932,15 @@ fn draft_geometry_and_private_terms_are_not_part_of_the_restart_plan() -> Result
     let mut f = Fixture::new()?;
     f.field("query", "private lookup")?;
     f.field("step-1", "")?;
-    f.field("field-name", "")?;
     f.field("name", "specific private name")?;
     f.field("category", "1")?;
-    f.field("field-released", "")?;
     f.field("released", "2023-02-29")?;
     assert!(f.page().field("released").is_some());
     f.field("released", "2024-02-29")?;
     assert_eq!(f.workflow.tasks[DRAFT_TASK].details.released, "2024-02-29");
     f.workflow.task(DRAFT_TASK)?.mode = ImportMode::Copy;
     f.field("step-3", "")?;
-    f.field("use-title", "")?;
+    assert!(f.page().field("use-title").is_none());
     f.field("art-next", "")?;
     let data: String = f.db.query_row(
         "SELECT data FROM workflow_tasks WHERE task_key=?",
@@ -939,23 +969,36 @@ fn maker_clear_is_sticky_and_bad_lookup_cannot_relabel_results() -> Result<()> {
     t.maker = "old".into();
     let folder = t.destination_name.clone();
     f.field("step-1", "")?;
-    f.field("field-maker", "2")?;
+    f.field("pick-maker", "")?;
     f.field("add-maker", "")?;
-    f.field("field-maker", "1")?;
+    f.field("value-0", "")?;
     assert_eq!(f.workflow.tasks[DRAFT_TASK].details.makers.len(), 2);
+    f.field("step-0", "")?;
+    f.field("chosen-vndb", "")?;
     f.field("undo-fields", "")?;
-    f.field("field-maker", "2")?;
+    f.field("step-1", "")?;
+    f.field("pick-maker", "")?;
     f.field("clear-field", "")?;
+    f.field("step-0", "")?;
+    f.field("chosen-vndb", "")?;
+    f.field("fill-preview", "")?;
     f.field("fill", "")?;
     assert!(f.workflow.tasks[DRAFT_TASK].maker.is_empty());
     assert_eq!(f.workflow.tasks[DRAFT_TASK].destination_name, folder);
-    f.field("tab-prev", "")?;
     f.field("query", "steam:620")?;
     let t = f.workflow.task(DRAFT_TASK)?;
     t.editor.provider = Some(wdeck_metadata::Provider::Steam);
-    t.works.push(work(3, vec![]));
+    t.editor
+        .searches
+        .entry(wdeck_metadata::Provider::Steam)
+        .or_default()
+        .works
+        .push(work(3, vec![]));
+    f.field("source-bangumi", "")?;
     f.field("search-bangumi", "")?;
-    assert!(f.workflow.tasks[DRAFT_TASK].works.is_empty());
+    assert!(f.workflow.tasks[DRAFT_TASK]
+        .current_results()
+        .is_none_or(|r| r.works.is_empty()));
     assert!(f.workflow.tasks[DRAFT_TASK].work.is_some());
     Ok(())
 }
@@ -971,21 +1014,55 @@ fn resume_source_and_refill_after_undo() -> Result<()> {
     assert_eq!(draft.query, before);
     f.workflow.transition(&f.db, DRAFT_TASK, Step::Metadata)?;
     f.workflow.task(DRAFT_TASK)?.match_work(work(1, vec![]));
-    f.field("step-1", "")?;
+    f.field("chosen-vndb", "")?;
+    f.field("fill-preview", "")?;
     f.field("fill", "")?;
     assert_eq!(f.workflow.tasks[DRAFT_TASK].name, "星の記憶");
+    f.field("chosen-vndb", "")?;
     f.field("undo-fields", "")?;
     assert_eq!(f.workflow.tasks[DRAFT_TASK].name, before);
     assert!(f.workflow.tasks[DRAFT_TASK].editor.auto_title);
+    f.field("chosen-vndb", "")?;
+    f.field("fill-preview", "")?;
     f.field("fill", "")?;
     assert_eq!(f.workflow.tasks[DRAFT_TASK].name, "星の記憶");
     Ok(())
 }
 
 #[test]
+fn undoing_fill_keeps_later_manual_text_and_bindings() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let draft = f.workflow.task(DRAFT_TASK)?;
+    draft.editor.auto_title = true;
+    draft.match_work(work(1, vec![]));
+    f.field("chosen-vndb", "")?;
+    f.field("fill-preview", "")?;
+    f.field("fill", "")?;
+    assert_eq!(f.workflow.tasks[DRAFT_TASK].details.released, "2001-01-01");
+    f.field("step-1", "")?;
+    f.field("name", "保留手动修改")?;
+    f.field("aliases", "甲 / 乙")?;
+    f.field("step-0", "")?;
+    f.field("chosen-vndb", "")?;
+    f.field("bind-vndb", "")?;
+    f.field("chosen-vndb", "")?;
+    f.field("undo-fields", "")?;
+    let draft = &f.workflow.tasks[DRAFT_TASK];
+    assert_eq!(draft.name, "保留手动修改");
+    assert!(!draft.editor.auto_title);
+    assert_eq!(draft.details.aliases, ["甲", "乙"]);
+    assert_eq!(draft.details.sources["vndb"], "v1");
+    assert!(draft.details.released.is_empty());
+    assert!(!draft.details.provenance.contains_key("released"));
+    Ok(())
+}
+
+#[test]
 fn bad_proxy_is_distinct_from_local_file_errors() -> Result<()> {
     let mut f = Fixture::new()?;
+    f.field("source-local", "")?;
     f.field("term-0", "")?;
+    f.field("source-steam", "")?;
     f.field("search-steam", "")?;
     let (token, _) = f.request();
     f.reply(
@@ -993,7 +1070,79 @@ fn bad_proxy_is_distinct_from_local_file_errors() -> Result<()> {
         token,
         Err(wdeck_metadata::MetadataError::ProxyInvalid.into()),
     )?;
-    let message = &f.workflow.tasks[DRAFT_TASK].message;
+    let message = &f.page().field("search-status").unwrap().value.clone();
     assert!(message.contains("代理配置") && !message.contains("本地"));
+    Ok(())
+}
+
+#[test]
+fn package_reply_preserves_edit_buffers_and_offers_candidates() -> Result<()> {
+    for (tab, field) in [(0, "query"), (1, "name"), (1, "aliases")] {
+        let mut f = Fixture::new()?;
+        let t = f.workflow.task(DRAFT_TASK)?;
+        t.select_entry("Game.nup".into(), Some(wdeck_storage::EntryKind::Nup));
+        t.editor.auto_title = true;
+        t.switch(tab);
+        t.probe = entry::Probe::Reading(42);
+        let original = f.page();
+        f.workflow.inspected(
+            DRAFT_TASK,
+            42,
+            Ok(Metadata::Nup(wdeck_metadata::NupEvidence {
+                native_id: 0x0400_0000_0000_0000,
+                title: Some("Package title".into()),
+                aliases: vec!["Package alias".into()],
+                publisher: None,
+                icon: None,
+            })),
+        );
+        let after = f.page();
+        assert!(original.preserves_edit(&after, field), "{field}");
+        if tab == 0 {
+            assert!(after.field("package-title").is_some());
+        } else {
+            assert!(after.accepts(after.revision, &format!("pick-{field}"), ""));
+        }
+        f.field(field, "当前输入")?;
+        assert_eq!(f.page().field(field).unwrap().value, "当前输入");
+        f.no_request();
+    }
+    Ok(())
+}
+
+#[test]
+fn platform_fill_never_falls_back_to_first_release_date() -> Result<()> {
+    for (platform, date, eligible) in [
+        (None, "2024", false),
+        (Some("Switch 2"), "", false),
+        (Some("Switch 2"), "unknown", false),
+        (Some("PC"), "2024", false),
+        (Some(""), "2024", false),
+        (Some("Nintendo Switch 2"), "2024-02", true),
+    ] {
+        let mut f = Fixture::new()?;
+        let mut candidate = work(1, vec![]);
+        candidate.platforms = vec!["Switch 2".into()];
+        if let Some(platform) = platform {
+            let mut edition = release(1, &candidate.id, vec![]);
+            if !platform.is_empty() {
+                edition.platforms.push(platform.into());
+            }
+            edition.released = date.into();
+            candidate.selected_release = Some(edition);
+        }
+        let t = f.workflow.task(DRAFT_TASK)?;
+        t.runner = Runner::Emulated(wdeck_protocol::PlatformId::Switch2);
+        t.editor.auto_title = true;
+        t.match_work(candidate);
+        f.field("chosen-vndb", "")?;
+        f.field("fill-preview", "")?;
+        assert_eq!(f.page().field("released").is_some(), eligible);
+        f.field("fill", "")?;
+        assert_eq!(
+            f.workflow.tasks[DRAFT_TASK].details.released,
+            if eligible { date } else { "" }
+        );
+    }
     Ok(())
 }

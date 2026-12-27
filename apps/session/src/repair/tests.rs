@@ -6,6 +6,44 @@ use wdeck_archive_ui::{SaveBase, SaveSelection};
 use wdeck_storage::{ImportMode, ImportPlan, WorkOptions};
 use wdeck_workflow::Installation;
 
+use crate::nup;
+
+#[test]
+fn nup_repair_checks_the_file_and_retains_only_a_matching_native_identity() -> Result<()> {
+    let mut fixture = Fixture::new(true)?;
+    fs::set_permissions(&fixture.paths.data, fs::Permissions::from_mode(0o700))?;
+    let id = 0x0400_0000_0000_1234;
+    let install = &mut fixture.record.install;
+    install.native_id = Some(id);
+    install.runner = Runner::Emulated(PlatformId::Switch2);
+    install.entry = "previous.nup".into();
+    let next = install.root.join("new.nup");
+    db::save(&fixture.db, &fixture.record)?;
+    let change = fixture.change(Kind::Entry, next.clone())?;
+    for bytes in [
+        nup::fixture(id + 1, &[0], &[]),
+        nup::fixture(id, &[1], &[]),
+        b"fake.nup".to_vec(),
+    ] {
+        fs::write(&next, &bytes)?;
+        assert!(fixture.verify(&change).is_err());
+        fixture.remains()?;
+    }
+    fs::write(&next, nup::fixture(id, &[0, 2], &nup::tlv(5, b"new title")))?;
+    let verified = fixture.verify(&change)?;
+    fixture.commit(&change, verified.evidence, verified)?;
+    let current = db::get(&fixture.db, &fixture.record.id())?.unwrap();
+    assert_eq!(current.install.entry, Path::new("new.nup"));
+    assert_eq!(current.install.native_id, Some(id));
+    assert_eq!(current.install.position_version, 1);
+    assert_eq!(current.install.id, fixture.record.install.id);
+    assert_eq!(
+        fs::read(current.install.root.join("save/data"))?,
+        b"game save"
+    );
+    Ok(())
+}
+
 fn pe(machine: u16, flags: u16) -> [u8; 88] {
     let mut image = [0; 88];
     image[..2].copy_from_slice(b"MZ");
@@ -68,6 +106,7 @@ impl Fixture {
             db::register_workflow(
                 tx,
                 &Installation {
+                    native_id: None,
                     id: job.id,
                     name: "架空游戏".into(),
                     developer: "Fixture".into(),
@@ -128,6 +167,7 @@ impl Fixture {
             &self.record,
             kind,
             PickedPath {
+                entry_hint: None,
                 path,
                 directory: kind == Kind::Relocate,
             },

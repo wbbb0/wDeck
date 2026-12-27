@@ -144,16 +144,19 @@ impl Permit {
         scope: &Option<audio::Scope>,
         audio: &AudioStatus,
     ) -> bool {
-        if self.view == View::Updates(updater::Screen::Frontend)
-            && next.revision != 0
-            && next.revision == self.original
+        let progress = match self.view {
+            View::Updates(updater::Screen::Frontend) => Some("frontend.progress"),
+            View::Updates(updater::Screen::Banana(..)) => Some("banana.progress"),
+            _ => None,
+        };
+        if let Some(key) = progress.filter(|_| next.revision != 0 && next.revision == self.original)
         {
             // Only keep cancel enabled across progress of this exact job.
             let mut old = self.wire.clone();
             old.revision = self.original;
             if let (Some(a), Some(b)) = (
-                old.fields.iter_mut().find(|f| f.key == "frontend.progress"),
-                next.field("frontend.progress"),
+                old.fields.iter_mut().find(|f| f.key == key),
+                next.field(key),
             ) {
                 a.value.clone_from(&b.value);
                 return old == *next;
@@ -555,9 +558,38 @@ impl Core {
         Ok(())
     }
 
+    fn registered_import(&self, key: &str) -> Option<&db::Record> {
+        let path = self.workflow.local_draft_source(key)?;
+        self.games.iter().find(|game| game.matches_import(path))
+    }
+
     pub(super) fn present(&mut self, r: Role, view: View, mut page: Page) {
         if r == Role::Import {
             self.pages.stacks.insert(r, vec![view.clone()]);
+            if let View::Import(key) = &view {
+                if let Some(start) = page.fields.iter_mut().find(|f| f.key == "start") {
+                    if let Some(game) = self.registered_import(key) {
+                        start.key = format!("existing-{}", game.install.id);
+                        start.label = "查看已入库游戏".into();
+                        start.disabled = false;
+                        start.unavailable.clear();
+                        page.primary.clone_from(&start.key);
+                        page.note = format!("此位置已登记为「{}」。", game.install.name);
+                    }
+                }
+                if let Some((platform, id)) = self.workflow.pending_identity(key) {
+                    let duplicate = self.games.iter().any(|game| {
+                        !game.hidden
+                            && game.install.runner.platform() == Some(platform)
+                            && game.install.native_id == Some(id)
+                    });
+                    if duplicate && page.field("platform-confirm").is_some() {
+                        page.note.push_str(
+                            "。库中已有相同平台和本体 ID 的游戏，继续将保留独立安装和存档。",
+                        );
+                    }
+                }
+            }
         }
         if self.pages.view(r).as_ref() != Some(&view) {
             return;
@@ -1190,6 +1222,16 @@ impl Core {
             View::Import(id) => {
                 if self.owner_task().as_ref() != Some(id) {
                     return Ok(());
+                }
+                if let Some(existing) = key.strip_prefix("existing-") {
+                    if self
+                        .registered_import(id)
+                        .is_some_and(|g| g.id() == existing)
+                    {
+                        self.go("home")?;
+                        return self.game_action(existing, GameAction::Details);
+                    }
+                    return self.refresh_import();
                 }
                 if !self.workflow.source_protection_allows(id, key) {
                     self.inform(crate::catalog::STEAM_PROTECTION_INCOMPLETE);

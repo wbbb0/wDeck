@@ -21,6 +21,8 @@ impl EntryKind {
             Some(Self::WindowsExe)
         } else if extension.eq_ignore_ascii_case("jar") {
             Some(Self::JavaJar)
+        } else if extension.eq_ignore_ascii_case("nup") {
+            Some(Self::Nup)
         } else {
             None
         }
@@ -28,7 +30,7 @@ impl EntryKind {
 }
 
 /// Read-only access to one completed output, never to its unfinished siblings.
-/// The stage remains exclusively owned by the copy worker.
+/// The stage remains exclusively owned by the preparation worker.
 pub struct EntryPreview {
     pub candidate: EntryCandidate,
     parent: Dir,
@@ -36,6 +38,27 @@ pub struct EntryPreview {
 }
 
 impl EntryPreview {
+    pub(crate) fn new(path: &Path, kind: EntryKind, parent: Dir, meta: &Metadata) -> Self {
+        Self {
+            candidate: EntryCandidate {
+                path: path.into(),
+                kind,
+            },
+            parent,
+            stamp: Stamp::of(meta),
+        }
+    }
+
+    /// Archive manifests are built by scanning the extracted output. A
+    /// replacement under the same relative name cannot inherit its evidence.
+    pub fn matches_archive(&self, prepared: &crate::Prepared) -> bool {
+        let files = &prepared.tree.items;
+        prepared.archive.is_some()
+            && files
+                .binary_search_by(|item| item.path.cmp(&self.candidate.path))
+                .is_ok_and(|i| files[i].is_file() && files[i].stamp == Some(self.stamp))
+    }
+
     pub fn open(&self) -> Result<File> {
         let name = self
             .candidate
@@ -59,14 +82,7 @@ impl WorkOptions {
         };
         // A preview is optional. Handle pressure must not fail the copy.
         if let (Ok(parent), Ok(meta)) = (parent.clone_handle(), output.metadata()) {
-            notify(EntryPreview {
-                candidate: EntryCandidate {
-                    path: path.into(),
-                    kind,
-                },
-                parent,
-                stamp: Stamp::of(&meta),
-            });
+            notify(EntryPreview::new(path, kind, parent, &meta));
         }
     }
 }
@@ -271,6 +287,7 @@ pub(crate) struct TreeWalk<'a> {
     phase: WorkPhase,
     tree: Tree,
     reported: u64,
+    pub(crate) input_bytes: Option<u64>,
     buffer: Vec<u8>,
     flush: crate::flush::FlushQueue,
     changes: Option<Changes>,
@@ -299,6 +316,7 @@ impl<'a> TreeWalk<'a> {
             phase,
             tree: Tree::empty(),
             reported: 0,
+            input_bytes: None,
             buffer: vec![0; 128 * 1024],
             flush: Default::default(),
             changes: None,
@@ -321,8 +339,12 @@ impl<'a> TreeWalk<'a> {
         self.tree
             .items
             .sort_unstable_by(|left, right| left.path.cmp(&right.path));
-        self.options
-            .progress(self.phase, self.tree.bytes, self.tree.items.len());
+        self.options.progress_with_total(
+            self.phase,
+            self.tree.bytes,
+            self.tree.items.len(),
+            self.input_bytes,
+        );
         Ok(self.tree)
     }
 
@@ -485,8 +507,12 @@ impl<'a> TreeWalk<'a> {
                 if let Some((dir, _)) = destination {
                     check_space(dir, 0, self.options.limits.keep_free_bytes)?;
                 }
-                self.options
-                    .progress(self.phase, processed, self.tree.items.len());
+                self.options.progress_with_total(
+                    self.phase,
+                    processed,
+                    self.tree.items.len(),
+                    self.input_bytes,
+                );
                 self.reported = processed;
             }
         }

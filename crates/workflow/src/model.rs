@@ -22,6 +22,9 @@ fn other_category() -> String {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Installation {
+    /// Opaque platform ID. This never identifies a wDeck installation or a provider result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_id: Option<u64>,
     #[serde(default = "other_category")]
     pub category: String,
     #[serde(default)]
@@ -152,6 +155,7 @@ pub(crate) struct ArtworkRequest {
 #[derive(Clone)]
 pub(crate) struct PendingMetadata {
     pub token: u64,
+    pub provider: Option<wdeck_metadata::Provider>,
     pub artwork: Option<ArtworkRequest>,
     pub detail: Option<String>,
     pub loading: Option<(String, bool)>,
@@ -185,8 +189,6 @@ pub(crate) struct Task {
     #[serde(default)]
     pub source_directory: Option<bool>,
     pub root: PathBuf,
-    #[serde(default)]
-    pub root_custom: bool,
     pub mode: ImportMode,
     #[serde(default)]
     pub mode_explicit: bool,
@@ -209,6 +211,14 @@ pub(crate) struct Task {
     #[serde(default)]
     pub cleanup_message: Option<String>,
     pub entry: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_id: Option<u64>,
+    #[serde(skip)]
+    pub platform_confirmed: bool,
+    #[serde(skip)]
+    pub probe: crate::entry::Probe,
+    #[serde(skip)]
+    pub nup: Option<wdeck_metadata::NupEvidence>,
     pub runner: Runner,
     pub name: String,
     pub maker: String,
@@ -222,9 +232,15 @@ pub(crate) struct Task {
     pub release: Option<Release>,
     pub hidden: bool,
     #[serde(skip)]
-    pub prepared: Option<Job>,
+    // A ready manifest can contain hundreds of thousands of files. Inspection,
+    // icon reads and draft snapshots all borrow the same immutable manifest.
+    pub prepared: Option<std::sync::Arc<Job>>,
     #[serde(skip)]
     pub progress: Option<Progress>,
+    #[serde(skip)]
+    pub rate: crate::progress::Rate,
+    #[serde(skip)]
+    pub confirm_cancel: bool,
     #[serde(skip)]
     pub copied: Vec<std::sync::Arc<wdeck_storage::EntryPreview>>,
     #[serde(skip)]
@@ -239,12 +255,6 @@ pub(crate) struct Task {
     pub failure_presentation: FailurePresentation,
     #[serde(skip)]
     pub message: String,
-    #[serde(skip)]
-    pub works: Vec<WorkCandidate>,
-    #[serde(skip)]
-    pub works_page: u16,
-    #[serde(skip)]
-    pub works_more: bool,
     #[serde(skip)]
     pub recent_queries: Vec<String>,
     #[serde(skip)]
@@ -288,19 +298,25 @@ impl Task {
             sample_prompt: false,
             source_directory: None,
             root,
-            root_custom: false,
             mode: ImportMode::Reference,
             mode_explicit: false,
             preview_plan: None,
             plan_check: None,
             category: crate::editor::default_category(),
             details: Default::default(),
-            editor: Default::default(),
+            editor: crate::editor::Editor {
+                provider: Some(wdeck_metadata::Provider::Vndb),
+                ..Default::default()
+            },
             existing: None,
             relocation: None,
             replacement: None,
             cleanup_message: None,
             entry: None,
+            native_id: None,
+            platform_confirmed: false,
+            probe: Default::default(),
+            nup: None,
             runner: Runner::Proton,
             name: String::new(),
             maker: String::new(),
@@ -312,6 +328,8 @@ impl Task {
             hidden: false,
             prepared: None,
             progress: None,
+            rate: Default::default(),
+            confirm_cancel: false,
             copied: Vec::new(),
             issue: None,
             failure_detail: None,
@@ -319,9 +337,6 @@ impl Task {
             failure_summary: None,
             failure_presentation: Default::default(),
             message: String::new(),
-            works: Vec::new(),
-            works_page: 0,
-            works_more: false,
             recent_queries: Vec::new(),
             releases: Vec::new(),
             releases_page: 0,
@@ -367,9 +382,11 @@ impl Task {
                 .into_owned(),
             editor: crate::editor::Editor {
                 tab: 1,
+                provider: Some(wdeck_metadata::Provider::Vndb),
                 ..Default::default()
             },
             art: installation.art.clone(),
+            native_id: installation.native_id,
             runner: installation.runner,
             query: installation.name.clone(),
             existing: Some(installation),
@@ -428,9 +445,7 @@ impl Task {
     }
 
     pub fn clear_lookup(&mut self) {
-        self.works.clear();
-        self.works_page = 0;
-        self.works_more = false;
+        self.editor.searches.clear();
         self.pending_meta = None;
     }
 
@@ -482,7 +497,7 @@ impl Task {
 
     // The durable file phase stays Preparing while the transient editor is
     // open. A failed transfer returns to the existing retry/password page.
-    pub fn editing_during_prepare(&self) -> bool {
+    pub fn collecting_entries(&self) -> bool {
         self.step == Step::Preparing
             && self.issue.is_none()
             && self.relocation.is_none()
@@ -491,6 +506,10 @@ impl Task {
                 .prepared
                 .as_ref()
                 .is_some_and(|job| job.state == wdeck_storage::JobState::Pending)
+    }
+
+    pub fn editing_during_prepare(&self) -> bool {
+        self.collecting_entries() && self.entry.is_some()
     }
 
     pub fn in_editor(&self) -> bool {
@@ -502,8 +521,20 @@ impl Task {
     }
 
     pub fn clear_copied_entries(&mut self) {
+        if self.mode == ImportMode::ExtractRar && !self.copied.is_empty() {
+            // A repaired archive or a password retry may reuse every filename.
+            // Keep typed fields and provider results, not the discarded file.
+            self.entry = None;
+            self.editor.entry_offset = 0;
+            self.editor.overlay = crate::editor::Overlay::None;
+            self.editor.loading = None;
+            self.editor.undo = None;
+            self.editor.art_undo = None;
+            self.preview = None;
+            self.reveal = None;
+        }
         self.copied.clear();
-        self.pe = None;
+        self.reset_probe();
         self.pending_meta = None;
         if self.editor.overlay == crate::editor::Overlay::Entry {
             self.editor.overlay = crate::editor::Overlay::None;
@@ -513,7 +544,6 @@ impl Task {
     pub fn copied_entry(&self) -> Option<&std::sync::Arc<wdeck_storage::EntryPreview>> {
         match self.entry.as_ref() {
             Some(path) => self.copied.iter().find(|p| &p.candidate.path == path),
-            None if self.copied.len() == 1 => self.copied.first(),
             None => None,
         }
     }
@@ -712,6 +742,7 @@ impl Task {
             published.path.clone()
         };
         Ok(Installation {
+            native_id: self.native_id,
             id: self.id,
             name: self.name.trim().into(),
             developer: self.maker.trim().into(),

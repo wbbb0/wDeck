@@ -41,6 +41,11 @@ mkdir -m 700 "$XDG_RUNTIME_DIR" "$scratch/out"
 unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS XAUTHORITY
 export WD_ISOLATED=1 SLINT_BACKEND=winit-femtovg
 export CARGO_NET_OFFLINE=true TMPDIR="$scratch"
+if bwrap=$(command -v "${WD_TEST_BWRAP:-bwrap}"); then
+    "${ns[@]}" env WD_TEST_BWRAP="$bwrap" cargo test --locked -p wdeck-workflow --test workflow packages:: -- --ignored
+else
+    echo "Skipping isolated NUP import tests (Bubblewrap unavailable)" >&2
+fi
 x=(xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp +extension RANDR +extension GLX')
 "${ns[@]}" dbus-run-session -- "${x[@]}" env WD_SHOWCASE_BIN="$bin/wdeck-session" python3 -B tools/test-showcase.py
 "${ns[@]}" dbus-run-session -- "${x[@]}" env WD_STORAGE_BIN="$bin" WD_UPDATE_BRIDGE=1 python3 -I -B tests/updates/test_frontend.py Frontend.test_frontend_actor
@@ -60,6 +65,8 @@ for size in 1024x768 1280x720; do
         "${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp +extension RANDR +extension GLX" \
             python3 -B tools/ui-smoke.py "$bin/wdeck-home" "$scratch/out/map-$size" --map-only
     fi
+    "${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp +extension RANDR +extension GLX" \
+        python3 -B tools/import-smoke.py "$bin/wdeck-import" "$scratch/out/import-$size"
     "${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp +extension RANDR +extension GLX" \
         python3 -B tools/test-bottom-keyboard.py "$bin/wdeck-shell"
     "${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp +extension RANDR +extension GLX" \

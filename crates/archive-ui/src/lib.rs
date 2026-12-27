@@ -288,11 +288,11 @@ fn effective(
 ) -> Result<Vec<SaveSelection>> {
     let mut selected: BTreeSet<_> = policy.selected.iter().cloned().collect();
     if policy.discover_portable {
-        // Default unattended discovery is limited to the game directory.
+        // Only the installation's own portable or private saves. Never
+        // expand unattended discovery to unrelated Proton user folders.
         let portable = SaveRoots {
-            game: roots.game.clone(),
-            entry_dir: roots.entry_dir.clone(),
             prefix: None,
+            ..roots.clone()
         };
         selected.extend(
             store
@@ -1453,9 +1453,16 @@ fn render(view: &View) -> Page {
                 .toggle(view.policy.automatic),
         );
         page.push(
-            Field::new("portable", "自动发现便携存档")
-                .note("自动备份使用游戏启动时的设置")
-                .toggle(view.policy.discover_portable),
+            Field::new(
+                "portable",
+                if roots.emulator.is_some() {
+                    "自动发现模拟器存档"
+                } else {
+                    "自动发现便携存档"
+                },
+            )
+            .note("自动备份使用游戏启动时的设置")
+            .toggle(view.policy.discover_portable),
         );
         page.push(
             Field::new("retain", "自动备份保留份数")
@@ -1482,20 +1489,28 @@ fn render(view: &View) -> Page {
         for (index, selected) in view.policy.selected.iter().enumerate() {
             page.push(button(format!("remove-{index}"), "移除此路径").note(label(selected)));
         }
-        page.push(
-            Field::new("manual-base", "相对路径的根目录")
-                .choice(
-                    ["游戏目录", "Proton 前缀"],
-                    usize::from(view.manual_base == SaveBase::Prefix),
-                )
-                .off(roots.prefix.is_none()),
-        );
-        page.push(
-            Field::new("manual-path", "手动存档路径")
-                .edit(1024)
-                .value(&view.manual_path),
-        );
-        page.push(button("manual-add", "添加路径").off(view.manual_path.trim().is_empty()));
+        if roots.emulator.is_none() {
+            page.push(
+                Field::new("manual-base", "相对路径的根目录")
+                    .choice(
+                        ["游戏目录", "Proton 前缀"],
+                        usize::from(view.manual_base == SaveBase::Prefix),
+                    )
+                    .off(roots.prefix.is_none()),
+            );
+            page.push(
+                Field::new("manual-path", "手动存档路径")
+                    .edit(1024)
+                    .value(&view.manual_path),
+            );
+            page.push(button("manual-add", "添加路径").off(view.manual_path.trim().is_empty()));
+        } else {
+            page.push(
+                Field::new("private-saves", "存档按游戏独立保存")
+                    .note("仅备份已提交的存档。卸载游戏和更新运行器都会保留存档。")
+                    .readonly(),
+            );
+        }
         let unselected = || unselected_game_candidates(&view.candidates, &view.policy);
         if game_candidates(&view.candidates).count() > VISIBLE_CANDIDATES {
             page.push(
@@ -1531,17 +1546,19 @@ fn render(view: &View) -> Page {
                     .off(busy || view.locked),
             );
         }
-        let mut clear = button("clear-saves", "清除当前已选存档");
-        if view.clearance.is_none() {
-            clear = clear.note("当前仅允许清除已选的独立前缀存档");
-        }
-        let clear_available = view.policy.selected.iter().any(|selection| {
-            view.clearance.is_some()
-                || (selection.base == SaveBase::Prefix && roots.prefix.is_some())
-        });
-        page.push(clear.off(blocked || !clear_available));
-        if view.exchange.available() {
-            page.push(button("exchange-open", "跨设备存档").off(blocked));
+        if roots.emulator.is_none() {
+            let mut clear = button("clear-saves", "清除当前已选存档");
+            if view.clearance.is_none() {
+                clear = clear.note("当前仅允许清除已选的独立前缀存档");
+            }
+            let clear_available = view.policy.selected.iter().any(|selection| {
+                view.clearance.is_some()
+                    || (selection.base == SaveBase::Prefix && roots.prefix.is_some())
+            });
+            page.push(clear.off(blocked || !clear_available));
+            if view.exchange.available() {
+                page.push(button("exchange-open", "跨设备存档").off(blocked));
+            }
         }
     }
     page.push(button("refresh", "刷新").off(busy));
@@ -1667,6 +1684,7 @@ mod tests {
             &db,
             Uuid::new_v4(),
             SaveRoots {
+                emulator: None,
                 game: temp.path().to_owned(),
                 entry_dir: None,
                 prefix: None,
@@ -1751,6 +1769,7 @@ mod tests {
         let view = View {
             install,
             roots: Some(SaveRoots {
+                emulator: None,
                 game: "/library/game".into(),
                 entry_dir: None,
                 prefix: None,

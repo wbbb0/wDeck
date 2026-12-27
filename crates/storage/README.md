@@ -51,6 +51,6 @@ M1.5 的常规会话使用 `operations` 接口。SQLite 保持 FULL 同步，核
 
 编译 `wdeck-rar-worker` 并将其放在可信应用程序同目录。目标系统要有 `bwrap`，以及架构相同的 `libunrar.so`。支持在应用同目录部署外部库，或从 `RarBackend` 明确传入可信绝对路径。可从发行版安装共享库组件，或下载经过核验的 RARLAB UnRAR 源码后运行其 `make lib`，产物带许可证按发行要求部署。Ubuntu 24.04 发行版库包叫 `libunrar5t64`。这里的 Rust 构建不会在编译时自动下载或重新分发 RARLAB 程序。 [RARLAB 源码](https://www.rarlab.com/rar_add.htm)
 
-工作进程拥有只读系统运行库、解码库、程序和任务卷副本，唯一可写挂载为解包输出，不继承网络、用户目录或 IPC。它从匿名管道读取本会话凭据，解码库按回调取得密码。实际解包使用库的测试操作和数据回调，文件路径、权限、容量和写入由 Rust 处理。正常分卷读取不需要 .rev，缺卷后提示补卷；修复属于 M2。若系统不支持 Bubblewrap 命名空间，导入器保留先解压再导入的入口。 [Bubblewrap 手册](https://manpages.debian.org/unstable/bubblewrap/bwrap.1.en.html)
+工作进程拥有只读系统运行库、解码库、程序和任务卷副本，唯一可写挂载为解包输出。进程隔离网络、用户目录和 IPC 命名空间。它从匿名管道读取本会话凭据，解码库按回调取得密码。同步完启动文件和父目录后，进程可通过标准输出上的私有非阻塞数据报发送相对路径和长度。接收端仅从本次输出目录核对并打开文件，提前显示最多 32 个候选。通知丢失时仍使用最终扫描结果，重试时先撤销已失效的候选。实际解包使用库的测试操作和数据回调，文件路径、权限、容量和写入由 Rust 处理。正常分卷读取不需要 .rev，缺卷后提示补卷；修复属于 M2。若系统不支持 Bubblewrap 命名空间，导入器保留先解压再导入的入口。 [Bubblewrap 手册](https://manpages.debian.org/unstable/bubblewrap/bwrap.1.en.html)
 
-普通回归用 `cargo test -p wdeck-storage`。使用合成加密分卷测试时，设置 `WD_TEST_RAR_FIXTURE` 为含四卷和原始合成文件的目录，`WD_TEST_BWRAP` 与 `WD_TEST_LIBUNRAR` 为可信后端路径，再运行 `cargo test -p wdeck-storage --test rar_native -- --ignored`。
+普通回归用 `cargo test --locked -p wdeck-storage`。设置 `WD_TEST_BWRAP` 与 `WD_TEST_LIBUNRAR` 为可信后端路径，运行 `cargo test --locked -p wdeck-storage --test rar_native sandbox_reports -- --ignored`，使用内置合成包验证本地和下载后的入口通知。测试加密分卷时，另设 `WD_TEST_RAR_FIXTURE` 为含四卷和原始合成文件的目录，再运行 `cargo test --locked -p wdeck-storage --test rar_native -- --ignored`。

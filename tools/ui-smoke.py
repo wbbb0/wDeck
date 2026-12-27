@@ -460,7 +460,8 @@ def exercise_files(app, out, tmp, brand):
         assert read(link)["command"] == {"Pong":4}, "cancelled scope selection sent an import"
         key("Return", "Return", "Return")
         selected=read(link)["command"]
-        assert selected == {"Select":dict(purpose="Source", path="/first/4", directory=True)}, selected
+        assert selected == {"Select":dict(purpose="Source", path="/first/4", directory=True,
+                                        entry_hint="Test.EXE")}, selected
         key("Return", "Down", "Return")
         request=read(link)["command"]["Browse"]
         assert request["file"]=="Test.EXE" and request["path"]=="/first/4", request
@@ -900,6 +901,13 @@ def exercise_import(app, out, tmp, brand):
         assert all(lo==hi for lo,hi in left.getextrema()), "import header still shows a caption"
         status=frame.crop(header_coordinates(frame, (825, 12, 944, 48)))
         assert any(lo!=hi for lo,hi in status.getextrema()), "missing import system status"
+        header = dict(task="fixture", step=1, phase="复制中", done=1, total=4, details=True)
+        with_header = dict(page, revision=2)
+        with_header["import"] = header
+        send(link, {"Page":with_header})
+        send(link, {"Ping":120})
+        assert read(link)["command"] == {"Pong":120}
+        start = screenshot(out, "import-before-picker")
         parent="/fixture/one/two/three/four/five"
         entry=dict(path="Test.EXE", name="Test.EXE", directory=False, size=None, detail="", icon="")
         send(link, {"Pick":dict(purpose="Source", path=parent)})
@@ -907,13 +915,19 @@ def exercise_import(app, out, tmp, brand):
         assert request["path"]==parent
         browse_reply(link, request, [entry], parent=parent)
         browse_applied(link)
+        send(link, {"ImportProgress":dict(header, done=3)})
+        send(link, {"Navigate":"lt"})
         key("Return", "Escape")
         send(link, {"Ping":2})
         result=read(link)["command"]
         assert result=={"Pong":2}, ("cancelled picker changed the draft",result)
         key("Return", "Down", "Down", "Down", "Return")
         selected=read(link)["command"]
-        assert selected=={"Select":dict(purpose="Source", path="/fixture/one/two", directory=True)}, selected
+        assert selected=={"Select":dict(purpose="Source", path="/fixture/one/two", directory=True,
+                                       entry_hint="three/four/five/Test.EXE")}, selected
+        updated = screenshot(out, "import-after-picker")
+        bounds = header_coordinates(start, (13, 13, 195, 52))
+        assert start.crop(bounds).tobytes() != updated.crop(bounds).tobytes(), "picker lost progress"
         send(link, {"Pick":dict(purpose="Entry", path=parent)})
         request=read(link)["command"]["Browse"]
         browse_reply(link, request, [entry], parent=parent)

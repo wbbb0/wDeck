@@ -147,7 +147,7 @@ pub(crate) fn reattach(
         id != job
             && detached.steam.is_none()
             && detached.install.managed_location()
-            && detached.install.runner == replacement.install.runner
+            && detached.can_reattach(replacement)
             && detached_get(&tx, &id)?.as_ref() == Some(detached)
             && get(&tx, &id)?.is_none()
             && get(&tx, &job)?.as_ref() == Some(replacement)

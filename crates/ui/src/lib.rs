@@ -13,6 +13,7 @@ mod order;
 mod panel;
 pub mod scroll;
 mod settings;
+mod transfer;
 mod transport;
 pub mod uri;
 mod window;
@@ -277,6 +278,7 @@ pub struct Context {
     words: keyboard::compose::Composition,
     pub remote: Option<Panel>,
     remote_suspended: bool,
+    transfer: transfer::State,
     underlay: Option<Panel>,
     categories: Option<settings::Categories>,
     map_focus: device_map::MapFocus,
@@ -630,6 +632,10 @@ impl Context {
     pub fn set_page(&mut self, mut p: Option<Page>) {
         self.cancel_order();
         self.remote_suspended = false;
+        if self.role == Role::Import {
+            self.transfer
+                .show(&self.w, p.as_ref().and_then(|page| page.import.as_ref()));
+        }
         if let Some(page) = &mut p {
             self.prepare_sidebar_page(page);
         }
@@ -698,11 +704,15 @@ impl Context {
                     p.cursor = key;
                 }
             }
-            let keep_focus = self.scrolling(Surface::Sheet)
-                || self
-                    .contact
-                    .as_ref()
-                    .is_some_and(|c| c.surface == Surface::Sheet);
+            // Confirming a platform refreshes the same import sheet. Keep the
+            // current row when the initial cursor is repeated by that refresh.
+            let keep_focus =
+                (self.role == Role::Import && p.import.is_some() && p.style == Style::Confirm)
+                    || self.scrolling(Surface::Sheet)
+                    || self
+                        .contact
+                        .as_ref()
+                        .is_some_and(|c| c.surface == Surface::Sheet);
             let panel = self.remote.get_or_insert_with(Panel::default);
             let cursor = (keep_focus && p.id == panel.page.id && p.cursor == panel.page.cursor)
                 .then(|| std::mem::take(&mut p.cursor));
@@ -936,6 +946,14 @@ impl Runtime {
     }
 
     fn handle(&mut self, event: Action) {
+        let event = if self.c.role == Role::Import {
+            let Some(event) = self.transfer_event(event) else {
+                return;
+            };
+            event
+        } else {
+            event
+        };
         let scrolled = match event {
             Action::Scroll(surface, phase)
                 if self.c.active
@@ -1499,6 +1517,9 @@ impl Runtime {
         }
     }
     fn render(&mut self) {
+        if self.c.role == Role::Import && self.render_transfer() {
+            return;
+        }
         let c = &mut self.c;
         let remote_modal = c.remote.as_ref().is_some_and(|p| p.page.dialog());
         let full = c.underlay.is_some() || c.remote.as_ref().is_some_and(|p| !p.page.dialog());
@@ -1657,7 +1678,35 @@ impl Runtime {
                         }
                     }
                 }
-                for nav in [Nav::B, Nav::Lb, Nav::Rb, Nav::X, Nav::Y] {
+                if p.page.tabs {
+                    if let Some(field) = p.field() {
+                        let caption = match &field.control {
+                            Control::Text { .. } => Some("编辑"),
+                            Control::Choice { .. } => Some("选择"),
+                            Control::Image(_) => Some("查看图片"),
+                            Control::Read | Control::Path
+                                if (p.page.recent.is_some() || p.page.sources > 0)
+                                    && (!field.value.is_empty() || !field.detail.is_empty()) =>
+                            {
+                                Some("查看全文")
+                            }
+                            _ => None,
+                        };
+                        if let Some(caption) = caption {
+                            add(hint(
+                                Nav::A,
+                                caption,
+                                Emphasis::Normal,
+                                field.disabled
+                                    && !matches!(field.control, Control::Read | Control::Path),
+                            ));
+                        }
+                    }
+                    if p.offers_choices() {
+                        add(hint(Nav::X, "选值", Emphasis::Normal, false));
+                    }
+                }
+                for nav in [Nav::B, Nav::Select, Nav::Lb, Nav::Rb, Nav::X, Nav::Y] {
                     if p.has_buttons() && matches!(nav, Nav::B | Nav::Y) {
                         continue;
                     }

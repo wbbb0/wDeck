@@ -58,7 +58,7 @@ class Frontend(unittest.TestCase):
         self.database = self.data / "wdeck/library.sqlite"
         self.database.parent.mkdir(mode=0o700, parents=True)
         db = sqlite3.connect(self.database)
-        db.execute("pragma user_version=6")
+        db.execute(f"pragma user_version={API['SCHEMA']}")
         db.execute("create table game (id integer primary key)")
         db.execute("insert into game values(7)")
         db.commit()
@@ -81,7 +81,7 @@ class Frontend(unittest.TestCase):
             elif path.name in ("install-armada.py", "wdeck-update.py"):
                 shutil.copyfile(TOOLS / path.name, path)
             elif path.name == "library-version":
-                path.write_bytes(b"6\n")
+                path.write_text(f"{API['SCHEMA']}\n")
             elif path.name == "build-target":
                 path.write_text(API["TARGET"] + "\n")
             else:
@@ -234,10 +234,10 @@ class Frontend(unittest.TestCase):
         self.offline(self.old.name, error="incompatible")
         copy.rename(self.database)
         with sqlite3.connect(self.database) as db:
-            db.execute("pragma user_version=5")
+            db.execute(f"pragma user_version={API['SCHEMA'] - 1}")
         self.offline(self.old.name, error="incompatible")
         with sqlite3.connect(self.database) as db:
-            db.execute("pragma user_version=6")
+            db.execute(f"pragma user_version={API['SCHEMA']}")
         self.offline(self.old.name)
         self.assertEqual(self.call()["selected"], self.old.name)
 
@@ -541,9 +541,9 @@ class Frontend(unittest.TestCase):
         self.call("check",error="older")
         self.resign(serial=13,target="unknown")
         self.call("check",error="incompatible")
-        self.resign(target=API["TARGET"],schema=7)
+        self.resign(target=API["TARGET"],schema=API["SCHEMA"] + 1)
         self.call("check",error="incompatible")
-        self.resign(schema=6,expires=int(time.time())-1)
+        self.resign(schema=API["SCHEMA"],expires=int(time.time())-1)
         self.call("check",error="expired")
         self.assertEqual(self.current.resolve(), self.old)
         self.assertFalse((self.releases/"fixture-b").exists())
@@ -598,7 +598,7 @@ class Frontend(unittest.TestCase):
         approved=self.call("check")
         self.call("install",approved["install"],error="incompatible")
         with sqlite3.connect(self.database) as db:
-            db.execute("pragma user_version=7")
+            db.execute(f"pragma user_version={API['SCHEMA'] + 1}")
         self.call("install",approved["install"],error="incompatible")
         self.assertEqual(self.current.resolve(),self.old)
 

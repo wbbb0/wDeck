@@ -459,6 +459,7 @@ impl Browser {
                 return None;
             }
             return self.actual.as_ref().map(|path| PickedPath {
+                entry_hint: None,
                 path: path.clone(),
                 directory: true,
             });
@@ -484,6 +485,7 @@ impl Browser {
             _ => true,
         };
         allowed.then(|| PickedPath {
+            entry_hint: None,
             path: item.path.clone(),
             directory: item.directory,
         })
@@ -726,6 +728,7 @@ fn scope_choices(file: PickedPath) -> Vec<PickedPath> {
         .take(4)
         .take_while(|path| path.file_name().is_some())
         .map(|path| PickedPath {
+            entry_hint: file.path.strip_prefix(path).ok().map(Path::to_owned),
             path: path.into(),
             directory: true,
         })
@@ -899,6 +902,7 @@ mod tests {
     #[test]
     fn scope_choices_default_to_direct_parent_and_never_include_root() {
         let file = |path: &str| PickedPath {
+            entry_hint: None,
             path: path.into(),
             directory: false,
         };
@@ -908,6 +912,15 @@ mod tests {
         assert_eq!(choices[3].path, Path::new("/one/two"));
         assert!(choices[..4].iter().all(|it| it.directory));
         assert!(!choices[4].directory);
+        assert_eq!(
+            choices[0].entry_hint.as_deref(),
+            Some(Path::new("Test.EXE"))
+        );
+        assert_eq!(
+            choices[3].entry_hint.as_deref(),
+            Some(Path::new("three/four/five/Test.EXE"))
+        );
+        assert_eq!(choices[4].entry_hint, None);
         assert_eq!(scope_choices(file("/test.exe")), vec![file("/test.exe")]);
     }
 

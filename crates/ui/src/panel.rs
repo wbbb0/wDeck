@@ -2,8 +2,9 @@ use crate::{
     binding, capacity,
     images::{Cache, Size},
     layout::{Flow, Metrics},
-    strings, sync_rows, Deck, Line, SheetData,
+    strings, sync_rows, Cover, Deck, Line, PreviewView, SheetData,
 };
+use slint::ComponentHandle;
 use std::time::{Duration, Instant};
 use wdeck_protocol::{Control, Emphasis, Field, Nav, Page, Style};
 
@@ -312,6 +313,16 @@ impl Panel {
         }
         Some((self.page.revision, field.key.clone()))
     }
+    pub(crate) fn offers_choices(&self) -> bool {
+        self.page.tabs
+            && self.page.step == 1
+            && self.field().is_some_and(|field| {
+                !field.disabled
+                    && (matches!(&field.control, Control::Choice { items, .. } if !items.is_empty())
+                        || self.page.candidate_action(&field.details))
+            })
+    }
+
     pub fn field(&self) -> Option<&Field> {
         if self.button.is_some() || self.flow.reading() {
             return None;
@@ -416,10 +427,16 @@ impl Panel {
         };
         let dropdown = self.choice.is_some();
         let hide_title = dropdown
+            || p.tabs
             || !p.dialog()
                 && (w.get_subpage() || (compact && p.shelf_root() && p.style != Style::Quick));
         self.viewport = Some((width, compact, hide_title));
         let mut metrics = Metrics::new(p, width, compact, hide_title);
+        if p.recent.is_some() && metrics.inset > 0. && w.get_view_h() > width * 0.75 {
+            // Very tall windows can stack the preview without hiding the first row.
+            metrics.inset = 0.;
+            metrics.head += 318.;
+        }
         if dropdown {
             metrics.height = 42.;
             metrics.gap = 5.;
@@ -469,8 +486,30 @@ impl Panel {
         let (window, ease) = self.flow.reveal(
             self.index,
             &mut self.offset,
-            height - footer - button_height - capacity.header - capacity.note_height,
+            height
+                - footer
+                - button_height
+                - capacity.header
+                - capacity.note_height
+                - metrics.fixed,
         );
+        let preview = p.recent.as_ref().map_or_else(Default::default, |game| {
+            let (logo, shade) =
+                cache.game_logo("", &game.art.logo, w.global::<crate::Palette>().get_light());
+            PreviewView {
+                visible: true,
+                tile: Cover {
+                    title: game.title.as_str().into(),
+                    platform: game.platform.as_str().into(),
+                    pix: cache.get(&game.art.cover, Size::Cover),
+                    icon: cache.get(&game.art.icon, Size::Icon),
+                    ..Default::default()
+                },
+                hero: cache.backdrop(&game.art).unwrap_or_default(),
+                logo,
+                shade,
+            }
+        });
         let rows = &self.flow.rows[window];
         let offset = rows.first().map_or(0, |r| r.fields.start);
         let mut items = Vec::new();
@@ -490,9 +529,14 @@ impl Panel {
                     item.range_token = token.into();
                     item.live_range = field.live_range;
                     item
+                } else if row.image {
+                    image_line(field, cache, Size::Cover)
                 } else {
                     line(field, cache)
                 };
+                if p.tabs && matches!(field.control, Control::Text { secret: false, .. }) {
+                    item.value = field.value.as_str().into();
+                }
                 if item.value.is_empty() {
                     if let Some(size) = self.capacity.size(i) {
                         item.value = size.clone();
@@ -500,7 +544,8 @@ impl Panel {
                 }
                 item.section = field.section.as_str().into();
                 item.column = column as i32;
-                item.columns = if matches!(p.style, Style::Tiles | Style::Appearance)
+                item.columns = if row.image
+                    || matches!(p.style, Style::Tiles | Style::Appearance)
                     || p.style == Style::ControlCenter && field.span < 2
                 {
                     metrics.columns
@@ -508,6 +553,7 @@ impl Panel {
                     row.fields.len()
                 } as i32;
                 item.top = row.y;
+                item.height = row.height;
                 if let Some(cell) = row.cells.get(column) {
                     item.left = cell.left;
                     item.width = cell.width;
@@ -532,12 +578,32 @@ impl Panel {
         };
         let mut lines = previous.lines;
         use slint::Model as _;
+        let mut rail = previous.rail;
+        if metrics.rail_len() > 0 || rail.row_count() > 0 {
+            let sources = p.fields[..metrics.rail_len()]
+                .iter()
+                .enumerate()
+                .map(|(i, field)| {
+                    let mut item = line(field, cache);
+                    if i == 0 && matches!(field.control, Control::Text { secret: false, .. }) {
+                        item.value = field.value.as_str().into();
+                    }
+                    item
+                })
+                .collect();
+            sync_rows(rail.clone(), sources, |updated| rail = updated);
+        }
         let mut actions = previous.buttons;
         if !buttons.is_empty() || actions.row_count() > 0 {
             sync_rows(actions.clone(), buttons, |updated| actions = updated);
         }
         sync_rows(lines.clone(), items, |updated| lines = updated);
         SheetData {
+            rail,
+            source: metrics.source().map_or(0, |i| i as i32),
+            preview,
+            fixed: metrics.fixed,
+            inset: metrics.inset,
             capacity,
             lines,
             gap: metrics.gap,
@@ -581,6 +647,10 @@ impl Panel {
 }
 
 pub(crate) fn line(f: &Field, cache: &mut Cache) -> Line {
+    image_line(f, cache, Size::Icon)
+}
+
+fn image_line(f: &Field, cache: &mut Cache, image_size: Size) -> Line {
     let mut out = Line {
         id: f.key.as_str().into(),
         title: f.label.as_str().into(),
@@ -637,7 +707,7 @@ pub(crate) fn line(f: &Field, cache: &mut Cache) -> Line {
             "progress"
         }
         Control::Image(file) => {
-            out.pix = cache.get(file, Size::Icon);
+            out.pix = cache.get(file, image_size);
             "image"
         }
         Control::Color(n) => {

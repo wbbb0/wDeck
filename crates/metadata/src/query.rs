@@ -233,15 +233,38 @@ fn basename(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or_default()
 }
 
+fn numeric(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Clean an extension-free NUP filename for display and search. Empty means
+/// there was only a title ID or version, with no usable search suggestion.
+pub fn nup_title_stem(stem: &str) -> &str {
+    let is_id = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let mut title = stem.trim();
+    while let Some((prefix, tag)) = title.strip_suffix(']').and_then(|s| s.rsplit_once('[')) {
+        if is_id(tag) || tag.strip_prefix(['v', 'V']).is_some_and(numeric) {
+            title = prefix.trim_end();
+        } else {
+            break;
+        }
+    }
+    if is_id(title) {
+        ""
+    } else {
+        title
+    }
+}
+
 fn archive_stem(mut name: &str) -> &str {
-    let multipart_extension = |extension: &str| {
-        !extension.is_empty() && extension.bytes().all(|byte| byte.is_ascii_digit())
-    };
     if let Some((stem, ext)) = name.rsplit_once('.') {
         let ext = ext.to_ascii_lowercase();
-        if ["rar", "zip", "7z", "exe"].contains(&ext.as_str())
-            || (ext.len() == 3 && ext.starts_with('r') && multipart_extension(&ext[1..]))
-            || (ext.len() == 3 && multipart_extension(&ext))
+        if ext == "nup" {
+            return nup_title_stem(stem);
+        }
+        if ["rar", "zip", "7z", "exe", "jar"].contains(&ext.as_str())
+            || (ext.len() == 3 && ext.starts_with('r') && numeric(&ext[1..]))
+            || (ext.len() == 3 && numeric(&ext))
         {
             name = stem;
         }
@@ -249,7 +272,7 @@ fn archive_stem(mut name: &str) -> &str {
     if let Some((stem, ext)) = name.rsplit_once('.') {
         let ext = ext.to_ascii_lowercase();
         if let Some(number) = ext.strip_prefix("part") {
-            if multipart_extension(number) {
+            if numeric(number) {
                 return stem;
             }
         }
@@ -310,5 +333,31 @@ mod tests {
             ["海底", "制作组"]
         );
         assert_eq!(archive_stem("作品.7z.001"), "作品");
+        assert_eq!(archive_stem("作品.JAR"), "作品");
+        assert_eq!(
+            archive_stem("作品 [DX] [0400000000001000][v2].NuP"),
+            "作品 [DX]"
+        );
+        assert_eq!(archive_stem("作品 [原版].nup"), "作品 [原版]");
+        assert_eq!(archive_stem("[0400000000001000].nup"), "");
+    }
+
+    #[test]
+    fn nup_search_suggestions_omit_id_only_names_and_preserve_unrelated_tags() {
+        for stem in [
+            "[0400000000001000]",
+            "[0400000000001000] [v2]",
+            "04000000000010AB",
+        ] {
+            assert_eq!(nup_title_stem(stem), "");
+            let file = format!("{stem}.nup");
+            assert!(local_search_terms_with_entry(Some(&file), None, Some(&file), None).is_empty());
+        }
+        assert_eq!(nup_title_stem(" Game [Deluxe] [V123] "), "Game [Deluxe]");
+        assert_eq!(nup_title_stem("Game [v]"), "Game [v]");
+        assert_eq!(
+            nup_title_stem("Game [000000000000000G]"),
+            "Game [000000000000000G]"
+        );
     }
 }

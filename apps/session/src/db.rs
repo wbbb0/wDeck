@@ -77,6 +77,7 @@ impl Record {
             aliases: self.install.details.aliases.clone(),
             makers: self.install.details.makers.clone(),
             runner: self.install.runner,
+            readiness: None,
             art: self.install.art.clone(),
             favorite: self.favorite,
             hidden: self.hidden,
@@ -89,9 +90,34 @@ impl Record {
             profile: String::new(),
         }
     }
+    /// Match a selected installation or its exact launch file. A sibling in
+    /// the same folder is not an alias, even if it has the same extension.
+    pub(super) fn matches_import(&self, path: &Path) -> bool {
+        !self.hidden
+            && self.steam.is_none()
+            && (path == self.install.root
+                || path
+                    .strip_prefix(&self.install.root)
+                    .is_ok_and(|relative| self.install.relative_entry().ok() == Some(relative)))
+    }
+
+    /// Reusing an installation also reuses its private saves. Platforms that
+    /// supply stable native IDs must match even when both files use one runner.
+    pub fn can_reattach(&self, other: &Self) -> bool {
+        self.install.runner == other.install.runner
+            && self.install.native_id == other.install.native_id
+            && (self.install.runner.platform().is_none() || self.install.native_id.is_some())
+    }
+
     pub fn roots(&self, paths: &Paths) -> wdeck_saves::SaveRoots {
         wdeck_saves::SaveRoots {
             game: self.install.root.clone(),
+            emulator: match self.install.runner {
+                Runner::Emulated(wdeck_protocol::PlatformId::Switch2) => {
+                    Some(paths.data.join("emulation").join(self.id()).join("banana"))
+                }
+                _ => None,
+            },
             entry_dir: self
                 .install
                 .relative_entry()
@@ -391,6 +417,14 @@ pub(super) fn register_workflow(
     install: &Installation,
     previous: Option<&Installation>,
 ) -> Result<()> {
+    if let Runner::Emulated(wdeck_protocol::PlatformId::Switch2) = install.runner {
+        ensure!(
+            install.native_id.is_some_and(|id| id != 0)
+                && wdeck_storage::EntryKind::from_name(&install.entry)
+                    == Some(wdeck_storage::EntryKind::Nup),
+            "请核对 Switch 2 游戏本体及入口"
+        );
+    }
     let id = install.id.to_string();
     let registered = get(tx, &id)?;
     let fresh = registered.is_none() && install.managed_location();
@@ -411,6 +445,7 @@ pub(super) fn register_workflow(
                     && install.origin.is_some()
                     && previous.origin == install.origin
                     && previous.runner == install.runner
+                    && previous.native_id == install.native_id
                     && install.entry == previous.relative_entry()?
                     && (previous.managed.is_none() || previous.managed == install.managed)
                     && (install.managed.is_none() || install.managed_location())
@@ -443,6 +478,7 @@ pub(super) fn register_workflow(
         } else {
             ensure!(
                 r.install.runner == install.runner
+                    && r.install.native_id == install.native_id
                     && r.install.managed == install.managed
                     && r.install.position_version == install.position_version
                     && (r.install.managed.is_none() || r.install.category == install.category)
@@ -558,6 +594,7 @@ pub fn reconcile_roots(
         live.insert(id);
         let mut r = get(&tx, &id.to_string())?.unwrap_or_else(|| Record {
             install: Installation {
+                native_id: None,
                 id,
                 origin: None,
                 name: game.title.clone(),
@@ -719,6 +756,7 @@ mod tests {
     }
     fn record() -> Installation {
         Installation {
+            native_id: None,
             origin: None,
             id: Uuid::new_v4(),
             name: "日本語".into(),
@@ -735,6 +773,48 @@ mod tests {
             position_version: 0,
         }
     }
+    #[test]
+    fn emulated_registration_persists_the_id_and_cannot_adopt_another_games_state() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        configure(&db)?;
+        let mut install = record();
+        let old = serde_json::to_value(&install)?;
+        assert!(old.get("native_id").is_none());
+        assert_eq!(old["runner"], "proton");
+        install.runner = Runner::Emulated(wdeck_protocol::PlatformId::Switch2);
+        let tx = db.unchecked_transaction()?;
+        assert!(register(&tx, &install).is_err());
+        install.native_id = Some(0x0400_0000_0000_1000);
+        assert!(
+            register(&tx, &install).is_err(),
+            "a renamed executable is not a NUP"
+        );
+        install.entry = "private/game.NUP".into();
+        register(&tx, &install)?;
+        tx.commit()?;
+        let registered = get(&db, &install.id.to_string())?.unwrap();
+        assert_eq!(registered.install.runner, install.runner);
+        assert_eq!(registered.install.native_id, install.native_id);
+        assert_eq!(registered.install.entry, install.entry);
+        assert!(registered.matches_import(&registered.install.root));
+        assert!(registered.matches_import(&registered.install.root.join("private/game.NUP")));
+        assert!(!registered.matches_import(&registered.install.root.join("private/bonus.NUP")));
+        assert!(!registered.matches_import(Path::new("/other/private/game.NUP")));
+        let mut hidden = registered.clone();
+        hidden.hidden = true;
+        assert!(!hidden.matches_import(&hidden.install.root));
+        let mut another = registered.clone();
+        another.install.id = Uuid::new_v4();
+        assert!(registered.can_reattach(&another));
+        another.install.native_id = Some(0x0400_0000_0000_2000);
+        assert!(!registered.can_reattach(&another));
+        install.native_id = another.install.native_id;
+        let tx = db.unchecked_transaction()?;
+        assert!(register(&tx, &install).is_err());
+        assert_eq!(get(&tx, &registered.id())?.unwrap(), registered);
+        Ok(())
+    }
+
     #[test]
     fn missing_pause_settings_follow_auto_and_old_preferences_still_load() -> Result<()> {
         let options: Options = serde_json::from_str(r#"{"args":"--locale ja"}"#)?;

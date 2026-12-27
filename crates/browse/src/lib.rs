@@ -473,6 +473,7 @@ fn file_kind(name: &OsStr) -> &'static str {
     {
         Some("rar") => "RAR 压缩包",
         Some("exe") => "Windows 程序",
+        Some("nup") => "NUP 游戏包",
         Some("jar") => "Java 程序",
         _ => "",
     }
@@ -500,6 +501,12 @@ mod tests {
         )
         .map(|snapshot| snapshot.page(&request))
         .unwrap_or_else(|error| Listing::failure(&request, error))
+    }
+
+    #[test]
+    fn package_label_does_not_claim_a_console_before_inspection() {
+        assert_eq!(file_kind(OsStr::new("sample.NuP")), "NUP 游戏包");
+        assert_eq!(file_kind(OsStr::new("sample.nup.partial")), "");
     }
 
     #[test]

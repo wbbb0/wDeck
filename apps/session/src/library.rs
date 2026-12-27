@@ -187,22 +187,29 @@ impl Core {
             .cloned()
             .context("missing game")
     }
+    fn library_game(&self, record: &db::Record) -> Game {
+        let id = record.id();
+        let mut game = record.game(self.tasks.present(&id));
+        game.paused = self.pause.paused(&id);
+        game.starting = self.monitor.game_launches.contains_key(&id);
+        if record.steam.is_some() {
+            game.available = self.monitor.catalog.ready(record);
+        } else if game.runner.platform().is_some() {
+            game.readiness = self.runner_readiness(record);
+        }
+        game
+    }
+
     pub(super) fn library(&self) {
         let games = self
             .games
             .iter()
             .map(|r| {
-                let id = r.id();
-                let mut game = r.game(self.tasks.present(&id));
-                game.paused = self.pause.paused(&id);
-                game.starting = self.monitor.game_launches.contains_key(&id);
+                let mut game = self.library_game(r);
                 for maker in &mut game.makers {
                     if let Some(aliases) = self.maker_aliases.get(&maker.id) {
                         maker.aliases.clone_from(aliases);
                     }
-                }
-                if r.steam.is_some() {
-                    game.available = self.monitor.catalog.ready(r);
                 }
                 game.outside_library =
                     r.steam.is_none() && self.workflow.outside_library(&r.install);
@@ -754,7 +761,28 @@ impl Core {
             self.inform("请先在导入器中处理此游戏的文件操作");
             return Ok(());
         }
+        if matches!(
+            action,
+            GameAction::Relocate | GameAction::Remove | GameAction::Metadata
+        ) && self.preparing_game(r.install.id)
+        {
+            self.inform("请先完成或取消游戏准备");
+            return Ok(());
+        }
         match action {
+            GameAction::Runner(_) | GameAction::Prepare => {
+                let expected = if action == GameAction::Prepare {
+                    GameAction::Runner(RunnerReadiness::Prepare)
+                } else {
+                    action
+                };
+                if self.library_game(&r).primary_action() != expected {
+                    self.inform("运行状态已变化，请重新选择操作");
+                    self.library();
+                    return Ok(());
+                }
+                return self.open_runner(&r, action != GameAction::Prepare);
+            }
             GameAction::Relocate => {
                 if !self.steam_mutations_allowed() {
                     self.inform(catalog::STEAM_PROTECTION_INCOMPLETE);
@@ -808,6 +836,13 @@ impl Core {
                 if self.tasks.present(id) || self.pending_backups.contains(id) {
                     return self.push(home, View::Activity(id.into()));
                 }
+                if r.install.runner.platform().is_some()
+                    && self.library_game(&r).primary_action() != GameAction::Play
+                {
+                    self.inform("运行状态已变化，请重新选择操作");
+                    self.library();
+                    return Ok(());
+                }
                 let first = r.last_played == 0
                     && !self.pending_launch.contains_key(id)
                     && self.layouts.needs_choice(&self.db, id)?;
@@ -857,9 +892,15 @@ impl Core {
                         return self.push(home, View::LaunchLayout(id.into()));
                     }
                     let policy = wdeck_archive_ui::policy(&self.db, r.install.id)?;
+                    let ticket = self.runner_ticket(&r)?;
                     self.launch(
                         id,
-                        Start::Game(Box::new(r), policy, Instant::now() + run::LAUNCH_TIMEOUT),
+                        Start::Game(
+                            Box::new(r),
+                            policy,
+                            Instant::now() + run::LAUNCH_TIMEOUT,
+                            ticket,
+                        ),
                         None,
                     )?;
                 }
@@ -1509,6 +1550,19 @@ impl Core {
         Ok(())
     }
     pub(super) fn import_result(&mut self, items: Vec<Outcome>, requested: bool) -> Result<()> {
+        // A byte counter never changes a page's controls or authorization.
+        if let [Outcome::Progress(key)] = items.as_slice() {
+            if self
+                .focus
+                .active()
+                .is_some_and(|a| a.role == Some(Role::Import) && a.task == *key)
+            {
+                if let Some(header) = self.workflow.import_header(key) {
+                    self.ui.emit(Role::Import, Event::ImportProgress(header));
+                }
+            }
+            return Ok(());
+        }
         self.move_guards
             .retain(|id, _| self.workflow.relocating(id));
         let draft = self.workflow.draft_id();
@@ -1519,7 +1573,7 @@ impl Core {
             match item {
                 Outcome::Inform(message) => self.inform(message),
                 Outcome::Show(key) if requested => self.go(&key)?,
-                Outcome::Show(_) => {}
+                Outcome::Progress(_) | Outcome::Show(_) => {}
                 Outcome::Dismiss(id) => {
                     self.refresh_task_notice(&id)?;
                     if !self.known_task(&id) {

@@ -114,6 +114,15 @@ impl Prepared {
         self.source.directory
     }
 
+    /// Only files in the sealed manifest can be offered as manual entries.
+    pub fn files(&self) -> impl Iterator<Item = &Path> {
+        self.tree
+            .items
+            .iter()
+            .filter(|item| item.is_file())
+            .map(|item| item.path.as_path())
+    }
+
     pub fn contains_file(&self, path: &Path) -> bool {
         self.tree
             .items
@@ -436,9 +445,11 @@ pub(crate) fn walk_source(
     } else {
         TreeWalk::new(options, cancel, phase)
     };
-    if source.metadata()?.is_dir() {
+    let metadata = source.metadata()?;
+    if metadata.is_dir() {
         walk.visit_dir(&Dir::from_file(source)?, Path::new(""), destination)?;
     } else {
+        walk.input_bytes = Some(metadata.len());
         walk.visit_file(source, Path::new(name), destination.map(|dir| (dir, name)))?;
         if let Some(dir) = destination {
             dir.sync()?;
@@ -623,7 +634,11 @@ fn prepare_with_move(
     }
     if !tree.indexed && job.plan.mode != ImportMode::Copy {
         for item in &mut tree.items {
-            item.stamp = None;
+            // Unlike a copy, this scan reads the exact files exposed by the
+            // extractor. Keep only their entry stamps for the final handoff.
+            if archive.is_none() || crate::EntryKind::from_name(&item.path).is_none() {
+                item.stamp = None;
+            }
         }
     }
     Ok(Prepared {

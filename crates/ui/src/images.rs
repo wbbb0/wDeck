@@ -68,13 +68,19 @@ impl super::Context {
     /// Pending work leaves the current frame in place for a single crossfade.
     /// Missing or failed artwork resolves to an empty image, clearing stale art.
     pub fn backdrop(&mut self, art: &Artwork) -> Option<Image> {
+        self.art.backdrop(art)
+    }
+}
+
+impl Cache {
+    pub(super) fn backdrop(&mut self, art: &Artwork) -> Option<Image> {
         if !art.hero.is_empty() {
-            let image = self.art.request(&art.hero, Size::Wide)?;
+            let image = self.request(&art.hero, Size::Wide)?;
             if image.size().width > 0 {
                 return Some(image);
             }
         }
-        self.art.request(&art.cover, Size::Backdrop)
+        self.request(&art.cover, Size::Backdrop)
     }
 }
 

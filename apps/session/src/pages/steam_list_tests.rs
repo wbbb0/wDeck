@@ -75,6 +75,7 @@ fn steam_list_actor_imports_and_paginates() -> Result<()> {
         (1..=85).map(|id| format!("{id}\n")).collect::<String>(),
     )?;
     let selection = Some(wdeck_protocol::PickedPath {
+        entry_hint: None,
         path: source.clone(),
         directory: false,
     });

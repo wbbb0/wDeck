@@ -10,14 +10,21 @@ use uuid::Uuid;
 use wdeck_protocol::{Artwork, Pick, PickedPath, Runner};
 use wdeck_workflow::{Installation, Outcome, Workflow, DRAFT_TASK};
 
+#[path = "../../../tests/fixtures/nup.rs"]
+mod nup;
+#[path = "cases/packages.rs"]
+mod packages;
+
 fn file(path: PathBuf) -> PickedPath {
     PickedPath {
+        entry_hint: None,
         path,
         directory: false,
     }
 }
 fn folder(path: PathBuf) -> PickedPath {
     PickedPath {
+        entry_hint: None,
         path,
         directory: true,
     }
@@ -64,6 +71,7 @@ impl Fixture {
 
     fn installation(&self) -> Result<Installation> {
         Ok(Installation {
+            native_id: None,
             id: Uuid::new_v4(),
             name: "已登记的游戏".into(),
             developer: String::new(),
@@ -378,6 +386,7 @@ fn rejected_prepare_result_stays_actionable_until_sqlite_recovers() -> Result<()
         while wizard.busy() {
             outcomes.extend(event(&mut wizard, &fixture, register)?);
         }
+        outcomes.retain(|out| !matches!(out, Outcome::Progress(_)));
         let [Outcome::ImportFailed(failure)] = outcomes.as_slice() else {
             panic!("expected one preparation failure notice");
         };
@@ -696,20 +705,18 @@ fn reopen_failed_file_handling_preserves_metadata_and_respects_an_existing_draft
         event(&mut wizard, &fixture, register)?;
     }
     let page = wizard.page(&key).unwrap();
-    assert_eq!(page.primary, "choose-entry");
-    field(&mut wizard, &fixture, &key, "choose-entry", "")?;
-    field(&mut wizard, &fixture, &key, "entry-path", "起動.exe")?;
-    field(&mut wizard, &fixture, &key, "runner", "2")?;
-    field(&mut wizard, &fixture, &key, "entry-next", "")?;
+    assert!(!page.tabs);
+    let selected = page.fields.iter().find(|f| f.detail == "起動.exe").unwrap();
+    assert_eq!(selected.value, "Proton");
+    assert!(!page.accepts(page.revision, "runner", "2"));
+    field(&mut wizard, &fixture, &key, &selected.key, "")?;
     reach_confirm(&mut wizard, &fixture, &key)?;
     field(&mut wizard, &fixture, &key, "back", "")?;
     field(&mut wizard, &fixture, &key, "tab-next", "")?;
-    field(&mut wizard, &fixture, &key, "field-name", "")?;
     field(&mut wizard, &fixture, &key, "name", "保留标题")?;
-    field(&mut wizard, &fixture, &key, "field-maker", "")?;
     field(&mut wizard, &fixture, &key, "maker", "保留作者")?;
     field(&mut wizard, &fixture, &key, "art-next", "")?;
-    fs::create_dir_all(fixture.library.join("OTHER/作品"))?;
+    fs::create_dir_all(fixture.library.join("OTHER/保留标题"))?;
     field(&mut wizard, &fixture, &key, "confirm", "")?;
     while wizard.busy() {
         event(&mut wizard, &fixture, register)?;
@@ -731,7 +738,7 @@ fn reopen_failed_file_handling_preserves_metadata_and_respects_an_existing_draft
     assert_ne!(draft["name"], "保留标题");
     assert_eq!(draft["maker"], "");
     assert_eq!(draft["entry"], "起動.exe");
-    assert_eq!(draft["runner"], "java");
+    assert_eq!(draft["runner"], "proton");
     assert_eq!(draft_mode(&wizard), 1);
     while wizard.busy() {
         event(&mut wizard, &fixture, register)?;
@@ -750,21 +757,14 @@ fn reopen_failed_file_handling_preserves_metadata_and_respects_an_existing_draft
     while wizard.busy() {
         event(&mut wizard, &fixture, register)?;
     }
-    field(&mut wizard, &fixture, new_key, "choose-entry", "")?;
     let page = wizard.page(new_key).unwrap();
-    assert_eq!(page.primary, "entry-next");
-    assert!(!page.accepts(page.revision, "entry-next", ""));
-    assert!(page.field("entry-path").unwrap().value.is_empty());
-    assert!(matches!(
-        page.field("runner").unwrap().control,
-        wdeck_protocol::Control::Choice { index: 0, .. }
-    ));
-    field(&mut wizard, &fixture, new_key, "entry-path", "new.exe")?;
-    field(&mut wizard, &fixture, new_key, "entry-next", "")?;
+    assert!(!page.tabs && page.field("entry-path").is_none() && page.field("runner").is_none());
+    let selected = page.fields.iter().find(|f| f.detail == "new.exe").unwrap();
+    field(&mut wizard, &fixture, new_key, &selected.key, "")?;
     field(&mut wizard, &fixture, new_key, "tab-next", "")?;
     let page = wizard.page(new_key).unwrap();
-    assert_eq!(page.field("field-name").unwrap().value, "保留标题");
-    assert_eq!(page.field("field-maker").unwrap().value, "保留作者");
+    assert_eq!(page.field("name").unwrap().value, "保留标题");
+    assert_eq!(page.field("maker").unwrap().value, "保留作者");
     Ok(())
 }
 
@@ -826,11 +826,11 @@ fn unsupported_reference_can_be_cancelled_before_choosing_copy() -> Result<()> {
     event(&mut wizard, &fixture, register)?;
     let page = wizard.page(key).unwrap();
     assert!(page.error.contains("复制到库"));
-    assert!(page
-        .fields
-        .iter()
-        .any(|field| field.key == "close" && field.label == "取消原地登记"));
-    field(&mut wizard, &fixture, key, "close", "")?;
+    assert!(page.fields.iter().any(|field| field.key == "cancel-import"
+        && field.footer.unwrap().nav == wdeck_protocol::Nav::Select));
+    field(&mut wizard, &fixture, key, "cancel-import", "")?;
+    assert_eq!(wizard.page(key).unwrap().cursor, "continue-import");
+    field(&mut wizard, &fixture, key, "confirm-cancel", "")?;
     while wizard.busy() {
         event(&mut wizard, &fixture, register)?;
     }
@@ -894,6 +894,7 @@ fn offline_existing_steam_metadata_update_keeps_entry_and_never_prepares_files()
     let fixture = Fixture::new()?;
     let mut wizard = fixture.open()?;
     let existing = Installation {
+        native_id: None,
         origin: None,
         id: Uuid::new_v4(),
         name: "Old title".into(),
@@ -919,21 +920,18 @@ fn offline_existing_steam_metadata_update_keeps_entry_and_never_prepares_files()
         .fields
         .iter()
         .any(|f| f.key == "inspect-pe"));
-    field(&mut wizard, &fixture, key, "field-name", "")?;
     field(&mut wizard, &fixture, key, "name", "New title")?;
     field(&mut wizard, &fixture, key, "category", "1")?;
-    field(&mut wizard, &fixture, key, "field-released", "")?;
     field(&mut wizard, &fixture, key, "released", "2023-02-29")?;
     assert!(!wizard.page(key).unwrap().error.is_empty());
     field(&mut wizard, &fixture, key, "released", "2024-02")?;
     field(&mut wizard, &fixture, key, "tab-next", "")?;
     let artwork = wizard.page(key).unwrap();
-    assert!(artwork.fields.iter().any(|f| f.key == "local-icon"));
-    assert!(artwork.fields.iter().any(|f| f.key == "local-logo"));
+    assert!(artwork.field("local-cover").unwrap().checked(""));
     assert!(!artwork.fields.iter().any(|f| f.key == "inspect-pe"));
     field(&mut wizard, &fixture, key, "tab-next", "")?;
     let location = wizard.page(key).unwrap();
-    assert!(location.note.contains("Steam"));
+    assert_eq!(location.field("runtime").unwrap().value, "Steam");
     assert!(location.field("destination").is_none());
     field(&mut wizard, &fixture, key, "art-next", "")?;
     let outcomes = field(&mut wizard, &fixture, key, "confirm", "")?;
@@ -975,25 +973,14 @@ fn editing_another_game_cannot_open_the_current_unrelated_draft() -> Result<()> 
     assert!(wizard.editing(&another.id));
     let editing = wizard.page(&key).unwrap();
     assert!(editing.title.contains(&existing.name));
-    assert_eq!(editing.field("field-name").unwrap().value, existing.name);
+    assert_eq!(editing.field("name").unwrap().value, existing.name);
     assert_eq!(
-        wizard
-            .page(&separate)
-            .unwrap()
-            .field("field-name")
-            .unwrap()
-            .value,
+        wizard.page(&separate).unwrap().field("name").unwrap().value,
         another.name
     );
-    field(&mut wizard, &fixture, &key, "field-name", "")?;
     field(&mut wizard, &fixture, &key, "name", "仅一号草稿")?;
     assert_eq!(
-        wizard
-            .page(&separate)
-            .unwrap()
-            .field("field-name")
-            .unwrap()
-            .value,
+        wizard.page(&separate).unwrap().field("name").unwrap().value,
         another.name
     );
     assert_eq!(wizard.page(DRAFT_TASK).unwrap().revision, revision);
@@ -1043,7 +1030,10 @@ fn failed_or_cancelled_installed_pe_read_keeps_editor_safe_and_local_art_availab
     event(&mut reopened, &fixture, register)?;
     let artwork = reopened.page(&key).unwrap();
     assert!(artwork.error.contains("无法读取"));
-    assert!(artwork.fields.iter().any(|field| field.key == "local-icon"));
+    assert!(artwork
+        .fields
+        .iter()
+        .any(|field| field.key == "local-cover"));
     assert!(!artwork
         .fields
         .iter()
@@ -1093,6 +1083,7 @@ fn open_edit_is_unique_and_idle_editor_does_not_prevent_quit() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut wizard = fixture.open()?;
     let existing = Installation {
+        native_id: None,
         origin: None,
         id: Uuid::new_v4(),
         name: "existing".into(),
@@ -1151,26 +1142,166 @@ fn early_entry_is_selected_by_path_and_survives_manifest_reordering() -> Result<
     fs::write(fixture.source.join("launcher.exe"), b"launcher")?;
     let mut wizard = fixture.open()?;
     let key = start_copy(&mut wizard, &fixture)?;
-    while wizard.page(&key).unwrap().primary != "choose-entry" {
+    while wizard.page(&key).unwrap().field("entry-file-0").is_none() {
         event(&mut wizard, &fixture, register)?;
     }
     assert!(wizard.busy());
-    field(&mut wizard, &fixture, &key, "choose-entry", "")?;
     let picker = wizard.page(&key).unwrap();
     assert!(picker.field("entry-path").is_none());
-    field(&mut wizard, &fixture, &key, "entry", "1")?;
-    field(&mut wizard, &fixture, &key, "entry-next", "")?;
+    assert!(!picker.tabs && picker.field("entry-file-1").is_none());
+    let original = picker.field("entry-file-0").unwrap().detail.clone();
+    field(&mut wizard, &fixture, &key, "entry-file-0", "")?;
     field(&mut wizard, &fixture, &key, "step-3", "")?;
     let early = wizard.page(&key).unwrap();
     assert!(!early.accepts(early.revision, "art-next", ""));
     let selected = early.field("entry-path-info-0").unwrap().detail.clone();
-    assert!(!selected.is_empty());
+    assert_eq!(selected, original);
     while wizard.busy() {
         event(&mut wizard, &fixture, register)?;
     }
     let ready = wizard.page(&key).unwrap();
     assert_eq!(ready.field("entry-path-info-0").unwrap().detail, selected);
     assert!(ready.accepts(ready.revision, "art-next", ""));
+    Ok(())
+}
+
+#[test]
+fn exe_hint_stays_with_its_directory_and_stale_cancel_cannot_erase_the_task() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::create_dir(f.source.join("bin"))?;
+    fs::write(f.source.join("bin/Run.EXE"), b"launch")?;
+    for (hint, selected) in [
+        ("bin/Run.EXE", true),
+        ("../outside.exe", false),
+        ("bin/gone.exe", false),
+    ] {
+        let mut w = f.open()?;
+        let mut pick = folder(f.source.clone());
+        pick.entry_hint = Some(hint.into());
+        w.add_from(&f.db, pick)?;
+        field(&mut w, &f, DRAFT_TASK, "mode", "1")?;
+        let out = field(&mut w, &f, DRAFT_TASK, "start", "")?;
+        let [Outcome::Show(key)] = out.as_slice() else {
+            panic!("expected task")
+        };
+        event(&mut w, &f, register)?;
+        let initial = w.page(key).unwrap();
+        assert_eq!(initial.tabs, !hint.starts_with(".."));
+        field(&mut w, &f, key, "cancel-import", "")?;
+        let prompt = w.page(key).unwrap();
+        assert_eq!(prompt.cursor, "continue-import");
+        assert!(prompt.import.is_some());
+        while w.busy() {
+            event(&mut w, &f, register)?;
+        }
+        assert!(w.page(key).unwrap().field("confirm-cancel").is_some());
+        w.back(&f.db, key)?;
+        assert!(w
+            .field(
+                &f.db,
+                key,
+                prompt.revision,
+                "confirm-cancel",
+                "".into(),
+                register
+            )?
+            .is_empty());
+        assert!(!w.busy());
+        let ready = w.page(key).unwrap();
+        assert_eq!(ready.tabs, selected, "{hint}");
+        if selected {
+            field(&mut w, &f, key, "step-3", "")?;
+            assert_eq!(
+                w.page(key)
+                    .unwrap()
+                    .field("entry-path-info-0")
+                    .unwrap()
+                    .detail,
+                hint
+            );
+        } else {
+            assert!(ready.field("entry-file-1").is_some());
+        }
+        field(&mut w, &f, key, "cancel-import", "")?;
+        field(&mut w, &f, key, "confirm-cancel", "")?;
+        while w.busy() {
+            event(&mut w, &f, register)?;
+        }
+        assert!(w.page(key).is_none());
+        assert!(f.source.join("bin/Run.EXE").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn unrecognized_entry_can_only_come_from_a_page_of_the_sealed_manifest() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::remove_file(f.source.join("起動.exe"))?;
+    for i in 0..35 {
+        fs::write(f.source.join(format!("file{i:02}")), b"data")?;
+    }
+    let mut w = f.open()?;
+    let key = start_copy(&mut w, &f)?;
+    while w.busy() {
+        event(&mut w, &f, register)?;
+    }
+    let page = w.page(&key).unwrap();
+    assert_eq!(
+        page.fields
+            .iter()
+            .filter(|field| field.key.starts_with("entry-file-"))
+            .count(),
+        32
+    );
+    assert!(!page.accepts(page.revision, "entry-file-33", ""));
+    assert!(!page.accepts(page.revision, "entry-path", "../escape"));
+    field(&mut w, &f, &key, "runner", "1")?;
+    field(&mut w, &f, &key, "entries-next", "")?;
+    field(&mut w, &f, &key, "entry-file-33", "")?;
+    field(&mut w, &f, &key, "step-3", "")?;
+    let preview = w.page(&key).unwrap();
+    assert_eq!(preview.field("entry-path-info-0").unwrap().detail, "file33");
+    assert_eq!(preview.field("runtime").unwrap().value, "Linux 本地");
+    assert!(preview.field("destination").is_none());
+    reach_confirm(&mut w, &f, &key)?;
+    field(&mut w, &f, &key, "confirm", "")?;
+    while w.busy() {
+        event(&mut w, &f, register)?;
+    }
+    assert_eq!(f.count()?, 1);
+    Ok(())
+}
+
+#[test]
+fn single_file_progress_has_a_total_without_preflight_and_no_stale_actions() -> Result<()> {
+    let f = Fixture::new()?;
+    let input = f.source.join("起動.exe");
+    let bytes = 5 * 1024 * 1024;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&input)?
+        .set_len(bytes)?;
+    let mut w = f.open()?;
+    w.add_from(&f.db, file(input))?;
+    field(&mut w, &f, DRAFT_TASK, "mode", "1")?;
+    let out = field(&mut w, &f, DRAFT_TASK, "start", "")?;
+    let [Outcome::Show(key)] = out.as_slice() else {
+        panic!("expected task")
+    };
+    let mut received = false;
+    while w.busy() {
+        let revision = w.page(key).unwrap().revision;
+        if matches!(event(&mut w, &f, register)?.as_slice(), [Outcome::Progress(k)] if k == key) {
+            let page = w.page(key).unwrap();
+            assert_eq!(page.revision, revision);
+            let header = page.import.unwrap();
+            assert_eq!(header.total, Some(bytes));
+            assert!(header.done.is_some_and(|n| n > 0 && n <= bytes));
+            received = true;
+        }
+    }
+    assert!(received);
+    assert_eq!(w.page(key).unwrap().import.unwrap().done, Some(bytes));
     Ok(())
 }
 
@@ -1186,21 +1317,19 @@ fn copy_and_editor_are_independent_until_review() -> Result<()> {
         // Deliver creation, but deliberately withhold the copy completion.
         event(&mut wizard, &fixture, register)?;
         let waiting = wizard.page(&key).unwrap();
-        assert!(waiting.tabs && !waiting.progress.is_empty());
-        assert!(waiting.field("search-vndb").is_some());
-        assert!(!waiting.accepts(waiting.revision, "art-next", ""));
-        field(&mut wizard, &fixture, &key, "step-2", "")?;
-        let gallery = wizard.page(&key).unwrap();
-        assert!(gallery.field("local-icon").is_some());
-        assert!(gallery.field("inspect-pe").is_none());
-        field(&mut wizard, &fixture, &key, "step-3", "")?;
-        field(&mut wizard, &fixture, &key, "destination", "自定目录")?;
-        let location = wizard.page(&key).unwrap();
-        assert!(location.field("choose-entry").is_none());
+        assert!(!waiting.tabs && waiting.progress.is_empty());
+        assert_eq!(waiting.import.as_ref().unwrap().step, 1);
+        assert!(waiting.field("query").is_none());
+        while wizard.page(&key).unwrap().field("entry-file-0").is_none() {
+            event(&mut wizard, &fixture, register)?;
+        }
+        field(&mut wizard, &fixture, &key, "entry-file-0", "")?;
+        let pending = wizard.page(&key).unwrap();
+        assert_eq!(pending.import.as_ref().unwrap().step, 2);
+        assert!(pending.tabs && pending.field("search-vndb").is_some());
+        assert!(!pending.accepts(pending.revision, "art-next", ""));
         field(&mut wizard, &fixture, &key, "step-1", "")?;
-        field(&mut wizard, &fixture, &key, "field-name", "")?;
         field(&mut wizard, &fixture, &key, "name", "已编辑")?;
-        field(&mut wizard, &fixture, &key, "field-maker", "")?;
         let open = wizard.page(&key).unwrap();
         while wizard.busy() {
             event(&mut wizard, &fixture, register)?;
@@ -1210,33 +1339,31 @@ fn copy_and_editor_are_independent_until_review() -> Result<()> {
         assert!(open.preserves_edit(&ready, "maker"));
         field(&mut wizard, &fixture, &key, "maker", "制作方")?;
         let page = wizard.page(&key).unwrap();
-        assert_eq!(page.field("field-name").unwrap().value, "已编辑");
-        if multi {
-            assert_eq!(page.primary, "choose-entry");
-            field(&mut wizard, &fixture, &key, "choose-entry", "")?;
-            field(&mut wizard, &fixture, &key, "entry-path", "起動.exe")?;
-            field(&mut wizard, &fixture, &key, "entry-next", "")?;
-            assert_eq!(wizard.page(&key).unwrap().step, 1);
-        }
-        field(&mut wizard, &fixture, &key, "step-2", "")?;
-        assert!(wizard.page(&key).unwrap().field("inspect-pe").is_some());
+        assert_eq!(page.field("name").unwrap().value, "已编辑");
         field(&mut wizard, &fixture, &key, "step-3", "")?;
-        assert_eq!(
-            wizard
-                .page(&key)
-                .unwrap()
-                .field("destination")
-                .unwrap()
-                .value,
-            "自定目录"
-        );
+        let preview = wizard.page(&key).unwrap();
+        assert_eq!(preview.recent.as_ref().unwrap().title, "已编辑");
+        assert!(preview.field("destination").is_none());
+        assert!(!preview.accepts(preview.revision, "destination", "../任意目录"));
+        assert_eq!(preview.field("choose-entry").is_some(), multi);
+        if multi {
+            field(&mut wizard, &fixture, &key, "choose-entry", "")?;
+            let entries = wizard.page(&key).unwrap();
+            let exe = entries
+                .fields
+                .iter()
+                .find(|f| f.detail == "起動.exe")
+                .unwrap();
+            field(&mut wizard, &fixture, &key, &exe.key, "")?;
+            assert_eq!(wizard.page(&key).unwrap().step, 3);
+        }
         field(&mut wizard, &fixture, &key, "art-next", "")?;
         assert_eq!(fixture.count()?, 0);
         field(&mut wizard, &fixture, &key, "confirm", "")?;
         while wizard.busy() {
             event(&mut wizard, &fixture, register)?;
         }
-        assert!(fixture.library.join("OTHER/自定目录/起動.exe").exists());
+        assert!(fixture.library.join("OTHER/已编辑/起動.exe").exists());
     }
     Ok(())
 }
@@ -1250,10 +1377,11 @@ fn numbering_needs_a_leaf_conflict_and_rechecks_the_original_after_races() -> Re
     wizard.back(&fixture.db, &key)?;
     field(&mut wizard, &fixture, &key, "tab-prev", "")?;
     let location = wizard.page(&key).unwrap();
-    assert!(location.field("destination").is_some());
+    assert!(location.field("destination").is_none());
     assert!(location.field("suffix-folder").is_none());
     let base = "Story (2024)";
-    field(&mut wizard, &fixture, &key, "destination", base)?;
+    field(&mut wizard, &fixture, &key, "step-1", "")?;
+    field(&mut wizard, &fixture, &key, "name", base)?;
     field(&mut wizard, &fixture, &key, "art-next", "")?;
     assert!(wizard.page(&key).unwrap().field("suffix-folder").is_none());
     let category = fixture.library.join("OTHER");
@@ -1933,10 +2061,14 @@ fn explicit_move_requires_two_fresh_confirmations_and_preserves_inode() -> Resul
     while wizard.busy() {
         outcomes.extend(event(&mut wizard, &fixture, register)?);
     }
-    assert!(matches!(
-        outcomes.as_slice(),
-        [Outcome::Published(_), Outcome::Notify(_)]
-    ));
+    outcomes.retain(|out| !matches!(out, Outcome::Progress(_)));
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [Outcome::Published(_), Outcome::Notify(_)]
+        ),
+        "{outcomes:?}"
+    );
     let moved = fs::metadata(target.join("起動.exe"))?;
     assert_eq!(
         (moved.dev(), moved.ino(), moved.mode()),
@@ -1964,10 +2096,16 @@ fn move_refuses_a_working_directory_and_watched_changes_after_verification() -> 
         .spawn()?;
     field(&mut wizard, &fixture, &key, "confirm", "")?;
     field(&mut wizard, &fixture, &key, "confirm-move", "")?;
-    event(&mut wizard, &fixture, |_, _, _| {
-        panic!("occupied source moved")
-    })?;
-    assert!(wizard.page(&key).unwrap().error.contains("请先关闭"));
+    while wizard.busy() {
+        event(&mut wizard, &fixture, |_, _, _| {
+            panic!("occupied source moved")
+        })?;
+    }
+    assert!(
+        wizard.page(&key).unwrap().error.contains("请先关闭"),
+        "{:?}",
+        wizard.page(&key).unwrap().error
+    );
     assert!(fixture.source.is_dir());
     drop(other.stdin.take());
     assert!(other.wait()?.success());
@@ -2059,6 +2197,7 @@ fn metadata_worker_stays_busy_after_closing_its_page() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut wizard = fixture.open()?;
     let existing = Installation {
+        native_id: None,
         origin: None,
         id: Uuid::new_v4(),
         name: "existing".into(),
@@ -2079,11 +2218,11 @@ fn metadata_worker_stays_busy_after_closing_its_page() -> Result<()> {
         panic!("missing edit page");
     };
     field(&mut wizard, &fixture, key, "tab-next", "")?;
-    field(&mut wizard, &fixture, key, "local-icon", "")?;
+    field(&mut wizard, &fixture, key, "local-cover", "")?;
     wizard.select(
         &fixture.db,
         key,
-        Pick::Icon,
+        Pick::Cover,
         file(fixture.source.join("missing-local-image.png")),
     )?;
     assert!(wizard.busy());
@@ -2267,7 +2406,7 @@ fn applying_library_default_updates_only_an_empty_uncustomized_draft() -> Result
     assert_eq!(
         page.fields
             .iter()
-            .find(|field| field.key == "pick-root")
+            .find(|field| field.key == "library-root")
             .unwrap()
             .value,
         next.to_string_lossy()
@@ -2284,7 +2423,7 @@ fn applying_library_default_updates_only_an_empty_uncustomized_draft() -> Result
     assert_eq!(
         page.fields
             .iter()
-            .find(|field| field.key == "pick-root")
+            .find(|field| field.key == "library-root")
             .unwrap()
             .value,
         next.to_string_lossy()
@@ -2311,23 +2450,12 @@ fn sandbox_reads_real_pe_and_caches_png_without_exposing_source_directory() -> R
         worker: PathBuf::from(env!("CARGO_BIN_EXE_wdeck-workflow-metadata")),
     }));
     let key = start_copy(&mut wizard, &fixture)?;
-    for _ in 0..10 {
-        if wizard
-            .page(&key)
-            .unwrap()
-            .fields
-            .iter()
-            .any(|field| field.key == "inspect-pe")
-        {
-            break;
-        }
+    while wizard.page(&key).unwrap().field("entry-file-0").is_none() {
         event(&mut wizard, &fixture, register)?;
     }
-    // The EXE is available before the file task has reported completion.
+    field(&mut wizard, &fixture, &key, "entry-file-0", "")?;
     let early = wizard.page(&key).unwrap();
-    assert!(early.field("inspect-pe").is_some());
-    assert!(!early.accepts(early.revision, "art-next", ""));
-    field(&mut wizard, &fixture, &key, "inspect-pe", "")?;
+    assert!(early.tabs && !early.accepts(early.revision, "art-next", ""));
     while wizard.busy() {
         event(&mut wizard, &fixture, register)?;
     }
@@ -2338,6 +2466,9 @@ fn sandbox_reads_real_pe_and_caches_png_without_exposing_source_directory() -> R
     );
     field(&mut wizard, &fixture, &key, "tab-next", "")?;
     field(&mut wizard, &fixture, &key, "tab-next", "")?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
     let gallery = wizard.page(&key).unwrap();
     let icon = gallery
         .fields
@@ -2350,8 +2481,8 @@ fn sandbox_reads_real_pe_and_caches_png_without_exposing_source_directory() -> R
         assert!(wizard.page(&key).unwrap().field(role).is_some());
     }
     field(&mut wizard, &fixture, &key, "back", "")?;
-    field(&mut wizard, &fixture, &key, "local-icon", "")?;
-    wizard.select(&fixture.db, &key, Pick::Icon, file(input))?;
+    field(&mut wizard, &fixture, &key, "local-cover", "")?;
+    wizard.select(&fixture.db, &key, Pick::Cover, file(input))?;
     event(&mut wizard, &fixture, register)?;
     assert!(
         wizard.page(&key).unwrap().error.is_empty(),
@@ -2372,7 +2503,7 @@ fn sandbox_reads_real_pe_and_caches_png_without_exposing_source_directory() -> R
         .unwrap()
         .fields
         .iter()
-        .any(|field| field.key == "show-icon"));
+        .any(|field| field.key == "local-picture-0" && field.primary));
     assert_eq!(fs::read_dir(&fixture.art)?.count(), 0);
     let persisted: String = fixture.db.query_row(
         "SELECT data FROM workflow_tasks WHERE task_key=?",
@@ -2407,16 +2538,13 @@ fn installed_editor_reads_pe_and_applies_multiple_sizes_without_reimporting() ->
         worker: PathBuf::from(env!("CARGO_BIN_EXE_wdeck-workflow-metadata")),
     }));
     let key = start_edit(&mut wizard, &fixture, existing.clone())?;
-    assert!(wizard.events().is_empty());
-    field(&mut wizard, &fixture, &key, "tab-prev", "")?;
-    field(&mut wizard, &fixture, &key, "inspect-pe", "")?;
+    assert!(wizard.busy());
     event(&mut wizard, &fixture, register)?;
     let metadata = wizard.page(&key).unwrap();
     assert!(metadata.error.is_empty(), "{}", metadata.error);
-    field(&mut wizard, &fixture, &key, "tab-next", "")?;
     for (key_name, expected, action) in [
-        ("field-name", "wDeck Media Test", "back"),
-        ("field-maker", "Fixture Studio", "adopt-pe"),
+        ("pick-name", "wDeck Media Test", "back"),
+        ("pick-maker", "Fixture Studio", "value-0"),
     ] {
         field(&mut wizard, &fixture, &key, key_name, "")?;
         assert!(wizard
@@ -2424,24 +2552,30 @@ fn installed_editor_reads_pe_and_applies_multiple_sizes_without_reimporting() ->
             .unwrap()
             .fields
             .iter()
-            .any(|f| f.key == "adopt-pe" && f.label == expected));
+            .any(|f| f.key == "value-0" && f.label == expected));
         field(&mut wizard, &fixture, &key, action, "")?;
     }
     field(&mut wizard, &fixture, &key, "tab-next", "")?;
+    while wizard.busy() {
+        event(&mut wizard, &fixture, register)?;
+    }
     let artwork = wizard.page(&key).unwrap();
     let frame_key = |size: &str| {
         artwork
             .fields
             .iter()
-            .find(|f| f.key.starts_with("pe-icon-") && f.label.contains(size))
+            .find(|f| f.key.starts_with("pe-icon-") && f.value.contains(size))
             .unwrap()
             .key
             .clone()
     };
-    assert!(artwork.field("inspect-pe").unwrap().inline);
-    assert_eq!(artwork.field("inspect-pe").unwrap().label, "从 EXE 选择");
+    assert!(artwork.field("inspect-pe").is_none());
     let small = frame_key("16 × 16");
     let large = frame_key("64 × 64");
+    for key in [&small, &frame_key("32 × 32"), &large] {
+        assert!(matches!(&artwork.field(key).unwrap().control,
+            wdeck_protocol::Control::Image(path) if Path::new(path).is_file()));
+    }
     field(&mut wizard, &fixture, &key, &small, "")?;
     event(&mut wizard, &fixture, register)?;
     let small_artwork = wizard.page(&key).unwrap();
@@ -2466,7 +2600,7 @@ fn installed_editor_reads_pe_and_applies_multiple_sizes_without_reimporting() ->
     event(&mut wizard, &fixture, register)?;
     let artwork = wizard.page(&key).unwrap();
     assert!(artwork.error.contains("无法读取"));
-    assert!(artwork.fields.iter().any(|f| f.key == "show-icon"
+    assert!(artwork.fields.iter().any(|f| f.primary
         && matches!(&f.control,wdeck_protocol::Control::Image(path) if path==&selected)));
     assert_eq!(fs::read_dir(&fixture.art)?.count(), 0);
     field(&mut wizard, &fixture, &key, "art-next", "")?;

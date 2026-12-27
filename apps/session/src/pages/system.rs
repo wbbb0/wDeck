@@ -262,6 +262,7 @@ impl Core {
     pub(crate) fn busy_except_frontend(&self) -> bool {
         self.disk.busy()
             || self.updater.active()
+            || self.updater.banana.writing()
             || self.run.steam_starting
             || self.updater.restart.is_some()
             || self.control.startup.writing()

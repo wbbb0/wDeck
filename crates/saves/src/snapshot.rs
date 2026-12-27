@@ -69,6 +69,8 @@ impl DirectoryIdentity {
 pub(crate) struct RootsIdentity {
     game: Option<DirectoryIdentity>,
     prefix: Option<DirectoryIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    emulator: Option<DirectoryIdentity>,
 }
 
 impl RootsIdentity {
@@ -87,13 +89,15 @@ impl RootsIdentity {
         // Older prefix-only restores may have started without a game guard.
         Ok(((!uses_game && self.game.is_none())
             || matches(self.game.as_ref(), roots.game.as_ref())?)
-            && matches(self.prefix.as_ref(), roots.prefix.as_ref())?)
+            && matches(self.prefix.as_ref(), roots.prefix.as_ref())?
+            && matches(self.emulator.as_ref(), roots.emulator.as_ref())?)
     }
 }
 
 pub(crate) struct Roots {
     game: Option<Dir>,
     prefix: Option<Dir>,
+    emulator: Option<Dir>,
 }
 
 impl Roots {
@@ -105,6 +109,12 @@ impl Roots {
         let mut bases = BTreeSet::new();
         for target in targets {
             validate_target(target)?;
+            if (target.base == SaveBase::Emulator) != paths.emulator.is_some() {
+                return Err(fail(
+                    SaveIssue::UnsafePath,
+                    "save root does not match this installation",
+                ));
+            }
             bases.insert(target.base);
         }
         let game = if bases.contains(&SaveBase::Game) || lock.game.is_some() {
@@ -123,18 +133,29 @@ impl Roots {
         } else {
             None
         };
-        Ok(Self { game, prefix })
+        let emulator = lock.check_emulator(paths)?;
+        Ok(Self {
+            game,
+            prefix,
+            emulator,
+        })
     }
 
-    pub fn identity(&self) -> Result<(Option<Identity>, Option<Identity>)> {
-        Ok((
+    pub fn identity(&self) -> Result<[Option<Identity>; 3]> {
+        Ok([
             self.game.as_ref().map(Dir::identity).transpose()?,
             self.prefix.as_ref().map(Dir::identity).transpose()?,
-        ))
+            self.emulator.as_ref().map(Dir::identity).transpose()?,
+        ])
     }
 
     pub fn durable_identity(&self) -> Result<RootsIdentity> {
         Ok(RootsIdentity {
+            emulator: self
+                .emulator
+                .as_ref()
+                .map(DirectoryIdentity::capture)
+                .transpose()?,
             game: self
                 .game
                 .as_ref()
@@ -152,6 +173,7 @@ impl Roots {
         match base {
             SaveBase::Game => &self.game,
             SaveBase::Prefix => &self.prefix,
+            SaveBase::Emulator => &self.emulator,
         }
         .as_ref()
         .ok_or_else(|| fail(SaveIssue::Unavailable, "save root is unavailable"))
@@ -172,6 +194,12 @@ pub(crate) fn validate_target(target: &SaveSelection) -> Result<()> {
         })
     {
         return Err(fail(SaveIssue::UnsafePath, "unsafe save path"));
+    }
+    if target.base == SaveBase::Emulator && !crate::emulator::valid(&parts) {
+        return Err(fail(
+            SaveIssue::UnsafePath,
+            "outside committed emulator save data",
+        ));
     }
     if target.base == SaveBase::Prefix {
         let safe = match parts.as_slice() {
@@ -247,6 +275,9 @@ fn portable(game: &Dir, base: &Path, candidates: &mut Vec<SaveCandidate>) -> Res
 /// Check only the install root, the selected executable's directory, and
 /// immediate children of real Proton buckets. Never follow a user link.
 pub(crate) fn discover(paths: &SaveRoots, game: &Dir) -> Result<Vec<SaveCandidate>> {
+    if let Some(root) = &paths.emulator {
+        return crate::emulator::discover(root);
+    }
     let mut candidates = Vec::new();
     portable(game, Path::new(""), &mut candidates)?;
     if let Some(entry) = &paths.entry_dir {
@@ -1526,6 +1557,7 @@ mod tests {
         fs::create_dir(&game)?;
         fs::write(game.join("save.dat"), b"save")?;
         let paths = SaveRoots {
+            emulator: None,
             game,
             entry_dir: None,
             prefix: None,
@@ -1579,6 +1611,7 @@ mod tests {
         fs::create_dir(&game)?;
         fs::write(game.join("save.dat"), b"first")?;
         let paths = SaveRoots {
+            emulator: None,
             game,
             entry_dir: None,
             prefix: None,
@@ -1664,6 +1697,7 @@ mod tests {
         fs::create_dir(&game)?;
         fs::write(game.join("save.dat"), b"first")?;
         let paths = SaveRoots {
+            emulator: None,
             game,
             entry_dir: None,
             prefix: None,

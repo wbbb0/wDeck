@@ -98,9 +98,14 @@ fn igdb_excludes_screenshots_and_non_developers() {
     let w=igdb::details(&json!({"id":123,"name":"Example","cover":{"image_id":"co123","width":400,"height":640},
         "artworks":[{"image_id":"ar987","width":1920,"height":1080},{"image_id":"../../../etc/passwd"}],
         "screenshots":[{"image_id":"sc789"}],
+        "platforms":[{"name":"Nintendo Switch 2"},{"name":"Nintendo Switch 2"},{}],
         "involved_companies":[{"company":{"id":1,"name":"Dev"},"developer":true},{"company":{"id":2,"name":"Publisher"},"developer":false}]
     })).unwrap();
     assert_eq!(w.id, "igdb:123");
+    assert_eq!(w.platforms, ["Nintendo Switch 2"]);
+    assert_eq!(w.platform_match(&["Nintendo Switch"]), Some(false));
+    assert_eq!(w.platform_match(&["Nintendo Switch2"]), Some(true));
+    assert_eq!(w.platform_match(&[]), None);
     assert_eq!(w.images.len(), 2);
     assert_eq!(w.artwork(None).landscape.len(), 1);
     assert_eq!(w.developers.len(), 1);

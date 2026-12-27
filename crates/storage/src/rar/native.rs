@@ -430,6 +430,7 @@ fn extract(first: &str, context: &mut Context) -> Result<()> {
     let library = Library::open()?;
     let archive = Archive::open(&library, first, context)?;
     let mut paths = HashMap::new();
+    let mut notices = 0;
     while let Some((header, name)) = archive.header(context)? {
         context.encrypted |= header.flags & 4 != 0;
         if header.flags & SPLIT_BEFORE != 0 {
@@ -491,6 +492,13 @@ fn extract(first: &str, context: &mut Context) -> Result<()> {
             file.sync_all()?;
         }
         parent.sync()?;
+        if !directory
+            && notices < crate::ENTRY_PREVIEW_LIMIT
+            && crate::EntryKind::from_name(&path).is_some()
+        {
+            super::preview::report(&path, length);
+            notices += 1;
+        }
     }
     if paths.is_empty() {
         return Err(problem(Issue::InvalidArchive, "RAR archive has no entries"));

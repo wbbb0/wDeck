@@ -125,6 +125,7 @@ impl Workflow {
         choose_source(
             &mut draft,
             PickedPath {
+                entry_hint: None,
                 path,
                 directory: source.directory,
             },

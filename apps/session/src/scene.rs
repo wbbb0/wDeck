@@ -1342,6 +1342,7 @@ impl Core {
                 if let Some(role) = self.focus.active().and_then(|a| a.role) {
                     let nav = match action {
                         Navigation::Select if role == Role::Files => Nav::Close,
+                        Navigation::Select if role == Role::Import => Nav::Select,
                         Navigation::Select | Navigation::RightTrigger => return Ok(()),
                         _ => navigation(action),
                     };

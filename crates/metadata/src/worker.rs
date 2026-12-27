@@ -43,6 +43,7 @@ pub enum WorkerResponse {
     Releases { page: ReleasePage },
     Image { image: CachedImage },
     Pe { evidence: PeEvidence },
+    Nup { evidence: crate::NupEvidence },
     Error { error: MetadataError },
 }
 

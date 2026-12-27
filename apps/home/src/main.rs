@@ -173,6 +173,13 @@ impl Home {
             Field::new("profile", "选择输入布局").glyph("gamepad"),
             Field::new("settings", "游戏设置").glyph("settings"),
         ]);
+        if !g.running
+            && g.available
+            && g.runner.platform().is_some()
+            && g.readiness == Some(RunnerReadiness::Prepare)
+        {
+            menu.push(Field::new("prepare", "提前准备").glyph("download").action());
+        }
         if g.outside_library && g.runner != Runner::Steam {
             menu.push(
                 Field::new("relocate", "移动到库")
@@ -205,6 +212,15 @@ impl Home {
             }));
         p.cursor = index.to_string();
         if !sort {
+            p.push(
+                Field::new("platform", "游戏平台").choice(
+                    std::iter::once("全部平台").chain(PlatformId::ALL.iter().map(|id| id.label())),
+                    PlatformId::ALL
+                        .iter()
+                        .position(|id| Some(*id) == lib.platform)
+                        .map_or(0, |i| i + 1),
+                ),
+            );
             p.push(
                 Field::new("category", "游戏类型").value(if lib.category.is_empty() {
                     "全部类型"
@@ -297,6 +313,16 @@ impl Home {
             return;
         }
         match self.layout.as_str() {
+            "filter" if key == "platform" => {
+                if let Some(index) = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&i| i <= PlatformId::ALL.len())
+                {
+                    let platform = index.checked_sub(1).map(|i| PlatformId::ALL[i]);
+                    self.current().platform_condition(platform);
+                }
+            }
             "filter" if key == "category" => self.category_filter(c),
             "filter" if key == "maker" => self.maker_filter(c, None),
             "filter" if key == "clear" => self.current().clear_conditions(),
@@ -357,6 +383,7 @@ impl Home {
             "game" => {
                 let action = match key {
                     "settings" => GameAction::Settings,
+                    "prepare" => GameAction::Prepare,
                     "details" => GameAction::Details,
                     "metadata" => GameAction::Metadata,
                     "relocate" => GameAction::Relocate,
@@ -607,6 +634,12 @@ impl Home {
                 id: game.id.as_str().into(),
                 title: game.name.as_str().into(),
                 detail: game.origin().into(),
+                platform: game.runner.platform().map_or("", PlatformId::label).into(),
+                icon: if game.art.cover.is_empty() && !game.art.icon.is_empty() {
+                    c.image(&game.art.icon, Size::Icon)
+                } else {
+                    Default::default()
+                },
                 pix: c.image(&game.art.cover, Size::Cover),
                 favorite: game.favorite,
                 running: game.running,
@@ -885,6 +918,39 @@ mod tests {
         g.available = false;
         assert_eq!(g.action(), "切回");
         assert_eq!(g.primary_action(), GameAction::Play);
+    }
+
+    #[test]
+    fn runner_action_is_bound_to_the_displayed_state_and_running_windows_have_priority() {
+        let mut game = Game {
+            runner: Runner::Emulated(PlatformId::Switch2),
+            available: true,
+            ..Default::default()
+        };
+        assert_eq!(game.primary_action(), GameAction::Details);
+        for state in [
+            RunnerReadiness::Install,
+            RunnerReadiness::Busy,
+            RunnerReadiness::Prepare,
+            RunnerReadiness::Unavailable,
+            RunnerReadiness::Unsupported,
+        ] {
+            game.readiness = Some(state);
+            assert_eq!(game.action(), state.label());
+            let command = game.primary_action();
+            game.readiness = Some(RunnerReadiness::Ready);
+            assert_eq!(command, GameAction::Runner(state));
+            assert_ne!(command, game.primary_action());
+            assert_eq!(game.primary_action(), GameAction::Play);
+        }
+        game.readiness = Some(RunnerReadiness::Install);
+        game.available = false;
+        assert_eq!(game.primary_action(), GameAction::Details);
+        game.running = true;
+        assert_eq!(game.action(), "切回");
+        game.paused = true;
+        assert_eq!(game.action(), "唤醒");
+        assert_eq!(game.primary_action(), GameAction::Play);
     }
 
     #[test]

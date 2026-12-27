@@ -21,6 +21,9 @@ mod library_transfer;
 mod motion;
 mod network;
 mod notices;
+#[cfg(test)]
+#[path = "../../../tests/fixtures/nup.rs"]
+mod nup;
 mod osk;
 mod pages;
 mod pause;

@@ -839,6 +839,7 @@ fn reference_indexes_metadata_and_rejects_same_size_entry_replacements() -> Resu
     fs::write(&native, b"#!/bin/sh")?;
     fs::set_permissions(&native, fs::Permissions::from_mode(0o755))?;
     fs::File::create(fixture.source.join("data.pak"))?.set_len(1024 * 1024 * 1024)?;
+    fs::File::create(fixture.source.join("Game.NuP"))?.set_len(8 * 1024 * 1024 * 1024)?;
     let read_count = || -> Result<u64> {
         let io = fs::read_to_string("/proc/thread-self/io")?;
         Ok(io
@@ -855,12 +856,15 @@ fn reference_indexes_metadata_and_rejects_same_size_entry_replacements() -> Resu
         .entries
         .iter()
         .any(|e| e.kind == EntryKind::NativeExecutable));
+    assert!(prepared.entries.iter().any(|candidate| {
+        candidate.path == Path::new("Game.NuP") && candidate.kind == EntryKind::Nup
+    }));
     assert!(prepared.contains_file(Path::new("data.pak")));
     assert!(!prepared.contains_file(Path::new("save")));
     verify_for_publish(&job, &Cancellation::default())?;
     let read = read_count()? - before;
     eprintln!(
-        "1 GiB reference prepare + verify: {:?}, {read} rchar",
+        "9 GiB reference prepare + verify: {:?}, {read} rchar",
         start.elapsed()
     );
     assert!(read < 8 * 1024 * 1024, "full payload was read");

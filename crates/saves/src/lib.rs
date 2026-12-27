@@ -3,6 +3,7 @@
 
 #![cfg(target_os = "linux")]
 
+mod emulator;
 pub mod exchange;
 mod restore;
 mod snapshot;
@@ -82,6 +83,9 @@ pub struct SaveRoots {
     pub game: PathBuf,
     /// Relative parent of the selected executable. Never explore sibling games.
     pub entry_dir: Option<PathBuf>,
+    /// A per-install private emulator directory. When set, the game is only
+    /// an origin/lock anchor, never a source of save candidates or targets.
+    pub emulator: Option<PathBuf>,
     /// An app-owned Proton pfx directory, if used by this installation.
     pub prefix: Option<PathBuf>,
 }
@@ -91,6 +95,7 @@ pub struct SaveRoots {
 pub enum SaveBase {
     Game,
     Prefix,
+    Emulator,
 }
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -196,6 +201,12 @@ fn check_clearance(
     clearance: Option<&Clearance>,
     cancel: &Cancellation,
 ) -> Result<()> {
+    if paths.emulator.is_some() {
+        return Err(fail(
+            SaveIssue::UnsafePath,
+            "emulator saves cannot be cleared or exchanged",
+        ));
+    }
     let game_targets: Vec<_> = selected
         .iter()
         .filter(|selection| selection.base == SaveBase::Game)
@@ -279,6 +290,7 @@ pub struct InstallGuard {
     store_identity: Identity,
     _lock: File,
     game: Option<(Identity, File)>,
+    emulator: Option<(Identity, File)>,
 }
 
 impl SaveStore {
@@ -324,6 +336,7 @@ impl SaveStore {
             store_identity: self.root.identity()?,
             _lock: lock,
             game: None,
+            emulator: None,
         })
     }
 
@@ -338,18 +351,31 @@ impl SaveStore {
         let mut guard = self.lock(install)?;
         let game = Dir::open(&roots.game)?;
         check_origin(&game, origin)?;
-        let identity = game.identity()?;
         let directory = self.root.ensure_child(OsStr::new(".game-locks"), 0o700)?;
         directory.check_private()?;
-        let key = format!("{:x}", Sha256::digest(serde_json::to_vec(&identity)?));
-        let lock = exclusive_lock(&directory, OsStr::new(&key))?;
-        if Dir::open(&roots.game)?.identity()? != identity {
-            return Err(fail(
-                SaveIssue::Changed,
-                "game directory changed while acquiring its lock",
-            ));
+        let lock_dir = |dir: &Dir, path: &Path| -> Result<(Identity, File)> {
+            let identity = dir.identity()?;
+            let key = format!("{:x}", Sha256::digest(serde_json::to_vec(&identity)?));
+            let lock = exclusive_lock(&directory, OsStr::new(&key))?;
+            if Dir::open(path)?.identity()? != identity {
+                return Err(fail(
+                    SaveIssue::Changed,
+                    "directory changed while acquiring its lock",
+                ));
+            }
+            Ok((identity, lock))
+        };
+        guard.game = Some(lock_dir(&game, &roots.game)?);
+        if let Some(path) = &roots.emulator {
+            if roots.prefix.is_some() {
+                return Err(fail(
+                    SaveIssue::UnsafePath,
+                    "conflicting private save roots",
+                ));
+            }
+            let dir = emulator::ensure_private(path, install)?;
+            guard.emulator = Some(lock_dir(&dir, path)?);
         }
-        guard.game = Some((identity, lock));
         Ok(guard)
     }
 
@@ -389,6 +415,7 @@ impl SaveStore {
         self.check_guard(lock)?;
         let game = Dir::open(&roots.game)?;
         lock.check_game(&game)?;
+        lock.check_emulator(roots)?;
         snapshot::discover(roots, &game)
     }
 
@@ -629,6 +656,21 @@ fn exclusive_lock(room: &Dir, name: &OsStr) -> Result<File> {
 }
 
 impl InstallGuard {
+    fn check_emulator(&self, roots: &SaveRoots) -> Result<Option<Dir>> {
+        match (&self.emulator, &roots.emulator) {
+            (None, None) => Ok(None),
+            (Some((identity, _)), Some(path)) => {
+                let dir = Dir::open(path)?;
+                dir.check_private()?;
+                if dir.identity()? != *identity {
+                    return Err(fail(SaveIssue::Changed, "emulator root was replaced"));
+                }
+                Ok(Some(dir))
+            }
+            _ => Err(fail(SaveIssue::UnsafePath, "emulator root is not locked")),
+        }
+    }
+
     fn check_game(&self, game: &Dir) -> Result<()> {
         if let Some((identity, _)) = self.game.as_ref() {
             if *identity != game.identity()? {

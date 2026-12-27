@@ -1,4 +1,5 @@
 mod native;
+mod preview;
 mod recovery;
 
 #[derive(Clone, Copy, Debug)]
@@ -760,6 +761,12 @@ fn run_worker(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    // Only an extractor writes game files. Repair workers only write volumes.
+    let mut previews = if step.is_none() && options.on_entry.is_some() {
+        preview::Receiver::attach(&mut command).ok()
+    } else {
+        None
+    };
     let mut worker = RunningWorker(command.spawn().map_err(|_| {
         problem(
             Issue::BackendUnavailable,
@@ -788,7 +795,15 @@ fn run_worker(
     let start = Instant::now();
     let status = loop {
         cancel.check()?;
-        if let Some(status) = worker.0.try_wait()? {
+        let status = worker.0.try_wait()?;
+        if let Some(previews) = &mut previews {
+            if status.is_some_and(|s| !s.success()) {
+                previews.invalidate(options);
+            } else {
+                previews.drain(output_dir, options, cancel);
+            }
+        }
+        if let Some(status) = status {
             break status;
         }
         if start.elapsed() >= TIME_LIMIT {

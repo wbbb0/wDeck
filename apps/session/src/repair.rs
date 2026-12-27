@@ -148,7 +148,21 @@ fn validate_change(original: &Record, change: &Change, directory_install: bool) 
     Ok(())
 }
 
-pub(super) fn compatible_entry(mut file: &File, path: &Path, runner: Runner) -> Result<()> {
+pub(super) fn compatible_entry(
+    mut file: &File,
+    path: &Path,
+    install: &wdeck_workflow::Installation,
+) -> Result<()> {
+    let runner = install.runner;
+    if let Runner::Emulated(PlatformId::Switch2) = runner {
+        ensure!(
+            wdeck_storage::EntryKind::from_name(path) == Some(wdeck_storage::EntryKind::Nup)
+                && Some(wdeck_metadata::nup_title_id(file).context("无法核验 NUP 本体")?)
+                    == install.native_id,
+            "所选文件与原游戏的本体 ID 不一致，请作为新游戏导入"
+        );
+        return Ok(());
+    }
     let ext = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -168,7 +182,7 @@ pub(super) fn compatible_entry(mut file: &File, path: &Path, runner: Runner) -> 
             file.metadata()?.mode() & 0o111 != 0
                 && (header.starts_with(b"#!") || header == *b"\x7fELF")
         }
-        Runner::Steam | Runner::Proton => false,
+        Runner::Steam | Runner::Proton | Runner::Emulated(_) => false,
     };
     ensure!(compatible, "启动文件与当前运行器不兼容");
     Ok(())
@@ -255,7 +269,7 @@ fn verify(
     let file = wdeck_storage::open_installed_entry(&change.root, origin, &change.entry)
         .context("启动文件不可用，或通过链接、挂载点离开了游戏目录")?;
     let entry_stamp = Stamp::of(&file.metadata()?);
-    compatible_entry(&file, &change.entry, install.runner)?;
+    compatible_entry(&file, &change.entry, install)?;
     let relative_cwd = working_path(&original.options.working_dir, change.relative()?)?;
     let cwd = working_dir(&directory, &relative_cwd)?;
 
@@ -361,13 +375,17 @@ fn commit(
         // A manually re-located tree is not an authorization to manage its
         // new parent, even when the path looks like a category directory.
         current.install.managed = None;
+    }
+    // A prepared pack and its approval are bound to this exact entry, even
+    // when both files live in one directory and report the same platform ID.
+    if current.install.root != change.root || current.install.runner.platform().is_some() {
         current.install.position_version = current
             .install
             .position_version
             .checked_add(1)
             .context("位置版本已失效")?;
-        current.install.root = change.root.clone();
     }
+    current.install.root = change.root.clone();
     current.install.entry = change.relative()?.to_path_buf();
     db::save(&tx, &current)?;
     ensure!(
@@ -498,14 +516,15 @@ impl Draft {
                             Runner::Java => "Java",
                             Runner::Native => "原生",
                             Runner::Steam => "Steam",
+                            Runner::Emulated(platform) => platform.runner_name(),
                         })
                         .readonly(),
                 );
                 let policy = &preview.scope.policy;
-                let retained = if installation.runner == Runner::Proton {
-                    "现有快照和独立前缀"
-                } else {
-                    "现有快照"
+                let retained = match installation.runner {
+                    Runner::Proton => "现有快照和独立前缀",
+                    Runner::Emulated(_) => "现有快照和独立模拟器存档",
+                    _ => "现有快照",
                 };
                 page.push(
                     Field::new("saves", "存档范围")
@@ -515,7 +534,7 @@ impl Draft {
                         ))
                         .readonly(),
                 );
-                if policy.discover_portable {
+                if policy.discover_portable && installation.runner.platform().is_none() {
                     page.path("discovery", "便携存档探测 · 入口目录", new_dir);
                 }
                 page.push(Field::new("apply", "确认修复").confirm(Emphasis::Primary));
@@ -580,6 +599,7 @@ impl Core {
         );
         ensure!(
             !self.tasks.present(&id)
+                && !self.preparing_game(original.install.id)
                 && !self.pending_launch.contains_key(&id)
                 && !self.dispatched.contains(&id),
             "请先退出游戏"

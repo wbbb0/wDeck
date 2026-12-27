@@ -14,12 +14,22 @@ impl Intent {
                     policy.selected.len()
                 );
                 page.path("root", "将删除", &r.install.root);
-                page.push(Field::new("kept", "保留备份、独立前缀、游戏资料和设置").readonly());
+                let kept = if r.install.runner.platform().is_some() {
+                    "保留模拟器存档、备份、游戏资料和设置"
+                } else {
+                    "保留备份、独立前缀、游戏资料和设置"
+                };
+                page.push(Field::new("kept", kept).readonly());
                 "备份并卸载"
             }
             Self::Attach(old, new) => {
                 page.title = format!("重新关联《{}》？", old.install.name);
-                page.note = "沿用原资料、前缀和设置。新条目将移除，存档需手动恢复。".into();
+                page.note = if old.install.runner.platform().is_some() {
+                    "保留原游戏的存档、资料和设置。移除同平台、同本体 ID 的新条目。"
+                } else {
+                    "沿用原资料、前缀和设置。新条目将移除，存档需手动恢复。"
+                }
+                .into();
                 page.push(
                     Field::new("new", &new.install.name)
                         .note(new.id())
@@ -78,12 +88,13 @@ fn verify_attachment(
     let origin = i.origin.as_ref().context("缺少安装标识")?;
     let library = i.managed.as_ref().context("缺少库标识")?;
     ensure!(
-        i.managed_location() && i.runner == old.install.runner && old.install.id != i.id,
+        i.managed_location() && old.can_reattach(new) && old.install.id != i.id,
         "安装类型不匹配"
     );
     let store = SaveStore::open(&paths.saves)?;
     let original = store.lock(old.install.id)?;
-    let replacement = store.lock_for(i.id, &new.roots(paths), Some(origin))?;
+    let roots = new.roots(paths);
+    let replacement = store.lock_for(i.id, &roots, Some(origin))?;
     ensure!(
         !store.needs_recovery(&original)? && !store.needs_recovery(&replacement)?,
         "请先完成存档恢复"
@@ -97,13 +108,19 @@ fn verify_attachment(
     } else {
         i.root.join(&cwd)
     };
-    let watch = PathWatch::new(&[
-        &entry,
-        &working,
-        &prefix,
-        &archive.join("snapshots"),
-        &archive.join("restore-active"),
-    ])?;
+    let snapshots = archive.join("snapshots");
+    let restore = archive.join("restore-active");
+    let mut watched: Vec<&std::path::Path> = vec![&entry, &working, &prefix, &snapshots, &restore];
+    if let Some(private) = &roots.emulator {
+        watched.push(private);
+    }
+    let watch = PathWatch::new(&watched)?;
+    if let Some(private) = &roots.emulator {
+        ensure!(
+            Dir::open(private)?.entries(1)?.is_empty(),
+            "新安装已有模拟器存档或配置"
+        );
+    }
     ensure!(
         !Dir::open(&paths.prefixes)?.has_name(OsStr::new(&new.id()))?,
         "新安装已有前缀"
@@ -124,7 +141,7 @@ fn verify_attachment(
     )?;
     repair::working_dir(&origin.open_verified(&i.root)?, &cwd)?;
     let file = wdeck_storage::open_installed_entry(&i.root, origin, &entry)?;
-    repair::compatible_entry(&file, &entry, i.runner)?;
+    repair::compatible_entry(&file, &entry, i)?;
     watch.check()?;
     Ok(Box::new(Attachment {
         _original: original,
@@ -169,6 +186,7 @@ impl Core {
     pub(super) fn disk_in_use(&self, r: &Record) -> bool {
         let id = r.id();
         self.tasks.present(&id)
+            || self.preparing_game(r.install.id)
             || self.pending_launch.contains_key(&id)
             || self.monitor.game_launches.contains_key(&id)
             || self.dispatched.contains(&id)
@@ -197,7 +215,7 @@ impl Core {
             }
             Intent::Attach(old, new) => {
                 ensure!(
-                    old.install.runner == new.install.runner
+                    old.can_reattach(new)
                         && !self.disk_in_use(old)
                         && db::detached_get(&self.db, &old.id())?.as_ref() == Some(old)
                         && db::pristine(&self.db, new)?,

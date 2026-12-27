@@ -79,10 +79,7 @@ pub(crate) fn needs_recovery(lock: &InstallGuard) -> Result<bool> {
 }
 
 pub(crate) struct RestoreEvidence<'a> {
-    pub roots: (
-        Option<wdeck_storage::fs::Identity>,
-        Option<wdeck_storage::fs::Identity>,
-    ),
+    pub roots: [Option<wdeck_storage::fs::Identity>; 3],
     pub before: &'a [Option<Content>],
     pub verify: &'a dyn Fn() -> Result<()>,
 }
@@ -988,6 +985,7 @@ mod tests {
 
     fn paths(root: &Path) -> SaveRoots {
         SaveRoots {
+            emulator: None,
             game: root.join("game"),
             entry_dir: None,
             prefix: Some(root.join("pfx")),

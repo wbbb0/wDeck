@@ -29,6 +29,49 @@ fn range_value(
     Some((base + position.min(span)) as i32)
 }
 
+fn preview_value(page: &Page, field: &Field) -> Option<Page> {
+    if (page.recent.is_none() && page.sources == 0)
+        || !matches!(field.control, Control::Read | Control::Path)
+    {
+        return None;
+    }
+    let mut label = &field.label;
+    let mut text = String::new();
+    if field.control == Control::Path {
+        // Page::path splits one path into consecutive two-line cells. Selecting
+        // any continuation must reveal the full value in the original order.
+        let (prefix, _) = field.key.rsplit_once('-')?;
+        for part in &page.fields {
+            if part.control == Control::Path
+                && part
+                    .key
+                    .rsplit_once('-')
+                    .is_some_and(|(key, _)| key == prefix)
+            {
+                if text.is_empty() {
+                    label = &part.label;
+                }
+                text.push_str(&part.detail);
+                text.push_str(&part.value);
+            }
+        }
+    } else {
+        text.push_str(&field.value);
+        if !field.detail.is_empty() {
+            if !text.is_empty() {
+                text.push_str(" · ");
+            }
+            text.push_str(&field.detail);
+        }
+    }
+    if text.is_empty() {
+        return None;
+    }
+    let mut reader = Page::new("preview.value", label).style(Style::Dialog);
+    reader.path("value", "内容", std::path::Path::new(&text));
+    Some(reader)
+}
+
 pub(crate) struct Adjustment {
     page: String,
     field: String,
@@ -193,6 +236,12 @@ impl Context {
         let p = self.panel_mut()?;
         let revision = p.page.revision;
         let field = p.field()?.clone();
+        if remote {
+            if let Some(page) = preview_value(&p.page, &field) {
+                self.show(page);
+                return None;
+            }
+        }
         if field.disabled {
             return None;
         }
@@ -305,6 +354,9 @@ impl Context {
             return None;
         }
         let panel = self.panel()?;
+        if panel.offers_choices() {
+            return None;
+        }
         let field = panel.field()?;
         // The focus cursor is by index. Submission uses a unique field key.
         panel.page.field(&field.key)?;
@@ -357,6 +409,22 @@ impl Context {
             value,
             self.local.is_none(),
         )
+    }
+
+    fn choose_value(&mut self, key: Option<&str>) -> Option<Action> {
+        if self.remote_suspended || self.local.is_some() {
+            return None;
+        }
+        let panel = self.remote.as_mut()?;
+        if key.is_some_and(|id| !panel.locate(id)) || !panel.offers_choices() {
+            return None;
+        }
+        let field = panel.field()?;
+        if matches!(field.control, Control::Choice { .. }) {
+            return self.field(None, 0);
+        }
+        let (revision, key) = (panel.page.revision, field.details.clone());
+        self.submit(revision, key, String::new(), true)
     }
 
     fn page_shortcut(&mut self, nav: Nav, fresh_y: bool) -> Option<Action> {
@@ -620,6 +688,9 @@ impl Context {
         if self.panel().is_none() {
             return Some(event);
         }
+        if matches!(event, Action::Nav(Nav::Lt)) && self.inspect_transfer() {
+            return None;
+        }
         if self.map_input(&event) {
             return None;
         }
@@ -687,6 +758,12 @@ impl Context {
         // Context requests only open declared menus. Never translate a
         // right click into activation of an arbitrary control or operation.
         match &event {
+            Action::Nav(Nav::X) if self.panel()?.offers_choices() => {
+                return self.choose_value(None)
+            }
+            Action::Context(id) if self.panel()?.page.tabs && self.panel()?.page.step == 1 => {
+                return self.choose_value(Some(id));
+            }
             Action::Nav(Nav::X) if self.reset_field().is_some() => return self.reset_focused(),
             Action::Context(id) => {
                 if self
@@ -731,8 +808,16 @@ impl Context {
                 event = Action::Nav(n);
             }
         }
+        if matches!(event, Action::Nav(Nav::Close))
+            && self.role == Role::Import
+            && self.panel()?.footer(Nav::Select).is_some()
+        {
+            event = Action::Nav(Nav::Select);
+        }
         match event {
-            Action::Nav(n @ (Nav::B | Nav::X | Nav::Y)) if self.panel()?.footer(n).is_some() => {
+            Action::Nav(n @ (Nav::B | Nav::X | Nav::Y | Nav::Select))
+                if self.panel()?.footer(n).is_some() =>
+            {
                 self.page_shortcut(n, fresh_y)
             }
             Action::Nav(Nav::B) => {
@@ -754,6 +839,19 @@ impl Context {
                 // Adjacent cells take precedence. Only an unhandled left edge
                 // reaches the tab rail, never a modal or an active slider.
                 let moved = self.panel_mut()?.step(n);
+                if moved && matches!(n, Nav::Up | Nav::Down) {
+                    let panel = self.panel()?;
+                    if panel.page.tabs
+                        && (1..=panel.page.sources).contains(&panel.index)
+                        && panel
+                            .field()
+                            .is_some_and(|f| !f.primary && matches!(f.control, Control::Action))
+                    {
+                        // Moving over a source selects its cached results. A separate
+                        // action in the right column is the only search request.
+                        return self.field(None, 0);
+                    }
+                }
                 if shell && n == Nav::Left && !moved {
                     self.w.set_sidebar_focus(SidebarFocus::Tab);
                 }
@@ -805,6 +903,31 @@ pub fn navigation(name: &str) -> Option<Nav> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_reader_recombines_the_selected_path_even_on_a_continuation() {
+        let mut page = Page::new("preview", "入库预览");
+        page.recent = Some(GamePreview::default());
+        let first = format!("/game/{}/example.nup", "目录".repeat(87));
+        page.path("preview-root", "安装位置", std::path::Path::new(&first));
+        page.path(
+            "preview-entry",
+            "启动入口",
+            std::path::Path::new("game.nup"),
+        );
+        let reader = preview_value(&page, &page.fields[1]).unwrap();
+        assert_eq!(reader.title, "安装位置");
+        assert_eq!(
+            reader
+                .fields
+                .iter()
+                .map(|f| format!("{}{}", f.detail, f.value))
+                .collect::<String>(),
+            first
+        );
+        page.recent = None;
+        assert!(preview_value(&page, &page.fields[0]).is_none());
+    }
+
     #[test]
     fn adjustments_align_to_the_declared_scale() {
         for (min, max, step, start, left, right) in [

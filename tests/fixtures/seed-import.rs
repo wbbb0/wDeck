@@ -45,6 +45,8 @@ fn main() -> Result<()> {
     w.add_from(
         &db,
         PickedPath {
+            #[cfg(not(feature = "baseline"))]
+            entry_hint: None,
             path: source,
             directory: true,
         },

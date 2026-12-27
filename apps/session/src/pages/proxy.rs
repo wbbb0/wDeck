@@ -238,7 +238,9 @@ fn overview(settings: &Settings) -> Page {
                 field.note("配置已失效，更新已暂停，请重新选择")
             }
             Scope::Armada => field.note("从 wDeck 检查和下载系统更新"),
-            Scope::Wdeck => field.section("分配代理").note("游戏资料与 wDeck 更新"),
+            Scope::Wdeck => field
+                .section("分配代理")
+                .note("游戏资料、wDeck 更新与运行器下载"),
             Scope::System if !hooks && !settings.managed(scope) => {
                 field.note("仅适用于从 wDeck 启动的应用 · 当前沿用会话设置")
             }

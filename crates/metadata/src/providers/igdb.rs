@@ -59,7 +59,7 @@ fn config(credentials: &Credentials, term: &str, selected: Option<u32>, offset: 
         let escaped = term.replace('\\', "\\\\").replace('"', "\\\"");
         format!("search \"{escaped}\";")
     };
-    let body=format!("fields name,alternative_names.name,first_release_date,involved_companies.developer,involved_companies.company.name,cover.image_id,cover.width,cover.height,artworks.image_id,artworks.width,artworks.height; {predicate} limit {}; offset {offset};", PAGE_SIZE+1);
+    let body=format!("fields name,alternative_names.name,platforms.name,first_release_date,involved_companies.developer,involved_companies.company.name,cover.image_id,cover.width,cover.height,artworks.image_id,artworks.width,artworks.height; {predicate} limit {}; offset {offset};", PAGE_SIZE+1);
     let body = serde_json::Value::String(body);
     format!("header = \"Client-ID: {}\"\nheader = \"Authorization: Bearer {}\"\nheader = \"Accept: application/json\"\nheader = \"Content-Type: text/plain\"\ndata-binary = {body}\n",credentials.client_id,credentials.access_token)
 }
@@ -93,6 +93,12 @@ pub(super) fn details(item: &Value) -> Option<WorkCandidate> {
     }
     let mut w = work(Provider::Igdb, id(&item["id"])?, title);
     w.released = release_date(&item["first_release_date"]);
+    for platform in array(&item["platforms"]).iter().take(32) {
+        let name = text(&platform["name"]);
+        if !name.is_empty() && !w.platforms.contains(&name) {
+            w.platforms.push(name);
+        }
+    }
     for name in array(&item["alternative_names"]).iter().take(32) {
         alias(&mut w, text(&name["name"]));
     }
@@ -159,6 +165,7 @@ mod tests {
         );
         assert_eq!(s.lines().count(), 5);
         assert!(s.contains("offset 6;"));
+        assert!(s.contains("platforms.name"));
         let payload = s
             .lines()
             .last()

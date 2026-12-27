@@ -192,6 +192,8 @@ pub enum Touch {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum GameAction {
+    Runner(crate::RunnerReadiness),
+    Prepare,
     Relocate,
     Play,
     Favorite,
@@ -276,6 +278,7 @@ pub struct TaskMemory {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Event {
+    ImportProgress(crate::ImportHeader),
     Network(crate::NetworkEvent),
     ToggleKeyboard,
     KeyboardPad {

@@ -1,4 +1,4 @@
-//! Drive signed updates through the actual session and page permissions.
+//! Exercise update flows through the actual session and page permissions.
 use super::*;
 use std::os::unix::fs::PermissionsExt;
 use updater::Screen;
@@ -6,6 +6,85 @@ use updater::Screen;
 const HOME: Role = Role::Home;
 fn page(core: &Core) -> &Page {
     &core.pages.permits[&HOME].wire
+}
+
+#[test]
+#[ignore = "requires an isolated home, X11, Bubblewrap, and a built Home client"]
+fn banana_actor_prepares_in_background_and_switches_only_when_idle() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+    let temp = tempfile::tempdir()?;
+    let paths = fixture_paths(temp.path())?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(paths, false, tx, updates)?;
+    let (state, record) = updater::banana::State::actor_fixture(&core.paths);
+    core.updater.banana = state;
+    core.save_game(&record)?;
+    let id = record.id();
+    core.focus.current = Some(crate::focus::Scene {
+        base: crate::focus::Target::ui(HOME, 1, "home".into()),
+        layer: None,
+    });
+    core.focus.confirmed = true;
+    let wait = |core: &mut Core, holding: bool| -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(20);
+        while core.updater.banana.busy() && !(holding && core.updater.banana.waiting_for_games()) {
+            ensure!(Instant::now() < until, "Banana task timed out");
+            core.update_tick()?;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    };
+    core.game_action(&id, GameAction::Runner(RunnerReadiness::Prepare))?;
+    assert_eq!(page(&core).fields[0].key, "cancel");
+    core.focus.epoch += 1;
+    press(&mut core, "yes")?;
+    assert!(!core.updater.banana.busy());
+    core.pop(HOME)?;
+    core.game_action(&id, GameAction::Runner(RunnerReadiness::Prepare))?;
+    press(&mut core, "yes")?;
+    assert!(core.preparing_game(record.install.id));
+    core.pop(HOME)?;
+    wait(&mut core, false)?;
+    assert_eq!(
+        core.runner_readiness(&record),
+        Some(RunnerReadiness::Ready),
+        "{}",
+        core.updater.banana.message
+    );
+    assert!(core.pending_launch.is_empty());
+    assert!(core.pages.view(HOME).is_none());
+    let ticket = core.runner_ticket(&record)?.unwrap();
+    core.push(HOME, View::Updates(Screen::Hub))?;
+    press(&mut core, "updates.banana")?;
+    press(&mut core, "banana.rollback")?;
+    let stale = page(&core).revision;
+    press(&mut core, "cancel")?;
+    core.field(HOME, stale, "yes", String::new())?;
+    assert!(!core.updater.banana.busy());
+    press(&mut core, "banana.rollback")?;
+    press(&mut core, "yes")?;
+    assert!(core.updater.prevent_sleep() && core.busy());
+    wait(&mut core, true)?;
+    assert!(core.updater.banana.waiting_for_games());
+    assert_eq!(core.runner_readiness(&record), Some(RunnerReadiness::Busy));
+    let cancel = page(&core).revision;
+    core.updater.banana.progress = "等待游戏退出".into();
+    core.render_page(HOME)?;
+    assert_eq!(page(&core).revision, cancel);
+    press(&mut core, "banana.cancel")?;
+    wait(&mut core, false)?;
+    assert_eq!(core.updater.banana.current().unwrap().tag, "build-2");
+    press(&mut core, "banana.rollback")?;
+    press(&mut core, "yes")?;
+    wait(&mut core, true)?;
+    core.field(HOME, cancel, "banana.cancel", String::new())?;
+    assert!(core.updater.banana.cancellable());
+    drop(ticket);
+    wait(&mut core, false)?;
+    assert_eq!(core.updater.banana.current().unwrap().tag, "build-1");
+    assert_eq!(core.runner_readiness(&record), Some(RunnerReadiness::Ready));
+    Ok(())
 }
 fn press(core: &mut Core, key: &str) -> Result<()> {
     let p = page(core);

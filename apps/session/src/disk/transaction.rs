@@ -182,6 +182,7 @@ mod tests {
         fs::write(root.join("bin/play.exe"), b"fixture")?;
         Ok(Record {
             install: Installation {
+                native_id: None,
                 id: Uuid::new_v4(),
                 name: name.into(),
                 developer: "Fixture Studio".into(),

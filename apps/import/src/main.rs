@@ -82,6 +82,15 @@ impl wdeck_ui::Application for Wizard {
             Action::Dismiss => {
                 self.source_scope.dismiss();
             }
+            Action::Receive(Event::ImportProgress(header)) => {
+                if let Some(page) = self.page.as_mut().filter(|page| {
+                    page.import
+                        .as_ref()
+                        .is_some_and(|current| current.task == header.task)
+                }) {
+                    page.import = Some(header);
+                }
+            }
             Action::Receive(Event::Page(_)) if self.browser.is_some() => {
                 if let Some(p) = c.remote.take() {
                     self.page = Some(p.into_page());

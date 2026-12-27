@@ -30,6 +30,9 @@ fn parts(selection: &SaveSelection) -> Result<(Area, PathBuf, PathBuf)> {
     if selection.base == SaveBase::Game {
         return Ok((Area::Game, PathBuf::new(), selection.relative.clone()));
     }
+    if selection.base != SaveBase::Prefix {
+        return Err(unsafe_path());
+    }
     let path = selection.relative.to_str().ok_or_else(unsafe_path)?;
     let parts = path.split('/').collect::<Vec<_>>();
     let (area, offset) = match parts.as_slice() {

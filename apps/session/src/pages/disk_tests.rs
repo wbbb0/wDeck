@@ -31,6 +31,7 @@ fn publish(core: &mut Core) -> Result<db::Record> {
         db::register_workflow(
             tx,
             &Installation {
+                native_id: None,
                 id: job.id,
                 name: "测试游戏".into(),
                 developer: String::new(),
@@ -260,6 +261,7 @@ fn library_transfer_actor_picker_review_and_focus() -> Result<()> {
     let serial = *serial;
     let selection = || {
         Some(PickedPath {
+            entry_hint: None,
             path: target.path().into(),
             directory: true,
         })

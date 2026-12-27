@@ -426,6 +426,7 @@ mod tests {
     fn steam_record() -> Record {
         Record {
             install: wdeck_workflow::Installation {
+                native_id: None,
                 id: uuid::Uuid::new_v4(),
                 name: "example".into(),
                 developer: String::new(),

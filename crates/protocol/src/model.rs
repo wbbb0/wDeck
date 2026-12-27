@@ -136,6 +136,76 @@ pub enum Runner {
     Native,
     Java,
     Steam,
+    Emulated(PlatformId),
+}
+
+impl Runner {
+    pub fn platform(self) -> Option<PlatformId> {
+        match self {
+            Self::Emulated(platform) => Some(platform),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlatformId {
+    Switch2,
+}
+
+impl PlatformId {
+    pub const ALL: &'static [Self] = &[Self::Switch2];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Switch2 => "Switch 2",
+        }
+    }
+
+    pub fn runner_name(self) -> &'static str {
+        match self {
+            Self::Switch2 => "Banana Native",
+        }
+    }
+
+    pub fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::Switch2 => &[
+                "Nintendo Switch 2",
+                "Switch 2",
+                "Switch2",
+                "NS2",
+                "sw2",
+                "任天堂 Switch 2",
+            ],
+        }
+    }
+}
+
+/// A snapshot for the primary action, never an authorization to launch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerReadiness {
+    Unavailable,
+    Install,
+    Unsupported,
+    Busy,
+    Prepare,
+    Ready,
+}
+
+impl RunnerReadiness {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unavailable => "查看原因",
+            Self::Install => "安装运行器",
+            Self::Unsupported => "查看兼容性",
+            Self::Busy => "查看进度",
+            Self::Prepare => "准备并启动",
+            Self::Ready => "启动游戏",
+        }
+    }
 }
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -151,6 +221,8 @@ pub struct Game {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub makers: Vec<crate::Maker>,
     pub runner: Runner,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readiness: Option<RunnerReadiness>,
     pub art: Artwork,
     pub favorite: bool,
     pub hidden: bool,
@@ -167,16 +239,20 @@ impl Game {
     /// Keep the command paired with the label even if a background scan
     /// finishes between selecting the tile and handling its request.
     pub fn primary_action(&self) -> crate::GameAction {
-        if !self.running
-            && !self.starting
-            && !self.paused
-            && !self.available
-            && self.runner == Runner::Steam
-        {
-            crate::GameAction::Details
-        } else {
-            crate::GameAction::Play
+        if self.running || self.starting || self.paused {
+            return crate::GameAction::Play;
         }
+        if !self.available && (self.runner == Runner::Steam || self.runner.platform().is_some()) {
+            return crate::GameAction::Details;
+        }
+        if self.runner.platform().is_some() {
+            match self.readiness {
+                Some(RunnerReadiness::Ready) => {}
+                Some(state) => return crate::GameAction::Runner(state),
+                None => return crate::GameAction::Details,
+            }
+        }
+        crate::GameAction::Play
     }
     pub fn action(&self) -> &'static str {
         if self.paused {
@@ -185,10 +261,12 @@ impl Game {
             "正在启动…"
         } else if self.running {
             "切回"
-        } else if self.primary_action() == crate::GameAction::Details {
-            "查看详情"
         } else {
-            "启动游戏"
+            match self.primary_action() {
+                crate::GameAction::Details => "查看详情",
+                crate::GameAction::Runner(state) => state.label(),
+                _ => "启动游戏",
+            }
         }
     }
     pub fn origin(&self) -> &'static str {
@@ -197,6 +275,7 @@ impl Game {
             Runner::Java => "Java",
             Runner::Native => "Linux",
             Runner::Proton => "本地游戏",
+            Runner::Emulated(platform) => platform.label(),
         }
     }
 }
@@ -441,6 +520,9 @@ pub struct Field {
 fn is_zero(value: &u64) -> bool {
     *value == 0
 }
+fn is_zero_count(value: &usize) -> bool {
+    *value == 0
+}
 fn is_zero_span(value: &u8) -> bool {
     *value == 0
 }
@@ -519,10 +601,13 @@ impl Field {
         self.control = Control::Action;
         self
     }
-    /// B cancels, X goes back a step and Y submits. A activates focus.
+    /// B returns, Select requests cancellation, Y submits. A activates focus.
     /// An explicit shortcut has one presentation: dialog buttons or page footer.
     pub fn footer(mut self, nav: Nav, emphasis: Emphasis) -> Self {
-        debug_assert!(matches!(nav, Nav::B | Nav::X | Nav::Y | Nav::Lb | Nav::Rb));
+        debug_assert!(matches!(
+            nav,
+            Nav::B | Nav::X | Nav::Y | Nav::Lb | Nav::Rb | Nav::Select
+        ));
         debug_assert!(matches!(self.control, Control::Action));
         self.footer = Some(FooterAction {
             nav,
@@ -834,6 +919,27 @@ pub struct Capacity {
     pub items: Vec<CapacityItem>,
 }
 
+/// The task's file transfer progresses independently of the active wizard step.
+/// Unknown totals and speeds stay absent, including while estimating a new phase.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ImportHeader {
+    pub task: String,
+    pub step: usize,
+    pub phase: String,
+    pub done: Option<u64>,
+    pub total: Option<u64>,
+    pub speed: Option<u64>,
+    pub details: bool,
+}
+
+/// Presentation only. A preview has neither a game ID nor a launch action.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GamePreview {
+    pub title: String,
+    pub platform: String,
+    pub art: Artwork,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     /// Stable across updates. Revision changes on every new authorization.
@@ -857,6 +963,13 @@ pub struct Page {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tabs: bool,
     pub step: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import: Option<ImportHeader>,
+    /// Number of source selectors following the full-width query field.
+    #[serde(default, skip_serializing_if = "is_zero_count")]
+    pub sources: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recent: Option<GamePreview>,
     pub error: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub progress: String,
@@ -902,6 +1015,10 @@ impl Page {
         }
         let mut display = original.clone();
         display.detail.clone_from(&fresh.detail);
+        if self.tabs && next.tabs && self.step == 1 && next.step == 1 {
+            // A candidate can arrive while the user is editing this value.
+            display.details.clone_from(&fresh.details);
+        }
         display.timestamp.clone_from(&fresh.timestamp);
         display.unread = fresh.unread;
         display.effect = fresh.effect;
@@ -1025,6 +1142,25 @@ impl Page {
             None => false,
         }
     }
+    /// X can open an editor field's declared candidates. An ambiguous key or
+    /// collision with another control must never authorize a second action.
+    pub fn candidate_action(&self, key: &str) -> bool {
+        self.tabs
+            && self.step == 1
+            && !self.dialog()
+            && !key.is_empty()
+            && !self.fields.iter().any(|f| f.key == key)
+            && self
+                .fields
+                .iter()
+                .filter(|f| {
+                    !f.disabled
+                        && f.details == key
+                        && matches!(f.control, Control::Text { secret: false, .. })
+                })
+                .count()
+                == 1
+    }
     pub fn accepts(&self, revision: u64, key: &str, value: &str) -> bool {
         self.revision == revision
             && (self
@@ -1033,10 +1169,11 @@ impl Page {
                 || self.tabs
                     && !self.dialog()
                     && value.is_empty()
-                    && key
-                        .strip_prefix("step-")
-                        .and_then(|n| n.parse::<usize>().ok())
-                        .is_some_and(|n| n < self.steps.len() && n != self.step))
+                    && (self.candidate_action(key)
+                        || key
+                            .strip_prefix("step-")
+                            .and_then(|n| n.parse::<usize>().ok())
+                            .is_some_and(|n| n < self.steps.len() && n != self.step)))
     }
 }
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -1052,6 +1189,10 @@ pub struct Item {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PickedPath {
     pub path: PathBuf,
+    /// A relative file selected before widening the import to its directory.
+    /// This is a hint, never authority to open a path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_hint: Option<PathBuf>,
     #[serde(default)]
     pub directory: bool,
 }
@@ -1145,6 +1286,37 @@ impl Pick {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_candidate_is_scoped_to_one_visible_non_secret_text_control() {
+        let field = Field::new("title", "名称")
+            .edit(40)
+            .keep_edit()
+            .details("values-title");
+        let mut page = Page::new("editor/task/1", "资料").fields([field.clone()]);
+        page.revision = 9;
+        page.step = 1;
+        assert!(!page.accepts(9, "values-title", ""));
+        page.tabs = true;
+        assert!(page.accepts(9, "values-title", ""));
+        assert!(!page.accepts(8, "values-title", ""));
+        assert!(!page.accepts(9, "values-title", "manual"));
+        assert!(!page.accepts(9, "values-maker", ""));
+        let mut next = page.clone();
+        next.fields[0].details.clear();
+        assert!(page.preserves_edit(&next, "title"));
+        assert!(!next.accepts(9, "values-title", ""));
+        next.fields[0].value = "new title".into();
+        assert!(!page.preserves_edit(&next, "title"));
+        let mut duplicate = field.clone();
+        duplicate.key = "other".into();
+        page.fields.push(duplicate);
+        assert!(!page.accepts(9, "values-title", ""));
+        page.fields = vec![field.clone().off(true)];
+        assert!(!page.accepts(9, "values-title", ""));
+        page.fields = vec![field.password()];
+        assert!(!page.accepts(9, "values-title", ""));
+    }
 
     #[test]
     fn hidden_footer_migrates_and_keeps_its_action() {

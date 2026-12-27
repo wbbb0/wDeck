@@ -46,6 +46,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     theme(&w, &appearance);
     status(&w, &indicators);
     w.on_menu_key(|| dispatch(Action::Nav(Nav::Y)));
+    w.on_open_warnings(|| dispatch(Action::OpenWarnings));
     w.on_action(|s| dispatch(Action::Custom(s.to_string())));
     w.on_word_key(|text, modified, shift, repeat| {
         RT.with(|slot| {
@@ -310,22 +311,9 @@ pub(crate) fn theme(w: &Deck, t: &Theme) {
     w.set_quiet(t.quiet);
 }
 pub(crate) fn status(w: &Deck, s: &Status) {
-    w.set_bluetooth(s.bluetooth == Some(true));
-    w.set_wifi(s.wifi == Some(true));
-    w.set_unread(s.unread != 0);
-    w.set_sidebar_indicators(sidebar_indicators(s));
-    w.set_status(
-        format!(
-            "{}{}   {}",
-            if s.plugged { "⚡ " } else { "" },
-            s.battery,
-            s.clock
-        )
-        .trim()
-        .into(),
-    );
+    w.set_status_indicators(status_indicators(s));
 }
-fn sidebar_indicators(status: &Status) -> SidebarIndicators {
+fn status_indicators(status: &Status) -> StatusIndicators {
     const WEEKDAYS: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
     let detail = match status.play_minutes {
         Some(total) if total >= 60 => format!("{}h {:02}m", total / 60, total % 60).into(),
@@ -343,7 +331,19 @@ fn sidebar_indicators(status: &Status) -> SidebarIndicators {
         .and_then(|value| value.parse::<u8>().ok())
         .filter(|value| *value <= 100)
         .map_or(-1, i32::from);
-    SidebarIndicators {
+    StatusIndicators {
+        header_text: format!(
+            "{}{}   {}",
+            if status.plugged { "⚡ " } else { "" },
+            status.battery,
+            status.clock
+        )
+        .trim()
+        .into(),
+        has_warnings: status.has_warnings,
+        unread: status.unread != 0,
+        wifi_enabled: status.wifi == Some(true),
+        bluetooth_enabled: status.bluetooth == Some(true),
         clock: status.clock.as_str().into(),
         detail,
         playing: status.play_minutes.is_some(),
@@ -351,7 +351,7 @@ fn sidebar_indicators(status: &Status) -> SidebarIndicators {
             .wifi_bars
             .filter(|bars| (1..=3).contains(bars))
             .map_or(0, i32::from),
-        bluetooth: status.bluetooth_connected,
+        bluetooth_connected: status.bluetooth_connected,
         plugged: status.plugged,
         battery_percent,
     }
@@ -419,21 +419,21 @@ mod tests {
             weekday: Some(0),
             ..Status::default()
         };
-        let indicators = sidebar_indicators(&status);
+        let indicators = status_indicators(&status);
         assert_eq!(indicators.clock.as_str(), "13:07");
         assert_eq!(indicators.detail.as_str(), "周日");
         assert!(!indicators.playing);
 
         for (minutes, label) in [(0, "0m"), (59, "59m"), (60, "1h 00m"), (125, "2h 05m")] {
             status.play_minutes = Some(minutes);
-            let indicators = sidebar_indicators(&status);
+            let indicators = status_indicators(&status);
             assert_eq!(indicators.detail.as_str(), label);
             assert!(indicators.playing);
         }
     }
 
     #[test]
-    fn sidebar_handles_unavailable_battery_and_radio_indicators() {
+    fn status_keeps_enabled_and_connected_radios_distinct() {
         let mut status = Status {
             weekday: Some(7),
             battery: "101%".into(),
@@ -443,19 +443,21 @@ mod tests {
             plugged: true,
             ..Status::default()
         };
-        let indicators = sidebar_indicators(&status);
+        let indicators = status_indicators(&status);
         assert!(indicators.detail.is_empty());
         assert_eq!(indicators.battery_percent, -1);
         assert_eq!(indicators.wifi_bars, 0);
-        assert!(!indicators.bluetooth);
+        assert!(!indicators.bluetooth_connected);
+        assert!(indicators.bluetooth_enabled);
+        assert!(indicators.wifi_enabled);
         assert!(indicators.plugged);
 
         status.battery = "0%".into();
         status.wifi_bars = Some(1);
         status.bluetooth_connected = true;
-        let indicators = sidebar_indicators(&status);
+        let indicators = status_indicators(&status);
         assert_eq!(indicators.battery_percent, 0);
         assert_eq!(indicators.wifi_bars, 1);
-        assert!(indicators.bluetooth);
+        assert!(indicators.bluetooth_connected);
     }
 }

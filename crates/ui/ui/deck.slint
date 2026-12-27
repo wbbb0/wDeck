@@ -12,8 +12,8 @@ import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover
 import {Keycap, Editor, PrimaryKeyboard, TouchPanel, WordBar} from "keyboard.slint";
 export {WordBar}
 import {Sidebar,Switcher,TaskArt,NoticeCard} from "layers.slint";
-import {SidebarIndicators} from "sidebar-status.slint";
-export {SidebarIndicators}
+import {StatusIndicators} from "sidebar-status.slint";
+export {StatusIndicators}
 import {LaunchVisual,LaunchScreen} from "launch.slint";
 import {ScrollInput} from "scroll.slint";
 import {DeviceMapView, MapData, MapFace} from "device-map.slint";
@@ -110,12 +110,11 @@ export component Deck inherits Window {
     changed motion-settled=>{if root.motion-settled {root.action("MotionSettled");}}
     in property <bool> library-focus-direct;
     in property <bool> favorite-focus-direct;
-    in property <string> status;
-    in property <SidebarIndicators> sidebar-indicators:{battery-percent:-1};
+    in property <StatusIndicators> status-indicators:{battery-percent:-1};
     in property <bool> quiet;
-    in property <bool> wifi;
-    in property <bool> bluetooth;
-    in property <bool> unread;
+    out property <bool> warning-interactive: active && !modal && dialog-progress<=0 && !editing
+        && !dropdown && !motion-busy && !launch-visible && !progress-open && !wide-editor
+        && !floating-reader && (sidebar-view ? sidebar-progress>=1 : sheet-mode);
     in property <[string]> tabs;
     in property <int> tab;
     in property <[Hint]> hints;
@@ -323,6 +322,7 @@ export component Deck inherits Window {
     }
     callback action(string);
     callback menu-key();
+    callback open-warnings();
     callback footer-action(string,int);
     callback click(string);
     callback context(string);
@@ -425,13 +425,17 @@ export component Deck inherits Window {
         back=>{root.action("B");}
         if root.transfer.visible : ImportSteps {
             width:parent.width;height:parent.height;data:root.transfer;
+            status-start:parent.status-start;
             interactive:root.active && !root.progress-open && !root.modal && !root.dropdown && !root.editing && !root.motion-busy;
             picker:root.data.style=="browser";
             input-context:root.dialog-context;
             inspect=>{root.action("LT");}
         }
-        selected:root.tab; labels:root.tabs; wifi:root.wifi; bluetooth:root.bluetooth;
-        notice:root.unread;status:root.status;select(index)=>{root.select(index);}
+        selected:root.tab;labels:root.tabs;indicators:root.status-indicators;
+        warning-interactive:root.warning-interactive;
+        input-context:root.dialog-context;
+        open-warnings=>{root.open-warnings();}
+        select(index)=>{root.select(index);}
     }
     library:=Library {
         opacity:root.home-chrome;
@@ -533,7 +537,9 @@ export component Deck inherits Window {
     }
     if sidebar-view && active && !wide-editor && !floating-reader : Sidebar {
         tabs:root.shelf-tabs;power=>{root.action("Power");}
-        indicators:root.sidebar-indicators;quiet:root.quiet;
+        indicators:root.status-indicators;quiet:root.quiet;
+        warning-interactive:root.warning-interactive;
+        open-warnings=>{root.open-warnings();}
         progress:root.sidebar-progress;
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
         opened:root.active && !root.closing && !root.dropdown;modal:root.modal;backed-dialog:root.backed-dialog; tab:root.tab;on-rail:root.on-rail;power-focused:root.sidebar-focus==SidebarFocus.power;data:root.data;hints:root.hints;

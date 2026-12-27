@@ -220,6 +220,7 @@ pub enum Route {
     Library,
     Steam,
     Disk,
+    Warnings,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -205,6 +205,8 @@ impl Action {
                     | Event::Tabs { .. }
                     | Event::HomeTab(_)
                     | Event::Library { .. }
+                    | Event::GameState { .. }
+                    | Event::GameVisited { .. }
                     | Event::Tasks(_)
                     | Event::Network(
                         NetworkEvent::Result { .. }
@@ -1075,7 +1077,8 @@ impl Runtime {
                 event,
                 Action::Receive(
                     Event::Library { .. }
-                        | Event::GamePaused { .. }
+                        | Event::GameState { .. }
+                        | Event::GameVisited { .. }
                         | Event::HomeTab(_)
                         | Event::Page(_)
                 ) | Action::Resize

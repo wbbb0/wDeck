@@ -7,8 +7,8 @@ use tempfile::TempDir;
 use uuid::Uuid;
 use wdeck_archive_ui::{
     after_exit, after_uncertain_exit, backup_for_uninstall, before_launch, policy, record_backup,
-    report_after_exit, revoke_uninstall_review, Archives, Clearance, Outcome, Policy, RootIdentity,
-    SaveBase, SaveRoots, SaveSelection, UNINSTALL_REVIEW_REQUIRED,
+    report_after_exit, revoke_uninstall_review, Archives, Clearance, ExitReason, Outcome, Policy,
+    RootIdentity, SaveBase, SaveRoots, SaveSelection, UNINSTALL_REVIEW_REQUIRED,
 };
 use wdeck_protocol::Page;
 use wdeck_saves::{SaveStore, SnapshotKind};
@@ -960,7 +960,7 @@ fn backup_report_and_restore_show_only_manifest_paths_and_keep_unselected_files(
         before_launch(&fixture.store, fixture.install, &fixture.roots)?,
         &fixture.roots,
         configured.clone(),
-        false,
+        ExitReason::Stopped,
     );
     assert!(!report.failed());
     record_backup(&fixture.db, fixture.install, &report)?;
@@ -1028,7 +1028,13 @@ fn backup_report_and_restore_show_only_manifest_paths_and_keep_unselected_files(
 
     let guard = before_launch(&fixture.store, fixture.install, &fixture.roots)?;
     fs::remove_file(&prefix)?;
-    let failure = report_after_exit(&fixture.store, guard, &fixture.roots, configured, true);
+    let failure = report_after_exit(
+        &fixture.store,
+        guard,
+        &fixture.roots,
+        configured,
+        ExitReason::Normal,
+    );
     assert!(failure.failed());
     record_backup(&fixture.db, fixture.install, &failure)?;
     let mut detail = Page::new("details", "details");

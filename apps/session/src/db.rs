@@ -5,13 +5,13 @@ pub(super) use detached::{
     detached, detached_get, directory_registration, fresh_imports, pristine, reattach,
     verify_exclusive,
 };
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 use wdeck_launcher::{RuntimeFingerprint, SteamCatalog};
@@ -84,9 +84,10 @@ impl Record {
             available: self.available,
             last_played: self.last_played,
             added: self.added,
-            running,
-            starting: false,
-            paused: false,
+            state: wdeck_protocol::GameState {
+                running,
+                ..Default::default()
+            },
             profile: String::new(),
         }
     }
@@ -380,6 +381,41 @@ pub fn get(db: &Connection, id: &str) -> Result<Option<Record>> {
         .optional()?;
     Ok(s.map(|s| serde_json::from_str(&s)).transpose()?)
 }
+pub(super) fn try_write(db: &Connection) -> rusqlite::Result<Transaction<'_>> {
+    // The session owns its connection. Avoid waiting on an external writer
+    // when recording foreground activity, then restore the ordinary timeout.
+    let wait: u32 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
+    db.busy_timeout(Duration::ZERO)?;
+    let acquired = Transaction::new_unchecked(db, TransactionBehavior::Immediate);
+    db.busy_timeout(Duration::from_millis(u64::from(wait)))?;
+    acquired
+}
+pub(super) fn record_visits(
+    db: &Connection,
+    visits: impl IntoIterator<Item = (Uuid, i64)>,
+) -> rusqlite::Result<Vec<(Uuid, i64)>> {
+    let tx = try_write(db)?;
+    let mut written = Vec::new();
+    {
+        let mut update = tx.prepare_cached(
+            "UPDATE library
+             SET record=json_set(record, '$.last_played',
+                                 max(coalesce(record ->> '$.last_played', 0), ?2))
+             WHERE id=?1
+             RETURNING record ->> '$.last_played'",
+        )?;
+        for (id, at) in visits {
+            if let Some(at) = update
+                .query_row((id.to_string(), at), |row| row.get(0))
+                .optional()?
+            {
+                written.push((id, at));
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(written)
+}
 pub fn save(db: &Connection, v: &Record) -> Result<()> {
     ensure!(
         !v.install.id.is_nil() && v.install.name.chars().any(|c| !c.is_whitespace()),
@@ -391,7 +427,12 @@ pub fn save(db: &Connection, v: &Record) -> Result<()> {
          WHERE NOT EXISTS(SELECT 1 FROM detached_games WHERE id=?1)
            AND NOT EXISTS(SELECT 1 FROM reattached_jobs WHERE job=?1)
            AND NOT EXISTS(SELECT 1 FROM library_uninstalls WHERE id=?1 AND committed=0)
-         ON CONFLICT(id) DO UPDATE SET steam=excluded.steam,record=excluded.record
+         ON CONFLICT(id) DO UPDATE SET steam=excluded.steam,
+           record=CASE WHEN coalesce(library.record ->> '$.last_played', 0)
+                             > coalesce(excluded.record ->> '$.last_played', 0)
+                       THEN json_set(excluded.record, '$.last_played',
+                                     library.record ->> '$.last_played')
+                       ELSE excluded.record END
          WHERE COALESCE(library.record ->> '$.install.position_version', 0)
              <= COALESCE(excluded.record ->> '$.install.position_version', 0)",
         params![v.id(), v.steam, serde_json::to_string(v)?],

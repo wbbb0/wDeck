@@ -1,5 +1,35 @@
 use super::*;
 
+impl Core {
+    pub(crate) fn fixture_paused_game(&mut self, task: &str, id: Uuid) {
+        let mut run = Run {
+            id,
+            ..Default::default()
+        };
+        run.intent.request(true, &self.pause.worker);
+        assert!(run.accept(&worker::Reply {
+            run: id,
+            revision: run.intent.revision(),
+            state: Actual::Paused,
+        }));
+        self.pause.runs.insert(task.into(), run);
+    }
+
+    pub(crate) fn fixture_thaw_reply(&mut self, task: &str, complete: bool) -> Result<()> {
+        let run = &self.pause.runs[task];
+        assert!(!run.intent.wants_pause(), "expected a thaw request");
+        self.pause_reply(worker::Reply {
+            run: run.id,
+            revision: run.intent.revision(),
+            state: if complete {
+                Actual::Running
+            } else {
+                Actual::Recovering
+            },
+        })
+    }
+}
+
 #[test]
 fn playtime_only_resumes_after_acknowledged_thaw() {
     let mut s = State::new(PauseMode::Auto);

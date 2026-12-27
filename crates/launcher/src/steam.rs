@@ -453,6 +453,30 @@ impl SteamClient {
         }
     }
 
+    /// Deliver termination only to the independently owned game container.
+    /// The caller must obtain confirmation and release any active pause first.
+    #[cfg(target_os = "linux")]
+    pub fn terminate_game_for(
+        &self,
+        lease: &SteamClientLease,
+        app: &str,
+        run: Uuid,
+        deadline: Instant,
+    ) -> Result<crate::EndDelivery> {
+        if Instant::now() >= deadline {
+            return Err(LauncherError::ProcessUnavailable);
+        }
+        app_id(app)?;
+        self.require_ready(lease)?;
+        if SteamRoot::capture(lease.root.path()).ok().as_ref() != Some(&lease.root) {
+            return Err(LauncherError::SteamExternalClient);
+        }
+        self.game_broker
+            .as_ref()
+            .ok_or(LauncherError::CgroupUnavailable)?
+            .terminate(lease.client, app, run, deadline)
+    }
+
     fn check_lease(&self, lease: &SteamClientLease) -> Result<()> {
         if lease.generation == self.generation && lease.root == self.root {
             Ok(())

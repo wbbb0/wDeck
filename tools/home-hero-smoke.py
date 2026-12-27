@@ -131,7 +131,7 @@ def exercise(app, out, tmp):
         snap("grid-drag")
         key("Menu", "Return")
         assert read(link)["command"] == {"Game": {"id": "fixture-4", "action": "Favorite"}}
-        print("Recent game buttons and artwork fallback smoke passed")
+        print("Featured game actions and artwork fallback smoke passed")
 
 
 def pause_updates(app, out, tmp):
@@ -145,7 +145,7 @@ def pause_updates(app, out, tmp):
             return image.crop(ui["header_coordinates"](image, rect)).tobytes()
 
         def pause(paused):
-            send(link, {"GamePaused": {"id": game["id"], "paused": paused}})
+            send(link, {"GameState": {"id": game["id"], "state": dict(running=True, paused=paused)}})
 
         send(link, {"Library": {"games": [game], "apps": []}})
         running = frame("home-game-running")
@@ -172,6 +172,110 @@ def pause_updates(app, out, tmp):
         assert crop(frame("home-game-resumed"), recent) == crop(running, recent)
 
     print("Home updates the wake action and game badges from incremental pause events")
+
+
+def visited_and_stop(app, out, tmp):
+    game = dict(id="active", name="Active game", runner="proton", available=True,
+                favorite=True, last_played=20, added=10, starting=True)
+    new = dict(id="new", name="New game", runner="proton", available=True, added=30)
+    with ui["client"](app, "home", tmp) as (link, _):
+        def expect(id, action):
+            assert read(link)["command"] == {"Game": {"id": id, "action": action}}
+
+        def navigate(direction):
+            send(link, {"Navigate": direction})
+
+        send(link, {"Theme": {"reduced": True}})
+        send(link, {"Library": {"games": [game, new], "apps": []}})
+        navigate("a")
+        expect("new", "Play")
+        send(link, {"GameState": {"id": "active", "state": dict(running=True, stoppable=True)}})
+        send(link, {"GameVisited": {"id": "active", "at": 40}})
+        navigate("a")
+        expect("new", "Play")  # Reordering keeps the selected ID.
+
+        navigate("left")
+        navigate("select")
+        expect("active", "Stop")
+        key("Up", "Right", "Right", "Return")
+        expect("active", "Stop")
+        frame = ui["screenshot"](out, "hero-stop")
+        xd("mousemove", *ui["header_coordinates"](frame, (354, 264)), "click", 1)
+        expect("active", "Stop")
+
+        key("Escape", "Down")
+        navigate("select")
+        expect("active", "Stop")
+
+        send(link, {"HomeTab": "favorites"})
+        frame = ui["screenshot"](out, "favorites-stop")
+        xd("mousemove", *ui["header_coordinates"](frame, (260, 513)), "click", 1)
+        expect("active", "Stop")
+        send(link, {"GameState": {"id": "active", "state": dict(running=True, starting=True)}})
+        navigate("select")
+        send(link, {"Ping": 19})
+        assert read(link)["command"] == {"Pong": 19}
+
+    print("Game access preserves selection and Stop uses the active library game")
+
+
+def hero_press_keeps_its_target(app, out, tmp):
+    def running_game(index):
+        return dict(id=f"held-{index}", name=f"Game {index:02d}", runner="native",
+                    added=32-index, available=True, running=True, stoppable=True)
+
+    games = [running_game(i) for i in range(32)]
+    for i, color in [(30, "#2040c0"), (31, "#b82030")]:
+        path = tmp / f"held-{i}.png"
+        Image.new("RGB", (640, 360), color).save(path)
+        games[i]["art"] = {"hero": str(path)}
+    expanded = games + [dict(running_game(32), added=40)]
+
+    with ui["client"](app, "home", tmp) as (link, _):
+        def publish(items):
+            send(link, {"Library": {"games": items, "apps": []}})
+
+        def fence(challenge):
+            send(link, {"Ping": challenge})
+            assert read(link)["command"] == {"Pong": challenge}
+
+        def expect(action):
+            assert read(link)["command"] == {"Game": {"id": "held-30", "action": action}}
+
+        send(link, {"Theme": {"reduced": True}})
+        for i, (x, action) in enumerate([(106, "Play"), (218, "Favorite"), (354, "Stop")]):
+            publish(games)
+            for _ in range(31 if i == 0 else 1):
+                send(link, {"Navigate": "right"})
+            frame = ui["screenshot"](out, f"hero-held-{i}")
+            point = ui["header_coordinates"](frame, (x, 264))
+            if i == 0:
+                xd("mousemove", *ui["header_coordinates"](frame, (x, 170)), "click", 1)
+                time.sleep(.15)
+                fence(71)
+            xd("mousemove", *point, "mousedown", 1)
+            time.sleep(.12)
+            publish(expanded)  # The old game drops out of the 32-item row.
+            time.sleep(.36)
+            if i == 0:
+                after = ui["screenshot"](out, "hero-held-retargeted")
+                sample = ui["header_coordinates"](frame, (875, 155))
+                red, _, blue = frame.getpixel(sample)
+                new_red, _, new_blue = after.getpixel(sample)
+                assert red > blue and new_blue > new_red
+            xd("mouseup", 1)
+            time.sleep(.15)
+            # A stale Play/Stop would add a command and a stale Options
+            # would open a dialog which consumes the following Select.
+            send(link, {"Navigate": "select"})
+            expect("Stop")
+            fence(72 + i)
+            xd("mousemove", *point, "click", 1)
+            if action == "Favorite":
+                key("Return")
+            expect(action)
+
+    print("Hero buttons ignore releases after their game changes and accept fresh clicks")
 
 
 def grid_reuse(app, out, tmp):
@@ -307,5 +411,7 @@ if __name__ == "__main__":
         logo_shade(args.home.resolve(), args.out, Path(directory))
         exercise(args.home.resolve(), args.out, Path(directory))
         pause_updates(args.home.resolve(), args.out, Path(directory))
+        visited_and_stop(args.home.resolve(), args.out, Path(directory))
+        hero_press_keeps_its_target(args.home.resolve(), args.out, Path(directory))
         grid_reuse(args.home.resolve(), args.out, Path(directory))
         entry_and_background(args.home.resolve(), args.out, Path(directory))

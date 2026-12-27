@@ -352,6 +352,6 @@ mod tests {
             serde_json::from_str(r#"{"developer":"Studio","art":{"hero":"old"}}"#).unwrap();
         assert_eq!(old.art.hero, "old");
         assert!(old.art.logo.is_empty() && old.makers.is_empty() && old.aliases.is_empty());
-        assert!(!old.paused);
+        assert_eq!(old.state, crate::GameState::default());
     }
 }

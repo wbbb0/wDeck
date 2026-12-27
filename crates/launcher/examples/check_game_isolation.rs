@@ -18,8 +18,8 @@ mod linux {
         time::{Duration, Instant},
     };
     use wdeck_launcher::{
-        game_bwrap, guard_freeze, launch, LaunchSpec, Runner, SteamClient, SteamSettings,
-        SteamStatus,
+        game_bwrap, guard_freeze, launch, EndDelivery, LaunchSpec, LauncherError, Runner,
+        SteamClient, SteamSettings, SteamStatus,
     };
 
     fn client() {
@@ -38,7 +38,7 @@ mod linux {
                     .arg("--args")
                     .arg(fd.to_string())
                     .arg(root.join("pv-adverb"))
-                    .arg("7")
+                    .arg("12")
                     .env("SteamAppId", app)
                     .env("SteamGameId", app)
                     .env("STEAM_COMPAT_APP_ID", app)
@@ -46,8 +46,9 @@ mod linux {
                     .unwrap(),
             );
         }
-        for mut child in children {
-            assert!(child.wait().unwrap().success());
+        let end_first = env::args().any(|arg| arg == "--expect-first-terminated");
+        for (index, mut child) in children.into_iter().enumerate() {
+            assert_eq!(child.wait().unwrap().success(), !end_first || index != 0);
         }
     }
     pub fn run() {
@@ -68,7 +69,11 @@ mod linux {
         let wrapper = root.join("wrapper");
         fs::write(
             &wrapper,
-            "#!/bin/sh\nexec \"$STEAM_ROOT/steam\" -steamdeck -nojoy\n",
+            if delegated {
+                "#!/bin/sh\nexec \"$STEAM_ROOT/steam\" -steamdeck -nojoy --expect-first-terminated\n"
+            } else {
+                "#!/bin/sh\nexec \"$STEAM_ROOT/steam\" -steamdeck -nojoy\n"
+            },
         )
         .unwrap();
         fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
@@ -83,7 +88,7 @@ mod linux {
             install_root: root.to_owned(),
             working_dir: None,
             entry: "pv-adverb".into(),
-            args: vec!["7".into()],
+            args: vec!["12".into()],
             locale: None,
             prefix_root: root.join("prefix"),
             runner: Runner::Native,
@@ -97,16 +102,14 @@ mod linux {
         client.start().unwrap();
         let mut verified = std::collections::BTreeMap::new();
         let limit = Instant::now() + Duration::from_secs(4);
-        while verified.len() < 2 {
+        let lease = loop {
             assert!(
                 Instant::now() < limit,
                 "waiting for two verified containers"
             );
             thread::sleep(Duration::from_millis(50));
-            if !matches!(client.status().unwrap(), SteamStatus::Ready { .. }) {
-                continue;
-            }
-            for r in client.owned_processes_with_runs().unwrap().1 {
+            let observation = client.observe().unwrap();
+            for r in observation.isolated {
                 assert!(!r.members.is_empty());
                 assert_eq!(r.can_freeze, delegated);
                 assert_eq!(
@@ -115,7 +118,10 @@ mod linux {
                 );
                 verified.entry(r.app_id.clone()).or_insert(r);
             }
-        }
+            if verified.len() == 2 {
+                break observation.lease.unwrap();
+            }
+        };
         let members: Vec<_> = game
             .processes()
             .unwrap()
@@ -131,6 +137,27 @@ mod linux {
         for run in verified.values() {
             assert_ne!(local.node(), run.pad.node());
         }
+        let first_run = a.run_id;
+        let second_run = b.run_id;
+        let deadline = || Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            client.terminate_game_for(&lease, "456", first_run, deadline()),
+            Err(LauncherError::ProcessUnavailable)
+        );
+        assert_eq!(
+            client.terminate_game_for(&lease, "123", uuid::Uuid::new_v4(), deadline()),
+            Err(LauncherError::ProcessUnavailable)
+        );
+        assert_eq!(
+            client.terminate_game_for(&lease, "123", first_run, Instant::now()),
+            Err(LauncherError::ProcessUnavailable)
+        );
+        let mut stale = lease.clone();
+        stale.client.start_ticks += 1;
+        assert_eq!(
+            client.terminate_game_for(&stale, "123", first_run, deadline()),
+            Err(LauncherError::SteamExternalClient)
+        );
         println!("three disjoint controller views verified");
         let mut freezer = game.freezer();
         assert_eq!(freezer.is_some(), delegated);
@@ -159,8 +186,42 @@ mod linux {
                 .find(|r| r.run_id == first.run_id)
                 .unwrap();
             let handle = same.freezer.as_mut().unwrap();
-            assert!(handle.freeze() && handle.frozen() && handle.thaw());
+            assert!(handle.freeze() && handle.frozen());
+            assert_eq!(
+                client.terminate_game_for(&lease, "123", first_run, deadline()),
+                Err(LauncherError::ProcessUnavailable)
+            );
+            assert!(handle.frozen() && handle.thaw());
             println!("three rounds of freeze and thaw plus exclusive reacquisition verified");
+
+            assert_eq!(
+                client.terminate_game_for(&lease, "123", first_run, deadline()),
+                Ok(EndDelivery::Complete)
+            );
+            let limit = deadline();
+            loop {
+                let observation = client.observe().unwrap();
+                assert_eq!(observation.lease.as_ref(), Some(&lease));
+                assert!(observation.isolated.iter().any(|r| r.run_id == second_run));
+                assert!(game.try_wait().unwrap().is_none());
+                if !observation
+                    .processes
+                    .iter()
+                    .any(|process| process.app_id.as_deref() == Some("123"))
+                {
+                    break;
+                }
+                assert!(Instant::now() < limit, "first Steam game did not exit");
+                thread::sleep(Duration::from_millis(30));
+            }
+            println!("ended one isolated Steam game with the sibling and client still running");
+        } else {
+            assert_eq!(
+                client.terminate_game_for(&lease, "123", first_run, deadline()),
+                Err(LauncherError::CgroupUnavailable)
+            );
+            assert_eq!(client.isolated_runs().len(), 2);
+            client.require_ready(&lease).unwrap();
         }
         assert!(game.wait().unwrap().success());
         let deadline = Instant::now() + Duration::from_secs(4);

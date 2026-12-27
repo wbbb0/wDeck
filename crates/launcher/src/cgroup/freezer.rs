@@ -76,10 +76,13 @@ impl GameFreezer {
         let Some(members) = self.verified_members() else {
             return false;
         };
+        let Ok(mut pending) = self.scope.freeze_pending.try_lock() else {
+            return false;
+        };
         let Ok(files) = FreezeFiles::open(&self.scope) else {
             return false;
         };
-        if !files.is_released() {
+        if *pending || !files.is_released() {
             return false;
         }
         let Ok(guard) = Guard::start(command, &files.request) else {
@@ -92,6 +95,8 @@ impl GameFreezer {
             confirmed: false,
             members,
         });
+        *pending = true;
+        drop(pending);
         let active = self.active.as_mut().unwrap();
         if wait_until(|| {
             let guard = active.guard.as_mut().unwrap();
@@ -138,8 +143,7 @@ impl GameFreezer {
             };
             if guard.read_progress().is_ok() && guard.progress == 0 {
                 // It never attempted a freeze. Do not clear someone else's request.
-                self.active = None;
-                return true;
+                return self.released();
             }
             active.must_clear = !status.success();
             active.guard = None;
@@ -155,7 +159,15 @@ impl GameFreezer {
         {
             return false;
         }
+        self.released()
+    }
+
+    fn released(&mut self) -> bool {
+        let Ok(mut pending) = self.scope.freeze_pending.lock() else {
+            return false;
+        };
         self.active = None;
+        *pending = false;
         true
     }
 
@@ -243,6 +255,10 @@ struct ActiveFreeze {
     members: Vec<ProcessIdentity>,
 }
 
+pub(super) fn scope_is_released(scope: &OwnedScope) -> bool {
+    FreezeFiles::open_request(scope, false).is_ok_and(|files| files.is_released())
+}
+
 struct FreezeFiles {
     request: File,
     events: File,
@@ -250,11 +266,15 @@ struct FreezeFiles {
 
 impl FreezeFiles {
     fn open(scope: &OwnedScope) -> io::Result<Self> {
+        Self::open_request(scope, true)
+    }
+
+    fn open_request(scope: &OwnedScope, writable: bool) -> io::Result<Self> {
         let directory = scope.pinned_path();
         Ok(Self {
             request: File::options()
                 .read(true)
-                .write(true)
+                .write(writable)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(directory.join("cgroup.freeze"))?,
             events: File::options()

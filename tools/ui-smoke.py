@@ -91,7 +91,8 @@ def fixtures(tmp):
         file=tmp/f"{i}.png"
         art.save(file)
         entries.append(dict(id=f"fixture-{i}",name=title,developer="ひかり工房",runner="proton",
-                            favorite=i%3==2,available=True,last_played=99-i,
+                            favorite=i%3==2,available=True,last_played=0 if i in (1, 4) else 99-i,
+                            added=99-i if i in (1, 4) else 1,
                             art=dict(cover=str(file),hero=str(file))))
     return entries
 
@@ -1931,7 +1932,7 @@ def exercise_game_launch(app, out, tmp):
 
         rect = play()
         phase(launch, rect)
-        send(link, {"GameStarting": dict(id=game["id"], starting=True)})
+        send(link, {"GameState": dict(id=game["id"], state=dict(running=True, starting=True))})
         wait_for_expansion(rect)
         send(link, {"Navigate": "b"})
         dismiss()

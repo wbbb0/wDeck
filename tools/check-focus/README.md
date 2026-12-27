@@ -52,7 +52,7 @@ python3 -B tools/check-focus/focus_check.py self-test
 
 ## 帧时间、首帧与静置
 
-`latency.py` 只在 `enter --trial` 创建的诊断会话中向租用的虚拟手柄回放方向事件。关闭所有其他应用和浮动通知，确认主页处于最近游玩第一项，`grid` 则从全部游戏首行开始。`shift` 至少准备 14 个最近游玩项。`grid` 每轮向下 22 次、向上 22 次，至少准备 23 行。使用 `python3 -B tools/check-focus/latency.py first` 采集 32 次软件输入的首帧反馈。加 `--cycles 25` 可重复 25 个完整的四方向循环，得到 100 次首帧输入。每种模式的循环长度依方向序列而定。其他模式有 `rapid`、`snap`、`shift` 和 `grid`。工具同时读取 Gamescope v6 回调和本次核心及主页的时间记录。`all_routed` 只表示会话层每个输入时间窗里都有导航记录。实际选中项需另行核对，可见封面与点击 ID 由 `tools/home-hero-smoke.py` 回归。输出 JSON 含缺失数与百分位，不能当成物理触点到屏幕发光的延迟。
+`latency.py` 只在 `enter --trial` 创建的诊断会话中向租用的虚拟手柄回放方向事件。关闭所有其他应用和浮动通知，确认主页处于顶部横排第一项，`grid` 则从全部游戏首行开始。`shift` 至少准备 14 个顶部横排项。`grid` 每轮向下 22 次、向上 22 次，至少准备 23 行。使用 `python3 -B tools/check-focus/latency.py first` 采集 32 次软件输入的首帧反馈。加 `--cycles 25` 可重复 25 个完整的四方向循环，得到 100 次首帧输入。每种模式的循环长度依方向序列而定。其他模式有 `rapid`、`snap`、`shift` 和 `grid`。工具同时读取 Gamescope v6 回调和本次核心及主页的时间记录。`all_routed` 只表示会话层每个输入时间窗里都有导航记录。实际选中项需另行核对，可见封面与点击 ID 由 `tools/home-hero-smoke.py` 回归。输出 JSON 含缺失数与百分位，不能当成物理触点到屏幕发光的延迟。
 
 核对单击或动画终点时，在隔离画面上同时确认会话、焦点和测试内容。Pocket DS 的 Xwayland 有时让 `XGetImage` 读到旧窗口画面。请在 600 毫秒后用对应主屏的 `gamescopectl screenshot` 检查最终合成画面，用选框两端的中点匹配目标，不要仅凭目标列存在亮色就启动。对照见 [M1.5 验收](../../docs/validation/m1.5.md)。截图可能包含当前显示的所有内容，仅在自建测试场景使用。
 

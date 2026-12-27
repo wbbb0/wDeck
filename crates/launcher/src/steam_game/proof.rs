@@ -115,7 +115,7 @@ impl SteamFreezeProof {
         let processes = process::snapshot().ok()?;
         let proof = reservation.sample(&processes, reservation.owner.client)?;
         let members = proof.freezer_members(scope, reservation.id)?;
-        (registry.unique(&reservation) && !proof.private_members.is_empty()).then_some(members)
+        registry.unique(&reservation).then_some(members)
     }
 }
 
@@ -162,22 +162,35 @@ impl RunSample<'_> {
         scope: &OwnedScope,
         run: uuid::Uuid,
     ) -> Option<Vec<ProcessIdentity>> {
+        let (_, members) = self.exclusive_leaf(scope, run)?;
+        Some(members.iter().map(|p| p.identity).collect())
+    }
+
+    pub(super) fn exclusive_leaf(
+        &self,
+        scope: &OwnedScope,
+        run: uuid::Uuid,
+    ) -> Option<(String, &[&Process])> {
         let (group, pids) = scope.members_for(run).ok()?;
-        if !self.tree.matches_leaf(&group, &pids) {
+        if self.private_members.is_empty() || !self.tree.matches_leaf(&group, &pids) {
             return None;
         }
-        let members: Vec<_> = self.tree.proven.iter().map(|p| p.identity).collect();
+        let members = self.tree.proven.as_slice();
         let (fresh_group, fresh_pids) = scope.members_for(run).ok()?;
         // A fresh census after inspecting the process views catches migration
         // and PID reuse in either direction before publishing authorization.
         (group == fresh_group
             && pids == fresh_pids
-            && members.iter().all(|id| {
-                process::info(id.pid).is_some_and(|p| {
-                    p.identity == *id && !p.dead() && p.cgroup.as_deref() == Some(&group)
+            && members.iter().all(|member| {
+                process::info(member.identity.pid).is_some_and(|p| {
+                    p.identity == member.identity
+                        && p.ppid == member.ppid
+                        && p.pgrp == member.pgrp
+                        && !p.dead()
+                        && p.cgroup.as_deref() == Some(&group)
                 })
             }))
-        .then_some(members)
+        .then_some((group, members))
     }
 }
 

@@ -1,9 +1,10 @@
 use std::{
     cell::OnceCell,
-    collections::BTreeMap,
+    cmp::{Ordering, Reverse},
+    collections::{BTreeMap, BinaryHeap},
     time::{Duration, Instant},
 };
-use wdeck_protocol::{name_key, search_key, Game, Nav, PlatformId, Runner, SearchIndex};
+use wdeck_protocol::{name_key, search_key, Game, GameState, Nav, PlatformId, Runner, SearchIndex};
 use wdeck_ui::scroll::{Axis, Drag, Pan, Surface};
 
 #[derive(Debug, PartialEq)]
@@ -16,6 +17,7 @@ pub enum Gesture {
 pub enum HeroAction {
     Play,
     Options,
+    Stop,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
@@ -73,8 +75,77 @@ pub struct Library {
     pub initial: bool,
     unfiltered: Option<Bookmark>,
 }
-pub const SORTS: [&str; 4] = ["游戏名称", "最近游玩", "最近添加", "制作组"];
+const BY_ACCESS: usize = 1;
+const FEATURED_LIMIT: usize = 32;
+pub const SORTS: [&str; 4] = ["游戏名称", "最后访问", "最近添加", "制作组"];
 pub const FILTERS: [&str; 4] = ["全部", "已安装", "本地游戏", "Steam"];
+
+pub fn can_stop(game: &Game) -> bool {
+    game.state.stoppable && game.state.running && !game.state.starting
+}
+
+fn access(game: &Game) -> Reverse<i64> {
+    Reverse(game.added.max(game.last_played))
+}
+
+fn access_order(a: &Game, b: &Game) -> Ordering {
+    access(a)
+        .cmp(&access(b))
+        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        .then_with(|| a.id.cmp(&b.id))
+}
+
+fn featured(games: &[Game], grid: &[usize]) -> Vec<usize> {
+    let mut best = BinaryHeap::with_capacity(FEATURED_LIMIT.min(grid.len()));
+    for &index in grid {
+        let game = &games[index];
+        let at = access(game);
+        if best.len() == FEATURED_LIMIT && best.peek().is_some_and(|&(time, _, _, _)| at > time) {
+            continue;
+        }
+        let rank = (at, game.name.to_lowercase(), game.id.as_str(), index);
+        if best.len() < FEATURED_LIMIT {
+            best.push(rank);
+        } else if let Some(mut last) = best.peek_mut() {
+            if rank < *last {
+                *last = rank;
+            }
+        }
+    }
+    best.into_sorted_vec()
+        .into_iter()
+        .map(|(_, _, _, index)| index)
+        .collect()
+}
+
+// An access can only promote an item. Anything after its old position is
+// still in order, including the entries outside the featured window.
+fn promote_access(
+    order: &mut Vec<usize>,
+    games: &[Game],
+    index: usize,
+    previous: Option<usize>,
+    limit: usize,
+) -> bool {
+    let position = order[..previous.unwrap_or(order.len())]
+        .partition_point(|&other| access_order(&games[other], &games[index]).is_lt());
+    if previous == Some(position) || position >= limit {
+        return false;
+    }
+    if let Some(previous) = previous {
+        order.remove(previous);
+    } else if order.len() == limit {
+        order.pop();
+    }
+    order.insert(position, index);
+    true
+}
+
+fn keep_index(order: &[usize], old_index: usize, selected: Option<usize>) -> usize {
+    selected
+        .and_then(|game| order.iter().position(|&index| index == game))
+        .unwrap_or(old_index.min(order.len().saturating_sub(1)))
+}
 
 fn category(game: &Game) -> &str {
     if game.category.is_empty() {
@@ -136,7 +207,7 @@ fn same_names(a: &Game, b: &Game) -> bool {
 }
 impl Library {
     pub fn recent_len(&self) -> usize {
-        self.recent.len() + usize::from(self.grid.len() > 32 && !self.favorite)
+        self.recent.len() + usize::from(self.grid.len() > FEATURED_LIMIT && !self.favorite)
     }
 
     pub fn library_entry(&self) -> bool {
@@ -163,17 +234,75 @@ impl Library {
         self.games.get(*i)
     }
 
-    pub fn set_starting(&mut self, id: &str, starting: bool) {
+    pub fn set_state(&mut self, id: &str, state: GameState) {
         if let Some(game) = self.games.iter_mut().find(|game| game.id == id) {
-            game.starting = starting;
-            game.running = true;
+            game.state = state;
+            self.adjust_hero();
         }
     }
 
-    pub fn set_paused(&mut self, id: &str, paused: bool) {
-        if let Some(game) = self.games.iter_mut().find(|game| game.id == id) {
-            game.paused = paused;
-            game.running |= paused;
+    pub fn visit(&mut self, id: &str, at: i64) -> bool {
+        let Some((index, game)) = self.games.iter_mut().enumerate().find(|(_, g)| g.id == id)
+        else {
+            return false;
+        };
+        let previous = access(game);
+        game.last_played = game.last_played.max(at);
+        if access(game) == previous || (self.favorite && self.sort != BY_ACCESS) {
+            return false;
+        }
+        let Some(grid_position) = self.grid.iter().position(|&i| i == index) else {
+            return false;
+        };
+        let selected_grid = self.grid.get(self.index).copied();
+        let selected_recent = self.recent.get(self.history).copied();
+        let remembered_game = self.recent.get(self.game_history).copied();
+        let grid_changed = self.sort == BY_ACCESS
+            && promote_access(
+                &mut self.grid,
+                &self.games,
+                index,
+                Some(grid_position),
+                usize::MAX,
+            );
+        let recent_position = self.recent.iter().position(|&i| i == index);
+        let recent_changed = !self.favorite
+            && promote_access(
+                &mut self.recent,
+                &self.games,
+                index,
+                recent_position,
+                FEATURED_LIMIT,
+            );
+        if !grid_changed && !recent_changed {
+            return false;
+        }
+        if grid_changed {
+            self.index = keep_index(&self.grid, self.index, selected_grid);
+        }
+        if recent_changed {
+            self.game_history = keep_index(&self.recent, self.game_history, remembered_game);
+            if selected_recent.is_some() {
+                self.history = keep_index(&self.recent, self.history, selected_recent);
+                if self.recent.get(self.history).copied() != selected_recent {
+                    self.hero = None;
+                    self.direct |= self.top;
+                }
+            }
+        }
+        let moving = self.pointer.is_some() || self.dragged;
+        let interrupted =
+            moving && ((self.snap < 1. && recent_changed) || (self.snap > 0. && grid_changed));
+        if !moving || interrupted {
+            self.cancel();
+            self.reveal();
+        }
+        interrupted
+    }
+
+    fn adjust_hero(&mut self) {
+        if self.hero == Some(HeroAction::Stop) && !self.select().is_some_and(can_stop) {
+            self.hero = Some(HeroAction::Options);
         }
     }
 
@@ -374,35 +503,27 @@ impl Library {
         grid.sort_by_cached_key(|&i| {
             let g = &games[i];
             (
-                std::cmp::Reverse(match self.sort {
-                    1 => g.last_played,
-                    2 => g.added,
-                    _ => 0,
-                }),
+                match self.sort {
+                    BY_ACCESS => access(g),
+                    2 => Reverse(g.added),
+                    _ => Reverse(0),
+                },
                 if self.sort == 3 {
                     g.developer.to_lowercase()
                 } else {
                     String::new()
                 },
                 g.name.to_lowercase(),
-                g.id.clone(),
+                g.id.as_str(),
             )
         });
-        let mut recent = if self.favorite { vec![] } else { grid.clone() };
-        recent.sort_by_cached_key(|&i| {
-            let g = &games[i];
-            (
-                g.last_played <= 0,
-                std::cmp::Reverse(if g.last_played > 0 {
-                    g.last_played
-                } else {
-                    g.added
-                }),
-                g.name.to_lowercase(),
-                g.id.clone(),
-            )
-        });
-        recent.truncate(32);
+        let recent = if self.favorite {
+            Vec::new()
+        } else if self.sort == BY_ACCESS {
+            grid[..grid.len().min(FEATURED_LIMIT)].to_vec()
+        } else {
+            featured(games, &grid)
+        };
         let moving = self.pointer.is_some() || self.dragged;
         let changed = |old: &[usize], new: &[usize]| {
             !old.iter()
@@ -412,13 +533,13 @@ impl Library {
         // Both lists are on-screen while crossing between the two pages.
         let interrupted = moving
             && (self.recent.is_empty() != recent.is_empty()
-                || (self.grid.len() > 32) != (grid.len() > 32)
+                || (self.grid.len() > FEATURED_LIMIT) != (grid.len() > FEATURED_LIMIT)
                 || (self.snap < 1. && changed(&self.recent, &recent))
                 || (self.snap > 0. && changed(&self.grid, &grid)));
 
         self.index = self.anchor(&grid, old_grid, self.index);
         self.game_history = self.anchor(&recent, old_game, self.game_history);
-        self.history = if old_entry && grid.len() > 32 {
+        self.history = if old_entry && grid.len() > FEATURED_LIMIT {
             recent.len()
         } else {
             self.anchor(&recent, old_recent, self.history)
@@ -426,7 +547,7 @@ impl Library {
         if recent.get(self.history).map(|&i| games[i].id.as_str()) != old_recent {
             self.hero = None;
         }
-        self.direct |= (old_entry && grid.len() <= 32)
+        self.direct |= (old_entry && grid.len() <= FEATURED_LIMIT)
             || (self.top
                 && !old_entry
                 && old_recent.is_some()
@@ -441,6 +562,7 @@ impl Library {
             self.initial = true;
         }
         self.top &= !self.recent.is_empty();
+        self.adjust_hero();
         if !moving || interrupted {
             self.cancel();
             self.reveal();
@@ -532,8 +654,24 @@ impl Library {
                 Nav::Up if !self.library_entry() => {
                     self.hero.get_or_insert(HeroAction::Play);
                 }
-                Nav::Left if self.hero.is_some() => self.hero = Some(HeroAction::Play),
-                Nav::Right if self.hero.is_some() => self.hero = Some(HeroAction::Options),
+                Nav::Left if self.hero.is_some() => {
+                    self.hero = Some(if self.hero == Some(HeroAction::Stop) {
+                        HeroAction::Options
+                    } else {
+                        HeroAction::Play
+                    });
+                }
+                Nav::Right if self.hero.is_some() => {
+                    self.hero = Some(
+                        if self.hero != Some(HeroAction::Play)
+                            && self.select().is_some_and(can_stop)
+                        {
+                            HeroAction::Stop
+                        } else {
+                            HeroAction::Options
+                        },
+                    );
+                }
                 Nav::Down | Nav::B if self.hero.is_some() => self.hero = None,
                 Nav::Left => self.history = self.history.saturating_sub(1),
                 Nav::Right => {
@@ -940,8 +1078,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let expected = ids(&l);
-        assert_eq!(&expected[..3], &["7", "8", "9"]);
-        l.history = 2;
+        assert_eq!(&expected[..3], &["9", "7", "8"]);
+        l.history = 0;
         l.reveal();
         l.sort = 2;
         l.reconcile(Some(l.games.iter().rev().cloned().collect()));
@@ -964,6 +1102,51 @@ mod tests {
         assert!(l.direct);
         l.conditions("missing".into(), 0);
         assert_eq!(l.recent_len(), 0);
+    }
+
+    #[test]
+    fn access_promotes_one_game_with_the_same_order_as_a_catalog_refresh() {
+        for favorite in [false, true] {
+            for sort in 0..SORTS.len() {
+                let mut l = lib(40);
+                l.favorite = favorite;
+                l.sort = sort;
+                for game in &mut l.games {
+                    game.favorite = true;
+                }
+                l.games[39].state.starting = true;
+                l.reconcile(None);
+                let selected = l.select().unwrap().id.clone();
+                assert!(!l.visit("39", 100));
+                assert_eq!(l.select().unwrap().id, selected);
+                assert!(!l.games[39].state.running && l.games[39].state.starting);
+                let mut refreshed = Library {
+                    favorite,
+                    sort,
+                    ..Library::default()
+                };
+                refreshed.reconcile(Some(l.games.clone()));
+                assert_eq!(l.grid, refreshed.grid);
+                assert_eq!(l.recent, refreshed.recent);
+            }
+        }
+    }
+
+    #[test]
+    fn access_only_interrupts_drag_when_its_visible_order_changes() {
+        let mut l = lib(40);
+        l.gesture("down", 630., 320.);
+        l.gesture("move", 430., 320.);
+        let id = l.select().unwrap().id.clone();
+        let shift = l.shift;
+        assert!(l.dragged && shift > 0.);
+
+        assert!(!l.visit(&id, 1));
+        assert!(l.dragged && l.shift == shift && !l.select().unwrap().state.running);
+        assert!(l.visit("39", 100));
+        assert!(!l.dragged);
+        assert_eq!(l.select().unwrap().id, id);
+        assert_eq!(l.games[l.recent[0]].id, "39");
     }
 
     #[test]
@@ -1072,6 +1255,51 @@ mod tests {
         l.wheel(0., 1.);
         assert_eq!(l.hero_action(), None);
     }
+
+    #[test]
+    fn stop_focus_tracks_the_selected_games_running_state() {
+        let mut l = lib(4);
+        l.visit("0", 100);
+        assert!(!l.select().unwrap().state.running);
+        l.set_state(
+            "0",
+            GameState {
+                running: true,
+                ..Default::default()
+            },
+        );
+        l.nav(Nav::Up);
+        l.nav(Nav::Right);
+        l.nav(Nav::Right);
+        assert_eq!(l.hero_action(), Some(HeroAction::Options));
+        l.nav(Nav::Down);
+        l.set_state(
+            "0",
+            GameState {
+                running: true,
+                stoppable: true,
+                ..Default::default()
+            },
+        );
+        l.nav(Nav::Up);
+        l.nav(Nav::Right);
+        l.nav(Nav::Right);
+        assert_eq!(l.hero_action(), Some(HeroAction::Stop));
+        l.nav(Nav::Left);
+        assert_eq!(l.hero_action(), Some(HeroAction::Options));
+        l.nav(Nav::Right);
+        l.set_state(
+            "0",
+            GameState {
+                running: true,
+                starting: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(l.hero_action(), Some(HeroAction::Options));
+        l.nav(Nav::Right);
+        assert_eq!(l.hero_action(), Some(HeroAction::Options));
+    }
     #[test]
     fn horizontal_drag_cancels_cleanly_and_snaps_without_page_change() {
         let mut l = lib(18);
@@ -1100,10 +1328,10 @@ mod tests {
         assert!(l.dragged && shift > 0.);
 
         let mut games = l.games.clone();
-        games[0].running = true;
+        games[0].state.running = true;
         games.reverse();
         assert!(!l.reconcile(Some(games)));
-        assert!(l.dragged && l.shift == shift && l.select().unwrap().running);
+        assert!(l.dragged && l.shift == shift && l.select().unwrap().state.running);
         l.gesture_at("move", 320., 320., now + Duration::from_millis(40));
         assert!(l.shift > shift);
 
@@ -1123,13 +1351,20 @@ mod tests {
         let id = l.select().unwrap().id.clone();
         let shift = l.shift;
         for starting in [true, false] {
-            l.set_starting(&id, starting);
+            l.set_state(
+                &id,
+                GameState {
+                    running: true,
+                    starting,
+                    ..Default::default()
+                },
+            );
             assert!(l.dragged && l.shift == shift);
             let g = l.select().unwrap();
             assert_eq!(g.id, id);
-            assert!(g.running && g.starting == starting);
+            assert!(g.state.running && g.state.starting == starting);
             assert_eq!(
-                l.games.iter().filter(|g| g.starting).count(),
+                l.games.iter().filter(|g| g.state.starting).count(),
                 usize::from(starting)
             );
         }
@@ -1145,15 +1380,29 @@ mod tests {
         let recent = l.recent.clone();
         assert!(l.dragged && shift > 0.);
 
-        l.set_paused(&id, true);
+        l.set_state(
+            &id,
+            GameState {
+                running: true,
+                paused: true,
+                ..Default::default()
+            },
+        );
         assert!(l.dragged && l.shift == shift && l.recent == recent);
         let game = l.select().unwrap();
-        assert!(game.paused && game.running);
+        assert!(game.state.paused && game.state.running);
         assert_eq!(game.action(), "唤醒");
         assert_eq!(game.primary_action(), wdeck_protocol::GameAction::Play);
-        assert_eq!(l.games.iter().filter(|g| g.paused).count(), 1);
+        assert_eq!(l.games.iter().filter(|g| g.state.paused).count(), 1);
 
-        l.set_paused(&id, false);
+        l.set_state(
+            &id,
+            GameState {
+                running: true,
+                paused: false,
+                ..Default::default()
+            },
+        );
         assert_eq!(l.select().unwrap().action(), "切回");
         assert!(l.dragged && l.shift == shift && l.recent == recent);
     }

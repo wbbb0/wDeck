@@ -311,11 +311,18 @@ class Client:
         commands = []
         while True:
             request = receive(self.channel)
+            command = request["command"]
+            # Scrolling, hiding or moving a tile can asynchronously retire its
+            # launch bounds. Keep positive anchors and all user commands in
+            # the assertions below.
+            if self.role == "home" and isinstance(command, dict) and "LaunchAnchor" in command:
+                if command["LaunchAnchor"]["rect"] is None:
+                    continue
             if request["generation"] != self.generation:
                 raise RuntimeError(f"unexpected UI generation {request}")
-            if request["command"] == pong:
+            if command == pong:
                 break
-            commands.append(request["command"])
+            commands.append(command)
         end = now()
         if expect is not None and commands != [expect]:
             raise RuntimeError(f"expected {expect}, received {commands}")

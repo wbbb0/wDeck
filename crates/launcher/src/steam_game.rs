@@ -12,6 +12,7 @@ use crate::{
     steam::{
         game_app_matches, main_candidate, owns_client, NativeSession, SteamProcess, SteamSettings,
     },
+    EndDelivery, LauncherError, Result,
 };
 use std::{
     collections::BTreeMap,
@@ -119,6 +120,67 @@ impl SteamGameBroker {
         !self.registry.runs.lock().unwrap().is_empty()
     }
 
+    pub(super) fn terminate(
+        &self,
+        client: ProcessIdentity,
+        app: &str,
+        id: Uuid,
+        deadline: Instant,
+    ) -> Result<EndDelivery> {
+        let run = Registry::only_app(&self.registry.runs.lock().unwrap(), app)
+            .filter(|run| run.id == id && run.owner.client == client)
+            .cloned()
+            .ok_or(LauncherError::ProcessUnavailable)?;
+        let scope = run
+            .scope
+            .as_deref()
+            .ok_or(LauncherError::CgroupUnavailable)?;
+        let processes = process::snapshot()?;
+        let proof = run
+            .sample(&processes, client)
+            .ok_or(LauncherError::ProcessUnavailable)?;
+        let (group, members) = proof
+            .exclusive_leaf(scope, id)
+            .ok_or(LauncherError::ProcessUnavailable)?;
+        let targets = process::pin_termination_targets(
+            &group,
+            run.wrapper,
+            &processes,
+            members.iter().copied(),
+        )?;
+
+        let fresh = process::snapshot()?;
+        let proof = run
+            .sample(&fresh, client)
+            .ok_or(LauncherError::ProcessUnavailable)?;
+        let (current_group, current) = proof
+            .exclusive_leaf(scope, id)
+            .ok_or(LauncherError::ProcessUnavailable)?;
+        let fingerprint = |p: &&Process| (p.identity, p.ppid, p.pgrp);
+        if group != current_group
+            || !members
+                .iter()
+                .map(fingerprint)
+                .eq(current.iter().map(fingerprint))
+        {
+            return Err(LauncherError::ProcessUnavailable);
+        }
+
+        // Keep the same reservation exclusive while delivering to its pinned
+        // members. An unrelated Steam launch can have the same app ID.
+        let runs = self.registry.runs.lock().unwrap();
+        let state = run.state.lock().unwrap();
+        if !Registry::only_app(&runs, app).is_some_and(|r| Arc::ptr_eq(r, &run))
+            || !state.confirmed
+            || state.pad.is_none()
+            || !process::same_process(client)
+        {
+            return Err(LauncherError::ProcessUnavailable);
+        }
+        let _thawed = scope.lock_thawed()?;
+        process::deliver_termination(&group, targets, deadline)
+    }
+
     pub(super) fn runs(
         &self,
         client: ProcessIdentity,
@@ -194,8 +256,13 @@ impl Registry {
 
     fn unique(&self, run: &Reservation) -> bool {
         let runs = self.runs.lock().unwrap();
-        let mut matching = runs.iter().filter(|other| other.app == run.app);
-        matching.next().is_some_and(|found| found.id == run.id) && matching.next().is_none()
+        Self::only_app(&runs, &run.app).is_some_and(|found| std::ptr::eq(found.as_ref(), run))
+    }
+
+    fn only_app<'a>(runs: &'a [Arc<Reservation>], app: &str) -> Option<&'a Arc<Reservation>> {
+        let mut matching = runs.iter().filter(|run| run.app == app);
+        let run = matching.next()?;
+        matching.next().is_none().then_some(run)
     }
 
     fn remove(&self, id: Uuid) {

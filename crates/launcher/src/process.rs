@@ -347,12 +347,32 @@ pub(crate) fn termination_targets(
         return Ok(Vec::new());
     }
     let snapshot = ProcessSnapshot::capture()?;
+    let mut owned_groups = std::collections::BTreeSet::from([run.process_group]);
+    let mut eligible = Vec::with_capacity(members.len());
+    for pid in members {
+        let process = snapshot
+            .processes
+            .get(pid)
+            .ok_or(LauncherError::ProcessUnavailable)?;
+        if process.pgrp <= 1
+            || (process.identity == run.root && process.pgrp != run.process_group)
+            || environment(process).is_some_and(|env| env.get(STEAM_TOKEN).is_some())
+            || process.identity.start_ticks < run.root.start_ticks
+            || !in_termination_scope(process, process.identity, process.pgrp, group)
+            || !(is_descendant(&snapshot.processes, process, run.root)
+                || snapshot.game_token(process) == Some(run.run_id))
+        {
+            return Err(LauncherError::ProcessUnavailable);
+        }
+        owned_groups.insert(process.pgrp);
+        eligible.push(process);
+    }
     // Membership in a process group or scope alone does not establish that
     // the process belongs to this run. Both also have to remain exclusive.
     if snapshot.processes.values().any(|process| {
         !process.dead()
             && !members.contains(&process.identity.pid)
-            && (process.pgrp == run.process_group
+            && (owned_groups.contains(&process.pgrp)
                 || (process.identity.start_ticks >= run.root.start_ticks
                     && (is_descendant(&snapshot.processes, process, run.root)
                         || snapshot.game_token(process) == Some(run.run_id))))
@@ -374,40 +394,14 @@ pub(crate) fn termination_targets(
     }) {
         return Err(LauncherError::ProcessUnavailable);
     }
-    let mut targets = Vec::with_capacity(members.len());
-    for pid in members {
-        let process = snapshot
-            .processes
-            .get(pid)
-            .ok_or(LauncherError::ProcessUnavailable)?;
-        let inner = nested_children.is_some_and(|ids| ids.contains(&process.identity));
-        let pgid = if inner {
-            process.pgrp
-        } else {
-            run.process_group
-        };
-        if pgid <= 1
-            || crate::steam::main_candidate(process)
-            || environment(process).is_some_and(|env| env.get(STEAM_TOKEN).is_some())
-            || process.identity.start_ticks < run.root.start_ticks
-            || !in_termination_scope(process, process.identity, pgid, group)
-            || !(is_descendant(&snapshot.processes, process, run.root)
-                || snapshot.game_token(process) == Some(run.run_id))
-        {
-            return Err(LauncherError::ProcessUnavailable);
-        }
-        if nested_children.is_none() || inner {
-            targets.push(TerminationTarget::open(process.identity, pgid, group)?);
-        }
-    }
-    // Notify the more recent children before the initial launcher process.
-    targets.sort_unstable_by_key(|target| {
-        (
-            target.identity == run.root,
-            std::cmp::Reverse(target.identity.start_ticks),
-        )
-    });
-    Ok(targets)
+    pin_termination_targets(
+        group,
+        run.root,
+        &snapshot.processes,
+        eligible
+            .into_iter()
+            .filter(|process| nested_children.is_none_or(|ids| ids.contains(&process.identity))),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -422,6 +416,8 @@ fn in_termination_scope(
         && process.identity.pid != std::process::id()
         && process.pgrp == pgid
         && process.cgroup.as_deref() == Some(group)
+        && !crate::steam::main_candidate(process)
+        && !crate::steam::steam_helper(process)
 }
 
 #[cfg(target_os = "linux")]
@@ -432,13 +428,67 @@ pub(crate) struct TerminationTarget {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn pin_termination_targets<'a>(
+    group: &str,
+    root: ProcessIdentity,
+    processes: &BTreeMap<u32, Process>,
+    members: impl IntoIterator<Item = &'a Process>,
+) -> Result<Vec<TerminationTarget>> {
+    let mut targets = members
+        .into_iter()
+        .map(|member| TerminationTarget::open(member.identity, member.pgrp, group))
+        .collect::<Result<Vec<_>>>()?;
+    // Parents and children can have the same start tick. Order by the
+    // verified ancestry, with the run root last even for reparented members.
+    targets.sort_by_cached_key(|target| {
+        let mut process = &processes[&target.identity.pid];
+        let mut depth = 0;
+        while process.identity != root && depth < 64 {
+            let Some(parent) = processes.get(&process.ppid) else {
+                break;
+            };
+            if parent.identity == process.identity
+                || parent.identity.start_ticks > process.identity.start_ticks
+            {
+                break;
+            }
+            depth += 1;
+            process = parent;
+        }
+        (target.identity == root, std::cmp::Reverse(depth))
+    });
+    Ok(targets)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn deliver_termination(
+    group: &str,
+    targets: Vec<TerminationTarget>,
+    deadline: std::time::Instant,
+) -> Result<crate::EndDelivery> {
+    use crate::EndDelivery;
+
+    let mut delivered = false;
+    for target in targets {
+        match target.terminate(group, deadline) {
+            Ok(signaled) => delivered |= signaled,
+            Err(_) if delivered => return Ok(EndDelivery::Partial),
+            Err(error) => return Err(error),
+        }
+    }
+    delivered
+        .then_some(EndDelivery::Complete)
+        .ok_or(LauncherError::ProcessUnavailable)
+}
+
+#[cfg(target_os = "linux")]
 impl TerminationTarget {
     fn open(identity: ProcessIdentity, pgid: u32, group: &str) -> Result<Self> {
         use std::os::fd::FromRawFd;
 
         let pid =
             libc::pid_t::try_from(identity.pid).map_err(|_| LauncherError::ProcessUnavailable)?;
-        if pid <= 1 || identity.pid == std::process::id() {
+        if pid <= 1 || pgid <= 1 || identity.pid == std::process::id() {
             return Err(LauncherError::ProcessUnavailable);
         }
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
@@ -461,13 +511,15 @@ impl TerminationTarget {
         Ok(target)
     }
 
-    pub(crate) fn terminate(&self, group: &str, deadline: std::time::Instant) -> Result<()> {
+    fn terminate(&self, group: &str, deadline: std::time::Instant) -> Result<bool> {
         match info(self.identity.pid) {
             Some(process) if in_termination_scope(&process, self.identity, self.pgid, group) => (),
-            Some(process) if process.identity == self.identity && process.dead() => return Ok(()),
+            Some(process) if process.identity == self.identity && process.dead() => {
+                return Ok(false)
+            }
             _ => {
                 return match self.signal(0) {
-                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(false),
                     _ => Err(LauncherError::ProcessUnavailable),
                 }
             }
@@ -476,8 +528,8 @@ impl TerminationTarget {
             return Err(LauncherError::ProcessUnavailable);
         }
         match self.signal(libc::SIGKILL) {
-            Ok(()) => Ok(()),
-            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+            Ok(()) => Ok(true),
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(false),
             Err(_) => Err(LauncherError::ProcessUnavailable),
         }
     }
@@ -549,6 +601,60 @@ mod tests {
             .terminate(group, now + std::time::Duration::from_secs(3))
             .unwrap();
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_naturally_exited_target_does_not_count_as_signal_delivery() {
+        use std::{
+            os::unix::process::{CommandExt, ExitStatusExt},
+            process::{Command, Stdio},
+            time::{Duration, Instant},
+        };
+
+        let start = || {
+            Command::new("/bin/cat")
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap()
+        };
+        let mut natural = start();
+        let member = info(natural.id()).unwrap();
+        let Some(group) = member.cgroup.as_deref() else {
+            assert!(natural.wait().unwrap().success());
+            return;
+        };
+        let natural_target =
+            || TerminationTarget::open(member.identity, member.pgrp, group).unwrap();
+        let gone = natural_target();
+        let gone_before_error = natural_target();
+        let mixed = natural_target();
+        assert!(natural.wait().unwrap().success());
+
+        let deadline = || Instant::now() + Duration::from_secs(3);
+        assert_eq!(
+            deliver_termination(group, vec![gone], deadline()),
+            Err(LauncherError::ProcessUnavailable)
+        );
+        let mut live = start();
+        let current = info(live.id()).unwrap();
+        let live_target =
+            || TerminationTarget::open(current.identity, current.pgrp, group).unwrap();
+        assert_eq!(
+            deliver_termination(
+                "/unrelated.scope",
+                vec![gone_before_error, live_target()],
+                deadline()
+            ),
+            Err(LauncherError::ProcessUnavailable)
+        );
+        assert!(live.try_wait().unwrap().is_none());
+        assert_eq!(
+            deliver_termination(group, vec![mixed, live_target()], deadline()),
+            Ok(crate::EndDelivery::Complete)
+        );
+        assert_eq!(live.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 
     #[test]

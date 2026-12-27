@@ -222,15 +222,26 @@ impl Core {
             String::new(),
         )
     }
-    fn background_exit(&self, id: &str) -> Option<tasks::BackgroundExit> {
+    pub(super) fn background_exit(&self, id: &str) -> Option<tasks::BackgroundExit> {
         if self.activity.closing(id)
             || self.pause.awaiting_close(id)
             || (id == "steam" && self.monitor.install_pending)
         {
             return None;
         }
-        self.tasks
-            .background_exit(id, &self.games, &self.pending_launch)
+        let exit = self
+            .tasks
+            .background_exit(id, &self.games, &self.pending_launch)?;
+        if let tasks::BackgroundExit::Game(run) = exit {
+            if self
+                .pause
+                .registered(id)
+                .is_some_and(|current| current != run)
+            {
+                return None;
+            }
+        }
+        Some(exit)
     }
 
     // Keep the switcher tied to real surfaces. A client in the tray or
@@ -239,11 +250,14 @@ impl Core {
         let mut keys: Vec<_> = self.tasks.groups.keys().collect();
         keys.sort_unstable();
         for id in keys {
+            if self.tasks.owned_window(id).is_some() {
+                continue;
+            }
             if let Some(exit) = self.background_exit(id) {
                 let (name, _) = self.task_identity(id);
                 let label = match exit {
                     tasks::BackgroundExit::Steam(_) => "退出 Steam".to_owned(),
-                    tasks::BackgroundExit::Local(_) => format!("终止 {name}"),
+                    tasks::BackgroundExit::Game(_) => format!("停止 {name}"),
                 };
                 page.push(Field::new(format!("stop:{id}"), label).action());
             }
@@ -251,39 +265,21 @@ impl Core {
     }
     pub(super) fn confirm_background_exit(&mut self, role: Role, id: &str) -> Result<()> {
         let Some(exit) = self.background_exit(id) else {
-            self.inform("任务状态已变化");
+            self.inform(if self.ending_task(id) {
+                "正在停止游戏"
+            } else if self.tasks.present(id) && id != "steam" {
+                "无法单独停止此游戏，请在游戏内退出"
+            } else {
+                "任务已结束或发生变化"
+            });
             return self.render_page(role);
         };
         self.push(role, View::BackgroundExit(id.into(), exit))
     }
     pub(super) fn background_page(&self, id: &str, exit: &tasks::BackgroundExit) -> Page {
         let available = self.background_exit(id).as_ref() == Some(exit);
-        let (title, message, action, emphasis) = match exit {
-            tasks::BackgroundExit::Steam(_) => (
-                "退出 Steam？",
-                "Steam 客户端将在后台退出。",
-                "退出",
-                Emphasis::Warning,
-            ),
-            tasks::BackgroundExit::Local(_) => (
-                "终止本次运行？",
-                "未保存的进度可能丢失。",
-                "终止",
-                Emphasis::Danger,
-            ),
-        };
-        let note = if available {
-            format!("{} · {message}", self.task_identity(id).0)
-        } else {
-            "任务状态已变化，请返回后重试。".into()
-        };
-        Page::new("task.stop", title)
-            .style(Style::Confirm)
-            .note(note)
-            .fields([
-                Field::new("cancel", "取消").cancel(),
-                Field::new("yes", action).off(!available).confirm(emphasis),
-            ])
+        exit.action()
+            .confirmation(&self.task_identity(id).0, available)
     }
     pub(super) fn background_action(
         &mut self,
@@ -292,10 +288,10 @@ impl Core {
         exit: &tasks::BackgroundExit,
         key: &str,
     ) -> Result<()> {
-        if key == "yes" && self.background_exit(id).as_ref() == Some(exit) {
+        if key == "task.confirm" && self.background_exit(id).as_ref() == Some(exit) {
             match exit {
                 tasks::BackgroundExit::Steam(_) => self.shutdown_steam()?,
-                tasks::BackgroundExit::Local(run) => self.stop_local_run(id, *run)?,
+                tasks::BackgroundExit::Game(run) => self.stop_game_run(id, *run)?,
             }
         }
         self.pop(role)
@@ -368,11 +364,7 @@ impl Core {
         if self.switchable_task(id) {
             page.push(Field::new("visit", "切换到窗口").action());
         } else if let Some(exit) = self.background_exit(id) {
-            let label = match exit {
-                tasks::BackgroundExit::Steam(_) => "退出 Steam",
-                tasks::BackgroundExit::Local(_) => "终止本次运行",
-            };
-            page.push(Field::new("stop", label).action());
+            page.push(Field::new("stop", exit.action().label()).action());
         }
         let game = self.games.iter().find(|g| g.id() == id && !g.hidden);
         if let Stage::Failed(failure) = stage {

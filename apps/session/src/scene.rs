@@ -1414,7 +1414,9 @@ impl Core {
                 if let Some(role) = self.focus.active().and_then(|a| a.role) {
                     let nav = match action {
                         Navigation::Select if role == Role::Files => Nav::Close,
-                        Navigation::Select if role == Role::Import => Nav::Select,
+                        Navigation::Select if matches!(role, Role::Import | Role::Home) => {
+                            Nav::Select
+                        }
                         Navigation::Select | Navigation::RightTrigger => return Ok(()),
                         _ => navigation(action),
                     };
@@ -1591,7 +1593,7 @@ impl Core {
         }
         self.schedule_preview(&s);
         if self.launch_focused(&s.base.task) {
-            self.emit_game_starting(&s.base.task, false);
+            self.sync_home_runs();
         }
         if !self.monitor.home_focused
             && self.monitor.seat.accepts_input()
@@ -1752,7 +1754,6 @@ impl Core {
                     return Ok(());
                 }
             }
-            None => self.mark_played(&owner.task)?,
             _ => {}
         }
         self.keyboard_focus(&s)?;

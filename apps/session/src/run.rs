@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+use wdeck_archive_ui::ExitReason;
 use wdeck_launcher::{
     self as launch, ProcessIdentity as Process, ProcessMatch, SteamClient, SteamSettings,
     SteamShutdown, SteamStatus,
@@ -32,6 +33,7 @@ pub enum Start {
         deadline: Instant,
         task: String,
         run: Uuid,
+        steam: Option<String>,
     },
     Game(
         Box<Record>,
@@ -115,7 +117,7 @@ struct Native {
     controller_members: Vec<Process>,
     exit: ExitEvidence,
     offer: Option<Uuid>,
-    retry_offer: Option<Instant>,
+    retry_offer: Option<(Instant, Duration)>,
 }
 impl Native {
     fn publish_controller(&mut self, key: &str, members: Vec<Process>, tx: &Sender<Update>) {
@@ -136,16 +138,24 @@ impl Native {
         }
     }
 
-    // A transient membership race must not make a stable game permanently
-    // unmanageable. Retry once per change, never once per polling cycle.
+    // Scope membership and observable run PIDs can change independently.
+    // Back off while the proof is unavailable, then republish on recovery.
     fn refresh_offer(&mut self, key: &str, changed: bool, tx: &Sender<Update>) {
-        if !changed && self.retry_offer.is_none_or(|due| due > Instant::now()) {
-            return;
-        }
+        let now = Instant::now();
+        let retry = if changed {
+            Duration::from_secs(1)
+        } else {
+            let Some((due, interval)) = self.retry_offer else {
+                return;
+            };
+            if due > now {
+                return;
+            }
+            (interval * 2).min(Duration::from_secs(8))
+        };
         let eligible = !self.last.is_empty() && self.handle.resources().is_some();
         let next = (eligible && self.handle.can_terminate()).then(|| self.handle.identity().run_id);
-        self.retry_offer = (changed && eligible && next.is_none())
-            .then(|| Instant::now() + Duration::from_secs(1));
+        self.retry_offer = (eligible && next.is_none()).then(|| (Instant::now() + retry, retry));
         if self.offer != next {
             self.offer = next;
             let _ = tx.send(Update::StopOffer(key.to_owned(), next));
@@ -158,6 +168,7 @@ impl Native {
 struct ExitEvidence {
     root_ok: Option<bool>,
     uncertain: bool,
+    stopped: bool,
     last_live_root_only: bool,
     wrapped_child: Option<Process>,
 }
@@ -185,8 +196,14 @@ impl ExitEvidence {
             self.uncertain = true;
         }
     }
-    fn successful(&self) -> bool {
-        self.root_ok == Some(true) && self.last_live_root_only && !self.uncertain
+    fn reason(&self) -> ExitReason {
+        if self.stopped {
+            ExitReason::Stopped
+        } else if self.root_ok == Some(true) && self.last_live_root_only && !self.uncertain {
+            ExitReason::Normal
+        } else {
+            ExitReason::Uncertain
+        }
     }
 }
 #[derive(Clone)]
@@ -266,6 +283,12 @@ struct SteamGroups {
     unassigned_steam: Vec<Process>,
 }
 
+struct SteamBinding {
+    app: String,
+    members: Vec<Process>,
+    can_freeze: bool,
+}
+
 impl SteamGroups {
     fn observe(
         processes: Vec<launch::SteamProcess>,
@@ -312,7 +335,7 @@ struct Steam {
     pending: Option<SteamOpen>,
     library: Option<Instant>,
     last: Option<SteamGroups>,
-    verified: HashMap<Uuid, (Vec<Process>, bool)>,
+    verified: HashMap<Uuid, SteamBinding>,
 }
 
 // A wedged inner X server must not stall process tracking or backup. Run a
@@ -519,6 +542,39 @@ fn desktop_token(id: Process, token: Uuid) -> bool {
         && launch::inspect_process(id.pid).ok() == Some(id)
 }
 impl Steam {
+    fn terminate_game(
+        &self,
+        task: &str,
+        app: &str,
+        run: Uuid,
+        deadline: Instant,
+    ) -> launch::Result<launch::EndDelivery> {
+        use launch::LauncherError::{ProcessUnavailable, SteamNotReady};
+
+        if !self.live || !self.ready || self.shutdown {
+            return Err(SteamNotReady);
+        }
+        if crate::db::steam_id(app).is_none_or(|id| id.to_string() != task) {
+            return Err(ProcessUnavailable);
+        }
+        let lease = self.lease.as_ref().ok_or(SteamNotReady)?;
+        let groups = self.last.as_ref().ok_or(ProcessUnavailable)?;
+        let group = groups.games.get(app).ok_or(ProcessUnavailable)?;
+        let binding = self.verified.get(&run).ok_or(ProcessUnavailable)?;
+        if !groups.clients.contains(&lease.client)
+            || binding.app != app
+            || !binding.can_freeze
+            || binding.members.is_empty()
+            || !binding.members.iter().all(|member| group.contains(member))
+        {
+            return Err(ProcessUnavailable);
+        }
+        self.client
+            .as_ref()
+            .ok_or(SteamNotReady)?
+            .terminate_game_for(lease, app, run, deadline)
+    }
+
     fn init(&mut self) -> launch::Result<&mut SteamClient> {
         if self.client.is_none() {
             self.client = Some(SteamClient::new(SteamSettings::for_current_session()?)?);
@@ -814,12 +870,11 @@ impl Steam {
         let changed = isolated.len() != self.verified.len()
             || isolated.iter().any(|run| {
                 run.freezer.is_some()
-                    || self
-                        .verified
-                        .get(&run.run_id)
-                        .is_none_or(|(members, can_freeze)| {
-                            *members != run.members || *can_freeze != run.can_freeze
-                        })
+                    || self.verified.get(&run.run_id).is_none_or(|binding| {
+                        binding.app != run.app_id
+                            || binding.members != run.members
+                            || binding.can_freeze != run.can_freeze
+                    })
             });
         if changed || self.last.as_ref() != Some(&groups) || !self.ready {
             if crate::enabled("WDECK_TIMING") {
@@ -831,7 +886,16 @@ impl Steam {
             }
             self.verified = isolated
                 .iter()
-                .map(|r| (r.run_id, (r.members.clone(), r.can_freeze)))
+                .map(|r| {
+                    (
+                        r.run_id,
+                        SteamBinding {
+                            app: r.app_id.clone(),
+                            members: r.members.clone(),
+                            can_freeze: r.can_freeze,
+                        },
+                    )
+                })
                 .collect();
             self.last = Some(groups.clone());
             self.ready = true;
@@ -909,24 +973,26 @@ impl Runtime {
                         Start::Terminate {
                             task,
                             run,
+                            steam: app,
                             deadline,
                         } => {
-                            if Instant::now() >= deadline {
-                                continue;
-                            }
-                            let Some(game) = active
+                            let result = if Instant::now() >= deadline {
+                                Err(launch::LauncherError::ProcessUnavailable)
+                            } else if let Some(app) = app {
+                                steam.terminate_game(&task, &app, run, deadline)
+                            } else if let Some(game) = active
                                 .get_mut(&task)
                                 .filter(|g| g.handle.identity().run_id == run)
-                            else {
-                                continue;
+                            {
+                                let result = game.handle.terminate_owned(deadline);
+                                game.exit.stopped |= result.is_ok();
+                                if !matches!(result, Ok(launch::EndDelivery::Complete)) {
+                                    game.refresh_offer(&task, true, &tx);
+                                }
+                                result
+                            } else {
+                                Err(launch::LauncherError::ProcessUnavailable)
                             };
-                            let result = game.handle.terminate_owned(deadline);
-                            if result.is_ok() {
-                                game.exit.uncertain = true;
-                            }
-                            if !matches!(result, Ok(launch::EndDelivery::Complete)) {
-                                game.refresh_offer(&task, true, &tx);
-                            }
                             let _ = tx.send(Update::EndResult {
                                 task,
                                 run,
@@ -1161,10 +1227,14 @@ impl Runtime {
                     }
                     for (key, game) in &mut active {
                         game.publish_controller(key, vec![], &tx);
+                        if game.offer.take().is_some() {
+                            let _ = tx.send(Update::StopOffer(key.clone(), None));
+                        }
                     }
                     continue;
                 };
-                if std::mem::take(&mut local_census_lost) {
+                let census_restored = std::mem::take(&mut local_census_lost);
+                if census_restored {
                     let _ = tx.send(Update::LocalCensusLost(false));
                 }
                 for (key, game) in &mut active {
@@ -1186,7 +1256,7 @@ impl Runtime {
                         game.last = ids.clone();
                         let _ = tx.send(Update::Processes(key.clone(), ids));
                     }
-                    game.refresh_offer(key, changed, &tx);
+                    game.refresh_offer(key, changed || census_restored, &tx);
                     if game.last.is_empty() {
                         if game.empty.get_or_insert_with(Instant::now).elapsed()
                             > Duration::from_millis(1000)
@@ -1211,7 +1281,7 @@ impl Runtime {
                             game.guard,
                             &game.roots,
                             game.policy,
-                            game.exit.successful(),
+                            game.exit.reason(),
                         );
                         let _ = report.send(Update::Backup { task: key, status });
                     });
@@ -1234,24 +1304,35 @@ impl Drop for Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ExitFixture {
+        Normal,
+        DetachedWriter,
+        Stopped,
+    }
+
     #[test]
     fn delayed_writer_after_wrapper_exit_is_archived_separately() -> anyhow::Result<()> {
-        exercise_game_exit(false)
+        exercise_game_exit(ExitFixture::DetachedWriter, true)
+    }
+
+    #[test]
+    fn a_normal_game_exit_replaces_the_previous_automatic_snapshot() -> anyhow::Result<()> {
+        exercise_game_exit(ExitFixture::Normal, true)
     }
 
     #[test]
     #[ignore = "requires an isolated cgroup-v2 delegated unit and WDECK_MANAGED=1"]
     fn ending_a_managed_game_reaps_before_backup_and_protects_the_last_clean_save(
     ) -> anyhow::Result<()> {
-        exercise_game_exit(true)
+        exercise_game_exit(ExitFixture::Stopped, true)?;
+        exercise_game_exit(ExitFixture::Stopped, false)
     }
 
-    fn exercise_game_exit(end: bool) -> anyhow::Result<()> {
-        use wdeck_saves::{RootIdentity, SaveStore, SnapshotKind};
-        let temp = tempfile::tempdir()?;
-        let base = temp.path().canonicalize()?;
-        let paths = Paths {
-            home: base.clone(),
+    fn fixture_paths(base: &std::path::Path) -> Paths {
+        Paths {
+            home: base.to_owned(),
             data: base.join("data"),
             prefixes: base.join("prefixes"),
             saves: base.join("saves"),
@@ -1259,22 +1340,126 @@ mod tests {
             runtime: base.join("runtime"),
             bin: base.join("bin"),
             platform: base.join("platform"),
+        }
+    }
+
+    #[test]
+    fn rejected_stop_requests_still_return_their_original_receipt() -> anyhow::Result<()> {
+        use launch::LauncherError::{ProcessUnavailable, SteamNotReady};
+
+        let temporary = tempfile::tempdir()?;
+        let runtime = Runtime::spawn(fixture_paths(temporary.path()), None);
+        let future = Instant::now() + Duration::from_secs(3);
+        let task = crate::db::steam_id("42").unwrap().to_string();
+        for (steam, deadline, expected) in [
+            (None, future, ProcessUnavailable),
+            (Some("42".into()), future, SteamNotReady),
+            (Some("42".into()), Instant::now(), ProcessUnavailable),
+        ] {
+            let run = Uuid::new_v4();
+            runtime
+                .requests
+                .send(Start::Terminate {
+                    task: task.clone(),
+                    run,
+                    steam,
+                    deadline,
+                })
+                .unwrap();
+            assert!(matches!(
+                runtime.messages.recv_deadline(future)?,
+                Update::EndResult {
+                    task: reported_task, run: reported_run, deadline: reported_deadline,
+                    result: Err(error)
+                } if reported_task == task
+                    && reported_run == run && reported_deadline == deadline && error == expected
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_retry_after_unavailable_stop_proof(
+        game: &mut Native,
+        task: &str,
+    ) -> anyhow::Result<()> {
+        use std::{
+            path::Path,
+            process::{Command, Stdio},
         };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !game.handle.can_terminate() {
+            anyhow::ensure!(
+                Instant::now() < deadline,
+                "initial process proof unavailable"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        game.last = game
+            .handle
+            .processes()?
+            .iter()
+            .map(|p| p.identity)
+            .collect();
+        let (tx, rx) = bounded(4);
+        game.refresh_offer(task, true, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Update::StopOffer(_, Some(_)))));
+
+        let group = game.handle.identity().dedicated_cgroup.as_ref().unwrap();
+        let scope = Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/'));
+        let mut foreign = Command::new("/bin/cat").stdin(Stdio::piped()).spawn()?;
+        fs::write(scope.join("cgroup.procs"), foreign.id().to_string())?;
+        game.refresh_offer(task, true, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Update::StopOffer(_, None))));
+
+        // The first retry still fails. The next one must remain armed even
+        // though the recorded process list did not change.
+        game.retry_offer.as_mut().unwrap().0 = Instant::now();
+        game.refresh_offer(task, false, &tx);
+        assert!(rx.is_empty());
+        game.retry_offer.as_mut().unwrap().0 = Instant::now();
+        assert!(foreign.wait()?.success());
+        game.refresh_offer(task, false, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Update::StopOffer(_, Some(_)))));
+        assert!(game.retry_offer.is_none());
+        assert_eq!(
+            game.handle
+                .terminate_owned(Instant::now() + Duration::from_secs(3))?,
+            launch::EndDelivery::Complete
+        );
+        game.handle.wait()?;
+        Ok(())
+    }
+
+    fn exercise_game_exit(exit: ExitFixture, automatic: bool) -> anyhow::Result<()> {
+        use wdeck_saves::{RootIdentity, SaveStore, SnapshotKind};
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let paths = fixture_paths(&base);
         let game = base.join("game");
         fs::create_dir_all(game.join("入口/save"))?;
         fs::write(game.join("入口/save/記録"), "before")?;
         let entry = game.join("入口/start");
         // Have a separate process install the script. Descriptors held by a
         // concurrent fork in this test binary can otherwise cause ETXTBSY.
-        let wrapper = if end {
-            r#"#!/bin/sh
+        let wrapper = match exit {
+            ExitFixture::Normal => {
+                r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 2
+printf late > save/記録
+exec /bin/sleep 2
+"#
+            }
+            ExitFixture::Stopped => {
+                r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 2
 trap '' TERM
 printf late > save/記録
 exec /bin/sleep 18
 "#
-        } else {
-            r#"#!/bin/sh
+            }
+            ExitFixture::DetachedWriter => {
+                r#"#!/bin/sh
 cd "$(dirname "$0")" || exit 2
 /usr/bin/setsid /bin/sh -c '
   echo $$ > writer
@@ -1286,6 +1471,7 @@ cd "$(dirname "$0")" || exit 2
 ' &
 exit 0
 "#
+            }
         };
         assert!(std::process::Command::new("/bin/sh")
             .args([
@@ -1335,17 +1521,42 @@ exit 0
         let guard = store.lock_for(id, &roots, record.install.origin.as_ref())?;
         let before =
             wdeck_archive_ui::after_exit(&paths.saves, guard, &roots, policy.clone())?.unwrap();
+        if exit == ExitFixture::Stopped && automatic {
+            let mut game = start_game(
+                &paths,
+                &record,
+                policy.clone(),
+                Instant::now() + Duration::from_secs(6),
+                None,
+            )
+            .map_err(|error| {
+                let message = match error {
+                    GameOpenError::Text(message) => message,
+                    GameOpenError::Runtime(error) => reason(error),
+                };
+                anyhow::anyhow!("game fixture launch failed: {message}")
+            })?;
+            check_retry_after_unavailable_stop_proof(&mut game, &record.id())?;
+        }
         let runtime = Runtime::spawn(paths.clone(), None);
         let deadline = Instant::now() + Duration::from_secs(12);
         runtime
             .requests
-            .send(Start::Game(Box::new(record), policy, deadline, None))
+            .send(Start::Game(
+                Box::new(record),
+                wdeck_archive_ui::Policy {
+                    automatic,
+                    ..policy
+                },
+                deadline,
+                None,
+            ))
             .unwrap();
         let mut saw_writer = false;
         let mut finished = false;
         loop {
             match runtime.messages.recv_deadline(deadline)? {
-                Update::StopOffer(task, Some(run)) if end => {
+                Update::StopOffer(task, Some(run)) if exit == ExitFixture::Stopped => {
                     assert_eq!(task, id.to_string());
                     assert_eq!(fs::read(game.join("入口/save/記録"))?, b"late");
                     assert!(store.lock(id).is_err());
@@ -1354,16 +1565,20 @@ exit 0
                         .send(Start::Terminate {
                             task,
                             run,
+                            steam: None,
                             deadline,
                         })
                         .unwrap();
                 }
-                Update::EndResult { task, result, .. } if end => {
+                Update::EndResult { task, result, .. } if exit == ExitFixture::Stopped => {
                     assert_eq!(task, id.to_string());
                     assert_eq!(result, Ok(launch::EndDelivery::Complete));
                     saw_writer = true;
                 }
-                Update::Processes(_, ids) if !end && !saw_writer => {
+                Update::Processes(_, ids) if exit == ExitFixture::Normal && !ids.is_empty() => {
+                    saw_writer = true;
+                }
+                Update::Processes(_, ids) if exit == ExitFixture::DetachedWriter && !saw_writer => {
                     if let Ok(writer) = fs::read_to_string(game.join("入口/writer")) {
                         if ids.iter().any(|p| p.pid.to_string() == writer.trim()) {
                             saw_writer = true;
@@ -1380,6 +1595,7 @@ exit 0
                 Update::Backup { task, status } => {
                     assert_eq!(task, id.to_string());
                     assert!(finished && !status.failed());
+                    assert_eq!(status.message() == "已关闭自动备份", !automatic);
                     break;
                 }
                 Update::Error(_, why) => panic!("{why}"),
@@ -1387,11 +1603,22 @@ exit 0
             }
         }
         let list = store.list(&store.lock(id)?)?;
-        assert_eq!(list.len(), 2);
-        assert!(list.contains(&before));
-        assert!(list
-            .iter()
-            .any(|s| s.kind == SnapshotKind::UncertainExit && s.bytes == 4));
+        match (exit, automatic) {
+            (_, false) => assert_eq!(list, [before]),
+            (ExitFixture::Normal, true) => {
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].kind, SnapshotKind::Automatic);
+                assert_eq!(list[0].bytes, 4);
+                assert_ne!(list[0].id, before.id);
+            }
+            (_, true) => {
+                assert_eq!(list.len(), 2);
+                assert!(list.contains(&before));
+                assert!(list
+                    .iter()
+                    .any(|s| s.kind == SnapshotKind::UncertainExit && s.bytes == 4));
+            }
+        }
         Ok(())
     }
 
@@ -1413,7 +1640,7 @@ exit 0
             proof.observe_with_wrapper(root, &last, last.get(1).copied());
             proof.root_ok = Some(true);
             proof.observe_with_wrapper(root, &[], None);
-            assert_eq!(proof.successful(), expected);
+            assert_eq!(proof.reason() == ExitReason::Normal, expected);
         }
     }
     #[test]
@@ -1431,26 +1658,28 @@ exit 0
         exit.root_ok = Some(true);
         exit.observe(root, &[writer]);
         exit.observe(root, &[]);
-        assert!(!exit.successful());
+        assert_eq!(exit.reason(), ExitReason::Uncertain);
         let mut unseen = ExitEvidence {
             root_ok: Some(true),
             ..Default::default()
         };
         unseen.observe(root, &[]);
-        assert!(!unseen.successful());
+        assert_eq!(unseen.reason(), ExitReason::Uncertain);
         let mut simultaneous = ExitEvidence::default();
         simultaneous.observe(root, &[root, writer]);
         simultaneous.root_ok = Some(true);
         simultaneous.observe(root, &[]);
-        assert!(!simultaneous.successful());
+        assert_eq!(simultaneous.reason(), ExitReason::Uncertain);
         let mut normal = ExitEvidence::default();
         normal.observe(root, &[root, writer]);
         normal.observe(root, &[root]);
         normal.root_ok = Some(true);
         normal.observe(root, &[]);
-        assert!(normal.successful());
+        assert_eq!(normal.reason(), ExitReason::Normal);
         normal.uncertain = true;
-        assert!(!normal.successful());
+        assert_eq!(normal.reason(), ExitReason::Uncertain);
+        normal.stopped = true;
+        assert_eq!(normal.reason(), ExitReason::Stopped);
     }
     #[test]
     fn install_responses_never_impersonate_client_window_acknowledgements() {
@@ -1666,9 +1895,14 @@ exit 0
                 ..Default::default()
             };
             if isolated {
-                steam
-                    .verified
-                    .insert(Uuid::new_v4(), (vec![process], false));
+                steam.verified.insert(
+                    Uuid::new_v4(),
+                    SteamBinding {
+                        app: "42".into(),
+                        members: vec![process],
+                        can_freeze: false,
+                    },
+                );
             }
             steam.invalidate(&tx);
             assert!(
@@ -1715,7 +1949,14 @@ exit 0
         assert!(rx.is_empty());
 
         steam.last = Some(observed);
-        steam.verified.insert(Uuid::new_v4(), (vec![game], false));
+        steam.verified.insert(
+            Uuid::new_v4(),
+            SteamBinding {
+                app: "42".into(),
+                members: vec![game],
+                can_freeze: false,
+            },
+        );
         steam.detach(&tx);
         assert!(steam.last.is_none());
         assert!(steam.verified.is_empty());

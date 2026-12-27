@@ -190,8 +190,9 @@ impl Core {
     fn library_game(&self, record: &db::Record) -> Game {
         let id = record.id();
         let mut game = record.game(self.tasks.present(&id));
-        game.paused = self.pause.paused(&id);
-        game.starting = self.monitor.game_launches.contains_key(&id);
+        if game.state.running {
+            game.state = self.home_run(&id);
+        }
         if record.steam.is_some() {
             game.available = self.monitor.catalog.ready(record);
         } else if game.runner.platform().is_some() {
@@ -200,8 +201,8 @@ impl Core {
         game
     }
 
-    pub(super) fn library(&self) {
-        let games = self
+    pub(super) fn library(&mut self) {
+        let games: Vec<_> = self
             .games
             .iter()
             .map(|r| {
@@ -216,6 +217,13 @@ impl Core {
                 game
             })
             .collect();
+        self.monitor.home_runs.clear();
+        self.monitor.home_runs.extend(
+            games
+                .iter()
+                .filter(|game| game.state.running)
+                .map(|game| (game.id.clone(), game.state)),
+        );
         let mut apps: Vec<_> = self
             .apps
             .iter()
@@ -240,14 +248,57 @@ impl Core {
             },
         );
     }
-    pub(super) fn emit_game_starting(&self, id: &str, starting: bool) {
-        self.ui.emit(
-            Role::Home,
-            Event::GameStarting {
-                id: id.into(),
-                starting,
-            },
-        );
+    fn home_run(&self, id: &str) -> GameState {
+        let starting = self.monitor.game_launches.contains_key(id);
+        GameState {
+            running: true,
+            starting,
+            paused: self.pause.paused(id),
+            stoppable: !starting
+                && matches!(
+                    self.background_exit(id),
+                    Some(tasks::BackgroundExit::Game(_))
+                ),
+        }
+    }
+
+    /// Send only changed runs, never a full library for a process or pause
+    /// update. A missing group means this install has finished.
+    pub(super) fn sync_home_runs(&mut self) {
+        if !self.ui.alive(Role::Home) {
+            return;
+        }
+        self.monitor.home_runs.retain(|id, _| {
+            if self.tasks.present(id) {
+                return true;
+            }
+            self.ui.emit(
+                Role::Home,
+                Event::GameState {
+                    id: id.clone(),
+                    state: GameState::default(),
+                },
+            );
+            false
+        });
+        for id in self
+            .tasks
+            .groups
+            .keys()
+            .filter(|id| self.tasks.install(id).is_some())
+        {
+            let state = self.home_run(id);
+            if self.monitor.home_runs.get(id) != Some(&state) {
+                self.monitor.home_runs.insert(id.clone(), state);
+                self.ui.emit(
+                    Role::Home,
+                    Event::GameState {
+                        id: id.clone(),
+                        state,
+                    },
+                );
+            }
+        }
     }
 
     pub(super) fn set_preview_blur(&mut self, id: &str, blurred: bool) -> Result<()> {
@@ -279,6 +330,7 @@ impl Core {
         let refresh_disk = self.disk.active && games != self.games;
         self.maker_aliases = wdeck_workflow::makers::aliases(&self.db)?;
         self.games = games;
+        self.monitor.playtime.recheck();
         self.protect_roots()?;
         if refresh_disk {
             self.scan_disk(true)?;
@@ -294,14 +346,21 @@ impl Core {
         db::save(&self.db, r)?;
         self.reload()
     }
-    pub(super) fn mark_played(&mut self, id: &str) -> Result<()> {
-        if let Ok(mut r) = self.game(id) {
-            if self.played.insert(id.into()) {
-                r.last_played = db::now();
-                self.save_game(&r)?;
-            }
+    pub(super) fn mark_played(&mut self, id: uuid::Uuid, at: i64) {
+        if let Some(record) = self
+            .games
+            .iter_mut()
+            .find(|record| record.install.id == id && record.last_played < at)
+        {
+            record.last_played = at;
+            self.ui.emit(
+                Role::Home,
+                Event::GameVisited {
+                    id: id.to_string(),
+                    at,
+                },
+            );
         }
-        Ok(())
     }
     pub(super) fn card_list(&self) -> Vec<Card> {
         let mut list = Vec::new();
@@ -360,16 +419,15 @@ impl Core {
         });
         list
     }
-    pub(super) fn cards(&self) {
+    pub(super) fn cards(&mut self) {
+        self.sync_home_runs();
         if self.ui.alive(Role::Switcher) {
             self.ui.emit(Role::Switcher, Event::Tasks(self.card_list()));
         }
     }
-    pub(super) fn stop_local_run(&mut self, task: &str, run: uuid::Uuid) -> Result<()> {
-        if self.activity.closing(task)
-            || self.pause.awaiting_close(task)
-            || self.tasks.stoppable.get(task) != Some(&run)
-        {
+    pub(super) fn stop_game_run(&mut self, task: &str, run: uuid::Uuid) -> Result<()> {
+        if self.background_exit(task) != Some(tasks::BackgroundExit::Game(run)) {
+            self.inform("游戏状态已变化，请重新选择");
             return Ok(());
         }
         if self.wake_before_close(task, None) {
@@ -377,6 +435,11 @@ impl Core {
             return Ok(());
         }
         let deadline = Instant::now() + Duration::from_secs(8);
+        let steam = self
+            .games
+            .iter()
+            .find(|r| r.id() == task)
+            .and_then(|r| r.steam.clone());
         if self
             .run
             .requests
@@ -384,6 +447,7 @@ impl Core {
                 deadline,
                 task: task.into(),
                 run,
+                steam,
             })
             .is_err()
         {
@@ -483,9 +547,7 @@ impl Core {
             return Ok(());
         }
         match action {
-            TaskClose::EndGame { run } => {
-                self.stop_local_run(task, uuid::Uuid::try_parse(&run)?)?
-            }
+            TaskClose::EndGame { run } => self.stop_game_run(task, uuid::Uuid::try_parse(&run)?)?,
             TaskClose::Steam => self.shutdown_steam()?,
             TaskClose::Internal { .. } => return self.close_internal(task),
             TaskClose::Window {
@@ -646,9 +708,7 @@ impl Core {
             return self.open_task(id);
         }
         let shown = if self.monitor.game_launches.contains_key(id) {
-            let shown = self.wait_for_game(id)?;
-            self.emit_game_starting(id, true);
-            shown
+            self.wait_for_game(id)?
         } else {
             self.library();
             self.show_launch_card(id, None)
@@ -773,6 +833,7 @@ impl Core {
             return Ok(());
         }
         match action {
+            GameAction::Stop => return self.confirm_background_exit(home, id),
             GameAction::Runner(_) | GameAction::Prepare => {
                 let expected = if action == GameAction::Prepare {
                     GameAction::Runner(RunnerReadiness::Prepare)
@@ -1052,7 +1113,6 @@ impl Core {
                     return Ok(true);
                 }
                 self.launch_focused(&id);
-                self.emit_game_starting(&id, false);
                 self.cards();
                 if self.owner_task().as_ref() != Some(&id) {
                     let (name, _) = self.task_identity(&id);
@@ -1216,7 +1276,6 @@ impl Core {
                 }
             }
             if game && self.tasks.present(&id) {
-                self.emit_game_starting(&id, false);
                 self.cards();
             }
         }
@@ -1244,12 +1303,13 @@ impl Core {
         self.tasks.remove(id);
         self.activity.clear_exit(id);
         self.refresh_task_notice(id)?;
-        self.played.remove(id);
         if self.tasks.install(id).is_some() {
             let _ = self.layouts.clear_temporary(Some(id));
         }
         self.base_closed(id)?;
-        self.library();
+        if self.tasks.install(id).is_none() {
+            self.library();
+        }
         self.cards();
         Ok(())
     }
@@ -1269,16 +1329,17 @@ impl Core {
         match event {
             Update::LocalCensusLost(lost) => {
                 self.tasks.local_census_lost = lost;
-                return Ok(());
+                self.cards();
+                return self.refresh_activity();
             }
             Update::SteamProofLost { isolation_lost } => {
                 self.tasks.expire_steam_census();
                 if isolation_lost {
                     self.steam_bindings(vec![]);
                     self.pause.verify_windows(&self.tasks);
-                    self.cards();
                 }
-                return Ok(());
+                self.cards();
+                return self.refresh_activity();
             }
             Update::Controller(task, binding) => {
                 if self.tasks.present(&task) {
@@ -1321,8 +1382,8 @@ impl Core {
                 }
                 // Only retire the launch UI after a verified delivery. The game
                 // keeps its install lock until the process census and backup finish.
-                if result.is_ok() && self.launch_focused(&task) {
-                    self.emit_game_starting(&task, false);
+                if result.is_ok() {
+                    self.launch_focused(&task);
                 }
                 if !matches!(result, Ok(wdeck_launcher::EndDelivery::Complete)) {
                     self.activity.clear_exit(&task);
@@ -1455,7 +1516,6 @@ impl Core {
             } => {
                 let present = self.tasks.present("steam");
                 self.run.steam_starting = false;
-                let before = self.tasks.steam_games.clone();
                 let mut fresh = HashSet::new();
                 self.tasks.steam_ready = ready;
                 self.tasks.steam_census_current = ready;
@@ -1480,15 +1540,12 @@ impl Core {
                 {
                     self.forget_run(&key)?;
                 }
-                let discovered = fresh
-                    .difference(&before)
-                    .any(|id| !self.monitor.game_launches.contains_key(id));
                 self.tasks.steam_games = fresh;
                 self.steam_bindings(isolated);
                 self.pause.verify_windows(&self.tasks);
                 self.find_launch()?;
                 self.cards();
-                if !present || discovered {
+                if !present {
                     self.library();
                 }
             }

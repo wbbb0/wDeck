@@ -459,13 +459,7 @@ impl Core {
 
     fn deliver_close(&mut self, task: &str, run: Uuid, action: Close) -> Result<()> {
         match action {
-            Close::Terminate => {
-                ensure!(
-                    self.tasks.stoppable.get(task) == Some(&run),
-                    "expired exit offer"
-                );
-                self.stop_local_run(task, run)
-            }
+            Close::Terminate => self.stop_game_run(task, run),
             Close::Window(identity) => {
                 let w = self
                     .tasks
@@ -489,18 +483,8 @@ impl Core {
         let Some((task, run)) = self.pause.runs.iter_mut().find(|(_, r)| r.id == reply.run) else {
             return Ok(());
         };
-        let paused = run.paused;
         if !run.accept(&reply) {
             return Ok(());
-        }
-        if paused != run.paused {
-            self.ui.emit(
-                Role::Home,
-                Event::GamePaused {
-                    id: task.clone(),
-                    paused: run.paused,
-                },
-            );
         }
         let failed = run.intent.wants_pause() && !run.paused;
         if run.paused && !can_pause_window(&self.tasks, task) {

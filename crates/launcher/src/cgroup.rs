@@ -14,7 +14,7 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::AtomicBool,
+    sync::{atomic::AtomicBool, Mutex, MutexGuard},
     thread,
     time::{Duration, Instant},
 };
@@ -33,6 +33,8 @@ pub(crate) struct OwnedScope {
     inode: u64,
     uid: u32,
     freezer_claimed: AtomicBool,
+    // A guard can still request a freeze even before the kernel reports it.
+    freeze_pending: Mutex<bool>,
 }
 
 impl OwnedScope {
@@ -57,6 +59,7 @@ impl OwnedScope {
             inode: metadata.ino(),
             uid: metadata.uid(),
             freezer_claimed: AtomicBool::new(false),
+            freeze_pending: Mutex::new(false),
         })
     }
 
@@ -123,6 +126,17 @@ impl OwnedScope {
             return Err(LauncherError::CgroupUnavailable);
         }
         Ok((group, members))
+    }
+
+    pub(crate) fn lock_thawed(&self) -> Result<MutexGuard<'_, bool>> {
+        let pending = self
+            .freeze_pending
+            .try_lock()
+            .map_err(|_| LauncherError::ProcessUnavailable)?;
+        if *pending || !self.still_owned() || !freezer::scope_is_released(self) {
+            return Err(LauncherError::ProcessUnavailable);
+        }
+        Ok(pending)
     }
 }
 

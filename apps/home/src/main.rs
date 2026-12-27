@@ -1,7 +1,7 @@
 mod applications;
 mod library;
 use applications::{AppGrid, CELL_WIDTH, HEADING_HEIGHT, ROW_HEIGHT};
-use library::{Gesture, HeroAction, Library, FILTERS, SORTS};
+use library::{can_stop, Gesture, HeroAction, Library, FILTERS, SORTS};
 use wdeck_protocol::*;
 use wdeck_ui::slint::{Model, SharedString};
 use wdeck_ui::{
@@ -155,6 +155,7 @@ impl Home {
         let Some(g) = l.select().cloned() else {
             return;
         };
+        let stoppable = can_stop(&g);
         self.pending = g.id;
         self.layout = "game".into();
         let mut menu = Page::new("game", g.name).style(Style::Dialog).fields([
@@ -173,7 +174,7 @@ impl Home {
             Field::new("profile", "选择输入布局").glyph("gamepad"),
             Field::new("settings", "游戏设置").glyph("settings"),
         ]);
-        if !g.running
+        if !g.state.running
             && g.available
             && g.runner.platform().is_some()
             && g.readiness == Some(RunnerReadiness::Prepare)
@@ -184,14 +185,17 @@ impl Home {
             menu.push(
                 Field::new("relocate", "移动到库")
                     .glyph("move")
-                    .off(g.running),
+                    .off(g.state.running),
             );
+        }
+        if stoppable {
+            menu.push(Field::new("stop", "停止游戏").action());
         }
         menu.push(
             Field::new("remove", "隐藏游戏")
                 .glyph("hidden")
                 .action()
-                .off(g.running),
+                .off(g.state.running),
         );
         c.show(menu);
     }
@@ -381,6 +385,17 @@ impl Home {
                 _ => {}
             },
             "game" => {
+                if key == "stop" {
+                    let id = self.pending.clone();
+                    let game = self.current().games.iter().find(|g| g.id == id);
+                    if game.is_some_and(can_stop) {
+                        c.send(Command::Game {
+                            id,
+                            action: GameAction::Stop,
+                        });
+                    }
+                    return;
+                }
                 let action = match key {
                     "settings" => GameAction::Settings,
                     "prepare" => GameAction::Prepare,
@@ -435,6 +450,16 @@ impl Home {
             self.go(1)
         } else {
             c.send(Command::Open(Route::Add));
+        }
+    }
+    fn stop(&mut self, c: &mut Context) {
+        let l = self.current();
+        l.cancel();
+        if let Some(game) = l.select().filter(|game| can_stop(game)) {
+            c.send(Command::Game {
+                id: game.id.clone(),
+                action: GameAction::Stop,
+            });
         }
     }
     fn tile(&mut self, c: &mut Context, key: Option<&str>, context: bool) {
@@ -543,7 +568,9 @@ impl Home {
                 }
             },
             Nav::A if self.current().hero_action() == Some(HeroAction::Options) => self.options(c),
+            Nav::A if self.current().hero_action() == Some(HeroAction::Stop) => self.stop(c),
             Nav::A => self.launch(c),
+            Nav::Select => self.stop(c),
             Nav::X => self.library_menu(c),
             Nav::Y => self.options(c),
             Nav::Search => self.search(c),
@@ -582,6 +609,7 @@ impl Home {
                 match l.hero_action() {
                     Some(HeroAction::Play) => "play",
                     Some(HeroAction::Options) => "options",
+                    Some(HeroAction::Stop) => "stop",
                     None => "",
                 }
                 .into(),
@@ -599,10 +627,12 @@ impl Home {
         }
         if n != 2 {
             let recent = l.recent.get(l.history).map(|&i| &l.games[i]);
+            w.set_hero_game_id(recent.map_or("", |g| g.id.as_str()).into());
             if let Some(g) = recent {
                 w.set_name(g.name.as_str().into());
                 w.set_play(g.action().into());
-                w.set_game_paused(g.paused);
+                w.set_game_paused(g.state.paused);
+                w.set_game_stoppable(can_stop(g));
                 w.set_info(if g.developer.is_empty() {
                     SharedString::from(g.origin())
                 } else {
@@ -616,6 +646,7 @@ impl Home {
                 w.set_name("游戏库".into());
                 w.set_play("打开游戏库".into());
                 w.set_game_paused(false);
+                w.set_game_stoppable(false);
                 w.set_info(format!("{} 款游戏", l.grid.len()).into());
                 w.set_game_icon(Default::default());
                 w.set_game_logo(Default::default());
@@ -642,9 +673,9 @@ impl Home {
                 },
                 pix: c.image(&game.art.cover, Size::Cover),
                 favorite: game.favorite,
-                running: game.running,
-                starting: game.starting,
-                paused: game.paused,
+                running: game.state.running,
+                starting: game.state.starting,
+                paused: game.state.paused,
             }
         };
         if n != 2 {
@@ -677,10 +708,12 @@ impl Home {
         operation_hints(
             &w,
             [
-                OperationHint::new(Nav::Lt, "回到最近").visible(!l.recent.is_empty() && !l.top),
+                OperationHint::new(Nav::Lt, "接下来玩").visible(!l.recent.is_empty() && !l.top),
                 OperationHint::new(Nav::B, "清除条件").visible(l.filtered() && !l.grid.is_empty()),
                 OperationHint::new(Nav::X, "游戏库菜单"),
                 OperationHint::new(Nav::Y, "游戏菜单").visible(l.select().is_some() && !l.top),
+                OperationHint::new(Nav::Select, "停止游戏")
+                    .visible(!l.top && l.select().is_some_and(can_stop)),
             ],
         );
     }
@@ -774,13 +807,21 @@ impl wdeck_ui::Application for Home {
                     _ => {}
                 }
             }
-            Action::Receive(Event::GameStarting { id, starting }) => {
-                self.lib.set_starting(&id, starting);
-                self.favorites.set_starting(&id, starting);
+            Action::Receive(Event::GameState { id, state }) => {
+                self.lib.set_state(&id, state);
+                self.favorites.set_state(&id, state);
             }
-            Action::Receive(Event::GamePaused { id, paused }) => {
-                self.lib.set_paused(&id, paused);
-                self.favorites.set_paused(&id, paused);
+            Action::Receive(Event::GameVisited { id, at }) => {
+                let library_interrupted = self.lib.visit(&id, at);
+                let favorites_interrupted = self.favorites.visit(&id, at);
+                match self.tab {
+                    1 if library_interrupted => {
+                        c.cancel_scroll(Surface::LibraryGrid);
+                        c.cancel_scroll(Surface::LibraryHistory);
+                    }
+                    2 if favorites_interrupted => c.cancel_scroll(Surface::LibraryGrid),
+                    _ => {}
+                }
             }
             Action::Receive(Event::HomeTab(tab)) => {
                 c.clear();
@@ -825,6 +866,7 @@ impl wdeck_ui::Application for Home {
             Action::Custom(s) => match s.as_str() {
                 "HeroPlay" if self.tab == 1 && self.lib.top => self.launch(c),
                 "HeroOptions" if self.tab == 1 && self.lib.top => self.options(c),
+                "HeroStop" if self.tab == 1 && self.lib.top => self.stop(c),
                 "Add" => c.send(Command::Open(Route::Add)),
                 "Filter" => self.choose(c, false),
                 "Sort" => self.choose(c, true),
@@ -914,7 +956,7 @@ mod tests {
         g.available = true;
         assert_eq!(command, GameAction::Details);
         assert_eq!(g.primary_action(), GameAction::Play);
-        g.running = true;
+        g.state.running = true;
         g.available = false;
         assert_eq!(g.action(), "切回");
         assert_eq!(g.primary_action(), GameAction::Play);
@@ -946,9 +988,9 @@ mod tests {
         game.readiness = Some(RunnerReadiness::Install);
         game.available = false;
         assert_eq!(game.primary_action(), GameAction::Details);
-        game.running = true;
+        game.state.running = true;
         assert_eq!(game.action(), "切回");
-        game.paused = true;
+        game.state.paused = true;
         assert_eq!(game.action(), "唤醒");
         assert_eq!(game.primary_action(), GameAction::Play);
     }
@@ -957,15 +999,18 @@ mod tests {
     fn a_pending_steam_game_stays_selectable_when_the_catalog_changes() {
         let mut game = Game {
             runner: Runner::Steam,
-            starting: true,
+            state: GameState {
+                starting: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         for running in [false, true] {
-            game.running = running;
+            game.state.running = running;
             assert_eq!(game.action(), "正在启动…");
             assert_eq!(game.primary_action(), GameAction::Play);
         }
-        game.starting = false;
+        game.state.starting = false;
         assert_eq!(game.action(), "切回");
     }
 

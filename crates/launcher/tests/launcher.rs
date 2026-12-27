@@ -247,7 +247,7 @@ fn termination_signals_only_owned_run_in_a_delegated_unit() {
     );
     script(
         &temporary.path().join("wait-tree"),
-        "#!/bin/sh\n/bin/sleep 8 &\nchild=$!\nprintf '%s\\n' \"$child\" > child\nwait \"$child\"\n",
+        "#!/bin/sh\n/bin/sleep 8 &\nchild=$!\n/usr/bin/setsid /bin/sleep 8 &\ndetached=$!\nprintf '%s\\n' \"$child\" \"$detached\" > children\nwait \"$child\" \"$detached\"\n",
     );
     let mut requested = launch(&spec(temporary.path(), "wait-tree")).unwrap();
     let mut sibling = launch(&spec(temporary.path(), "wait")).unwrap();
@@ -264,18 +264,21 @@ fn termination_signals_only_owned_run_in_a_delegated_unit() {
         .unwrap()
         .clone();
     assert_ne!(intended, sibling_group);
-    let game_child = wait_for(|| {
-        fs::read_to_string(temporary.path().join("child"))
-            .ok()?
-            .trim()
-            .parse::<u32>()
-            .ok()
+    let (game_child, detached_child) = wait_for(|| {
+        let report = fs::read_to_string(temporary.path().join("children")).ok()?;
+        let mut pids = report.lines().map(str::parse::<u32>);
+        Some((pids.next()?.ok()?, pids.next()?.ok()?))
     });
-    assert!(requested
-        .processes()
-        .unwrap()
-        .iter()
-        .any(|member| member.identity.pid == game_child));
+    wait_for(|| {
+        let members = requested.processes().unwrap();
+        (members.iter().any(|member| {
+            member.identity.pid == game_child
+                && member.process_group == requested.identity().process_group
+        }) && members.iter().any(|member| {
+            member.identity.pid == detached_child && member.process_group == detached_child
+        }))
+        .then_some(())
+    });
     assert!(requested.can_terminate());
     assert!(sibling.can_terminate());
     assert_eq!(
@@ -284,13 +287,23 @@ fn termination_signals_only_owned_run_in_a_delegated_unit() {
     );
     assert!(requested.try_wait().unwrap().is_none());
 
+    let scope = Path::new("/sys/fs/cgroup").join(intended.trim_start_matches('/'));
+    let delegated = scope.parent().unwrap().join("cgroup.procs");
+    fs::write(&delegated, detached_child.to_string()).unwrap();
+    assert!(!requested.can_terminate());
+    assert_eq!(
+        requested.terminate_owned(std::time::Instant::now() + std::time::Duration::from_secs(3)),
+        Err(LauncherError::ProcessUnavailable)
+    );
+    assert!(requested.try_wait().unwrap().is_none());
+    fs::write(scope.join("cgroup.procs"), detached_child.to_string()).unwrap();
+
     // This child belongs to the test, not either launched run. Simulate an
     // external process mistakenly migrated into the game's delegated scope.
     let mut foreign = std::process::Command::new("/bin/sleep")
         .arg("8")
         .spawn()
         .unwrap();
-    let scope = Path::new("/sys/fs/cgroup").join(intended.trim_start_matches('/'));
     fs::write(scope.join("cgroup.procs"), foreign.id().to_string()).unwrap();
     assert!(!requested.can_terminate());
     assert_eq!(
@@ -299,11 +312,7 @@ fn termination_signals_only_owned_run_in_a_delegated_unit() {
     );
     assert!(foreign.try_wait().unwrap().is_none());
     assert!(requested.try_wait().unwrap().is_none());
-    fs::write(
-        scope.parent().unwrap().join("cgroup.procs"),
-        foreign.id().to_string(),
-    )
-    .unwrap();
+    fs::write(delegated, foreign.id().to_string()).unwrap();
 
     // A same-session process can join the numeric group without inheriting
     // this launch's identity. Even migration into the scope must not grant it.

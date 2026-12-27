@@ -43,7 +43,18 @@ impl From<&WindowInfo> for WindowIdentity {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum BackgroundExit {
     Steam(Vec<Process>),
-    Local(uuid::Uuid),
+    Game(uuid::Uuid),
+}
+
+impl BackgroundExit {
+    pub fn action(&self) -> TaskClose {
+        match self {
+            Self::Steam(_) => TaskClose::Steam,
+            Self::Game(run) => TaskClose::EndGame {
+                run: run.to_string(),
+            },
+        }
+    }
 }
 
 #[derive(Default)]
@@ -86,6 +97,27 @@ impl Tasks {
                         .any(|r| r.install.id == id && r.steam.is_some())
                 })
     }
+    // The shelf and the switcher use the same run. Steam controller
+    // isolation by itself does not prove ownership of an entire container.
+    // The launch worker rechecks the live process set before delivery.
+    fn game_run(&self, id: &str, game: &Record, window: Option<&WindowInfo>) -> Option<uuid::Uuid> {
+        let Some(app) = &game.steam else {
+            return self
+                .stoppable
+                .get(id)
+                .copied()
+                .filter(|_| !self.local_census_lost && !self.steam_games.contains(id));
+        };
+        let binding = self.pads.get(id)?;
+        (self.steam_ready
+            && self.steam_census_current
+            && self.steam_games.contains(id)
+            && crate::db::steam_id(app) == Some(game.install.id)
+            && binding.can_freeze
+            && window.is_none_or(|w| binding.owns(w)))
+        .then_some(binding.run)
+    }
+
     pub(super) fn background_exit(
         &self,
         id: &str,
@@ -93,16 +125,17 @@ impl Tasks {
         pending: &HashMap<String, std::time::Instant>,
     ) -> Option<BackgroundExit> {
         let group = self.groups.get(id)?;
-        if group.is_empty() || self.owned_window(id).is_some() {
+        if group.is_empty() {
             return None;
         }
+        let window = self.owned_window(id);
         if id == "steam" {
-            return (self.steam_ready && !self.steam_busy(games, pending))
+            return (window.is_none() && self.steam_ready && !self.steam_busy(games, pending))
                 .then(|| BackgroundExit::Steam(group.clone()));
         }
-        let offer = self.stoppable.get(id)?;
-        (!self.steam_games.contains(id) && games.iter().any(|r| r.steam.is_none() && r.id() == id))
-            .then_some(BackgroundExit::Local(*offer))
+        let install = uuid::Uuid::try_parse(id).ok()?;
+        let game = games.iter().find(|r| r.install.id == install)?;
+        self.game_run(id, game, window).map(BackgroundExit::Game)
     }
     pub fn present(&self, id: &str) -> bool {
         self.groups.contains_key(id)
@@ -321,12 +354,8 @@ impl Tasks {
             } else if let Some(r) = games.iter().find(|r| r.id() == key) {
                 card.title = r.install.name.clone();
                 card.preview = task_preview(w, r.options.blur_task_preview, r.steam.is_none());
-                if r.steam.is_none() {
-                    if let Some(run) = self.stoppable.get(key) {
-                        card.close = Some(TaskClose::EndGame {
-                            run: run.to_string(),
-                        });
-                    }
+                if let Some(run) = self.game_run(key, r, Some(w)) {
+                    card.close = Some(BackgroundExit::Game(run).action());
                 }
                 card.art = r.install.art.cover.clone();
                 card.subtitle = r.game(true).origin().into();
@@ -474,7 +503,10 @@ mod tests {
             return;
         }
         let mut tasks = Tasks::default();
-        let active = uuid::Uuid::new_v4().to_string();
+        let mut game = steam_record();
+        game.install.id = crate::db::steam_id("42").unwrap();
+        let active = game.id();
+        tasks.steam_ready = true;
         let other = uuid::Uuid::new_v4().to_string();
         let pause = crate::pause::State::new(crate::db::PauseMode::Auto);
         let target = Target {
@@ -488,6 +520,8 @@ mod tests {
         tasks.steam_census_current = true;
         tasks.windows.push(window());
         let eligible = |t: &Tasks| crate::pause::can_pause_window(t, &active);
+        let terminate =
+            |t: &Tasks| t.background_exit(&active, std::slice::from_ref(&game), &HashMap::new());
         assert!(!eligible(&tasks));
         let make = || crate::gamepads::Binding {
             run: uuid::Uuid::new_v4(),
@@ -498,10 +532,18 @@ mod tests {
         tasks.pads.insert(active.clone(), make());
         assert!(tasks.pads[&active].owns(&window()));
         assert!(!eligible(&tasks));
+        assert_eq!(terminate(&tasks), None);
         tasks.pads.get_mut(&active).unwrap().can_freeze = true;
         assert!(eligible(&tasks));
         tasks.groups.insert(other.clone(), vec![]);
         let run = tasks.pads[&active].run;
+        assert_eq!(terminate(&tasks), Some(BackgroundExit::Game(run)));
+        tasks.expire_steam_census();
+        assert_eq!(terminate(&tasks), None);
+        tasks.steam_census_current = true;
+        tasks.steam_ready = false;
+        assert_eq!(terminate(&tasks), None);
+        tasks.steam_ready = true;
         let routed = |tasks: &Tasks| tasks.isolated_pad(&target, &pause).map(|pad| pad.run);
         assert_eq!(routed(&tasks), Ok(run));
         assert!(!tasks.isolation_uncertain(&other));
@@ -606,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_verified_local_run_replaces_window_close() {
+    fn only_a_verified_run_replaces_window_close() {
         let mut t = Tasks::default();
         let mut record = steam_record();
         let id = record.id();
@@ -637,6 +679,9 @@ mod tests {
             run: run.to_string(),
         });
         assert_eq!(action(&t, &record), end);
+        t.local_census_lost = true;
+        assert_eq!(action(&t, &record), window_close);
+        t.local_census_lost = false;
         t.windows[0].supports_delete = false;
         assert_eq!(action(&t, &record), end);
         t.stoppable.clear();
@@ -676,11 +721,12 @@ mod tests {
         games[0].steam = None;
         games[0].install.runner = wdeck_protocol::Runner::Native;
         let offer = t.background_exit(&id, &games, &pending);
-        assert_eq!(offer, Some(BackgroundExit::Local(run)));
+        assert_eq!(offer, Some(BackgroundExit::Game(run)));
         *t.stoppable.get_mut(&id).unwrap() = uuid::Uuid::new_v4();
         assert_ne!(offer, t.background_exit(&id, &games, &pending));
+        let current = t.background_exit(&id, &games, &pending);
         t.windows.push(window());
-        assert!(t.background_exit(&id, &games, &pending).is_none());
+        assert_eq!(current, t.background_exit(&id, &games, &pending));
         t.windows.clear();
         t.remove(&id);
         assert!(t.background_exit(&id, &games, &pending).is_none());

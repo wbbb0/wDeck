@@ -1,21 +1,22 @@
 //! A single interval can own foreground time. No game history or input log.
 use crate::{
     clients::Clients,
-    db::Record,
+    db::{self, Record},
     focus::{Focus, Target},
     scene, Core, Tasks,
 };
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
-use wdeck_protocol::Field;
+use wdeck_protocol::{Field, Role};
 
 const INTERVAL: Duration = Duration::from_secs(60);
 // Only reachable after sustained storage failures. Never evict an older interval.
 const MAX_PENDING: usize = 128;
+const MAX_VISIT_AHEAD_MS: i64 = 1000;
 
 pub(super) fn install_schema(db: &Connection) -> rusqlite::Result<()> {
     // An uninstalled game may be reattached with its old ID. Do not cascade
@@ -35,6 +36,12 @@ struct Interval {
     unpersisted_since: Instant,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Foreground {
+    Game(Uuid),
+    Other,
+}
+
 #[derive(Default)]
 pub(super) struct Clock {
     active: Option<Interval>,
@@ -46,7 +53,12 @@ pub(super) struct Clock {
     overflow_reported: bool,
     // Epoch changes on every foreground handoff. Invalidate also when the
     // window set or the runner's process membership changes within an epoch.
-    verified: Option<(u64, u32, Option<Uuid>)>,
+    verified: Option<(u64, u32, Option<Foreground>)>,
+    // Loss of confirmation and overlays suspend accounting. Only a confirmed
+    // handoff or the end of a run changes the last visited foreground game.
+    last_visit: Option<Uuid>,
+    visits: HashMap<Uuid, i64>,
+    visit_write_failed: bool,
 }
 
 fn covered_by_system(
@@ -58,17 +70,24 @@ fn covered_by_system(
 }
 
 fn candidate(focus: &Focus, covered: bool) -> Option<&Target> {
-    if covered {
-        return None;
+    let scene = focus.current.as_ref()?;
+    (!covered && focus.confirmed && scene.layer.as_ref().is_none_or(|layer| layer.passive()))
+        .then_some(&scene.base)
+}
+
+fn visit_time(now: i64, newest: i64) -> i64 {
+    // Distinguish handoffs in the same millisecond without extending
+    // timestamps far into the future after a wall-clock adjustment.
+    let next = newest.saturating_add(1);
+    if next <= now.saturating_add(MAX_VISIT_AHEAD_MS) {
+        now.max(next)
+    } else {
+        now
     }
-    focus.game_target(focus.epoch)
 }
 
 impl Core {
     pub(super) fn track_playtime(&mut self) {
-        if !self.managed {
-            return;
-        }
         let now = Instant::now();
         let covered = !self.monitor.seat.active()
             || self.done
@@ -76,16 +95,38 @@ impl Core {
             || covered_by_system(&self.control.idle, &self.control.keyboard, now);
         let owner = candidate(&self.focus, covered).filter(|target| {
             let task = target.task.as_str();
-            self.played.contains(task)
-                && !self.monitor.game_launches.contains_key(task)
+            !self.monitor.game_launches.contains_key(task)
                 && !self.activity.closing(task)
                 && self.pause.awake(task)
         });
         let clock = &mut self.monitor.playtime;
-        let id = owner.and_then(|target| {
+        let foreground = owner.and_then(|target| {
             clock.verify(&self.ui, &self.tasks, &self.games, self.focus.epoch, target)
         });
-        clock.observe(&self.db, id, now);
+        if self.managed {
+            let id = match foreground {
+                Some(Foreground::Game(id)) => Some(id),
+                _ => None,
+            };
+            clock.observe(&self.db, id, now);
+        }
+        if let Some(id) = clock.entered(foreground) {
+            let newest = self
+                .games
+                .iter()
+                .map(|game| game.added.max(game.last_played))
+                .chain(clock.visits.values().copied())
+                .max()
+                .unwrap_or_default();
+            clock.queue_visit(id, visit_time(db::now(), newest));
+            self.write_game_visits();
+        }
+    }
+
+    pub(super) fn write_game_visits(&mut self) {
+        for (id, at) in self.monitor.playtime.write_visits(&self.db) {
+            self.mark_played(id, at);
+        }
     }
 }
 
@@ -111,28 +152,71 @@ impl Clock {
         games: &[Record],
         epoch: u64,
         target: &Target,
-    ) -> Option<Uuid> {
-        if let Some((generation, window, id)) = self.verified {
+    ) -> Option<Foreground> {
+        if let Some(role) = target.role {
+            return matches!(role, Role::Home | Role::Files | Role::Import)
+                .then_some(Foreground::Other);
+        }
+        if let Some((generation, window, foreground)) = self.verified {
             if epoch == generation && target.window == window {
-                return id;
+                return foreground;
             }
         }
-        let id = Uuid::try_parse(&target.task).ok().filter(|id| {
-            tasks
-                .windows
-                .iter()
-                .find(|w| w.window == target.window)
-                .is_some_and(|w| {
-                    let local_game = w.kind == wdeck_platform::WindowKind::ImplicitNormal
-                        && games
-                            .iter()
-                            .any(|r| r.install.id == *id && r.steam.is_none());
-                    w.previewable_with_implicit(local_game)
-                })
-                && scene::owns_target(ui, tasks, target, &tasks.windows)
-        });
-        self.verified = Some((epoch, target.window, id));
-        id
+        let game = Uuid::try_parse(&target.task)
+            .ok()
+            .and_then(|id| games.iter().find(|record| record.install.id == id));
+        let local_game = game.is_some_and(|record| record.steam.is_none());
+        let verified = tasks
+            .windows
+            .iter()
+            .find(|window| window.window == target.window)
+            .is_some_and(|window| window.previewable_with_implicit(local_game))
+            && scene::owns_target(ui, tasks, target, &tasks.windows);
+        let foreground = verified.then_some(game.map_or(Foreground::Other, |record| {
+            Foreground::Game(record.install.id)
+        }));
+        self.verified = Some((epoch, target.window, foreground));
+        foreground
+    }
+
+    fn entered(&mut self, foreground: Option<Foreground>) -> Option<Uuid> {
+        let game = match foreground? {
+            Foreground::Game(id) => Some(id),
+            Foreground::Other => None,
+        };
+        if self.last_visit == game {
+            return None;
+        }
+        self.last_visit = game;
+        game
+    }
+
+    fn queue_visit(&mut self, id: Uuid, at: i64) {
+        if let Some(pending) = self.visits.get_mut(&id) {
+            *pending = (*pending).max(at);
+        } else if self.visits.len() < MAX_PENDING {
+            self.visits.insert(id, at);
+        }
+    }
+
+    fn write_visits(&mut self, db: &Connection) -> Vec<(Uuid, i64)> {
+        if self.visits.is_empty() {
+            return Vec::new();
+        }
+        match db::record_visits(db, self.visits.iter().map(|(&id, &at)| (id, at))) {
+            Ok(written) => {
+                self.visits.clear();
+                self.visit_write_failed = false;
+                written
+            }
+            Err(_) => {
+                if !self.visit_write_failed {
+                    eprintln!("wDeck game visit write deferred");
+                    self.visit_write_failed = true;
+                }
+                Vec::new()
+            }
+        }
     }
 
     fn observe(&mut self, db: &Connection, owner: Option<Uuid>, now: Instant) {
@@ -188,6 +272,9 @@ impl Clock {
         let Ok(id) = Uuid::try_parse(task) else {
             return;
         };
+        if self.last_visit == Some(id) {
+            self.last_visit = None;
+        }
         if self.active.is_some_and(|interval| interval.owner == id) {
             self.observe(db, None, now);
         }
@@ -198,6 +285,7 @@ impl Clock {
     }
 
     pub(super) fn finish(&mut self, db: &Connection, now: Instant) {
+        let _ = self.write_visits(db);
         self.flush(db, now);
         self.active = None;
         self.runs.clear();
@@ -231,13 +319,7 @@ impl Clock {
     }
 
     fn persist(&self, db: &Connection, live: Option<(Uuid, Duration)>) -> rusqlite::Result<()> {
-        // The session owns this connection. A metric must never wait for
-        // another SQLite writer. Restore the ordinary timeout even on BUSY.
-        let wait: u32 = db.pragma_query_value(None, "busy_timeout", |row| row.get(0))?;
-        db.busy_timeout(Duration::ZERO)?;
-        let acquired = Transaction::new_unchecked(db, TransactionBehavior::Immediate);
-        db.busy_timeout(Duration::from_millis(u64::from(wait)))?;
-        let tx = acquired?;
+        let tx = db::try_write(db)?;
         {
             let mut add = tx.prepare_cached(
                 "INSERT INTO local_playtime(installation, elapsed_ns) VALUES (?1, ?2)

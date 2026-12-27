@@ -10,7 +10,11 @@ export component Pill inherits Rectangle {
     in property <string> prompt;
     in property <bool> square;
     in property <bool> interactive:true;
+    in property <string> press-target;
     callback hit();
+    private property <bool> held;
+    private property <string> held-target;
+    private property <bool> accepts-press: held ? held-target==press-target : press-target=="";
     private property <bool> with-prompt-and-icon:prompt!="" && icon!="";
     height: 44*Palette.u;
     width: t.preferred-width + (with-prompt-and-icon ? 92 : prompt != "" ? 66 : icon != "" ? 58 : 34)*Palette.u;
@@ -27,8 +31,22 @@ export component Pill inherits Rectangle {
         width:parent.width - self.x; height:parent.height;
         color: root.primary ? Palette.on-accent : Palette.ink;
         text:root.label; font-weight:root.primary ? 750 : 550; horizontal-alignment:center; }
-    opacity: tap.pressed ? 0.72 : 1;
-    tap:=TouchArea { enabled:root.interactive; clicked => {root.hit();} }
+    opacity: tap.pressed && accepts-press ? 0.72 : 1;
+    tap:=TouchArea {
+        enabled:root.interactive;
+        pointer-event(e) => {
+            if e.kind==PointerEventKind.down && e.button==PointerEventButton.left {
+                root.held = true;
+                root.held-target = root.press-target;
+            }
+            if e.kind==PointerEventKind.cancel {root.held = false;}
+        }
+        clicked => {
+            let accepted = root.accepts-press;
+            root.held = false;
+            if accepted {root.hit();}
+        }
+    }
 }
 
 export component Header inherits Rectangle {

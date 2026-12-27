@@ -194,6 +194,7 @@ struct Monitoring {
     launch_gate: library::LaunchGate,
     launch_timer: Option<Receiver<Instant>>,
     game_launches: HashMap<String, library::GameLaunch>,
+    home_runs: HashMap<String, GameState>,
     last_scan: Option<Instant>,
     catalog: catalog::ScanState,
     legacy: legacy::LegacyView,
@@ -376,7 +377,6 @@ struct Core {
     dispatched: HashSet<String>,
     pending_backups: HashSet<String>,
     activity: activity::History,
-    played: HashSet<String>,
     steam_roots: Vec<PathBuf>,
     pending_files: Option<(Option<Pick>, PathBuf)>,
     notice: Option<wdeck_input::Notice>,
@@ -557,7 +557,6 @@ impl Core {
             steam_roots,
             pending_backups: HashSet::new(),
             activity: Default::default(),
-            played: HashSet::new(),
             pending_files: None,
             repair: repair::State::default(),
             notice: None,
@@ -642,6 +641,7 @@ impl Core {
     }
     fn tick(&mut self) -> Result<()> {
         self.monitor.playtime.checkpoint(&self.db, Instant::now());
+        self.write_game_visits();
         self.pause_tick()?;
         let saves = self.archives.exchange_tick();
         self.save_result(saves)?;

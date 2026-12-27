@@ -166,24 +166,16 @@ impl LaunchedGame {
     pub fn terminate_owned(&self, deadline: std::time::Instant) -> Result<EndDelivery> {
         #[cfg(target_os = "linux")]
         {
-            let (group, targets) = self.termination_targets()?;
-            // The membership census may have outlived the session's request.
             if std::time::Instant::now() >= deadline {
                 return Err(LauncherError::ProcessUnavailable);
             }
-            let total = targets.len();
-            let delivered = targets
-                .into_iter()
-                .filter(|target| target.terminate(&group, deadline).is_ok())
-                .count();
-            if delivered == 0 {
-                return Err(LauncherError::ProcessUnavailable);
-            }
-            Ok(if delivered == total {
-                EndDelivery::Complete
-            } else {
-                EndDelivery::Partial
-            })
+            let (group, targets) = self.termination_targets()?;
+            let scope = self
+                .scope
+                .as_ref()
+                .ok_or(LauncherError::CgroupUnavailable)?;
+            let _thawed = scope.lock_thawed()?;
+            process::deliver_termination(&group, targets, deadline)
         }
         #[cfg(not(target_os = "linux"))]
         {

@@ -197,6 +197,8 @@ pub enum GameAction {
     Prepare,
     Relocate,
     Play,
+    /// Requests a session-owned confirmation. Never authorizes termination.
+    Stop,
     Favorite,
     Details,
     Metadata,
@@ -341,14 +343,14 @@ pub enum Event {
         #[serde(default)]
         blurred_apps: Vec<String>,
     },
-    /// The session still owns this run while its first window is pending.
-    GameStarting {
+    GameState {
         id: String,
-        starting: bool,
+        state: GameState,
     },
-    GamePaused {
+    /// A verified handoff to this game, independent of the playtime counter.
+    GameVisited {
         id: String,
-        paused: bool,
+        at: i64,
     },
     Tasks(Vec<Card>),
     ShowSwitcher,

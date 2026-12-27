@@ -10,6 +10,8 @@ mod sidebar_settings;
 mod sidebar_tests;
 #[cfg(test)]
 mod steam_list_tests;
+#[cfg(test)]
+mod stop_tests;
 mod system;
 mod update_center;
 #[cfg(test)]

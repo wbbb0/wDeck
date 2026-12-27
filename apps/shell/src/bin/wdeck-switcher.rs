@@ -105,21 +105,7 @@ struct TaskConfirmation {
 
 impl TaskConfirmation {
     fn page(&self, card: &Card) -> Page {
-        let label = self.action.label();
-        let (note, emphasis) = match &self.action {
-            TaskClose::EndGame { .. } => (
-                format!("{} · 未保存的进度将丢失", card.title),
-                Emphasis::Danger,
-            ),
-            _ => (card.title.clone(), Emphasis::Warning),
-        };
-        Page::new("task-confirm", format!("{label}？"))
-            .note(note)
-            .style(Style::Confirm)
-            .fields([
-                Field::new("task.cancel", "取消").cancel(),
-                Field::new("task.confirm", label).confirm(emphasis),
-            ])
+        self.action.confirmation(&card.title, true)
     }
 
     fn matches(&self, card: &Card) -> bool {

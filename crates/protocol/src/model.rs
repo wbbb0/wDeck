@@ -209,6 +209,19 @@ impl RunnerReadiness {
         }
     }
 }
+/// A complete presentation snapshot for one install. Permissions for a
+/// confirmed action are checked separately against the live run.
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GameState {
+    pub running: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub starting: bool,
+    pub paused: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub stoppable: bool,
+}
+
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Game {
@@ -231,17 +244,15 @@ pub struct Game {
     pub available: bool,
     pub last_played: i64,
     pub added: i64,
-    pub running: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub starting: bool,
-    pub paused: bool,
+    #[serde(flatten)]
+    pub state: GameState,
     pub profile: String,
 }
 impl Game {
     /// Keep the command paired with the label even if a background scan
     /// finishes between selecting the tile and handling its request.
     pub fn primary_action(&self) -> crate::GameAction {
-        if self.running || self.starting || self.paused {
+        if self.state.running || self.state.starting || self.state.paused {
             return crate::GameAction::Play;
         }
         if !self.available && (self.runner == Runner::Steam || self.runner.platform().is_some()) {
@@ -257,11 +268,11 @@ impl Game {
         crate::GameAction::Play
     }
     pub fn action(&self) -> &'static str {
-        if self.paused {
+        if self.state.paused {
             "唤醒"
-        } else if self.starting {
+        } else if self.state.starting {
             "正在启动…"
-        } else if self.running {
+        } else if self.state.running {
             "切回"
         } else {
             match self.primary_action() {
@@ -316,11 +327,39 @@ pub enum TaskClose {
 impl TaskClose {
     pub fn label(&self) -> &str {
         match self {
-            Self::EndGame { .. } => "结束游戏",
+            Self::EndGame { .. } => "停止游戏",
             Self::Window { .. } => "关闭窗口",
             Self::Steam => "退出 Steam",
             Self::Internal { label } => label,
         }
+    }
+
+    /// Home and Switcher present the same action. The session still owns the
+    /// exit target and revalidates it on delivery, including after a thaw.
+    pub fn confirmation(&self, name: &str, available: bool) -> Page {
+        let stop = matches!(self, Self::EndGame { .. });
+        let label = self.label();
+        let note = if !available {
+            "任务已变化，请重新选择".into()
+        } else if stop {
+            format!("{name} · 未保存的进度将丢失")
+        } else {
+            name.to_owned()
+        };
+        let tone = if stop {
+            Emphasis::Danger
+        } else {
+            Emphasis::Warning
+        };
+        Page::new("task-confirm", format!("{label}？"))
+            .note(note)
+            .style(Style::Confirm)
+            .fields([
+                Field::new("task.cancel", "取消").cancel(),
+                Field::new("task.confirm", label)
+                    .off(!available)
+                    .confirm(tone),
+            ])
     }
 }
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -9,6 +9,37 @@ fn memory() -> Connection {
     db
 }
 
+fn record(id: Uuid) -> Record {
+    Record {
+        install: wdeck_workflow::Installation {
+            id,
+            name: "Legacy game".into(),
+            native_id: None,
+            developer: String::new(),
+            root: "/unused".into(),
+            origin: None,
+            entry: "run".into(),
+            runner: wdeck_protocol::Runner::Native,
+            art: Default::default(),
+            vndb_work: None,
+            vndb_release: None,
+            category: "OTHER".into(),
+            details: Default::default(),
+            managed: None,
+            position_version: 0,
+        },
+        steam: None,
+        options: Default::default(),
+        title_override: false,
+        art_overrides: 0,
+        favorite: false,
+        hidden: false,
+        last_played: 0,
+        added: 7,
+        available: true,
+    }
+}
+
 #[test]
 fn switching_excludes_pauses_and_keeps_fractions_across_checkpoints() {
     let db = memory();
@@ -238,6 +269,8 @@ fn passive_notifications_keep_time_only_for_the_verified_main_window() {
     let mut tasks = Tasks::default();
     let mut clock = Clock::default();
     let id = Uuid::new_v4();
+    let game = record(id);
+    let foreground = Some(Foreground::Game(id));
     let mut focus = Focus::default();
     focus.epoch = 11;
     focus.current = Some(Scene {
@@ -254,7 +287,7 @@ fn passive_notifications_keep_time_only_for_the_verified_main_window() {
     let verify = |f: &Focus, c: &mut Clock, t: &Tasks, games: &[Record]| {
         candidate(f, false).and_then(|target| c.verify(&ui, t, games, f.epoch, target))
     };
-    let active = |f: &Focus, c: &mut Clock, t: &Tasks| verify(f, c, t, &[]);
+    let active = |f: &Focus, c: &mut Clock, t: &Tasks| verify(f, c, t, std::slice::from_ref(&game));
     assert!(active(&focus, &mut clock, &tasks).is_none());
     clock.recheck();
     tasks.windows.push(WindowInfo {
@@ -282,7 +315,8 @@ fn passive_notifications_keep_time_only_for_the_verified_main_window() {
             start_ticks: 48,
         }],
     );
-    assert_eq!(active(&focus, &mut clock, &tasks), Some(id));
+    assert_eq!(active(&focus, &mut clock, &tasks), foreground);
+    assert_eq!(clock.entered(foreground), Some(id));
     assert!(candidate(&focus, true).is_none());
     for (host, passive) in [
         (Role::Shell, true),
@@ -290,52 +324,32 @@ fn passive_notifications_keep_time_only_for_the_verified_main_window() {
         (Role::Switcher, false),
     ] {
         focus.current.as_mut().unwrap().layer = Some(Layer::new(host, 7, passive));
-        assert_eq!(active(&focus, &mut clock, &tasks), passive.then_some(id));
+        let observed = active(&focus, &mut clock, &tasks);
+        assert_eq!(observed, foreground.filter(|_| passive));
+        assert!(clock.entered(observed).is_none());
     }
     focus.current.as_mut().unwrap().layer = None;
     tasks.windows[0].kind = WindowKind::Dialog;
     clock.recheck();
-    assert!(active(&focus, &mut clock, &tasks).is_none());
+    let observed = active(&focus, &mut clock, &tasks);
+    assert!(observed.is_none());
+    assert!(clock.entered(observed).is_none());
     tasks.windows[0].kind = WindowKind::Normal;
     assert_eq!(active(&focus, &mut clock, &tasks), None); // cached rejection
     clock.recheck();
-    assert_eq!(active(&focus, &mut clock, &tasks), Some(id));
-    tasks.windows[0].kind = WindowKind::ImplicitNormal;
-    clock.recheck();
-    assert!(active(&focus, &mut clock, &tasks).is_none());
-    let mut record = Record {
-        install: wdeck_workflow::Installation {
-            id,
-            name: "Legacy game".into(),
-            native_id: None,
-            developer: String::new(),
-            root: "/unused".into(),
-            origin: None,
-            entry: "run".into(),
-            runner: wdeck_protocol::Runner::Native,
-            art: Default::default(),
-            vndb_work: None,
-            vndb_release: None,
-            category: "OTHER".into(),
-            details: Default::default(),
-            managed: None,
-            position_version: 0,
-        },
-        steam: None,
-        options: Default::default(),
-        title_override: false,
-        art_overrides: 0,
-        favorite: false,
-        hidden: false,
-        last_played: 0,
-        added: 0,
-        available: true,
-    };
+    assert_eq!(active(&focus, &mut clock, &tasks), foreground);
+    assert!(clock.entered(foreground).is_none());
     clock.recheck();
     assert_eq!(
-        verify(&focus, &mut clock, &tasks, std::slice::from_ref(&record)),
-        Some(id)
+        verify(&focus, &mut clock, &tasks, &[]),
+        Some(Foreground::Other)
     );
+    tasks.windows[0].kind = WindowKind::ImplicitNormal;
+    clock.recheck();
+    assert!(verify(&focus, &mut clock, &tasks, &[]).is_none());
+    clock.recheck();
+    assert_eq!(active(&focus, &mut clock, &tasks), foreground);
+    let mut record = game.clone();
     record.steam = Some("42".into());
     clock.recheck();
     assert!(verify(&focus, &mut clock, &tasks, std::slice::from_ref(&record)).is_none());
@@ -347,6 +361,76 @@ fn passive_notifications_keep_time_only_for_the_verified_main_window() {
     focus.epoch += 1;
     focus.current.as_mut().unwrap().base.task = "steam".into();
     assert!(active(&focus, &mut clock, &tasks).is_none());
+}
+
+#[test]
+fn confirmed_handoffs_update_recency_and_closing_ends_a_run() {
+    let db = memory();
+    let mut clock = Clock::default();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let game = |id| Some(Foreground::Game(id));
+    assert_eq!(clock.entered(game(a)), Some(a));
+    assert_eq!(clock.entered(None), None);
+    assert_eq!(clock.entered(game(a)), None);
+    assert_eq!(clock.entered(game(b)), Some(b));
+    assert_eq!(clock.entered(game(a)), Some(a));
+    assert_eq!(clock.entered(Some(Foreground::Other)), None);
+    assert_eq!(clock.entered(game(a)), Some(a));
+    clock.closed(&db, &b.to_string(), Instant::now());
+    assert_eq!(clock.entered(game(a)), None);
+    clock.closed(&db, &a.to_string(), Instant::now());
+    assert_eq!(clock.entered(game(a)), Some(a));
+    assert_eq!(visit_time(100, 100), 101);
+    assert_eq!(visit_time(100, 101), 102);
+    assert_eq!(visit_time(100, 2000), 100);
+}
+
+#[test]
+fn game_visit_retries_without_losing_newer_record_fields() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("visit.sqlite");
+    let db = Connection::open(&path)?;
+    db::configure(&db)?;
+    let id = Uuid::new_v4();
+    let fresh = record(id);
+    db::save(&db, &fresh)?;
+    db.execute(
+        "UPDATE library SET record=json_remove(record, '$.last_played') WHERE id=?1",
+        [fresh.id()],
+    )?;
+    let stale = db::get(&db, &fresh.id())?.unwrap();
+    assert_eq!(stale.last_played, 0);
+    assert_eq!(stale.added, 7);
+
+    let mut clock = Clock::default();
+    let rival = Connection::open(&path)?;
+    rival.execute_batch("BEGIN IMMEDIATE")?;
+    clock.queue_visit(id, 20);
+    assert!(clock.write_visits(&db).is_empty());
+    assert!(clock.visit_write_failed);
+    assert_eq!(db::get(&db, &fresh.id())?.unwrap().last_played, 0);
+    clock.queue_visit(id, 30);
+    clock.queue_visit(id, 25);
+    rival.execute(
+        "UPDATE library SET record=json_set(record, '$.favorite', json('true')) WHERE id=?1",
+        [fresh.id()],
+    )?;
+    rival.execute_batch("COMMIT")?;
+    assert_eq!(clock.write_visits(&db), [(id, 30)]);
+    assert!(clock.write_visits(&db).is_empty());
+    let updated = db::get(&db, &fresh.id())?.unwrap();
+    assert!(updated.favorite);
+    assert_eq!(updated.last_played, 30);
+    assert_eq!(updated.added, stale.added);
+
+    let mut stale_edit = stale;
+    stale_edit.install.name = "Edited".into();
+    db::save(&db, &stale_edit)?;
+    let updated = db::get(&db, &fresh.id())?.unwrap();
+    assert_eq!(updated.last_played, 30);
+    assert_eq!(updated.install.name, "Edited");
+    assert!(db::record_visits(&db, [(Uuid::nil(), 40)])?.is_empty());
+    Ok(())
 }
 
 #[test]

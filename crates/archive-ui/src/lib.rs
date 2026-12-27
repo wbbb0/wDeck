@@ -212,16 +212,20 @@ fn unselected_game_candidates<'a>(
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExitReason {
+    Normal,
+    Stopped,
+    Uncertain,
+}
+
 pub fn after_exit(
     save_root: &Path,
     guard: InstallGuard,
     roots: &SaveRoots,
     policy: Policy,
 ) -> Result<Option<Snapshot>> {
-    Ok(
-        after_run(save_root, guard, roots, policy, SnapshotKind::Automatic)?
-            .map(|saved| saved.snapshot),
-    )
+    Ok(after_run(save_root, guard, roots, policy, ExitReason::Normal)?.map(|saved| saved.snapshot))
 }
 
 pub fn after_uncertain_exit(
@@ -231,7 +235,7 @@ pub fn after_uncertain_exit(
     policy: Policy,
 ) -> Result<Option<Snapshot>> {
     Ok(
-        after_run(save_root, guard, roots, policy, SnapshotKind::UncertainExit)?
+        after_run(save_root, guard, roots, policy, ExitReason::Uncertain)?
             .map(|saved| saved.snapshot),
     )
 }
@@ -241,15 +245,10 @@ pub fn report_after_exit(
     guard: InstallGuard,
     roots: &SaveRoots,
     policy: Policy,
-    successful_exit: bool,
+    reason: ExitReason,
 ) -> BackupReport {
-    let kind = if successful_exit {
-        SnapshotKind::Automatic
-    } else {
-        SnapshotKind::UncertainExit
-    };
     let disabled = !policy.automatic;
-    BackupReport::new(after_run(save_root, guard, roots, policy, kind), disabled)
+    BackupReport::new(after_run(save_root, guard, roots, policy, reason), disabled)
 }
 
 fn after_run(
@@ -257,7 +256,7 @@ fn after_run(
     guard: InstallGuard,
     roots: &SaveRoots,
     policy: Policy,
-    kind: SnapshotKind,
+    reason: ExitReason,
 ) -> Result<Option<status::Success>> {
     if !policy.automatic {
         return Ok(None);
@@ -268,6 +267,12 @@ fn after_run(
     if selected.is_empty() {
         return Ok(None);
     }
+    let kind = match reason {
+        ExitReason::Normal => SnapshotKind::Automatic,
+        // A deliberate stop can still interrupt the game's own saves. Keep
+        // that copy in the ordinary rotation, alongside the last normal one.
+        ExitReason::Stopped | ExitReason::Uncertain => SnapshotKind::UncertainExit,
+    };
     let snapshot = store.snapshot(
         &guard,
         roots,

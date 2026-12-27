@@ -14,8 +14,10 @@ cargo test --workspace --locked
 for script in arm enter entry supervise startup controller.sh wdeck-login; do
     /usr/bin/bash -n "platform/armada/$script"
 done
-for suite in tests/updates/test_helper.py tests/updates/test_frontend.py tests/updates/test_delivery.py tests/session-launch/test_install.py tests/session-launch/test_linux_entry.py tests/buttons/test_buttons.py \
-    tests/buttons/test_odin_controller.py tests/buttons/test_ally_controller.py tests/notifications/test_notifications.py tests/session-launch/test_session_launch.py \
+for suite in tests/updates/test_helper.py tests/updates/test_frontend.py tests/updates/test_delivery.py tests/updates/test_verify_release.py \
+    tests/session-launch/test_install.py tests/session-launch/test_linux_entry.py tests/session-launch/test_device_status.py \
+    tests/buttons/test_buttons.py tests/buttons/test_odin_controller.py tests/buttons/test_ally_controller.py \
+    tests/notifications/test_notifications.py tests/session-launch/test_session_launch.py \
     tests/session-launch/test_focus_guard.py crates/device/tests/platform_test.py; do
     python3 -I -B "$suite"
 done
@@ -33,6 +35,15 @@ if ! "${ns[@]}" true 2>/dev/null; then
     ns=(unshare --user --map-root-user --net)
     "${ns[@]}" true || { echo "a private network namespace is required for --ui" >&2; exit 1; }
 fi
+# WSLg may supply a read-only X11 socket directory. Mount only over the
+# tests' own copy. The network namespace isolates X11 abstract sockets too.
+if [[ -d /tmp/.X11-unix && ! -w /tmp/.X11-unix ]]; then
+    ns+=(--mount --propagation private bash -ec '
+        mount -t tmpfs -o mode=1777,size=4m,nosuid,nodev tmpfs /tmp/.X11-unix ||
+            { echo "cannot create the private X11 socket directory" >&2; exit 1; }
+        exec "$@"
+    ' wdeck-x11)
+fi
 "${ns[@]}" dbus-run-session -- bash -ec 'DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" WD_ALLY_TEST_BUS=1 /usr/bin/python3 -I -B tests/buttons/test_ally_controller.py DBusTests'
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
@@ -41,6 +52,7 @@ mkdir -m 700 "$XDG_RUNTIME_DIR" "$scratch/out"
 unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS XAUTHORITY
 export WD_ISOLATED=1 SLINT_BACKEND=winit-femtovg
 export CARGO_NET_OFFLINE=true TMPDIR="$scratch"
+"${ns[@]}" cargo test --locked -p wdeck-platform --test xvfb -- --ignored --test-threads=1
 if bwrap=$(command -v "${WD_TEST_BWRAP:-bwrap}"); then
     "${ns[@]}" env WD_TEST_BWRAP="$bwrap" cargo test --locked -p wdeck-workflow --test workflow packages:: -- --ignored
 else

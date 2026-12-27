@@ -6,6 +6,8 @@ ARM64 入口只接受已验证的 Armada 厂商启动脚本。设备树须匹配
 
 ## 安装
 
+已安装的设备可用[只读版本检查](#核对运行版本)确认当前版本及正式游戏库。开发者可[从指定提交验证并打包](#从指定提交验证并打包)。
+
 本版可沿用已有按键预设和游戏关联。旧版可能无法读取新增的逐向绑定与系统动作。若计划回退，请在升级前退出 wDeck，备份数据目录中的游戏库数据库及其配套文件。
 
 使用设备的普通登录用户执行。安装包包含按版本隔离的二进制、平台脚本、UnRAR 共享库、许可和内部校验清单。包外的安装器、恢复工具及快捷方式工具需来自同一份可信交付。先对照可信来源提供的 SHA-256，不能单靠同时收到的文件和清单判定来源可靠。
@@ -47,6 +49,19 @@ python3 -I -B desktop-shortcut.py
 请保留升级副本和上一版的安装目录。副本仅包含库数据，游戏、图片、前缀和存档需要单独备份。
 
 SMB 直连依赖 `/usr/bin/bwrap` 和 `libsmbclient.so.0`，均在打开网络连接时使用。浏览和导入无需提权。用户自行添加连接，wDeck 不导入系统挂载配置或账号密码。发现依赖系统 Avahi D-Bus 服务，缺少时可手填地址。可选的「记住密码」使用 systemd-creds 用户模式及主机密钥。设备不支持时仍可选「仅本次使用」，不会保存明文。
+
+## 核对运行版本
+
+在开发机上用已配置的 SSH 别名检查一台或多台掌机。首次连接前先在本机核对主机指纹并设置密钥登录。命令不会要求输入密码，也不会切换会话。
+
+```sh
+python3 -IB tools/device-status.py pocket-ds odin3
+python3 -IB tools/device-status.py pocket-ds --expect "$tag" --previous "$old" --json
+```
+
+Windows 可将 `python3` 改为 `python`。使用独立主机记录文件时，指定一台设备并加 `--known-hosts 路径`。脚本核对正式进程、当前安装、同一进程的两次心跳及实际打开的数据库。核对失败时退出码非零。版本已保留只表示安装入口仍在，回退前仍需核对游戏库兼容性。
+
+附加读数不可用时显示「未知」。草稿数只统计还在选择来源的新导入，不能用于判断设备是否空闲。插电调试开关、USB 供电与实际亮度分开显示。开关启用后仍可用音量键临时点亮。
 
 ## 从原版模式进入
 
@@ -145,7 +160,7 @@ python3 -I -B tools/package-delivery.py arm64 wd-offline-36 dist/arm64
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。
 
-在隔离 Linux 构建环境可用 `bash tools/check-linux --ui` 追加断网集成和双显示测试。需要能创建私有网络命名空间、Python Pillow、Xvfb、xauth、xdotool、setxkbmap、C 编译器、X11 开发头文件、D-Bus、X11/XTest、Mesa 软件渲染和中日韩字体。仅在自己的测试显示上运行。WSLg 若共享只读 X11 套接字目录，先在专用挂载命名空间为 Xvfb 准备可写的 `/tmp/.X11-unix`。同一检查不会自动请求特权。
+在隔离 Linux 构建环境可用 `bash tools/check-linux --ui` 追加断网集成和双显示测试。需要能创建私有网络命名空间、Python Pillow、Xvfb、xauth、xdotool、setxkbmap、C 编译器、X11 开发头文件、D-Bus、X11/XTest、Mesa 软件渲染和中日韩字体。只在独立测试显示上运行。WSLg 只读目录由测试脚本在私有挂载命名空间内处理，无需手动更改。
 
 扩展测试依赖合成文件、联网查公开条目、委派的 cgroup 或临时 ext4，按 [M1.5 验收记录](validation/m1.5.md)分组运行。`enter --trial` 启动隔离诊断库，使用 `~/.local/share/wdeck-diagnostics`。使用独立已校验的 ARM64 包试用时，可用该版本的 `platform/armada/arm trial` 预约一次诊断启动，无需改变 `current`。仅在明确设置 `WDECK_TRIAL=1` 且诊断目录、数据库和辅助文件与默认及自定义正式库隔离时，才允许从未选中的版本启动。正式会话仍核对当前版本与会话锁。诊断库仍然共享代理设置，能操作真实设备和用户选择的文件，必须只选可丢弃的测试目录。代码、合成夹具源码、匿名计数可以入库，账户、游戏、截图、凭据、诊断数据库和发布二进制保留在仓库外。
 
@@ -162,6 +177,19 @@ python3 -I -B tools/package-delivery.py arm64 wd-offline-36 dist/arm64
 - 可识别的旧 Steam 文件经确认后备份至 `~/.config/wdeck/proxy-backups/`。未知脚本、可疑链接、归属异常和被外部改写的受管文件会阻止保存。多文件写入失败时尝试恢复已写入的文件，意外中断后请核对各入口并重新选择当前代理以同步配置。
 
 日常停用时各项选择「不启用代理」即可，受管文件继续提供绕过规则。要彻底退出接管或回退至旧版，先退出 wDeck 和 Steam，备份现有代理文件。核对生成文件的 `# wDeck managed proxy` 标记和内容，移出仅由 wDeck 创建的文件，并将相应备份恢复到原位置。保留不属于 wDeck 的外部文件和更改。将新版 `proxy.json` 移至备份位置，有旧版配置副本时恢复该副本，重新登录后核对环境与 Steam 入口。
+
+## 从指定提交验证并打包
+
+在可读取仓库 Git 历史的 Linux 环境执行。WSL 可以直接从挂载的 Windows 主仓库运行，建议把 `TMPDIR` 设在有足够空间的 Linux 文件系统中。除了[构建和测试依赖](#从源码构建)，还需要 Git。只对可信提交运行。
+
+```sh
+bash tools/verify-release HEAD
+bash tools/verify-release HEAD arm64 "$HOME/deliveries/wdeck-$(git rev-parse --short=12 HEAD)"
+```
+
+两条命令任选其一。前者验证提交，后者在同一份源码上先验证再打包。脚本一开始就解析完整提交号，用 `git archive` 导出到独立目录，忽略工作树改动和已有二进制。包名采用 `wd-` 加提交号前 12 位。目标目录必须尚不存在。脚本打印校验清单的摘要，退出时清理本次源码和编译目录。不会推送、签发、上传或重启设备。
+
+日常增量验证使用 `bash tools/check-linux --ui`，其中包括平台的独立 Xvfb 测试。
 
 ## 前端签名更新
 

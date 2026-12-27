@@ -24,7 +24,7 @@ const SNAPSHOTS_PER_PAGE: usize = 20;
 const CHANGES_PER_PAGE: usize = 12;
 const VISIBLE_CANDIDATES: usize = 60;
 pub const UNINSTALL_REVIEW_REQUIRED: &str =
-    "请在存档页选择备份路径，并确认其余游戏目录无需备份。保留 Proton 前缀。";
+    "请在存档页选择备份路径，或确认未选项无需备份。Proton 前缀会保留。";
 const HISTORY_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_millis(250),
     Duration::from_secs(1),
@@ -1531,7 +1531,7 @@ fn render(view: &View) -> Page {
         }) {
             let unverified = unselected()
                 .any(|candidate| !view.candidate_proofs.contains_key(&candidate.selection));
-            let mut review = button("review-unselected", "确认其余游戏目录无需备份");
+            let mut review = button("review-unselected", "确认未选的游戏目录无需备份");
             if unverified && !blocked {
                 review = review.note("部分目录无法核对，请检查路径后刷新");
             }

@@ -291,7 +291,21 @@ impl Clients {
         }
         stale
     }
-    pub fn remove(&mut self, role: Role) {
+    /// An intentional close must not consume a restart attempt. Earlier
+    /// unexpected exits of this role still count in the same time window.
+    pub fn retire(&mut self, role: Role) {
+        let Some(client) = self.active.get_mut(&role) else {
+            return;
+        };
+        // Lost can still be in the queue when a window is retired.
+        if !client.failed.load(Ordering::Acquire) && matches!(client.child.try_wait(), Ok(None)) {
+            if let Some(starts) = self.starts.get_mut(&role) {
+                starts.pop_back();
+            }
+        }
+        self.remove(role);
+    }
+    fn remove(&mut self, role: Role) {
         if let Some(mut c) = self.active.remove(&role) {
             let scope = self.resources.forget(role.task());
             let _ = c.tx.try_send(Event::Exit);
@@ -319,5 +333,46 @@ impl Drop for Clients {
         for r in self.active.keys().copied().collect::<Vec<_>>() {
             self.remove(r);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn planned_closes_do_not_consume_or_reset_the_crash_budget() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (tx, _rx) = bounded(64);
+        let mut clients = Clients::new(tx);
+        for role in [Role::Files, Role::Import] {
+            // cat drains the socket without needing an X server.
+            std::os::unix::fs::symlink("/bin/cat", dir.path().join(role.program()))?;
+            let start = |clients: &mut Clients| {
+                clients.start(dir.path(), role, &Theme::default(), &Status::default())
+            };
+            start(&mut clients)?;
+            let old = clients.epoch(role).unwrap();
+            assert!(clients.lost(role, old));
+            for _ in 0..6 {
+                start(&mut clients)?;
+                assert!(!clients.lost(role, old));
+                assert!(!clients.valid(role, old, 1));
+                clients.retire(role);
+                clients.retire(role);
+                assert!(!clients.alive(role));
+            }
+            start(&mut clients)?;
+            let child = &mut clients.active.get_mut(&role).unwrap().child;
+            child.kill()?;
+            child.wait()?;
+            clients.retire(role);
+            for _ in 0..2 {
+                start(&mut clients)?;
+                assert!(clients.lost(role, clients.epoch(role).unwrap()));
+            }
+            assert!(start(&mut clients).is_err());
+        }
+        Ok(())
     }
 }

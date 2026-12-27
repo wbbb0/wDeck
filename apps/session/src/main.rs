@@ -655,6 +655,7 @@ impl Core {
         self.idle_tick()?;
         self.check_controls();
         self.refresh_game_input()?;
+        self.release_unused_importer();
         for (role, epoch) in self.ui.slow() {
             self.lost(role, epoch)?;
         }

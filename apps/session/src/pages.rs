@@ -462,6 +462,12 @@ impl Pages {
         revision
     }
 
+    pub(super) fn forget_client(&mut self, role: Role) {
+        self.retire_device(role);
+        self.permits.remove(&role);
+        self.stacks.remove(&role);
+    }
+
     fn retire_device(&mut self, role: Role) {
         if role == Role::Home {
             self.device_cursor = None;
@@ -701,9 +707,7 @@ impl Core {
             self.disk.leave();
             self.pages.retained_home_device = false;
         }
-        self.pages.retire_device(r);
-        self.pages.permits.remove(&r);
-        self.pages.stacks.remove(&r);
+        self.pages.forget_client(r);
         if r == Role::Home && self.pages.proxy.idle() {
             self.pages.proxy = proxy::State::default();
         }

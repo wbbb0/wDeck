@@ -1578,6 +1578,32 @@ impl Core {
         }
         Ok(())
     }
+    pub(super) fn retire_client(&mut self, role: Role) {
+        debug_assert!(matches!(role, Role::Import | Role::Files));
+        if let Some(epoch) = self.ui.epoch(role) {
+            self.workers.retire_browser(role, epoch);
+        }
+        self.network.forget_ui(role);
+        self.last_scene.remove(&role);
+        self.remove_after.remove(&role);
+        self.pages.forget_client(role);
+        self.ui.retire(role);
+    }
+    pub(super) fn release_unused_importer(&mut self) {
+        // A dismissal may leave a copy in progress or the importer underneath
+        // the switcher. Only a committed handoff can release its window.
+        if self.ui.alive(Role::Import)
+            && self.focus.confirmed
+            && self
+                .focus
+                .base()
+                .is_some_and(|base| base.role != Some(Role::Import))
+            && !self.monitor.motion.closing(self.focus.epoch)
+            && self.workflow.can_release_ui()
+        {
+            self.retire_client(Role::Import);
+        }
+    }
     fn activated(&mut self, s: Scene, retained: bool, same_sidebar: bool) -> Result<()> {
         if s.active_host().is_none() || s.base.role.is_some() {
             self.monitor.input_history.invalidate();
@@ -1633,10 +1659,7 @@ impl Core {
         // can republish their input lease. A normal dismissal leaves them alone.
         let entering_settings = owner.role == Some(Role::Home) && self.enter_sidebar_settings()?;
         if self.remove_after.contains(&Role::Files) && s.base.role != Some(Role::Files) {
-            self.network.forget_ui(Role::Files);
-            self.ui.remove(Role::Files);
-            self.remove_after.remove(&Role::Files);
-            self.last_scene.remove(&Role::Files);
+            self.retire_client(Role::Files);
         }
         // Both hosts receive the status before the first active sidebar frame.
         if owner.role == Some(Role::Shell) || self.status.play_minutes.is_some() {
@@ -1800,6 +1823,9 @@ impl Core {
     pub(super) fn lost(&mut self, role: Role, epoch: u64) -> Result<()> {
         if !self.ui.lost(role, epoch) {
             return Ok(());
+        }
+        if matches!(role, Role::Import | Role::Files) {
+            self.workers.retire_browser(role, epoch);
         }
         if role == Role::Home
             || (role == Role::Files

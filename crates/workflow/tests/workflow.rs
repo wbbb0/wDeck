@@ -166,6 +166,29 @@ fn start_copy(wizard: &mut Workflow, fixture: &Fixture) -> Result<String> {
     Ok(key.clone())
 }
 
+#[test]
+fn only_the_last_closed_draft_can_release_the_shared_importer() -> Result<()> {
+    let f = Fixture::new()?;
+    let mut wizard = f.open()?;
+    assert!(wizard.can_release_ui());
+    let first = shown(wizard.add(&f.db)?);
+    let second = shown(wizard.add(&f.db)?);
+    assert!(!wizard.busy());
+    assert!(!wizard.can_release_ui());
+    wizard.cancel(&f.db, &first)?;
+    assert!(!wizard.can_release_ui());
+    wizard.cancel(&f.db, &second)?;
+    assert!(wizard.can_release_ui());
+    let copying = start_copy(&mut wizard, &f)?;
+    assert!(!wizard.can_release_ui());
+    wizard.back(&f.db, &copying)?;
+    assert!(!wizard.can_release_ui());
+    assert!(wizard.has_card(&copying));
+    reach_confirm(&mut wizard, &f, &copying)?;
+    assert!(!wizard.can_release_ui());
+    Ok(())
+}
+
 fn reach_confirm(wizard: &mut Workflow, fixture: &Fixture, key: &str) -> Result<()> {
     for _ in 0..10 {
         let page = wizard.page(key).unwrap();

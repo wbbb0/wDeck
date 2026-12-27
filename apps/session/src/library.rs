@@ -597,9 +597,7 @@ impl Core {
                 if active {
                     self.base_closed("files")?;
                 } else {
-                    self.remove_after.remove(&Role::Files);
-                    self.ui.remove(Role::Files);
-                    self.last_scene.remove(&Role::Files);
+                    self.retire_client(Role::Files);
                 }
             }
             k if k.starts_with("import:") => {

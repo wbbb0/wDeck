@@ -267,6 +267,33 @@ def preferences():
     stop()
     print("Proxy migration, assignment menu, delete cancellation and preset ordering passed")
 
+def importer_lifetime():
+    global p
+    p=start()
+    wait("主页",12)
+    def handoff(name, role, shortcut):
+        offset=(out/"smoke.log").stat().st_size
+        key(shortcut)
+        wait(name)
+        # A window can have X focus before the session grants input.
+        until=time.monotonic()+4
+        while time.monotonic()<until:
+            lines=(out/"smoke.log").read_bytes()[offset:]
+            if f"timing {role} render ".encode() in lines.partition(b"timing session active ")[2]:
+                return
+            time.sleep(.03)
+        raise AssertionError(f"no active {role} frame")
+    for _ in range(6):
+        handoff("导入游戏","import:idle","Return")
+        pid=focused_pid()
+        handoff("主页","home","Escape")
+        until=time.monotonic()+4
+        while Path(f"/proc/{pid}").exists() and time.monotonic()<until:
+            time.sleep(.05)
+        assert not Path(f"/proc/{pid}").exists(), "unused Import client still alive"
+    stop()
+    print("Repeated last-draft close and on-demand Import restart passed")
+
 def execute():
     global p
     p=start()
@@ -289,6 +316,7 @@ def execute():
     key("ctrl+alt+h");wait("主页")
     key("q","q","space");snap("12-library")
     key("Return");wait("导入游戏");snap("13-draft")
+    importer=focused_pid()
     key("Return");snap("14-picker")
     key("Return");snap("15-source")
     key("alt+Tab");wait("后台");snap("16-switcher")
@@ -305,6 +333,7 @@ def execute():
     original=active_drafts()
     assert len(original)==1
     key("Return");wait("导入游戏");snap("18-new-draft")
+    assert focused_pid()==importer, "drafts must share the live Import client"
     second=active_drafts()
     assert original < second and len(second)==2
     stop()
@@ -322,7 +351,9 @@ with tempfile.TemporaryDirectory(prefix="wd-home-") as d, (out/"smoke.log").open
         SLINT_BACKEND=os.getenv("SLINT_BACKEND","winit-software"),WDECK_TIMING="1")
     env.pop("WDECK_MANAGED",None)
     try:
-        if "--updates-only" in sys.argv:
+        if "--import-lifetime" in sys.argv:
+            importer_lifetime()
+        elif "--updates-only" in sys.argv:
             update_center()
         elif "--preferences-only" in sys.argv:
             preferences()

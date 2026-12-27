@@ -51,6 +51,7 @@ struct State {
     pending: HashMap<Key, Pending>,
     cache: VecDeque<Cached>,
     cache_bytes: usize,
+    retired: HashMap<Role, u64>,
 }
 
 impl State {
@@ -75,14 +76,29 @@ impl State {
         Some(snapshot)
     }
 
-    fn keep(&mut self, job: &Job, snapshot: Arc<Snapshot>) {
+    fn discard(&mut self, matches: impl Fn(Key) -> bool) -> Vec<Arc<Snapshot>> {
+        let mut discarded = Vec::new();
         self.cache.retain(|item| {
-            if item.key != job.key {
+            if !matches(item.key) {
                 return true;
             }
             self.cache_bytes -= item.snapshot.bytes();
+            discarded.push(Arc::clone(&item.snapshot));
             false
         });
+        discarded
+    }
+
+    fn collect_retired(&mut self) -> Vec<Arc<Snapshot>> {
+        if self.retired.is_empty() {
+            return vec![];
+        }
+        let retired = std::mem::take(&mut self.retired);
+        self.discard(|Key(role, epoch, _)| retired.get(&role).is_some_and(|last| epoch <= *last))
+    }
+
+    fn keep(&mut self, job: &Job, snapshot: Arc<Snapshot>) -> Vec<Arc<Snapshot>> {
+        let mut discarded = self.discard(|key| key == job.key);
         self.cache_bytes += snapshot.bytes();
         self.cache.push_back(Cached {
             key: job.key,
@@ -93,8 +109,10 @@ impl State {
         while self.cache_bytes > CACHE_BYTES || self.cache.len() > CACHE_ENTRIES {
             if let Some(oldest) = self.cache.pop_front() {
                 self.cache_bytes -= oldest.snapshot.bytes();
+                discarded.push(oldest.snapshot);
             }
         }
+        discarded
     }
 }
 
@@ -161,7 +179,7 @@ impl DirectoryWorkers {
         let (deadline_changed, changes) = bounded::<()>(1);
         let timer_state = state.clone();
         thread::spawn(move || loop {
-            let (expired, deadline) = {
+            let (expired, deadline, retired) = {
                 let mut state = timer_state.lock().unwrap();
                 let now = Instant::now();
                 let mut expired = Vec::new();
@@ -173,8 +191,11 @@ impl DirectoryWorkers {
                     false
                 });
                 let deadline = state.pending.values().map(|pending| pending.deadline).min();
-                (expired, deadline)
+                (expired, deadline, state.collect_retired())
             };
+            // A snapshot can contain thousands of strings. Drop it outside
+            // the mutex, on this worker instead of the session actor.
+            drop(retired);
             for (Key(role, epoch, browser), serial) in expired {
                 let page = Listing {
                     serial,
@@ -253,6 +274,17 @@ impl DirectoryWorkers {
         if state.pending.get(&key).is_some_and(|p| p.serial == serial) {
             state.pending.remove(&key);
         }
+    }
+
+    pub(super) fn retire(&self, role: Role, epoch: u64) {
+        let mut state = self.state.lock().unwrap();
+        state
+            .pending
+            .retain(|&Key(r, e, _), _| r != role || e > epoch);
+        // Clients assigns increasing epochs. One wake covers any number of
+        // consecutive closes, including a rapid restart of the same role.
+        state.retired.insert(role, epoch);
+        let _ = self.deadline_changed.try_send(());
     }
 }
 
@@ -359,16 +391,16 @@ fn finish(
     snapshot: Option<Arc<Snapshot>>,
     file_action: Option<FileActionPage>,
 ) {
-    {
+    let snapshot = snapshot.filter(|_| page.error.is_empty());
+    let discarded = {
         let mut state = state.lock().unwrap();
         if !state.current(job) {
             return;
         }
         state.pending.remove(&job.key);
-        if let Some(snapshot) = snapshot.filter(|_| page.error.is_empty()) {
-            state.keep(job, snapshot);
-        }
-    }
+        snapshot.map(|s| state.keep(job, s))
+    };
+    drop(discarded);
     let Key(role, epoch, _) = job.key;
     let _ = updates.send(Update::Listed {
         role,
@@ -381,6 +413,69 @@ fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retiring_a_browser_forgets_only_that_client_and_rejects_late_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("sample"), b"sample").unwrap();
+        let (updates, receive) = bounded(8);
+        let workers = DirectoryWorkers::new(root.into(), updates.clone());
+        let job = |role, epoch, browser| Job {
+            key: Key(role, epoch, browser),
+            request: BrowseRequest {
+                serial: 1,
+                browser,
+                path: root.into(),
+                ..Default::default()
+            },
+            root: root.into(),
+            file_action: false,
+        };
+        let old = job(Role::Import, 2, 1);
+        let newer = job(Role::Import, 3, 1);
+        let files = job(Role::Files, 1, 1);
+        let late = job(Role::Import, 2, 2);
+        let read =
+            || Arc::new(wdeck_browse::scan(&old.request, root, root, None, || true).unwrap());
+        let cached = read();
+        let kept = read();
+        let bytes = cached.bytes();
+        assert!(bytes > 0);
+        let weak = Arc::downgrade(&cached);
+        {
+            let mut state = workers.state.lock().unwrap();
+            state.keep(&old, cached);
+            state.keep(&newer, Arc::clone(&kept));
+            state.keep(&files, kept);
+            state.pending.insert(
+                late.key,
+                Pending {
+                    serial: late.request.serial,
+                    deadline: Instant::now() + TIMEOUT,
+                },
+            );
+        }
+        workers.retire(Role::Import, 2);
+        finish(
+            &workers.state,
+            &updates,
+            &late,
+            Listing::default(),
+            Some(read()),
+            None,
+        );
+        let until = Instant::now() + Duration::from_secs(2);
+        while weak.upgrade().is_some() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(weak.upgrade().is_none());
+        let state = workers.state.lock().unwrap();
+        assert_eq!(state.cache_bytes, bytes * 2);
+        assert!(state.cache.iter().map(|c| c.key).eq([newer.key, files.key]));
+        assert!(state.pending.is_empty());
+        assert!(receive.is_empty());
+    }
 
     #[test]
     fn local_requests_continue_and_expired_remote_results_are_discarded() {

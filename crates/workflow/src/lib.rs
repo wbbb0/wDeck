@@ -314,6 +314,15 @@ impl Workflow {
             || !self.metadata_workers.is_empty()
     }
 
+    /// The shared importer also hosts idle drafts, pickers and recovery views.
+    /// Completed storage history does not require a live client.
+    pub fn can_release_ui(&self) -> bool {
+        self.tasks.is_empty()
+            && self.operations.is_empty()
+            && self.pickers.is_empty()
+            && !self.busy()
+    }
+
     pub fn editing(&self, install: &Uuid) -> bool {
         self.editing_key(install).is_some()
     }

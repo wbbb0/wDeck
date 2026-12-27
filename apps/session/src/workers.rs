@@ -524,6 +524,10 @@ impl Workers {
     pub fn cancel_browse(&self, role: Role, epoch: u64, browser: u64, serial: u64) {
         self.directories.cancel(role, epoch, browser, serial);
     }
+
+    pub fn retire_browser(&self, role: Role, epoch: u64) {
+        self.directories.retire(role, epoch);
+    }
 }
 impl Drop for Workers {
     fn drop(&mut self) {

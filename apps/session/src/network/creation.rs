@@ -34,10 +34,11 @@ impl Core {
             },
         };
         let pool = self.network.pool.clone();
-        self.queue_network(ticket, None, false, Some(request), move |stop| {
-            pool.prepare_new(info, login.password, stop)
-                .map(|connection| Reply::Created(Box::new(connection)))
-        })
+        self.network
+            .queue(ticket, None, false, Effect::Create(request), move |stop| {
+                pool.prepare_new(info, login.password, stop)
+                    .map(|connection| Reply::Created(Box::new(connection)))
+            })
     }
 
     pub(super) fn complete_creation(

@@ -34,6 +34,55 @@ pub struct Pool {
     vault: Option<Arc<vault::Vault>>,
 }
 
+/// Revokes new and existing access while a worker clears the saved login.
+/// Keep it until the catalog owner has applied the result.
+pub struct ClearConnection {
+    pool: Pool,
+    info: ConnectionInfo,
+    slot: Arc<Slot>,
+    reserved: bool,
+    cleared: bool,
+}
+
+impl ClearConnection {
+    pub fn clear_saved(&mut self, stop: &dyn Fn() -> bool) -> Result<()> {
+        let _gate = lock_until(&self.slot.login_gate, stop)?;
+        self.pool.remove_saved(&self.info)?;
+        self.cleared = true;
+        Ok(())
+    }
+
+    pub fn finish(mut self, remove: bool) {
+        self.release(remove);
+    }
+
+    fn release(&mut self, remove: bool) {
+        if !std::mem::take(&mut self.reserved) {
+            return;
+        }
+        let mut slots = self.pool.slots.lock().unwrap();
+        if let Some(entry) = slots
+            .get_mut(&self.info.key)
+            .filter(|entry| Arc::ptr_eq(&entry.slot, &self.slot))
+        {
+            if self.cleared && remove {
+                slots.remove(&self.info.key);
+            } else {
+                entry.forgetting = false;
+                if self.cleared {
+                    self.slot.login.lock().unwrap().blocked = false;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ClearConnection {
+    fn drop(&mut self) {
+        self.release(false);
+    }
+}
+
 struct Entry {
     slot: Arc<Slot>,
     forgetting: bool,
@@ -272,12 +321,13 @@ impl Pool {
 
     pub fn summary(&self, info: ConnectionInfo) -> NetworkSummary {
         let slots = self.slots.lock().unwrap();
-        let slot = slots
+        let entry = slots
             .get(&info.key)
-            .map(|entry| &entry.slot)
-            .filter(|slot| slot.matches(&info));
+            .filter(|entry| entry.slot.matches(&info));
+        let slot = entry.map(|entry| &entry.slot);
         let active = slot.filter(|slot| !slot.stopped());
-        let busy = active.is_some_and(|slot| Arc::strong_count(slot) > 1);
+        let busy = entry.is_some_and(|entry| entry.forgetting)
+            || active.is_some_and(|slot| Arc::strong_count(slot) > 1);
         let connected = active.is_some_and(|slot| {
             [&slot.browse, &slot.transfer].iter().any(|lane| {
                 lane.try_lock().is_ok_and(|lane| {
@@ -332,48 +382,39 @@ impl Pool {
     }
 
     fn clear(&self, info: &ConnectionInfo, remove: bool) -> Result<()> {
-        let slot = {
-            let mut slots = self.slots.lock().unwrap();
-            let entry = slots
-                .entry(info.key.clone())
-                .or_insert_with(|| self.entry(info));
-            if info.revision < entry.slot.revision {
-                // A new revision may already have been opened. Only remove
-                // data for the old key/revision, never revoke the new client.
-                let gate = entry.slot.login_gate.clone();
-                drop(slots);
-                let _gate = gate.lock().unwrap();
-                return self.remove_saved(info);
-            }
+        let mut clearing = self.begin_clear(info)?;
+        clearing.clear_saved(&|| false)?;
+        clearing.finish(remove);
+        Ok(())
+    }
+
+    pub fn begin_clear(&self, info: &ConnectionInfo) -> Result<ClearConnection> {
+        let mut slots = self.slots.lock().unwrap();
+        let entry = slots
+            .entry(info.key.clone())
+            .or_insert_with(|| self.entry(info));
+        if entry.forgetting {
+            return Err(NetworkError::Busy);
+        }
+        // For an older revision, clear only its saved record and preserve
+        // the current slot. Both revisions share the login gate.
+        let reserved = info.revision >= entry.slot.revision;
+        if reserved {
             if info.revision > entry.slot.revision {
                 entry.replace(info);
             } else if !entry.slot.matches(info) {
                 return Err(NetworkError::Changed);
             }
-            if entry.forgetting {
-                return Err(NetworkError::Busy);
-            }
             entry.forgetting = true;
             entry.slot.revoke();
-            entry.slot.clone()
-        };
-        let _gate = slot.login_gate.lock().unwrap();
-        let removed = self.remove_saved(info);
-        let mut slots = self.slots.lock().unwrap();
-        if let Some(entry) = slots
-            .get_mut(&info.key)
-            .filter(|entry| Arc::ptr_eq(&entry.slot, &slot))
-        {
-            if removed.is_ok() && remove {
-                slots.remove(&info.key);
-            } else {
-                entry.forgetting = false;
-                if removed.is_ok() {
-                    slot.login.lock().unwrap().blocked = false;
-                }
-            }
         }
-        removed
+        Ok(ClearConnection {
+            pool: self.clone(),
+            info: info.clone(),
+            slot: entry.slot.clone(),
+            reserved,
+            cleared: false,
+        })
     }
 
     fn remove_saved(&self, info: &ConnectionInfo) -> Result<()> {
@@ -396,6 +437,7 @@ impl Pool {
             .entry(info.key.clone())
             .or_insert_with(|| self.entry(info));
         if info.revision < entry.slot.revision
+            || (entry.forgetting && info.revision > entry.slot.revision)
             || (info.revision == entry.slot.revision && !entry.slot.matches(info))
         {
             let stale = self.entry(info);
@@ -1061,6 +1103,31 @@ mod tests {
             client.transfer(None, &|| false, |_| Ok::<_, NetworkError>(())),
             Err(NetworkError::Cancelled)
         );
+    }
+
+    #[test]
+    fn staged_clear_keeps_access_revoked_until_the_owner_finishes() -> Result<()> {
+        let info = info();
+        let mut next = info.clone();
+        next.revision += 1;
+        let pool = Pool::default();
+        let client = pool.access(&info);
+        let gate = client.0.login_gate.lock().unwrap();
+        // The actor can reserve and revoke while the login gate is occupied.
+        let mut clear = pool.begin_clear(&info)?;
+        assert!(!client.matches(&info.root()));
+        assert!(!pool.access(&info).matches(&info.root()));
+        assert!(!pool.access(&next).matches(&next.root()));
+        assert!(matches!(pool.begin_clear(&info), Err(NetworkError::Busy)));
+        assert_eq!(clear.clear_saved(&|| true), Err(NetworkError::Cancelled));
+        drop(gate);
+
+        clear.clear_saved(&|| false)?;
+        assert!(!pool.access(&info).matches(&info.root()));
+        clear.finish(false);
+        assert!(pool.access(&info).matches(&info.root()));
+        assert!(!client.matches(&info.root()));
+        Ok(())
     }
 
     #[test]

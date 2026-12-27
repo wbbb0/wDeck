@@ -15,12 +15,14 @@ pub(super) struct Network {
     edit: Option<Editor>,
     path: Option<RemotePath>,
     entries: Vec<RemoteItem>,
+    matches: Option<Vec<usize>>,
     omitted: usize,
     page: usize,
     snapshot: u64,
     restore: Option<String>,
     filter: String,
     pending: Option<(u64, NetworkQuery)>,
+    login_cancelling: bool,
     saving: Option<u64>,
     plain_ftp: Option<PlainConfirmation>,
     challenge: Option<PasswordPrompt>,
@@ -94,7 +96,20 @@ impl Network {
         if let Some((serial, _)) = self.pending.take() {
             send(c, NetworkCommand::Cancel(serial))
         }
+        self.login_cancelling = false;
         self.challenge = None;
+    }
+    fn request_login_cancel(&mut self) -> Option<NetworkCommand> {
+        let Some((serial, NetworkQuery::Authenticate { .. })) = self.pending.as_ref() else {
+            return None;
+        };
+        (!std::mem::replace(&mut self.login_cancelling, true))
+            .then_some(NetworkCommand::Cancel(*serial))
+    }
+    fn take_reply(&mut self, serial: u64) -> Option<NetworkQuery> {
+        let (_, query) = self.pending.take_if(|(pending, _)| *pending == serial)?;
+        self.login_cancelling = false;
+        Some(query)
     }
     pub fn leave_editor(&mut self, c: &mut Context, picker: bool, visible: bool) {
         let dialog = self.plain_ftp.take().is_some();
@@ -174,7 +189,8 @@ impl Network {
                 if context {
                     self.manage(c, id, picker)
                 } else {
-                    self.list(c, item.info.root(), picker)
+                    self.list(c, item.info.root());
+                    self.rebuild(picker);
                 }
             }
         }
@@ -207,18 +223,14 @@ impl Network {
             if !self.filter.is_empty() {
                 p.note += &format!("  ·  搜索 {}", self.filter)
             }
-            let filter = self.filter.to_lowercase();
-            let matches = self
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| filter.is_empty() || e.name.to_lowercase().contains(&filter))
-                .collect::<Vec<_>>();
             self.recovery(&mut p, picker);
             if self.issue.is_none() && !self.error.is_empty() {
                 p.push(action("retry", "重新连接"));
             }
-            for (i, e) in matches.iter().skip(self.page * PAGE).take(PAGE) {
+            let count = self.match_count();
+            let start = self.page * PAGE;
+            for i in self.visible_indices() {
+                let e = &self.entries[i];
                 p.push(
                     action(&format!("entry.{i}"), &e.name)
                         .glyph(if e.directory { "folder" } else { "file" })
@@ -236,7 +248,7 @@ impl Network {
             if self.page > 0 {
                 p.push(action("prev", "上一页"))
             }
-            if matches.len() > (self.page + 1) * PAGE {
+            if count > start + PAGE {
                 p.push(action("next", "下一页"))
             }
             if p.fields.is_empty() && self.pending.is_none() {
@@ -293,7 +305,9 @@ impl Network {
             ));
             p
         };
-        if self.pending.is_some() && (self.edit.is_some() || self.add.is_none()) {
+        if self.login_cancelling {
+            page.note = "正在取消登录…".into()
+        } else if self.pending.is_some() && (self.edit.is_some() || self.add.is_none()) {
             page.note = "连接中…".into()
         }
         if self.saving.is_some() {
@@ -321,7 +335,7 @@ impl Network {
         );
         serial
     }
-    fn list(&mut self, c: &mut Context, path: RemotePath, picker: bool) {
+    fn list(&mut self, c: &mut Context, path: RemotePath) {
         self.issue = None;
         if self.path.as_ref() != Some(&path) {
             self.filter.clear();
@@ -331,7 +345,6 @@ impl Network {
         }
         self.path = Some(path.clone());
         self.query(c, NetworkQuery::List(path), None);
-        self.rebuild(picker)
     }
     fn probe(&mut self, c: &mut Context, ep: Endpoint, configuration: Option<RemotePath>) {
         if configuration
@@ -495,9 +508,39 @@ impl Network {
         c.show(p)
     }
     fn clear_entries(&mut self) {
-        self.entries.clear();
+        self.entries = Vec::new();
+        self.matches = None;
         self.omitted = 0;
         self.snapshot = 0;
+    }
+    fn refresh_matches(&mut self) {
+        self.matches = (!self.filter.is_empty()).then(|| {
+            let filter = self.filter.to_lowercase();
+            self.entries
+                .iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    item.name.to_lowercase().contains(&filter).then_some(index)
+                })
+                .collect()
+        });
+    }
+    fn set_filter(&mut self, filter: String) {
+        if self.filter != filter {
+            self.filter = filter;
+            self.refresh_matches();
+        }
+    }
+    fn match_count(&self) -> usize {
+        self.matches.as_ref().map_or(self.entries.len(), Vec::len)
+    }
+    fn visible_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        let start = self.page * PAGE;
+        (start..(start + PAGE).min(self.match_count())).map(|position| {
+            self.matches
+                .as_ref()
+                .map_or(position, |rows| rows[position])
+        })
     }
     fn listed(
         &mut self,
@@ -520,13 +563,8 @@ impl Network {
         self.snapshot = serial;
         self.entries = list.to_vec();
         self.omitted = omitted;
-        let filter = self.filter.to_lowercase();
-        let count = self
-            .entries
-            .iter()
-            .filter(|entry| filter.is_empty() || entry.name.to_lowercase().contains(&filter))
-            .count();
-        self.page = self.page.min(count.saturating_sub(1) / PAGE);
+        self.refresh_matches();
+        self.page = self.page.min(self.match_count().saturating_sub(1) / PAGE);
         self.error.clear();
         self.rebuild(picker);
         if let Some(focus) = self.restore.take().or(previous) {
@@ -594,6 +632,7 @@ impl Network {
                         if visible {
                             c.message("已保存连接");
                         }
+                        return;
                     }
                     Err(error) => self.error = error.message().into(),
                 }
@@ -618,14 +657,27 @@ impl Network {
             }
             NetworkEvent::Result {
                 serial,
+                result: Err(NetworkError::Cancelled),
+                ..
+            } if self.saving == Some(*serial) => {
+                self.saving = None;
+                self.error = NetworkError::Cancelled.message().into();
+            }
+            NetworkEvent::Result {
+                serial,
                 result,
                 omitted,
-            } if self.pending.as_ref().is_some_and(|(id, _)| id == serial) => {
-                let (_, query) = self.pending.take().unwrap();
+            } => {
+                let Some(query) = self.take_reply(*serial) else {
+                    return;
+                };
                 match result {
                     Err(error) => match query {
                         NetworkQuery::List(path) => {
                             self.access_failed(c, path, *error, false, picker, visible)
+                        }
+                        NetworkQuery::Authenticate { .. } if *error == NetworkError::Cancelled => {
+                            self.error = "已取消登录".into();
                         }
                         NetworkQuery::Authenticate { path, .. } => {
                             self.access_failed(c, path, *error, true, picker, visible)
@@ -637,6 +689,7 @@ impl Network {
                     Ok(list) => match query {
                         NetworkQuery::List(p) if self.path.as_ref() == Some(&p) => {
                             self.listed(*serial, p, list, *omitted, picker);
+                            return;
                         }
                         NetworkQuery::Authenticate { path, remember }
                             if self.current(&path).is_some() =>
@@ -649,6 +702,7 @@ impl Network {
                                     "已登录本次会话"
                                 });
                             }
+                            return;
                         }
                         NetworkQuery::Probe { .. } if visible => {
                             c.message("连接成功，可以读取目录")
@@ -689,7 +743,7 @@ impl Network {
             }
             "net-search" => {
                 self.page = 0;
-                self.filter = v.into();
+                self.set_filter(v.into());
                 self.panel = Panel::default();
             }
             "new-smb" => self.add(c),
@@ -697,7 +751,7 @@ impl Network {
             "search" => c.edit("net-search", "搜索当前目录", &self.filter, 180, false),
             "retry" => {
                 if let Some(p) = self.path.clone() {
-                    self.list(c, p, picker)
+                    self.list(c, p)
                 }
             }
             "manage" => {
@@ -726,7 +780,7 @@ impl Network {
                     return;
                 };
                 match k {
-                    "open" => self.list(c, self.manage_target(&info), picker),
+                    "open" => self.list(c, self.manage_target(&info)),
                     "login-edit" => self.prompt_login(c, self.manage_target(&info), picker),
                     "password-forget" => self.confirm_forget(c, self.manage_target(&info)),
                     _ if picker => {}
@@ -856,8 +910,9 @@ impl Network {
             return;
         }
         if let Some((_, NetworkQuery::Authenticate { .. })) = self.pending {
-            self.cancel(c);
-            self.error = "已取消登录".into();
+            if let Some(cancel) = self.request_login_cancel() {
+                send(c, cancel);
+            }
             return;
         }
         if self.pending.is_some() {
@@ -875,14 +930,14 @@ impl Network {
         } else if self.edit.is_some() || self.add.is_some() {
             self.close(c);
         } else if !self.filter.is_empty() {
-            self.filter.clear();
+            self.set_filter(String::new());
             self.page = 0
         } else if let Some(mut path) = self.path.clone() {
             if path.parts.pop().is_some() {
-                self.list(c, path, picker);
+                self.list(c, path);
                 if let Some((page, filter, index)) = self.checkpoints.pop() {
                     self.page = page;
-                    self.filter = filter;
+                    self.set_filter(filter);
                     self.restore = Some(index);
                 }
             } else {
@@ -982,7 +1037,7 @@ impl Network {
                 if nav == Nav::Y {
                     self.manage(c, id, picker)
                 } else if let Some(item) = self.find(id) {
-                    self.list(c, item.info.root(), picker)
+                    self.list(c, item.info.root())
                 }
             }
             Nav::A if self.path.is_some() => {
@@ -993,7 +1048,7 @@ impl Network {
                             self.filter.clone(),
                             source.location.parts.last().cloned().unwrap_or_default(),
                         ));
-                        self.list(c, source.location, picker);
+                        self.list(c, source.location);
                     } else if picker {
                         self.select(c)
                     } else {
@@ -1134,4 +1189,132 @@ fn partial_results_do_not_create_selectable_rows_or_leak_into_the_next_listing()
     browser.listed(3, path, &[], 0, false);
     assert!(!browser.panel.page.note.contains("已略过"));
     assert!(browser.panel.page.fields[0].label.contains("目录为空"));
+}
+
+#[cfg(test)]
+fn fixture_entries(count: usize) -> Vec<RemoteItem> {
+    (0..count)
+        .map(|index| RemoteItem {
+            name: format!(
+                "{index:05}{}",
+                if index.is_multiple_of(2) {
+                    "-Game"
+                } else {
+                    "-Guide"
+                }
+            ),
+            directory: false,
+            size: None,
+            modified: None,
+        })
+        .collect()
+}
+
+#[test]
+fn directory_matching_preserves_entry_indices_on_page_turn_and_query_change() {
+    let mut browser = Network::default();
+    let path = RemotePath::default();
+    let entries = fixture_entries(1024);
+    browser.listed(1, path.clone(), &entries, 0, false);
+    assert!(browser.matches.is_none());
+
+    browser.set_filter("GAME".into());
+    assert_eq!(browser.match_count(), 512);
+    browser.page = 1;
+    browser.rebuild(false);
+    assert_eq!(browser.panel.page.fields[0].key, "entry.512");
+    assert!(browser.panel.locate("entry.512"));
+    assert_eq!(browser.chosen().unwrap().location.parts, ["00512-Game"]);
+    assert_eq!(browser.visible_indices().last(), Some(1022));
+
+    browser.set_filter("Guide".into());
+    assert_eq!(browser.match_count(), 512);
+    assert_eq!(browser.visible_indices().next(), Some(513));
+    browser.listed(2, path, &entries[..4], 0, false);
+    assert_eq!(browser.page, 0);
+    assert_eq!(browser.visible_indices().collect::<Vec<_>>(), [1, 3]);
+    browser.clear_entries();
+    assert!(browser.matches.is_none());
+    assert_eq!(browser.match_count(), 0);
+}
+
+#[test]
+fn login_cancel_preserves_the_pending_reply_until_the_matching_serial() {
+    let path = RemotePath::default();
+    let mut browser = Network {
+        path: Some(path.clone()),
+        ..Default::default()
+    };
+    for remember in [false, true] {
+        browser.pending = Some((
+            9,
+            NetworkQuery::Authenticate {
+                path: path.clone(),
+                remember,
+            },
+        ));
+        assert!(matches!(
+            browser.request_login_cancel(),
+            Some(NetworkCommand::Cancel(9))
+        ));
+        browser.rebuild(true);
+        assert_eq!(browser.panel.page.note, "正在取消登录…");
+        assert!(browser.request_login_cancel().is_none());
+        assert!(browser.take_reply(8).is_none());
+        assert!(browser.login_cancelling);
+        assert!(matches!(
+            browser.take_reply(9),
+            Some(NetworkQuery::Authenticate { remember: saved, .. }) if saved == remember
+        ));
+        assert!(!browser.login_cancelling);
+        assert!(browser.take_reply(9).is_none());
+    }
+}
+
+#[test]
+#[ignore = "manual remote listing index benchmark"]
+fn benchmark_remote_listing_page_indices() {
+    use std::{hint::black_box, time::Instant};
+
+    let mut browser = Network {
+        entries: fixture_entries(32_768),
+        ..Default::default()
+    };
+    for filter in ["", "Game"] {
+        let start = Instant::now();
+        browser.set_filter(filter.into());
+        let index_time = start.elapsed();
+        let pages = browser.match_count().div_ceil(PAGE);
+        let rounds = 512;
+
+        let start = Instant::now();
+        let mut previous = 0;
+        for round in 0..rounds {
+            let filter = black_box(filter).to_lowercase();
+            let matches = black_box(&browser.entries)
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| filter.is_empty() || item.name.to_lowercase().contains(&filter))
+                .collect::<Vec<_>>();
+            previous += matches
+                .iter()
+                .skip(round % pages * PAGE)
+                .take(PAGE)
+                .map(|(i, _)| *i)
+                .sum::<usize>();
+        }
+        let previous_time = start.elapsed();
+
+        let start = Instant::now();
+        let mut cached = 0;
+        for round in 0..rounds {
+            browser.page = round % pages;
+            cached += black_box(&browser).visible_indices().sum::<usize>();
+        }
+        let cached_time = start.elapsed();
+        assert_eq!(black_box(previous), black_box(cached));
+        eprintln!(
+            "{filter:?}: {rounds} pages, previous {previous_time:?}, index {index_time:?}, indexed pages {cached_time:?}"
+        );
+    }
 }

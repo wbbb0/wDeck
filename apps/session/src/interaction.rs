@@ -39,7 +39,7 @@ impl Core {
         if matches!(r, Role::Files | Role::Import) {
             if let Command::Network(command) = &msg.command {
                 if let NetworkCommand::Cancel(serial) = command.as_ref() {
-                    self.network.cancel_request(r, epoch, *serial);
+                    self.cancel_network_request(r, epoch, *serial);
                     return Ok(());
                 }
             }
@@ -558,6 +558,9 @@ impl Core {
                 if seat.current() {
                     self.idle_probe(probe);
                 }
+            }
+            Update::IdleSleepChecked(seat, expected, allowed) => {
+                self.idle_sleep_checked(expected, allowed, seat.current());
             }
             Update::AutoSleepRequested(seat, ok) => self.idle_sleep_report(ok, seat.current())?,
             Update::Brightness(reply) => {

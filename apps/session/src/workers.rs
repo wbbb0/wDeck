@@ -101,6 +101,12 @@ pub enum Work {
         plugged: bool,
     },
     IdleProbe(PowerSeat),
+    IdleSleepCheck {
+        seat: PowerSeat,
+        generation: Arc<AtomicU64>,
+        expected: u64,
+        plugged: bool,
+    },
     SleepMain {
         generation: Arc<AtomicU64>,
         expected: u64,
@@ -165,7 +171,8 @@ pub enum Update {
     Main(Option<wdeck_device::Backlight>),
     MainIdle(crate::idle::MainReply),
     IdleProbe(PowerSeat, crate::idle::Probe),
-    AutoSleepRequested(PowerSeat, Option<bool>),
+    IdleSleepChecked(PowerSeat, u64, bool),
+    AutoSleepRequested(PowerSeat, crate::idle::SleepReply),
     Volume(audio::Readback),
     SleepRequested {
         ok: bool,
@@ -262,22 +269,27 @@ impl Workers {
                         expected,
                         plugged,
                     } => {
+                        use crate::idle::SleepReply;
                         let current = || {
                             !crate::STOP.load(Ordering::Acquire)
                                 && seat.current()
                                 && generation.load(Ordering::Acquire) == expected
                         };
-                        let allowed = current()
-                            && crate::idle::probe(&device).allows_sleep(plugged)
-                            && crate::idle::sleep_allowed()
-                            && current()
+                        let reply = if !current() {
+                            SleepReply::Cancelled
+                        } else if !crate::idle::sleep_allowed() {
+                            SleepReply::Deferred(expected)
+                        } else if current()
                             && device.active_for(|| seat.still_active() && current())
+                            && device.local_status().power.plugged == Some(plugged)
                             && current()
-                            && claim.take();
-                        Update::AutoSleepRequested(
-                            seat,
-                            allowed.then(|| suspend(&runtime, false).unwrap_or(false)),
-                        )
+                            && claim.take()
+                        {
+                            SleepReply::Requested(suspend(&runtime, false).unwrap_or(false))
+                        } else {
+                            SleepReply::Cancelled
+                        };
+                        Update::AutoSleepRequested(seat, reply)
                     }
                     _ => continue,
                 };
@@ -291,14 +303,33 @@ impl Workers {
         thread::spawn(move || {
             let device = open_device(probe_seat);
             for work in probes {
-                let Work::IdleProbe(seat) = work else {
-                    continue;
+                let result = match work {
+                    Work::IdleProbe(seat) if seat.current() => {
+                        let probe = crate::idle::probe(&device);
+                        if !seat.still_active() {
+                            continue;
+                        }
+                        Update::IdleProbe(seat, probe)
+                    }
+                    Work::IdleSleepCheck {
+                        seat,
+                        generation,
+                        expected,
+                        plugged,
+                    } => {
+                        let current = || {
+                            !crate::STOP.load(Ordering::Acquire)
+                                && seat.current()
+                                && generation.load(Ordering::Acquire) == expected
+                        };
+                        let allowed = crate::idle::sleep_preflight(current, || {
+                            crate::idle::probe(&device).allows_sleep(plugged)
+                        });
+                        Update::IdleSleepChecked(seat, expected, allowed)
+                    }
+                    _ => continue,
                 };
-                if !seat.current() {
-                    continue;
-                }
-                let probe = crate::idle::probe(&device);
-                if seat.still_active() && report.send(Update::IdleProbe(seat, probe)).is_err() {
+                if report.send(result).is_err() {
                     break;
                 }
             }
@@ -463,7 +494,7 @@ impl Workers {
             Work::Startup(_) | Work::Sleep { .. } | Work::System(..) | Work::AutoSleep { .. } => {
                 &self.chassis
             }
-            Work::IdleProbe(_) => &self.idle_probe,
+            Work::IdleProbe(_) | Work::IdleSleepCheck { .. } => &self.idle_probe,
             Work::SleepMain { .. } | Work::WakeMain => &self.main,
             Work::SleepBottom | Work::WakeBottom { .. } => &self.bottom,
             Work::Memory(_)

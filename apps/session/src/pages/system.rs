@@ -287,6 +287,7 @@ impl Core {
             || self.steam_list.blocks_power()
             || !self.pending_launch.is_empty()
             || self.workflow.busy()
+            || self.network.writing()
             || self.files_tasks.busy()
             || self.transfers.busy()
             || self.archives.busy()

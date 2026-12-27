@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{atomic::AtomicU64, Arc};
 
 pub(crate) const TIMES: &[u32] = &[0, 60, 120, 300, 600, 900, 1800, 3600];
+const PROBE_INTERVAL: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Settings {
@@ -65,6 +66,13 @@ pub(crate) enum MainReply {
     Recovery(bool),
     Blanked(bool),
     Woke(bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SleepReply {
+    Cancelled,
+    Deferred(u64),
+    Requested(bool),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,6 +172,10 @@ impl SleepClaim {
     pub(super) fn take(&self) -> bool {
         !self.0.swap(true, Ordering::AcqRel)
     }
+
+    fn taken(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 struct PendingSleep {
@@ -190,6 +202,8 @@ pub(crate) struct State {
     display: MainDisplay,
     display_control: bool,
     sleeping: Option<PendingSleep>,
+    sleep_checking: Option<u64>,
+    sleep_check: Option<(Instant, bool)>,
     explicit_sleeping: Option<Duration>,
     accepted_sleep_until: Option<Instant>,
     power_press: Option<PowerPress>,
@@ -209,6 +223,8 @@ impl Default for State {
             display: MainDisplay::default(),
             display_control: controls_display(),
             sleeping: None,
+            sleep_checking: None,
+            sleep_check: None,
             explicit_sleeping: None,
             accepted_sleep_until: None,
             power_press: None,
@@ -345,7 +361,12 @@ impl State {
         self.display.blocked()
     }
     pub(super) fn power_down(&mut self, now: Instant, pressed_at: Option<Duration>) {
-        let press = if self.sleep_in_progress(now) {
+        let press = if self.explicit_sleep_pending(now)
+            || self
+                .sleeping
+                .as_ref()
+                .is_some_and(|pending| pending.claim.taken())
+        {
             PowerPress::SleepInProgress
         } else if self.display.power_press_needs_wake(pressed_at) {
             PowerPress::WakeOnly
@@ -393,16 +414,66 @@ impl State {
     }
     fn reset(&mut self) {
         self.last = Instant::now();
+        self.sleep_check = None;
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
-    pub(super) fn interrupt_auto_sleep(&self) {
-        if self.sleeping.is_some() {
+
+    fn settle_sleep_check(&mut self, expected: u64, allowed: bool, current: bool, now: Instant) {
+        if self.sleep_checking != Some(expected) {
+            return;
+        }
+        self.sleep_checking = None;
+        if current && self.generation.load(Ordering::Acquire) == expected {
+            self.sleep_check = Some((now, allowed));
+        }
+    }
+
+    fn sleep_check_due(&self, now: Instant) -> bool {
+        self.sleep_checking.is_none()
+            && self
+                .sleep_check
+                .is_none_or(|(at, _)| now - at >= PROBE_INTERVAL)
+    }
+
+    fn sleep_ready(&self, now: Instant) -> bool {
+        self.sleep_check
+            .is_some_and(|(at, allowed)| allowed && now - at < PROBE_INTERVAL)
+    }
+
+    fn sleep_guard_blocked(&self) -> bool {
+        self.sleep_check.is_some_and(|(_, allowed)| !allowed)
+    }
+
+    fn action_after_sleep_check(&self, action: Action, now: Instant, plugged: bool) -> Action {
+        if action != Action::Sleep || self.sleep_ready(now) {
+            action
+        } else if self.sleep_guard_blocked() {
+            due(
+                &self.settings,
+                plugged,
+                now - self.last,
+                self.display_control,
+                true,
+            )
+        } else {
+            // Blanking can reset the idle interval on failure. Let the first
+            // sleep verdict arrive before starting a competing blank request.
+            Action::None
+        }
+    }
+
+    pub(super) fn interrupt_auto_sleep(&mut self) {
+        let expected = self.generation.load(Ordering::Acquire);
+        let ready = self.sleep_check.is_some_and(|(_, allowed)| allowed);
+        if self.sleeping.is_some() || self.sleep_checking == Some(expected) || ready {
+            self.sleep_check = self.sleep_check.filter(|(_, allowed)| !*allowed);
             self.generation.fetch_add(1, Ordering::AcqRel);
         }
     }
 
     pub(super) fn seat_changed(&mut self, active: bool, observed_at: Instant) {
         self.last = self.last.max(observed_at);
+        self.sleep_check = None;
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.probe = None;
         self.probe_at = (!active).then_some(observed_at);
@@ -420,6 +491,7 @@ impl State {
         self.suspend_offset = self.suspend_offset.max(offset);
         if changed {
             self.last = now;
+            self.sleep_check = None;
             self.generation.fetch_add(1, Ordering::AcqRel);
         }
         changed
@@ -605,23 +677,38 @@ impl Core {
         self.control.snapshot.power = probe.power.clone();
         self.control.idle.probe = Some((Instant::now(), probe));
     }
-    pub(super) fn idle_sleep_report(&mut self, ok: Option<bool>, current: bool) -> Result<()> {
+    pub(super) fn idle_sleep_checked(&mut self, expected: u64, allowed: bool, current: bool) {
+        self.control
+            .idle
+            .settle_sleep_check(expected, allowed, current, Instant::now());
+    }
+    pub(super) fn idle_sleep_report(&mut self, reply: SleepReply, current: bool) -> Result<()> {
         let requested = self
             .control
             .idle
             .sleeping
             .take()
             .map(|request| request.offset);
-        self.control.idle.sleep_result(
-            requested,
-            ok == Some(true),
-            suspend_offset(),
-            Instant::now(),
-        );
+        let accepted = match reply {
+            SleepReply::Requested(accepted) => accepted,
+            SleepReply::Deferred(expected) => {
+                if current && self.control.idle.generation.load(Ordering::Acquire) == expected {
+                    self.control.idle.sleep_check = Some((Instant::now(), false));
+                }
+                return Ok(());
+            }
+            SleepReply::Cancelled => {
+                self.workers.queue(Work::Status);
+                return Ok(());
+            }
+        };
+        self.control
+            .idle
+            .sleep_result(requested, accepted, suspend_offset(), Instant::now());
         if current {
             self.idle_activity()?;
         }
-        if current && ok == Some(false) {
+        if current && !accepted {
             self.inform("系统未接受自动睡眠请求");
         }
         self.workers.queue(Work::Status);
@@ -686,7 +773,7 @@ impl Core {
             .control
             .idle
             .probe_at
-            .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5))
+            .is_none_or(|at| now.duration_since(at) >= PROBE_INTERVAL)
             && self.workers.queue(Work::IdleProbe(seat.clone()))
         {
             self.control.idle.probe_at = Some(now);
@@ -734,20 +821,21 @@ impl Core {
                 self.archives.busy()
                     || self.disk.busy()
                     || self.files_tasks.busy()
-                    || self.transfers.busy(),
+                    || self.transfers.busy()
+                    || self.network.writing(),
             )
-            .with(16, probe.is_some_and(|(_, p)| !p.sleep_allowed))
             .with(20, self.control.startup.writing())
             .with(21, self.run.steam_starting || self.updater.prevent_sleep());
         let lit_blocked = display_blocks.any();
         let sleep_blocked = sleep_blocks.any() || probe.is_none();
         let display_control = self.control.idle.display_control;
         let developer = display_control && developer_dark(&self.paths.runtime);
+        let guarded = self.control.idle.sleep_guard_blocked();
         self.control.idle.diagnose(
             display_blocks
                 .with(17, developer)
                 .with(19, !display_control),
-            Blockers(display_blocks.0 | sleep_blocks.0),
+            Blockers(display_blocks.0 | sleep_blocks.0).with(16, guarded),
         );
         if sleep_blocked {
             self.control.idle.interrupt_auto_sleep();
@@ -757,13 +845,34 @@ impl Core {
             // device or seat reconnect. It also cancels queued auto-suspend.
             return self.idle_activity();
         }
-        let action = due(
+        let plugged = plugged.unwrap_or(false);
+        let due_action = due(
             &self.control.idle.settings,
-            plugged.unwrap_or(false),
+            plugged,
             now.duration_since(self.control.idle.last),
             display_control,
             sleep_blocked,
         );
+        if due_action == Action::Sleep
+            && !self.control.idle.sleep_ready(now)
+            && !self.control.idle.sleep_in_progress(now)
+            && self.control.idle.sleep_check_due(now)
+        {
+            let generation = self.control.idle.generation.clone();
+            let expected = generation.load(Ordering::Acquire);
+            if self.workers.queue(Work::IdleSleepCheck {
+                seat: seat.clone(),
+                generation,
+                expected,
+                plugged,
+            }) {
+                self.control.idle.sleep_checking = Some(expected);
+            }
+        }
+        let action = self
+            .control
+            .idle
+            .action_after_sleep_check(due_action, now, plugged);
         match action {
             Action::Sleep
                 if self.control.idle.display.blank.is_none()
@@ -778,9 +887,9 @@ impl Core {
                     seat,
                     generation,
                     expected,
-                    plugged: plugged.unwrap_or(false),
+                    plugged,
                 }) {
-                    self.control.idle.last = now;
+                    self.control.idle.sleep_check = None;
                     self.control.idle.sleeping = Some(pending);
                 }
             }
@@ -791,10 +900,7 @@ impl Core {
             {
                 let generation = self.control.idle.generation.clone();
                 let expected = generation.load(Ordering::Acquire);
-                self.control.idle.display.blank = Some(Blank::Gate {
-                    expected,
-                    plugged: plugged.unwrap_or(false),
-                });
+                self.control.idle.display.blank = Some(Blank::Gate { expected, plugged });
                 self.idle_sync_main()?;
             }
             _ => {}
@@ -807,7 +913,6 @@ impl Core {
 pub(crate) struct Probe {
     pub active: bool,
     pub playing: bool,
-    pub sleep_allowed: bool,
     pub power: wdeck_device::PowerState,
 }
 fn bus(args: &[&str]) -> Option<serde_json::Value> {
@@ -845,7 +950,7 @@ fn inhibitors_allow(value: &serde_json::Value) -> Option<bool> {
     }
     Some(allowed)
 }
-pub(crate) fn sleep_allowed() -> bool {
+pub(super) fn sleep_allowed() -> bool {
     bus(&[
         "--system",
         "--json=short",
@@ -858,7 +963,7 @@ pub(crate) fn sleep_allowed() -> bool {
     .and_then(|v| inhibitors_allow(&v))
     .unwrap_or(false)
 }
-pub(crate) fn work_idle() -> bool {
+fn work_idle() -> bool {
     use std::process::{Command, Stdio};
     let Ok(core) = std::env::current_exe() else {
         return false;
@@ -875,6 +980,27 @@ pub(crate) fn work_idle() -> bool {
             .is_ok_and(|status| status.success())
     };
     check("--check-system-idle") && check("--check-steam-idle")
+}
+
+pub(crate) fn sleep_preflight(current: impl Fn() -> bool, eligible: impl FnOnce() -> bool) -> bool {
+    check_sleep_work(current, sleep_allowed, work_idle, eligible)
+}
+
+fn check_sleep_work(
+    current: impl Fn() -> bool,
+    inhibitors_allow: impl Fn() -> bool,
+    work_idle: impl FnOnce() -> bool,
+    eligible: impl FnOnce() -> bool,
+) -> bool {
+    current()
+        && inhibitors_allow()
+        && current()
+        && work_idle()
+        && current()
+        && inhibitors_allow()
+        && current()
+        && eligible()
+        && current()
 }
 pub(crate) fn playing() -> bool {
     let started = Instant::now();
@@ -920,7 +1046,7 @@ pub(crate) fn playing() -> bool {
 }
 impl Probe {
     pub(super) fn allows_sleep(&self, plugged: bool) -> bool {
-        self.active && !self.playing && self.sleep_allowed && self.power.plugged == Some(plugged)
+        self.active && !self.playing && self.power.plugged == Some(plugged)
     }
 }
 
@@ -929,7 +1055,6 @@ pub(crate) fn probe(device: &wdeck_device::Device) -> Probe {
     Probe {
         active: device.active(),
         playing,
-        sleep_allowed: sleep_allowed() && work_idle(),
         power: device.local_status().power,
     }
 }
@@ -962,6 +1087,207 @@ mod tests {
         );
         settings.enabled = false;
         assert_eq!(due(&settings, true, d(600), true, false), Action::None);
+    }
+
+    #[test]
+    fn delayed_sleep_preflight_does_not_restart_the_display_or_sleep_deadlines() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(300);
+        let mut state = State {
+            settings: Settings {
+                enabled: true,
+                battery_display: 60,
+                battery_sleep: 300,
+                ..Settings::default()
+            },
+            last: start,
+            ..State::default()
+        };
+        state.sleep_checking = Some(1);
+        state.settle_sleep_check(1, false, true, now);
+        assert!(
+            !state.sleep_guard_blocked(),
+            "a stale reply cannot block sleep"
+        );
+        state.sleep_checking = Some(0);
+        state.settle_sleep_check(0, false, true, now);
+        assert_eq!(state.last, start);
+        let action = |at| {
+            due(
+                &state.settings,
+                false,
+                at - state.last,
+                true,
+                !state.sleep_ready(at),
+            )
+        };
+        assert_eq!(action(now), Action::Display);
+        assert!(!state.sleep_check_due(now));
+        let retry = now + PROBE_INTERVAL;
+        assert!(state.sleep_check_due(retry));
+        assert!(state.sleep_guard_blocked());
+        assert_eq!(action(retry), Action::Display);
+        state.sleep_checking = Some(0);
+        assert!(
+            state.sleep_guard_blocked(),
+            "the last verdict stays during a retry"
+        );
+        state.settle_sleep_check(0, true, true, retry);
+        assert!(state.sleep_ready(retry));
+        assert!(!state.sleep_guard_blocked());
+        state.reset();
+        assert!(!state.sleep_ready(retry));
+    }
+
+    #[test]
+    fn simultaneous_deadlines_wait_for_the_first_sleep_verdict_before_blanking() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(60);
+        let mut state = State {
+            settings: Settings {
+                enabled: true,
+                battery_display: 60,
+                battery_sleep: 60,
+                ..Settings::default()
+            },
+            last: start,
+            display_control: true,
+            ..State::default()
+        };
+        let scheduled = due(&state.settings, false, now - start, true, false);
+        let action = |state: &State, at| state.action_after_sleep_check(scheduled, at, false);
+        assert_eq!(scheduled, Action::Sleep);
+        assert_eq!(action(&state, now), Action::None);
+        assert_eq!(
+            state.action_after_sleep_check(Action::Display, now, false),
+            Action::Display,
+        );
+
+        state.sleep_checking = Some(0);
+        assert_eq!(action(&state, now), Action::None);
+        state.settle_sleep_check(0, false, true, now);
+        assert_eq!(action(&state, now), Action::Display);
+
+        let retry = now + PROBE_INTERVAL;
+        state.sleep_checking = Some(0);
+        assert_eq!(action(&state, retry), Action::Display);
+        state.settle_sleep_check(0, true, true, retry);
+        assert_eq!(state.last, start);
+        assert_eq!(action(&state, retry), Action::Sleep);
+    }
+
+    #[test]
+    fn due_sleep_checks_inhibitors_before_and_after_update_and_steam_work() {
+        use std::cell::Cell;
+
+        let inhibitor_reads = Cell::new(0);
+        let work_reads = Cell::new(0);
+        let allow_before_work = || {
+            inhibitor_reads.set(inhibitor_reads.get() + 1);
+            inhibitor_reads.get() == 1
+        };
+        let check_work = || {
+            work_reads.set(work_reads.get() + 1);
+            true
+        };
+
+        assert!(!check_sleep_work(
+            || false,
+            allow_before_work,
+            check_work,
+            || true
+        ));
+        assert_eq!((inhibitor_reads.get(), work_reads.get()), (0, 0));
+        assert!(!check_sleep_work(
+            || true,
+            allow_before_work,
+            check_work,
+            || true
+        ));
+        assert_eq!((inhibitor_reads.get(), work_reads.get()), (2, 1));
+        assert!(!check_sleep_work(
+            || true,
+            allow_before_work,
+            check_work,
+            || true
+        ));
+        assert_eq!((inhibitor_reads.get(), work_reads.get()), (3, 1));
+    }
+
+    #[test]
+    fn sleep_preflight_observes_power_changes_during_the_slow_check() {
+        let plugged = std::cell::Cell::new(false);
+        assert!(!check_sleep_work(
+            || true,
+            || true,
+            || {
+                plugged.set(true);
+                true
+            },
+            || {
+                let mut observed = Probe {
+                    active: true,
+                    ..Probe::default()
+                };
+                observed.power.plugged = Some(plugged.get());
+                observed.allows_sleep(false)
+            },
+        ));
+    }
+
+    #[test]
+    fn pending_preflight_and_late_denial_preserve_the_physical_power_gesture() {
+        for (dark, held, expected_press) in [
+            (false, false, PowerPress::Lit),
+            (false, true, PowerPress::Lit),
+            (true, false, PowerPress::WakeOnly),
+        ] {
+            let mut state = State::default();
+            let now = state.last;
+            if dark {
+                state.display.reply(MainReply::Recovery(true), now);
+            }
+            let allowed = std::thread::scope(|scope| {
+                let (entered, begin) = std::sync::mpsc::channel();
+                let (finish, unblock) = std::sync::mpsc::channel();
+                let worker = scope.spawn(move || {
+                    check_sleep_work(
+                        || true,
+                        || true,
+                        || {
+                            entered.send(()).unwrap();
+                            unblock.recv().unwrap_or(false)
+                        },
+                        || true,
+                    )
+                });
+                begin.recv().unwrap();
+                state.sleep_checking = Some(0);
+                assert!(!state.sleep_in_progress(now));
+                state.power_down(now, None);
+                state.reset(); // PowerDown activity revokes the preflight generation.
+                finish.send(false).unwrap();
+                worker.join().unwrap()
+            });
+            let release = now
+                + if held {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::ZERO
+                };
+            assert!(!allowed);
+            state.settle_sleep_check(0, allowed, true, release);
+            let press = state.finish_power_press();
+            assert_eq!(press, Some(expected_press));
+            if held {
+                assert!(matches!(
+                    press,
+                    Some(PowerPress::Lit | PowerPress::WakeOnly)
+                ));
+            }
+            assert!(state.sleep_checking.is_none());
+            assert!(!state.sleep_guard_blocked());
+        }
     }
     #[test]
     fn system_display_policy_keeps_old_timers_without_ever_turning_off_the_panel() {
@@ -1006,10 +1332,9 @@ mod tests {
     }
 
     #[test]
-    fn final_probe_must_still_match_power_source_and_inhibitors() {
+    fn final_probe_requires_matching_power_an_active_seat_and_no_playback() {
         let mut probe = Probe {
             active: true,
-            sleep_allowed: true,
             ..Default::default()
         };
         assert!(!probe.allows_sleep(false));
@@ -1020,9 +1345,6 @@ mod tests {
         assert!(!probe.allows_sleep(false));
         probe.playing = false;
         probe.active = false;
-        assert!(!probe.allows_sleep(false));
-        probe.active = true;
-        probe.sleep_allowed = false;
         assert!(!probe.allows_sleep(false));
     }
 
@@ -1182,6 +1504,9 @@ mod tests {
         );
         state.explicit_sleeping = None;
         state.sleeping = Some(PendingSleep::new(Duration::ZERO));
+        state.power_down(now, None);
+        assert_eq!(state.finish_power_press(), Some(PowerPress::Lit));
+        assert!(state.sleeping.as_ref().unwrap().claim.take());
         state.power_down(now, None);
         assert_eq!(
             state.finish_power_press(),

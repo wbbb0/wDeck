@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import closing
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -15,7 +16,7 @@ import time
 
 
 TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}")
-HOST = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9][A-Za-z0-9_.:-]{0,252}")
+HOST = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?([A-Za-z0-9:][A-Za-z0-9_.:-]{0,252})")
 ERRORS = {
     "session": "无法确认当前正式会话",
     "release": "运行程序与当前安装不符",
@@ -250,14 +251,36 @@ def serve(previous):
     print(json.dumps(result, separators=(",", ":")))
 
 
-def ssh_command(host, known_hosts):
-    command = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+def ssh_options(known_hosts):
+    options = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                "-o", "UpdateHostKeys=no", "-o", "ConnectTimeout=6", "-o", "ControlPath=none",
                "-o", "ClearAllForwardings=yes", "-o", "PermitLocalCommand=no"]
     if known_hosts is not None:
-        command.extend(["-o", f'UserKnownHostsFile="{known_hosts.as_posix()}"',
+        options.extend(["-o", f'UserKnownHostsFile="{known_hosts.as_posix()}"',
                         "-o", "GlobalKnownHostsFile=none"])
-    return command + ["--", host, "python3", "-IB", "-"]
+    return options
+
+
+def validate_hosts(parser, hosts, known_hosts):
+    for host in hosts:
+        match = HOST.fullmatch(host)
+        if not match:
+            parser.error("invalid SSH alias or user@host")
+        if ":" in match[1]:
+            try:
+                ipaddress.IPv6Address(match[1])
+            except ValueError:
+                parser.error("invalid IPv6 address")
+    if known_hosts is not None:
+        known_hosts = known_hosts.resolve()
+        if len(hosts) != 1 or not known_hosts.is_file() or any(
+                char in known_hosts.as_posix() for char in '"\r\n%$'):
+            parser.error("--known-hosts requires one device and a readable known_hosts file")
+    return known_hosts
+
+
+def ssh_command(host, known_hosts):
+    return ["ssh", "-T", *ssh_options(known_hosts), "--", host, "python3", "-IB", "-"]
 
 
 def decode(data):
@@ -314,15 +337,9 @@ def main(argv=None):
     parser.add_argument("--previous", metavar="TAG", help="check that this release still exists")
     parser.add_argument("--json", action="store_true")
     options = parser.parse_args(argv)
-    if any(not HOST.fullmatch(host) for host in options.hosts):
-        parser.error("invalid SSH alias or user@host")
+    options.known_hosts = validate_hosts(parser, options.hosts, options.known_hosts)
     if any(tag is not None and not TAG.fullmatch(tag) for tag in (options.expect, options.previous)):
         parser.error("invalid release tag")
-    if options.known_hosts is not None:
-        options.known_hosts = options.known_hosts.resolve()
-        if len(options.hosts) != 1 or not options.known_hosts.is_file() or any(
-                char in options.known_hosts.as_posix() for char in '"\r\n%$'):
-            parser.error("--known-hosts requires one device and a readable known_hosts file")
     reports = [check_host(host, options) for host in options.hosts]
     if options.json:
         print(json.dumps(reports, ensure_ascii=False))

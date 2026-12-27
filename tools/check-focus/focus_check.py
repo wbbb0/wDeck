@@ -23,7 +23,10 @@ from x11 import CONTROL, ALT, LOCK
 WINDOW_MARKER = "_WDECK_FOCUS_CHECK"
 UI_MARKER = "_WDECK_CLIENT"
 HOME, SHELL, SWITCHER = 902611, 902614, 902615
-UI_PROCESSES = {HOME: "wdeck-home", SHELL: "wdeck-shell", SWITCHER: "wdeck-switcher"}
+# Files and Import stay mapped even after returning to a game. They may be
+# present in the background, but are never expected keyboard targets.
+UI_PROCESSES = {HOME: "wdeck-home", SHELL: "wdeck-shell", SWITCHER: "wdeck-switcher",
+                902612: "wdeck-files", 902613: "wdeck-import"}
 MAX_TRACE = 1024 * 1024
 SCRIPT = Path(__file__).resolve()
 
@@ -89,12 +92,12 @@ def private_directory(path):
 
 
 def heartbeat(pid, path):
-    path = Path(path)
-    info = path.lstat()
-    assert_condition(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_size <= 128,
-                     "Unsafe wDeck heartbeat record")
-    data = path.read_text().split()
-    assert_condition(len(data) == 2 and data[0] == str(pid) and data[1].isdigit() and
+    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+        info = os.fstat(stream.fileno())
+        assert_condition(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_size <= 128 and
+                         not info.st_mode & 0o022, "Unsafe wDeck heartbeat record")
+        data = stream.read(129).decode("ascii").split()
+    assert_condition(len(data) == 2 and data[0] == str(pid) and data[1].isdigit() and int(data[1]) > 0 and
                      -1 <= time.time() - info.st_mtime < 65, "The wDeck supervisor heartbeat is stale or belongs to another process")
 
 
@@ -146,22 +149,35 @@ def allocate(root, config):
     return folder, config
 
 
-def app_identity():
-    kinds = [(name, os.environ.get(name)) for name in ("WDECK_APP_RUN_ID", "WDECK_GAME_RUN_ID") if os.environ.get(name)]
-    assert_condition(len(kinds) == 1, "Launch this fixture through its wDeck app or native install entry")
-    name, token = kinds[0]
-    uuid.UUID(token)
-    return name, token
+def launch_token(env):
+    tokens = [env[key] for key in ("WDECK_APP_RUN_ID", "WDECK_GAME_RUN_ID") if env.get(key)]
+    assert_condition(len(tokens) == 1, "Launch this fixture through its wDeck app or native install entry")
+    token = uuid.UUID(tokens[0])
+    assert_condition(token.version == 4 and str(token) == tokens[0], "Invalid wDeck launch identity")
+    return token
+
+
+def guard_window(folder, cfg):
+    assert_condition(display_name(os.environ.get("DISPLAY")) == cfg["display"], "Fixture launched on a different display")
+    if cfg["kind"] == "xvfb":
+        guard_session(cfg, allow_xvfb=True)
+        return
+    # The passive game window runs inside a user namespace. It cannot inspect the
+    # parent executable/environment. Only the outside driver may inject input;
+    # it independently checks the full session and both launches before each batch.
+    pid = cfg["pid"]
+    assert_condition(cfg["kind"] == "managed" and process_stat(pid)[0] == cfg["start"] and
+                     Path(f"/proc/{pid}/comm").read_text().strip() == "wdeck-session",
+                     "The original managed wDeck session ended")
+    assert_condition(Path(cfg["heartbeat"]) == folder.parent / "heartbeat", "Unexpected heartbeat location")
+    heartbeat(pid, cfg["heartbeat"])
+    launch_token(os.environ)
 
 
 def fixture(arguments):
     folder = private_directory(arguments.directory)
     cfg = load(folder / "session.json")
-    sandbox = cfg["kind"] == "xvfb"
-    guard_session(cfg, allow_xvfb=sandbox, check_heartbeat=True)
-    assert_condition(display_name(os.environ.get("DISPLAY")) == cfg["display"], "Fixture launched on a different display")
-    if not sandbox:
-        app_identity()
+    guard_window(folder, cfg)
     side = arguments.side
     marker = f"{cfg['token']}:{side}"
     with (folder / f"{side}.events").open("x", encoding="ascii", buffering=1) as trace:
@@ -297,10 +313,7 @@ class Trial:
                              self.x.property(w, WINDOW_MARKER) == f"{self.cfg['token']}:{side}".encode() and
                              self.x.word(w, "STEAM_GAME") == self.cfg["app_ids"][side], f"Fixture {side} ownership mismatch")
             if self.simulator is None:
-                env = read_environment(pid)
-                launch_ids = [env[key] for key in ("WDECK_APP_RUN_ID", "WDECK_GAME_RUN_ID") if env.get(key)]
-                assert_condition(len(launch_ids) == 1, f"Fixture {side} is not owned by a wDeck launch")
-                tokens.append(str(uuid.UUID(launch_ids[0])))
+                tokens.append(launch_token(read_environment(pid)))
         assert_condition(len(set(tokens)) == len(tokens), "A and B must belong to separate wDeck tasks")
         assert_condition(len({info["window"] for info in self.fixtures.values()}) == 2, "Expected two distinct fixture windows")
 
@@ -341,7 +354,7 @@ class Trial:
             return False
         if ui is None:
             return current == base
-        return self.ui_role(current) == ui
+        return ui in (SHELL, SWITCHER) and self.ui_role(current) == ui
 
     def wait_focus(self, side, ui=None):
         deadline = time.monotonic() + self.timeout

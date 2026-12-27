@@ -1,5 +1,5 @@
 //! A core-owned record and worker-owned filesystem proof for irreversible commits.
-mod evidence;
+pub(crate) mod evidence;
 mod persistence;
 #[cfg(test)]
 mod tests;

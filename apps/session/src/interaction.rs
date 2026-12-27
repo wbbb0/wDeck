@@ -236,14 +236,19 @@ impl Core {
                         .emit(r, Event::Network(NetworkEvent::Error(message.into())));
                 }
             }
+            Command::FileAction(command) if r == Role::Files => self.file_action(epoch, command)?,
             Command::Browse(request) if matches!(r, Role::Import | Role::Files) => {
                 if request.path.as_os_str().is_empty() {
                     self.network_catalog(r);
                 }
-                if !self
-                    .workers
-                    .browse(r, epoch, request.clone(), self.workflow.root().into())
-                {
+                let file_action = r == Role::Files && self.files_tasks.browsing(epoch, &request);
+                if !self.workers.browse(
+                    r,
+                    epoch,
+                    request.clone(),
+                    self.workflow.root().into(),
+                    file_action,
+                ) {
                     self.ui.emit(
                         r,
                         Event::Browse(Listing::failure(&request, "已有多个目录正在读取，请重试")),
@@ -402,8 +407,20 @@ impl Core {
     pub(super) fn work(&mut self, event: Update) -> Result<()> {
         match event {
             Update::Memory(generation, tasks) => self.memory_ready(generation, tasks),
-            Update::Listed { role, page, epoch } if self.ui.epoch(role) == Some(epoch) => {
-                self.ui.emit(role, Event::Browse(page))
+            Update::Listed {
+                role,
+                page,
+                epoch,
+                file_action,
+            } if self.ui.epoch(role) == Some(epoch) => {
+                let permit = file_action.and_then(|proof| {
+                    self.files_tasks
+                        .offered(epoch, page.browser, page.serial, proof)
+                });
+                self.ui.emit(role, Event::Browse(page));
+                if let Some(permit) = permit {
+                    self.ui.emit(role, Event::FileAction(permit));
+                }
             }
             Update::Listed { .. } => {}
             Update::Catalog(catalog, fingerprint, user) => {

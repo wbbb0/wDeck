@@ -92,9 +92,30 @@ impl Browser {
                 .into()
         }
     }
+    pub fn browser_ref(&self) -> (u64, u64) {
+        (self.id, self.serial)
+    }
+
+    pub fn selected_row(&self) -> Option<usize> {
+        self.panel
+            .field()?
+            .key
+            .parse::<usize>()
+            .ok()
+            .filter(|index| *index < self.entries.len())
+    }
+
     pub fn selected(&self) -> Option<&Item> {
-        let key = &self.panel.field()?.key;
-        self.entries.get(key.parse::<usize>().ok()?)
+        self.entries.get(self.selected_row()?)
+    }
+
+    pub fn refresh_affected(&mut self, c: &mut Context, paths: &[PathBuf]) {
+        if paths
+            .iter()
+            .any(|path| *path == self.path || self.actual.as_ref() == Some(path))
+        {
+            self.refresh(c);
+        }
     }
     fn bookmark(&self) -> Option<Bookmark> {
         let key = &self.panel.field()?.key;
@@ -568,11 +589,18 @@ impl Browser {
         None
     }
     pub fn menu(&self, c: &mut Context, files: bool) {
+        self.menu_with_actions(c, files, Vec::new());
+    }
+
+    pub fn menu_with_actions(&self, c: &mut Context, files: bool, extra: Vec<Field>) {
         let mut p = Page::new(
             "file-actions",
             self.selected().map_or("文件管理", |it| &it.name),
         )
         .style(Style::Dialog);
+        for field in extra {
+            p.push(field);
+        }
         if files {
             p.push(
                 Field::new("send", "发送到导入器")

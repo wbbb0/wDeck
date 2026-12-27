@@ -539,6 +539,7 @@ impl Core {
             Some(role)
         };
         self.exchange_focus_to(owner)?;
+        self.files_tasks.retire_focus();
         self.plan_departure_preview(role == Role::Switcher || !role.is_layer());
         self.pages.cancel_sidebar_settings();
         self.reset_keyboard(true);
@@ -671,6 +672,7 @@ impl Core {
         self.device_surface(scene.owner().role)?;
         self.trace("request");
         self.exchange_focus_to(scene.owner().role)?;
+        self.files_tasks.retire_focus();
         self.waiting = None;
         self.ui.resources.focus(&scene);
         let generation = self.focus.request(scene);
@@ -1424,6 +1426,8 @@ impl Core {
                 self.replay(Role::Import);
             }
             Some(Role::Files) => {
+                self.ui
+                    .emit(Role::Files, Event::FileAction(FileActionEvent::Available));
                 self.network_add_page();
                 if let Some((pick, path)) = self.pending_files.take() {
                     self.ui.emit(

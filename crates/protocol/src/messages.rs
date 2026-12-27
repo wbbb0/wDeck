@@ -18,6 +18,49 @@ pub enum FileTabResult {
     CancelConnection,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum FileActionKind {
+    NewFolder,
+    NewFile,
+    Rename,
+    Copy,
+    Move,
+    Trash,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum FileActionCommand {
+    Browser(Option<u64>),
+    Start {
+        permit: u64,
+        row: Option<usize>,
+        kind: FileActionKind,
+    },
+    Paste(u64),
+    ClearMark,
+    History,
+    Field {
+        revision: u64,
+        key: String,
+        value: String,
+    },
+    Cancel,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum FileActionEvent {
+    Available,
+    Permit {
+        browser: u64,
+        serial: u64,
+        token: u64,
+        rows: Vec<bool>,
+    },
+    Mark(bool),
+    Page(Option<Box<Page>>),
+    Refresh(Vec<PathBuf>),
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Command {
     Network(Box<crate::NetworkCommand>),
@@ -92,6 +135,7 @@ pub enum Command {
         value: String,
     },
     Browse(BrowseRequest),
+    FileAction(FileActionCommand),
     CancelBrowse {
         browser: u64,
         serial: u64,
@@ -328,6 +372,7 @@ pub enum Event {
     Adjusted(u64),
     Navigate(Nav),
     Browse(Listing),
+    FileAction(FileActionEvent),
     Pick {
         purpose: Pick,
         path: PathBuf,

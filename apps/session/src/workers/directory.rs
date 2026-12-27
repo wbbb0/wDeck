@@ -22,10 +22,16 @@ type Reader = dyn Fn(&Job, &Path, Option<&str>, &dyn Fn() -> bool) -> Result<Sna
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct Key(Role, u64, u64);
 
+pub(crate) struct FileActionPage {
+    pub folder: wdeck_storage::file_actions::Folder,
+    pub rows: Vec<Option<wdeck_storage::file_actions::Row>>,
+}
+
 struct Job {
     key: Key,
     request: BrowseRequest,
     root: PathBuf,
+    file_action: bool,
 }
 
 struct Pending {
@@ -147,7 +153,7 @@ impl DirectoryWorkers {
                 if let Err(error) = target.try_send(job) {
                     let job = error.into_inner();
                     let page = Listing::failure(&job.request, "已有多个目录正在读取，请重试");
-                    finish(&router_state, &router_updates, &job, page, None);
+                    finish(&router_state, &router_updates, &job, page, None, None);
                 }
             }
         });
@@ -176,7 +182,12 @@ impl DirectoryWorkers {
                     error: "目录读取超时，请返回或重试".into(),
                     ..Listing::default()
                 };
-                let _ = updates.send(Update::Listed { role, page, epoch });
+                let _ = updates.send(Update::Listed {
+                    role,
+                    page,
+                    epoch,
+                    file_action: None,
+                });
             }
             let disconnected = match deadline {
                 Some(deadline) => changes
@@ -202,6 +213,7 @@ impl DirectoryWorkers {
         epoch: u64,
         request: BrowseRequest,
         root: PathBuf,
+        file_action: bool,
     ) -> bool {
         let key = Key(role, epoch, request.browser);
         let serial = request.serial;
@@ -218,7 +230,16 @@ impl DirectoryWorkers {
                 },
             );
         }
-        if self.incoming.try_send(Job { key, request, root }).is_ok() {
+        if self
+            .incoming
+            .try_send(Job {
+                key,
+                request,
+                root,
+                file_action,
+            })
+            .is_ok()
+        {
             let _ = self.deadline_changed.try_send(());
             return true;
         }
@@ -252,13 +273,21 @@ fn spawn_reader(
             }
             if let Some(name) = &job.request.file {
                 let page = wdeck_browse::file_properties(&job.request, name);
-                finish(&state, &updates, &job, page, None);
+                finish(&state, &updates, &job, page, None, None);
             } else if job.request.snapshot == 0 {
                 let result = read(&job, &home, user.as_deref(), &current);
                 match result {
                     Ok(snapshot) => {
-                        let page = snapshot.page(&job.request);
-                        finish(&state, &updates, &job, page, Some(Arc::new(snapshot)));
+                        let mut page = snapshot.page(&job.request);
+                        let proof = authorize_page(&mut page, &snapshot, &job, &home);
+                        finish(
+                            &state,
+                            &updates,
+                            &job,
+                            page,
+                            Some(Arc::new(snapshot)),
+                            proof,
+                        );
                     }
                     Err(error) => finish(
                         &state,
@@ -266,18 +295,60 @@ fn spawn_reader(
                         &job,
                         Listing::failure(&job.request, error),
                         None,
+                        None,
                     ),
                 }
             } else {
                 let cached = state.lock().unwrap().cached(&job);
-                let page = cached.map_or_else(
+                let mut page = cached.as_ref().map_or_else(
                     || Listing::failure(&job.request, "目录列表已过期，请重新读取"),
                     |snapshot| snapshot.page(&job.request),
                 );
-                finish(&state, &updates, &job, page, None);
+                let proof = cached
+                    .as_ref()
+                    .and_then(|snapshot| authorize_page(&mut page, snapshot, &job, &home));
+                finish(&state, &updates, &job, page, None, proof);
             }
         }
     });
+}
+
+fn authorize_page(
+    page: &mut Listing,
+    snapshot: &Snapshot,
+    job: &Job,
+    home: &Path,
+) -> Option<FileActionPage> {
+    if !job.file_action
+        || page.path.as_os_str().is_empty()
+        || !page.error.is_empty()
+        || wdeck_browse::uses_remote_lane(&page.path)
+    {
+        return None;
+    }
+    let path = page.parent.as_deref().unwrap_or(&page.path);
+    let (binding, inodes) = snapshot.page_rows(page)?;
+    let folder = wdeck_storage::file_actions::Folder::capture(path, home).ok()?;
+    let rows = folder
+        .listed_rows(
+            binding,
+            page.entries.iter().zip(inodes).map(|(item, &inode)| {
+                let relative = item.path.strip_prefix(path).unwrap_or(&item.path);
+                if relative.components().count() == 1 {
+                    (relative.to_str().unwrap_or(".").into(), inode)
+                } else {
+                    (".".into(), inode)
+                }
+            }),
+        )
+        .ok()?;
+    for (row, item) in rows.iter().zip(&mut page.entries) {
+        if let Some(row) = row {
+            item.directory = row.directory();
+            item.size = row.size();
+        }
+    }
+    Some(FileActionPage { folder, rows })
 }
 
 fn finish(
@@ -286,6 +357,7 @@ fn finish(
     job: &Job,
     page: Listing,
     snapshot: Option<Arc<Snapshot>>,
+    file_action: Option<FileActionPage>,
 ) {
     {
         let mut state = state.lock().unwrap();
@@ -298,7 +370,12 @@ fn finish(
         }
     }
     let Key(role, epoch, _) = job.key;
-    let _ = updates.send(Update::Listed { role, page, epoch });
+    let _ = updates.send(Update::Listed {
+        role,
+        page,
+        epoch,
+        file_action,
+    });
 }
 
 #[cfg(test)]
@@ -337,7 +414,8 @@ mod tests {
                     path,
                     ..Default::default()
                 },
-                root.join("configured")
+                root.join("configured"),
+                false,
             ));
         };
         for serial in 1..=3 {

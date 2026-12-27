@@ -15,7 +15,7 @@ use wdeck_launcher::{RuntimeFingerprint, SteamCatalog};
 use wdeck_protocol::*;
 mod backlight;
 mod device;
-mod directory;
+pub(crate) mod directory;
 pub(super) use device::DeviceLane;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -128,6 +128,7 @@ pub enum Update {
         role: Role,
         page: Listing,
         epoch: u64,
+        file_action: Option<directory::FileActionPage>,
     },
     Catalog(Option<SteamCatalog>, Option<RuntimeFingerprint>, bool),
     RuntimeChecked(Role, u64, Option<RuntimeFingerprint>),
@@ -395,8 +396,16 @@ impl Workers {
         tx.try_send(w).is_ok()
     }
 
-    pub fn browse(&self, role: Role, epoch: u64, request: BrowseRequest, root: PathBuf) -> bool {
-        self.directories.visit(role, epoch, request, root)
+    pub fn browse(
+        &self,
+        role: Role,
+        epoch: u64,
+        request: BrowseRequest,
+        root: PathBuf,
+        file_action: bool,
+    ) -> bool {
+        self.directories
+            .visit(role, epoch, request, root, file_action)
     }
 
     pub fn cancel_browse(&self, role: Role, epoch: u64, browser: u64, serial: u64) {

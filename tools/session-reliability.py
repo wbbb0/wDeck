@@ -21,7 +21,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 INSTALL = HERE / "install-armada.py"
 FIXTURES = HERE.parent / "tests/fixtures"
-CANDIDATE_VERSION = 5
+CANDIDATE_VERSION = 6
 
 
 def xd(*args):

@@ -16,9 +16,179 @@ struct Files {
     tabs: Vec<Browser>,
     index: usize,
     source_scope: SourceScope,
+    organize: Organize,
+}
+
+#[derive(Default)]
+struct Organize {
+    enabled: bool,
+    marked: bool,
+    revision: Option<u64>,
+    permit: Option<(u64, u64, u64, Vec<bool>)>,
+}
+
+impl Organize {
+    fn token(&self, browser: &Browser) -> Option<(u64, &[bool])> {
+        let (id, serial) = browser.browser_ref();
+        let (expected, page, token, rows) = self.permit.as_ref()?;
+        (self.enabled
+            && browser.picker.is_none()
+            && browser.ready
+            && !browser.network_active()
+            && id == *expected
+            && serial == *page)
+            .then_some((*token, rows))
+    }
+
+    fn menu(&self, browser: &Browser) -> Vec<Field> {
+        if !self.enabled || browser.picker.is_some() {
+            return Vec::new();
+        }
+        let permit = self.token(browser);
+        let row = browser.selected_row();
+        let can_use =
+            permit.is_some_and(|(_, rows)| row.is_some_and(|row| rows.get(row) == Some(&true)));
+        let available = permit.is_some();
+        let mut fields = vec![
+            Field::new("organize-do-rename", "重命名")
+                .action()
+                .off(!can_use),
+            Field::new("organize-do-copy", "复制")
+                .action()
+                .off(!can_use),
+            Field::new("organize-do-move", "移动")
+                .action()
+                .off(!can_use),
+            Field::new("organize-do-trash", "移至回收站")
+                .action()
+                .off(!can_use),
+            Field::new("organize-do-folder", "新建文件夹")
+                .action()
+                .off(!available),
+            Field::new("organize-do-file", "新建空白文件")
+                .action()
+                .off(!available),
+            Field::new("organize-do-history", "文件操作记录").action(),
+        ];
+        if self.marked {
+            fields.push(
+                Field::new("organize-do-paste", "在这里粘贴")
+                    .action()
+                    .off(!available),
+            );
+            fields.push(Field::new("organize-do-unmark", "清除待粘贴来源").action());
+        }
+        fields
+    }
 }
 
 impl Files {
+    fn active_browser(&mut self, c: &mut Context) {
+        if !self.organize.enabled || !c.active {
+            return;
+        }
+        self.organize.permit = None;
+        self.organize.revision = None;
+        let tab = self
+            .tabs
+            .get_mut(self.index)
+            .filter(|tab| tab.picker.is_none());
+        let browser = tab.as_ref().map(|tab| tab.browser_ref().0);
+        c.send(Command::FileAction(FileActionCommand::Browser(browser)));
+        if let Some(tab) = tab {
+            tab.refresh(c);
+        }
+    }
+
+    fn file_event(&mut self, c: &mut Context, event: FileActionEvent) {
+        match event {
+            FileActionEvent::Available => {
+                self.organize = Organize {
+                    enabled: true,
+                    ..Default::default()
+                };
+                self.active_browser(c);
+            }
+            FileActionEvent::Permit {
+                browser,
+                serial,
+                token,
+                rows,
+            } => {
+                if self.tabs.get(self.index).is_some_and(|tab| {
+                    tab.browser_ref() == (browser, serial) && tab.picker.is_none()
+                }) {
+                    self.organize.permit = Some((browser, serial, token, rows));
+                }
+            }
+            FileActionEvent::Mark(marked) => self.organize.marked = marked,
+            FileActionEvent::Page(page) => {
+                if let Some(page) = page {
+                    if !c.active
+                        || self
+                            .tabs
+                            .get(self.index)
+                            .is_none_or(|tab| tab.picker.is_some())
+                    {
+                        return;
+                    }
+                    self.organize.revision = Some(page.revision);
+                    c.show(*page);
+                } else if self.organize.revision.take().is_some() {
+                    c.clear();
+                }
+            }
+            FileActionEvent::Refresh(paths) => {
+                if c.active {
+                    for tab in &mut self.tabs {
+                        tab.refresh_affected(c, &paths);
+                    }
+                }
+            }
+        }
+    }
+
+    fn file_command(&mut self, c: &mut Context, key: &str, value: String) {
+        let command = if let Some(menu) = key.strip_prefix("organize-do-") {
+            match menu {
+                "history" => FileActionCommand::History,
+                "unmark" => FileActionCommand::ClearMark,
+                menu => {
+                    let Some(tab) = self.tabs.get(self.index) else {
+                        return;
+                    };
+                    let Some((permit, _)) = self.organize.token(tab) else {
+                        return;
+                    };
+                    if menu == "paste" {
+                        FileActionCommand::Paste(permit)
+                    } else {
+                        let (kind, row) = match menu {
+                            "folder" => (FileActionKind::NewFolder, None),
+                            "file" => (FileActionKind::NewFile, None),
+                            "copy" => (FileActionKind::Copy, tab.selected_row()),
+                            "move" => (FileActionKind::Move, tab.selected_row()),
+                            "rename" => (FileActionKind::Rename, tab.selected_row()),
+                            "trash" => (FileActionKind::Trash, tab.selected_row()),
+                            _ => return,
+                        };
+                        FileActionCommand::Start { permit, row, kind }
+                    }
+                }
+            }
+        } else {
+            let Some(revision) = self.organize.revision else {
+                return;
+            };
+            FileActionCommand::Field {
+                revision,
+                key: key.into(),
+                value,
+            }
+        };
+        c.send(Command::FileAction(command));
+    }
+
     fn send_to_import(&mut self, c: &mut Context, selection: PickedPath) {
         if let Some(selection) = self.source_scope.offer(c, selection) {
             c.send(Command::Select {
@@ -85,7 +255,13 @@ impl wdeck_ui::Application for Files {
 
     fn handle(&mut self, c: &mut Context, event: Action) {
         let previous = self.index;
+        let browser = self
+            .tabs
+            .get(previous)
+            .map(Browser::browser_ref)
+            .map(|(id, _)| id);
         match event {
+            Action::Receive(Event::FileAction(event)) => self.file_event(c, event),
             Action::Receive(Event::Network(event)) => {
                 if matches!(event, NetworkEvent::Add)
                     && (self.tabs.is_empty() || self.tabs[self.index].picker.is_some())
@@ -129,6 +305,10 @@ impl wdeck_ui::Application for Files {
             }
             Action::Receive(Event::Activation { active, .. }) => {
                 if !active {
+                    if self.organize.revision.take().is_some() {
+                        c.clear();
+                    }
+                    self.organize = Organize::default();
                     for tab in &mut self.tabs {
                         tab.clear_connection_password();
                     }
@@ -177,7 +357,13 @@ impl wdeck_ui::Application for Files {
             }
             Action::Change(id, _) if id == "files-home" => c.send(Command::Open(Route::Library)),
             Action::Change(id, _) if id == "close" => self.close(c, None),
+            Action::Change(id, value) if id.starts_with("organize-") => {
+                self.file_command(c, &id, value)
+            }
             Action::Dismiss => {
+                if self.organize.revision.take().is_some() {
+                    c.send(Command::FileAction(FileActionCommand::Cancel));
+                }
                 self.source_scope.dismiss();
             }
             Action::Custom(id) if id == "Exit" => c.send(Command::Exit),
@@ -201,7 +387,9 @@ impl wdeck_ui::Application for Files {
                                 Field::new("files-home", "返回主页").confirm(Emphasis::Primary),
                             ]),
                     ),
-                    Operation::Menu => tab.menu(c, tab.picker.is_none()),
+                    Operation::Menu => {
+                        tab.menu_with_actions(c, tab.picker.is_none(), self.organize.menu(tab))
+                    }
                     Operation::Select(selection) => {
                         if tab.picker.is_some() {
                             self.close(c, Some(selection));
@@ -212,6 +400,15 @@ impl wdeck_ui::Application for Files {
                     _ => {}
                 }
             }
+        }
+        if self
+            .tabs
+            .get(self.index)
+            .map(Browser::browser_ref)
+            .map(|(id, _)| id)
+            != browser
+        {
+            self.active_browser(c);
         }
         if previous != self.index {
             if let Some(tab) = self.tabs.get_mut(previous) {

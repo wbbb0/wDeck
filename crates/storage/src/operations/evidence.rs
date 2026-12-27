@@ -10,7 +10,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-pub(super) fn changed() -> anyhow::Error {
+pub(crate) fn changed() -> anyhow::Error {
     problem(
         Issue::SourceChanged,
         "confirmed storage object or parent changed",
@@ -18,13 +18,13 @@ pub(super) fn changed() -> anyhow::Error {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(super) struct Location {
-    pub(super) path: PathBuf,
+pub(crate) struct Location {
+    pub(crate) path: PathBuf,
     parent: RootIdentity,
 }
 
 impl Location {
-    pub(super) fn capture(path: PathBuf, parent: &Dir) -> Result<Self> {
+    pub(crate) fn capture(path: PathBuf, parent: &Dir) -> Result<Self> {
         let name = Self {
             path,
             parent: RootIdentity::from_dir(parent)?,
@@ -33,16 +33,23 @@ impl Location {
         Ok(name)
     }
 
-    pub(super) fn capture_path(path: PathBuf) -> Result<Self> {
+    pub(crate) fn capture_path(path: PathBuf) -> Result<Self> {
         let parent = RootIdentity::open_local_dir(parent_path(&path)?)?;
         Self::capture(path, &parent)
     }
 
-    pub(super) fn leaf(&self) -> Result<&OsStr> {
+    pub(crate) fn alternate_leaf(&self, name: &str) -> Self {
+        Self {
+            path: self.path.with_file_name(name),
+            parent: self.parent.clone(),
+        }
+    }
+
+    pub(crate) fn leaf(&self) -> Result<&OsStr> {
         self.path.file_name().ok_or_else(changed)
     }
 
-    pub(super) fn open(&self) -> Result<Dir> {
+    pub(crate) fn open(&self) -> Result<Dir> {
         let dir = RootIdentity::open_local_dir(parent_path(&self.path)?)?;
         if RootIdentity::from_dir(&dir)? != self.parent {
             return Err(changed());
@@ -50,14 +57,14 @@ impl Location {
         Ok(dir)
     }
 
-    pub(super) fn validate_handle(&self, parent: &Dir) -> Result<()> {
+    pub(crate) fn validate_handle(&self, parent: &Dir) -> Result<()> {
         if parent.identity()? != self.open()?.identity()? {
             return Err(changed());
         }
         Ok(())
     }
 
-    pub(super) fn read(&self, dir: &Dir) -> Result<Option<File>> {
+    pub(crate) fn read(&self, dir: &Dir) -> Result<Option<File>> {
         match dir.read(self.leaf()?) {
             Ok(file) => Ok(Some(file)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -65,7 +72,7 @@ impl Location {
         }
     }
 
-    pub(super) fn require_empty(&self, dir: &Dir) -> Result<()> {
+    pub(crate) fn require_empty(&self, dir: &Dir) -> Result<()> {
         if dir.has_name(self.leaf()?)? {
             return Err(problem(
                 Issue::Conflict,
@@ -81,7 +88,7 @@ fn parent_path(path: &Path) -> Result<&Path> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(super) struct Evidence {
+pub(crate) struct Evidence {
     identity: RootIdentity,
     stamp: Stamp,
     directory: bool,
@@ -89,14 +96,14 @@ pub(super) struct Evidence {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum ContentCheck<'a> {
+pub(crate) enum ContentCheck<'a> {
     Skip,
     Read,
     Live(&'a LivePayload),
 }
 
 impl Evidence {
-    pub(super) fn capture(file: &File, digest: Option<[u8; 32]>) -> Result<Self> {
+    pub(crate) fn capture(file: &File, digest: Option<[u8; 32]>) -> Result<Self> {
         let metadata = file.metadata()?;
         Ok(Self {
             identity: RootIdentity::from_file(file)?,
@@ -106,7 +113,7 @@ impl Evidence {
         })
     }
 
-    pub(super) fn check(&self, file: &File, renamed: bool) -> Result<()> {
+    pub(crate) fn check(&self, file: &File, renamed: bool) -> Result<()> {
         let metadata = file.metadata()?;
         let stamp = Stamp::of(&metadata);
         let same_stamp = if renamed {
@@ -124,14 +131,18 @@ impl Evidence {
         Ok(())
     }
 
-    pub(super) fn check_digest(&self, digest: [u8; 32]) -> Result<()> {
+    pub(crate) fn digest(&self) -> Option<[u8; 32]> {
+        self.digest
+    }
+
+    pub(crate) fn check_digest(&self, digest: [u8; 32]) -> Result<()> {
         if self.digest != Some(digest) {
             return Err(changed());
         }
         Ok(())
     }
 
-    pub(super) fn check_file_digest(
+    pub(crate) fn check_file_digest(
         &self,
         file: File,
         limits: Limits,
@@ -140,7 +151,7 @@ impl Evidence {
         self.check_digest(digest_file(file, limits, cancel)?)
     }
 
-    pub(super) fn observe(
+    pub(crate) fn observe(
         &self,
         at: &Location,
         limits: Limits,
@@ -220,14 +231,14 @@ fn observe(result: Result<bool>) -> LocationState {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(super) struct TrashInfo {
-    pub(super) location: Location,
+pub(crate) struct TrashInfo {
+    pub(crate) location: Location,
     identity: RootIdentity,
     body: String,
 }
 
 impl TrashInfo {
-    pub(super) fn prepare(location: Location, dir: &Dir, body: String) -> Result<(Self, File)> {
+    pub(crate) fn prepare(location: Location, dir: &Dir, body: String) -> Result<(Self, File)> {
         location.require_empty(dir)?;
         // Fix the identity before SQLite commits the intent. An interrupted
         // preparation leaves no named file in the system trash.
@@ -242,7 +253,7 @@ impl TrashInfo {
         Ok((info, file))
     }
 
-    pub(super) fn check(&self, file: File) -> Result<()> {
+    pub(crate) fn check(&self, file: File) -> Result<()> {
         let metadata = file.metadata()?;
         if !metadata.is_file()
             || metadata.nlink() != 1
@@ -261,7 +272,7 @@ impl TrashInfo {
         Ok(())
     }
 
-    pub(super) fn observe(&self) -> LocationState {
+    pub(crate) fn observe(&self) -> LocationState {
         observe((|| {
             let dir = self.location.open()?;
             let Some(file) = self.location.read(&dir)? else {

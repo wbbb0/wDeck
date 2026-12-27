@@ -27,7 +27,7 @@ OPTIONAL |= {"licenses/Dictionaries.txt", "licenses/WanaKana.txt"}
 DIRS = {"bin", "licenses", "platform", "platform/armada"}
 EXECUTABLES = {name for name in FILES | OPTIONAL if name.startswith("bin/") or
                Path(name).name in ("arm", "entry", "enter", "supervise", "startup")}
-LIBRARY_VERSION = 5
+LIBRARY_VERSION = 6
 
 def check(condition, reason):
     if not condition:
@@ -124,6 +124,12 @@ def check_idle(db, expected):
     if expected >= 5:
         check({"detached_games", "library_uninstalls", "reattached_jobs", "fresh_managed_imports"} <= tables,
               "missing storage management tables")
+    if expected >= 6:
+        check({"file_actions", "library_transfers", "current_directory_proofs"} <= tables,
+              "missing filesystem operation tables")
+        for table in ("file_actions", "library_transfers"):
+            check(db.execute(f"SELECT 1 FROM {table} WHERE settled=0 LIMIT 1").fetchone() is None,
+                  "an unfinished file action or library transfer needs review")
     for table in ("workflow_tasks", "storage_operation_intents", "library_uninstalls"):
         if table in tables:
             check(db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is None,
@@ -196,8 +202,25 @@ def restore_previous(library, pending, selected, undo, source, target):
                               "invalid relative installation entry")
                         entry = os.path.join(root,entry)
                     yield key, (root,entry,obj.get("origin"),obj.get("position_version",0))
-            check(dict(installs(old)) == dict(installs(current)),
+            bindings = dict(installs(old))
+            check(bindings == dict(installs(current)),
                   "local installation paths or identities changed since migration")
+            if source >= 6 and bindings:
+                bindings_to_check = []
+                for root, entry, origin, _ in bindings.values():
+                    check(origin is not None, "an older installation lacks a directory identity")
+                    relative = Path(entry).relative_to(root)
+                    check(relative.parts and all(part not in ("", ".", "..") for part in relative.parts),
+                          "invalid rollback installation path")
+                    bindings_to_check.append({"root": root, "entry": str(relative), "origin": origin})
+                release = selected.resolve(strict=True)
+                check(release.parent == selected.parent / "releases", "unexpected current release location")
+                verify(release)
+                helper = release / "bin/wdeck-session"
+                verified = subprocess.run([helper, "--verify-rollback-installations"],
+                    input=json.dumps(bindings_to_check), text=True, timeout=20,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                check(verified.returncode == 0, "a rollback installation does not match its recorded disk location")
             retained = library.parent/f"library-v{source}-{uuid.uuid4()}.sqlite"
             with retained.open("xb") as keep:
                 with closing(sqlite3.connect(retained)) as copy:
@@ -240,6 +263,10 @@ def select_release(release, base, restore):
     try:
         # Only the latest reader may be staged while another version is migrating.
         with session_lock() if supported < LIBRARY_VERSION else nullcontext():
+            markers = library.parent / "filesystem-operations"
+            if supported < 6 and os.path.lexists(markers):
+                private(markers)
+                check(not any(markers.iterdir()), "an unfinished filesystem operation needs review before rollback")
             if os.path.lexists(library):
                 check(library.parent.resolve()==library.parent, "unexpected data directory")
                 private(library.parent)

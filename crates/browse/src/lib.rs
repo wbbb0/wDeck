@@ -11,8 +11,10 @@ use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read};
+use std::os::unix::fs::DirEntryExt;
 use std::path::{Component, Path, PathBuf};
 use wdeck_protocol::{BrowseRequest, Event, Item, Listing};
+use wdeck_storage::file_actions::ListedDirectory;
 use wdeck_storage::fs::Dir;
 
 const PAGE_ITEMS: usize = 96;
@@ -48,7 +50,7 @@ fn local_path(path: &Path) -> bool {
 }
 
 fn private_component(name: &str) -> bool {
-    name == ".wdeck-staging" || name.starts_with(".wdeck-save-")
+    wdeck_storage::file_actions::private_component(name)
 }
 
 fn unescape_mount(value: &str) -> Option<PathBuf> {
@@ -216,6 +218,8 @@ fn locations(home: &Path, game_root: &Path, user: Option<&str>, mountinfo: &str)
 pub struct Snapshot {
     parent: Option<PathBuf>,
     entries: Vec<Item>,
+    inodes: Vec<u64>,
+    binding: Option<ListedDirectory>,
     truncated: bool,
     bytes: usize,
 }
@@ -223,6 +227,14 @@ pub struct Snapshot {
 impl Snapshot {
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    pub fn page_rows(&self, page: &Listing) -> Option<(ListedDirectory, &[u64])> {
+        Some((
+            self.binding?,
+            self.inodes
+                .get(page.start..page.start.checked_add(page.entries.len())?)?,
+        ))
     }
 
     pub fn page(&self, request: &BrowseRequest) -> Listing {
@@ -352,6 +364,8 @@ pub fn scan(
         return Ok(Snapshot {
             parent: None,
             entries,
+            inodes: Vec::new(),
+            binding: None,
             bytes,
             truncated: limit.is_some(),
         });
@@ -360,12 +374,10 @@ pub fn scan(
     let result = Dir::open(&path)
         .and_then(|directory| list_children(&directory, request.hidden, &query, current));
     match result {
-        Ok((entries, bytes, truncated)) => Ok(Snapshot {
-            parent: Some(path),
-            entries,
-            bytes,
-            truncated,
-        }),
+        Ok(mut snapshot) => {
+            snapshot.parent = Some(path);
+            Ok(snapshot)
+        }
         Err(error) => Err(match error.kind() {
             io::ErrorKind::NotFound => "位置不存在或未挂载",
             io::ErrorKind::PermissionDenied => "无权读取该位置",
@@ -379,7 +391,8 @@ fn list_children(
     hidden: bool,
     query: &str,
     current: impl Fn() -> bool,
-) -> io::Result<(Vec<Item>, usize, bool)> {
+) -> io::Result<Snapshot> {
+    let binding = ListedDirectory::from_dir(directory).ok();
     let mut entries = Vec::new();
     let mut truncated = false;
     let mut bytes = 0;
@@ -426,21 +439,29 @@ fn list_children(
             detail,
             icon: String::new(),
         };
-        bytes += item_bytes(&item);
+        bytes += item_bytes(&item) + std::mem::size_of::<u64>();
         if bytes > SNAPSHOT_BYTES {
             truncated = true;
             break;
         }
-        entries.push(item);
+        entries.push((item, entry.ino()));
     }
-    entries.sort_by_cached_key(|entry| {
+    entries.sort_by_cached_key(|(entry, _)| {
         (
             !entry.directory,
             entry.name.to_lowercase(),
             entry.name.clone(),
         )
     });
-    Ok((entries, bytes, truncated))
+    let (entries, inodes) = entries.into_iter().unzip();
+    Ok(Snapshot {
+        parent: None,
+        entries,
+        inodes,
+        binding,
+        truncated,
+        bytes,
+    })
 }
 
 fn file_kind(name: &OsStr) -> &'static str {

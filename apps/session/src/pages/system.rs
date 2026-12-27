@@ -257,6 +257,7 @@ impl Core {
             || self.monitor.install_pending
             || !self.pending_launch.is_empty()
             || self.workflow.busy()
+            || self.files_tasks.busy()
             || self.archives.busy()
     }
     pub(super) fn power_page(&self) -> Page {

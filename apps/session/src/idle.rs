@@ -637,7 +637,10 @@ impl Core {
             .with(12, self.monitor.install_pending)
             .with(13, !self.pending_launch.is_empty())
             .with(14, self.workflow.busy())
-            .with(15, self.archives.busy() || self.disk.busy())
+            .with(
+                15,
+                self.archives.busy() || self.disk.busy() || self.files_tasks.busy(),
+            )
             .with(16, probe.is_some_and(|(_, p)| !p.sleep_allowed))
             .with(17, self.control.startup.writing())
             .with(18, self.run.steam_starting || self.updater.prevent_sleep());

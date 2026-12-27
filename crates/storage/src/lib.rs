@@ -5,6 +5,7 @@
 #![cfg(target_os = "linux")]
 
 /// Descriptor-relative Linux filesystem operations shared with the save store.
+pub mod file_actions;
 pub mod fs;
 pub mod uninstall;
 pub use fs::RootIdentity;

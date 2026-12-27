@@ -8,6 +8,7 @@ mod catalog;
 mod clients;
 mod db;
 mod disk;
+mod file_tasks;
 mod focus;
 mod gamepads;
 mod handheld;
@@ -336,6 +337,7 @@ struct Core {
     network: network::State,
     repair: repair::State,
     archives: wdeck_archive_ui::Archives,
+    files_tasks: file_tasks::FileTasks,
     disk: disk::State,
     layouts: wdeck_layouts::Layouts,
     notices: notices::Notices,
@@ -431,13 +433,19 @@ impl Core {
         let pins = db::preference(&db, "pins")?.unwrap_or_default();
         let steam_roots: Vec<PathBuf> = db::preference(&db, "steam_roots")?.unwrap_or_default();
         let (library_root, move_roots) = db::workflow_roots(&db, &paths)?;
+        let files_tasks = file_tasks::FileTasks::open(&db, &paths.data)?;
+        let protected = library::protected_roots(&paths, &games, &steam_roots);
+        let mut start_protected = protected.clone();
+        start_protected.extend(files_tasks.claims());
         let mut workflow = wdeck_workflow::Workflow::open_with_roots(
             &db,
             library_root,
             paths.art.clone(),
-            library::protected_roots(&paths, &games, &steam_roots),
+            start_protected,
             move_roots,
         )?;
+        workflow.set_protected_roots(protected)?;
+        workflow.set_file_action_roots(files_tasks.claims())?;
         let network =
             network::State::open(&db, &mut workflow, paths.data.join("network-credentials"))?;
         let archives = wdeck_archive_ui::Archives::open(paths.saves.clone())?.with_exchange_device(
@@ -469,6 +477,7 @@ impl Core {
             workflow,
             network,
             archives,
+            files_tasks,
             disk: disk::State::default(),
             layouts: wdeck_layouts::Layouts::new(false)
                 .with_native(managed)
@@ -685,6 +694,7 @@ impl Core {
         let network = self.network.rx.clone();
         let repairs = self.repair.receive.clone();
         let saves = self.archives.events().clone();
+        let file_actions = self.files_tasks.reports.clone();
         let system = self.notices.events().clone();
         let never = crossbeam_channel::never();
         while !self.done && !STOP.load(Ordering::Acquire) {
@@ -760,6 +770,7 @@ impl Core {
                 recv(saves)->ev=>match self.archives.handle(&self.db,ev?){
                     Ok(out)=>self.save_result(out)?,Err(_)=>self.inform("存档操作未完成，请检查备份位置"),
                 },
+                recv(file_actions)->ev=>self.file_report(ev?)?,
                 recv(system)->ev=>self.system_notice(ev?)?,
             }
             if self.monitor.native_epoch.is_some() {
@@ -789,7 +800,39 @@ fn clock() -> String {
         format!("{:02}:{:02}", t.tm_hour, t.tm_min)
     }
 }
+fn verify_rollback_installations() -> Result<()> {
+    use std::io::Read;
+    #[derive(serde::Deserialize)]
+    struct Binding {
+        root: PathBuf,
+        entry: PathBuf,
+        origin: wdeck_storage::RootIdentity,
+    }
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::io::stdin()
+        .lock()
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= LIMIT,
+        "rollback installation proof exceeds limit"
+    );
+    let targets: Vec<Binding> = serde_json::from_slice(&bytes)?;
+    for target in targets {
+        wdeck_storage::open_installed_entry(&target.root, &target.origin, &target.entry)
+            .context("rollback installation no longer matches its disk location")?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<std::process::ExitCode> {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--verify-rollback-installations"))
+    {
+        verify_rollback_installations()?;
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--game-bwrap")) {
         wdeck_launcher::game_bwrap()
     }

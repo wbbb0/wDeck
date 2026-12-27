@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use wdeck_storage::fs::Dir;
 
-pub(super) const VERSION: i64 = 5;
+pub(super) const VERSION: i64 = 6;
 fn version(db: &Connection) -> Result<i64> {
     Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
@@ -37,6 +37,13 @@ fn check_schema(db: &Connection) -> Result<i64> {
                 "library_uninstalls",
                 "reattached_jobs",
                 "fresh_managed_imports",
+            ]);
+        }
+        if current >= 6 {
+            tables.extend([
+                "file_actions",
+                "library_transfers",
+                "current_directory_proofs",
             ]);
         }
         for table in tables {
@@ -278,6 +285,7 @@ pub(super) fn configure(db: &Connection) -> Result<()> {
     wdeck_storage::install_schema(&tx)?;
     wdeck_workflow::makers::init(&tx)?;
     detached::install_schema(&tx)?;
+    crate::file_tasks::install_schema(&tx)?;
     if (1..4).contains(&version) {
         upgrade_installations(&tx)?;
     }

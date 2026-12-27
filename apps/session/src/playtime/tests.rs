@@ -96,6 +96,7 @@ fn detail_is_read_only_handles_long_times_and_old_v5_reopens() -> anyhow::Result
     {
         let db = Connection::open(&path)?;
         crate::db::configure(&db)?;
+        let version: u32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
         let mut clock = Clock::default();
         let field = clock.field(&db, id);
         assert_eq!(field.value, "暂无记录");
@@ -108,7 +109,7 @@ fn detail_is_read_only_handles_long_times_and_old_v5_reopens() -> anyhow::Result
         clock.finish(&db, start + Duration::from_secs(3600 * 1550 + 500));
         assert_eq!(
             db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
-            5
+            version
         );
     }
     let db = Connection::open(&path)?;

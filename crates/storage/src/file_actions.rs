@@ -1,0 +1,578 @@
+mod path;
+pub(crate) mod payload;
+mod recycle;
+
+pub use path::{private_component, Folder, ListedDirectory, Row};
+
+use crate::fs::{Dir, Stamp};
+use crate::operations::evidence::{Evidence, Location};
+use crate::relocation::{self, DirectoryGuard};
+use crate::{problem, Cancellation, Issue, Limits, Result, WorkOptions};
+use path::{changed, unsafe_path};
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    NewFolder,
+    NewFile,
+    Rename,
+    Copy,
+    Move,
+    Trash,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Approved,
+    Prepared,
+    Published,
+    Retired,
+    Done,
+    KeptBoth,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+struct Object {
+    at: Location,
+    evidence: Evidence,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Intent {
+    id: Uuid,
+    pub kind: Kind,
+    pub phase: Phase,
+    source: Option<Object>,
+    destination: Option<Location>,
+    #[serde(default)]
+    stage_room: Option<payload::StageRoom>,
+    staged: Option<payload::Prepared>,
+    result: Option<Object>,
+    retirement: Option<recycle::Ticket>,
+    restore_ticket: Option<recycle::Ticket>,
+    case_intermediate: Option<Location>,
+    cross_volume: bool,
+    pub bytes: u64,
+    pub entries: usize,
+    undo_of: Option<Uuid>,
+    pub reversible: bool,
+}
+
+impl Intent {
+    pub fn id(&self) -> Uuid {
+        self.id
+    }
+    pub fn source(&self) -> Option<&Path> {
+        self.source.as_ref().map(|source| source.at.path.as_path())
+    }
+    pub fn destination(&self) -> Option<&Path> {
+        self.destination
+            .as_ref()
+            .map(|target| target.path.as_path())
+    }
+    pub fn cross_volume(&self) -> bool {
+        self.cross_volume
+    }
+    pub fn staging_path(&self) -> Option<&Path> {
+        self.stage_room.as_ref().map(payload::StageRoom::path)
+    }
+
+    pub fn undo_of(&self) -> Option<Uuid> {
+        self.undo_of
+    }
+    pub fn admits_undo(&self) -> bool {
+        self.phase == Phase::Done && self.reversible && self.undo_of.is_none()
+    }
+    pub fn complete(&self) -> bool {
+        matches!(self.phase, Phase::Done | Phase::KeptBoth)
+    }
+    pub fn has_published_copy(&self) -> bool {
+        self.cross_volume && self.kind == Kind::Move && self.phase == Phase::Published
+    }
+
+    pub fn claims(&self) -> impl Iterator<Item = &Path> {
+        self.source().into_iter().chain(self.destination())
+    }
+
+    pub fn keep_both(&mut self) -> Result<()> {
+        if !self.has_published_copy() {
+            return Err(changed());
+        }
+        self.phase = Phase::KeptBoth;
+        self.reversible = false;
+        Ok(())
+    }
+}
+
+pub struct Request<'a> {
+    pub kind: Kind,
+    pub source: Option<&'a Row>,
+    pub target: Option<(&'a Folder, &'a str)>,
+}
+
+pub fn review(
+    request: Request<'_>,
+    protected: &[PathBuf],
+    cancel: &Cancellation,
+) -> Result<Intent> {
+    let Request {
+        kind,
+        source,
+        target,
+    } = request;
+    let has_source = !matches!(kind, Kind::NewFolder | Kind::NewFile);
+    if source.is_some() != has_source || target.is_some() != (kind != Kind::Trash) {
+        return Err(unsafe_path());
+    }
+    let (object, source_dir, bytes, entries) = if let Some(row) = source {
+        let (parent, file, at) = row.open(protected, cancel)?;
+        let (evidence, tree) = payload::evidence(file, cancel)?;
+        (
+            Some(Object { at, evidence }),
+            Some(parent),
+            tree.bytes,
+            tree.items.len(),
+        )
+    } else {
+        (None, None, 0, 0)
+    };
+    let mut case_intermediate = None;
+    let mut cross_volume = false;
+    let destination = if let Some((folder, name)) = target {
+        let same_parent = source_dir.as_ref().is_some_and(|source| {
+            folder
+                .open_live()
+                .and_then(|dir| Ok(dir.identity()? == source.identity()?))
+                .unwrap_or(false)
+        });
+        let allowed_name = source
+            .filter(|_| same_parent && kind == Kind::Rename)
+            .map(Row::name);
+        let (parent, at) = folder.target(name, allowed_name, protected, cancel)?;
+        if kind == Kind::Rename && !same_parent {
+            return Err(unsafe_path());
+        }
+        if let (Some(row), Some(original)) = (source, object.as_ref()) {
+            cross_volume = row.mount() != parent.mount_id()?;
+            if row.name() == name && kind == Kind::Rename {
+                return Err(problem(Issue::Conflict, "name is unchanged"));
+            }
+            if kind == Kind::Rename
+                && crate::names::component_key(row.name())? == crate::names::component_key(name)?
+            {
+                // Case-insensitive volumes may expose the original at both names.
+                if let Some(alias) = at.read(&parent)? {
+                    original.evidence.check(&alias, false)?;
+                }
+                let own = format!(".wdeck-save-case-{}", Uuid::new_v4());
+                case_intermediate = Some(Location::capture(folder.path().join(&own), &parent)?);
+            } else {
+                crate::check_disjoint(
+                    std::slice::from_ref(&at.path),
+                    std::slice::from_ref(&original.at.path),
+                    cancel,
+                )?;
+                at.require_empty(&parent)?;
+            }
+        } else {
+            at.require_empty(&parent)?;
+        }
+        if kind == Kind::Copy || (kind == Kind::Move && cross_volume) {
+            crate::tree::check_space(&parent, bytes, 0)?;
+        }
+        Some(at)
+    } else {
+        None
+    };
+    let reversible = entries < 16_384;
+    if !reversible && kind != Kind::Copy {
+        return Err(problem(
+            Issue::Limit,
+            "directory cannot be monitored completely",
+        ));
+    }
+    Ok(Intent {
+        id: Uuid::new_v4(),
+        kind,
+        phase: Phase::Approved,
+        source: object,
+        destination,
+        stage_room: None,
+        staged: None,
+        result: None,
+        retirement: None,
+        restore_ticket: None,
+        case_intermediate,
+        cross_volume,
+        bytes,
+        entries,
+        undo_of: None,
+        reversible,
+    })
+}
+
+fn object_file(object: &Object, renamed: bool) -> Result<(Dir, File)> {
+    let dir = object.at.open()?;
+    let input = object.at.read(&dir)?.ok_or_else(changed)?;
+    object.evidence.check(&input, renamed)?;
+    Ok((dir, input))
+}
+
+fn guard_object(object: &Object, cancel: &Cancellation) -> Result<Option<DirectoryGuard>> {
+    let (_, file) = object_file(object, false)?;
+    let metadata = file.metadata()?;
+    if metadata.is_dir() {
+        let stamp = Stamp::of(&metadata);
+        let directory = Dir::from_file(file)?;
+        let observed = payload::scan_directory(&directory, cancel)?;
+        object
+            .evidence
+            .check_digest(observed.user_content_digest())?;
+        return DirectoryGuard::verify(&object.at.path, &directory, stamp, &observed, cancel)
+            .map(Some);
+    }
+    object
+        .evidence
+        .check_file_digest(file, Limits::default(), cancel)?;
+    relocation::check_files(&[metadata], cancel)?;
+    Ok(None)
+}
+
+fn refresh_guard(
+    guard: &mut Option<DirectoryGuard>,
+    object: &Object,
+    cancel: &Cancellation,
+) -> Result<()> {
+    if let Some(guard) = guard {
+        guard.recheck_activity(&object.at.path, cancel)?;
+        guard.check()?;
+    }
+    object_file(object, false)?;
+    cancel.check()
+}
+
+fn check_protection(intent: &Intent, protected: &[PathBuf], cancel: &Cancellation) -> Result<()> {
+    let roots = intent.claims().map(Path::to_path_buf).collect::<Vec<_>>();
+    crate::check_disjoint(&roots, protected, cancel)
+}
+
+pub struct Execution<'a> {
+    pub home: &'a Path,
+    pub protected: &'a [PathBuf],
+    pub cancel: &'a Cancellation,
+    pub options: &'a WorkOptions,
+}
+
+impl Intent {
+    /// Checkpoints are durable actor acknowledgements. On timeout, keep the
+    /// exact filesystem state for recovery and stop issuing mutations.
+    pub fn execute(
+        &mut self,
+        run: &Execution<'_>,
+        mut checkpoint: impl FnMut(&Self) -> Result<()>,
+    ) -> Result<()> {
+        if self.phase != Phase::Approved {
+            return Err(changed());
+        }
+        check_protection(self, run.protected, run.cancel)?;
+        if self.restore_ticket.is_some() {
+            return self.execute_restore(run, &mut checkpoint);
+        }
+        let copied = self.kind == Kind::Copy || (self.kind == Kind::Move && self.cross_volume);
+        if copied || matches!(self.kind, Kind::NewFolder | Kind::NewFile) {
+            let target = self.destination.as_ref().ok_or_else(changed)?;
+            let parent = target.open()?;
+            target.require_empty(&parent)?;
+            let owned = match self.stage_room.as_ref() {
+                Some(owned) => owned.clone(),
+                None => {
+                    let owned = payload::StageRoom::allocate(self, &parent)?;
+                    self.stage_room = Some(owned.clone());
+                    checkpoint(self)?;
+                    owned
+                }
+            };
+            run.cancel.check()?;
+            let staged = payload::stage(self, &owned, run)?;
+            self.staged = Some(staged);
+            self.phase = Phase::Prepared;
+            checkpoint(self)?;
+            check_protection(self, run.protected, run.cancel)?;
+            run.cancel.check()?;
+            let staged = self.staged.as_ref().ok_or_else(changed)?;
+            self.result = Some(staged.publish(target, run.cancel)?);
+        } else if let Some(source) = &self.source {
+            if self.kind != Kind::Trash {
+                let target = self.destination.as_ref().ok_or_else(changed)?;
+                let mut guard = guard_object(source, run.cancel)?;
+                let destination = target.open()?;
+                let (old, _) = object_file(source, false)?;
+                relocation::same_mount(&old, &destination)?;
+                refresh_guard(&mut guard, source, run.cancel)?;
+                if let Some(intermediate) = &self.case_intermediate {
+                    intermediate.require_empty(&old)?;
+                    old.rename_noreplace(source.at.leaf()?, &old, intermediate.leaf()?)?;
+                    old.sync()?;
+                    // A crash preserves the original under the recorded name.
+                    if let Err(error) =
+                        old.rename_noreplace(intermediate.leaf()?, &destination, target.leaf()?)
+                    {
+                        let _ = old.rename_noreplace(intermediate.leaf()?, &old, source.at.leaf()?);
+                        let _ = old.sync();
+                        return Err(error.into());
+                    }
+                } else {
+                    target.require_empty(&destination)?;
+                    old.rename_noreplace(source.at.leaf()?, &destination, target.leaf()?)?;
+                }
+                old.sync()?;
+                destination.sync()?;
+                let renamed = Object {
+                    at: target.clone(),
+                    evidence: source.evidence.clone(),
+                };
+                self.result = Some(payload::published(&renamed, true, run.cancel)?);
+            }
+        }
+        if self.result.is_some() {
+            self.finish_published_staging(run.cancel)?;
+            self.phase = Phase::Published;
+            checkpoint(self)?;
+        }
+        if self.kind == Kind::Trash || (self.kind == Kind::Move && self.cross_volume) {
+            self.retire_source(run, &mut checkpoint)?;
+        }
+        self.phase = Phase::Done;
+        checkpoint(self)
+    }
+
+    pub fn reverse(&self) -> Result<Self> {
+        if !self.admits_undo() {
+            return Err(changed());
+        }
+        let id = Uuid::new_v4();
+        let mut result = self.clone();
+        result.id = id;
+        result.phase = Phase::Approved;
+        result.undo_of = Some(self.id);
+        result.reversible = false;
+        result.stage_room = None;
+        result.staged = None;
+        result.restore_ticket = self.retirement.clone();
+        result.retirement = None;
+        result.result = None;
+        match self.kind {
+            Kind::Copy | Kind::NewFolder | Kind::NewFile => {
+                result.kind = Kind::Trash;
+                result.source = self.result.clone();
+                result.destination = None;
+                result.cross_volume = false;
+            }
+            Kind::Rename | Kind::Move => {
+                result.kind = Kind::Move;
+                result.source = self.result.clone();
+                result.destination = self.source.as_ref().map(|source| source.at.clone());
+                result.case_intermediate = self.case_intermediate.as_ref().map(|intermediate| {
+                    intermediate.alternate_leaf(&format!(".wdeck-save-case-{id}"))
+                });
+            }
+            Kind::Trash => {
+                result.source = None;
+                result.destination = self.source.as_ref().map(|source| source.at.clone());
+            }
+        }
+        Ok(result)
+    }
+
+    fn execute_restore(
+        &mut self,
+        run: &Execution<'_>,
+        checkpoint: &mut impl FnMut(&Self) -> Result<()>,
+    ) -> Result<()> {
+        let ticket = self.restore_ticket.as_ref().ok_or_else(changed)?;
+        let restore_to = self.destination.as_ref().ok_or_else(changed)?;
+        if let Some(output) = &self.source {
+            guard_object(output, run.cancel)?;
+        }
+        ticket.restore(restore_to, run.cancel)?;
+        let mut restored = ticket.object.clone();
+        restored.at = restore_to.clone();
+        self.result = Some(payload::published(&restored, true, run.cancel)?);
+        self.phase = Phase::Published;
+        checkpoint(self)?;
+        if self.source.is_some() {
+            self.retire_source(run, checkpoint)?;
+        }
+        self.phase = Phase::Done;
+        checkpoint(self)
+    }
+
+    pub fn finish_cross_volume(
+        &mut self,
+        run: &Execution<'_>,
+        mut checkpoint: impl FnMut(&Self) -> Result<()>,
+    ) -> Result<()> {
+        if !self.has_published_copy() {
+            return Err(changed());
+        }
+        self.retire_source(run, &mut checkpoint)?;
+        self.phase = Phase::Done;
+        checkpoint(self)
+    }
+
+    fn retire_source(
+        &mut self,
+        run: &Execution<'_>,
+        checkpoint: &mut impl FnMut(&Self) -> Result<()>,
+    ) -> Result<()> {
+        check_protection(self, run.protected, run.cancel)?;
+        let source = self.source.as_ref().ok_or_else(changed)?;
+        let destination_guard = self
+            .result
+            .as_ref()
+            .map(|target| guard_object(target, run.cancel))
+            .transpose()?
+            .flatten();
+        let ticket = recycle::prepare(run.home, source, run.protected, run.cancel)?;
+        self.retirement = Some(ticket.record.clone());
+        checkpoint(self)?;
+        let mut guard = guard_object(source, run.cancel)?;
+        if let Some(guard) = destination_guard.as_ref() {
+            guard.unchanged()?;
+        }
+        if let Some(result) = &self.result {
+            object_file(result, false)?;
+        }
+        refresh_guard(&mut guard, source, run.cancel)?;
+        ticket.apply(source, run.cancel)?;
+        self.phase = Phase::Retired;
+        checkpoint(self)
+    }
+
+    fn finish_published_staging(&mut self, cancel: &Cancellation) -> Result<()> {
+        if let Some(room) = self.stage_room.as_ref() {
+            room.cleanup_after_publish(cancel)?;
+            self.stage_room = None;
+        }
+        Ok(())
+    }
+
+    pub fn inspect(&mut self, cancel: &Cancellation) -> Result<()> {
+        if self.complete() {
+            return Ok(());
+        }
+        if let Some(retirement) = &self.retirement {
+            if retirement.expected(cancel) {
+                self.phase = if self.cross_volume && self.result.is_none() {
+                    Phase::Retired
+                } else {
+                    Phase::Done
+                };
+                return Ok(());
+            }
+        }
+        if let (Some(ticket), Some(after)) = (&self.restore_ticket, &self.destination) {
+            if ticket.restored(after, cancel) {
+                let object = Object {
+                    at: after.clone(),
+                    evidence: ticket.object.evidence.clone(),
+                };
+                self.result = Some(payload::published(&object, true, cancel)?);
+                self.phase = if self.source.is_some() {
+                    Phase::Published
+                } else {
+                    Phase::Done
+                };
+                return Ok(());
+            }
+        }
+        if let Some(destination) = &self.destination {
+            let evidence = self
+                .result
+                .as_ref()
+                .map(|item| (&item.evidence, false))
+                .or_else(|| {
+                    self.staged
+                        .as_ref()
+                        .map(|stage| (&stage.object.evidence, true))
+                })
+                .or_else(|| {
+                    self.source
+                        .as_ref()
+                        .filter(|_| {
+                            matches!(self.kind, Kind::Rename | Kind::Move) && !self.cross_volume
+                        })
+                        .map(|source| (&source.evidence, true))
+                });
+            if let Some((evidence, renamed)) = evidence {
+                let expected = Object {
+                    at: destination.clone(),
+                    evidence: evidence.clone(),
+                };
+                if let Ok(found) = payload::published(&expected, renamed, cancel) {
+                    self.result = Some(found);
+                    self.finish_published_staging(cancel)?;
+                    self.phase = if self.kind == Kind::Move && self.cross_volume {
+                        Phase::Published
+                    } else {
+                        Phase::Done
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn keep_visible(&mut self, cancel: &Cancellation) -> Result<()> {
+        self.inspect(cancel)?;
+        if self.phase == Phase::Prepared && self.staged.is_some() {
+            return self.discard_private_stage(cancel);
+        }
+        if self.phase == Phase::Approved {
+            if let (Some(source), Some(intermediate)) = (&self.source, &self.case_intermediate) {
+                let candidate = Object {
+                    at: intermediate.clone(),
+                    evidence: source.evidence.clone(),
+                };
+                if payload::verify(source, true, cancel).is_err() {
+                    payload::verify(&candidate, true, cancel)?;
+                    let parent = source.at.open()?;
+                    source.at.require_empty(&parent)?;
+                    parent.rename_noreplace(intermediate.leaf()?, &parent, source.at.leaf()?)?;
+                    parent.sync()?;
+                    payload::verify(source, true, cancel)?;
+                }
+            }
+            if let Some(room) = self.stage_room.as_ref() {
+                room.discard_empty(cancel)?;
+                self.stage_room = None;
+            }
+        }
+        if !self.complete() {
+            self.phase = Phase::KeptBoth;
+            self.reversible = false;
+        }
+        Ok(())
+    }
+
+    pub fn discard_private_stage(&mut self, cancel: &Cancellation) -> Result<()> {
+        if self.phase != Phase::Prepared {
+            return Err(changed());
+        }
+        let staged = self.staged.as_ref().ok_or_else(changed)?;
+        staged.discard(cancel)?;
+        self.staged = None;
+        self.stage_room = None;
+        self.phase = Phase::KeptBoth;
+        self.reversible = false;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -83,6 +83,10 @@ impl Stamp {
             }
     }
 
+    pub(crate) fn portable_metadata(&self) -> (u32, i64, i64) {
+        (self.mode & 0o777, self.modified.0, self.modified.1)
+    }
+
     pub(crate) fn object(&self) -> (u64, u64) {
         (self.device, self.inode)
     }
@@ -450,6 +454,10 @@ impl Dir {
         Ok(Self(file))
     }
 
+    pub(crate) fn duplicate_file(&self) -> io::Result<File> {
+        self.0.try_clone()
+    }
+
     pub fn clone_handle(&self) -> io::Result<Self> {
         Ok(Self(self.0.try_clone()?))
     }
@@ -717,6 +725,18 @@ impl Dir {
 
     pub fn mount_id(&self) -> io::Result<u64> {
         mount_id(self.0.as_fd())
+    }
+
+    pub(crate) fn local_mount_point(&self) -> io::Result<PathBuf> {
+        with_mount(&self.0, |record| {
+            if classify_filesystem(record.filesystem) != MountClass::Local {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "expected local volume",
+                ));
+            }
+            mount_path(record.point)
+        })
     }
 
     pub(crate) fn local_mount_path(&self) -> io::Result<((u32, u32), PathBuf)> {

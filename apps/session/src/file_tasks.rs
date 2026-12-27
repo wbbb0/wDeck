@@ -1,0 +1,1095 @@
+use super::*;
+use crate::workers::directory::FileActionPage;
+use std::{path::Path, sync::Arc};
+use wdeck_protocol::{FileActionCommand, FileActionEvent, FileActionKind};
+use wdeck_storage::file_actions::{self as storage, Folder, Intent, Kind, Phase, Row};
+use wdeck_storage::{Cancellation, Issue, WorkOptions};
+
+const MAX_HISTORY: usize = 128;
+const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_AGE: i64 = 30 * 24 * 60 * 60 * 1000;
+const MARK_TIME: Duration = Duration::from_secs(15 * 60);
+
+pub(super) fn install_schema(db: &rusqlite::Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS file_actions (
+            id TEXT PRIMARY KEY NOT NULL,
+            updated INTEGER NOT NULL,
+            settled INTEGER NOT NULL CHECK (settled IN (0,1)),
+            data TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS file_action_age ON file_actions(settled, updated);
+        CREATE TABLE IF NOT EXISTS library_transfers (
+            id TEXT PRIMARY KEY NOT NULL,
+            installation TEXT NOT NULL,
+            settled INTEGER NOT NULL CHECK (settled IN (0,1)),
+            data TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS active_library_transfer
+            ON library_transfers(installation) WHERE settled=0;
+        CREATE TABLE IF NOT EXISTS current_directory_proofs (
+            installation TEXT PRIMARY KEY NOT NULL,
+            position INTEGER NOT NULL,
+            data TEXT NOT NULL
+        );",
+    )?;
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Record {
+    intent: Intent,
+    updated: i64,
+    settled: bool,
+    note: String,
+}
+
+struct Permit {
+    key: u64,
+    folder: Folder,
+    rows: Vec<Option<Row>>,
+}
+
+struct Mark {
+    kind: Kind,
+    row: Row,
+    at: Instant,
+}
+
+struct Choice {
+    kind: Kind,
+    row: Option<Row>,
+    folder: Option<Folder>,
+    label: String,
+}
+
+enum View {
+    Name(Box<Choice>),
+    Reading,
+    Confirm(Box<Intent>),
+    History(usize),
+    Details(uuid::Uuid),
+    Keep(uuid::Uuid),
+    Retire(uuid::Uuid),
+    Forget(uuid::Uuid),
+}
+
+struct Reading {
+    request: u64,
+    cancel: Cancellation,
+}
+
+struct Running {
+    id: uuid::Uuid,
+    protected: Vec<PathBuf>,
+    cancel: Cancellation,
+    progress: Option<wdeck_storage::Progress>,
+}
+
+pub(super) enum Report {
+    Reviewed(u64, Result<Intent>),
+    Progress(uuid::Uuid, wdeck_storage::Progress),
+    Checkpoint(Intent, Sender<bool>),
+    Finished(Intent, Result<()>),
+}
+
+pub(super) struct FileTasks {
+    browser: Option<(u64, u64)>,
+    browser_serial: Option<u64>,
+    permit: Option<Permit>,
+    mark: Option<Mark>,
+    view: Option<View>,
+    wire: Option<Page>,
+    serial: u64,
+    reading: Option<Reading>,
+    running: Option<Running>,
+    records: std::collections::BTreeMap<uuid::Uuid, Record>,
+    markers: wdeck_storage::fs::Dir,
+    pub reports: Receiver<Report>,
+    send: Sender<Report>,
+}
+
+impl FileTasks {
+    pub(super) fn open(db: &rusqlite::Connection, data: &Path) -> Result<Self> {
+        let undecided = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM library_transfers WHERE settled=0)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?;
+        ensure!(
+            !undecided,
+            "there is an unfinished game migration requiring a newer session"
+        );
+        let (send, reports) = bounded(8);
+        let mut load = db.prepare(
+            "SELECT data, updated, settled FROM file_actions ORDER BY updated DESC LIMIT 129",
+        )?;
+        let mut rows = load.query([])?;
+        let mut records = std::collections::BTreeMap::new();
+        let mut size = 0;
+        while let Some(row) = rows.next()? {
+            let data: String = row.get(0)?;
+            size += data.len();
+            ensure!(
+                records.len() < MAX_HISTORY && size <= MAX_HISTORY_BYTES,
+                "file operation journal exceeds limit"
+            );
+            let intent = serde_json::from_str::<Intent>(&data)?;
+            let settled = row.get(2)?;
+            records.insert(
+                intent.id(),
+                Record {
+                    intent,
+                    updated: row.get(1)?,
+                    settled,
+                    note: if settled {
+                        String::new()
+                    } else {
+                        "上次操作已中断，请核对磁盘状态".into()
+                    },
+                },
+            );
+        }
+        let root = wdeck_storage::fs::Dir::open(data)?;
+        let markers = root.ensure_child(std::ffi::OsStr::new("filesystem-operations"), 0o700)?;
+        markers.check_private()?;
+        root.sync()?;
+        for marker in markers.entries(MAX_HISTORY * 2)? {
+            let name = marker
+                .to_str()
+                .context("invalid filesystem operation marker")?;
+            let id = name
+                .strip_prefix("file-")
+                .and_then(|id| uuid::Uuid::parse_str(id).ok());
+            if let Some(id) = id {
+                let record = records
+                    .get(&id)
+                    .context("filesystem operation marker has no ledger record")?;
+                let file = markers.read(&marker)?;
+                ensure!(
+                    file.metadata()?.is_file() && file.metadata()?.len() == 0,
+                    "invalid filesystem operation marker"
+                );
+                if record.settled {
+                    markers.unlink(&marker, false)?;
+                }
+            }
+        }
+        markers.sync()?;
+        let state = Self {
+            browser: None,
+            browser_serial: None,
+            permit: None,
+            mark: None,
+            view: None,
+            wire: None,
+            serial: 0,
+            reading: None,
+            running: None,
+            records,
+            reports,
+            send,
+            markers,
+        };
+        for record in state.records.values().filter(|record| !record.settled) {
+            state.marker(record.intent.id(), false)?;
+        }
+        Ok(state)
+    }
+
+    pub(super) fn claims(&self) -> Vec<PathBuf> {
+        self.records
+            .values()
+            .filter(|record| !record.settled)
+            .flat_map(|record| record.intent.claims().map(Path::to_path_buf))
+            .collect()
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.running.is_some()
+    }
+
+    pub(super) fn retire_focus(&mut self) {
+        self.browser = None;
+        self.browser_serial = None;
+        self.permit = None;
+        self.mark = None;
+        self.drop_view();
+    }
+
+    fn drop_view(&mut self) {
+        if let Some(read) = self.reading.as_ref() {
+            read.cancel.cancel();
+        }
+        self.view = None;
+        self.wire = None;
+    }
+
+    pub(super) fn browsing(&mut self, epoch: u64, request: &BrowseRequest) -> bool {
+        if self.browser != Some((epoch, request.browser)) || request.file.is_some() {
+            return false;
+        }
+        self.browser_serial = Some(request.serial);
+        self.permit = None;
+        true
+    }
+
+    pub(super) fn offered(
+        &mut self,
+        epoch: u64,
+        browser: u64,
+        serial: u64,
+        proof: FileActionPage,
+    ) -> Option<FileActionEvent> {
+        if self.browser != Some((epoch, browser)) || self.browser_serial != Some(serial) {
+            return None;
+        }
+        self.serial += 1;
+        let rows = proof.rows.iter().map(Option::is_some).collect();
+        self.permit = Some(Permit {
+            key: self.serial,
+            folder: proof.folder,
+            rows: proof.rows,
+        });
+        Some(FileActionEvent::Permit {
+            browser,
+            serial,
+            token: self.serial,
+            rows,
+        })
+    }
+
+    fn forget_record(&mut self, db: &rusqlite::Connection, id: uuid::Uuid) -> Result<()> {
+        self.marker(id, true)?;
+        db.execute(
+            "DELETE FROM file_actions WHERE id=?1 AND settled=1",
+            [id.to_string()],
+        )?;
+        self.records.remove(&id);
+        Ok(())
+    }
+
+    fn trim_history(&mut self, db: &rusqlite::Connection, max: usize) -> Result<()> {
+        loop {
+            let now = db::now();
+            let oldest = self
+                .records
+                .values()
+                .filter(|record| {
+                    record.settled
+                        && record
+                            .intent
+                            .undo_of()
+                            .is_none_or(|parent| !self.records.contains_key(&parent))
+                })
+                .filter(|record| {
+                    let inverse = self
+                        .records
+                        .values()
+                        .find(|other| other.intent.undo_of() == Some(record.intent.id()));
+                    let expired = now.saturating_sub(record.updated) > MAX_AGE;
+                    let dispensable =
+                        !record.intent.admits_undo() || inverse.is_some_and(|r| r.settled);
+                    inverse.is_none_or(|r| r.settled)
+                        && (expired || (self.records.len() >= max && dispensable))
+                })
+                .min_by_key(|record| record.updated)
+                .map(|record| record.intent.id());
+            let Some(oldest) = oldest else {
+                return Ok(());
+            };
+            self.forget_record(db, oldest)?;
+        }
+    }
+
+    fn marker(&self, id: uuid::Uuid, settled: bool) -> Result<()> {
+        let name = format!("file-{id}");
+        let name = std::ffi::OsStr::new(&name);
+        if self.markers.has_name(name)? {
+            ensure!(
+                self.markers.read(name)?.metadata()?.len() == 0,
+                "invalid filesystem operation marker"
+            );
+            if settled {
+                self.markers.unlink(name, false)?;
+            }
+        } else if !settled {
+            self.markers.create_file(name, 0o600)?.sync_all()?;
+        }
+        self.markers.sync()?;
+        Ok(())
+    }
+
+    fn record(
+        &mut self,
+        db: &rusqlite::Connection,
+        intent: Intent,
+        settled: bool,
+        note: String,
+    ) -> Result<()> {
+        let id = intent.id();
+        let data = serde_json::to_string(&intent)?;
+        if !self.records.contains_key(&id) {
+            let max = if intent.undo_of().is_some() {
+                MAX_HISTORY
+            } else {
+                MAX_HISTORY - 1
+            };
+            self.trim_history(db, max)?;
+            ensure!(self.records.len() < max, "file operation journal is full");
+        }
+        let other_bytes: i64 = db.query_row(
+            "SELECT COALESCE(SUM(length(CAST(data AS BLOB))), 0) FROM file_actions WHERE id!=?1",
+            [id.to_string()],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            other_bytes as usize + data.len() <= MAX_HISTORY_BYTES,
+            "file operation journal is full"
+        );
+        let updated = db::now();
+        db.execute(
+            "INSERT INTO file_actions(id, updated, settled, data) VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,settled=excluded.settled,data=excluded.data",
+            rusqlite::params![id.to_string(), updated, settled, data],
+        )?;
+        self.records.insert(
+            id,
+            Record {
+                intent,
+                updated,
+                settled,
+                note,
+            },
+        );
+        self.marker(id, settled)
+    }
+
+    fn present(&mut self, ui: &clients::Clients) {
+        self.serial += 1;
+        let page = self
+            .view
+            .as_ref()
+            .map(|view| self.render(view, self.serial));
+        self.wire = page.clone();
+        ui.emit(
+            Role::Files,
+            Event::FileAction(FileActionEvent::Page(page.map(Box::new))),
+        );
+    }
+
+    fn render(&self, view: &View, revision: u64) -> Page {
+        let mut page = Page::new("organize", "文件操作").style(Style::Dialog);
+        page.revision = revision;
+        match view {
+            View::Name(choice) => {
+                page.title = label(choice.kind).into();
+                page.push(
+                    Field::new("organize-name", "名称")
+                        .edit(255)
+                        .value(&choice.label),
+                );
+                page.push(action("organize-plan", "核对操作").confirm(Emphasis::Primary));
+            }
+            View::Reading => page.note = "正在核对文件、目录与挂载".into(),
+            View::Confirm(intent) => {
+                page.style = Style::Confirm;
+                page.title = intent_label(intent).into();
+                if let Some(path) = intent.source() {
+                    page.path("organize-source", "来源", path);
+                }
+                if let Some(path) = intent.destination() {
+                    page.path("organize-target", "目标", path);
+                }
+                if intent.cross_volume() && intent.kind == Kind::Move {
+                    page.note = "校验副本后再处理旧源。回收站的文件仍占用原盘空间。".into();
+                }
+                page.push(
+                    Field::new("organize-size", "预计范围")
+                        .value(format!("{} 项，{} 字节", intent.entries, intent.bytes))
+                        .readonly(),
+                );
+                if !intent.reversible && intent.undo_of().is_none() {
+                    page.push(
+                        Field::new("organize-no-undo", "此操作完成后不可从记录撤销").readonly(),
+                    );
+                }
+                if intent.undo_of().is_some() {
+                    page.note = "先核对现有文件。遇到同名文件或内容变化时会保留当前内容。".into();
+                }
+                page.push(action("organize-confirm", "确认").confirm(Emphasis::Warning));
+            }
+            View::History(offset) => {
+                page.title = "文件操作记录".into();
+                let mut records = self.records.values().collect::<Vec<_>>();
+                records.sort_unstable_by_key(|record| std::cmp::Reverse(record.updated));
+                for entry in records.iter().skip(*offset).take(8) {
+                    page.push(
+                        action(
+                            format!("organize-task-{}", entry.intent.id()),
+                            state_label(entry),
+                        )
+                        .value(intent_label(&entry.intent)),
+                    );
+                }
+                if records.is_empty() {
+                    page.note = "没有文件操作记录".into();
+                }
+                if *offset > 0 {
+                    page.push(action("organize-prev", "上一页"));
+                }
+                if offset + 8 < records.len() {
+                    page.push(action("organize-next", "下一页"));
+                }
+            }
+            View::Details(id) => {
+                if let Some(record) = self.records.get(id) {
+                    let intent = &record.intent;
+                    page.title = intent_label(intent).into();
+                    page.note = state_label(record).into();
+                    if let Some(path) = intent.source() {
+                        page.path("organize-source", "来源", path);
+                    }
+                    if let Some(path) = intent.destination() {
+                        page.path("organize-target", "目标", path);
+                    }
+                    if !record.settled {
+                        if let Some(path) = intent.staging_path() {
+                            page.path("organize-staging", "本次暂存位置", path);
+                        }
+                    }
+                    if let Some(job) = self.running.as_ref().filter(|job| job.id == *id) {
+                        if let Some(progress) = job.progress {
+                            page.progress =
+                                format!("已处理 {} 字节 · {} 项", progress.bytes, progress.entries);
+                        }
+                        page.push(action("organize-stop", "请求取消"));
+                    } else if !record.settled {
+                        page.push(action("organize-recheck", "重新核对"));
+                        page.push(action("organize-keep", "保留现在的文件"));
+                        if intent.has_published_copy() {
+                            page.push(action("organize-retire", "核对并处理旧源"));
+                        }
+                    } else if intent.admits_undo()
+                        && db::now() - record.updated <= MAX_AGE
+                        && !self
+                            .records
+                            .values()
+                            .any(|entry| entry.intent.undo_of() == Some(*id))
+                    {
+                        page.push(action("organize-undo", "核对撤销"));
+                        page.push(action("organize-forget", "放弃从记录撤销"));
+                    }
+                    page.push(action("organize-history", "操作记录"));
+                }
+            }
+            View::Retire(id) => {
+                page.style = Style::Confirm;
+                page.title = "移至原卷回收站？".into();
+                page.note = "已校验的目标副本会保留。旧文件在清空原卷回收站前仍占用空间。".into();
+                if let Some(record) = self.records.get(id) {
+                    if let Some(source) = record.intent.source() {
+                        page.path("organize-source", "将移至回收站", source);
+                    }
+                    if let Some(target) = record.intent.destination() {
+                        page.path("organize-target", "保留的目标副本", target);
+                    }
+                    page.push(
+                        Field::new("organize-size", "旧文件大小")
+                            .value(format!("{} 字节", record.intent.bytes))
+                            .readonly(),
+                    );
+                }
+                page.push(
+                    action("organize-retire-confirm", "确认处理旧源").confirm(Emphasis::Warning),
+                );
+            }
+            View::Forget(_) => {
+                page.style = Style::Confirm;
+                page.title = "放弃撤销？".into();
+                page.note = "放弃从操作记录撤销，保留当前文件和回收站内容。".into();
+                page.push(action("organize-forget-confirm", "放弃撤销").confirm(Emphasis::Warning));
+            }
+            View::Keep(_) => {
+                page.style = Style::Confirm;
+                page.title = "保留现在的文件".into();
+                page.note = "结算此项操作，已发布的文件和原件均保留。".into();
+                page.push(action("organize-keep-confirm", "确认保留").confirm(Emphasis::Primary));
+            }
+        }
+        page.push(action("organize-close", "返回").cancel());
+        if page.style == Style::Confirm {
+            page.cursor = "organize-close".into();
+        }
+        page
+    }
+}
+
+fn state_label(record: &Record) -> &str {
+    if !record.note.is_empty() {
+        return &record.note;
+    }
+    match record.intent.phase {
+        Phase::Approved => "已确认，准备处理",
+        Phase::Prepared => "已暂存，正在校验",
+        Phase::Published => "目标已发布",
+        Phase::Retired => "原件已退役",
+        Phase::Done => "已完成",
+        Phase::KeptBoth => "当前文件已保留",
+    }
+}
+
+fn action(key: impl Into<String>, label: impl Into<String>) -> Field {
+    Field::new(key, label).action()
+}
+
+fn intent_label(intent: &Intent) -> &'static str {
+    match (intent.undo_of(), intent.kind, intent.destination()) {
+        (Some(_), Kind::Trash, Some(_)) => "从回收站恢复",
+        (Some(_), Kind::Trash, None) => "撤销新建或复制",
+        (Some(_), _, _) => "撤销名称或位置变更",
+        (None, kind, _) => label(kind),
+    }
+}
+
+fn label(kind: Kind) -> &'static str {
+    match kind {
+        Kind::NewFolder => "新建文件夹",
+        Kind::NewFile => "新建空白文件",
+        Kind::Rename => "重命名",
+        Kind::Copy => "复制",
+        Kind::Move => "移动",
+        Kind::Trash => "移至回收站",
+    }
+}
+
+fn requested_kind(kind: FileActionKind) -> Kind {
+    match kind {
+        FileActionKind::NewFolder => Kind::NewFolder,
+        FileActionKind::NewFile => Kind::NewFile,
+        FileActionKind::Rename => Kind::Rename,
+        FileActionKind::Copy => Kind::Copy,
+        FileActionKind::Move => Kind::Move,
+        FileActionKind::Trash => Kind::Trash,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RunKind {
+    Execute,
+    Recheck,
+    Retire,
+    Keep,
+}
+
+impl Core {
+    pub(super) fn file_protected(&self, owner: Option<uuid::Uuid>) -> Vec<PathBuf> {
+        let mut protected = self.workflow.protected_without_file_actions();
+        for record in self
+            .files_tasks
+            .records
+            .values()
+            .filter(|r| !r.settled && Some(r.intent.id()) != owner)
+        {
+            protected.extend(record.intent.claims().map(Path::to_path_buf));
+        }
+        protected.sort_unstable();
+        protected.dedup();
+        protected
+    }
+
+    pub(super) fn update_file_claims(&mut self) -> Result<()> {
+        self.workflow
+            .set_file_action_roots(self.files_tasks.claims())
+    }
+
+    pub(super) fn file_action(&mut self, epoch: u64, command: FileActionCommand) -> Result<()> {
+        match command {
+            FileActionCommand::Browser(browser) => {
+                self.files_tasks.browser = browser.map(|id| (epoch, id));
+                self.files_tasks.browser_serial = None;
+                self.files_tasks.permit = None;
+                self.files_tasks.drop_view();
+            }
+            FileActionCommand::Start { permit, row, kind } => {
+                let kind = requested_kind(kind);
+                let Some(allowed) = self
+                    .files_tasks
+                    .permit
+                    .as_ref()
+                    .filter(|allowed| allowed.key == permit)
+                else {
+                    return Ok(());
+                };
+                let row = row.and_then(|row| allowed.rows.get(row)?.clone());
+                if matches!(kind, Kind::Copy | Kind::Move) {
+                    if let Some(row) = row {
+                        self.files_tasks.mark = Some(Mark {
+                            kind,
+                            row,
+                            at: Instant::now(),
+                        });
+                        self.ui
+                            .emit(Role::Files, Event::FileAction(FileActionEvent::Mark(true)));
+                    }
+                    return Ok(());
+                }
+                if matches!(kind, Kind::Trash | Kind::Rename) && row.is_none() {
+                    return Ok(());
+                }
+                let name = row
+                    .as_ref()
+                    .map(|row| row.name().to_owned())
+                    .unwrap_or_default();
+                let choice = Choice {
+                    kind,
+                    row,
+                    folder: (kind != Kind::Trash).then(|| allowed.folder.clone()),
+                    label: name,
+                };
+                if kind == Kind::Trash {
+                    self.review_file_action(choice)?;
+                } else {
+                    self.files_tasks.view = Some(View::Name(Box::new(choice)));
+                    self.files_tasks.present(&self.ui);
+                }
+            }
+            FileActionCommand::Paste(token) => {
+                let Some(allowed) = self.files_tasks.permit.as_ref().filter(|p| p.key == token)
+                else {
+                    return Ok(());
+                };
+                let Some(mark) = self
+                    .files_tasks
+                    .mark
+                    .as_ref()
+                    .filter(|m| m.at.elapsed() < MARK_TIME)
+                else {
+                    self.files_tasks.mark = None;
+                    self.ui
+                        .emit(Role::Files, Event::FileAction(FileActionEvent::Mark(false)));
+                    self.inform("请重新选择要复制或移动的来源");
+                    return Ok(());
+                };
+                self.files_tasks.view = Some(View::Name(Box::new(Choice {
+                    kind: mark.kind,
+                    row: Some(mark.row.clone()),
+                    folder: Some(allowed.folder.clone()),
+                    label: mark.row.name().into(),
+                })));
+                self.files_tasks.present(&self.ui);
+            }
+            FileActionCommand::ClearMark => {
+                self.files_tasks.mark = None;
+                self.ui
+                    .emit(Role::Files, Event::FileAction(FileActionEvent::Mark(false)));
+            }
+            FileActionCommand::History => {
+                self.files_tasks.view = Some(View::History(0));
+                self.files_tasks.present(&self.ui);
+            }
+            FileActionCommand::Field {
+                revision,
+                key,
+                value,
+            } => {
+                if self
+                    .files_tasks
+                    .wire
+                    .as_ref()
+                    .is_some_and(|page| page.accepts(revision, &key, &value))
+                {
+                    self.file_field(&key, value)?;
+                }
+            }
+            FileActionCommand::Cancel => self.files_tasks.drop_view(),
+        }
+        Ok(())
+    }
+
+    fn review_file_action(&mut self, choice: Choice) -> Result<()> {
+        if self.files_tasks.reading.is_some() || self.files_tasks.busy() {
+            self.inform("正在处理上一项文件操作");
+            return Ok(());
+        }
+        let protected = self.file_protected(None);
+        self.files_tasks.serial += 1;
+        let request = self.files_tasks.serial;
+        let cancel = Cancellation::default();
+        self.files_tasks.reading = Some(Reading {
+            request,
+            cancel: cancel.clone(),
+        });
+        self.files_tasks.view = Some(View::Reading);
+        self.files_tasks.present(&self.ui);
+        let output = self.files_tasks.send.clone();
+        std::thread::spawn(move || {
+            let input = storage::Request {
+                kind: choice.kind,
+                source: choice.row.as_ref(),
+                target: choice
+                    .folder
+                    .as_ref()
+                    .map(|folder| (folder, choice.label.as_str())),
+            };
+            let _ = output.send(Report::Reviewed(
+                request,
+                storage::review(input, &protected, &cancel),
+            ));
+        });
+        Ok(())
+    }
+
+    fn file_field(&mut self, key: &str, value: String) -> Result<()> {
+        match (key, self.files_tasks.view.take()) {
+            ("organize-close", _) => self.files_tasks.drop_view(),
+            ("organize-name", Some(View::Name(mut choice))) => {
+                choice.label = value;
+                self.files_tasks.view = Some(View::Name(choice));
+            }
+            ("organize-plan", Some(View::Name(choice))) => return self.review_file_action(*choice),
+            ("organize-confirm", Some(View::Confirm(intent))) => {
+                return self.run_file_action(*intent, RunKind::Execute)
+            }
+            ("organize-history", _) => self.files_tasks.view = Some(View::History(0)),
+            ("organize-prev", Some(View::History(at))) => {
+                self.files_tasks.view = Some(View::History(at.saturating_sub(8)))
+            }
+            ("organize-next", Some(View::History(at))) => {
+                self.files_tasks.view = Some(View::History(at + 8))
+            }
+            ("organize-stop", Some(View::Details(id))) => {
+                if let Some(job) = self.files_tasks.running.as_ref().filter(|job| job.id == id) {
+                    job.cancel.cancel();
+                }
+                self.files_tasks.view = Some(View::Details(id));
+            }
+            ("organize-keep", Some(View::Details(id))) => {
+                self.files_tasks.view = Some(View::Keep(id))
+            }
+            ("organize-keep-confirm", Some(View::Keep(id))) => {
+                let intent = self
+                    .files_tasks
+                    .records
+                    .get(&id)
+                    .context("file action is unavailable")?
+                    .intent
+                    .clone();
+                return self.run_file_action(intent, RunKind::Keep);
+            }
+            ("organize-undo", Some(View::Details(id))) => {
+                let intent = self
+                    .files_tasks
+                    .records
+                    .get(&id)
+                    .context("file action is unavailable")?
+                    .intent
+                    .reverse()?;
+                self.files_tasks.view = Some(View::Confirm(Box::new(intent)));
+            }
+            ("organize-retire", Some(View::Details(id))) => {
+                self.files_tasks.view = Some(View::Retire(id))
+            }
+            ("organize-forget", Some(View::Details(id))) => {
+                self.files_tasks.view = Some(View::Forget(id))
+            }
+            ("organize-forget-confirm", Some(View::Forget(id))) => {
+                if let Some(record) = self
+                    .files_tasks
+                    .records
+                    .get(&id)
+                    .filter(|record| record.settled)
+                {
+                    let mut intent = record.intent.clone();
+                    intent.reversible = false;
+                    self.files_tasks
+                        .record(&self.db, intent, true, "已放弃撤销".into())?;
+                }
+                self.files_tasks.view = Some(View::History(0));
+            }
+            ("organize-recheck", Some(View::Details(id)))
+            | ("organize-retire-confirm", Some(View::Retire(id))) => {
+                let intent = self
+                    .files_tasks
+                    .records
+                    .get(&id)
+                    .context("file action is unavailable")?
+                    .intent
+                    .clone();
+                return self.run_file_action(
+                    intent,
+                    if key == "organize-recheck" {
+                        RunKind::Recheck
+                    } else {
+                        RunKind::Retire
+                    },
+                );
+            }
+            (key, view) => {
+                self.files_tasks.view = if let Some(id) = key
+                    .strip_prefix("organize-task-")
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                {
+                    self.files_tasks
+                        .records
+                        .contains_key(&id)
+                        .then_some(View::Details(id))
+                } else {
+                    view
+                };
+            }
+        }
+        self.files_tasks.present(&self.ui);
+        Ok(())
+    }
+
+    fn run_file_action(&mut self, intent: Intent, kind: RunKind) -> Result<()> {
+        if self.files_tasks.busy() || self.updater.prevent_sleep() {
+            self.inform("请先完成正在处理的系统或文件操作");
+            return Ok(());
+        }
+        let id = intent.id();
+        if matches!(kind, RunKind::Execute)
+            && self
+                .files_tasks
+                .record(&self.db, intent.clone(), false, String::new())
+                .is_err()
+        {
+            self.update_file_claims()?;
+            self.inform("无法记录文件操作。可先核对未决操作，或在记录中放弃不需要的撤销");
+            return Ok(());
+        }
+        self.update_file_claims()?;
+        let protected = self.file_protected(Some(id));
+        let cancel = Cancellation::default();
+        self.files_tasks.running = Some(Running {
+            id,
+            protected: protected.clone(),
+            cancel: cancel.clone(),
+            progress: None,
+        });
+        self.files_tasks.view = Some(View::Details(id));
+        self.files_tasks.present(&self.ui);
+        let home = self.paths.home.clone();
+        let output = self.files_tasks.send.clone();
+        std::thread::spawn(move || {
+            let mut intent = intent;
+            let progress = output.clone();
+            let options = WorkOptions {
+                progress: Some(Arc::new(move |progress_update| {
+                    let _ = progress.try_send(Report::Progress(id, progress_update));
+                })),
+                ..Default::default()
+            };
+            let run = storage::Execution {
+                home: &home,
+                protected: &protected,
+                cancel: &cancel,
+                options: &options,
+            };
+            let checkpoint = |state: &Intent| -> Result<()> {
+                let (send, receive) = bounded(1);
+                output
+                    .send_timeout(
+                        Report::Checkpoint(state.clone(), send),
+                        Duration::from_secs(4),
+                    )
+                    .map_err(|_| anyhow::anyhow!("file action session retired"))?;
+                ensure!(
+                    receive
+                        .recv_timeout(Duration::from_secs(4))
+                        .unwrap_or(false),
+                    "file action lease retired"
+                );
+                Ok(())
+            };
+            let result = match kind {
+                RunKind::Execute => intent.execute(&run, checkpoint),
+                RunKind::Recheck => intent.inspect(&cancel),
+                RunKind::Retire => intent.finish_cross_volume(&run, checkpoint),
+                RunKind::Keep => intent.keep_visible(&cancel),
+            };
+            let _ = output.send(Report::Finished(intent, result));
+        });
+        Ok(())
+    }
+
+    pub(super) fn file_report(&mut self, report: Report) -> Result<()> {
+        match report {
+            Report::Reviewed(request, result) => {
+                if self
+                    .files_tasks
+                    .reading
+                    .as_ref()
+                    .is_none_or(|read| read.request != request)
+                {
+                    return Ok(());
+                }
+                let read = self
+                    .files_tasks
+                    .reading
+                    .take()
+                    .context("missing file review request")?;
+                if read.cancel.check().is_err()
+                    || !matches!(self.files_tasks.view, Some(View::Reading))
+                {
+                    return Ok(());
+                }
+                self.files_tasks.view = result
+                    .as_ref()
+                    .ok()
+                    .cloned()
+                    .map(Box::new)
+                    .map(View::Confirm);
+                if let Err(error) = result {
+                    self.inform(file_error(&error));
+                }
+                self.files_tasks.present(&self.ui);
+            }
+            Report::Progress(id, progress) => {
+                if let Some(running) = self.files_tasks.running.as_mut().filter(|job| job.id == id)
+                {
+                    running.progress = Some(progress);
+                    if matches!(self.files_tasks.view, Some(View::Details(view)) if view == id) {
+                        self.files_tasks.present(&self.ui);
+                    }
+                }
+            }
+            Report::Checkpoint(intent, answer) => {
+                let id = intent.id();
+                let current = self.file_protected(Some(id));
+                let approved = self
+                    .files_tasks
+                    .running
+                    .as_ref()
+                    .is_some_and(|running| running.id == id && running.protected == current);
+                let accepted = approved
+                    && self
+                        .files_tasks
+                        .record(&self.db, intent.clone(), intent.complete(), String::new())
+                        .is_ok();
+                let _ = answer.send(accepted);
+                if accepted
+                    && matches!(self.files_tasks.view, Some(View::Details(view)) if view == id)
+                {
+                    self.files_tasks.present(&self.ui);
+                }
+            }
+            Report::Finished(intent, result) => {
+                let id = intent.id();
+                if self
+                    .files_tasks
+                    .running
+                    .take()
+                    .is_none_or(|running| running.id != id)
+                {
+                    return Ok(());
+                }
+                let ok = result.is_ok();
+                let note = result
+                    .err()
+                    .map_or_else(String::new, |error| file_error(&error).into());
+                if self
+                    .files_tasks
+                    .record(&self.db, intent.clone(), intent.complete(), note)
+                    .is_err()
+                {
+                    self.update_file_claims()?;
+                    self.local_banner("文件操作", "未能保存结果，请从操作记录重新核对");
+                    return Ok(());
+                }
+                self.update_file_claims()?;
+                if intent.complete() {
+                    let paths = intent
+                        .claims()
+                        .filter_map(Path::parent)
+                        .map(Path::to_path_buf)
+                        .collect();
+                    self.ui.emit(
+                        Role::Files,
+                        Event::FileAction(FileActionEvent::Refresh(paths)),
+                    );
+                    if ok {
+                        self.files_tasks.mark = None;
+                        self.ui
+                            .emit(Role::Files, Event::FileAction(FileActionEvent::Mark(false)));
+                    }
+                }
+                if matches!(self.files_tasks.view, Some(View::Details(view)) if view == id) {
+                    self.files_tasks.present(&self.ui);
+                }
+                self.local_banner(
+                    "文件操作",
+                    if intent.complete() {
+                        "已处理，可从文件管理查看记录"
+                    } else {
+                        "请核对当前文件和目标位置"
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn file_error(error: &anyhow::Error) -> &'static str {
+    match wdeck_storage::issue(error) {
+        Issue::SourceChanged | Issue::Conflict => "来源或目标已改变，请重新核对",
+        Issue::Cancelled => "已取消，现有文件可以在记录中核对",
+        Issue::SourceUnavailable => "存储位置失联，请检查挂载",
+        Issue::NoSpace => "目标存储空间不足",
+        Issue::Unsupported | Issue::UnsafePath => "此位置或文件类型不允许执行该操作",
+        Issue::Limit => "达到文件检查上限",
+        Issue::Review => "无法确认全部暂存内容，请核对详情中的暂存位置",
+        _ => "文件操作暂未完成，请重新核对",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_preserves_pending_and_spares_a_slot_for_undo() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = rusqlite::Connection::open_in_memory()?;
+        install_schema(&db)?;
+        let folder = Folder::capture(root.path(), root.path())?;
+        let review_new = || {
+            storage::review(
+                storage::Request {
+                    kind: Kind::NewFile,
+                    source: None,
+                    target: Some((&folder, "new.txt")),
+                },
+                &[],
+                &Cancellation::default(),
+            )
+        };
+        let mut tasks = FileTasks::open(&db, root.path())?;
+        let pending = review_new()?;
+        tasks.record(&db, pending.clone(), false, String::new())?;
+        let mut oldest = None;
+        for _ in 1..MAX_HISTORY - 1 {
+            let mut intent = review_new()?;
+            intent.phase = Phase::Done;
+            oldest.get_or_insert(intent.id());
+            tasks.record(&db, intent, true, String::new())?;
+        }
+        let oldest = oldest.context("missing history record")?;
+        let rejected = review_new()?;
+        assert!(tasks
+            .record(&db, rejected.clone(), false, String::new())
+            .is_err());
+        let entry = tasks
+            .records
+            .get_mut(&oldest)
+            .context("missing completed record")?;
+        entry.intent.reversible = false;
+        tasks.record(&db, rejected, false, String::new())?;
+        assert!(!tasks.records.contains_key(&oldest));
+        assert!(tasks.records.contains_key(&pending.id()));
+        assert_eq!(tasks.records.len(), MAX_HISTORY - 1);
+        Ok(())
+    }
+}

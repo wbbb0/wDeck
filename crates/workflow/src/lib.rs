@@ -95,6 +95,7 @@ pub struct Workflow {
     local_backend: Option<LocalBackend>,
     token: u64,
     protected_roots: Vec<PathBuf>,
+    file_action_roots: Vec<PathBuf>,
     move_roots: storage::MoveRoots,
     protection_epoch: u64,
     approved_moves: BTreeSet<Uuid>,
@@ -210,6 +211,7 @@ impl Workflow {
             local_backend: LocalBackend::discover(),
             token: 0,
             protected_roots: roots,
+            file_action_roots: Vec::new(),
             move_roots,
             protection_epoch: 0,
             approved_moves: BTreeSet::new(),
@@ -1753,7 +1755,26 @@ impl Workflow {
         self.protected_except("", Some(&install.root))
     }
 
+    pub fn set_file_action_roots(&mut self, mut roots: Vec<PathBuf>) -> Result<()> {
+        normalize_protected(&mut roots)?;
+        if self.file_action_roots != roots {
+            self.file_action_roots = roots;
+            self.previews.invalidate();
+        }
+        Ok(())
+    }
+
+    pub fn protected_without_file_actions(&self) -> Vec<PathBuf> {
+        self.active_protected_paths("", None)
+    }
+
     fn protected_except(&self, key: &str, owned: Option<&Path>) -> Vec<PathBuf> {
+        let mut paths = self.active_protected_paths(key, owned);
+        paths.extend(self.file_action_roots.iter().cloned());
+        paths
+    }
+
+    fn active_protected_paths(&self, key: &str, owned: Option<&Path>) -> Vec<PathBuf> {
         let mut paths = self.protected_roots.clone();
         if let Some(source) = owned {
             // Only the relocation job is entitled to take its own registered directory.

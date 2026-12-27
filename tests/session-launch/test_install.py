@@ -379,7 +379,7 @@ class Installer(unittest.TestCase):
         self.run_cli("four", self.pack(library_version=4))
         with (self.runtime/"wdeck/core.lock").open("rb") as lock:
             fcntl.flock(lock,fcntl.LOCK_EX)
-            self.run_cli("next", self.pack(library_version=5))
+            self.run_cli("next", self.pack(library_version=SPEC["LIBRARY_VERSION"]))
             self.assertEqual(self.current.readlink(),Path("releases/next"))
             self.run_cli("four", success=False)
             self.run_cli("two",success=False)
@@ -388,6 +388,58 @@ class Installer(unittest.TestCase):
         with closing(sqlite3.connect(self.library)) as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],2)
             self.assertEqual(db.execute("SELECT value FROM preferences").fetchone()[0],"two")
+
+    def test_file_operation_marker_blocks_older_readers_before_database_access(self):
+        self.migration_fixture()
+        self.run_cli("five", self.pack(library_version=5))
+        self.run_cli("six", self.pack(library_version=6))
+        markers = self.root / "filesystem-operations"
+        markers.mkdir(mode=0o700)
+        marker = markers / "file-00000000-0000-4000-8000-000000000006"
+        marker.touch(mode=0o600)
+        rejected = self.run_cli("five", success=False)
+        self.assertIn("an unfinished filesystem operation needs review", rejected.stderr)
+        self.assertEqual(self.current.readlink(), Path("releases/six"))
+        marker.unlink()
+        self.run_cli("five")
+        self.assertEqual(self.current.readlink(), Path("releases/five"))
+
+    def test_v6_calls_the_installation_verifier_then_keeps_its_database_on_rollback(self):
+        self.migration_fixture()
+        self.run_cli("five", self.pack(library_version=5))
+        self.run_cli("six", self.pack(library_version=6))
+        previous = self.root / "library-v5-00000000-0000-4000-8000-000000000005.sqlite"
+        game = '{"install":{"root":"/library/fixture","entry":"bin/game","origin":{"fixture":true}}}'
+        with closing(sqlite3.connect(self.library)) as db:
+            db.executescript("""
+                PRAGMA user_version=5;
+                CREATE TABLE detached_games (id TEXT PRIMARY KEY, record TEXT);
+                CREATE TABLE library_uninstalls (id TEXT PRIMARY KEY, ticket TEXT, record TEXT, committed INTEGER);
+                CREATE TABLE reattached_jobs (job TEXT PRIMARY KEY, installation TEXT, active INTEGER);
+                CREATE TABLE fresh_managed_imports (id TEXT PRIMARY KEY);
+            """)
+            db.execute("INSERT INTO library VALUES ('game',NULL,?)", (game,))
+            db.commit()
+            with closing(sqlite3.connect(previous)) as copy:
+                db.backup(copy)
+            previous.chmod(0o600)
+            db.executescript("""
+                PRAGMA user_version=6;
+                CREATE TABLE file_actions (id TEXT PRIMARY KEY, settled INTEGER);
+                CREATE TABLE library_transfers (id TEXT PRIMARY KEY, settled INTEGER);
+                CREATE TABLE current_directory_proofs (installation TEXT PRIMARY KEY, position INTEGER, data TEXT);
+            """)
+            db.execute("INSERT INTO library_upgrades VALUES (5,?,?)",
+                       (previous.name, hashlib.sha256(previous.read_bytes()).hexdigest()))
+            db.commit()
+        # The synthetic release supplies a real ELF verifier executable which exits zero.
+        self.run_cli("five", restore=True)
+        self.assertEqual(self.current.readlink(), Path("releases/five"))
+        kept, = self.root.glob("library-v6-*.sqlite")
+        with closing(sqlite3.connect(kept)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
+        with closing(sqlite3.connect(self.library)) as db:
+            self.assertEqual(db.execute("SELECT record FROM library").fetchone()[0], game)
 
     def test_v5_can_restore_matching_v4_after_the_uninstall_journal_is_clear(self):
         self.migration_fixture()

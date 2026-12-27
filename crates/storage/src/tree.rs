@@ -234,6 +234,20 @@ impl Tree {
 
     /// Compact recovery evidence. A rename changes the root ctime, while the
     /// digest still covers the complete directory contents and entry names.
+    pub(crate) fn user_content_digest(&self) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update(self.content_digest());
+        for entry in &self.items {
+            if let Some((mode, seconds, nanos)) = entry.stamp.map(|stamp| stamp.portable_metadata())
+            {
+                digest.update(mode.to_le_bytes());
+                digest.update(seconds.to_le_bytes());
+                digest.update(nanos.to_le_bytes());
+            }
+        }
+        digest.finalize().into()
+    }
+
     pub(crate) fn content_digest(&self) -> [u8; 32] {
         let mut digest = Sha256::new();
         for item in &self.items {
@@ -260,6 +274,7 @@ pub(crate) struct TreeWalk<'a> {
     buffer: Vec<u8>,
     flush: crate::flush::FlushQueue,
     changes: Option<Changes>,
+    user_files: bool,
 }
 
 impl<'a> TreeWalk<'a> {
@@ -287,7 +302,18 @@ impl<'a> TreeWalk<'a> {
             buffer: vec![0; 128 * 1024],
             flush: Default::default(),
             changes: None,
+            user_files: false,
         }
+    }
+
+    pub(crate) fn for_user_files(
+        options: &'a WorkOptions,
+        cancel: &'a Cancellation,
+        phase: WorkPhase,
+    ) -> Self {
+        let mut walk = Self::new(options, cancel, phase);
+        walk.user_files = true;
+        walk
     }
 
     pub(crate) fn finish(mut self) -> Result<Tree> {
@@ -334,6 +360,9 @@ impl<'a> TreeWalk<'a> {
                 return Err(problem(Issue::Conflict, "source contains colliding names"));
             }
             let child_path = path.join(&name);
+            if self.user_files {
+                crate::file_actions::payload::verify_name(&child_path)?;
+            }
             self.visit_file(
                 source.read(&name)?,
                 &child_path,
@@ -347,6 +376,9 @@ impl<'a> TreeWalk<'a> {
             ));
         }
         if let Some(destination) = destination {
+            if self.user_files {
+                user_metadata(&source.duplicate_file()?, &destination.duplicate_file()?)?;
+            }
             destination.sync()?;
         }
         Ok(())
@@ -386,7 +418,11 @@ impl<'a> TreeWalk<'a> {
             .filter(|total| *total <= self.options.limits.bytes)
             .ok_or_else(|| problem(Issue::Limit, "input exceeds byte limit"))?;
         let stamp = Stamp::of(&metadata);
-        let mode = 0o644 | (metadata.mode() & 0o111);
+        let mode = if self.user_files {
+            metadata.mode() & 0o777
+        } else {
+            0o644 | (metadata.mode() & 0o111)
+        };
         if self.tree.indexed {
             if destination.is_some() {
                 return Err(problem(Issue::UnsafePath, "index cannot copy data"));
@@ -464,6 +500,9 @@ impl<'a> TreeWalk<'a> {
             // Set the intended execute bits even under a restrictive umask.
             use std::os::unix::fs::PermissionsExt;
             output.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            if self.user_files {
+                user_metadata(&file, &output)?;
+            }
             if let Some((parent, _)) = destination {
                 self.options.copied_entry(path, parent, &output);
             }
@@ -480,6 +519,25 @@ impl<'a> TreeWalk<'a> {
         });
         Ok(())
     }
+}
+
+fn user_metadata(source: &File, destination: &File) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    let original = source.metadata()?;
+    let xattrs = unsafe { libc::flistxattr(source.as_raw_fd(), std::ptr::null_mut(), 0) };
+    if original.mode() & 0o7000 != 0 || xattrs > 0 {
+        return Err(problem(
+            Issue::Unsupported,
+            "special permissions or attributes cannot be copied",
+        ));
+    }
+    if xattrs < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EOPNOTSUPP) {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    destination.set_permissions(std::fs::Permissions::from_mode(original.mode() & 0o777))?;
+    destination.set_times(std::fs::FileTimes::new().set_modified(original.modified()?))?;
+    Ok(())
 }
 
 pub(crate) fn scan_dir(dir: &Dir, limits: Limits, cancel: &Cancellation) -> Result<Tree> {

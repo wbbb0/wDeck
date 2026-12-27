@@ -516,6 +516,59 @@ def exercise_files(app, out, tmp, brand):
         key("ctrl+w")
         assert read(link)["command"]=="Exit"
 
+def exercise_file_actions(app, tmp):
+    with client(app, "files", tmp) as (link, _):
+        link.settimeout(4)
+        request = read(link)["command"]["Browse"]
+        browse_reply(link, request)
+        browse_applied(link)
+        send(link, {"OpenPath": "/fixture"})
+        request = read(link)["command"]["Browse"]
+        entry = dict(path="note.txt", name="note.txt", directory=False, size=25,
+                     detail="", icon="")
+        browse_reply(link, request, [entry])
+        browse_applied(link)
+        send(link, {"FileAction": "Available"})
+        registration = read(link)["command"]["FileAction"]
+        request = read(link)["command"]["Browse"]
+        assert registration == {"Browser": request["browser"]}, registration
+        browse_reply(link, request, [entry])
+        browse_applied(link)
+        grant = dict(browser=request["browser"], serial=request["serial"], token=231,
+                     rows=[True])
+        send(link, {"FileAction": {"Permit": grant}})
+        browse_applied(link)
+        send(link, {"Navigate": "y"})
+        send(link, {"Navigate": "a"})
+        action = read(link)["command"]["FileAction"]
+        assert action == {"Start": {"permit": 231, "row": 0, "kind": "Rename"}}, action
+
+        page = quick_page(42, 60, 40, 0, "organize-confirm", "")["Page"]
+        confirm = dict(page["fields"][2], key="organize-confirm", label="确认重命名",
+                       value="", icon="", control="Action",
+                       footer=dict(nav="y", emphasis="Primary"))
+        page = dict(page, id="organize", title="重命名", style="Confirm",
+                    fields=[confirm], cursor="", note="note.txt → renamed.txt")
+        send(link, {"FileAction": {"Page": page}})
+        browse_applied(link)
+        send(link, {"Navigate": "y"})
+        action = read(link)["command"]["FileAction"]
+        assert action == {"Field": {"revision": 42, "key": "organize-confirm", "value": ""}}, action
+
+        send(link, {"FileAction": {"Page": None}})
+        browse_applied(link)
+        send(link, {"Navigate": "rb"})
+        changed = read(link)["command"]["FileAction"]
+        refreshed = read(link)["command"]["Browse"]
+        assert changed == {"Browser": refreshed["browser"]}, changed
+        browse_reply(link, refreshed)
+        send(link, {"FileAction": {"Permit": grant}})
+        browse_applied(link)
+        send(link, {"Navigate": "y"})
+        browse_applied(link)
+        print("File actions delivered-row grant, dialog confirmation, and tab invalidation passed")
+
+
 def exercise_network(app, out, tmp):
     ep=dict(host="fixture",port=445,base=[],user="",remember_session=False,
             protocol={"Smb":{"share":"games","domain":""}})
@@ -2700,6 +2753,7 @@ if __name__=="__main__":
             brand=exercise(home, args.out, Path(path))
             exercise_dialog(home,args.out,Path(path))
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
+            exercise_file_actions(home.with_name("wdeck-files"), Path(path))
             exercise_network(home.with_name("wdeck-files"), args.out, Path(path))
             exercise_import(home.with_name("wdeck-import"), args.out, Path(path), brand)
             exercise_home_motion(home, Path(path))

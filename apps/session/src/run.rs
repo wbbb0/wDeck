@@ -1,5 +1,7 @@
 //! Process ownership is resolved off the UI and input paths. A launcher PID
 //! exiting does not imply the end of the application.
+#[cfg(test)]
+mod steam_list_tests;
 use crate::db::{Paths, Record};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::{
@@ -31,6 +33,8 @@ pub enum Start {
     Game(Box<Record>, wdeck_archive_ui::Policy, Instant),
     Desktop(wdeck_browse::DesktopApp, Instant),
     Client,
+    SteamLibrary(Instant),
+    SteamListInstall(Box<crate::steam_list::Install>),
     Steam {
         task: String,
         app: String,
@@ -64,11 +68,13 @@ pub enum Update {
     Dispatched(String),
     GameStarted(String),
     InstallSubmitted(Option<&'static str>),
+    SteamListSubmitted(crate::steam_list::Receipt, Option<&'static str>),
     Processes(String, Vec<Process>),
     Finished(String),
     Error(String, &'static str),
     Steam {
         ready: bool,
+        owner: Process,
         clients: Vec<Process>,
         games: HashMap<String, Vec<Process>>,
         isolated: Vec<launch::SteamRun>,
@@ -195,6 +201,7 @@ struct Steam {
     shutdown: bool,
     restart: Option<Instant>,
     pending: Option<SteamOpen>,
+    library: Option<Instant>,
     last: Option<SteamGroups>,
     verified: HashMap<Uuid, (Vec<Process>, bool)>,
 }
@@ -384,6 +391,40 @@ impl Steam {
         }
         Ok(())
     }
+    fn open_library(&mut self, deadline: Instant, tx: &Sender<Update>) -> launch::Result<()> {
+        if self.shutdown || Instant::now() >= deadline {
+            return Err(launch::LauncherError::SteamNotReady);
+        }
+        let client = self.init()?;
+        match client.start()? {
+            SteamStatus::Ready { client: owner } => client.open_library_before(owner, deadline)?,
+            SteamStatus::Starting => {
+                self.library = Some(deadline);
+                self.starting(tx);
+            }
+            _ => return Err(launch::LauncherError::SteamNotReady),
+        }
+        self.live = true;
+        Ok(())
+    }
+
+    fn install_from_list(&mut self, request: &crate::steam_list::Install) -> launch::Result<()> {
+        if self.shutdown || self.pending.is_some() || !request.live() {
+            return Err(launch::LauncherError::SteamNotReady);
+        }
+        let Some(client) = self.client.as_mut() else {
+            return Err(launch::LauncherError::SteamNotReady);
+        };
+        request.verify()?;
+        client.install_in_client(
+            request.receipt.app,
+            request.root(),
+            request.receipt.client,
+            request.deadline,
+            || request.claim(),
+        )
+    }
+
     fn invalidate(&mut self, tx: &Sender<Update>) {
         if !self.verified.is_empty() {
             self.verified.clear();
@@ -428,6 +469,7 @@ impl Steam {
     }
     fn finish(&mut self, tx: &Sender<Update>, restart: Option<Instant>) {
         let was_live = self.live || self.ready || self.shutdown;
+        self.library = None;
         if let Some(request) = self.pending.take() {
             let _ = tx.send(request.result(Some("Steam 未能完成启动")));
         }
@@ -484,7 +526,7 @@ impl Steam {
         let Some(client) = self.client.as_mut() else {
             return Ok(());
         };
-        match client.status()? {
+        let owner = match client.status()? {
             SteamStatus::Starting => {
                 self.starting(tx);
                 return Ok(());
@@ -498,7 +540,14 @@ impl Steam {
                 self.detach(tx);
                 return Ok(());
             }
-            SteamStatus::Ready { .. } => {}
+            SteamStatus::Ready { client } => client,
+        };
+        if let Some(Err(error)) = self
+            .library
+            .take()
+            .map(|deadline| client.open_library_before(owner, deadline))
+        {
+            let _ = tx.send(Update::Warning(reason(error)));
         }
         if let Some(request) = self.pending.take() {
             let action = if Instant::now() >= request.deadline {
@@ -571,6 +620,7 @@ impl Steam {
             self.ready = true;
             let _ = tx.send(Update::Steam {
                 ready: true,
+                owner,
                 clients,
                 games,
                 isolated,
@@ -743,6 +793,17 @@ impl Runtime {
                             } else {
                                 let _ = tx.send(Update::Dispatched("steam".into()));
                             }
+                        }
+                        Start::SteamLibrary(deadline) => {
+                            if let Err(error) = steam.open_library(deadline, &tx) {
+                                steam.failed(&tx, "steam".into(), error);
+                            } else {
+                                let _ = tx.send(Update::Dispatched("steam".into()));
+                            }
+                        }
+                        Start::SteamListInstall(request) => {
+                            let error = steam.install_from_list(&request).err().map(reason);
+                            let _ = tx.send(Update::SteamListSubmitted(request.receipt, error));
                         }
                         Start::Steam {
                             task,

@@ -279,6 +279,11 @@ impl Core {
                     {
                         self.transfer_selected(purpose, selection)?;
                     }
+                    FileTabResult::Pick { purpose, selection }
+                        if self.steam_list_picker_matches(purpose) =>
+                    {
+                        self.steam_list_picked(purpose, selection)?;
+                    }
                     FileTabResult::Pick { purpose, selection } if purpose.is_local() => {
                         if let Some(pages::View::Saves(id)) = self.pages.view(Role::Home) {
                             if self.archives.picker_matches(purpose) {

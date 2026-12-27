@@ -258,6 +258,8 @@ impl Core {
             || !self.tasks.groups.is_empty()
             || !self.pending_backups.is_empty()
             || self.monitor.install_pending
+            || self.steam_list.install_pending()
+            || self.steam_list.writing()
             || !self.pending_launch.is_empty()
             || self.workflow.busy()
             || self.files_tasks.busy()

@@ -76,7 +76,7 @@ pub fn default_steam_root() -> Option<PathBuf> {
     steam_root(&home)
 }
 
-pub(crate) fn steam_root(home: &Path) -> Option<PathBuf> {
+pub fn steam_root(home: &Path) -> Option<PathBuf> {
     [home.join(".local/share/Steam"), home.join(".steam/steam")]
         .into_iter()
         .find_map(|path| path.is_dir().then(|| path.canonicalize().ok()).flatten())
@@ -153,7 +153,7 @@ pub(crate) struct Manifest {
 }
 
 impl Manifest {
-    fn installation(&self) -> Option<SteamInstallation> {
+    pub(crate) fn installation(&self) -> Option<SteamInstallation> {
         if self.flags & FULLY_INSTALLED == 0 || self.flags & INVALID_INSTALL_FLAGS != 0 {
             return None;
         }
@@ -241,18 +241,7 @@ fn library_roots(root: &Path) -> (Vec<SteamLibrary>, bool) {
         root: root.to_owned(),
         available: true,
     };
-    let fallback = root.join("config/libraryfolders.vdf");
-    let bytes = match read_bounded(&root.join("steamapps/libraryfolders.vdf"), 4 * 1024 * 1024) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            read_bounded(&fallback, 4 * 1024 * 1024)
-        }
-        other => other,
-    };
-    let bytes = match bytes {
-        Ok(value) => value,
-        Err(_) => return (vec![primary], false),
-    };
-    let Some(data) = kv::parse(&bytes) else {
+    let Some(data) = library_index(root) else {
         return (vec![primary], false);
     };
     let Some(libraries) = data.get("libraryfolders").and_then(kv::Value::map) else {
@@ -295,6 +284,16 @@ fn library_roots(root: &Path) -> (Vec<SteamLibrary>, bool) {
         });
     }
     (result, complete)
+}
+
+pub(crate) fn library_index(root: &Path) -> Option<BTreeMap<String, kv::Value>> {
+    let bytes = match read_bounded(&root.join("steamapps/libraryfolders.vdf"), 4 * 1024 * 1024) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            read_bounded(&root.join("config/libraryfolders.vdf"), 4 * 1024 * 1024)
+        }
+        other => other,
+    };
+    kv::parse(&bytes.ok()?)
 }
 
 fn manifest(path: &Path, root: &Path, app: u32) -> Option<Manifest> {

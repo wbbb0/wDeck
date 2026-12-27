@@ -31,6 +31,7 @@ mod resources;
 mod run;
 mod scene;
 mod startup;
+mod steam_list;
 mod tasks;
 mod update_guard;
 mod updater;
@@ -340,6 +341,7 @@ struct Core {
     archives: wdeck_archive_ui::Archives,
     files_tasks: file_tasks::FileTasks,
     transfers: library_transfer::Transfers,
+    steam_list: steam_list::State,
     disk: disk::State,
     layouts: wdeck_layouts::Layouts,
     notices: notices::Notices,
@@ -475,6 +477,7 @@ impl Core {
         let mut updater = updater::Center::new(&db, managed);
         updater.attach_frontend(&paths);
         let mut core = Self {
+            steam_list: steam_list::State::new(&paths.data, paths.home.clone()),
             paths,
             managed,
             pause: pause::State::new(db::preference(&db, "game-pause")?.unwrap_or_default()),
@@ -709,6 +712,7 @@ impl Core {
         let saves = self.archives.events().clone();
         let file_actions = self.files_tasks.reports.clone();
         let transfer_reports = self.transfers.reports.clone();
+        let steam_list_reports = self.steam_list.reports.clone();
         let system = self.notices.events().clone();
         let never = crossbeam_channel::never();
         while !self.done && !STOP.load(Ordering::Acquire) {
@@ -786,6 +790,7 @@ impl Core {
                 },
                 recv(file_actions)->ev=>self.file_report(ev?)?,
                 recv(transfer_reports)->ev=>self.transfer_report(ev?)?,
+                recv(steam_list_reports)->ev=>self.steam_list_report(ev?)?,
                 recv(system)->ev=>self.system_notice(ev?)?,
             }
             if self.monitor.native_epoch.is_some() {

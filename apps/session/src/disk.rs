@@ -299,9 +299,14 @@ impl Core {
             .as_ref()
             .and_then(|(pick, _)| pick.filter(|pick| pick.is_local()));
         self.transfer_focus_to(role, picker);
+        if self.steam_list_focus(role, picker) {
+            self.render_page(Role::Home)?;
+        }
         let outcomes = self.archives.exchange_focus(role, picker);
         if picker.is_some_and(|pick| {
-            !self.archives.picker_matches(pick) && !self.transfers.match_picker(pick)
+            !self.archives.picker_matches(pick)
+                && !self.transfers.match_picker(pick)
+                && !self.steam_list_picker_matches(pick)
         }) {
             self.pending_files = None;
         }

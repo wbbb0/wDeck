@@ -3,6 +3,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{BufReader, Read, Seek, SeekFrom},
     path::Path,
+    time::Instant,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -18,6 +19,24 @@ pub(crate) struct AppInfo {
 }
 
 pub(crate) fn read_info(root: &Path, wanted: &BTreeSet<u32>) -> BTreeMap<u32, AppInfo> {
+    read_info_inner(root, wanted, u64::MAX, None)
+}
+
+pub(crate) fn read_info_limited(
+    root: &Path,
+    wanted: &BTreeSet<u32>,
+    bytes: u64,
+    deadline: Instant,
+) -> BTreeMap<u32, AppInfo> {
+    read_info_inner(root, wanted, bytes, Some(deadline))
+}
+
+fn read_info_inner(
+    root: &Path,
+    wanted: &BTreeSet<u32>,
+    mut budget: u64,
+    deadline: Option<Instant>,
+) -> BTreeMap<u32, AppInfo> {
     if wanted.is_empty() {
         return BTreeMap::new();
     }
@@ -29,12 +48,15 @@ pub(crate) fn read_info(root: &Path, wanted: &BTreeSet<u32>) -> BTreeMap<u32, Ap
             shards.entry(shard_for(id)).or_default().insert(id);
         }
         for (index, apps) in shards {
-            if let Ok(bytes) = read_bounded(
-                &cache
-                    .join("appinfo")
-                    .join(format!("appinfo_{index:02x}.vdf")),
-                32 * 1024 * 1024,
-            ) {
+            if deadline.is_some_and(|limit| Instant::now() >= limit) || budget == 0 {
+                break;
+            }
+            let path = cache
+                .join("appinfo")
+                .join(format!("appinfo_{index:02x}.vdf"));
+            let limit = budget.min(32 * 1024 * 1024);
+            if let Ok(bytes) = read_bounded(&path, limit as usize) {
+                budget -= bytes.len() as u64;
                 read_shard(index, &bytes, &apps, &mut result);
             }
         }
@@ -45,7 +67,13 @@ pub(crate) fn read_info(root: &Path, wanted: &BTreeSet<u32>) -> BTreeMap<u32, Ap
             .filter(|id| !result.contains_key(id))
             .copied()
             .collect();
-        let _ = read_monolithic(&cache.join("appinfo.vdf"), &remaining, &mut result);
+        let _ = read_monolithic(
+            &cache.join("appinfo.vdf"),
+            &remaining,
+            &mut result,
+            budget,
+            deadline,
+        );
     }
     result
 }
@@ -62,10 +90,15 @@ fn read_monolithic(
     path: &Path,
     wanted: &BTreeSet<u32>,
     result: &mut BTreeMap<u32, AppInfo>,
+    budget: u64,
+    deadline: Option<Instant>,
 ) -> Option<()> {
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        return None;
+    }
     let file = regular_file(path).ok()?;
     let length = file.metadata().ok()?.len();
-    if length > 512 * 1024 * 1024 {
+    if length > budget.min(512 * 1024 * 1024) {
         return None;
     }
     let mut reader = BufReader::new(file);
@@ -97,6 +130,9 @@ fn read_monolithic(
     let record_prefix = if version == 39 { 40 } else { 60 };
     let mut found = 0;
     while position + 8 <= limit && found < wanted.len() {
+        if deadline.is_some_and(|limit| Instant::now() >= limit) {
+            break;
+        }
         reader.read_exact(&mut header).ok()?;
         let id = u32_at(&header, 0)?;
         if id == 0 {

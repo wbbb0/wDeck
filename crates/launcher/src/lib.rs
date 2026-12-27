@@ -1,5 +1,7 @@
 mod appinfo;
 mod catalogue;
+mod steam_presence;
+pub use steam_presence::{SteamPresence, SteamPresenceKind, SteamProduct};
 #[cfg(target_os = "linux")]
 mod cgroup;
 #[cfg(target_os = "linux")]
@@ -27,8 +29,8 @@ use std::{
 };
 
 pub use catalogue::{
-    default_steam_root, discover_steam, SteamArtwork, SteamCatalog, SteamGame, SteamInstallState,
-    SteamInstallation, SteamLibrary,
+    default_steam_root, discover_steam, steam_root, SteamArtwork, SteamCatalog, SteamGame,
+    SteamInstallState, SteamInstallation, SteamLibrary,
 };
 pub use game::{
     launch, launch_checked, launch_nested, resolve_runtime, windows_executable, EndDelivery,
@@ -151,7 +153,7 @@ fn read_bounded(path: &Path, max: usize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn app_id(input: &str) -> Result<u32> {
+pub fn app_id(input: &str) -> Result<u32> {
     if input.is_empty()
         || input.starts_with('0')
         || !input.bytes().all(|byte| byte.is_ascii_digit())

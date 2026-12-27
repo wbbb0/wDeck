@@ -187,6 +187,9 @@ impl Core {
                 self.library();
             }
         }
+        if change || changed || manual {
+            self.steam_list_catalogue_changed()?;
+        }
         let status = self.monitor.catalog.status().to_owned();
         if manual || (outcome.is_err() && previous_status != status && !self.monitor.catalog.busy())
         {

@@ -145,6 +145,7 @@ impl Home {
                     .off(!self.current().filtered()),
                 Field::new("hidden", "已隐藏的游戏").glyph("hidden"),
                 Field::new("storage", "存储与游戏库").glyph("storage"),
+                Field::new("steam-list", "Steam 游戏清单").glyph("steam"),
             ]),
         );
     }
@@ -350,6 +351,7 @@ impl Home {
                 "hidden" => c.send(Command::Open(Route::Hidden)),
                 "clear" => self.current().clear_conditions(),
                 "storage" => c.send(Command::Open(Route::Storage)),
+                "steam-list" => c.send(Command::Open(Route::SteamList)),
                 _ => {}
             },
             "game" => {

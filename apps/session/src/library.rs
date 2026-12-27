@@ -542,7 +542,10 @@ impl Core {
     fn launch(&mut self, id: &str, action: Start, app: Option<u32>) -> Result<()> {
         if self.updater.frontend.writing()
             || (self.updater.active() || self.updater.restart.is_some())
-                && matches!(&action, Start::Steam { .. } | Start::Client)
+                && matches!(
+                    &action,
+                    Start::Steam { .. } | Start::Client | Start::SteamLibrary(_)
+                )
         {
             self.inform("请等待更新任务完成");
             return Ok(());
@@ -590,11 +593,15 @@ impl Core {
             return Ok(());
         }
         if (self.monitor.install_pending
+            || self.steam_list.install_pending()
             || self
                 .pending_launch
                 .keys()
                 .any(|id| id == "steam" || self.game(id).is_ok_and(|r| r.steam.is_some())))
-            && matches!(&action, Start::Steam { .. } | Start::Client)
+            && matches!(
+                &action,
+                Start::Steam { .. } | Start::Client | Start::SteamLibrary(_)
+            )
         {
             self.inform("请等待当前启动任务完成");
             return Ok(());
@@ -667,6 +674,30 @@ impl Core {
     }
     pub(super) fn steam(&mut self) -> Result<()> {
         self.launch("steam", Start::Client, Some(769))
+    }
+
+    pub(super) fn open_full_steam_library(&mut self) -> Result<()> {
+        if self.updater.frontend.writing() {
+            self.inform("请等待 wDeck 更新完成");
+            return Ok(());
+        }
+        if self.updater.active()
+            || self.updater.restart.is_some()
+            || self.steam_list.install_pending()
+        {
+            self.inform("请等待当前 Steam 操作完成");
+            return Ok(());
+        }
+        let request = Start::SteamLibrary(Instant::now() + run::LAUNCH_TIMEOUT);
+        if self.tasks.present("steam") || self.pending_launch.contains_key("steam") {
+            if self.run.requests.try_send(request).is_err() {
+                self.inform("Steam 操作队列已满，请重试");
+                return Ok(());
+            }
+            self.open_task("steam")
+        } else {
+            self.launch("steam", request, Some(769))
+        }
     }
     pub(super) fn application(&mut self, id: &str, pin: bool) -> Result<()> {
         let app = self
@@ -1163,7 +1194,8 @@ impl Core {
             Update::Steam { .. }
             | Update::SteamStarting
             | Update::SteamCloseFailed(_)
-            | Update::InstallSubmitted(_) => true,
+            | Update::InstallSubmitted(_)
+            | Update::SteamListSubmitted(..) => true,
             Update::Error(task, _) | Update::Dispatched(task) | Update::Finished(task) => {
                 task == "steam" || self.tasks.steam_games.contains(task)
             }
@@ -1232,6 +1264,7 @@ impl Core {
             }
             Update::Warning(message) => self.inform(message),
             Update::SteamStarting => {
+                self.steam_list_client(None)?;
                 self.updater.watch_steam(&self.paths.home);
                 self.run.steam_starting = true;
                 self.tasks.steam_ready = false;
@@ -1258,6 +1291,9 @@ impl Core {
                 self.activity.clear_exit("steam");
                 self.cards();
                 self.inform(message);
+            }
+            Update::SteamListSubmitted(receipt, error) => {
+                self.steam_list_submitted(receipt, error)?
             }
             Update::InstallSubmitted(error) => {
                 self.monitor.install_pending = false;
@@ -1297,6 +1333,7 @@ impl Core {
                     self.updater.restart = None;
                     self.activity.clear_exit("steam");
                     self.tasks.steam_ready = false;
+                    self.steam_list_client(None)?;
                     // The runtime's event queue is ordered. An unacknowledged
                     // launch can already belong to the next Steam instance.
                     let mut old = std::mem::take(&mut self.tasks.steam_games);
@@ -1333,6 +1370,7 @@ impl Core {
             }
             Update::Steam {
                 ready,
+                owner,
                 clients,
                 games,
                 isolated,
@@ -1342,6 +1380,7 @@ impl Core {
                 let before = self.tasks.steam_games.clone();
                 let mut fresh = HashSet::new();
                 self.tasks.steam_ready = ready;
+                self.steam_list_client(ready.then_some(owner))?;
                 self.tasks.bind("steam", Some(769));
                 self.tasks.groups.insert("steam".into(), clients);
                 for (appid, group) in games {

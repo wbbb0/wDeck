@@ -92,6 +92,8 @@ fn frontend_actor_bridge() -> Result<()> {
     press(&mut core, "frontend.install")?;
     press(&mut core, "yes")?;
     assert!(core.updater.prevent_sleep() && core.busy());
+    core.open_full_steam_library()?;
+    assert!(!core.pending_launch.contains_key("steam"));
     let cancel = page(&core).revision;
     core.updater.frontend.progress = "正在下载 · 42%".into();
     core.render_page(HOME)?;

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
@@ -92,6 +93,7 @@ struct ControlRequest {
 
 pub struct SteamClient {
     settings: SteamSettings,
+    root_identity: (u64, u64),
     token: String,
     bootstrap: Option<Child>,
     started: Option<Instant>,
@@ -115,6 +117,7 @@ impl SteamClient {
         settings.wrapper =
             executable(&settings.wrapper).map_err(|_| LauncherError::SteamUnavailable)?;
         Ok(Self {
+            root_identity: steam_root_identity(&settings.steam_root)?,
             settings,
             token: Uuid::new_v4().to_string(),
             bootstrap: None,
@@ -210,6 +213,7 @@ impl SteamClient {
                 if state != SteamStatus::Stopped || self.has_steam_helpers(&processes) {
                     return Err(LauncherError::SteamExternalClient);
                 }
+                self.root_identity = steam_root_identity(&self.settings.steam_root)?;
                 self.token = Uuid::new_v4().to_string();
                 self.relaunched = 0;
                 #[cfg(target_os = "linux")]
@@ -238,6 +242,50 @@ impl SteamClient {
             self.send(client, &["-ifrunning", "steam://open/library"])?;
         }
         Ok(state)
+    }
+
+    pub fn open_library_before(
+        &mut self,
+        client: ProcessIdentity,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.send_before(
+            client,
+            &["-ifrunning", "steam://open/library"],
+            Some(deadline),
+        )?;
+        Ok(())
+    }
+
+    pub fn install_in_client(
+        &mut self,
+        id: u32,
+        root: &Path,
+        client: ProcessIdentity,
+        deadline: Instant,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let id = app_id(&id.to_string())?;
+        if root != self.settings.steam_root || steam_root_identity(root)? != self.root_identity {
+            return Err(LauncherError::SteamActivityUnknown);
+        }
+        let root_identity = self.root_identity;
+        self.send_checked(
+            client,
+            &["-ifrunning", &format!("steam://install/{id}")],
+            Some(deadline),
+            || {
+                check()?;
+                if steam_root_identity(root)? != root_identity {
+                    return Err(LauncherError::SteamActivityUnknown);
+                }
+                if process::inspect_process(client.pid).ok() != Some(client) {
+                    return Err(LauncherError::SteamExternalClient);
+                }
+                Ok(())
+            },
+        )?;
+        Ok(())
     }
 
     pub fn open_app(&mut self, id: &str) -> Result<SteamAppRun> {
@@ -690,6 +738,9 @@ impl SteamClient {
             return Err(LauncherError::SteamNotReady);
         }
         check()?;
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(LauncherError::SteamNotReady);
+        }
         let mut child = self.spawn_control(args)?;
         let identity = process::inspect_process(child.id());
         if !matches!(child.try_wait(), Ok(Some(_))) {
@@ -1074,6 +1125,14 @@ pub(crate) fn steam_helper(process: &Process) -> bool {
             | "steamservice"
             | "steam_crash_upl"
     )
+}
+
+fn steam_root_identity(path: &Path) -> Result<(u64, u64)> {
+    let meta = fs::symlink_metadata(path).map_err(|_| LauncherError::SteamUnavailable)?;
+    if !meta.is_dir() {
+        return Err(LauncherError::SteamUnavailable);
+    }
+    Ok((meta.dev(), meta.ino()))
 }
 
 fn valid_display(display: &str) -> bool {

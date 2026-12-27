@@ -211,6 +211,7 @@ pub enum Route {
     Updates,
     System,
     Storage,
+    SteamList,
     Power,
     Hidden,
     Appearance,

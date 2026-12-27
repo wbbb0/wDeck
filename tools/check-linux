@@ -62,6 +62,11 @@ for size in 1024x768 1280x720; do
         python3 -B tools/test-bottom-keyboard.py "$bin/wdeck-shell"
     "${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp +extension RANDR +extension GLX" \
         python3 -B tools/storage-ui-smoke.py "$bin/wdeck-home" "$scratch/out/storage-$size"
+    "${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp +extension RANDR +extension GLX" \
+        env WD_STORAGE_BIN="$bin" WD_STEAM_LIST_FIXTURE="$scratch/out/steam-list-$size.json" \
+        cargo test --locked -p wdeck-session steam_list_actor -- --ignored
+    "${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp +extension RANDR +extension GLX" \
+        python3 -B tools/test-steam-list.py "$bin/wdeck-home" "$scratch/out/steam-list-$size.json"
 done
 cc -Wall -Wextra -Werror tests/fixtures/editor-clipboard.c -o "$scratch/clipboard" -lX11
 "${ns[@]}" dbus-run-session -- "${x[@]}" env XMODIFIERS=@im=none LC_ALL=C.UTF-8 \

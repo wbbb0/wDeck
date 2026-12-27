@@ -6,6 +6,8 @@ mod game;
 pub(crate) mod proxy;
 mod quick_layout;
 mod sidebar_settings;
+#[cfg(test)]
+mod steam_list_tests;
 mod system;
 mod update_center;
 #[cfg(test)]
@@ -108,6 +110,7 @@ pub(super) enum View {
     LibraryTransfer(uuid::Uuid),
     Remove(String),
     SteamInstall(String),
+    SteamList,
     Saves(String),
     Layout(Option<String>),
     Sensitivity,
@@ -583,6 +586,9 @@ impl Core {
     }
     fn clear(&mut self, r: Role) {
         if r == Role::Home {
+            if self.pages.view(r) == Some(View::SteamList) {
+                self.steam_list_leave();
+            }
             self.disk.leave();
             self.pages.retained_home_device = false;
         }
@@ -650,13 +656,17 @@ impl Core {
             return self.return_from_layer();
         }
         let removed = stack.pop();
+        let empty = stack.is_empty();
         if removed == Some(View::Disk(disk::Screen::Overview)) {
             self.disk.leave();
+        }
+        if removed == Some(View::SteamList) {
+            self.steam_list_leave();
         }
         if removed == Some(View::Proxy) && self.pages.proxy.idle() {
             self.pages.proxy = proxy::State::default();
         }
-        if stack.is_empty() {
+        if empty {
             self.clear(role);
         } else {
             self.render_page(role)?;
@@ -676,6 +686,7 @@ impl Core {
             }
             Some(View::Repair(id)) => self.repair_back(id),
             Some(View::LibraryTransfer(_)) => self.transfer_back(),
+            Some(View::SteamList) => self.steam_list_back(),
             Some(View::Import(ref id)) => {
                 let out = self.workflow.back(&self.db, id)?;
                 self.import_result(out, true)
@@ -706,6 +717,8 @@ impl Core {
             Route::Updates => self.push(r, View::Updates(updater::Screen::Hub)),
             Route::System => self.push(r, View::System(SettingsCategory::Network)),
             Route::Storage => self.push(r, View::Storage),
+            Route::SteamList if r == Role::Home => self.open_steam_list(),
+            Route::SteamList => Ok(()),
             Route::Disk if r == Role::Home && self.pages.view(r).is_none() => {
                 self.scan_disk(false)?;
                 self.push(r, View::Disk(disk::Screen::Overview))
@@ -764,6 +777,7 @@ impl Core {
             View::LibraryTransfer(id) => self.transfer_page(*id),
             View::Remove(id) => self.remove_page(&self.game(id)?),
             View::SteamInstall(id) => self.steam_install_page(&self.game(id)?),
+            View::SteamList => self.steam_list_page(),
             View::Device(section) => {
                 let ticket = self.pages.next();
                 self.pages.retire_device(r);
@@ -1407,6 +1421,7 @@ impl Core {
             }
             View::Repair(id) => self.repair_field(*id, key),
             View::LibraryTransfer(id) => self.transfer_field(*id, key, value),
+            View::SteamList => self.steam_list_field(key, &value),
             _ => self.system_field(r, view, key, value),
         }
     }

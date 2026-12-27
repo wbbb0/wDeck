@@ -259,6 +259,7 @@ impl Core {
         let mut p = Page::new(format!("details.{}", i.id), &i.name).style(Style::Detail);
         let game = g.game(false);
         describe_catalog(&mut p, &game, &i.details.released);
+        p.push(self.monitor.playtime.field(&self.db, i.id));
         p.push(
             Field::new("origin", "运行方式")
                 .value(game.origin())

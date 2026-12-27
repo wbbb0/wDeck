@@ -1,0 +1,259 @@
+use super::*;
+use crate::focus::{Layer, Scene};
+use wdeck_platform::{WindowInfo, WindowKind};
+use wdeck_protocol::Role;
+
+fn memory() -> Connection {
+    let db = Connection::open_in_memory().unwrap();
+    install_schema(&db).unwrap();
+    db
+}
+
+#[test]
+fn switching_excludes_pauses_and_keeps_fractions_across_checkpoints() {
+    let db = memory();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut clock = Clock::default();
+    let start = Instant::now();
+    let t = |seconds| start + Duration::from_secs(seconds);
+    let fraction = Duration::from_nanos(570);
+    clock.observe(&db, Some(a), start);
+    clock.observe(&db, Some(a), t(1));
+    clock.observe(&db, None, t(4) + fraction);
+    clock.observe(&db, Some(b), t(11));
+    clock.observe(&db, Some(a), t(25));
+    clock.checkpoint(&db, t(59));
+    assert_eq!(
+        Clock::default().total(&db, a, t(60)).unwrap(),
+        Duration::ZERO
+    );
+    let total = Duration::from_secs(39) + fraction;
+    for _ in 0..5 {
+        assert_eq!(clock.total(&db, a, t(60)).unwrap(), total);
+    }
+    clock.checkpoint(&db, t(60));
+    assert_eq!(clock.total(&db, a, t(60)).unwrap(), total);
+    clock.observe(&db, Some(b), t(60) + fraction);
+    clock.closed(&db, &a.to_string(), t(61));
+    assert_eq!(clock.active.unwrap().0, b);
+    clock.closed(&db, &b.to_string(), t(70) + fraction);
+    clock.finish(&db, t(1000));
+    clock.finish(&db, t(2000));
+    let reopened = Clock::default();
+    assert_eq!(reopened.total(&db, a, t(2000)).unwrap(), total + fraction);
+    assert_eq!(
+        reopened.total(&db, b, t(2000)).unwrap(),
+        Duration::from_secs(24)
+    );
+}
+
+#[test]
+fn failed_transaction_is_retried_once_without_duplicates() {
+    let db = memory();
+    db.execute_batch(
+        "CREATE TRIGGER busy BEFORE INSERT ON local_playtime
+       WHEN EXISTS(SELECT 1 FROM local_playtime) BEGIN SELECT RAISE(ABORT, 'busy'); END;",
+    )
+    .unwrap();
+    let mut clock = Clock::default();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let start = Instant::now();
+    let t = |seconds| start + Duration::from_secs(seconds);
+    clock.observe(&db, Some(a), start);
+    clock.observe(&db, Some(b), t(14));
+    clock.checkpoint(&db, t(60));
+    assert!(clock.failed);
+    assert_eq!(clock.pending.len(), 1);
+    assert_eq!(clock.active, Some((b, t(14))));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM local_playtime", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    db.execute_batch("DROP TRIGGER busy").unwrap();
+    clock.closed(&db, &b.to_string(), t(70));
+    clock.checkpoint(&db, t(119));
+    assert!(clock.failed);
+    clock.checkpoint(&db, t(120));
+    assert!(!clock.failed);
+    assert!(clock.pending.is_empty() && clock.due.is_none());
+    assert_eq!(
+        clock.total(&db, a, t(140)).unwrap(),
+        Duration::from_secs(14)
+    );
+    assert_eq!(
+        clock.total(&db, b, t(140)).unwrap(),
+        Duration::from_secs(56)
+    );
+}
+
+#[test]
+fn detail_is_read_only_handles_long_times_and_old_v5_reopens() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db.sqlite");
+    let id = Uuid::new_v4();
+    {
+        let db = Connection::open(&path)?;
+        crate::db::configure(&db)?;
+        let mut clock = Clock::default();
+        let field = clock.field(&db, id);
+        assert_eq!(field.value, "暂无记录");
+        assert!(field.disabled);
+        assert_eq!(display(Duration::from_nanos(1)), "不到 1 分钟");
+        assert_eq!(display(Duration::from_secs(120)), "2 分钟");
+        assert_eq!(display(Duration::from_secs(3600)), "1 小时");
+        let start = Instant::now();
+        clock.observe(&db, Some(id), start);
+        clock.finish(&db, start + Duration::from_secs(3600 * 1550 + 500));
+        assert_eq!(
+            db.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?,
+            5
+        );
+    }
+    let db = Connection::open(&path)?;
+    crate::db::configure(&db)?;
+    let clock = Clock::default();
+    assert_eq!(clock.field(&db, id).value, "1550 小时 8 分钟");
+    assert_eq!(clock.field(&db, Uuid::new_v4()).value, "暂无记录");
+    db.execute_batch("DROP TABLE local_playtime")?;
+    assert_eq!(clock.field(&db, id).value, "暂时无法读取");
+    Ok(())
+}
+
+#[test]
+fn passive_notifications_keep_time_only_for_the_verified_main_window() {
+    let (tx, _rx) = crossbeam_channel::bounded(1);
+    let ui = Clients::new(tx);
+    let mut tasks = Tasks::default();
+    let mut clock = Clock::default();
+    let id = Uuid::new_v4();
+    let mut focus = Focus::default();
+    focus.epoch = 11;
+    focus.current = Some(Scene {
+        base: Target {
+            task: id.to_string(),
+            role: None,
+            window: 501,
+            app_id: 0,
+        },
+        layer: None,
+    });
+    assert!(candidate(&focus, false).is_none());
+    focus.confirmed = true;
+    let active = |f: &Focus, c: &mut Clock, t: &Tasks| {
+        candidate(f, false).and_then(|target| c.verify(&ui, t, f.epoch, target))
+    };
+    assert!(active(&focus, &mut clock, &tasks).is_none());
+    clock.recheck();
+    tasks.windows.push(WindowInfo {
+        window: 501,
+        pid: 12,
+        pid_verified: true,
+        start_time: Some(48),
+        transient_for: None,
+        kind: WindowKind::Normal,
+        override_redirect: false,
+        modal: false,
+        app_id: 0,
+        class: String::new(),
+        title: String::new(),
+        mapped: true,
+        overlay: false,
+        supports_delete: true,
+    });
+    assert!(active(&focus, &mut clock, &tasks).is_none());
+    clock.recheck();
+    tasks.groups.insert(
+        id.to_string(),
+        vec![wdeck_launcher::ProcessIdentity {
+            pid: 12,
+            start_ticks: 48,
+        }],
+    );
+    assert_eq!(active(&focus, &mut clock, &tasks), Some(id));
+    assert!(candidate(&focus, true).is_none());
+    for (host, passive) in [
+        (Role::Shell, true),
+        (Role::Shell, false),
+        (Role::Switcher, false),
+    ] {
+        focus.current.as_mut().unwrap().layer = Some(Layer::new(host, 7, passive));
+        assert_eq!(active(&focus, &mut clock, &tasks), passive.then_some(id));
+    }
+    focus.current.as_mut().unwrap().layer = None;
+    tasks.windows[0].kind = WindowKind::Dialog;
+    clock.recheck();
+    assert!(active(&focus, &mut clock, &tasks).is_none());
+    tasks.windows[0].kind = WindowKind::Normal;
+    assert_eq!(active(&focus, &mut clock, &tasks), None); // cached rejection
+    clock.recheck();
+    assert_eq!(active(&focus, &mut clock, &tasks), Some(id));
+    tasks.windows[0].start_time = Some(75);
+    clock.recheck();
+    assert!(active(&focus, &mut clock, &tasks).is_none());
+    focus.epoch += 1;
+    focus.current.as_mut().unwrap().base.task = "steam".into();
+    assert!(active(&focus, &mut clock, &tasks).is_none());
+}
+
+#[test]
+fn full_batch_with_an_active_game_retries_without_waiting_for_a_busy_writer() -> anyhow::Result<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("busy.sqlite");
+    let db = Connection::open(&path)?;
+    crate::db::configure(&db)?;
+    let rival = Connection::open(&path)?;
+    rival.execute_batch("BEGIN IMMEDIATE")?;
+    let mut clock = Clock::default();
+    for _ in 0..MAX_PENDING {
+        clock
+            .pending
+            .insert(Uuid::new_v4(), Duration::from_secs(1234));
+    }
+    let id = Uuid::new_v4();
+    let start = Instant::now();
+    clock.observe(&db, Some(id), start);
+    db.busy_timeout(Duration::from_secs(2))?;
+    let before = Instant::now();
+    clock.checkpoint(&db, start + INTERVAL);
+    assert!(before.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        db.pragma_query_value(None, "busy_timeout", |r| r.get::<_, i64>(0))?,
+        2000
+    );
+    assert!(clock.failed);
+    assert_eq!(clock.pending.len(), MAX_PENDING);
+    assert_eq!(clock.active, Some((id, start)));
+    rival.execute_batch("ROLLBACK")?;
+    clock.checkpoint(&db, start + INTERVAL * 2);
+    assert!(!clock.failed);
+    assert!(clock.pending.is_empty());
+    assert_eq!(clock.total(&db, id, start + INTERVAL * 2)?, INTERVAL * 2);
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM local_playtime", [], |r| r
+            .get::<_, i64>(0))?,
+        MAX_PENDING as i64 + 1
+    );
+    clock.finish(&db, start + INTERVAL * 2);
+    assert_eq!(
+        Clock::default().total(&db, id, start + INTERVAL * 3)?,
+        INTERVAL * 2
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_sleep_and_keyboard_teardown_stop_playtime() {
+    let now = Instant::now();
+    let mut idle = crate::idle::State::default();
+    let mut keyboard = crate::osk::Keyboard::default();
+    assert!(!covered_by_system(&idle, &keyboard, now));
+    idle.begin_explicit_sleep();
+    assert!(covered_by_system(&idle, &keyboard, now));
+    idle.finish_explicit_sleep(false);
+    assert!(!covered_by_system(&idle, &keyboard, now));
+    keyboard.exit = Some(crossbeam_channel::never());
+    assert!(covered_by_system(&idle, &keyboard, now));
+}

@@ -176,6 +176,9 @@ impl State {
     pub fn paused(&self, task: &str) -> bool {
         self.runs.get(task).is_some_and(|r| r.paused)
     }
+    pub(super) fn awake(&self, task: &str) -> bool {
+        self.runs.get(task).is_none_or(Run::awake)
+    }
     pub fn verify_windows(&mut self, tasks: &Tasks) {
         for (task, run) in &mut self.runs {
             if run.intent.wants_pause() && !can_pause_window(tasks, task) {

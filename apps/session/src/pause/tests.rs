@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn playtime_only_resumes_after_acknowledged_thaw() {
+    let mut s = State::new(PauseMode::Auto);
+    assert!(s.awake("game"));
+    s.runs.insert("game".into(), Run::default());
+    s.runs["game"].intent.request(true, &s.worker);
+    assert!(!s.awake("game"));
+    s.runs["game"].intent.request(false, &s.worker);
+    assert!(!s.awake("game"));
+    let r = s.runs.get_mut("game").unwrap();
+    assert!(r.accept(&worker::Reply {
+        run: r.id,
+        revision: r.intent.revision(),
+        state: Actual::Running,
+    }));
+    assert!(s.awake("game"));
+}
+
+#[test]
 fn only_registered_games_can_inherit_automatic_freezing() {
     assert_eq!(policy(&[], PauseMode::Auto, "home"), None);
     assert_eq!(

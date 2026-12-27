@@ -1132,6 +1132,7 @@ impl Core {
         Ok(())
     }
     fn forget_run(&mut self, id: &str) -> Result<()> {
+        self.monitor.playtime.closed(&self.db, id, Instant::now());
         self.launch_focused(id);
         self.monitor.motion.forget_anchor(id);
         self.focus.forget(id);
@@ -1150,6 +1151,7 @@ impl Core {
         Ok(())
     }
     pub(super) fn runtime(&mut self, event: Update) -> Result<()> {
+        self.monitor.playtime.recheck();
         let steam_refresh = match &event {
             Update::Steam { .. }
             | Update::SteamStarting

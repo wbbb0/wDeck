@@ -22,6 +22,7 @@ mod notices;
 mod osk;
 mod pages;
 mod pause;
+mod playtime;
 mod previews;
 mod repair;
 mod resources;
@@ -168,6 +169,7 @@ impl Services {
 }
 #[derive(Default)]
 struct Monitoring {
+    playtime: playtime::Clock,
     motion: motion::Motion,
     preview_timer: Option<Receiver<Instant>>,
     departing_preview: Option<u64>,
@@ -574,6 +576,7 @@ impl Core {
         }
     }
     fn tick(&mut self) -> Result<()> {
+        self.monitor.playtime.checkpoint(&self.db, Instant::now());
         self.pause_tick()?;
         self.network_tick();
         self.update_tick()?;
@@ -753,6 +756,7 @@ impl Core {
             if self.monitor.native_epoch.is_some() {
                 self.sync_native()?;
             }
+            self.track_playtime();
         }
         Ok(())
     }
@@ -843,6 +847,7 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
     let (update, clients) = bounded(192);
     let mut core = Core::create(paths, managed, tx, update)?;
     let result = core.serve(rx, clients);
+    core.monitor.playtime.finish(&core.db, Instant::now());
     core.notices.shutdown();
     result?;
     if managed && core.monitor.sequence > 0 && !core.busy() {

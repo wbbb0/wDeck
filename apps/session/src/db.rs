@@ -224,6 +224,7 @@ impl Paths {
 }
 pub(super) fn configure(db: &Connection) -> Result<()> {
     migration::configure(db)?;
+    crate::playtime::install_schema(db)?;
     wdeck_archive_ui::install_schema(db)
 }
 pub fn now() -> i64 {
@@ -684,6 +685,37 @@ mod tests {
             let old: Options = serde_json::from_value(serde_json::json!({"pause": value}))?;
             assert_eq!(old.pause, Some(mode));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn version_five_record_rewrite_does_not_own_playtime() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("library.sqlite");
+        let db = Connection::open(&path)?;
+        configure(&db)?;
+        let i = record();
+        let tx = db.unchecked_transaction()?;
+        register(&tx, &i)?;
+        tx.commit()?;
+        let id = i.id.to_string();
+        db.execute("INSERT INTO local_playtime VALUES(?1, 60000000000)", [&id])?;
+        drop(db);
+        let db = Connection::open(&path)?;
+        // The v5 startup path before local_playtime existed.
+        migration::configure(&db)?;
+        wdeck_archive_ui::install_schema(&db)?;
+        let mut r = get(&db, &id)?.unwrap();
+        r.favorite = true;
+        save(&db, &r)?;
+        drop(db);
+        let db = Connection::open(&path)?;
+        configure(&db)?;
+        assert!(get(&db, &id)?.unwrap().favorite);
+        assert_eq!(
+            crate::playtime::Clock::default().field(&db, i.id).value,
+            "1 分钟"
+        );
         Ok(())
     }
 

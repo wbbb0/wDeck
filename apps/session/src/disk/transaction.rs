@@ -320,6 +320,10 @@ mod tests {
         old.last_played = 321;
         old.install.art.cover = "original-cover".into();
         db::save(&db, &old)?;
+        db.execute(
+            "INSERT INTO local_playtime VALUES (?1, 126000000000)",
+            [old.id()],
+        )?;
         let op = Uninstall::new(&old)?;
         op.begin(&db)?;
         let isolated = op.isolate(op.target().prepare(&[])?)?;
@@ -366,6 +370,9 @@ mod tests {
         assert_eq!(restored.install.name, old.install.name);
         assert_eq!(restored.install.art, old.install.art);
         assert_eq!(restored.last_played, old.last_played);
+        let clock = crate::playtime::Clock::default();
+        assert_eq!(clock.field(&db, restored.install.id).value, "2 分钟");
+        assert_eq!(clock.field(&db, candidate.install.id).value, "暂无记录");
         assert!(restored.favorite && restored.available);
         assert_eq!(restored.install.category, candidate.install.category);
         assert_eq!(restored.install.entry, candidate.install.entry);

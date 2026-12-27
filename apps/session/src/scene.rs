@@ -783,6 +783,7 @@ impl Core {
                     })
                     .collect();
                 self.tasks.windows = windows;
+                self.monitor.playtime.recheck();
                 self.tasks.prune_windows();
                 self.pause.verify_windows(&self.tasks);
                 if self.focus.closing.is_some_and(|closing| {

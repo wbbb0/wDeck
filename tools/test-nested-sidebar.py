@@ -118,6 +118,15 @@ def exercise(link, window, output):
     ping(107)
     navigate("y")
     expect(link, {"Pause": dict(id=game["id"], run="run-3", paused=True)}, 1)
+    # A foreground pause commits Home underneath the same switcher. Selection
+    # follows the run even after it loses the foreground flag.
+    activation(2, False)
+    tasks(dict(game, foreground=False, paused=True, subtitle="已暂停"))
+    smoke["switcher_motion"](link, 2)
+    ping(108)
+    assert xd("getwindowfocus").strip() == str(window)
+    navigate("y")
+    expect(link, {"Pause": dict(id=game["id"], run="run-3", paused=False)}, 2)
     navigate("left")
 
     cards = [card(i) for i in range(14)]

@@ -66,7 +66,7 @@ impl Run {
         } else if (returning || (self.foreground && (automatic || manual))) && self.close.is_none()
         {
             self.manual = manual || (returning && self.manual);
-            self.due = Some(now + GRACE);
+            self.due = Some(if manual { now } else { now + GRACE });
         }
         self.foreground = foreground;
     }
@@ -93,10 +93,16 @@ pub(super) struct State {
     default: PauseMode,
     runs: HashMap<String, Run>,
     worker: worker::Worker,
-    // An explicit pause of the base game is conditional on reaching Home.
-    to_home: Option<(Uuid, u64)>,
+    // Only the requested rebase under the original switcher may freeze this run.
+    pending: Option<ManualPause>,
     handoff: Option<Handoff>,
     pub timer: Option<Receiver<Instant>>,
+}
+
+struct ManualPause {
+    run: Uuid,
+    epoch: u64,
+    switcher: u32,
 }
 
 impl State {
@@ -105,7 +111,7 @@ impl State {
             default,
             runs: HashMap::new(),
             worker: worker::Worker::new(),
-            to_home: None,
+            pending: None,
             handoff: None,
             timer: None,
         }
@@ -147,12 +153,25 @@ impl State {
             .min()
             .map(crossbeam_channel::at);
     }
-    pub fn continue_home(&mut self, previous: u64, epoch: u64) {
-        if let Some((_, expected)) = &mut self.to_home {
-            if *expected == previous {
-                *expected = epoch;
-            }
+    pub fn waiting_for_home(&self, epoch: u64, switcher: Option<u32>) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.epoch == epoch && Some(p.switcher) == switcher)
+    }
+
+    pub fn continue_home(&mut self, epoch: u64) {
+        if let Some(pending) = &mut self.pending {
+            pending.epoch = epoch;
         }
+    }
+
+    fn take_manual(&mut self, epoch: u64, scene: &focus::Scene) -> Option<Uuid> {
+        let pending = self.pending.take()?;
+        (pending.epoch == epoch
+            && scene.base.role == Some(Role::Home)
+            && scene.switcher() == Some(pending.switcher)
+            && !scene.sidebar_over_switcher())
+        .then_some(pending.run)
     }
     pub fn paused(&self, task: &str) -> bool {
         self.runs.get(task).is_some_and(|r| r.paused)
@@ -258,8 +277,18 @@ impl Core {
             run.wake(&self.pause.worker);
         } else if run.foreground {
             let id = run.id;
-            self.go("home")?;
-            self.pause.to_home = Some((id, self.focus.epoch));
+            let Some(host) = self.focus.current.as_ref().and_then(focus::Scene::switcher) else {
+                return Ok(());
+            };
+            if self.window_for(Role::Switcher) != Some(host) {
+                return Ok(());
+            }
+            self.home_under_switcher()?;
+            self.pause.pending = Some(ManualPause {
+                run: id,
+                epoch: self.focus.epoch,
+                switcher: host,
+            });
         } else {
             run.due = None;
             run.manual = true;
@@ -269,24 +298,15 @@ impl Core {
         Ok(())
     }
 
-    pub(super) fn pause_committed(&mut self, base: &focus::Target) {
+    pub(super) fn pause_committed(&mut self, scene: &focus::Scene) {
         let now = Instant::now();
-        let manual = self
-            .pause
-            .to_home
-            .take()
-            .filter(|(_, epoch)| *epoch == self.focus.epoch && base.role == Some(Role::Home));
+        let manual = self.pause.take_manual(self.focus.epoch, scene);
         for (task, run) in &mut self.pause.runs {
-            let foreground = task == &base.task;
+            let foreground = task == &scene.base.task;
             let automatic = run.foreground
                 && !foreground
                 && policy(&self.games, self.pause.default, task) == Some(PauseMode::Auto);
-            run.scene(
-                foreground,
-                now,
-                automatic,
-                manual.is_some_and(|(id, _)| id == run.id),
-            );
+            run.scene(foreground, now, automatic, manual == Some(run.id));
         }
         self.pause.schedule();
     }

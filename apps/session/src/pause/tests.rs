@@ -92,9 +92,40 @@ fn interrupted_return_rearms_but_explicit_resume_and_lost_window_do_not() {
 fn only_the_requested_cold_home_continuation_inherits_manual_pause() {
     let mut s = State::new(PauseMode::Manual);
     let id = Uuid::new_v4();
-    s.to_home = Some((id, 7));
-    s.continue_home(8, 9);
-    assert_eq!(s.to_home, Some((id, 7)));
-    s.continue_home(7, 8);
-    assert_eq!(s.to_home, Some((id, 8)));
+    let pending = || ManualPause {
+        run: id,
+        epoch: 7,
+        switcher: 77,
+    };
+    let mut scene = focus::Scene {
+        base: focus::Target::ui(Role::Home, 21, "home".into()),
+        layer: Some(focus::Layer::new(Role::Switcher, 77, false)),
+    };
+    s.pending = Some(pending());
+    assert!(!s.waiting_for_home(8, Some(77)));
+    assert!(!s.waiting_for_home(7, Some(78)));
+    assert!(s.waiting_for_home(7, Some(77)));
+    s.continue_home(8);
+    assert_eq!(s.take_manual(8, &scene), Some(id));
+    assert_eq!(s.take_manual(8, &scene), None);
+    s.pending = Some(pending());
+    assert_eq!(s.take_manual(8, &scene), None);
+    s.pending = Some(pending());
+    assert_eq!(s.take_manual(7, &scene.with_sidebar(true).unwrap()), None);
+    s.pending = Some(pending());
+    scene.layer = None;
+    assert_eq!(s.take_manual(7, &scene), None);
+}
+
+#[test]
+fn explicit_pause_is_due_on_commit_and_background_resume_sticks() {
+    let now = Instant::now();
+    let mut r = Run::default();
+    r.scene(true, now, false, false);
+    r.scene(false, now, true, true);
+    assert!(r.manual);
+    assert_eq!(r.due, Some(now));
+    r.wake(&worker::Worker::new());
+    r.scene(false, now, true, false);
+    assert!(r.due.is_none());
 }

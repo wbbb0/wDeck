@@ -611,6 +611,38 @@ mod tests {
         assert!(f.valid(epoch, Role::Home));
     }
     #[test]
+    fn replacing_a_game_under_the_switcher_keeps_the_same_host_and_history() {
+        let mut f = Focus::default();
+        let mut game = scene("game", 45);
+        game.base.role = None;
+        focus(&mut f, game.clone());
+        game.layer = Some(Layer::new(Role::Switcher, 77, false));
+        focus(&mut f, game.clone());
+        let old = f.epoch;
+        let home = Scene {
+            base: scene("home", 21).base,
+            layer: game.layer,
+        };
+        let epoch = f.request(home);
+        assert!(matches!(
+            f.commands().as_slice(),
+            [Command::Layer {
+                window: 77,
+                base: 21,
+                mode: LayerMode::Active,
+                ..
+            }]
+        ));
+        assert!(f.ack_window(f.compositor, 77).is_some());
+        let compositor = f.output_ready(epoch).unwrap();
+        f.commit(compositor).unwrap();
+        assert!(!f.valid(old, Role::Switcher));
+        assert!(f.valid(epoch, Role::Switcher));
+        assert_eq!(f.base().unwrap().task, "home");
+        assert_eq!(f.last(|_| true), "game");
+    }
+
+    #[test]
     fn sidebar_reuses_the_switcher_and_excludes_stale_or_foreign_commands() {
         let mut focus_state = Focus::default();
         let mut grid = scene("demo", 45);

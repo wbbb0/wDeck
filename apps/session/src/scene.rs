@@ -574,6 +574,12 @@ impl Core {
         }
         .filter(|base| self.focus.closing != Some(base.window))
     }
+    pub(super) fn home_under_switcher(&mut self) -> Result<()> {
+        if self.window_for(Role::Home).is_none() {
+            return self.wait_for(Role::Home, "home", false);
+        }
+        self.switcher_over("home")
+    }
     pub(super) fn switcher_over(&mut self, id: &str) -> Result<()> {
         let base = self.switcher_target(id);
         let Some(base) = base else {
@@ -696,13 +702,16 @@ impl Core {
             self.switcher_over(&id)
         } else if role.is_layer() {
             self.layer(role, passive)
-        } else {
-            let previous = self.focus.epoch;
-            self.go(&id)?;
-            if role == Role::Home {
-                self.pause.continue_home(previous, self.focus.epoch);
-            }
+        } else if role == Role::Home
+            && self
+                .pause
+                .waiting_for_home(self.focus.epoch, self.window_for(Role::Switcher))
+        {
+            self.home_under_switcher()?;
+            self.pause.continue_home(self.focus.epoch);
             Ok(())
+        } else {
+            self.go(&id)
         }
     }
     fn released(&mut self) -> Result<()> {
@@ -1274,7 +1283,7 @@ impl Core {
     fn activated(&mut self, s: Scene, retained: bool, same_sidebar: bool) -> Result<()> {
         self.focus_guard.cancel();
         self.trace("active");
-        self.pause_committed(&s.base);
+        self.pause_committed(&s);
         self.ui.resources.focus(&s);
         let owner = s.owner();
         let generation = self.focus.epoch;

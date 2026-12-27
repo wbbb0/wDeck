@@ -9,6 +9,8 @@ import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover
 import {Keycap, Editor, PrimaryKeyboard, TouchPanel, WordBar} from "keyboard.slint";
 export {WordBar}
 import {Sidebar,Switcher,TaskArt,NoticeCard} from "layers.slint";
+import {SidebarIndicators} from "sidebar-status.slint";
+export {SidebarIndicators}
 import {LaunchVisual,LaunchScreen} from "launch.slint";
 import {ScrollInput} from "scroll.slint";
 import {DeviceMapView, MapData, MapFace} from "device-map.slint";
@@ -106,6 +108,8 @@ export component Deck inherits Window {
     in property <bool> library-focus-direct;
     in property <bool> favorite-focus-direct;
     in property <string> status;
+    in property <SidebarIndicators> sidebar-indicators:{battery-percent:-1};
+    in property <bool> quiet;
     in property <bool> wifi;
     in property <bool> bluetooth;
     in property <bool> unread;
@@ -155,6 +159,7 @@ export component Deck inherits Window {
     in property <float> measure-width;
     out property <float> document-height:ruler.height/Palette.u;
     out property <float> sidebar-width:Palette.sidebar-content/Palette.u;
+    out property <float> sidebar-view-height:(self.height - Palette.sidebar-status-height - Palette.sidebar-footer-height)/Palette.u;
     ruler:=Document {
         visible:false;x:0px;y:0px;width:max(1px,root.measure-width*Palette.u);
         heading:root.measure-title;content:root.measure-body;
@@ -274,7 +279,7 @@ export component Deck inherits Window {
     out property <float> view-w:self.width/Palette.u;
     private property <bool> dialog-buttons:dialog-data.buttons.length>0 && !dialog-footer;
     out property <float> full-h:self.height/Palette.u;
-    private property <length> dialog-foot:sidebar-view ? 53*Palette.u : foot;
+    private property <length> dialog-foot:sidebar-view ? Palette.sidebar-footer-height : foot;
     out property <float> dialog-h:(self.height - dialog-foot)/Palette.u;
     out property <float> view-h:content/Palette.u;
 
@@ -285,16 +290,18 @@ export component Deck inherits Window {
         : !sheet-mode ? Palette.sidebar-content : self.width - (settings-page && settings-wide ? category-width*Palette.u : 0px)
             - (source-sheet.capacity.map-width + source-sheet.capacity.gutter)*Palette.u;
     private property <length> source-height: self.height - (dialog-buttons ? 0px : dialog-foot);
+    private property <length> dropdown-sidebar-inset: !dropdown-in-dialog && sidebar-view && !floating-reader && !wide-editor
+        ? Palette.sidebar-status-height : 0px;
     private property <length> source-top: dropdown-in-dialog
         ? max(12*Palette.u,(source-height - (source-sheet.extent + source-sheet.foot + source-sheet.button-height)*Palette.u)/2)
-        : head + source-sheet.capacity.header*Palette.u;
+        : head + dropdown-sidebar-inset + source-sheet.capacity.header*Palette.u;
     private property <length> row-y:source-top + (source-row.top - source-sheet.scroll)*Palette.u;
     private property <length> cell-pitch: (source-width - (source-sheet.pad*2 - source-sheet.gap)*Palette.u
         - (!dropdown-in-dialog && sheet-mode && source-sheet.image.width>0 ? source-width*0.31 + 24*Palette.u : 0px))
         / max(1,source-row.columns);
     private property <length> row-right: (dropdown-in-dialog ? (self.width + source-width)/2 : self.width)
         - source-sheet.pad*Palette.u - max(0,source-row.columns - source-row.column - 1)*cell-pitch;
-    private property <length> above: row-y - 16*Palette.u;
+    private property <length> above: row-y - dropdown-sidebar-inset - 16*Palette.u;
     private property <length> below: self.height - dialog-foot - row-y - (source-sheet.row-height + 16)*Palette.u;
     out property <float> dropdown-h: clamp(max(above,below)/Palette.u,68,306);
     public pure function launch-entry(index: int, kind: HomeEntry, settled: bool) -> LaunchBounds {
@@ -513,6 +520,7 @@ export component Deck inherits Window {
     }
     if sidebar-view && active && !wide-editor && !floating-reader : Sidebar {
         tabs:root.shelf-tabs;power=>{root.action("Power");}
+        indicators:root.sidebar-indicators;quiet:root.quiet;
         progress:root.sidebar-progress;
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
         opened:root.active && !root.closing && !root.dropdown;modal:root.modal;backed-dialog:root.backed-dialog; tab:root.tab;on-rail:root.on-rail;power-focused:root.sidebar-focus==SidebarFocus.power;data:root.data;hints:root.hints;
@@ -554,8 +562,18 @@ export component Deck inherits Window {
         x:0px;y:0px;width:root.width;height:root.height - root.dialog-foot;
         TouchArea {
             property <int> pressed-context;
-            pointer-event(e)=>{if e.kind==PointerEventKind.down {self.pressed-context=root.dialog-context;}}
-            clicked=>{if self.pressed-context==root.dialog-context {root.action("B");}}
+            property <bool> over-status:self.mouse-y<root.dropdown-sidebar-inset
+                && self.mouse-x>=root.width - Palette.sidebar-content - Palette.sidebar-rail;
+            property <bool> pressed-off-status;
+            pointer-event(e)=>{
+                if e.kind==PointerEventKind.down {
+                    self.pressed-context=root.dialog-context;
+                    self.pressed-off-status=!self.over-status;
+                }
+            }
+            clicked=>{
+                if self.pressed-off-status && !self.over-status && self.pressed-context==root.dialog-context {root.action("B");}
+            }
         }
         Sheet {
             dropdown:true;modal:true;data:root.dropdown-data;
@@ -565,7 +583,7 @@ export component Deck inherits Window {
             y:clamp(root.below>=self.height || root.below>=root.above
                 ? root.row-y + (root.source-sheet.row-height + 6)*Palette.u
                 : root.row-y - self.height - 6*Palette.u,
-                10*Palette.u,parent.height - self.height - 10*Palette.u);
+                max(10*Palette.u,root.dropdown-sidebar-inset),parent.height - self.height - 10*Palette.u);
             input-context:root.dialog-context;
             click(id)=>{root.click(id);}
             pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}

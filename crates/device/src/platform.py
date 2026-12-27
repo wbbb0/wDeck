@@ -500,7 +500,9 @@ def bt_snapshot(quick=False):
                  "powered": bool(props.get("Powered")), "discovering": bool(props.get("Discovering"))}
                 for path, interfaces in objects.items() if (props := interfaces.get(BLUEZ + ".Adapter1")) is not None]
     if quick:
-        return {"adapters": adapters[:8], "devices": []}
+        connected = any(bool(props.get("Connected")) for interfaces in objects.values()
+                        if (props := interfaces.get(BLUEZ + ".Device1")) is not None)
+        return {"adapters": adapters[:8], "devices": [], "connected": connected}
     devices = [{"id": str(path), "adapter": str(props["Adapter"]), "address": str(props.get("Address", "")),
                 "name": clean(props.get("Alias", props.get("Address", ""))), "kind": bt_kind(props),
                 "paired": bool(props.get("Paired")), "connected": bool(props.get("Connected"))}

@@ -31,11 +31,14 @@ fn switching_excludes_pauses_and_keeps_fractions_across_checkpoints() {
     for _ in 0..5 {
         assert_eq!(clock.total(&db, a, t(60)).unwrap(), total);
     }
+    assert_eq!(clock.run_elapsed(a, t(60)), Some(total));
     clock.checkpoint(&db, t(60));
     assert_eq!(clock.total(&db, a, t(60)).unwrap(), total);
+    assert_eq!(clock.run_elapsed(a, t(60)), Some(total));
     clock.observe(&db, Some(b), t(60) + fraction);
+    assert_eq!(clock.run_elapsed(a, t(61)), Some(total + fraction));
     clock.closed(&db, &a.to_string(), t(61));
-    assert_eq!(clock.active.unwrap().0, b);
+    assert_eq!(clock.active.unwrap().owner, b);
     clock.closed(&db, &b.to_string(), t(70) + fraction);
     clock.finish(&db, t(1000));
     clock.finish(&db, t(2000));
@@ -64,7 +67,10 @@ fn failed_transaction_is_retried_once_without_duplicates() {
     clock.checkpoint(&db, t(60));
     assert!(clock.failed);
     assert_eq!(clock.pending.len(), 1);
-    assert_eq!(clock.active, Some((b, t(14))));
+    assert_eq!(clock.active.unwrap().owner, b);
+    assert_eq!(clock.active.unwrap().unpersisted_since, t(14));
+    assert_eq!(clock.run_elapsed(a, t(60)), Some(Duration::from_secs(14)));
+    assert_eq!(clock.run_elapsed(b, t(60)), Some(Duration::from_secs(46)));
     assert_eq!(
         db.query_row("SELECT count(*) FROM local_playtime", [], |r| r
             .get::<_, i64>(0))
@@ -73,11 +79,13 @@ fn failed_transaction_is_retried_once_without_duplicates() {
     );
     db.execute_batch("DROP TRIGGER busy").unwrap();
     clock.closed(&db, &b.to_string(), t(70));
+    assert_eq!(clock.run_elapsed(b, t(70)), None);
     clock.checkpoint(&db, t(119));
     assert!(clock.failed);
     clock.checkpoint(&db, t(120));
     assert!(!clock.failed);
     assert!(clock.pending.is_empty() && clock.due.is_none());
+    assert_eq!(clock.run_elapsed(a, t(140)), Some(Duration::from_secs(14)));
     assert_eq!(
         clock.total(&db, a, t(140)).unwrap(),
         Duration::from_secs(14)
@@ -85,6 +93,72 @@ fn failed_transaction_is_retried_once_without_duplicates() {
     assert_eq!(
         clock.total(&db, b, t(140)).unwrap(),
         Duration::from_secs(56)
+    );
+}
+
+#[test]
+fn sidebar_uses_the_confirmed_base_run_for_both_hosts() {
+    let db = memory();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut clock = Clock::default();
+    let start = Instant::now();
+    let t = |seconds| start + Duration::from_secs(seconds);
+    clock.observe(&db, Some(a), t(0));
+    clock.observe(&db, None, t(63));
+    clock.observe(&db, Some(b), t(120));
+    clock.observe(&db, None, t(243));
+
+    let game = Scene {
+        base: Target {
+            task: a.to_string(),
+            role: None,
+            window: 501,
+            app_id: 0,
+        },
+        layer: None,
+    };
+    let mut focus = Focus::default();
+    focus.confirmed = true;
+    focus.current = Some(game.clone());
+    assert_eq!(clock.sidebar_minutes(&focus, t(350)), None);
+    focus.current.as_mut().unwrap().layer = Some(Layer::new(Role::Shell, 700, false));
+    assert_eq!(clock.sidebar_minutes(&focus, t(350)), Some(1));
+    focus.confirmed = false;
+    assert_eq!(clock.sidebar_minutes(&focus, t(350)), None);
+    focus.confirmed = true;
+
+    let mut switcher = game;
+    switcher.layer = Some(Layer::new(Role::Switcher, 701, false));
+    focus.current = Some(switcher.clone());
+    assert_eq!(clock.sidebar_minutes(&focus, t(350)), None);
+    focus.current = switcher.with_sidebar(true);
+    assert_eq!(clock.sidebar_minutes(&focus, t(350)), Some(1));
+    let nested = focus.current.as_mut().unwrap();
+    nested.base = Target {
+        task: b.to_string(),
+        role: None,
+        window: 502,
+        app_id: 0,
+    };
+    assert_eq!(clock.sidebar_minutes(&focus, t(350)), Some(2));
+
+    let scene = focus.current.as_mut().unwrap();
+    let base = scene.base.clone();
+    scene.base = Target::ui(Role::Home, 100, "home".into());
+    assert_eq!(clock.sidebar_minutes(&focus, t(350)), None);
+    focus.current.as_mut().unwrap().base.task = "window:502".into();
+    focus.current.as_mut().unwrap().base.role = None;
+    assert_eq!(clock.sidebar_minutes(&focus, t(350)), None);
+    focus.current.as_mut().unwrap().base = base;
+
+    clock.closed(&db, &b.to_string(), t(351));
+    assert_eq!(clock.sidebar_minutes(&focus, t(351)), None);
+    clock.observe(&db, Some(b), t(420));
+    clock.observe(&db, None, t(438));
+    assert_eq!(clock.sidebar_minutes(&focus, t(500)), Some(0));
+    assert_eq!(
+        clock.total(&db, b, t(500)).unwrap(),
+        Duration::from_secs(141)
     );
 }
 
@@ -226,12 +300,17 @@ fn full_batch_with_an_active_game_retries_without_waiting_for_a_busy_writer() ->
     );
     assert!(clock.failed);
     assert_eq!(clock.pending.len(), MAX_PENDING);
-    assert_eq!(clock.active, Some((id, start)));
+    assert_eq!(clock.active.unwrap().owner, id);
+    assert_eq!(clock.active.unwrap().unpersisted_since, start);
     rival.execute_batch("ROLLBACK")?;
     clock.checkpoint(&db, start + INTERVAL * 2);
     assert!(!clock.failed);
     assert!(clock.pending.is_empty());
     assert_eq!(clock.total(&db, id, start + INTERVAL * 2)?, INTERVAL * 2);
+    assert_eq!(
+        clock.run_elapsed(id, start + INTERVAL * 2),
+        Some(INTERVAL * 2)
+    );
     assert_eq!(
         db.query_row("SELECT count(*) FROM local_playtime", [], |r| r
             .get::<_, i64>(0))?,

@@ -3,6 +3,7 @@ import {FocusRing} from "focus.slint";
 import {Footer} from "chrome.slint";
 import {Sheet} from "sheet.slint";
 import {ScrollSurface,ScrollViewport} from "scroll.slint";
+import {SidebarStatus,SidebarIndicators} from "sidebar-status.slint";
 
 // The passive banner and its focused reader share an anchor. Clip only the
 // reveal, keeping text layout and the scroll viewport stable during motion.
@@ -66,6 +67,8 @@ component RailButton inherits Rectangle {
 
 export component Sidebar inherits Rectangle {
     in property <float> progress;
+    in property <SidebarIndicators> indicators;
+    in property <bool> quiet;
     in property <int> tab;
     in property <[ShelfItem]> tabs;
     in property <bool> on-rail;
@@ -91,11 +94,13 @@ export component Sidebar inherits Rectangle {
     clip:true;
     TouchArea {clicked=>{root.dismiss();}}
     panel:=Rectangle {
-        width:Palette.sidebar-content + 65*Palette.u;
+        width:Palette.sidebar-content + Palette.sidebar-rail;
         x:root.width - root.progress*self.width;
         background:Palette.paper;
         property <bool> interactive:root.opened && !root.modal;
-        rail:=Rectangle {x:0px;width:65*Palette.u;background:Palette.bg;
+        rail:=Rectangle {
+            x:0px;y:Palette.sidebar-status-height;width:Palette.sidebar-rail;height:parent.height - self.y;
+            background:Palette.bg;
             property <length> start:12*Palette.u;
             property <length> stride:69*Palette.u;
             Rectangle {x:parent.width - 1px;width:1px;background:Palette.line;}
@@ -111,7 +116,9 @@ export component Sidebar inherits Rectangle {
                 activate=>{root.power();}
             }
         }
-        content:=Sheet {x:rail.width;y:0px;width:parent.width - self.x; height:parent.height - 53*Palette.u;
+        content:=Sheet {
+            x:rail.width;y:Palette.sidebar-status-height;width:parent.width - self.x;
+            height:parent.height - self.y - Palette.sidebar-footer-height;
             visible:!root.modal || root.backed-dialog;
             external-focus:true;
             focus-active:panel.interactive && !root.on-rail;
@@ -122,15 +129,20 @@ export component Sidebar inherits Rectangle {
         if panel.interactive && (root.on-rail || content.has-focus-target) : FocusRing {
             property <length> margin:4*Palette.u;
             x:root.on-rail ? power-button.x - self.margin : content.x + content.focus-x;
-            y:root.on-rail ? (root.power-focused ? power-button.y : rail.start + root.tab*rail.stride) - self.margin : content.focus-y;
+            y:root.on-rail
+                ? rail.y + (root.power-focused ? power-button.y : rail.start + root.tab*rail.stride) - self.margin
+                : content.y + content.focus-y;
             width:root.on-rail ? power-button.width + 2*self.margin : content.focus-width;
             height:root.on-rail ? power-button.height + 2*self.margin : content.focus-height;
             radius:root.on-rail ? 14*Palette.u : content.focus-radius;
             direct:!root.on-rail && !root.data.ease;
         }
-        if !root.modal : Footer {x:65*Palette.u; width:parent.width - self.x; height:53*Palette.u; y:parent.height - self.height;
+        if !root.modal : Footer {
+            x:rail.width;width:parent.width - self.x;height:Palette.sidebar-footer-height;y:parent.height - self.height;
             actions:root.hints;compact:true;context:root.footer-context;
             hit(action,context)=>{root.hit(action,context);}}
+        SidebarStatus {x:0px;y:0px;width:parent.width;data:root.indicators;quiet:root.quiet;}
+        Rectangle {x:0px;y:0px;width:max(1px,Palette.u);height:parent.height;background:Palette.sidebar-edge;}
     }
 }
 export component TaskArt inherits Rectangle {

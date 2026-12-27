@@ -407,7 +407,7 @@ def exercise_keyboard(app, temporary):
         right = (850, 0, 1280, 355)
         assert sidebar.crop(right).tobytes() != clean.crop(right).tobytes()
         navigate(link, "a")
-        smoke.xd("mousemove", 975, 50, "click", 1)
+        smoke.xd("mousemove", 975, 106, "click", 1)
         ping(link, 810)
         assert frame().crop(keyboard_area).tobytes() == clean.crop(keyboard_area).tobytes()
 

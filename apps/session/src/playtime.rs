@@ -27,9 +27,18 @@ pub(super) fn install_schema(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+#[derive(Clone, Copy)]
+struct Interval {
+    owner: Uuid,
+    started: Instant,
+    unpersisted_since: Instant,
+}
+
 #[derive(Default)]
 pub(super) struct Clock {
-    active: Option<(Uuid, Instant)>,
+    active: Option<Interval>,
+    // Completed foreground intervals for runs that can still be resumed.
+    runs: HashMap<Uuid, Duration>,
     pending: HashMap<Uuid, Duration>,
     due: Option<Instant>,
     failed: bool,
@@ -100,11 +109,14 @@ impl Clock {
     }
 
     fn observe(&mut self, db: &Connection, owner: Option<Uuid>, now: Instant) {
-        if self.active.map(|(id, _)| id) == owner {
+        if self.active.map(|interval| interval.owner) == owner {
             return;
         }
-        if let Some((id, since)) = self.active {
-            let delta = now.saturating_duration_since(since);
+        if let Some(interval) = self.active {
+            let id = interval.owner;
+            let elapsed = self.runs.entry(id).or_default();
+            *elapsed = elapsed.saturating_add(now.saturating_duration_since(interval.started));
+            let delta = now.saturating_duration_since(interval.unpersisted_since);
             if !delta.is_zero() {
                 if self.pending.len() < MAX_PENDING || self.pending.contains_key(&id) {
                     let total = self.pending.entry(id).or_default();
@@ -123,7 +135,14 @@ impl Clock {
                 }
             }
         }
-        self.active = owner.map(|id| (id, now));
+        self.active = owner.map(|id| {
+            self.runs.entry(id).or_default();
+            Interval {
+                owner: id,
+                started: now,
+                unpersisted_since: now,
+            }
+        });
         if owner.is_some() {
             self.due.get_or_insert(now + INTERVAL);
         } else {
@@ -142,9 +161,10 @@ impl Clock {
         let Ok(id) = Uuid::try_parse(task) else {
             return;
         };
-        if self.active.is_some_and(|(owner, _)| owner == id) {
+        if self.active.is_some_and(|interval| interval.owner == id) {
             self.observe(db, None, now);
         }
+        self.runs.remove(&id);
         if self.pending.contains_key(&id) && !self.failed {
             self.flush(db, now);
         }
@@ -153,21 +173,27 @@ impl Clock {
     pub(super) fn finish(&mut self, db: &Connection, now: Instant) {
         self.flush(db, now);
         self.active = None;
+        self.runs.clear();
         self.due = None;
     }
 
     fn flush(&mut self, db: &Connection, now: Instant) {
         let live = self
             .active
-            .map(|(id, since)| (id, now.saturating_duration_since(since)))
+            .map(|interval| {
+                (
+                    interval.owner,
+                    now.saturating_duration_since(interval.unpersisted_since),
+                )
+            })
             .filter(|(_, delta)| !delta.is_zero());
         if !self.pending.is_empty() || live.is_some() {
             if self.persist(db, live).is_ok() {
                 self.pending.clear();
                 self.failed = false;
                 self.overflow_reported = false;
-                if let Some((_, since)) = self.active.as_mut() {
-                    *since = now;
+                if let Some(interval) = self.active.as_mut() {
+                    interval.unpersisted_since = now;
                 }
             } else if !self.failed {
                 eprintln!("wDeck playtime write deferred");
@@ -210,14 +236,37 @@ impl Clock {
         let pending = self.pending.get(&id).copied().unwrap_or_default();
         let live = self
             .active
-            .filter(|(current, _)| *current == id)
-            .map(|(_, since)| now.saturating_duration_since(since))
+            .filter(|interval| interval.owner == id)
+            .map(|interval| now.saturating_duration_since(interval.unpersisted_since))
             .unwrap_or_default();
         Ok(
             Duration::from_nanos(persisted.unwrap_or_default().max(0) as u64)
                 .saturating_add(pending)
                 .saturating_add(live),
         )
+    }
+
+    fn run_elapsed(&self, id: Uuid, now: Instant) -> Option<Duration> {
+        let elapsed = self.runs.get(&id)?;
+        let live = self
+            .active
+            .filter(|interval| interval.owner == id)
+            .map(|interval| now.saturating_duration_since(interval.started))
+            .unwrap_or_default();
+        Some(elapsed.saturating_add(live))
+    }
+
+    pub(super) fn sidebar_minutes(&self, focus: &Focus, now: Instant) -> Option<u64> {
+        let scene = focus.current.as_ref().filter(|_| focus.confirmed)?;
+        if scene.sidebar_host().is_none() && !scene.sidebar_over_switcher() {
+            return None;
+        }
+        if scene.base.role.is_some() {
+            return None;
+        }
+        let id = Uuid::try_parse(&scene.base.task).ok()?;
+        self.run_elapsed(id, now)
+            .map(|elapsed| elapsed.as_secs() / 60)
     }
 
     pub(super) fn field(&self, db: &Connection, id: Uuid) -> Field {

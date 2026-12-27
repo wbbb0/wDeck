@@ -1,0 +1,91 @@
+import {Palette,Glyph,Label} from "theme.slint";
+
+export struct SidebarIndicators {
+    clock: string,
+    detail: string,
+    playing: bool,
+    wifi-bars: int,
+    bluetooth: bool,
+    plugged: bool,
+    battery-percent: int,
+}
+
+component Signal inherits Rectangle {
+    in property <int> bars;
+    width:18*Palette.u;height:self.width;
+    Path {
+        width:parent.width;height:parent.height;viewbox-width:20;viewbox-height:20;
+        stroke:root.bars>=3 ? Palette.ink : Palette.line;stroke-width:1.5*Palette.u;
+        commands:"M 1 7 Q 10 -0.5 19 7";
+    }
+    Path {
+        width:parent.width;height:parent.height;viewbox-width:20;viewbox-height:20;
+        stroke:root.bars>=2 ? Palette.ink : Palette.line;stroke-width:1.5*Palette.u;
+        commands:"M 4 10.5 Q 10 5.5 16 10.5";
+    }
+    Path {
+        width:parent.width;height:parent.height;viewbox-width:20;viewbox-height:20;
+        stroke:Palette.ink;stroke-width:1.5*Palette.u;
+        commands:"M 7 14 Q 10 11.5 13 14";
+    }
+    Rectangle {
+        x:(parent.width - self.width)/2;y:14.5*Palette.u;
+        width:2.5*Palette.u;height:self.width;border-radius:self.width/2;background:Palette.ink;
+    }
+}
+
+component BatteryGauge inherits Rectangle {
+    in property <int> percent;
+    in property <color> ink;
+    width:25*Palette.u;height:14*Palette.u;
+    Rectangle {
+        x:0px;y:0px;width:22*Palette.u;height:parent.height;
+        border-width:1.4*Palette.u;border-color:root.ink;border-radius:3*Palette.u;
+        Rectangle {
+            x:2.6*Palette.u;y:self.x;width:(parent.width - 2*self.x)*root.percent/100;
+            height:parent.height - 2*self.y;border-radius:1.3*Palette.u;background:root.ink;
+        }
+    }
+    Rectangle {
+        x:23*Palette.u;y:(parent.height - self.height)/2;width:2*Palette.u;height:5*Palette.u;
+        border-radius:1*Palette.u;background:root.ink;
+    }
+}
+
+export component SidebarStatus inherits Rectangle {
+    in property <SidebarIndicators> data;
+    in property <bool> quiet;
+    private property <color> battery-ink: data.battery-percent<=12 && !data.plugged ? Palette.danger : Palette.ink;
+    height:Palette.sidebar-status-height;
+    background:Palette.paper;
+    TouchArea {}
+    Rectangle {x:0px;y:parent.height - 1px;width:parent.width;height:1px;background:Palette.line;}
+    HorizontalLayout {
+        x:16*Palette.u;y:0px;width:min(self.preferred-width,max(0px,indicators.x - self.x - 10*Palette.u));
+        height:parent.height;spacing:7*Palette.u;
+        if root.data.clock!="" : Label {text:root.data.clock;font-size:16*Palette.u;font-weight:750;}
+        if root.data.playing : Glyph {width:16*Palette.u;y:(parent.height - self.height)/2;kind:"gamepad";ink:Palette.subtle;}
+        if root.data.detail!="" : Label {text:root.data.detail;font-size:13*Palette.u;color:Palette.subtle;}
+    }
+    indicators:=HorizontalLayout {
+        x:parent.width - self.width - 16*Palette.u;y:0px;width:self.preferred-width;height:parent.height;
+        spacing:8*Palette.u;
+        if root.quiet : Path {
+            y:(parent.height - self.height)/2;width:15*Palette.u;height:self.width;
+            viewbox-width:20;viewbox-height:20;stroke:Palette.ink;stroke-width:1.5*Palette.u;
+            commands:"M 17.5 12.2 A 7.6 7.6 0 1 1 7.8 2.5 A 6.9 6.9 0 0 0 17.5 12.2 Z";
+        }
+        if root.data.bluetooth : Glyph {y:(parent.height - self.height)/2;width:16*Palette.u;kind:"bluetooth";ink:Palette.ink;}
+        if root.data.wifi-bars>0 : Signal {y:(parent.height - self.height)/2;bars:root.data.wifi-bars;}
+        if root.data.plugged : Path {
+            y:(parent.height - self.height)/2;width:12*Palette.u;height:17*Palette.u;
+            viewbox-width:12;viewbox-height:17;fill:Palette.ink;
+            commands:"M 6.5 0.8 L 1 9.2 H 5.2 L 4.8 16.2 L 11 6.8 H 6.6 Z";
+        }
+        if root.data.battery-percent>=0 : HorizontalLayout {
+            spacing:5*Palette.u;
+            BatteryGauge {y:(parent.height - self.height)/2;percent:root.data.battery-percent;ink:root.battery-ink;}
+            Label {text:"\{root.data.battery-percent}%";font-size:13*Palette.u;font-weight:650;color:root.battery-ink;}
+        }
+    }
+}

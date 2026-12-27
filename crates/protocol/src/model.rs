@@ -105,10 +105,17 @@ pub struct Status {
     pub bottom_keyboard: bool,
     pub keyboard_routing: bool,
     pub clock: String,
+    /// Local day of week, Sunday = 0.
+    pub weekday: Option<u8>,
+    /// Foreground minutes in the current run of the underlying game.
+    pub play_minutes: Option<u64>,
     pub battery: String,
     pub plugged: bool,
     pub wifi: Option<bool>,
     pub bluetooth: Option<bool>,
+    /// Connected network strength, 1..=3. None when disconnected or unknown.
+    pub wifi_bars: Option<u8>,
+    pub bluetooth_connected: bool,
     pub unread: usize,
 }
 

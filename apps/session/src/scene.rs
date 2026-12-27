@@ -1392,6 +1392,10 @@ impl Core {
             self.remove_after.remove(&Role::Files);
             self.last_scene.remove(&Role::Files);
         }
+        // Both hosts receive the status before the first active sidebar frame.
+        if owner.role == Some(Role::Shell) || self.status.play_minutes.is_some() {
+            self.status();
+        }
         for role in [
             Role::Home,
             Role::Files,

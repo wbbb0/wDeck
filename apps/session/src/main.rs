@@ -391,10 +391,12 @@ impl Core {
         let quick_layout = pages::QuickLayout::load(&db)?;
         let (device_kind, device_name) = handheld::detect()?;
         let keyboard = osk::Keyboard::load(&db, device_kind)?;
+        let (clock, weekday) = clock_and_weekday();
         let status = Status {
             auto_keyboard: keyboard.auto,
             keyboard_routing: managed,
-            clock: clock(),
+            clock,
+            weekday,
             ..Default::default()
         };
         let mut ui = clients::Clients::new(updates);
@@ -594,7 +596,11 @@ impl Core {
     }
     fn status(&mut self) {
         let mut s = self.control.snapshot.status();
-        s.clock = clock();
+        (s.clock, s.weekday) = clock_and_weekday();
+        s.play_minutes = self
+            .monitor
+            .playtime
+            .sidebar_minutes(&self.focus, Instant::now());
         s.auto_keyboard = self.control.keyboard.auto;
         s.keyboard_routing = self.managed;
         s.bottom_keyboard =
@@ -814,13 +820,19 @@ fn kind(e: &anyhow::Error) -> &'static str {
     }
 }
 fn clock() -> String {
+    clock_and_weekday().0
+}
+fn clock_and_weekday() -> (String, Option<u8>) {
     unsafe {
         let now = libc::time(std::ptr::null_mut());
         let mut t = std::mem::zeroed();
         if libc::localtime_r(&now, &mut t).is_null() {
-            return String::new();
+            return (String::new(), None);
         }
-        format!("{:02}:{:02}", t.tm_hour, t.tm_min)
+        (
+            format!("{:02}:{:02}", t.tm_hour, t.tm_min),
+            u8::try_from(t.tm_wday).ok(),
+        )
     }
 }
 fn verify_rollback_installations(input: impl std::io::Read) -> Result<()> {

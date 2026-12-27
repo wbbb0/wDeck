@@ -445,7 +445,7 @@ impl Panel {
         } else if compact && p.floating_reader() {
             w.get_notice_view_height()
         } else if compact {
-            w.get_view_h() - 53.
+            w.get_sidebar_view_height()
         } else {
             w.get_view_h()
         };

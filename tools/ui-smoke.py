@@ -1017,6 +1017,51 @@ def exercise_dialog(app, out, tmp):
         print("Dialog shortcuts, nested dropdown, disabled state and fixed buttons passed")
 
 
+def exercise_sidebar_status(app, out, tmp):
+    with client(app, "shell", tmp) as (link, win):
+        page = quick_page(1, 55, 40, 0, "rail.quick", "brightness")
+        send(link, page)
+        time.sleep(.38)
+        status = dict(clock="21:36", weekday=0, battery="86%", wifi=True, bluetooth=True)
+
+        def frame(name, **overrides):
+            send(link, {"Status": dict(status, **overrides)})
+            send(link, {"Ping": 351})
+            assert read(link)["command"] == {"Pong": 351}, "status bar consumed a navigation action"
+            return screenshot(out, "sidebar-status-" + name)
+
+        base = frame("weekday")
+        unit = min(base.width / 960, base.height / 536)
+        x = base.width - round(402 * unit)
+        h = round(42 * unit)
+        mid = (x + base.width) // 2
+        left, right = (x, 0, mid, h), (mid, 0, base.width, h)
+
+        def pixels(image, box):
+            return image.crop(box).tobytes()
+
+        xd("mousemove", "--window", win, x + 15, h // 2, "click", 1)
+        game = frame("game", play_minutes=84)
+        assert pixels(base, left) != pixels(game, left)
+        assert pixels(base, right) == pixels(game, right)
+        assert pixels(base, (x, h, base.width, base.height)) == pixels(game, (x, h, base.width, base.height))
+        weak = frame("weak", wifi_bars=1)
+        strong = frame("strong", wifi_bars=3)
+        connected = frame("connected", wifi_bars=3, bluetooth_connected=True)
+        assert len({pixels(f, right) for f in (base, weak, strong, connected)}) == 4
+        assert pixels(connected, left) == pixels(base, left)
+        send(link, {"Theme": dict(light=True, quiet=True, reduced=True, accent=4)})
+        light = frame("light", play_minutes=84, wifi_bars=3, bluetooth_connected=True, plugged=True)
+        for image in (base, light):
+            for y in (h // 2, h + 2, image.height - 4):
+                edge = image.getpixel((x, y))
+                inside = image.getpixel((x + 4, y))
+                assert max(abs(a - b) for a, b in zip(edge, inside)) >= 28, (x, y, edge, inside)
+        low = frame("low", battery="9%")
+        assert pixels(low, right) != pixels(light, right)
+        print("Sidebar status, wireless levels, inert header and full-height edge passed")
+
+
 def exercise_sidebar_focus(app, out, tmp):
     with client(app, "shell", tmp) as (link, win):
         link.settimeout(3)
@@ -1118,8 +1163,8 @@ def exercise_shell(app, out, tmp):
         geometry = dict(line.split("=", 1) for line in xd("getwindowgeometry", "--shell", win).splitlines())
         assert (geometry["WIDTH"], geometry["HEIGHT"]) == ("1280", "720"), geometry
         time.sleep(0.4)
-        # At this screen size (1102, 194) is 62% along the second row's track.
-        xd("mousemove", "--sync", "--window", win, 1102, 194, "click", 1)
+        # At this screen size (1102, 250) is 62% along the second row's track.
+        xd("mousemove", "--sync", "--window", win, 1102, 250, "click", 1)
         expect_field(1, "brightness", 62, "mouse click on the second slider")
         redraw(1, 62)
         key("Right")
@@ -1160,7 +1205,7 @@ def exercise_shell(app, out, tmp):
         nav("right")
         expect_field(3, "brightness", 63, "the controls tab remembers its selected field")
         time.sleep(.4)  # Wait for the reopened shelf to finish sliding in.
-        xd("mousemove", "--sync", "--window", win, 1075, 113, "click", 1)
+        xd("mousemove", "--sync", "--window", win, 1075, 169, "click", 1)
         expect_field(3, "volume", 55, "point at a different slider during adjustment")
         redraw(4, 62, volume=55)
         nav("right")
@@ -1190,13 +1235,15 @@ def exercise_shell(app, out, tmp):
         redraw(8, 62, volume=60, profile=1, page="display-settings")
         # The fifth row opens upward. Tapping outside dismisses just the list.
         time.sleep(.22)
-        xd("mousemove", 1100, 410, "click", 1)
+        xd("mousemove", 1100, 466, "click", 1)
         screenshot(out, "shell-dropdown")
+        xd("mousemove", 1000, 24, "click", 1)
+        fence("tapping the status bar keeps the dropdown open")
         xd("mousemove", 400, 200, "click", 1)
         fence("outside tap does not dismiss the parent page or submit")
-        xd("mousemove", 1100, 410, "click", 1)
+        xd("mousemove", 1100, 466, "click", 1)
         time.sleep(.15)
-        xd("mousemove", 1100, 190, "click", 1)
+        xd("mousemove", 1100, 246, "click", 1)
         expect_field(8, "profile", 0, "pointer selects the first row above the field")
         choices = quick_page(9, 62, 60, 0, "display-settings", "profile")["Page"]
         choices["fields"][4]["control"]["Choice"] = dict(
@@ -1968,34 +2015,34 @@ def exercise_range_bursts(app, tmp, role):
             nav("b")
             fence()
             time.sleep(.15)
-            xd("mousemove", "--sync", "--window", win, 1010, 113, "mousedown", 1,
-               "mousemove", "--sync", "--window", win, 1075, 113)
+            xd("mousemove", "--sync", "--window", win, 1010, 169, "mousedown", 1,
+               "mousemove", "--sync", "--window", win, 1075, 169)
             drag_first, first_amount = adjustment(25)
-            xd("mousemove", "--sync", "--window", win, 1170, 113, "mouseup", 1)
+            xd("mousemove", "--sync", "--window", win, 1170, 169, "mouseup", 1)
             drag_last, last_amount = adjustment(25)
             assert first_amount >= 40 and last_amount > first_amount, (first_amount, last_amount)
             send(link, {"Adjusted":drag_first})
             page(26, last_amount)
             send(link, {"Adjusted":drag_last})
-            xd("mousemove", "--sync", "--window", win, 1030, 113, "mousedown", 1)
+            xd("mousemove", "--sync", "--window", win, 1030, 169, "mousedown", 1)
             page(27, 40, generation=43)
-            xd("mousemove", "--sync", "--window", win, 1180, 113, "mouseup", 1)
+            xd("mousemove", "--sync", "--window", win, 1180, 169, "mouseup", 1)
             fence()  # A captured drag belongs to its original audio output.
-            xd("mousemove", "--sync", "--window", win, 1030, 113, "mousedown", 1,
-               "mousemove", "--sync", "--window", win, 1040, 179, "mouseup", 1)
+            xd("mousemove", "--sync", "--window", win, 1030, 169, "mousedown", 1,
+               "mousemove", "--sync", "--window", win, 1040, 235, "mouseup", 1)
             fence()  # A vertical swipe beginning on the slider stays a scroll.
-            xd("mousemove", "--sync", "--window", win, 1030, 113, "mousedown", 1)
+            xd("mousemove", "--sync", "--window", win, 1030, 169, "mousedown", 1)
             for active in (False, True):
                 send(link, {"Activation":{"generation":1,"active":active,"visible":True,"task":"shell"}})
                 fence()
-            xd("mousemove", "--sync", "--window", win, 1180, 113, "mouseup", 1)
+            xd("mousemove", "--sync", "--window", win, 1180, 169, "mouseup", 1)
             fence()  # Reacquiring focus does not revive an old mouse capture.
         print(f"{role} range gestures, delayed readbacks and control identity passed")
 
 def exercise_deferred_range(app, tmp, role):
     with client(app, role, tmp) as (link, win):
         key, ident, maximum, start, middle, end, row = (
-            ("device.display.main", "device.display", 100, 1005, 1090, 1170, 113)
+            ("device.display.main", "device.display", 100, 1005, 1090, 1170, 169)
             if role == "shell" else
             ("layout.stick.speed", "layout.stick", 4000, 280, 600, 1020, 399))
         link.settimeout(3)
@@ -2129,7 +2176,7 @@ def exercise_wireless(app, out, tmp, role="shell"):
         show(dict(page,revision=45))
         if role == "shell":
             time.sleep(.3)
-            xd("mousemove",1080,283,"click",3)
+            xd("mousemove",1080,339,"click",3)
             trigger(45,active)
         else:
             trigger(45,active,"a")
@@ -2151,7 +2198,7 @@ def exercise_wireless(app, out, tmp, role="shell"):
             item("device.bt.device.3","Keyboard","bluetooth","蓝牙设备 · 02:00:11:22:33:46","可配对","附近的设备")])
         show(bt,"bt")
         if role == "shell":
-            xd("mousemove",1080,283,"click",1)
+            xd("mousemove",1080,339,"click",1)
             trigger(49,pad)
         else:
             trigger(49,pad,"down","down","a")
@@ -2897,7 +2944,7 @@ def exercise_control_center(app, out, tmp):
         nav("up")
         assert read(link)["command"] == {"Shelf": {"tab": "controls"}}
         time.sleep(.25)
-        xd("mousemove", 1025, 64, "click", 1)
+        xd("mousemove", 1025, 120, "click", 1)
         assert read(link)["command"] == {"Details": {"revision": 4, "key": "quick.wifi"}}
         print("Control Center grid, toggle, pending guard and details passed")
 
@@ -2920,6 +2967,8 @@ if __name__=="__main__":
             exercise_device_map(home.with_name("wdeck-shell"), args.out, Path(path), "shell")
             exercise_binding_picker(home, args.out, Path(path), "home")
             exercise_binding_picker(home.with_name("wdeck-shell"), args.out, Path(path), "shell")
+        if args.map_only or not (args.settings_only or args.motion_only):
+            exercise_sidebar_status(home.with_name("wdeck-shell"), args.out, Path(path))
         if args.map_only:
             raise SystemExit(0)
         if args.motion_only:

@@ -176,6 +176,21 @@ def saved_profile(**overrides):
 
 
 class PlatformTests(unittest.TestCase):
+    def test_quick_bluetooth_reports_only_connection_presence_from_one_snapshot(self):
+        objects = {ADAPTER: {BLUEZ + ".Adapter1": {"Powered": True}},
+                   PAD: {BLUEZ + ".Device1": {"Paired": True, "Connected": False}}}
+        with patch.object(platform, "bt_objects", return_value=objects) as read:
+            self.assertFalse(platform.bt_snapshot(quick=True)["connected"])
+            objects["/test/headset"] = {BLUEZ + ".Device1": {"Connected": True, "Alias": "private"}}
+            read.reset_mock()
+            snapshot = platform.bt_snapshot(quick=True)
+            read.assert_called_once_with()
+            self.assertTrue(snapshot["connected"])
+            self.assertEqual(snapshot["devices"], [])
+            self.assertNotIn("private", json.dumps(snapshot))
+            objects.clear()
+            self.assertFalse(platform.bt_snapshot(quick=True)["connected"])
+
     def test_delayed_wifi_activation_cannot_be_submitted_twice_and_has_an_exact_outcome(self):
         network, login = NetworkFixture(), LoginFixture()
         context = GLib.MainContext.default()

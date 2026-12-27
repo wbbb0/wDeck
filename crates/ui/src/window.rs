@@ -306,11 +306,13 @@ pub(crate) fn theme(w: &Deck, t: &Theme) {
     p.set_light(t.light);
     p.set_tint(t.accent.min(7).into());
     p.set_reduced(t.reduced);
+    w.set_quiet(t.quiet);
 }
 pub(crate) fn status(w: &Deck, s: &Status) {
     w.set_bluetooth(s.bluetooth == Some(true));
     w.set_wifi(s.wifi == Some(true));
     w.set_unread(s.unread != 0);
+    w.set_sidebar_indicators(sidebar_indicators(s));
     w.set_status(
         format!(
             "{}{}   {}",
@@ -322,6 +324,38 @@ pub(crate) fn status(w: &Deck, s: &Status) {
         .into(),
     );
 }
+fn sidebar_indicators(status: &Status) -> SidebarIndicators {
+    const WEEKDAYS: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+    let detail = match status.play_minutes {
+        Some(total) if total >= 60 => format!("{}h {:02}m", total / 60, total % 60).into(),
+        Some(total) => format!("{total}m").into(),
+        None => status
+            .weekday
+            .and_then(|day| WEEKDAYS.get(usize::from(day)))
+            .copied()
+            .unwrap_or_default()
+            .into(),
+    };
+    let battery_percent = status
+        .battery
+        .strip_suffix('%')
+        .and_then(|value| value.parse::<u8>().ok())
+        .filter(|value| *value <= 100)
+        .map_or(-1, i32::from);
+    SidebarIndicators {
+        clock: status.clock.as_str().into(),
+        detail,
+        playing: status.play_minutes.is_some(),
+        wifi_bars: status
+            .wifi_bars
+            .filter(|bars| (1..=3).contains(bars))
+            .map_or(0, i32::from),
+        bluetooth: status.bluetooth_connected,
+        plugged: status.plugged,
+        battery_percent,
+    }
+}
+
 pub fn timing(role: Role, event: &str) {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -371,4 +405,56 @@ fn mark_window(w: &Deck, role: Role, conn: &x11rb::rust_connection::RustConnecti
     property(b"_NET_WM_PID", std::process::id())?;
     conn.flush().context("mark client")?;
     Ok(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_play_time_replaces_the_weekday() {
+        let mut status = Status {
+            clock: "13:07".into(),
+            weekday: Some(0),
+            ..Status::default()
+        };
+        let indicators = sidebar_indicators(&status);
+        assert_eq!(indicators.clock.as_str(), "13:07");
+        assert_eq!(indicators.detail.as_str(), "周日");
+        assert!(!indicators.playing);
+
+        for (minutes, label) in [(0, "0m"), (59, "59m"), (60, "1h 00m"), (125, "2h 05m")] {
+            status.play_minutes = Some(minutes);
+            let indicators = sidebar_indicators(&status);
+            assert_eq!(indicators.detail.as_str(), label);
+            assert!(indicators.playing);
+        }
+    }
+
+    #[test]
+    fn sidebar_handles_unavailable_battery_and_radio_indicators() {
+        let mut status = Status {
+            weekday: Some(7),
+            battery: "101%".into(),
+            wifi: Some(true),
+            wifi_bars: Some(4),
+            bluetooth: Some(true),
+            plugged: true,
+            ..Status::default()
+        };
+        let indicators = sidebar_indicators(&status);
+        assert!(indicators.detail.is_empty());
+        assert_eq!(indicators.battery_percent, -1);
+        assert_eq!(indicators.wifi_bars, 0);
+        assert!(!indicators.bluetooth);
+        assert!(indicators.plugged);
+
+        status.battery = "0%".into();
+        status.wifi_bars = Some(1);
+        status.bluetooth_connected = true;
+        let indicators = sidebar_indicators(&status);
+        assert_eq!(indicators.battery_percent, 0);
+        assert_eq!(indicators.wifi_bars, 1);
+        assert!(indicators.bluetooth);
+    }
 }

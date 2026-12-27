@@ -84,6 +84,8 @@ pub struct DeviceSnapshot {
     pub wifi_signal: Option<u8>,
     pub bluetooth: Option<bool>,
     #[serde(default)]
+    pub bluetooth_connected: bool,
+    #[serde(default)]
     pub wifi_switch: bool,
     #[serde(default)]
     pub bluetooth_switch: Option<String>,
@@ -106,6 +108,7 @@ pub struct RadioStatus {
     pub wifi_name: Option<String>,
     pub wifi_signal: Option<u8>,
     pub bluetooth: Option<bool>,
+    pub bluetooth_connected: bool,
     pub wifi_switch: bool,
     pub bluetooth_switch: Option<String>,
 }
@@ -122,6 +125,7 @@ impl DeviceSnapshot {
         self.wifi_name = status.wifi_name;
         self.wifi_signal = status.wifi_signal;
         self.bluetooth = status.bluetooth;
+        self.bluetooth_connected = status.bluetooth_connected;
         self.wifi_switch = status.wifi_switch;
         self.bluetooth_switch = status.bluetooth_switch;
     }
@@ -141,6 +145,16 @@ impl DeviceSnapshot {
             plugged: self.power.plugged == Some(true),
             wifi: self.wifi,
             bluetooth: self.bluetooth,
+            // Publish only the visible level so small fluctuations don't redraw every client.
+            wifi_bars: self
+                .wifi_signal
+                .filter(|_| self.wifi == Some(true))
+                .map(|signal| match signal {
+                    0..=33 => 1,
+                    34..=66 => 2,
+                    _ => 3,
+                }),
+            bluetooth_connected: self.bluetooth == Some(true) && self.bluetooth_connected,
             ..Status::default()
         }
     }
@@ -262,6 +276,8 @@ struct Adapter {
 
 #[derive(Deserialize)]
 struct Bluetooth {
+    #[serde(default)]
+    connected: bool,
     adapters: Vec<Adapter>,
     devices: Vec<BluetoothDevice>,
 }
@@ -487,6 +503,7 @@ impl Device {
                 .as_ref()
                 .filter(|bt| !bt.adapters.is_empty())
                 .map(|bt| bt.adapters.iter().any(|adapter| adapter.powered)),
+            bluetooth_connected: bluetooth.as_ref().is_some_and(|bt| bt.connected),
             wifi_switch: wifi.as_ref().is_some_and(|wifi| wifi.hardware),
             bluetooth_switch: bluetooth
                 .as_ref()
@@ -1056,6 +1073,35 @@ fn clean(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_reports_connections_separately_from_radio_power() {
+        let mut snapshot = DeviceSnapshot::default();
+        let mut radio = RadioStatus {
+            wifi: Some(true),
+            bluetooth: Some(true),
+            ..Default::default()
+        };
+        snapshot.merge_radio(radio.clone());
+        let status = snapshot.status();
+        assert_eq!(status.wifi_bars, None);
+        assert!(!status.bluetooth_connected);
+        assert_eq!(status.bluetooth, Some(true));
+        radio.bluetooth_connected = true;
+        for (signal, bars) in [(0, 1), (33, 1), (34, 2), (66, 2), (67, 3), (100, 3)] {
+            radio.wifi_signal = Some(signal);
+            snapshot.merge_radio(radio.clone());
+            assert_eq!(snapshot.status().wifi_bars, Some(bars));
+            assert!(snapshot.status().bluetooth_connected);
+        }
+        radio.wifi = Some(false);
+        radio.bluetooth = None;
+        snapshot.merge_radio(radio);
+        assert_eq!(snapshot.status().wifi_bars, None);
+        assert!(!snapshot.status().bluetooth_connected);
+        snapshot.merge_radio(RadioStatus::default());
+        assert_eq!(snapshot.status(), Status::default());
+    }
 
     #[test]
     fn main_brightness_rejects_out_of_range_percent_and_requires_active_session() {

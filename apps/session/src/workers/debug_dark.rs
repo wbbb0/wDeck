@@ -91,7 +91,7 @@ impl State {
             Field::new(KEY, "插电调试暗屏")
                 .toggle(self.enabled)
                 .span(2)
-                .glyph("moon")
+                .glyph("hidden")
                 .value(if self.enabled {
                     "已开启"
                 } else {

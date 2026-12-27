@@ -142,7 +142,7 @@ export component Sidebar inherits Rectangle {
             actions:root.hints;compact:true;context:root.footer-context;
             hit(action,context)=>{root.hit(action,context);}}
         SidebarStatus {x:0px;y:0px;width:parent.width;data:root.indicators;quiet:root.quiet;}
-        Rectangle {x:0px;y:0px;width:max(1px,Palette.u);height:parent.height;background:Palette.sidebar-edge;}
+        Rectangle {x:0px;y:0px;width:max(1px,Palette.u);height:parent.height;background:Palette.line;}
     }
 }
 export component TaskArt inherits Rectangle {

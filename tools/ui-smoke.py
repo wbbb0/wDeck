@@ -1053,10 +1053,11 @@ def exercise_sidebar_status(app, out, tmp):
         send(link, {"Theme": dict(light=True, quiet=True, reduced=True, accent=4)})
         light = frame("light", play_minutes=84, wifi_bars=3, bluetooth_connected=True, plugged=True)
         for image in (base, light):
+            divider = image.getpixel((mid, h - 1))
             for y in (h // 2, h + 2, image.height - 4):
                 edge = image.getpixel((x, y))
                 inside = image.getpixel((x + 4, y))
-                assert max(abs(a - b) for a, b in zip(edge, inside)) >= 28, (x, y, edge, inside)
+                assert edge == divider and edge != inside, (x, y, edge, divider, inside)
         low = frame("low", battery="9%")
         assert pixels(low, right) != pixels(light, right)
         print("Sidebar status, wireless levels, inert header and full-height edge passed")

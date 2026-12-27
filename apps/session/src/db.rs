@@ -8,13 +8,14 @@ pub(super) use detached::{
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    borrow::Cow,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
-use wdeck_launcher::{RuntimeFingerprint, SteamCatalog};
+use wdeck_launcher::{RuntimeFingerprint, SteamCatalog, SteamGame};
 use wdeck_performance::{LaunchGraphics, Settings};
 use wdeck_protocol::{Artwork, Game, Runner, Theme};
 use wdeck_workflow::Installation;
@@ -64,6 +65,9 @@ pub struct Record {
     pub available: bool,
 }
 impl Record {
+    pub(super) fn last_access(&self) -> i64 {
+        self.added.max(self.last_played)
+    }
     pub fn id(&self) -> String {
         self.install.id.to_string()
     }
@@ -309,6 +313,11 @@ pub fn now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
+}
+// Sort keys only. Preserve the order of adjacent imports and foreground
+// handoffs even on devices which boot before network time is available.
+pub(super) fn access_time(now: i64, newest: i64) -> i64 {
+    now.max(newest.saturating_add(1))
 }
 pub fn preference<T: DeserializeOwned>(db: &Connection, key: &str) -> Result<Option<T>> {
     let s: Option<String> = db
@@ -570,7 +579,9 @@ pub(super) fn register_workflow(
             install.runner != Runner::Steam && previous.is_none(),
             "missing original record or synthetic Steam installation"
         );
+        let mut newest = 0;
         for other in list(tx)? {
+            newest = newest.max(other.last_access());
             let old = &other.install.root;
             ensure!(
                 !install.root.starts_with(old)
@@ -588,7 +599,7 @@ pub(super) fn register_workflow(
             favorite: false,
             hidden: false,
             last_played: 0,
-            added: now(),
+            added: access_time(now(), newest),
             available: true,
         }
     };
@@ -614,33 +625,25 @@ pub fn steam_id(app: &str) -> Option<Uuid> {
         0x77646563_6b00_4000_8000_000000000000 | app as u128,
     ))
 }
-pub fn reconcile_roots(
-    db: &Connection,
-    catalog: &SteamCatalog,
-    roots: Option<&Vec<PathBuf>>,
-) -> Result<bool> {
-    let tx = db.unchecked_transaction()?;
-    if let Some(roots) = roots {
-        set(&tx, "steam_roots", roots)?;
-    }
-    let mut live = HashSet::new();
-    let mut changed = false;
-    for game in &catalog.games {
-        let Some(first) = game.installations.first() else {
-            continue;
-        };
-        let Some(id) = steam_id(&game.app_id) else {
-            continue;
-        };
-        live.insert(id);
-        let mut r = get(&tx, &id.to_string())?.unwrap_or_else(|| Record {
+// The session owns the library snapshot. Inspect borrowed Steam fields first:
+// a periodic refresh with no changes needs neither SQL nor an artwork clone.
+fn steam_record<'a>(
+    previous: Option<&'a Record>,
+    id: Uuid,
+    game: &SteamGame,
+    root: &Path,
+    added: i64,
+) -> Cow<'a, Record> {
+    let mut row = match previous {
+        Some(row) => Cow::Borrowed(row),
+        None => Cow::Owned(Record {
             install: Installation {
                 native_id: None,
                 id,
                 origin: None,
                 name: game.title.clone(),
                 developer: String::new(),
-                root: first.path.clone(),
+                root: root.to_owned(),
                 entry: PathBuf::new(),
                 runner: Runner::Steam,
                 art: Artwork::default(),
@@ -658,56 +661,109 @@ pub fn reconcile_roots(
             favorite: false,
             hidden: false,
             last_played: 0,
-            added: now(),
-            available: false,
-        });
-        let before = serde_json::to_string(&r)?;
-        r.install.root = first.path.clone();
-        r.available = true;
-        let file = |p: &Option<PathBuf>| {
-            p.as_ref()
-                .map_or_else(String::new, |p| p.to_string_lossy().into_owned())
+            added,
+            available: true,
+        }),
+    };
+    if !row.available || row.install.root != root {
+        row.to_mut().available = true;
+        row.to_mut().install.root = root.to_owned();
+    }
+    if !row.title_override && row.install.name != game.title {
+        row.to_mut().install.name.clone_from(&game.title);
+    }
+    // Logos predating the first Steam sync were picked by the user.
+    const LOGO_SYNCED: u8 = 16;
+    if row.art_overrides & (LOGO_SYNCED | 8) == 0 && !row.install.art.logo.is_empty() {
+        row.to_mut().art_overrides |= 8;
+    }
+    let art = &game.artwork;
+    let current = &row.install.art;
+    let [cover, hero, icon, logo] = [
+        (1, &art.portrait, &current.cover),
+        (2, &art.landscape, &current.hero),
+        (4, &art.icon, &current.icon),
+        (8, &art.logo, &current.logo),
+    ]
+    .map(|(flag, path, local)| {
+        if row.art_overrides & flag != 0 {
+            Cow::Borrowed(local.as_str())
+        } else {
+            path.as_deref()
+                .map(Path::to_string_lossy)
+                .unwrap_or_default()
+        }
+    });
+    if cover != current.cover
+        || hero != current.hero
+        || icon != current.icon
+        || logo != current.logo
+    {
+        let updated = Artwork {
+            cover: cover.into_owned(),
+            hero: hero.into_owned(),
+            icon: icon.into_owned(),
+            logo: logo.into_owned(),
         };
-        if !r.title_override {
-            r.install.name = game.title.clone();
+        row.to_mut().install.art = updated;
+        if row.art_overrides & 8 == 0 && !row.install.art.logo.is_empty() {
+            row.to_mut().art_overrides |= LOGO_SYNCED;
         }
-        if r.art_overrides & 1 == 0 {
-            r.install.art.cover = file(&game.artwork.portrait);
+    }
+    row
+}
+
+pub fn reconcile_roots(
+    db: &Connection,
+    catalog: &SteamCatalog,
+    roots: Option<&Vec<PathBuf>>,
+    current: &[Record],
+) -> Result<bool> {
+    let mut old = HashMap::with_capacity(catalog.games.len());
+    let mut newest = 0;
+    for record in current {
+        newest = newest.max(record.last_access());
+        if record.steam.is_some() {
+            old.insert(record.install.id, record);
         }
-        if r.art_overrides & 2 == 0 {
-            r.install.art.hero = file(&game.artwork.landscape);
-        }
-        if r.art_overrides & 4 == 0 {
-            r.install.art.icon = file(&game.artwork.icon);
-        }
-        // Older versions never supplied a Steam logo. Any existing one
-        // before the first sync was selected manually, even without provenance.
-        const LOGO_SYNCED: u8 = 16;
-        if r.art_overrides & LOGO_SYNCED == 0 && !r.install.art.logo.is_empty() {
-            r.art_overrides |= 8;
-        }
-        if r.art_overrides & 8 == 0 {
-            r.install.art.logo = file(&game.artwork.logo);
-            if !r.install.art.logo.is_empty() {
-                r.art_overrides |= LOGO_SYNCED;
-            }
-        }
-        if before != serde_json::to_string(&r)? {
-            save(&tx, &r)?;
-            changed = true;
+    }
+    let added = access_time(now(), newest);
+    let mut changed = Vec::new();
+    for game in &catalog.games {
+        let Some(first) = game.installations.first() else {
+            continue;
+        };
+        let Some(id) = steam_id(&game.app_id) else {
+            continue;
+        };
+        let previous = old.remove(&id);
+        if let Cow::Owned(row) = steam_record(previous, id, game, &first.path, added) {
+            changed.push((previous, row));
         }
     }
     if catalog.complete {
-        for mut r in list(&tx)? {
-            if r.steam.is_some() && r.available && !live.contains(&r.install.id) {
-                r.available = false;
-                save(&tx, &r)?;
-                changed = true;
-            }
+        for row in old.into_values().filter(|r| r.available) {
+            let mut unavailable = row.clone();
+            unavailable.available = false;
+            changed.push((Some(row), unavailable));
         }
     }
+    if changed.is_empty() && roots.is_none() {
+        return Ok(false);
+    }
+    let tx = db.unchecked_transaction()?;
+    if let Some(roots) = roots {
+        set(&tx, "steam_roots", roots)?;
+    }
+    for (before, row) in &changed {
+        ensure!(
+            get(&tx, &row.id())?.as_ref() == *before,
+            "游戏记录已变化，请重新检查"
+        );
+        save(&tx, row)?;
+    }
     tx.commit()?;
-    Ok(changed)
+    Ok(!changed.is_empty())
 }
 #[cfg(test)]
 mod tests {

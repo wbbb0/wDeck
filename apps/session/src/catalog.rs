@@ -292,7 +292,12 @@ impl Core {
         );
         let roots_changed = roots != self.steam_roots || self.monitor.catalog.roots_unsaved;
         let outcome = if let Some(catalog) = &catalog {
-            db::reconcile_roots(&self.db, catalog, roots_changed.then_some(&roots))
+            db::reconcile_roots(
+                &self.db,
+                catalog,
+                roots_changed.then_some(&roots),
+                &self.games,
+            )
         } else if roots_changed {
             db::set(&self.db, "steam_roots", &roots).map(|_| false)
         } else {
@@ -341,7 +346,9 @@ impl Core {
         if changed {
             self.reload()?;
         } else {
-            self.protect_roots()?;
+            if roots_changed {
+                self.protect_roots()?;
+            }
             if change || logo_change || manual {
                 self.library();
             }
@@ -476,11 +483,73 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "local catalogue microbenchmark"]
+    fn measure_unchanged_steam_catalog() -> Result<()> {
+        use std::time::Instant;
+        let db = rusqlite::Connection::open_in_memory()?;
+        db::configure(&db)?;
+        let ids: Vec<_> = (1..=1_000).map(|n| n.to_string()).collect();
+        let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut scan = sample(&ids, true);
+        for item in &mut scan.games {
+            item.artwork.logo = Some(format!("/steam/{}/logo.png", item.app_id).into());
+            item.artwork.portrait = Some(format!("/steam/{}/cover.jpg", item.app_id).into());
+        }
+        assert!(db::reconcile_roots(&db, &scan, None, &[])?);
+        let mut local = db::list(&db)?.pop().unwrap();
+        local.steam = None;
+        local.install.runner = wdeck_protocol::Runner::Proton;
+        for n in 1..=2000 {
+            local.install.id = uuid::Uuid::from_u128(n);
+            db::save(&db, &local)?;
+        }
+        let current = db::list(&db)?;
+        assert_eq!(current.len(), 3000);
+        let writes = db.total_changes();
+        let mut samples = vec![];
+        for _ in 0..25 {
+            let start = Instant::now();
+            assert!(!db::reconcile_roots(&db, &scan, None, &current)?);
+            samples.push(start.elapsed());
+        }
+        assert_eq!(writes, db.total_changes());
+        samples.sort_unstable();
+        eprintln!(
+            "1000 Steam + 2000 local, 25 scans, median {:?}, p95 {:?}",
+            samples[12], samples[23]
+        );
+        scan.games[10].title.push('!');
+        assert!(db::reconcile_roots(&db, &scan, None, &current)?);
+        assert_eq!(db.total_changes(), writes + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_steam_entries_need_no_sql_and_late_edits_survive() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db::configure(&db)?;
+        let mut catalog = sample(&["10", "11"], true);
+        db::reconcile_roots(&db, &catalog, None, &[])?;
+        let current = db::list(&db)?;
+        let empty = rusqlite::Connection::open_in_memory()?;
+        assert!(!db::reconcile_roots(&empty, &catalog, None, &current)?);
+        let mut edited = current[0].clone();
+        edited.install.name = "Custom".into();
+        edited.title_override = true;
+        db::save(&db, &edited)?;
+        catalog.games[0].title = "New".into();
+        assert!(db::reconcile_roots(&db, &catalog, None, &current).is_err());
+        assert_eq!(db::get(&db, &edited.id())?, Some(edited));
+        assert!(!db::reconcile_roots(&db, &catalog, None, &db::list(&db)?)?);
+        Ok(())
+    }
+
+    #[test]
     fn steam_logos_follow_cache_until_customized() -> Result<()> {
         let db = rusqlite::Connection::open_in_memory()?;
         db::configure(&db)?;
         let mut catalog = sample(&["10", "11"], true);
-        db::reconcile_roots(&db, &catalog, None)?;
+        db::reconcile_roots(&db, &catalog, None, &db::list(&db)?)?;
         let mut legacy = db::list(&db)?.pop().unwrap();
         legacy.install.art.logo = "/manual.png".into();
         db::save(&db, &legacy)?;
@@ -488,7 +557,7 @@ mod tests {
             for game in &mut catalog.games {
                 game.artwork.logo = Some(path.into());
             }
-            db::reconcile_roots(&db, &catalog, None)?;
+            db::reconcile_roots(&db, &catalog, None, &db::list(&db)?)?;
             for row in db::list(&db)? {
                 assert_eq!(
                     row.install.art.logo,
@@ -510,7 +579,7 @@ mod tests {
         let tx = db.unchecked_transaction()?;
         db::register_workflow(&tx, &edit, Some(&original))?;
         tx.commit()?;
-        db::reconcile_roots(&db, &catalog, None)?;
+        db::reconcile_roots(&db, &catalog, None, &db::list(&db)?)?;
         assert!(db::list(&db)?
             .into_iter()
             .find(|r| r.steam != legacy.steam)
@@ -527,14 +596,14 @@ mod tests {
         let db = rusqlite::Connection::open_in_memory()?;
         db::configure(&db)?;
         let mut catalog = sample(&["10"], true);
-        db::reconcile_roots(&db, &catalog, None)?;
+        db::reconcile_roots(&db, &catalog, None, &db::list(&db)?)?;
         let original = db::list(&db)?.pop().unwrap().install;
         let mut edit = original.clone();
         edit.category = "RPG".into();
         edit.art.cover = "/local/custom.png".into();
         catalog.games[0].title = "更新后的游戏".into();
         catalog.games[0].artwork.landscape = Some("/steam/hero.png".into());
-        db::reconcile_roots(&db, &catalog, None)?;
+        db::reconcile_roots(&db, &catalog, None, &db::list(&db)?)?;
         let tx = db.unchecked_transaction()?;
         db::register_workflow(&tx, &edit, Some(&original))?;
         tx.commit()?;
@@ -548,7 +617,7 @@ mod tests {
         catalog.games[0].title = "新版本".into();
         catalog.games[0].artwork.landscape = Some("/steam/hero_v2.png".into());
         catalog.games[0].artwork.portrait = Some("/steam/portrait.png".into());
-        db::reconcile_roots(&db, &catalog, None)?;
+        db::reconcile_roots(&db, &catalog, None, &db::list(&db)?)?;
         let current = db::list(&db)?.pop().unwrap();
         assert_eq!(current.install.name, "新版本");
         assert_eq!(current.install.art.hero, "/steam/hero_v2.png");
@@ -562,18 +631,23 @@ mod tests {
         db::configure(&db)?;
         let first = sample(&["10"], true);
         let old = vec![PathBuf::from("/old")];
-        db::reconcile_roots(&db, &first, Some(&old))?;
+        db::reconcile_roots(&db, &first, Some(&old), &db::list(&db)?)?;
         let second = sample(&["11"], true);
         db.execute_batch("CREATE TRIGGER fail_scan BEFORE INSERT ON library BEGIN SELECT RAISE(FAIL,'disk full'); END;")?;
         let fresh = vec![PathBuf::from("/new")];
-        assert!(db::reconcile_roots(&db, &second, Some(&fresh)).is_err());
+        assert!(db::reconcile_roots(&db, &second, Some(&fresh), &db::list(&db)?).is_err());
         assert_eq!(
             db::preference::<Vec<PathBuf>>(&db, "steam_roots")?,
             Some(old)
         );
         assert_eq!(db::list(&db)?[0].steam.as_deref(), Some("10"));
         db.execute_batch("DROP TRIGGER fail_scan")?;
-        assert!(db::reconcile_roots(&db, &second, Some(&fresh))?);
+        assert!(db::reconcile_roots(
+            &db,
+            &second,
+            Some(&fresh),
+            &db::list(&db)?
+        )?);
         Ok(())
     }
 
@@ -593,7 +667,7 @@ mod tests {
         ] {
             let c = sample(&ids, complete);
             s.observe(Some(&c), &games, true);
-            db::reconcile_roots(&db, &c, None)?;
+            db::reconcile_roots(&db, &c, None, &db::list(&db)?)?;
             games = db::list(&db)?;
             assert_eq!(games.len(), 2);
             let first = games

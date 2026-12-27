@@ -16,7 +16,6 @@ use wdeck_protocol::{Field, Role};
 const INTERVAL: Duration = Duration::from_secs(60);
 // Only reachable after sustained storage failures. Never evict an older interval.
 const MAX_PENDING: usize = 128;
-const MAX_VISIT_AHEAD_MS: i64 = 1000;
 
 pub(super) fn install_schema(db: &Connection) -> rusqlite::Result<()> {
     // An uninstalled game may be reattached with its old ID. Do not cascade
@@ -75,17 +74,6 @@ fn candidate(focus: &Focus, covered: bool) -> Option<&Target> {
         .then_some(&scene.base)
 }
 
-fn visit_time(now: i64, newest: i64) -> i64 {
-    // Distinguish handoffs in the same millisecond without extending
-    // timestamps far into the future after a wall-clock adjustment.
-    let next = newest.saturating_add(1);
-    if next <= now.saturating_add(MAX_VISIT_AHEAD_MS) {
-        now.max(next)
-    } else {
-        now
-    }
-}
-
 impl Core {
     pub(super) fn track_playtime(&mut self) {
         let now = Instant::now();
@@ -114,11 +102,11 @@ impl Core {
             let newest = self
                 .games
                 .iter()
-                .map(|game| game.added.max(game.last_played))
+                .map(Record::last_access)
                 .chain(clock.visits.values().copied())
                 .max()
                 .unwrap_or_default();
-            clock.queue_visit(id, visit_time(db::now(), newest));
+            clock.queue_visit(id, db::access_time(db::now(), newest));
             self.write_game_visits();
         }
     }

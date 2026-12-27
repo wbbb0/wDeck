@@ -380,9 +380,9 @@ fn confirmed_handoffs_update_recency_and_closing_ends_a_run() {
     assert_eq!(clock.entered(game(a)), None);
     clock.closed(&db, &a.to_string(), Instant::now());
     assert_eq!(clock.entered(game(a)), Some(a));
-    assert_eq!(visit_time(100, 100), 101);
-    assert_eq!(visit_time(100, 101), 102);
-    assert_eq!(visit_time(100, 2000), 100);
+    assert_eq!(db::access_time(100, 100), 101);
+    assert_eq!(db::access_time(100, 101), 102);
+    assert_eq!(db::access_time(100, 2000), 2001);
 }
 
 #[test]

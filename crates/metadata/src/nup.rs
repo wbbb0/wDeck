@@ -218,8 +218,8 @@ pub fn inspect_nup_file(file: File, cache_dir: Option<&Path>) -> Result<NupEvide
     }
     let bytes = block(&file, base.meta, base.len, MAX_METADATA)?;
     let mut fields = bytes.as_slice();
-    let mut titles = Vec::new();
-    let mut icons = Vec::new();
+    let mut titles: Vec<Localized<'_>> = Vec::new();
+    let mut icons: Vec<Localized<'_>> = Vec::new();
     for _ in 0..256 {
         if fields.len() < 8 {
             break;
@@ -231,15 +231,17 @@ pub fn inspect_nup_file(file: File, cache_dir: Option<&Path>) -> Result<NupEvide
         };
         fields = rest;
         match kind {
-            3 => icons.push((3, value)),
-            5 => titles.push((3, value)),
+            3 => icons.push((&[], value)),
+            5 => titles.push((&[], value)),
             6 => result.publisher = label(value),
             9 => localized(value, &mut titles),
             10 => localized(value, &mut icons),
             _ => {}
         }
     }
-    titles.sort_by_key(|(rank, _)| *rank);
+    // The default is the only package-level name. There is no original
+    // language marker, so retain the producer's order for translations.
+    titles.sort_by_key(|(tag, _)| !tag.is_empty());
     for title in titles.into_iter().filter_map(|(_, data)| label(data)) {
         if result.title.is_none() {
             result.title = Some(title);
@@ -251,7 +253,14 @@ pub fn inspect_nup_file(file: File, cache_dir: Option<&Path>) -> Result<NupEvide
         }
     }
     if let Some(cache) = cache_dir {
-        icons.sort_by_key(|(rank, _)| *rank);
+        // Only artwork follows the UI locale. An empty tag is the default.
+        icons.sort_by_cached_key(|(tag, _)| match tag.to_ascii_lowercase().as_slice() {
+            b"zh-hans" | b"zh-cn" => 0,
+            b"zh" => 1,
+            b"zh-hant" | b"zh-tw" | b"zh-hk" => 2,
+            b"" => 3,
+            _ => 4,
+        });
         for (_, bytes) in icons
             .into_iter()
             .filter(|(_, bytes)| {
@@ -277,7 +286,10 @@ fn label(data: &[u8]) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-fn localized<'a>(mut data: &'a [u8], fields: &mut Vec<(u8, &'a [u8])>) {
+// Language tag and payload. Only the untagged package defaults use an empty tag.
+type Localized<'a> = (&'a [u8], &'a [u8]);
+
+fn localized<'a>(mut data: &'a [u8], fields: &mut Vec<Localized<'a>>) {
     while fields.len() < 64 {
         let Some((&size, record)) = data.split_first() else {
             break;
@@ -291,15 +303,7 @@ fn localized<'a>(mut data: &'a [u8], fields: &mut Vec<(u8, &'a [u8])>) {
         let Some((value, next)) = rest[4..].split_at_checked(u32_at(rest, 0) as usize) else {
             break;
         };
-        // The current wDeck UI is Simplified Chinese. Prefer a matching
-        // locale, then the package default, then any available language.
-        let rank = match tag.to_ascii_lowercase().as_slice() {
-            b"zh-hans" | b"zh-cn" => 0,
-            b"zh" => 1,
-            b"zh-hant" | b"zh-tw" | b"zh-hk" => 2,
-            _ => 4,
-        };
-        fields.push((rank, value));
+        fields.push((tag, value));
         data = next;
     }
 }

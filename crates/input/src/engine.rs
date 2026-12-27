@@ -659,6 +659,7 @@ impl Engine {
                 generation,
                 sequence,
                 count,
+                editor,
             } if generation == self.generation => {
                 if count > 0 {
                     self.activity(now);
@@ -666,6 +667,17 @@ impl Engine {
                 let permitted = self.target != Target::Disabled && self.main_awake;
                 if let Some(request) = self.bottom.contacts(sequence, count, permitted, now) {
                     self.event(InputEvent::BottomWake { request });
+                }
+                // Keep contact and release in the same FIFO. A later contact
+                // must not overtake a fast typist's previous key.
+                if let Some(token) = editor.filter(|_| {
+                    count == 1 && permitted && !self.pending && self.bottom.accepts(sequence)
+                }) {
+                    self.event(InputEvent::BottomEditorContact {
+                        generation,
+                        sequence,
+                        token,
+                    });
                 }
             }
             InputCommand::BottomBrightness { request, restored } => {
@@ -727,6 +739,7 @@ impl Engine {
             {
                 self.event(InputEvent::BottomEditorKey {
                     generation,
+                    sequence,
                     token,
                     key,
                     ctrl,

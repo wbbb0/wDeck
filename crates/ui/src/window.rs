@@ -47,6 +47,15 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     status(&w, &indicators);
     w.on_menu_key(|| dispatch(Action::Nav(Nav::Y)));
     w.on_action(|s| dispatch(Action::Custom(s.to_string())));
+    w.on_word_key(|text, modified, shift, repeat| {
+        RT.with(|slot| {
+            slot.try_borrow_mut().is_ok_and(|mut runtime| {
+                runtime.as_mut().is_some_and(|rt| {
+                    rt.c.physical_word_key(text.as_str(), modified, shift, repeat)
+                })
+            })
+        })
+    });
     w.on_footer_action(|s, context| dispatch(Action::Footer(s.to_string(), context)));
     w.on_select(|i| dispatch(Action::Tab(i.max(0) as usize)));
     w.on_click(|s| dispatch(Action::Click(s.to_string())));
@@ -229,6 +238,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         last_y: None,
         memory: HashMap::new(),
         keyboard: Keyboard::default(),
+        words: Default::default(),
         status: indicators,
         theme: appearance,
         exit_token: None,

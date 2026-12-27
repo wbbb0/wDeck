@@ -5,6 +5,12 @@ use slint::{
     ComponentHandle, SharedString,
 };
 
+pub(super) fn insert(w: &Deck, text: SharedString) {
+    w.window()
+        .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    w.window().dispatch_event(WindowEvent::KeyReleased { text });
+}
+
 pub(crate) fn type_key(w: &Deck, code: &str, modifiers: Modifiers) {
     let key = match code {
         "backspace" => Some(Key::Backspace),

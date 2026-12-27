@@ -1056,6 +1056,7 @@ impl Core {
                     | InputEvent::QuickAccess { .. }
                     | InputEvent::Navigate { .. }
                     | InputEvent::KeyboardPad { .. }
+                    | InputEvent::BottomEditorContact { .. }
                     | InputEvent::BottomEditorKey { .. }
             )
         {
@@ -1174,15 +1175,23 @@ impl Core {
             InputEvent::KeyboardPadReset { generation, token } => {
                 self.keyboard_reset(generation, token)?;
             }
+            InputEvent::BottomEditorContact {
+                generation,
+                sequence,
+                token,
+            } => {
+                self.bottom_editor_contact(generation, token, sequence);
+            }
             InputEvent::BottomEditorKey {
                 generation,
+                sequence,
                 token,
                 key,
                 ctrl,
                 alt,
                 shift,
             } => {
-                self.bottom_typed(generation, token, key, [ctrl, alt, shift])?;
+                self.bottom_typed(generation, token, sequence, key, [ctrl, alt, shift])?;
             }
             InputEvent::BottomIdle => {
                 // The input thread suspends the touch gate before this event.
@@ -1393,6 +1402,7 @@ impl Core {
             generation,
             sequence: generation.saturating_mul(1 << 24),
             count: 0,
+            editor: None,
         })?;
         if s.layer.as_ref().is_some_and(|l| l.passive()) {
             if let Some(t) = self.deferred_toast.take() {

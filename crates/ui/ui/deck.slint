@@ -6,7 +6,8 @@ import {AppGrid} from "appgrid.slint";
 import {OrderedList} from "ordered-list.slint";
 import {Sheet,Document} from "sheet.slint";
 import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect} from "theme.slint";
-import {Keycap, Editor, PrimaryKeyboard, TouchPanel} from "keyboard.slint";
+import {Keycap, Editor, PrimaryKeyboard, TouchPanel, WordBar} from "keyboard.slint";
+export {WordBar}
 import {Sidebar,Switcher,TaskArt,NoticeCard} from "layers.slint";
 import {LaunchVisual,LaunchScreen} from "launch.slint";
 import {ScrollInput} from "scroll.slint";
@@ -225,6 +226,8 @@ export component Deck inherits Window {
     in property <bool> editing;
     in-out property <string> value;
     in property <string> editor-title;
+    in property <WordBar> word-bar;
+    callback word-key(string, bool, bool, bool) -> bool;
     in property <bool> secret;
     in property <bool> reveal-password;
     in property <[Keycap]> main-keys;
@@ -572,10 +575,12 @@ export component Deck inherits Window {
     if editing && !sidebar-view : Editor {
         x:0px; y:0px; width:parent.width; height:parent.height;
         title:root.editor-title; secret:root.secret; reveal:root.reveal-password; value<=>root.value; interactive:root.active;
+        words:root.word-bar;
+        word-key(text,modified,shift,repeat)=>{return root.word-key(text,modified,shift,repeat);}
         expanded:root.editor-keys; dock:root.keyboard-dock; progress:root.keyboard-progress;
         keyboard-height:root.keyboard-height; shortcuts:root.editor-keys && root.main-shortcuts;
         init=>{self.take-focus();}
-        action(s)=>{root.action(s);}
+        action(s)=>{root.action("Editor/" + root.word-bar.revision + "/" + s);}
     }
     if role=="shell" && root.main-keyboard && !root.active : TouchArea {
         clicked=>{if root.keyboard-settled {root.action("HideKeyboard");}}

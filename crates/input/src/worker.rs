@@ -604,6 +604,7 @@ fn drain(
                 InputEvent::Navigate { pressed: true, .. }
                     | InputEvent::KeyboardPad { pressed: true, .. }
                     | InputEvent::KeyboardCaptureReady { .. }
+                    | InputEvent::BottomEditorContact { .. }
                     | InputEvent::BottomEditorKey { .. }
                     | InputEvent::System { .. }
             )
@@ -652,6 +653,7 @@ fn fault(
             InputEvent::Navigate { pressed: true, .. }
                 | InputEvent::KeyboardPad { pressed: true, .. }
                 | InputEvent::KeyboardCaptureReady { .. }
+                | InputEvent::BottomEditorContact { .. }
                 | InputEvent::BottomEditorKey { .. }
                 | InputEvent::System { .. }
                 | InputEvent::GamepadState {
@@ -1318,6 +1320,7 @@ mod fault_tests {
             generation: 8,
             sequence,
             count,
+            editor: None,
         };
         engine.configure(InputCommand::SetBottomState(BottomState::Off), at);
         engine.configure(contacts(1, 1), at);

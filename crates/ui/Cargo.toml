@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+wana_kana = { version = "=5.0.1", default-features = false }
 # Resolve fontconfig at runtime on the target, independently of the build sysroot.
 fontique = { version = "0.12", features = ["fontconfig-dlopen"] }
 slint.workspace = true

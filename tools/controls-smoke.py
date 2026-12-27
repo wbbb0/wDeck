@@ -322,7 +322,9 @@ def exercise_keyboard(app, temporary):
         smoke.send(link, {"KeyboardReset": {"token": 71}})
         click(2.2, 2)
         chord("a")
-        click(10.75, 4)
+        # The shell starts sliding on release, before the session replies.
+        # Avoid xdotool click's post-release delay swallowing the sampled frames.
+        smoke.xd("mousemove", *point(10.75, 4), "mousedown", 1, "mouseup", 1)
         expect(link, {"HideKeyboard": {"token": 71}})
         smoke.send(link, {"TouchKeyboard": {"token": 0}})
         ping(link, 802)

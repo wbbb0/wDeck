@@ -136,6 +136,40 @@ def client(app, role, tmp, *, standby=False, before_show=None):
         if p.returncode: print("client status",p.returncode,file=sys.stderr)
 
 
+def exercise_home_composition(app, tmp):
+    with client(app, "home", tmp) as (link, _):
+        games = fixtures(tmp)
+        games[3]["name"] = "東京の夜"
+        send(link, {"Library": dict(games=games, apps=[])})
+        send(link, {"Status": {"keyboard_routing": True}})
+        send(link, {"HomeTab": "library"})
+        send(link, {"Navigate": "search"})
+        token = read(link)["command"]["Editor"]["token"]
+        assert token > 0
+        time.sleep(.20)
+        key("F3", "F3")
+        xd("type", "toukyou")
+        time.sleep(.16)
+        # The third candidate is the kanji spelling. Point at the actual
+        # candidate bar, not the third key on the keyboard.
+        screen = ImageGrab.grab()
+        unit = min(screen.width / 960, screen.height / 536)
+        width = min(screen.width - 40 * unit, 840 * unit)
+        left = (screen.width - width) / 2
+        offered = width/unit - 32 - 136 - 35*2 - 55 - 7*6
+        x = left + (16 + 136 + 35 + 5*6 + 2.5*offered/4) * unit
+        y = (screen.height * .49 - (10 + 183 - 91 - 18) * unit)
+        xd("mousemove", round(x), round(y), "click", 1)
+        time.sleep(.12)
+        send(link, {"Navigate": "y"})
+        send(link, {"Ping": 83})
+        assert read(link)["command"] == {"Editor": dict(token=0, visible=False)}
+        assert read(link)["command"] == {"Pong": 83}
+        send(link, {"Navigate": "a"})
+        assert read(link)["command"] == {"Game": {"id": "fixture-3", "action": "Play"}}
+        print("Home native editor, touch candidate and filtered game selection passed")
+
+
 def exercise_home_tab_handoff(app, tmp):
     with client(app, "home", tmp) as (link, _):
         link.settimeout(4)
@@ -2653,6 +2687,7 @@ if __name__=="__main__":
             exercise_home_anchors(home, Path(path))
             exercise_dialog_handoff(home, Path(path))
             exercise_home_tab_handoff(home, Path(path))
+            exercise_home_composition(home, Path(path))
             exercise_preview(home.with_name("wdeck-switcher"), Path(path))
             exercise_motion(home.with_name("wdeck-switcher"), Path(path))
             exercise_switcher(home.with_name("wdeck-switcher"), Path(path))

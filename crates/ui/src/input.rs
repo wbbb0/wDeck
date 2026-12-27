@@ -83,6 +83,9 @@ impl Context {
         }
     }
     fn submit_editor(&mut self) -> Option<Action> {
+        if self.commit_word() {
+            return None;
+        }
         if self.remote_suspended && matches!(self.edit, Some(Edit::Field { remote: true, .. })) {
             self.message("正在更新设置，请稍后确认");
             return None;
@@ -109,6 +112,7 @@ impl Context {
         match code {
             "enter" | "menu" => return self.submit_editor(),
             "f10" if modifiers.shift => return self.submit_editor(),
+            "escape" if self.cancel_word() => {}
             "escape" => {
                 if self.w.get_editor_keys() {
                     self.editor_keyboard(false);
@@ -116,6 +120,7 @@ impl Context {
                     self.end_edit();
                 }
             }
+            _ if self.compose_key(code, modifiers) => {}
             _ => editor::type_key(&self.w, code, modifiers),
         }
         None
@@ -131,6 +136,7 @@ impl Context {
                 self.keyboard.cancel_touch();
                 self.w.set_keyboard_top(!self.w.get_keyboard_top());
             }
+            Some(PopupAction::Hide) if self.cancel_word() => {}
             Some(PopupAction::Hide) => self.editor_keyboard(false),
             Some(PopupAction::Submit) => return self.submit_editor(),
             None => {}
@@ -152,12 +158,17 @@ impl Context {
     }
 
     fn edit_pad(&mut self, nav: Nav, pressed: bool) -> Option<Action> {
-        if pressed && nav == Nav::A && self.w.get_main_shortcuts() && self.w.get_secret() {
-            self.toggle_password();
+        if self.keyboard.select_a(nav, pressed) {
+            if self.w.get_secret() {
+                self.toggle_password();
+            } else {
+                self.cycle_language();
+            }
             return None;
         }
         if pressed && !self.w.get_editor_keys() {
             match nav {
+                Nav::B if self.cancel_word() => return None,
                 Nav::B => {
                     self.end_edit();
                     return None;
@@ -453,20 +464,28 @@ impl Context {
                 }
                 Action::Receive(Event::KeyboardReset { token }) => {
                     if *token == self.editor_token {
+                        self.words.clear(&self.w);
                         self.w.set_reveal_password(false);
                         self.keyboard.reset();
                         self.editor_keyboard(false);
                     }
                     return None;
                 }
+                Action::Receive(Event::EditorContact { token, sequence }) => {
+                    if *token == self.editor_token {
+                        self.words.lower_press(*sequence);
+                    }
+                    return None;
+                }
                 Action::Receive(Event::EditorKey {
                     token,
+                    sequence,
                     code,
                     ctrl,
                     alt,
                     shift,
                 }) => {
-                    if *token == self.editor_token {
+                    if *token == self.editor_token && self.words.lower_release(*sequence) {
                         return self.apply_editor_key(
                             code,
                             Modifiers {
@@ -488,7 +507,23 @@ impl Context {
             return Some(event);
         }
         if let Action::Custom(text) = &event {
-            event = match text.as_str() {
+            let text = if let Some(tagged) = text.strip_prefix("Editor/") {
+                let (version, action) = tagged.split_once('/')?;
+                if !self.active
+                    || self.edit.is_none()
+                    || !self.words.matches(self.editor_token, version)
+                {
+                    return None;
+                }
+                action
+            } else {
+                text.as_str()
+            };
+            if let Some(action) = text.strip_prefix("Word/") {
+                self.word_button(action);
+                return None;
+            }
+            event = match text {
                 "Accept" if self.edit.is_some() => return self.submit_editor(),
                 "EditorReveal" => {
                     self.toggle_password();
@@ -503,6 +538,7 @@ impl Context {
                     return None;
                 }
                 "EditorPaste" if self.edit.is_some() && !self.w.get_secret() => {
+                    self.cancel_word();
                     editor::type_key(
                         &self.w,
                         "v",

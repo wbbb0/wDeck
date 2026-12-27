@@ -1184,6 +1184,7 @@ fn bottom_dark_transition_consumes_even_a_tap_completed_before_the_reply() {
             generation: 1,
             sequence,
             count,
+            editor: None,
         };
         let press = |sequence, pressed| InputCommand::BottomAction {
             generation: 1,
@@ -1235,6 +1236,7 @@ fn bottom_wake_consumes_all_first_group_and_ui_accepts_next_group() {
         generation: 1,
         sequence,
         count,
+        editor: None,
     };
     let shift = |generation, sequence, pressed| InputCommand::BottomAction {
         generation,
@@ -1738,26 +1740,43 @@ fn bottom_editor_keys_require_a_live_target_and_an_accepted_touch_sequence() {
         generation,
         sequence,
         count,
+        editor: None,
     };
     focus(&mut engine, UI, Preset::desktop());
     engine.configure(InputCommand::SetBottomState(BottomState::On), now);
     take(&mut engine);
     engine.configure(key(1, 1, 15), now);
     assert_eq!(take(&mut engine), (vec![], vec![]));
-    engine.configure(contacts(1, 1, 1), now);
+    engine.configure(
+        InputCommand::BottomContacts {
+            generation: 1,
+            sequence: 1,
+            count: 1,
+            editor: Some(15),
+        },
+        now,
+    );
     engine.configure(contacts(1, 1, 0), now);
     engine.configure(key(1, 1, 15), now);
     assert_eq!(
         take(&mut engine),
         (
-            vec![InputEvent::BottomEditorKey {
-                generation: 1,
-                token: 15,
-                key: Key::A,
-                ctrl: true,
-                alt: false,
-                shift: true,
-            }],
+            vec![
+                InputEvent::BottomEditorContact {
+                    generation: 1,
+                    token: 15,
+                    sequence: 1
+                },
+                InputEvent::BottomEditorKey {
+                    generation: 1,
+                    sequence: 1,
+                    token: 15,
+                    key: Key::A,
+                    ctrl: true,
+                    alt: false,
+                    shift: true,
+                }
+            ],
             vec![]
         )
     );
@@ -1773,6 +1792,7 @@ fn bottom_editor_keys_require_a_live_target_and_an_accepted_touch_sequence() {
             (
                 vec![InputEvent::BottomEditorKey {
                     generation: 2,
+                    sequence: 2,
                     token,
                     key: Key::A,
                     ctrl: true,

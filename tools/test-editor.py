@@ -61,10 +61,13 @@ def editor_state(link, visible, token=None):
     return state["token"]
 
 
-def editor_key(link, token, code, **modifiers):
+def editor_key(link, token, code, sequence=None, **modifiers):
+    if sequence is None:
+        sequence = time.monotonic_ns()
+        smoke.send(link, {"EditorContact": dict(token=token, sequence=sequence)})
     options = dict(ctrl=False, alt=False, shift=False)
     options.update(modifiers)
-    smoke.send(link, {"EditorKey": dict(token=token, code=code, **options)})
+    smoke.send(link, {"EditorKey": dict(token=token, sequence=sequence, code=code, **options)})
 
 
 def expect(link, revision, name, value):
@@ -159,8 +162,84 @@ with tempfile.TemporaryDirectory() as directory:
             expect(link, 5, "name", "入力法漢字かな！")
             print("Real X11 XIM Compose Unicode commit passed without clipboard")
 
+        # Compose in the Import query through the real editor. Confirm once
+        # to insert the candidate and a second time to submit the form.
+        page(link, 40, "query", "以前の作品名", keep=True)
+        navigate(link, "a")
+        smoke.key("F3", "n", "i", "h", "a", "o", "Return")
+        ping(link, 401)
+        smoke.key("Return")
+        expect(link, 40, "query", "你好")
+
+        page(link, 41, "query")
+        navigate(link, "a")
+        smoke.key("F3", "F3")
+        smoke.xd("type", "toukyou")
+        smoke.key("Right", "Right", "Return")
+        ping(link, 411)
+        navigate(link, "y")
+        expect(link, 41, "query", "東京")
+
+        page(link, 42, "query", "初始")
+        navigate(link, "a")
+        smoke.key("F3", "s", "h", "i", "Escape")
+        ping(link, 421)
+        navigate(link, "y")
+        expect(link, 42, "query", "初始")
+
+        page(link, 43, "password", secret=True)
+        navigate(link, "a")
+        smoke.key("F3", "n", "i", "h", "a", "o", "Return")
+        expect(link, 43, "password", "nihao")
+
         # Route a collapsed Pocket DS editor through the real command envelope.
         smoke.send(link, {"Status": dict(keyboard_routing=True, bottom_keyboard=True)})
+        page(link, 44, "query", "未提交的原文", keep=True)
+        navigate(link, "a")
+        token = editor_state(link, False)
+        smoke.key("F3")
+        for letter in "youxi":
+            editor_key(link, token, letter)
+        editor_key(link, token - 1, "enter")
+        page(link, 45, "query", "未提交的原文", keep=True)
+        # Press lower Enter, commit the candidate above, then lift the
+        # original finger below. The form must remain open.
+        held = time.monotonic_ns()
+        smoke.send(link, {"EditorContact": dict(token=token, sequence=held)})
+        ping(link, 450)  # Process the press before the independent X11 event.
+        smoke.key("space")
+        time.sleep(.12)
+        editor_key(link, token, "enter", sequence=held)
+        ping(link, 451)
+        editor_key(link, token, "enter")
+        editor_state(link, False, 0)
+        expect(link, 45, "query", "游戏")
+
+        page(link, 46, "query")
+        navigate(link, "a")
+        token = editor_state(link, False)
+        smoke.send(link, "ToggleKeyboard")
+        editor_state(link, True, token)
+        for _ in range(2):
+            pad(link, token, "select")
+            pad(link, token, "a")
+            pad(link, token, "a")
+            pad(link, token, "a", False)
+            pad(link, token, "select", False)
+        for code in "nihongox":
+            editor_key(link, token, code)
+        pad(link, token, "x")
+        pad(link, token, "x", False)
+        pad(link, token, "rb")
+        pad(link, token, "y")
+        pad(link, token, "y")
+        pad(link, token, "y", False)
+        ping(link, 465)
+        pad(link, token, "y")
+        editor_state(link, False, 0)
+        expect(link, 46, "query", "ニホンゴ")
+        print("Chinese, kana and kanji by controller, lower screen and physical keyboard passed")
+
         page(link, 50, "primary", "untouched")
         navigate(link, "a")
         token = editor_state(link, False)
@@ -320,5 +399,66 @@ with tempfile.TemporaryDirectory() as directory:
         editor_key(link, token, "enter")
         editor_state(link, False, 0)
         expect(link, 63, "seconds", "45")
+
+        # Holding the main Enter key while another surface selects a word
+        # must not submit the form on release.
+        page(link, 70, "query")
+        navigate(link, "a")
+        token = editor_state(link, False)
+        smoke.send(link, "ToggleKeyboard")
+        editor_state(link, True, token)
+        smoke.key("F3")
+        for code in "nihao":
+            editor_key(link, token, code)
+        ping(link, 701)
+        time.sleep(.15)
+        smoke.xd("mousemove", 1160, 535, "mousedown", 1)
+        time.sleep(.10)
+        pad(link, token, "y")
+        pad(link, token, "y", False)
+        ping(link, 702)
+        smoke.xd("mouseup", 1)
+        time.sleep(.16)
+        ping(link, 703)
+        # Verify the same point really is Enter.
+        smoke.xd("mousemove", 1160, 535, "click", 1)
+        editor_state(link, False, 0)
+        expect(link, 70, "query", "你好")
+
+        # A new generation can reactivate the same editor without ever
+        # deactivating the host. Drop the spelling and held confirmation.
+        page(link, 71, "query", "draft")
+        navigate(link, "a")
+        token = editor_state(link, False)
+        smoke.key("F3", "n", "i")
+        smoke.xd("mousemove", 1130, 428, "mousedown", 1)
+        time.sleep(.10)
+        smoke.send(link, {"Activation": dict(generation=71, active=True, visible=True, task="import:next")})
+        editor_state(link, False, token)
+        smoke.xd("mouseup", 1)
+        time.sleep(.16)
+        ping(link, 711)
+        editor_key(link, token, "enter")
+        editor_state(link, False, 0)
+        expect(link, 71, "query", "draft")
+
+        page(link, 72, "query")
+        navigate(link, "a")
+        token = editor_state(link, False)
+        smoke.xd("mousemove", 1130, 414, "mousedown", 1)
+        time.sleep(.10)
+        smoke.send(link, {"KeyboardReset": {"token": token}})
+        ping(link, 721)
+        smoke.xd("mouseup", 1)
+        time.sleep(.14)
+        ping(link, 722)
+        smoke.key("F3", "F3")
+        editor_key(link, token, "minus", shift=True)
+        editor_key(link, token, "a")
+        editor_key(link, token, "apostrophe", shift=True)
+        editor_key(link, token, "enter")
+        editor_state(link, False, 0)
+        expect(link, 72, "query", '_"')
+        print("Mixed touch and controller commits, renewed activation and virtual shift passed")
 
 print("Real X11 clipboard, long names, password isolation, direct keys, and popup routing passed")

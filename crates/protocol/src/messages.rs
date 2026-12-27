@@ -241,8 +241,13 @@ pub enum Event {
     KeyboardReset {
         token: u64,
     },
+    EditorContact {
+        token: u64,
+        sequence: u64,
+    },
     EditorKey {
         token: u64,
+        sequence: u64,
         code: String,
         ctrl: bool,
         alt: bool,

@@ -435,10 +435,35 @@ impl Core {
         self.ui.resources.keyboard(None);
     }
 
+    pub(crate) fn bottom_editor_grant(&self) -> Option<u64> {
+        let routes = &self.control.keyboard.routing;
+        let id = routes.bottom?.id;
+        routes.editor_target(id).map(|_| id)
+    }
+
+    pub(crate) fn bottom_editor_contact(&self, generation: u64, id: u64, sequence: u64) {
+        if let Some(to) = self.control.keyboard.routing.editor_target(id) {
+            if self.control.bottom_lit
+                && !self.control.idle.input_blocked()
+                && self.focus.confirmed
+                && self.focus.valid(generation, to.role)
+            {
+                self.emit_page(
+                    to.role,
+                    Event::EditorContact {
+                        token: to.token,
+                        sequence,
+                    },
+                );
+            }
+        }
+    }
+
     pub(crate) fn bottom_typed(
         &self,
         generation: u64,
         id: u64,
+        sequence: u64,
         key: Key,
         [ctrl, alt, shift]: [bool; 3],
     ) -> Result<()> {
@@ -470,6 +495,7 @@ impl Core {
                 to.role,
                 Event::EditorKey {
                     token: to.token,
+                    sequence,
                     code,
                     ctrl,
                     alt,

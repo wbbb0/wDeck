@@ -1,5 +1,15 @@
 import {Palette,Label} from "theme.slint";
 
+export struct WordBar {
+    language: string,
+    spelling: string,
+    preview: string,
+    page: string,
+    items: [string],
+    selected: int,
+    revision: int,
+}
+
 export struct Keycap {
     left: float, top: float, cap-width: float, cap-height: float,
     label: string, shifted: string, command: bool, modifier: int,
@@ -109,9 +119,21 @@ export component PrimaryKeyboard inherits Rectangle {
     }
 }
 
+component EditorTouch inherits TouchArea {
+    in property <int> revision;
+    private property <int> held-revision:-1;
+    callback activate();
+    pointer-event(e)=>{
+        if e.kind==PointerEventKind.down {root.held-revision=root.revision;}
+        if e.kind==PointerEventKind.cancel {root.held-revision=-1;}
+    }
+    clicked=>{if root.held-revision==root.revision {root.activate();}}
+}
+
 component EditorButton inherits Rectangle {
     in property <string> caption;
     in property <bool> primary;
+    in property <int> revision;
     callback pressed();
     background:primary ? Palette.accent : Palette.pick;
     border-radius:8*Palette.u;
@@ -122,7 +144,41 @@ component EditorButton inherits Rectangle {
         font-size:14*Palette.u; font-weight:700;
         color:root.primary ? Palette.on-accent : Palette.ink;
     }
-    TouchArea {clicked=>{root.pressed();}}
+    EditorTouch {revision:root.revision; activate=>{root.pressed();}}
+}
+
+component Candidates inherits Rectangle {
+    in property <WordBar> words;
+    callback choose(string);
+    HorizontalLayout {
+        spacing:6*Palette.u;
+        Rectangle {
+            width:136*Palette.u; clip:true;
+            Text {
+                text:root.words.spelling; color:Palette.ink;
+                height:parent.height; width:max(parent.width, self.preferred-width);
+                x:parent.width - self.width;
+                font-size:16*Palette.u; font-weight:650; vertical-alignment:center;
+            }
+        }
+        EditorButton {
+            width:35*Palette.u; caption:"‹"; revision:root.words.revision;
+            pressed=>{root.choose("prev");}
+        }
+        for word[i] in root.words.items : EditorButton {
+            horizontal-stretch:1; min-width:0px;
+            caption:word; primary:root.words.selected==i; revision:root.words.revision;
+            pressed=>{root.choose("" + i);}
+        }
+        EditorButton {
+            width:35*Palette.u; caption:"›"; revision:root.words.revision;
+            pressed=>{root.choose("next");}
+        }
+        Label {
+            width:55*Palette.u; text:root.words.page;
+            horizontal-alignment:center; font-size:13*Palette.u;
+        }
+    }
 }
 
 export component Editor inherits Rectangle {
@@ -136,16 +192,20 @@ export component Editor inherits Rectangle {
     in property <bool> reveal;
     private property <bool> preview: root.secret && root.interactive && root.reveal;
     in property <bool> shortcuts;
+    in property <WordBar> words;
+    private property <bool> composing: !root.secret && root.words.spelling!="";
+    private property <string> word-prefix:"Word/" + root.words.revision + "/";
+    callback word-key(string, bool, bool, bool) -> bool;
     in-out property <string> value <=> input.text;
     callback action(string);
     public function take-focus(){input.focus();input.select-all();}
     changed expanded=>{if root.interactive {input.focus();}}
     changed interactive=>{if root.interactive {input.focus();}}
     background:#0009;
-    TouchArea {clicked=>{root.action("B");}}
+    EditorTouch {revision:root.words.revision; activate=>{root.action("B");}}
     Rectangle {
         width:min(parent.width - 40*Palette.u,840*Palette.u);
-        property <length> preview-height:root.preview ? 36*Palette.u : 0px;
+        property <length> preview-height:(root.preview ? 36 : root.composing ? 44 : 0)*Palette.u;
         height:139*Palette.u + self.preview-height;
         x:(parent.width - self.width)/2;
         property <length> center-y:(parent.height - self.height)/2;
@@ -155,8 +215,13 @@ export component Editor inherits Rectangle {
         border-width:1px; border-color:Palette.line;
         TouchArea {}
         Label {
-            x:16*Palette.u; y:9*Palette.u; height:27*Palette.u; width:parent.width - self.x*2;
+            x:16*Palette.u; y:9*Palette.u; height:27*Palette.u;
+            width:parent.width - self.x*2 - (root.words.preview!="" ? 505*Palette.u : 0px);
             font-size:17*Palette.u; font-weight:750; text:root.title;
+        }
+        if root.composing && root.words.preview!="" : Label {
+            x:parent.width - 510*Palette.u; y:9*Palette.u; height:27*Palette.u; width:494*Palette.u;
+            text:root.words.preview; horizontal-alignment:right; font-size:15*Palette.u;
         }
         Rectangle {
             x:16*Palette.u; y:41*Palette.u; width:parent.width - 2*self.x; height:43*Palette.u;
@@ -169,7 +234,10 @@ export component Editor inherits Rectangle {
                 input-type:root.secret ? InputType.password : InputType.text;
                 selection-background-color:Palette.accent; selection-foreground-color:Palette.on-accent;
                 accepted=>{root.action("Accept");}
+                edited=>{if root.composing {root.action(root.word-prefix+"discard");}}
+                cursor-position-changed(p)=>{if root.composing {root.action(root.word-prefix+"discard");}}
                 key-pressed(e)=>{
+                    if e.text==Key.Return && e.repeat {return accept;}
                     if e.text==Key.Tab {return accept;}
                     if root.secret && e.text==Key.F2 {
                         if !e.repeat {root.action("EditorReveal");}return accept;
@@ -180,6 +248,7 @@ export component Editor inherits Rectangle {
                     if e.text==Key.Menu || (e.modifiers.shift && e.text==Key.F10) {
                         if !e.repeat {root.action("Y");}return accept;
                     }
+                    if !root.secret && e.text!=Key.Return && root.word-key(e.text,e.modifiers.control || e.modifiers.alt,e.modifiers.shift,e.repeat) {return accept;}
                     return reject;
                 }
             }
@@ -195,24 +264,38 @@ export component Editor inherits Rectangle {
                 font-size:18*Palette.u; color:Palette.ink; text:root.value; vertical-alignment:center;
             }
         }
+        if root.composing : Candidates {
+            x:16*Palette.u; y:91*Palette.u; width:parent.width - 2*self.x; height:37*Palette.u;
+            words:root.words; choose(which)=>{root.action(root.word-prefix+which);}
+        }
         if !root.expanded : EditorButton {
+            revision:root.words.revision;
             x:16*Palette.u; y:94*Palette.u + parent.preview-height; width:108*Palette.u; height:32*Palette.u;
             caption:"显示键盘"; pressed=>{root.action("EditorKeyboard");}
         }
         EditorButton {
             x:(root.expanded ? 16 : 134)*Palette.u;
+            revision:root.words.revision;
             y:94*Palette.u + parent.preview-height; width:(root.secret ? 108 : 72)*Palette.u; height:32*Palette.u;
             caption:!root.secret ? "粘贴" : root.shortcuts ? "A" : root.preview ? "隐藏密码" : "显示密码";
             pressed=>{root.action(root.secret ? "EditorReveal" : "EditorPaste");}
         }
+        if !root.secret : EditorButton {
+            x:(root.expanded ? 98 : 216)*Palette.u; y:94*Palette.u + parent.preview-height;
+            width:108*Palette.u; height:32*Palette.u; revision:root.words.revision;
+            caption:root.shortcuts ? "A  切换输入" : root.words.language + "  ⇄";
+            pressed=>{root.action(root.word-prefix+"cycle");}
+        }
         EditorButton {
             x:parent.width - 184*Palette.u; y:94*Palette.u + parent.preview-height;
+            revision:root.words.revision;
             width:78*Palette.u; height:32*Palette.u; caption:"取消";
             pressed=>{root.action("EditorCancel");}
         }
         EditorButton {
             x:parent.width - 96*Palette.u; y:94*Palette.u + parent.preview-height; width:80*Palette.u; height:32*Palette.u;
-            caption:root.shortcuts ? "Y" : "确定"; primary:true;
+            caption:root.shortcuts ? "Y" : root.composing ? "选词" : "确定"; primary:true;
+            revision:root.words.revision;
             pressed=>{root.action("Accept");}
         }
     }

@@ -231,6 +231,7 @@ fn run() -> Result<()> {
         generation: 1,
         sequence,
         count,
+        editor: None,
     };
     let action = |sequence, action| InputCommand::BottomAction {
         generation: 1,

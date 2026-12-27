@@ -322,6 +322,7 @@ impl Core {
         if sequence <= origin || sequence >= origin + (1 << 24) || sequence < self.bottom_events {
             return Ok(());
         }
+        let fresh = sequence > self.bottom_events;
         self.bottom_events = sequence;
         let action = match event {
             Touch::Contacts(n) if n <= 10 => {
@@ -332,6 +333,11 @@ impl Core {
                     generation,
                     sequence,
                     count: n as usize,
+                    editor: if fresh && n == 1 {
+                        self.bottom_editor_grant()
+                    } else {
+                        None
+                    },
                 });
             }
             Touch::Move(dx, dy) => B::Move {

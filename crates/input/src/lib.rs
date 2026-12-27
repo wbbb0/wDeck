@@ -250,6 +250,7 @@ pub enum InputCommand {
         generation: u64,
         sequence: u64,
         count: usize,
+        editor: Option<u64>,
     },
     BottomBrightness {
         request: u64,
@@ -360,8 +361,14 @@ pub enum InputEvent {
         generation: u64,
         token: u64,
     },
+    BottomEditorContact {
+        generation: u64,
+        sequence: u64,
+        token: u64,
+    },
     BottomEditorKey {
         generation: u64,
+        sequence: u64,
         token: u64,
         key: Key,
         ctrl: bool,

@@ -23,6 +23,7 @@ FILES = {
 FILES |= {"platform/armada/" + f for f in "arm entry supervise controller.sh controller.py notifications.py devices.json".split()}
 FILES |= {"bin/libunrar.so", "licenses/UnRAR.txt", "SHA256SUMS"}
 OPTIONAL = {"platform/armada/startup", "platform/armada/handheld.py", "platform/armada/library-version", "licenses/Tabler.txt", "platform/armada/buttons.py", "platform/armada/enter", "bin/wdeck-game-host"}
+OPTIONAL |= {"licenses/Dictionaries.txt", "licenses/WanaKana.txt"}
 DIRS = {"bin", "licenses", "platform", "platform/armada"}
 EXECUTABLES = {name for name in FILES | OPTIONAL if name.startswith("bin/") or
                Path(name).name in ("arm", "entry", "enter", "supervise", "startup")}

@@ -1,3 +1,4 @@
+pub(crate) mod compose;
 pub(crate) mod editor;
 mod layout;
 
@@ -151,6 +152,13 @@ impl Default for Keyboard {
 }
 
 impl Keyboard {
+    pub(crate) fn select_a(&mut self, nav: Nav, pressed: bool) -> bool {
+        if self.select && nav == Nav::A && pressed && !self.a {
+            self.a = true;
+            return true;
+        }
+        false
+    }
     pub fn render(&self, w: &Deck) {
         let layer = usize::from(self.functions);
         w.set_main_keys(self.caps[layer].clone());

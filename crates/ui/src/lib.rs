@@ -274,6 +274,7 @@ pub struct Context {
     input_epoch: u64,
     pub task: String,
     keyboard: Keyboard,
+    words: keyboard::compose::Composition,
     pub remote: Option<Panel>,
     remote_suspended: bool,
     underlay: Option<Panel>,
@@ -564,6 +565,7 @@ impl Context {
         self.edit = Some(edit);
         self.editor_limit = limit;
         self.editor_token = self.editor_token.wrapping_add(1).max(1);
+        self.words.begin(&self.w, self.editor_token);
         self.w.set_reveal_password(false);
         self.w.set_secret(secret);
         self.keyboard = Keyboard::default();
@@ -609,6 +611,7 @@ impl Context {
             return;
         }
         self.edit = None;
+        self.words.begin(&self.w, 0);
         self.w.set_value("".into());
         self.w.set_reveal_password(false);
         self.w.set_secret(false);
@@ -1295,6 +1298,7 @@ impl Runtime {
                     c.cancel_order();
                     c.keyboard.reset();
                     if c.edit.is_some() {
+                        c.words.clear(&c.w);
                         c.keyboard.render(&c.w);
                     }
                     c.input_epoch = c.input_epoch.saturating_add(1);
@@ -1447,6 +1451,7 @@ impl Runtime {
         }
         if c.edit.is_some() && matches!(event, Action::WindowBlur | Action::Resize) {
             if matches!(event, Action::WindowBlur) {
+                c.words.clear(&c.w);
                 c.w.set_reveal_password(false);
                 c.keyboard.reset();
             } else {

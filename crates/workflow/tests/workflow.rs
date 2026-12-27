@@ -1389,7 +1389,7 @@ fn copy_and_editor_are_independent_until_review() -> Result<()> {
         assert_eq!(page.field("name").unwrap().value, "已编辑");
         field(&mut wizard, &fixture, &key, "step-3", "")?;
         let preview = wizard.page(&key).unwrap();
-        assert_eq!(preview.recent.as_ref().unwrap().title, "已编辑");
+        assert_eq!(preview.game_preview.as_ref().unwrap().title, "已编辑");
         assert!(preview.field("destination").is_none());
         assert!(!preview.accepts(preview.revision, "destination", "../任意目录"));
         assert_eq!(preview.field("choose-entry").is_some(), multi);

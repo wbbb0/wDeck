@@ -1937,7 +1937,7 @@ def exercise_game_launch(app, out, tmp):
         send(link, {"Navigate": "b"})
         dismiss()
         send(link, {"Navigate": "up"})  # Focus the separate Play button.
-        assert play() == rect, "Play must use its visible recent card"
+        assert play() == rect, "Play must use its visible featured card"
         phase(launch, rect)
         widths = []
         end = time.monotonic() + .50

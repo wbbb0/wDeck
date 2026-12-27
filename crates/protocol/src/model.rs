@@ -1029,8 +1029,8 @@ pub struct Page {
     /// Number of source selectors following the full-width query field.
     #[serde(default, skip_serializing_if = "is_zero_count")]
     pub sources: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recent: Option<GamePreview>,
+    #[serde(rename = "recent", default, skip_serializing_if = "Option::is_none")]
+    pub game_preview: Option<GamePreview>,
     pub error: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub progress: String,

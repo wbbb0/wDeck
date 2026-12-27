@@ -411,9 +411,9 @@ impl Context {
                 let entry = match w.get_tab() {
                     0 => Some(HomeEntry::Applications),
                     1 if !w.get_top() => Some(HomeEntry::Library),
-                    // The hero's Play action and the recent tile start the
+                    // The hero's Play action and the featured tile start the
                     // same game. Only the tile matches the expanding artwork.
-                    1 => Some(HomeEntry::Recent),
+                    1 => Some(HomeEntry::Featured),
                     2 => Some(HomeEntry::Favorites),
                     _ => None,
                 };
@@ -474,7 +474,7 @@ impl Context {
     fn game_entry(w: &Deck, task: &str, kind: HomeEntry) -> Option<Cover> {
         let model = match kind {
             HomeEntry::Favorites => w.get_favorite_grid(),
-            HomeEntry::Recent => w.get_recent(),
+            HomeEntry::Featured => w.get_featured(),
             _ => w.get_grid(),
         };
         model.iter().find(|item| item.id == task)
@@ -1396,7 +1396,7 @@ impl Runtime {
                                         c.w.set_grid(Default::default());
                                         c.w.set_favorite_grid(Default::default());
                                         c.w.set_application_items(Default::default());
-                                        c.w.set_recent(Default::default());
+                                        c.w.set_featured(Default::default());
                                         c.w.set_data(Default::default());
                                         c.w.set_switcher_data(Default::default());
                                         c.w.set_dialog_data(Default::default());
@@ -1721,7 +1721,7 @@ impl Runtime {
                             Control::Choice { .. } => Some("选择"),
                             Control::Image(_) => Some("查看图片"),
                             Control::Read | Control::Path
-                                if (p.page.recent.is_some() || p.page.sources > 0)
+                                if (p.page.game_preview.is_some() || p.page.sources > 0)
                                     && (!field.value.is_empty() || !field.detail.is_empty()) =>
                             {
                                 Some("查看全文")

@@ -258,8 +258,8 @@ def exercise(link, directory, output):
     notes += [field("path-0", "安装位置", "Path", disabled=True, detail="/example/星海漫游/",
                     value="很长的文件夹/" * 3),
               field("path-1", "续", "Path", disabled=True, detail="更多目录/", value="Game.nup")]
-    recent = editor(3, 45, [*notes, field("entry", "更换启动文件")], recent=preview)
-    show(link, recent)
+    preview_page = editor(3, 45, [*notes, field("entry", "更换启动文件")], recent=preview)
+    show(link, preview_page)
     time.sleep(.35)
     preview_top = shot("preview")
     pointer(100, 300, "click", 1)
@@ -289,7 +289,7 @@ def exercise(link, directory, output):
     navigate(link, "a")
     expect_field(link, 46, "pic-20", "")
     smoke.send(link, {"Theme": {"light": True}})
-    show(link, dict(recent, revision=47))
+    show(link, dict(preview_page, revision=47))
     shot("preview-light")
     print("Inert library preview, local reader and per-tab focus restoration passed")
 

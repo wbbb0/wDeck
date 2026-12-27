@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""In a trial start on the first recent game, or first grid row for grid. No game is opened."""
+"""In a trial start on the first featured game, or first grid row for grid. No game is opened."""
 import argparse
 import bisect
 import json

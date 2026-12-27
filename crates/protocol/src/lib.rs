@@ -63,6 +63,18 @@ mod tests {
     }
 
     #[test]
+    fn game_preview_preserves_its_wire_field() {
+        let page = Page {
+            game_preview: Some(GamePreview::default()),
+            ..Page::default()
+        };
+        let json = serde_json::to_value(&page).unwrap();
+        assert!(json.get("recent").is_some());
+        assert!(json.get("game_preview").is_none());
+        assert_eq!(serde_json::from_value::<Page>(json).unwrap(), page);
+    }
+
+    #[test]
     fn older_capture_requests_do_not_authorize_implicit_windows() {
         let event: Event = serde_json::from_value(serde_json::json!({
             "CapturePreview": {

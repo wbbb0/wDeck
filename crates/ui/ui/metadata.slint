@@ -1,5 +1,5 @@
 import { Palette, Label, Glyph, ButtonPrompt, Line, PreviewView } from "theme.slint";
-import { LibraryBackdrop, RecentHero, Tile } from "library.slint";
+import { LibraryBackdrop, FeaturedHero, Tile } from "library.slint";
 import { FocusRing } from "focus.slint";
 import { ScrollSurface } from "scroll.slint";
 
@@ -213,12 +213,12 @@ export component PreviewGame inherits Rectangle {
     private property <length> side:22*Palette.u;
     private property <length> card-height:min(self.height*0.30,112*Palette.u);
     LibraryBackdrop {hero:root.data.hero;blend:true;}
-    RecentHero {
+    FeaturedHero {
         x:0px;y:0px;width:parent.width;height:parent.height - root.card-height - 2*root.side;
         left:root.side;name:root.data.tile.title;info:"接下来玩  ·  效果预览";play:"启动游戏";
         logo:root.data.logo;logo-shade:root.data.shade;icon:root.data.tile.icon;
     }
-    // No history or launch IDs are needed to show the selected game's card.
+    // The editor shows a single card without a launch target.
     Rectangle {
         x:root.side;y:parent.height - root.card-height - root.side;
         width:root.card-height*0.71;height:root.card-height;

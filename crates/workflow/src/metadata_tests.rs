@@ -628,7 +628,7 @@ fn import_preview_omits_empty_metadata_and_confirmation_keeps_install_details() 
     f.field("name", "手工标题")?;
     f.field("step-3", "")?;
     let preview = f.page();
-    assert_eq!(preview.recent.unwrap().title, "手工标题");
+    assert_eq!(preview.game_preview.unwrap().title, "手工标题");
     for key in [
         "aliases",
         "makers",
@@ -777,7 +777,7 @@ fn hidden_candidates_require_individual_consents_and_preview_remains_reversible(
     assert!(fixture.workflow.tasks[&fixture.key].art.hero.is_empty());
     assert!(!fixture.workflow.tasks[&fixture.key].art.cover.is_empty());
     fixture.field("step-3", "")?;
-    assert!(fixture.page().recent.unwrap().art.hero.is_empty());
+    assert!(fixture.page().game_preview.unwrap().art.hero.is_empty());
     fixture.field("step-2", "")?;
     fixture.field("undo-art", "")?;
     assert!(!fixture.workflow.tasks[&fixture.key].art.hero.is_empty());

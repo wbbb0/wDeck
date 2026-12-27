@@ -22,7 +22,7 @@ pub enum HeroAction {
 
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub struct Target {
-    pub recent: bool,
+    pub featured: bool,
     pub item: usize,
 }
 #[derive(Clone, Copy)]
@@ -34,9 +34,9 @@ struct Press {
     target: Option<Target>,
 }
 struct Bookmark {
-    recent: Option<String>,
+    featured: Option<String>,
     grid: Option<String>,
-    history: usize,
+    featured_index: usize,
     index: usize,
     scroll: f32,
     top: bool,
@@ -45,10 +45,10 @@ struct Bookmark {
 #[derive(Default)]
 pub struct Library {
     pub games: Vec<Game>,
-    pub recent: Vec<usize>,
+    pub featured: Vec<usize>,
     pub grid: Vec<usize>,
-    pub history: usize,
-    game_history: usize,
+    pub featured_index: usize,
+    featured_game_index: usize,
     pub index: usize,
     pub shift: f32,
     pub column: usize,
@@ -95,7 +95,7 @@ fn access_order(a: &Game, b: &Game) -> Ordering {
         .then_with(|| a.id.cmp(&b.id))
 }
 
-fn featured(games: &[Game], grid: &[usize]) -> Vec<usize> {
+fn featured_games(games: &[Game], grid: &[usize]) -> Vec<usize> {
     let mut best = BinaryHeap::with_capacity(FEATURED_LIMIT.min(grid.len()));
     for &index in grid {
         let game = &games[index];
@@ -206,12 +206,14 @@ fn same_names(a: &Game, b: &Game) -> bool {
         && a.makers == b.makers
 }
 impl Library {
-    pub fn recent_len(&self) -> usize {
-        self.recent.len() + usize::from(self.grid.len() > FEATURED_LIMIT && !self.favorite)
+    pub fn featured_len(&self) -> usize {
+        self.featured.len() + usize::from(self.grid.len() > FEATURED_LIMIT && !self.favorite)
     }
 
     pub fn library_entry(&self) -> bool {
-        self.top && self.history == self.recent.len() && self.recent_len() > self.recent.len()
+        self.top
+            && self.featured_index == self.featured.len()
+            && self.featured_len() > self.featured.len()
     }
 
     pub fn open_grid(&mut self) {
@@ -227,7 +229,7 @@ impl Library {
 
     pub fn select(&self) -> Option<&Game> {
         let i = if self.top {
-            self.recent.get(self.history)
+            self.featured.get(self.featured_index)
         } else {
             self.grid.get(self.index)
         }?;
@@ -255,8 +257,8 @@ impl Library {
             return false;
         };
         let selected_grid = self.grid.get(self.index).copied();
-        let selected_recent = self.recent.get(self.history).copied();
-        let remembered_game = self.recent.get(self.game_history).copied();
+        let selected_featured = self.featured.get(self.featured_index).copied();
+        let remembered_game = self.featured.get(self.featured_game_index).copied();
         let grid_changed = self.sort == BY_ACCESS
             && promote_access(
                 &mut self.grid,
@@ -265,26 +267,28 @@ impl Library {
                 Some(grid_position),
                 usize::MAX,
             );
-        let recent_position = self.recent.iter().position(|&i| i == index);
-        let recent_changed = !self.favorite
+        let featured_position = self.featured.iter().position(|&i| i == index);
+        let featured_changed = !self.favorite
             && promote_access(
-                &mut self.recent,
+                &mut self.featured,
                 &self.games,
                 index,
-                recent_position,
+                featured_position,
                 FEATURED_LIMIT,
             );
-        if !grid_changed && !recent_changed {
+        if !grid_changed && !featured_changed {
             return false;
         }
         if grid_changed {
             self.index = keep_index(&self.grid, self.index, selected_grid);
         }
-        if recent_changed {
-            self.game_history = keep_index(&self.recent, self.game_history, remembered_game);
-            if selected_recent.is_some() {
-                self.history = keep_index(&self.recent, self.history, selected_recent);
-                if self.recent.get(self.history).copied() != selected_recent {
+        if featured_changed {
+            self.featured_game_index =
+                keep_index(&self.featured, self.featured_game_index, remembered_game);
+            if selected_featured.is_some() {
+                self.featured_index =
+                    keep_index(&self.featured, self.featured_index, selected_featured);
+                if self.featured.get(self.featured_index).copied() != selected_featured {
                     self.hero = None;
                     self.direct |= self.top;
                 }
@@ -292,7 +296,7 @@ impl Library {
         }
         let moving = self.pointer.is_some() || self.dragged;
         let interrupted =
-            moving && ((self.snap < 1. && recent_changed) || (self.snap > 0. && grid_changed));
+            moving && ((self.snap < 1. && featured_changed) || (self.snap > 0. && grid_changed));
         if !moving || interrupted {
             self.cancel();
             self.reveal();
@@ -416,12 +420,12 @@ impl Library {
         self.cancel();
         if !self.filtered() && active {
             self.unfiltered = Some(Bookmark {
-                recent: self
-                    .recent
-                    .get(self.history)
+                featured: self
+                    .featured
+                    .get(self.featured_index)
                     .map(|&i| self.games[i].id.clone()),
                 grid: self.grid.get(self.index).map(|&i| self.games[i].id.clone()),
-                history: self.history,
+                featured_index: self.featured_index,
                 index: self.index,
                 scroll: self.scroll,
                 top: self.top,
@@ -438,10 +442,14 @@ impl Library {
             self.index = 0;
             self.scroll = 0.;
         } else if let Some(saved) = self.unfiltered.take() {
-            self.history = self.anchor(&self.recent, saved.recent.as_deref(), saved.history);
+            self.featured_index = self.anchor(
+                &self.featured,
+                saved.featured.as_deref(),
+                saved.featured_index,
+            );
             self.index = self.anchor(&self.grid, saved.grid.as_deref(), saved.index);
             self.scroll = saved.scroll;
-            self.top = saved.top && !self.recent.is_empty();
+            self.top = saved.top && !self.featured.is_empty();
         }
         self.column = self.index % self.cols();
         self.reveal();
@@ -463,14 +471,14 @@ impl Library {
         }
         let previous = games.map(|games| std::mem::replace(&mut self.games, games));
         let old_games = previous.as_deref().unwrap_or(&self.games);
-        let old_recent = self
-            .recent
-            .get(self.history)
+        let old_featured = self
+            .featured
+            .get(self.featured_index)
             .map(|i| old_games[*i].id.as_str());
         let old_entry = self.library_entry();
         let old_game = self
-            .recent
-            .get(self.game_history)
+            .featured
+            .get(self.featured_game_index)
             .map(|&i| old_games[i].id.as_str());
         let old_grid = self.grid.get(self.index).map(|i| old_games[*i].id.as_str());
         let q = search_key(&self.query);
@@ -517,12 +525,12 @@ impl Library {
                 g.id.as_str(),
             )
         });
-        let recent = if self.favorite {
+        let featured = if self.favorite {
             Vec::new()
         } else if self.sort == BY_ACCESS {
             grid[..grid.len().min(FEATURED_LIMIT)].to_vec()
         } else {
-            featured(games, &grid)
+            featured_games(games, &grid)
         };
         let moving = self.pointer.is_some() || self.dragged;
         let changed = |old: &[usize], new: &[usize]| {
@@ -532,36 +540,43 @@ impl Library {
         };
         // Both lists are on-screen while crossing between the two pages.
         let interrupted = moving
-            && (self.recent.is_empty() != recent.is_empty()
+            && (self.featured.is_empty() != featured.is_empty()
                 || (self.grid.len() > FEATURED_LIMIT) != (grid.len() > FEATURED_LIMIT)
-                || (self.snap < 1. && changed(&self.recent, &recent))
+                || (self.snap < 1. && changed(&self.featured, &featured))
                 || (self.snap > 0. && changed(&self.grid, &grid)));
 
         self.index = self.anchor(&grid, old_grid, self.index);
-        self.game_history = self.anchor(&recent, old_game, self.game_history);
-        self.history = if old_entry && grid.len() > FEATURED_LIMIT {
-            recent.len()
+        self.featured_game_index = self.anchor(&featured, old_game, self.featured_game_index);
+        self.featured_index = if old_entry && grid.len() > FEATURED_LIMIT {
+            featured.len()
         } else {
-            self.anchor(&recent, old_recent, self.history)
+            self.anchor(&featured, old_featured, self.featured_index)
         };
-        if recent.get(self.history).map(|&i| games[i].id.as_str()) != old_recent {
+        if featured
+            .get(self.featured_index)
+            .map(|&i| games[i].id.as_str())
+            != old_featured
+        {
             self.hero = None;
         }
         self.direct |= (old_entry && grid.len() <= FEATURED_LIMIT)
             || (self.top
                 && !old_entry
-                && old_recent.is_some()
-                && recent.get(self.history).map(|&i| games[i].id.as_str()) != old_recent)
+                && old_featured.is_some()
+                && featured
+                    .get(self.featured_index)
+                    .map(|&i| games[i].id.as_str())
+                    != old_featured)
             || (!self.top
                 && old_grid.is_some()
                 && grid.get(self.index).map(|&i| games[i].id.as_str()) != old_grid);
         self.grid = grid;
-        self.recent = recent;
+        self.featured = featured;
         if !self.initial && !self.grid.is_empty() {
-            self.top = !self.recent.is_empty();
+            self.top = !self.featured.is_empty();
             self.initial = true;
         }
-        self.top &= !self.recent.is_empty();
+        self.top &= !self.featured.is_empty();
         self.adjust_hero();
         if !moving || interrupted {
             self.cancel();
@@ -599,28 +614,28 @@ impl Library {
         Axis::new(self.grid.len().div_ceil(self.cols()), self.visible())
     }
     fn strip(&self) -> Axis {
-        Axis::new(self.recent_len(), self.cols() as f32)
+        Axis::new(self.featured_len(), self.cols() as f32)
     }
     pub fn window(&self) -> std::ops::Range<usize> {
         let rows = self.rows().window(self.scroll, 2);
         rows.start * self.cols()..(rows.end * self.cols()).min(self.grid.len())
     }
-    pub fn recent_window(&self) -> std::ops::Range<usize> {
+    pub fn featured_window(&self) -> std::ops::Range<usize> {
         self.strip().window(self.shift, 5)
     }
-    fn remember_recent(&mut self) {
-        if self.top && self.history < self.recent.len() {
-            self.game_history = self.history;
+    fn remember_featured(&mut self) {
+        if self.top && self.featured_index < self.featured.len() {
+            self.featured_game_index = self.featured_index;
         }
     }
     pub fn reveal(&mut self) {
-        self.remember_recent();
+        self.remember_featured();
         if !self.top {
             self.hero = None;
         }
         self.snap = if self.top { 0. } else { 1. };
         self.scroll = self.rows().reveal(self.scroll, self.index / self.cols());
-        self.shift = self.strip().centered(self.history);
+        self.shift = self.strip().centered(self.featured_index);
     }
     pub fn cancel(&mut self) {
         self.last = None;
@@ -642,11 +657,13 @@ impl Library {
         let w = self.cols();
         let n = self.grid.len();
         let was = self.top;
-        if nav == Nav::Lt && !self.recent.is_empty() {
+        if nav == Nav::Lt && !self.featured.is_empty() {
             self.hero = None;
             self.top = true;
             if self.library_entry() {
-                self.history = self.game_history.min(self.recent.len().saturating_sub(1));
+                self.featured_index = self
+                    .featured_game_index
+                    .min(self.featured.len().saturating_sub(1));
             }
         }
         if self.top {
@@ -673,13 +690,14 @@ impl Library {
                     );
                 }
                 Nav::Down | Nav::B if self.hero.is_some() => self.hero = None,
-                Nav::Left => self.history = self.history.saturating_sub(1),
+                Nav::Left => self.featured_index = self.featured_index.saturating_sub(1),
                 Nav::Right => {
-                    self.history = (self.history + 1).min(self.recent_len().saturating_sub(1))
+                    self.featured_index =
+                        (self.featured_index + 1).min(self.featured_len().saturating_sub(1))
                 }
                 Nav::Down | Nav::Rt => {
                     self.column = self
-                        .history
+                        .featured_index
                         .saturating_sub(self.shift.round() as usize)
                         .min(w - 1);
                     self.index = self.column.min(n.saturating_sub(1));
@@ -701,7 +719,7 @@ impl Library {
                     self.index += 1;
                     self.column = col + 1;
                 }
-                Nav::Up if row == 0 && !self.recent.is_empty() => {
+                Nav::Up if row == 0 && !self.featured.is_empty() => {
                     self.top = true;
                     self.scroll = 0.;
                 }
@@ -733,7 +751,10 @@ impl Library {
                 return None;
             }
             let item = (col + self.shift).floor() as usize;
-            (item < self.recent_len()).then_some(Target { recent: true, item })
+            (item < self.featured_len()).then_some(Target {
+                featured: true,
+                item,
+            })
         } else {
             let row = (y - 74.) / self.row() + self.scroll;
             if row < 0. || row.fract() * self.row() > self.tile_h() {
@@ -741,7 +762,7 @@ impl Library {
             }
             let item = row.floor() as usize * self.cols() + col.floor() as usize;
             self.grid.get(item).map(|_| Target {
-                recent: false,
+                featured: false,
                 item,
             })
         }
@@ -749,14 +770,14 @@ impl Library {
     fn focus(&mut self, t: Target) {
         self.direct = false;
         self.hero = None;
-        self.top = t.recent;
+        self.top = t.featured;
         if self.top {
-            self.history = t.item
+            self.featured_index = t.item
         } else {
             self.index = t.item;
             self.column = t.item % self.cols();
         }
-        self.remember_recent();
+        self.remember_featured();
     }
     pub fn wheel(&mut self, dx: f32, dy: f32) {
         self.cancel();
@@ -787,12 +808,12 @@ impl Library {
     }
     pub fn scroll(&mut self, surface: Surface, pixels: f32) -> bool {
         match surface {
-            Surface::LibraryHistory if self.top => {
+            Surface::LibraryFeatured if self.top => {
                 let old = self.shift;
                 let axis = self.strip();
                 self.shift = axis.clamp(old + pixels / self.step());
-                self.history = axis.follow(self.shift, self.history);
-                self.remember_recent();
+                self.featured_index = axis.follow(self.shift, self.featured_index);
+                self.remember_featured();
                 self.shift != old
             }
             Surface::LibraryGrid if !self.top => {
@@ -806,11 +827,11 @@ impl Library {
     }
     pub fn finish_scroll(&mut self, surface: Surface) {
         self.dragged = false;
-        if surface == Surface::LibraryHistory {
+        if surface == Surface::LibraryFeatured {
             let axis = self.strip();
             self.shift = axis.snap(self.shift);
-            self.history = axis.follow(self.shift, self.history);
-            self.remember_recent();
+            self.featured_index = axis.follow(self.shift, self.featured_index);
+            self.remember_featured();
         }
     }
     pub fn gesture(&mut self, mode: &str, x: f32, y: f32) -> Option<Gesture> {
@@ -860,20 +881,20 @@ impl Library {
                             if release {
                                 let speed = p.pan.velocity(now);
                                 if speed != 0. {
-                                    return Some(Gesture::Fling(Surface::LibraryHistory, speed));
+                                    return Some(Gesture::Fling(Surface::LibraryFeatured, speed));
                                 }
-                                self.finish_scroll(Surface::LibraryHistory);
+                                self.finish_scroll(Surface::LibraryFeatured);
                             }
                         }
                         Drag::Horizontal(_) => {}
                         Drag::Vertical(dy) => {
                             let distance = p.offset * self.height + p.scroll * self.row() + dy;
                             self.snap = (distance / self.height)
-                                .clamp(if self.recent.is_empty() { 1. } else { 0. }, 1.);
+                                .clamp(if self.featured.is_empty() { 1. } else { 0. }, 1.);
                             self.scroll = self.rows().clamp((distance - self.height) / self.row());
                             if release {
                                 let quick = p.pan.quick(now) && dy.abs() > 40. && p.scroll <= 0.1;
-                                self.top = !self.recent.is_empty()
+                                self.top = !self.featured.is_empty()
                                     && self.scroll < 0.01
                                     && if quick { dy < 0. } else { self.snap < 0.5 };
                                 self.snap = if self.top { 0. } else { 1. };
@@ -1027,20 +1048,20 @@ mod tests {
     }
 
     #[test]
-    fn recent_contains_unplayed_games_and_a_separate_overflow_entry() {
+    fn featured_contains_unplayed_games_and_a_separate_overflow_entry() {
         for count in [0, 1, 32, 33, 2_000] {
             let mut l = lib(count);
             for g in &mut l.games {
                 g.last_played = 0;
             }
             l.reconcile(None);
-            assert_eq!(l.recent.len(), count.min(32));
-            assert_eq!(l.recent_len(), count.min(32) + usize::from(count > 32));
+            assert_eq!(l.featured.len(), count.min(32));
+            assert_eq!(l.featured_len(), count.min(32) + usize::from(count > 32));
             assert_eq!(l.games.len(), count);
             assert_eq!(l.top, count > 0);
-            assert!(l.recent_window().len() <= 33);
+            assert!(l.featured_window().len() <= 33);
             if count > 32 {
-                l.history = 31;
+                l.featured_index = 31;
                 l.reveal();
                 let id = l.select().unwrap().id.clone();
                 l.nav(Nav::Right);
@@ -1060,7 +1081,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_order_is_independent_and_restores_ids_and_entry() {
+    fn featured_order_is_independent_and_restores_ids_and_entry() {
         let mut l = lib(40);
         for g in &mut l.games {
             g.last_played = 0;
@@ -1072,20 +1093,20 @@ mod tests {
         l.games[9].added = 20;
         l.reconcile(None);
         let ids = |l: &Library| {
-            l.recent
+            l.featured
                 .iter()
                 .map(|&i| l.games[i].id.clone())
                 .collect::<Vec<_>>()
         };
         let expected = ids(&l);
         assert_eq!(&expected[..3], &["9", "7", "8"]);
-        l.history = 0;
+        l.featured_index = 0;
         l.reveal();
         l.sort = 2;
         l.reconcile(Some(l.games.iter().rev().cloned().collect()));
         assert_eq!(ids(&l), expected);
         assert_eq!(l.select().unwrap().id, "9");
-        l.history = 32;
+        l.featured_index = 32;
         l.reconcile(None);
         assert!(l.library_entry());
         // Removing the overflow restores the nearest real card.
@@ -1101,7 +1122,7 @@ mod tests {
         assert!(l.select().is_some());
         assert!(l.direct);
         l.conditions("missing".into(), 0);
-        assert_eq!(l.recent_len(), 0);
+        assert_eq!(l.featured_len(), 0);
     }
 
     #[test]
@@ -1127,7 +1148,7 @@ mod tests {
                 };
                 refreshed.reconcile(Some(l.games.clone()));
                 assert_eq!(l.grid, refreshed.grid);
-                assert_eq!(l.recent, refreshed.recent);
+                assert_eq!(l.featured, refreshed.featured);
             }
         }
     }
@@ -1146,19 +1167,19 @@ mod tests {
         assert!(l.visit("39", 100));
         assert!(!l.dragged);
         assert_eq!(l.select().unwrap().id, id);
-        assert_eq!(l.games[l.recent[0]].id, "39");
+        assert_eq!(l.games[l.featured[0]].id, "39");
     }
 
     #[test]
     fn removing_the_overflow_entry_cancels_a_pending_gesture() {
         let mut l = lib(33);
-        l.history = 32;
+        l.featured_index = 32;
         l.reveal();
         let x = 36. + (32. - l.shift) * l.step() + 20.;
         l.gesture("down", x, 310.);
         assert!(l.reconcile(Some(l.games[..32].to_vec())));
         assert!(!l.library_entry());
-        assert_eq!(l.history, 31);
+        assert_eq!(l.featured_index, 31);
         assert_eq!(l.gesture("up", x, 310.), None);
         assert!(l.direct);
     }
@@ -1166,7 +1187,7 @@ mod tests {
     #[test]
     fn overflow_click_opens_grid_without_a_game_action() {
         let mut l = lib(50);
-        l.history = 32;
+        l.featured_index = 32;
         l.reveal();
         assert!(l.library_entry());
         let x = 36. + (32. - l.shift) * l.step() + 20.;
@@ -1208,7 +1229,7 @@ mod tests {
     }
 
     #[test]
-    fn blank_search_restores_recent_anchor() {
+    fn blank_search_restores_featured_anchor() {
         let mut l = lib(20);
         l.nav(Nav::Right);
         l.conditions("missing".into(), 0);
@@ -1220,7 +1241,7 @@ mod tests {
     }
 
     #[test]
-    fn hero_buttons_keep_game_anchor_and_return_to_recent() {
+    fn hero_buttons_keep_game_anchor_and_return_to_featured() {
         let mut l = lib(15);
         l.nav(Nav::Right);
         l.nav(Nav::Up);
@@ -1241,13 +1262,13 @@ mod tests {
         assert!(!l.top);
         l.nav(Nav::Lt);
         assert!(l.top);
-        assert_eq!(l.history, 1);
+        assert_eq!(l.featured_index, 1);
         l.nav(Nav::Up);
         l.nav(Nav::Right);
         l.gesture("down", 56., 310.);
         l.gesture("up", 56., 310.);
         assert_eq!(l.hero_action(), None);
-        assert_eq!(l.history, 0);
+        assert_eq!(l.featured_index, 0);
         l.nav(Nav::Up);
         l.games[0].hidden = true;
         l.reconcile(None);
@@ -1312,10 +1333,10 @@ mod tests {
         l.gesture("move", 423., 312.);
         assert_eq!(l.gesture("up", 380., 60.), None);
         assert!(l.top && !l.dragged);
-        assert_eq!((l.shift, l.history), (2., 2));
+        assert_eq!((l.shift, l.featured_index), (2., 2));
         assert_eq!(l.gesture("down", 60., 310.), None);
         assert_eq!(l.gesture("up", 60., 310.), None);
-        assert_eq!(l.history, 2);
+        assert_eq!(l.featured_index, 2);
     }
 
     #[test]
@@ -1377,7 +1398,7 @@ mod tests {
         l.gesture("move", 430., 320.);
         let id = l.select().unwrap().id.clone();
         let shift = l.shift;
-        let recent = l.recent.clone();
+        let featured = l.featured.clone();
         assert!(l.dragged && shift > 0.);
 
         l.set_state(
@@ -1388,7 +1409,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(l.dragged && l.shift == shift && l.recent == recent);
+        assert!(l.dragged && l.shift == shift && l.featured == featured);
         let game = l.select().unwrap();
         assert!(game.state.paused && game.state.running);
         assert_eq!(game.action(), "唤醒");
@@ -1404,7 +1425,7 @@ mod tests {
             },
         );
         assert_eq!(l.select().unwrap().action(), "切回");
-        assert!(l.dragged && l.shift == shift && l.recent == recent);
+        assert!(l.dragged && l.shift == shift && l.featured == featured);
     }
 
     #[test]
@@ -1416,12 +1437,12 @@ mod tests {
         l.gesture_at("move", 550., 310., at(30));
         let fling = l.gesture_at("up", 520., 310., at(50));
         assert!(
-            matches!(fling, Some(Gesture::Fling(Surface::LibraryHistory, speed)) if speed > 0.)
+            matches!(fling, Some(Gesture::Fling(Surface::LibraryFeatured, speed)) if speed > 0.)
         );
-        assert!(l.scroll(Surface::LibraryHistory, 700.));
-        l.finish_scroll(Surface::LibraryHistory);
+        assert!(l.scroll(Surface::LibraryFeatured, 700.));
+        l.finish_scroll(Surface::LibraryFeatured);
         assert!(l.top && l.shift.fract() == 0.);
-        assert!((l.shift as usize..l.shift as usize + l.cols()).contains(&l.history));
+        assert!((l.shift as usize..l.shift as usize + l.cols()).contains(&l.featured_index));
 
         l.gesture_at("down", 620., 310., at(100));
         l.gesture_at("move", 620., 210., at(130));
@@ -1448,7 +1469,7 @@ mod tests {
         for _ in 0..6 {
             l.nav(Nav::Right)
         }
-        assert_eq!(l.history, 6);
+        assert_eq!(l.featured_index, 6);
         l.nav(Nav::Down);
         assert_eq!(l.index, 3);
         assert!(!l.top);
@@ -1460,7 +1481,7 @@ mod tests {
         assert_eq!(l.index, 10);
         l.nav(Nav::Lt);
         assert!(l.top);
-        assert_eq!(l.history, 6);
+        assert_eq!(l.featured_index, 6);
         l.reconcile(Some(vec![]));
         assert!(!l.top);
         assert!(l.select().is_none());
@@ -1481,7 +1502,7 @@ mod tests {
         assert_eq!(l.gesture("up", 220., 130.), None);
     }
     #[test]
-    fn unplayed_history_and_no_lateral_wrap() {
+    fn unplayed_featured_row_and_no_lateral_wrap() {
         let mut l = lib(41);
         for g in &mut l.games {
             g.last_played = 0;

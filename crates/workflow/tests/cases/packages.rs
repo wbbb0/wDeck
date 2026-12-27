@@ -62,7 +62,7 @@ fn single_package_imports_only_selected_file_after_evidence_and_explicit_platfor
     field(&mut w, &f, &key, "name", "My Title")?;
     field(&mut w, &f, &key, "step-3", "")?;
     let preview = w.page(&key).unwrap();
-    assert_eq!(preview.recent.as_ref().unwrap().title, "My Title");
+    assert_eq!(preview.game_preview.as_ref().unwrap().title, "My Title");
     let displayed: String = preview
         .fields
         .iter()

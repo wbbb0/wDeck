@@ -539,7 +539,7 @@ def start_home(home, damage, games, x, geometry, threshold):
     sx, sy = geometry[0] * 3 // 4, geometry[1] // 4
     blank = x.pixels(home.window, sx, sy)
     result = home.commands({"Library": {"games": games, "apps": []}})
-    # Probe in the hero image area, away from the title and recent row. Check
+    # Probe in the hero image area, away from the title and featured row. Check
     # for a material change over most of the sampled region.
     first_pixel = None
     until = result["start"] + 2_500_000
@@ -558,7 +558,7 @@ def start_home(home, damage, games, x, geometry, threshold):
         round((rendered[0] - home.launched) / 1000, 3) if rendered else None)
     record["library_send_to_first_hero_region_change_ms"] = round((first_pixel - result["start"]) / 1000, 3)
     if home.select_id() != games[0]["id"]:
-        raise RuntimeError("initial recent entry does not match the fixture")
+        raise RuntimeError("initial featured entry does not match the fixture")
     return record
 
 
@@ -584,7 +584,7 @@ def route(name, count, columns, events):
 
 def prepare_route(home, name, count, columns):
     home.commands({"Navigate": "lt"})
-    # The reset restores the region. Move back to the first recent card.
+    # The reset restores the region. Move back to the first featured card.
     for _ in range(min(32, count) - 1):
         home.commands({"Navigate": "left"})
     if name == "vertical" and count > columns:

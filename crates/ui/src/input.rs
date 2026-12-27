@@ -30,7 +30,7 @@ fn range_value(
 }
 
 fn preview_value(page: &Page, field: &Field) -> Option<Page> {
-    if (page.recent.is_none() && page.sources == 0)
+    if (page.game_preview.is_none() && page.sources == 0)
         || !matches!(field.control, Control::Read | Control::Path)
     {
         return None;
@@ -920,7 +920,7 @@ mod tests {
     #[test]
     fn preview_reader_recombines_the_selected_path_even_on_a_continuation() {
         let mut page = Page::new("preview", "入库预览");
-        page.recent = Some(GamePreview::default());
+        page.game_preview = Some(GamePreview::default());
         let first = format!("/game/{}/example.nup", "目录".repeat(87));
         page.path("preview-root", "安装位置", std::path::Path::new(&first));
         page.path(
@@ -938,7 +938,7 @@ mod tests {
                 .collect::<String>(),
             first
         );
-        page.recent = None;
+        page.game_preview = None;
         assert!(preview_value(&page, &page.fields[0]).is_none());
     }
 

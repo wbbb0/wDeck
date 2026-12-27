@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the recent row, hero buttons and artwork fallback on isolated X11."""
+"""Exercise the featured row, hero buttons and artwork fallback on isolated X11."""
 import argparse
 from pathlib import Path
 import runpy
@@ -122,7 +122,7 @@ def exercise(app, out, tmp):
         xd("mousemove", 980, 513, "mousedown", 1, "mousemove", 810, 520,
            "sleep", .08, "mousemove", 633, 549, "mouseup", 1)
         time.sleep(.45)
-        snap("recent-drag")
+        snap("featured-drag")
         key("Return")
         assert read(link)["command"] == {"Game": {"id": "fixture-2", "action": "Play"}}
         xd("mousemove", 748, 520, "mousedown", 1, "mousemove", 725, 392,
@@ -152,9 +152,9 @@ def pause_updates(app, out, tmp):
         pause(True)
         paused = frame("home-game-paused")
         hero = (48, 242, 175, 286)
-        recent = (45, 319, 87, 336)
+        featured = (45, 319, 87, 336)
         assert crop(running, hero) != crop(paused, hero)
-        assert crop(running, recent) != crop(paused, recent)
+        assert crop(running, featured) != crop(paused, featured)
 
         key("Up", "Return")
         play = {"Game": {"id": game["id"], "action": "Play"}}
@@ -169,7 +169,7 @@ def pause_updates(app, out, tmp):
         favorite_badge = (45, 142, 87, 158)
         assert crop(favorite_running, favorite_badge) != crop(favorite_paused, favorite_badge)
         send(link, {"HomeTab": "library"})
-        assert crop(frame("home-game-resumed"), recent) == crop(running, recent)
+        assert crop(frame("home-game-resumed"), featured) == crop(running, featured)
 
     print("Home updates the wake action and game badges from incremental pause events")
 
@@ -325,7 +325,7 @@ def grid_reuse(app, out, tmp):
             assert read(link)["command"] == {"Game": {"id": entries[col]["id"], "action": "Play"}}
 
         publish()
-        move("down", 1)  # Unplayed games now have a recent row too.
+        move("down", 1)  # Unplayed games now have a featured row too.
         move("down", 16)
         move("up", 4)
         row("grid-return", games[84:91], 3)
@@ -399,7 +399,7 @@ def entry_and_background(app, out, tmp):
             assert pixel == ((255, 255, 255) if light else (21, 21, 21)), pixel
             send(link, {"HomeTab": "library"})
             key("Page_Up")
-            # Reset the recent and grid identities for the next theme.
+            # Reset the featured and grid identities for the next theme.
             for _ in range(32):
                 send(link, {"Navigate": "left"})
             send(link, {"Navigate": "down"})

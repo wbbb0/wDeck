@@ -203,7 +203,7 @@ pub(super) fn gallery(page: &mut Page, t: &Task, busy: bool) {
 
 pub(super) fn preview(page: &mut Page, t: &Task) {
     let platform = t.runner.platform().map_or("", |p| p.label());
-    page.recent = Some(wdeck_protocol::GamePreview {
+    page.game_preview = Some(wdeck_protocol::GamePreview {
         title: t.name.clone(),
         art: t.art.clone(),
         platform: platform.into(),

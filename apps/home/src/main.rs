@@ -531,7 +531,7 @@ impl Home {
             self.go(1);
         } else if self.lib.hero_action().is_some() {
             self.lib.nav(Nav::B);
-        } else if !self.lib.top && !self.lib.recent.is_empty() {
+        } else if !self.lib.top && !self.lib.featured.is_empty() {
             self.lib.nav(Nav::Lt);
         } else {
             return false;
@@ -602,7 +602,7 @@ impl Home {
         } else {
             w.set_count(l.grid.len() as i32);
             w.set_columns(l.columns as i32);
-            w.set_last(l.history as i32);
+            w.set_featured_index(l.featured_index as i32);
             w.set_current(l.index as i32);
             w.set_top(l.top);
             w.set_hero_focus(
@@ -614,7 +614,7 @@ impl Home {
                 }
                 .into(),
             );
-            w.set_have_recent(!l.recent.is_empty());
+            w.set_have_featured(!l.featured.is_empty());
             w.set_dragging(l.dragged);
             w.set_library_focus_direct(l.direct);
             w.set_displacement(l.snap);
@@ -626,9 +626,9 @@ impl Home {
             w.set_query(l.query.as_str().into());
         }
         if n != 2 {
-            let recent = l.recent.get(l.history).map(|&i| &l.games[i]);
-            w.set_hero_game_id(recent.map_or("", |g| g.id.as_str()).into());
-            if let Some(g) = recent {
+            let featured = l.featured.get(l.featured_index).map(|&i| &l.games[i]);
+            w.set_hero_game_id(featured.map_or("", |g| g.id.as_str()).into());
+            if let Some(g) = featured {
                 w.set_name(g.name.as_str().into());
                 w.set_play(g.action().into());
                 w.set_game_paused(g.state.paused);
@@ -654,7 +654,7 @@ impl Home {
             }
             w.set_library_entry(l.library_entry());
             let blank = Artwork::default();
-            update_backdrop(c, &w, recent.map_or(&blank, |g| &g.art), false);
+            update_backdrop(c, &w, featured.map_or(&blank, |g| &g.art), false);
             let grid = l.grid.get(l.index).map(|&i| &l.games[i]);
             update_backdrop(c, &w, grid.map_or(&blank, |g| &g.art), true);
         }
@@ -680,10 +680,10 @@ impl Home {
         };
         if n != 2 {
             sync_rows(
-                w.get_recent(),
-                l.recent_window()
+                w.get_featured(),
+                l.featured_window()
                     .map(|i| {
-                        l.recent.get(i).map_or_else(
+                        l.featured.get(i).map_or_else(
                             || Cover {
                                 index: i as i32,
                                 title: "游戏库".into(),
@@ -694,7 +694,7 @@ impl Home {
                         )
                     })
                     .collect(),
-                |rows| w.set_recent(rows),
+                |rows| w.set_featured(rows),
             );
         }
         let rows = grid_slots(l.window(), |i| tile(i as i32, l.grid[i]));
@@ -708,7 +708,7 @@ impl Home {
         operation_hints(
             &w,
             [
-                OperationHint::new(Nav::Lt, "接下来玩").visible(!l.recent.is_empty() && !l.top),
+                OperationHint::new(Nav::Lt, "接下来玩").visible(!l.featured.is_empty() && !l.top),
                 OperationHint::new(Nav::B, "清除条件").visible(l.filtered() && !l.grid.is_empty()),
                 OperationHint::new(Nav::X, "游戏库菜单"),
                 OperationHint::new(Nav::Y, "游戏菜单").visible(l.select().is_some() && !l.top),
@@ -770,7 +770,7 @@ impl wdeck_ui::Application for Home {
                 self.app_grid.scroll_by(pixels);
                 self.app_grid.scroll != old
             }
-            (1 | 2, Surface::LibraryGrid | Surface::LibraryHistory) => {
+            (1 | 2, Surface::LibraryGrid | Surface::LibraryFeatured) => {
                 self.current().scroll(surface, pixels)
             }
             (3, Surface::Sheet) => self.system.pan(pixels, true),
@@ -779,7 +779,7 @@ impl wdeck_ui::Application for Home {
     }
 
     fn finish_scroll(&mut self, surface: Surface) {
-        if matches!(surface, Surface::LibraryGrid | Surface::LibraryHistory) {
+        if matches!(surface, Surface::LibraryGrid | Surface::LibraryFeatured) {
             self.current().finish_scroll(surface);
         }
     }
@@ -801,7 +801,7 @@ impl wdeck_ui::Application for Home {
                     0 if applications_changed => c.cancel_scroll(Surface::Applications),
                     1 if library_interrupted => {
                         c.cancel_scroll(Surface::LibraryGrid);
-                        c.cancel_scroll(Surface::LibraryHistory);
+                        c.cancel_scroll(Surface::LibraryFeatured);
                     }
                     2 if favorites_interrupted => c.cancel_scroll(Surface::LibraryGrid),
                     _ => {}
@@ -817,7 +817,7 @@ impl wdeck_ui::Application for Home {
                 match self.tab {
                     1 if library_interrupted => {
                         c.cancel_scroll(Surface::LibraryGrid);
-                        c.cancel_scroll(Surface::LibraryHistory);
+                        c.cancel_scroll(Surface::LibraryFeatured);
                     }
                     2 if favorites_interrupted => c.cancel_scroll(Surface::LibraryGrid),
                     _ => {}

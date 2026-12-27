@@ -57,7 +57,7 @@ impl Metrics {
             _ if sources.is_some() => (50., 8., 34.),
             _ if p.tabs && p.step == 1 => (78., 16., 34.),
             _ if gallery => (48., 13., 34.),
-            _ if p.recent.is_some() => (48., 4., 32.),
+            _ if p.game_preview.is_some() => (48., 4., 32.),
             _ if binding::is_picker(&p.id) => (42., 6., 36.),
             _ if p.capacity.is_some() => (48., 7., 32.),
             Style::Tiles => (116., 16., 39.),
@@ -72,7 +72,7 @@ impl Metrics {
         };
         let inset = if sources.is_some() {
             (width * 0.235).clamp(135., 250.)
-        } else if p.recent.is_some() && width >= 860. {
+        } else if p.game_preview.is_some() && width >= 860. {
             (width - 2. * pad) * 0.54
         } else {
             0.
@@ -124,7 +124,7 @@ impl Metrics {
             56.
         };
         let fixed = if p.tabs { 56. } else { 0. } + if sources.is_some() { 64. } else { 0. };
-        let preview = if p.recent.is_some() && inset == 0. {
+        let preview = if p.game_preview.is_some() && inset == 0. {
             318.
         } else {
             0.

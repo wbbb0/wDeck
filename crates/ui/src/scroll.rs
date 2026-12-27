@@ -24,7 +24,7 @@ pub enum Surface {
     Applications,
     Switcher,
     LibraryGrid,
-    LibraryHistory,
+    LibraryFeatured,
 }
 impl Surface {
     pub(crate) fn pointer_name(self) -> &'static str {
@@ -33,7 +33,7 @@ impl Surface {
             Self::Categories => "categories",
             Self::Applications => "applications",
             Self::Switcher => "switcher",
-            Self::LibraryGrid | Self::LibraryHistory => "library",
+            Self::LibraryGrid | Self::LibraryFeatured => "library",
         }
     }
 }

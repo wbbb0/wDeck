@@ -438,7 +438,7 @@ impl Panel {
                 && (w.get_subpage() || (compact && p.shelf_root() && p.style != Style::Quick));
         self.viewport = Some((width, compact, hide_title));
         let mut metrics = Metrics::new(p, width, compact, hide_title);
-        if p.recent.is_some() && metrics.inset > 0. && w.get_view_h() > width * 0.75 {
+        if p.game_preview.is_some() && metrics.inset > 0. && w.get_view_h() > width * 0.75 {
             // Very tall windows can stack the preview without hiding the first row.
             metrics.inset = 0.;
             metrics.head += 318.;
@@ -499,23 +499,26 @@ impl Panel {
                 - capacity.note_height
                 - metrics.fixed,
         );
-        let preview = p.recent.as_ref().map_or_else(Default::default, |game| {
-            let (logo, shade) =
-                cache.game_logo("", &game.art.logo, w.global::<crate::Palette>().get_light());
-            PreviewView {
-                visible: true,
-                tile: Cover {
-                    title: game.title.as_str().into(),
-                    platform: game.platform.as_str().into(),
-                    pix: cache.get(&game.art.cover, Size::Cover),
-                    icon: cache.get(&game.art.icon, Size::Icon),
-                    ..Default::default()
-                },
-                hero: cache.backdrop(&game.art).unwrap_or_default(),
-                logo,
-                shade,
-            }
-        });
+        let preview = p
+            .game_preview
+            .as_ref()
+            .map_or_else(Default::default, |game| {
+                let (logo, shade) =
+                    cache.game_logo("", &game.art.logo, w.global::<crate::Palette>().get_light());
+                PreviewView {
+                    visible: true,
+                    tile: Cover {
+                        title: game.title.as_str().into(),
+                        platform: game.platform.as_str().into(),
+                        pix: cache.get(&game.art.cover, Size::Cover),
+                        icon: cache.get(&game.art.icon, Size::Icon),
+                        ..Default::default()
+                    },
+                    hero: cache.backdrop(&game.art).unwrap_or_default(),
+                    logo,
+                    shade,
+                }
+            });
         let rows = &self.flow.rows[window];
         let offset = rows.first().map_or(0, |r| r.fields.start);
         let mut items = Vec::new();

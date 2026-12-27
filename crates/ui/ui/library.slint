@@ -97,7 +97,7 @@ export component Tile inherits Rectangle {
 }
 // Both the library and the import preview use this presentation. Only
 // the library binds actions and gives the two buttons input authority.
-export component RecentHero inherits Rectangle {
+export component FeaturedHero inherits Rectangle {
     in property <length> left;
     in property <string> game-id;
     in property <string> name;
@@ -163,14 +163,14 @@ export component RecentHero inherits Rectangle {
 }
 
 export component Library inherits Rectangle {
-    in property <[Cover]> recent;
+    in property <[Cover]> featured;
     in property <[Cover]> grid;
-    in property <string> recent-launch-source;
+    in property <string> featured-launch-source;
     in property <string> grid-launch-source;
     in property <int> count;
     in property <int> columns;
     in property <int> current;
-    in property <int> last;
+    in property <int> featured-index;
     in property <int> first-col;
     in property <int> grid-first;
     in property <bool> top;
@@ -180,7 +180,7 @@ export component Library inherits Rectangle {
     in property <int> input-context;
     in property <bool> focus-direct;
     in property <bool> library-entry;
-    in property <bool> have-recent;
+    in property <bool> have-featured;
     in property <bool> dragging;
     in property <float> scroll;
     in property <float> shift;
@@ -212,41 +212,41 @@ export component Library inherits Rectangle {
     property <length> travel: self.height;
     property <length> y-offset: travel*displacement;
     animate y-offset {duration: root.dragging || !root.visible ? 0ms : Palette.smooth;easing:cubic-bezier(0.2,0.77,0.14,1);}
-    public pure function entry(index: int, recent: bool, settled: bool) -> EntryBounds {
-        let offset-x = settled ? self.pitch*self.shift : history-view.offset-x;
+    public pure function entry(index: int, featured: bool, settled: bool) -> EntryBounds {
+        let offset-x = settled ? self.pitch*self.shift : featured-view.offset-x;
         let offset-y = settled ? self.line*self.scroll : grid-view.offset-y;
         let displacement = settled ? self.travel*self.displacement : self.y-offset;
-        let grid-top = (self.have-recent ? self.travel - displacement : 0px) + grid-view.y;
-        let x = recent ? self.side + index*self.pitch - offset-x
+        let grid-top = (self.have-featured ? self.travel - displacement : 0px) + grid-view.y;
+        let x = featured ? self.side + index*self.pitch - offset-x
             : self.side + mod(index,max(1,self.columns))*self.pitch;
-        let y = recent ? history-view.y + 8*Palette.u - displacement
+        let y = featured ? featured-view.y + 8*Palette.u - displacement
             : grid-top + 5*Palette.u + floor(index/max(1,self.columns))*self.line - offset-y;
         return { x:x, y:y, width:self.tw, height:self.th,
-            visible:y>=max(0px,recent ? 0px : grid-top) && y+self.th<=self.height };
+            visible:y>=max(0px,featured ? 0px : grid-top) && y+self.th<=self.height };
     }
-    recent-pane:=Rectangle {
-        visible:root.have-recent;
+    featured-pane:=Rectangle {
+        visible:root.have-featured;
         y: -root.y-offset; width: root.width; height: root.height; clip:true;
-        stage:=RecentHero {
+        stage:=FeaturedHero {
             x:0px;y:0px;width:parent.width;height:parent.height - root.th - 36*Palette.u;
             left:root.side + 14*Palette.u;interactive:root.interactive;
             game-id:root.game-id;name:root.name;info:root.info;play:root.play;paused:root.paused;stoppable:root.stoppable;
             library-entry:root.library-entry;icon:root.icon;logo:root.logo;logo-shade:root.logo-shade;
             action(name)=>{root.action(name);}
         }
-        history-view:=ScrollViewport {
+        featured-view:=ScrollViewport {
             x:0px;y:stage.height;width:root.width;height:root.th + 16*Palette.u;
             left:root.pitch*root.shift;direct:root.dragging || !root.visible;
-            for item in root.recent : Tile {
+            for item in root.featured : Tile {
                 x:root.side + item.index*root.pitch;
                 y:8*Palette.u;width:root.tw;height:root.th;data:item;
-                visible:root.recent-launch-source=="" || item.id!=root.recent-launch-source;
+                visible:root.featured-launch-source=="" || item.id!=root.featured-launch-source;
             }
 
         }
     }
     all:=Rectangle {
-        y:root.have-recent ? root.travel - root.y-offset : 0px; height:root.height; width:root.width;clip:true;
+        y:root.have-featured ? root.travel - root.y-offset : 0px; height:root.height; width:root.width;clip:true;
         grid-view:=ScrollViewport {y:69*Palette.u;width:parent.width;height:parent.height - self.y;top:root.line*root.scroll;direct:root.dragging || !root.visible;
             for item in root.grid : Tile {
                 x:root.side + mod(item.index,max(1,root.columns))*root.pitch;
@@ -276,7 +276,7 @@ export component Library inherits Rectangle {
     // Animate the logical shape once; subtract the actual viewport transforms
     // outside it so scrolling and dragging never add a second easing delay.
     if root.focus-active && root.count>0 : Rectangle {
-        x:root.top ? -history-view.offset-x : 0px;
+        x:root.top ? -featured-view.offset-x : 0px;
         y:root.top ? -root.y-offset : all.y - grid-view.offset-y;
         width:root.width;height:root.height;
         FocusRing {
@@ -285,8 +285,8 @@ export component Library inherits Rectangle {
             property <length> hero-width: root.hero-focus=="play" ? stage.play-width
                 : root.hero-focus=="stop" ? stage.stop-width : stage.more-width;
             direct:root.dragging || root.focus-direct || root.y-offset!=root.travel*root.displacement;
-            x:(root.top ? root.hero-focus!="" ? hero-x + history-view.offset-x : root.side + root.last*root.pitch : root.side + mod(root.current,max(1,root.columns))*root.pitch) - 4*Palette.u;
-            y:(root.top ? root.hero-focus!="" ? stage.play-y : history-view.y + 8*Palette.u : 74*Palette.u + floor(root.current/max(1,root.columns))*root.line) - 4*Palette.u;
+            x:(root.top ? root.hero-focus!="" ? hero-x + featured-view.offset-x : root.side + root.featured-index*root.pitch : root.side + mod(root.current,max(1,root.columns))*root.pitch) - 4*Palette.u;
+            y:(root.top ? root.hero-focus!="" ? stage.play-y : featured-view.y + 8*Palette.u : 74*Palette.u + floor(root.current/max(1,root.columns))*root.line) - 4*Palette.u;
             width:(root.top && root.hero-focus!="" ? hero-width : root.tw) + 8*Palette.u;
             height:(root.top && root.hero-focus!="" ? stage.play-height : root.th) + 8*Palette.u;
             radius:root.top && root.hero-focus!="" ? self.height/2 : 15*Palette.u;
@@ -294,7 +294,7 @@ export component Library inherits Rectangle {
     }
     ScrollSurface {
         surface:"library";
-        y:root.top && root.have-recent ? history-view.y : 68*Palette.u;
+        y:root.top && root.have-featured ? featured-view.y : 68*Palette.u;
         raw:true;origin-y:self.y;width:root.width;height:root.height - self.y;
         enabled:root.interactive && (root.top || root.count > 0);input-context:root.input-context;
         gesture(op,px,py)=>{root.gesture(op,px,py);}

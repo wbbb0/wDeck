@@ -332,6 +332,9 @@ fn restore_with(
     Ok(())
 }
 pub fn recover_interrupted_audio() -> Result<()> {
+    if crate::command::ally_platform() {
+        return Ok(());
+    }
     let path = path()?;
     match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),

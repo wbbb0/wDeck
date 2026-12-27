@@ -39,12 +39,123 @@ pub(crate) fn run(program: &'static str, args: &[&str], timeout: Duration) -> Re
     run_command(command(program, args), None, timeout)
 }
 
-pub(crate) fn backend<T: DeserializeOwned>(request: Value, timeout: Duration) -> Result<T> {
-    let output = run_command(
-        command("python3", &["-I", "-c", ADAPTER]),
-        Some(request),
-        timeout,
+pub(crate) fn ally_platform() -> bool {
+    cfg!(target_arch = "x86_64")
+        && std::env::var_os("WDECK_PLATFORM").is_some_and(|value| value == "gamescope-x86_64")
+}
+
+pub(crate) fn managed_ally() -> bool {
+    ally_platform() && std::env::var_os("WDECK_MANAGED").is_some_and(|value| value == "1")
+}
+
+fn ally_helper() -> Result<std::path::PathBuf> {
+    let configured = std::env::var_os("WDECK_RELEASE_DIR").ok_or(DeviceError::Inactive)?;
+    let executable = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
+        .map_err(|_| DeviceError::Inactive)?;
+    let bin = executable.parent().ok_or(DeviceError::Inactive)?;
+    let release = bin.parent().ok_or(DeviceError::Inactive)?;
+    if bin.file_name().is_none_or(|name| name != "bin")
+        || executable
+            .file_name()
+            .is_none_or(|name| name != "wdeck-session")
+        || release != std::path::Path::new(&configured)
+    {
+        return Err(DeviceError::Inactive);
+    }
+    let helper = release.join("platform/armada/ally.py");
+    if helper.canonicalize().as_ref().ok() != Some(&helper) || !helper.is_file() {
+        return Err(DeviceError::Unavailable);
+    }
+    Ok(helper)
+}
+
+fn backend_command() -> Command {
+    let mut cmd = command("python3", &["-I", "-B", "-c", ADAPTER]);
+    cmd.env_remove("WDECK_DEVICE_ALLY")
+        .env_remove("WDECK_DEVICE_ALLY_HELPER");
+    if ally_platform() {
+        let managed = managed_ally();
+        cmd.env(
+            "WDECK_DEVICE_ALLY",
+            if managed { "managed" } else { "blocked" },
+        );
+        if managed {
+            if let Ok(helper) = ally_helper() {
+                cmd.env("WDECK_DEVICE_ALLY_HELPER", helper);
+            }
+        }
+    }
+    cmd
+}
+
+#[derive(Default)]
+pub(crate) struct WritePermit {
+    expires_at_ms: Option<u64>,
+}
+
+impl WritePermit {
+    pub(crate) fn consume(self) -> Result<()> {
+        if let Some(expires_at_ms) = self.expires_at_ms {
+            if boottime_ms()? >= expires_at_ms {
+                return Err(DeviceError::Timeout);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn expired() -> Self {
+        Self {
+            expires_at_ms: Some(0),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn boottime_ms() -> Result<u64> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // CLOCK_BOOTTIME shares the adapter's clock domain and includes suspend.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } != 0 {
+        return Err(DeviceError::Inactive);
+    }
+    let seconds = u64::try_from(time.tv_sec).map_err(|_| DeviceError::Inactive)?;
+    let nanos = u64::try_from(time.tv_nsec).map_err(|_| DeviceError::Inactive)?;
+    Ok(seconds
+        .saturating_mul(1000)
+        .saturating_add(nanos / 1_000_000))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn boottime_ms() -> Result<u64> {
+    Err(DeviceError::Inactive)
+}
+
+pub(crate) fn audio_write_permit() -> Result<WritePermit> {
+    if !ally_platform() {
+        return Ok(WritePermit::default());
+    }
+    if !managed_ally() {
+        return Err(DeviceError::Inactive);
+    }
+    let session = std::env::var("WDECK_SESSION_ID").map_err(|_| DeviceError::Inactive)?;
+    let proof: Value = backend(
+        serde_json::json!({"op":"session","session":session}),
+        Duration::from_secs(5),
     )?;
+    let expires_at_ms = proof["expires_at_ms"]
+        .as_u64()
+        .ok_or(DeviceError::Inactive)?;
+    Ok(WritePermit {
+        expires_at_ms: Some(expires_at_ms),
+    })
+}
+
+pub(crate) fn backend<T: DeserializeOwned>(request: Value, timeout: Duration) -> Result<T> {
+    let output = run_command(backend_command(), Some(request), timeout)?;
     let mut result: Value =
         serde_json::from_slice(&output).map_err(|_| DeviceError::Unavailable)?;
     if let Some(error) = result.get("error").and_then(Value::as_str) {
@@ -359,7 +470,7 @@ impl PairProcess {
         if scope.revoked() {
             return Err(DeviceError::Changed);
         }
-        let mut cmd = command("python3", &["-I", "-c", ADAPTER]);
+        let mut cmd = backend_command();
         let mut child = cmd
             .stdin(Stdio::piped())
             .spawn()

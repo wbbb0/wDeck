@@ -325,6 +325,7 @@ enum Action {
         node: &'static str,
         previous: u32,
         max: u32,
+        ally_proof: Option<String>,
     },
     Pair {
         id: String,
@@ -634,6 +635,9 @@ impl Device {
                 result?;
             }
             Action::ResetAudio(plan) => {
+                if command::ally_platform() {
+                    return Err(DeviceError::Unavailable);
+                }
                 self.ensure_active()?;
                 let complete = system::recovery::run(&plan)?;
                 let mut page = self.reload();
@@ -667,10 +671,16 @@ impl Device {
                 node,
                 previous,
                 max,
+                ally_proof,
             } => {
                 let percent =
                     BrightnessPercent::new(value.parse().map_err(|_| DeviceError::Invalid)?)?;
-                self.set_backlight(node, previous, |_| percent.raw(max))?;
+                if node == MAIN && command::ally_platform() {
+                    let proof = ally_proof.as_deref().ok_or(DeviceError::Changed)?;
+                    self.set_ally_brightness(previous, percent, Some((max, proof)))?;
+                } else {
+                    self.set_backlight(node, previous, |_| percent.raw(max))?;
+                }
             }
             Action::Pair {
                 id,
@@ -729,12 +739,18 @@ impl Device {
 
     /// Use the last raw requested reading to avoid clobbering a change made by another controller.
     pub fn set_bottom_backlight(&self, expected: u32, level: u32) -> Result<Backlight> {
+        if command::ally_platform() {
+            return Err(DeviceError::Unavailable);
+        }
         self.set_backlight(BOTTOM, expected, |_| level)
     }
 
     /// Transient session override, including zero. The caller must retain a
     /// durable recovery lease; ordinary brightness controls use percentages.
     pub fn set_main_backlight(&self, expected: u32, level: u32) -> Result<Backlight> {
+        if command::ally_platform() {
+            return Err(DeviceError::Unavailable);
+        }
         self.write_backlight(MAIN, expected, |_| level, true)
     }
 
@@ -742,7 +758,27 @@ impl Device {
     /// Pass the last raw requested reading to detect another controller's change.
     pub fn set_main_brightness_percent(&self, expected: u32, percent: u8) -> Result<Backlight> {
         let percent = BrightnessPercent::new(percent)?;
+        if command::ally_platform() {
+            return self.set_ally_brightness(expected, percent, None);
+        }
         self.set_backlight(MAIN, expected, |max| percent.raw(max))
+    }
+
+    fn set_ally_brightness(
+        &self,
+        expected: u32,
+        percent: BrightnessPercent,
+        reviewed: Option<(u32, &str)>,
+    ) -> Result<Backlight> {
+        if !command::managed_ally() {
+            return Err(DeviceError::Inactive);
+        }
+        self.backend_write(
+            "ally.backlight.set",
+            "",
+            json!({"expected":expected,"percent":percent.0,"reviewed":reviewed}),
+            5,
+        )
     }
 
     pub fn change_audio(
@@ -947,7 +983,7 @@ impl Device {
                 }
             }
         }
-        if !read_only {
+        if !read_only && !command::ally_platform() {
             if let Ok(plan) = system::recovery::plan(page.audio.output.as_ref().map(|r| &r.target))
             {
                 let title = "重新初始化音频设备";
@@ -980,7 +1016,12 @@ impl Device {
         let mut page = DevicePage::new(Section::Display.page());
         for (node, key, name) in [(MAIN, "main", "主屏亮度"), (BOTTOM, "bottom", "副屏亮度")]
         {
-            if let Some(backlight) = system::backlight(node) {
+            let sample = if node == MAIN && command::ally_platform() {
+                system::ally_backlight().map(|sample| (sample.reading, Some(sample.proof)))
+            } else {
+                system::backlight(node).map(|reading| (reading, None))
+            };
+            if let Some((backlight, ally_proof)) = sample {
                 let mut field = Field::new(format!("device.display.{key}"), name)
                     .range(1, 100, 1, i32::from(backlight.percent.max(1)))
                     .default_value_if(backlight.default_percent())
@@ -997,6 +1038,7 @@ impl Device {
                         node,
                         previous: backlight.requested,
                         max: backlight.max,
+                        ally_proof,
                     },
                 );
             }

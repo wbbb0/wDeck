@@ -15,6 +15,12 @@ use std::{
     thread::JoinHandle,
 };
 
+/// Capability of the selected wDeck platform, before service and display probing.
+pub fn system_controls_supported() -> bool {
+    cfg!(target_os = "linux")
+        && std::env::var_os("WDECK_PLATFORM").is_none_or(|value| value != "gamescope-x86_64")
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     /// Absolute private path. The supervisor and session use the same journal and lock.
@@ -41,7 +47,7 @@ impl Options {
             journal,
             display: std::env::var("DISPLAY").ok(),
             wayland_socket,
-            exclusive_fps,
+            exclusive_fps: exclusive_fps && system_controls_supported(),
         }
     }
 }
@@ -150,7 +156,7 @@ pub struct Performance {
 pub fn spawn(options: Options) -> io::Result<Performance> {
     #[cfg(target_os = "linux")]
     {
-        worker::spawn(options)
+        worker::spawn(options, system_controls_supported())
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -165,6 +171,9 @@ pub fn spawn(options: Options) -> io::Result<Performance> {
 pub fn recover(options: Options) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
+        if !system_controls_supported() {
+            return Ok(());
+        }
         worker::recover(options)
     }
     #[cfg(not(target_os = "linux"))]

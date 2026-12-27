@@ -26,10 +26,17 @@ impl Backlight {
 /// Set by the temporary launcher after device-tree identification. Never
 /// infer a secondary panel from an installed helper or a stale state file.
 pub fn has_bottom_panel() -> bool {
-    std::env::var_os("WDECK_HAS_BOTTOM").as_deref() == Some(std::ffi::OsStr::new("1"))
+    !command::ally_platform()
+        && std::env::var_os("WDECK_HAS_BOTTOM").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
 pub(crate) fn backlight(node: &str) -> Option<Backlight> {
+    if command::ally_platform() {
+        return (node == MAIN)
+            .then(ally_backlight)
+            .flatten()
+            .map(|sample| sample.reading);
+    }
     if node != MAIN && (node != BOTTOM || !has_bottom_panel()) {
         return None;
     }
@@ -37,6 +44,24 @@ pub(crate) fn backlight(node: &str) -> Option<Backlight> {
         &Path::new("/sys/class/backlight").join(node),
         node == BOTTOM && Path::new(BOTTOM_PREFERENCE).exists(),
     )
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AllyBacklight {
+    #[serde(flatten)]
+    pub reading: Backlight,
+    pub proof: String,
+}
+
+pub(crate) fn ally_backlight() -> Option<AllyBacklight> {
+    if !command::managed_ally() {
+        return None;
+    }
+    command::backend(
+        serde_json::json!({"op":"ally.backlight.read"}),
+        QUERY_TIMEOUT,
+    )
+    .ok()
 }
 
 fn read_backlight(path: &Path, write_blocked: bool) -> Option<Backlight> {
@@ -346,6 +371,7 @@ pub(crate) fn set_audio_node(
     selected: &AudioTarget,
     live: impl Fn() -> bool,
 ) -> Result<()> {
+    let permit = command::audio_write_permit()?;
     let nodes = audio_nodes(selected.input)?;
     if nodes.target() != expected
         || !nodes.nodes.iter().any(|node| &node.target == selected)
@@ -361,6 +387,7 @@ pub(crate) fn set_audio_node(
     } else {
         "set-default-sink"
     };
+    permit.consume()?;
     command::run(
         "pactl",
         &["--server", &selected.server, action, &selected.name],
@@ -403,6 +430,7 @@ pub(crate) fn change_audio(
         target,
         change,
         live,
+        command::audio_write_permit,
         || audio_reading(target.input),
         write_audio,
     )
@@ -412,9 +440,11 @@ fn change_audio_with(
     target: &AudioTarget,
     change: AudioCommand<'_>,
     live: impl Fn() -> bool,
+    mut authorize: impl FnMut() -> Result<command::WritePermit>,
     mut read: impl FnMut() -> Result<AudioReading>,
     mut write: impl FnMut(&AudioTarget, AudioWrite) -> Result<()>,
 ) -> Result<(AudioReading, bool)> {
+    let permit = authorize()?;
     let before = read()?;
     if &before.target != target || !live() {
         return Err(DeviceError::Changed);
@@ -436,11 +466,14 @@ fn change_audio_with(
         }
         AudioCommand::Steps(_) => return Err(DeviceError::Invalid),
     };
+    permit.consume()?;
     write(target, command)?;
     if unmute && before.level.muted {
+        let permit = authorize()?;
         if &read()?.target != target || !live() {
             return Err(DeviceError::Changed);
         }
+        permit.consume()?;
         write(target, AudioWrite::Mute(false))?;
     }
     let after = read()?;
@@ -647,6 +680,7 @@ mod tests {
                 &target,
                 change,
                 || true,
+                || Ok(command::WritePermit::default()),
                 || Ok(audio.borrow().clone()),
                 &mut write,
             )
@@ -677,6 +711,7 @@ mod tests {
                 &before.target,
                 AudioCommand::Steps(&[true, true]),
                 || true,
+                || Ok(command::WritePermit::default()),
                 || Ok(reads.next().unwrap()),
                 |_, command| {
                     writes.push(command);
@@ -704,6 +739,7 @@ mod tests {
                     &old.target,
                     AudioCommand::Absolute(73),
                     || true,
+                    || Ok(command::WritePermit::default()),
                     || Ok(current.clone()),
                     |_, _| panic!("operation retargeted to current device")
                 ),
@@ -715,6 +751,7 @@ mod tests {
                 &old.target,
                 AudioCommand::Mute(false),
                 || false,
+                || Ok(command::WritePermit::default()),
                 || Ok(old.clone()),
                 |_, _| panic!("retired scope can write")
             ),
@@ -725,6 +762,7 @@ mod tests {
                 &old.target,
                 AudioCommand::Steps(&[true]),
                 || true,
+                || Ok(command::WritePermit::default()),
                 || Ok(old.clone()),
                 |_, _| Err(DeviceError::Denied)
             ),
@@ -737,6 +775,7 @@ mod tests {
                 &old.target,
                 AudioCommand::Steps(&[true]),
                 || true,
+                || Ok(command::WritePermit::default()),
                 || Ok(samples.next().unwrap()),
                 |_, command| {
                     writes.push(command);
@@ -746,6 +785,62 @@ mod tests {
             Err(DeviceError::Changed)
         );
         assert_eq!(writes, [AudioWrite::Volume(45)]);
+    }
+
+    #[test]
+    fn audio_authorization_precedes_the_final_endpoint_check_for_each_write() {
+        use std::cell::Cell;
+
+        let original = audio_fixture(47, 40, true);
+        let mut replacement = original.clone();
+        replacement.target.cookie = "restarted-server".into();
+        for replaced_on in [1, 2] {
+            let authorizations = Cell::new(0);
+            let mut writes = Vec::new();
+            let result = change_audio_with(
+                &original.target,
+                AudioCommand::Steps(&[true]),
+                || true,
+                || {
+                    authorizations.set(authorizations.get() + 1);
+                    Ok(command::WritePermit::default())
+                },
+                || {
+                    assert!(authorizations.get() > 0);
+                    Ok(if authorizations.get() >= replaced_on {
+                        replacement.clone()
+                    } else {
+                        original.clone()
+                    })
+                },
+                |_, command| {
+                    writes.push(command);
+                    Ok(())
+                },
+            );
+            assert_eq!(result, Err(DeviceError::Changed));
+            assert_eq!(writes.len(), replaced_on - 1);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn audio_never_writes_with_an_expired_permit_even_if_the_endpoint_matches() {
+        let endpoint = audio_fixture(47, 40, false);
+        let checked = std::cell::Cell::new(false);
+        let result = change_audio_with(
+            &endpoint.target,
+            AudioCommand::Absolute(50),
+            || true,
+            || Ok(command::WritePermit::expired()),
+            || {
+                checked.set(true);
+                Ok(endpoint.clone())
+            },
+            |_, _| panic!("expired authorization can write"),
+        );
+        assert!(checked.get());
+        assert_eq!(result, Err(DeviceError::Timeout));
     }
 
     #[test]
@@ -762,6 +857,7 @@ mod tests {
             &before.target,
             AudioCommand::Steps(&steps),
             || true,
+            || Ok(command::WritePermit::default()),
             || Ok(samples.next().unwrap()),
             |_, command| {
                 writes.push(command);

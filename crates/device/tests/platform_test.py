@@ -7,6 +7,7 @@ from pathlib import Path
 import select
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -478,6 +479,435 @@ class PlatformTests(unittest.TestCase):
                 self.assertIsNone(agent.done)
         finally:
             agent.remove_from_connection()
+
+
+class AllyLoginFixture(platform.dbus.service.Object):
+    SUPPORTS_MULTIPLE_OBJECT_PATHS = True
+    SEAT = platform.LOGIN_ROOT + "/seat/seat0"
+    SESSION = platform.LOGIN_ROOT + "/session/_7"
+
+    def __init__(self, node):
+        self.name = platform.dbus.service.BusName(LOGIN, platform.BUS)
+        super().__init__(self.name, platform.LOGIN_ROOT)
+        self.add_to_connection(platform.BUS, self.SESSION)
+        self.add_to_connection(platform.BUS, self.SEAT)
+        self.node = node
+        self.locked = False
+        self.calls = []
+
+    @platform.dbus.service.method(LOGIN + ".Manager", in_signature="s", out_signature="o")
+    def GetSession(self, _id):
+        return self.SESSION
+
+    @platform.dbus.service.method(LOGIN + ".Manager", in_signature="u", out_signature="o")
+    def GetSessionByPID(self, _pid):
+        return self.SESSION
+
+    @platform.dbus.service.method(platform.PROPERTIES, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, _interface):
+        return {"Id": "7", "User": platform.dbus.Struct((platform.dbus.UInt32(os.geteuid()),
+                platform.dbus.ObjectPath("/test/user"))), "Type": "wayland",
+                "Seat": platform.dbus.Struct(("seat0", platform.dbus.ObjectPath(self.SEAT))),
+                "Active": True, "Remote": False, "LockedHint": self.locked, "State": "active"}
+
+    @platform.dbus.service.method(platform.PROPERTIES, in_signature="ss", out_signature="v")
+    def Get(self, _interface, key):
+        if key == "ActiveSession":
+            return platform.dbus.Struct(("7", platform.dbus.ObjectPath(self.SESSION)))
+        if key == "PreparingForSleep":
+            return False
+        raise platform.dbus.DBusException("unknown fixture property")
+
+    @platform.dbus.service.method(LOGIN + ".Session", in_signature="ssu")
+    def SetBrightness(self, subsystem, name, level):
+        self.calls.append((str(subsystem), str(name), int(level)))
+        AllyBacklightTest.brightness(self.node, int(level), int(level))
+
+
+class AllyBacklightTest(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.sysfs = Path(folder) / "sys"
+        self.enterContext(patch.object(platform, "SYSFS", self.sysfs))
+        self.enterContext(patch.object(platform, "ALLY_MODE", "managed"))
+        self.enterContext(patch.object(platform.time, "sleep"))
+        self.drm = self.sysfs / "class/drm"
+        self.drm.mkdir(parents=True)
+        self.backlights = self.sysfs / "class/backlight"
+        self.backlights.mkdir()
+        self.driver = self.sysfs / "bus/pci/drivers/amdgpu"
+        self.driver.mkdir(parents=True)
+        self.gpu = self.sysfs / "devices/pci0000:00/0000:00:01.0"
+        self.card = self.gpu / "drm/card3"
+        self.card.mkdir(parents=True)
+        (self.gpu / "vendor").write_text("0x1002\n")
+        (self.gpu / "driver").symlink_to(self.driver)
+        (self.card / "device").symlink_to(self.gpu)
+        (self.drm / self.card.name).symlink_to(self.card)
+        self.panel = self.connector("card3-eDP-1")
+        self.logind = self.enterContext(patch.object(platform, "ally_session", return_value=(":1.83", "/test/session")))
+        self.interface = self.enterContext(patch.object(platform, "interface"))
+
+    def connector(self, name, status="connected"):
+        panel = self.card / name
+        panel.mkdir()
+        (panel / "status").write_text(status + "\n")
+        (self.drm / panel.name).symlink_to(panel)
+        return panel
+
+    def lamp(self, parent, name="native-panel", kind="raw"):
+        node = parent / "backlight" / name
+        node.mkdir(parents=True)
+        (node / "type").write_text(kind)
+        (node / "max_brightness").write_text("255\n")
+        self.brightness(node, 79, 77)
+        (self.backlights / name).symlink_to(node)
+        return node
+
+    @staticmethod
+    def brightness(node, requested, actual):
+        (node / "brightness").write_text(str(requested))
+        (node / "actual_brightness").write_text(str(actual))
+
+    def write(self, **changes):
+        return platform.dispatch({"op": "ally.backlight.set", "session": "7",
+                                  "expected": 79, "percent": 1} | changes)
+
+    def test_connected_amd_edp_modern_and_legacy_topology_use_actual_reading(self):
+        external = self.connector("card3-DP-1")
+        self.lamp(external, "external")
+        self.lamp(self.panel, "firmware-response", kind="firmware")
+        for parent in (self.panel, self.gpu):
+            with self.subTest(parent=parent):
+                node = self.lamp(parent)
+                response = platform.dispatch({"op": "ally.backlight.read"})
+                self.assertEqual((response["requested"], response["actual"], response["percent"]), (79, 77, 30))
+                (self.backlights / node.name).unlink()
+        self.logind.assert_not_called()
+        self.interface.assert_not_called()
+
+    def test_undiscoverable_ambiguous_unreadable_and_wrong_driver_do_not_write(self):
+        # An external DRM connector, firmware entry, or unrelated backlight
+        # may exist without any supported internal panel.
+        external = self.connector("card3-DP-1")
+        self.lamp(external, "external")
+        self.lamp(self.gpu, "firmware", kind="firmware")
+        with self.assertRaisesRegex(platform.DeviceError, "unavailable"):
+            self.write()
+        node = self.lamp(self.panel)
+        second = self.connector("card3-eDP-2")
+        with self.assertRaisesRegex(platform.DeviceError, "unavailable"):
+            self.write()
+        (second / "status").write_text("disconnected")
+        extra = self.lamp(self.gpu, "second-native")
+        with self.assertRaisesRegex(platform.DeviceError, "unavailable"):
+            self.write()
+        (self.backlights / extra.name).unlink()
+        (self.gpu / "vendor").write_text("0x8086")
+        with self.assertRaisesRegex(platform.DeviceError, "unavailable"):
+            self.write()
+        (self.gpu / "vendor").write_text("0x1002")
+        writable = node / "brightness"
+        writable.chmod(0o444)
+        with self.assertRaisesRegex(platform.DeviceError, "unavailable"):
+            self.write()
+        writable.chmod(0o644)
+        (node / "actual_brightness").unlink()
+        with self.assertRaisesRegex(platform.DeviceError, "unavailable"):
+            self.write()
+        self.assertEqual((node / "brightness").read_text(), "79")
+        self.logind.assert_not_called()
+        self.interface.assert_not_called()
+
+    def test_gpu_bound_backlight_needs_unambiguous_internal_connector(self):
+        self.lamp(self.gpu)
+        self.connector("card3-LVDS-1")
+        with self.assertRaisesRegex(platform.DeviceError, "unavailable"):
+            self.write()
+        self.logind.assert_not_called()
+        self.interface.assert_not_called()
+
+    def test_active_write_never_turns_off_panel_and_requires_two_matching_reads(self):
+        node = self.lamp(self.panel)
+        set_light = self.interface.return_value.SetBrightness
+
+        def accept(_subsystem, _name, level, **_):
+            self.brightness(node, level, 77)
+
+        def advance(*_):
+            self.brightness(node, 3, 3)
+
+        set_light.side_effect = accept
+        platform.time.sleep.side_effect = advance
+        after = self.write()
+        self.assertEqual((after["requested"], after["actual"]), (3, 3))
+        self.interface.assert_called_once_with(":1.83", "/test/session", platform.LOGIN + ".Session")
+        set_light.assert_called_once_with("backlight", node.name, 3, timeout=platform.DBUS_TIMEOUT)
+        self.assertEqual(platform.time.sleep.call_count, 2)
+        for value in (False, 0, 101):
+            with self.subTest(value=value), self.assertRaisesRegex(platform.DeviceError, "invalid"):
+                self.write(percent=value)
+        self.assertEqual(set_light.call_count, 1)
+
+    def test_reported_actual_mismatch_and_one_matching_sample_are_failure(self):
+        node = self.lamp(self.panel)
+        set_light = self.interface.return_value.SetBrightness
+
+        def clear_after_match(_):
+            self.brightness(node, 3, 77)
+
+        set_light.side_effect = lambda *_args, **_kw: self.brightness(node, 3, 3)
+        platform.time.sleep.side_effect = clear_after_match
+        with self.assertRaisesRegex(platform.DeviceError, "changed"):
+            self.write()
+        self.assertEqual(set_light.call_count, 1)
+        self.assertEqual((node / "actual_brightness").read_text(), "77")
+
+    def test_stale_value_inactive_seat_and_changed_panel_refuse_before_write(self):
+        node = self.lamp(self.gpu)
+        with self.assertRaisesRegex(platform.DeviceError, "changed"):
+            self.write(expected=1)
+        self.logind.assert_not_called()
+        self.logind.side_effect = platform.DeviceError("inactive")
+        with self.assertRaisesRegex(platform.DeviceError, "inactive"):
+            self.write()
+
+        def reconnect(_session):
+            alias = self.backlights / node.name
+            alias.unlink()
+            node.rename(node.with_name("old"))
+            self.lamp(self.gpu)
+            return ":1.83", "/test/session"
+
+        self.logind.side_effect = reconnect
+        with self.assertRaisesRegex(platform.DeviceError, "changed"):
+            self.write()
+        self.interface.assert_not_called()
+
+    def test_display_review_cannot_retarget_after_replug_or_scale_change(self):
+        node = self.lamp(self.panel)
+        read = platform.dispatch({"op": "ally.backlight.read"})
+        approved = [read["max"], read["proof"]]
+        (node / "max_brightness").write_text("256")
+        with self.assertRaisesRegex(platform.DeviceError, "changed"):
+            self.write(reviewed=approved)
+        (self.backlights / node.name).unlink()
+        node.rename(node.with_name("old"))
+        self.lamp(self.panel)
+        with self.assertRaisesRegex(platform.DeviceError, "changed"):
+            self.write(reviewed=approved)
+        self.logind.assert_not_called()
+        self.interface.assert_not_called()
+
+    def test_suspended_time_can_expire_the_backlight_write_before_submission(self):
+        self.lamp(self.panel)
+        with patch.object(platform.time, "clock_gettime_ns", side_effect=[0, 500_000_000]) as clock:
+            with self.assertRaisesRegex(platform.DeviceError, "timeout"):
+                self.write()
+        self.assertTrue(all(call.args == (platform.time.CLOCK_BOOTTIME,) for call in clock.call_args_list))
+        self.interface.assert_not_called()
+
+    def test_login_bus_uses_shared_ally_seat_and_refuses_after_lock(self):
+        node = self.lamp(self.panel)
+        login = AllyLoginFixture(node)
+        self.addCleanup(login.remove_from_connection)
+        helper = Path(__file__).resolve().parents[3] / "platform/armada/ally.py"
+        environment = os.environ | {"WDECK_DEVICE_ALLY": "managed", "WDECK_SESSION_ID": "7",
+                                    "WDECK_SEAT_PID": str(os.getpid()),
+                                    "WDECK_DEVICE_ALLY_HELPER": str(helper)}
+        script = ("import runpy, sys; from pathlib import Path; m=runpy.run_path(sys.argv[1]); "
+                  "m['main'].__globals__['SYSFS']=Path(sys.argv[2]); m['main']()")
+        context = GLib.MainContext.default()
+
+        def call(expected):
+            with subprocess.Popen([sys.executable, "-I", "-B", "-c", script, spec.origin, self.sysfs],
+                                  env=environment, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                request = {"op": "ally.backlight.set", "session": "7", "expected": expected, "percent": 25}
+                child.stdin.write((json.dumps(request) + "\n").encode())
+                child.stdin.close()
+                try:
+                    end = time.monotonic() + 5
+                    while time.monotonic() < end:
+                        while context.pending():
+                            context.iteration(False)
+                        if select.select([child.stdout], [], [], 0.01)[0]:
+                            line = child.stdout.readline()
+                            self.assertTrue(line, "Ally device adapter exited without a response")
+                            return json.loads(line)
+                    self.fail("Ally device adapter timed out")
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+
+        result = call(79)
+        self.assertEqual(result["ok"]["actual"], 64)
+        self.assertEqual(login.calls, [("backlight", node.name, 64)])
+        login.locked = True
+        self.assertEqual(call(64), {"error": "inactive"})
+        self.assertEqual(len(login.calls), 1)
+
+    def test_refuses_raw_arm_backlight_and_unmanaged_ally_writes(self):
+        self.lamp(self.panel)
+        with self.assertRaisesRegex(platform.DeviceError, "invalid"):
+            platform.dispatch({"op":"brightness", "id":"ae94000.dsi.0", "value":0, "session":"7"})
+        with patch.object(platform, "ALLY_MODE", "blocked"):
+            with self.assertRaisesRegex(platform.DeviceError, "inactive"):
+                self.write()
+            with self.assertRaisesRegex(platform.DeviceError, "unavailable"):
+                platform.dispatch({"op":"ally.backlight.read"})
+        self.interface.assert_not_called()
+
+
+class AllySessionTest(unittest.TestCase):
+    def test_exact_session_detached_check_and_pinned_login_owner(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / "detached"
+            helper = Path(folder) / "ally.py"
+            helper.write_text(
+                "from pathlib import Path\n"
+                "def check_session(detached=False):\n"
+                "    if not detached:\n"
+                "        raise RuntimeError()\n"
+                f"    Path({str(marker)!r}).write_text('verified')\n")
+            environment = {"WDECK_SESSION_ID": "7", "WDECK_DEVICE_ALLY_HELPER": str(helper)}
+            with (patch.dict(os.environ, environment),
+                  patch.object(platform, "ALLY_MODE", "managed"),
+                  patch.object(platform, "BUS") as bus,
+                  patch.object(platform, "interface") as interfaces):
+                bus.get_name_owner.side_effect = [":1.83", ":1.83", ":1.83", ":1.84"]
+                interfaces.return_value.GetSession.return_value = "/test/session"
+                with self.assertRaisesRegex(platform.DeviceError, "inactive"):
+                    platform.verify_session("8")
+                interfaces.assert_not_called()
+                self.assertEqual(platform.verify_session("7"), ("/test/session", "seat0"))
+                self.assertEqual(marker.read_text(), "verified")
+                interfaces.assert_called_once_with(":1.83", platform.LOGIN_ROOT, platform.LOGIN + ".Manager")
+                with self.assertRaisesRegex(platform.DeviceError, "inactive"):
+                    platform.verify_session("7")
+
+    def test_wireless_does_not_submit_after_preflight_loses_seat(self):
+        with (patch.object(platform, "ALLY_MODE", "managed"),
+              patch.object(platform, "verify_session", side_effect=[("/test/session", "seat0"),
+                                                                   platform.DeviceError("inactive")]),
+              patch.object(platform, "BUS"),
+              patch.object(platform, "bt_target"),
+              patch.object(platform, "set_prop") as write):
+            with self.assertRaisesRegex(platform.DeviceError, "inactive"):
+                platform.dispatch({"op":"bt.power", "id":ADAPTER, "value":True, "session":"7"})
+        write.assert_not_called()
+
+
+    def test_radio_owner_restart_during_seat_claim_cannot_retarget(self):
+        operations = [
+            {"op": "wifi.forget", "profile": {"path": PROFILE}},
+            {"op": "wifi.disconnect", "point": platform.point_target(access_point())},
+            {"op": "bt.power", "id": ADAPTER, "value": False},
+            {"op": "bt.remove", "id": PAD},
+        ]
+        for request in operations:
+            with (self.subTest(op=request["op"]),
+                  patch.object(platform, "ALLY_MODE", "managed"),
+                  patch.object(platform, "verify_session", return_value=("/test/session", "seat0")),
+                  patch.object(platform, "BUS") as bus,
+                  patch.object(platform, "interface") as interface,
+                  patch.object(platform, "set_prop") as set_prop):
+                bus.get_name_owner.side_effect = [":1.83", ":1.84"]
+                with self.assertRaisesRegex(platform.DeviceError, "changed"):
+                    platform.dispatch(request | {"session": "7"})
+                interface.assert_not_called()
+                set_prop.assert_not_called()
+
+    def test_bluetooth_power_checks_and_writes_only_same_unique_owner(self):
+        with (patch.object(platform, "ALLY_MODE", "managed"),
+              patch.object(platform, "verify_session", return_value=("/test/session", "seat0")),
+              patch.object(platform, "BUS") as bus,
+              patch.object(platform, "bt_target") as target,
+              patch.object(platform, "set_prop") as write):
+            bus.get_name_owner.return_value = ":1.83"
+            platform.dispatch({"op": "bt.power", "id": ADAPTER, "value": False, "session": "7"})
+            target.assert_called_once_with(ADAPTER, "Adapter1", ":1.83")
+            write.assert_called_once_with(":1.83", ADAPTER, BLUEZ + ".Adapter1", "Powered", False)
+
+    def test_suspend_during_seat_verification_cannot_issue_a_fresh_audio_permit(self):
+        with (patch.object(platform, "ALLY_MODE", "managed"),
+              patch.object(platform, "boottime_ms", return_value=0) as clock,
+              patch.object(platform, "verify_session") as verify):
+            def verify_after_suspend(_session):
+                clock.return_value = 2000
+                return "/test/session", "seat0"
+
+            verify.side_effect = verify_after_suspend
+            with self.assertRaisesRegex(platform.DeviceError, "timeout"):
+                platform.dispatch({"op": "session", "session": "7"})
+            verify.assert_called_once_with("7")
+
+    def test_suspend_during_bluetooth_seat_verification_cannot_refresh_the_permit(self):
+        with (patch.object(platform, "ALLY_MODE", "managed"),
+              patch.object(platform, "BUS") as bus,
+              patch.object(platform, "boottime_ms", return_value=0) as clock,
+              patch.object(platform, "verify_session") as verify,
+              patch.object(platform, "bt_target") as target,
+              patch.object(platform, "set_prop") as write):
+            def verify_after_suspend(_session):
+                if verify.call_count == 2:
+                    clock.return_value = 2000
+                return "/test/session", "seat0"
+
+            verify.side_effect = verify_after_suspend
+            bus.get_name_owner.return_value = ":1.83"
+            with self.assertRaisesRegex(platform.DeviceError, "timeout"):
+                platform.dispatch({"op": "bt.power", "id": ADAPTER, "value": False, "session": "7"})
+            target.assert_not_called()
+            write.assert_not_called()
+
+    def test_slow_bluetooth_target_read_cannot_spend_expired_seat_grant(self):
+        with (patch.object(platform, "ALLY_MODE", "managed"),
+              patch.object(platform, "verify_session", return_value=("/test/session", "seat0")),
+              patch.object(platform, "BUS") as bus,
+              patch.object(platform, "boottime_ms", side_effect=[0, 0, 501]),
+              patch.object(platform, "bt_target") as target,
+              patch.object(platform, "set_prop") as write):
+            bus.get_name_owner.return_value = ":1.83"
+            with self.assertRaisesRegex(platform.DeviceError, "timeout"):
+                platform.dispatch({"op": "bt.power", "id": ADAPTER, "value": False, "session": "7"})
+            target.assert_called_once_with(ADAPTER, "Adapter1", ":1.83")
+            write.assert_not_called()
+
+    def test_wifi_scan_reauthorizes_each_adapter_and_stops_on_a_slow_read(self):
+        first, second = "/test/wifi/1", "/test/wifi/2"
+        with (patch.object(platform, "ALLY_MODE", "managed"),
+              patch.object(platform, "verify_session", return_value=("/test/session", "seat0")) as verify,
+              patch.object(platform, "BUS") as bus,
+              patch.object(platform, "boottime_ms", side_effect=[0, 0, 300, 301, 301, 802]),
+              patch.object(platform, "wifi_devices", return_value=[(first, {}), (second, {})]),
+              patch.object(platform, "prop", return_value=1),
+              patch.object(platform, "interface") as interface):
+            bus.get_name_owner.return_value = ":1.83"
+            with self.assertRaisesRegex(platform.DeviceError, "timeout"):
+                platform.wifi_scan("7")
+            self.assertEqual(verify.call_count, 3)
+            interface.assert_called_once_with(":1.83", first, platform.NM_WIRELESS)
+            interface.return_value.RequestScan.assert_called_once()
+
+    def test_wifi_disconnect_checks_latest_ap_and_active_connection(self):
+        point = access_point(connected=True)
+        settings = {"ActiveConnection": "/test/active"}
+        connection = {"State": 2}
+        for active_props in [["/test/other-ap"], [point["id"], "/test/other-connection"]]:
+            with (patch.object(platform, "ALLY_MODE", "managed"),
+                  patch.object(platform, "verify_session", return_value=("/test/session", "seat0")),
+                  patch.object(platform, "BUS") as bus,
+                  patch.object(platform, "wifi_devices", return_value=[(point["device"], settings)]),
+                  patch.object(platform, "all_properties", return_value={"ActiveAccessPoint": point["id"]}),
+                  patch.object(platform, "wifi_active", return_value=connection),
+                  patch.object(platform, "read_point", return_value=point),
+                  patch.object(platform, "interface") as interface,
+                  patch.object(platform, "prop", side_effect=active_props)):
+                bus.get_name_owner.return_value = ":1.83"
+                with self.assertRaisesRegex(platform.DeviceError, "changed"):
+                    platform.dispatch({"op": "wifi.disconnect", "point": platform.point_target(point),
+                                       "session": "7"})
+                interface.assert_not_called()
 
 
 if __name__ == "__main__":

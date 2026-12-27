@@ -336,10 +336,15 @@ impl<B: Backend> Controller<B> {
     }
 }
 
-pub(crate) fn spawn(options: Options) -> io::Result<Performance> {
-    let store = Store::open(options.journal.clone())?;
-    let read_options = options.clone();
-    let mut controller = Controller::new(System::new(options), store).map_err(io::Error::other)?;
+const UNSUPPORTED_CONTROLS: &str = "System performance controls are unavailable on this platform";
+
+pub(crate) fn spawn(options: Options, system_controls: bool) -> io::Result<Performance> {
+    let mut controller = if system_controls {
+        let store = Store::open(options.journal.clone())?;
+        Some(Controller::new(System::new(options.clone()), store).map_err(io::Error::other)?)
+    } else {
+        None
+    };
     let (commands, command_rx) = mpsc::channel();
     let (event_tx, events) = mpsc::channel();
     let thread = thread::Builder::new()
@@ -349,7 +354,12 @@ pub(crate) fn spawn(options: Options) -> io::Result<Performance> {
             let sampling = Arc::new(AtomicBool::new(false));
             for command in command_rx {
                 let event = match command {
-                    Command::Probe => Event::Capabilities(controller.probe()),
+                    Command::Probe => Event::Capabilities(
+                        controller
+                            .as_mut()
+                            .map(Controller::probe)
+                            .unwrap_or_default(),
+                    ),
                     Command::Apply {
                         generation,
                         target,
@@ -361,7 +371,11 @@ pub(crate) fn spawn(options: Options) -> io::Result<Performance> {
                             continue;
                         }
                         current = Some((generation, target));
-                        match controller.apply(target, settings) {
+                        let result = controller
+                            .as_mut()
+                            .ok_or_else(|| UNSUPPORTED_CONTROLS.to_owned())
+                            .and_then(|controller| controller.apply(target, settings));
+                        match result {
                             Ok(state) => Event::Applied { generation, state },
                             Err(message) => Event::Error {
                                 generation: Some(generation),
@@ -369,6 +383,10 @@ pub(crate) fn spawn(options: Options) -> io::Result<Performance> {
                             },
                         }
                     }
+                    Command::Measure { generation, .. } if controller.is_none() => Event::Error {
+                        generation: Some(generation),
+                        message: UNSUPPORTED_CONTROLS.into(),
+                    },
                     Command::Measure {
                         generation,
                         target,
@@ -382,11 +400,8 @@ pub(crate) fn spawn(options: Options) -> io::Result<Performance> {
                         if sampling.swap(true, Ordering::AcqRel) {
                             continue;
                         }
-                        let (options, responding, busy) = (
-                            read_options.clone(),
-                            event_tx.clone(),
-                            Arc::clone(&sampling),
-                        );
+                        let (options, responding, busy) =
+                            (options.clone(), event_tx.clone(), Arc::clone(&sampling));
                         let spawn = thread::Builder::new()
                             .name("wdeck-frame-sample".into())
                             .spawn(move || {
@@ -411,25 +426,31 @@ pub(crate) fn spawn(options: Options) -> io::Result<Performance> {
                             }
                         }
                     }
-                    Command::Restore => match controller.restore() {
-                        Ok(()) => {
+                    Command::Restore => {
+                        let result = controller.as_mut().map_or(Ok(()), |controller| {
+                            controller.restore()?;
                             controller.clean_start = true;
-                            Event::Restored
+                            Ok(())
+                        });
+                        match result {
+                            Ok(()) => Event::Restored,
+                            Err(message) => Event::Error {
+                                generation: None,
+                                message,
+                            },
                         }
-                        Err(message) => Event::Error {
-                            generation: None,
-                            message,
-                        },
-                    },
+                    }
                     Command::Shutdown => break,
                 };
                 let _ = event_tx.send(event);
             }
-            if let Err(message) = controller.restore() {
-                let _ = event_tx.send(Event::Error {
-                    generation: None,
-                    message,
-                });
+            if let Some(controller) = controller.as_mut() {
+                if let Err(message) = controller.restore() {
+                    let _ = event_tx.send(Event::Error {
+                        generation: None,
+                        message,
+                    });
+                }
             }
         })?;
     Ok(Performance {

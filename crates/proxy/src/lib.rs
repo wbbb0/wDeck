@@ -105,8 +105,8 @@ impl Settings {
         }
         self.assignments.get(&scope).and_then(Option::as_deref)
     }
-    /// External launch settings are managed together so an unassigned Steam
-    /// client cannot inadvertently inherit the newly selected system proxy.
+    /// Steam and app assignments share the existing route opt-in.
+    /// Only supported platforms publish external launch hooks.
     pub fn managed(&self, scope: Scope) -> bool {
         matches!(scope, Scope::System | Scope::Steam) && self.managed
     }
@@ -122,6 +122,7 @@ impl Settings {
     }
 
     pub fn assign(&mut self, scope: Scope, id: Option<&str>) -> io::Result<()> {
+        check_scope(scope)?;
         if let Some(id) = id {
             self.find(id)?;
         }
@@ -177,6 +178,11 @@ impl Settings {
     }
     pub fn remove_profile(&mut self, id: &str) -> io::Result<()> {
         let index = self.find(id)?;
+        if self.selected(Scope::Armada) == Some(id) && !integration::external_hooks_supported() {
+            return Err(invalid(
+                "该代理仍用于 Armada 更新，请先在 Armada 的代理页面解除分配",
+            ));
+        }
         if SCOPES
             .into_iter()
             .chain([Scope::Armada])
@@ -224,6 +230,7 @@ impl Settings {
     }
 
     pub fn route(&self, scope: Scope) -> io::Result<Route> {
+        check_scope(scope)?;
         let Some(id) = self.selected(scope) else {
             return Ok(Route::Direct {
                 no_proxy: if self.bypass.iter().any(|item| item == "*") {
@@ -283,6 +290,16 @@ impl Settings {
         }
         Ok(())
     }
+}
+
+fn check_scope(scope: Scope) -> io::Result<()> {
+    if scope == Scope::Armada && !integration::external_hooks_supported() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "当前平台不使用 Armada 更新代理",
+        ));
+    }
+    Ok(())
 }
 
 fn check_budget(bypass: &[String]) -> io::Result<()> {

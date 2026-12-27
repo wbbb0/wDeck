@@ -1,6 +1,10 @@
+import importlib.util
 import json
 import os
+from pathlib import Path
+import re
 import select
+import stat
 import sys
 import time
 
@@ -26,6 +30,9 @@ LOGIN = "org.freedesktop.login1"
 LOGIN_ROOT = "/org/freedesktop/login1"
 PROPERTIES = "org.freedesktop.DBus.Properties"
 DBUS_TIMEOUT = 3
+ALLY_WRITE_WINDOW_MS = 500
+ALLY_MODE = os.getenv("WDECK_DEVICE_ALLY")
+SYSFS = Path("/sys")
 
 
 class DeviceError(Exception):
@@ -79,6 +86,8 @@ def verify_session(session):
     valid = isinstance(session, str) and 0 < len(session) <= 32 and session.isascii() and session.isalnum()
     if not valid:
         fail("inactive")
+    if ALLY_MODE is not None:
+        return ally_session(session)[1], "seat0"
     path = session_path(session)
     info = all_properties(LOGIN, path, LOGIN + ".Session")
     if (str(info.get("Id", "")) != session or not info.get("Active") or info.get("Remote")
@@ -87,6 +96,178 @@ def verify_session(session):
             or not str(info.get("Seat", ("",))[0])):
         fail("inactive")
     return path, str(info.get("Seat", ("",))[0])
+
+
+def ally_session(session):
+    helper_path = os.getenv("WDECK_DEVICE_ALLY_HELPER")
+    if (ALLY_MODE != "managed" or not helper_path or not session
+            or session != os.getenv("WDECK_SESSION_ID")):
+        fail("inactive")
+    try:
+        owner = BUS.get_name_owner(LOGIN)
+        path = interface(owner, LOGIN_ROOT, LOGIN + ".Manager").GetSession(session, timeout=DBUS_TIMEOUT)
+        spec = importlib.util.spec_from_file_location("wdeck_ally", helper_path)
+        if spec is None or spec.loader is None:
+            fail("inactive")
+        helper = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = helper
+        spec.loader.exec_module(helper)
+        helper.check_session(detached=True)
+        if BUS.get_name_owner(LOGIN) != owner:
+            fail("inactive")
+    except (OSError, ImportError, RuntimeError, dbus.DBusException):
+        fail("inactive")
+    return owner, path
+
+
+def boottime_ms():
+    return time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+
+
+def write_deadline():
+    return boottime_ms() + ALLY_WRITE_WINDOW_MS if ALLY_MODE is not None else None
+
+
+def check_write_deadline(deadline):
+    if deadline is not None and boottime_ms() >= deadline:
+        fail("timeout")
+
+
+def ally_claim(session):
+    deadline = write_deadline()
+    if ALLY_MODE is not None:
+        verify_session(session)
+    return deadline
+
+
+def radio_target(service, session):
+    if ALLY_MODE is None:
+        return service, None
+    owner = BUS.get_name_owner(service)
+    deadline = ally_claim(session)
+    verify_radio_owner(service, owner, deadline)
+    return owner, deadline
+
+
+def verify_radio_owner(service, owner, deadline=None):
+    if owner != service and BUS.get_name_owner(service) != owner:
+        fail("changed")
+    check_write_deadline(deadline)
+
+
+def backlight_identity(path):
+    info = path.stat()
+    return path, info.st_dev, info.st_ino
+
+
+def backlight_value(path):
+    return path.read_text(encoding="ascii").strip()
+
+
+def ally_backlight():
+    """Find one connected AMD eDP and one native backlight bound to it."""
+    if ALLY_MODE != "managed":
+        return None
+    try:
+        devices = (SYSFS / "devices").resolve(strict=True)
+        driver = (SYSFS / "bus/pci/drivers/amdgpu").resolve(strict=True)
+        panels = []
+        internal = {}
+        drm = SYSFS / "class/drm"
+        for entry in drm.iterdir():
+            match = re.fullmatch(r"(card[0-9]+)-(eDP|LVDS)-[0-9]+", entry.name)
+            if match is None:
+                continue
+            card = (drm / match[1]).resolve(strict=True)
+            gpu = (card / "device").resolve(strict=True)
+            if not gpu.is_relative_to(devices) or backlight_value(gpu / "vendor") != "0x1002":
+                continue
+            if (gpu / "driver").resolve(strict=True) != driver:
+                continue
+            panel = entry.resolve(strict=True)
+            if panel.parent != card or card.parent != gpu / "drm" or panel.name != entry.name:
+                return None
+            internal[gpu] = internal.get(gpu, 0) + 1
+            if match[2] == "eDP":
+                status = backlight_value(panel / "status")
+                if status == "connected":
+                    panels.append((gpu, panel))
+                elif status != "disconnected":
+                    return None
+        if len(panels) != 1:
+            return None
+        gpu, panel = panels[0]
+        candidates = []
+        for entry in (SYSFS / "class/backlight").iterdir():
+            node = entry.resolve(strict=True)
+            # AMDGPU kernels have registered this device under both the
+            # connector and the GPU. Only one eDP is accepted in either case.
+            if node.parent not in (panel / "backlight", gpu / "backlight"):
+                continue
+            if node.name != entry.name or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}", entry.name):
+                return None
+            if backlight_value(node / "type") == "raw":
+                if node.parent == gpu / "backlight" and internal[gpu] != 1:
+                    return None
+                candidates.append(node)
+        if len(candidates) != 1:
+            return None
+        node = candidates[0]
+        if not (node / "brightness").stat().st_mode & stat.S_IWUSR:
+            return None
+        maximum, requested, actual = (int(backlight_value(node / attr)) for attr in
+                                      ("max_brightness", "brightness", "actual_brightness"))
+        if not 0 < maximum <= 0xffffffff or not 0 <= requested <= maximum or not 0 <= actual <= maximum:
+            return None
+        proof = tuple(backlight_identity(path) for path in (gpu, panel, node))
+        return proof, {"max": maximum, "requested": requested, "actual": actual,
+                       "percent": max(int(actual != 0), actual * 100 // maximum), "write_blocked": False}
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def backlight_proof(identity):
+    return ":".join(str(part) for path, device, inode in identity for part in (path.name, device, inode))
+
+
+def set_ally_backlight(request):
+    if ALLY_MODE != "managed":
+        fail("inactive")
+    expected, percent = request["expected"], request["percent"]
+    if (type(expected) is not int or not 0 <= expected <= 0xffffffff
+            or type(percent) is not int or not 1 <= percent <= 100):
+        fail("invalid")
+    before = ally_backlight()
+    if before is None:
+        fail("unavailable")
+    proof, reading = before
+    maximum = reading["max"]
+    reviewed = request.get("reviewed")
+    if (expected != reading["requested"]
+            or reviewed is not None and reviewed != [maximum, backlight_proof(proof)]):
+        fail("changed")
+    deadline = write_deadline()
+    owner, path = ally_session(request.get("session"))
+    current = ally_backlight()
+    if (current is None or current[0] != proof or current[1]["max"] != maximum
+            or current[1]["requested"] != expected):
+        fail("changed")
+    level = (percent * maximum + 99) // 100
+    check_write_deadline(deadline)
+    interface(owner, path, LOGIN + ".Session").SetBrightness(
+        "backlight", proof[-1][0].name, dbus.UInt32(level), timeout=DBUS_TIMEOUT)
+    stable = False
+    for _ in range(6):
+        after = ally_backlight()
+        if after is None or after[0] != proof or after[1]["max"] != maximum:
+            fail("changed")
+        reading = after[1]
+        matched = reading["requested"] == level and reading["actual"] == level
+        if matched and stable:
+            return reading
+        stable = matched
+        time.sleep(0.035)
+    fail("changed")
 
 
 def clean(text, length=100):
@@ -98,22 +279,22 @@ def ssid_text(ssid):
     return clean(bytes(ssid).decode("utf-8", "replace"), 64)
 
 
-def nm():
-    return interface(NM, NM_ROOT, NM)
+def nm(service=NM):
+    return interface(service, NM_ROOT, NM)
 
 
-def wifi_devices():
+def wifi_devices(service=NM):
     result = []
-    for device in nm().GetDevices(timeout=DBUS_TIMEOUT)[:16]:
-        settings = all_properties(NM, device, NM + ".Device")
+    for device in nm(service).GetDevices(timeout=DBUS_TIMEOUT)[:16]:
+        settings = all_properties(service, device, NM + ".Device")
         if int(settings.get("DeviceType", 0)) == 2 and settings.get("Managed", False):
             result.append((device, settings))
     return result[:4]
 
 
-def read_saved_wifi(path):
+def read_saved_wifi(path, service=NM):
     try:
-        info = interface(NM, path, NM_SETTINGS + ".Connection").GetSettings(timeout=DBUS_TIMEOUT)
+        info = interface(service, path, NM_SETTINGS + ".Connection").GetSettings(timeout=DBUS_TIMEOUT)
     except dbus.DBusException as error:
         if dbus_error_name(error) in ("UnknownObject", "UnknownConnection"):
             return None
@@ -158,8 +339,8 @@ def profile_target(profile):
     return {key: profile[key] for key in ("id", "path", "binding")}
 
 
-def check_profile(target):
-    profile = read_saved_wifi(target["path"])
+def check_profile(target, service=NM):
+    profile = read_saved_wifi(target["path"], service)
     if profile is None or profile_target(profile) != target:
         fail("changed")
     return profile
@@ -181,9 +362,9 @@ def normalize_mac(address):
     return str(address).replace(":", "").lower()
 
 
-def read_point(device, settings, wireless, path, connection):
+def read_point(device, settings, wireless, path, connection, service=NM):
     try:
-        props = all_properties(NM, path, NM_AP)
+        props = all_properties(service, path, NM_AP)
     except dbus.DBusException as error:
         if dbus_error_name(error) == "UnknownObject":
             return None
@@ -389,49 +570,58 @@ def wifi_snapshot(quick=False, attempt=None):
     }
 
 
-def wifi_scan():
+def wifi_scan(session=None):
+    owner, _ = radio_target(NM, session)
     scanning = []
-    for device, _ in wifi_devices():
-        previous = prop(NM, device, NM_WIRELESS, "LastScan")
-        interface(NM, device, NM_WIRELESS).RequestScan(dbus.Dictionary({}, signature="sv"), timeout=DBUS_TIMEOUT)
+    for device, _ in wifi_devices(owner):
+        deadline = ally_claim(session)
+        previous = prop(owner, device, NM_WIRELESS, "LastScan")
+        verify_radio_owner(NM, owner, deadline)
+        interface(owner, device, NM_WIRELESS).RequestScan(dbus.Dictionary({}, signature="sv"), timeout=DBUS_TIMEOUT)
         scanning.append((device, previous))
     if not scanning:
         fail("unavailable")
     end = time.monotonic() + 5
     while time.monotonic() < end:
-        if all(prop(NM, path, NM_WIRELESS, "LastScan") != previous for path, previous in scanning):
+        if all(prop(owner, path, NM_WIRELESS, "LastScan") != previous for path, previous in scanning):
             return
         time.sleep(0.25)
 
 
-def check_point(target, active_only=False):
+def check_point(target, active_only=False, service=NM):
     path = target["id"]
     device_path = target["network"].split(":", 1)[0]
-    for device, settings in wifi_devices():
+    for device, settings in wifi_devices(service):
         if device != device_path:
             continue
-        wireless = all_properties(NM, device, NM_WIRELESS)
+        wireless = all_properties(service, device, NM_WIRELESS)
         active = str(wireless.get("ActiveAccessPoint", "/"))
         if path != active and (active_only or path not in
-                interface(NM, device, NM_WIRELESS).GetAccessPoints(timeout=DBUS_TIMEOUT)):
+                interface(service, device, NM_WIRELESS).GetAccessPoints(timeout=DBUS_TIMEOUT)):
             break
-        point = read_point(device, settings, wireless, path, wifi_active(settings))
+        point = read_point(device, settings, wireless, path, wifi_active(settings, service), service)
         if point and point_target(point) == target and (not active_only or point["connected"]):
+            if active_only and service != NM and (
+                    prop(service, device, NM_WIRELESS, "ActiveAccessPoint") != path
+                    or prop(service, device, NM + ".Device", "ActiveConnection") != settings.get("ActiveConnection")):
+                fail("changed")
             return point
         break
     fail("changed")
 
 
-def wifi_connect(target, secret, profile_target):
-    profile = check_profile(profile_target) if profile_target is not None else None
-    point = check_point(target)
+def wifi_connect(target, secret, profile_target, session=None):
+    service, deadline = radio_target(NM, session)
+    profile = check_profile(profile_target, service) if profile_target is not None else None
+    point = check_point(target, service=service)
     path = dbus.ObjectPath(point["id"])
-    owner = BUS.get_name_owner(NM)
+    owner = BUS.get_name_owner(NM) if service == NM else service
     manager = interface(owner, NM_ROOT, NM)
     if profile is not None:
         if secret or not matches_profile(point, profile) or point["active_uuid"] == profile["id"]:
             fail("changed")
         ensure_wifi_idle(point["device"], owner)
+        check_write_deadline(deadline)
         active = manager.ActivateConnection(dbus.ObjectPath(profile["path"]), point["device"],
                                          path, timeout=DBUS_TIMEOUT)
     else:
@@ -462,6 +652,7 @@ def wifi_connect(target, secret, profile_target):
                 fields["psk-flags"] = dbus.UInt32(2)
             connection["802-11-wireless-security"] = dbus.Dictionary(fields, signature="sv")
         ensure_wifi_idle(point["device"], owner)
+        check_write_deadline(deadline)
         _, active, _ = manager.AddAndActivateConnection2(
             dbus.Dictionary(connection, signature="sa{sv}"), point["device"], path,
             dbus.Dictionary({"persist": "volatile"}, signature="sv"), timeout=DBUS_TIMEOUT)
@@ -620,7 +811,9 @@ class PairAgent(dbus.service.Object):
             action = request.get("action", "")
             if self.pending is None or request.get("challenge") != self.challenge_id:
                 return True
+            write_expiry = write_deadline()
             verify_session(self.session)
+            check_write_deadline(write_expiry)
             if input_closed(fd):
                 return self.finish("rejected")
             if time.monotonic() >= self.deadline:
@@ -664,6 +857,9 @@ def bt_pair(path, session, request_id, adapter, address):
     agent_path = "/org/wDeck/PairAgent"
     agent = PairAgent(agent_path, path, request_id, loop, session, owner)
     manager = interface(owner, "/org/bluez", BLUEZ + ".AgentManager1")
+    deadline = ally_claim(session)
+    if ALLY_MODE is not None:
+        verify_radio_owner(BLUEZ, owner, deadline)
     manager.RegisterAgent(dbus.ObjectPath(agent_path), "KeyboardDisplay", timeout=DBUS_TIMEOUT)
     device = interface(owner, path, BLUEZ + ".Device1")
     fd = sys.stdin.fileno()
@@ -676,10 +872,13 @@ def bt_pair(path, session, request_id, adapter, address):
         if time.monotonic() >= agent.deadline:
             return agent.finish("timeout")
         try:
+            deadline = write_deadline()
+            verify_session(session)
             current = bt_target(path, "Device1", owner)
             if current.get("Paired") or current.get("Adapter") != adapter or current.get("Address") != address:
                 return agent.finish("changed")
-            verify_session(session)
+            if ALLY_MODE is not None:
+                verify_radio_owner(BLUEZ, owner, deadline)
             if input_closed(fd):
                 return agent.finish("rejected")
             started = True
@@ -722,38 +921,64 @@ def dispatch(request):
         return wifi_snapshot(request.get("quick", False), request.get("attempt"))
     if command == "bluetooth":
         return bt_snapshot(request.get("quick", False))
-    session, seat = verify_session(request.get("session"))
+    if command == "ally.backlight.read":
+        backlight = ally_backlight()
+        if backlight is None:
+            fail("unavailable")
+        identity, reading = backlight
+        return reading | {"proof": backlight_proof(identity)}
+    if command == "ally.backlight.set":
+        return set_ally_backlight(request)
+    session_id = request.get("session")
+    deadline = write_deadline() if command == "session" else None
+    session, seat = verify_session(session_id)
     if command == "session":
-        return {"seat": seat}
+        check_write_deadline(deadline)
+        result = {"seat": seat}
+        if deadline is not None:
+            result["expires_at_ms"] = deadline
+        return result
     if command == "wifi.power":
-        set_prop(NM, NM_ROOT, NM, "WirelessEnabled", dbus.Boolean(request["value"]))
+        owner, deadline = radio_target(NM, session_id)
+        check_write_deadline(deadline)
+        set_prop(owner, NM_ROOT, NM, "WirelessEnabled", dbus.Boolean(request["value"]))
     elif command == "wifi.scan":
-        wifi_scan()
+        wifi_scan(session_id)
     elif command == "wifi.connect":
-        return wifi_connect(request["point"], request.get("secret"), request.get("profile"))
+        return wifi_connect(request["point"], request.get("secret"), request.get("profile"), session_id)
     elif command == "wifi.forget":
-        profile = check_profile(request["profile"])
-        point = check_point(request["point"]) if request.get("point") else None
+        owner, deadline = radio_target(NM, session_id)
+        point = check_point(request["point"], service=owner) if request.get("point") else None
+        profile = check_profile(request["profile"], owner)
         if point is not None and not matches_profile(point, profile):
             fail("changed")
-        interface(NM, profile["path"], NM_SETTINGS + ".Connection").Delete(timeout=DBUS_TIMEOUT)
+        verify_radio_owner(NM, owner, deadline)
+        interface(owner, profile["path"], NM_SETTINGS + ".Connection").Delete(timeout=DBUS_TIMEOUT)
     elif command == "wifi.disconnect":
-        point = check_point(request["point"], active_only=True)
-        interface(NM, point["device"], NM + ".Device").Disconnect(timeout=DBUS_TIMEOUT)
+        owner, deadline = radio_target(NM, session_id)
+        point = check_point(request["point"], active_only=True, service=owner)
+        verify_radio_owner(NM, owner, deadline)
+        interface(owner, point["device"], NM + ".Device").Disconnect(timeout=DBUS_TIMEOUT)
     elif command == "bt.power":
-        bt_target(target, "Adapter1")
-        set_prop(BLUEZ, target, BLUEZ + ".Adapter1", "Powered", dbus.Boolean(request["value"]))
+        owner, deadline = radio_target(BLUEZ, session_id)
+        bt_target(target, "Adapter1", owner)
+        verify_radio_owner(BLUEZ, owner, deadline)
+        set_prop(owner, target, BLUEZ + ".Adapter1", "Powered", dbus.Boolean(request["value"]))
     elif command == "bt.scan":
-        bt_target(target, "Adapter1")
-        adapter = interface(BLUEZ, target, BLUEZ + ".Adapter1")
+        owner, deadline = radio_target(BLUEZ, session_id)
+        bt_target(target, "Adapter1", owner)
+        adapter = interface(owner, target, BLUEZ + ".Adapter1")
+        verify_radio_owner(BLUEZ, owner, deadline)
         adapter.StartDiscovery(timeout=DBUS_TIMEOUT)
         try:
             time.sleep(4)
         finally:
             adapter.StopDiscovery(timeout=DBUS_TIMEOUT)
     elif command in ("bt.connect", "bt.disconnect", "bt.remove"):
-        props = bt_target(target, "Device1")
-        device = interface(BLUEZ, target, BLUEZ + ".Device1")
+        owner, deadline = radio_target(BLUEZ, session_id)
+        props = bt_target(target, "Device1", owner)
+        device = interface(owner, target, BLUEZ + ".Device1")
+        verify_radio_owner(BLUEZ, owner, deadline)
         if command == "bt.connect":
             if not props.get("Paired") or props.get("Connected"):
                 fail("changed")
@@ -765,13 +990,13 @@ def dispatch(request):
         else:
             if not props.get("Paired"):
                 fail("changed")
-            interface(BLUEZ, props["Adapter"], BLUEZ + ".Adapter1").RemoveDevice(
+            interface(owner, props["Adapter"], BLUEZ + ".Adapter1").RemoveDevice(
                 dbus.ObjectPath(target), timeout=DBUS_TIMEOUT)
     elif command == "bt.pair":
         bt_pair(target, request["session"], request["request"], request["adapter"], request["address"])
         return None
     elif command == "brightness":
-        if target not in ("ae94000.dsi.0", "sy7758-backlight"):
+        if ALLY_MODE is not None or target not in ("ae94000.dsi.0", "sy7758-backlight"):
             fail("invalid")
         interface(LOGIN, session, LOGIN + ".Session").SetBrightness(
             "backlight", target, dbus.UInt32(request["value"]), timeout=DBUS_TIMEOUT)

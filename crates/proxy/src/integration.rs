@@ -176,7 +176,15 @@ fn changed(old: Option<&Settings>, new: &Settings) -> io::Result<bool> {
         || old.route(Scope::Steam)? != new.route(Scope::Steam)?)
 }
 
+/// Whether wDeck may create user-wide environment and external Steam launch hooks.
+pub fn external_hooks_supported() -> bool {
+    env::var_os("WDECK_PLATFORM").is_none_or(|value| value != "gamescope-x86_64")
+}
+
 pub fn inspect(settings: &Settings) -> io::Result<Plan> {
+    if !external_hooks_supported() {
+        return Ok(Plan::default());
+    }
     let before = Settings::load()?;
     if !changed(Some(&before), settings)? {
         return Ok(Plan::default());
@@ -192,7 +200,7 @@ pub(crate) fn apply(
     approval: Option<&Plan>,
     commit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    if !changed(old, new)? {
+    if !external_hooks_supported() || !changed(old, new)? {
         return commit();
     }
     let paths = Paths::current(path)?;

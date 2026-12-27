@@ -133,6 +133,9 @@ fn receipt(raw: &[u8]) -> Result<String, String> {
 /// Only the request handoff has a timeout. The helper rechecks the local
 /// deployment, selected target, power and storage before starting work.
 pub fn submit(local: &Local, action: &Action, route: &Route) -> Result<String, String> {
+    if command::ally_platform() {
+        return Err("Armada 系统更新助手不适用于当前平台".into());
+    }
     let (operation, data) = request(local, action, route)?;
     if !installed() {
         return Err("系统更新助手不可用".into());

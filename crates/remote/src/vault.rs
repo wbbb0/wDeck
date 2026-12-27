@@ -350,17 +350,33 @@ fn valid_cipher(cipher: &str) -> bool {
 }
 
 fn scope(key: Key, id: Uuid, endpoint: &Endpoint) -> Result<Vec<u8>> {
-    let crate::NetworkProtocol::Smb { share, domain } = &endpoint.protocol;
-    let mut bytes = serde_json::to_vec(&(
-        "smb-v1",
-        key.name(id),
-        &endpoint.host,
-        endpoint.port,
-        &endpoint.base,
-        &endpoint.user,
-        share,
-        domain,
-    ))
+    use crate::NetworkProtocol::*;
+    let mut bytes = match &endpoint.protocol {
+        // Retain the exact byte scope of existing SMB encryption.
+        Smb { share, domain } => serde_json::to_vec(&(
+            "smb-v1",
+            key.name(id),
+            &endpoint.host,
+            endpoint.port,
+            &endpoint.base,
+            &endpoint.user,
+            share,
+            domain,
+        )),
+        Ftp { .. } => return Err(NetworkError::Vault),
+        protocol => serde_json::to_vec(&(
+            if matches!(protocol, WebDav) {
+                "webdav-https-v1"
+            } else {
+                "ftps-explicit-v1"
+            },
+            key.name(id),
+            &endpoint.host,
+            endpoint.port,
+            &endpoint.base,
+            &endpoint.user,
+        )),
+    }
     .map_err(|_| NetworkError::Vault)?;
     bytes.push(0);
     if bytes.len() + crate::private_io::MAX_PASSWORD > PLAIN_LIMIT {

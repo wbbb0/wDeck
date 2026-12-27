@@ -289,7 +289,7 @@ fn download_text(value: wdeck_storage::DownloadProgress) -> String {
     )
 }
 
-pub(crate) fn failure(task: &Task) -> Page {
+pub(crate) fn failure(task: &Task, can_sample: bool) -> Page {
     let issue = task.issue.expect("a failure dialog requires an issue");
     let mut page = Page::new(format!("import-failure/{}", task.id), failure_title(task))
         .style(Style::Dialog)
@@ -358,7 +358,7 @@ pub(crate) fn failure(task: &Task) -> Page {
     if let Some(text) = retained_text(task) {
         page.push(Field::new("download-retained", text).readonly());
     }
-    if let Some(field) = sample_retry(task) {
+    if let Some(field) = can_sample.then(|| sample_retry(task)).flatten() {
         page.push(field);
     }
     page.push(Field::new("failure-dismiss", "关闭").cancel());
@@ -435,7 +435,13 @@ pub(super) fn rows(
     }
 }
 
-pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_running: bool) -> Page {
+pub(crate) fn page(
+    key: &str,
+    task: &Task,
+    move_roots: &MoveRoots,
+    metadata_running: bool,
+    can_sample: bool,
+) -> Page {
     let move_available = task.source_directory != Some(false)
         && task
             .source
@@ -719,7 +725,7 @@ pub(crate) fn page(key: &str, task: &Task, move_roots: &MoveRoots, metadata_runn
                 );
                 page.primary = "retry".into();
             }
-            if let Some(field) = sample_retry(task) {
+            if let Some(field) = can_sample.then(|| sample_retry(task)).flatten() {
                 page.push(field);
             }
             if task.relocation.is_none() {
@@ -1087,7 +1093,7 @@ mod tests {
         task.source_directory = Some(true);
         task.mode = ImportMode::Copy;
         let roots = MoveRoots::default();
-        let source = page(DRAFT_TASK, &task, &roots, false);
+        let source = page(DRAFT_TASK, &task, &roots, false, false);
         assert_eq!(field(&source, "pick-source").section, "文件来源");
         assert_eq!(field(&source, "pick-root").section, "存放位置");
         assert!(source.field("vn-folder").is_none());
@@ -1100,7 +1106,7 @@ mod tests {
 
         task.switch(2);
         task.art.icon = "/artwork/icon.png".into();
-        let artwork = page("import:test", &task, &roots, false);
+        let artwork = page("import:test", &task, &roots, false, false);
         assert_eq!(artwork.step, 2);
         assert!(field(&artwork, "local-hero").inline);
         assert!(field(&artwork, "show-icon").checked(""));
@@ -1118,12 +1124,12 @@ mod tests {
         task.step = Step::Preparing;
         task.issue = Some(Issue::NeedPassword);
         assert_eq!(status(&task), "等待密码");
-        let password = page("import:test", &task, &MoveRoots::default(), false);
+        let password = page("import:test", &task, &MoveRoots::default(), false, false);
         assert!(!field(&password, "password").keep_edit);
         assert!(field(&password, "query").keep_edit);
         task.issue = Some(Issue::MissingVolume);
         assert_eq!(status(&task), "等待补齐分卷");
-        let volume = page("import:test", &task, &MoveRoots::default(), false);
+        let volume = page("import:test", &task, &MoveRoots::default(), false, false);
         assert!(volume.field("retry").is_some() && volume.field("password").is_none());
     }
 
@@ -1136,7 +1142,7 @@ mod tests {
         task.step = Step::Preparing;
         task.issue = Some(Issue::BadPassword);
         task.failure_detail = Some("压缩包密码未能解锁档案".into());
-        let dialog = failure(&task);
+        let dialog = failure(&task, false);
         assert_eq!(dialog.title, "导入需要密码");
         assert_eq!(dialog.cursor, "password");
         assert!(matches!(
@@ -1158,13 +1164,13 @@ mod tests {
         let mut task = Task::new("/library".into());
         task.step = Step::Metadata;
         task.query = "original query".into();
-        let initial = page(DRAFT_TASK, &task, &roots, false);
+        let initial = page(DRAFT_TASK, &task, &roots, false, false);
         for key in ["query", "query-id"] {
             assert!(field(&initial, key).keep_edit);
         }
         task.bump();
         task.message = "fixture read finished".into();
-        let refreshed = page(DRAFT_TASK, &task, &roots, false);
+        let refreshed = page(DRAFT_TASK, &task, &roots, false, false);
         assert_eq!(initial.id, refreshed.id);
         assert_ne!(initial.revision, refreshed.revision);
         for key in ["query", "query-id"] {
@@ -1172,7 +1178,7 @@ mod tests {
         }
         let mut other = Task::new("/library".into());
         other.step = Step::Metadata;
-        let replaced = page(DRAFT_TASK, &other, &roots, false);
+        let replaced = page(DRAFT_TASK, &other, &roots, false, false);
         assert_ne!(initial.id, replaced.id);
     }
 
@@ -1220,7 +1226,7 @@ mod tests {
                 entries: 2,
                 download: None,
             });
-            let rendered = page("import:test", &task, &roots, false);
+            let rendered = page("import:test", &task, &roots, false, false);
             assert_eq!(rendered.note, note);
             assert_eq!(rendered.progress, format!("{counter} 4.0 KiB · 2 项"));
         }
@@ -1250,7 +1256,7 @@ mod tests {
                 images: Vec::new(),
             })
             .collect();
-        let rendered = page("import:test", &task, &MoveRoots::default(), false);
+        let rendered = page("import:test", &task, &MoveRoots::default(), false, false);
         assert_eq!(field(&rendered, "query").section, "关键词");
         assert_eq!(field(&rendered, "search-vndb").section, "VNDB");
         assert!(rendered.field("maker").is_none());
@@ -1279,7 +1285,7 @@ mod tests {
             (Step::MoveConfirm, "move-source-0", "confirm-move"),
         ] {
             task.step = step;
-            let rendered = page("import:test", &task, &roots, false);
+            let rendered = page("import:test", &task, &roots, false, false);
             assert_eq!(rendered.style, Style::Confirm);
             assert_eq!(rendered.primary, primary);
             assert_eq!(
@@ -1312,7 +1318,7 @@ mod tests {
                 votes: None,
             },
         ));
-        let reveal = page("import:test", &task, &roots, false);
+        let reveal = page("import:test", &task, &roots, false, false);
         assert_eq!(reveal.style, Style::Confirm);
         assert_eq!(reveal.cursor, "reveal-cancel");
         assert_eq!(

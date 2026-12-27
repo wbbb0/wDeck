@@ -657,7 +657,7 @@ def exercise_network(app, out, tmp):
         screenshot(out,"network-editor")
         nav("x")
         probe=command()["Query"]
-        assert probe["query"]=={"Probe":dict(endpoint=ep)},probe
+        assert probe["query"]=={"Probe":dict(endpoint=ep, configuration=dict(key="c1", revision=1, parts=[]))},probe
         answer(probe,[folder])
         nav("y","y")
         save=command()["Save"]
@@ -796,6 +796,95 @@ def exercise_network(app, out, tmp):
         nav("y")
         assert command()["Select"]["source"]==dict(location=dict(key="c1",revision=1,parts=["Library","Game"]),directory=True)
     print("Network editor, manual test, tabs, late replies, EXE scope and remote picker passed")
+
+
+def exercise_network_protocols(app, out, tmp):
+    def nav(*directions):
+        for direction in directions:
+            send(link, {"Navigate": direction})
+            time.sleep(0.13)
+
+    def command():
+        return read(link)["command"]["Network"]
+
+    def editor(position):
+        request = read(link)["command"]["Browse"]
+        send(link, {"Network": {"Catalog": []}})
+        browse_reply(link, request)
+        browse_applied(link)
+        nav("a", "a")
+        discovery = command()["Query"]
+        assert discovery["query"] == "Discover"
+        nav(*(["down"] * position), "a")
+        assert command() == {"Cancel": discovery["serial"]}
+        assert command() == {"EndDiscovery": discovery["serial"]}
+
+    def apply_reply(query):
+        send(link, {"Network": {"Result": dict(serial=query["serial"], result={"Ok": []})}})
+        browse_applied(link)
+
+    with client(app, "files", tmp) as (link, _):
+        link.settimeout(3)
+        editor(1)
+        nav("right", "a")
+        xd("type", "https://fixture:4443/Inbox")
+        key("Return")
+        nav("x")
+        query = command()["Query"]
+        assert query["query"] == {"Probe": {"endpoint": dict(
+            host="fixture", port=4443, base=["Inbox"], user="",
+            remember_session=False, protocol="WebDav",
+        )}}
+        apply_reply(query)
+        screenshot(out, "network-webdav")
+
+    with client(app, "files", tmp) as (link, _):
+        link.settimeout(3)
+        editor(2)
+        nav("right", "a")
+        xd("type", "ftp://fixture:2121/Inbox")
+        key("Return")
+        nav("x")
+        query = command()["Query"]
+        endpoint = query["query"]["Probe"]["endpoint"]
+        assert endpoint["protocol"] == "Ftps"
+        apply_reply(query)
+
+        nav("lt", "down", "down", "a", "down", "a")
+        nav("x")
+        screenshot(out, "network-ftp-confirm")
+        nav("b")
+        send(link, {"Ping": 784})
+        assert read(link)["command"] == {"Pong": 784}
+        nav("x", "y")
+        approved = command()["Query"]
+        scope = dict(host="fixture", port=2121, root=["Inbox"], user="")
+        assert approved["query"]["Probe"]["endpoint"] == dict(
+            endpoint, protocol={"Ftp": {"confirmed": scope}}
+        )
+        apply_reply(approved)
+
+        # A successful test's temporary approval is revoked on focus loss.
+        send(link, {"Activation": dict(generation=2, active=False, visible=False, task="files")})
+        send(link, {"Activation": dict(generation=3, active=True, visible=True, task="files")})
+        nav("y")
+        send(link, {"Ping": 785})
+        assert read(link)["command"] == {"Pong": 785}
+        # An unapplied confirmation must also expire when focus changes.
+        send(link, {"Activation": dict(generation=4, active=False, visible=False, task="files")})
+        send(link, {"Activation": dict(generation=5, active=True, visible=True, task="files")})
+        nav("y")
+        send(link, {"Ping": 786})
+        assert read(link)["command"] == {"Pong": 786}
+        nav("y")
+        send(link, {"Ping": 787})
+        assert read(link)["command"] == {"Pong": 787}, "the opening Y must not also confirm"
+        time.sleep(0.5)
+        nav("y")
+        saved = command()["Save"]
+        assert not saved["info"]["save_password"]
+        assert saved["info"]["endpoint"]["protocol"] == {"Ftp": {"confirmed": scope}}
+    print("Network protocols, HTTPS and explicit FTPS default, scoped FTP cancel and save passed")
 
 def exercise_import(app, out, tmp, brand):
     with client(app, "import", tmp) as (link, win):
@@ -2755,6 +2844,7 @@ if __name__=="__main__":
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
             exercise_file_actions(home.with_name("wdeck-files"), Path(path))
             exercise_network(home.with_name("wdeck-files"), args.out, Path(path))
+            exercise_network_protocols(home.with_name("wdeck-files"), args.out, Path(path))
             exercise_import(home.with_name("wdeck-import"), args.out, Path(path), brand)
             exercise_home_motion(home, Path(path))
             exercise_game_launch(home, args.out, Path(path))

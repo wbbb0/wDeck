@@ -174,7 +174,7 @@ pub(crate) struct Task {
     pub source: Option<PathBuf>,
     #[serde(default)]
     pub remote: Option<wdeck_protocol::RemoteSource>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "persist_network_error")]
     pub network_error: Option<wdeck_protocol::NetworkError>,
     #[serde(default)]
     pub remote_summary: Option<String>,
@@ -263,6 +263,15 @@ pub(crate) struct Task {
     pub preview: Option<(Slot, String)>,
     #[serde(skip)]
     pub remember_password: bool,
+}
+
+fn persist_network_error<S: serde::Serializer>(
+    value: &Option<wdeck_protocol::NetworkError>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    value
+        .map(wdeck_protocol::NetworkError::legacy_category)
+        .serialize(serializer)
 }
 
 impl Task {

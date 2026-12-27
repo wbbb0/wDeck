@@ -5,6 +5,12 @@ pub(super) struct PasswordPrompt {
     query: NetworkQuery,
 }
 
+impl PasswordPrompt {
+    pub(super) fn is_probe(&mut self) -> bool {
+        matches!(self.query, NetworkQuery::Probe { .. })
+    }
+}
+
 pub(super) struct AccessIssue {
     pub path: RemotePath,
     error: NetworkError,
@@ -74,8 +80,12 @@ impl Network {
 
     pub(super) fn submit_password(&mut self, c: &mut Context, key: &str, password: String) {
         if let Some(prompt) = self.challenge.take_if(|p| p.key == key) {
-            if matches!(&prompt.query, NetworkQuery::Authenticate { path, .. } if self.current(path).is_none())
-            {
+            let path = match &prompt.query {
+                NetworkQuery::Authenticate { path, .. } => Some(path),
+                NetworkQuery::Probe { configuration, .. } => configuration.as_ref(),
+                _ => None,
+            };
+            if path.is_some_and(|path| self.current(path).is_none()) {
                 self.error = NetworkError::Changed.message().into();
                 return;
             }
@@ -115,11 +125,14 @@ impl Network {
             return;
         };
         let ep = &item.info.endpoint;
-        let NetworkProtocol::Smb { share, .. } = &ep.protocol;
+        let share = match &ep.protocol {
+            NetworkProtocol::Smb { share, .. } => share.as_str(),
+            _ => "",
+        };
         let mut folder = ep.base.clone();
         folder.extend(path.parts.iter().cloned());
         let location = std::iter::once(ep.host.as_str())
-            .chain(std::iter::once(share.as_str()).filter(|s| !s.is_empty()))
+            .chain(std::iter::once(share).filter(|s| !s.is_empty()))
             .chain(folder.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join("/");

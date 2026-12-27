@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     check_parts, pipe::Pipe, private_io::Secret, routes_match, validate, vault, ConnectionInfo,
-    DirectoryListing, Endpoint, FileStamp, NetworkError, NetworkSummary, RemotePath, Result,
+    DirectoryListing, Endpoint, FileDetails, NetworkError, NetworkSummary, RemotePath, Result,
 };
 
 /// An unpublished, root-verified connection. Discarding it releases the
@@ -575,6 +575,9 @@ impl Client {
         if slot.endpoint.user.is_empty() {
             return Err(NetworkError::Invalid);
         }
+        if remember && !slot.endpoint.protocol.saves_password() {
+            return Err(NetworkError::Vault);
+        }
         let _gate = lock_until(&slot.login_gate, &stopped)?;
         let mut pipe = Pipe::start(slot.endpoint.clone(), Some(&secret), &stopped)?;
         let root = pipe.list(&[], &stopped)?;
@@ -747,10 +750,11 @@ impl Reader<'_> {
         path: &[String],
         sink: impl FnMut(&[u8]) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        self.read(path, None, 0, &[], sink).map(|_| ())
+        self.read(path, None, 0, &[], i64::MAX as u64, sink)
+            .map(|_| ())
     }
 
-    pub fn stat(&mut self, path: &[String]) -> anyhow::Result<FileStamp> {
+    pub fn stat(&mut self, path: &[String]) -> anyhow::Result<FileDetails> {
         check_parts(path)?;
         self.root = None;
         let result = self.pipe.stat(path, self.stopped);
@@ -761,9 +765,10 @@ impl Reader<'_> {
     pub fn read(
         &mut self,
         path: &[String],
-        expected: Option<FileStamp>,
+        expected: Option<FileDetails>,
         offset: u64,
         probes: &[(u64, Vec<u8>)],
+        limit: u64,
         sink: impl FnMut(&[u8]) -> anyhow::Result<()>,
     ) -> anyhow::Result<bool> {
         check_parts(path)?;
@@ -771,12 +776,13 @@ impl Reader<'_> {
         let spec = crate::reader::ReadSpec {
             expected,
             offset,
+            limit,
             probes: probes
                 .iter()
                 .map(|(offset, bytes)| (*offset, bytes.len()))
                 .collect(),
         };
-        spec.validate(expected.map_or(i64::MAX as u64, |s| s.size))?;
+        spec.validate(spec.expected.as_ref().and_then(|details| details.size))?;
         let result = self.pipe.stream(path, spec, probes, self.stopped, sink);
         self.failed |= result.is_err();
         result

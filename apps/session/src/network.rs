@@ -5,9 +5,11 @@ use super::*;
 use std::sync::Arc;
 use wdeck_remote::{Client, DirectoryListing, Pool};
 const KEY: &str = "network_connections";
+const PROTOCOLS_KEY: &str = "network_additional_connections_v1";
 type Ticket = (Role, u64, u64);
 pub(super) enum Reply {
     Entries(DirectoryListing),
+    Probed,
     Hosts(Vec<DiscoveredHost>),
     Created(Box<wdeck_remote::NewConnection>),
 }
@@ -52,21 +54,56 @@ fn load_connections(
     saved: impl Fn(&ConnectionInfo) -> bool,
 ) -> Result<Vec<ConnectionInfo>> {
     let rows: Vec<serde_json::Value> = db::preference(db, KEY)?.unwrap_or_default();
+    ensure!(
+        rows.len() <= wdeck_remote::MAX_CONNECTIONS,
+        NetworkError::Invalid
+    );
     let mut upgrade = false;
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
         let legacy = row.get("save_password").is_none();
         let mut info: ConnectionInfo = serde_json::from_value(row)?;
+        ensure!(info.endpoint.protocol.is_smb(), NetworkError::Invalid);
         if legacy {
             info.save_password = !info.endpoint.user.is_empty() && saved(&info);
             upgrade = true;
         }
         items.push(info);
     }
+    let added: Vec<ConnectionInfo> = db::preference(db, PROTOCOLS_KEY)?.unwrap_or_default();
+    ensure!(
+        added.len() <= wdeck_remote::MAX_CONNECTIONS
+            && added.iter().all(|item| !item.endpoint.protocol.is_smb()),
+        NetworkError::Invalid
+    );
+    items.extend(added);
+    let mut seen = HashSet::with_capacity(items.len());
+    // An older version can add SMB entries without seeing the newer
+    // preference. Keep both sets available after re-upgrading. New saves
+    // still enforce the total limit before they start a connection.
+    ensure!(
+        items.iter().all(|item| seen.insert(&item.key)),
+        NetworkError::Invalid
+    );
     if upgrade {
-        db::set(db, KEY, &items)?;
+        let tx = db.unchecked_transaction()?;
+        persist_connections(&tx, &items)?;
+        tx.commit()?;
     }
     Ok(items)
+}
+
+fn persist_connections(db: &rusqlite::Connection, items: &[ConnectionInfo]) -> Result<()> {
+    let (smb, others): (Vec<_>, Vec<_>) = items
+        .iter()
+        .partition(|item| item.endpoint.protocol.is_smb());
+    ensure!(
+        smb.len() <= wdeck_remote::MAX_CONNECTIONS && others.len() <= wdeck_remote::MAX_CONNECTIONS,
+        NetworkError::Limit
+    );
+    db::set(db, KEY, &smb)?;
+    db::set(db, PROTOCOLS_KEY, &others)?;
+    Ok(())
 }
 
 impl State {
@@ -104,6 +141,11 @@ impl State {
         self.snapshots.retain(|view| view.ticket.0 != role);
         for (_, pending) in self.pending.iter().filter(|(ticket, _)| ticket.0 == role) {
             pending.cancel.store(true, Ordering::Release);
+        }
+    }
+    pub(super) fn cancel_request(&self, role: Role, epoch: u64, serial: u64) {
+        if let Some(request) = self.pending.get(&(role, epoch, serial)) {
+            request.cancel.store(true, Ordering::Release);
         }
     }
     fn find(&self, path: &RemotePath) -> Result<&ConnectionInfo> {
@@ -295,11 +337,7 @@ impl Core {
                     self.network.watch = None;
                 }
             }
-            Cancel(serial) => {
-                if let Some(p) = self.network.pending.get(&(r, epoch, serial)) {
-                    p.cancel.store(true, Ordering::Release)
-                }
-            }
+            Cancel(serial) => self.network.cancel_request(r, epoch, serial),
             Query {
                 serial,
                 query,
@@ -336,7 +374,9 @@ impl Core {
         Ok(saved.key)
     }
     fn store_network(&mut self, items: Vec<ConnectionInfo>) -> Result<()> {
-        db::set(&self.db, KEY, &items)?;
+        let tx = self.db.unchecked_transaction()?;
+        persist_connections(&tx, &items)?;
+        tx.commit()?;
         self.update_network_catalog(items);
         Ok(())
     }
@@ -367,7 +407,14 @@ impl Core {
                 }
                 (Some(network.pool.access(info)), Some(path.clone()))
             }
-            NetworkQuery::Probe { .. } if ticket.0 == Role::Files => (None, None),
+            NetworkQuery::Probe { configuration, .. } if ticket.0 == Role::Files => {
+                if let Some(path) = configuration {
+                    if !path.parts.is_empty() || network.find(path).is_err() {
+                        return Err(NetworkError::Changed);
+                    }
+                }
+                (None, configuration.clone())
+            }
             NetworkQuery::Discover if ticket.0 == Role::Files && password.is_none() => {
                 if network.browsing.len() >= 9
                     || network
@@ -497,6 +544,7 @@ impl Core {
                 },
                 result: result.and_then(|v| match v {
                     Reply::Entries(entries) => Ok(entries.items),
+                    Reply::Probed => Ok(Vec::new()),
                     _ => Err(NetworkError::Invalid),
                 }),
             }
@@ -513,7 +561,9 @@ fn query_remote(
 ) -> std::result::Result<Reply, NetworkError> {
     let result = match query {
         NetworkQuery::Discover => return discovery::browse(stop).map(Reply::Hosts),
-        NetworkQuery::Probe { endpoint } => Pool::probe(endpoint, password, stop),
+        NetworkQuery::Probe { endpoint, .. } => {
+            return Pool::probe(endpoint, password, stop).map(|_| Reply::Probed)
+        }
         NetworkQuery::Authenticate { path, remember } => {
             let client = client.ok_or(NetworkError::Changed)?;
             client.authenticate_list(
@@ -606,13 +656,104 @@ impl Snapshot {
 mod tests {
     use super::*;
     #[test]
+    fn new_protocol_preferences_leave_legacy_smb_rows_decodable() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE preferences (name TEXT PRIMARY KEY, value TEXT NOT NULL)")?;
+        let smb = ConnectionInfo {
+            key: "legacy-smb".into(),
+            ..ConnectionInfo::default()
+        };
+        let extra = ConnectionInfo {
+            key: "https-fixture".into(),
+            endpoint: Endpoint {
+                protocol: NetworkProtocol::WebDav,
+                ..Endpoint::default()
+            },
+            ..ConnectionInfo::default()
+        };
+        let tx = db.unchecked_transaction()?;
+        persist_connections(&tx, &[smb.clone(), extra.clone()])?;
+        tx.commit()?;
+        let old: Vec<ConnectionInfo> = db::preference(&db, KEY)?.unwrap();
+        assert_eq!(old.as_slice(), std::slice::from_ref(&smb));
+        assert_eq!(load_connections(&db, |_| false)?, [smb.clone(), extra]);
+        let tx = db.unchecked_transaction()?;
+        let duplicate = ConnectionInfo {
+            key: smb.key,
+            endpoint: Endpoint {
+                protocol: NetworkProtocol::WebDav,
+                ..Endpoint::default()
+            },
+            ..ConnectionInfo::default()
+        };
+        db::set(&tx, PROTOCOLS_KEY, &[duplicate])?;
+        tx.commit()?;
+        assert!(load_connections(&db, |_| false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_growth_beyond_total_limit_preserves_browsing_and_edits() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE preferences (name TEXT PRIMARY KEY, value TEXT NOT NULL)")?;
+        let smb: Vec<_> = (0..wdeck_remote::MAX_CONNECTIONS)
+            .map(|index| ConnectionInfo {
+                key: format!("smb-{index}"),
+                revision: 1,
+                endpoint: Endpoint {
+                    host: "fixture".into(),
+                    port: 445,
+                    ..Endpoint::default()
+                },
+                ..ConnectionInfo::default()
+            })
+            .collect();
+        let dav = ConnectionInfo {
+            key: "dav".into(),
+            revision: 1,
+            endpoint: Endpoint {
+                host: "fixture".into(),
+                port: 443,
+                protocol: NetworkProtocol::WebDav,
+                ..Endpoint::default()
+            },
+            ..ConnectionInfo::default()
+        };
+        persist_connections(&db, std::slice::from_ref(&dav))?;
+        // Only this key is visible when rolled back to the SMB-only version.
+        db::set(&db, KEY, &smb)?;
+        let mut items = load_connections(&db, |_| false)?;
+        assert_eq!(items.len(), smb.len() + 1);
+        let mut new = dav.clone();
+        new.key.clear();
+        assert!(matches!(
+            wdeck_remote::save(&mut items, new),
+            Err(NetworkError::Limit)
+        ));
+        let mut edited = dav;
+        edited.label = "New label".into();
+        wdeck_remote::save(&mut items, edited.clone())?;
+        persist_connections(&db, &items)?;
+        assert_eq!(load_connections(&db, |_| false)?.last(), Some(&edited));
+        items.remove(0);
+        persist_connections(&db, &items)?;
+        assert_eq!(
+            load_connections(&db, |_| false)?.len(),
+            wdeck_remote::MAX_CONNECTIONS
+        );
+        Ok(())
+    }
+
+    #[test]
     fn password_choice_is_inferred_once_and_never_overrides_opt_out() -> Result<()> {
         let db = rusqlite::Connection::open_in_memory()?;
         db.execute_batch("CREATE TABLE preferences (name TEXT PRIMARY KEY, value TEXT NOT NULL)")?;
         let mut info = ConnectionInfo::default();
         info.endpoint.user = "fixture".into();
+        info.key = "explicit".into();
         let current = serde_json::to_value(&info)?;
         let mut old = current.clone();
+        old["key"] = "legacy".into();
         old.as_object_mut().unwrap().remove("save_password");
         let mut no_record = old.clone();
         no_record["key"] = "temporary".into();

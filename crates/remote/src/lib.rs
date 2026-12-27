@@ -1,5 +1,6 @@
 //! A credential and its connection are scoped to one immutable endpoint.
 //! Neither browsing nor a worker receives a mount point or a library path.
+mod attributes;
 mod listing;
 mod pipe;
 mod pool;
@@ -9,26 +10,20 @@ mod reader;
 mod smb;
 mod vault;
 
-pub use listing::{DirectoryListing, Omission, OmittedEntry};
+pub use attributes::{strong_etag, FileDetails, FileVersion, ModificationTime};
+pub use listing::{DirectoryListing, ListedVersion, Omission, OmittedEntry};
 pub use pool::{Client, LoginRevision, NewConnection, Pool, Reader};
 pub use read_failure::{FileStamp, ReadFailure, ReadPhase};
-pub use reader::reader_main;
+pub use reader::{reader_main, reader_main_with, Provider, ReadEvent, ReadSpec};
 use wdeck_protocol::{
-    ConnectionInfo, Endpoint, NetworkError, NetworkProtocol, NetworkSummary, RemotePath,
+    checked_network_name, ConnectionInfo, Endpoint, NetworkError, NetworkProtocol, NetworkSummary,
+    RemotePath,
 };
 pub type Result<T> = std::result::Result<T, NetworkError>;
 const MAX_LIST: usize = 32_768;
 const CHUNK: usize = 256 * 1024;
 pub fn check_name(name: &str) -> Result<()> {
-    if name.is_empty()
-        || name.len() > 255
-        || matches!(name, "." | "..")
-        || name.contains(['\\', '/', ':'])
-        || name.chars().any(char::is_control)
-    {
-        return Err(NetworkError::Invalid);
-    }
-    Ok(())
+    checked_network_name(name)
 }
 pub fn check_parts(parts: &[String]) -> Result<()> {
     if parts.len() > 96 || parts.iter().map(|p| p.len() + 1).sum::<usize>() > 4096 {
@@ -37,7 +32,6 @@ pub fn check_parts(parts: &[String]) -> Result<()> {
     parts.iter().try_for_each(|p| check_name(p))
 }
 fn validate(endpoint: &Endpoint) -> Result<()> {
-    let NetworkProtocol::Smb { share, domain } = &endpoint.protocol;
     if endpoint.host.is_empty()
         || endpoint.host.len() > 253
         || endpoint.host.starts_with('.')
@@ -46,20 +40,27 @@ fn validate(endpoint: &Endpoint) -> Result<()> {
             .host
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        || [&endpoint.user, domain].iter().any(|v| {
-            v.len() > 127
-                || v.contains(['@', ';', '/', '\\', ':'])
-                || v.chars().any(char::is_control)
-        })
+        || endpoint.user.len() > 127
+        || endpoint.user.chars().any(char::is_control)
     {
         return Err(NetworkError::Invalid);
     }
-    if share.is_empty() {
-        if !endpoint.base.is_empty() {
-            return Err(NetworkError::Invalid);
+    match &endpoint.protocol {
+        NetworkProtocol::Smb { share, domain } => {
+            if [&endpoint.user, domain].iter().any(|v| {
+                v.len() > 127
+                    || v.contains(['@', ';', '/', '\\', ':'])
+                    || v.chars().any(char::is_control)
+            }) || (share.is_empty() && !endpoint.base.is_empty())
+            {
+                return Err(NetworkError::Invalid);
+            }
+            if !share.is_empty() {
+                check_name(share)?;
+            }
         }
-    } else {
-        check_name(share)?
+        _ if endpoint.requires_confirmation() => return Err(NetworkError::ConfirmPlainFtp),
+        _ => {}
     }
     check_parts(&endpoint.base)
 }
@@ -75,7 +76,7 @@ pub const MAX_CONNECTIONS: usize = 128;
 
 pub fn save(items: &mut Vec<ConnectionInfo>, mut info: ConnectionInfo) -> Result<ConnectionInfo> {
     validate(&info.endpoint)?;
-    info.save_password &= !info.endpoint.user.is_empty();
+    info.save_password &= !info.endpoint.user.is_empty() && info.endpoint.protocol.saves_password();
     if info.label.trim().is_empty() {
         info.label = info.endpoint.host.clone()
     }

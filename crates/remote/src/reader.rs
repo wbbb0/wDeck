@@ -7,9 +7,9 @@ use std::{
     os::fd::FromRawFd,
 };
 
-pub(super) trait Provider {
+pub trait Provider {
     fn list(&mut self, path: &[String]) -> Result<DirectoryListing>;
-    fn stat(&mut self, path: &[String]) -> std::result::Result<FileStamp, ReadFailure>;
+    fn stat(&mut self, path: &[String]) -> std::result::Result<FileDetails, ReadFailure>;
     fn stream(
         &mut self,
         path: &[String],
@@ -20,19 +20,25 @@ pub(super) trait Provider {
 
 const WINDOW: usize = 64 * 1024;
 
-#[derive(Default, Serialize, Deserialize)]
-pub(super) struct ReadSpec {
-    pub expected: Option<FileStamp>,
+#[derive(Serialize, Deserialize)]
+pub struct ReadSpec {
+    pub expected: Option<FileDetails>,
     pub offset: u64,
     pub probes: Vec<(u64, usize)>,
+    pub limit: u64,
 }
 
 impl ReadSpec {
-    pub fn validate(&self, size: u64) -> Result<()> {
-        if self.offset > size
-            || size > i64::MAX as u64
+    pub fn validate(&self, size: Option<u64>) -> Result<()> {
+        if size.is_some_and(|size| size > self.limit) {
+            return Err(NetworkError::Limit);
+        }
+        if self.limit > i64::MAX as u64
             || self.probes.len() > 4
-            || (self.offset != 0 && (self.probes.is_empty() || self.expected.is_none()))
+            || (self.offset != 0
+                && (self.probes.is_empty()
+                    || self.expected.is_none()
+                    || size.is_none_or(|size| self.offset > size)))
         {
             return Err(NetworkError::Invalid);
         }
@@ -50,8 +56,8 @@ impl ReadSpec {
     }
 }
 
-pub(super) enum ReadEvent<'a> {
-    Start(FileStamp),
+pub enum ReadEvent<'a> {
+    Start(FileDetails),
     Probe(&'a [u8]),
     Data(&'a [u8]),
 }
@@ -67,8 +73,8 @@ pub(super) enum Request {
 pub(super) enum Reply {
     Ok,
     List(DirectoryListing),
-    Stamp(FileStamp),
-    Start(FileStamp),
+    Stamp(FileDetails),
+    Start(FileDetails),
     Probe(usize),
     Chunk(usize),
     Restart,
@@ -79,7 +85,10 @@ pub(super) enum Reply {
 fn reply(out: &mut std::fs::File, msg: &Reply) -> Result<()> {
     wdeck_protocol::send(out, msg, wdeck_protocol::EVENT_LIMIT).map_err(|_| NetworkError::Offline)
 }
-fn run(out: &mut std::fs::File) -> Result<()> {
+fn run(
+    out: &mut std::fs::File,
+    connect: impl FnOnce(Endpoint, Secret) -> Result<Box<dyn Provider>>,
+) -> Result<()> {
     // Bubblewrap exposes only the executable, read-only OS files and private scratch.
     unsafe {
         libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0);
@@ -107,9 +116,7 @@ fn run(out: &mut std::fs::File) -> Result<()> {
             .to_owned(),
     )?;
     drop(bytes);
-    let mut provider: Box<dyn Provider> = match endpoint.protocol {
-        NetworkProtocol::Smb { .. } => Box::new(smb::Smb::connect(endpoint, pass)?),
-    };
+    let mut provider = connect(endpoint, pass)?;
     reply(out, &Reply::Ok)?;
     out.flush().map_err(|_| NetworkError::Offline)?;
     while let Ok(request) = wdeck_protocol::receive(&mut input, wdeck_protocol::REQUEST_LIMIT) {
@@ -160,6 +167,24 @@ fn run(out: &mut std::fs::File) -> Result<()> {
     Ok(())
 }
 pub fn reader_main() -> std::process::ExitCode {
+    reader_process(|endpoint, pass| Ok(Box::new(smb::Smb::connect(endpoint, pass)?)))
+}
+
+/// Alternate isolated reader entry point. Shares framing and credential
+/// handling while keeping its network library out of the SMB process.
+pub fn reader_main_with(
+    connect: impl FnOnce(Endpoint, &str) -> Result<Box<dyn Provider>>,
+) -> std::process::ExitCode {
+    reader_process(|endpoint, password| {
+        let password =
+            std::str::from_utf8(password.as_bytes()).map_err(|_| NetworkError::Invalid)?;
+        connect(endpoint, password)
+    })
+}
+
+fn reader_process(
+    connect: impl FnOnce(Endpoint, Secret) -> Result<Box<dyn Provider>>,
+) -> std::process::ExitCode {
     // Third-party libraries can write diagnostics to stdout even at debug
     // level zero. Keep all of that output off the framed data channel.
     let mut out = unsafe {
@@ -169,7 +194,7 @@ pub fn reader_main() -> std::process::ExitCode {
         }
         std::fs::File::from_raw_fd(fd)
     };
-    if let Err(e) = run(&mut out) {
+    if let Err(e) = run(&mut out, connect) {
         let _ = reply(&mut out, &Reply::Error(e));
     }
     std::process::ExitCode::SUCCESS
@@ -185,16 +210,17 @@ fn range_windows_are_bounded_and_must_be_inside_the_read_offset() {
     };
     let boundary = 5 * 1024 * 1024 * 1024;
     let mut spec = ReadSpec {
-        expected: Some(stamp),
+        expected: Some(stamp.into()),
         offset: boundary,
         probes: vec![(0, WINDOW), (boundary - WINDOW as u64, WINDOW)],
+        limit: i64::MAX as u64,
     };
-    assert!(spec.validate(stamp.size).is_ok());
+    assert!(spec.validate(Some(stamp.size)).is_ok());
     spec.probes.push((boundary, 1));
-    assert_eq!(spec.validate(stamp.size), Err(NetworkError::Invalid));
+    assert_eq!(spec.validate(Some(stamp.size)), Err(NetworkError::Invalid));
     spec.probes.pop();
     spec.probes[1].0 = u64::MAX - 1;
-    assert_eq!(spec.validate(stamp.size), Err(NetworkError::Invalid));
+    assert_eq!(spec.validate(Some(stamp.size)), Err(NetworkError::Invalid));
     spec.probes[1].0 = 4;
-    assert_eq!(spec.validate(stamp.size), Err(NetworkError::Invalid));
+    assert_eq!(spec.validate(Some(stamp.size)), Err(NetworkError::Invalid));
 }

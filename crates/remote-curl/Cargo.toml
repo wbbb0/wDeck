@@ -1,0 +1,20 @@
+[package]
+name = "wdeck-remote-curl"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "wdeck-network-transfer"
+path = "src/main.rs"
+
+[dependencies]
+wdeck-remote.workspace = true
+wdeck-protocol.workspace = true
+curl = { version = "0.4.51", features = ["protocol-ftp", "static-curl", "static-ssl"] }
+curl-sys = "0.4"
+roxmltree = { version = "0.21", default-features = false, features = ["std"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+httpdate = "1"
+url = "2.5"
+libc.workspace = true

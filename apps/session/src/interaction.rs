@@ -7,6 +7,16 @@ impl Core {
         if !self.ui.valid(r, epoch, msg.seq) {
             return Ok(());
         }
+        // A Files tab can lose focus while a credential check is still
+        // queued. It may cancel its own request after the input handoff.
+        if matches!(r, Role::Files | Role::Import) {
+            if let Command::Network(command) = &msg.command {
+                if let NetworkCommand::Cancel(serial) = command.as_ref() {
+                    self.network.cancel_request(r, epoch, *serial);
+                    return Ok(());
+                }
+            }
+        }
         // A hidden window may finish repainting after it loses input focus.
         // Only the current client can change its own capture eligibility.
         if let Command::PrivateSurface(private) = msg.command {

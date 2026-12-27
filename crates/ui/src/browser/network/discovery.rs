@@ -8,9 +8,8 @@ pub(super) struct AddPage {
 
 impl AddPage {
     pub(super) fn page(&self, pending: bool, failed: bool) -> Page {
-        let mut page = Page::new("network-discovery", "添加 SMB 连接")
-            .style(Style::Browser)
-            .fields([action("manual", "手动添加连接")]);
+        let mut page = Page::new("network-discovery", "添加网络连接").style(Style::Browser);
+        page.push(action("manual", "手动添加 SMB"));
         page.note = if pending {
             "正在查找局域网共享…"
         } else if failed {
@@ -39,6 +38,8 @@ impl AddPage {
             };
             page.push(action(&format!("discovered.{index}"), title).note(detail));
         }
+        page.push(action("webdav", "添加 WebDAV"));
+        page.push(action("ftps", "添加 FTP(S)"));
         page
     }
 }
@@ -62,6 +63,15 @@ impl Network {
     pub(super) fn add_action(&mut self, c: &mut Context, key: &str) {
         match key {
             "manual" => self.add_editor(c, Editor::new(ConnectionInfo::default(), false)),
+            "webdav" | "ftps" => {
+                let mut info = ConnectionInfo::default();
+                info.endpoint.protocol = if key == "webdav" {
+                    NetworkProtocol::WebDav
+                } else {
+                    NetworkProtocol::Ftps
+                };
+                self.add_editor(c, Editor::new(info, false));
+            }
             _ => {
                 let Some(AddPage { hosts, .. }) = self.add.as_ref() else {
                     return;
@@ -164,7 +174,9 @@ mod tests {
         assert_eq!(page.fields[0].key, "manual");
         assert_eq!(page.fields[1].label, "My NAS");
         assert_eq!(page.fields[1].detail, "192.0.2.8:1445  ·  Linux");
-        assert_eq!(page.fields.len(), 2);
+        assert_eq!(page.fields[2].key, "webdav");
+        assert_eq!(page.fields[3].key, "ftps");
+        assert_eq!(page.fields.len(), 4);
         assert!(!network.discovery_result(2, &found));
     }
 }

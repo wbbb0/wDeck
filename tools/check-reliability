@@ -39,6 +39,9 @@ for side in old new; do
     for program in session home shell switcher files import workflow-metadata metadata-worker rar-worker game-host performance-recover; do
         cp "$CARGO_TARGET_DIR/debug/wdeck-$program" "$src/bin/"
     done
+    if [[ -f "$src/crates/remote-curl/Cargo.toml" ]]; then
+        cp "$CARGO_TARGET_DIR/debug/wdeck-network-transfer" "$src/bin/"
+    fi
     cp tests/fixtures/seed-import.rs "$src/fixture/src/main.rs"
     fixture_flags=()
     if [[ $side == old ]]; then

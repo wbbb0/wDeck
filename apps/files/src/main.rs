@@ -309,8 +309,8 @@ impl wdeck_ui::Application for Files {
                         c.clear();
                     }
                     self.organize = Organize::default();
-                    for tab in &mut self.tabs {
-                        tab.clear_connection_password();
+                    for (index, tab) in self.tabs.iter_mut().enumerate() {
+                        tab.leave_connection_editor(c, index == self.index);
                     }
                 }
                 if !active && self.source_scope.dismiss() {
@@ -412,7 +412,7 @@ impl wdeck_ui::Application for Files {
         }
         if previous != self.index {
             if let Some(tab) = self.tabs.get_mut(previous) {
-                tab.clear_connection_password();
+                tab.leave_connection_editor(c, true);
             }
         }
     }

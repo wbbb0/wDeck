@@ -40,10 +40,11 @@ impl Pipe {
         }
         let (ready, child) = mpsc::sync_channel(0);
         let (owner, released) = mpsc::channel();
+        let smb = ep.protocol.is_smb();
         std::thread::Builder::new()
             .name("network-reader".into())
             .stack_size(256 * 1024)
-            .spawn(move || match Self::spawn() {
+            .spawn(move || match Self::spawn(smb) {
                 Ok(mut child) => {
                     let fds = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
                     if ready.send(Ok(fds)).is_ok() {
@@ -84,7 +85,16 @@ impl Pipe {
             _ => Err(NetworkError::Unavailable),
         }
     }
-    fn spawn() -> Result<Child> {
+    fn spawn(smb: bool) -> Result<Child> {
+        let executable = std::env::current_exe().map_err(|_| NetworkError::Unavailable)?;
+        let reader = if smb {
+            executable
+        } else {
+            executable.with_file_name("wdeck-network-transfer")
+        };
+        if !reader.is_file() {
+            return Err(NetworkError::Unavailable);
+        }
         Command::new("/usr/bin/bwrap")
             .args([
                 "--die-with-parent",
@@ -115,7 +125,7 @@ impl Pipe {
                 "/tmp",
                 "--ro-bind",
             ])
-            .arg(std::env::current_exe().map_err(|_| NetworkError::Unavailable)?)
+            .arg(reader)
             .args(["/reader", "--", "/reader", "--network-reader"])
             .current_dir("/")
             .env_clear()
@@ -187,7 +197,11 @@ impl Pipe {
         list.validate()?;
         Ok(list)
     }
-    pub fn stat(&mut self, path: &[String], stop: &dyn Fn() -> bool) -> anyhow::Result<FileStamp> {
+    pub fn stat(
+        &mut self,
+        path: &[String],
+        stop: &dyn Fn() -> bool,
+    ) -> anyhow::Result<FileDetails> {
         self.send(&Request::Stat(path.to_owned()), stop)?;
         match self.read(stop)? {
             Reply::Stamp(stamp) => Ok(stamp),
@@ -218,17 +232,21 @@ impl Pipe {
         mut sink: impl FnMut(&[u8]) -> anyhow::Result<()>,
     ) -> anyhow::Result<bool> {
         let offset = spec.offset;
-        let expected = spec.expected;
+        let limit = spec.limit;
+        let expected = spec.expected.clone();
         self.send(&Request::Read(path.to_owned(), spec), stop)?;
         let stamp = match self.read(stop)? {
             Reply::Start(stamp) => stamp,
             Reply::ReadError(failure) => return Err(failure.into_error()),
             _ => return Err(NetworkError::Invalid.into()),
         };
-        if offset > stamp.size {
+        if stamp.size.is_some_and(|size| size > limit) {
+            return Err(NetworkError::Limit.into());
+        }
+        if offset != 0 && stamp.size.is_none_or(|size| offset > size) {
             return Err(NetworkError::Invalid.into());
         }
-        if expected.is_some_and(|expected| expected != stamp) {
+        if expected.is_some_and(|expected| !expected.permits(&stamp)) {
             return Err(NetworkError::Changed.into());
         }
         let mut buf = vec![0; CHUNK];
@@ -254,15 +272,21 @@ impl Pipe {
                 _ => return Err(NetworkError::Invalid.into()),
             }
         }
-        let mut remaining = stamp.size - offset;
+        let mut received = offset;
         loop {
             match self.read(stop)? {
-                Reply::Chunk(n) if n > 0 && n <= buf.len() && n as u64 <= remaining => {
+                Reply::Chunk(n) if n > 0 && n <= buf.len() => {
+                    received = received
+                        .checked_add(n as u64)
+                        .filter(|&n| n <= limit)
+                        .ok_or(NetworkError::Limit)?;
+                    if stamp.size.is_some_and(|size| received > size) {
+                        return Err(NetworkError::Changed.into());
+                    }
                     self.bytes(&mut buf[..n], stop)?;
                     sink(&buf[..n])?;
-                    remaining -= n as u64;
                 }
-                Reply::Ok if remaining == 0 => return Ok(true),
+                Reply::Ok if stamp.size.is_none_or(|size| received == size) => return Ok(true),
                 Reply::Ok | Reply::Chunk(_) => return Err(NetworkError::Changed.into()),
                 Reply::ReadError(failure) => return Err(failure.into_error()),
                 _ => return Err(NetworkError::Invalid.into()),

@@ -104,7 +104,9 @@ fn main() -> Result<()> {
     );
     println!("probe {:?} {} entries", started.elapsed(), list.items.len());
     let mut server = ep.clone();
-    let NetworkProtocol::Smb { share, .. } = &mut server.protocol;
+    let NetworkProtocol::Smb { share, .. } = &mut server.protocol else {
+        anyhow::bail!("SMB fixture protocol changed")
+    };
     share.clear();
     let names = Pool::probe(server, Some(password.clone()), &|| false)?;
     ensure!(
@@ -161,7 +163,9 @@ fn main() -> Result<()> {
     }
     ep.user.clear();
     let mut guest = ep.clone();
-    let NetworkProtocol::Smb { share, .. } = &mut guest.protocol;
+    let NetworkProtocol::Smb { share, .. } = &mut guest.protocol else {
+        anyhow::bail!("SMB fixture protocol changed")
+    };
     *share = "public".into();
     Pool::probe(guest, None, &|| false)?;
     for (name, dir, abort) in [
@@ -293,7 +297,9 @@ fn main() -> Result<()> {
         let mut guest = info;
         guest.key.clear();
         guest.endpoint.user.clear();
-        let NetworkProtocol::Smb { share, .. } = &mut guest.endpoint.protocol;
+        let NetworkProtocol::Smb { share, .. } = &mut guest.endpoint.protocol else {
+            anyhow::bail!("SMB fixture protocol changed")
+        };
         *share = "public".into();
         let guest = wdeck_remote::save(&mut items, guest)?;
         pool.access(&guest)
@@ -341,15 +347,23 @@ fn resume_smoke(
         let probes = vec![(0, b"head".to_vec())];
         ensure!(!reader.read(
             &large,
-            Some(stamp),
+            Some(stamp.clone()),
             offset,
             &[(0, b"bad!".to_vec())],
+            i64::MAX as u64,
             |_| { anyhow::bail!("unexpected body after negative probe") }
         )?);
-        ensure!(reader.read(&large, Some(stamp), offset, &probes, |data| {
-            suffix.extend_from_slice(data);
-            Ok(())
-        })?);
+        ensure!(reader.read(
+            &large,
+            Some(stamp),
+            offset,
+            &probes,
+            i64::MAX as u64,
+            |data| {
+                suffix.extend_from_slice(data);
+                Ok(())
+            }
+        )?);
         ensure!(suffix == b">>");
         Ok(())
     })?;
@@ -473,7 +487,9 @@ fn creation_smoke(ep: Endpoint, secret: &str) -> Result<()> {
     let directory = std::env::var_os("WD_VAULT_DIR").context("missing test vault")?;
     let root = Path::new(&directory);
     let mut server = ep.clone();
-    let NetworkProtocol::Smb { share, .. } = &mut server.protocol;
+    let NetworkProtocol::Smb { share, .. } = &mut server.protocol else {
+        anyhow::bail!("SMB fixture protocol changed")
+    };
     share.clear();
     let mut guest = server.clone();
     guest.user.clear();

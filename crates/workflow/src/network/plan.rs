@@ -3,7 +3,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
-use wdeck_remote::{FileStamp, Reader};
+use wdeck_remote::{FileDetails, FileVersion, ListedVersion, Reader};
 
 const PLAN_NAMES: usize = 16 * 1024 * 1024;
 
@@ -14,9 +14,9 @@ pub(super) struct Entry {
     pub directory: bool,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Eq, PartialEq, serde::Serialize)]
 pub(super) struct FileEvidence {
-    pub stamp: FileStamp,
+    pub stamp: FileDetails,
     pub birth: Option<(i64, i64)>,
 }
 
@@ -47,6 +47,7 @@ struct Scan<'a> {
     limits: storage::Limits,
     previous: Option<&'a [Entry]>,
     phase: Phase,
+    protocol: &'a wdeck_protocol::NetworkProtocol,
     cancel: &'a Cancellation,
 }
 
@@ -54,6 +55,7 @@ impl Plan {
     pub fn read(
         reader: &mut Reader,
         source: &RemoteSource,
+        protocol: &wdeck_protocol::NetworkProtocol,
         mode: ImportMode,
         limits: storage::Limits,
         previous: Option<&[Entry]>,
@@ -83,6 +85,7 @@ impl Plan {
             limits,
             previous,
             phase,
+            protocol,
             cancel,
         };
         scan.hash.update(b"wDeck download plan 1");
@@ -126,7 +129,11 @@ impl Plan {
                 let original = original.to_str().ok_or(NetworkError::Invalid)?;
                 let (index, item) = indexed.remove(original).ok_or(NetworkError::Changed)?;
                 scan.reserve(Path::new(""), std::iter::once(item), 1)?;
-                scan.push(Path::new(&local), item, evidence(&listing, index, item))?;
+                scan.push(
+                    Path::new(&local),
+                    item,
+                    evidence(&listing, index, item, protocol),
+                )?;
             }
         } else {
             let (index, item) = listing
@@ -136,7 +143,11 @@ impl Plan {
                 .find(|(_, item)| item.name == *name)
                 .ok_or(NetworkError::Changed)?;
             scan.reserve(Path::new(""), std::iter::once(item), 1)?;
-            scan.push(Path::new(name), item, evidence(&listing, index, item))?;
+            scan.push(
+                Path::new(name),
+                item,
+                evidence(&listing, index, item, protocol),
+            )?;
         }
         if let Some(missing) = previous.and_then(|entries| entries.get(scan.count)) {
             verify_listing(&[&missing.item], &[], phase)?;
@@ -178,7 +189,7 @@ impl Scan<'_> {
         });
         for (i, item) in ordered {
             let next = local.join(&item.name);
-            self.push(&next, item, evidence(&listing, i, item))?;
+            self.push(&next, item, evidence(&listing, i, item, self.protocol))?;
             if item.directory {
                 let mut remote = source.to_vec();
                 remote.push(item.name.clone());
@@ -234,7 +245,7 @@ impl Scan<'_> {
                 })
                 .transpose()?;
         }
-        let encoded = serde_json::to_vec(&(local, item, metadata))?;
+        let encoded = serde_json::to_vec(&(local, item, &metadata))?;
         self.hash.update((encoded.len() as u64).to_le_bytes());
         self.hash.update(encoded);
         if let Some(previous) = self.previous {
@@ -263,21 +274,49 @@ impl Scan<'_> {
     }
 }
 
-fn evidence(listing: &DirectoryListing, index: usize, item: &RemoteItem) -> Option<FileEvidence> {
-    let size = item.size?;
-    let modified = item.modified?;
-    let (changed, birth) = listing
-        .versions
-        .get(index)
-        .copied()
-        .flatten()
-        .unwrap_or_default();
+fn evidence(
+    listing: &DirectoryListing,
+    index: usize,
+    item: &RemoteItem,
+    protocol: &wdeck_protocol::NetworkProtocol,
+) -> Option<FileEvidence> {
+    use wdeck_protocol::NetworkProtocol;
+    if item.directory {
+        return None;
+    }
+    let reported = listing.versions.get(index).and_then(Option::as_ref);
+    let (version, birth) = match (protocol, reported) {
+        (NetworkProtocol::Smb { .. }, Some(ListedVersion::Smb { changed, birth })) => (
+            FileVersion::Smb {
+                change: *changed,
+                number: None,
+            },
+            *birth,
+        ),
+        (NetworkProtocol::Smb { .. }, _) => (
+            FileVersion::Smb {
+                change: None,
+                number: None,
+            },
+            None,
+        ),
+        (NetworkProtocol::WebDav, Some(ListedVersion::WebDav { etag })) => {
+            (FileVersion::WebDav { etag: etag.clone() }, None)
+        }
+        (NetworkProtocol::WebDav, _) => (FileVersion::WebDav { etag: None }, None),
+        (_, Some(ListedVersion::Ftp { unique })) => (
+            FileVersion::Ftp {
+                unique: unique.clone(),
+            },
+            None,
+        ),
+        _ => (FileVersion::Ftp { unique: None }, None),
+    };
     Some(FileEvidence {
-        stamp: FileStamp {
-            size,
-            modified,
-            changed,
-            file_number: None,
+        stamp: FileDetails {
+            size: item.size,
+            modified: item.modified,
+            version,
         },
         birth,
     })
@@ -304,6 +343,7 @@ mod tests {
             },
             previous: None,
             phase: Phase::DirectoryScan,
+            protocol: &wdeck_protocol::NetworkProtocol::default(),
             cancel: &cancel,
         };
         let item = RemoteItem {
@@ -329,9 +369,16 @@ mod tests {
             modified: Some((100, 0)),
         };
         let mut listing = DirectoryListing::default();
-        listing.versions.push(Some((Some((999, 0)), Some((90, 0)))));
-        let before = evidence(&listing, 0, &item).unwrap();
-        listing.versions[0] = Some((Some((999, 0)), Some((91, 0))));
-        assert!(before != evidence(&listing, 0, &item).unwrap());
+        listing.versions.push(Some(ListedVersion::Smb {
+            changed: Some((999, 0)),
+            birth: Some((90, 0)),
+        }));
+        let protocol = wdeck_protocol::NetworkProtocol::default();
+        let before = evidence(&listing, 0, &item, &protocol).unwrap();
+        listing.versions[0] = Some(ListedVersion::Smb {
+            changed: Some((999, 0)),
+            birth: Some((91, 0)),
+        });
+        assert!(before != evidence(&listing, 0, &item, &protocol).unwrap());
     }
 }

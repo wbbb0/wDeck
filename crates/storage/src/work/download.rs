@@ -45,7 +45,7 @@ struct Resume {
 #[derive(Clone, Copy)]
 pub struct RemoteFile {
     pub index: usize,
-    pub size: u64,
+    pub size: Option<u64>,
     pub version: Option<[u8; 32]>,
     pub reuse: Reuse,
 }
@@ -249,8 +249,8 @@ impl Sink<'_> {
     ) -> Result<bool> {
         let (dir, name) = self.claim(path)?;
         let start = self.written.bytes;
-        if let Some(file) = remote {
-            self.limit_bytes(start, file.size)?;
+        if let Some(size) = remote.and_then(|file| file.size) {
+            self.limit_bytes(start, size)?;
         }
         let source = remote.filter(|_| self.resume.is_some());
         let (mut sequence, saved) = match source {
@@ -271,8 +271,9 @@ impl Sink<'_> {
                     || (info.reuse == Reuse::Sampled && record.bytes > 4 * PROBE_BYTES as u64);
                 if can_check
                     && record.version == version
-                    && record.bytes <= info.size
-                    && (!record.complete || record.bytes == info.size)
+                    && info.size.is_some_and(|size| {
+                        record.bytes <= size && (!record.complete || record.bytes == size)
+                    })
                 {
                     if let Some((verified, probes)) =
                         self.verify_prefix(output, record, info.reuse)?
@@ -346,7 +347,10 @@ impl Sink<'_> {
                     accepted = true;
                 }
                 let bytes = self.limit_bytes(start, body.bytes + chunk.len() as u64)?;
-                if remote.is_some_and(|file| bytes - start > file.size) {
+                if remote
+                    .and_then(|file| file.size)
+                    .is_some_and(|size| bytes - start > size)
+                {
                     return Err(problem(
                         Issue::SourceChanged,
                         "download exceeded expected size",
@@ -360,7 +364,7 @@ impl Sink<'_> {
                     resume.report.downloaded += chunk.len() as u64;
                 }
                 if let Some(info) = remote
-                    .filter(|file| file.size > body.bytes)
+                    .filter(|file| file.size.is_some_and(|size| size > body.bytes))
                     .filter(|_| body.bytes >= next)
                 {
                     if let Some(version) = info.version {
@@ -410,7 +414,10 @@ impl Sink<'_> {
             next = CHECKPOINT_BYTES;
             self.progress();
         }
-        if remote.is_some_and(|file| body.bytes != file.size) {
+        if remote
+            .and_then(|file| file.size)
+            .is_some_and(|size| body.bytes != size)
+        {
             return Err(problem(
                 Issue::SourceChanged,
                 "download did not reach expected size",
@@ -434,7 +441,11 @@ impl Sink<'_> {
             .push(Item::downloaded_file(path, &metadata, digest, body.header));
         self.options.copied_entry(path, &dir, &output);
         self.flush.submit(output, Some(dir), body.bytes)?;
-        if let Some((info, version)) = remote.and_then(|info| info.version.map(|v| (info, v))) {
+        if let Some((info, version)) = remote.and_then(|info| {
+            info.size
+                .zip(info.version)
+                .map(|(_, version)| (info, version))
+        }) {
             let resume = self.resume.as_mut().unwrap();
             resume.pending.push((
                 info.index,
@@ -828,7 +839,7 @@ mod tests {
                     Path::new(name),
                     RemoteFile {
                         index,
-                        size: small.len() as u64,
+                        size: Some(small.len() as u64),
                         version: Some([index as u8; 32]),
                         reuse: Reuse::Verified,
                     },
@@ -843,7 +854,7 @@ mod tests {
                 Path::new("part4"),
                 RemoteFile {
                     index: 3,
-                    size: CHECKPOINT_BYTES + 2 * block.len() as u64,
+                    size: Some(CHECKPOINT_BYTES + 2 * block.len() as u64),
                     version: Some([3; 32]),
                     reuse: Reuse::Verified,
                 },
@@ -870,7 +881,7 @@ mod tests {
                     Path::new(name),
                     RemoteFile {
                         index,
-                        size: small.len() as u64,
+                        size: Some(small.len() as u64),
                         version: Some([index as u8; 32]),
                         reuse: Reuse::Verified,
                     },
@@ -887,7 +898,7 @@ mod tests {
                 Path::new("part4"),
                 RemoteFile {
                     index: 3,
-                    size: CHECKPOINT_BYTES + 2 * block.len() as u64,
+                    size: Some(CHECKPOINT_BYTES + 2 * block.len() as u64),
                     version: Some([3; 32]),
                     reuse: Reuse::Verified,
                 },
@@ -946,7 +957,7 @@ mod tests {
         changed[0] = b'z';
         let remote = RemoteFile {
             index: 0,
-            size: original.len() as u64,
+            size: Some(original.len() as u64),
             version: Some([7; 32]),
             reuse: Reuse::Disabled,
         };
@@ -960,7 +971,7 @@ mod tests {
             let mut called_probe = false;
             let mut sent_data = false;
             let result = prepare_resumable(&job, &options, &cancel, &[], |sink| {
-                sink.begin_resume([8; 32], 2, Some(2 * remote.size))?;
+                sink.begin_resume([8; 32], 2, Some(2 * remote.size.unwrap()))?;
                 let reused = sink.remote_file(
                     Path::new("game.exe"),
                     RemoteFile {

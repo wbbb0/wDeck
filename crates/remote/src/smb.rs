@@ -4,7 +4,8 @@ use super::{
     check_parts,
     private_io::Secret,
     reader::{Provider, ReadEvent, ReadSpec},
-    DirectoryListing, FileStamp, NetworkError as Error, Omission, ReadFailure, ReadPhase, Result,
+    DirectoryListing, FileDetails, FileStamp, ListedVersion, NetworkError as Error, Omission,
+    ReadFailure, ReadPhase, Result,
 };
 use libc::{c_char, c_int, c_void};
 use std::{
@@ -140,7 +141,9 @@ fn encoded(value: &str) -> String {
 }
 impl Smb {
     pub fn connect(endpoint: Endpoint, password: Secret) -> Result<Self> {
-        let NetworkProtocol::Smb { share, domain } = endpoint.protocol;
+        let NetworkProtocol::Smb { share, domain } = endpoint.protocol else {
+            return Err(Error::Invalid);
+        };
         let guest = endpoint.user.is_empty();
         LOGIN
             .set(Login {
@@ -266,12 +269,17 @@ impl Smb {
     ) -> std::result::Result<bool, ReadFailure> {
         let before_error = ReadFailure::operation(ReadPhase::StatBefore);
         let before = self.stamp(file).map_err(before_error)?;
-        if spec.expected.is_some_and(|expected| expected != before) {
+        let observed = FileDetails::from(before);
+        if spec
+            .expected
+            .as_ref()
+            .is_some_and(|expected| !expected.permits(&observed))
+        {
             return Err(before_error(Error::Changed));
         }
-        spec.validate(before.size).map_err(before_error)?;
+        spec.validate(Some(before.size)).map_err(before_error)?;
         let read_error = ReadFailure::operation(ReadPhase::Read);
-        out(ReadEvent::Start(before)).map_err(read_error)?;
+        out(ReadEvent::Start(observed)).map_err(read_error)?;
         let mut buf = vec![0u8; super::CHUNK];
         if spec.offset != 0 {
             let mut at = 0;
@@ -475,7 +483,7 @@ impl Provider for Smb {
                         directory,
                         (!directory).then_some(e.size),
                         Some(modified),
-                        Some((changed, birth)),
+                        Some(ListedVersion::Smb { changed, birth }),
                         omission(e.attrs),
                     )
                 };
@@ -504,9 +512,10 @@ impl Provider for Smb {
         (listing.items, listing.versions) = entries.into_iter().unzip();
         Ok(listing)
     }
-    fn stat(&mut self, path: &[String]) -> std::result::Result<FileStamp, ReadFailure> {
+    fn stat(&mut self, path: &[String]) -> std::result::Result<FileDetails, ReadFailure> {
         self.with_file(path, |file| unsafe {
             self.stamp(file)
+                .map(FileDetails::from)
                 .map_err(ReadFailure::operation(ReadPhase::StatBefore))
         })
     }

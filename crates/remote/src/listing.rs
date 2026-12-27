@@ -1,4 +1,4 @@
-use super::{check_name, NetworkError, Result, MAX_LIST};
+use super::{check_name, ModificationTime, NetworkError, Result, MAX_LIST};
 use serde::{Deserialize, Serialize};
 use wdeck_protocol::RemoteItem;
 
@@ -20,16 +20,28 @@ pub struct DirectoryListing {
     pub items: Vec<RemoteItem>,
     pub omitted: Vec<OmittedEntry>,
     #[serde(default)]
-    pub versions: Vec<Option<ModificationTimes>>,
+    pub versions: Vec<Option<ListedVersion>>,
 }
 
-pub type ModificationTimes = (Option<(i64, i64)>, Option<(i64, i64)>);
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ListedVersion {
+    Smb {
+        changed: Option<ModificationTime>,
+        birth: Option<ModificationTime>,
+    },
+    WebDav {
+        etag: Option<Box<str>>,
+    },
+    Ftp {
+        unique: Option<Box<str>>,
+    },
+}
 impl DirectoryListing {
     pub fn total(&self) -> usize {
         self.items.len() + self.omitted.len()
     }
 
-    pub(super) fn push(&mut self, item: RemoteItem, reason: Option<Omission>) -> Result<()> {
+    pub fn push(&mut self, item: RemoteItem, reason: Option<Omission>) -> Result<()> {
         check_name(&item.name)?;
         if self.total() >= MAX_LIST {
             return Err(NetworkError::Limit);

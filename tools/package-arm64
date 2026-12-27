@@ -29,12 +29,32 @@ make -C "$tmp/unrar" -j "${CARGO_BUILD_JOBS:-4}" lib CXX="${cross}g++" >"$tmp/bu
 "${cross}strip" -s "$tmp/unrar/libunrar.so"
 stage="$tmp/pack"
 mkdir -p "$stage"/{platform/armada,bin,licenses}
-for b in session home switcher shell import files metadata-worker workflow-metadata performance-recover rar-worker game-host; do
+for b in session home switcher shell import files metadata-worker workflow-metadata performance-recover rar-worker game-host network-transfer; do
     install -m 755 "$target/$triple/device/wdeck-$b" "$stage/bin/"
 done
 install -m 644 crates/ui/ui/tabler/LICENSE.txt "$stage/licenses/Tabler.txt"
 install -m 644 crates/ui/dictionaries/{Dictionaries,WanaKana}.txt "$stage/licenses/"
 install -m 644 "$tmp/unrar/license.txt" "$stage/licenses/UnRAR.txt"
+# These C libraries are linked into the isolated network reader.
+cargo metadata --locked --format-version 1 --filter-platform "$triple" |
+    python3 -c '
+import json
+from pathlib import Path
+import shutil
+import sys
+
+packages = {p["name"]: Path(p["manifest_path"]).parent for p in json.load(sys.stdin)["packages"]}
+licenses = {
+    "curl-sys": ("curl/COPYING", "curl.txt"),
+    "openssl-src": ("openssl/LICENSE.txt", "OpenSSL.txt"),
+    "libz-sys": ("src/zlib/LICENSE", "zlib.txt"),
+}
+destination = Path(sys.argv[1])
+for package, (source, name) in licenses.items():
+    target = destination / name
+    shutil.copyfile(packages[package] / source, target)
+    target.chmod(0o644)
+' "$stage/licenses"
 install -m 755 "$tmp/unrar/libunrar.so" "$stage/bin/"
 for binary in "$stage/bin/"*; do
     LC_ALL=C readelf -h "$binary" | grep -Eq 'Machine: +AArch64$'

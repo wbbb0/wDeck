@@ -4,8 +4,8 @@ use super::*;
 use crate::diagnostics::{self, EntryChange, EntryMetadata, Phase, Reason};
 use sha2::{Digest, Sha256};
 use std::borrow::Borrow;
-use wdeck_protocol::{ConnectionInfo, NetworkError, RemoteItem, RemoteSource};
-use wdeck_remote::{Client, DirectoryListing, LoginRevision, Pool};
+use wdeck_protocol::{ConnectionInfo, NetworkError, NetworkProtocol, RemoteItem, RemoteSource};
+use wdeck_remote::{Client, DirectoryListing, FileDetails, FileVersion, LoginRevision, Pool};
 
 mod plan;
 
@@ -40,6 +40,7 @@ pub(super) struct Network {
 }
 pub(super) struct Download {
     pub source: RemoteSource,
+    protocol: NetworkProtocol,
     client: Option<Client>,
     password: Option<String>,
     sample: Option<LoginRevision>,
@@ -142,6 +143,15 @@ impl Workflow {
         self.tasks.insert(DRAFT_TASK.into(), draft);
         Ok(vec![Outcome::Show(DRAFT_TASK.into())])
     }
+    pub(super) fn can_sample(&self, task: &Task) -> bool {
+        task.remote.as_ref().is_some_and(|source| {
+            self.network
+                .connections
+                .iter()
+                .any(|item| item.can_import(&source.location) && item.endpoint.protocol.is_smb())
+        })
+    }
+
     pub(super) fn download(&mut self, key: &str) -> Option<Download> {
         let task = self.tasks.get(key)?;
         let source = task.remote.clone()?;
@@ -157,15 +167,17 @@ impl Workflow {
                         .is_some_and(|job| job.generation == generation))
                 .then_some(login)
             });
-        let client = self
+        let info = self
             .network
             .connections
             .iter()
-            .find(|i| i.can_import(&source.location))
-            .map(|i| self.network.pool.access(i));
+            .find(|i| i.can_import(&source.location));
         Some(Download {
             source,
-            client,
+            protocol: info
+                .map(|item| item.endpoint.protocol.clone())
+                .unwrap_or_default(),
+            client: info.map(|i| self.network.pool.access(i)),
             password: self.network.credentials.remove(key),
             sample,
         })
@@ -225,6 +237,7 @@ impl Download {
                     let plan = plan::Plan::read(
                         reader,
                         &self.source,
+                        &self.protocol,
                         job.plan.mode,
                         options.limits,
                         None,
@@ -240,13 +253,37 @@ impl Download {
                             continue;
                         }
                         let source = source_parts(parts, parent, entry, self.source.directory)?;
-                        let expected = reader.stat(&source).map_err(|error| {
-                            diagnostics::track(error, Phase::FileRead, Some(&entry.item.name))
-                        })?;
-                        if entry.evidence.is_some_and(|evidence| {
-                            evidence.stamp.size != expected.size
-                                || !compatible_time(evidence.stamp.modified, expected.modified)
-                        }) {
+                        let listed = entry
+                            .evidence
+                            .as_ref()
+                            .map(|e| &e.stamp)
+                            .ok_or(NetworkError::Invalid)?;
+                        // MLSD already supplied this file's metadata from the
+                        // plan's directory snapshot. Avoid re-listing per file.
+                        let mut expected = if matches!(
+                            &self.protocol,
+                            NetworkProtocol::Ftps | NetworkProtocol::Ftp { .. }
+                        ) {
+                            listed.clone()
+                        } else {
+                            reader.stat(&source).map_err(|error| {
+                                diagnostics::track(error, Phase::FileRead, Some(&entry.item.name))
+                            })?
+                        };
+                        let verified = expected.is_webdav_strong();
+                        if let (
+                            FileVersion::WebDav { etag: advertised },
+                            FileVersion::WebDav { etag },
+                        ) = (&listed.version, &mut expected.version)
+                        {
+                            if etag.is_none() {
+                                // Carry the collection's validator into a
+                                // conditional full read when stat cannot
+                                // provide one. It does not authorize reuse.
+                                etag.clone_from(advertised);
+                            }
+                        }
+                        if !compatible_metadata(listed, &expected) {
                             return Err(diagnostics::attach(
                                 NetworkError::Changed,
                                 Phase::FileRead,
@@ -254,19 +291,28 @@ impl Download {
                                 Reason::Network,
                             ));
                         }
-                        let version = Sha256::digest(serde_json::to_vec(&(
-                            &source,
-                            expected,
-                            entry.evidence,
-                        ))?)
-                        .into();
-                        let comparable = entry.evidence.is_some_and(|evidence| {
-                            evidence.stamp.modified == expected.modified
-                                && evidence.stamp.changed == expected.changed
-                        });
-                        // SMB attributes can expose changes, but libsmbclient
-                        // does not prove that an unchanged value is independent.
-                        let reuse = if comparable && sample {
+                        // Missing HEAD or Range metadata does not erase a
+                        // length already supplied by the selected collection.
+                        // The fallback bounds a full read; it cannot enable
+                        // retained bytes without a fresh strong version.
+                        expected.size = expected.size.or(listed.size);
+                        let version = if verified || self.protocol.is_smb() {
+                            Some(
+                                Sha256::digest(serde_json::to_vec(&(
+                                    &source,
+                                    &expected,
+                                    &entry.evidence,
+                                ))?)
+                                .into(),
+                            )
+                        } else {
+                            None
+                        };
+                        let reuse = if verified {
+                            storage::download::Reuse::Verified
+                        } else if sample && smb_metadata_agrees(listed, &expected) {
+                            // SMB attributes expose some changes but do not
+                            // establish an independent content version.
                             storage::download::Reuse::Sampled
                         } else {
                             storage::download::Reuse::Disabled
@@ -276,12 +322,19 @@ impl Download {
                             storage::download::RemoteFile {
                                 index: file_index,
                                 size: expected.size,
-                                version: Some(version),
+                                version,
                                 reuse,
                             },
                             |offset, boundary, out| {
                                 reader
-                                    .read(&source, Some(expected), offset, boundary, out)
+                                    .read(
+                                        &source,
+                                        Some(expected.clone()),
+                                        offset,
+                                        boundary,
+                                        options.limits.bytes,
+                                        out,
+                                    )
                                     .map_err(|error| {
                                         diagnostics::track(
                                             error,
@@ -299,6 +352,7 @@ impl Download {
                     let after = plan::Plan::read(
                         reader,
                         &self.source,
+                        &self.protocol,
                         job.plan.mode,
                         options.limits,
                         Some(&plan.entries),
@@ -379,8 +433,29 @@ fn volume_family<'a>(
         .map_err(|error| diagnostics::attach(error, phase, Some(name), Reason::Network))
 }
 
-fn compatible_time(listed: (i64, i64), opened: (i64, i64)) -> bool {
-    listed == opened || (listed.0 == opened.0 && (listed.1 == 0 || opened.1 == 0))
+fn compatible_metadata(listed: &FileDetails, opened: &FileDetails) -> bool {
+    if matches!(listed.version, FileVersion::Smb { .. }) {
+        listed
+            .size
+            .zip(opened.size)
+            .is_none_or(|(listed, opened)| listed == opened)
+            && listed
+                .modified
+                .zip(opened.modified)
+                .is_none_or(|(listed, opened)| {
+                    listed == opened || (listed.0 == opened.0 && (listed.1 == 0 || opened.1 == 0))
+                })
+    } else {
+        listed.permits(opened)
+    }
+}
+
+fn smb_metadata_agrees(listed: &FileDetails, opened: &FileDetails) -> bool {
+    listed.modified == opened.modified
+        && matches!(
+            (&listed.version, &opened.version),
+            (FileVersion::Smb { change: a, .. }, FileVersion::Smb { change: b, .. }) if a == b
+        )
 }
 
 fn source_parts(

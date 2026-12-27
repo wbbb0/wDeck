@@ -418,13 +418,13 @@ impl Workflow {
 
     pub fn page(&self, task_key: &str) -> Option<Page> {
         let task = self.tasks.get(task_key);
-        if let Some(task) = task.filter(|task| task.sample_prompt) {
+        if let Some(task) = task.filter(|task| task.sample_prompt && self.can_sample(task)) {
             return Some(pages::sample_confirmation(task));
         }
         if let Some(task) = task.filter(|task| {
             task.import_failed() && task.failure_presentation == FailurePresentation::Open
         }) {
-            return Some(pages::failure(task));
+            return Some(pages::failure(task, self.can_sample(task)));
         }
         if let Some(view) = self.operations.get(task_key) {
             let mut page = view.page(task_key);
@@ -457,7 +457,13 @@ impl Workflow {
             return Some(page);
         }
         let metadata_running = self.metadata_workers.contains_key(task_key);
-        let mut page = pages::page(task_key, task, &self.move_roots, metadata_running);
+        let mut page = pages::page(
+            task_key,
+            task,
+            &self.move_roots,
+            metadata_running,
+            self.can_sample(task),
+        );
         if task.editor.frozen {
             return Some(page.waiting("正在保存选中的图片"));
         }
@@ -611,8 +617,9 @@ impl Workflow {
             return self.back(db, key);
         }
         if field == "sample-confirm" {
+            let eligible = self.can_sample(&self.tasks[key]);
             self.task(key)?.sample_prompt = false;
-            return self.retry_input(db, key, None, true);
+            return self.retry_input(db, key, None, eligible);
         }
         if field == "failure-details" {
             let task = self.task(key)?;
@@ -1450,12 +1457,9 @@ impl Workflow {
         };
         if sample && work.is_some() {
             if let Some((source, job)) = next.remote.as_ref().zip(next.prepared.as_ref()) {
-                if let Some(info) = self
-                    .network
-                    .connections
-                    .iter()
-                    .find(|info| info.can_import(&source.location))
-                {
+                if let Some(info) = self.network.connections.iter().find(|info| {
+                    info.can_import(&source.location) && info.endpoint.protocol.is_smb()
+                }) {
                     let login = self.network.pool.access(info).login_revision();
                     self.network
                         .sampled

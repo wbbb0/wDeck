@@ -81,7 +81,7 @@ impl Core {
         );
         items.push(info.clone());
         let tx = self.db.unchecked_transaction()?;
-        db::set(&tx, KEY, &items)?;
+        persist_connections(&tx, &items)?;
         self.network.pool.publish_new(prepared)?;
         if let Err(error) = tx.commit() {
             self.network.pool.remove(&info)?;

@@ -22,6 +22,7 @@ pub(super) struct Network {
     filter: String,
     pending: Option<(u64, NetworkQuery)>,
     saving: Option<u64>,
+    plain_ftp: Option<PlainConfirmation>,
     challenge: Option<PasswordPrompt>,
     forget: Option<RemotePath>,
     issue: Option<AccessIssue>,
@@ -31,6 +32,12 @@ pub(super) struct Network {
     from_import: bool,
     checkpoints: Vec<(usize, String, String)>,
 }
+struct PlainConfirmation {
+    serial: u64,
+    choice: Nav,
+    endpoint: ConnectionInfo,
+}
+
 const PAGE: usize = 256;
 fn send(c: &mut Context, cmd: NetworkCommand) {
     c.send(Command::Network(Box::new(cmd)))
@@ -79,7 +86,7 @@ impl Network {
             page.push(
                 action(&format!("net.{}", item.info.key), &item.info.label)
                     .glyph("folder")
-                    .value("SMB"),
+                    .value(item.info.endpoint.protocol.label()),
             );
         }
     }
@@ -89,9 +96,27 @@ impl Network {
         }
         self.challenge = None;
     }
-    pub fn clear_password(&mut self) {
-        if self.edit.as_mut().is_some_and(Editor::clear_password) {
-            self.rebuild(false);
+    pub fn leave_editor(&mut self, c: &mut Context, picker: bool, visible: bool) {
+        let dialog = self.plain_ftp.take().is_some();
+        let probe_prompt = self.challenge.take_if(PasswordPrompt::is_probe).is_some();
+        if visible && (dialog || probe_prompt) {
+            c.clear();
+        }
+        if matches!(self.pending, Some((_, NetworkQuery::Probe { .. }))) {
+            self.cancel(c);
+        }
+        if let Some(serial) = self
+            .saving
+            .filter(|_| self.edit.as_ref().is_some_and(|edit| edit.plain_temporary))
+        {
+            send(c, NetworkCommand::Cancel(serial));
+        }
+        if self
+            .edit
+            .as_mut()
+            .is_some_and(Editor::clear_temporary_access)
+        {
+            self.rebuild(picker);
         }
     }
     pub fn close(&mut self, c: &mut Context) {
@@ -126,6 +151,7 @@ impl Network {
         self.cancel(c);
         self.add = None;
         self.edit = None;
+        self.plain_ftp = None;
         self.path = None;
         self.menu = None;
         self.forget = None;
@@ -249,7 +275,8 @@ impl Network {
                         .glyph("folder")
                         .value(format!("{pin}{state}"))
                         .note(format!(
-                            "SMB  ·  {}:{}  ·  {}",
+                            "{}  ·  {}:{}  ·  {}",
+                            item.info.endpoint.protocol.label(),
                             ep.host,
                             ep.port,
                             identity(ep)
@@ -306,9 +333,19 @@ impl Network {
         self.query(c, NetworkQuery::List(path), None);
         self.rebuild(picker)
     }
-    fn probe(&mut self, c: &mut Context, ep: Endpoint) {
+    fn probe(&mut self, c: &mut Context, ep: Endpoint, configuration: Option<RemotePath>) {
+        if configuration
+            .as_ref()
+            .is_some_and(|path| self.current(path).is_none())
+        {
+            self.error = NetworkError::Changed.message().into();
+            return;
+        }
         let user = !ep.user.is_empty();
-        let query = NetworkQuery::Probe { endpoint: ep };
+        let query = NetworkQuery::Probe {
+            endpoint: ep,
+            configuration,
+        };
         let password = self
             .edit
             .as_ref()
@@ -337,7 +374,8 @@ impl Network {
         let mut page = menu(&info.label);
         let ep = &info.endpoint;
         page.note = format!(
-            "SMB  ·  {}:{}  ·  {}  ·  {}",
+            "{}  ·  {}:{}  ·  {}  ·  {}",
+            info.endpoint.protocol.label(),
             ep.host,
             ep.port,
             identity(ep),
@@ -510,6 +548,16 @@ impl Network {
                 if !self.active {
                     return;
                 }
+                if self.edit.as_ref().is_some_and(|edit| {
+                    !edit.info.key.is_empty() && self.current(&edit.info.root()).is_none()
+                }) {
+                    self.leave_editor(c, picker, visible);
+                    self.edit = None;
+                    self.error = NetworkError::Changed.message().into();
+                    if visible {
+                        c.clear();
+                    }
+                }
                 if self.path.as_ref().is_some_and(|p| {
                     self.find(&p.key)
                         .is_none_or(|s| s.info.revision != p.revision)
@@ -659,7 +707,13 @@ impl Network {
             }
             _ if self.edit.is_some() => {
                 let edit = self.edit.as_mut().unwrap();
+                let before = edit.value().ok().map(|info| info.endpoint);
                 let result = edit.apply(k, v);
+                let changed = edit.value().ok().map(|info| info.endpoint) != before;
+                if changed {
+                    self.plain_ftp = None;
+                    self.cancel(c);
+                }
                 self.error = result.err().unwrap_or_default().into();
             }
             _ => {
@@ -676,7 +730,10 @@ impl Network {
                     "login-edit" => self.prompt_login(c, self.manage_target(&info), picker),
                     "password-forget" => self.confirm_forget(c, self.manage_target(&info)),
                     _ if picker => {}
-                    "test" => self.probe(c, info.endpoint),
+                    "test" => {
+                        let configuration = info.root();
+                        self.probe(c, info.endpoint, Some(configuration));
+                    }
                     "edit" | "duplicate" => self.edit(c, info, k == "duplicate"),
                     "toggle" => {
                         info.pinned = !info.pinned;
@@ -703,8 +760,14 @@ impl Network {
         if matches!(nav, Nav::X | Nav::Y) {
             match edit.value() {
                 Err(message) => self.error = message.into(),
+                Ok(info) if info.endpoint.requires_confirmation() => {
+                    self.confirm_plain_ftp(c, nav, info);
+                }
                 Ok(info) if nav == Nav::Y => self.save(c, info, self.from_import),
-                Ok(info) => self.probe(c, info.endpoint),
+                Ok(info) => {
+                    let configuration = (!info.key.is_empty()).then(|| info.root());
+                    self.probe(c, info.endpoint, configuration);
+                }
             }
             return;
         }
@@ -723,6 +786,10 @@ impl Network {
                     ),
                 );
             }
+            "transport" => c.show(menu("传输方式").fields([
+                action("opt.transport.0", "FTPS / 显式 TLS"),
+                action("opt.transport.1", "FTP / 明文"),
+            ])),
             "password" => match edit.value() {
                 Ok(_) => c.edit("password", "连接密码", "", 255, true),
                 Err(message) => self.error = message.into(),
@@ -737,7 +804,53 @@ impl Network {
             ),
         }
     }
+    fn confirm_plain_ftp(&mut self, c: &mut Context, choice: Nav, endpoint: ConnectionInfo) {
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        self.plain_ftp = Some(PlainConfirmation {
+            serial,
+            choice,
+            endpoint,
+        });
+        c.show(Page::new("plain-ftp", "使用明文 FTP？")
+            .style(Style::Confirm)
+            .note("同一网络中的其他设备可能看到服务器、账号、密码和传输内容。此确认仅用于这条连接。")
+            .fields([
+                Field::new(format!("plain-ftp.back.{serial}"), "返回").cancel(),
+                Field::new(format!("plain-ftp.confirm.{serial}"), "使用明文 FTP").confirm(Emphasis::Warning),
+            ]));
+    }
+
+    fn finish_plain_ftp(&mut self, c: &mut Context, field: &str) {
+        let Some((action, id)) = field
+            .strip_prefix("plain-ftp.")
+            .and_then(|rest| rest.split_once('.'))
+        else {
+            return;
+        };
+        let Some(confirm) = self
+            .plain_ftp
+            .take_if(|prompt| id.parse::<u64>().ok() == Some(prompt.serial))
+        else {
+            return;
+        };
+        if action != "confirm" {
+            return;
+        }
+        let Some(edit) = self
+            .edit
+            .as_mut()
+            .filter(|edit| edit.value().ok().as_ref() == Some(&confirm.endpoint))
+        else {
+            return;
+        };
+        edit.confirm_plain();
+        self.editor_action(c, confirm.choice, "");
+    }
+
     fn back(&mut self, c: &mut Context, picker: bool) {
+        if self.plain_ftp.take().is_some() {
+            return;
+        }
         if self.edit.is_none() && self.add.is_some() {
             self.close(c);
             return;
@@ -811,6 +924,8 @@ impl Network {
                     if let Some(edit) = self.edit.as_mut() {
                         self.error = edit.set_password(value).err().unwrap_or_default().into();
                     }
+                } else if key.starts_with("plain-ftp.") {
+                    self.finish_plain_ftp(c, &key);
                 } else if key.starts_with("net-password.") {
                     self.submit_password(c, &key, value);
                 } else if let Some((k, v)) =
@@ -889,7 +1004,7 @@ impl Network {
             Nav::Y if picker => self.select(c),
             Nav::X | Nav::Y if self.path.is_some() => self.directory_menu(c, picker),
             Nav::Y if !picker => c.show(menu("网络存储").fields([
-                action("new-smb", "添加 SMB 连接"),
+                action("new-smb", "添加网络连接"),
                 action("close", "关闭标签页"),
             ])),
             _ => return,
@@ -911,13 +1026,17 @@ impl Network {
         let summary = self.find(id)?;
         let info = &summary.info;
         let ep = &info.endpoint;
-        let NetworkProtocol::Smb { share, .. } = &ep.protocol;
+        let share = match &ep.protocol {
+            NetworkProtocol::Smb { share, .. } => share.as_str(),
+            _ => "",
+        };
         let mut detail = Page::new("connection-detail", &info.label);
         let row =
             |key: &str, title: &str, value: &str| Field::new(key, title).value(value).readonly();
-        detail.push(row("type", "协议", "SMB"));
+        detail.push(row("type", "协议", ep.protocol.label()));
         detail.push(row("server", "服务器", &format!("{}:{}", ep.host, ep.port)));
-        let path = std::iter::once(share.as_str())
+        let path = std::iter::once(share)
+            .filter(|share| !share.is_empty())
             .chain(ep.base.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join("/");
@@ -927,7 +1046,11 @@ impl Network {
             if ep.server_root() {
                 "全部共享"
             } else {
-                &path
+                if path.is_empty() {
+                    "/"
+                } else {
+                    &path
+                }
             },
         ));
         detail.push(row("identity", "身份", identity(ep)));

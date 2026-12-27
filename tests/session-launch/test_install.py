@@ -427,42 +427,102 @@ class Installer(unittest.TestCase):
         self.run_cli("five")
         self.assertEqual(self.current.readlink(), Path("releases/five"))
 
-    def test_v6_calls_the_installation_verifier_then_keeps_its_database_on_rollback(self):
+    def _filesystem_upgrade(self, source, target):
         self.migration_fixture()
-        self.run_cli("five", self.pack(library_version=5))
-        self.run_cli("six", self.pack(library_version=6))
-        previous = self.root / "library-v5-00000000-0000-4000-8000-000000000005.sqlite"
+        self.run_cli(f"v{target}", self.pack(library_version=target))
+        previous = self.root / f"library-v{target}-00000000-0000-4000-8000-{target:012d}.sqlite"
         game = '{"install":{"root":"/library/fixture","entry":"bin/game","origin":{"fixture":true}}}'
+        file_tables = """
+            CREATE TABLE file_actions (id TEXT PRIMARY KEY, settled INTEGER);
+            CREATE TABLE library_transfers (id TEXT PRIMARY KEY, settled INTEGER);
+            CREATE TABLE current_directory_proofs (installation TEXT PRIMARY KEY, position INTEGER, data TEXT);
+        """
         with closing(sqlite3.connect(self.library)) as db:
             db.executescript("""
-                PRAGMA user_version=5;
                 CREATE TABLE detached_games (id TEXT PRIMARY KEY, record TEXT);
                 CREATE TABLE library_uninstalls (id TEXT PRIMARY KEY, ticket TEXT, record TEXT, committed INTEGER);
                 CREATE TABLE reattached_jobs (job TEXT PRIMARY KEY, installation TEXT, active INTEGER);
                 CREATE TABLE fresh_managed_imports (id TEXT PRIMARY KEY);
+                UPDATE preferences SET value='old-theme' WHERE name='theme';
             """)
+            if target >= 6:
+                db.executescript(file_tables)
+            db.execute(f"PRAGMA user_version={target}")
             db.execute("INSERT INTO library VALUES ('game',NULL,?)", (game,))
             db.commit()
+
+        self.run_cli(f"v{source}", self.pack(library_version=source))
+        with closing(sqlite3.connect(self.library)) as db:
+            previous.touch(mode=0o600, exist_ok=False)
             with closing(sqlite3.connect(previous)) as copy:
                 db.backup(copy)
-            previous.chmod(0o600)
-            db.executescript("""
-                PRAGMA user_version=6;
-                CREATE TABLE file_actions (id TEXT PRIMARY KEY, settled INTEGER);
-                CREATE TABLE library_transfers (id TEXT PRIMARY KEY, settled INTEGER);
-                CREATE TABLE current_directory_proofs (installation TEXT PRIMARY KEY, position INTEGER, data TEXT);
-            """)
-            db.execute("INSERT INTO library_upgrades VALUES (5,?,?)",
-                       (previous.name, hashlib.sha256(previous.read_bytes()).hexdigest()))
+                self.assertEqual(copy.execute("PRAGMA journal_mode=DELETE").fetchone(), ("delete",))
+            digest = hashlib.sha256(previous.read_bytes()).hexdigest()
+            if target < 6:
+                db.executescript(file_tables)
+            db.execute(f"PRAGMA user_version={source}")
+            db.execute("UPDATE preferences SET value='new-theme' WHERE name='theme'")
+            db.execute("INSERT INTO library_upgrades VALUES (?,?,?)", (target, previous.name, digest))
             db.commit()
+        return previous, digest, game
+
+    def _assert_filesystem_rollback(self, source, target):
+        previous, digest, game = self._filesystem_upgrade(source, target)
+        rejected = self.run_cli(f"v{target}", success=False)
+        self.assertIn("release cannot open this database", rejected.stderr)
+        self.assertEqual(self.current.readlink(), Path(f"releases/v{source}"))
+        self.assertFalse(list(self.root.glob(f"library-v{source}-*.sqlite")))
+
         # The synthetic release supplies a real ELF verifier executable which exits zero.
-        self.run_cli("five", restore=True)
-        self.assertEqual(self.current.readlink(), Path("releases/five"))
-        kept, = self.root.glob("library-v6-*.sqlite")
-        with closing(sqlite3.connect(kept)) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 6)
+        self.run_cli(f"v{target}", restore=True)
+        self.assertEqual(self.current.readlink(), Path(f"releases/v{target}"))
         with closing(sqlite3.connect(self.library)) as db:
-            self.assertEqual(db.execute("SELECT record FROM library").fetchone()[0], game)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (target,))
+            self.assertEqual(db.execute("SELECT value FROM preferences WHERE name='theme'").fetchone(), ("old-theme",))
+            self.assertEqual(db.execute("SELECT id, record FROM library").fetchall(), [("game", game)])
+            file_tables = db.execute("""
+                SELECT name FROM sqlite_schema
+                WHERE name IN ('file_actions', 'library_transfers', 'current_directory_proofs')
+            """).fetchall()
+            self.assertEqual(len(file_tables), 3 if target >= 6 else 0)
+
+        kept, = self.root.glob(f"library-v{source}-*.sqlite")
+        with closing(sqlite3.connect(kept.as_uri() + "?mode=ro", uri=True)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (source,))
+            self.assertEqual(db.execute("SELECT value FROM preferences WHERE name='theme'").fetchone(), ("new-theme",))
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone(), ("delete",))
+        self.assertEqual(hashlib.sha256(previous.read_bytes()).hexdigest(), digest)
+        if source == 7 and target == 5:
+            self.assertFalse(list(self.root.glob("library-v6-*.sqlite")))
+
+    def test_v6_calls_the_installation_verifier_then_keeps_its_database_on_rollback(self):
+        self._assert_filesystem_rollback(source=6, target=5)
+
+    def test_v7_restores_a_direct_v5_upgrade_and_keeps_its_database(self):
+        self._assert_filesystem_rollback(source=7, target=5)
+
+    def test_v7_restores_a_v6_upgrade_and_keeps_its_database(self):
+        self._assert_filesystem_rollback(source=7, target=6)
+
+    def test_v7_cannot_restore_a_v6_snapshot_with_a_completed_import(self):
+        previous, _, _ = self._filesystem_upgrade(source=7, target=6)
+        card = "import:00000000-0000-4000-8000-000000000042"
+        with closing(sqlite3.connect(previous)) as old, old:
+            old.execute("INSERT INTO workflow_tasks VALUES (?,?)", (card, '{"step":"Done"}'))
+        digest = hashlib.sha256(previous.read_bytes()).hexdigest()
+        with closing(sqlite3.connect(self.library)) as db, db:
+            db.execute("UPDATE library_upgrades SET sha256=? WHERE previous=6", (digest,))
+            self.assertEqual(db.execute("SELECT * FROM workflow_tasks").fetchall(), [])
+
+        rejected = self.run_cli("v6", success=False, restore=True)
+        self.assertIn("pending tasks or file operations need review", rejected.stderr)
+        self.assertEqual(self.current.readlink(), Path("releases/v7"))
+        with closing(sqlite3.connect(self.library)) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (7,))
+            self.assertEqual(db.execute("SELECT value FROM preferences WHERE name='theme'").fetchone(), ("new-theme",))
+        self.assertFalse(list(self.root.glob("library-v7-*.sqlite")))
+        self.assertEqual(hashlib.sha256(previous.read_bytes()).hexdigest(), digest)
 
     def test_v5_can_restore_matching_v4_after_the_uninstall_journal_is_clear(self):
         self.migration_fixture()

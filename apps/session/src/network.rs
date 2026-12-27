@@ -637,7 +637,7 @@ impl Snapshot {
             Err(error) => return Err(error.into()),
         };
         let names = family.iter().map(|i| i.name.as_str().into()).collect();
-        let volumes = match wdeck_storage::volume_names(names, name.as_ref()) {
+        let group = match wdeck_storage::archive_volumes(names, name.as_ref()) {
             Ok(volumes) => volumes,
             Err(_) => return Ok("分卷缺失或编号冲突，请补齐后刷新".into()),
         };
@@ -645,10 +645,18 @@ impl Snapshot {
             .iter()
             .map(|i| (i.name.as_str(), i.size))
             .collect::<HashMap<_, _>>();
+        let volumes = group.data;
         let size = volumes.iter().try_fold(0u64, |sum, (name, _)| {
             sum.checked_add(sizes.get(name.to_str()?).copied().flatten()?)
         });
-        Ok(format!("{} 卷 · {}", volumes.len(), bytes(size)))
+        let mut summary = format!("{} 卷 · {}", volumes.len(), bytes(size));
+        if !group.recovery.is_empty() {
+            summary.push_str(&format!(" · {} 个恢复卷", group.recovery.len()));
+            if group.missing {
+                summary.push_str(" · 将尝试补卷");
+            }
+        }
+        Ok(summary)
     }
 }
 

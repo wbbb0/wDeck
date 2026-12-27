@@ -24,6 +24,7 @@ FILES |= {"platform/armada/" + f for f in "arm entry supervise controller.sh con
 FILES |= {"bin/libunrar.so", "licenses/UnRAR.txt", "SHA256SUMS"}
 OPTIONAL = {"platform/armada/startup", "platform/armada/handheld.py", "platform/armada/library-version", "licenses/Tabler.txt", "platform/armada/buttons.py", "platform/armada/enter", "bin/wdeck-game-host"}
 OPTIONAL |= {"licenses/Dictionaries.txt", "licenses/WanaKana.txt"}
+OPTIONAL |= {"bin/wdeck-rar-recovery", "licenses/UnRAR-rs.txt"}
 OPTIONAL |= {"bin/wdeck-network-transfer", "licenses/curl.txt", "licenses/OpenSSL.txt", "licenses/zlib.txt"}
 DIRS = {"bin", "licenses", "platform", "platform/armada"}
 EXECUTABLES = {name for name in FILES | OPTIONAL if name.startswith("bin/") or

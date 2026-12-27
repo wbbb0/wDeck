@@ -21,7 +21,7 @@ pub mod download;
 const STAGING: &str = ".wdeck-staging";
 const MARKER: &str = "owner";
 const LOCK: &str = "worker-lock";
-const PAYLOAD: &str = "payload";
+pub(crate) const PAYLOAD: &str = "payload";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Strategy {
@@ -70,6 +70,12 @@ impl Job {
 }
 
 impl Prepared {
+    pub fn archive_recovered(&self) -> bool {
+        self.archive
+            .as_ref()
+            .is_some_and(|archive| archive.recovered)
+    }
+
     /// Revalidate a private payload after a reservation change. This does not
     /// grant publication rights or replace the full verification at publish.
     pub fn recheck_staging(
@@ -583,7 +589,7 @@ fn prepare_with_move(
                     &payload,
                     options,
                     cancel,
-                    false,
+                    crate::rar::Origin::Local,
                 )?);
                 scan_dir(&payload, options.limits, cancel)?
             } else {

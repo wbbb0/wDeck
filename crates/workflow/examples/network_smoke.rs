@@ -86,6 +86,9 @@ fn main() -> Result<()> {
     )?;
     if let Some(share) = resume_share {
         w.set_connections(pool.clone(), items.clone());
+        if let Some(fixture) = std::env::var_os("WD_TEST_RAR_NETWORK") {
+            return recovery_smoke(&db, &mut w, &info, &library, Path::new(&fixture));
+        }
         return resume_smoke(&db, &mut w, &library, &pool, &info, Path::new(&share));
     }
     if let Ok(stage) = std::env::var("WD_VAULT_PHASE") {
@@ -314,6 +317,66 @@ fn main() -> Result<()> {
 
 /// Loopback-only smoke entry. The launcher supplies its freshly generated
 /// read-only share path so the test can compare the disk and network results.
+fn recovery_smoke(
+    db: &Connection,
+    workflow: &mut Workflow,
+    info: &ConnectionInfo,
+    library: &Path,
+    fixture: &Path,
+) -> Result<()> {
+    let mut location = info.root();
+    location.parts.push("network.part2.rar".into());
+    workflow.network_source(
+        db,
+        None,
+        RemoteSource {
+            location,
+            directory: false,
+        },
+        None,
+    )?;
+    let result = run(db, workflow, DRAFT_TASK, "start", "")?;
+    let [Outcome::Show(key)] = result.as_slice() else {
+        anyhow::bail!("no recovery task")
+    };
+    drain(db, workflow)?;
+    let (_, id) = key.split_once(':').context("expected job")?;
+    let stage = library.join(".wdeck-staging").join(id);
+    let page = workflow.page(key).context("lost page")?;
+    ensure!(
+        page.error.is_empty(),
+        "recovery failed {} {}",
+        page.primary,
+        page.error
+    );
+    ensure!(stage.join("archive.proof").is_file());
+    ensure!(stage.join("received/archive.part2.rar").is_file());
+    ensure!(!stage.join("received/archive.part1.rar").exists());
+    ensure!(!stage.join("received/archive.part1.rev").exists());
+    ensure!(!stage.join("rar-repair").exists());
+    ensure!(fs::read(stage.join("payload/fixture.bin"))? == fs::read(fixture.join("fixture.bin"))?);
+    if workflow.page(key).unwrap().primary == "choose-entry" {
+        run(db, workflow, key, "choose-entry", "")?;
+    }
+    if workflow.page(key).unwrap().primary == "entry-next" {
+        run(db, workflow, key, "entry", "1")?;
+        run(db, workflow, key, "entry-next", "")?;
+    }
+    for field in ["art-next", "confirm"] {
+        run(db, workflow, key, field, "")?;
+    }
+    drain(db, workflow)?;
+    let dest: String = db.query_row("SELECT path FROM result", [], |row| row.get(0))?;
+    ensure!(
+        fs::read(Path::new(&dest).join("fixture.bin"))? == fs::read(fixture.join("fixture.bin"))?
+    );
+    ensure!(workflow
+        .page(key)
+        .is_none_or(|p| p.field("review-trash").is_none()));
+    println!("SMB: recovered the missing first volume, rechecked and published; sealed download unchanged");
+    Ok(())
+}
+
 fn resume_smoke(
     db: &Connection,
     workflow: &mut Workflow,

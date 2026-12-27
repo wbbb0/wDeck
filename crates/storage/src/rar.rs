@@ -1,4 +1,60 @@
 mod native;
+mod recovery;
+
+#[derive(Clone, Copy, Debug)]
+enum Damage {
+    Missing,
+    Corrupt,
+}
+
+impl std::fmt::Display for Damage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RAR recovery eligible")
+    }
+}
+
+impl Damage {
+    fn error(self) -> anyhow::Error {
+        match self {
+            Self::Missing => problem(Issue::MissingVolume, "RAR volume sequence is incomplete"),
+            Self::Corrupt => problem(Issue::InvalidArchive, "RAR volume failed verification"),
+        }
+        .context(self)
+    }
+}
+
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum RecoveryStep {
+    Record,
+    Volumes,
+}
+
+#[doc(hidden)]
+pub fn recovery_space(bytes: u64, limits: Limits) -> Result<()> {
+    if bytes > limits.bytes {
+        return Err(problem(
+            Issue::Limit,
+            "recovery size exceeds archive budget",
+        ));
+    }
+    check_space(
+        &Dir::open(Path::new("/output"))?,
+        bytes,
+        limits.keep_free_bytes,
+    )
+}
+
+#[doc(hidden)]
+pub const RECOVERY_MAX_VOLUMES: usize = MAX_VOLUMES;
+
+/// Called only by the separate recovery executable inside the sandbox.
+#[doc(hidden)]
+pub fn recovery_worker_entry(
+    run: impl FnOnce(RecoveryStep, &str, Limits, Option<&str>) -> Result<bool>,
+) -> i32 {
+    native::recovery(run)
+}
 
 use crate::fs::{remove_child, Dir, Stamp};
 use crate::tree::{check_space, Tree, TreeWalk};
@@ -65,6 +121,8 @@ impl RarBackend {
 pub(crate) struct ArchiveSource {
     tree: Tree,
     volumes: Vec<Volume>,
+    #[serde(default)]
+    pub(crate) recovered: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -80,7 +138,7 @@ impl ArchiveSource {
     pub(crate) fn consumed(&self) -> impl Iterator<Item = (&Path, Stamp)> {
         self.volumes
             .iter()
-            .filter(|v| v.accessed)
+            .filter(|v| !self.recovered && v.accessed)
             .map(|v| (v.original.as_path(), v.stamp))
     }
 
@@ -143,6 +201,7 @@ pub(crate) fn synthetic_archive(parent: &Dir, leaves: &[PathBuf]) -> Result<Arch
     }
     Ok(ArchiveSource {
         tree: walk.finish()?,
+        recovered: false,
         volumes,
     })
 }
@@ -196,8 +255,34 @@ pub fn source_volume_group(path: &Path) -> Option<(PathBuf, String)> {
     Some((parent, key))
 }
 
+/// Recovery files are optional attachments, not selectable data archives.
+pub fn recovery_volume_for(selected: &str, name: &str) -> bool {
+    let selected = selected.to_ascii_lowercase();
+    let name = name.to_ascii_lowercase();
+    let Some(stem) = name.strip_suffix(".rev") else {
+        return false;
+    };
+    matches!((modern(&selected),modern(&format!("{stem}.rar"))),(Some((a,_)),Some((b,_))) if a==b)
+}
+
+#[derive(Debug)]
+pub struct ArchiveVolumes {
+    pub data: Vec<(OsString, String)>,
+    pub recovery: Vec<(OsString, String)>,
+    pub missing: bool,
+}
+
+#[cfg(test)]
 fn catalog(parent: &Dir, selected: &OsStr, limits: Limits) -> Result<Vec<(OsString, String)>> {
     volume_names(parent.entries(limits.entries)?, selected)
+}
+
+pub(crate) fn normalized_selected(name: &str) -> Result<String> {
+    grouping(vec![name.into()], name.as_ref())?
+        .data
+        .pop()
+        .map(|(_, staged)| staged)
+        .ok_or_else(|| problem(Issue::MissingVolume, "unsupported archive volume name"))
 }
 
 pub(crate) fn normalized_first(name: &str) -> Result<String> {
@@ -216,6 +301,18 @@ pub(crate) fn normalized_first(name: &str) -> Result<String> {
 }
 
 pub fn volume_names(names: Vec<OsString>, selected: &OsStr) -> Result<Vec<(OsString, String)>> {
+    Ok(archive_volumes(names, selected)?.data)
+}
+
+pub fn archive_volumes(names: Vec<OsString>, selected: &OsStr) -> Result<ArchiveVolumes> {
+    let group = grouping(names, selected)?;
+    if group.missing && group.recovery.is_empty() {
+        return Err(Damage::Missing.error());
+    }
+    Ok(group)
+}
+
+fn grouping(names: Vec<OsString>, selected: &OsStr) -> Result<ArchiveVolumes> {
     let selected = selected
         .to_str()
         .ok_or_else(|| problem(Issue::UnsafePath, "volume name is not UTF-8"))?;
@@ -234,9 +331,31 @@ pub fn volume_names(names: Vec<OsString>, selected: &OsStr) -> Result<Vec<(OsStr
         ));
     };
     let mut volumes = BTreeMap::new();
+    let mut recovery = BTreeMap::new();
     for name in names {
         let Some(text) = name.to_str() else { continue };
         let text = text.to_ascii_lowercase();
+        if let Numbering::Modern { stem, width } = &numbering {
+            if let Some(prefix) = text.strip_suffix(".rev") {
+                let rev = format!("{prefix}.rar");
+                if let Some((candidate, digits)) = modern(&rev) {
+                    if candidate == stem {
+                        let number = digits.parse::<usize>()?;
+                        if !(1..=MAX_VOLUMES).contains(&number) {
+                            return Err(problem(Issue::Limit, "invalid RAR recovery volume slot"));
+                        }
+                        let staged = format!("archive.part{number:0width$}.rev");
+                        if recovery.insert(number, (name, staged)).is_some() {
+                            return Err(problem(
+                                Issue::Conflict,
+                                "ambiguous RAR recovery volume slot",
+                            ));
+                        }
+                    }
+                }
+                continue;
+            }
+        }
         let (index, staged) = match &numbering {
             Numbering::Modern { stem, width } => {
                 let Some((candidate_stem, digits)) = modern(&text) else {
@@ -281,25 +400,39 @@ pub fn volume_names(names: Vec<OsString>, selected: &OsStr) -> Result<Vec<(OsStr
             ));
         }
     }
-    if volumes.is_empty() || volumes.keys().copied().ne(0..volumes.len()) {
-        return Err(problem(
-            Issue::MissingVolume,
-            "RAR volume sequence has a missing part",
-        ));
+    if !volumes.values().any(|(name, _)| {
+        name.to_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case(&selected))
+    }) {
+        return Err(Damage::Missing.error());
     }
-    Ok(volumes.into_values().collect())
+    if volumes.len() + recovery.len() > MAX_VOLUMES {
+        return Err(problem(Issue::Limit, "too many RAR volumes"));
+    }
+    Ok(ArchiveVolumes {
+        missing: volumes.keys().copied().ne(0..volumes.len()),
+        data: volumes.into_values().collect(),
+        recovery: recovery.into_values().collect(),
+    })
 }
 
-fn check_signature(file: &mut std::fs::File) -> Result<()> {
+fn valid_signature(file: &mut std::fs::File) -> Result<bool> {
     use std::io::{Seek, SeekFrom};
     let mut signature = [0; 8];
-    if file.read_exact(&mut signature).is_err()
-        || !(signature.starts_with(b"Rar!\x1a\x07\x00") || signature == *b"Rar!\x1a\x07\x01\x00")
-    {
-        return Err(problem(Issue::InvalidArchive, "RAR signature is absent"));
-    }
+    let valid = match file.read_exact(&mut signature) {
+        Ok(()) => {
+            signature.starts_with(b"Rar!\x1a\x07\x00") || signature == *b"Rar!\x1a\x07\x01\x00"
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => false,
+        Err(error) => return Err(error.into()),
+    };
     file.seek(SeekFrom::Start(0))?;
-    Ok(())
+    Ok(valid)
+}
+
+pub(crate) enum Origin<'a> {
+    Local,
+    Sealed(&'a Tree, &'a mut dyn FnMut(&Dir, u64, bool) -> Result<()>),
 }
 
 pub(crate) fn extract(
@@ -309,7 +442,7 @@ pub(crate) fn extract(
     payload: &Dir,
     options: &WorkOptions,
     cancel: &Cancellation,
-    received: bool,
+    origin: Origin<'_>,
 ) -> Result<ArchiveSource> {
     let backend = options.rar.as_ref().ok_or_else(|| {
         problem(
@@ -317,7 +450,18 @@ pub(crate) fn extract(
             "native UnRAR sandbox is unavailable",
         )
     })?;
-    let catalog = catalog(source, selected, options.limits)?;
+    let received = matches!(origin, Origin::Sealed(..));
+    let names = source.entries(options.limits.entries)?;
+    let group = if received {
+        grouping(names, selected)?
+    } else {
+        archive_volumes(names, selected)?
+    };
+    let first = normalized_first(
+        selected
+            .to_str()
+            .ok_or_else(|| problem(Issue::UnsafePath, "unsupported archive name"))?,
+    )?;
     let input = if received {
         source.clone_handle()?
     } else {
@@ -325,10 +469,17 @@ pub(crate) fn extract(
     };
     let mut walk = TreeWalk::new(options, cancel, WorkPhase::ReadVolumes);
     let mut volumes = Vec::new();
-    for (name, staged) in &catalog {
+    let mut intact = true;
+    for (name, staged) in &group.data {
         cancel.check()?;
         let mut file = source.read(name)?;
-        check_signature(&mut file)?;
+        if !file.metadata()?.is_file() {
+            return Err(problem(
+                Issue::UnsafePath,
+                "RAR volume is not a regular file",
+            ));
+        }
+        intact &= valid_signature(&mut file)?;
         let stamp = Stamp::of(&file.metadata()?);
         if received && name != OsStr::new(staged) {
             return Err(problem(Issue::InvalidArchive, "unexpected input volume"));
@@ -345,25 +496,101 @@ pub(crate) fn extract(
             accessed: false,
         });
     }
-    let tree = walk.finish()?;
+    let mut tree = walk.finish()?;
+    if let Origin::Sealed(manifest, _) = &origin {
+        if !tree.matches_content(manifest) {
+            return Err(problem(
+                Issue::SourceChanged,
+                "sealed input changed during RAR verification",
+            ));
+        }
+    }
     input.sync()?;
     room.sync()?;
     check_space(room, 1, options.limits.keep_free_bytes)?;
     options.progress(WorkPhase::Extract, 0, 0);
-    // An unrelated but valid archive may follow the actual last volume.
-    // Only authorize cleanup for staged inputs actually read by the worker.
-    let watch = ReadVolumes::watch(&input).ok();
-    run_worker(backend, &input, payload, &catalog[0].1, options, cancel)?;
-    if let Some(read) = watch.and_then(|watch| watch.finish().ok()) {
-        for volume in &mut volumes {
-            volume.accessed = read.contains(&volume.staged);
+    let attempt = if group.missing {
+        Err(Damage::Missing.error())
+    } else if !intact {
+        Err(Damage::Corrupt.error())
+    } else {
+        let watch = ReadVolumes::watch(&input).ok();
+        run_worker(backend, &input, payload, &first, options, cancel, None)
+            .map(|_| watch.and_then(|watch| watch.finish().ok()))
+    };
+    let recovered = match attempt {
+        Ok(read) => {
+            // A different valid archive can follow the actual last volume.
+            if let Some(read) = read {
+                for volume in &mut volumes {
+                    volume.accessed = read.contains(&volume.staged)
+                }
+            }
+            false
         }
-    }
+        Err(error) if error.is::<Damage>() => {
+            let job = recovery::Repair {
+                backend,
+                input: &input,
+                first: &first,
+                room,
+                payload,
+                options,
+                cancel,
+            };
+            let mut origin = origin;
+            job.try_once(&group, error, |dir, total, rev| match &mut origin {
+                Origin::Sealed(_, get) => get(dir, total, rev),
+                Origin::Local if !rev || group.recovery.is_empty() => Ok(()),
+                Origin::Local => {
+                    let mut walk = TreeWalk::new(options, cancel, WorkPhase::Recover);
+                    for (name, staged) in &group.recovery {
+                        cancel.check()?;
+                        let file = source.read(name)?;
+                        let metadata = file.metadata()?;
+                        if !metadata.is_file() {
+                            return Err(problem(
+                                Issue::UnsafePath,
+                                "invalid RAR recovery attachment",
+                            ));
+                        }
+                        if tree
+                            .bytes
+                            .checked_add(metadata.len())
+                            .is_none_or(|n| n > options.limits.bytes)
+                        {
+                            return Err(problem(
+                                Issue::Limit,
+                                "RAR recovery data exceeds input limit",
+                            ));
+                        }
+                        tree.bytes += metadata.len();
+                        walk.visit_file(file, Path::new(name), Some((dir, OsStr::new(staged))))?;
+                        volumes.push(Volume {
+                            original: name.into(),
+                            staged: staged.clone(),
+                            stamp: Stamp::of(&metadata),
+                            accessed: false,
+                        });
+                    }
+                    tree.items.extend(walk.finish()?.items);
+                    tree.items.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+                    Ok(())
+                }
+            })?;
+            true
+        }
+        Err(error) => return Err(error),
+    };
     if !received {
         remove_child(room, OsStr::new(INPUT), 70)?;
     }
     room.sync()?;
-    Ok(ArchiveSource { tree, volumes })
+    Ok(ArchiveSource {
+        tree,
+        volumes,
+        recovered,
+    })
 }
 
 struct RunningWorker(Child);
@@ -439,9 +666,16 @@ fn run_worker(
     first: &str,
     options: &WorkOptions,
     cancel: &Cancellation,
-) -> Result<()> {
+    step: Option<RecoveryStep>,
+) -> Result<bool> {
     cancel.check()?;
-    let resolved = [&backend.bubblewrap, &backend.worker, &backend.library].map(|path| {
+    let repair_worker = backend.worker.with_file_name("wdeck-rar-recovery");
+    let target = if step.is_some() {
+        &repair_worker
+    } else {
+        &backend.worker
+    };
+    let resolved = [&backend.bubblewrap, target, &backend.library].map(|path| {
         if !path.is_absolute() {
             return Err(problem(
                 Issue::BackendUnavailable,
@@ -482,6 +716,16 @@ fn run_worker(
         "LANG",
         "C.UTF-8",
     ]);
+    if let Some(step) = step {
+        command.args([
+            "--setenv",
+            "WDECK_RECOVERY",
+            match step {
+                RecoveryStep::Record => "record",
+                RecoveryStep::Volumes => "volumes",
+            },
+        ]);
+    }
     for runtime in ["/lib", "/lib64", "/usr/lib", "/usr/lib64"] {
         if Path::new(runtime).is_dir() {
             command.args(["--ro-bind", runtime, runtime]);
@@ -552,7 +796,10 @@ fn run_worker(
         }
         std::thread::sleep(Duration::from_millis(35));
     };
-    native::worker_status(status.code())
+    if step.is_some() && status.code() == Some(52) {
+        return Ok(false);
+    }
+    native::worker_status(status.code()).map(|()| true)
 }
 
 /// Private worker entry point. Use through the sandbox launcher only.

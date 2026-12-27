@@ -67,6 +67,9 @@ fn preparing(mode: ImportMode, phase: Option<WorkPhase>) -> &'static str {
         (WorkPhase::Scan, _) => "正在扫描来源",
         (WorkPhase::Copy, _) => "正在复制到暂存",
         (WorkPhase::ReadVolumes, _) => "正在将 RAR 分卷缓存到暂存区",
+        (WorkPhase::CheckRecovery, _) => "检查 RAR 恢复数据",
+        (WorkPhase::Recover, _) => "正在恢复分卷",
+        (WorkPhase::Reextract, _) => "重新解包并校验",
         (WorkPhase::Extract, _) => "正在解包到暂存",
         (WorkPhase::VerifySource, _) => "正在校验来源",
         (WorkPhase::Verify, ImportMode::Reference | ImportMode::Move) => "正在校验原文件",
@@ -137,7 +140,7 @@ pub(crate) fn issue(issue: Issue) -> &'static str {
         Issue::NoSpace => "库或暂存卷空间不足",
         Issue::NeedPassword => "请输入压缩包密码",
         Issue::BadPassword => "压缩包密码不匹配",
-        Issue::MissingVolume => "RAR 卷组不完整，请补齐分卷后重试",
+        Issue::MissingVolume => "分卷或恢复数据不足，请补齐同组原卷或恢复卷后重试",
         Issue::SourceUnavailable => "来源或游戏库暂时不可用",
         Issue::SourceChanged => "文件已变化，请重新选择来源并导入",
         Issue::UnsafePath => "目录、链接或文件名不能安全处理",
@@ -491,6 +494,9 @@ pub(crate) fn page(
                     WorkPhase::Copy if task.remote.is_some() => "已下载",
                     WorkPhase::Copy => "已复制",
                     WorkPhase::ReadVolumes => "已缓存",
+                    WorkPhase::CheckRecovery => "已复制",
+                    WorkPhase::Recover => "已读取恢复数据",
+                    WorkPhase::Reextract => "已解包",
                     WorkPhase::Extract => "已解包",
                     WorkPhase::VerifySource if task.mode == ImportMode::ExtractRar => "已校验分卷",
                     WorkPhase::VerifySource => "已校验来源",
@@ -892,7 +898,12 @@ pub(crate) fn page(
                     page.cursor = "close".into();
                     return page;
                 }
-                page.note = "已入库。此来源不支持安全清理，原件已保留。".into();
+                page.note = if job.prepared.as_ref().is_some_and(|p| p.archive_recovered()) {
+                    "已用恢复数据解包并通过校验。原压缩包和恢复卷已保留。"
+                } else {
+                    "已入库。此来源不支持安全清理，原件已保留。"
+                }
+                .into();
             }
         }
         Step::Review if task.mode == ImportMode::Move => {

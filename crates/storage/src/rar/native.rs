@@ -1,6 +1,7 @@
 //! Minimal Linux bindings for the public UnRAR DLL API. Loaded in the worker
 //! only, after Bubblewrap has isolated input from writable output.
 
+use super::{Damage, RecoveryStep};
 use crate::fs::Dir;
 use crate::names::{archive_path, path_key};
 use crate::tree::check_space;
@@ -244,6 +245,7 @@ impl Drop for Archive {
 
 struct Context {
     password: Option<SessionPassword>,
+    encrypted: bool,
     root: Dir,
     limits: Limits,
     file: Option<File>,
@@ -263,6 +265,9 @@ impl Context {
             return error;
         }
         match status {
+            // Pre-RAR5 encryption can report a data error for an incorrect
+            // password. Never fetch more data on ambiguous failures.
+            12 if !self.encrypted => Damage::Corrupt.error(),
             15 => problem(Issue::MissingVolume, "RAR volume could not be opened"),
             22 => problem(Issue::NeedPassword, "RAR password required"),
             24 => problem(Issue::BadPassword, "RAR password did not match"),
@@ -317,12 +322,12 @@ unsafe extern "C" fn callback(
             let bytes = unsafe { slice::from_raw_parts(first as *const u8, second as usize) };
             context.data(bytes)
         }
-        CHANGE_VOLUME | CHANGE_VOLUME_WIDE if second == 0 => Err(problem(
-            Issue::MissingVolume,
-            "RAR requested an unavailable next volume",
-        )),
+        CHANGE_VOLUME | CHANGE_VOLUME_WIDE if second == 0 => Err(Damage::Missing.error()),
         CHANGE_VOLUME | CHANGE_VOLUME_WIDE => Ok(()),
-        NEED_PASSWORD | NEED_PASSWORD_WIDE => password(context, message, first, second),
+        NEED_PASSWORD | NEED_PASSWORD_WIDE => {
+            context.encrypted = true;
+            password(context, message, first, second)
+        }
         LARGE_DICTIONARY => Err(problem(Issue::Limit, "RAR dictionary exceeds worker limit")),
         _ => Err(problem(Issue::InvalidArchive, "unexpected RAR callback")),
     };
@@ -426,11 +431,9 @@ fn extract(first: &str, context: &mut Context) -> Result<()> {
     let archive = Archive::open(&library, first, context)?;
     let mut paths = HashMap::new();
     while let Some((header, name)) = archive.header(context)? {
+        context.encrypted |= header.flags & 4 != 0;
         if header.flags & SPLIT_BEFORE != 0 {
-            return Err(problem(
-                Issue::MissingVolume,
-                "RAR data begins in an earlier volume",
-            ));
+            return Err(Damage::Missing.error());
         }
         let directory = header.flags & DIRECTORY != 0;
         let unix = header.host == 3;
@@ -563,7 +566,7 @@ fn limit(resource: libc::__rlimit_resource_t, cap: libc::rlim_t) -> Result<()> {
     Ok(())
 }
 
-fn run() -> Result<()> {
+fn setup() -> Result<(String, Limits, Option<SessionPassword>)> {
     // The launcher passes the bind handles only to Bubblewrap. This process
     // uses the sandbox mounts and the password pipe, never inherited handles.
     if unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) } != 0 {
@@ -583,8 +586,15 @@ fn run() -> Result<()> {
     }
     unsafe { libc::setlocale(libc::LC_CTYPE, c"C.UTF-8".as_ptr()) };
     let (first, limits) = limits()?;
+    limit(libc::RLIMIT_FSIZE, limits.bytes)?;
+    Ok((first, limits, read_password()?))
+}
+
+fn run() -> Result<()> {
+    let (first, limits, password) = setup()?;
     let mut context = Context {
-        password: read_password()?,
+        password,
+        encrypted: false,
         root: Dir::open(Path::new("/output"))?,
         limits,
         file: None,
@@ -597,8 +607,44 @@ fn run() -> Result<()> {
 }
 
 pub(super) fn main() -> i32 {
-    match run() {
-        Ok(()) => 0,
+    status(run().map(|()| true))
+}
+
+pub(super) fn recovery(
+    run: impl FnOnce(RecoveryStep, &str, Limits, Option<&str>) -> Result<bool>,
+) -> i32 {
+    status((|| {
+        let (first, limits, password) = setup()?;
+        let step = match std::env::var("WDECK_RECOVERY").as_deref() {
+            Ok("record") => RecoveryStep::Record,
+            Ok("volumes") => RecoveryStep::Volumes,
+            _ => {
+                return Err(problem(
+                    Issue::BackendUnavailable,
+                    "invalid RAR recovery operation",
+                ))
+            }
+        };
+        run(
+            step,
+            &first,
+            limits,
+            password
+                .as_ref()
+                .map(|p| std::str::from_utf8(&p.0))
+                .transpose()?,
+        )
+    })())
+}
+
+fn status(result: Result<bool>) -> i32 {
+    match result {
+        Ok(true) => 0,
+        Ok(false) => 52,
+        Err(error) if error.is::<Damage>() => match error.downcast_ref::<Damage>() {
+            Some(Damage::Corrupt) => 50,
+            _ => 51,
+        },
         Err(error) => match issue(&error) {
             Issue::NeedPassword => 40,
             Issue::BadPassword => 41,
@@ -617,6 +663,8 @@ pub(super) fn main() -> i32 {
 pub(super) fn worker_status(status: Option<i32>) -> Result<()> {
     let (issue, display) = match status {
         Some(0) => return Ok(()),
+        Some(50) => return Err(Damage::Corrupt.error()),
+        Some(51) => return Err(Damage::Missing.error()),
         Some(40) => (Issue::NeedPassword, "RAR password required"),
         Some(41) => (Issue::BadPassword, "RAR password did not match"),
         Some(42) => (Issue::MissingVolume, "RAR volume sequence is incomplete"),

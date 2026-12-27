@@ -51,16 +51,50 @@ struct Scan<'a> {
     cancel: &'a Cancellation,
 }
 
+pub(super) struct Selection {
+    mode: ImportMode,
+    recovery: bool,
+}
+
+impl Selection {
+    pub fn new(mode: ImportMode, recovery: bool) -> Self {
+        Self { mode, recovery }
+    }
+}
+
 impl Plan {
+    pub fn archive_identity(
+        &self,
+        source: &RemoteSource,
+        observed: &[(FileDetails, bool)],
+    ) -> Result<std::collections::BTreeMap<PathBuf, [u8; 32]>> {
+        ensure!(self.entries.len() == observed.len(), NetworkError::Invalid);
+        self.entries
+            .iter()
+            .zip(observed)
+            .map(|(entry, actual)| {
+                let encoded = serde_json::to_vec(&(
+                    source,
+                    &entry.local,
+                    &entry.item,
+                    &entry.evidence,
+                    actual,
+                ))?;
+                Ok((entry.local.clone(), Sha256::digest(encoded).into()))
+            })
+            .collect()
+    }
+
     pub fn read(
         reader: &mut Reader,
         source: &RemoteSource,
         protocol: &wdeck_protocol::NetworkProtocol,
-        mode: ImportMode,
+        selection: Selection,
         limits: storage::Limits,
         previous: Option<&[Entry]>,
         cancel: &Cancellation,
     ) -> Result<Self> {
+        let Selection { mode, recovery } = selection;
         let parts = &source.location.parts;
         let name = parts.last().ok_or(NetworkError::Invalid)?;
         let listing = reader
@@ -98,7 +132,7 @@ impl Plan {
                 .iter()
                 .map(|item| item.name.as_str().into())
                 .collect();
-            let volumes = storage::volume_names(names, name.as_ref()).map_err(|error| {
+            let group = storage::archive_volumes(names, name.as_ref()).map_err(|error| {
                 if matches!(
                     storage::issue(&error),
                     Issue::MissingVolume | Issue::Conflict
@@ -108,6 +142,10 @@ impl Plan {
                     error
                 }
             })?;
+            let mut volumes = group.data;
+            if recovery {
+                volumes.extend(group.recovery);
+            }
             ensure!(
                 volumes
                     .iter()
@@ -325,6 +363,56 @@ fn evidence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unchanged_listing_cannot_hide_a_new_file_number_or_head_only_validator() -> Result<()> {
+        let item = RemoteItem {
+            name: "set.part2.rar".into(),
+            directory: false,
+            size: Some(42),
+            modified: Some((321, 0)),
+        };
+        let plan = Plan {
+            entries: vec![Entry {
+                local: "archive.part2.rar".into(),
+                item,
+                directory: false,
+                evidence: None,
+            }],
+            files: 1,
+            total: Some(42),
+            key: [0; 32],
+        };
+        let mut location = ConnectionInfo::default().root();
+        location.parts.push("set.part2.rar".into());
+        let source = RemoteSource {
+            location,
+            directory: false,
+        };
+        let sign = |version| {
+            plan.archive_identity(
+                &source,
+                &[(
+                    FileDetails {
+                        size: Some(42),
+                        modified: Some((321, 0)),
+                        version,
+                    },
+                    false,
+                )],
+            )
+        };
+        let smb = |n| FileVersion::Smb {
+            change: Some((321, 0)),
+            number: std::num::NonZeroU64::new(n),
+        };
+        assert_ne!(sign(smb(8))?, sign(smb(9))?);
+        let dav = |tag: &str| FileVersion::WebDav {
+            etag: Some(tag.into()),
+        };
+        assert_ne!(sign(dav("one"))?, sign(dav("two"))?);
+        Ok(())
+    }
 
     #[test]
     fn reserve_counts_unvisited_siblings_before_descending() {

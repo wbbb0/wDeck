@@ -13,6 +13,8 @@ use std::{
 };
 
 mod checkpoints;
+mod supplements;
+use supplements::{Proof, Supplements};
 
 pub fn input_path(
     root: &Path,
@@ -27,8 +29,8 @@ pub fn input_path(
         (ImportMode::Copy, true) => Ok(room.join(PAYLOAD)),
         (ImportMode::Copy, false) => Ok(room.join(PAYLOAD).join(name)),
         (ImportMode::ExtractRar, false) => {
-            let first = crate::rar::normalized_first(name)?;
-            Ok(room.join("received").join(first))
+            let selected = crate::rar::normalized_selected(name)?;
+            Ok(room.join("received").join(selected))
         }
         _ => Err(problem(
             Issue::Unsupported,
@@ -36,6 +38,16 @@ pub fn input_path(
         )),
     }
 }
+/// Old jobs pointed at the normalized first volume. Never reinterpret a
+/// previous binding as another path, even if a new first volume appears.
+pub fn matches_input(job: &Job, root: &Path, directory: bool, name: &str) -> Result<bool> {
+    let mode = job.plan.mode;
+    let path = input_path(root, job.id, mode, directory, name)?;
+    Ok(job.plan.source == path
+        || (mode == ImportMode::ExtractRar
+            && job.plan.source == path.with_file_name(crate::rar::normalized_first(name)?)))
+}
+
 struct Resume {
     checkpoints: Checkpoints,
     pending: Vec<(usize, Saved, u64, u64)>,
@@ -105,6 +117,7 @@ pub struct Sink<'a> {
     written: Tree,
     changes: Option<Changes>,
     resume: Option<Resume>,
+    attachments: Supplements,
 }
 
 impl Sink<'_> {
@@ -154,6 +167,9 @@ impl Sink<'_> {
     }
 
     pub fn invalidate_resume(&mut self) -> Result<()> {
+        if self.recovering() {
+            return Ok(());
+        }
         Checkpoints::remove(&self.stage.room)?;
         if let Some(resume) = self.resume.take() {
             self.options.download_progress(
@@ -173,6 +189,9 @@ impl Sink<'_> {
         if let Some(resume) = &self.resume {
             self.options
                 .download_progress(resume.report, self.keys.len());
+        } else if self.recovering() {
+            self.options
+                .progress(WorkPhase::Recover, self.written.bytes, self.keys.len());
         } else {
             self.options
                 .progress(WorkPhase::Copy, self.written.bytes, self.keys.len());
@@ -182,7 +201,8 @@ impl Sink<'_> {
     fn claim(&mut self, path: &Path) -> Result<(Dir, OsString)> {
         self.cancel.check()?;
         let limits = self.options.limits;
-        if self.keys.len() >= limits.entries {
+        self.attachments.check_extra(path)?;
+        if self.keys.len() + self.attachments.originals() >= limits.entries {
             return Err(problem(Issue::Limit, "too many items"));
         }
         if !self.keys.insert(path_key(path, limits.depth)?) {
@@ -192,6 +212,12 @@ impl Sink<'_> {
     }
 
     pub fn directory(&mut self, path: &Path) -> Result<()> {
+        if self.archive {
+            return Err(problem(
+                Issue::UnsafePath,
+                "invalid archive volume directory",
+            ));
+        }
         let (dir, name) = self.claim(path)?;
         let child = if self.resume.is_some() {
             dir.ensure_child(&name, 0o755)?
@@ -439,7 +465,9 @@ impl Sink<'_> {
         self.written
             .items
             .push(Item::downloaded_file(path, &metadata, digest, body.header));
-        self.options.copied_entry(path, &dir, &output);
+        if !self.recovering() {
+            self.options.copied_entry(path, &dir, &output);
+        }
         self.flush.submit(output, Some(dir), body.bytes)?;
         if let Some((info, version)) = remote.and_then(|info| {
             info.size
@@ -511,7 +539,14 @@ impl Sink<'_> {
     fn limit_bytes(&self, start: u64, size: u64) -> Result<u64> {
         start
             .checked_add(size)
-            .filter(|value| *value <= self.options.limits.bytes)
+            .filter(|value| {
+                *value
+                    <= self
+                        .options
+                        .limits
+                        .bytes
+                        .saturating_sub(self.attachments.base_bytes())
+            })
             .ok_or_else(|| problem(Issue::Limit, "download too large"))
     }
 
@@ -610,7 +645,14 @@ pub fn prepare(
     protected: &[PathBuf],
     fetch: impl FnOnce(&mut Sink) -> Result<()>,
 ) -> Result<Prepared> {
-    prepare_download(job, options, cancel, protected, false, fetch)
+    prepare_download(
+        job,
+        options,
+        cancel,
+        protected,
+        FetchMode::Once,
+        single(fetch),
+    )
 }
 
 pub fn prepare_resumable(
@@ -620,7 +662,48 @@ pub fn prepare_resumable(
     protected: &[PathBuf],
     fetch: impl FnOnce(&mut Sink) -> Result<()>,
 ) -> Result<Prepared> {
-    prepare_download(job, options, cancel, protected, true, fetch)
+    prepare_download(
+        job,
+        options,
+        cancel,
+        protected,
+        FetchMode::Resumable,
+        single(fetch),
+    )
+}
+
+/// Only a failed local decode may request supplements. The primary
+/// transport is released before any of the optional recovery passes.
+pub fn prepare_recoverable(
+    job: &Job,
+    options: &WorkOptions,
+    cancel: &Cancellation,
+    protected: &[PathBuf],
+    fetch: impl FnMut(&mut Sink) -> Result<()>,
+) -> Result<Prepared> {
+    prepare_download(
+        job,
+        options,
+        cancel,
+        protected,
+        FetchMode::Recoverable,
+        fetch,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FetchMode {
+    Once,
+    Resumable,
+    Recoverable,
+}
+
+fn single(fetch: impl FnOnce(&mut Sink) -> Result<()>) -> impl FnMut(&mut Sink) -> Result<()> {
+    let mut once = Some(fetch);
+    move |sink| {
+        once.take()
+            .ok_or_else(|| problem(Issue::Review, "unexpected repeat download"))?(sink)
+    }
 }
 
 fn prepare_download(
@@ -628,9 +711,10 @@ fn prepare_download(
     options: &WorkOptions,
     cancel: &Cancellation,
     protected: &[PathBuf],
-    resumable: bool,
-    fetch: impl FnOnce(&mut Sink) -> Result<()>,
+    kind: FetchMode,
+    mut fetch: impl FnMut(&mut Sink) -> Result<()>,
 ) -> Result<Prepared> {
+    let resumable = kind != FetchMode::Once;
     if !matches!(job.state, JobState::Pending | JobState::Waiting) {
         return Err(problem(Issue::Busy, "not preparing"));
     }
@@ -690,6 +774,7 @@ fn prepare_download(
             written: Tree::empty(),
             changes,
             resume: None,
+            attachments: Supplements::default(),
         };
         let fetched = fetch(&mut sink);
         // Even on a failed read, join the data flushes and commit completed
@@ -717,6 +802,9 @@ fn prepare_download(
         let mut manifest = sink.written;
         manifest.verify_download(&observed)?;
         let digest = manifest.content_digest();
+        if archive {
+            sink.attachments.seal(&stage.room, &manifest, digest)?;
+        }
         let tmp = OsStr::new("received.tmp");
         if stage.room.has_name(tmp)? {
             stage.room.unlink(tmp, false)?;
@@ -765,6 +853,49 @@ fn prepare_download(
             remove_child(&stage.room, output, 70)?
         }
         let payload = stage.room.mkdir(output, 0o755)?;
+        let mut verified = None;
+        let mut original_bytes = 0u64;
+        let mut more = |dir: &Dir, bytes: u64, parity: bool| -> Result<()> {
+            if kind != FetchMode::Recoverable {
+                return Ok(());
+            };
+            let proof = match verified.take() {
+                Some(proof) => proof,
+                None => Proof::open(&stage.room, &manifest)?.ok_or_else(|| {
+                    problem(
+                        Issue::SourceChanged,
+                        "reselect legacy archive to authorize recovery data",
+                    )
+                })?,
+            };
+            let mut sink = Sink {
+                dir: dir.clone_handle()?,
+                stage: &stage,
+                folder: OsStr::new("rar-repair"),
+                archive: true,
+                options,
+                cancel,
+                keys: HashSet::new(),
+                flush: Default::default(),
+                written: Tree::empty(),
+                changes: None,
+                resume: None,
+                attachments: Supplements::recovery(
+                    proof,
+                    bytes.saturating_add(original_bytes),
+                    parity,
+                ),
+            };
+            let fetched = fetch(&mut sink);
+            sink.finish_batch().and(fetched)?;
+            original_bytes = original_bytes
+                .checked_add(sink.written.bytes)
+                .ok_or_else(|| problem(Issue::Limit, "archive supplement too large"))?;
+            verified = Some(sink.attachments.extend_proof(&sink.written)?);
+            cancel.check()?;
+            dir.sync()?;
+            Ok(())
+        };
         let volumes = extract(
             &input,
             OsStr::new(name),
@@ -772,7 +903,7 @@ fn prepare_download(
             &payload,
             options,
             cancel,
-            true,
+            crate::rar::Origin::Sealed(&manifest, &mut more),
         )?;
         let tree = scan_dir(&payload, options.limits, cancel)?;
         (payload, Some(volumes), tree)

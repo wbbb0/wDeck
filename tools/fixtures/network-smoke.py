@@ -72,6 +72,13 @@ def main():
         files = [] if create_only or resume_only else glob.glob("wdeck-synthetic.part*.rar")
         assert create_only or resume_only or len(files) == 4
         if resume_only:
+            if os.getenv("WD_TEST_RAR_NETWORK"):
+                fixture = pathlib.Path(os.environ["WD_TEST_RAR_NETWORK"])
+                for volume in fixture.glob("network.part*.*"):
+                    if volume.name != "network.part1.rar":
+                        dst = share / volume.name
+                        shutil.copyfile(volume, dst)
+                        dst.chmod(0o644)
             # Guest access is limited to this read-only fixture. The sparse
             # probe exercises 64-bit offsets without reading the first 5 GiB.
             temp.chmod(0o755)

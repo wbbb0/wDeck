@@ -39,6 +39,9 @@ for side in old new; do
     for program in session home shell switcher files import workflow-metadata metadata-worker rar-worker game-host performance-recover; do
         cp "$CARGO_TARGET_DIR/debug/wdeck-$program" "$src/bin/"
     done
+    if [[ -f "$src/crates/rar-recovery/Cargo.toml" ]]; then
+        cp "$CARGO_TARGET_DIR/debug/wdeck-rar-recovery" "$src/bin/"
+    fi
     if [[ -f "$src/crates/remote-curl/Cargo.toml" ]]; then
         cp "$CARGO_TARGET_DIR/debug/wdeck-network-transfer" "$src/bin/"
     fi

@@ -1,0 +1,13 @@
+[package]
+name = "wdeck-rar-recovery"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.97.1"
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crc32fast = "1"
+libc.workspace = true
+unrar-rs = { version = "=0.16.15", default-features = false, features = ["crypto-rust"] }
+wdeck-storage = { path = "../storage" }

@@ -43,9 +43,14 @@ pub use operations::{
 };
 pub use preview::{preview_import, preview_import_with_source_kind, ImportPreview, PlanBlock};
 pub use protection::{check_disjoint, lexical_overlap, source_scope, source_scope_with_kind};
+pub use rar::{
+    archive_volumes, recovery_volume_for, source_volume_group, volume_names, ArchiveVolumes,
+    RarBackend,
+};
 #[doc(hidden)]
-pub use rar::worker_entry;
-pub use rar::{source_volume_group, volume_names, RarBackend};
+pub use rar::{
+    recovery_space, recovery_worker_entry, worker_entry, RecoveryStep, RECOVERY_MAX_VOLUMES,
+};
 pub use relocation::{MoveRoots, PathWatch};
 pub use trash::{
     cleanup_sources, replacement_candidate, trash_sources, verify_replacement, Replacement,
@@ -347,6 +352,9 @@ pub enum WorkPhase {
     Scan,
     Copy,
     ReadVolumes,
+    CheckRecovery,
+    Recover,
+    Reextract,
     Extract,
     VerifySource,
     Verify,

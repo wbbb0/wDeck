@@ -25,7 +25,10 @@ pub fn remote_volume_family<'a>(
     Ok(listing
         .items
         .iter()
-        .filter(|entry| !entry.directory && belongs(&entry.name))
+        .filter(|entry| {
+            !entry.directory
+                && (belongs(&entry.name) || storage::recovery_volume_for(name, &entry.name))
+        })
         .collect())
 }
 
@@ -200,17 +203,11 @@ impl Download {
             .as_ref()
             .ok_or(NetworkError::Invalid)?;
         ensure!(
-            job.plan.source
-                == storage::download::input_path(
-                    root,
-                    job.id,
-                    job.plan.mode,
-                    self.source.directory,
-                    name
-                )?,
+            storage::download::matches_input(job, root, self.source.directory, name)?,
             "wrong job input"
         );
-        storage::download::prepare_resumable(job, options, cancel, protected, |sink| {
+        let mut authorized = None;
+        storage::download::prepare_recoverable(job, options, cancel, protected, |sink| {
             let client = self.client.as_ref().ok_or_else(|| {
                 diagnostics::attach(
                     NetworkError::Changed,
@@ -230,6 +227,21 @@ impl Download {
             );
             let result =
                 client.transfer(self.password.take(), &|| cancel.is_cancelled(), |reader| {
+                    if sink.recovering()
+                        && authorized
+                            .as_ref()
+                            .is_some_and(|login| !reader.same_login(login))
+                    {
+                        return Err(diagnostics::attach(
+                            NetworkError::Password,
+                            Phase::Connection,
+                            None,
+                            Reason::LoginRevoked,
+                        ));
+                    }
+                    let current = client.login_revision();
+                    ensure!(reader.same_login(&current), NetworkError::Cancelled);
+                    authorized = Some(current);
                     let sample = self
                         .sample
                         .as_ref()
@@ -238,16 +250,44 @@ impl Download {
                         reader,
                         &self.source,
                         &self.protocol,
-                        job.plan.mode,
+                        plan::Selection::new(job.plan.mode, sink.recovery_volumes()),
                         options.limits,
                         None,
                         cancel,
                     )?;
-                    sink.begin_resume(plan.key, plan.files, plan.total)?;
+                    // Bind the seal to the metadata observed when opening files,
+                    // including SMB object numbers and HEAD-only DAV validators.
+                    // A second plan containing additions must prove the sealed
+                    // subset before a single extra body may be transferred.
+                    let archive = if job.plan.mode == ImportMode::ExtractRar {
+                        let mut observed = Vec::with_capacity(plan.entries.len());
+                        for entry in &plan.entries {
+                            cancel.check()?;
+                            let path = source_parts(parts, parent, entry, false)?;
+                            let listed =
+                                &entry.evidence.as_ref().ok_or(NetworkError::Invalid)?.stamp;
+                            observed.push(open_versions(reader, &path, listed, &self.protocol)?);
+                        }
+                        sink.archive_identity(plan.archive_identity(&self.source, &observed)?)?;
+                        Some(observed)
+                    } else {
+                        None
+                    };
+                    if !sink.recovering() {
+                        sink.begin_resume(plan.key, plan.files, plan.total)?;
+                    }
                     let mut file_index = 0;
                     let mut reused = Vec::new();
                     for (index, entry) in plan.entries.iter().enumerate() {
                         cancel.check()?;
+                        if sink.sealed(&entry.local) {
+                            continue;
+                        }
+                        if sink.recovery_volumes()
+                            && entry.local.extension().is_none_or(|e| e != "rev")
+                        {
+                            return Err(NetworkError::Changed.into());
+                        }
                         if entry.directory {
                             sink.directory(&entry.local)?;
                             continue;
@@ -258,44 +298,34 @@ impl Download {
                             .as_ref()
                             .map(|e| &e.stamp)
                             .ok_or(NetworkError::Invalid)?;
-                        // MLSD already supplied this file's metadata from the
-                        // plan's directory snapshot. Avoid re-listing per file.
-                        let mut expected = if matches!(
-                            &self.protocol,
-                            NetworkProtocol::Ftps | NetworkProtocol::Ftp { .. }
-                        ) {
-                            listed.clone()
+                        let (expected, verified) = if let Some(opened) = archive.as_ref() {
+                            opened[index].clone()
                         } else {
-                            reader.stat(&source).map_err(|error| {
-                                diagnostics::track(error, Phase::FileRead, Some(&entry.item.name))
-                            })?
+                            open_versions(reader, &source, listed, &self.protocol)?
                         };
-                        let verified = expected.is_webdav_strong();
-                        if let (
-                            FileVersion::WebDav { etag: advertised },
-                            FileVersion::WebDav { etag },
-                        ) = (&listed.version, &mut expected.version)
-                        {
-                            if etag.is_none() {
-                                // Carry the collection's validator into a
-                                // conditional full read when stat cannot
-                                // provide one. It does not authorize reuse.
-                                etag.clone_from(advertised);
-                            }
+                        if sink.recovering() {
+                            sink.file(&entry.local, |out| {
+                                let complete = reader
+                                    .read(
+                                        &source,
+                                        Some(expected.clone()),
+                                        0,
+                                        &[],
+                                        options.limits.bytes,
+                                        out,
+                                    )
+                                    .map_err(|error| {
+                                        diagnostics::track(
+                                            error,
+                                            Phase::FileRead,
+                                            Some(&entry.item.name),
+                                        )
+                                    })?;
+                                ensure!(complete, NetworkError::Changed);
+                                Ok(())
+                            })?;
+                            continue;
                         }
-                        if !compatible_metadata(listed, &expected) {
-                            return Err(diagnostics::attach(
-                                NetworkError::Changed,
-                                Phase::FileRead,
-                                Some(&entry.item.name),
-                                Reason::Network,
-                            ));
-                        }
-                        // Missing HEAD or Range metadata does not erase a
-                        // length already supplied by the selected collection.
-                        // The fallback bounds a full read; it cannot enable
-                        // retained bytes without a fresh strong version.
-                        expected.size = expected.size.or(listed.size);
                         let version = if verified || self.protocol.is_smb() {
                             Some(
                                 Sha256::digest(serde_json::to_vec(&(
@@ -344,7 +374,7 @@ impl Download {
                                     })
                             },
                         )?;
-                        if retained {
+                        if retained && archive.is_none() {
                             reused.push((index, expected));
                         }
                         file_index += 1;
@@ -353,7 +383,7 @@ impl Download {
                         reader,
                         &self.source,
                         &self.protocol,
-                        job.plan.mode,
+                        plan::Selection::new(job.plan.mode, sink.recovery_volumes()),
                         options.limits,
                         Some(&plan.entries),
                         cancel,
@@ -370,6 +400,22 @@ impl Download {
                             Some(name),
                             Reason::Network,
                         ));
+                    }
+                    if let Some(observed) = archive {
+                        for (entry, expected) in plan.entries.iter().zip(observed) {
+                            cancel.check()?;
+                            let path = source_parts(parts, parent, entry, false)?;
+                            let listed =
+                                &entry.evidence.as_ref().ok_or(NetworkError::Invalid)?.stamp;
+                            if open_versions(reader, &path, listed, &self.protocol)? != expected {
+                                return Err(diagnostics::attach(
+                                    NetworkError::Changed,
+                                    phase,
+                                    Some(&entry.item.name),
+                                    Reason::Network,
+                                ));
+                            }
+                        }
                     }
                     for (index, expected) in reused {
                         let source = source_parts(
@@ -431,6 +477,52 @@ fn volume_family<'a>(
 ) -> Result<Vec<&'a RemoteItem>> {
     remote_volume_family(listing, name)
         .map_err(|error| diagnostics::attach(error, phase, Some(name), Reason::Network))
+}
+
+fn open_versions(
+    reader: &mut wdeck_remote::Reader,
+    source: &[String],
+    listed: &FileDetails,
+    protocol: &NetworkProtocol,
+) -> Result<(FileDetails, bool)> {
+    // MLSD already supplied this file's metadata from the
+    // plan's directory snapshot. Avoid re-listing per file.
+    let mut expected = if matches!(
+        protocol,
+        NetworkProtocol::Ftps | NetworkProtocol::Ftp { .. }
+    ) {
+        listed.clone()
+    } else {
+        reader.stat(source).map_err(|error| {
+            diagnostics::track(error, Phase::FileRead, source.last().map(String::as_str))
+        })?
+    };
+    let verified = expected.is_webdav_strong();
+    if let (FileVersion::WebDav { etag: advertised }, FileVersion::WebDav { etag }) =
+        (&listed.version, &mut expected.version)
+    {
+        if etag.is_none() {
+            // Carry the collection's validator into a
+            // conditional full read when stat cannot
+            // provide one. It does not authorize reuse.
+            etag.clone_from(advertised);
+        }
+    }
+    if !compatible_metadata(listed, &expected) {
+        return Err(diagnostics::attach(
+            NetworkError::Changed,
+            Phase::FileRead,
+            source.last().map(String::as_str),
+            Reason::Network,
+        ));
+    }
+    // Missing HEAD or Range metadata does not erase a
+    // length already supplied by the selected collection.
+    // The fallback bounds a full read; it cannot enable
+    // retained bytes without a fresh strong version.
+    expected.size = expected.size.or(listed.size);
+
+    Ok((expected, verified))
 }
 
 fn compatible_metadata(listed: &FileDetails, opened: &FileDetails) -> bool {

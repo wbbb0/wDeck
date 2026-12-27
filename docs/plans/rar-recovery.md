@@ -25,3 +25,27 @@
 - 本地或远程正常化的首卷名称仅用于启动解包。新网络任务另以实际选择卷作为来源绑定，保留旧任务规范首卷的只读兼容，禁止选择不存在的路径。修复过的任务在来源证据里保持所有 accessed=false，即使旧程序忽略新字段也不会授权清理。
 - 同名本身不证明归属。自动使用有可核对原卷长度和 CRC 表的 RAR5 REV，要求恢复表彼此一致、编号不冲突、至少一卷在场数据与表中相应位置的大小和 CRC 同时吻合。错误恢复表无法凭空替换整组，格式无可核实归属就拒绝自动补卷。总槽数和缺末卷数按受校验头决定。卷内记录尝试 RAR4/5，先评估损坏单元、补丁及可恢复性，再申请修复，硬性地址空间、文件长度和时间上限独立生效。流式恢复按需打开卷，设置小工作线程数，进程退出回收前不删除可写目录。所有修复输出重新读回校验，最后仍由原生解包判定是否可发布。
 - 独立的恢复触发原因和受限的 worker 返回码只表达可证实的缺槽、真实签名损坏和明确的校验损坏。I/O、内存、权限、密码歧义、回调无效、来源变化和内部失败均不因旧的笼统分类误触发。逐阶段在当前仍占用的主卷、补卷、修复副本和解包输出之上检查新增逻辑空间和保留水位，不能用克隆成功作为免检依据。加入读取失败、加密错误与归档外故障不请求额外材料的回归。
+
+## 离线复现
+
+用合法安装的 RAR 命令行在空目录创建测试数据。以下文件均为可丢弃夹具，程序本身不生成 RAR。仓库已固定 Rust 1.100.1，恢复进程依赖至少需要 1.97.1。测试用新编译的 `wdeck-rar-recovery` 与 `wdeck-rar-worker` 放在同一个构建目录，随包带上两套 UnRAR 许可。
+
+```sh
+mkdir -p "$fixture"/{meta,protected}
+(
+    cd "$fixture"
+    head -c 3000000 /dev/urandom > fixture.bin
+    printf MZsynthetic-game > game.exe
+    rar a -cfg- -inul -m0 -v840k -rv2 -rr3p meta/Name.rar fixture.bin
+    rar a -cfg- -inul -m0 -v840k -rv2 -rr3p -hpSynthetic protected/Other.rar fixture.bin
+    rar a -cfg- -inul -m0 -v840k -rv2 -rr3p network.rar game.exe fixture.bin
+)
+export WD_TEST_RAR_REPAIR="$fixture"
+export WD_TEST_BWRAP=/usr/bin/bwrap WD_TEST_LIBUNRAR=/usr/lib/libunrar.so
+cargo build --locked -p wdeck-storage -p wdeck-rar-recovery --bins
+cargo test --locked -p wdeck-storage --test rar_repair -- --include-ignored
+```
+
+`fixture` 为绝对路径，库与沙箱路径按测试环境调整。SMB 端到端用 `WD_TEST_RAR_NETWORK="$fixture" WD_RESUME=1` 运行隔离的 `tools/fixtures/network-smoke.py`，使工作流样例能在可执行文件旁找到两个 worker 及动态库。Samba 只在独立网络空间回环监听，无外部共享。
+
+五项测试包含错误签名、单独的卷内记录、缺首卷或中间卷或末卷、缺两卷、加密、错误密码、错组、超表分卷、损坏恢复数据、取消和空间不足。实际流转测过封存后的同名修改、补卷失败后仅重读补件和新增原卷优先于恢复卷。另有测试验证同一列表下的 SMB 文件号和 WebDAV HEAD 版本变化。无可用恢复记录的加密包如果无法区分口令错误与损坏，保守停止自动修复。缺少强版本证据的服务器仍受其可观察元数据精度限制。

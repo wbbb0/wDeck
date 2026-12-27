@@ -1,19 +1,12 @@
 use super::*;
 
 #[test]
-fn smart_only_selects_direct_proton_visual_novels() {
-    use PauseMode::*;
-    assert_eq!(resolve(Smart, Runner::Proton, "VN"), Auto);
-    for runner in [Runner::Proton, Runner::Native, Runner::Java] {
-        assert_eq!(resolve(Smart, runner, "OTHER"), Manual);
-        assert_eq!(resolve(Keep, runner, "VN"), Keep);
-        assert_eq!(resolve(Manual, runner, "VN"), Manual);
-    }
-    assert_eq!(resolve(Smart, Runner::Native, "VN"), Manual);
-    assert_eq!(resolve(Auto, Runner::Java, "VN"), Manual);
-    assert_eq!(resolve(Auto, Runner::Steam, "VN"), Auto);
-    assert_eq!(resolve(Smart, Runner::Steam, "VN"), Manual);
-    assert_eq!(resolve(Keep, Runner::Steam, "OTHER"), Keep);
+fn only_registered_games_can_inherit_automatic_freezing() {
+    assert_eq!(policy(&[], PauseMode::Auto, "home"), None);
+    assert_eq!(
+        policy(&[], PauseMode::Auto, &Uuid::new_v4().to_string()),
+        None
+    );
 }
 
 #[test]

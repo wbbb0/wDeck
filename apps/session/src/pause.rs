@@ -188,28 +188,10 @@ pub(super) fn can_pause_window(tasks: &Tasks, task: &str) -> bool {
     })
 }
 
-fn resolve(mode: PauseMode, runner: Runner, category: &str) -> PauseMode {
-    match (mode, runner) {
-        (PauseMode::Keep, _) => PauseMode::Keep,
-        (_, Runner::Java) => PauseMode::Manual,
-        (PauseMode::Smart, Runner::Proton) if category == "VN" => PauseMode::Auto,
-        (PauseMode::Smart, _) => PauseMode::Manual,
-        _ => mode,
-    }
-}
-
-fn policy(games: &[db::Record], default: PauseMode, id: &str) -> PauseMode {
-    let Ok(id) = Uuid::parse_str(id) else {
-        return PauseMode::Keep;
-    };
-    let Some(g) = games.iter().find(|g| g.install.id == id) else {
-        return PauseMode::Keep;
-    };
-    resolve(
-        g.options.pause.unwrap_or(default),
-        g.install.runner,
-        &g.install.category,
-    )
+fn policy(games: &[db::Record], default: PauseMode, id: &str) -> Option<PauseMode> {
+    let id = Uuid::parse_str(id).ok()?;
+    let game = games.iter().find(|g| g.install.id == id)?;
+    Some(game.options.pause.unwrap_or(default))
 }
 
 impl Core {
@@ -226,10 +208,11 @@ impl Core {
     pub(super) fn pause_preferences_changed(&mut self) -> Result<()> {
         for (task, run) in &mut self.pause.runs {
             let mode = policy(&self.games, self.pause.default, task);
-            if mode == PauseMode::Keep || (!run.manual && mode != PauseMode::Auto) {
+            if mode.is_none() || (!run.manual && mode != Some(PauseMode::Auto)) {
                 run.wake(&self.pause.worker);
             }
         }
+        self.pause.schedule();
         self.cards();
         Ok(())
     }
@@ -253,7 +236,7 @@ impl Core {
             && run.close.is_none()
             && !self.activity.closing(&card.id)
             && (run.awake() || run.paused && run.intent.wants_pause())
-            && policy(&self.games, self.pause.default, &card.id) != PauseMode::Keep
+            && policy(&self.games, self.pause.default, &card.id).is_some()
         {
             card.pause_run = Some(run.id.to_string());
         }
@@ -297,7 +280,7 @@ impl Core {
             let foreground = task == &base.task;
             let automatic = run.foreground
                 && !foreground
-                && policy(&self.games, self.pause.default, task) == PauseMode::Auto;
+                && policy(&self.games, self.pause.default, task) == Some(PauseMode::Auto);
             run.scene(
                 foreground,
                 now,

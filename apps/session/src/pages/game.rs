@@ -64,46 +64,21 @@ pub(super) fn selected<T: Copy>(items: &[T], s: &str) -> Result<Option<T>> {
     }
 }
 
-pub(super) fn pause_label(mode: PauseMode) -> &'static str {
-    match mode {
-        PauseMode::Smart => "智能",
-        PauseMode::Keep => "保持运行",
-        PauseMode::Auto => "自动暂停",
-        PauseMode::Manual => "仅手动",
-    }
-}
+const PAUSE_MODES: &[PauseMode] = &[PauseMode::Auto, PauseMode::Manual];
 
-fn pause_modes(runner: Runner) -> &'static [PauseMode] {
-    match runner {
-        Runner::Java => &[PauseMode::Keep, PauseMode::Manual],
-        Runner::Steam | Runner::Native | Runner::Proton => {
-            &[PauseMode::Keep, PauseMode::Auto, PauseMode::Manual]
-        }
-    }
-}
-
-fn game_pause_field(runner: Runner, mode: Option<PauseMode>) -> Field {
-    let modes = pause_modes(runner);
-    let mode = match (runner, mode) {
-        (Runner::Java, Some(PauseMode::Auto | PauseMode::Smart)) => Some(PauseMode::Manual),
-        (_, mode) => mode,
-    };
-    let note = if runner == Runner::Steam {
-        "仅在能确认本次游戏的独立运行环境时可暂停。暂停可能中断联网。"
-    } else if runner == Runner::Java {
-        "Java 游戏只支持手动暂停。暂停可能中断联网。"
-    } else {
-        "自动暂停在游戏切到后台后生效。切回游戏会恢复运行。暂停可能中断联网。"
-    };
+fn game_pause_field(mode: Option<PauseMode>) -> Field {
     select(
         "game-pause",
-        "后台暂停",
-        "跟随全局",
-        modes,
+        "自动冻结",
+        "跟随设置",
+        PAUSE_MODES,
         mode,
-        |mode| pause_label(mode).into(),
+        |mode| match mode {
+            PauseMode::Auto => "冻结".into(),
+            PauseMode::Manual => "不冻结".into(),
+        },
     )
-    .note(note)
+    .note("仅影响切到后台后的自动冻结。联机游戏建议选择不冻结。")
 }
 
 const PERCENT: &[u8] = &[50, 60, 67, 75, 80, 90, 100];
@@ -158,7 +133,7 @@ impl Core {
                 .toggle(options.blur_task_preview)
                 .note("只模糊多任务中的卡片画面。"),
         );
-        p.push(game_pause_field(game.runner, options.pause));
+        p.push(game_pause_field(options.pause));
         if !self.control.capabilities.profiles.is_empty() {
             p.push(self.profile_field(options.performance.profile));
         }
@@ -461,10 +436,7 @@ impl Core {
             }
             "profile" => settings.performance.profile = selected(&caps.profiles, &value)?,
             "blur-task-preview" => settings.blur_task_preview = value.parse()?,
-            "game-pause" => {
-                let modes = pause_modes(g.install.runner);
-                settings.pause = selected(modes, &value)?;
-            }
+            "game-pause" => settings.pause = selected(PAUSE_MODES, &value)?,
             "fps" => settings.performance.frame_limit = selected(&caps.frame_limits, &value)?,
             "size" => settings.graphics.render_percent = selected(PERCENT, &value)?,
             "scaler" => settings.graphics.scaler = selected(&nested.scalers, &value)?,
@@ -523,23 +495,19 @@ mod tests {
     use wdeck_protocol::{Artwork, Game, Maker};
 
     #[test]
-    fn pause_choices_follow_the_launchers_supported_modes() {
-        assert_eq!(pause_modes(Runner::Steam), pause_modes(Runner::Proton));
-        let choice = |runner, mode| match game_pause_field(runner, mode).control {
-            Control::Choice { items, index } => (items, index),
-            _ => panic!("expected pause choices"),
-        };
-        let (items, index) = choice(Runner::Java, Some(PauseMode::Auto));
-        assert_eq!(items, ["跟随全局", "保持运行", "仅手动"]);
-        assert_eq!(index, 2);
-        let (items, index) = choice(Runner::Steam, None);
-        assert_eq!(items, ["跟随全局", "保持运行", "自动暂停", "仅手动"]);
-        assert_eq!(index, 0);
-        assert_eq!(
-            selected(pause_modes(Runner::Steam), "2").unwrap(),
-            Some(PauseMode::Auto),
-        );
-        assert!(selected(pause_modes(Runner::Java), "3").is_err());
+    fn pause_choices_round_trip_and_reject_stale_indices() {
+        for (i, mode) in [None, Some(PauseMode::Auto), Some(PauseMode::Manual)]
+            .into_iter()
+            .enumerate()
+        {
+            let Control::Choice { items, index } = game_pause_field(mode).control else {
+                panic!("expected pause choices");
+            };
+            assert_eq!(items, ["跟随设置", "冻结", "不冻结"]);
+            assert_eq!(index, i);
+            assert_eq!(selected(PAUSE_MODES, &i.to_string()).unwrap(), mode);
+        }
+        assert!(selected(PAUSE_MODES, "3").is_err());
     }
 
     #[test]

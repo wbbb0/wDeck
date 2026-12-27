@@ -1,24 +1,12 @@
 use super::*;
 use crate::db::PauseMode;
-use crate::pages::game::{pause_label, selected};
+use crate::pages::game::selected;
 use crate::workers::{QuickReadback, QuickTarget, SystemAction};
 
-const PAUSE_MODES: &[PauseMode] = &[
-    PauseMode::Smart,
-    PauseMode::Keep,
-    PauseMode::Auto,
-    PauseMode::Manual,
-];
-
 fn default_pause_field(mode: PauseMode) -> Field {
-    Field::new("game-pause", "游戏后台暂停")
-        .choice(
-            PAUSE_MODES.iter().copied().map(pause_label),
-            PAUSE_MODES.iter().position(|&v| v == mode).unwrap_or(0),
-        )
-        .note(
-            "智能仅自动暂停分类为视觉小说的直启 Proton 游戏。保持运行关闭暂停。暂停可能中断联网。",
-        )
+    Field::new("game-pause", "自动冻结后台游戏")
+        .toggle(mode == PauseMode::Auto)
+        .note("切换到其他应用后冻结支持的游戏，切回时自动恢复。可能中断联网。")
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -629,10 +617,11 @@ impl Core {
                 return self.go("files");
             }
             (View::Storage, "game-pause") => {
-                let mode = *PAUSE_MODES
-                    .get(value.parse::<usize>()?)
-                    .context("invalid pause mode")?;
-                self.set_pause_default(mode)?;
+                self.set_pause_default(if value.parse()? {
+                    PauseMode::Auto
+                } else {
+                    PauseMode::Manual
+                })?;
             }
             (View::Storage, "open_root") => {
                 return self.open(
@@ -781,6 +770,18 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_freezing_defaults_to_on() {
+        assert_eq!(
+            default_pause_field(PauseMode::default()).control,
+            Control::Toggle(true)
+        );
+        assert_eq!(
+            default_pause_field(PauseMode::Manual).control,
+            Control::Toggle(false)
+        );
+    }
+
     #[test]
     fn accepted_exit_excludes_further_actions_until_a_reply() {
         let mut ctrl = Controls::default();

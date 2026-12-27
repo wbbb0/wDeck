@@ -23,9 +23,9 @@ use wdeck_workflow::Installation;
 #[serde(rename_all = "snake_case")]
 pub enum PauseMode {
     #[default]
-    Smart,
-    Keep,
+    #[serde(alias = "smart")]
     Auto,
+    #[serde(alias = "keep")]
     Manual,
 }
 
@@ -670,11 +670,20 @@ mod tests {
         }
     }
     #[test]
-    fn missing_pause_settings_follow_the_smart_default() -> Result<()> {
+    fn missing_pause_settings_follow_auto_and_old_preferences_still_load() -> Result<()> {
         let options: Options = serde_json::from_str(r#"{"args":"--locale ja"}"#)?;
         assert_eq!(options.args, "--locale ja");
         assert_eq!(options.pause, None);
-        assert_eq!(PauseMode::default(), PauseMode::Smart);
+        assert_eq!(PauseMode::default(), PauseMode::Auto);
+        for (value, mode) in [
+            ("smart", PauseMode::Auto),
+            ("auto", PauseMode::Auto),
+            ("keep", PauseMode::Manual),
+            ("manual", PauseMode::Manual),
+        ] {
+            let old: Options = serde_json::from_value(serde_json::json!({"pause": value}))?;
+            assert_eq!(old.pause, Some(mode));
+        }
         Ok(())
     }
 

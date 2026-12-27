@@ -1264,10 +1264,13 @@ impl Core {
             _ => false,
         };
         match event {
-            Update::SteamProofLost => {
-                self.steam_bindings(vec![]);
-                self.pause.verify_windows(&self.tasks);
-                self.cards();
+            Update::SteamProofLost { isolation_lost } => {
+                self.tasks.unassigned_steam.clear();
+                if isolation_lost {
+                    self.steam_bindings(vec![]);
+                    self.pause.verify_windows(&self.tasks);
+                    self.cards();
+                }
                 return Ok(());
             }
             Update::Controller(task, binding) => {
@@ -1326,6 +1329,7 @@ impl Core {
             }
             Update::Warning(message) => self.inform(message),
             Update::SteamStarting => {
+                self.tasks.unassigned_steam.clear();
                 self.steam_list_client(None)?;
                 self.updater.watch_steam(&self.paths.home);
                 self.run.steam_starting = true;
@@ -1398,6 +1402,7 @@ impl Core {
                     self.updater.restart = None;
                     self.activity.clear_exit("steam");
                     self.tasks.steam_ready = false;
+                    self.tasks.unassigned_steam.clear();
                     self.steam_list_client(None)?;
                     // The runtime's event queue is ordered. An unacknowledged
                     // launch can already belong to the next Steam instance.
@@ -1438,6 +1443,7 @@ impl Core {
                 owner,
                 clients,
                 games,
+                unassigned_steam,
                 isolated,
             } => {
                 let present = self.tasks.present("steam");
@@ -1445,6 +1451,7 @@ impl Core {
                 let before = self.tasks.steam_games.clone();
                 let mut fresh = HashSet::new();
                 self.tasks.steam_ready = ready;
+                self.tasks.unassigned_steam = unassigned_steam;
                 self.steam_list_client(ready.then_some(owner))?;
                 self.tasks.bind("steam", Some(769));
                 self.tasks.groups.insert("steam".into(), clients);

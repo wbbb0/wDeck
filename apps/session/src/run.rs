@@ -70,7 +70,9 @@ pub enum Update {
         result: launch::Result<launch::EndDelivery>,
     },
     Warning(&'static str),
-    SteamProofLost,
+    SteamProofLost {
+        isolation_lost: bool,
+    },
     SteamStarting,
     SteamRestartReady(Instant),
     SteamCloseFailed(&'static str),
@@ -87,6 +89,7 @@ pub enum Update {
         owner: Process,
         clients: Vec<Process>,
         games: HashMap<String, Vec<Process>>,
+        unassigned_steam: Vec<Process>,
         isolated: Vec<launch::SteamRun>,
     },
     Backup {
@@ -255,7 +258,48 @@ impl SteamOpen {
         }
     }
 }
-type SteamGroups = (Vec<Process>, HashMap<String, Vec<Process>>);
+#[derive(Clone, Default, PartialEq)]
+struct SteamGroups {
+    clients: Vec<Process>,
+    games: HashMap<String, Vec<Process>>,
+    unassigned_steam: Vec<Process>,
+}
+
+impl SteamGroups {
+    fn observe(
+        processes: Vec<launch::SteamProcess>,
+        isolated_members: impl IntoIterator<Item = Process>,
+    ) -> Self {
+        let isolated = isolated_members.into_iter().collect::<HashSet<_>>();
+        let mut groups = Self::default();
+        for process in processes {
+            let identity = process.evidence.identity;
+            match process.evidence.matched_by {
+                ProcessMatch::SteamClient => groups.clients.push(identity),
+                ProcessMatch::SteamApp => {
+                    if let Some(app) = process.app_id.filter(|id| launch::app_id(id).is_ok()) {
+                        groups.games.entry(app).or_default().push(identity);
+                    } else if process
+                        .game_id
+                        .as_deref()
+                        .is_some_and(|id| id.parse::<u64>().is_ok_and(|id| id != 0))
+                        && !isolated.contains(&identity)
+                    {
+                        // A process in a game context alone can still be a launcher.
+                        // The session corroborates this observation with a main window.
+                        groups.unassigned_steam.push(identity);
+                    }
+                }
+                _ => {}
+            }
+        }
+        groups
+            .unassigned_steam
+            .sort_unstable_by_key(|p| (p.pid, p.start_ticks));
+        groups.unassigned_steam.dedup();
+        groups
+    }
+}
 #[derive(Default)]
 struct Steam {
     client: Option<SteamClient>,
@@ -568,9 +612,14 @@ impl Steam {
     }
 
     fn invalidate(&mut self, tx: &Sender<Update>) {
-        if !self.verified.is_empty() {
-            self.verified.clear();
-            let _ = tx.send(Update::SteamProofLost);
+        let isolation_lost = !self.verified.is_empty();
+        self.verified.clear();
+        let unassigned_lost = self
+            .last
+            .as_mut()
+            .is_some_and(|groups| !std::mem::take(&mut groups.unassigned_steam).is_empty());
+        if isolation_lost || unassigned_lost {
+            let _ = tx.send(Update::SteamProofLost { isolation_lost });
         }
     }
     fn starting(&mut self, tx: &Sender<Update>) {
@@ -754,16 +803,11 @@ impl Steam {
                 let _ = tx.send(request.result(None));
             }
         }
-        let mut clients = vec![];
-        let mut games = HashMap::<String, Vec<Process>>::new();
         let isolated = observation.isolated;
-        for p in observation.processes {
-            if p.evidence.matched_by == ProcessMatch::SteamClient {
-                clients.push(p.evidence.identity);
-            } else if let Some(app) = p.app_id {
-                games.entry(app).or_default().push(p.evidence.identity);
-            }
-        }
+        let groups = SteamGroups::observe(
+            observation.processes,
+            isolated.iter().flat_map(|run| run.members.iter().copied()),
+        );
         let changed = isolated.len() != self.verified.len()
             || isolated.iter().any(|run| {
                 run.freezer.is_some()
@@ -774,31 +818,26 @@ impl Steam {
                             *members != run.members || *can_freeze != run.can_freeze
                         })
             });
-        if changed
-            || self
-                .last
-                .as_ref()
-                .is_none_or(|(a, b)| *a != clients || *b != games)
-            || !self.ready
-        {
+        if changed || self.last.as_ref() != Some(&groups) || !self.ready {
             if crate::enabled("WDECK_TIMING") {
                 eprintln!(
                     "wDeck Steam clients={} games={}",
-                    clients.len(),
-                    games.len()
+                    groups.clients.len(),
+                    groups.games.len()
                 );
             }
             self.verified = isolated
                 .iter()
                 .map(|r| (r.run_id, (r.members.clone(), r.can_freeze)))
                 .collect();
-            self.last = Some((clients.clone(), games.clone()));
+            self.last = Some(groups.clone());
             self.ready = true;
             let _ = tx.send(Update::Steam {
                 ready: true,
                 owner: lease.client,
-                clients,
-                games,
+                clients: groups.clients,
+                games: groups.games,
+                unassigned_steam: groups.unassigned_steam,
                 isolated,
             });
         }
@@ -1435,7 +1474,7 @@ exit 0
             live: true,
             ready: true,
             shutdown: true,
-            last: Some((vec![], HashMap::new())),
+            last: Some(SteamGroups::default()),
             pending: Some(SteamOpen {
                 task: "game".into(),
                 app: "42".into(),
@@ -1557,6 +1596,90 @@ exit 0
         state.detach(&tx);
         assert!(matches!(rx.try_recv(), Ok(Update::Finished(id)) if id=="steam"));
         assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn unassigned_steam_evidence_requires_a_game_marker_and_exact_unisolated_identity() {
+        let identity = |pid, start_ticks| Process { pid, start_ticks };
+        let row =
+            |pid, start, matched_by, app: Option<&str>, game: Option<&str>| launch::SteamProcess {
+                evidence: launch::ProcessEvidence {
+                    identity: identity(pid, start),
+                    parent_pid: 1,
+                    process_group: 1,
+                    cgroup: None,
+                    matched_by,
+                },
+                app_id: app.map(str::to_owned),
+                game_id: game.map(str::to_owned),
+            };
+        let groups = SteamGroups::observe(
+            vec![
+                row(1, 1, ProcessMatch::SteamClient, None, None),
+                row(2, 1, ProcessMatch::SteamApp, Some("42"), Some("42")),
+                row(3, 1, ProcessMatch::SteamApp, None, None),
+                row(4, 1, ProcessMatch::SteamApp, None, Some("0")),
+                row(5, 1, ProcessMatch::Descendant, None, Some("4294967296")),
+                row(6, 1, ProcessMatch::SteamApp, None, Some("4294967296")),
+                row(7, 2, ProcessMatch::SteamApp, None, Some("4294967296")),
+                row(7, 2, ProcessMatch::SteamApp, None, Some("4294967296")),
+                row(8, 1, ProcessMatch::SteamApp, Some("4294967296"), Some("99")),
+            ],
+            [identity(6, 1), identity(7, 1)],
+        );
+        assert_eq!(groups.clients, vec![identity(1, 1)]);
+        assert_eq!(
+            groups.games,
+            HashMap::from([("42".into(), vec![identity(2, 1)])])
+        );
+        assert_eq!(
+            groups.unassigned_steam,
+            vec![identity(7, 2), identity(8, 1)]
+        );
+    }
+
+    #[test]
+    fn lost_unassigned_evidence_does_not_revoke_isolated_state_or_block_reobservation() {
+        let (tx, rx) = bounded(4);
+        let client = Process {
+            pid: 1,
+            start_ticks: 2,
+        };
+        let game = Process {
+            pid: 2,
+            start_ticks: 3,
+        };
+        let observed = SteamGroups {
+            clients: vec![client],
+            games: HashMap::new(),
+            unassigned_steam: vec![game],
+        };
+        let mut steam = Steam {
+            last: Some(observed.clone()),
+            ready: true,
+            ..Default::default()
+        };
+
+        steam.invalidate(&tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Update::SteamProofLost {
+                isolation_lost: false
+            })
+        ));
+        let last = steam.last.as_ref().unwrap();
+        assert_eq!(last.clients, vec![client]);
+        assert!(last.unassigned_steam.is_empty());
+        assert!(last != &observed);
+        steam.invalidate(&tx);
+        assert!(rx.is_empty());
+
+        steam.last = Some(observed);
+        steam.verified.insert(Uuid::new_v4(), (vec![game], false));
+        steam.detach(&tx);
+        assert!(steam.last.is_none());
+        assert!(steam.verified.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(Update::Finished(name)) if name == "steam"));
     }
 
     #[test]

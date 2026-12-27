@@ -54,6 +54,8 @@ pub struct Tasks {
     pub stoppable: HashMap<String, uuid::Uuid>,
     pub nested: HashMap<String, uuid::Uuid>,
     pub steam_games: HashSet<String>,
+    /// Warning-only Steam identities without a reliable store AppID.
+    pub(super) unassigned_steam: Vec<Process>,
     pub steam_ready: bool,
     selected: HashMap<String, WindowIdentity>,
     ephemeral: HashSet<WindowIdentity>,
@@ -145,6 +147,9 @@ impl Tasks {
         self.nested.remove(id);
         self.selected.remove(id);
         self.steam_games.remove(id);
+        if id == "steam" {
+            self.unassigned_steam.clear();
+        }
         self.ids.remove(id);
     }
     pub fn owner(&self, w: &WindowInfo) -> Option<&str> {
@@ -794,6 +799,18 @@ mod tests {
             assert!(!w.previewable());
         }
     }
+    #[test]
+    fn unassigned_steam_observations_do_not_create_tasks_or_busy_state() {
+        let mut tasks = Tasks::default();
+        tasks.unassigned_steam.push(process());
+        assert!(!tasks.present("steam"));
+        assert!(!tasks.steam_busy(&[], &HashMap::new()));
+        tasks.remove("a-game");
+        assert_eq!(tasks.unassigned_steam, vec![process()]);
+        tasks.remove("steam");
+        assert!(tasks.unassigned_steam.is_empty());
+    }
+
     #[test]
     fn only_local_games_can_offer_a_preview_of_an_implicit_main_window() {
         let mut game = steam_record();

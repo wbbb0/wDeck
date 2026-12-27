@@ -1022,7 +1022,7 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
             eprintln!("wDeck: audio recovery pending: {e}");
         }
     }
-    paths.verify_selection()?;
+    paths.verify_selection(enabled("WDECK_TRIAL"))?;
     let (tx, rx) = bounded(512);
     let (update, clients) = bounded(192);
     let mut core = Core::create(paths, managed, tx, update)?;

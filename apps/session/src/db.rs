@@ -131,6 +131,44 @@ fn private(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+fn data_home(home: &Path) -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"))
+}
+
+fn verify_trial_root(isolated: &Path, normal: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    for name in [
+        "",
+        "library.sqlite",
+        "library.sqlite-wal",
+        "library.sqlite-shm",
+        "library.sqlite-journal",
+    ] {
+        let path = isolated.join(name);
+        if !path.try_exists()? {
+            ensure!(!path.is_symlink(), "dangling trial path");
+            continue;
+        }
+        let local = path.symlink_metadata()?;
+        ensure!(
+            (name.is_empty() && local.is_dir()) || (local.is_file() && local.nlink() == 1),
+            "invalid trial path"
+        );
+        let other = normal.join(name);
+        if other.try_exists()? {
+            let real = other.metadata()?;
+            ensure!(
+                (local.dev(), local.ino()) != (real.dev(), real.ino()),
+                "trial and selected data overlap"
+            );
+        }
+    }
+    Ok(())
+}
+
 impl Paths {
     pub fn open() -> Result<Self> {
         let home =
@@ -140,10 +178,7 @@ impl Paths {
             private(&p)?;
             p
         } else {
-            std::env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .unwrap_or_else(|| home.join(".local/share"))
+            data_home(&home)
         };
         let data = base.join("wdeck");
         private(&data)?;
@@ -180,8 +215,23 @@ impl Paths {
     }
     /// A launch ticket names a concrete release. It may have been superseded
     /// while this process was waiting for the session lock during a downgrade.
-    pub fn verify_selection(&self) -> Result<()> {
+    pub fn verify_selection(&self, trial: bool) -> Result<()> {
+        // A one-shot trial uses its own canonical data directory. It must
+        // never require changing the selected release of the real library.
         let base = self.home.join(".local/share/wdeck");
+        if trial {
+            let isolated = self.home.join(".local/share/wdeck-diagnostics/wdeck");
+            ensure!(
+                self.data == isolated && isolated.canonicalize()? == isolated,
+                "trial library is not isolated"
+            );
+            verify_trial_root(&isolated, &base)?;
+            let normal = data_home(&self.home).join("wdeck");
+            if normal != base {
+                verify_trial_root(&isolated, &normal)?;
+            }
+            return Ok(());
+        }
         let Some(release) = self.bin.parent() else {
             anyhow::bail!("missing release")
         };
@@ -637,10 +687,11 @@ mod tests {
             runtime: Default::default(),
             platform: Default::default(),
         };
-        assert!(paths.verify_selection().is_err());
+        assert!(paths.verify_selection(false).is_err());
+        assert!(paths.verify_selection(true).is_err());
         let link = data.join("current");
         symlink("releases/current-test", &link)?;
-        paths.verify_selection()?;
+        paths.verify_selection(false)?;
         let db = Connection::open_in_memory()?;
         configure(&db)?;
         let (root, grant) = workflow_roots(&db, &paths)?;
@@ -649,7 +700,21 @@ mod tests {
         fs::create_dir_all(data.join("releases/previous"))?;
         symlink("releases/previous", data.join("pending"))?;
         fs::rename(data.join("pending"), link)?;
-        assert!(paths.verify_selection().is_err());
+        assert!(paths.verify_selection(false).is_err());
+        let mut trial = paths;
+        trial.data = trial.home.join(".local/share/wdeck-diagnostics/wdeck");
+        fs::create_dir(&trial.data)?;
+        trial.verify_selection(true)?;
+        assert!(trial.verify_selection(false).is_err());
+        let xdg = trial.home.join("custom");
+        symlink(trial.data.parent().unwrap(), &xdg)?;
+        assert!(verify_trial_root(&trial.data, &xdg.join("wdeck")).is_err());
+        fs::write(data.join("library.sqlite"), b"formal")?;
+        fs::hard_link(
+            data.join("library.sqlite"),
+            trial.data.join("library.sqlite"),
+        )?;
+        assert!(trial.verify_selection(true).is_err());
         Ok(())
     }
     fn record() -> Installation {

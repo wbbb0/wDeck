@@ -63,6 +63,24 @@ mod tests {
     }
 
     #[test]
+    fn older_capture_requests_do_not_authorize_implicit_windows() {
+        let event: Event = serde_json::from_value(serde_json::json!({
+            "CapturePreview": {
+                "id": "task",
+                "source": { "window": 4, "pid": 6, "start_time": 9, "blurred": false }
+            }
+        }))
+        .unwrap();
+        assert!(matches!(
+            event,
+            Event::CapturePreview {
+                allow_implicit_normal: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn older_task_cards_have_no_pause_capability() {
         let card: Card = serde_json::from_value(serde_json::json!({
             "id": "task",

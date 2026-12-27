@@ -54,7 +54,12 @@ fn fit(width: u16, height: u16) -> Option<(u16, u16)> {
 
 /// Called off the UI thread. A private connection owns and releases all server
 /// resources even on partial failure. Unsupported formats fall back to artwork.
-pub fn capture_preview(window: u32, pid: u32, start_time: u64) -> Option<PreviewPixels> {
+pub fn capture_preview(
+    window: u32,
+    pid: u32,
+    start_time: u64,
+    allow_implicit_normal: bool,
+) -> Option<PreviewPixels> {
     let started = Instant::now();
     let (connection, index) = x11rb::connect(None).ok()?;
     let _guard = watchdog(connection.stream(), TIMEOUT.checked_sub(started.elapsed())?)?;
@@ -67,7 +72,7 @@ pub fn capture_preview(window: u32, pid: u32, start_time: u64) -> Option<Preview
         let attrs = d.attributes(window).ok()?;
         let visual = attrs.visual;
         let info = d.window_info(window, attrs).ok()?;
-        (info.previewable()
+        (info.previewable_with_implicit(allow_implicit_normal)
             && info.pid == pid
             && info.start_time == Some(start_time)
             && d.focus_signature().ok()?.base == Some(window))

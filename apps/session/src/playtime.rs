@@ -1,6 +1,7 @@
 //! A single interval can own foreground time. No game history or input log.
 use crate::{
     clients::Clients,
+    db::Record,
     focus::{Focus, Target},
     scene, Core, Tasks,
 };
@@ -81,8 +82,9 @@ impl Core {
                 && self.pause.awake(task)
         });
         let clock = &mut self.monitor.playtime;
-        let id =
-            owner.and_then(|target| clock.verify(&self.ui, &self.tasks, self.focus.epoch, target));
+        let id = owner.and_then(|target| {
+            clock.verify(&self.ui, &self.tasks, &self.games, self.focus.epoch, target)
+        });
         clock.observe(&self.db, id, now);
     }
 }
@@ -102,17 +104,31 @@ impl Clock {
         }
     }
 
-    fn verify(&mut self, ui: &Clients, tasks: &Tasks, epoch: u64, target: &Target) -> Option<Uuid> {
+    fn verify(
+        &mut self,
+        ui: &Clients,
+        tasks: &Tasks,
+        games: &[Record],
+        epoch: u64,
+        target: &Target,
+    ) -> Option<Uuid> {
         if let Some((generation, window, id)) = self.verified {
             if epoch == generation && target.window == window {
                 return id;
             }
         }
-        let id = Uuid::try_parse(&target.task).ok().filter(|_| {
+        let id = Uuid::try_parse(&target.task).ok().filter(|id| {
             tasks
                 .windows
                 .iter()
-                .any(|w| w.window == target.window && w.previewable())
+                .find(|w| w.window == target.window)
+                .is_some_and(|w| {
+                    let local_game = w.kind == wdeck_platform::WindowKind::ImplicitNormal
+                        && games
+                            .iter()
+                            .any(|r| r.install.id == *id && r.steam.is_none());
+                    w.previewable_with_implicit(local_game)
+                })
                 && scene::owns_target(ui, tasks, target, &tasks.windows)
         });
         self.verified = Some((epoch, target.window, id));

@@ -251,9 +251,10 @@ fn passive_notifications_keep_time_only_for_the_verified_main_window() {
     });
     assert!(candidate(&focus, false).is_none());
     focus.confirmed = true;
-    let active = |f: &Focus, c: &mut Clock, t: &Tasks| {
-        candidate(f, false).and_then(|target| c.verify(&ui, t, f.epoch, target))
+    let verify = |f: &Focus, c: &mut Clock, t: &Tasks, games: &[Record]| {
+        candidate(f, false).and_then(|target| c.verify(&ui, t, games, f.epoch, target))
     };
+    let active = |f: &Focus, c: &mut Clock, t: &Tasks| verify(f, c, t, &[]);
     assert!(active(&focus, &mut clock, &tasks).is_none());
     clock.recheck();
     tasks.windows.push(WindowInfo {
@@ -299,9 +300,50 @@ fn passive_notifications_keep_time_only_for_the_verified_main_window() {
     assert_eq!(active(&focus, &mut clock, &tasks), None); // cached rejection
     clock.recheck();
     assert_eq!(active(&focus, &mut clock, &tasks), Some(id));
-    tasks.windows[0].start_time = Some(75);
+    tasks.windows[0].kind = WindowKind::ImplicitNormal;
     clock.recheck();
     assert!(active(&focus, &mut clock, &tasks).is_none());
+    let mut record = Record {
+        install: wdeck_workflow::Installation {
+            id,
+            name: "Legacy game".into(),
+            native_id: None,
+            developer: String::new(),
+            root: "/unused".into(),
+            origin: None,
+            entry: "run".into(),
+            runner: wdeck_protocol::Runner::Native,
+            art: Default::default(),
+            vndb_work: None,
+            vndb_release: None,
+            category: "OTHER".into(),
+            details: Default::default(),
+            managed: None,
+            position_version: 0,
+        },
+        steam: None,
+        options: Default::default(),
+        title_override: false,
+        art_overrides: 0,
+        favorite: false,
+        hidden: false,
+        last_played: 0,
+        added: 0,
+        available: true,
+    };
+    clock.recheck();
+    assert_eq!(
+        verify(&focus, &mut clock, &tasks, std::slice::from_ref(&record)),
+        Some(id)
+    );
+    record.steam = Some("42".into());
+    clock.recheck();
+    assert!(verify(&focus, &mut clock, &tasks, std::slice::from_ref(&record)).is_none());
+
+    record.steam = None;
+    tasks.windows[0].start_time = Some(75);
+    clock.recheck();
+    assert!(verify(&focus, &mut clock, &tasks, &[record]).is_none());
     focus.epoch += 1;
     focus.current.as_mut().unwrap().base.task = "steam".into();
     assert!(active(&focus, &mut clock, &tasks).is_none());

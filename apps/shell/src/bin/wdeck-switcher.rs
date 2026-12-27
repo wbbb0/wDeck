@@ -322,8 +322,13 @@ impl wdeck_ui::Application for Switcher {
 
     fn handle(&mut self, c: &mut Context, event: Action) {
         match event {
-            Action::Receive(Event::CapturePreview { id, source }) => {
-                self.previews.capture(id, source, &self.cards);
+            Action::Receive(Event::CapturePreview {
+                id,
+                source,
+                allow_implicit_normal,
+            }) => {
+                self.previews
+                    .capture(id, source, allow_implicit_normal, &self.cards);
                 return;
             }
             Action::Receive(Event::ForgetPreview { id }) => {

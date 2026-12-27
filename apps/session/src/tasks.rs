@@ -7,7 +7,11 @@ use wdeck_platform::WindowInfo;
 use wdeck_protocol::{Card, Role, TaskClose, WindowPreview};
 
 pub(super) fn preview(w: &WindowInfo, blurred: bool) -> Option<WindowPreview> {
-    if !w.previewable() {
+    task_preview(w, blurred, false)
+}
+
+fn task_preview(w: &WindowInfo, blurred: bool, local_game: bool) -> Option<WindowPreview> {
+    if !w.previewable_with_implicit(local_game) {
         return None;
     }
     Some(WindowPreview {
@@ -325,7 +329,7 @@ impl Tasks {
                 }
             } else if let Some(r) = games.iter().find(|r| r.id() == key) {
                 card.title = r.install.name.clone();
-                card.preview = preview(w, r.options.blur_task_preview);
+                card.preview = task_preview(w, r.options.blur_task_preview, r.steam.is_none());
                 if r.steam.is_none() {
                     if let Some(run) = self.stoppable.get(key) {
                         card.close = Some(TaskClose::EndGame {
@@ -790,6 +794,38 @@ mod tests {
             assert!(!w.previewable());
         }
     }
+    #[test]
+    fn only_local_games_can_offer_a_preview_of_an_implicit_main_window() {
+        let mut game = steam_record();
+        let mut tasks = Tasks::default();
+        let mut main = window();
+        main.kind = wdeck_platform::WindowKind::ImplicitNormal;
+        tasks.windows.push(main.clone());
+        tasks.groups.insert(game.id(), vec![process()]);
+        let card_preview = |tasks: &Tasks, game: &Record| {
+            tasks
+                .cards(
+                    std::slice::from_ref(game),
+                    &[],
+                    &HashSet::new(),
+                    &HashMap::new(),
+                    |_, _| false,
+                )
+                .pop()
+                .unwrap()
+                .preview
+        };
+        assert!(card_preview(&tasks, &game).is_none());
+        game.steam = None;
+        game.options.blur_task_preview = true;
+        assert!(card_preview(&tasks, &game).unwrap().blurred);
+        tasks.windows[0].overlay = true;
+        assert!(tasks
+            .cards(&[game], &[], &HashSet::new(), &HashMap::new(), |_, _| false)
+            .is_empty());
+        assert!(preview(&main, false).is_none());
+    }
+
     #[test]
     fn menus_never_replace_stable_selection_or_create_cards_and_dialogs_return_to_parent() {
         let mut t = Tasks::default();

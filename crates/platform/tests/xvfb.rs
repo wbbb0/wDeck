@@ -218,6 +218,54 @@ fn focus(connection: &RustConnection, window: Window) {
 }
 
 #[test]
+#[ignore = "requires a private Xvfb display with XRes"]
+fn only_proven_untyped_main_windows_can_opt_into_preview() {
+    let server = Server::start();
+    let (connection, root) = server.connect();
+    let main = window(&connection, root, b"legacy-game", true);
+    let menu = window(&connection, root, b"menu", true);
+    let transient = window(&connection, root, b"transient", true);
+    let steam = window(&connection, root, b"steam", true);
+    let overlay = window(&connection, root, b"overlay", true);
+    let malformed = window(&connection, root, b"malformed", true);
+
+    connection
+        .delete_property(menu, atom(&connection, b"WM_PROTOCOLS"))
+        .unwrap()
+        .check()
+        .unwrap();
+    connection
+        .change_property32(
+            PropMode::REPLACE,
+            transient,
+            atom(&connection, b"WM_TRANSIENT_FOR"),
+            AtomEnum::WINDOW,
+            &[root],
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+    set(&connection, steam, b"STEAM_GAME", &[769]);
+    set(&connection, overlay, b"STEAM_OVERLAY", &[1]);
+    set(&connection, malformed, b"_NET_WM_WINDOW_TYPE", &[0]);
+
+    let platform = spawn(Some(server.display.clone())).unwrap();
+    let Event::Windows(windows) = wait_event(
+        &platform,
+        |event| matches!(event, Event::Windows(windows) if windows.len() == 6),
+    ) else {
+        unreachable!();
+    };
+    for w in &windows {
+        assert!(w.pid_verified);
+        assert!(!w.previewable(), "unexpected explicit preview for {w:?}");
+        assert_eq!(w.previewable_with_implicit(true), w.window == main, "{w:?}");
+    }
+    platform.commands.send(Command::Shutdown).unwrap();
+    platform.thread.join().unwrap();
+}
+
+#[test]
 #[ignore = "requires a local Xvfb executable with XRes"]
 fn nested_close_only_reaches_the_verified_focused_child() {
     let server = Server::start();

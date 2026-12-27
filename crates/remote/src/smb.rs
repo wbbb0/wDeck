@@ -386,6 +386,28 @@ fn change_time(seconds: i64, nanos: i64) -> Option<(i64, i64)> {
     (seconds > 0 && (0..1_000_000_000).contains(&nanos)).then_some((seconds, nanos))
 }
 
+fn listed_birth(
+    modified: (i64, i64),
+    changed: Option<(i64, i64)>,
+    birth: Option<(i64, i64)>,
+) -> Option<(i64, i64)> {
+    // Samba 4.19 mirrors mtime in change and can synthesize birth from
+    // access time. Reading the file can advance birth with no content change.
+    birth.filter(|_| changed.is_some_and(|change| change != modified))
+}
+
+#[test]
+fn smb_mirrored_times_do_not_report_an_atime_derived_birth() {
+    let modified = (10, 0);
+    assert_eq!(listed_birth(modified, Some(modified), Some((8, 0))), None);
+    assert_eq!(listed_birth(modified, Some(modified), Some((10, 0))), None);
+    assert_eq!(listed_birth(modified, None, Some((8, 0))), None);
+    assert_eq!(
+        listed_birth(modified, Some((11, 0)), Some((8, 0))),
+        Some((8, 0))
+    );
+}
+
 fn omission(attrs: u16) -> Option<Omission> {
     const FILE_ATTRIBUTE_REPARSE_POINT: u16 = 0x400;
     (attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0).then_some(Omission::UnsupportedType)
@@ -441,15 +463,19 @@ impl Provider for Smb {
                         .to_str()
                         .map_err(|_| Error::Invalid)?;
                     let directory = e.attrs & 0x10 != 0;
+                    let modified = (e.modified.tv_sec, e.modified.tv_nsec);
+                    let changed = change_time(e.changed.tv_sec, e.changed.tv_nsec);
+                    let birth = listed_birth(
+                        modified,
+                        changed,
+                        change_time(e.birth.tv_sec, e.birth.tv_nsec),
+                    );
                     (
                         name,
                         directory,
                         (!directory).then_some(e.size),
-                        Some((e.modified.tv_sec, e.modified.tv_nsec)),
-                        Some((
-                            change_time(e.changed.tv_sec, e.changed.tv_nsec),
-                            change_time(e.birth.tv_sec, e.birth.tv_nsec),
-                        )),
+                        Some(modified),
+                        Some((changed, birth)),
                         omission(e.attrs),
                     )
                 };

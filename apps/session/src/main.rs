@@ -380,7 +380,8 @@ impl Core {
         let db = paths.database()?;
         let theme = db::theme(&db)?;
         let quick_layout = pages::QuickLayout::load(&db)?;
-        let keyboard = osk::Keyboard::load(&db, handheld::detect())?;
+        let device_kind = handheld::detect();
+        let keyboard = osk::Keyboard::load(&db, device_kind)?;
         let status = Status {
             auto_keyboard: keyboard.auto,
             keyboard_routing: managed,
@@ -439,7 +440,13 @@ impl Core {
         )?;
         let network =
             network::State::open(&db, &mut workflow, paths.data.join("network-credentials"))?;
-        let archives = wdeck_archive_ui::Archives::open(paths.saves.clone())?;
+        let archives = wdeck_archive_ui::Archives::open(paths.saves.clone())?.with_exchange_device(
+            match device_kind {
+                DeviceKind::PocketDs => "Pocket DS",
+                DeviceKind::Odin3 => "Odin 3",
+                _ => "",
+            },
+        );
         let run = run::Runtime::spawn(paths.clone(), ui.resources.groups.clone());
         let workers = workers::Workers::new(&paths, seat);
         workers.queue(Work::Scan);
@@ -465,7 +472,7 @@ impl Core {
             disk: disk::State::default(),
             layouts: wdeck_layouts::Layouts::new(false)
                 .with_native(managed)
-                .with_device(handheld::detect()),
+                .with_device(device_kind),
             notices,
             focus: Default::default(),
             focus_guard: Default::default(),
@@ -578,6 +585,8 @@ impl Core {
     fn tick(&mut self) -> Result<()> {
         self.monitor.playtime.checkpoint(&self.db, Instant::now());
         self.pause_tick()?;
+        let saves = self.archives.exchange_tick();
+        self.save_result(saves)?;
         self.network_tick();
         self.update_tick()?;
         self.keyboard_tick()?;

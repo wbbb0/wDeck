@@ -3,6 +3,7 @@
 
 #![cfg(target_os = "linux")]
 
+pub mod exchange;
 mod restore;
 mod snapshot;
 
@@ -119,6 +120,7 @@ pub enum SnapshotKind {
     UncertainExit,
     BeforeClear,
     BeforeUninstall,
+    Received,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -415,7 +417,10 @@ impl SaveStore {
         restore::require_clean(lock)?;
         if matches!(
             kind,
-            SnapshotKind::BeforeRestore | SnapshotKind::BeforeClear | SnapshotKind::BeforeUninstall
+            SnapshotKind::BeforeRestore
+                | SnapshotKind::BeforeClear
+                | SnapshotKind::BeforeUninstall
+                | SnapshotKind::Received
         ) {
             return Err(fail(SaveIssue::UnsafePath, "reserved snapshot kind"));
         }
@@ -503,11 +508,13 @@ impl SaveStore {
 
     pub fn list_with_issues(&self, lock: &InstallGuard) -> Result<SnapshotListing> {
         self.check_guard(lock)?;
+        exchange::recover_receipt(self, lock)?;
         snapshot::list(self, lock, &snapshot::store_dir(lock)?)
     }
 
     pub fn review_snapshot(&self, lock: &InstallGuard, id: SnapshotId) -> Result<SnapshotReview> {
         self.check_guard(lock)?;
+        exchange::recover_receipt(self, lock)?;
         let (_, manifest) = snapshot::open_snapshot(self, lock, id)?;
         Ok(SnapshotReview(manifest))
     }
@@ -520,6 +527,7 @@ impl SaveStore {
     ) -> Result<SnapshotRetirement> {
         self.check_guard(lock)?;
         restore::require_clean(lock)?;
+        exchange::recover_receipt(self, lock)?;
         Ok(SnapshotRetirement(snapshot::plan_retirement(
             self, lock, id,
         )?))
@@ -534,6 +542,7 @@ impl SaveStore {
     ) -> Result<()> {
         self.check_guard(lock)?;
         restore::require_clean(lock)?;
+        exchange::recover_receipt(self, lock)?;
         snapshot::retire_reviewed(self, lock, &review.0, retired, cancel)
     }
 

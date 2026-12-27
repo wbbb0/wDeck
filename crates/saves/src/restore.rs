@@ -78,6 +78,15 @@ pub(crate) fn needs_recovery(lock: &InstallGuard) -> Result<bool> {
     Ok(lock.room.has_name(OsStr::new(ACTIVE))?)
 }
 
+pub(crate) struct RestoreEvidence<'a> {
+    pub roots: (
+        Option<wdeck_storage::fs::Identity>,
+        Option<wdeck_storage::fs::Identity>,
+    ),
+    pub before: &'a [Option<Content>],
+    pub verify: &'a dyn Fn() -> Result<()>,
+}
+
 fn begin(
     store: &SaveStore,
     lock: &InstallGuard,
@@ -86,8 +95,26 @@ fn begin(
     reviewed: Option<&Manifest>,
     cancel: &Cancellation,
 ) -> Result<Operation> {
+    begin_checked(store, lock, paths, next_id, reviewed, None, cancel)
+}
+
+fn begin_checked(
+    store: &SaveStore,
+    lock: &InstallGuard,
+    paths: &SaveRoots,
+    next_id: SnapshotId,
+    reviewed: Option<&Manifest>,
+    evidence: Option<RestoreEvidence<'_>>,
+    cancel: &Cancellation,
+) -> Result<Operation> {
     require_clean(lock)?;
     let (next_dir, next) = open_snapshot(store, lock, next_id)?;
+    if (next.summary.kind == SnapshotKind::Received) != evidence.is_some() {
+        return Err(fail(
+            SaveIssue::UnsafePath,
+            "received saves require a current exchange review",
+        ));
+    }
     if reviewed.is_some_and(|reviewed| reviewed != &next) {
         return Err(fail(
             SaveIssue::Changed,
@@ -135,6 +162,16 @@ fn begin(
         return Err(fail(SaveIssue::Changed, "save root changed before restore"));
     }
     check_cancel(cancel)?;
+    if let Some(proof) = evidence {
+        if proof.roots != identities || !entries.iter().map(|entry| &entry.content).eq(proof.before)
+        {
+            return Err(fail(
+                SaveIssue::Changed,
+                "local saves changed since the exchange review",
+            ));
+        }
+        (proof.verify)()?;
+    }
     let before = before_builder.commit(lock, SnapshotKind::BeforeRestore, entries, 0)?;
     let (before_dir, before) = open_snapshot(store, lock, before.id)?;
     let intent = Intent {
@@ -745,6 +782,26 @@ pub(crate) fn restore(
     cancel: &Cancellation,
 ) -> Result<RestoreOutcome> {
     let operation = begin(store, lock, paths, next, reviewed, cancel)?;
+    apply(store, lock, paths, &operation, cancel)
+}
+
+pub(crate) fn restore_received(
+    store: &SaveStore,
+    lock: &InstallGuard,
+    paths: &SaveRoots,
+    reviewed: &Manifest,
+    evidence: RestoreEvidence<'_>,
+    cancel: &Cancellation,
+) -> Result<RestoreOutcome> {
+    let operation = begin_checked(
+        store,
+        lock,
+        paths,
+        reviewed.summary.id,
+        Some(reviewed),
+        Some(evidence),
+        cancel,
+    )?;
     apply(store, lock, paths, &operation, cancel)
 }
 

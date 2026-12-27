@@ -1120,9 +1120,15 @@ pub enum Pick {
     Directory,
     RepairEntry(u64),
     RepairDirectory(u64),
+    LocalFile(u64),
+    LocalDirectory(u64),
 }
 
 impl Pick {
+    pub fn is_local(self) -> bool {
+        matches!(self, Self::LocalFile(_) | Self::LocalDirectory(_))
+    }
+
     pub fn is_repair(self) -> bool {
         matches!(self, Self::RepairEntry(_) | Self::RepairDirectory(_))
     }

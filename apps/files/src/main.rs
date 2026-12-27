@@ -42,7 +42,7 @@ impl Files {
                 return;
             }
         }
-        if self.tabs.len() >= 9 && !picker.is_some_and(Pick::is_repair) {
+        if self.tabs.len() >= 9 && !picker.is_some_and(|pick| pick.is_repair() || pick.is_local()) {
             c.message("已有 9 个标签页，请先关闭一个");
             return;
         }
@@ -108,14 +108,21 @@ impl wdeck_ui::Application for Files {
             }
             Action::Receive(Event::OpenPath(path)) => self.open(c, path, false, None),
             Action::Receive(Event::Pick { path, purpose }) => {
-                if purpose.is_repair() {
+                if purpose.is_repair() || purpose.is_local() {
                     for tab in &mut self.tabs {
-                        if tab.picker.is_some_and(Pick::is_repair) {
+                        if tab.picker.is_some_and(|pick| {
+                            (purpose.is_repair() && pick.is_repair())
+                                || (purpose.is_local() && pick.is_local())
+                        }) {
                             tab.cancel(c);
                         }
                     }
-                    self.tabs
-                        .retain(|tab| !tab.picker.is_some_and(Pick::is_repair));
+                    self.tabs.retain(|tab| {
+                        !tab.picker.is_some_and(|pick| {
+                            (purpose.is_repair() && pick.is_repair())
+                                || (purpose.is_local() && pick.is_local())
+                        })
+                    });
                     self.index = self.index.min(self.tabs.len().saturating_sub(1));
                 }
                 self.open(c, path, false, Some(purpose))

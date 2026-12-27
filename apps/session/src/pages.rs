@@ -1199,6 +1199,13 @@ impl Core {
                     self.inform("请先完成此游戏的文件操作");
                     return Ok(());
                 }
+                if key.starts_with("exchange-")
+                    && !matches!(key, "exchange-back" | "exchange-next" | "exchange-previous")
+                    && !self.exchange_ready(id)?
+                {
+                    self.inform("请退出此游戏并完成相关文件操作，再重新核对存档");
+                    return self.render_page(r);
+                }
                 if key == "change-confirm" {
                     let scope = self
                         .game(id)

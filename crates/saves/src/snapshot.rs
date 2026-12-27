@@ -764,7 +764,10 @@ fn retirement_payload(dir: &Dir) -> Result<Vec<std::ffi::OsString>> {
             .and_then(|name| name.strip_prefix("blob-"))
             .is_some_and(|index| index.len() == 6 && index.bytes().all(|c| c.is_ascii_digit()));
         let metadata = dir.read(name)?.metadata()?;
-        if (name != MANIFEST && !blob) || !metadata.is_file() || metadata.nlink() != 1 {
+        if (name != MANIFEST && name != crate::exchange::PROVENANCE_RECORD && !blob)
+            || !metadata.is_file()
+            || metadata.nlink() != 1
+        {
             return Err(fail(
                 SaveIssue::InvalidSnapshot,
                 "unrecognized retired snapshot payload retained",
@@ -1097,8 +1100,11 @@ pub(crate) struct Builder {
 
 impl Builder {
     pub fn open(lock: &InstallGuard) -> Result<Self> {
+        Self::open_as(lock, Uuid::new_v4())
+    }
+
+    pub fn open_as(lock: &InstallGuard, id: SnapshotId) -> Result<Self> {
         let parent = store_dir(lock)?;
-        let id = Uuid::new_v4();
         let scratch = format!(".creating-{id}");
         let dir = parent.mkdir(OsStr::new(&scratch), 0o700)?;
         Ok(Self {
@@ -1171,6 +1177,20 @@ impl Builder {
         self.parent.sync()?;
         Ok(summary)
     }
+}
+
+pub(crate) fn discard_unpublished(lock: &InstallGuard, id: SnapshotId) -> Result<()> {
+    let parent = store_dir(lock)?;
+    let name = format!(".creating-{id}");
+    let name = OsStr::new(&name);
+    if let Some(dir) = private_child(&parent, name)? {
+        for entry in retirement_payload(&dir)? {
+            dir.unlink(&entry, false)?;
+        }
+        parent.unlink(name, true)?;
+        parent.sync()?;
+    }
+    Ok(())
 }
 
 impl Drop for Builder {
@@ -1322,7 +1342,7 @@ fn capture_optional(
     Ok(Some(snapshot))
 }
 
-fn verify_payload(dir: &Dir, manifest: &Manifest, cancel: &Cancellation) -> Result<()> {
+pub(crate) fn verify_payload(dir: &Dir, manifest: &Manifest, cancel: &Cancellation) -> Result<()> {
     for (index, entry) in manifest.entries.iter().enumerate() {
         check_cancel(cancel)?;
         if let Some(content) = entry.content {
@@ -1455,12 +1475,13 @@ pub(crate) fn latest_backup(store: &SaveStore, install: Uuid) -> Result<Option<M
             }
             Err(error) => return Err(error),
         };
-        if manifest.summary.kind != SnapshotKind::BeforeRestore
-            && latest.as_ref().is_none_or(|previous| {
-                (previous.summary.created_unix_millis, previous.summary.id)
-                    < (manifest.summary.created_unix_millis, manifest.summary.id)
-            })
-        {
+        if !matches!(
+            manifest.summary.kind,
+            SnapshotKind::BeforeRestore | SnapshotKind::Received
+        ) && latest.as_ref().is_none_or(|previous| {
+            (previous.summary.created_unix_millis, previous.summary.id)
+                < (manifest.summary.created_unix_millis, manifest.summary.id)
+        }) {
             latest = Some(manifest);
         }
     }

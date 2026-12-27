@@ -293,17 +293,65 @@ impl Core {
         }))
     }
 
+    pub(super) fn exchange_focus_to(&mut self, role: Option<Role>) -> Result<()> {
+        let picker = self
+            .pending_files
+            .as_ref()
+            .and_then(|(pick, _)| pick.filter(|pick| pick.is_local()));
+        let outcomes = self.archives.exchange_focus(role, picker);
+        if picker.is_some_and(|pick| !self.archives.picker_matches(pick)) {
+            self.pending_files = None;
+        }
+        self.save_result(outcomes)
+    }
+
+    fn exchange_protected(&self, g: &Record) -> Vec<PathBuf> {
+        let mut paths = self.workflow.repair_protected_paths(&g.install);
+        paths.push(g.install.root.clone());
+        paths.push(self.workflow.root().to_path_buf());
+        paths.sort_unstable();
+        paths.dedup();
+        paths
+    }
+
+    pub(super) fn exchange_ready(&self, id: &str) -> Result<bool> {
+        if !self.archive_available(id)?
+            || self.tasks.present(id)
+            || self.pending_launch.contains_key(id)
+            || self.dispatched.contains(id)
+            || self.pending_backups.contains(id)
+            || self.updater.prevent_sleep()
+            || self.workflow.busy()
+        {
+            return Ok(false);
+        }
+        let Ok(game) = self.game(id) else {
+            return Ok(false);
+        };
+        let scope = self.clear_scope(&game)?;
+        Ok(self.archives.exchange_scope_matches(
+            game.install.id,
+            scope.as_ref(),
+            &self.exchange_protected(&game),
+        ))
+    }
+
     pub(super) fn archive_page(&mut self, id: &str) -> Result<Page> {
         ensure!(self.archive_available(id)?, "请先完成文件操作");
         if let Ok(g) = self.game(id) {
             let clearance = self.clear_scope(&g)?;
-            self.archives.view_with_clearance(
+            let page = self.archives.view_with_clearance(
                 &self.db,
                 g.install.id,
                 g.roots(&self.paths),
                 g.install.origin.clone(),
                 clearance,
-            )
+            )?;
+            let protected = self.exchange_protected(&g);
+            Ok(self
+                .archives
+                .exchange_context(g.install.name, protected)
+                .unwrap_or(page))
         } else {
             self.archives.detached_view(&self.db, Uuid::parse_str(id)?)
         }

@@ -1487,6 +1487,14 @@ impl Core {
                 }
                 S::Notify(t) => self.banner(t),
                 S::SummaryChanged(install) => self.refresh_save_summary(install)?,
+                S::Pick(purpose) => {
+                    if matches!(self.pages.view(Role::Home), Some(View::Saves(_)))
+                        && self.archives.picker_matches(purpose)
+                    {
+                        self.pending_files = Some((Some(purpose), PathBuf::new()));
+                        self.go("files")?;
+                    }
+                }
             }
         }
         Ok(())

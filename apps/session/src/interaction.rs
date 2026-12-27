@@ -259,6 +259,20 @@ impl Core {
                 let previous = self.focus.epoch;
                 match result {
                     FileTabResult::CancelConnection => self.finish_add(None)?,
+                    FileTabResult::Pick { purpose, selection } if purpose.is_local() => {
+                        if let Some(pages::View::Saves(id)) = self.pages.view(Role::Home) {
+                            if self.archives.picker_matches(purpose) {
+                                let ready = selection.is_none() || self.exchange_ready(&id)?;
+                                let selection = if ready { selection } else { None };
+                                let outputs = self.archives.exchange_picked(purpose, selection);
+                                self.save_result(outputs)?;
+                                self.go("home")?;
+                                if !ready {
+                                    self.inform("游戏或文件操作状态已变化，请重新选择");
+                                }
+                            }
+                        }
+                    }
                     FileTabResult::Pick { purpose, selection } if purpose.is_repair() => {
                         self.repair_selection(purpose, selection)?;
                     }

@@ -370,6 +370,7 @@ impl Core {
             .map(|m| m.2)
             .or_else(|| self.focus_guard.recovery.as_ref().and_then(|r| r.menu));
         self.focus_guard.cancel();
+        self.exchange_focus_to(None)?;
         self.focus.retire_input();
         self.focus.compositor += 2;
         self.focus.target = None;
@@ -532,6 +533,12 @@ impl Core {
     }
     fn wait_for(&mut self, role: Role, task: &str, passive: bool) -> Result<()> {
         self.remember_game_input();
+        let owner = if passive {
+            self.focus.base().and_then(|target| target.role)
+        } else {
+            Some(role)
+        };
+        self.exchange_focus_to(owner)?;
         self.plan_departure_preview(role == Role::Switcher || !role.is_layer());
         self.pages.cancel_sidebar_settings();
         self.reset_keyboard(true);
@@ -663,6 +670,7 @@ impl Core {
         self.focus_guard.cancel();
         self.device_surface(scene.owner().role)?;
         self.trace("request");
+        self.exchange_focus_to(scene.owner().role)?;
         self.waiting = None;
         self.ui.resources.focus(&scene);
         let generation = self.focus.request(scene);
@@ -1496,6 +1504,9 @@ impl Core {
     pub(super) fn lost(&mut self, role: Role, epoch: u64) -> Result<()> {
         if !self.ui.lost(role, epoch) {
             return Ok(());
+        }
+        if role == Role::Home || (role == Role::Files && self.archives.exchange_picker_open()) {
+            self.exchange_focus_to(None)?;
         }
         let intended = self.intended_scene().cloned();
         let owns_input = intended.as_ref().and_then(Scene::active_host) == Some(role);

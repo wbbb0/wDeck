@@ -13,6 +13,155 @@ use wdeck_archive_ui::{
 use wdeck_protocol::Page;
 use wdeck_saves::{SaveStore, SnapshotKind};
 
+#[test]
+fn exchange_picker_rejects_stale_tickets_and_receiving_needs_a_separate_restore_confirmation(
+) -> Result<()> {
+    use wdeck_protocol::{Pick, PickedPath};
+
+    let from = Fixture::new()?;
+    let to = Fixture::new()?;
+    let destination = from._temp.path().join("transfer");
+    fs::create_dir(&destination)?;
+    fs::write(from.roots.game.join("save/記録"), b"progress from source")?;
+    fs::write(to.roots.game.join("save/current-only"), b"local only")?;
+    for number in 0..12 {
+        fs::write(
+            from.roots.game.join(format!("save/slot-{number}")),
+            b"transfer fixture",
+        )?;
+    }
+
+    let open = |fixture: &Fixture, title: &str| -> Result<Archives> {
+        let mut archives = fixture.open()?.with_exchange_device(title);
+        archives.view_with_clearance(
+            &fixture.db,
+            fixture.install,
+            fixture.roots.clone(),
+            Some(RootIdentity::capture(&fixture.roots.game)?),
+            Some(Clearance {
+                entry: fixture.roots.game.join("start.exe"),
+                protected: Vec::new(),
+            }),
+        )?;
+        archives.exchange_context(title.into(), Vec::new());
+        finish(&mut archives, fixture)?;
+        edit(&mut archives, fixture, "manual-path", "save")?;
+        edit(&mut archives, fixture, "manual-add", "")?;
+        edit(&mut archives, fixture, "exchange-open", "")?;
+        Ok(archives)
+    };
+    let mut export = open(&from, "来源游戏")?;
+    let pick = edit(&mut export, &from, "exchange-export", "")?
+        .into_iter()
+        .find_map(|outcome| match outcome {
+            Outcome::Pick(pick) => Some(pick),
+            _ => None,
+        })
+        .unwrap();
+    let Pick::LocalDirectory(ticket) = pick else {
+        panic!("expected local directory picker");
+    };
+    assert!(export
+        .exchange_picked(Pick::LocalDirectory(ticket + 1), None)
+        .is_empty());
+    assert!(export
+        .exchange_focus(Some(wdeck_protocol::Role::Files), Some(pick))
+        .is_empty());
+    assert!(export.picker_matches(pick));
+    assert!(!export
+        .exchange_focus(Some(wdeck_protocol::Role::Shell), None)
+        .is_empty());
+    assert!(export.exchange_picked(pick, None).is_empty());
+    assert!(!export.picker_matches(pick));
+    edit(&mut export, &from, "exchange-open", "")?;
+    let pick = edit(&mut export, &from, "exchange-export", "")?
+        .into_iter()
+        .find_map(|outcome| match outcome {
+            Outcome::Pick(pick) => Some(pick),
+            _ => None,
+        })
+        .unwrap();
+    export.exchange_picked(
+        pick,
+        Some(PickedPath {
+            path: destination.clone(),
+            directory: true,
+        }),
+    );
+    finish(&mut export, &from)?;
+    assert_eq!(export.page().unwrap().title, "确认导出存档包");
+    edit(&mut export, &from, "exchange-confirm", "")?;
+    finish(&mut export, &from)?;
+    assert_eq!(export.page().unwrap().note, "存档包已发布");
+    let package = fs::read_dir(&destination)?.next().unwrap()?.path();
+
+    let mut import = open(&to, "本机游戏")?;
+    let pick = edit(&mut import, &to, "exchange-import", "")?
+        .into_iter()
+        .find_map(|outcome| match outcome {
+            Outcome::Pick(pick) => Some(pick),
+            _ => None,
+        })
+        .unwrap();
+    assert!(matches!(pick, Pick::LocalFile(_)));
+    import.exchange_picked(
+        pick,
+        Some(PickedPath {
+            path: package,
+            directory: false,
+        }),
+    );
+    finish(&mut import, &to)?;
+    let preview = import.page().unwrap();
+    let output = std::env::var_os("WD_SAVE_EXCHANGE_FIXTURE").map(PathBuf::from);
+    if let Some(path) = &output {
+        fs::create_dir_all(path)?;
+        fs::write(path.join("review.json"), serde_json::to_vec(&preview)?)?;
+    }
+    assert!(preview.note.contains("未经认证"));
+    assert_eq!(preview.cursor, "exchange-back");
+    assert_eq!(preview.field("exchange-game").unwrap().value, "本机游戏");
+    edit(&mut import, &to, "exchange-confirm", "")?;
+    finish(&mut import, &to)?;
+    assert_eq!(
+        fs::read(to.roots.game.join("save/記録"))?,
+        b"portable before"
+    );
+    edit(&mut import, &to, "exchange-restore", "")?;
+    finish(&mut import, &to)?;
+    assert_eq!(import.page().unwrap().title, "核对并恢复对端备份");
+    assert!(import
+        .page()
+        .unwrap()
+        .field("exchange-count")
+        .unwrap()
+        .value
+        .contains("保留 1"));
+    edit(&mut import, &to, "exchange-next", "")?;
+    assert!(import
+        .page()
+        .unwrap()
+        .field("exchange-path-13-0")
+        .unwrap()
+        .label
+        .contains("会保留"));
+    edit(&mut import, &to, "exchange-previous", "")?;
+    if let Some(path) = &output {
+        fs::write(
+            path.join("restore.json"),
+            serde_json::to_vec(&import.page().unwrap())?,
+        )?;
+    }
+    assert_eq!(import.page().unwrap().cursor, "exchange-back");
+    edit(&mut import, &to, "exchange-confirm", "")?;
+    finish(&mut import, &to)?;
+    assert_eq!(
+        fs::read(to.roots.game.join("save/記録"))?,
+        b"progress from source"
+    );
+    Ok(())
+}
+
 struct Fixture {
     _temp: TempDir,
     store: PathBuf,

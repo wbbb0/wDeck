@@ -348,6 +348,8 @@ impl Browser {
             Some(Pick::Entry) => "选择启动程序",
             Some(Pick::RepairEntry(_)) => "选择新的启动程序",
             Some(Pick::RepairDirectory(_)) => "选择原游戏的新位置",
+            Some(Pick::LocalFile(_)) => "选择本地文件",
+            Some(Pick::LocalDirectory(_)) => "选择本地文件夹",
             Some(Pick::Save) => "选择存档目录",
             Some(Pick::Root) | Some(Pick::Directory) => "选择文件夹",
             None if self.path.as_os_str().is_empty() => "位置",
@@ -432,7 +434,7 @@ impl Browser {
             return None;
         }
         if current {
-            if matches!(self.picker, Some(Pick::RepairEntry(_))) {
+            if matches!(self.picker, Some(Pick::RepairEntry(_) | Pick::LocalFile(_))) {
                 return None;
             }
             return self.actual.as_ref().map(|path| PickedPath {
@@ -442,16 +444,21 @@ impl Browser {
         }
         let item = self.selected()?;
         let allowed = match self.picker {
-            Some(Pick::Directory | Pick::Root | Pick::Save | Pick::RepairDirectory(_)) => {
-                item.directory
-            }
+            Some(
+                Pick::Directory
+                | Pick::Root
+                | Pick::Save
+                | Pick::RepairDirectory(_)
+                | Pick::LocalDirectory(_),
+            ) => item.directory,
             Some(
                 Pick::Icon
                 | Pick::Cover
                 | Pick::Logo
                 | Pick::Hero
                 | Pick::Entry
-                | Pick::RepairEntry(_),
+                | Pick::RepairEntry(_)
+                | Pick::LocalFile(_),
             ) => !item.directory,
             _ => true,
         };
@@ -587,6 +594,7 @@ impl Browser {
                         | Pick::Directory
                         | Pick::Save
                         | Pick::RepairDirectory(_)
+                        | Pick::LocalDirectory(_)
                 )
             )
         {
@@ -907,6 +915,12 @@ mod tests {
         assert_eq!(browser.selected().unwrap().name, "bin");
         assert!(browser.select(false).is_none());
         assert!(browser.select(true).is_none());
+        browser.picker = Some(Pick::LocalFile(41));
+        assert!(browser.select(false).is_none());
+        assert!(browser.select(true).is_none());
+        browser.picker = Some(Pick::LocalDirectory(41));
+        assert_eq!(browser.select(false).unwrap().path, Path::new("/game/bin"));
+        assert_eq!(browser.select(true).unwrap().path, Path::new("/game"));
         browser.picker = Some(Pick::RepairDirectory(42));
         assert_eq!(browser.select(false).unwrap().path, Path::new("/game/bin"));
         assert_eq!(browser.select(true).unwrap().path, Path::new("/game"));

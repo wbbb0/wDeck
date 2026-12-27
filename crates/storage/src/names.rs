@@ -33,7 +33,8 @@ pub(crate) fn component_key(name: &str) -> Result<String> {
     Ok(name.nfc().case_fold().nfc().collect())
 }
 
-pub(crate) fn path_key(path: &Path, max_depth: usize) -> Result<String> {
+/// Validate portable components and produce their normalized case-folded key.
+pub fn path_key(path: &Path, max_depth: usize) -> Result<String> {
     let mut keys = Vec::new();
     for part in path.components() {
         let Component::Normal(name) = part else {

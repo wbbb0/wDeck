@@ -1,5 +1,6 @@
 //! Actor-facing local save settings, snapshot browser, and restore actions.
 
+mod exchange;
 mod status;
 
 use anyhow::{ensure, Result};
@@ -310,6 +311,7 @@ pub enum Outcome {
     Notify(Toast),
     Close,
     SummaryChanged(Uuid),
+    Pick(wdeck_protocol::Pick),
 }
 
 pub struct Archives {
@@ -321,6 +323,8 @@ pub struct Archives {
     revision: u64,
     serial: u64,
     history_pending: BTreeMap<Uuid, u64>,
+    exchange_worker: Option<u64>,
+    exchange_device: String,
     history_checked: BTreeMap<Uuid, HistoryCheck>,
 }
 
@@ -370,6 +374,7 @@ struct View {
     locked: bool,
     recover_pending: bool,
     paths_checked: bool,
+    exchange: exchange::Form,
 }
 
 #[derive(Clone)]
@@ -427,6 +432,7 @@ enum Operation {
     Snapshot,
     Restore(Arc<SnapshotReview>),
     Recover,
+    Exchange,
 }
 
 #[derive(Default)]
@@ -443,6 +449,7 @@ struct WorkResult {
     change: Option<Change>,
     history: Option<status::Success>,
     paths_checked: bool,
+    exchange: Option<exchange::Complete>,
 }
 
 impl Archives {
@@ -461,6 +468,8 @@ impl Archives {
             revision: 0,
             serial: 0,
             history_pending: BTreeMap::new(),
+            exchange_worker: None,
+            exchange_device: String::new(),
             history_checked: BTreeMap::new(),
         })
     }
@@ -612,6 +621,7 @@ impl Archives {
             locked: false,
             recover_pending: false,
             paths_checked: false,
+            exchange: exchange::Form::default(),
         });
         self.start(Operation::Inspect);
         Ok(self.page().unwrap())
@@ -640,6 +650,9 @@ impl Archives {
             .is_some_and(|page| page.accepts(revision, key, &value))
         {
             return Ok(Vec::new());
+        }
+        if key.starts_with("exchange-") {
+            return Ok(self.exchange_field(key));
         }
         let current = self.active.as_mut().unwrap();
         let previous_policy = current.policy.clone();
@@ -790,12 +803,13 @@ impl Archives {
                     .strip_prefix("restore-")
                     .and_then(|id| Uuid::parse_str(id).ok())
                 {
-                    if current
-                        .visible_snapshots()
-                        .iter()
-                        .any(|snapshot| snapshot.id == id)
+                    if let Some(snapshot) = current.visible_snapshots().iter().find(|s| s.id == id)
                     {
-                        self.start(Operation::ReviewRestore(id));
+                        if snapshot.kind == SnapshotKind::Received {
+                            self.start_exchange(exchange::Job::ReviewRestore(id));
+                        } else {
+                            self.start(Operation::ReviewRestore(id));
+                        }
                         return Ok(self.updated());
                     }
                 }
@@ -824,6 +838,9 @@ impl Archives {
 
     pub fn back(&mut self) -> Vec<Outcome> {
         if let Some(view) = &mut self.active {
+            if exchange::go_back(view) {
+                return self.updated();
+            }
             if view.checking.is_some() {
                 if let Some(cancel) = view.read_cancel.take() {
                     cancel.cancel();
@@ -842,6 +859,9 @@ impl Archives {
 
     pub fn handle(&mut self, db: &Connection, event: WorkerEvent) -> Result<Vec<Outcome>> {
         self.workers.remove(&event.serial);
+        if matches!(event.operation, Operation::Exchange) {
+            return Ok(self.exchange_done(event));
+        }
         if let Operation::History { attempt, previous } = event.operation {
             if self.history_pending.get(&event.install) != Some(&event.serial) {
                 return Ok(Vec::new());
@@ -1150,6 +1170,7 @@ fn run(
         Err(error) => return Err(error),
     };
     let notice = match operation {
+        Operation::Exchange => unreachable!("exchange uses its own worker"),
         Operation::Inspect
         | Operation::History { .. }
         | Operation::ReviewRestore(_)
@@ -1294,6 +1315,9 @@ fn render(view: &View) -> Page {
     let mut page = Page::new(format!("saves:{}", view.install), "存档").style(Style::List);
     page.revision = view.revision;
     page.error = view.status.clone();
+    if view.exchange.is_open() {
+        return exchange::render(view, page);
+    }
     if busy {
         page.note = "正在处理存档".into();
     }
@@ -1516,6 +1540,9 @@ fn render(view: &View) -> Page {
                 || (selection.base == SaveBase::Prefix && roots.prefix.is_some())
         });
         page.push(clear.off(blocked || !clear_available));
+        if view.exchange.available() {
+            page.push(button("exchange-open", "跨设备存档").off(blocked));
+        }
     }
     page.push(button("refresh", "刷新").off(busy));
     if view
@@ -1587,6 +1614,7 @@ fn summary(snapshot: &Snapshot) -> String {
         SnapshotKind::BeforeRestore => "恢复前副本",
         SnapshotKind::BeforeClear => "清除前快照",
         SnapshotKind::BeforeUninstall => "卸载前快照",
+        SnapshotKind::Received => "对端存档备份",
     };
     format!(
         "{kind} · {} · {} 项",
@@ -1768,6 +1796,7 @@ mod tests {
             locked: false,
             recover_pending: true,
             paths_checked: false,
+            exchange: exchange::Form::default(),
         };
         let page = render(&view);
         assert!(page.fields.len() <= 256);

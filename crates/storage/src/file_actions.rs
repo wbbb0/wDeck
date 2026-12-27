@@ -1,9 +1,11 @@
 mod path;
 pub(crate) mod payload;
+mod recovery;
 mod recycle;
 pub mod transfer;
 
 pub use path::{private_component, Folder, ListedDirectory, Row};
+pub use recovery::{Preservation, PreservedPath};
 
 use crate::fs::{Dir, Stamp};
 use crate::operations::evidence::{Evidence, Location};
@@ -53,6 +55,8 @@ pub struct Intent {
     #[serde(default)]
     stage_room: Option<payload::StageRoom>,
     staged: Option<payload::Prepared>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preservation: Option<Preservation>,
     result: Option<Object>,
     retirement: Option<recycle::Ticket>,
     restore_ticket: Option<recycle::Ticket>,
@@ -97,7 +101,10 @@ impl Intent {
     }
 
     pub fn claims(&self) -> impl Iterator<Item = &Path> {
-        self.source().into_iter().chain(self.destination())
+        self.source()
+            .into_iter()
+            .chain(self.destination())
+            .chain(self.case_intermediate.as_ref().map(|at| at.path.as_path()))
     }
 
     pub fn keep_both(&mut self) -> Result<()> {
@@ -205,6 +212,7 @@ pub fn review(
         destination,
         stage_room: None,
         staged: None,
+        preservation: None,
         result: None,
         retirement: None,
         restore_ticket: None,
@@ -448,8 +456,19 @@ impl Intent {
         run: &Execution<'_>,
         checkpoint: &mut impl FnMut(&Self) -> Result<()>,
     ) -> Result<()> {
-        check_protection(self, run.protected, run.cancel)?;
+        run.cancel.check()?;
         let source = self.source.as_ref().ok_or_else(changed)?;
+        if let Some(previous) = self.retirement.as_ref() {
+            if previous.expected(run.cancel) {
+                self.phase = Phase::Retired;
+                return checkpoint(self);
+            }
+            // A partial operation may already have published the trash info.
+            // A new ticket must never replace that recovery evidence.
+            previous.unused(source, run.cancel)?;
+        }
+        check_protection(self, run.protected, run.cancel)?;
+        let mut guard = guard_object(source, run.cancel)?;
         let destination_guard = self
             .result
             .as_ref()
@@ -459,7 +478,6 @@ impl Intent {
         let ticket = recycle::prepare(run.home, source, run.protected, run.cancel)?;
         self.retirement = Some(ticket.record.clone());
         checkpoint(self)?;
-        let mut guard = guard_object(source, run.cancel)?;
         if let Some(guard) = destination_guard.as_ref() {
             guard.unchanged()?;
         }
@@ -519,6 +537,9 @@ impl Intent {
                 return Ok(());
             }
         }
+        if self.case_intermediate.is_some() && self.phase == Phase::Approved {
+            return self.inspect_case_rename(cancel);
+        }
         if let Some(destination) = &self.destination {
             let evidence = self
                 .result
@@ -557,25 +578,20 @@ impl Intent {
     }
 
     pub fn keep_visible(&mut self, cancel: &Cancellation) -> Result<()> {
+        if !self.complete() && self.case_intermediate.is_some() {
+            return self.keep_case_without_moving(cancel);
+        }
         self.inspect(cancel)?;
         if self.phase == Phase::Prepared && self.staged.is_some() {
             return self.discard_private_stage(cancel);
         }
-        if self.phase == Phase::Approved {
-            if let (Some(source), Some(intermediate)) = (&self.source, &self.case_intermediate) {
-                let candidate = Object {
-                    at: intermediate.clone(),
-                    evidence: source.evidence.clone(),
-                };
-                if payload::verify(source, true, cancel).is_err() {
-                    payload::verify(&candidate, true, cancel)?;
-                    let parent = source.at.open()?;
-                    source.at.require_empty(&parent)?;
-                    parent.rename_noreplace(intermediate.leaf()?, &parent, source.at.leaf()?)?;
-                    parent.sync()?;
-                    payload::verify(source, true, cancel)?;
-                }
+        if !self.complete() {
+            if !self.can_keep_visible() {
+                return Err(changed());
             }
+            self.verify_keep_recycle(cancel)?;
+        }
+        if self.phase == Phase::Approved {
             if let Some(room) = self.stage_room.as_ref() {
                 room.discard_empty(cancel)?;
                 self.stage_room = None;
@@ -589,11 +605,31 @@ impl Intent {
     }
 
     pub fn discard_private_stage(&mut self, cancel: &Cancellation) -> Result<()> {
-        if self.phase != Phase::Prepared {
+        self.discard_checked_stage(cancel, |_| Ok(()))
+    }
+
+    fn discard_checked_stage(
+        &mut self,
+        cancel: &Cancellation,
+        before_delete: impl FnOnce(&Self) -> Result<()>,
+    ) -> Result<()> {
+        if !self.can_discard_interrupted_copy() {
             return Err(changed());
         }
         let staged = self.staged.as_ref().ok_or_else(changed)?;
-        staged.discard(cancel)?;
+        let mut source_guard = self
+            .source
+            .as_ref()
+            .map(|source| guard_object(source, cancel))
+            .transpose()?
+            .flatten();
+        staged.discard(cancel, || {
+            before_delete(self)?;
+            if let Some(source) = self.source.as_ref() {
+                refresh_guard(&mut source_guard, source, cancel)?;
+            }
+            cancel.check()
+        })?;
         self.staged = None;
         self.stage_room = None;
         self.phase = Phase::KeptBoth;

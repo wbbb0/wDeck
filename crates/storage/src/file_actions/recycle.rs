@@ -22,6 +22,23 @@ impl Ticket {
             && payload::verify(&self.object, true, cancel).is_ok()
     }
 
+    pub(super) fn unused(&self, original: &Object, cancel: &Cancellation) -> Result<()> {
+        let trash = self.object.at.open()?;
+        let info = self.info.location.open()?;
+        self.object.at.require_empty(&trash)?;
+        self.info.location.require_empty(&info)?;
+        payload::verify(original, false, cancel)?;
+        self.object.at.validate_handle(&trash)?;
+        self.info.location.validate_handle(&info)?;
+        self.object.at.require_empty(&trash)?;
+        self.info.location.require_empty(&info)?;
+        cancel.check()
+    }
+
+    pub(super) fn info_path(&self) -> &Path {
+        &self.info.location.path
+    }
+
     pub fn restore(&self, target: &Location, cancel: &Cancellation) -> Result<()> {
         let source = self.object.at.open()?;
         let info = self.info.location.open()?;
@@ -68,19 +85,22 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
+    pub(super) fn publish_info(&self) -> Result<()> {
+        let at = &self.record.info.location;
+        let info = at.open()?;
+        at.require_empty(&info)?;
+        info.link_unnamed_file(&self.info, at.leaf()?)?;
+        info.sync()?;
+        self.record.info.check(at.read(&info)?.ok_or_else(changed)?)
+    }
+
     pub fn apply(self, object: &Object, cancel: &Cancellation) -> Result<()> {
         let source = object.at.open()?;
         let trash = self.record.object.at.open()?;
-        let info = self.record.info.location.open()?;
         self.record.object.at.require_empty(&trash)?;
-        self.record.info.location.require_empty(&info)?;
         relocation::same_mount(&source, &trash)?;
         cancel.check()?;
-        info.link_unnamed_file(&self.info, self.record.info.location.leaf()?)?;
-        info.sync()?;
-        self.record
-            .info
-            .check(self.record.info.location.read(&info)?.ok_or_else(changed)?)?;
+        self.publish_info()?;
         object
             .evidence
             .check(&object.at.read(&source)?.ok_or_else(changed)?, false)?;

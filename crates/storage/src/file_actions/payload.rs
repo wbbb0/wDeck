@@ -1,5 +1,5 @@
 use super::path::{changed, verify_tree_name, STAGING};
-use super::{Execution, Intent, Kind, Object};
+use super::{Execution, Intent, Kind, Object, PreservedPath};
 use crate::fs::{Dir, RootIdentity, Stamp};
 use crate::operations::evidence::{Evidence, Location};
 use crate::tree::{Tree, TreeWalk};
@@ -234,6 +234,51 @@ impl StageRoom {
     }
 }
 
+pub(super) fn observe_stage(
+    saved: Option<&StageRoom>,
+    target: &Location,
+    id: Uuid,
+    previous_root: Option<&RootIdentity>,
+) -> Result<(PreservedPath, Option<RootIdentity>)> {
+    let parent = target.open()?;
+    let root = match parent.child(OsStr::new(STAGING)) {
+        Ok(root) => root,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            target.validate_handle(&parent)?;
+            return Ok((PreservedPath::Missing, None));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    root.check_private()?;
+    let root_identity = RootIdentity::from_dir(&root)?;
+    if previous_root.is_some_and(|previous| previous != &root_identity) {
+        return Err(changed());
+    }
+    if let Some(saved) = saved {
+        if saved.root_path()?.parent() != target.path.parent()
+            || saved.owner != id
+            || saved.folder.file_name() != Some(OsStr::new(&id.to_string()))
+            || root_identity != saved.root
+        {
+            return Err(changed());
+        }
+    }
+    let name = id.to_string();
+    let located = root.has_name(OsStr::new(&name))?;
+    target.validate_handle(&parent)?;
+    if parent.child(OsStr::new(STAGING))?.identity()? != root.identity()? {
+        return Err(changed());
+    }
+    let state = if !located {
+        PreservedPath::Missing
+    } else if saved.is_some_and(|saved| saved.open().is_ok()) {
+        PreservedPath::Verified
+    } else {
+        PreservedPath::Present
+    };
+    Ok((state, Some(root_identity)))
+}
+
 fn write_owner(room: &Dir, id: Uuid) -> Result<()> {
     let owner = room.create_file(OsStr::new("owner"), 0o600)?;
     (&owner).write_all(id.to_string().as_bytes())?;
@@ -265,7 +310,11 @@ impl Prepared {
         published(&output, true, cancel)
     }
 
-    pub fn discard(&self, cancel: &Cancellation) -> Result<()> {
+    pub fn discard(
+        &self,
+        cancel: &Cancellation,
+        before_delete: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         cancel.check()?;
         let (root, room, owner) = self.room.open()?;
         let payload = self.object.at.leaf()?;
@@ -277,18 +326,26 @@ impl Prepared {
             return Err(changed());
         }
         let file = verify(&self.object, false, cancel)?;
-        let stamp = Stamp::of(&file.metadata()?);
-        if file.metadata()?.is_dir() {
+        let metadata = file.metadata()?;
+        let stamp = Stamp::of(&metadata);
+        let recheck = || -> Result<()> {
+            self.room.same_room(&root, &room)?;
+            if room.entries(3)? != names
+                || Stamp::of(&room.read(OsStr::new("owner"))?.metadata()?) != owner
+                || Stamp::of(&room.read(payload)?.metadata()?) != stamp
+            {
+                return Err(changed());
+            }
+            cancel.check()
+        };
+        if metadata.is_dir() {
             let dir = Dir::from_file(file)?;
             let tree = scan_directory(&dir, cancel)?;
             self.object
                 .evidence
                 .check_digest(tree.user_content_digest())?;
-            self.room.same_room(&root, &room)?;
-            let current = room.child(payload)?;
-            if current.identity()? != dir.identity()? {
-                return Err(changed());
-            }
+            before_delete()?;
+            recheck()?;
             for item in tree.items.iter().rev() {
                 cancel.check()?;
                 let (parent, leaf) = dir.path_parent(&item.path, false)?;
@@ -306,10 +363,8 @@ impl Prepared {
             }
             room.unlink(payload, true)?;
         } else {
-            self.room.same_room(&root, &room)?;
-            if Stamp::of(&room.read(payload)?.metadata()?) != stamp {
-                return Err(changed());
-            }
+            before_delete()?;
+            recheck()?;
             room.unlink(payload, false)?;
         }
         self.room.remove_owner_and_room(&root, &room, owner)

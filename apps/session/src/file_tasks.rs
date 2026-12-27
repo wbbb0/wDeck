@@ -1,12 +1,18 @@
 use super::*;
-use crate::workers::directory::FileActionPage;
-use std::{path::Path, sync::Arc};
+use crate::{
+    library_transfer::{acknowledgement, ControlRequest},
+    workers::directory::FileActionPage,
+};
+use std::{cell::Cell, path::Path, sync::Arc};
 use wdeck_protocol::{FileActionCommand, FileActionEvent, FileActionKind};
-use wdeck_storage::file_actions::{self as storage, Folder, Intent, Kind, Phase, Row};
+use wdeck_storage::file_actions::{
+    self as storage, Folder, Intent, Kind, Phase, PreservedPath, Row,
+};
 use wdeck_storage::{Cancellation, Issue, WorkOptions};
 
 const MAX_HISTORY: usize = 128;
 const MAX_HISTORY_BYTES: usize = 8 * 1024 * 1024;
+const RECOVERY_RECORD_HEADROOM: usize = 2048;
 const MAX_AGE: i64 = 30 * 24 * 60 * 60 * 1000;
 const MARK_TIME: Duration = Duration::from_secs(15 * 60);
 
@@ -70,6 +76,8 @@ enum View {
     History(usize),
     Details(uuid::Uuid),
     Keep(uuid::Uuid),
+    RestoreName(uuid::Uuid),
+    DiscardStage(uuid::Uuid),
     Retire(uuid::Uuid),
     Forget(uuid::Uuid),
 }
@@ -81,8 +89,10 @@ struct Reading {
 
 struct Running {
     id: uuid::Uuid,
+    run: uuid::Uuid,
     protected: Vec<PathBuf>,
-    writes: bool,
+    kind: RunKind,
+    last_control: u64,
     cancel: Cancellation,
     progress: Option<wdeck_storage::Progress>,
 }
@@ -90,8 +100,8 @@ struct Running {
 pub(super) enum Report {
     Reviewed(u64, Result<Intent>),
     Progress(uuid::Uuid, wdeck_storage::Progress),
-    Checkpoint(Intent, Sender<bool>),
-    Finished(Intent, Result<()>),
+    Checkpoint(uuid::Uuid, ControlRequest, Intent, Sender<bool>),
+    Finished(uuid::Uuid, Intent, Result<()>),
 }
 
 pub(super) struct FileTasks {
@@ -212,7 +222,7 @@ impl FileTasks {
     }
 
     pub(super) fn steam_protection_changed(&self, complete: bool, added: &[PathBuf]) {
-        if let Some(run) = self.running.as_ref().filter(|run| run.writes) {
+        if let Some(run) = self.running.as_ref().filter(|run| run.kind.writes()) {
             let paths = self
                 .records
                 .get(&run.id)
@@ -278,6 +288,17 @@ impl FileTasks {
         })
     }
 
+    fn take_finished(&mut self, token: uuid::Uuid, id: uuid::Uuid) -> Option<Running> {
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|run| run.run == token && run.id == id)
+        {
+            return self.running.take();
+        }
+        None
+    }
+
     fn forget_record(&mut self, db: &rusqlite::Connection, id: uuid::Uuid) -> Result<()> {
         self.marker(id, true)?;
         db.execute(
@@ -296,6 +317,7 @@ impl FileTasks {
                 .values()
                 .filter(|record| {
                     record.settled
+                        && !record.intent.has_preserved_stage()
                         && record
                             .intent
                             .undo_of()
@@ -363,7 +385,14 @@ impl FileTasks {
             |r| r.get(0),
         )?;
         ensure!(
-            other_bytes as usize + data.len() <= MAX_HISTORY_BYTES,
+            other_bytes as usize
+                + data.len()
+                + if !settled && !self.records.contains_key(&id) {
+                    RECOVERY_RECORD_HEADROOM
+                } else {
+                    0
+                }
+                <= MAX_HISTORY_BYTES,
             "file operation journal is full"
         );
         let updated = db::now();
@@ -472,10 +501,39 @@ impl FileTasks {
                     if let Some(path) = intent.destination() {
                         page.path("organize-target", "目标", path);
                     }
-                    if !record.settled {
+                    if let Some(preservation) = intent.preservation() {
+                        if let Some(state) = preservation.source {
+                            page.push(observation(
+                                "organize-original-state",
+                                "来源 · 结算时",
+                                state,
+                            ));
+                        }
+                        page.push(observation(
+                            "organize-output-state",
+                            "目标 · 结算时",
+                            preservation.destination,
+                        ));
+                        if let Some(state) = preservation.stage {
+                            if let Some(path) = intent.preserved_stage_path() {
+                                page.path("organize-staging", "保留的暂存位置", &path);
+                            }
+                            page.push(observation(
+                                "organize-stage-state",
+                                "暂存 · 最近核对",
+                                state,
+                            ));
+                        }
+                    } else if !record.settled {
                         if let Some(path) = intent.staging_path() {
                             page.path("organize-staging", "本次暂存位置", path);
                         }
+                        if let Some(path) = intent.case_intermediate_path() {
+                            page.path("organize-interim", "改名中间位置", path);
+                        }
+                    }
+                    if let Some(path) = intent.recycle_receipt_path() {
+                        page.path("organize-trash-receipt", "关联的回收票据位置", path);
                     }
                     if let Some(job) = self.running.as_ref().filter(|job| job.id == *id) {
                         if let Some(progress) = job.progress {
@@ -485,10 +543,24 @@ impl FileTasks {
                         page.push(action("organize-stop", "请求取消"));
                     } else if !record.settled {
                         page.push(action("organize-recheck", "重新核对"));
-                        page.push(action("organize-keep", "保留现在的文件"));
+                        if intent.can_recover_case_rename() {
+                            page.push(action("organize-restore-name", "核对并恢复原名"));
+                        }
+                        if intent.can_preserve_interrupted_copy() {
+                            page.push(action("organize-keep", "保留暂存并结束"));
+                            if intent.can_discard_interrupted_copy() {
+                                page.push(action("organize-discard-stage", "核验并清理本次暂存"));
+                            }
+                        } else if intent.can_keep_visible() {
+                            page.push(action("organize-keep", "保留现在的文件"));
+                        }
                         if intent.has_published_copy() {
                             page.push(action("organize-retire", "核对并处理旧源"));
                         }
+                    } else if intent.has_preserved_stage() {
+                        page.push(action("organize-stage-recheck", "复核暂存位置"));
+                    } else if intent.preservation().is_some() {
+                        page.push(action("organize-forget", "移除此条记录"));
                     } else if intent.admits_undo()
                         && db::now() - record.updated <= MAX_AGE
                         && !self
@@ -523,17 +595,82 @@ impl FileTasks {
                     action("organize-retire-confirm", "确认处理旧源").confirm(Emphasis::Warning),
                 );
             }
-            View::Forget(_) => {
+            View::Forget(id) => {
                 page.style = Style::Confirm;
-                page.title = "放弃撤销？".into();
-                page.note = "放弃从操作记录撤销，保留当前文件和回收站内容。".into();
-                page.push(action("organize-forget-confirm", "放弃撤销").confirm(Emphasis::Warning));
+                if self
+                    .records
+                    .get(id)
+                    .is_some_and(|record| record.intent.preservation().is_some())
+                {
+                    page.title = "移除此条操作记录？".into();
+                    page.note = "原位置已核对未发现暂存，移除记录只影响历史显示。".into();
+                    page.push(
+                        action("organize-forget-confirm", "移除记录").confirm(Emphasis::Warning),
+                    );
+                } else {
+                    page.title = "放弃撤销？".into();
+                    page.note = "放弃从操作记录撤销，保留当前文件和回收站内容。".into();
+                    page.push(
+                        action("organize-forget-confirm", "放弃撤销").confirm(Emphasis::Warning),
+                    );
+                }
             }
-            View::Keep(_) => {
+            View::Keep(id) => {
                 page.style = Style::Confirm;
-                page.title = "保留现在的文件".into();
-                page.note = "结算此项操作，已发布的文件和原件均保留。".into();
+                if self
+                    .records
+                    .get(id)
+                    .is_some_and(|record| record.intent.can_preserve_interrupted_copy())
+                {
+                    page.title = "保留暂存并结束？".into();
+                    page.note = "核对目前可见的位置，保留现有的源、目标和暂存。确认后可重新发起操作。暂存仍占空间，可从记录查看位置，在系统文件管理中核对后再移除。".into();
+                } else {
+                    page.title = "保留现在的文件".into();
+                    page.note = if self
+                        .records
+                        .get(id)
+                        .is_some_and(|record| record.intent.case_intermediate_path().is_some())
+                    {
+                        "保留当前可见的名称和内容。若文件仍在中间位置，请从记录确认恢复原名。"
+                            .into()
+                    } else {
+                        "结算此项操作，已发布的文件和原件均保留。".into()
+                    };
+                }
                 page.push(action("organize-keep-confirm", "确认保留").confirm(Emphasis::Primary));
+            }
+            View::DiscardStage(id) => {
+                page.style = Style::Confirm;
+                page.title = "核验并清理本次暂存？".into();
+                page.note = "只清理这一次已完整校验的暂存。若原件、暂存或磁盘身份无法确认，请保留现有文件。".into();
+                if let Some(path) = self
+                    .records
+                    .get(id)
+                    .and_then(|record| record.intent.staging_path())
+                {
+                    page.path("organize-staging", "将核验的暂存位置", path);
+                }
+                page.push(
+                    action("organize-discard-stage-confirm", "确认核验并清理")
+                        .confirm(Emphasis::Warning),
+                );
+            }
+            View::RestoreName(id) => {
+                page.style = Style::Confirm;
+                page.title = "恢复改名前的名称？".into();
+                page.note =
+                    "仅在中间位置的文件身份和内容均可核对且原名空闲时恢复。已有文件会保留。".into();
+                if let Some(path) = self
+                    .records
+                    .get(id)
+                    .and_then(|record| record.intent.source())
+                {
+                    page.path("organize-source", "原名和位置", path);
+                }
+                page.push(
+                    action("organize-restore-name-confirm", "确认核对并恢复")
+                        .confirm(Emphasis::Warning),
+                );
             }
         }
         page.push(action("organize-close", "返回").cancel());
@@ -556,6 +693,16 @@ fn state_label(record: &Record) -> &str {
         Phase::Done => "已完成",
         Phase::KeptBoth => "当前文件已保留",
     }
+}
+
+fn observation(key: &str, label: &str, state: PreservedPath) -> Field {
+    let value = match state {
+        PreservedPath::Missing => "原位置未发现",
+        PreservedPath::Present => "存在，身份未确认",
+        PreservedPath::Verified => "已确认此任务记录的对象",
+        PreservedPath::Unavailable => "位置暂不可核对",
+    };
+    Field::new(key, label).value(value).readonly()
 }
 
 fn action(key: impl Into<String>, label: impl Into<String>) -> Field {
@@ -599,6 +746,23 @@ enum RunKind {
     Recheck,
     Retire,
     Keep,
+    PreserveCopy,
+    RecheckStage,
+    RestoreName,
+    DiscardStage,
+}
+
+impl RunKind {
+    fn writes(self) -> bool {
+        matches!(
+            self,
+            Self::Execute | Self::Retire | Self::RestoreName | Self::DiscardStage
+        )
+    }
+
+    fn preservation_only(self) -> bool {
+        matches!(self, Self::PreserveCopy | Self::RecheckStage)
+    }
 }
 
 impl Core {
@@ -800,7 +964,48 @@ impl Core {
                     .context("file action is unavailable")?
                     .intent
                     .clone();
-                return self.run_file_action(intent, RunKind::Keep);
+                let kind = if intent.can_preserve_interrupted_copy() {
+                    RunKind::PreserveCopy
+                } else {
+                    RunKind::Keep
+                };
+                return self.run_file_action(intent, kind);
+            }
+            ("organize-stage-recheck", Some(View::Details(id))) => {
+                let intent = self
+                    .files_tasks
+                    .records
+                    .get(&id)
+                    .context("file action is unavailable")?
+                    .intent
+                    .clone();
+                return self.run_file_action(intent, RunKind::RecheckStage);
+            }
+            ("organize-discard-stage", Some(View::Details(id))) => {
+                self.files_tasks.view = Some(View::DiscardStage(id));
+            }
+            ("organize-discard-stage-confirm", Some(View::DiscardStage(id))) => {
+                let intent = self
+                    .files_tasks
+                    .records
+                    .get(&id)
+                    .context("file action is unavailable")?
+                    .intent
+                    .clone();
+                return self.run_file_action(intent, RunKind::DiscardStage);
+            }
+            ("organize-restore-name", Some(View::Details(id))) => {
+                self.files_tasks.view = Some(View::RestoreName(id));
+            }
+            ("organize-restore-name-confirm", Some(View::RestoreName(id))) => {
+                let intent = self
+                    .files_tasks
+                    .records
+                    .get(&id)
+                    .context("file action is unavailable")?
+                    .intent
+                    .clone();
+                return self.run_file_action(intent, RunKind::RestoreName);
             }
             ("organize-undo", Some(View::Details(id))) => {
                 let intent = self
@@ -823,12 +1028,16 @@ impl Core {
                     .files_tasks
                     .records
                     .get(&id)
-                    .filter(|record| record.settled)
+                    .filter(|record| record.settled && !record.intent.has_preserved_stage())
                 {
-                    let mut intent = record.intent.clone();
-                    intent.reversible = false;
-                    self.files_tasks
-                        .record(&self.db, intent, true, "已放弃撤销".into())?;
+                    if record.intent.preservation().is_some() {
+                        self.files_tasks.forget_record(&self.db, id)?;
+                    } else {
+                        let mut intent = record.intent.clone();
+                        intent.reversible = false;
+                        self.files_tasks
+                            .record(&self.db, intent, true, "已放弃撤销".into())?;
+                    }
                 }
                 self.files_tasks.view = Some(View::History(0));
             }
@@ -873,7 +1082,7 @@ impl Core {
     }
 
     fn run_file_action(&mut self, intent: Intent, kind: RunKind) -> Result<()> {
-        let writes = matches!(kind, RunKind::Execute | RunKind::Retire);
+        let writes = kind.writes();
         if writes && !self.steam_mutations_allowed() {
             self.inform(crate::catalog::STEAM_PROTECTION_INCOMPLETE);
             return Ok(());
@@ -896,10 +1105,13 @@ impl Core {
         self.update_file_claims()?;
         let protected = self.file_protected(Some(id));
         let cancel = Cancellation::default();
+        let token = uuid::Uuid::new_v4();
         self.files_tasks.running = Some(Running {
             id,
+            run: token,
             protected: protected.clone(),
-            writes,
+            kind,
+            last_control: 0,
             cancel: cancel.clone(),
             progress: None,
         });
@@ -913,7 +1125,7 @@ impl Core {
                 match crate::catalog::live_steam_protection(protected) {
                     Ok(roots) => roots,
                     Err(error) => {
-                        let _ = output.send(Report::Finished(intent, Err(error)));
+                        let _ = output.send(Report::Finished(token, intent, Err(error)));
                         return;
                     }
                 }
@@ -923,7 +1135,7 @@ impl Core {
             let progress = output.clone();
             let options = WorkOptions {
                 progress: Some(Arc::new(move |progress_update| {
-                    let _ = progress.try_send(Report::Progress(id, progress_update));
+                    let _ = progress.try_send(Report::Progress(token, progress_update));
                 })),
                 ..Default::default()
             };
@@ -934,20 +1146,17 @@ impl Core {
                 options: &options,
                 source_scope: None,
             };
+            let counter = Cell::new(0);
             let checkpoint = |state: &Intent| -> Result<()> {
-                let (send, receive) = bounded(1);
-                output
-                    .send_timeout(
-                        Report::Checkpoint(state.clone(), send),
-                        Duration::from_secs(4),
-                    )
-                    .map_err(|_| anyhow::anyhow!("file action session retired"))?;
-                ensure!(
-                    receive
-                        .recv_timeout(Duration::from_secs(4))
-                        .unwrap_or(false),
-                    "file action lease retired"
-                );
+                let sequence = counter.get() + 1;
+                counter.set(sequence);
+                cancel.check()?;
+                acknowledgement(
+                    &output,
+                    sequence,
+                    Duration::from_secs(4),
+                    |control, accept| Report::Checkpoint(token, control, state.clone(), accept),
+                )?;
                 if writes && !state.complete() && state.phase != Phase::Retired {
                     crate::catalog::recheck_steam_scope(&protected, state.claims())?;
                 }
@@ -958,8 +1167,12 @@ impl Core {
                 RunKind::Recheck => intent.inspect(&cancel),
                 RunKind::Retire => intent.finish_cross_volume(&run, checkpoint),
                 RunKind::Keep => intent.keep_visible(&cancel),
+                RunKind::PreserveCopy => intent.preserve_interrupted_copy(&cancel),
+                RunKind::RecheckStage => intent.recheck_preserved_stage(&cancel),
+                RunKind::RestoreName => intent.recover_case_rename(&run, checkpoint),
+                RunKind::DiscardStage => intent.discard_interrupted_copy(&run, checkpoint),
             };
-            let _ = output.send(Report::Finished(intent, result));
+            let _ = output.send(Report::Finished(token, intent, result));
         });
         Ok(())
     }
@@ -996,22 +1209,30 @@ impl Core {
                 }
                 self.files_tasks.present(&self.ui);
             }
-            Report::Progress(id, progress) => {
-                if let Some(running) = self.files_tasks.running.as_mut().filter(|job| job.id == id)
+            Report::Progress(token, progress) => {
+                if let Some(running) = self
+                    .files_tasks
+                    .running
+                    .as_mut()
+                    .filter(|job| job.run == token && !job.cancel.is_cancelled())
                 {
+                    let id = running.id;
                     running.progress = Some(progress);
                     if matches!(self.files_tasks.view, Some(View::Details(view)) if view == id) {
                         self.files_tasks.present(&self.ui);
                     }
                 }
             }
-            Report::Checkpoint(intent, answer) => {
+            Report::Checkpoint(token, control, intent, answer) => {
                 let id = intent.id();
                 let current = self.file_protected(Some(id));
-                let approved = self.files_tasks.running.as_ref().is_some_and(|running| {
+                let approved = self.files_tasks.running.as_mut().is_some_and(|running| {
                     running.id == id
+                        && running.run == token
                         && running.protected == current
                         && !running.cancel.is_cancelled()
+                        && running.kind.writes()
+                        && control.claim(&mut running.last_control)
                 });
                 let accepted = approved
                     && self.steam_mutations_allowed()
@@ -1026,20 +1247,36 @@ impl Core {
                     self.files_tasks.present(&self.ui);
                 }
             }
-            Report::Finished(intent, result) => {
+            Report::Finished(token, intent, result) => {
                 let id = intent.id();
-                if self
-                    .files_tasks
-                    .running
-                    .take()
-                    .is_none_or(|running| running.id != id)
-                {
+                let Some(run) = self.files_tasks.take_finished(token, id) else {
+                    return Ok(());
+                };
+                let cancelled = run.cancel.is_cancelled();
+                if run.kind.preservation_only() && (cancelled || result.is_err()) {
+                    self.local_banner(
+                        "文件操作",
+                        if cancelled {
+                            "已取消核对，现有文件和记录保留"
+                        } else {
+                            "未能核对暂存，现有文件和记录保留"
+                        },
+                    );
+                    if matches!(self.files_tasks.view, Some(View::Details(view)) if view == id) {
+                        self.files_tasks.present(&self.ui);
+                    }
                     return Ok(());
                 }
-                let ok = result.is_ok();
-                let note = result
-                    .err()
-                    .map_or_else(String::new, |error| file_error(&error).into());
+                let ok = result.is_ok() && !cancelled;
+                let note = if cancelled {
+                    "已请求取消，已核对的文件状态会保留".into()
+                } else {
+                    match result {
+                        Err(error) => file_error(&error).into(),
+                        Ok(()) if !intent.complete() => "尚未确认完成，请核对或保留当前文件".into(),
+                        Ok(()) => String::new(),
+                    }
+                };
                 if self
                     .files_tasks
                     .record(&self.db, intent.clone(), intent.complete(), note)
@@ -1050,7 +1287,7 @@ impl Core {
                     return Ok(());
                 }
                 self.update_file_claims()?;
-                if intent.complete() {
+                if intent.complete() && !run.kind.preservation_only() {
                     let paths = intent
                         .claims()
                         .filter_map(Path::parent)
@@ -1071,7 +1308,17 @@ impl Core {
                 }
                 self.local_banner(
                     "文件操作",
-                    if intent.complete() {
+                    if cancelled {
+                        "已请求取消，请从操作记录核对文件状态"
+                    } else if matches!(run.kind, RunKind::PreserveCopy) {
+                        "已结束，可从操作记录查看保留的位置"
+                    } else if matches!(run.kind, RunKind::RecheckStage) {
+                        if intent.has_preserved_stage() {
+                            "暂存仍需保留，可从操作记录查看"
+                        } else {
+                            "在原位置未发现暂存，可从操作记录移除此条"
+                        }
+                    } else if intent.complete() {
                         "已处理，可从文件管理查看记录"
                     } else {
                         "请核对当前文件和目标位置"
@@ -1102,6 +1349,89 @@ fn file_error(error: &anyhow::Error) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_stage_survives_restart_and_pruning_but_does_not_reserve_the_target() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir()?;
+        let db = rusqlite::Connection::open_in_memory()?;
+        install_schema(&db)?;
+        let folder = Folder::capture(root.path(), root.path())?;
+        let cancel = Cancellation::default();
+        let mut intent = storage::review(
+            storage::Request {
+                kind: Kind::NewFile,
+                source: None,
+                target: Some((&folder, "new.txt")),
+            },
+            &[],
+            &cancel,
+        )?;
+        let id = intent.id();
+        let path = root.path().join(".wdeck-file-actions").join(id.to_string());
+        std::fs::create_dir_all(&path)?;
+        std::fs::set_permissions(
+            path.parent().context("stage root")?,
+            std::fs::Permissions::from_mode(0o700),
+        )?;
+        std::fs::write(path.join("payload"), b"unverified")?;
+        let mut tasks = FileTasks::open(&db, root.path(), None)?;
+        tasks.record(&db, intent.clone(), false, String::new())?;
+        assert_eq!(tasks.claims(), [root.path().join("new.txt")]);
+        intent.preserve_interrupted_copy(&cancel)?;
+        tasks.record(&db, intent, true, String::new())?;
+        let mut reboot = FileTasks::open(&db, root.path(), None)?;
+        assert!(reboot.claims().is_empty());
+        let record = reboot
+            .records
+            .get_mut(&id)
+            .context("missing retained record")?;
+        assert!(record.settled);
+        assert_eq!(record.intent.preserved_stage_path(), Some(path.clone()));
+        record.updated = db::now() - MAX_AGE - 1;
+        reboot.trim_history(&db, 0)?;
+        assert!(reboot.records.contains_key(&id));
+        assert_eq!(std::fs::read(path.join("payload"))?, b"unverified");
+        std::fs::remove_file(path.join("payload"))?;
+        std::fs::remove_dir(path)?;
+        let mut retained = reboot
+            .records
+            .get(&id)
+            .context("missing retained record")?
+            .intent
+            .clone();
+        retained.recheck_preserved_stage(&cancel)?;
+        assert!(retained.preserved_stage_path().is_none());
+        reboot.forget_record(&db, id)?;
+        assert!(!FileTasks::open(&db, root.path(), None)?
+            .records
+            .contains_key(&id));
+        Ok(())
+    }
+
+    #[test]
+    fn a_same_operation_late_finish_leaves_the_new_execution_in_place() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = rusqlite::Connection::open_in_memory()?;
+        install_schema(&db)?;
+        let mut tasks = FileTasks::open(&db, root.path(), None)?;
+        let id = uuid::Uuid::new_v4();
+        let current = uuid::Uuid::new_v4();
+        tasks.running = Some(Running {
+            id,
+            run: current,
+            protected: Vec::new(),
+            kind: RunKind::PreserveCopy,
+            last_control: 0,
+            cancel: Cancellation::default(),
+            progress: None,
+        });
+        assert!(tasks.take_finished(uuid::Uuid::new_v4(), id).is_none());
+        assert!(tasks.take_finished(current, uuid::Uuid::new_v4()).is_none());
+        assert!(tasks.take_finished(current, id).is_some());
+        assert!(tasks.take_finished(current, id).is_none());
+        Ok(())
+    }
 
     #[test]
     fn history_preserves_pending_and_spares_a_slot_for_undo() -> Result<()> {

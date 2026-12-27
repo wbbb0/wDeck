@@ -137,7 +137,7 @@ impl ControlRequest {
         self.available.store(false, Ordering::Release);
     }
 
-    fn claim(&self, last: &mut u64) -> bool {
+    pub(super) fn claim(&self, last: &mut u64) -> bool {
         if self.sequence <= *last
             || Instant::now() >= self.expires
             || !self.available.swap(false, Ordering::AcqRel)
@@ -1594,11 +1594,11 @@ fn text(error: &anyhow::Error) -> &'static str {
     }
 }
 
-fn acknowledgement(
-    sender: &Sender<Report>,
+pub(super) fn acknowledgement<T>(
+    sender: &Sender<T>,
     sequence: u64,
     ttl: Duration,
-    report: impl FnOnce(ControlRequest, Sender<bool>) -> Report,
+    report: impl FnOnce(ControlRequest, Sender<bool>) -> T,
 ) -> Result<()> {
     let request = ControlRequest::new(sequence, ttl);
     let (accept, receive) = bounded(1);

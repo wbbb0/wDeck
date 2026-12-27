@@ -679,10 +679,12 @@ impl Core {
             let launched = self.monitor.launch_timer.as_ref().unwrap_or(&never);
             let motion = self.monitor.motion.timer.as_ref().unwrap_or(&never);
             let keyboard = self.control.keyboard.events();
+            let keyboard_exit = self.control.keyboard.exit.as_ref().unwrap_or(&never);
             crossbeam_channel::select! {
                 recv(self.disk.scan)->report=>self.disk_report(report.ok())?,
                 recv(self.disk.work)->event=>self.disk_completion(event.ok())?,
                 recv(keyboard)->event=>self.keyboard_hint(event.ok())?,
+                recv(keyboard_exit)->_=>self.finish_keyboard_exit()?,
                 recv(motion)->_=>self.finish_motion()?,
                 recv(preview)->_=>self.capture_stable_preview(),
                 recv(ticker)->_=>self.tick()?,

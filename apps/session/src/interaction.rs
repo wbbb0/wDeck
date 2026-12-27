@@ -753,7 +753,7 @@ impl Core {
         self.hide_unused_passive_shell()
     }
     pub(super) fn hide_unused_passive_shell(&mut self) -> Result<()> {
-        if self.control.keyboard.busy()
+        if self.control.keyboard.holds_surface()
             || self.notice.is_some()
             || self.deferred_toast.is_some()
             || self.volume_needs_passive_shell()

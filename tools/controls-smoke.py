@@ -232,9 +232,29 @@ def exercise_keyboard(app, temporary):
         link.settimeout(4)
         activation = dict(generation=2, active=False, visible=True, task="shell")
         smoke.send(link, {"Activation": activation})
+        smoke.send(link, {"Theme": {"light": True}})
+
+        def slide(start, end, *, bottom_edge=False):
+            # The light keyboard's left gutter stays solid even on the Fn page.
+            # A transparent pixel outside the panel is black on this X server.
+            edges = []
+            until = time.monotonic() + .33
+            while time.monotonic() < until:
+                gutter = ImageGrab.grab(bbox=(8, 0, 9, 720)).convert("L")
+                pixels = gutter.tobytes()
+                if bottom_edge:
+                    pixels = pixels[::-1]
+                edge = next((y for y, value in enumerate(pixels) if value > 160), 720)
+                edges.append(edge)
+                time.sleep(.007)
+            lo, hi = sorted((start, end))
+            assert any(lo + 4 < y < hi - 4 for y in edges), (start, end, edges)
+            assert abs(edges[-1] - end) < 4, (start, end, edges)
+
+        time.sleep(.1)
         smoke.send(link, {"TouchKeyboard": {"token": 71}})
         ping(link, 801)
-        time.sleep(.25)
+        slide(720, 353)
 
         scale = min(1280 / 960, 720 / 536)
         height = 720 * .51
@@ -284,7 +304,8 @@ def exercise_keyboard(app, temporary):
         pad("rb")
         chord("left")
         chord("right")
-        click(9.75, 4)
+        smoke.xd("mousemove", *point(9.75, 4), "mousedown", 1, "mouseup", 1)
+        slide(353, 0)
         at_top = True
         click(2.2, 2)
         chord("a")
@@ -294,7 +315,8 @@ def exercise_keyboard(app, temporary):
         click(1.7, 0)
         chord("f2")
         click(8.75, 4)
-        click(9.75, 4)
+        smoke.xd("mousemove", *point(9.75, 4), "mousedown", 1, "mouseup", 1)
+        slide(0, 353)
         at_top = False
         pad("lt")
         smoke.send(link, {"KeyboardReset": {"token": 71}})
@@ -304,6 +326,7 @@ def exercise_keyboard(app, temporary):
         expect(link, {"HideKeyboard": {"token": 71}})
         smoke.send(link, {"TouchKeyboard": {"token": 0}})
         ping(link, 802)
+        slide(353, 720)
         click(2.2, 2)
         ping(link, 803)
         print("Passive keyboard touch, pad, both layers, repeat, moves and dismissal passed")
@@ -321,6 +344,31 @@ def exercise_keyboard(app, temporary):
             time.sleep(.24)
             return ImageGrab.grab().convert("RGB")
 
+        grant(78)
+        slide(720, 353)
+        smoke.xd("mousemove", *point(9.75, 4), "mousedown", 1, "mouseup", 1)
+        slide(353, 0)
+        grant(0)
+        pad("a", token=78)
+        ping(link, 821)
+        slide(353, 720, bottom_edge=True)
+        # Fresh open resets the dock. Reversing an unfinished exit keeps it
+        # on screen and rejects the previous grant.
+        grant(79)
+        slide(720, 353)
+        grant(0)
+        time.sleep(.045)
+        grant(80)
+        pad("x", token=79)
+        pad("x", token=80)
+        chord("backspace", token=80)
+        time.sleep(.23)
+        click(2.2, 2)
+        chord("a", token=80)
+        grant(0)
+        time.sleep(.2)
+        print("Animated keyboard entrance, both docks, exits and reentry passed")
+        smoke.send(link, {"Theme": {"reduced": True}})
         grant(72)
         ping(link, 805)
         click(9.75, 4)

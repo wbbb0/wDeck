@@ -568,7 +568,10 @@ impl Context {
         self.w.set_secret(secret);
         self.keyboard = Keyboard::default();
         self.keyboard.render(&self.w);
-        self.w.set_keyboard_top(false);
+        if self.w.get_keyboard_progress() <= 0. {
+            self.w.set_keyboard_top(false);
+            let _ = self.w.get_keyboard_dock();
+        }
         self.w.set_editor_title(title.into());
         self.w
             .set_value(if secret { "".into() } else { initial.into() });
@@ -576,6 +579,7 @@ impl Context {
             self.status.auto_keyboard || (!self.pointer_action && !self.status.bottom_keyboard),
         );
         self.w.set_editing(true);
+        let _ = self.w.get_keyboard_progress();
         self.publish_editor();
     }
     fn publish_editor(&mut self) {
@@ -594,7 +598,9 @@ impl Context {
         if self.w.get_editor_keys() != show {
             self.keyboard.reset();
             self.keyboard.render(&self.w);
+            let _ = self.w.get_keyboard_progress();
             self.w.set_editor_keys(show);
+            let _ = self.w.get_keyboard_progress();
             self.publish_editor();
         }
     }
@@ -608,7 +614,9 @@ impl Context {
         self.w.set_secret(false);
         self.w.set_editing(false);
         self.w.set_editor_keys(false);
+        let _ = self.w.get_keyboard_progress();
         self.keyboard.reset();
+        self.keyboard.render(&self.w);
         self.publish_editor();
     }
     fn cancel_order(&mut self) {

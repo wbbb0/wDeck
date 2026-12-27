@@ -235,6 +235,25 @@ export component Deck inherits Window {
     in property <bool> main-alt;
     in property <bool> main-shortcuts;
     private property <length> keyboard-height:self.height*0.51;
+    private property <bool> keyboard-live: (main-keyboard && !active)
+        || (editing && editor-keys && !sidebar-view);
+    // Keep one motion timeline across the live keyboard and the sidebar's
+    // inert copy. Neither the visual tail nor its position grants input.
+    private property <bool> keyboard-shown: keyboard-live || keyboard-backdrop;
+    out property <float> keyboard-progress: keyboard-shown ? 1 : 0;
+    animate keyboard-progress {
+        duration: Palette.reduced ? 0ms : root.keyboard-shown ? 175ms : 125ms;
+        easing: cubic-bezier(0.2,0.78,0.23,1);
+    }
+    out property <float> keyboard-dock: keyboard-top ? 1 : 0;
+    animate keyboard-dock {
+        duration: Palette.reduced || root.keyboard-progress<=0 ? 0ms : 195ms;
+        easing: cubic-bezier(0.22,0.75,0.22,1);
+    }
+    private property <length> keyboard-y: (self.height - keyboard-height)*(1 - keyboard-dock)
+        + keyboard-height*(1 - keyboard-progress)*(1 - 2*keyboard-dock);
+    private property <bool> keyboard-settled: keyboard-progress>=1
+        && (keyboard-top ? keyboard-dock>=1 : keyboard-dock<=0);
     in property <bool> keyboard;
     in property <bool> functions;
     in property <[Keycap]> bottom-keys;
@@ -371,7 +390,7 @@ export component Deck inherits Window {
     }
     if keyboard-backdrop : PrimaryKeyboard {
         x:0px; width:parent.width; height:root.keyboard-height;
-        y:root.keyboard-top ? 0px : parent.height - self.height;
+        y:root.keyboard-y;
         keys:root.main-keys; key-down:-1; focused-key:root.main-key-focus;
         interactive:false;
     }
@@ -553,23 +572,25 @@ export component Deck inherits Window {
     if editing && !sidebar-view : Editor {
         x:0px; y:0px; width:parent.width; height:parent.height;
         title:root.editor-title; secret:root.secret; reveal:root.reveal-password; value<=>root.value; interactive:root.active;
-        expanded:root.editor-keys; at-top:root.keyboard-top;
+        expanded:root.editor-keys; dock:root.keyboard-dock; progress:root.keyboard-progress;
         keyboard-height:root.keyboard-height; shortcuts:root.editor-keys && root.main-shortcuts;
         init=>{self.take-focus();}
         action(s)=>{root.action(s);}
     }
     if role=="shell" && root.main-keyboard && !root.active : TouchArea {
-        clicked=>{root.action("HideKeyboard");}
+        clicked=>{if root.keyboard-settled {root.action("HideKeyboard");}}
     }
-    if (root.main-keyboard && !root.active) || (root.editing && root.editor-keys && !root.sidebar-view) : PrimaryKeyboard {
+    if !keyboard-backdrop && (keyboard-live || (keyboard-progress>0 &&
+        (role=="shell" ? !active && scene-visible : active && !sidebar-view))) : PrimaryKeyboard {
         x:0px; width:parent.width; height:root.keyboard-height;
-        y:root.keyboard-top ? 0px : parent.height - self.height;
+        y:root.keyboard-y;
         keys:root.main-keys; key-down:root.main-key-down; focused-key:root.main-key-focus;
         shift:root.main-shift; ctrl:root.main-ctrl; alt:root.main-alt; shortcuts:root.main-shortcuts;
         confirm-shortcut:!(root.editing && root.secret);
-        interactive:root.active || root.main-keyboard;
+        interactive:root.keyboard-live && root.keyboard-settled && (root.active || root.main-keyboard);
         touch(kind,x,y)=>{root.touch(kind,x,y);}
     }
+    if editing && !sidebar-view && !keyboard-settled && (keyboard-live || keyboard-progress>0) : TouchArea {}
     if !editing && (active || (role=="home" && scene-visible)) && (!closing || role=="switcher" || role=="home")
         && (role!="switcher" || (switcher-visible && !resume-from-home && motion-mode!=MotionPhase.shrink-home && motion-mode!=MotionPhase.hold-task))
         && (dropdown || !modal || !dialog-buttons || editing) && (foot>0px || (sidebar-view && modal)) : Footer {

@@ -1487,7 +1487,7 @@ impl Core {
         }
         let intended = self.intended_scene().cloned();
         let owns_input = intended.as_ref().and_then(Scene::active_host) == Some(role);
-        if (role == Role::Shell && self.control.keyboard.busy()) || owns_input {
+        if (role == Role::Shell && self.control.keyboard.holds_surface()) || owns_input {
             self.reset_keyboard(false);
         }
         self.network.forget_ui(role);

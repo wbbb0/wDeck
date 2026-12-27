@@ -98,6 +98,8 @@ export component PrimaryKeyboard inherits Rectangle {
     callback touch(string,float,float);
     background:Palette.bg;
     border-width:1px; border-color:Palette.line;
+    // Consume taps on the moving panel without clicking the editor beneath it.
+    TouchArea {}
     KeySurface {
         x:20*Palette.u; y:14*Palette.u;
         width:parent.width - 2*self.x; height:parent.height - self.y - 9*Palette.u;
@@ -127,7 +129,8 @@ export component Editor inherits Rectangle {
     in property <bool> interactive:true;
     in property <string> title;
     in property <bool> expanded;
-    in property <bool> at-top;
+    in property <float> dock;
+    in property <float> progress;
     in property <length> keyboard-height;
     in property <bool> secret;
     in property <bool> reveal;
@@ -145,9 +148,9 @@ export component Editor inherits Rectangle {
         property <length> preview-height:root.preview ? 36*Palette.u : 0px;
         height:139*Palette.u + self.preview-height;
         x:(parent.width - self.width)/2;
-        y:!root.expanded ? (parent.height - self.height)/2
-            : root.at-top ? root.keyboard-height + 10*Palette.u
-            : parent.height - root.keyboard-height - self.height - 10*Palette.u;
+        property <length> center-y:(parent.height - self.height)/2;
+        y:center-y + (root.keyboard-height + 10*Palette.u - center-y)
+            * (2*root.dock - 1)*root.progress;
         background:Palette.paper; border-radius:14*Palette.u;
         border-width:1px; border-color:Palette.line;
         TouchArea {}

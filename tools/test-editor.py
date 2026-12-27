@@ -238,6 +238,9 @@ with tempfile.TemporaryDirectory() as directory:
             assert region((112, 365, 194, 399)) == visible
         smoke.send(link, "ToggleKeyboard")
         editor_state(link, True, token)
+        # The editor moves with the 175 ms keyboard entrance. Compare reveal
+        # states at the final position, not a frame of the slide.
+        time.sleep(.1)
         opened = region((112, 227, 194, 263))
         toggle()
         assert region((112, 227, 194, 263)) != opened
@@ -271,6 +274,7 @@ with tempfile.TemporaryDirectory() as directory:
         token = editor_state(link, False)
         smoke.send(link, "ToggleKeyboard")
         editor_state(link, True, token)
+        time.sleep(.25)
         smoke.xd("mousemove", 824, 670, "click", 1)
         smoke.key("ctrl+a")
         smoke.xd("type", "moved")
@@ -283,6 +287,7 @@ with tempfile.TemporaryDirectory() as directory:
         token = editor_state(link, False)
         smoke.send(link, "ToggleKeyboard")
         editor_state(link, True, token)
+        time.sleep(.25)
         smoke.xd("type", "retained")
         pad(link, token, "lt")
         smoke.xd("mousemove", 220, 460, "mousedown", 1)

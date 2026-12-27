@@ -359,9 +359,11 @@ pub(super) struct Overlay {
 
 impl Overlay {
     fn present(&self, c: &Context) {
+        let _ = c.w.get_keyboard_progress();
         self.keys.render(&c.w);
         c.w.set_main_keyboard(matches!(self.mode, OverlayMode::Live(_)));
         c.w.set_keyboard_backdrop(matches!(self.mode, OverlayMode::Backdrop { .. }));
+        let _ = c.w.get_keyboard_progress();
     }
 
     fn hide(&mut self, c: &Context) {
@@ -370,7 +372,6 @@ impl Overlay {
         }
         self.mode = OverlayMode::Hidden;
         self.keys.reset();
-        c.w.set_keyboard_top(false);
         self.present(c);
     }
 
@@ -394,7 +395,10 @@ impl Overlay {
             self.hide(c);
         } else if !c.active && self.mode != OverlayMode::Live(token) {
             self.keys = Keyboard::default();
-            c.w.set_keyboard_top(false);
+            if c.w.get_keyboard_progress() <= 0. {
+                c.w.set_keyboard_top(false);
+                let _ = c.w.get_keyboard_dock();
+            }
             self.activate(c, token);
         }
     }

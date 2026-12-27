@@ -169,8 +169,8 @@ impl Core {
         // itself. It takes priority over an external X11 keyboard every time.
         let manual =
             target.is_some() && self.control.keyboard.busy() && !self.control.keyboard.automatic;
-        if target.is_some() && self.control.keyboard.busy() {
-            self.hide_keyboard()?;
+        if target.is_some() && self.control.keyboard.holds_surface() {
+            self.dismiss_keyboard(false)?;
         }
         self.control.keyboard.routing.editor = target;
         self.set_keyboard_capture(target.filter(|_| visible).map(|e| (role, e.token)))?;
@@ -268,7 +268,7 @@ impl Core {
             self.emit_page(to.role, Event::KeyboardReset { token: to.token });
         }
         if self.control.keyboard.busy() && to.role == Role::Shell {
-            self.hide_keyboard()?;
+            self.dismiss_keyboard(false)?;
         }
         Ok(())
     }

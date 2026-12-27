@@ -24,6 +24,8 @@ pub(super) struct Keyboard {
     pending: Option<(u64, u32)>,
     opening: Option<u64>,
     visible: Option<u64>,
+    // No input grant. Only retain the Shell surface while it slides out.
+    pub exit: Option<Receiver<Instant>>,
     backdrop: Option<backdrop::Backdrop>,
     probe: Option<Probe>,
     automatic: bool,
@@ -46,6 +48,21 @@ impl Keyboard {
             || self.opening.is_some()
             || self.visible.is_some()
             || self.backdrop.is_some()
+    }
+    pub fn holds_surface(&self) -> bool {
+        self.busy() || self.exit.is_some()
+    }
+
+    fn dismiss(&mut self, animate: bool) {
+        let was_visible = self.visible.take().is_some();
+        self.pending = None;
+        self.opening = None;
+        self.backdrop = None;
+        self.automatic = false;
+        // Allow the 125 ms exit and a frame of delivery slack. This receiver
+        // is dropped on handoff or a new grant, so it cannot hide a later UI.
+        self.exit =
+            (animate && was_visible).then(|| crossbeam_channel::after(Duration::from_millis(155)));
     }
     pub fn events(&self) -> Receiver<(u64, Hint)> {
         self.probe
@@ -149,11 +166,7 @@ impl Core {
         self.end_keyboard_routes(handing_off);
         let kb = &mut self.control.keyboard;
         kb.probe = probe;
-        kb.pending = None;
-        kb.opening = None;
-        kb.visible = None;
-        kb.backdrop = None;
-        kb.automatic = false;
+        kb.dismiss(false);
     }
     pub(super) fn open_keyboard(&mut self) -> Result<()> {
         if self.control.keyboard.backdrop.is_some() {
@@ -285,6 +298,7 @@ impl Core {
             .focus
             .passive_layer(shell, platform::LayerMode::Keyboard)
         {
+            self.control.keyboard.exit = None;
             self.control.keyboard.pending = None;
             self.control.keyboard.opening = Some(self.focus.compositor);
             self.ui.emit(
@@ -320,15 +334,29 @@ impl Core {
         Ok(())
     }
     fn hide_keyboard(&mut self) -> Result<()> {
+        self.dismiss_keyboard(true)
+    }
+    fn dismiss_keyboard(&mut self, allow_motion: bool) -> Result<()> {
         self.set_keyboard_capture(None)?;
         self.ui.resources.keyboard(None);
-        let kb = &mut self.control.keyboard;
-        kb.pending = None;
-        kb.opening = None;
-        kb.visible = None;
-        kb.backdrop = None;
-        kb.automatic = false;
+        let animate = allow_motion
+            && !self.theme.reduced
+            && self.focus.passive_shell_visible()
+            && !self.control.idle.input_blocked()
+            && self.control.leaving.is_none();
+        self.control.keyboard.dismiss(animate);
         self.ui.emit(Role::Shell, Event::TouchKeyboard { token: 0 });
+        if self.control.keyboard.exit.is_some() {
+            return Ok(());
+        }
+        self.finish_keyboard_exit()
+    }
+
+    pub(super) fn finish_keyboard_exit(&mut self) -> Result<()> {
+        self.control.keyboard.exit = None;
+        if self.control.keyboard.busy() {
+            return Ok(());
+        }
         if self.notice.is_some()
             || self.deferred_toast.is_some()
             || self.volume_needs_passive_shell()
@@ -378,6 +406,26 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exit_keeps_only_the_surface_and_never_grants_input() {
+        let mut kb = Keyboard {
+            visible: Some(10),
+            automatic: true,
+            ..Keyboard::default()
+        };
+        kb.dismiss(true);
+        assert!(kb.holds_surface());
+        assert!(!kb.busy() && !kb.automatic && kb.visible.is_none());
+        kb.dismiss(false);
+        assert!(!kb.holds_surface());
+        kb.pending = Some((42, 7));
+        kb.dismiss(true);
+        assert!(!kb.holds_surface());
+        kb.visible = Some(12);
+        kb.dismiss(false);
+        assert!(!kb.holds_surface());
+    }
+
     #[test]
     fn device_defaults_yield_to_explicit_preference() -> Result<()> {
         let db = rusqlite::Connection::open_in_memory()?;

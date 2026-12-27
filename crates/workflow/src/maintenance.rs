@@ -245,7 +245,7 @@ impl Workflow {
         );
         self.check_reservation(key, &job.plan)?;
         self.transition(db, key, Step::Publishing)?;
-        self.queue(key, Work::Replace(job, Box::new(approval)));
+        self.queue(key, Work::Replace((*job).clone(), Box::new(approval)));
         Ok(Vec::new())
     }
 

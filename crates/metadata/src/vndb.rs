@@ -146,6 +146,30 @@ pub struct WorkCandidate {
 }
 
 impl WorkCandidate {
+    /// Rank ambiguous names using release-specific evidence when available.
+    /// Empty platform data is inconclusive and never excludes a candidate.
+    pub fn platform_match(&self, aliases: &[&str]) -> Option<bool> {
+        let platforms = self
+            .selected_release
+            .as_ref()
+            .map(|r| &r.platforms)
+            .filter(|p| !p.is_empty())
+            .unwrap_or(&self.platforms);
+        if platforms.is_empty() || aliases.is_empty() {
+            return None;
+        }
+        let normalized: Vec<_> = aliases.iter().map(|s| match_text(s)).collect();
+        Some(
+            platforms
+                .iter()
+                .flat_map(|p| p.split([',', '/', '、', '，', ';']))
+                .any(|value| {
+                    let key = match_text(value);
+                    !key.is_empty() && normalized.contains(&key)
+                }),
+        )
+    }
+
     pub fn artwork(&self, selected: Option<&Release>) -> ArtworkList {
         ArtworkList::for_work(self, selected.or(self.selected_release.as_ref()))
     }

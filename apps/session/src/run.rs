@@ -5,6 +5,7 @@ mod steam_list_tests;
 #[cfg(test)]
 mod steam_runtime_tests;
 use crate::db::{Paths, Record};
+use crate::updater::banana::Ticket;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::{
     collections::{HashMap, HashSet},
@@ -32,7 +33,12 @@ pub enum Start {
         task: String,
         run: Uuid,
     },
-    Game(Box<Record>, wdeck_archive_ui::Policy, Instant),
+    Game(
+        Box<Record>,
+        wdeck_archive_ui::Policy,
+        Instant,
+        Option<Ticket>,
+    ),
     Desktop(wdeck_browse::DesktopApp, Instant),
     Client,
     SteamLibrary(Instant),
@@ -96,6 +102,7 @@ pub struct Runtime {
 }
 struct Native {
     handle: launch::LaunchedGame,
+    ticket: Option<Ticket>,
     guard: wdeck_saves::InstallGuard,
     roots: wdeck_saves::SaveRoots,
     policy: wdeck_archive_ui::Policy,
@@ -349,6 +356,7 @@ fn start_game(
     r: &Record,
     policy: wdeck_archive_ui::Policy,
     deadline: Instant,
+    ticket: Option<Ticket>,
 ) -> Result<Native, GameOpenError> {
     let g = &r.install;
     if Instant::now() >= deadline {
@@ -357,6 +365,7 @@ fn start_game(
     if !g.verify_origin() {
         return Err("游戏目录或存储卷已变化，请检查原位置".into());
     }
+    let prepared = ticket.as_ref().map(|t| t.runner(paths, r)).transpose()?;
     let roots = r.roots(paths);
     let guard =
         wdeck_archive_ui::before_launch_with_origin(&paths.saves, g.id, &roots, g.origin.as_ref())
@@ -372,6 +381,9 @@ fn start_game(
             })?,
         ),
         Runner::Native => launch::Runner::Native,
+        Runner::Emulated(wdeck_protocol::PlatformId::Switch2) => {
+            prepared.ok_or("请先检查运行器并准备游戏")?
+        }
         Runner::Java => launch::Runner::Java {
             executable: if r.options.java.is_empty() {
                 "/usr/bin/java".into()
@@ -390,10 +402,15 @@ fn start_game(
         install_root: g.root.clone(),
         entry,
         runner,
-        working_dir: (!r.options.working_dir.is_empty())
+        working_dir: (ticket.is_none() && !r.options.working_dir.is_empty())
             .then(|| PathBuf::from(&r.options.working_dir)),
-        args: shlex::split(&r.options.args).ok_or("启动参数中有未闭合的引号")?,
-        locale: (!r.options.locale.is_empty()).then(|| r.options.locale.clone()),
+        args: if ticket.is_some() {
+            vec![]
+        } else {
+            shlex::split(&r.options.args).ok_or("启动参数中有未闭合的引号")?
+        },
+        locale: (ticket.is_none() && !r.options.locale.is_empty())
+            .then(|| r.options.locale.clone()),
         prefix_root: paths.prefixes.clone(),
         expected_runtime: r.options.runtime.clone(),
         cgroup: None,
@@ -410,6 +427,8 @@ fn start_game(
     .map_err(|e| {
         if Instant::now() >= deadline {
             EXPIRED.into()
+        } else if ticket.is_some() && matches!(e, launch::LauncherError::RuntimeUnavailable) {
+            "Banana 运行器不可用，请在更新中心检查".into()
         } else if launch::gamescope_x86()
             && matches!(
                 e,
@@ -426,6 +445,7 @@ fn start_game(
     })?;
     Ok(Native {
         handle,
+        ticket,
         guard,
         roots,
         policy,
@@ -879,7 +899,7 @@ impl Runtime {
                                 force = true;
                             }
                         }
-                        Start::Game(record, policy, deadline) => {
+                        Start::Game(record, policy, deadline, ticket) => {
                             let task = record.id();
                             if active.contains_key(&task) || !starting.insert(task.clone()) {
                                 continue;
@@ -891,8 +911,10 @@ impl Runtime {
                             }
                             let (result, paths) = (open_tx.clone(), paths.clone());
                             thread::spawn(move || {
-                                let _ = result
-                                    .send((task, start_game(&paths, &record, policy, deadline)));
+                                let _ = result.send((
+                                    task,
+                                    start_game(&paths, &record, policy, deadline, ticket),
+                                ));
                             });
                         }
                         Start::Desktop(app, deadline) => {
@@ -1134,6 +1156,7 @@ impl Runtime {
                     let root = paths.saves.clone();
                     let report = tx.clone();
                     thread::spawn(move || {
+                        let _ticket = game.ticket;
                         let status = wdeck_archive_ui::report_after_exit(
                             &root,
                             game.guard,
@@ -1228,6 +1251,7 @@ exit 0
         let id = Uuid::new_v4();
         let record = Record {
             install: wdeck_workflow::Installation {
+                native_id: None,
                 id,
                 name: "fixture".into(),
                 developer: String::new(),
@@ -1266,7 +1290,7 @@ exit 0
         let deadline = Instant::now() + Duration::from_secs(12);
         runtime
             .requests
-            .send(Start::Game(Box::new(record), policy, deadline))
+            .send(Start::Game(Box::new(record), policy, deadline, None))
             .unwrap();
         let mut saw_writer = false;
         let mut finished = false;

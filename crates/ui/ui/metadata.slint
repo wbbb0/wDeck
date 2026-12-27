@@ -1,0 +1,248 @@
+import { Palette, Label, Glyph, ButtonPrompt, Line, PreviewView } from "theme.slint";
+import { LibraryBackdrop, RecentHero, Tile } from "library.slint";
+import { FocusRing } from "focus.slint";
+import { ScrollSurface } from "scroll.slint";
+
+export component EditorTabs inherits Rectangle {
+    in property <[string]> names;
+    in property <int> current;
+    in property <bool> interactive;
+    in property <int> input-context;
+    callback select(int);
+    callback shoulder(string);
+    background:Palette.paper;
+    Rectangle {height:1px;y:parent.height - 1px;background:Palette.line;}
+    Rectangle {
+        x:(parent.width - self.width)/2;width:min(710*Palette.u,parent.width - 32*Palette.u);height:parent.height;
+        for nav[i] in ["LB","RB"] : Rectangle {
+            x:i==0 ? 0px : parent.width - self.width;width:52*Palette.u;height:parent.height;
+            ButtonPrompt {x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;code:nav;ink:Palette.ink;}
+            ScrollSurface {
+                enabled:root.interactive;identity:nav;input-context:root.input-context;
+                tap=>{root.shoulder(nav);}
+            }
+        }
+        Rectangle {
+            x:52*Palette.u;width:parent.width - 2*self.x;height:parent.height;
+            for name[i] in root.names : Rectangle {
+                width:parent.width/max(root.names.length,1);x:self.width*i;
+                Rectangle {
+                    x:3*Palette.u;y:8*Palette.u;width:parent.width - 2*self.x;height:parent.height - 2*self.y;
+                    background:i==root.current ? Palette.raised : tab.has-hover ? Palette.pick : transparent;
+                    border-radius:9*Palette.u;
+                    Label {text:name;horizontal-alignment:center;font-size:15*Palette.u;
+                        font-weight:i==root.current ? 750 : 550;color:i==root.current ? Palette.accent-ink : Palette.subtle;}
+                    tab:=ScrollSurface {
+                        enabled:root.interactive;identity:name;input-context:root.input-context;
+                        tap=>{root.select(i);}
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The query and selectors stay in place while the result list scrolls.
+export component SourceRail inherits Rectangle {
+    in property <[Line]> items;
+    in property <int> current;
+    in property <bool> interactive;
+    in property <int> input-context;
+    in property <length> inset;
+    callback click(string);
+    callback wheel(float);
+    private property <length> pitch:min(50*Palette.u,(self.height - 65*Palette.u)/max(1,items.length - 1));
+    for entry[i] in items : Rectangle {
+        x:0px;y:i==0 ? 8*Palette.u : 70*Palette.u + (i - 1)*root.pitch;
+        width:i==0 ? root.width : root.inset - 26*Palette.u;
+        height:i==0 ? 46*Palette.u : root.pitch - 5*Palette.u;
+        background:entry.primary || area.has-hover ? Palette.pick : i==0 ? Palette.paper : transparent;
+        border-width:i==0 ? 1px : 0px;border-color:Palette.line;border-radius:10*Palette.u;
+        if i==0 : Glyph {x:14*Palette.u;y:(parent.height - self.height)/2;kind:"search";ink:Palette.subtle;width:19*Palette.u;}
+        Label {
+            x:(i==0 ? 46 : 14)*Palette.u;width:parent.width - self.x - extra.width - 14*Palette.u;
+            text:i==0 ? entry.value!="" ? entry.value : "输入游戏名或编号" : entry.title;
+            color:entry.primary ? Palette.accent-ink : (i==0 && entry.value=="") || entry.disabled ? Palette.low : Palette.ink;
+            font-weight:entry.primary ? 750 : 600;font-size:15*Palette.u;
+        }
+        extra:=Label {
+            x:parent.width - self.width - 12*Palette.u;width:min(parent.width*0.4,self.preferred-width);
+            text:i==0 ? entry.title : entry.value;horizontal-alignment:right;
+            color:i==0 ? Palette.subtle : Palette.accent-ink;font-size:13*Palette.u;
+        }
+        area:=ScrollSurface {
+            enabled:root.interactive;input-context:root.input-context;identity:entry.id;
+            tap=>{root.click(entry.id);}wheel(dx,dy)=>{root.wheel(dy);}
+        }
+        if root.current==i : FocusRing {
+            x:-3*Palette.u;y:self.x;width:parent.width - 2*self.x;height:parent.height - 2*self.y;
+            radius:13*Palette.u;direct:true;
+        }
+    }
+    Rectangle {x:root.inset - 13*Palette.u;y:70*Palette.u;height:max(0px,root.height - self.y - 8*Palette.u);width:1px;background:Palette.line;}
+}
+
+export component SearchHeading inherits Rectangle {
+    in property <Line> data;
+    in property <string> name;
+    in property <bool> interactive;
+    in property <int> input-context;
+    callback click(string);
+    callback pan(string,float);
+    callback wheel(float);
+    Label {
+        x:4*Palette.u;y:root.data.note=="" ? 0px : -10*Palette.u;
+        width:button.x - self.x - 8*Palette.u;height:parent.height;
+        text:root.name;font-size:18*Palette.u;font-weight:750;
+    }
+    if root.data.note!="" : Label {
+        x:4*Palette.u;y:27*Palette.u;width:button.x - self.x - 8*Palette.u;height:22*Palette.u;
+        text:root.data.note;font-size:12*Palette.u;color:Palette.subtle;
+    }
+    button:=Rectangle {
+        x:parent.width - self.width - 4*Palette.u;y:5*Palette.u;
+        width:92*Palette.u;height:parent.height - 2*self.y;
+        border-radius:10*Palette.u;background:root.data.disabled ? Palette.raised : Palette.accent;
+        opacity:area.pressed ? 0.74 : 1;
+        Label {
+            text:root.data.title;font-size:15*Palette.u;font-weight:750;
+            color:root.data.disabled ? Palette.low : Palette.on-accent;horizontal-alignment:center;
+        }
+        area:=ScrollSurface {
+            enabled:root.interactive;input-context:root.input-context;identity:root.data.id;surface:"sheet";
+            tap=>{root.click(root.data.id);}pan(phase,dy)=>{root.pan(phase,dy);}wheel(dx,dy)=>{root.wheel(dy);}
+        }
+    }
+}
+
+export component MetadataValue inherits Rectangle {
+    in property <Line> data;
+    in property <bool> selected;
+    in property <bool> interactive;
+    in property <int> input-context;
+    private property <bool> values:!data.disabled && (data.details || data.kind=="choice");
+    callback click(string);
+    callback menu(string);
+    callback pan(string,float);
+    callback wheel(float);
+    Label {x:2*Palette.u;y:0px;width:parent.width*0.48;height:21*Palette.u;text:root.data.title;font-weight:700;}
+    Label {
+        x:parent.width*0.48;y:0px;width:parent.width - self.x - 2*Palette.u;height:21*Palette.u;
+        text:root.data.note;font-size:12*Palette.u;horizontal-alignment:right;color:Palette.subtle;
+    }
+    Rectangle {
+        x:0px;y:28*Palette.u;width:parent.width;height:parent.height - self.y;
+        background:root.selected || field.has-hover ? Palette.pick : Palette.paper;
+        border-width:1px;border-color:Palette.line;border-radius:11*Palette.u;
+        Label {
+            x:14*Palette.u;width:parent.width - self.x - (root.values ? 54 : 14)*Palette.u;
+            text:root.data.value!="" ? root.data.value : "未填写";font-size:15*Palette.u;
+            color:root.data.value!="" && !root.data.disabled ? Palette.ink : Palette.low;
+        }
+        field:=ScrollSurface {
+            enabled:root.interactive;input-context:root.input-context;
+            surface:"sheet";identity:root.data.id;
+            tap=>{root.click(root.data.id);}menu=>{if root.values {root.menu(root.data.id);}}
+            pan(phase,dy)=>{root.pan(phase,dy);}wheel(dx,dy)=>{root.wheel(dy);}
+        }
+        if root.values : Rectangle {
+            x:parent.width - self.width;y:0px;width:50*Palette.u;height:parent.height;
+            ButtonPrompt {x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;code:"X";ink:Palette.accent-ink;}
+            ScrollSurface {
+                enabled:root.interactive;input-context:root.input-context;surface:"sheet";identity:root.data.id;
+                tap=>{root.menu(root.data.id);}menu=>{root.menu(root.data.id);}
+                pan(phase,dy)=>{root.pan(phase,dy);}wheel(dx,dy)=>{root.wheel(dy);}
+            }
+        }
+    }
+}
+
+export component ArtworkCard inherits Rectangle {
+    in property <Line> data;
+    in property <bool> selected;
+    in property <bool> interactive;
+    in property <int> input-context;
+    callback click(string);
+    callback pan(string,float);
+    callback wheel(float);
+    background:selected || hit.has-hover ? Palette.pick : Palette.paper;
+    border-radius:12*Palette.u;border-width:1px;border-color:data.primary ? Palette.accent-edge : Palette.line;
+    Rectangle {
+        x:6*Palette.u;y:self.x;width:parent.width - 2*self.x;height:parent.height - 65*Palette.u;
+        background:Palette.raised;border-radius:8*Palette.u;clip:true;
+        if root.data.pix.width>0 : Image {width:parent.width;height:parent.height;source:root.data.pix;image-fit:contain;}
+        if root.data.pix.width==0 : Glyph {x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;kind:"file";ink:Palette.low;}
+        if root.data.primary : Rectangle {
+            x:6*Palette.u;y:self.x;width:24*Palette.u;height:self.width;
+            background:Palette.accent;border-radius:self.width/2;
+            Label {text:"✓";font-weight:800;color:Palette.on-accent;horizontal-alignment:center;}
+        }
+    }
+    Label {
+        x:11*Palette.u;y:parent.height - 54*Palette.u;width:parent.width - self.x - resolution.width - 17*Palette.u;height:24*Palette.u;
+        text:root.data.title;font-weight:700;font-size:13.5*Palette.u;
+    }
+    Label {
+        x:11*Palette.u;y:parent.height - 30*Palette.u;width:parent.width - 2*self.x;height:21*Palette.u;
+        text:root.data.note;color:root.data.primary ? Palette.accent-ink : Palette.subtle;font-size:11.5*Palette.u;
+    }
+    resolution:=Label {
+        x:parent.width - self.width - 11*Palette.u;y:parent.height - 54*Palette.u;height:24*Palette.u;
+        width:min(parent.width*0.54,self.preferred-width);text:root.data.value!="" ? root.data.value : "待获取";
+        color:Palette.subtle;horizontal-alignment:right;font-size:11.5*Palette.u;
+    }
+    hit:=ScrollSurface {
+        enabled:root.interactive;input-context:root.input-context;identity:root.data.id;surface:"sheet";
+        tap=>{root.click(root.data.id);}pan(phase,dy)=>{root.pan(phase,dy);}wheel(dx,dy)=>{root.wheel(dy);}
+    }
+}
+
+export component PreviewGame inherits Rectangle {
+    in property <PreviewView> data;
+    border-radius:14*Palette.u;clip:true;
+    private property <length> side:22*Palette.u;
+    private property <length> card-height:min(self.height*0.30,112*Palette.u);
+    LibraryBackdrop {hero:root.data.hero;blend:true;}
+    RecentHero {
+        x:0px;y:0px;width:parent.width;height:parent.height - root.card-height - 2*root.side;
+        left:root.side;name:root.data.tile.title;info:"最近游玩  ·  效果预览";play:"启动游戏";
+        logo:root.data.logo;logo-shade:root.data.shade;icon:root.data.tile.icon;
+    }
+    // No history or launch IDs are needed to show the selected game's card.
+    Rectangle {
+        x:root.side;y:parent.height - root.card-height - root.side;
+        width:root.card-height*0.71;height:root.card-height;
+        Rectangle {
+            x:-4*Palette.u;y:self.x;width:parent.width - 2*self.x;height:parent.height - 2*self.y;
+            border-radius:14*Palette.u;border-width:2*Palette.u;border-color:Palette.accent-edge;
+        }
+        Tile {data:root.data.tile;}
+    }
+}
+
+export component PreviewValue inherits Rectangle {
+    in property <Line> data;
+    in property <bool> status;
+    in property <bool> selected;
+    in property <bool> interactive;
+    in property <int> input-context;
+    callback click(string);
+    callback pan(string,float);
+    callback wheel(float);
+    background:selected || hit.has-hover ? Palette.pick : transparent;
+    clip:true;
+    if !root.status : Label {x:6*Palette.u;width:parent.width*0.29;height:parent.height;text:root.data.title;font-size:13*Palette.u;color:Palette.subtle;}
+    Label {
+        x:root.status ? 5*Palette.u : parent.width*0.31;y:2*Palette.u;
+        width:parent.width - self.x - 6*Palette.u;height:parent.height - self.y*2;
+        color:root.status ? Palette.subtle : Palette.ink;
+        text:root.data.kind=="path" ? root.data.note + root.data.value
+            : (root.data.value=="" ? "—" : root.data.value) + (root.data.note=="" ? "" : " · " + root.data.note);
+        wrap:char-wrap;font-weight:600;font-size:13.5*Palette.u;
+    }
+    Rectangle {y:parent.height - 1px;height:1px;background:Palette.line;}
+    hit:=ScrollSurface {
+        enabled:root.interactive;input-context:root.input-context;identity:root.data.id;surface:"sheet";
+        tap=>{root.click(root.data.id);}pan(phase,dy)=>{root.pan(phase,dy);}wheel(dx,dy)=>{root.wheel(dy);}
+    }
+}

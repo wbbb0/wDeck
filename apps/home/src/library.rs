@@ -3,7 +3,7 @@ use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
 };
-use wdeck_protocol::{name_key, search_key, Game, Nav, Runner, SearchIndex};
+use wdeck_protocol::{name_key, search_key, Game, Nav, PlatformId, Runner, SearchIndex};
 use wdeck_ui::scroll::{Axis, Drag, Pan, Surface};
 
 #[derive(Debug, PartialEq)]
@@ -60,6 +60,7 @@ pub struct Library {
     pub favorite: bool,
     pub sort: usize,
     pub filter: usize,
+    pub platform: Option<PlatformId>,
     pub query: String,
     pub category: String,
     pub maker: Option<(String, String)>,
@@ -114,6 +115,12 @@ fn index_game(g: &Game) -> SearchIndex {
     SearchIndex::new(
         [g.name.as_str(), &g.developer]
             .into_iter()
+            .chain(
+                g.runner
+                    .platform()
+                    .into_iter()
+                    .flat_map(|platform| platform.aliases().iter().copied()),
+            )
             .chain(g.aliases.iter().map(String::as_str))
             .chain(g.makers.iter().flat_map(|m| m.names())),
     )
@@ -121,6 +128,7 @@ fn index_game(g: &Game) -> SearchIndex {
 
 fn same_names(a: &Game, b: &Game) -> bool {
     a.id == b.id
+        && a.runner.platform() == b.runner.platform()
         && a.name == b.name
         && a.developer == b.developer
         && a.aliases == b.aliases
@@ -172,12 +180,13 @@ impl Library {
     pub fn filtered(&self) -> bool {
         !self.query.is_empty()
             || self.filter != 0
+            || self.platform.is_some()
             || !self.category.is_empty()
             || self.maker.is_some()
     }
 
     pub fn clear_conditions(&mut self) {
-        self.apply_conditions(String::new(), 0, String::new(), None);
+        self.apply_conditions(String::new(), 0, None, String::new(), None);
     }
 
     pub fn maker_options(&self) -> Vec<(String, String)> {
@@ -196,10 +205,21 @@ impl Library {
         sorted
     }
 
+    pub fn platform_condition(&mut self, platform: Option<PlatformId>) {
+        self.apply_conditions(
+            self.query.clone(),
+            self.filter,
+            platform,
+            self.category.clone(),
+            self.maker.clone(),
+        );
+    }
+
     pub fn category_condition(&mut self, category: String) {
         self.apply_conditions(
             self.query.clone(),
             self.filter,
+            self.platform,
             category,
             self.maker.clone(),
         );
@@ -209,6 +229,7 @@ impl Library {
         self.apply_conditions(
             self.query.clone(),
             self.filter,
+            self.platform,
             self.category.clone(),
             maker,
         );
@@ -218,6 +239,9 @@ impl Library {
         let mut words = Vec::new();
         if self.filter != 0 {
             words.push(FILTERS[self.filter]);
+        }
+        if let Some(platform) = self.platform {
+            words.push(platform.label());
         }
         if !self.category.is_empty() {
             words.push(&self.category);
@@ -237,18 +261,29 @@ impl Library {
     }
 
     pub fn conditions(&mut self, query: String, filter: usize) {
-        self.apply_conditions(query, filter, self.category.clone(), self.maker.clone());
+        self.apply_conditions(
+            query,
+            filter,
+            self.platform,
+            self.category.clone(),
+            self.maker.clone(),
+        );
     }
 
     fn apply_conditions(
         &mut self,
         query: String,
         filter: usize,
+        platform: Option<PlatformId>,
         category: String,
         maker: Option<(String, String)>,
     ) {
         let query = query.trim();
-        let active = !query.is_empty() || filter != 0 || !category.is_empty() || maker.is_some();
+        let active = !query.is_empty()
+            || filter != 0
+            || platform.is_some()
+            || !category.is_empty()
+            || maker.is_some();
         self.cancel();
         if !self.filtered() && active {
             self.unfiltered = Some(Bookmark {
@@ -265,6 +300,7 @@ impl Library {
         }
         self.query = query.to_owned();
         self.filter = filter;
+        self.platform = platform;
         self.category = category;
         self.maker = maker;
         self.reconcile(None);
@@ -322,6 +358,9 @@ impl Library {
                         3 => g.runner == Runner::Steam,
                         _ => true,
                     }
+                    && self
+                        .platform
+                        .is_none_or(|platform| g.runner.platform() == Some(platform))
                     && (self.category.is_empty() || category(g) == self.category)
                     && self
                         .maker
@@ -765,6 +804,39 @@ mod tests {
         ));
         l
     }
+    #[test]
+    fn platform_filter_composes_and_invalidation_preserves_the_selected_installation() {
+        let mut library = lib(4);
+        let mut games = library.games.clone();
+        for game in &mut games[..2] {
+            game.runner = Runner::Emulated(PlatformId::Switch2);
+            game.category = "RPG".into();
+        }
+        games[1].available = true;
+        games[2].runner = Runner::Steam;
+        library.reconcile(Some(games.clone()));
+        library.conditions("ns2".into(), 2);
+        assert_eq!(library.grid.len(), 2);
+        library.platform_condition(Some(PlatformId::Switch2));
+        library.category_condition("RPG".into());
+        library.conditions("Switch2".into(), 1);
+        assert_eq!(library.select().unwrap().id, "1");
+        games.reverse();
+        library.reconcile(Some(games.clone()));
+        assert_eq!(library.select().unwrap().id, "1");
+        games[2].runner = Runner::Native;
+        library.reconcile(Some(games));
+        assert!(library.grid.is_empty());
+        library.platform_condition(None);
+        assert!(
+            library.grid.is_empty(),
+            "stale search hit for a native game"
+        );
+        library.clear_conditions();
+        assert!(!library.filtered());
+        assert_eq!(library.grid.len(), 4);
+    }
+
     #[test]
     fn type_and_credit_filters_compose_with_search_and_survive_reordering() {
         let mut l = lib(5);

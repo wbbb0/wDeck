@@ -10,7 +10,9 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use wdeck_storage::fs::Dir;
 
-pub(super) const VERSION: i64 = 6;
+// v7 admits emulated runner records and NUP import jobs. Older clients
+// cannot decode those enums, even though they occupy existing JSON columns.
+pub(super) const VERSION: i64 = 7;
 fn version(db: &Connection) -> Result<i64> {
     Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
@@ -488,6 +490,52 @@ mod tests {
         assert_eq!(get(&old, &id)?.as_ref(), Some(&original));
         assert!(!old.table_exists(None, "library_uninstalls")?);
         assert_eq!(fs::read(root.join("bin/play.exe"))?, b"fixture");
+        Ok(())
+    }
+
+    #[test]
+    fn six_to_seven_retains_the_exact_old_records_and_a_reopenable_snapshot() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        private(tmp.path())?;
+        let db = Connection::open(tmp.path().join("library.sqlite"))?;
+        configure(&db)?;
+        db.pragma_update(None, "user_version", 6)?;
+        let old = serde_json::json!({
+            "install": {
+                "id": Uuid::new_v4(), "name": "A game", "developer": "A studio",
+                "root": "/library/demo", "entry": "demo.exe", "runner": "proton", "art": {}
+            },
+            "available": true, "added": 11
+        })
+        .to_string();
+        db.execute("INSERT INTO library VALUES ('legacy',NULL,?1)", [&old])?;
+        db.execute(
+            "INSERT INTO detached_games (id,record) VALUES ('old',?1)",
+            [&old],
+        )?;
+        configure(&db)?;
+        assert_eq!(version(&db)?, VERSION);
+        let file: String = db.query_row(
+            "SELECT backup FROM library_upgrades WHERE previous=6",
+            [],
+            |row| row.get(0),
+        )?;
+        let backup =
+            Connection::open_with_flags(tmp.path().join(file), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        assert_eq!(version(&backup)?, 6);
+        for source in [&db, &backup] {
+            assert_eq!(
+                source.query_row("SELECT record FROM library WHERE id='legacy'", [], |r| {
+                    r.get::<_, String>(0)
+                })?,
+                old
+            );
+            assert_eq!(get(source, "legacy")?.unwrap().install.native_id, None);
+            assert_eq!(
+                detached_get(source, "old")?.unwrap().install.runner,
+                Runner::Proton
+            );
+        }
         Ok(())
     }
 

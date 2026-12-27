@@ -1,4 +1,4 @@
-//! Requires real Bubblewrap, libunrar and the synthetic split fixture.
+//! Real Bubblewrap and libunrar with synthetic inputs.
 
 use anyhow::Result;
 use rusqlite::Connection;
@@ -12,6 +12,95 @@ fn path(name: &str) -> PathBuf {
     std::env::var_os(name)
         .unwrap_or_else(|| panic!("missing fixture variable {name}"))
         .into()
+}
+
+#[test]
+#[ignore = "requires native UnRAR and Bubblewrap in the test environment"]
+fn sandbox_reports_synced_entry_and_seals_the_same_file() -> Result<()> {
+    use std::io::Read;
+    // Synthetic RAR 4 store records: bin/game.EXE = ready, notes.txt = ignored.
+    let archive = b"Rar!\x1a\x07\0\xcf\x90s\0\0\r\0\0\0\0\0\0\0\
+        \xe7\xc0t\0\x80,\0\x05\0\0\0\x05\0\0\0\x03\xaf\x85\x95(\0\0\0\0\
+        \x140\x0c\0\xa4\x81\0\0bin/game.EXEready\
+        \x81$t\0\x80)\0\x07\0\0\0\x07\0\0\0\x03NA\xd4\xd6\0\0\0\0\
+        \x140\t\0\xa4\x81\0\0notes.txtignored\xc4={\0@\x07\0";
+    let tmp = tempfile::tempdir()?;
+    let library = tmp.path().join("library");
+    fs::create_dir(&library)?;
+    let source = tmp.path().join("fixture.rar");
+    fs::write(&source, archive)?;
+    let db = Connection::open_in_memory()?;
+    install_schema(&db)?;
+    let job = create(
+        &db,
+        &ImportPlan {
+            source,
+            library_root: Some(library.clone()),
+            destination: None,
+            mode: ImportMode::ExtractRar,
+        },
+    )?;
+    let (send, receive) = std::sync::mpsc::channel();
+    let options = WorkOptions {
+        rar: Some(RarBackend {
+            bubblewrap: path("WD_TEST_BWRAP"),
+            library: path("WD_TEST_LIBUNRAR"),
+            worker: env!("CARGO_BIN_EXE_wdeck-rar-worker").into(),
+        }),
+        on_entry: Some(Arc::new(move |entry| send.send(entry).unwrap())),
+        ..Default::default()
+    };
+    let prepared = prepare(&job, &options, &Cancellation::default())?;
+    let preview = receive.try_recv()?;
+    assert_eq!(preview.candidate.path, Path::new("bin/game.EXE"));
+    assert_eq!(preview.candidate.kind, EntryKind::WindowsExe);
+    assert!(preview.matches_archive(&prepared));
+    let mut text = String::new();
+    preview.open()?.read_to_string(&mut text)?;
+    assert_eq!(text, "ready");
+    assert!(receive.try_recv().is_err());
+
+    // A sealed network transfer must expose the extracted game, never its input.
+    let id = JobId::new_v4();
+    let mode = ImportMode::ExtractRar;
+    let source = download::input_path(&library, id, mode, false, "sample.rar")?;
+    let name = source.file_name().unwrap().to_owned();
+    let online = create_prepared_idempotent(
+        &db,
+        id,
+        prepare_job_creation_with_source_kind(
+            ImportPlan {
+                source,
+                library_root: Some(library),
+                destination: None,
+                mode,
+            },
+            None,
+            Some(SourceKind::File),
+        )?,
+    )?;
+    let sealed = download::prepare(&online, &options, &Cancellation::default(), &[], |sink| {
+        sink.file(Path::new(&name), |write| write(archive))
+    })?;
+    let entry = receive.try_recv()?;
+    assert_eq!(entry.candidate, preview.candidate);
+    assert!(entry.matches_archive(&sealed));
+    assert!(!preview.matches_archive(&sealed));
+    assert!(receive.try_recv().is_err());
+
+    for (job, prepared, early, folder) in [
+        (job, prepared, preview, "local"),
+        (online, sealed, entry, "download"),
+    ] {
+        record_prepared(&db, job.id, &prepared)?;
+        let destination = game_destination("OTHER", folder)?;
+        let job = set_destination(&db, job.id, &destination)?;
+        let verified = verify_for_publish(&job, &Cancellation::default())?;
+        let game = publish_verified(&db, job.id, verified, |_, _| Ok(()))?;
+        assert_eq!(fs::read(game.path.join(&early.candidate.path))?, b"ready");
+        assert_eq!(fs::read(game.path.join("notes.txt"))?, b"ignored");
+    }
+    Ok(())
 }
 
 #[test]

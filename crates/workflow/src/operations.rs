@@ -453,7 +453,7 @@ impl Workflow {
                     } else {
                         Step::Confirm
                     };
-                    task.prepared = job;
+                    task.prepared = job.map(std::sync::Arc::new);
                     task.replacement = None;
                     task.clear_issue();
                     task.issue = if task.step == Step::Done {
@@ -558,7 +558,7 @@ mod tests {
             let prepared = storage::prepare_publication(&job, verified, &cancel)?;
             let intent = prepared.intent().clone();
             let authorized = storage::begin_operation(&db, prepared)?;
-            task.prepared = Some(job);
+            task.prepared = Some(std::sync::Arc::new(job));
             workflow.tasks.insert(key.clone(), task);
             workflow.remember_operation(intent, "正在发布");
             let report = storage::execute_operation(authorized, || {

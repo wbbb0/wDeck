@@ -4,7 +4,11 @@ use perf::{Filter, Profile, Scaler};
 
 fn describe_catalog(page: &mut Page, game: &wdeck_protocol::Game, released: &str) {
     if game.art.cover.is_empty() {
-        page.art.clone_from(&game.art.logo);
+        page.art.clone_from(if game.art.logo.is_empty() {
+            &game.art.icon
+        } else {
+            &game.art.logo
+        });
     } else {
         page.art.clone_from(&game.art.cover);
         page.logo.clone_from(&game.art.logo);
@@ -198,26 +202,28 @@ impl Core {
         if options.graphics != Default::default() {
             p.push(Field::new("reset", "恢复原生画面").action());
         }
-        p.push(
-            Field::new("locale", "运行语言").choice(
-                LOCALES.iter().map(|x| x.0),
-                LOCALES
-                    .iter()
-                    .position(|x| x.1 == options.locale)
-                    .unwrap_or(0),
-            ),
-        );
-        p.push(
-            Field::new("args", "启动参数")
-                .edit(2048)
-                .value(&options.args),
-        );
-        p.push(
-            Field::new("cwd", "工作目录")
-                .note("相对游戏目录，留空使用程序所在目录")
-                .edit(512)
-                .value(&options.working_dir),
-        );
+        if game.runner.platform().is_none() {
+            p.push(
+                Field::new("locale", "运行语言").choice(
+                    LOCALES.iter().map(|x| x.0),
+                    LOCALES
+                        .iter()
+                        .position(|x| x.1 == options.locale)
+                        .unwrap_or(0),
+                ),
+            );
+            p.push(
+                Field::new("args", "启动参数")
+                    .edit(2048)
+                    .value(&options.args),
+            );
+            p.push(
+                Field::new("cwd", "工作目录")
+                    .note("相对游戏目录，留空使用程序所在目录")
+                    .edit(512)
+                    .value(&options.working_dir),
+            );
+        }
         if game.runner == Runner::Java {
             p.push(
                 Field::new("java", "Java 路径")
@@ -288,6 +294,32 @@ impl Core {
                 .value(game.origin())
                 .readonly(),
         );
+        if let Runner::Emulated(platform) = i.runner {
+            let state = self
+                .runner_readiness(g)
+                .unwrap_or(RunnerReadiness::Unavailable);
+            let status = match state {
+                RunnerReadiness::Prepare => "尚未准备游戏",
+                RunnerReadiness::Ready => "已准备好",
+                RunnerReadiness::Unavailable => "当前设备或运行环境不可用",
+                RunnerReadiness::Unsupported => "当前构建暂无匹配的游戏宿主",
+                RunnerReadiness::Install => "尚未安装",
+                RunnerReadiness::Busy => "查看运行器任务",
+            };
+            p.push(
+                Field::new("runner", "运行器")
+                    .value(platform.runner_name())
+                    .note(status)
+                    .off(g.hidden),
+            );
+            if let Some(id) = i.native_id {
+                p.push(
+                    Field::new("native-id", "平台游戏 ID")
+                        .value(format!("{id:016X}"))
+                        .readonly(),
+                );
+            }
+        }
         if let Some(s) = &g.steam {
             p.push(Field::new("appid", "Steam AppID").value(s).readonly());
             let state = self.monitor.catalog.state(g);
@@ -385,6 +417,22 @@ impl Core {
         value: String,
     ) -> Result<()> {
         let mut g = self.game(id)?;
+        if matches!(
+            key,
+            "library-transfer" | "repair-entry" | "repair-relocate" | "remove"
+        ) && self.preparing_game(g.install.id)
+        {
+            self.inform("请先完成或取消游戏准备");
+            return Ok(());
+        }
+        if g.install.runner.platform().is_some()
+            && matches!(
+                key,
+                "args" | "cwd" | "locale" | "java" | "prefix" | "runtime"
+            )
+        {
+            return Ok(());
+        }
         if key == "library-transfer" {
             return self.begin_transfer(g.install.id);
         }
@@ -414,6 +462,9 @@ impl Core {
         let caps = &self.control.capabilities;
         let nested = &self.control.nested;
         match key {
+            "runner" if !g.hidden && g.install.runner.platform().is_some() => {
+                return self.open_runner(&g, false);
+            }
             "layout" => return self.push(role, View::Layout(Some(id.into()))),
             "saves" => {
                 if role == Role::Shell {

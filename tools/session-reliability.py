@@ -21,7 +21,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 INSTALL = HERE / "install-armada.py"
 FIXTURES = HERE.parent / "tests/fixtures"
-CANDIDATE_VERSION = 6
+CANDIDATE_VERSION = runpy.run_path(str(INSTALL))["LIBRARY_VERSION"]
 
 
 def xd(*args):

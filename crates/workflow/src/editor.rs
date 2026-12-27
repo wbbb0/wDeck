@@ -1,7 +1,13 @@
 //! Shared library editor. Only the resulting installation is a durable record.
 //! Views are projections of a draft, never separate owners of the field values.
 use super::*;
+pub(super) mod art;
+mod search;
+use art::{gallery, preview};
+mod fields;
 use crate::local_worker::DraftCache;
+use fields::basic;
+use search::{sources, Results};
 use std::borrow::Cow;
 use wdeck_metadata::{ArtworkList, ImageCandidate, Provider, WorkCandidate};
 use wdeck_protocol::{
@@ -12,7 +18,7 @@ pub(crate) fn default_category() -> String {
     "OTHER".into()
 }
 
-const TABS: [&str; 4] = ["获取资料", "基本资料", "游戏外观", "安装位置"];
+const TABS: [&str; 4] = ["资料搜索", "文字资料", "图片素材", "入库预览"];
 const MAX_CHOICES: usize = 16;
 #[derive(Clone)]
 pub(crate) struct ArtworkUndo {
@@ -29,15 +35,32 @@ fn restore_art_origins(to: &mut BTreeMap<String, String>, from: &BTreeMap<String
         }
     }
 }
+#[derive(Clone)]
+pub(super) enum TextUndo {
+    Edit(String, String, Box<wdeck_protocol::GameDetails>, bool),
+    // Only fields with no prior provenance are eligible. The old title may
+    // be derived from the filename. All other eligible values were empty.
+    Fill {
+        source: String,
+        fields: Vec<(&'static str, String)>,
+        title: String,
+        auto: bool,
+    },
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Editor {
     pub tab: usize,
+    pub entry_offset: usize,
+    pub dimensions: BTreeMap<String, (u32, u32)>,
+    pub local_images: Vec<(String, String)>,
     // Remember the actual user input across retries, including literal "(2024)".
     pub numbered_from: Option<String>,
     pub suggested_folder: Option<String>,
     pub vndb_artwork: Option<Arc<ArtworkList>>,
     pub overlay: Overlay,
     pub provider: Option<Provider>,
+    pub searches: BTreeMap<Provider, Results>,
     pub other: Vec<WorkCandidate>,
     pub native_steam: Option<u32>,
     pub typed_app_id: Option<u32>,
@@ -58,7 +81,7 @@ pub(crate) struct Editor {
     pub append: bool,
     pub selected: usize,
     pub catalog_query: String,
-    pub undo: Option<(String, String, wdeck_protocol::GameDetails, bool)>,
+    pub(super) undo: Option<TextUndo>,
     pub art_undo: Option<ArtworkUndo>,
     pub auto_title: bool,
     pub frozen: bool,
@@ -69,12 +92,13 @@ pub(crate) enum Overlay {
     None,
     Entry,
     Field(String),
+    Work(Provider),
+    Fill(Provider),
     Maker,
     Library,
     ChooseMaker,
     Exit,
     Discard,
-    Preview,
 }
 fn action(key: &str, title: &str) -> Field {
     Field::new(key, title).action()
@@ -218,7 +242,7 @@ fn choices(w: &WorkCandidate, k: &str) -> Vec<String> {
         _ => Vec::new(),
     }
 }
-// Preserve partial source dates. Manual input below requires at least a month.
+// Keep the original precision for both manually entered and sourced dates.
 fn valid_date(s: &str) -> bool {
     if s.is_empty() {
         return true;
@@ -308,10 +332,14 @@ impl Task {
         self.reveal = None;
     }
     fn remember_fields(&mut self) {
-        self.editor.undo = Some((
+        // A manual change following a bulk fill must survive undoing that fill.
+        if matches!(self.editor.undo, Some(TextUndo::Fill { .. })) {
+            return;
+        }
+        self.editor.undo = Some(TextUndo::Edit(
             self.name.clone(),
             self.maker.clone(),
-            self.details.clone(),
+            Box::new(self.details.clone()),
             self.editor.auto_title,
         ));
     }
@@ -430,7 +458,7 @@ impl Task {
             } else if self.in_gallery() {
                 String::new()
             } else {
-                "已获取库素材，请在游戏外观中选择".into()
+                "已获取库素材，请在图片素材中选择".into()
             };
             self.editor.supplemental = Some(w);
             return;
@@ -453,7 +481,7 @@ impl Task {
         self.message = if self.in_gallery() {
             String::new()
         } else {
-            "候选已更新，在基本资料和游戏外观中选择要采用的内容".into()
+            "候选已更新，在文字资料和图片素材中选择要采用的内容".into()
         };
     }
     fn remember_art(&mut self) {
@@ -473,7 +501,10 @@ impl Task {
 }
 
 pub(crate) fn blocked(t: &Task) -> bool {
-    !valid_date(&t.details.released)
+    t.new_import()
+        && t.runner.platform().is_some()
+        && (t.probe != entry::Probe::Ready || t.native_id.is_none())
+        || !valid_date(&t.details.released)
         || t.managed_target().is_err()
         || t.pending_meta.is_some()
         || t.editor.proposed.is_some()
@@ -555,7 +586,7 @@ pub(crate) fn render(mut page: Page, t: &Task, busy: bool) -> Page {
         0 => sources(&mut page, t, busy),
         1 => basic(&mut page, t),
         2 => gallery(&mut page, t, busy),
-        _ => location(&mut page, t),
+        _ => preview(&mut page, t),
     }
     page.push(
         action("tab-prev", "上一页")
@@ -571,249 +602,18 @@ pub(crate) fn render(mut page: Page, t: &Task, busy: bool) -> Page {
     let next = if t.needs_entry() {
         action("choose-entry", "选择启动入口").off(t.pending_meta.is_some())
     } else {
-        action("art-next", "核对修改")
-            .off(t.editing_during_prepare() || t.name.trim().is_empty() || blocked(t))
+        action(
+            "art-next",
+            if t.new_import() {
+                "核对入库"
+            } else {
+                "核对修改"
+            },
+        )
+        .off(t.editing_during_prepare() || t.name.trim().is_empty() || blocked(t))
     };
     page.push(next.footer(Nav::Y, Emphasis::Primary));
     page
-}
-
-fn sources(page: &mut Page, t: &Task, busy: bool) {
-    pages::search(page, t, busy);
-    for p in Provider::CATALOGUES {
-        let current = provider_works(t).find(|w| w.provider() == p);
-        let key = p.key();
-        let mut lookup = action(&format!("search-{key}"), &format!("搜索 {}", p.label()))
-            .section(p.label())
-            .off(busy || t.query.trim().is_empty());
-        if !p.configured() {
-            lookup = lookup.unavailable("尚未配置此来源的访问凭据");
-        }
-        let mut controls = vec![lookup];
-        if let Some(id) = t.details.sources.get(key) {
-            let bound = t.details.releases.get(key).unwrap_or(id);
-            controls.push(
-                action(&format!("reload-{key}"), "按关联重新获取")
-                    .note(bound)
-                    .off(busy || !p.configured()),
-            );
-            controls.push(action(&format!("unlink-{key}"), "解除关联").off(busy));
-        }
-        page.row(controls);
-        if let Some(w) = current {
-            page.row([
-                readonly(&format!("chosen-{key}"), &w.title, &source_label(w)),
-                action(&format!("bind-{key}"), "关联此条目").off(busy),
-                action(&format!("remove-{key}"), "移除候选").off(busy),
-            ]);
-            if p == Provider::Vndb {
-                page.push(action("releases", "获取发行版本与封面").off(busy));
-                pages::rows(
-                    page,
-                    t.releases.iter().enumerate().map(|(i, r)| {
-                        action(&format!("release-{i}"), r.display_title())
-                            .note(format!("{} · {}", r.id, r.released))
-                            .off(busy)
-                    }),
-                    2,
-                    None,
-                );
-                if t.releases_more {
-                    page.push(action("more-releases", "更多发行版本").off(busy));
-                }
-            }
-        }
-        if t.editor.provider == Some(p) {
-            pages::rows(
-                page,
-                t.works.iter().enumerate().map(|(i, w)| {
-                    action(&format!("work-{i}"), &w.title)
-                        .note(format!(
-                            "{} · {}",
-                            w.id,
-                            w.released.as_deref().unwrap_or("发行日未知")
-                        ))
-                        .off(busy)
-                }),
-                2,
-                None,
-            );
-            let mut more = Vec::new();
-            if t.works_page > 1 {
-                more.push(action("works-prev", "上一页作品").off(busy))
-            }
-            if t.works_more {
-                more.push(action("works-next", "更多作品").off(busy))
-            }
-            if !more.is_empty() {
-                page.row(more);
-            }
-        }
-        if p == Provider::Steam {
-            steam_art_button(page, t, busy);
-        }
-    }
-    if t.can_inspect_pe() {
-        page.push(
-            action("inspect-pe", "读取 EXE 资料")
-                .section("本地")
-                .off(busy),
-        );
-    }
-}
-
-// Index zero displays the current value. Resolve picks against the same
-// projection used to render the page, preserving the original provider indices.
-enum FieldPick {
-    Edit,
-    Candidate(usize, usize),
-}
-
-fn field_picks(t: &Task, key: &str) -> Vec<(String, FieldPick)> {
-    let mut picks = Vec::new();
-    for (group, work) in provider_works(t).enumerate() {
-        for (index, value) in choices(work, key).into_iter().enumerate() {
-            if key == "aliases"
-                && (t.details.aliases.len() >= 32 || t.details.aliases.contains(&value))
-            {
-                continue;
-            }
-            let prefix = if key == "aliases" { "添加 " } else { "" };
-            picks.push((
-                format!("{prefix}{value} · {}", work.provider().label()),
-                FieldPick::Candidate(group, index),
-            ));
-        }
-    }
-    if !picks.is_empty() && t.editor.overlay == Overlay::None {
-        let label = match key {
-            "aliases" => "手动添加或管理别名…",
-            "maker" => "编辑或管理制作组…",
-            _ => "手动编辑…",
-        };
-        picks.push((label.into(), FieldPick::Edit));
-    }
-    picks
-}
-
-fn metadata_field(t: &Task, key: &str) -> Field {
-    let current = chosen(t, key);
-    let field = Field::new(format!("field-{key}"), field_name(key)).value(display(&current));
-    let picks = field_picks(t, key);
-    if picks.is_empty() {
-        return field.action();
-    }
-    field
-        .choice(
-            std::iter::once(display(&current).to_owned())
-                .chain(picks.into_iter().map(|(label, _)| label)),
-            0,
-        )
-        .keep_edit()
-}
-
-fn basic(page: &mut Page, t: &Task) {
-    let index = GAME_CATEGORIES
-        .iter()
-        .position(|(c, _)| *c == t.category)
-        .unwrap_or(GAME_CATEGORIES.len() - 1);
-    page.row([
-        metadata_field(t, "name"),
-        Field::new("category", "游戏分类")
-            .choice(
-                GAME_CATEGORIES.iter().map(|(id, s)| format!("{id} · {s}")),
-                index,
-            )
-            .keep_edit(),
-    ]);
-    page.row([
-        metadata_field(t, "maker").note(if t.details.makers.len() > 1 {
-            format!("共 {} 个制作组", t.details.makers.len())
-        } else {
-            "可选".into()
-        }),
-        metadata_field(t, "released"),
-    ]);
-    page.push(metadata_field(t, "aliases"));
-    if t.managed_target().is_ok_and(|p| p.is_some()) {
-        page.note = "应用时需要核对游戏的安装位置".into();
-    }
-    if t.editor.undo.is_some() {
-        page.push(action("undo-fields", "撤销上次资料修改"));
-    }
-    page.push(action("fill", "补充缺失").footer(Nav::X, Emphasis::Normal));
-}
-
-fn location(page: &mut Page, t: &Task) {
-    let editable = t
-        .existing
-        .as_ref()
-        .map_or(t.mode != ImportMode::Reference, |g| g.managed.is_some());
-    if editable {
-        page.path("library", "所属游戏库", &t.root);
-        page.row([
-            Field::new("destination", "文件夹名称")
-                .edit(240)
-                .value(&t.destination_name)
-                .keep_edit(),
-            action("use-title", "使用游戏名称").off(t.name.trim().is_empty()),
-        ]);
-    } else {
-        page.note = if t.runner == Runner::Steam {
-            "由 Steam 管理安装位置"
-        } else {
-            "原位置保留，分类只影响游戏库显示"
-        }
-        .into();
-    }
-    page.push(readonly("type", "游戏分类", category_name(&t.category)));
-    if let Some(game) = &t.existing {
-        if !game.root.as_os_str().is_empty() {
-            page.path("current", "当前位置", &game.root);
-        }
-    } else if !editable {
-        if let Some(source) = &t.source {
-            page.path("current", "原地登记", source);
-        }
-    }
-    if editable {
-        match pages::destination(t) {
-            Ok(path) => {
-                let target = t.root.join(path);
-                if t.existing.as_ref().is_none_or(|g| g.root != target) {
-                    page.path("target", "新位置", &target);
-                    if t.existing.is_some() {
-                        page.push(action("revert-location", "撤销分类和目录修改"));
-                    }
-                }
-            }
-            Err(_) => page.error = "请输入单个有效目录名，不能包含路径或保留字符".into(),
-        }
-    }
-    if let Some(entry) = t
-        .entry
-        .as_ref()
-        .or_else(|| t.existing.as_ref().map(|g| &g.entry))
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        page.path("entry-path-info", "启动入口", entry);
-    }
-    if t.existing.is_none()
-        && (!t.editing_during_prepare() || !t.copied.is_empty())
-        && !t.needs_entry()
-    {
-        page.push(
-            action(
-                "choose-entry",
-                if t.entry.is_some() {
-                    "重新选择启动入口"
-                } else {
-                    "选择启动入口"
-                },
-            )
-            .off(t.pending_meta.is_some()),
-        );
-    }
 }
 
 fn art_slots(a: &wdeck_protocol::Artwork) -> [(&'static str, &'static str, &str); 4] {
@@ -825,136 +625,6 @@ fn art_slots(a: &wdeck_protocol::Artwork) -> [(&'static str, &'static str, &str)
     ]
 }
 
-fn gallery(page: &mut Page, t: &Task, busy: bool) {
-    let a = &t.art;
-    if steam_art_query(t).is_some() || t.editor.supplemental.is_some() {
-        steam_art_button(page, t, busy);
-    }
-    for (key, label, path) in art_slots(a) {
-        let mut buttons =
-            vec![action(&format!("local-{key}"), &format!("选择本地{label}")).off(busy)];
-        if !path.is_empty() {
-            buttons.insert(0, Field::new(format!("show-{key}"), label).image(path));
-            buttons.push(action(&format!("clear-chosen-{key}"), "移除"));
-        } else {
-            buttons.insert(
-                0,
-                readonly(
-                    &format!("empty-{key}"),
-                    label,
-                    if key == "hero" {
-                        "自动配色"
-                    } else {
-                        "未选择"
-                    },
-                ),
-            );
-        }
-        if key == "icon" && t.can_inspect_pe() {
-            buttons.insert(2, action("inspect-pe", "从 EXE 选择").off(busy));
-        }
-        page.row(buttons);
-    }
-    if t.can_inspect_pe() && t.pe.is_some() {
-        pages::rows(
-            page,
-            t.icon_choices().into_iter().enumerate().map(|(i, (g, f))| {
-                action(
-                    &format!("pe-icon-{i}"),
-                    &format!("{} × {}", f.width, f.height),
-                )
-                .note(if f.id == g.preferred_frame {
-                    format!("{} · 推荐", g.id)
-                } else {
-                    g.id.clone()
-                })
-                .off(busy)
-            }),
-            3,
-            Some("EXE 图标"),
-        );
-    }
-    if t.editor.art_undo.is_some() {
-        page.push(action("undo-art", "撤销上次图片修改"));
-    }
-    if t.work.is_some() {
-        let mut controls = vec![action("releases", "获取 VNDB 发行版封面").off(busy)];
-        if t.releases_more {
-            controls.push(action("more-releases", "获取更多发行版封面").off(busy));
-        }
-        page.row(controls);
-    } else if let Some(bound) = t.details.sources.get(Provider::Vndb.key()) {
-        page.push(
-            action("reload-vndb", "按关联获取 VNDB 图片")
-                .note(
-                    t.details
-                        .releases
-                        .get(Provider::Vndb.key())
-                        .unwrap_or(bound),
-                )
-                .off(busy),
-        );
-    }
-    let pics = pictures(t);
-    for w in gallery_sources(t) {
-        let p = w.provider();
-        let current = *t.editor.gallery_page.get(p.key()).unwrap_or(&0);
-        let list = catalogue_artwork(t, w);
-        let count = list.portrait.len() + list.landscape.len() + list.logos.len();
-        if count == 0 {
-            continue;
-        }
-        pages::rows(
-            page,
-            pics.iter()
-                .enumerate()
-                .filter(|(_, pic)| pic.provider == p)
-                .map(|(i, pic)| {
-                    let image = &pic.image;
-                    let key = format!("picture-{i}");
-                    let label = if image.kind == wdeck_metadata::ImageKind::Logo {
-                        "标题图".to_owned()
-                    } else if image.width == 0 || image.height == 0 {
-                        "封面".to_owned()
-                    } else {
-                        format!("{} × {}", image.width, image.height)
-                    };
-                    if let Some(path) = t.editor.images.get(&pic.key) {
-                        let badge = (image.visibility() == Visibility::Unknown)
-                            .then_some("未评级")
-                            .into_iter()
-                            .chain(
-                                art_slots(a)
-                                    .into_iter()
-                                    .filter_map(|(_, label, used)| (used == path).then_some(label)),
-                            )
-                            .collect::<Vec<_>>()
-                            .join(" · ");
-                        Field::new(key, label).image(path).note(badge)
-                    } else {
-                        let note = match image.visibility() {
-                            _ if t.editor.failed.contains(&pic.key) => "重试",
-                            Visibility::Visible => "预览",
-                            Visibility::Unknown => "未评级 · 预览",
-                            Visibility::Sensitive => "敏感内容",
-                            Visibility::Spoiler => "剧透",
-                        };
-                        action(&key, &label).note(note).off(busy)
-                    }
-                }),
-            3,
-            Some(p.label()),
-        );
-        if count > IMAGE_PAGE_SIZE {
-            page.row([
-                action(&format!("prev-{}", p.key()), "上一页图片").off(current == 0 || busy),
-                action(&format!("next-{}", p.key()), "下一页图片")
-                    .off((current + 1) * IMAGE_PAGE_SIZE >= count || busy),
-            ]);
-        }
-    }
-    page.push(action("preview-all", "外观预览").footer(Nav::X, Emphasis::Normal));
-}
 fn render_overlay(page: &mut Page, t: &Task, busy: bool) -> bool {
     let editor = &t.editor;
     if t.reveal.is_some() || t.preview.is_some() || editor.overlay != Overlay::None {
@@ -1010,72 +680,10 @@ fn render_overlay(page: &mut Page, t: &Task, busy: bool) -> bool {
         }
     } else {
         match &editor.overlay {
-            Overlay::Field(k) => {
-                page.style = Style::Wizard;
-                page.title = field_name(k).into();
-                let mut edit = Field::new(
-                    k,
-                    if k == "aliases" {
-                        "添加别名"
-                    } else {
-                        "手动填写"
-                    },
-                )
-                .edit(if k == "released" { 10 } else { 240 })
-                .keep_edit();
-                if k != "aliases" {
-                    edit = edit.value(chosen(t, k))
-                }
-                if k == "released" {
-                    edit = edit.note("YYYY-MM 或 YYYY-MM-DD")
-                }
-                page.push(edit.section("手动"));
-                if k == "maker" {
-                    page.push(action("known-makers", "选择已有制作组"));
-                    if !t.maker.is_empty() && t.details.makers.len() < 12 {
-                        page.push(
-                            action(
-                                "add-maker",
-                                if editor.append {
-                                    "正在添加其他制作组"
-                                } else {
-                                    "添加其他制作组"
-                                },
-                            )
-                            .off(editor.append),
-                        );
-                    }
-                    if editor.append && !field_picks(t, "maker").is_empty() {
-                        page.push(metadata_field(t, "maker"));
-                    }
-                    for (i, m) in t.details.makers.iter().enumerate() {
-                        page.push(action(
-                            &format!("drop-maker-{i}"),
-                            &format!("移除 {}", m.name),
-                        ));
-                    }
-                }
-                if k == "aliases" {
-                    for (i, a) in t.details.aliases.iter().enumerate() {
-                        page.push(action(&format!("drop-alias-{i}"), &format!("移除 {a}")));
-                    }
-                }
-                if k != "name" {
-                    page.push(action("clear-field", "清空此项"))
-                }
-                if let Some(pe) = &t.pe {
-                    let v = if k == "maker" {
-                        pe.evidence.company_name.as_ref()
-                    } else if k == "name" {
-                        pe.evidence.product_name.as_ref()
-                    } else {
-                        None
-                    };
-                    if let Some(v) = v {
-                        page.push(action("adopt-pe", v).section("EXE"));
-                    }
-                }
+            Overlay::Work(p) | Overlay::Fill(p) => {
+                search::work_menu(page, t, *p, busy);
             }
+            Overlay::Field(k) => fields::menu(page, t, k),
             Overlay::Maker | Overlay::Library => {
                 page.style = Style::Wizard;
                 page.title = if let Some((m, _)) = &editor.proposed {
@@ -1133,24 +741,6 @@ fn render_overlay(page: &mut Page, t: &Task, busy: bool) -> bool {
                 page.style = Style::Wizard;
                 page.title = "启动入口".into();
                 pages::entry_fields(page, t);
-                page.push(pages::entry_next(t));
-            }
-            Overlay::Preview => {
-                page.title = "外观预览".into();
-                page.style = Style::Wizard;
-                page.art = t.art.hero.clone();
-                if t.art.hero.is_empty() {
-                    page.note = "背景将使用自动配色".into();
-                }
-                for (k, v, label) in [
-                    ("card", &t.art.cover, "卡片"),
-                    ("logo", &t.art.logo, "标题图"),
-                    ("icon", &t.art.icon, "启动图标"),
-                ] {
-                    if !v.is_empty() {
-                        page.push(Field::new(k, label).image(v).off(true));
-                    }
-                }
             }
             _ => {}
         }
@@ -1163,6 +753,18 @@ pub(crate) fn review(page: &mut Page, t: &Task) {
     page.title = "核对游戏信息".into();
     page.steps.clear();
     page.step = 0;
+    if t.new_import() {
+        page.title = "核对入库".into();
+        if t.mode != ImportMode::Reference {
+            if let Ok(path) = pages::destination(t) {
+                page.path("target", "安装位置", &t.root.join(path));
+            }
+        }
+        if let Some(id) = t.native_id {
+            page.push(readonly("native-id", "本体 ID", &format!("{id:016X}")));
+        }
+        return;
+    }
     let old = t.existing.as_ref();
     for (k, label, previous, next) in [
         (
@@ -1343,7 +945,13 @@ impl Workflow {
         }
         if t.preview.take().is_none() {
             t.editor.overlay = match &t.editor.overlay {
+                Overlay::None if t.new_import() => {
+                    t.editor.gallery_paused = true;
+                    t.bump();
+                    return Ok(vec![Outcome::Dismiss(key.into())]);
+                }
                 Overlay::None => Overlay::Exit,
+                Overlay::Fill(p) => Overlay::Work(*p),
                 Overlay::Maker | Overlay::Library => {
                     t.editor.proposed = None;
                     Overlay::Field("maker".into())
@@ -1387,9 +995,14 @@ impl Workflow {
                 return Ok(Some(vec![Outcome::Dismiss(key.into())]));
             }
             "discard" => t.editor.overlay = Overlay::Discard,
-            "preview-all" => t.editor.overlay = Overlay::Preview,
             "choose-entry" => t.editor.overlay = Overlay::Entry,
-            "entry-next" if t.editor.overlay == Overlay::Entry => t.editor.overlay = Overlay::None,
+            "nup-icon" => {
+                if let Some(icon) = t.nup.as_ref().and_then(|e| e.icon.as_ref()) {
+                    t.editor.selected_origin = "本体资料".into();
+                    t.preview = Some((Slot::Icon, icon.thumbnail.to_string_lossy().into_owned()));
+                }
+            }
+
             "revert-location" => {
                 if let Some(g) = &t.existing {
                     t.category = g.category.clone();
@@ -1402,34 +1015,62 @@ impl Workflow {
                 }
             }
             "category" => t.category = GAME_CATEGORIES[value.parse::<usize>()?].0.into(),
-            "use-title" => {
-                t.destination_name = storage::game_folder(&t.name)?;
-                t.editor.numbered_from = None;
-            }
             "undo-fields" => {
-                if let Some((name, maker, mut details, auto)) = t.editor.undo.take() {
-                    t.editor.auto_title = auto;
-                    restore_art_origins(&mut details.provenance, &t.details.provenance);
-                    t.name = name;
-                    t.maker = maker;
-                    t.details = details;
+                t.editor.overlay = Overlay::None;
+                match t.editor.undo.take() {
+                    Some(TextUndo::Edit(name, maker, mut details, auto)) => {
+                        t.editor.auto_title = auto;
+                        restore_art_origins(&mut details.provenance, &t.details.provenance);
+                        t.name = name;
+                        t.maker = maker;
+                        t.details = *details;
+                    }
+                    Some(TextUndo::Fill {
+                        source,
+                        fields,
+                        title,
+                        auto,
+                    }) => {
+                        for (field, applied) in fields {
+                            if t.details.provenance.get(field) != Some(&source)
+                                || chosen(t, field) != applied
+                            {
+                                continue;
+                            }
+                            match field {
+                                "name" => {
+                                    t.name.clone_from(&title);
+                                    t.editor.auto_title = auto;
+                                }
+                                "maker" if t.details.makers.len() == 1 => {
+                                    t.maker.clear();
+                                    t.details.makers.clear();
+                                }
+                                "released" => t.details.released.clear(),
+                                _ => continue,
+                            }
+                            t.details.provenance.remove(field);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            "fill-preview" => {
+                if let Overlay::Work(p) = t.editor.overlay {
+                    t.editor.overlay = Overlay::Fill(p);
                 }
             }
             "fill" => {
-                t.remember_fields();
-                for k in ["name", "released", "maker"] {
-                    if !(chosen(t, k).is_empty() || k == "name" && t.editor.auto_title)
-                        || t.details.provenance.contains_key(k)
-                    {
-                        continue;
-                    }
-                    let group = provider_works(t).position(|w| {
-                        let c = choices(w, k);
-                        !c.is_empty() && (k != "maker" || c.len() == 1)
-                    });
-                    if let Some(g) = group {
-                        t.adopt_candidate(db, k, g, 0)?;
-                    }
+                if let Overlay::Fill(p) = t.editor.overlay {
+                    t.fill_from(db, p)?;
+                }
+            }
+            "source-local" => t.editor.provider = None,
+            "package-title" => {
+                if let Some(title) = t.nup.as_ref().and_then(|n| n.title.as_ref()) {
+                    t.query.clone_from(title);
+                    t.editor.typed_app_id = None;
+                    t.pending_meta = None;
                 }
             }
             "known-makers" | "maker-query" => {
@@ -1459,62 +1100,13 @@ impl Workflow {
                     t.adopt_maker(maker, source);
                 }
             }
-            "name" | "released" | "maker" | "aliases" | "clear-field" | "adopt-pe" => {
-                let Overlay::Field(k) = t.editor.overlay.clone() else {
-                    return Ok(None);
-                };
-                let (v, origin) = if field == "adopt-pe" {
-                    let pe = &t.pe.as_ref().unwrap().evidence;
-                    (
-                        if k == "name" {
-                            pe.product_name.clone()
-                        } else {
-                            pe.company_name.clone()
-                        }
-                        .unwrap_or_default(),
-                        "EXE",
-                    )
-                } else {
-                    (value.trim().to_owned(), "手动")
-                };
-                t.remember_fields();
-                match k.as_str() {
-                    "maker" => {
-                        t.propose(
-                            db,
-                            Maker {
-                                name: v,
-                                ..Default::default()
-                            },
-                            origin.into(),
-                        )?;
-                        return self.changed(db, key).map(Some);
-                    }
-                    "name" if v.is_empty() => {
-                        t.message = "游戏名称不能为空".into();
-                        return self.changed(db, key).map(Some);
-                    }
-                    "name" => {
-                        t.name = v;
-                        t.editor.auto_title = false
-                    }
-                    "released" if !valid_date(&v) || v.len() == 4 => {
-                        t.message = "请填写有效年月，可选填日期，例如 2024-02-29".into();
-                        return self.changed(db, key).map(Some);
-                    }
-                    "released" => t.details.released = v,
-                    "aliases" if field == "clear-field" => t.details.aliases.clear(),
-                    "aliases"
-                        if !v.is_empty()
-                            && t.details.aliases.len() < 32
-                            && !t.details.aliases.contains(&v) =>
-                    {
-                        t.details.aliases.push(v)
-                    }
-                    _ => {}
+            "name" | "released" | "maker" | "aliases" | "extra-maker" => {
+                t.write_text(db, field, value, "手动")?;
+            }
+            "clear-field" => {
+                if let Overlay::Field(k) = t.editor.overlay.clone() {
+                    t.write_text(db, &k, "", "手动")?;
                 }
-                t.details.provenance.insert(k, origin.into());
-                t.editor.overlay = Overlay::None;
             }
             "unset-all" => {
                 let (_, path) = t.preview.take().unwrap();
@@ -1535,26 +1127,10 @@ impl Workflow {
             _ => {
                 if let Some(index) = index_of(field, "step-") {
                     t.switch(index);
-                } else if let Some(k) = field.strip_prefix("field-") {
-                    let pick = if value.is_empty() {
-                        FieldPick::Edit
-                    } else {
-                        let Some(index) = value.parse::<usize>()?.checked_sub(1) else {
-                            return Ok(Some(vec![]));
-                        };
-                        field_picks(t, k)
-                            .into_iter()
-                            .nth(index)
-                            .ok_or_else(|| anyhow!("candidate expired"))?
-                            .1
-                    };
-                    match pick {
-                        FieldPick::Edit => t.editor.overlay = Overlay::Field(k.into()),
-                        FieldPick::Candidate(group, index) => {
-                            t.remember_fields();
-                            t.adopt_candidate(db, k, group, index)?;
-                        }
-                    }
+                } else if let Some(k) = field.strip_prefix("pick-") {
+                    t.editor.overlay = Overlay::Field(k.into());
+                } else if let Some(i) = index_of(field, "value-") {
+                    t.apply_pick(db, i)?;
                 } else if let Some(i) = index_of(field, "known-") {
                     if t.editor.proposed.is_some() {
                         t.editor.selected = i;
@@ -1576,8 +1152,11 @@ impl Workflow {
                     t.remember_fields();
                     t.details.aliases.remove(i);
                     t.details.provenance.insert("aliases".into(), "手动".into());
+                } else if let Some(p) = split_id(field, "source-") {
+                    t.editor.provider = Some(p);
+                } else if let Some(p) = split_id(field, "chosen-") {
+                    t.editor.overlay = Overlay::Work(p);
                 } else if let Some(p) = split_id(field, "search-") {
-                    t.clear_lookup();
                     t.editor.provider = Some(p);
                     t.editor.detail = None;
                     return self.lookup(db, key, None).map(Some);
@@ -1591,8 +1170,6 @@ impl Workflow {
                         .clone();
                     let q = ApprovedQuery::for_provider(p, &id)?;
                     t.editor.detail = t.details.sources.get(p.key()).cloned();
-                    t.editor.provider = Some(p);
-                    t.clear_lookup();
                     return self.metadata(key, Action::Lookup(q, 1)).map(Some);
                 } else if let Some(p) = split_id(field, "unlink-") {
                     t.remember_fields();
@@ -1608,6 +1185,7 @@ impl Workflow {
                         t.details.releases.remove(p.key());
                     }
                     t.details.sources.insert(p.key().into(), w.id);
+                    t.editor.overlay = Overlay::None;
                     if let Some(r) = w.selected_release {
                         t.details.releases.insert(p.key().into(), r.id);
                     }
@@ -1619,17 +1197,24 @@ impl Workflow {
                         t.clear_release_results();
                     }
                     t.editor.other.retain(|w| w.provider() != p);
-                    if t.editor.provider == Some(p) {
-                        t.clear_lookup();
-                    }
+                    t.editor.overlay = Overlay::None;
                 } else if let Some(i) = index_of(field, "work-") {
-                    let w = t.works[i].clone();
-                    if w.needs_details() {
+                    let w = t
+                        .current_results()
+                        .and_then(|r| r.works.get(i))
+                        .ok_or_else(|| anyhow!("已过期的搜索结果"))?
+                        .clone();
+                    if provider_works(t)
+                        .any(|selected| selected.provider() == w.provider() && selected.id == w.id)
+                    {
+                        t.editor.overlay = Overlay::Work(w.provider());
+                    } else if w.needs_details() {
                         let q = ApprovedQuery::for_provider(w.provider(), &w.id)?;
                         t.editor.detail = Some(w.id);
                         return self.metadata(key, Action::Lookup(q, 1)).map(Some);
+                    } else {
+                        t.match_work(w)
                     }
-                    t.match_work(w)
                 } else if let Some(i) = index_of(field, "release-") {
                     let r = t.releases[i].clone();
                     if let Some(w) = t.work.as_mut().filter(|w| r.contains_work(&w.id)) {
@@ -1668,6 +1253,9 @@ impl Workflow {
                     } else {
                         *n = n.saturating_sub(1)
                     }
+                } else if let Some(i) = index_of(field, "local-picture-") {
+                    t.editor.selected_origin = "本地".into();
+                    t.preview = Some((Slot::Cover, t.editor.local_images[i].0.clone()));
                 } else if let Some(i) = index_of(field, "picture-") {
                     let pic = pictures(t).swap_remove(i);
                     let slot = if pic.image.kind == wdeck_metadata::ImageKind::Logo {
@@ -1721,6 +1309,29 @@ impl Workflow {
             || t.editor.images.len() >= 32
         {
             return Ok(());
+        }
+        // The first gridful is bounded and decoded serially, preferred frames
+        // first. Other sizes stay available on demand without blocking input.
+        if let (Some(source), Some(pe)) = (EntrySource::for_task(t), &t.pe) {
+            if let Some((g, f)) =
+                t.icon_choices()
+                    .into_iter()
+                    .take(IMAGE_PAGE_SIZE)
+                    .find(|(g, f)| {
+                        let id = art::pe_key(g, f);
+                        !t.editor.images.contains_key(&id) && !t.editor.failed.contains(&id)
+                    })
+            {
+                let id = art::pe_key(g, f);
+                let (stamp, group, language, frame) = (pe.stamp, g.id.clone(), g.language, f.id);
+                let path = t.cache_path()?;
+                t.editor.loading = Some((id, true));
+                self.metadata(
+                    key,
+                    Action::Icon(source, stamp, group, language, frame, path),
+                )?;
+                return Ok(());
+            }
         }
         let pics = pictures(t);
         if let Some(pic) = pics.into_iter().find(|pic| {

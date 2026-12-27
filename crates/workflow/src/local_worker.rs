@@ -47,6 +47,7 @@ impl LocalBackend {
 pub(crate) enum ReadKind {
     Image,
     Pe,
+    Nup,
     Icon {
         group: String,
         language: u16,
@@ -175,10 +176,10 @@ pub(crate) fn read(
 ) -> Result<WorkerResponse> {
     let backend = backend.ok_or_else(|| anyhow!("local metadata sandbox unavailable"))?;
     let metadata = input.metadata()?;
-    let limit = if matches!(kind, ReadKind::Image) {
-        IMAGE_INPUT_MAX
-    } else {
-        PE_INPUT_MAX
+    let limit = match kind {
+        ReadKind::Image => IMAGE_INPUT_MAX,
+        ReadKind::Nup => wdeck_storage::Limits::default().bytes,
+        _ => PE_INPUT_MAX,
     };
     ensure!(
         metadata.is_file(),
@@ -190,6 +191,7 @@ pub(crate) fn read(
     let args = match kind {
         ReadKind::Image => vec!["image".into()],
         ReadKind::Pe => vec!["pe".into()],
+        ReadKind::Nup => vec!["nup".into()],
         ReadKind::Icon {
             group,
             language,
@@ -357,7 +359,12 @@ fn run(
         "metadata output too large"
     );
     let mut response: WorkerResponse = serde_json::from_slice(&output)?;
-    if let WorkerResponse::Image { image } = &mut response {
+    let image = match &mut response {
+        WorkerResponse::Image { image } => Some(image),
+        WorkerResponse::Nup { evidence } => evidence.icon.as_mut(),
+        _ => None,
+    };
+    if let Some(image) = image {
         let cache = cache.ok_or_else(|| anyhow!("sandbox unexpectedly returned an image"))?;
         scratch.as_ref().unwrap().promote(image, cache)?;
     }
@@ -381,6 +388,9 @@ fn parse() -> wdeck_metadata::Result<WorkerResponse> {
     let cache = Path::new("/cache");
     let file = || File::open(input).map_err(|_| MetadataError::LocalFileUnavailable);
     match args.as_slice() {
+        [kind] if kind == OsStr::new("nup") => Ok(WorkerResponse::Nup {
+            evidence: wdeck_metadata::inspect_nup_file(file()?, cache.is_dir().then_some(cache))?,
+        }),
         [kind] if kind == OsStr::new("pe") => Ok(WorkerResponse::Pe {
             evidence: inspect_pe_file(file()?)?,
         }),

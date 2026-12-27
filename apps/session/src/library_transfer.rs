@@ -80,6 +80,7 @@ impl Transfer {
                 && !record.hidden
                 && location
                 && current.runner == before.runner
+                && current.native_id == before.native_id
                 && current.category == before.category
                 && current.relative_entry()? == before.relative_entry()?
                 && record.options.working_dir == self.working_setting,
@@ -500,6 +501,7 @@ impl Core {
         );
         ensure!(
             !self.tasks.present(&id)
+                && !self.preparing_game(install.id)
                 && !self.pending_launch.contains_key(&id)
                 && !self.dispatched.contains(&id)
                 && !self.pending_backups.contains(&id)
@@ -1760,6 +1762,7 @@ mod tests {
         std::fs::write(root.join("large-content"), vec![21; 8 * 1024 * 1024])?;
         let origin = RootIdentity::capture(&root)?;
         let install = Installation {
+            native_id: None,
             category: "OTHER".into(),
             details: Default::default(),
             managed: Some(ManagedRoot {

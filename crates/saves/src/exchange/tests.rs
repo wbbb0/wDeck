@@ -20,6 +20,7 @@ impl Game {
         Ok(Self {
             origin: RootIdentity::capture(&game)?,
             roots: SaveRoots {
+                emulator: None,
                 game: game.clone(),
                 entry_dir: None,
                 prefix: None,

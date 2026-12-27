@@ -84,6 +84,7 @@ fn exchange_picker_rejects_stale_tickets_and_receiving_needs_a_separate_restore_
     export.exchange_picked(
         pick,
         Some(PickedPath {
+            entry_hint: None,
             path: destination.clone(),
             directory: true,
         }),
@@ -107,6 +108,7 @@ fn exchange_picker_rejects_stale_tickets_and_receiving_needs_a_separate_restore_
     import.exchange_picked(
         pick,
         Some(PickedPath {
+            entry_hint: None,
             path: package,
             directory: false,
         }),
@@ -189,6 +191,7 @@ impl Fixture {
             _temp: temp,
             store,
             roots: SaveRoots {
+                emulator: None,
                 game,
                 entry_dir: None,
                 prefix: Some(prefix),
@@ -216,6 +219,66 @@ fn edit(
 ) -> Result<Vec<Outcome>> {
     let revision = archives.page().unwrap().revision;
     archives.edit(&fixture.db, revision, field, value.into())
+}
+
+#[test]
+fn emulated_game_backs_up_private_saves_and_retains_them_on_uninstall() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new()?;
+    let data = fixture._temp.path();
+    fs::set_permissions(data, fs::Permissions::from_mode(0o700))?;
+    let private = data
+        .join("emulation")
+        .join(fixture.install.to_string())
+        .join("banana");
+    let roots = SaveRoots {
+        emulator: Some(private.clone()),
+        prefix: None,
+        ..fixture.roots.clone()
+    };
+    let guard = before_launch(&fixture.store, fixture.install, &roots)?;
+    for name in ["save", "save.work"] {
+        fs::create_dir(private.join(name))?;
+        fs::write(private.join(name).join("slot"), name)?;
+    }
+    let snapshot = after_exit(&fixture.store, guard, &roots, Policy::default())?.unwrap();
+    assert_eq!(snapshot.files, 1);
+    let store = SaveStore::open(&fixture.store)?;
+    let guard = store.lock(fixture.install)?;
+    let review = store.review_snapshot(&guard, snapshot.id)?;
+    assert_eq!(
+        review.targets().collect::<Vec<_>>(),
+        [(
+            &SaveSelection {
+                base: SaveBase::Emulator,
+                relative: "save/slot".into(),
+            },
+            true
+        )]
+    );
+    drop(guard);
+    let mut archives = fixture.open()?.with_exchange_device("test");
+    archives.view(&fixture.db, fixture.install, roots.clone())?;
+    finish(&mut archives, &fixture)?;
+    let page = archives.page().unwrap();
+    assert!(page
+        .fields
+        .iter()
+        .any(|f| f.key == "candidate-0" && f.label.contains("模拟器存档")));
+    assert!(!page.fields.iter().any(|f| matches!(
+        f.key.as_str(),
+        "candidate-1" | "manual-add" | "exchange-open" | "clear-saves" | "review-unselected"
+    )));
+    let origin = RootIdentity::capture(&roots.game)?;
+    drop(backup_for_uninstall(
+        &fixture.store,
+        fixture.install,
+        &roots,
+        origin,
+        &Policy::default(),
+    )?);
+    assert_eq!(fs::read(private.join("save/slot"))?, b"save");
+    Ok(())
 }
 
 #[test]

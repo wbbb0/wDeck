@@ -78,7 +78,7 @@ else
 fi
 install -m 644 tools/{wdeck-update.py,install-armada.py} "$stage/platform/armada/"
 printf '%s\n' "$platform" > "$stage/platform/armada/build-target"
-printf '6\n' > "$stage/platform/armada/library-version"
+printf '7\n' > "$stage/platform/armada/library-version"
 install -m 644 platform/armada/{notifications.py,handheld.py,controller.py,controller.sh,devices.json} "$stage/platform/armada/"
 python3 -I -B - "$stage" "$platform" <<'PY'
 from pathlib import Path

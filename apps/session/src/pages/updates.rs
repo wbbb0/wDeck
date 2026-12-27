@@ -572,6 +572,7 @@ mod tests {
     fn game(build: Option<&str>) -> db::Record {
         db::Record {
             install: wdeck_workflow::Installation {
+                native_id: None,
                 id: uuid::Uuid::new_v4(),
                 name: "local".into(),
                 developer: String::new(),

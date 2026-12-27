@@ -1,3 +1,4 @@
+import { EditorTabs, SourceRail, SearchHeading, MetadataValue, ArtworkCard, PreviewGame, PreviewValue } from "metadata.slint";
 import {Palette,Label,Glyph,Line,SheetData,HintTone,Hint,ButtonPrompt} from "theme.slint";
 
 import {FocusRing} from "focus.slint";
@@ -289,32 +290,6 @@ component ControlCard inherits Rectangle {
     }
 }
 
-component EditorTabs inherits Rectangle {
-    in property <[string]> names;
-    in property <int> current;
-    callback select(int);
-    height: 48*Palette.u;
-    for name[i] in names : Rectangle {
-        width: root.width/max(root.names.length,1); x:self.width*i;
-        Rectangle {
-            y:5*Palette.u;height:38*Palette.u;width:parent.width - 4*Palette.u;
-            background: i==root.current ? Palette.accent : Palette.paper;
-            border-radius: 9*Palette.u;
-            border-width:1px; border-color:i==root.current ? Palette.accent-edge : Palette.line;
-            Label { text:name;horizontal-alignment:center;vertical-alignment:center;
-                    font-size:15*Palette.u;font-weight:i==root.current?750:550;
-                    color:i==root.current?Palette.on-accent:Palette.subtle; }
-            if i==0 || i==root.names.length - 1 : Label {
-                width:36*Palette.u;x:i==0?0px:parent.width - self.width;
-                text:i==0?"LB":"RB";font-size:11*Palette.u;font-weight:700;
-                horizontal-alignment:center;vertical-alignment:center;
-                color:i==root.current?Palette.on-accent:Palette.subtle;
-            }
-            TouchArea { clicked => {root.select(i);} }
-        }
-    }
-}
-
 component Steps inherits Rectangle {
     in property <[string]> names;
     in property <int> current;
@@ -379,7 +354,7 @@ export component Sheet inherits Rectangle {
     out property <length> focus-x:canvas.x + body.x + list.x + ring-left;
     out property <length> focus-y:canvas.y + viewport.y + ring-top - data.scroll*Palette.u;
     out property <length> focus-width:(data.binding ? target.width*Palette.u : cell - gap) + 2*outset;
-    out property <length> focus-height:data.row-height*Palette.u + 2*outset;
+    out property <length> focus-height:(target.height>0 ? target.height : data.row-height)*Palette.u + 2*outset;
     out property <length> focus-radius:(data.binding ? 12 : feed ? 15 : compact ? 13 : tile ? 20 : 16)*Palette.u;
     in property <bool> compact;
     in property <bool> dropdown;
@@ -399,7 +374,7 @@ export component Sheet inherits Rectangle {
     property <length> action-height:data.button-height*Palette.u;
     property <length> foot:data.foot*Palette.u + action-height;
     property <length> extent:data.extent*Palette.u;
-    property <length> step-height: steps ? 56*Palette.u : 0px;
+    property <length> step-height: steps && !data.tabs ? 56*Palette.u : 0px;
     callback click(string);
     callback details(string);
     callback menu(string);
@@ -431,8 +406,21 @@ export component Sheet inherits Rectangle {
             x:root.pad;y:0px;width:parent.width - 2*self.x;height:root.data.capacity.header*Palette.u;
             data:root.data.capacity;
         }
+        if root.data.tabs : EditorTabs {
+            x:0px;y:0px;width:parent.width;height:56*Palette.u;
+            names:root.data.steps;current:root.data.step;interactive:root.interactive;input-context:root.input-context;
+            select(i)=>{root.click("step-" + i);}shoulder(key)=>{root.hit(key);}
+        }
+        if root.data.rail.length>0 : SourceRail {
+            x:root.pad;y:56*Palette.u;width:parent.width - 2*self.x;
+            height:parent.height - self.y - root.foot;inset:root.data.inset*Palette.u;
+            items:root.data.rail;current:root.focus-active ? root.data.focus : -1;
+            interactive:root.interactive;input-context:root.input-context;
+            click(key)=>{root.click(key);}wheel(dy)=>{root.wheel(dy);}
+        }
         viewport:=Rectangle {
-            x:0px;y:root.data.capacity.header*Palette.u;width:parent.width;
+            x:root.data.rail.length>0 ? root.data.inset*Palette.u : 0px;
+            y:(root.data.capacity.header + root.data.fixed)*Palette.u;width:parent.width - self.x;
             height:max(0px,parent.height - self.y - root.foot - root.data.capacity.note-height*Palette.u);clip:true;
             ScrollSurface {
                 enabled:root.interactive;input-context:root.input-context;
@@ -444,9 +432,11 @@ export component Sheet inherits Rectangle {
                 body:=Rectangle {
                     x:root.pad;y:0px;width:parent.width - 2*self.x;height:root.extent;
                     if root.steps && !root.data.tabs : Steps {x:0px;y:6*Palette.u;width:parent.width;height:root.step-height;names:root.data.steps;current:root.data.step;}
-                    if root.data.tabs : EditorTabs {
-                        x:0px;y:2*Palette.u;width:parent.width;names:root.data.steps;current:root.data.step;
-                        select(i)=>{root.click("step-" + i);}
+                    if root.data.preview.visible : PreviewGame {
+                        x:0px;y:root.data.inset>0 ? scroll.offset-y + 12*Palette.u : 8*Palette.u;
+                        width:root.data.inset>0 ? (root.data.inset - 20)*Palette.u : parent.width;
+                        height:root.data.inset>0 ? min(424*Palette.u,viewport.height - 24*Palette.u) : 302*Palette.u;
+                        data:root.data.preview;
                     }
                     if root.reader : Document {
                         x:0px;y:0px;width:parent.width;
@@ -458,7 +448,8 @@ export component Sheet inherits Rectangle {
                         font-size:(root.compact ? 18 : root.modal ? 19 : 22)*Palette.u;font-weight:750;text:root.data.title;
                     }
                     if !root.reader && !root.data.capacity.visible && root.data.note!="" : Label {
-                        x:0px;width:parent.width;height:(root.modal ? 44 : 26)*Palette.u;
+                        x:root.data.preview.visible ? root.data.inset*Palette.u : 0px;
+                        width:parent.width - self.x;height:(root.modal ? 44 : 26)*Palette.u;
                         y:root.data.head*Palette.u - self.height - 5*Palette.u;
                         text:root.data.note; color:Palette.subtle; wrap:word-wrap; font-size:13*Palette.u;
                     }
@@ -475,6 +466,7 @@ export component Sheet inherits Rectangle {
                     }
                     list:=Rectangle {
                         x:root.data.capacity.visible ? (root.data.capacity.map-width + root.data.capacity.gutter)*Palette.u
+                            : root.data.preview.visible ? root.data.inset*Palette.u
                             : root.has-art ? canvas.width*0.31 + 24*Palette.u : 0px;
                         y:0px;width:parent.width - self.x;height:parent.height;
                         if root.data.mouse-width>0 : Rectangle {
@@ -488,7 +480,11 @@ export component Sheet inherits Rectangle {
                             x:root.data.binding ? entry.left*Palette.u : entry.column*(self.width + root.gap);
                             y:entry.top*Palette.u;
                             width:root.data.binding ? entry.width*Palette.u : (list.width + root.gap)/max(1,entry.columns) - root.gap;
-                            height:root.data.row-height*Palette.u;
+                            height:(entry.height>0 ? entry.height : root.data.row-height)*Palette.u;
+                            property <bool> search:root.data.source>0 && root.data.rail.length==root.data.offset+i && entry.kind=="action" && entry.primary;
+                            property <bool> metadata:root.data.tabs && root.data.step==1 && (entry.kind=="text" || entry.kind=="choice");
+                            property <bool> picture:root.data.tabs && root.data.step==2 && entry.kind=="image";
+                            property <bool> preview:(root.data.preview.visible || root.data.source>0) && (entry.kind=="read" || entry.kind=="path");
                             if entry.section!="" : Label {
                                 x:2*Palette.u;y:-26*Palette.u;height:24*Palette.u;width:list.width;
                                 text:entry.section;color:Palette.subtle;font-size:13*Palette.u;font-weight:650;
@@ -513,7 +509,35 @@ export component Sheet inherits Rectangle {
                                 click(key)=>{root.click(key);}
                                 pan(phase,dy)=>{root.pan(phase,dy);} wheel(amount)=>{root.wheel(amount);}
                             }
-                            if !root.data.binding && !root.feed && (!root.control-center || entry.kind=="range") : ItemRow {
+                            if search : SearchHeading {
+                                width:parent.width;height:parent.height;data:entry;name:root.data.rail[root.data.source].title;
+                                interactive:root.interactive;input-context:root.input-context;
+                                click(key)=>{root.click(key);}
+                                pan(phase,dy)=>{root.pan(phase,dy);}wheel(dy)=>{root.wheel(dy);}
+                            }
+                            if metadata : MetadataValue {
+                                width:parent.width;height:parent.height;data:entry;
+                                interactive:root.interactive;input-context:root.input-context;
+                                selected:root.focus-active && i + root.data.offset==root.data.focus;
+                                click(key)=>{root.click(key);}menu(key)=>{root.menu(key);}
+                                pan(phase,dy)=>{root.pan(phase,dy);}wheel(dy)=>{root.wheel(dy);}
+                            }
+                            if picture : ArtworkCard {
+                                width:parent.width;height:parent.height;data:entry;
+                                interactive:root.interactive;input-context:root.input-context;
+                                selected:root.focus-active && i + root.data.offset==root.data.focus;
+                                click(key)=>{root.click(key);}
+                                pan(phase,dy)=>{root.pan(phase,dy);}wheel(dy)=>{root.wheel(dy);}
+                            }
+                            if preview : PreviewValue {
+                                width:parent.width;height:parent.height;data:entry;
+                                status:root.data.source>0 && entry.title==root.data.rail[root.data.source].title;
+                                interactive:root.interactive;input-context:root.input-context;
+                                selected:root.focus-active && i + root.data.offset==root.data.focus;
+                                click(key)=>{root.click(key);}
+                                pan(phase,dy)=>{root.pan(phase,dy);}wheel(dy)=>{root.wheel(dy);}
+                            }
+                            if !search && !metadata && !picture && !preview && !root.data.binding && !root.feed && (!root.control-center || entry.kind=="range") : ItemRow {
                                 width:parent.width;height:parent.height;
                                 interactive:root.interactive;input-context:root.input-context;
                                 data:entry; selected:root.focus-active && i + root.data.offset==root.data.focus;

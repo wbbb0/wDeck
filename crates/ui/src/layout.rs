@@ -2,7 +2,29 @@
 //! rendering share the same rows. No pixel coordinates travel over IPC.
 use crate::{binding, scroll::Bounds};
 use std::ops::Range;
-use wdeck_protocol::{Nav, Page, Style};
+use wdeck_protocol::{Control, Nav, Page, Style};
+
+#[derive(Clone, Copy, PartialEq)]
+struct Sources {
+    first_result: usize,
+    current: usize,
+}
+
+impl Sources {
+    fn from_page(p: &Page) -> Option<Self> {
+        if !p.tabs || p.step != 0 || p.sources == 0 || p.sources >= p.fields.len() {
+            return None;
+        }
+        Some(Self {
+            first_result: p.sources + 1,
+            current: p.fields[1..=p.sources]
+                .iter()
+                .position(|field| field.primary)
+                .unwrap_or(0)
+                + 1,
+        })
+    }
+}
 
 #[derive(Default, Clone, Copy, PartialEq)]
 pub(crate) struct Metrics {
@@ -11,14 +33,31 @@ pub(crate) struct Metrics {
     pub head: f32,
     pub pad: f32,
     pub columns: usize,
+    /// Outside the scrolling viewport. Shared with tab and dropdown geometry.
+    pub fixed: f32,
+    pub inset: f32,
+    sources: Option<Sources>,
+    gallery: bool,
     grid: bool,
     control_center: bool,
     document: bool,
     binding_width: f32,
 }
 impl Metrics {
+    pub fn rail_len(self) -> usize {
+        self.sources.map_or(0, |s| s.first_result)
+    }
+    pub fn source(self) -> Option<usize> {
+        self.sources.map(|s| s.current)
+    }
     pub fn new(p: &Page, width: f32, compact: bool, hide_title: bool) -> Self {
+        let sources = Sources::from_page(p);
+        let gallery = p.tabs && p.step == 2;
         let (height, gap, pad) = match p.style {
+            _ if sources.is_some() => (50., 8., 34.),
+            _ if p.tabs && p.step == 1 => (78., 16., 34.),
+            _ if gallery => (48., 13., 34.),
+            _ if p.recent.is_some() => (48., 4., 32.),
             _ if binding::is_picker(&p.id) => (42., 6., 36.),
             _ if p.capacity.is_some() => (48., 7., 32.),
             Style::Tiles => (116., 16., 39.),
@@ -31,7 +70,15 @@ impl Metrics {
             _ if compact => (53., 6., 12.),
             _ => (54., 8., 36.),
         };
+        let inset = if sources.is_some() {
+            (width * 0.235).clamp(135., 250.)
+        } else if p.recent.is_some() && width >= 860. {
+            (width - 2. * pad) * 0.54
+        } else {
+            0.
+        };
         let available = width
+            - inset
             - 2. * pad
             - if p.art.is_empty() {
                 0.
@@ -41,6 +88,11 @@ impl Metrics {
         let (columns, grid) = match p.style {
             _ if binding::is_picker(&p.id) => (usize::MAX, false),
             _ if p.capacity.is_some() => (1, false),
+            _ if gallery => (
+                ((available + gap) / (195. + gap)).floor().clamp(1., 5.) as usize,
+                false,
+            ),
+            _ if p.tabs && p.step == 1 => (if available >= 520. { 2 } else { 1 }, false),
             Style::Tiles => (2, true),
             Style::Appearance => (4, true),
             Style::ControlCenter => (2, true),
@@ -66,15 +118,29 @@ impl Metrics {
         } else {
             26.
         };
-        let steps = if p.steps.is_empty() { 0. } else { 56. };
+        let steps = if p.steps.is_empty() || p.tabs {
+            0.
+        } else {
+            56.
+        };
+        let fixed = if p.tabs { 56. } else { 0. } + if sources.is_some() { 64. } else { 0. };
+        let preview = if p.recent.is_some() && inset == 0. {
+            318.
+        } else {
+            0.
+        };
         Self {
             height,
             gap,
             pad,
+            fixed,
+            inset,
+            sources,
+            gallery,
             head: if p.capacity.is_some() {
                 8.
             } else {
-                title + note + steps
+                title + note + steps + preview
             },
             columns,
             grid,
@@ -91,6 +157,8 @@ impl Metrics {
 
 #[derive(Debug)]
 pub(crate) struct Row {
+    pub height: f32,
+    pub image: bool,
     pub fields: Range<usize>,
     pub top: f32,
     pub y: f32,
@@ -117,12 +185,21 @@ pub(crate) struct Flow {
 }
 impl Flow {
     pub fn build(&mut self, p: &Page, metrics: Metrics) {
+        if self.metrics.sources != metrics.sources {
+            self.scroll = 0.;
+            self.manual = false;
+        }
         self.rows.clear();
         self.mouse = MouseOutline::default();
         self.metrics = metrics;
         let mut top = metrics.head;
-        for (i, f) in p.fields.iter().enumerate() {
-            let pair = if metrics.control_center {
+        for (i, f) in p.fields.iter().enumerate().skip(metrics.rail_len()) {
+            let image = metrics.gallery && matches!(f.control, Control::Image(_));
+            let pair = if metrics.gallery {
+                self.rows
+                    .last()
+                    .is_some_and(|last| last.image == image && (image || f.inline))
+            } else if metrics.control_center {
                 i > 0 && f.span < 2 && p.fields[i - 1].span < 2
             } else {
                 metrics.grid || f.inline
@@ -154,13 +231,16 @@ impl Flow {
                 0.
             };
             let y = top + if f.section.is_empty() { 0. } else { 26. } + separation;
+            let height = if image { 182. } else { metrics.height };
             self.rows.push(Row {
+                height,
+                image,
                 fields: i..i + 1,
                 top,
                 y,
                 cells: Vec::new(),
             });
-            top = y + metrics.height + metrics.gap;
+            top = y + height + metrics.gap;
         }
         if metrics.binding_width > 0. {
             for row in &mut self.rows {
@@ -194,13 +274,37 @@ impl Flow {
         self.rows.partition_point(|r| r.fields.end <= index)
     }
     pub fn siblings(&self, index: usize) -> bool {
-        !self.metrics.grid
+        index >= self.metrics.rail_len()
+            && !self.metrics.grid
             && self
                 .rows
                 .get(self.row(index))
                 .is_some_and(|r| r.fields.len() > 1)
     }
     pub fn target(&self, index: usize, nav: Nav) -> usize {
+        if let Some(s) = self.metrics.sources {
+            if index < s.first_result {
+                return match nav {
+                    Nav::Lt => 0,
+                    Nav::Up => index.saturating_sub(1),
+                    Nav::Down if index == 0 => s.current,
+                    Nav::Down => (index + 1).min(s.first_result - 1),
+                    Nav::Right if index > 0 && !self.rows.is_empty() => s.first_result,
+                    _ => index,
+                };
+            }
+            if nav == Nav::Left
+                && self
+                    .rows
+                    .get(self.row(index))
+                    .is_some_and(|r| index == r.fields.start)
+            {
+                return s.current;
+            }
+            if nav == Nav::Up && self.row(index) == 0 {
+                return 0;
+            }
+        }
         let i = self.row(index);
         let Some(row) = self.rows.get(i) else {
             return index;
@@ -229,7 +333,9 @@ impl Flow {
                         .total_cmp(&(b.center() - center).abs())
                 })
                 .map_or(col, |(i, _)| i)
-        } else if self.metrics.grid {
+        } else if dest.image && !row.image && row.fields.len() == 1 {
+            0
+        } else if self.metrics.grid || (row.image && dest.image) {
             col
         } else {
             // Pick the destination cell under the current cell's center.
@@ -279,10 +385,10 @@ impl Flow {
             .min(self.rows.len() - 1);
         let end = self
             .rows
-            .partition_point(|r| r.y + self.metrics.height <= self.scroll + self.viewport);
+            .partition_point(|r| r.y + r.height <= self.scroll + self.viewport);
         let row = self.row(index);
         let dest = &self.rows[Bounds::follow(row, first, end)];
-        let col = index - self.rows[row].fields.start;
+        let col = index.saturating_sub(self.rows[row].fields.start);
         dest.fields.start + col.min(dest.fields.len() - 1)
     }
     /// Retain the neighboring viewports for animation. A long jump, e.g. a
@@ -304,14 +410,16 @@ impl Flow {
         }
         self.viewport = view;
         let i = self.row(index);
-        if let Some(r) = self.rows.get(i) {
+        if index < self.metrics.rail_len() {
+            // The query and source selectors stay fixed as the result list scrolls.
+        } else if let Some(r) = self.rows.get(i) {
             // Preserve a manual position across refresh while focus stays visible.
-            self.manual &= r.y >= self.scroll && r.y + self.metrics.height <= self.scroll + view;
+            self.manual &= r.y >= self.scroll && r.y + r.height <= self.scroll + view;
             if self.metrics.document && i == 0 {
                 // Enter at the heading even if the first button is many screens away.
                 self.scroll = self.scroll.min((r.y - 8.).max(0.));
             } else if !self.manual {
-                let bottom = r.y + self.metrics.height + 8.;
+                let bottom = r.y + r.height + 8.;
                 self.scroll =
                     bounds.reveal(self.scroll, (if i == 0 { 0. } else { r.top - 8. })..bottom);
             }
@@ -322,10 +430,7 @@ impl Flow {
         let animate = !self.dragging && self.initialized && (old - self.scroll).abs() <= view;
         self.initialized = true;
         self.dragging = false;
-        let before = |y| {
-            self.rows
-                .partition_point(|r| r.y + self.metrics.height <= y)
-        };
+        let before = |y| self.rows.partition_point(|r| r.y + r.height <= y);
         *offset = self
             .rows
             .get(before(self.scroll))
@@ -341,6 +446,73 @@ impl Flow {
 mod tests {
     use super::*;
     use wdeck_protocol::Field;
+
+    #[test]
+    fn source_navigation_stays_in_the_selected_column_and_only_scrolls_results() {
+        let mut p = Page::new("editor/task/0", "").fields([
+            Field::new("query", "").edit(40),
+            Field::new("one", "").action(),
+            Field::new("two", "").action().primary(),
+            Field::new("local", "").action(),
+        ]);
+        p.tabs = true;
+        p.sources = 3;
+        p.steps = vec!["搜索".into(), "文字".into()];
+        p.fields
+            .extend((0..100).map(|i| Field::new(format!("work-{i}"), "").action()));
+        let mut flow = Flow::default();
+        let metrics = Metrics::new(&p, 960., false, true);
+        assert_eq!(metrics.fixed, 120.);
+        assert_eq!(metrics.head, 12.);
+        flow.build(&p, metrics);
+        assert_eq!(flow.rows[0].fields, 4..5);
+        assert_eq!(flow.target(0, Nav::Down), 2);
+        assert_eq!(flow.target(2, Nav::Right), 4);
+        assert_eq!(flow.target(4, Nav::Left), 2);
+        assert_eq!(flow.target(4, Nav::Up), 0);
+        assert_eq!(flow.target(3, Nav::Down), 3);
+        let mut offset = 0;
+        flow.reveal(0, &mut offset, 300.);
+        let cursor = flow.pan(0, 360., true);
+        assert!(cursor > 4 && flow.scroll > 0.);
+        assert_eq!(flow.target(cursor, Nav::Left), 2);
+        flow.reveal(2, &mut offset, 300.);
+        assert!(flow.scroll > 0.);
+        p.fields[2].primary = false;
+        p.fields[1].primary = true;
+        flow.build(&p, Metrics::new(&p, 960., false, true));
+        assert_eq!(flow.scroll, 0.);
+    }
+
+    #[test]
+    fn gallery_groups_only_picture_rows_and_reveals_the_full_tile() {
+        let mut p = Page::new("editor/task/2", "");
+        p.tabs = true;
+        p.step = 2;
+        p.push(Field::new("open", "").action());
+        p.fields
+            .extend((0..10).map(|i| Field::new(format!("pic-{i}"), "").image("")));
+        p.push(Field::new("more", "").action());
+        let metrics = Metrics::new(&p, 960., false, true);
+        assert_eq!(metrics.fixed, 56.);
+        let mut flow = Flow::default();
+        flow.build(&p, metrics);
+        assert_eq!(
+            flow.rows
+                .iter()
+                .map(|row| row.fields.clone())
+                .collect::<Vec<_>>(),
+            vec![0..1, 1..5, 5..9, 9..11, 11..12]
+        );
+        assert_eq!(flow.target(0, Nav::Down), 1);
+        assert_eq!(flow.target(3, Nav::Down), 7);
+        assert_eq!(flow.target(7, Nav::Down), 10);
+        assert_eq!(flow.target(10, Nav::Down), 11);
+        let mut offset = 0;
+        flow.reveal(10, &mut offset, 300.);
+        assert!(flow.rows[3].y + flow.rows[3].height <= flow.scroll + 300.);
+        assert!(flow.rows[3].height > flow.rows[4].height);
+    }
 
     #[test]
     fn control_center_keeps_card_columns_and_full_width_sliders() {

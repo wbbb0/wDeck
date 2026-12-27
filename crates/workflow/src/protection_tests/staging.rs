@@ -43,7 +43,7 @@ fn remote_fixture() -> Result<(
     )?;
     t.source = Some(src.clone());
     t.source_directory = Some(true);
-    t.prepared = Some(job.clone());
+    t.prepared = Some(std::sync::Arc::new(job.clone()));
     t.remote = Some(RemoteSource {
         location: RemotePath {
             key: "fake".into(),
@@ -98,6 +98,7 @@ fn catalog_refresh_during_download_keeps_the_payload_and_editor() -> Result<()> 
                     completion: Completion::Progress(
                         token.clone(),
                         storage::Progress {
+                            total: None,
                             phase: storage::WorkPhase::Copy,
                             bytes: 1048576,
                             entries: 1,
@@ -132,8 +133,10 @@ fn catalog_refresh_during_download_keeps_the_payload_and_editor() -> Result<()> 
             completion: Completion::Prepare(Box::new(job.clone()), vec![], Ok(Box::new(prepared))),
         },
     )?;
-    let status = w.page(&key).unwrap().progress;
-    assert!(status.contains("复核") && status.contains("已下载"));
+    let status = w.page(&key).unwrap().import.unwrap();
+    assert!(status.phase.contains("复核"));
+    assert_eq!(status.done, Some(1048576));
+    assert_eq!(status.speed, None);
     assert!(w.network.active.is_none());
     let check = super::pending_worker(&w)?;
     w.set_protected_roots(vec![steam, other, tmp.path().join("another")])?;

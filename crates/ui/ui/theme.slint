@@ -44,10 +44,10 @@ export struct Line {
     id: string, title: string, note: string, value: string, icon: string, timestamp: string, unread: bool,
     kind: string, pix: image, snapshot: image, on: bool, disabled: bool, primary: bool, deferred: bool,
     fraction: float, shade: int, section: string, column: int, columns: int, top: float,
-    left: float, width: float, binding-style: string,
+    left: float, width: float, height: float, binding-style: string,
     danger: bool, animate-row: bool, can-drag: bool,
 }
-export struct Cover { index: int, id: string, title: string, detail: string, pix: image, favorite: bool, running: bool, starting: bool, paused: bool, }
+export struct Cover { platform: string, icon: image, index: int, id: string, title: string, detail: string, pix: image, favorite: bool, running: bool, starting: bool, paused: bool, }
 export enum SidebarFocus { content, tab, power }
 export struct ShelfItem { id: string, title: string, icon: string, }
 export struct OrderView {
@@ -65,7 +65,15 @@ export struct CapacityView {
     available: string, used: string, reserved: string, total: string, used-share: float, reserved-share: float,
     blocks: [CapacityBlock],
 }
+export struct TransferView {
+    visible: bool, details: bool, step: int, phase: string, percent: string, fraction: float,
+    done: string, total: string, remaining: string, speed: string, eta: string,
+}
+export struct PreviewView {
+    visible: bool, tile: Cover, hero: image, logo: image, shade: image,
+}
 export struct SheetData {
+    fixed: float, inset: float, rail: [Line], source: int, preview: PreviewView,
     order: OrderView,
     capacity: CapacityView,
     style: string, title: string, hide-title: bool, note: string, body: string, footer: string, waiting:bool,

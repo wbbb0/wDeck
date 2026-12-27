@@ -1,4 +1,5 @@
 mod artwork;
+mod nup;
 mod pe;
 mod providers;
 mod query;
@@ -12,13 +13,15 @@ pub use artwork::{
     cache_local_image, cache_vndb_image, ArtworkList, CachedImage, ImageCandidate, ImageKind,
     ImageSource, Visibility,
 };
+pub use nup::{inspect_nup_file, nup_title_id, NupEvidence};
 pub use pe::{
     cache_pe_icon, cache_pe_icon_file, inspect_pe, inspect_pe_file, IconFrame, IconGroup,
     PeEvidence, VersionEvidence,
 };
 pub use providers::Provider;
 pub use query::{
-    local_search_terms, local_search_terms_with_entry, ApprovedQuery, SearchSource, SearchTerm,
+    local_search_terms, local_search_terms_with_entry, nup_title_stem, ApprovedQuery, SearchSource,
+    SearchTerm,
 };
 pub use vndb::{
     Developer, LanguageTitle, MatchBasis, Release, ReleaseHints, ReleasePage, ReleaseTitle,
@@ -54,6 +57,8 @@ pub enum MetadataError {
     InvalidImageReference,
     InvalidImage,
     InvalidPe,
+    InvalidNup,
+    MissingNupBase,
     IconUnavailable,
     TooLarge,
     LocalFileUnavailable,
@@ -79,6 +84,8 @@ impl fmt::Display for MetadataError {
             Self::InvalidImageReference => "The image reference is invalid",
             Self::InvalidImage => "The selected image is invalid or unsupported",
             Self::InvalidPe => "The selected file has no readable Windows executable headers",
+            Self::InvalidNup => "Invalid or unsupported NUP file",
+            Self::MissingNupBase => "A game base package is required for this NUP",
             Self::IconUnavailable => "The selected executable icon is unavailable",
             Self::TooLarge => "The selected data exceeds the processing limit",
             Self::LocalFileUnavailable => "Could not open or read the selected file",

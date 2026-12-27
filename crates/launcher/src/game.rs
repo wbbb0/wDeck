@@ -17,6 +17,8 @@ pub(crate) const INSTALL_TOKEN: &str = "WDECK_INSTALL_ID";
 const PROTON: &str = "Proton 11.0 (ARM64)";
 const SLR4: &str = "SteamLinuxRuntime_4-arm64";
 
+#[cfg(target_os = "linux")]
+pub mod banana;
 mod runtime;
 pub use runtime::{
     resolve_runtime_choice, runtime_diagnostic, RuntimeCandidate, RuntimeChoice, RuntimeDiagnostic,
@@ -27,9 +29,17 @@ pub use runtime::{
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Runner {
     Native,
-    Java { executable: PathBuf },
-    ProtonArm64 { steam_root: PathBuf },
-    ProtonX86 { steam_root: PathBuf },
+    #[cfg(target_os = "linux")]
+    BananaNative(Box<banana::Game>),
+    Java {
+        executable: PathBuf,
+    },
+    ProtonArm64 {
+        steam_root: PathBuf,
+    },
+    ProtonX86 {
+        steam_root: PathBuf,
+    },
 }
 
 impl Runner {
@@ -399,6 +409,17 @@ fn launch_with(
     let mut runtime = None;
     let mut x86_tools = None;
     let mut command = match &spec.runner {
+        #[cfg(target_os = "linux")]
+        Runner::BananaNative(game) => {
+            if !spec.args.is_empty() || spec.working_dir.is_some() || spec.locale.is_some() {
+                return Err(LauncherError::InvalidArguments);
+            }
+            let (command, file) = game.launch(&entry)?;
+            // The inner sandbox reopens this descriptor after the gamepad and
+            // optional Gamescope wrappers have closed inherited descriptors.
+            lock = Some(file);
+            command
+        }
         Runner::Native => {
             let executable = executable(&entry).map_err(|_| LauncherError::InvalidEntry)?;
             Command::new(executable)

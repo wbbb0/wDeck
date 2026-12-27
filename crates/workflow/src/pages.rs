@@ -10,6 +10,19 @@ fn button(key: &str, label: &str) -> Field {
     Field::new(key, label).action()
 }
 
+pub(crate) fn cancel_confirmation(task: &Task) -> Page {
+    let mut page = Page::new(format!("cancel-import/{}", task.id), "取消本次导入？")
+        .style(Style::Confirm)
+        .note("仅清理本次任务的暂存，保留来源文件和已入库的游戏。")
+        .fields([
+            button("continue-import", "继续导入").cancel(),
+            button("confirm-cancel", "取消导入").confirm(Emphasis::Warning),
+        ]);
+    page.cursor = "continue-import".into();
+    page.revision = task.revision;
+    page
+}
+
 pub(crate) fn status(task: &Task) -> &'static str {
     match task.step {
         Step::Source => "来源与方案",
@@ -376,19 +389,7 @@ pub(crate) fn destination(task: &Task) -> Result<PathBuf> {
     wdeck_storage::game_destination(&task.category, &task.destination_name)
 }
 
-pub(super) fn search(page: &mut Page, task: &Task, metadata_running: bool) {
-    page.row([
-        Field::new("query", "搜索游戏")
-            .section("关键词")
-            .edit(240)
-            .keep_edit()
-            .value(&task.query),
-        Field::new("query-id", "按 VNDB 编号直达")
-            .edit(240)
-            .keep_edit()
-            .note("v123、r123 或作品链接 · 确定后查询")
-            .off(metadata_running),
-    ]);
+pub(super) fn local_terms(page: &mut Page, task: &Task) {
     rows(
         page,
         task.search_terms()
@@ -600,7 +601,11 @@ pub(crate) fn page(
                     button("pick-source", "选择来源")
                         .section("文件来源")
                         .value(source.unwrap_or("尚未选择")),
-                    if task.remote.is_some() {
+                    if task.single_package() && task.remote.is_none() {
+                        Field::new("mode", "复制到独立游戏目录")
+                            .note("保留原文件。原地登记请选择已经分好的游戏目录。")
+                            .readonly()
+                    } else if task.remote.is_some() {
                         Field::new("mode", "网络来源 · 只读")
                             .value(if task.mode == ImportMode::ExtractRar {
                                 "下载并解包 RAR"
@@ -615,9 +620,12 @@ pub(crate) fn page(
                     },
                 ]);
                 if task.mode != ImportMode::Reference {
-                    page.row([button("pick-root", "目标库")
-                        .section("存放位置")
-                        .value(task.root.to_string_lossy())]);
+                    page.push(
+                        Field::new("library-root", "目标库")
+                            .section("存放位置")
+                            .value(task.root.to_string_lossy())
+                            .readonly(),
+                    );
                 }
                 if let Some(summary) = &task.remote_summary {
                     page.push(Field::new("download", "预计下载").value(summary).readonly());
@@ -734,19 +742,19 @@ pub(crate) fn page(
             if let Some(field) = can_sample.then(|| sample_retry(task)).flatten() {
                 page.push(field);
             }
-            if task.relocation.is_none() {
-                search(&mut page, task, metadata_running);
+            if task.new_import() && task.issue.is_none() {
+                entry_fields(&mut page, task);
             }
         }
-        Step::Entry => {
-            entry_fields(&mut page, task);
-            footer.push(entry_next(task));
-        }
+        Step::Entry => entry_fields(&mut page, task),
         Step::Metadata | Step::Artwork => unreachable!(),
         Step::Confirm => {
             if task.existing.is_none() {
                 page.note = match task.mode {
                     ImportMode::Reference => "原地登记，文件保留在当前位置",
+                    ImportMode::Copy if task.source_directory == Some(false) => {
+                        "复制到库，保留原文件"
+                    }
                     ImportMode::Copy => "复制到库，保留原目录",
                     ImportMode::Move => "移动到库，下一步核对原位置和新位置",
                     ImportMode::ExtractRar => "解包入库，保留压缩包",
@@ -761,32 +769,37 @@ pub(crate) fn page(
                     .value(&task.name)
                     .readonly(),
             );
-            if task
-                .relocation
-                .as_ref()
-                .is_some_and(|g| g.managed.is_none())
-            {
-                page.push(
-                    Field::new("destination", "目标文件夹名称")
-                        .edit(240)
-                        .keep_edit()
-                        .value(&task.destination_name),
-                );
-            }
             if task.issue == Some(Issue::Conflict) {
                 if let Some(next) = &task.editor.suggested_folder {
                     page.push(button("suffix-folder", "使用自动编号").note(next));
+                }
+            }
+            if task.new_import() {
+                if let Some(platform) = task.runner.platform() {
+                    page.push(
+                        Field::new(
+                            "platform-confirm",
+                            format!("确认这是 {} 游戏", platform.label()),
+                        )
+                        .note(format!(
+                            "NUP 不限平台，启动时核对 {} 支持情况",
+                            platform.runner_name()
+                        ))
+                        .toggle(task.platform_confirmed),
+                    );
                 }
             }
             crate::editor::review(&mut page, task);
             if let Some(entry) = task.entry.as_deref().filter(|_| task.existing.is_none()) {
                 page.path("entry-final", "启动入口", entry);
             }
-            let blocked = crate::editor::blocked(task)
-                || task.name.trim().is_empty()
-                || task.existing.is_none()
-                    && (task.entry.is_none()
-                        || task.mode != ImportMode::Reference && destination(task).is_err());
+            let blocked =
+                task.new_import() && task.runner.platform().is_some() && !task.platform_confirmed
+                    || crate::editor::blocked(task)
+                    || task.name.trim().is_empty()
+                    || task.existing.is_none()
+                        && (task.entry.is_none()
+                            || task.mode != ImportMode::Reference && destination(task).is_err());
             let label = if task.managed_target().is_ok_and(|x| x.is_some()) {
                 "继续核对移动"
             } else if task.existing.is_some() {
@@ -898,12 +911,13 @@ pub(crate) fn page(
                     page.cursor = "close".into();
                     return page;
                 }
-                page.note = if job.prepared.as_ref().is_some_and(|p| p.archive_recovered()) {
-                    "已用恢复数据解包并通过校验。原压缩包和恢复卷已保留。"
+                if task.single_package() {
+                    page.note = format!("已将「{}」加入游戏库，原文件已保留。", task.name);
+                } else if job.prepared.as_ref().is_some_and(|p| p.archive_recovered()) {
+                    page.note = "已用恢复数据解包并通过校验。原压缩包和恢复卷已保留。".into();
                 } else {
-                    "已入库。此来源不支持安全清理，原件已保留。"
+                    page.note = "已入库。此来源不支持安全清理，原件已保留。".into();
                 }
-                .into();
             }
         }
         Step::Review if task.mode == ImportMode::Move => {
@@ -948,7 +962,11 @@ pub(crate) fn page(
     ) || task.step == Step::Metadata && task.existing.is_none()
         || task.step == Step::Confirm && task.relocation.is_none()
     {
-        footer.push(button("back", "上一步").footer(Nav::X, Emphasis::Normal));
+        footer.push(if task.step == Step::Confirm && task.new_import() {
+            button("back", "返回修改").cancel()
+        } else {
+            button("back", "上一步").footer(Nav::X, Emphasis::Normal)
+        });
     }
     let can_close = (page.style != Style::Confirm
         && !matches!(
@@ -957,6 +975,7 @@ pub(crate) fn page(
         ))
         || (task.step == Step::Confirm && task.relocation.is_some());
     if can_close
+        && (!task.new_import() || matches!(task.step, Step::Done | Step::Review))
         && !task
             .prepared
             .as_ref()
@@ -1022,52 +1041,68 @@ pub(crate) fn page(
 }
 
 pub(super) fn entry_fields(page: &mut Page, task: &Task) {
-    page.primary = "entry-next".into();
-    let entries: Vec<_> = task.entry_choices().collect();
-    let runner = Field::new("runner", "运行器")
-        .choice(["Proton", "Linux 本地", "Java"], runner_index(task.runner))
-        .keep_edit();
-    if entries.is_empty() {
-        page.push(runner.section("启动设置"));
+    use crate::entry::PAGE;
+    page.title = "选择启动文件".into();
+    let manual = task
+        .prepared
+        .as_ref()
+        .and_then(|j| j.prepared.as_ref())
+        .is_some_and(|p| p.entries.is_empty());
+    let offset = task.editor.entry_offset;
+    let mut rows = task.entry_options().enumerate().skip(offset).peekable();
+    page.note = if manual && rows.peek().is_none() {
+        "所选范围内没有文件，请更换来源。"
+    } else if manual {
+        "没有识别到常见入口，请从本次文件清单中选择启动文件。"
+    } else if rows.peek().is_none() {
+        "正在处理文件，确认可用的启动文件会在这里显示。"
+    } else if task.collecting_entries() {
+        "可先选择已写入的启动文件，其他文件会继续处理。"
     } else {
-        let selected = entries
-            .iter()
-            .position(|entry| Some(&entry.path) == task.entry.as_ref());
-        page.row([
-            Field::new("entry", "启动入口")
-                .section("启动设置")
-                .choice(
-                    std::iter::once("请选择".into()).chain(
-                        entries
-                            .iter()
-                            .map(|entry| entry.path.to_string_lossy().into_owned()),
-                    ),
-                    selected.map_or(0, |index| index + 1),
-                )
-                .keep_edit(),
-            runner,
-        ]);
+        "选择后进入游戏资料，稍后可在入库预览中更换。"
     }
-    if !task.editing_during_prepare() {
+    .into();
+    if manual && rows.peek().is_some() {
         page.push(
-            Field::new("entry-path", "输入相对入口路径")
-                .edit(1024)
-                .keep_edit()
-                .value(
-                    task.entry
-                        .as_ref()
-                        .map(|path| path.to_string_lossy())
-                        .unwrap_or_default(),
-                ),
+            Field::new("runner", "运行器")
+                .choice(["Proton", "Linux 本地", "Java"], runner_index(task.runner)),
         );
+    }
+    for (index, (path, kind)) in rows.by_ref().take(PAGE) {
+        let label = path.file_name().unwrap_or_default().to_string_lossy();
+        let mut row = Field::new(format!("entry-file-{index}"), label)
+            .action()
+            .note(path.to_string_lossy())
+            .value(
+                kind.map(super::runner_for)
+                    .map(runner_label)
+                    .unwrap_or_default(),
+            );
+        if task.entry.as_deref() == Some(path) {
+            row = row.primary();
+            page.cursor.clone_from(&row.key);
+        }
+        page.push(row);
+    }
+    if offset > 0 {
+        page.push(button("entries-prev", "上一页"));
+    }
+    if rows.next().is_some() {
+        page.push(button("entries-next", "下一页"));
+    }
+    if task.step == Step::Entry {
+        page.push(button("reopen-plan", "更换文件来源"));
     }
 }
 
-pub(super) fn entry_next(task: &Task) -> Field {
-    button("entry-next", "下一步")
-        .primary()
-        .off(task.entry.is_none())
-        .footer(Nav::Y, Emphasis::Primary)
+pub(crate) fn runner_label(runner: Runner) -> &'static str {
+    match runner {
+        Runner::Proton => "Proton",
+        Runner::Native => "Linux 本地",
+        Runner::Steam => "Steam",
+        Runner::Java => "Java",
+        Runner::Emulated(p) => p.runner_name(),
+    }
 }
 
 pub(crate) fn mode_index(mode: ImportMode) -> usize {
@@ -1081,7 +1116,7 @@ pub(crate) fn mode_index(mode: ImportMode) -> usize {
 
 pub(crate) fn runner_index(runner: Runner) -> usize {
     match runner {
-        Runner::Proton | Runner::Steam => 0,
+        Runner::Proton | Runner::Steam | Runner::Emulated(_) => 0,
         Runner::Native => 1,
         Runner::Java => 2,
     }
@@ -1106,11 +1141,12 @@ mod tests {
         let roots = MoveRoots::default();
         let source = page(DRAFT_TASK, &task, &roots, false, false);
         assert_eq!(field(&source, "pick-source").section, "文件来源");
-        assert_eq!(field(&source, "pick-root").section, "存放位置");
+        assert_eq!(field(&source, "library-root").section, "存放位置");
+        assert!(!source.accepts(source.revision, "library-root", ""));
+        assert!(!source.accepts(source.revision, "pick-root", ""));
         assert!(source.field("vn-folder").is_none());
-        for key in ["mode", "close"] {
-            assert!(field(&source, key).inline);
-        }
+        assert!(field(&source, "mode").inline);
+        assert!(source.field("close").is_none());
         assert!(!field(&source, "start").inline);
         assert!(source.accepts(source.revision, "mode", "1"));
         assert!(source.accepts(source.revision, "start", ""));
@@ -1119,7 +1155,7 @@ mod tests {
         task.art.icon = "/artwork/icon.png".into();
         let artwork = page("import:test", &task, &roots, false, false);
         assert_eq!(artwork.step, 2);
-        assert!(field(&artwork, "local-hero").inline);
+        assert!(field(&artwork, "local-cover").checked(""));
         assert!(field(&artwork, "show-icon").checked(""));
         assert_eq!(field(&artwork, "tab-prev").footer.unwrap().nav, Nav::Lb);
         assert_eq!(field(&artwork, "tab-next").footer.unwrap().nav, Nav::Rb);
@@ -1137,7 +1173,7 @@ mod tests {
         assert_eq!(status(&task), "等待密码");
         let password = page("import:test", &task, &MoveRoots::default(), false, false);
         assert!(!field(&password, "password").keep_edit);
-        assert!(field(&password, "query").keep_edit);
+        assert!(password.field("query").is_none());
         task.issue = Some(Issue::MissingVolume);
         assert_eq!(status(&task), "等待补齐分卷");
         let volume = page("import:test", &task, &MoveRoots::default(), false, false);
@@ -1176,17 +1212,14 @@ mod tests {
         task.step = Step::Metadata;
         task.query = "original query".into();
         let initial = page(DRAFT_TASK, &task, &roots, false, false);
-        for key in ["query", "query-id"] {
-            assert!(field(&initial, key).keep_edit);
-        }
+        assert!(field(&initial, "query").keep_edit);
+        assert!(initial.field("query-id").is_none());
         task.bump();
         task.message = "fixture read finished".into();
         let refreshed = page(DRAFT_TASK, &task, &roots, false, false);
         assert_eq!(initial.id, refreshed.id);
         assert_ne!(initial.revision, refreshed.revision);
-        for key in ["query", "query-id"] {
-            assert_eq!(field(&initial, key), field(&refreshed, key));
-        }
+        assert!(initial.preserves_edit(&refreshed, "query"));
         let mut other = Task::new("/library".into());
         other.step = Step::Metadata;
         let replaced = page(DRAFT_TASK, &other, &roots, false, false);
@@ -1232,13 +1265,14 @@ mod tests {
         ] {
             task.mode = mode;
             task.progress = Some(wdeck_storage::Progress {
+                total: None,
                 phase,
                 bytes: 4096,
                 entries: 2,
                 download: None,
             });
             let rendered = page("import:test", &task, &roots, false, false);
-            assert_eq!(rendered.note, note);
+            assert_eq!(status(&task), note);
             assert_eq!(rendered.progress, format!("{counter} 4.0 KiB · 2 项"));
         }
         assert_eq!(
@@ -1248,11 +1282,15 @@ mod tests {
     }
 
     #[test]
-    fn metadata_results_wrap_into_pairs_without_reordering() {
+    fn metadata_results_fill_the_right_column_without_reordering() {
         let mut task = Task::new("/library".into());
         task.step = Step::Metadata;
         task.editor.provider = Some(wdeck_metadata::Provider::Vndb);
-        task.works = (0..3)
+        task.editor
+            .searches
+            .entry(wdeck_metadata::Provider::Vndb)
+            .or_default()
+            .works = (0..3)
             .map(|index| WorkCandidate {
                 id: format!("v{}", index + 1),
                 title: format!("作品 {index}"),
@@ -1268,8 +1306,11 @@ mod tests {
             })
             .collect();
         let rendered = page("import:test", &task, &MoveRoots::default(), false, false);
-        assert_eq!(field(&rendered, "query").section, "关键词");
-        assert_eq!(field(&rendered, "search-vndb").section, "VNDB");
+        assert_eq!(rendered.fields[0].key, "query");
+        assert_eq!(rendered.sources, 5);
+        assert_eq!(rendered.fields[rendered.sources + 1].key, "search-vndb");
+        assert!(field(&rendered, "source-vndb").primary);
+        assert!(rendered.field("search-steam").is_none());
         assert!(rendered.field("maker").is_none());
         let candidates: Vec<_> = rendered
             .fields
@@ -1279,7 +1320,7 @@ mod tests {
             .collect();
         assert_eq!(
             candidates,
-            [("work-0", false), ("work-1", true), ("work-2", false)]
+            [("work-0", false), ("work-1", false), ("work-2", false)]
         );
     }
 

@@ -224,6 +224,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
         link,
         remote: None,
         remote_suspended: false,
+        transfer: Default::default(),
         underlay: None,
         categories: None,
         map_focus: Default::default(),

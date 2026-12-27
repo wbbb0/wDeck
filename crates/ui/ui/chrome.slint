@@ -8,6 +8,7 @@ export component Pill inherits Rectangle {
     in property <string> icon;
     in property <string> prompt;
     in property <bool> square;
+    in property <bool> interactive:true;
     callback hit();
     private property <bool> with-prompt-and-icon:prompt!="" && icon!="";
     height: 44*Palette.u;
@@ -26,7 +27,7 @@ export component Pill inherits Rectangle {
         color: root.primary ? Palette.on-accent : Palette.ink;
         text:root.label; font-weight:root.primary ? 750 : 550; horizontal-alignment:center; }
     opacity: tap.pressed ? 0.72 : 1;
-    tap:=TouchArea { clicked => {root.hit();} }
+    tap:=TouchArea { enabled:root.interactive; clicked => {root.hit();} }
 }
 
 export component Header inherits Rectangle {

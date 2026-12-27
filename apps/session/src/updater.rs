@@ -1,5 +1,6 @@
 //! Update workers report facts only. Authorization, UI and SQLite stay with the session.
 use super::*;
+pub(super) mod banana;
 pub(super) mod frontend;
 mod jobs;
 use pages::View;
@@ -20,6 +21,9 @@ pub(super) enum Screen {
     Armada,
     Steam,
     Frontend,
+    Banana(Option<uuid::Uuid>, uuid::Uuid),
+    BananaInstall(Box<banana::Proposal>),
+    BananaPrepare(Box<banana::Prepare>),
     PrepareFrontend(frontend::Proposal),
     Preferences,
     Confirm(Box<Proposal>),
@@ -69,6 +73,7 @@ struct Preferences {
     client: Option<Cache<u64>>,
     deployment: Option<String>,
     last_frontend: i64,
+    last_banana: i64,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -79,6 +84,7 @@ impl Default for Preferences {
             client: None,
             deployment: None,
             last_frontend: 0,
+            last_banana: 0,
         }
     }
 }
@@ -244,6 +250,7 @@ pub(super) struct Center {
     rx: Receiver<Reply>,
     pub system: Source<os::Local>,
     pub frontend: frontend::Frontend,
+    pub banana: banana::State,
     pub client: Source<steam::Local>,
     prefs: Preferences,
     pub writable: bool,
@@ -280,6 +287,7 @@ impl Center {
                 .unwrap_or_default(),
             system: Source::default(),
             frontend: frontend::Frontend::default(),
+            banana: banana::State::default(),
             client: Source::default(),
             writable,
             armada,
@@ -303,6 +311,8 @@ impl Center {
     }
 
     pub fn attach_frontend(&mut self, paths: &Paths) {
+        self.banana
+            .attach(paths, self.writable, self.prefs.last_banana);
         self.frontend
             .attach(paths, self.writable, self.prefs.last_frontend);
     }
@@ -392,7 +402,11 @@ impl Center {
                 || self.job.as_ref().is_some_and(|j| j.state == "running"))
     }
     pub fn prevent_sleep(&self) -> bool {
-        self.active() || self.frontend.writing() || self.restart.is_some() || self.steam_updating()
+        self.active()
+            || self.frontend.writing()
+            || self.banana.writing()
+            || self.restart.is_some()
+            || self.steam_updating()
     }
     fn steam_updating(&self) -> bool {
         matches!(
@@ -401,7 +415,10 @@ impl Center {
         )
     }
     pub fn system_busy(&self) -> bool {
-        self.frontend.writing() || self.active() || (self.armada && self.system.busy())
+        self.frontend.writing()
+            || self.banana.writing()
+            || self.active()
+            || (self.armada && self.system.busy())
     }
     pub fn system_status(&self) -> Option<String> {
         if !self.armada {
@@ -547,6 +564,7 @@ impl Center {
     fn auto(&mut self, home: &std::path::Path) {
         let now = db::now();
         let sched = self.schedule();
+        self.banana.automatic(sched);
         self.frontend.auto(sched);
         if self.armada
             && sched.due(
@@ -875,6 +893,7 @@ impl Core {
             render = true;
         }
         self.poll_frontend(&mut render);
+        render |= self.poll_banana()?;
         if self.control.leaving.is_none() {
             self.updater.maintain(&self.paths.home);
         }
@@ -882,7 +901,11 @@ impl Core {
             && matches!(
                 self.pages.view(Role::Home),
                 Some(View::Updates(
-                    Screen::Hub | Screen::Steam | Screen::Armada | Screen::Frontend
+                    Screen::Hub
+                        | Screen::Steam
+                        | Screen::Armada
+                        | Screen::Frontend
+                        | Screen::Banana(..)
                 ))
             )
         {

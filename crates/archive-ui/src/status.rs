@@ -286,6 +286,7 @@ pub(super) fn base_name(base: SaveBase) -> &'static str {
     match base {
         SaveBase::Game => "游戏目录",
         SaveBase::Prefix => "Proton 前缀",
+        SaveBase::Emulator => "模拟器存档",
     }
 }
 

@@ -189,6 +189,8 @@ def update_center():
     key("Escape","Down","Return")
     snap("updates-client")
     key("Escape","Down","Down","Down","Down","Return")
+    snap("updates-banana")
+    key("Escape","Down","Return")
     snap("updates-options")
     key("Down","Return")
     snap("updates-disable")

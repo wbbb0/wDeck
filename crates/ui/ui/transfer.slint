@@ -1,0 +1,100 @@
+import { Palette, Label, TransferView, ButtonPrompt } from "theme.slint";
+
+component Track inherits Rectangle {
+    in property <float> fraction;
+    border-radius:self.height/2;
+    background:Palette.line;
+    Rectangle {
+        x:0px;y:0px;width:parent.width*root.fraction;height:parent.height;
+        border-radius:parent.border-radius;background:Palette.accent-edge;
+    }
+}
+
+export component ImportSteps inherits Rectangle {
+    in property <TransferView> data;
+    in property <bool> interactive;
+    in property <bool> picker;
+    in property <int> input-context;
+    callback inspect();
+    summary:=Rectangle {
+        x:24*Palette.u;y:4*Palette.u;height:parent.height - self.y*2;
+        width:136*Palette.u;border-radius:10*Palette.u;
+        background:tap.has-hover && tap.enabled ? Palette.pick : transparent;
+        HorizontalLayout {
+            x:4*Palette.u;y:2*Palette.u;width:parent.width - 2*self.x;
+            height:parent.height - 11*Palette.u;alignment:center;spacing:9*Palette.u;
+            if root.data.details && !root.picker : ButtonPrompt {
+                y:(parent.height - self.height)/2;code:"LT";ink:Palette.ink;
+            }
+            Label {
+                text:root.data.percent!="" ? root.data.percent : root.data.phase;
+                font-size:15*Palette.u;font-weight:700;color:root.data.details ? Palette.accent-ink : Palette.subtle;
+                max-width:94*Palette.u;
+            }
+        }
+        if root.data.details : Track {
+            x:10*Palette.u;y:parent.height - 10*Palette.u;height:3*Palette.u;
+            width:parent.width - 2*self.x;fraction:root.data.fraction;
+        }
+        tap:=TouchArea {
+            enabled:root.interactive && root.data.details && !root.picker;
+            property <int> pressed-context;
+            pointer-event(e)=>{if e.kind==PointerEventKind.down {self.pressed-context=root.input-context;}}
+            clicked=>{if self.pressed-context==root.input-context {root.inspect();}}
+        }
+    }
+    // The expanded step takes the same amount of space at all four positions.
+    HorizontalLayout {
+        x:(parent.width - self.width)/2;width:self.preferred-width;height:parent.height;
+        spacing:6*Palette.u;
+        for name[i] in ["选择来源","启动入口","游戏资料","核对入库"] : HorizontalLayout {
+            spacing:6*Palette.u;
+            if i>0 : Rectangle {
+                width:32*Palette.u;height:2*Palette.u;y:(parent.height - self.height)/2;
+                background:i<=root.data.step ? Palette.accent-edge : Palette.line;
+            }
+            Rectangle {
+                y:(parent.height - self.height)/2;width:(i==root.data.step ? 19 : 10)*Palette.u;
+                height:self.width;border-radius:self.width/2;
+                border-width:2*Palette.u;border-color:i<=root.data.step ? Palette.accent-edge : Palette.low;
+                background:i<root.data.step ? Palette.accent-edge : Palette.paper;
+                if i==root.data.step : Rectangle {
+                    x:5*Palette.u;y:self.x;width:parent.width - 2*self.x;height:self.width;
+                    background:Palette.accent-edge;border-radius:self.width/2;
+                }
+            }
+            if i==root.data.step : Label {
+                text:name;font-weight:750;font-size:17*Palette.u;
+            }
+        }
+    }
+}
+
+// A read-only overlay. No dismiss handler on the scrim or controls in the card.
+export component TransferDetails inherits Rectangle {
+    in property <TransferView> data;
+    background:#000a;
+    TouchArea {scroll-event(e)=>{return accept;}}
+    Rectangle {
+        width:min(474*Palette.u,parent.width - 42*Palette.u);height:300*Palette.u;
+        x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
+        background:Palette.paper;border-width:1px;border-color:Palette.line;border-radius:17*Palette.u;
+        Rectangle {
+            x:22*Palette.u;y:18*Palette.u;width:parent.width - 2*self.x;height:parent.height - 2*self.y;
+            Label {x:0px;y:0px;width:parent.width;height:29*Palette.u;text:"文件进度";font-size:20*Palette.u;font-weight:750;}
+            Label {x:0px;y:34*Palette.u;width:parent.width - 105*Palette.u;height:30*Palette.u;text:root.data.phase;font-size:15*Palette.u;font-weight:650;}
+            Label {x:parent.width - self.width;y:29*Palette.u;width:103*Palette.u;height:37*Palette.u;
+                text:root.data.percent;horizontal-alignment:right;color:Palette.accent-ink;font-size:27*Palette.u;font-weight:800;}
+            Track {x:0px;y:77*Palette.u;width:parent.width;height:5*Palette.u;fraction:root.data.fraction;}
+            for key[i] in ["已处理","总大小","剩余大小","当前速度","预计剩余时间"] : Rectangle {
+                x:0px;y:(96 + i*34)*Palette.u;width:parent.width;height:30*Palette.u;
+                Label {x:0px;width:parent.width*0.40;height:parent.height;text:key;color:Palette.subtle;}
+                Label {
+                    x:parent.width*0.40;width:parent.width - self.x;height:parent.height;
+                    text:[root.data.done,root.data.total,root.data.remaining,root.data.speed,root.data.eta][i];
+                    horizontal-alignment:right;font-weight:650;
+                }
+            }
+        }
+    }
+}

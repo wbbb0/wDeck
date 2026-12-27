@@ -1,4 +1,7 @@
 import {Header, Banner, Footer} from "chrome.slint";
+import {ImportSteps, TransferDetails} from "transfer.slint";
+import {TransferView, PreviewView} from "theme.slint";
+export {TransferView, PreviewView}
 import {MemoryBar} from "memory.slint";
 export {MemoryBar}
 import {Library, LibraryBackdrop} from "library.slint";
@@ -118,6 +121,8 @@ export component Deck inherits Window {
     in property <[Hint]> hints;
     in property <[Hint]> switcher-hints;
     in property <int> footer-context;
+    in property <TransferView> transfer;
+    in property <bool> progress-open;
     in property <SidebarFocus> sidebar-focus;
     out property <bool> on-rail:sidebar-focus!=SidebarFocus.content;
     in property <bool> modal;
@@ -288,13 +293,13 @@ export component Deck inherits Window {
     private property <Line> source-row: source-sheet.lines[max(0,source-sheet.focus - source-sheet.offset)];
     private property <length> source-width: dropdown-in-dialog ? min(self.width - 38*Palette.u,466*Palette.u)
         : !sheet-mode ? Palette.sidebar-content : self.width - (settings-page && settings-wide ? category-width*Palette.u : 0px)
-            - (source-sheet.capacity.map-width + source-sheet.capacity.gutter)*Palette.u;
+            - (source-sheet.capacity.map-width + source-sheet.capacity.gutter + source-sheet.inset)*Palette.u;
     private property <length> source-height: self.height - (dialog-buttons ? 0px : dialog-foot);
     private property <length> dropdown-sidebar-inset: !dropdown-in-dialog && sidebar-view && !floating-reader && !wide-editor
         ? Palette.sidebar-status-height : 0px;
     private property <length> source-top: dropdown-in-dialog
         ? max(12*Palette.u,(source-height - (source-sheet.extent + source-sheet.foot + source-sheet.button-height)*Palette.u)/2)
-        : head + dropdown-sidebar-inset + source-sheet.capacity.header*Palette.u;
+        : head + dropdown-sidebar-inset + (source-sheet.capacity.header + source-sheet.fixed)*Palette.u;
     private property <length> row-y:source-top + (source-row.top - source-sheet.scroll)*Palette.u;
     private property <length> cell-pitch: (source-width - (source-sheet.pad*2 - source-sheet.gap)*Palette.u
         - (!dropdown-in-dialog && sheet-mode && source-sheet.image.width>0 ? source-width*0.31 + 24*Palette.u : 0px))
@@ -337,8 +342,8 @@ export component Deck inherits Window {
         property <bool> launch-escape;
         key-pressed(e)=>{
             if e.text==Key.Escape {
-                if !e.repeat {self.launch-escape=root.launch-visible;}
-                if !e.repeat || (!self.launch-escape && !root.launch-visible) {
+                if !e.repeat {self.launch-escape=root.launch-visible || root.progress-open;}
+                if !e.repeat || (!self.launch-escape && !root.launch-visible && !root.progress-open) {
                     root.action(root.launch-visible ? "LaunchBack" : "B");
                 }
                 return accept;
@@ -418,6 +423,13 @@ export component Deck inherits Window {
         page-title:root.settings-page && !root.settings-wide && !root.categories-focused
             ? root.setting-category-title : root.data.title;
         back=>{root.action("B");}
+        if root.transfer.visible : ImportSteps {
+            width:parent.width;height:parent.height;data:root.transfer;
+            interactive:root.active && !root.progress-open && !root.modal && !root.dropdown && !root.editing && !root.motion-busy;
+            picker:root.data.style=="browser";
+            input-context:root.dialog-context;
+            inspect=>{root.action("LT");}
+        }
         selected:root.tab; labels:root.tabs; wifi:root.wifi; bluetooth:root.bluetooth;
         notice:root.unread;status:root.status;select(index)=>{root.select(index);}
     }
@@ -483,12 +495,13 @@ export component Deck inherits Window {
         gesture(op,px,py)=>{root.gesture("order:" + op,px,py);}
     }
     if sheet-mode && page && !map-visible && !data.order.active && (!root.settings-page || root.settings-wide || !root.categories-focused) : Sheet {
-        focus-active:root.active && !root.modal && !root.editing && !root.dropdown && (!root.settings-page || !root.categories-focused);
-        interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
+        focus-active:root.active && !root.progress-open && !root.modal && !root.editing && !root.dropdown && (!root.settings-page || !root.categories-focused);
+        interactive:root.active && !root.progress-open && !root.modal && !root.dropdown && !root.editing && !root.motion-busy;
         input-context:root.dialog-context;
         x:root.settings-page && root.settings-wide ? root.category-width*Palette.u : 0px;
         width:parent.width - self.x - (root.show-detail ? root.detail-width*Palette.u : 0px);
         y:root.head; height:root.content; data:root.data;
+        hit(key)=>{root.action(key);}
         click(id)=>{root.click(id);} menu(id)=>{root.context(id);} amount(id,n)=>{root.amount(id,n);}
         outside=>{root.action("B");} wheel(n)=>{root.wheel(0,n);}
         pan(phase,dy)=>{root.scroll-input("sheet",phase,dy);}
@@ -614,6 +627,9 @@ export component Deck inherits Window {
         touch(kind,x,y)=>{root.touch(kind,x,y);}
     }
     if editing && !sidebar-view && !keyboard-settled && (keyboard-live || keyboard-progress>0) : TouchArea {}
+    if progress-open : TransferDetails {
+        x:0px;y:0px;width:parent.width;height:parent.height - root.foot;data:root.transfer;
+    }
     if !editing && (active || (role=="home" && scene-visible)) && (!closing || role=="switcher" || role=="home")
         && (role!="switcher" || (switcher-visible && !resume-from-home && motion-mode!=MotionPhase.shrink-home && motion-mode!=MotionPhase.hold-task))
         && (dropdown || !modal || !dialog-buttons || editing) && (foot>0px || (sidebar-view && modal)) : Footer {
@@ -649,7 +665,7 @@ export component Deck inherits Window {
         waiting:root.launch-open;handoff:root.launch-handoff;can-back:root.launch-can-back;context:root.launch-context;
         back=>{root.action("LaunchBack");}
     }
-    if (message!="" && active) || (toast!="" && !active && role=="shell") : Banner {
+    if (message!="" && active && !progress-open) || (toast!="" && !active && role=="shell") : Banner {
         x:root.width - self.width - Palette.notice-margin;y:root.active ? root.height - self.height - 63*Palette.u : Palette.notice-margin;
         heading:root.active ? "" : root.toast;
         message:root.active ? root.message : root.toast-body;

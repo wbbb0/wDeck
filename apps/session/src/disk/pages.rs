@@ -470,8 +470,9 @@ impl Core {
     }
 
     fn candidate_page(&self, id: Uuid, start: usize) -> Result<Page> {
-        let mut p = Page::new(format!("disk.attach.{id}"), "选择新安装的游戏")
-            .note("仅限相同运行器、从未启动且没有独立配置的全新托管安装。确认时核对前缀及存档。");
+        let mut p = Page::new(format!("disk.attach.{id}"), "选择新安装的游戏").note(
+            "仅限同一运行器、从未启动且没有独立配置的新安装。模拟器游戏还需匹配平台游戏 ID。",
+        );
         let Some(old) = self.disk.retained.iter().find(|r| r.install.id == id) else {
             return Ok(p);
         };
@@ -479,7 +480,7 @@ impl Core {
         let mut count = 0;
         for r in &self.games {
             if fresh.contains(&r.install.id)
-                && r.install.runner == old.install.runner
+                && r.can_reattach(old)
                 && r.install.managed_location()
                 && !self.disk_in_use(r)
                 && !r.hidden

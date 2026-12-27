@@ -81,7 +81,8 @@ impl Active {
 pub(crate) enum Completion {
     Preview(u64, u64, Option<storage::ImportPreview>),
     Progress(Cancellation, Progress),
-    Entry(u64, Arc<storage::EntryPreview>),
+    // None retires all previews from a failed extraction before another pass.
+    Entry(Cancellation, u64, Option<Arc<storage::EntryPreview>>),
     Create(ImportPlan, Result<storage::PreparedJobCreation>),
     Prepare(Box<Job>, Vec<Arc<SessionPassword>>, Result<Box<Prepared>>),
     Publication(Result<Box<storage::PreparedOperation>>),
@@ -101,13 +102,14 @@ pub(crate) enum Action {
     Releases(String, u16),
     Local(Slot, PathBuf, PathBuf),
     Vndb(Slot, ImageCandidate, bool, PathBuf),
-    Pe(PeSource),
-    Icon(PeSource, Stamp, String, u16, u16, PathBuf),
+    Pe(EntrySource),
+    Nup(EntrySource, Option<PathBuf>),
+    Icon(EntrySource, Stamp, String, u16, u16, PathBuf),
 }
 
-pub(crate) enum PeSource {
+pub(crate) enum EntrySource {
     Copied(Arc<storage::EntryPreview>),
-    Prepared(Box<Job>, PathBuf),
+    Prepared(Arc<Job>, PathBuf),
     Installed {
         root: PathBuf,
         origin: RootIdentity,
@@ -115,9 +117,13 @@ pub(crate) enum PeSource {
     },
 }
 
-impl PeSource {
+impl EntrySource {
     pub fn for_task(task: &Task) -> Option<Self> {
-        if !task.can_inspect_pe() {
+        Self::for_entry(task, false)
+    }
+
+    pub fn for_entry(task: &Task, package: bool) -> Option<Self> {
+        if !package && !task.can_inspect_pe() {
             return None;
         }
         if let Some(existing) = &task.existing {
@@ -130,10 +136,7 @@ impl PeSource {
         if task.editing_during_prepare() {
             return task.copied_entry().cloned().map(Self::Copied);
         }
-        Some(Self::Prepared(
-            Box::new(task.prepared.clone()?),
-            task.entry.clone()?,
-        ))
+        Some(Self::Prepared(task.prepared.clone()?, task.entry.clone()?))
     }
 
     fn open(&self) -> Result<File> {
@@ -178,6 +181,7 @@ pub(crate) enum Metadata {
     Releases(u16, ReleasePage),
     Artwork(Slot, CachedImage),
     Pe(PeInspection),
+    Nup(wdeck_metadata::NupEvidence),
 }
 
 pub(super) type ProtectionProbe = fn() -> Result<Vec<PathBuf>>;
@@ -298,18 +302,31 @@ pub(crate) fn dispatch(
                     progress: Some(progress),
                     ..WorkOptions::default()
                 };
-                if job.plan.mode == storage::ImportMode::Copy {
+                if matches!(
+                    job.plan.mode,
+                    storage::ImportMode::Copy | storage::ImportMode::ExtractRar
+                ) {
                     let sender = send.clone();
                     let target = crate::task_key(job.id);
                     let generation = job.generation;
+                    let token = token_end.clone();
+                    let emit = move |entry| {
+                        let _ = sender.send(WorkerEvent {
+                            key: target.clone(),
+                            completion: Completion::Entry(token.clone(), generation, entry),
+                        });
+                    };
+                    if job.plan.mode == storage::ImportMode::ExtractRar {
+                        let reset = emit.clone();
+                        options.on_entry_reset = Some(Arc::new(move || reset(None)));
+                    }
                     let count = std::sync::atomic::AtomicUsize::new(0);
                     options.on_entry = Some(Arc::new(move |entry| {
-                        // Bound both queued events and retained directory handles.
-                        if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 32 {
-                            let _ = sender.send(WorkerEvent {
-                                key: target.clone(),
-                                completion: Completion::Entry(generation, Arc::new(entry)),
-                            });
+                        // Bound queued handles across all attempts, including cached passwords.
+                        if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            < storage::ENTRY_PREVIEW_LIMIT
+                        {
+                            emit(Some(Arc::new(entry)));
                         }
                     }));
                 }
@@ -524,6 +541,14 @@ fn metadata(action: Action, backend: Option<&LocalBackend>) -> Result<Metadata> 
             slot,
             local_worker::remote(backend, candidate, reveal, &cache, network_route()?)?,
         )?,
+        Action::Nup(source, cache) => {
+            let (response, _) = source.read(backend, ReadKind::Nup, cache.as_deref(), None)?;
+            match response {
+                WorkerResponse::Nup { evidence } => Metadata::Nup(evidence),
+                WorkerResponse::Error { error } => return Err(error.into()),
+                _ => return Err(anyhow!("unexpected local metadata response")),
+            }
+        }
         Action::Pe(source) => {
             let (response, stamp) = source.read(backend, ReadKind::Pe, None, None)?;
             match response {

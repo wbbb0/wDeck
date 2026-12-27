@@ -155,6 +155,7 @@ pub enum EntryKind {
     WindowsExe,
     NativeExecutable,
     JavaJar,
+    Nup,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -382,10 +383,15 @@ pub struct DownloadProgress {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Progress {
     pub phase: WorkPhase,
+    /// Known byte count for this phase. Never require a second directory walk.
+    pub total: Option<u64>,
     pub bytes: u64,
     pub entries: usize,
     pub download: Option<DownloadProgress>,
 }
+
+/// Maximum number of early candidates, independent of the final manifest.
+pub const ENTRY_PREVIEW_LIMIT: usize = 32;
 
 #[derive(Default)]
 pub struct WorkOptions {
@@ -394,6 +400,8 @@ pub struct WorkOptions {
     pub password: Option<Arc<SessionPassword>>,
     pub progress: Option<ProgressSink>,
     pub on_entry: Option<Arc<dyn Fn(EntryPreview) + Send + Sync>>,
+    /// An extraction attempt that exposed entries is about to be discarded.
+    pub on_entry_reset: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl WorkOptions {
@@ -401,6 +409,7 @@ impl WorkOptions {
         if let Some(progress) = &self.progress {
             progress(Progress {
                 phase: WorkPhase::Copy,
+                total: value.total,
                 bytes: value.retained.saturating_add(value.downloaded),
                 entries,
                 download: Some(value),
@@ -409,9 +418,20 @@ impl WorkOptions {
     }
 
     fn progress(&self, phase: WorkPhase, bytes: u64, entries: usize) {
+        self.progress_with_total(phase, bytes, entries, None);
+    }
+
+    fn progress_with_total(
+        &self,
+        phase: WorkPhase,
+        bytes: u64,
+        entries: usize,
+        total: Option<u64>,
+    ) {
         if let Some(progress) = &self.progress {
             progress(Progress {
                 phase,
+                total,
                 bytes,
                 entries,
                 download: None,

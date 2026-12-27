@@ -5247,6 +5247,7 @@ name = "wdeck-session"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "crossbeam-channel",
  "libc",
  "rusqlite",
@@ -5262,6 +5263,7 @@ dependencies = [
  "wdeck-input",
  "wdeck-launcher",
  "wdeck-layouts",
+ "wdeck-metadata",
  "wdeck-performance",
  "wdeck-platform",
  "wdeck-protocol",

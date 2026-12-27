@@ -193,6 +193,24 @@ impl Core {
                 .note(note),
         );
         self.runtime_fields(&mut page);
+        let b = &self.updater.banana;
+        page.push(
+            Field::new("updates.banana", "Banana Native")
+                .value(b.current().map_or("未安装", |v| v.tag.as_str()))
+                .note(if b.busy() {
+                    &b.progress
+                } else if b.damaged {
+                    "当前版本异常，请重装或回退"
+                } else if !b.available() && !b.message.is_empty() {
+                    &b.message
+                } else if !b.available() {
+                    "仅支持 Linux ARM64 正式会话"
+                } else if b.offer(false).is_some() {
+                    "可安装最新社区构建"
+                } else {
+                    "Switch 2 · 社区构建"
+                }),
+        );
         page.push(Field::new("preferences", "更新设置").section("其他"));
         page.push(Field::new("updates.diagnostics", "本机诊断"));
         let all_checking = if u.armada_supported() {
@@ -398,6 +416,89 @@ impl Core {
         }
         page
     }
+    fn banana_page(&self, target: Option<uuid::Uuid>) -> Page {
+        let b = &self.updater.banana;
+        let mut page = Page::new("updates.banana", "Banana Native");
+        page.push(row(
+            "banana.current",
+            "当前版本",
+            b.current().map_or("未安装", |r| r.tag.as_str()),
+        ));
+        if !b.available() {
+            page.note = if !b.message.is_empty() {
+                b.message.clone()
+            } else {
+                "需要 Linux ARM64 掌机和正式会话。游戏可以先离线入库。".into()
+            };
+            return page;
+        }
+        if b.damaged {
+            page.push(row(
+                "banana.damaged",
+                "当前版本异常",
+                "请检查更新后重装或回退",
+            ));
+        }
+        page.push(
+            row("banana.source", "发布来源", "Eden · endSly 社区构建")
+                .note("使用 wDeck 网络代理 · 需要支持 VK_EXT_map_memory_placed 的 Vulkan 驱动"),
+        );
+        let mut prepare = false;
+        if let Some(g) = target.and_then(|id| self.games.iter().find(|g| g.install.id == id)) {
+            let state = self.runner_readiness(g);
+            let note = match state {
+                Some(RunnerReadiness::Unsupported) => "当前构建未提供对应宿主，可检查更新",
+                Some(RunnerReadiness::Prepare) => "已找到游戏宿主，尚需准备",
+                Some(RunnerReadiness::Ready) => "游戏已准备好",
+                Some(RunnerReadiness::Busy) => "请查看下方任务进度",
+                _ => "安装后将核对游戏宿主",
+            };
+            prepare = state == Some(RunnerReadiness::Prepare) && g.available && !g.hidden;
+            page.push(row("banana.game", "游戏", &g.install.name).note(note));
+        } else if b.current().is_some() {
+            page.push(
+                row("banana.hosts", "Switch 2 宿主", format!("{} 个", b.hosts()))
+                    .note("宿主列表只用于识别可尝试启动的游戏"),
+            );
+        }
+        if let Some(v) = &b.latest {
+            page.push(row("banana.latest", "最新版本", &v.tag).note(amount(v.bytes)));
+        }
+        if b.busy() {
+            page.revision = b.generation;
+            page.push(row("banana.progress", "当前任务", &b.progress));
+            if b.cancellable() {
+                page.push(Field::new("banana.cancel", "取消任务"));
+            }
+        } else {
+            page.note = b.message.clone();
+            if prepare {
+                page.push(Field::new("banana.prepare", "提前准备"));
+            }
+            if let Some(p) = b.offer(false) {
+                let label = if p.repair {
+                    "重新安装最新版"
+                } else if b.current().is_some() {
+                    "更新到最新版"
+                } else {
+                    "安装最新版"
+                };
+                page.push(Field::new("banana.install", label).value(amount(p.target.bytes)));
+            }
+            if let Some(p) = b.offer(true) {
+                page.push(Field::new("banana.rollback", "回退上一版").value(p.target.tag));
+            }
+            page.push(check_button(false).note(format!(
+                "上次成功检查 · {}",
+                when((b.last > 0).then_some(b.last))
+            )));
+            page.push(
+                Field::new("banana.proxy", "网络代理").note("运行器和准备工具使用 wDeck 代理"),
+            );
+        }
+        page
+    }
+
     pub(super) fn update_page(&self, screen: &Screen) -> Page {
         let u = &self.updater;
         match screen {
@@ -408,6 +509,22 @@ impl Core {
             Screen::Armada => self.armada_page(),
             Screen::Steam => self.steam_page(),
             Screen::Frontend => self.frontend_page(),
+            Screen::Banana(game, _) => self.banana_page(*game),
+            Screen::BananaInstall(p) if p.rollback => confirm(
+                "回退 Banana Native？",
+                format!("全局切换至 {}。在用游戏退出后生效，游戏文件和存档保留。", p.target.tag),
+                "回退", true,
+            ),
+            Screen::BananaInstall(p) => confirm(
+                "安装 Banana Native 社区构建？",
+                format!("{} · {}。从 Eden 下载，全局使用。同源 SHA-256 仅校验完整性，无法独立验证发布者。游戏退出后自动切换，准备工具需另行下载。", p.target.tag, amount(p.target.bytes)),
+                "下载并安装", false,
+            ),
+            Screen::BananaPrepare(p) => confirm(
+                if p.play { "准备并启动游戏？" } else { "提前准备游戏？" },
+                "准备占用较多内存，请至少留 2 GiB 空间，实际用量因游戏而异。可能经 wDeck 代理从 GitHub、PyPI、微软等另行下载工具，安装包校验不涵盖这些下载。可取消，离开后不会自动启动。",
+                if p.play { "准备并启动" } else { "开始准备" }, false,
+            ),
             Screen::PrepareFrontend(proposal) => {
                 let current = u.frontend.running().unwrap_or_default();
                 if proposal.withdraw {
@@ -477,6 +594,41 @@ impl Core {
         }
         match (screen, key) {
             (_, "cancel") => return self.pop(r),
+            (Screen::Hub, "updates.banana") => {
+                return self.push(r, View::Updates(Screen::Banana(None, uuid::Uuid::new_v4())));
+            }
+            (Screen::Banana(..), "banana.proxy") => return self.push(r, View::Proxy),
+            (Screen::Banana(..), "online") => self.updater.banana.check(false),
+            (Screen::Banana(..), "banana.cancel") => self.updater.banana.cancel(),
+            (Screen::Banana(..), "banana.install" | "banana.rollback") => {
+                let Some(proposal) = self.updater.banana.offer(key == "banana.rollback") else {
+                    return Ok(());
+                };
+                return self.push(r, View::Updates(Screen::BananaInstall(Box::new(proposal))));
+            }
+            (Screen::Banana(Some(id), view), "banana.prepare") => {
+                let g = self.game(&id.to_string())?;
+                return self.confirm_banana(&g, *view, false);
+            }
+            (Screen::BananaInstall(_) | Screen::BananaPrepare(_), "yes") => {
+                if self.updater.frontend.writing()
+                    || self.updater.active()
+                    || self.control.leaving.is_some()
+                    || self.control.idle.sleep_in_progress(Instant::now())
+                {
+                    self.inform("请先完成系统任务");
+                    return Ok(());
+                }
+                match screen {
+                    Screen::BananaInstall(p) => {
+                        self.updater.banana.submit(p);
+                        self.library();
+                    }
+                    Screen::BananaPrepare(p) => self.submit_banana(p),
+                    _ => unreachable!(),
+                }
+                return self.pop(r);
+            }
             (Screen::Hub, "version.wdeck") => return self.push(r, View::Updates(Screen::Frontend)),
             (Screen::Frontend, "frontend.cancel") => self.updater.frontend.cancel(),
             (Screen::Frontend, "frontend.install" | "frontend.rollback") => {
@@ -507,6 +659,7 @@ impl Core {
             (Screen::Hub | Screen::Armada | Screen::Steam, "online") => {
                 if screen == &Screen::Hub {
                     self.updater.frontend.request(Request::Check);
+                    self.updater.banana.check(false);
                 }
                 if self.updater.armada_supported() && screen != &Screen::Steam {
                     self.updater.job_error.clear();

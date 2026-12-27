@@ -332,14 +332,6 @@ fn status_indicators(status: &Status) -> StatusIndicators {
         .filter(|value| *value <= 100)
         .map_or(-1, i32::from);
     StatusIndicators {
-        header_text: format!(
-            "{}{}   {}",
-            if status.plugged { "⚡ " } else { "" },
-            status.battery,
-            status.clock
-        )
-        .trim()
-        .into(),
         has_warnings: status.has_warnings,
         unread: status.unread != 0,
         wifi_enabled: status.wifi == Some(true),
@@ -349,9 +341,9 @@ fn status_indicators(status: &Status) -> StatusIndicators {
         playing: status.play_minutes.is_some(),
         wifi_bars: status
             .wifi_bars
-            .filter(|bars| (1..=3).contains(bars))
+            .filter(|bars| status.wifi != Some(false) && (1..=3).contains(bars))
             .map_or(0, i32::from),
-        bluetooth_connected: status.bluetooth_connected,
+        bluetooth_connected: status.bluetooth != Some(false) && status.bluetooth_connected,
         plugged: status.plugged,
         battery_percent,
     }
@@ -459,5 +451,13 @@ mod tests {
         assert_eq!(indicators.battery_percent, 0);
         assert_eq!(indicators.wifi_bars, 1);
         assert!(indicators.bluetooth_connected);
+
+        status.wifi = Some(false);
+        status.bluetooth = Some(false);
+        let indicators = status_indicators(&status);
+        assert!(!indicators.wifi_enabled);
+        assert_eq!(indicators.wifi_bars, 0);
+        assert!(!indicators.bluetooth_enabled);
+        assert!(!indicators.bluetooth_connected);
     }
 }

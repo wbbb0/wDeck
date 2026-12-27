@@ -1,7 +1,6 @@
 import {Palette,Glyph,Label} from "theme.slint";
 
 export struct StatusIndicators {
-    header-text: string,
     has-warnings: bool,
     unread: bool,
     wifi-enabled: bool,
@@ -17,25 +16,29 @@ export struct StatusIndicators {
 
 component Signal inherits Rectangle {
     in property <int> bars;
+    private property <color> unfilled-ink:root.bars==0 ? Palette.low : Palette.line;
     width:18*Palette.u;height:self.width;
+    accessible-role:image;
+    accessible-label:root.bars==0 ? "Wi-Fi 已开启，连接强度未知" : "Wi-Fi 信号 \{root.bars} 格";
     Path {
         width:parent.width;height:parent.height;viewbox-width:20;viewbox-height:20;
-        stroke:root.bars>=3 ? Palette.ink : Palette.line;stroke-width:1.5*Palette.u;
+        stroke:root.bars>=3 ? Palette.ink : root.unfilled-ink;stroke-width:1.5*Palette.u;
         commands:"M 1 7 Q 10 -0.5 19 7";
     }
     Path {
         width:parent.width;height:parent.height;viewbox-width:20;viewbox-height:20;
-        stroke:root.bars>=2 ? Palette.ink : Palette.line;stroke-width:1.5*Palette.u;
+        stroke:root.bars>=2 ? Palette.ink : root.unfilled-ink;stroke-width:1.5*Palette.u;
         commands:"M 4 10.5 Q 10 5.5 16 10.5";
     }
     Path {
         width:parent.width;height:parent.height;viewbox-width:20;viewbox-height:20;
-        stroke:Palette.ink;stroke-width:1.5*Palette.u;
+        stroke:root.bars>0 ? Palette.ink : root.unfilled-ink;stroke-width:1.5*Palette.u;
         commands:"M 7 14 Q 10 11.5 13 14";
     }
     Rectangle {
         x:(parent.width - self.width)/2;y:14.5*Palette.u;
-        width:2.5*Palette.u;height:self.width;border-radius:self.width/2;background:Palette.ink;
+        width:2.5*Palette.u;height:self.width;border-radius:self.width/2;
+        background:root.bars>0 ? Palette.ink : root.unfilled-ink;
     }
 }
 
@@ -93,32 +96,39 @@ export component StatusIcons inherits HorizontalLayout {
     in property <int> input-context;
     callback open-warnings();
     private property <color> battery-ink: data.battery-percent<=12 && !data.plugged ? Palette.danger : Palette.ink;
-    spacing:(sidebar ? 8 : 9)*Palette.u;
+    spacing:8*Palette.u;
     if root.data.has-warnings : WarningIndicator {
         height:parent.height;
         interactive:root.interactive;input-context:root.input-context;
         hit=>{root.open-warnings();}
     }
     if !root.sidebar && root.data.unread : Glyph {y:(parent.height - self.height)/2;kind:"bell";width:16*Palette.u;}
-    if !root.sidebar && root.data.wifi-enabled : Glyph {y:(parent.height - self.height)/2;ink:Palette.ink;kind:"wifi";width:17*Palette.u;}
-    if !root.sidebar && root.data.bluetooth-enabled : Glyph {y:(parent.height - self.height)/2;ink:Palette.ink;kind:"bluetooth";width:16*Palette.u;}
-    if !root.sidebar : Label {text:root.data.header-text;font-size:13*Palette.u;font-weight:650;}
     if root.sidebar && root.quiet : Path {
         y:(parent.height - self.height)/2;width:15*Palette.u;height:self.width;
         viewbox-width:20;viewbox-height:20;stroke:Palette.ink;stroke-width:1.5*Palette.u;
         commands:"M 17.5 12.2 A 7.6 7.6 0 1 1 7.8 2.5 A 6.9 6.9 0 0 0 17.5 12.2 Z";
     }
-    if root.sidebar && root.data.bluetooth-connected : Glyph {y:(parent.height - self.height)/2;width:16*Palette.u;kind:"bluetooth";ink:Palette.ink;}
-    if root.sidebar && root.data.wifi-bars>0 : Signal {y:(parent.height - self.height)/2;bars:root.data.wifi-bars;}
-    if root.sidebar && root.data.plugged : Path {
+    if root.data.bluetooth-enabled || root.data.bluetooth-connected : Glyph {
+        y:(parent.height - self.height)/2;width:16*Palette.u;kind:"bluetooth";
+        ink:root.data.bluetooth-connected ? Palette.ink : Palette.low;
+        accessible-role:image;
+        accessible-label:root.data.bluetooth-connected ? "蓝牙已连接" : "蓝牙已开启，未连接";
+    }
+    if root.data.wifi-enabled || root.data.wifi-bars>0 : Signal {
+        y:(parent.height - self.height)/2;bars:root.data.wifi-bars;
+    }
+    if root.data.plugged : Path {
         y:(parent.height - self.height)/2;width:12*Palette.u;height:17*Palette.u;
         viewbox-width:12;viewbox-height:17;fill:Palette.ink;
         commands:"M 6.5 0.8 L 1 9.2 H 5.2 L 4.8 16.2 L 11 6.8 H 6.6 Z";
     }
-    if root.sidebar && root.data.battery-percent>=0 : HorizontalLayout {
+    if root.data.battery-percent>=0 : HorizontalLayout {
         spacing:5*Palette.u;
         BatteryGauge {y:(parent.height - self.height)/2;percent:root.data.battery-percent;ink:root.battery-ink;}
         Label {text:"\{root.data.battery-percent}%";font-size:13*Palette.u;font-weight:650;color:root.battery-ink;}
+    }
+    if !root.sidebar && root.data.clock!="" : Label {
+        text:root.data.clock;font-size:13*Palette.u;font-weight:650;
     }
 }
 

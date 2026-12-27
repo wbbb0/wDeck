@@ -11,7 +11,10 @@ use std::sync::{
 use std::{fs, path::PathBuf, thread};
 use wdeck_browse::DesktopApp;
 use wdeck_device::{AudioStatus, AudioTarget, Device, LocalStatus, PairingScope, RadioStatus};
-use wdeck_launcher::{RuntimeFingerprint, SteamCatalog};
+use wdeck_launcher::{
+    RuntimeChoice, RuntimeDiagnostic, RuntimeFingerprint, SteamCatalog, SteamRoot,
+    SteamRootDiscovery, SteamRootState,
+};
 use wdeck_protocol::*;
 mod backlight;
 mod device;
@@ -95,7 +98,7 @@ pub enum Work {
     ReadMain,
     Scan,
     ManualScan,
-    RuntimeCheck(Role, u64),
+    RuntimeCheck(Role, u64, RuntimeChoice, Option<SteamRoot>),
     Proxy(u64, proxy::Request),
     Legacy(u64),
     Apps,
@@ -130,7 +133,12 @@ pub enum Update {
         epoch: u64,
         file_action: Option<directory::FileActionPage>,
     },
-    Catalog(Option<SteamCatalog>, Option<RuntimeFingerprint>, bool),
+    Catalog(
+        Option<SteamCatalog>,
+        RuntimeDiagnostic,
+        SteamRootDiscovery,
+        bool,
+    ),
     RuntimeChecked(Role, u64, Option<RuntimeFingerprint>),
     Applications(Vec<DesktopApp>),
     Proxy(u64, proxy::Reply),
@@ -330,19 +338,43 @@ impl Workers {
                     Work::Memory(sample) => Update::Memory(sample.generation, sample.read()),
                     Work::Scan | Work::ManualScan => {
                         let user = matches!(job, Work::ManualScan);
-                        let steam = wdeck_launcher::default_steam_root();
-                        let rt = steam
-                            .as_deref()
-                            .and_then(|p| wdeck_launcher::resolve_runtime(p).ok());
-                        let catalog = steam
-                            .as_deref()
-                            .and_then(|p| wdeck_launcher::discover_steam(p).ok());
-                        Update::Catalog(catalog, rt, user)
+                        let mut steam = wdeck_launcher::steam_root_discovery();
+                        let root = steam.state.ready().map(|root| root.path());
+                        let runtime = root
+                            .map(wdeck_launcher::runtime_diagnostic)
+                            .unwrap_or_default();
+                        let catalog =
+                            root.and_then(|path| wdeck_launcher::discover_steam(path).ok());
+                        if wdeck_launcher::gamescope_x86()
+                            && wdeck_launcher::steam_root_state() != steam.state
+                        {
+                            let latest = wdeck_launcher::steam_root_discovery();
+                            steam.state = SteamRootState::Unavailable(
+                                wdeck_launcher::SteamRootProblem::Unreadable,
+                            );
+                            steam.protection_complete = false;
+                            steam.protected_roots.extend(latest.protected_roots);
+                            Update::Catalog(None, RuntimeDiagnostic::default(), steam, user)
+                        } else {
+                            Update::Catalog(catalog, runtime, steam, user)
+                        }
                     }
-                    Work::RuntimeCheck(role, ticket) => {
-                        let fingerprint = wdeck_launcher::default_steam_root()
-                            .as_deref()
-                            .and_then(|root| wdeck_launcher::resolve_runtime(root).ok());
+                    Work::RuntimeCheck(role, ticket, choice, expected_root) => {
+                        let root = wdeck_launcher::steam_root_state();
+                        let fingerprint = root
+                            .ready()
+                            .filter(|root| {
+                                expected_root
+                                    .as_ref()
+                                    .is_none_or(|expected| *root == expected)
+                            })
+                            .and_then(|root| {
+                                wdeck_launcher::resolve_runtime_choice(root.path(), choice)
+                                    .ok()
+                                    .filter(|_| {
+                                        wdeck_launcher::steam_root_state().ready() == Some(root)
+                                    })
+                            });
                         Update::RuntimeChecked(role, ticket, fingerprint)
                     }
                     Work::Proxy(ticket, request) => Update::Proxy(ticket, request.run()),
@@ -387,7 +419,7 @@ impl Workers {
             Work::Memory(_)
             | Work::Scan
             | Work::ManualScan
-            | Work::RuntimeCheck(_, _)
+            | Work::RuntimeCheck(..)
             | Work::Proxy(_, _)
             | Work::Legacy(_)
             | Work::Apps => &self.library,

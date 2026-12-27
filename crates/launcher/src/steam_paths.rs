@@ -190,17 +190,17 @@ fn native_discovery(
             complete = false;
             continue;
         }
-        if protection {
-            let (libraries, indexed) = catalogue::library_roots(&path);
-            complete &= indexed;
-            paths.extend(libraries.into_iter().map(|library| library.root));
-        }
         match SteamRoot::capture(&path) {
             Ok(root)
                 if !roots
                     .iter()
                     .any(|known| known.device == root.device && known.inode == root.inode) =>
             {
+                if protection {
+                    let (libraries, indexed) = catalogue::library_protection(&path);
+                    complete &= indexed;
+                    paths.extend(libraries);
+                }
                 roots.push(root);
             }
             Ok(_) => {}
@@ -387,6 +387,34 @@ pub(crate) fn native_client_binary(root: &SteamRoot, executable: Option<&Path>) 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protection_retains_offline_library_and_alias_without_proving_game_absence() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join(".local/share/Steam");
+        let local = home.path().join("other");
+        let alias = home.path().join("other-alias");
+        let offline = home.path().join("offline-volume");
+        fs::create_dir_all(root.join("steamapps")).unwrap();
+        fs::create_dir_all(local.join("steamapps")).unwrap();
+        std::os::unix::fs::symlink(&local, &alias).unwrap();
+        fs::write(
+            root.join("steamapps/libraryfolders.vdf"),
+            format!(
+                "\"libraryfolders\" {{ \"0\" \"{}\" \"1\" \"{}\" \"2\" \"{}\" }}",
+                root.display(),
+                alias.display(),
+                offline.display(),
+            ),
+        )
+        .unwrap();
+        let found = native_discovery(home.path(), None, true, true);
+        assert!(found.protection_complete);
+        assert!(found.protected_roots.contains(&alias));
+        assert!(found.protected_roots.contains(&local));
+        assert!(found.protected_roots.contains(&offline));
+        assert!(!catalogue::library_roots(&root).1);
+    }
 
     #[test]
     fn steam_activity_covers_non_store_games_outside_the_main_tree() {

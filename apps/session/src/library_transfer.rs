@@ -107,6 +107,7 @@ struct Running {
     _guard: InstallGuard,
     progress: Option<Progress>,
     temporary_paths: Vec<PathBuf>,
+    changes_ownership: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -311,6 +312,18 @@ impl Transfers {
 
     pub(super) fn blocks(&self, id: Uuid) -> bool {
         self.pending.contains_key(&id) || self.running.as_ref().is_some_and(|job| job.id == id)
+    }
+
+    pub(super) fn steam_protection_changed(&self, complete: bool, added: &[PathBuf]) {
+        if let Some(run) = self.running.as_ref().filter(|run| run.changes_ownership) {
+            if crate::catalog::steam_protection_revoked(
+                complete,
+                added,
+                run.temporary_paths.iter().map(PathBuf::as_path),
+            ) {
+                run.cancel.cancel();
+            }
+        }
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -1125,6 +1138,10 @@ impl Core {
     }
 
     fn run_transfer(&mut self, task: Transfer, job: Job) -> Result<()> {
+        if !matches!(job, Job::Keep) && !self.steam_mutations_allowed() {
+            self.inform(crate::catalog::STEAM_PROTECTION_INCOMPLETE);
+            return Ok(());
+        }
         if self.transfers.busy() {
             self.inform("已有一项迁移正在处理");
             return Ok(());
@@ -1157,7 +1174,8 @@ impl Core {
             cancel: cancel.clone(),
             _guard: guard,
             progress: None,
-            temporary_paths: Vec::new(),
+            temporary_paths: task.intent.claims().map(Path::to_path_buf).collect(),
+            changes_ownership: !matches!(job, Job::Keep),
         });
         let worker = self.transfers.send.clone();
         let home = self.paths.home.clone();
@@ -1172,6 +1190,10 @@ impl Core {
     }
 
     fn use_old_copy(&mut self, id: Uuid) -> Result<()> {
+        if !self.steam_mutations_allowed() {
+            self.inform(crate::catalog::STEAM_PROTECTION_INCOMPLETE);
+            return Ok(());
+        }
         if self.transfers.busy() {
             return Ok(());
         }
@@ -1192,6 +1214,7 @@ impl Core {
             _guard: guard,
             progress: None,
             temporary_paths: task.intent.claims().map(Path::to_path_buf).collect(),
+            changes_ownership: true,
         });
         self.update_file_claims()?;
         let worker = self.transfers.send.clone();
@@ -1199,12 +1222,15 @@ impl Core {
             let result = (|| {
                 ensure!(missing_current(&task)?, "新位置仍可用，请使用迁回流程");
                 task.verify_source()?;
-                Ok(Box::new(task.intent.verify_old_copy(
+                let protected = crate::catalog::live_steam_protection(protected)?;
+                let verified = task.intent.verify_old_copy(
                     task.before.relative_entry()?,
                     &task.working,
                     &protected,
                     &cancel,
-                )?))
+                )?;
+                crate::catalog::recheck_steam_scope(&protected, task.intent.claims())?;
+                Ok(Box::new(verified))
             })();
             let _ = worker.send(Report::OldCopy(
                 token,
@@ -1330,6 +1356,10 @@ impl Core {
             }
             Report::Switch(token, control, verification, accept) => {
                 let result = self.transfer_checkpoint(token, &control, |core, mut task| {
+                    ensure!(
+                        core.steam_mutations_allowed(),
+                        crate::catalog::SteamProtectionIncomplete
+                    );
                     switch(&core.db, &mut task, &verification)?;
                     core.transfers.pending.insert(task.id(), task);
                     Ok(())
@@ -1354,11 +1384,13 @@ impl Core {
                 }
                 let run = self.transfers.running.take().context("旧副本核对已失效")?;
                 let id = run.id;
-                let result = run
-                    .cancel
-                    .check()
-                    .and(verify)
-                    .and_then(|proof| restore_binding(&self.db, &task, &policy, &proof));
+                let result = run.cancel.check().and(verify).and_then(|proof| {
+                    ensure!(
+                        self.steam_mutations_allowed(),
+                        crate::catalog::SteamProtectionIncomplete
+                    );
+                    restore_binding(&self.db, &task, &policy, &proof)
+                });
                 self.update_file_claims()?;
                 let message = if result.is_ok() {
                     self.reload()?;
@@ -1547,6 +1579,9 @@ fn transfer_paths(page: &mut Page, task: &Transfer) {
 }
 
 fn text(error: &anyhow::Error) -> &'static str {
+    if error.is::<crate::catalog::SteamProtectionIncomplete>() {
+        return crate::catalog::STEAM_PROTECTION_INCOMPLETE;
+    }
     match wdeck_storage::issue(error) {
         Issue::NoSpace => "目标卷的可用空间不足",
         Issue::Conflict => "目标目录已存在，请更换目标或文件夹名",
@@ -1585,6 +1620,17 @@ fn do_work(
     protected: Vec<PathBuf>,
     cancel: Cancellation,
 ) {
+    let protected = if matches!(job, Job::Execute | Job::Recheck) {
+        match crate::catalog::live_steam_protection(protected) {
+            Ok(roots) => roots,
+            Err(error) => {
+                let _ = sender.send(Report::Finished(token, Box::new(task.intent), Err(error)));
+                return;
+            }
+        }
+    } else {
+        protected
+    };
     let progress = sender.clone();
     let options = WorkOptions {
         progress: Some(Arc::new(move |current| {
@@ -1611,12 +1657,16 @@ fn do_work(
         acknowledgement(&sender, next(), CONTROL_TIMEOUT, |control, accept| {
             Report::Journal(token, control, Box::new(state.clone()), accept)
         })?;
+        if !state.complete() && state.phase != Phase::Retired {
+            crate::catalog::recheck_steam_scope(&protected, state.claims())?;
+        }
         if state.has_published_copy() && !switched {
             let proof = state.verify_library_publication(
                 task.before.relative_entry()?,
                 &task.working,
                 &cancel,
             )?;
+            crate::catalog::recheck_steam_scope(&protected, state.claims())?;
             acknowledgement(&sender, next(), CONTROL_TIMEOUT, |control, accept| {
                 Report::Switch(token, control, Box::new(proof), accept)
             })?;

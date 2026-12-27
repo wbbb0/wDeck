@@ -263,6 +263,10 @@ impl Workflow {
             .prepared
             .as_ref()
             .ok_or_else(|| anyhow!("missing prepared job"))?;
+        anyhow::ensure!(
+            self.source_protection_complete,
+            "source protection is incomplete"
+        );
         let intent = value.intent().clone();
         let retire = intent.kind() == OperationKind::Retire;
         ensure!(
@@ -303,6 +307,7 @@ impl Workflow {
             "storage operation overlaps a pending recovery"
         );
         intent.check_path_reservations(&self.protected_for(key))?;
+        let paths = intent.paths().to_vec();
         let authorization = storage::begin_operation(db, value)?;
         self.remember_operation(
             intent,
@@ -312,8 +317,10 @@ impl Workflow {
                 "正在提交入库"
             },
         );
-        self.pending
-            .push_front((key.into(), Work::Commit(Box::new(authorization))));
+        self.pending.push_front((
+            key.into(),
+            Work::Commit(Box::new(authorization), paths, retire),
+        ));
         Ok(Vec::new())
     }
 
@@ -337,8 +344,10 @@ impl Workflow {
         match authorization {
             Ok(value) => {
                 view.working = Some("正在还原原件");
-                self.pending
-                    .push_front((key.into(), Work::Restore(Box::new(value))));
+                self.pending.push_front((
+                    key.into(),
+                    Work::Restore(Box::new(value), view.intent.paths().to_vec()),
+                ));
                 Vec::new()
             }
             Err(error) => {

@@ -56,3 +56,35 @@ fn conflicting_libraries_never_authorize_a_second_install() {
         .verify_absent(17, Instant::now() + Duration::from_secs(2))
         .is_err());
 }
+
+#[test]
+fn targeted_uri_evidence_rechecks_requested_manifest_and_download() {
+    let home = fixture();
+    let root = home.path();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    fs::write(
+        root.join("steamapps/appmanifest_99.acf"),
+        b"garbled other manifest",
+    )
+    .unwrap();
+    let installed = SteamPresence::for_app(root, 17).unwrap();
+    assert!(installed.verify_installed(17, deadline).is_ok());
+    let absent = SteamPresence::for_app(root, 33).unwrap();
+    assert!(absent.verify_absent(33, deadline).is_ok());
+    fs::create_dir(root.join("steamapps/downloading/33")).unwrap();
+    assert!(absent.verify_absent(33, deadline).is_err());
+    assert_eq!(
+        SteamPresence::for_app(root, 33).unwrap().state(33),
+        SteamPresenceKind::Working
+    );
+    fs::write(
+        root.join("steamapps/appmanifest_17.acf"),
+        b"incomplete publication",
+    )
+    .unwrap();
+    assert!(installed.verify_installed(17, deadline).is_err());
+    assert_eq!(
+        SteamPresence::for_app(root, 17).unwrap().state(17),
+        SteamPresenceKind::Unknown
+    );
+}

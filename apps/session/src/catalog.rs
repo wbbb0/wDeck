@@ -25,6 +25,7 @@ pub(super) struct ScanState {
     visible: HashSet<uuid::Uuid>,
     logo_times: HashMap<uuid::Uuid, std::time::SystemTime>,
     complete: bool,
+    pub(super) steam_root: Option<wdeck_launcher::SteamRoot>,
     checking: bool,
     roots_unsaved: bool,
     last: String,
@@ -108,7 +109,160 @@ impl ScanState {
     }
 }
 
+#[derive(Default)]
+pub(super) struct RuntimeState {
+    pub(super) installs: wdeck_launcher::RuntimeDiagnostic,
+    pub(super) steam: Option<wdeck_launcher::SteamRootState>,
+    pub(super) protection_complete: bool,
+}
+
+impl RuntimeState {
+    pub(super) fn recommended(&self) -> Option<&wdeck_launcher::RuntimeFingerprint> {
+        self.installs.recommended()?.availability.as_ref().ok()
+    }
+
+    pub(super) fn unavailable(&self) -> &'static str {
+        use wdeck_launcher::SteamRootState;
+        match self.steam.as_ref() {
+            None => "正在检查本机 Steam 和运行器",
+            Some(SteamRootState::Absent) => "未安装普通 Steam，请先在系统中安装并完成初始化",
+            Some(SteamRootState::Unavailable(problem)) => problem.message(),
+            Some(SteamRootState::Ready(_)) if self.installs.candidates.is_empty() => {
+                "正在检查本机运行器"
+            }
+            Some(SteamRootState::Ready(_)) => "暂时没有可用组合，请在 Steam 中检查安装",
+        }
+    }
+}
+
+pub(super) const STEAM_PROTECTION_INCOMPLETE: &str = "Steam 库位置未确认，请检查库和存储卷后重试";
+
+#[derive(Debug)]
+pub(super) struct SteamProtectionIncomplete;
+
+impl std::fmt::Display for SteamProtectionIncomplete {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(STEAM_PROTECTION_INCOMPLETE)
+    }
+}
+
+impl std::error::Error for SteamProtectionIncomplete {}
+
+pub(super) fn merge_steam_roots(
+    previous: &[PathBuf],
+    discovered: &wdeck_launcher::SteamRootDiscovery,
+    catalogue: Option<&SteamCatalog>,
+    steam_running: bool,
+    native: bool,
+) -> Vec<PathBuf> {
+    let mut roots = if native {
+        discovered.protected_roots.clone()
+    } else {
+        Vec::new()
+    };
+    if let Some(catalogue) = catalogue {
+        roots.extend(
+            catalogue
+                .libraries
+                .iter()
+                .map(|library| library.root.join("steamapps")),
+        );
+    }
+    if steam_running
+        || !discovered.protection_complete
+        || catalogue.is_none_or(|catalogue| !catalogue.complete)
+    {
+        roots.extend(previous.iter().cloned());
+    }
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+pub(super) fn check_runtime() -> Result<()> {
+    let steam = wdeck_launcher::steam_root_state();
+    let installs = steam
+        .ready()
+        .map(|root| wdeck_launcher::runtime_diagnostic(root.path()))
+        .unwrap_or_default();
+    let current = RuntimeState {
+        installs,
+        steam: Some(steam),
+        protection_complete: false,
+    };
+    for candidate in &current.installs.candidates {
+        let recommended = if current.installs.recommended == Some(candidate.choice) {
+            " · 建议使用"
+        } else {
+            ""
+        };
+        let status = match &candidate.availability {
+            Ok(runtime) => format!(
+                "Proton 构建 {} · Runtime 构建 {}",
+                runtime.proton_build, runtime.runtime_build
+            ),
+            Err(problem) => problem.message().to_owned(),
+        };
+        println!("{} · {}{}", candidate.choice.label(), status, recommended);
+    }
+    anyhow::ensure!(current.recommended().is_some(), "{}", current.unavailable());
+    Ok(())
+}
+
+/// Refresh local Steam protection just before a file worker begins writing.
+pub(super) fn steam_protection_revoked<'a>(
+    complete: bool,
+    added: &[PathBuf],
+    mut claims: impl Iterator<Item = &'a std::path::Path>,
+) -> bool {
+    !complete
+        || claims.any(|path| {
+            added
+                .iter()
+                .any(|root| wdeck_storage::lexical_overlap(root, path))
+        })
+}
+
+pub(super) fn steam_protection_now() -> Result<Vec<PathBuf>> {
+    let live = wdeck_launcher::steam_root_discovery();
+    anyhow::ensure!(
+        live.protection_complete && live.state == wdeck_launcher::steam_root_state(),
+        SteamProtectionIncomplete
+    );
+    Ok(live.protected_roots)
+}
+
+pub(super) fn live_steam_protection(mut protected: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    if wdeck_launcher::gamescope_x86() {
+        protected.extend(steam_protection_now()?);
+        protected.sort();
+        protected.dedup();
+    }
+    Ok(protected)
+}
+
+pub(super) fn recheck_steam_scope<'a>(
+    protected: &[PathBuf],
+    mut claims: impl Iterator<Item = &'a std::path::Path>,
+) -> Result<()> {
+    if wdeck_launcher::gamescope_x86() {
+        let live = steam_protection_now()?;
+        anyhow::ensure!(
+            !claims.any(|path| live
+                .iter()
+                .filter(|root| !protected.contains(root))
+                .any(|root| wdeck_storage::lexical_overlap(root, path))),
+            SteamProtectionIncomplete,
+        );
+    }
+    Ok(())
+}
+
 impl Core {
+    pub(super) fn steam_mutations_allowed(&self) -> bool {
+        !wdeck_launcher::gamescope_x86() || self.control.runtime.protection_complete
+    }
+
     pub(super) fn refresh_steam_details(&mut self) -> Result<()> {
         for role in [Role::Home, Role::Shell] {
             if let Some(View::Details(id) | View::SteamInstall(id)) = self.pages.view(role) {
@@ -123,37 +277,41 @@ impl Core {
     pub(super) fn apply_catalog(
         &mut self,
         catalog: Option<SteamCatalog>,
+        discovered: &wdeck_launcher::SteamRootDiscovery,
         manual: bool,
     ) -> Result<()> {
         let previous_status = self.monitor.catalog.status().to_owned();
+        let native = wdeck_launcher::gamescope_x86();
+        let tracking = native && (self.tasks.present("steam") || self.run.steam_starting);
+        let mut roots = merge_steam_roots(
+            &self.steam_roots,
+            discovered,
+            catalog.as_ref(),
+            tracking,
+            native,
+        );
+        let roots_changed = roots != self.steam_roots || self.monitor.catalog.roots_unsaved;
         let outcome = if let Some(catalog) = &catalog {
-            let mut roots = catalog
-                .libraries
-                .iter()
-                .map(|l| l.root.join("steamapps"))
-                .collect::<Vec<_>>();
-            if !catalog.complete {
-                roots.extend(self.steam_roots.iter().cloned());
-            }
-            roots.sort();
-            roots.dedup();
-            let outcome = db::reconcile_roots(
-                &self.db,
-                catalog,
-                (roots != self.steam_roots || self.monitor.catalog.roots_unsaved).then_some(&roots),
-            );
-            self.monitor.catalog.roots_unsaved = outcome.is_err();
-            // Even if the disk is full, retain all known protected locations.
-            if outcome.is_err() {
-                roots.extend(self.steam_roots.iter().cloned());
-                roots.sort();
-                roots.dedup();
-            }
-            self.steam_roots = roots;
-            outcome
+            db::reconcile_roots(&self.db, catalog, roots_changed.then_some(&roots))
+        } else if roots_changed {
+            db::set(&self.db, "steam_roots", &roots).map(|_| false)
         } else {
             Ok(false)
         };
+        self.monitor.catalog.roots_unsaved = outcome.is_err();
+        if outcome.is_err() {
+            roots.extend(self.steam_roots.iter().cloned());
+            roots.sort();
+            roots.dedup();
+        }
+        self.steam_roots = roots;
+        let proof_root = if catalog.is_some() && outcome.is_ok() {
+            discovered.state.ready().cloned()
+        } else {
+            None
+        };
+        let root_changed = self.monitor.catalog.steam_root != proof_root;
+        self.monitor.catalog.steam_root = proof_root;
         let previous = self.monitor.catalog.visible.clone();
         let previously_complete = self.monitor.catalog.complete;
         self.monitor.catalog.observe(
@@ -174,7 +332,8 @@ impl Core {
             false
         };
         let change = previous != self.monitor.catalog.visible
-            || previously_complete != self.monitor.catalog.complete;
+            || previously_complete != self.monitor.catalog.complete
+            || root_changed;
         let changed = outcome.as_ref().is_ok_and(|changed| *changed);
         if outcome.is_err() {
             self.monitor.catalog.last = "检查结果未保存，请检查存储空间后重试".into();
@@ -211,6 +370,69 @@ impl Core {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_intersecting_new_steam_roots_revoke_a_known_file_scope() {
+        let source = std::path::Path::new("/media/games/old/game");
+        let target = std::path::Path::new("/media/games/new/game");
+        assert!(!steam_protection_revoked(
+            true,
+            &[PathBuf::from("/elsewhere/Steam")],
+            [source, target].into_iter()
+        ));
+        assert!(steam_protection_revoked(
+            true,
+            &[PathBuf::from("/media/games/new")],
+            [source, target].into_iter()
+        ));
+        assert!(steam_protection_revoked(
+            false,
+            &[],
+            [source, target].into_iter()
+        ));
+    }
+
+    #[test]
+    fn remembers_old_active_and_unverified_steam_roots() {
+        let old = PathBuf::from("/old/steamapps");
+        let new = PathBuf::from("/new/steam");
+        let mut discovered = wdeck_launcher::SteamRootDiscovery {
+            state: wdeck_launcher::SteamRootState::Absent,
+            protected_roots: vec![new.clone()],
+            protection_complete: true,
+        };
+        let catalogue = SteamCatalog {
+            games: Vec::new(),
+            libraries: Vec::new(),
+            unclassified: 0,
+            complete: true,
+        };
+        assert_eq!(
+            merge_steam_roots(
+                std::slice::from_ref(&old),
+                &discovered,
+                Some(&catalogue),
+                true,
+                true
+            ),
+            vec![new.clone(), old.clone()]
+        );
+        assert_eq!(
+            merge_steam_roots(
+                std::slice::from_ref(&old),
+                &discovered,
+                Some(&catalogue),
+                false,
+                true
+            ),
+            vec![new.clone()]
+        );
+        discovered.protection_complete = false;
+        assert_eq!(
+            merge_steam_roots(std::slice::from_ref(&old), &discovered, None, false, true),
+            vec![new, old]
+        );
+    }
+
     use super::*;
     use wdeck_launcher::{
         SteamArtwork, SteamGame, SteamInstallState, SteamInstallation, SteamLibrary,

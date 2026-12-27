@@ -443,10 +443,29 @@ impl Core {
                 }
             }
             Update::Listed { .. } => {}
-            Update::Catalog(catalog, fingerprint, user) => {
-                let changed = self.control.fingerprint != fingerprint;
-                self.control.fingerprint = fingerprint;
-                self.apply_catalog(catalog, user)?;
+            Update::Catalog(catalog, runtime, steam, user) => {
+                let changed = self.control.runtime.installs != runtime
+                    || self.control.runtime.steam.as_ref() != Some(&steam.state);
+                if wdeck_launcher::gamescope_x86() {
+                    let added: Vec<_> = steam
+                        .protected_roots
+                        .iter()
+                        .filter(|path| !self.steam_roots.contains(path))
+                        .cloned()
+                        .collect();
+                    if !steam.protection_complete || !added.is_empty() {
+                        self.files_tasks
+                            .steam_protection_changed(steam.protection_complete, &added);
+                        self.transfers
+                            .steam_protection_changed(steam.protection_complete, &added);
+                    }
+                }
+                self.control.runtime.installs = runtime;
+                self.control.runtime.steam = Some(steam.state.clone());
+                self.control.runtime.protection_complete = steam.protection_complete;
+                self.workflow
+                    .set_source_protection_complete(self.steam_mutations_allowed());
+                self.apply_catalog(catalog, &steam, user)?;
                 if user || changed {
                     self.refresh_updates()?;
                 }

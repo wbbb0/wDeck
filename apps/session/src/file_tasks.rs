@@ -82,6 +82,7 @@ struct Reading {
 struct Running {
     id: uuid::Uuid,
     protected: Vec<PathBuf>,
+    writes: bool,
     cancel: Cancellation,
     progress: Option<wdeck_storage::Progress>,
 }
@@ -208,6 +209,19 @@ impl FileTasks {
             .filter(|record| !record.settled)
             .flat_map(|record| record.intent.claims().map(Path::to_path_buf))
             .collect()
+    }
+
+    pub(super) fn steam_protection_changed(&self, complete: bool, added: &[PathBuf]) {
+        if let Some(run) = self.running.as_ref().filter(|run| run.writes) {
+            let paths = self
+                .records
+                .get(&run.id)
+                .into_iter()
+                .flat_map(|record| record.intent.claims());
+            if crate::catalog::steam_protection_revoked(complete, added, paths) {
+                run.cancel.cancel();
+            }
+        }
     }
 
     pub(super) fn busy(&self) -> bool {
@@ -859,6 +873,11 @@ impl Core {
     }
 
     fn run_file_action(&mut self, intent: Intent, kind: RunKind) -> Result<()> {
+        let writes = matches!(kind, RunKind::Execute | RunKind::Retire);
+        if writes && !self.steam_mutations_allowed() {
+            self.inform(crate::catalog::STEAM_PROTECTION_INCOMPLETE);
+            return Ok(());
+        }
         if self.files_tasks.busy() || self.transfers.busy() || self.updater.prevent_sleep() {
             self.inform("请先完成正在处理的系统或文件操作");
             return Ok(());
@@ -880,6 +899,7 @@ impl Core {
         self.files_tasks.running = Some(Running {
             id,
             protected: protected.clone(),
+            writes,
             cancel: cancel.clone(),
             progress: None,
         });
@@ -889,6 +909,17 @@ impl Core {
         let output = self.files_tasks.send.clone();
         std::thread::spawn(move || {
             let mut intent = intent;
+            let protected = if writes {
+                match crate::catalog::live_steam_protection(protected) {
+                    Ok(roots) => roots,
+                    Err(error) => {
+                        let _ = output.send(Report::Finished(intent, Err(error)));
+                        return;
+                    }
+                }
+            } else {
+                protected
+            };
             let progress = output.clone();
             let options = WorkOptions {
                 progress: Some(Arc::new(move |progress_update| {
@@ -917,6 +948,9 @@ impl Core {
                         .unwrap_or(false),
                     "file action lease retired"
                 );
+                if writes && !state.complete() && state.phase != Phase::Retired {
+                    crate::catalog::recheck_steam_scope(&protected, state.claims())?;
+                }
                 Ok(())
             };
             let result = match kind {
@@ -974,12 +1008,13 @@ impl Core {
             Report::Checkpoint(intent, answer) => {
                 let id = intent.id();
                 let current = self.file_protected(Some(id));
-                let approved = self
-                    .files_tasks
-                    .running
-                    .as_ref()
-                    .is_some_and(|running| running.id == id && running.protected == current);
+                let approved = self.files_tasks.running.as_ref().is_some_and(|running| {
+                    running.id == id
+                        && running.protected == current
+                        && !running.cancel.is_cancelled()
+                });
                 let accepted = approved
+                    && self.steam_mutations_allowed()
                     && self
                         .files_tasks
                         .record(&self.db, intent.clone(), intent.complete(), String::new())
@@ -1049,6 +1084,9 @@ impl Core {
 }
 
 fn file_error(error: &anyhow::Error) -> &'static str {
+    if error.is::<crate::catalog::SteamProtectionIncomplete>() {
+        return crate::catalog::STEAM_PROTECTION_INCOMPLETE;
+    }
     match wdeck_storage::issue(error) {
         Issue::SourceChanged | Issue::Conflict => "来源或目标已改变，请重新核对",
         Issue::Cancelled => "已取消，现有文件可以在记录中核对",

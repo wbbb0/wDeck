@@ -34,10 +34,10 @@ pub(crate) enum Work {
     Recover(Job),
     Abandon(Job),
     Cleanup(Job),
-    Commit(Box<storage::AuthorizedOperation>),
+    Commit(Box<storage::AuthorizedOperation>, Vec<PathBuf>, bool),
     Inspect(storage::OperationIntent),
     PrepareRestore(storage::OperationIntent),
-    Restore(Box<storage::AuthorizedRestore>),
+    Restore(Box<storage::AuthorizedRestore>, Vec<PathBuf>),
 }
 
 /// A private copy can finish under an old reservation snapshot. Only an
@@ -180,6 +180,8 @@ pub(crate) enum Metadata {
     Pe(PeInspection),
 }
 
+pub(super) type ProtectionProbe = fn() -> Result<Vec<PathBuf>>;
+
 pub(crate) fn dispatch(
     send: Sender<WorkerEvent>,
     key: String,
@@ -187,10 +189,39 @@ pub(crate) fn dispatch(
     rar: Option<RarBackend>,
     cancel: Cancellation,
     protected: Vec<PathBuf>,
-    sources: (storage::MoveRoots, Option<crate::network::Download>),
+    sources: (
+        storage::MoveRoots,
+        Option<crate::network::Download>,
+        Option<ProtectionProbe>,
+    ),
 ) {
-    let (move_roots, mut download) = sources;
+    let (move_roots, mut download, probe) = sources;
     std::thread::spawn(move || {
+        let protected = if let Some(read) = probe.filter(|_| {
+            matches!(
+                work,
+                Work::Verify(_) | Work::Replace(..) | Work::Trash(_) | Work::PrepareRestore(_)
+            )
+        }) {
+            match read() {
+                Ok(extra) => {
+                    let mut protected = protected;
+                    protected.extend(extra);
+                    protected
+                }
+                Err(error) => {
+                    let completion = match work {
+                        Work::Trash(_) => Completion::Retirement(Err(error)),
+                        Work::PrepareRestore(_) => Completion::RestorePrepared(Err(error)),
+                        _ => Completion::Publication(Err(error)),
+                    };
+                    let _ = send.send(WorkerEvent { key, completion });
+                    return;
+                }
+            }
+        } else {
+            protected
+        };
         let sender = send.clone();
         let progress_key = key.clone();
         let token = cancel.clone();
@@ -218,6 +249,35 @@ pub(crate) fn dispatch(
             }
         });
         let cancel = cancel.with_progress(Some(progress.clone()));
+        let last_check = std::cell::Cell::<Option<Instant>>::new(None);
+        let recheck = |paths: &[PathBuf], batch: bool| -> Result<()> {
+            cancel.check()?;
+            if let Some(read) = probe {
+                if batch
+                    && last_check
+                        .get()
+                        .is_some_and(|time| time.elapsed() < Duration::from_millis(15))
+                {
+                    return Ok(());
+                }
+                let roots = read()?;
+                anyhow::ensure!(
+                    roots
+                        .iter()
+                        .filter(|path| !protected.contains(path))
+                        .all(|root| {
+                            paths
+                                .iter()
+                                .all(|path| !storage::lexical_overlap(path, root))
+                        }),
+                    "source protection changed"
+                );
+                if batch {
+                    last_check.set(Some(Instant::now()));
+                }
+            }
+            Ok(())
+        };
         let completion = match work {
             Work::Create(plan, expected) => {
                 let result = if download.is_some() {
@@ -400,18 +460,22 @@ pub(crate) fn dispatch(
                 let result = storage::cleanup_protected(&job, &protected, &cancel);
                 Completion::Cleanup(Box::new(job), result)
             }
-            Work::Commit(value) => Completion::Operation(Box::new(
-                storage::execute_operation_with_progress(*value, || cancel.check(), Some(progress)),
-            )),
+            Work::Commit(value, paths, retire) => {
+                Completion::Operation(Box::new(storage::execute_operation_with_progress(
+                    *value,
+                    || recheck(&paths, retire),
+                    Some(progress),
+                )))
+            }
             Work::Inspect(intent) => Completion::Operation(Box::new(storage::inspect_operation(
                 &intent, &cancel, &protected,
             ))),
             Work::PrepareRestore(intent) => Completion::RestorePrepared(
                 storage::prepare_restore(&intent, &cancel, &protected, &move_roots).map(Box::new),
             ),
-            Work::Restore(value) => {
+            Work::Restore(value, paths) => {
                 Completion::Operation(Box::new(storage::execute_restore(*value, || {
-                    cancel.check()
+                    recheck(&paths, true)
                 })))
             }
         };

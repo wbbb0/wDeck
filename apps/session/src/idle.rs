@@ -776,8 +776,7 @@ pub(crate) fn work_idle() -> bool {
             .status()
             .is_ok_and(|status| status.success())
     };
-    check("--check-system-idle")
-        && (wdeck_launcher::default_steam_root().is_none() || check("--check-steam-idle"))
+    check("--check-system-idle") && check("--check-steam-idle")
 }
 pub(crate) fn playing() -> bool {
     let started = Instant::now();

@@ -41,6 +41,7 @@ pub enum Start {
         task: String,
         app: String,
         installed: bool,
+        expected_root: Option<launch::SteamRoot>,
         deadline: Instant,
     },
     ShutdownSteam {
@@ -74,6 +75,7 @@ pub enum Update {
     Processes(String, Vec<Process>),
     Finished(String),
     Error(String, &'static str),
+    RuntimeRejected(String, launch::LauncherError),
     Steam {
         ready: bool,
         owner: Process,
@@ -181,9 +183,61 @@ struct SteamOpen {
     task: String,
     app: String,
     installed: bool,
+    expected_root: Option<launch::SteamRoot>,
     deadline: Instant,
 }
 impl SteamOpen {
+    fn verify_root(&self) -> launch::Result<()> {
+        if launch::gamescope_x86()
+            && self
+                .expected_root
+                .as_ref()
+                .is_none_or(|expected| launch::steam_root_state().ready() != Some(expected))
+        {
+            return Err(launch::LauncherError::SteamLibraryChanged);
+        }
+        Ok(())
+    }
+
+    fn dispatch(
+        &self,
+        client: &mut SteamClient,
+        lease: &launch::SteamClientLease,
+    ) -> launch::Result<()> {
+        self.verify_root()?;
+        if let Some(expected) = &self.expected_root {
+            if lease.root != *expected {
+                return Err(launch::LauncherError::SteamLibraryChanged);
+            }
+            let app = launch::app_id(&self.app)?;
+            if self.installed {
+                let now = launch::SteamPresence::for_app(expected.path(), app)?;
+                now.verify_installed(app, self.deadline)?;
+                self.verify_root()?;
+            } else {
+                return client.install_in_client(
+                    app,
+                    expected.path(),
+                    lease.client,
+                    self.deadline,
+                    || {
+                        let now = launch::SteamPresence::for_app(expected.path(), app)?;
+                        now.verify_absent(app, self.deadline)
+                            .map_err(|_| launch::LauncherError::SteamLibraryChanged)?;
+                        self.verify_root()
+                    },
+                );
+            }
+        }
+        if self.installed {
+            client
+                .open_app_for(lease, &self.app, self.deadline)
+                .map(|_| ())
+        } else {
+            client.show_install_for(lease, &self.app, self.deadline)
+        }
+    }
+
     fn result(self, error: Option<&'static str>) -> Update {
         if !self.installed {
             Update::InstallSubmitted(error)
@@ -271,6 +325,7 @@ pub(crate) fn reason(e: launch::LauncherError) -> &'static str {
         SteamBusy => "Steam 正在下载、更新或同步",
         SteamActiveGame => "请先退出 Steam 游戏",
         SteamActivityUnknown => "暂时不能确认 Steam 是否已空闲",
+        SteamLibraryChanged => "Steam 库或安装状态已变化，请重新检查",
         SteamNotReady => "Steam 仍在启动或退出",
         SteamUnavailable => "未找到可用的 Steam 客户端",
         SteamProxyInvalid => "Steam 代理配置不可用，请检查网络代理设置",
@@ -278,18 +333,29 @@ pub(crate) fn reason(e: launch::LauncherError) -> &'static str {
         _ => "启动失败，未获得有效的进程标识",
     }
 }
+enum GameOpenError {
+    Text(&'static str),
+    Runtime(launch::LauncherError),
+}
+
+impl From<&'static str> for GameOpenError {
+    fn from(message: &'static str) -> Self {
+        Self::Text(message)
+    }
+}
+
 fn start_game(
     paths: &Paths,
     r: &Record,
     policy: wdeck_archive_ui::Policy,
     deadline: Instant,
-) -> Result<Native, &'static str> {
+) -> Result<Native, GameOpenError> {
     let g = &r.install;
     if Instant::now() >= deadline {
-        return Err(EXPIRED);
+        return Err(EXPIRED.into());
     }
     if !g.verify_origin() {
-        return Err("游戏目录或存储卷已变化，请检查原位置");
+        return Err("游戏目录或存储卷已变化，请检查原位置".into());
     }
     let roots = r.roots(paths);
     let guard =
@@ -297,7 +363,13 @@ fn start_game(
             .map_err(|_| "存档占用或上次恢复尚未完成")?;
     let runner = match g.runner {
         Runner::Proton => launch::Runner::proton_for_current_session(
-            launch::default_steam_root().ok_or("未找到运行器目录")?,
+            launch::default_steam_root().ok_or_else(|| {
+                if launch::gamescope_x86() {
+                    GameOpenError::Runtime(launch::LauncherError::RuntimeUnavailable)
+                } else {
+                    "未找到运行器目录".into()
+                }
+            })?,
         ),
         Runner::Native => launch::Runner::Native,
         Runner::Java => launch::Runner::Java {
@@ -307,7 +379,7 @@ fn start_game(
                 r.options.java.clone().into()
             },
         },
-        Runner::Steam => return Err("Steam 安装需要官方客户端"),
+        Runner::Steam => return Err("Steam 安装需要官方客户端".into()),
     };
     let entry = g
         .relative_entry()
@@ -337,9 +409,19 @@ fn start_game(
     })
     .map_err(|e| {
         if Instant::now() >= deadline {
-            EXPIRED
+            EXPIRED.into()
+        } else if launch::gamescope_x86()
+            && matches!(
+                e,
+                launch::LauncherError::RuntimeUnavailable
+                    | launch::LauncherError::RuntimeUpdating
+                    | launch::LauncherError::RuntimeChanged
+                    | launch::LauncherError::RuntimeApprovalRequired
+            )
+        {
+            GameOpenError::Runtime(e)
         } else {
-            reason(e)
+            reason(e).into()
         }
     })?;
     Ok(Native {
@@ -400,6 +482,9 @@ impl Steam {
     fn start(&mut self, game: Option<SteamOpen>, tx: &Sender<Update>) -> launch::Result<()> {
         if self.shutdown || game.is_some() && self.pending.is_some() {
             return Err(launch::LauncherError::SteamBusy);
+        }
+        if let Some(request) = &game {
+            request.verify_root()?;
         }
         let state = self.start_client()?;
         if game.is_none() {
@@ -627,12 +712,8 @@ impl Steam {
         if let Some(request) = self.pending.take() {
             let action = if Instant::now() >= request.deadline {
                 Err(launch::LauncherError::SteamNotReady)
-            } else if request.installed {
-                client
-                    .open_app_for(&lease, &request.app, request.deadline)
-                    .map(|_| ())
             } else {
-                client.show_install_for(&lease, &request.app, request.deadline)
+                request.dispatch(client, &lease)
             };
             if let Err(e) = action {
                 if e == launch::LauncherError::SteamExternalClient {
@@ -729,7 +810,7 @@ impl Runtime {
             let mut windows = vec![];
             let mut last_tick = Instant::now();
             let mut last_steam = Instant::now();
-            let (open_tx, open_rx) = bounded::<(String, Result<Native, &'static str>)>(4);
+            let (open_tx, open_rx) = bounded::<(String, Result<Native, GameOpenError>)>(4);
             let (desk_tx, desk_rx) = bounded::<(String, Uuid, Result<(), &'static str>)>(16);
             let mut starting = HashSet::new();
             loop {
@@ -884,12 +965,14 @@ impl Runtime {
                             task,
                             app,
                             installed,
+                            expected_root,
                             deadline,
                         } => {
                             let request = SteamOpen {
                                 task,
                                 app,
                                 installed,
+                                expected_root,
                                 deadline,
                             };
                             if Instant::now() >= deadline {
@@ -945,8 +1028,11 @@ impl Runtime {
                             active.insert(task, game);
                             force = true;
                         }
-                        Err(e) => {
-                            let _ = tx.send(Update::Error(task, e));
+                        Err(GameOpenError::Text(message)) => {
+                            let _ = tx.send(Update::Error(task, message));
+                        }
+                        Err(GameOpenError::Runtime(error)) => {
+                            let _ = tx.send(Update::RuntimeRejected(task, error));
                         }
                     }
                 }
@@ -1299,6 +1385,7 @@ exit 0
             task: "steam".into(),
             app: "42".into(),
             installed: false,
+            expected_root: None,
             deadline: Instant::now(),
         };
         assert!(matches!(
@@ -1329,6 +1416,7 @@ exit 0
                 task: "game".into(),
                 app: "42".into(),
                 installed: true,
+                expected_root: None,
                 deadline: Instant::now(),
             }),
             ..Default::default()
@@ -1428,6 +1516,7 @@ exit 0
             task: "steam".into(),
             app: "42".into(),
             installed: false,
+            expected_root: None,
             deadline: Instant::now(),
         });
         state.expire_pending(&tx, Instant::now());
@@ -1474,6 +1563,7 @@ exit 0
                 task: "sample".into(),
                 app: "42".into(),
                 installed: true,
+                expected_root: None,
                 deadline: now + Duration::from_secs(1),
             }),
             ..Default::default()

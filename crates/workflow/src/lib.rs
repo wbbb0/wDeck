@@ -98,6 +98,8 @@ pub struct Workflow {
     file_action_roots: Vec<PathBuf>,
     move_roots: storage::MoveRoots,
     protection_epoch: u64,
+    source_protection_complete: bool,
+    source_protection_probe: Option<worker::ProtectionProbe>,
     approved_moves: BTreeSet<Uuid>,
 }
 
@@ -214,6 +216,8 @@ impl Workflow {
             file_action_roots: Vec::new(),
             move_roots,
             protection_epoch: 0,
+            source_protection_complete: true,
+            source_protection_probe: None,
             approved_moves: BTreeSet::new(),
         };
         for intent in storage::pending_operations(db)? {
@@ -296,6 +300,35 @@ impl Workflow {
             self.invalidate_protection();
         }
         Ok(())
+    }
+
+    /// An incomplete library index can revoke work even when no previously
+    /// known protected path changed. Previously authorized cleanup retains
+    /// its journal and continues through the normal recovery checks.
+    pub fn set_source_protection_complete(&mut self, complete: bool) {
+        if self.source_protection_complete != complete {
+            self.source_protection_complete = complete;
+            self.invalidate_protection();
+        }
+    }
+
+    pub fn set_source_protection_probe(&mut self, probe: fn() -> Result<Vec<PathBuf>>) {
+        self.source_protection_probe = Some(probe);
+    }
+
+    pub fn source_protection_allows(&self, key: &str, action: &str) -> bool {
+        self.source_protection_complete
+            || match action {
+                "trash" | "operation-restore" | "replace" | "recheck-move" | "confirm-move" => {
+                    false
+                }
+                "confirm" => self.tasks.get(key).is_some_and(|task| {
+                    task.existing.is_some()
+                        && task.relocation.is_none()
+                        && task.replacement.is_none()
+                }),
+                _ => true,
+            }
     }
 
     /// Opt in only to trusted Downloads and Games roots of the current user.
@@ -605,6 +638,9 @@ impl Workflow {
             .page(key)
             .is_some_and(|page| page.accepts(revision, field, &value))
         {
+            return Ok(Vec::new());
+        }
+        if !self.source_protection_allows(key, field) {
             return Ok(Vec::new());
         }
         if field == "sample-retry" {
@@ -1120,7 +1156,12 @@ impl Workflow {
                 return result;
             }
             Completion::RestorePrepared(prepared) => {
-                let result = self.authorize_restore(db, &key, prepared, stale);
+                let result = self.authorize_restore(
+                    db,
+                    &key,
+                    prepared,
+                    stale || !self.source_protection_complete,
+                );
                 self.dispatch();
                 return Ok(result);
             }
@@ -1743,7 +1784,7 @@ impl Workflow {
                 self.rar.clone(),
                 cancel,
                 protected,
-                (move_roots, download),
+                (move_roots, download, self.source_protection_probe),
             );
         }
     }
@@ -3036,6 +3077,29 @@ fn save(db: &Connection, key: &str, task: &Task) -> Result<()> {
 
 #[cfg(test)]
 mod protection_tests {
+    #[test]
+    fn unknown_source_ownership_revokes_confirmation_without_blocking_cancel() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let db = Connection::open_in_memory()?;
+        let mut workflow = Workflow::open(
+            &db,
+            temporary.path().join("games"),
+            temporary.path().join("art"),
+        )?;
+        assert!(workflow.source_protection_allows(DRAFT_TASK, "confirm"));
+        let epoch = workflow.protection_epoch;
+        workflow.set_source_protection_complete(false);
+        assert!(workflow.protection_epoch > epoch);
+        assert!(!workflow.source_protection_allows(DRAFT_TASK, "confirm"));
+        assert!(!workflow.source_protection_allows(DRAFT_TASK, "confirm-move"));
+        assert!(!workflow.source_protection_allows(DRAFT_TASK, "operation-restore"));
+        assert!(workflow.source_protection_allows(DRAFT_TASK, "close"));
+        assert!(workflow.source_protection_allows(DRAFT_TASK, "operation-check"));
+        workflow.set_source_protection_complete(true);
+        assert!(workflow.source_protection_allows(DRAFT_TASK, "confirm"));
+        Ok(())
+    }
+
     mod staging;
     use super::*;
     use std::{fs, time::Duration};

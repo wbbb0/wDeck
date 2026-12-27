@@ -227,24 +227,47 @@ impl Core {
             );
         }
         if game.runner == Runner::Proton {
-            let runtime = self.control.fingerprint.as_ref();
-            let outdated = options.runtime.as_ref().is_some_and(|f| Some(f) != runtime);
-            p.push(
-                Field::new(
-                    "runtime",
-                    if outdated {
-                        "确认使用已更新的 Proton"
-                    } else {
-                        "Proton ARM64"
-                    },
-                )
-                .value(runtime.map_or("未找到", |v| v.proton_build.as_str()))
-                .unavailable_if(runtime.is_none(), "请在 Steam 检查运行器")
-                .unavailable_if(
-                    runtime.is_some() && runtime == options.runtime.as_ref(),
-                    "已使用当前版本",
-                ),
-            );
+            let runtime = &self.control.runtime;
+            let recommended = runtime.recommended();
+            let pin = options.runtime.as_ref();
+            if wdeck_launcher::gamescope_x86() {
+                let active = pin.and_then(|fingerprint| runtime.installs.exact(fingerprint));
+                let status = active
+                    .map(|candidate| candidate.choice.label())
+                    .unwrap_or_else(|| {
+                        if pin.is_some() {
+                            "已确认的运行器暂不可用"
+                        } else {
+                            "尚未选择"
+                        }
+                    });
+                let mut row = Field::new("runtime", "选择 Proton 运行器").value(status);
+                if let Some(fingerprint) = pin {
+                    row = row.note(format!(
+                        "Proton 构建 {} · Runtime 构建 {}",
+                        fingerprint.proton_build, fingerprint.runtime_build
+                    ));
+                }
+                p.push(row);
+            } else {
+                let outdated = pin.is_some_and(|fingerprint| Some(fingerprint) != recommended);
+                p.push(
+                    Field::new(
+                        "runtime",
+                        if outdated {
+                            "确认使用已更新的 Proton"
+                        } else {
+                            "Proton ARM64"
+                        },
+                    )
+                    .value(recommended.map_or("未找到", |v| v.proton_build.as_str()))
+                    .unavailable_if(recommended.is_none(), "请在 Steam 检查运行器")
+                    .unavailable_if(
+                        recommended.is_some() && recommended == pin,
+                        "已使用当前版本",
+                    ),
+                );
+            }
         }
         if self.tasks.present(&key) {
             for f in &mut p.fields[deferred..] {

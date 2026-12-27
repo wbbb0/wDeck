@@ -1,32 +1,45 @@
 //! Local capabilities and explicit per-installation runtime adoption.
 use super::*;
-use wdeck_launcher::RuntimeFingerprint;
+use wdeck_launcher::{RuntimeChoice, RuntimeDiagnostic, RuntimeFingerprint};
 
 const PER_PAGE: usize = 20;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Review {
     id: String,
     before: Option<RuntimeFingerprint>,
-    candidate: RuntimeFingerprint,
-    checking: Option<u64>,
+    position: u64,
+    selected: Option<(RuntimeChoice, RuntimeFingerprint)>,
+    checked_root: Option<wdeck_launcher::SteamRoot>,
+    checking: Option<(u64, u64)>,
+    play: bool,
 }
 impl Review {
     pub(super) fn covered(&mut self) {
         self.checking = None;
     }
-    fn matches(&self, game: &db::Record, live: Option<&RuntimeFingerprint>) -> bool {
+    fn applies(&self, game: &db::Record) -> bool {
         game.id() == self.id
             && !game.hidden
             && game.steam.is_none()
             && game.install.runner == Runner::Proton
+            && game.install.position_version == self.position
             && game.options.runtime == self.before
-            && live == Some(&self.candidate)
-            && self.before.as_ref() != live
+    }
+
+    fn matches(&self, game: &db::Record, live: &RuntimeDiagnostic) -> bool {
+        self.applies(game)
+            && self.selected.as_ref().is_some_and(|(choice, fingerprint)| {
+                self.before.as_ref() != Some(fingerprint)
+                    && live
+                        .candidate(*choice)
+                        .and_then(|candidate| candidate.availability.as_ref().ok())
+                        == Some(fingerprint)
+            })
     }
 }
 fn affected<'a>(
     games: &'a [db::Record],
-    current: Option<&'a RuntimeFingerprint>,
+    current: &'a RuntimeDiagnostic,
 ) -> impl Iterator<Item = &'a db::Record> {
     games.iter().filter(move |g| {
         g.install.runner == Runner::Proton
@@ -34,9 +47,46 @@ fn affected<'a>(
             && g.options
                 .runtime
                 .as_ref()
-                .is_some_and(|old| Some(old) != current)
+                .is_some_and(|old| current.exact(old).is_none())
     })
 }
+
+fn choice_key(choice: RuntimeChoice) -> &'static str {
+    match choice {
+        RuntimeChoice::ArmadaProton11 => "proton-armada",
+        RuntimeChoice::GamescopeProton10 => "proton-10",
+        RuntimeChoice::GamescopeProton11 => "proton-11",
+    }
+}
+
+fn candidate_fields(
+    page: &mut Page,
+    current: &RuntimeDiagnostic,
+    before: Option<&RuntimeFingerprint>,
+    selectable: bool,
+) {
+    for candidate in &current.candidates {
+        let row = Field::new(choice_key(candidate.choice), candidate.choice.label());
+        let row = match &candidate.availability {
+            Ok(fingerprint) => row
+                .value(version(fingerprint))
+                .note(if before == Some(fingerprint) {
+                    "这款游戏当前使用"
+                } else if current.recommended == Some(candidate.choice) {
+                    "建议使用"
+                } else {
+                    "可选"
+                })
+                .off(selectable && before == Some(fingerprint)),
+            Err(problem) => row
+                .value("尚不可用")
+                .note(problem.message())
+                .off(selectable),
+        };
+        page.push(if selectable { row } else { row.readonly() });
+    }
+}
+
 fn version(value: &RuntimeFingerprint) -> String {
     format!(
         "Proton {} · Runtime {}",
@@ -46,13 +96,15 @@ fn version(value: &RuntimeFingerprint) -> String {
 
 /// A later task can cover a review on the same stack. Retire only its
 /// original ticket. A covered page must require a fresh confirmation.
-fn finish_check(stack: &mut [View], ticket: u64) -> Option<Box<Review>> {
+fn finish_check(stack: &mut [View], ticket: u64) -> Option<(Box<Review>, u64)> {
     let top = stack.len().checked_sub(1)?;
     for (index, view) in stack.iter_mut().enumerate() {
         if let View::Runtime(review) = view {
-            if review.checking == Some(ticket) {
-                review.checking = None;
-                return (index == top).then(|| review.clone());
+            if let Some((pending, epoch)) = review.checking {
+                if pending == ticket {
+                    review.checking = None;
+                    return (index == top).then(|| (review.clone(), epoch));
+                }
             }
         }
     }
@@ -61,13 +113,14 @@ fn finish_check(stack: &mut [View], ticket: u64) -> Option<Box<Review>> {
 
 impl Core {
     pub(super) fn runtime_fields(&self, page: &mut Page) {
-        let count = affected(&self.games, self.control.fingerprint.as_ref()).count();
-        let note = if self.control.fingerprint.is_none() {
-            "未检测到完整运行器，请在 Steam 中检查下载"
+        let runtime = &self.control.runtime;
+        let count = affected(&self.games, &runtime.installs).count();
+        let note = if runtime.recommended().is_none() {
+            runtime.unavailable()
         } else if count > 0 {
-            "运行器已变动，按游戏确认新版本"
+            "部分游戏的运行器已变化，请按游戏确认"
         } else {
-            "已绑定的游戏均使用当前版本"
+            "已绑定游戏的运行器均可用"
         };
         page.push(
             Field::new("updates.games", "Proton 兼容性")
@@ -75,7 +128,9 @@ impl Core {
                 .value(format!("{count} 项"))
                 .note(note),
         );
-        if let Some(f) = &self.control.fingerprint {
+        if wdeck_launcher::gamescope_x86() {
+            candidate_fields(page, &runtime.installs, None, false);
+        } else if let Some(f) = runtime.recommended() {
             page.push(
                 Field::new("runtime.proton", "Proton")
                     .value(&f.proton_build)
@@ -158,7 +213,7 @@ impl Core {
             (
                 "runtime",
                 "Proton 与运行环境",
-                available(self.control.fingerprint.is_some()).to_owned(),
+                available(self.control.runtime.recommended().is_some()).to_owned(),
             ),
             ("failures", "启动与自动备份异常", format!("{failures} 次")),
             (
@@ -181,12 +236,13 @@ impl Core {
         p
     }
     pub(super) fn runtime_list(&self, n: usize) -> Page {
-        let target = self.control.fingerprint.as_ref();
-        let matches = affected(&self.games, target).collect::<Vec<_>>();
+        let runtime = &self.control.runtime;
+        let target = runtime.recommended();
+        let matches = affected(&self.games, &runtime.installs).collect::<Vec<_>>();
         let total = matches.len();
         let n = n.min(total.saturating_sub(1) / PER_PAGE);
         let mut page = Page::new("updates.runtimes", "Proton 兼容性")
-            .note(target.map_or_else(|| "未检测到完整运行器，请先检查 Steam 下载".into(), version));
+            .note(target.map_or_else(|| runtime.unavailable().into(), version));
         if total == 0 {
             page.push(Field::new("ready", "暂无需要确认的游戏").readonly());
         }
@@ -195,7 +251,10 @@ impl Core {
             page.push(
                 Field::new(format!("runtime:{}", g.id()), &g.install.name)
                     .note(label)
-                    .unavailable_if(target.is_none(), "未找到新运行器")
+                    .unavailable_if(
+                        target.is_none() && !wdeck_launcher::gamescope_x86(),
+                        "未找到新运行器",
+                    )
                     .unavailable_if(g.hidden, "已隐藏，请在游戏库中恢复后查看"),
             );
         }
@@ -215,7 +274,7 @@ impl Core {
             let game = self.game(id)?;
             return self.start_review(role, &game);
         }
-        let total = affected(&self.games, self.control.fingerprint.as_ref()).count();
+        let total = affected(&self.games, &self.control.runtime.installs).count();
         let actual = n.min(total.saturating_sub(1) / PER_PAGE);
         let next = match key {
             "prev" => actual.saturating_sub(1),
@@ -229,27 +288,60 @@ impl Core {
         }
         self.render_page(role)
     }
-    pub(super) fn start_review(&mut self, r: Role, game: &db::Record) -> Result<()> {
-        let Some(candidate) = self.control.fingerprint.clone() else {
-            self.inform("请先在 Steam 中检查运行器");
-            return Ok(());
-        };
-        let review = Review {
+    pub(super) fn start_review(&mut self, role: Role, game: &db::Record) -> Result<()> {
+        self.open_runtime_review(role, game, false)
+    }
+
+    pub(crate) fn review_before_play(&mut self, game: &db::Record) -> Result<()> {
+        self.open_runtime_review(Role::Home, game, true)
+    }
+
+    fn open_runtime_review(&mut self, role: Role, game: &db::Record, play: bool) -> Result<()> {
+        let runtime = &self.control.runtime;
+        let mut review = Review {
             id: game.id(),
             before: game.options.runtime.clone(),
-            candidate,
+            position: game.install.position_version,
+            selected: None,
+            checked_root: None,
             checking: None,
+            play,
         };
-        if !review.matches(game, self.control.fingerprint.as_ref()) {
-            return self.render_page(r);
+        if !review.applies(game) {
+            return self.render_page(role);
         }
-        self.push(r, View::Runtime(Box::new(review)))
+        if !wdeck_launcher::gamescope_x86() {
+            let Some(item) = runtime.installs.recommended() else {
+                self.inform(runtime.unavailable());
+                return Ok(());
+            };
+            review.selected = item
+                .availability
+                .as_ref()
+                .ok()
+                .map(|value| (item.choice, value.clone()));
+            if !review.matches(game, &runtime.installs) {
+                return self.render_page(role);
+            }
+        } else if !self.monitor.catalog.busy() && runtime.installs.candidates.is_empty() {
+            self.workers.queue(Work::Scan);
+        }
+        self.push(role, View::Runtime(Box::new(review)))
     }
     fn review_permitted(&self, review: &Review) -> bool {
         let Ok(game) = self.game(&review.id) else {
             return false;
         };
-        review.matches(&game, self.control.fingerprint.as_ref())
+        review.matches(&game, &self.control.runtime.installs)
+            && (!wdeck_launcher::gamescope_x86()
+                || (review.checked_root.is_some()
+                    && self
+                        .control
+                        .runtime
+                        .steam
+                        .as_ref()
+                        .and_then(|state| state.ready())
+                        == review.checked_root.as_ref()))
             && !self.disk.blocks(game.install.id)
             && !self.workflow.reserves_install(&game.install)
             && !self.repairing(game.install.id)
@@ -259,20 +351,53 @@ impl Core {
             && !self.pending_launch.contains_key(&review.id)
     }
     pub(super) fn review_page(&self, review: &Review) -> Page {
-        let name = self
-            .game(&review.id)
-            .map(|g| g.install.name)
+        let game = self.game(&review.id).ok();
+        let name = game
+            .as_ref()
+            .map(|game| game.install.name.as_str())
             .unwrap_or_default();
+        let Some((choice, candidate)) = &review.selected else {
+            let runtime = &self.control.runtime;
+            let mut page = Page::new("runtime.choose", "为游戏选择 Proton").note(name);
+            if let Some(previous) = &review.before {
+                page.push(
+                    Field::new("current", "已确认版本")
+                        .value(version(previous))
+                        .readonly(),
+                );
+            }
+            if runtime.recommended().is_none() {
+                page.error = runtime.unavailable().into();
+            }
+            if game.as_ref().is_some_and(|game| review.applies(game)) {
+                candidate_fields(&mut page, &runtime.installs, review.before.as_ref(), true);
+            } else {
+                page.error = "游戏资料已变化，请重新打开此页".into();
+            }
+            page.push(
+                Field::new("rescan", "重新检查运行器")
+                    .unavailable_if(self.monitor.catalog.busy(), "正在检查"),
+            );
+            return page;
+        };
         let before = review
             .before
             .as_ref()
-            .map_or("未指定", |f| f.proton_build.as_str());
-        let mut page = Page::new("runtime.confirm", "为这款游戏使用新运行器？")
+            .map_or_else(|| "首次选择".into(), version);
+        let mut page = Page::new("runtime.confirm", "为这款游戏使用此运行器？")
             .style(Style::Confirm)
             .note(format!(
-                "{name} · Proton {before} → {} · 仅此游戏",
-                version(&review.candidate)
+                "{name} · {before} → {} · {}",
+                choice.label(),
+                version(candidate)
             ));
+        if review.before.is_some() && wdeck_launcher::gamescope_x86() {
+            page.push(
+                Field::new("compatdata", "继续使用此游戏的兼容环境")
+                    .note("切换版本可能改变兼容前缀，建议先确认可用存档备份")
+                    .readonly(),
+            );
+        }
         if review.checking.is_some() {
             page.progress = "正在复核运行器".into();
         } else if !self.review_permitted(review) {
@@ -290,18 +415,56 @@ impl Core {
         if key == "back" {
             return self.pop(role);
         }
+        let Some((choice, _)) = &review.selected else {
+            if key == "rescan" {
+                self.scan_runtimes();
+                return self.render_page(role);
+            }
+            let Some(candidate) = self
+                .control
+                .runtime
+                .installs
+                .candidates
+                .iter()
+                .find(|candidate| choice_key(candidate.choice) == key)
+            else {
+                return Ok(());
+            };
+            let Ok(value) = &candidate.availability else {
+                return self.render_page(role);
+            };
+            let mut confirm = review.clone();
+            confirm.selected = Some((candidate.choice, value.clone()));
+            confirm.checked_root = self
+                .control
+                .runtime
+                .steam
+                .as_ref()
+                .and_then(|state| state.ready())
+                .cloned();
+            if !self.review_permitted(&confirm) {
+                self.inform("游戏正在使用或版本已变化，请重新检查");
+                return self.render_page(role);
+            }
+            return self.push(role, View::Runtime(Box::new(confirm)));
+        };
         if key != "adopt" || review.checking.is_some() || !self.review_permitted(review) {
             return self.render_page(role);
         }
         let ticket = self.pages.next();
-        if !self.workers.queue(Work::RuntimeCheck(role, ticket)) {
+        if !self.workers.queue(Work::RuntimeCheck(
+            role,
+            ticket,
+            *choice,
+            review.checked_root.clone(),
+        )) {
             self.inform("检查队列繁忙，请稍后再试");
             return Ok(());
         }
         if let Some(View::Runtime(current)) =
             self.pages.stacks.get_mut(&role).and_then(|s| s.last_mut())
         {
-            current.checking = Some(ticket);
+            current.checking = Some((ticket, self.focus.epoch));
         }
         self.render_page(role)
     }
@@ -311,7 +474,7 @@ impl Core {
         ticket: u64,
         read: Option<RuntimeFingerprint>,
     ) -> Result<()> {
-        let Some(review) = self
+        let Some((review, epoch)) = self
             .pages
             .stacks
             .get_mut(&role)
@@ -319,18 +482,34 @@ impl Core {
         else {
             return Ok(());
         };
-        if self.focus.active().is_some_and(|t| t.role == Some(role))
-            && read.as_ref() == Some(&review.candidate)
-            && self.review_permitted(&review)
+        let approved = self.focus.epoch == epoch
+            && self.focus.active().is_some_and(|t| t.role == Some(role))
+            && review
+                .selected
+                .as_ref()
+                .is_some_and(|(_, candidate)| read.as_ref() == Some(candidate))
+            && self.review_permitted(&review);
+        if !approved {
+            self.pop(role)?;
+            if wdeck_launcher::gamescope_x86() {
+                self.workers.queue(Work::Scan);
+            }
+            self.inform("运行器未更改，请重新检查后选择");
+            return Ok(());
+        }
+        let mut game = self.game(&review.id)?;
+        game.options.runtime = read;
+        self.save_game(&game)?;
+        self.pop(role)?;
+        if wdeck_launcher::gamescope_x86()
+            && matches!(self.pages.view(role), Some(View::Runtime(chooser)) if chooser.selected.is_none() && chooser.id == review.id)
         {
-            let mut game = self.game(&review.id)?;
-            game.options.runtime = Some(review.candidate);
-            self.save_game(&game)?;
             self.pop(role)?;
-            self.inform("已为这款游戏确认运行器");
+        }
+        if review.play {
+            self.game_action(&review.id, GameAction::Play)?;
         } else {
-            self.pop(role)?;
-            self.inform("未更改运行器，请重新检查");
+            self.inform("已为这款游戏确认运行器");
         }
         Ok(())
     }
@@ -366,6 +545,30 @@ mod tests {
             digest: format!("identity-{build}"),
         }
     }
+    fn diagnostic(pairs: &[(RuntimeChoice, RuntimeFingerprint)]) -> RuntimeDiagnostic {
+        RuntimeDiagnostic {
+            recommended: pairs.first().map(|(choice, _)| *choice),
+            candidates: pairs
+                .iter()
+                .map(|(choice, fingerprint)| wdeck_launcher::RuntimeCandidate {
+                    choice: *choice,
+                    availability: Ok(fingerprint.clone()),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn available_older_pin_is_not_listed_as_an_update() {
+        let newer = RuntimeChoice::GamescopeProton11;
+        let previous = RuntimeChoice::GamescopeProton10;
+        let current = diagnostic(&[(newer, runtime("B")), (previous, runtime("A"))]);
+        assert_eq!(
+            affected(&[game(Some("A")), game(Some("B")), game(None)], &current).count(),
+            0
+        );
+    }
+
     fn game(build: Option<&str>) -> db::Record {
         db::Record {
             install: wdeck_workflow::Installation {
@@ -403,8 +606,11 @@ mod tests {
         let review = Review {
             id: "g".into(),
             before: Some(runtime("A")),
-            candidate: runtime("B"),
-            checking: Some(9),
+            position: 0,
+            selected: Some((RuntimeChoice::GamescopeProton11, runtime("B"))),
+            checked_root: None,
+            checking: Some((9, 12)),
+            play: false,
         };
         let mut stack = vec![
             View::Runtime(Box::new(review.clone())),
@@ -424,7 +630,10 @@ mod tests {
         stack.pop();
         assert!(finish_check(&mut stack, 9).is_none());
         stack[0] = View::Runtime(Box::new(review));
-        assert!(finish_check(&mut stack, 9).is_some());
+        assert_eq!(
+            finish_check(&mut stack, 9).map(|(_, epoch)| epoch),
+            Some(12)
+        );
         assert!(finish_check(&mut stack, 9).is_none());
     }
 
@@ -438,7 +647,14 @@ mod tests {
         assert_eq!(pin_for_launch(&mut g, Some(&runtime("B"))), Some(false));
         assert_eq!(pin_for_launch(&mut g, None), Some(false));
         assert_eq!(g.options.runtime, Some(runtime("A")));
-        assert_eq!(affected(&[g], Some(&runtime("B"))).count(), 1);
+        assert_eq!(
+            affected(
+                &[g],
+                &diagnostic(&[(RuntimeChoice::GamescopeProton11, runtime("B"))])
+            )
+            .count(),
+            1
+        );
     }
 
     #[test]
@@ -449,22 +665,213 @@ mod tests {
         steam.steam = Some("1".into());
         let list = [native, steam, game(None), game(Some("A")), game(Some("B"))];
         let now = runtime("B");
-        assert_eq!(affected(&list, Some(&now)).count(), 1);
-        assert_eq!(affected(&list, None).count(), 2);
+        let choice = RuntimeChoice::GamescopeProton11;
+        let live = diagnostic(&[(choice, now.clone())]);
+        assert_eq!(affected(&list, &live).count(), 1);
+        assert_eq!(affected(&list, &RuntimeDiagnostic::default()).count(), 2);
         let g = &list[3];
         let review = Review {
             id: g.id(),
             before: g.options.runtime.clone(),
-            candidate: now.clone(),
+            position: g.install.position_version,
+            selected: Some((choice, now.clone())),
+            checked_root: None,
             checking: None,
+            play: true,
         };
-        assert!(review.matches(g, Some(&now)));
+        assert!(review.matches(g, &live));
         let mut changed = now.clone();
         changed.digest.push('X');
-        assert!(!review.matches(g, Some(&changed)));
+        assert!(!review.matches(g, &diagnostic(&[(choice, changed)])));
+        assert!(!review.matches(
+            g,
+            &diagnostic(&[(RuntimeChoice::GamescopeProton10, now.clone())])
+        ));
         let mut altered = g.clone();
-        altered.options.runtime = Some(now.clone());
-        assert!(!review.matches(&altered, Some(&now)));
-        assert!(!review.matches(&list[4], Some(&now)));
+        altered.options.runtime = Some(now);
+        assert!(!review.matches(&altered, &live));
+        assert!(!review.matches(&list[4], &live));
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Xvfb session and disposable HOME"]
+    fn native_runtime_actor_confirms_one_choice_and_preserves_it_on_retry() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(crate::enabled("WD_ISOLATED") && crate::enabled("WD_RUNTIME_FIXTURE"));
+        ensure!(wdeck_launcher::gamescope_x86());
+        let home = PathBuf::from(std::env::var_os("HOME").context("fixture HOME")?);
+        let data = home.join("runtime-test-data");
+        let steam = home.join(".local/share/Steam");
+        fs::create_dir_all(steam.join("steamapps"))?;
+        fs::write(
+            steam.join("steamapps/libraryfolders.vdf"),
+            format!(r#""libraryfolders" {{ "0" "{}" }}"#, steam.display(),),
+        )?;
+        let executable = |path: &std::path::Path, data: &[u8]| -> Result<()> {
+            fs::create_dir_all(path.parent().context("fixture parent")?)?;
+            fs::write(path, data)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        };
+        let mut elf = [0; 64];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[18] = 62;
+        for (proton, id, runtime, runtime_id) in [
+            ("Proton 10.0", 3658110, "SteamLinuxRuntime_sniper", 1628350),
+            ("Proton 11.0", 4628710, "SteamLinuxRuntime_4", 4183110),
+        ] {
+            let common = steam.join("steamapps/common");
+            let proton_path = common.join(proton);
+            let runtime_path = common.join(runtime);
+            for (tool, appid) in [(proton, id), (runtime, runtime_id)] {
+                fs::write(
+                    steam.join(format!("steamapps/appmanifest_{appid}.acf")),
+                    format!(
+                        r#""AppState" {{ "appid" "{appid}" "installdir" "{tool}" "StateFlags" "4" "buildid" "{appid}" }}"#,
+                    ),
+                )?;
+            }
+            executable(&proton_path.join("proton"), b"#!/bin/sh\nexit 0\n")?;
+            executable(&proton_path.join("files/bin/wineserver"), &elf)?;
+            executable(
+                &runtime_path.join("_v2-entry-point"),
+                b"#!/bin/sh\nexit 0\n",
+            )?;
+            executable(
+                &runtime_path.join("pressure-vessel/bin/pressure-vessel-wrap"),
+                &elf,
+            )?;
+            fs::write(proton_path.join("version"), proton)?;
+            fs::write(runtime_path.join("VERSIONS.txt"), runtime)?;
+            fs::write(
+                proton_path.join("toolmanifest.vdf"),
+                format!(
+                    r#""manifest" {{ "version" "2" "commandline" "/proton %verb%" "require_tool_appid" "{runtime_id}" }}"#,
+                ),
+            )?;
+        }
+        let cli = PathBuf::from(std::env::var("WD_STORAGE_BIN")?).join("wdeck-session");
+        let output = std::process::Command::new(cli)
+            .arg("--check-runtime")
+            .output()?;
+        let info = std::str::from_utf8(&output.stdout)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(info.contains("Proton 10.0") && info.contains("Proton 11.0"));
+        assert!(info
+            .lines()
+            .any(|line| line.contains("Proton 11.0") && line.contains("建议使用")));
+        assert!(!info.contains(home.to_str().unwrap()));
+
+        let paths = crate::db::Paths {
+            prefixes: data.join("prefixes"),
+            saves: data.join("saves"),
+            art: data.join("art"),
+            bin: std::env::var("WD_STORAGE_BIN")?.into(),
+            runtime: data.join("runtime"),
+            platform: data.join("platform"),
+            home,
+            data,
+        };
+        for path in [&paths.prefixes, &paths.saves, &paths.art, &paths.runtime] {
+            fs::create_dir_all(path)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(paths, false, tx, updates)?;
+        let root = core.paths.home.join("Example Game");
+        fs::create_dir_all(&root)?;
+        let mut record = game(None);
+        record.install.root = root.clone();
+        record.install.entry = "entry.exe".into();
+        fs::write(root.join(&record.install.entry), b"synthetic entry")?;
+        record.install.origin = Some(wdeck_storage::RootIdentity::capture(&root)?);
+        core.save_game(&record)?;
+        let id = record.id();
+        let expires = Instant::now() + Duration::from_secs(20);
+        while core.control.runtime.installs.candidates.len() != 2 {
+            ensure!(Instant::now() < expires, "runtime discovery did not finish");
+            let update = core.workers.rx.recv_timeout(Duration::from_secs(4))?;
+            core.work(update)?;
+        }
+        core.focus.current = Some(crate::focus::Scene {
+            base: crate::focus::Target::ui(Role::Home, 1, "home".into()),
+            layer: None,
+        });
+        core.focus.confirmed = true;
+        let press = |core: &mut Core, field: &str| -> Result<()> {
+            let page = &core.pages.permits[&Role::Home].wire;
+            assert!(
+                page.accepts(page.revision, field, ""),
+                "missing {field} on {}",
+                page.id
+            );
+            core.field(Role::Home, page.revision, field, String::new())
+        };
+        let finish = |core: &mut Core| -> Result<()> {
+            loop {
+                let update = core.workers.rx.recv_timeout(Duration::from_secs(4))?;
+                let checked = matches!(update, crate::workers::Update::RuntimeChecked(..));
+                core.work(update)?;
+                if checked {
+                    return Ok(());
+                }
+            }
+        };
+        core.game_action(&id, GameAction::Play)?;
+        assert_eq!(core.pages.permits[&Role::Home].wire.id, "runtime.choose");
+        assert!(
+            core.game(&id)?.options.runtime.is_none() && !core.pending_launch.contains_key(&id)
+        );
+        press(&mut core, "proton-10")?;
+        press(&mut core, "adopt")?;
+        core.focus.epoch += 1;
+        finish(&mut core)?;
+        assert!(core.game(&id)?.options.runtime.is_none());
+        assert_eq!(core.pages.permits[&Role::Home].wire.id, "runtime.choose");
+
+        // Apply from the settings entry without dispatching a real game.
+        core.pop(Role::Home)?;
+        core.start_review(Role::Home, &core.game(&id)?)?;
+        press(&mut core, "proton-10")?;
+        press(&mut core, "adopt")?;
+        finish(&mut core)?;
+        let pin = core.game(&id)?.options.runtime.context("confirmed 10.0")?;
+        assert_eq!(pin.proton_build, "3658110");
+        assert!(core.control.runtime.installs.exact(&pin).is_some());
+        assert_ne!(core.control.runtime.recommended(), Some(&pin));
+        assert_eq!(
+            affected(&core.games, &core.control.runtime.installs).count(),
+            0
+        );
+        assert!(!core.pending_launch.contains_key(&id));
+
+        let new_library = core.paths.home.join("new-external-library");
+        let destination = new_library.join("published-game");
+        let known = crate::catalog::steam_protection_now()?;
+        let original_root = wdeck_launcher::steam_root_state();
+        assert!(
+            crate::catalog::recheck_steam_scope(&known, [destination.as_path()].into_iter())
+                .is_ok()
+        );
+        fs::write(
+            steam.join("steamapps/libraryfolders.vdf"),
+            format!(
+                r#""libraryfolders" {{ "0" "{}" "1" "{}" }}"#,
+                steam.display(),
+                new_library.display(),
+            ),
+        )?;
+        assert_eq!(wdeck_launcher::steam_root_state(), original_root);
+        assert!(
+            crate::catalog::recheck_steam_scope(&known, [destination.as_path()].into_iter())
+                .is_err()
+        );
+        assert!(crate::catalog::recheck_steam_scope(&known, [root.as_path()].into_iter()).is_ok());
+        Ok(())
     }
 }

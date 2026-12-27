@@ -66,6 +66,15 @@ pub struct SteamPresence {
 
 impl SteamPresence {
     pub fn scan(root: &Path, wanted: &BTreeSet<u32>) -> Result<Self> {
+        Self::read(root, wanted, false)
+    }
+
+    /// Obtain short-lived evidence for a single URI without parsing other apps' manifests.
+    pub fn for_app(root: &Path, app: u32) -> Result<Self> {
+        Self::read(root, &BTreeSet::from([app]), true)
+    }
+
+    fn read(root: &Path, wanted: &BTreeSet<u32>, targeted: bool) -> Result<Self> {
         let root = root
             .canonicalize()
             .map_err(|_| LauncherError::SteamUnavailable)?;
@@ -142,48 +151,94 @@ impl SteamPresence {
         paths.sort_unstable();
         paths.dedup();
         let mut downloading = BTreeSet::new();
+        let mut malformed = BTreeSet::new();
         for path in paths {
             complete &= watch(&mut watches, &path);
             let steamapps = path.join("steamapps");
             complete &= steamapps.is_dir() && watch(&mut watches, &steamapps);
             let folder = steamapps.join("downloading");
             complete &= watch(&mut watches, &folder);
-            match fs::read_dir(&folder) {
-                Ok(entries) => {
-                    for (i, entry) in entries.enumerate() {
-                        if i == 8_192 {
-                            complete = false;
-                            break;
+            if targeted {
+                for id in wanted {
+                    let path = folder.join(id.to_string());
+                    complete &= watch(&mut watches, &path);
+                    match fs::symlink_metadata(path) {
+                        Ok(_) => {
+                            downloading.insert(*id);
                         }
-                        match entry {
-                            Ok(entry) => {
-                                if let Some(id) = entry
-                                    .file_name()
-                                    .to_str()
-                                    .and_then(|id| app_id(id).ok())
-                                    .filter(|id| wanted.contains(id))
-                                {
-                                    downloading.insert(id);
-                                }
-                            }
-                            Err(_) => complete = false,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(_) => {
+                            malformed.insert(*id);
+                            complete = false;
                         }
                     }
                 }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(_) => complete = false,
+            } else {
+                match fs::read_dir(&folder) {
+                    Ok(entries) => {
+                        for (i, entry) in entries.enumerate() {
+                            if i == 8_192 {
+                                complete = false;
+                                break;
+                            }
+                            match entry {
+                                Ok(entry) => {
+                                    if let Some(id) = entry
+                                        .file_name()
+                                        .to_str()
+                                        .and_then(|id| app_id(id).ok())
+                                        .filter(|id| wanted.contains(id))
+                                    {
+                                        downloading.insert(id);
+                                    }
+                                }
+                                Err(_) => complete = false,
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => complete = false,
+                }
             }
             libraries.push(path);
         }
-        let snapshot = scan_manifests(&root)?;
-        complete &= snapshot.complete;
+        let manifests = if targeted {
+            let mut manifests = Vec::new();
+            for library in &libraries {
+                for app in wanted {
+                    let path = library
+                        .join("steamapps")
+                        .join(format!("appmanifest_{app}.acf"));
+                    complete &= watch(&mut watches, &path);
+                    match fs::symlink_metadata(&path) {
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Ok(file) if file.is_file() => {
+                            match crate::catalogue::manifest(&path, library, *app) {
+                                Some(manifest) => manifests.push(manifest),
+                                None => {
+                                    malformed.insert(*app);
+                                }
+                            }
+                        }
+                        _ => {
+                            malformed.insert(*app);
+                        }
+                    }
+                }
+            }
+            manifests
+        } else {
+            let snapshot = scan_manifests(&root)?;
+            complete &= snapshot.complete;
+            snapshot.entries
+        };
         let mut seen = BTreeSet::new();
-        for manifest in snapshot.entries {
+        for manifest in manifests {
             let id = manifest.id;
             if !wanted.contains(&id) {
                 continue;
             }
-            if !seen.insert(id) {
+            if !seen.insert(id) || malformed.contains(&id) {
                 current.insert(id, SteamPresenceKind::Unknown);
                 continue;
             }
@@ -203,6 +258,11 @@ impl SteamPresence {
                 current.insert(id, SteamPresenceKind::Working);
             }
         }
+        current.extend(
+            malformed
+                .into_iter()
+                .map(|app| (app, SteamPresenceKind::Unknown)),
+        );
         let observed = Instant::now();
         complete &= watches
             .iter()
@@ -258,13 +318,22 @@ impl SteamPresence {
         self.complete
     }
 
-    pub fn verify_absent(&self, id: u32, deadline: Instant) -> Result<()> {
-        if Instant::now() >= deadline
-            || self.state(id) != SteamPresenceKind::Absent
-            || self.watches.iter().any(|(path, stamp)| {
-                Instant::now() >= deadline || Stamp::of(path).ok().as_ref() != Some(stamp)
+    pub fn verify_installed(&self, id: u32, deadline: Instant) -> Result<()> {
+        if self.state(id) != SteamPresenceKind::Installed || !self.fresh(deadline) {
+            return Err(LauncherError::SteamLibraryChanged);
+        }
+        Ok(())
+    }
+
+    fn fresh(&self, deadline: Instant) -> bool {
+        Instant::now() < deadline
+            && self.watches.iter().all(|(path, stamp)| {
+                Instant::now() < deadline && Stamp::of(path).ok().as_ref() == Some(stamp)
             })
-        {
+    }
+
+    pub fn verify_absent(&self, id: u32, deadline: Instant) -> Result<()> {
+        if self.state(id) != SteamPresenceKind::Absent || !self.fresh(deadline) {
             return Err(LauncherError::SteamActivityUnknown);
         }
         for library in &self.libraries {

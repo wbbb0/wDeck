@@ -227,6 +227,10 @@ impl Core {
     }
 
     pub(super) fn start_disk_action(&mut self, intent: &Intent) -> Result<()> {
+        if !matches!(intent, Intent::Retry) && !self.steam_mutations_allowed() {
+            self.inform(crate::catalog::STEAM_PROTECTION_INCOMPLETE);
+            return Ok(());
+        }
         let scope = self.action_scope(intent);
         self.pop(Role::Home)?;
         if self.disk.busy() || scope.is_err() {
@@ -249,7 +253,8 @@ impl Core {
                         if managed {
                             update_guard::check()?;
                         }
-                        prepare(&paths, &op, &protected, &policy)
+                        let live = crate::catalog::live_steam_protection(protected.clone())?;
+                        prepare(&paths, &op, &live, &policy)
                     })();
                     Completion::Prepared(op, protected, result)
                 })?;
@@ -268,7 +273,8 @@ impl Core {
                         if managed {
                             update_guard::check()?;
                         }
-                        verify_attachment(&paths, &old, &new, &protected)
+                        let live = crate::catalog::live_steam_protection(protected.clone())?;
+                        verify_attachment(&paths, &old, &new, &live)
                     })();
                     Completion::Attachment(protected, result)
                 })?;
@@ -302,6 +308,10 @@ impl Core {
     }
 
     fn unchanged(&self, protected: &[PathBuf]) -> Result<()> {
+        ensure!(
+            self.steam_mutations_allowed(),
+            crate::catalog::SteamProtectionIncomplete
+        );
         let current = self.disk.running.as_deref().context("操作已失效")?;
         ensure!(
             self.action_scope(current)? == protected,
@@ -318,6 +328,8 @@ impl Core {
             self.disk.retry.clear();
             self.disk.message = if !self.disk.pending.is_empty() {
                 "卸载事务尚未完成，请检查存储卷并在存储管理中重试。".into()
+            } else if err.is::<crate::catalog::SteamProtectionIncomplete>() {
+                crate::catalog::STEAM_PROTECTION_INCOMPLETE.into()
             } else if err.to_string() == wdeck_archive_ui::UNINSTALL_REVIEW_REQUIRED {
                 wdeck_archive_ui::UNINSTALL_REVIEW_REQUIRED.into()
             } else {
@@ -351,6 +363,10 @@ impl Core {
                         if managed {
                             update_guard::check()?;
                         }
+                        crate::catalog::recheck_steam_scope(
+                            &protected,
+                            std::iter::once(op.record.install.root.as_path()),
+                        )?;
                         op.isolate(proof)
                     })();
                     Completion::Isolated(op, protected, result, guard)

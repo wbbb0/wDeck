@@ -654,6 +654,7 @@ impl Core {
             && !game.hidden
             && !self.tasks.present(&game.id())
             && !self.monitor.install_pending
+            && (!wdeck_launcher::gamescope_x86() || self.monitor.catalog.steam_root.is_some())
             && self.monitor.catalog.state(game) == catalog::State::Absent
     }
     pub(super) fn install_steam(&mut self, game: &db::Record) -> Result<()> {
@@ -668,6 +669,11 @@ impl Core {
                 deadline: Instant::now() + run::LAUNCH_TIMEOUT,
                 app,
                 installed: false,
+                expected_root: if wdeck_launcher::gamescope_x86() {
+                    self.monitor.catalog.steam_root.clone()
+                } else {
+                    None
+                },
             },
             Some(769),
         )
@@ -750,7 +756,9 @@ impl Core {
         }
         match action {
             GameAction::Relocate => {
-                if r.steam.is_some()
+                if !self.steam_mutations_allowed() {
+                    self.inform(catalog::STEAM_PROTECTION_INCOMPLETE);
+                } else if r.steam.is_some()
                     || (!self.workflow.outside_library(&r.install)
                         && !self.workflow.relocating(&r.install.id))
                 {
@@ -816,12 +824,25 @@ impl Core {
                                 deadline: Instant::now() + run::LAUNCH_TIMEOUT,
                                 app: app.clone(),
                                 installed: true,
+                                expected_root: if wdeck_launcher::gamescope_x86() {
+                                    self.monitor.catalog.steam_root.clone()
+                                } else {
+                                    None
+                                },
                             },
                             app.parse().ok(),
                         )?;
                     }
                 } else {
-                    match pin_for_launch(&mut r, self.control.fingerprint.as_ref()) {
+                    if wdeck_launcher::gamescope_x86()
+                        && r.install.runner == Runner::Proton
+                        && r.options.runtime.as_ref().is_none_or(|fingerprint| {
+                            self.control.runtime.installs.exact(fingerprint).is_none()
+                        })
+                    {
+                        return self.review_before_play(&r);
+                    }
+                    match pin_for_launch(&mut r, self.control.runtime.recommended()) {
                         Some(true) if !first => self.save_game(&r)?,
                         Some(_) => {}
                         None => {
@@ -1270,6 +1291,9 @@ impl Core {
                 self.tasks.steam_ready = false;
                 self.tasks.bind("steam", Some(769));
                 self.tasks.groups.entry("steam".into()).or_default().clear();
+                if wdeck_launcher::gamescope_x86() {
+                    self.workers.queue(Work::Scan);
+                }
                 self.cards();
             }
             Update::SteamRestartReady(ticket) => {
@@ -1421,6 +1445,27 @@ impl Core {
                     self.refresh_save_summary(install)?;
                 }
                 self.backup_complete(&task, &status)?;
+            }
+            Update::RuntimeRejected(task, error) => {
+                let pending = self.pending_launch.contains_key(&task);
+                let home = self
+                    .focus
+                    .active()
+                    .is_some_and(|target| target.role == Some(Role::Home));
+                let matches_page = match self.pages.view(Role::Home) {
+                    None => true,
+                    Some(View::Details(id) | View::Game(id) | View::Activity(id)) => id == task,
+                    _ => false,
+                };
+                self.runtime(Update::Error(task.clone(), run::reason(error)))?;
+                self.workers.queue(Work::Scan);
+                if pending && home && matches_page {
+                    let game = self.game(&task);
+                    if let Ok(game) = game {
+                        self.review_before_play(&game)?;
+                    }
+                }
+                return Ok(());
             }
             Update::Error(task, message) => {
                 if task == "steam" && (self.run.steam_starting || self.tasks.steam_ready) {

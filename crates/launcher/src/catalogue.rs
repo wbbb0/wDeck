@@ -251,53 +251,70 @@ pub(crate) fn scan_manifests(root: &Path) -> Result<ManifestSnapshot> {
 }
 
 pub(crate) fn library_roots(root: &Path) -> (Vec<SteamLibrary>, bool) {
+    let scan = library_paths(root);
+    let online = scan.libraries.iter().all(|library| library.available);
+    (scan.libraries, scan.indexed && online)
+}
+
+pub(crate) fn library_protection(root: &Path) -> (Vec<PathBuf>, bool) {
+    let scan = library_paths(root);
+    (scan.protected.into_iter().collect(), scan.indexed)
+}
+
+struct LibraryPaths {
+    libraries: Vec<SteamLibrary>,
+    protected: BTreeSet<PathBuf>,
+    indexed: bool,
+}
+
+fn library_paths(root: &Path) -> LibraryPaths {
     let primary = SteamLibrary {
         root: root.to_owned(),
         available: true,
     };
+    let mut scan = LibraryPaths {
+        libraries: vec![primary],
+        protected: BTreeSet::from([root.to_owned()]),
+        indexed: false,
+    };
     let Some(data) = library_index(root) else {
-        return (vec![primary], false);
+        return scan;
     };
     let Some(libraries) = data.get("libraryfolders").and_then(kv::Value::map) else {
-        return (vec![primary], false);
+        return scan;
     };
     let paths = libraries
         .iter()
         .filter(|(key, _)| key.bytes().all(|byte| byte.is_ascii_digit()));
-    // An empty or partially rewritten index cannot prove that another
-    // library was removed. Keep the primary readable without retiring games.
-    let mut complete = libraries
+    // An empty or partially rewritten index cannot prove that another library was removed.
+    scan.indexed = libraries
         .keys()
         .any(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()));
     let mut seen = BTreeSet::from([root.to_owned()]);
-    let mut result = vec![primary];
     for (index, (_, entry)) in paths.enumerate() {
         if index == 63 {
-            complete = false;
+            scan.indexed = false;
             break;
         }
         let value = entry.text().or_else(|| entry.map()?.get("path")?.text());
-        let Some(path) = value.map(PathBuf::from).filter(|path| path.is_absolute()) else {
-            complete = false;
+        let Some(path) = value.map(PathBuf::from).filter(|path| {
+            path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
+        }) else {
+            scan.indexed = false;
             continue;
         };
-        // Invalid paths must never enter the session's protected root set.
-        if path.components().any(|c| c == Component::ParentDir) {
-            complete = false;
-            continue;
-        }
+        scan.protected.insert(path.clone());
         let path = path.canonicalize().unwrap_or(path);
-        if !seen.insert(path.clone()) {
-            continue;
+        scan.protected.insert(path.clone());
+        if seen.insert(path.clone()) {
+            let available = path.join("steamapps").is_dir();
+            scan.libraries.push(SteamLibrary {
+                root: path,
+                available,
+            });
         }
-        let available = path.join("steamapps").is_dir();
-        complete &= available;
-        result.push(SteamLibrary {
-            root: path,
-            available,
-        });
     }
-    (result, complete)
+    scan
 }
 
 pub(crate) fn library_index(root: &Path) -> Option<BTreeMap<String, kv::Value>> {

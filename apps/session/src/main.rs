@@ -316,7 +316,7 @@ struct Controls {
     audio: audio::Controls,
     capabilities: perf::Capabilities,
     nested: perf::NestedCapabilities,
-    fingerprint: Option<wdeck_launcher::RuntimeFingerprint>,
+    runtime: catalog::RuntimeState,
     applied: Option<(String, u32, perf::Settings)>,
     default_profile: Option<perf::Profile>,
     applying: Option<(u64, String, u32, perf::Settings)>,
@@ -440,7 +440,13 @@ impl Core {
         let maker_aliases = wdeck_workflow::makers::aliases(&db)?;
         let blurred_apps = db::preference(&db, "blurred_apps")?.unwrap_or_default();
         let pins = db::preference(&db, "pins")?.unwrap_or_default();
-        let steam_roots: Vec<PathBuf> = db::preference(&db, "steam_roots")?.unwrap_or_default();
+        let stored_steam_roots: Vec<PathBuf> =
+            db::preference(&db, "steam_roots")?.unwrap_or_default();
+        let steam = wdeck_launcher::gamescope_x86().then(wdeck_launcher::steam_root_discovery);
+        let steam_roots = steam.as_ref().map_or_else(
+            || stored_steam_roots.clone(),
+            |steam| catalog::merge_steam_roots(&stored_steam_roots, steam, None, true, true),
+        );
         let (library_root, move_roots) = db::workflow_roots(&db, &paths)?;
         let transfers = library_transfer::Transfers::open(&db, &paths.data)?;
         let files_tasks = file_tasks::FileTasks::open(&db, &paths.data, Some(&transfers))?;
@@ -456,6 +462,11 @@ impl Core {
             move_roots,
         )?;
         workflow.set_protected_roots(protected)?;
+        let protection_complete = steam.as_ref().is_none_or(|steam| steam.protection_complete);
+        workflow.set_source_protection_complete(protection_complete);
+        if wdeck_launcher::gamescope_x86() {
+            workflow.set_source_protection_probe(catalog::steam_protection_now);
+        }
         workflow.set_file_action_roots(
             files_tasks
                 .claims()
@@ -508,6 +519,11 @@ impl Core {
                 quick_layout,
                 bottom_timeout,
                 idle: idle::State::new(idle_settings),
+                runtime: catalog::RuntimeState {
+                    steam: steam.map(|steam| steam.state),
+                    protection_complete,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             monitor: Monitoring {
@@ -928,9 +944,12 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-system-idle")) {
         return update_guard::check().map_err(|e| anyhow::anyhow!("{}", run::reason(e)));
     }
-    if std::env::args().nth(1).as_deref() == Some("--check-steam-idle") {
-        let root = wdeck_launcher::default_steam_root().context("未找到 Steam 库")?;
-        return Ok(wdeck_launcher::verify_steam_idle(&root)?);
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-steam-idle")) {
+        return wdeck_launcher::verify_session_steam_idle()
+            .map_err(|e| anyhow::anyhow!("{}", run::reason(e)));
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-runtime")) {
+        return catalog::check_runtime();
     }
     let managed = enabled("WDECK_MANAGED");
     ensure!(

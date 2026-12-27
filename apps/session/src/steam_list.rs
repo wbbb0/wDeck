@@ -185,14 +185,18 @@ fn perform(
             });
             (BusyKind::Load, Ok(Output::Loaded(handle, data)))
         }
-        Job::Import(path, protected, cancel, previous) => (
-            BusyKind::Import,
-            import(&path, &protected, &cancel, home)
+        Job::Import(path, protected, cancel, previous) => {
+            let result = crate::catalog::live_steam_protection(protected)
+                .map_err(|_| crate::catalog::STEAM_PROTECTION_INCOMPLETE)
+                .and_then(|protected| {
+                    import(&path, &protected, &cancel, home)
+                        .map_err(|_| "无法导入，请检查文件位置、格式和容量")
+                })
                 .map(|preview| {
                     Output::Imported(Arc::new(ImportReview::new(preview, previous.as_deref())))
-                })
-                .map_err(|_| "无法导入，请检查文件位置、格式和容量"),
-        ),
+                });
+            (BusyKind::Import, result)
+        }
         Job::Undo(handle, current) => (
             BusyKind::Undo,
             store
@@ -677,16 +681,14 @@ impl Core {
             return Ok(());
         };
         if let Some(value) = value.filter(|value| !value.directory) {
-            let mut protected = self.workflow.protected_without_file_actions();
-            protected.extend(crate::library::protected_roots(
-                &self.paths,
-                &self.games,
-                &self.steam_roots,
-            ));
-            protected.extend([
-                self.paths.home.join(".steam"),
-                self.paths.home.join(".local/share/Steam"),
-            ]);
+            if !self.steam_mutations_allowed() {
+                self.steam_list.show_contents();
+                self.go("home")?;
+                self.render_page(Role::Home)?;
+                self.inform(crate::catalog::STEAM_PROTECTION_INCOMPLETE);
+                return Ok(());
+            }
+            let protected = self.workflow.protected_without_file_actions();
             self.steam_list.screen = Screen::PendingImport(name);
             let cancel = Cancellation::default();
             if self.steam_list.queue(

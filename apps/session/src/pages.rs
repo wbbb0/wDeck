@@ -1157,6 +1157,10 @@ impl Core {
                 if self.owner_task().as_ref() != Some(id) {
                     return Ok(());
                 }
+                if !self.workflow.source_protection_allows(id, key) {
+                    self.inform(crate::catalog::STEAM_PROTECTION_INCOMPLETE);
+                    return Ok(());
+                }
                 if self.disk.busy() {
                     self.inform("请等待存储管理操作完成");
                     return Ok(());

@@ -57,6 +57,11 @@ pub enum Work {
         on: bool,
         scope: audio::Scope,
     },
+    WifiScan {
+        role: Role,
+        scan: audio::Scope,
+        automatic: bool,
+    },
     Devices {
         role: Role,
         section: String,
@@ -162,7 +167,13 @@ pub enum Update {
         result: Result<(), &'static str>,
         action: SystemAction,
     },
+    WifiScanned {
+        role: Role,
+        scan: audio::Scope,
+        result: Result<(), wdeck_device::DeviceError>,
+    },
     Page {
+        wifi_scan_due: bool,
         role: Role,
         ticket: u64,
         bottom_adjusted: bool,

@@ -526,7 +526,9 @@ impl Core {
                 self.workers.finish_audio_reset();
                 self.local_banner("音频设备", &message);
             }
+            Update::WifiScanned { role, scan, result } => self.wifi_scanned(role, scan, result),
             Update::Page {
+                wifi_scan_due,
                 role,
                 ticket,
                 result,
@@ -542,7 +544,13 @@ impl Core {
                 if let Some(status) = audio.clone() {
                     self.control.snapshot.merge_audio(status);
                 }
-                self.device_page(role, ticket, result.map(|p| *p), audio.clone());
+                self.device_page(
+                    role,
+                    ticket,
+                    result.map(|p| *p),
+                    audio.clone(),
+                    wifi_scan_due,
+                );
                 if audio.is_some() {
                     self.update_audio_views()?;
                 }

@@ -28,16 +28,31 @@ ADDRESS = "02:00:00:00:00:01"
 NM = platform.NM
 WIFI_ADAPTER = "/test/wifi"
 AP = "/test/ap"
+NEW_AP = "/test/ap2"
 PROFILE = platform.NM_ROOT + "/Settings/1"
 
 
-class BluezFixture(platform.dbus.service.Object):
+class RadioFixture(platform.dbus.service.Object):
     SUPPORTS_MULTIPLE_OBJECT_PATHS = True
+    powered = True
+
+    @platform.dbus.service.method(platform.PROPERTIES, in_signature="ssv", message_keyword="message")
+    def Set(self, interface, key, value, message=None):
+        if (self.switch != (message.get_path(), interface, key) or message.get_signature() != "ssv"
+                or type(value) is not platform.dbus.Boolean or value.variant_level != 1):
+            raise platform.dbus.DBusException("expected Properties.Set with a boolean variant",
+                                              name="org.freedesktop.DBus.Error.InvalidArgs")
+        self.powered = bool(value)
+
+
+class BluezFixture(RadioFixture):
+    switch = (ADAPTER, BLUEZ + ".Adapter1", "Powered")
 
     def __init__(self):
         self.name = platform.dbus.service.BusName(BLUEZ, platform.BUS)
         super().__init__(self.name, "/org/bluez")
         self.add_to_connection(platform.BUS, "/")
+        self.add_to_connection(platform.BUS, ADAPTER)
         self.add_to_connection(platform.BUS, PAD)
         self.agent = None
         self.paired = False
@@ -45,7 +60,7 @@ class BluezFixture(platform.dbus.service.Object):
 
     @platform.dbus.service.method("org.freedesktop.DBus.ObjectManager", out_signature="a{oa{sa{sv}}}")
     def GetManagedObjects(self):
-        return {PAD: {BLUEZ + ".Device1": {
+        return {ADAPTER: {BLUEZ + ".Adapter1": {"Powered": self.powered}}, PAD: {BLUEZ + ".Device1": {
             "Adapter": platform.dbus.ObjectPath(ADAPTER), "Address": ADDRESS, "Paired": self.paired,
         }}}
 
@@ -92,26 +107,49 @@ class LoginFixture(platform.dbus.service.Object):
                 "Active": True, "Remote": False, "LockedHint": False}
 
 
-class NetworkFixture(platform.dbus.service.Object):
-    SUPPORTS_MULTIPLE_OBJECT_PATHS = True
+class NetworkFixture(RadioFixture):
+    switch = (platform.NM_ROOT, NM, "WirelessEnabled")
 
     def __init__(self):
         self.name = platform.dbus.service.BusName(NM, platform.BUS)
         super().__init__(self.name, platform.NM_ROOT)
-        for path in (WIFI_ADAPTER, AP, PROFILE, platform.NM_ROOT + "/Settings"):
+        for path in (WIFI_ADAPTER, AP, NEW_AP, PROFILE, platform.NM_ROOT + "/Settings"):
             self.add_to_connection(platform.BUS, path)
         self.active = "/"
         self.state = 0
         self.device_state = 30
         self.calls = []
+        self.hardware = True
+        self.managed = True
+        self.last_scan = -1
+        self.scan_requests = 0
+        self.scan_reads = 0
+        self.wireless_reads = 0
+        self.ap_reads = 0
+        self.scan_delay_ms = 25
+        self.discover_on_scan = False
+        self.new_ap_visible = False
 
     @platform.dbus.service.method(NM, out_signature="ao")
     def GetDevices(self):
         return [WIFI_ADAPTER]
 
+    @platform.dbus.service.method(platform.NM_WIRELESS, in_signature="a{sv}")
+    def RequestScan(self, _options):
+        self.scan_requests += 1
+
+        def done():
+            self.last_scan = platform.boottime_ms()
+            if self.discover_on_scan:
+                self.new_ap_visible = True
+            return GLib.SOURCE_REMOVE
+
+        GLib.timeout_add(self.scan_delay_ms, done)
+
     @platform.dbus.service.method(platform.NM_WIRELESS, out_signature="ao")
     def GetAccessPoints(self):
-        return [AP]
+        self.ap_reads += 1
+        return [AP, NEW_AP] if self.new_ap_visible else [AP]
 
     @platform.dbus.service.method(platform.NM_SETTINGS, out_signature="ao")
     def ListConnections(self):
@@ -125,13 +163,17 @@ class NetworkFixture(platform.dbus.service.Object):
     @platform.dbus.service.method(platform.PROPERTIES, in_signature="s", out_signature="a{sv}", path_keyword="path")
     def GetAll(self, interface, path=None):
         if interface == NM + ".Device":
-            return {"DeviceType": 2, "Managed": True, "State": self.device_state,
+            return {"DeviceType": 2, "Managed": self.managed, "State": self.device_state,
                     "Interface": "wifi0", "ActiveConnection": platform.dbus.ObjectPath(
                         self.active if self.device_state >= 40 else "/")}
         if interface == platform.NM_WIRELESS:
-            return {"ActiveAccessPoint": platform.dbus.ObjectPath(AP if self.state == 2 else "/")}
+            self.wireless_reads += 1
+            return {"ActiveAccessPoint": platform.dbus.ObjectPath(AP if self.state == 2 else "/"),
+                    "LastScan": platform.dbus.Int64(self.last_scan)}
         if interface == platform.NM_AP:
-            return {"Ssid": platform.dbus.ByteArray(b"Wi-Fi fixture"), "HwAddress": "00:11:22:33:44:55",
+            ssid = b"Discovered network" if path == NEW_AP else b"Wi-Fi fixture"
+            bssid = "00:11:22:33:44:56" if path == NEW_AP else "00:11:22:33:44:55"
+            return {"Ssid": platform.dbus.ByteArray(ssid), "HwAddress": bssid,
                     "Flags": 0, "WpaFlags": 0, "RsnFlags": 0, "Mode": 2,
                     "Strength": 55, "Frequency": 2412}
         if path == self.active and interface == platform.NM_ACTIVE:
@@ -142,9 +184,15 @@ class NetworkFixture(platform.dbus.service.Object):
     @platform.dbus.service.method(platform.PROPERTIES, in_signature="ss", out_signature="v", path_keyword="path")
     def Get(self, interface, key, path=None):
         if interface == NM:
+            if key == "WirelessEnabled":
+                return self.powered
+            if key == "WirelessHardwareEnabled":
+                return self.hardware
             if key == "ActiveConnections":
                 return platform.dbus.Array([self.active] if self.state in (1, 2) else [], signature="o")
-            return True
+        if interface == platform.NM_WIRELESS and key == "LastScan":
+            self.scan_reads += 1
+            return platform.dbus.Int64(self.last_scan)
         return self.GetAll(interface, path)[key]
 
     def activate(self, kind):
@@ -176,6 +224,27 @@ def saved_profile(**overrides):
                 interface="", mac="", band="", channel=0, proto=[]) | overrides
 
 
+def call_device(test, request, command=(spec.origin,), *, timeout=5):
+    context = GLib.MainContext.default()
+    with subprocess.Popen([sys.executable, "-I", "-B", *command],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        child.stdin.write((json.dumps(request) + "\n").encode())
+        child.stdin.close()
+        try:
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                while context.pending():
+                    context.iteration(False)
+                if select.select([child.stdout], [], [], 0.01)[0]:
+                    response = child.stdout.readline()
+                    test.assertTrue(response, "device adapter exited without a response")
+                    return json.loads(response)
+            test.fail("device adapter did not answer")
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
 class PlatformTests(unittest.TestCase):
     def test_quick_bluetooth_reports_only_connection_presence_from_one_snapshot(self):
         objects = {ADAPTER: {BLUEZ + ".Adapter1": {"Powered": True}},
@@ -192,29 +261,195 @@ class PlatformTests(unittest.TestCase):
             objects.clear()
             self.assertFalse(platform.bt_snapshot(quick=True)["connected"])
 
+    def test_radio_switches_send_boolean_variants_and_read_back(self):
+        network, bluez, login = NetworkFixture(), BluezFixture(), LoginFixture()
+        for fixture in (network, bluez, login):
+            self.addCleanup(fixture.remove_from_connection)
+        for value in (False, True):
+            self.assertEqual(call_device(self, {"op": "wifi.power", "value": value, "session": "25"}), {"ok": {}})
+            self.assertIs(call_device(self, {"op": "wifi", "quick": True})["ok"]["enabled"], value)
+            self.assertEqual(call_device(self, {"op": "bt.power", "id": ADAPTER, "value": value, "session": "25"}),
+                             {"ok": {}})
+            bluetooth = call_device(self, {"op": "bluetooth", "quick": True})["ok"]
+            self.assertIs(bluetooth["adapters"][0]["powered"], value)
+
+    def test_wifi_auto_scan_uses_cached_age_and_rechecks_activation_on_bus(self):
+        network, login = NetworkFixture(), LoginFixture()
+        for fixture in (network, login):
+            self.addCleanup(fixture.remove_from_connection)
+        scan = {"op": "wifi.scan", "session": "25"}
+        automatic = scan | {"automatic": True}
+
+        quick = call_device(self, {"op": "wifi", "quick": True})["ok"]
+        self.assertIs(quick["scan_due"], False)
+        self.assertEqual((network.wireless_reads, network.ap_reads, network.scan_reads), (1, 0, 0))
+        initial = call_device(self, {"op": "wifi"})["ok"]
+        self.assertIs(initial["scan_due"], True)
+        self.assertEqual([point["name"] for point in initial["points"]], ["Wi-Fi fixture"])
+        self.assertEqual((network.wireless_reads, network.ap_reads, network.scan_reads), (2, 1, 0))
+        network.discover_on_scan = True
+        network.scan_delay_ms = 5_250
+        self.assertEqual(call_device(self, automatic, timeout=8), {"ok": {}})
+        self.assertEqual(network.scan_requests, 1)
+        refreshed = call_device(self, {"op": "wifi"})["ok"]
+        self.assertIs(refreshed["scan_due"], False)
+        self.assertCountEqual([point["name"] for point in refreshed["points"]], ["Wi-Fi fixture", "Discovered network"])
+        network.scan_delay_ms = 25
+        self.assertEqual(call_device(self, automatic), {"ok": {}})
+        self.assertEqual(network.scan_requests, 1)
+        self.assertEqual(call_device(self, scan), {"ok": {}})
+        self.assertEqual(network.scan_requests, 2)
+
+        network.last_scan = -1
+        network.activate("volatile")
+        snapshot = call_device(self, {"op": "wifi"})["ok"]
+        self.assertTrue(snapshot["activating"])
+        self.assertIs(snapshot["scan_due"], False)
+        self.assertEqual(call_device(self, automatic), {"ok": {}})
+        self.assertEqual(network.scan_requests, 2)
+        self.assertEqual(call_device(self, scan), {"ok": {}})
+        self.assertEqual(network.scan_requests, 3)
+
+    def test_wifi_scan_refuses_disabled_missing_device_and_invalid_requests(self):
+        network, login = NetworkFixture(), LoginFixture()
+        for fixture in (network, login):
+            self.addCleanup(fixture.remove_from_connection)
+        scan = {"op": "wifi.scan", "session": "25", "automatic": True}
+        self.assertEqual(call_device(self, scan | {"session": "24"}), {"error": "inactive"})
+        self.assertEqual(call_device(self, scan | {"automatic": "true"}), {"error": "invalid"})
+        for flag in ("powered", "hardware", "managed"):
+            with self.subTest(flag=flag):
+                setattr(network, flag, False)
+                self.assertIs(call_device(self, {"op": "wifi"})["ok"]["scan_due"], False)
+                self.assertEqual(call_device(self, scan), {"error": "unavailable"})
+                setattr(network, flag, True)
+        self.assertEqual(network.scan_requests, 0)
+
+    def test_full_wifi_snapshot_uses_oldest_managed_adapter_scan(self):
+        first, second = "/test/wifi/1", "/test/wifi/2"
+        now = 60_000
+        wireless = {first: {"LastScan": now}, second: {}}
+        with (patch.object(platform, "wifi_radio", return_value=(True, True)),
+              patch.object(platform, "wifi_devices", return_value=[(first, {}), (second, {})]),
+              patch.object(platform, "all_properties", side_effect=lambda _, path, _name: wireless[path]),
+              patch.object(platform, "wifi_points", return_value=[]),
+              patch.object(platform, "pending_wifi_devices", return_value=set()),
+              patch.object(platform, "saved_wifi", return_value=[]),
+              patch.object(platform, "boottime_ms", return_value=now)):
+            self.assertIs(platform.wifi_snapshot()["scan_due"], True)
+            for timestamp, expected in [(now - 29_999, False), (now - 30_000, True),
+                                        (now + 1, True), (-1, True), ("60000", True), (True, True)]:
+                with self.subTest(timestamp=timestamp):
+                    wireless[second]["LastScan"] = timestamp
+                    self.assertIs(platform.wifi_snapshot()["scan_due"], expected)
+
+    def test_wifi_scan_waits_past_five_seconds_and_times_out_without_advancing(self):
+        for completes in (True, False):
+            with (self.subTest(completes=completes),
+                  patch.object(platform, "ALLY_MODE", None),
+                  patch.object(platform, "BUS") as bus,
+                  patch.object(platform, "wifi_radio", return_value=(True, True)),
+                  patch.object(platform, "wifi_devices", return_value=[(WIFI_ADAPTER, {})]),
+                  patch.object(platform, "interface") as wireless,
+                  patch.object(platform.time, "monotonic") as monotonic,
+                  patch.object(platform.time, "sleep") as sleep,
+                  patch.object(platform, "prop") as prop,
+                  patch.object(platform, "boottime_ms", return_value=80_000)):
+                bus.get_name_owner.return_value = ":1.83"
+                bus.call_blocking.return_value = ":1.83"
+                monotonic.return_value = 0
+                sleep.side_effect = lambda delay: setattr(monotonic, "return_value", monotonic.return_value + delay)
+
+                def read_last_scan(_service, _path, _name, _key, *, timeout):
+                    self.assertGreater(timeout, 0)
+                    self.assertLessEqual(timeout, 10 - monotonic.return_value)
+                    if not wireless.return_value.RequestScan.called:
+                        return 70_000
+                    return 75_000 if completes and monotonic.return_value >= 5.25 else -1
+
+                prop.side_effect = read_last_scan
+                if completes:
+                    platform.wifi_scan("25")
+                    self.assertEqual(monotonic.return_value, 5.25)
+                else:
+                    with self.assertRaisesRegex(platform.DeviceError, "timeout"):
+                        platform.wifi_scan("25")
+                    self.assertEqual(monotonic.return_value, 10)
+                wireless.assert_called_once_with(":1.83", WIFI_ADAPTER, platform.NM_WIRELESS)
+                wireless.return_value.RequestScan.assert_called_once()
+
+    def test_automatic_scan_revisits_unavailable_adapters_after_ready_ones(self):
+        first, second = "/test/wifi/1", "/test/wifi/2"
+        for adapters, ready_at in [([first], 0.75), ([first, second], 0.75), ([first, second], None)]:
+            with (self.subTest(adapters=adapters, ready_at=ready_at),
+                  patch.object(platform, "ALLY_MODE", None),
+                  patch.object(platform, "BUS") as bus,
+                  patch.object(platform, "wifi_radio", return_value=(True, True)),
+                  patch.object(platform, "wifi_devices", return_value=[(device, {}) for device in adapters]),
+                  patch.object(platform, "all_properties") as properties,
+                  patch.object(platform, "wifi_device_activating", return_value=False),
+                  patch.object(platform, "interface") as interface,
+                  patch.object(platform.time, "monotonic") as monotonic,
+                  patch.object(platform.time, "sleep") as sleep,
+                  patch.object(platform, "prop") as prop,
+                  patch.object(platform, "boottime_ms", return_value=80_000)):
+                bus.get_name_owner.return_value = ":1.83"
+                bus.call_blocking.return_value = ":1.83"
+                monotonic.return_value = 0
+                sleep.side_effect = lambda delay: setattr(monotonic, "return_value", monotonic.return_value + delay)
+                submitted = {}
+
+                def device_state(_service, device, _interface, *, timeout):
+                    ready = device == second or (ready_at is not None and monotonic.return_value >= ready_at)
+                    return {"DeviceType": 2, "Managed": True, "State": 30 if ready else 20}
+
+                def adapter(_service, device, _interface):
+                    wireless = Mock()
+
+                    def request_scan(_options, *, timeout):
+                        self.assertNotIn(device, submitted)
+                        submitted[device] = monotonic.return_value
+
+                    wireless.RequestScan.side_effect = request_scan
+                    return wireless
+
+                interface.side_effect = adapter
+                properties.side_effect = device_state
+                prop.side_effect = lambda _, device, _interface, _key, **_kwargs: 75_000 if device in submitted else -1
+                expected = {second: 0} if second in adapters else {}
+                if ready_at is None:
+                    with self.assertRaisesRegex(platform.DeviceError, "timeout"):
+                        platform.wifi_scan("25", automatic=True)
+                    self.assertEqual(monotonic.return_value, 10)
+                else:
+                    platform.wifi_scan("25", automatic=True)
+                    expected[first] = ready_at
+                self.assertEqual(list(submitted.items()), list(expected.items()))
+
+    def test_wifi_scan_refuses_to_retarget_after_network_manager_restarts(self):
+        for owners, reads, requests in [([":1.84"], [-1], 0), ([":1.83", ":1.84"], [-1, 1], 1)]:
+            with (self.subTest(owners=owners),
+                  patch.object(platform, "ALLY_MODE", None),
+                  patch.object(platform, "BUS") as bus,
+                  patch.object(platform, "wifi_radio", return_value=(True, True)),
+                  patch.object(platform, "wifi_devices", return_value=[(WIFI_ADAPTER, {})]),
+                  patch.object(platform, "interface") as interface,
+                  patch.object(platform, "prop", side_effect=reads) as prop):
+                bus.get_name_owner.return_value = ":1.83"
+                bus.call_blocking.side_effect = owners
+                with self.assertRaisesRegex(platform.DeviceError, "changed"):
+                    platform.wifi_scan("25")
+                self.assertEqual(interface.return_value.RequestScan.call_count, requests)
+                self.assertTrue(all(call.args[0] == ":1.83" for call in prop.call_args_list))
+
     def test_delayed_wifi_activation_cannot_be_submitted_twice_and_has_an_exact_outcome(self):
         network, login = NetworkFixture(), LoginFixture()
-        context = GLib.MainContext.default()
         # Shorten only the fixture's wait cap. Every read and write still goes over D-Bus.
         helper = ("import runpy, sys; m=runpy.run_path(sys.argv[1]); "
                   "m['dispatch'].__globals__['WIFI_CONNECT_WAIT']=0.06; m['main']()")
 
         def call(request):
-            with subprocess.Popen([sys.executable, "-I", "-c", helper, spec.origin],
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
-                child.stdin.write((json.dumps(request) + "\n").encode())
-                child.stdin.close()
-                try:
-                    end = time.monotonic() + 5
-                    while time.monotonic() < end:
-                        while context.pending():
-                            context.iteration(False)
-                        if select.select([child.stdout], [], [], 0.01)[0]:
-                            return json.loads(child.stdout.readline())
-                    self.fail("NetworkManager helper did not answer")
-                finally:
-                    if child.poll() is None:
-                        child.kill()
+            return call_device(self, request, ("-c", helper, spec.origin))
 
         try:
             initial = call({"op": "wifi"})["ok"]
@@ -878,11 +1113,19 @@ class AllySessionTest(unittest.TestCase):
         with (patch.object(platform, "ALLY_MODE", "managed"),
               patch.object(platform, "verify_session", return_value=("/test/session", "seat0")) as verify,
               patch.object(platform, "BUS") as bus,
-              patch.object(platform, "boottime_ms", side_effect=[0, 0, 300, 301, 301, 802]),
+              patch.object(platform, "boottime_ms", return_value=1) as clock,
+              patch.object(platform, "wifi_radio", return_value=(True, True)),
               patch.object(platform, "wifi_devices", return_value=[(first, {}), (second, {})]),
-              patch.object(platform, "prop", return_value=1),
+              patch.object(platform, "prop") as prop,
               patch.object(platform, "interface") as interface):
+            def read_last_scan(_service, device, _interface, _key, *, timeout):
+                if device == second:
+                    clock.return_value += 501
+                return 1
+
+            prop.side_effect = read_last_scan
             bus.get_name_owner.return_value = ":1.83"
+            bus.call_blocking.return_value = ":1.83"
             with self.assertRaisesRegex(platform.DeviceError, "timeout"):
                 platform.wifi_scan("7")
             self.assertEqual(verify.call_count, 3)

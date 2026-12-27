@@ -37,9 +37,23 @@ use x11rb::{
         render::{self, ConnectionExt as _},
         xproto::{ConnectionExt as _, ImageFormat, ImageOrder},
     },
+    reexports::x11rb_protocol::{parse_display::parse_display, xauth::get_auth},
+    rust_connection::{DefaultStream, RustConnection},
 };
 
 use crate::PreviewPixels;
+
+fn handshake(
+    stream: DefaultStream,
+    screen: usize,
+    auth: (Vec<u8>, Vec<u8>),
+    started: Instant,
+) -> Option<(RustConnection, mpsc::Sender<()>)> {
+    let guard = watchdog(&stream, TIMEOUT.checked_sub(started.elapsed())?)?;
+    let connection =
+        RustConnection::connect_to_stream_with_auth_info(stream, screen, auth.0, auth.1).ok()?;
+    Some((connection, guard))
+}
 
 fn fit(width: u16, height: u16) -> Option<(u16, u16)> {
     if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
@@ -61,8 +75,19 @@ pub fn capture_preview(
     allow_implicit_normal: bool,
 ) -> Option<PreviewPixels> {
     let started = Instant::now();
-    let (connection, index) = x11rb::connect(None).ok()?;
-    let _guard = watchdog(connection.stream(), TIMEOUT.checked_sub(started.elapsed())?)?;
+    let display = parse_display(None).ok()?;
+    // Use the same transport and authority lookup as RustConnection::connect,
+    // retaining the socket before the server's setup reply can block.
+    let (stream, (family, address)) = display
+        .connect_instruction()
+        .take_while(|_| started.elapsed() < TIMEOUT)
+        .find_map(|address| DefaultStream::connect(&address).ok())?;
+    let auth = get_auth(family, &address, display.display)
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let index = display.screen.into();
+    let (connection, _guard) = handshake(stream, index, auth, started)?;
     let d = Display::from_connection(connection, index).ok()?;
     let c = &d.connection;
     if window == d.root || c.setup().image_byte_order != ImageOrder::LSB_FIRST {
@@ -173,4 +198,29 @@ fn stalled_preview_releases_its_private_connection() {
         .unwrap();
     let _guard = watchdog(&reader, Duration::from_millis(10)).unwrap();
     assert_eq!(reader.read(&mut [0u8]).unwrap(), 0);
+}
+
+#[test]
+fn stalled_x11_setup_is_covered_by_the_capture_deadline() {
+    use std::{io::Read, os::unix::net::UnixStream};
+
+    let (client, mut server) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let (done, wait) = mpsc::channel::<()>();
+    let peer = std::thread::spawn(move || {
+        let mut header = [0; 12];
+        server.read_exact(&mut header).unwrap();
+        // Withhold the setup reply. Close eventually if the deadline regresses.
+        let _ = wait.recv_timeout(Duration::from_secs(3));
+    });
+    let (stream, _) = DefaultStream::from_unix_stream(client).unwrap();
+    let started = Instant::now();
+    let result = handshake(stream, 0, (vec![], vec![]), started);
+    let elapsed = started.elapsed();
+    drop(done);
+    peer.join().unwrap();
+    assert!(result.is_none());
+    assert!(elapsed < Duration::from_secs(2), "setup took {elapsed:?}");
 }

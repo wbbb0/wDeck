@@ -829,14 +829,6 @@ impl Devices {
     }
 
     fn scan(&mut self, out: &mut Vec<Result<PhysicalEvent, String>>) {
-        let Ok(entries) = fs::read_dir("/dev/input") else {
-            return;
-        };
-        let paths: BTreeSet<_> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| is_event(path))
-            .collect();
         let sys = Path::new(SYS_INPUT);
         let loaded;
         let targets = match &self.issued {
@@ -847,6 +839,13 @@ impl Devices {
             }
         };
         let selectors = &self.selectors;
+        let Ok(paths) = scan_paths(selectors, targets, || {
+            Ok(fs::read_dir("/dev/input")?
+                .flatten()
+                .map(|entry| entry.path()))
+        }) else {
+            return;
+        };
         self.failed.retain(|path| paths.contains(path));
         self.opened.retain(|path, device| {
             let same = paths.contains(path)
@@ -929,12 +928,31 @@ impl Devices {
     }
 }
 
+fn scan_paths<I: Iterator<Item = PathBuf>>(
+    selectors: &[DeviceSelector],
+    targets: &Targets,
+    discover: impl FnOnce() -> io::Result<I>,
+) -> io::Result<BTreeSet<PathBuf>> {
+    // The supervisor already identified the exact managed nodes. Retain the
+    // identity and grab checks in scan even when discovery is unnecessary.
+    let mut paths: BTreeSet<_> = selectors
+        .iter()
+        .filter_map(|selector| targets.target(selector).map(|target| target.node.clone()))
+        .collect();
+    if selectors
+        .iter()
+        .any(|selector| managed_kind(selector).is_none())
+    {
+        paths.extend(discover()?.filter(|path| is_event(path)));
+    }
+    Ok(paths)
+}
+
 fn candidate(path: &Path, selectors: &[DeviceSelector], targets: &Targets, sys: &Path) -> bool {
     let Some(event) = path.file_name() else {
         return false;
     };
-    let device = sys.join(event).join("device");
-    let name = fs::read_to_string(device.join("name")).ok();
+    let mut name = None;
     selectors.iter().any(|s| {
         if !selector_path(path, s, targets, sys) {
             return false;
@@ -942,6 +960,8 @@ fn candidate(path: &Path, selectors: &[DeviceSelector], targets: &Targets, sys: 
         if s.name.is_empty() {
             return s.path.is_some();
         }
+        let name = name
+            .get_or_insert_with(|| fs::read_to_string(sys.join(event).join("device/name")).ok());
         name.as_deref()
             .is_some_and(|n| n.trim_end_matches(['\r', '\n']) == s.name)
     })
@@ -1048,6 +1068,48 @@ pub(super) fn default_axis(axis: Axis) -> u16 {
 #[cfg(test)]
 mod filter_tests {
     use super::*;
+
+    #[test]
+    fn managed_scan_uses_only_leased_paths_and_direct_selectors_still_discover() {
+        use std::cell::Cell;
+
+        let targets = Targets::parse(concat!(
+            "keyboard event9 /sys/devices/virtual/input/input11/event9 3 42 2\n",
+            "xb360 event12 /sys/devices/virtual/input/input51/event12 3 43 3\n",
+        ))
+        .unwrap();
+        let mut selectors = ["keyboard", "xb360"]
+            .map(|kind| DeviceSelector {
+                path: Some(format!("inputplumber:{kind}")),
+                ..Default::default()
+            })
+            .to_vec();
+        let examined = Cell::new(0);
+        let discover = || {
+            Ok((0..64).map(|index| {
+                examined.set(examined.get() + 1);
+                PathBuf::from(format!("/dev/input/event{index}"))
+            }))
+        };
+        assert_eq!(
+            scan_paths(&selectors, &targets, discover).unwrap(),
+            BTreeSet::from(["/dev/input/event9", "/dev/input/event12"].map(PathBuf::from))
+        );
+        assert!(scan_paths(&selectors, &Targets::default(), discover)
+            .unwrap()
+            .is_empty());
+        assert_eq!(examined.get(), 0);
+
+        selectors.push(DeviceSelector {
+            name: "External controller".into(),
+            ..Default::default()
+        });
+        let candidates = scan_paths(&selectors, &targets, discover).unwrap();
+        assert_eq!(examined.get(), 64);
+        assert_eq!(candidates.len(), 64);
+        assert!(candidates.contains(Path::new("/dev/input/event42")));
+    }
+
     #[test]
     fn polling_does_not_open_unrelated_devices() {
         let sys = std::env::temp_dir().join(format!("wdeck-devices-{}", std::process::id()));

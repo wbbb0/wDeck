@@ -1,12 +1,12 @@
 //! Decode only visible artwork. Use a bounded queue and a per-process LRU.
-use crossbeam_channel::{bounded, Sender};
+use crossbeam_channel::bounded;
 use image::{GenericImageView, ImageReader, Limits};
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::Read,
     path::Path,
-    sync::Arc,
+    sync::{Arc, Condvar, Mutex},
 };
 use wdeck_protocol::Artwork;
 
@@ -26,6 +26,82 @@ pub enum Size {
 type Key = (String, Size);
 type Decoded = SharedPixelBuffer<Rgba8Pixel>;
 type Job = (u64, Key);
+type Completion = (Job, Option<ArtworkFrame<Decoded>>);
+const MAX_WAITING: usize = 52;
+
+#[derive(Default)]
+struct Jobs {
+    waiting: VecDeque<Key>,
+    active: HashMap<Key, u64>,
+    sequence: u64,
+    closed: bool,
+}
+
+impl Jobs {
+    fn take(&mut self) -> Option<Job> {
+        let key = self.waiting.pop_front()?;
+        self.sequence = self.sequence.wrapping_add(1);
+        self.active.insert(key.clone(), self.sequence);
+        Some((self.sequence, key))
+    }
+
+    fn prioritize(&mut self, key: Key) {
+        if self.active.contains_key(&key) {
+            return;
+        }
+        if let Some(index) = self.waiting.iter().position(|queued| *queued == key) {
+            self.waiting.remove(index);
+        } else if self.waiting.len() == MAX_WAITING {
+            self.waiting.pop_back();
+        }
+        self.waiting.push_front(key);
+    }
+
+    fn complete(&mut self, sequence: u64, key: &Key) -> bool {
+        if self.active.get(key) != Some(&sequence) {
+            return false;
+        }
+        self.active.remove(key);
+        true
+    }
+}
+
+#[derive(Default)]
+struct DecodeQueue {
+    jobs: Mutex<Jobs>,
+    available: Condvar,
+}
+
+impl DecodeQueue {
+    fn next(&self) -> Option<Job> {
+        let mut jobs = self.jobs.lock().unwrap();
+        while jobs.waiting.is_empty() && !jobs.closed {
+            jobs = self.available.wait(jobs).unwrap();
+        }
+        jobs.take()
+    }
+
+    fn replace(&self, requested: &mut VecDeque<Key>) {
+        let mut jobs = self.jobs.lock().unwrap();
+        requested.retain(|key| !jobs.active.contains_key(key));
+        std::mem::swap(&mut jobs.waiting, requested);
+        if !jobs.waiting.is_empty() {
+            self.available.notify_all();
+        }
+    }
+
+    fn prioritize(&self, key: Key) {
+        self.jobs.lock().unwrap().prioritize(key);
+        self.available.notify_one();
+    }
+
+    fn retain(&self, keep: impl Fn(&Key) -> bool) {
+        let mut jobs = self.jobs.lock().unwrap();
+        jobs.waiting.retain(&keep);
+        jobs.active.retain(|key, _| keep(key));
+    }
+}
+
 struct Pixels {
     w: u32,
     h: u32,
@@ -44,15 +120,23 @@ struct Entry {
 pub(crate) struct Cache {
     logos: Option<logo::assets::Store>,
     ready: HashMap<Key, Entry>,
-    pending: HashMap<Key, u64>,
-    work: Sender<Job>,
-    epoch: u64,
-    backpressured: bool,
+    work: Arc<DecodeQueue>,
+    requested: VecDeque<Key>,
+    collecting: bool,
     index: u64,
     bytes: usize,
-    completed: crossbeam_channel::Receiver<(Job, Option<ArtworkFrame<Decoded>>)>,
+    completed: crossbeam_channel::Receiver<Completion>,
 }
 const MAX_BYTES: usize = 60 * 1024 * 1024;
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        let mut jobs = self.work.jobs.lock().unwrap();
+        jobs.waiting.clear();
+        jobs.closed = true;
+        self.work.available.notify_all();
+    }
+}
 
 impl super::Context {
     pub fn sync_logo_assets(&mut self, games: &[wdeck_protocol::Game]) {
@@ -90,7 +174,7 @@ fn refresh_logos(changed: Vec<uuid::Uuid>) {
         if let Some(rt) = slot.borrow_mut().as_mut() {
             let cache = &mut rt.c.art;
             let stale = |key: &Key| matches!(key.1,Size::Logo(id) if ids.contains(&id));
-            cache.pending.retain(|k, _| !stale(k));
+            cache.work.retain(|k| !stale(k));
             cache.ready.retain(|k, v| {
                 if stale(k) {
                     cache.bytes -= v.bytes;
@@ -118,13 +202,12 @@ impl Cache {
     }
 
     pub(crate) fn new() -> Self {
-        let (work, rx) = bounded::<Job>(52);
+        let work = Arc::new(DecodeQueue::default());
         let (writer, completed) = bounded(5);
-        let rx = Arc::new(rx);
         for _ in 0..2 {
-            let (rx, writer) = (rx.clone(), writer.clone());
+            let (work, writer) = (work.clone(), writer.clone());
             std::thread::spawn(move || {
-                while let Ok(job) = rx.recv() {
+                while let Some(job) = work.next() {
                     let (_, key) = &job;
                     let result = decode(Path::new(&key.0), key.1).map(|pixels| {
                         let shades = if let Size::Logo(id) = key.1 {
@@ -149,10 +232,9 @@ impl Cache {
         Self {
             logos: logo::assets::directory().map(logo::assets::Store::start),
             ready: HashMap::new(),
-            pending: HashMap::new(),
             work,
-            epoch: 0,
-            backpressured: false,
+            requested: VecDeque::new(),
+            collecting: false,
             completed,
             index: 0,
             bytes: 0,
@@ -160,14 +242,10 @@ impl Cache {
     }
     pub(crate) fn step(&mut self) -> bool {
         let mut changed = false;
-        while let Ok(((epoch, key), image)) = self.completed.try_recv() {
-            // A full queue may contain only expired work when Home reopens.
-            // In that case its next completion must also unblock visible requests.
-            changed |= std::mem::take(&mut self.backpressured);
-            if self.pending.get(&key) != Some(&epoch) {
+        while let Ok(((sequence, key), image)) = self.completed.try_recv() {
+            if !self.work.jobs.lock().unwrap().complete(sequence, &key) {
                 continue;
             }
-            self.pending.remove(&key);
             let (bytes, frame) = if let Some(decoded) = image {
                 let bytes = decoded.image.as_bytes().len()
                     + decoded
@@ -210,10 +288,26 @@ impl Cache {
         }
         changed
     }
+    pub(crate) fn begin_frame(&mut self) {
+        self.collecting = true;
+    }
+
+    pub(crate) fn end_frame(&mut self, visible: bool) {
+        // The last frame's work can be discarded before it reaches a decoder.
+        // Two jobs that already started may still finish and populate the LRU.
+        if visible {
+            self.work.replace(&mut self.requested);
+        }
+        self.requested.clear();
+        self.collecting = false;
+    }
+
+    pub(crate) fn suspend(&mut self) {
+        self.work.retain(|_| false);
+    }
+
     pub(crate) fn clear(&mut self) {
-        self.epoch = self.epoch.wrapping_add(1);
-        self.backpressured = false;
-        self.pending.clear();
+        self.suspend();
         self.ready.clear();
         self.bytes = 0;
     }
@@ -233,13 +327,13 @@ impl Cache {
             item.used = self.index;
             return Some(item.frame.clone());
         }
-        if !self.pending.contains_key(&key) {
-            self.epoch = self.epoch.wrapping_add(1);
-            if self.work.try_send((self.epoch, key.clone())).is_ok() {
-                self.pending.insert(key, self.epoch);
-            } else {
-                self.backpressured = true;
+        if self.collecting {
+            if self.requested.len() < MAX_WAITING && !self.requested.contains(&key) {
+                self.requested.push_back(key);
             }
+        } else {
+            // Transition messages can request artwork without a full render.
+            self.work.prioritize(key);
         }
         None
     }
@@ -300,38 +394,39 @@ fn decode(p: &Path, size: Size) -> Option<Pixels> {
 mod tests {
     use super::*;
 
+    fn queue_only_cache() -> (Cache, crossbeam_channel::Sender<Completion>) {
+        let (tx, completed) = bounded(5);
+        (
+            Cache {
+                logos: None,
+                ready: HashMap::new(),
+                work: Arc::new(DecodeQueue::default()),
+                requested: VecDeque::new(),
+                collecting: false,
+                index: 0,
+                bytes: 0,
+                completed,
+            },
+            tx,
+        )
+    }
+
     #[test]
-    fn a_late_completion_cannot_replace_a_fresh_request_or_stall_a_full_queue() {
-        let (work, rx) = bounded(1);
-        let (tx, completed) = bounded(2);
-        let mut cache = Cache {
-            logos: None,
-            ready: HashMap::new(),
-            pending: HashMap::new(),
-            work,
-            epoch: 0,
-            backpressured: false,
-            completed,
-            index: 0,
-            bytes: 0,
-        };
+    fn a_late_completion_cannot_replace_a_fresh_request_after_hiding() {
+        let (mut cache, tx) = queue_only_cache();
         let get = |cache: &mut Cache| cache.request("/cover", Size::Cover);
         assert!(get(&mut cache).is_none());
-        cache.clear();
+        let old = cache.work.jobs.lock().unwrap().take().unwrap();
+        cache.request("/other", Size::Cover);
+        cache.suspend();
+        assert!(cache.work.jobs.lock().unwrap().waiting.is_empty());
         assert!(get(&mut cache).is_none());
-        assert!(cache.pending.is_empty());
-        tx.send((rx.try_recv().unwrap(), None)).unwrap();
-        assert!(cache.step());
-        assert!(get(&mut cache).is_none());
-        let old = rx.try_recv().unwrap();
-        cache.clear();
-        assert!(get(&mut cache).is_none());
+        let fresh = cache.work.jobs.lock().unwrap().take().unwrap();
         tx.send((old, None)).unwrap();
         assert!(!cache.step());
-        assert_eq!(cache.pending.len(), 1);
         assert!(get(&mut cache).is_none());
         tx.send((
-            rx.try_recv().unwrap(),
+            fresh,
             Some(ArtworkFrame {
                 image: Decoded::new(3, 5),
                 shades: [Some(Decoded::new(2, 2)), Some(Decoded::new(1, 1))],
@@ -340,9 +435,74 @@ mod tests {
         .unwrap();
         assert!(cache.step());
         assert_eq!(cache.bytes, (3 * 5 + 4 + 1) * 4);
+        cache.suspend();
         assert_eq!(get(&mut cache).unwrap().size().width, 3);
-        assert!(cache.pending.is_empty());
+        assert!(cache.work.jobs.lock().unwrap().waiting.is_empty());
         cache.clear();
         assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn replacing_a_full_viewport_decodes_only_started_and_current_images() {
+        let (mut cache, tx) = queue_only_cache();
+        let directory = tempfile::tempdir().unwrap();
+        let create = |name: &str| {
+            let path = directory.path().join(name);
+            image::RgbaImage::new(3, 5).save(&path).unwrap();
+            path.into_os_string().into_string().unwrap()
+        };
+        let past = create("started.png");
+        let current = [create("current.png"), create("neighbor.png")];
+        let return_to = create("return.png");
+        cache.begin_frame();
+        cache.request(&past, Size::Cover);
+        cache.request(&return_to, Size::Cover);
+        for index in 2..MAX_WAITING {
+            cache.request(&format!("/old-{index}"), Size::Cover);
+        }
+        cache.end_frame(true);
+        assert_eq!(cache.work.jobs.lock().unwrap().waiting.len(), MAX_WAITING);
+        let started = cache.work.jobs.lock().unwrap().take().unwrap();
+        cache.begin_frame();
+        for path in &current {
+            cache.request(path, Size::Cover);
+        }
+        cache.request(&current[0], Size::Cover);
+        cache.end_frame(true);
+
+        let mut attempts = Vec::new();
+        let mut run_job = |job: Job| {
+            let key = &job.1;
+            attempts.push(key.0.clone());
+            let pixels = decode(Path::new(&key.0), key.1).unwrap();
+            let image = Decoded::clone_from_slice(&pixels.rgba, pixels.w, pixels.h);
+            tx.send((
+                job,
+                Some(ArtworkFrame {
+                    image,
+                    shades: [None, None],
+                }),
+            ))
+            .unwrap();
+        };
+        run_job(started);
+        loop {
+            let next = cache.work.jobs.lock().unwrap().take();
+            let Some(job) = next else { break };
+            run_job(job);
+        }
+        assert!(cache.step());
+        assert_eq!(
+            attempts,
+            [past.clone(), current[0].clone(), current[1].clone()]
+        );
+        assert!(cache.request(&past, Size::Cover).is_some());
+        assert!(cache.request(&current[0], Size::Cover).is_some());
+
+        cache.begin_frame();
+        assert!(cache.request(&return_to, Size::Cover).is_none());
+        cache.end_frame(true);
+        let (_, (path, _)) = cache.work.jobs.lock().unwrap().take().unwrap();
+        assert_eq!(path, return_to);
     }
 }

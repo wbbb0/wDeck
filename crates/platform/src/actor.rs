@@ -1,9 +1,10 @@
 use crate::{
     shortcuts::Shortcuts,
-    x11::{Display, ExpectedFocus, FocusSignature, Hover},
+    x11::{Display, ExpectedFocus, FocusSignature, Hover, WindowChange},
     Command, Event, Platform,
 };
 use std::{
+    collections::BTreeSet,
     io::{self, Read, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
     sync::mpsc::{self, Sender},
@@ -274,6 +275,7 @@ impl Actor {
 
     fn receive_x11(&mut self) -> Result<bool, String> {
         let mut scan = std::mem::take(&mut self.scan_requested);
+        let mut titles = BTreeSet::new();
         let mut inspect_focus = scan;
         let mut keyboard_mapping = false;
         let mut shortcuts = Vec::new();
@@ -305,11 +307,20 @@ impl Actor {
                         self.display
                             .cursor_feedback(event, expected, &mut self.hover);
                     }
-                    let (affects_windows, affects_focus) =
+                    let (change, affects_focus) =
                         self.display
                             .property_interest(event.window, event.atom, event.state);
-                    scan |= affects_windows;
-                    inspect_focus |= affects_focus || (self.follow_menus && affects_windows);
+                    match change {
+                        WindowChange::Inventory => {
+                            scan = true;
+                            inspect_focus |= self.follow_menus;
+                        }
+                        WindowChange::Title => {
+                            titles.insert(event.window);
+                        }
+                        WindowChange::None => (),
+                    }
+                    inspect_focus |= affects_focus;
                 }
                 XEvent::MappingNotify(_) => keyboard_mapping = true,
                 XEvent::Error(error) => {
@@ -334,8 +345,15 @@ impl Actor {
         if keyboard_mapping {
             self.register_shortcuts();
         }
-        if scan {
+        let renamed = !titles.is_empty();
+        if scan || (renamed && full_batch) {
             self.scan();
+        } else if renamed {
+            match self.display.refresh_titles(titles) {
+                Ok(Some(windows)) => self.report(Event::Windows(windows)),
+                Ok(None) => (),
+                Err(_) => self.scan(),
+            }
         }
         let verify = self.verify_requested.take();
         if let Some(generation) = verify {
@@ -350,7 +368,7 @@ impl Actor {
         }
         // Round trips can move new X11 events into x11rb's user-space queue.
         // Give commands another turn and inspect that queue before polling the fd.
-        Ok(full_batch || inspect_focus || keyboard_mapping || scan || verify.is_some())
+        Ok(full_batch || inspect_focus || keyboard_mapping || scan || renamed || verify.is_some())
     }
 
     fn observed_focus(&mut self) -> FocusSignature {

@@ -25,6 +25,7 @@ use x11rb::{
 };
 
 const STEAM_CLIENT_APP_ID: u32 = 769;
+const TITLE_WORDS: u32 = 1024;
 
 atom_manager! {
     pub(crate) Atoms: AtomCookies {
@@ -55,6 +56,12 @@ pub(crate) struct FocusSignature {
     pub keyboard: Option<Window>,
     base: Option<Window>,
     app_id: Option<u32>,
+}
+
+pub(super) enum WindowChange {
+    None,
+    Title,
+    Inventory,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -172,7 +179,7 @@ impl Display {
         window: Window,
         atom: Atom,
         state: PropertyState,
-    ) -> (bool, bool) {
+    ) -> (WindowChange, bool) {
         let a = &self.atoms;
         if window == self.root {
             let identifies_gamescope = [
@@ -197,25 +204,30 @@ impl Display {
                 a.GAMESCOPE_FOCUSED_APP_GFX,
             ]
             .contains(&atom);
-            (config, focus || new_backend)
+            let change = if config {
+                WindowChange::Inventory
+            } else {
+                WindowChange::None
+            };
+            (change, focus || new_backend)
+        } else if [a._NET_WM_NAME, a.WM_NAME].contains(&atom) {
+            (WindowChange::Title, false)
+        } else if [
+            a._NET_WM_PID,
+            a.WM_CLASS,
+            a.WM_TRANSIENT_FOR,
+            a._NET_WM_WINDOW_TYPE,
+            a._NET_WM_STATE,
+            a.STEAM_GAME,
+            a.WM_PROTOCOLS,
+            a.STEAM_OVERLAY,
+            a.GAMESCOPE_EXTERNAL_OVERLAY,
+        ]
+        .contains(&atom)
+        {
+            (WindowChange::Inventory, false)
         } else {
-            (
-                [
-                    a._NET_WM_PID,
-                    a._NET_WM_NAME,
-                    a.WM_NAME,
-                    a.WM_CLASS,
-                    a.WM_TRANSIENT_FOR,
-                    a._NET_WM_WINDOW_TYPE,
-                    a._NET_WM_STATE,
-                    a.STEAM_GAME,
-                    a.WM_PROTOCOLS,
-                    a.STEAM_OVERLAY,
-                    a.GAMESCOPE_EXTERNAL_OVERLAY,
-                ]
-                .contains(&atom),
-                false,
-            )
+            (WindowChange::None, false)
         }
     }
 
@@ -297,6 +309,51 @@ impl Display {
         Ok(Some(observed))
     }
 
+    /// Refresh display labels in the last inventory. Unknown windows and changes
+    /// in title presence need a fresh inventory because they can change selection.
+    pub(super) fn refresh_titles(
+        &mut self,
+        titles: BTreeSet<Window>,
+    ) -> Result<Option<Vec<WindowInfo>>, String> {
+        if self.resend_windows {
+            return Err("X11 window inventory refresh is pending".into());
+        }
+        let windows = self
+            .windows
+            .as_mut()
+            .ok_or("missing X11 window inventory")?;
+        let mut changes = Vec::new();
+        for window in titles {
+            let index = windows
+                .binary_search_by_key(&window, |info| info.window)
+                .map_err(|_| "window is missing from the X11 inventory")?;
+            let [title, alternate] = [self.atoms._NET_WM_NAME, self.atoms.WM_NAME].map(|atom| {
+                self.connection
+                    .get_property(false, window, atom, AtomEnum::ANY, 0, TITLE_WORDS)
+            });
+            let title = Self::title(
+                title.map_err(xerror)?.reply().map_err(xerror)?,
+                alternate
+                    .map_err(xerror)
+                    .and_then(|cookie| cookie.reply().map_err(xerror)),
+            )?;
+            let previous = &windows[index].title;
+            if previous.is_empty() != title.is_empty() {
+                return Err("X11 window title presence changed".into());
+            }
+            if *previous != title {
+                changes.push((index, title));
+            }
+        }
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        for (index, title) in changes {
+            windows[index].title = title;
+        }
+        Ok(Some(windows.clone()))
+    }
+
     fn window_info(
         &self,
         window: Window,
@@ -305,8 +362,8 @@ impl Display {
         let a = &self.atoms;
         let requests = [
             (a.WM_CLASS, 1024),
-            (a._NET_WM_NAME, 1024),
-            (a.WM_NAME, 1024),
+            (a._NET_WM_NAME, TITLE_WORDS),
+            (a.WM_NAME, TITLE_WORDS),
             (a._NET_WM_PID, 1),
             (a.STEAM_GAME, 1),
             (a.WM_TRANSIENT_FOR, 1),
@@ -332,7 +389,7 @@ impl Display {
             .find(|segment| !segment.is_empty())
             .unwrap_or_default()
             .to_owned();
-        let title = Self::text(title?);
+        let title = Self::title(title?, alternate)?;
         let (pid, pid_verified) = Self::merge_pid(Self::read_word(pid?), local);
         let (app_id, transient_for, overlay, external, kind, state) =
             (app_id?, transient_for?, overlay?, external?, kind?, state?);
@@ -356,11 +413,7 @@ impl Display {
             pid,
             pid_verified,
             class,
-            title: if title.is_empty() {
-                Self::text(alternate?)
-            } else {
-                title
-            },
+            title,
             app_id: Self::read_word(app_id).unwrap_or(0),
             transient_for: Self::read_word(transient_for).filter(|&parent| parent != 0),
             kind: if implicit_normal {
@@ -944,6 +997,18 @@ impl Display {
             && (!self.gamescope
                 || actual.base == Some(expected.base)
                     && (expected.app_id == 0 || actual.app_id == Some(expected.app_id)))
+    }
+
+    fn title(
+        preferred: GetPropertyReply,
+        alternate: Result<GetPropertyReply, String>,
+    ) -> Result<String, String> {
+        let title = Self::text(preferred);
+        if title.is_empty() {
+            Ok(Self::text(alternate?))
+        } else {
+            Ok(title)
+        }
     }
 
     fn text(reply: GetPropertyReply) -> String {

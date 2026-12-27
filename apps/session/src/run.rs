@@ -11,6 +11,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -56,7 +57,6 @@ pub enum Start {
         busy: bool,
         restart: Option<Instant>,
     },
-    Windows(Vec<Process>),
     Stop,
 }
 pub enum Update {
@@ -103,8 +103,39 @@ pub enum Update {
 pub struct Runtime {
     pub requests: Sender<Start>,
     pub messages: Receiver<Update>,
+    window_updates: WindowUpdates,
     // The last observed bootstrap state. It grants no window or shutdown rights.
     pub(super) steam_starting: bool,
+}
+
+type WindowSnapshot = Arc<Mutex<Option<Vec<Process>>>>;
+
+struct WindowUpdates {
+    latest: WindowSnapshot,
+    wake: Sender<()>,
+}
+
+impl WindowUpdates {
+    fn new() -> (Self, WindowSnapshot, Receiver<()>) {
+        let (wake, ready) = bounded(1);
+        let latest = WindowSnapshot::default();
+        (
+            Self {
+                latest: latest.clone(),
+                wake,
+            },
+            latest,
+            ready,
+        )
+    }
+
+    fn publish(&self, mut processes: Vec<Process>) {
+        processes.sort_unstable_by_key(|id| (id.pid, id.start_ticks));
+        processes.dedup();
+        *self.latest.lock().unwrap() = Some(processes);
+        // A full channel already has a wakeup for the latest snapshot.
+        let _ = self.wake.try_send(());
+    }
 }
 struct Native {
     handle: launch::LaunchedGame,
@@ -525,21 +556,38 @@ fn start_game(
         offer: None,
     })
 }
-fn desktop_token(id: Process, token: Uuid) -> bool {
+fn desktop_token(id: Process) -> Option<Uuid> {
     use std::io::Read;
     if launch::inspect_process(id.pid).ok() != Some(id) {
-        return false;
+        return None;
     }
-    let Ok(file) = fs::File::open(format!("/proc/{}/environ", id.pid)) else {
-        return false;
-    };
+    let file = fs::File::open(format!("/proc/{}/environ", id.pid)).ok()?;
     let mut buf = vec![];
-    if file.take(192 * 1024).read_to_end(&mut buf).is_err() {
-        return false;
+    file.take(192 * 1024).read_to_end(&mut buf).ok()?;
+    let token = buf.split(|&b| b == 0).find_map(|entry| {
+        let bytes = entry.strip_prefix(b"WDECK_APP_RUN_ID=")?;
+        let token = Uuid::try_parse_ascii(bytes).ok()?;
+        (bytes
+            == token
+                .hyphenated()
+                .encode_lower(&mut Uuid::encode_buffer())
+                .as_bytes())
+        .then_some(token)
+    })?;
+    (launch::inspect_process(id.pid).ok() == Some(id)).then_some(token)
+}
+
+fn desktop_processes(
+    windows: &[Process],
+    mut read: impl FnMut(Process) -> Option<Uuid>,
+) -> HashMap<Uuid, Vec<Process>> {
+    let mut groups = HashMap::<_, Vec<_>>::new();
+    for &process in windows {
+        if let Some(token) = read(process) {
+            groups.entry(token).or_default().push(process);
+        }
     }
-    let needle = format!("WDECK_APP_RUN_ID={token}");
-    buf.split(|&b| b == 0).any(|s| s == needle.as_bytes())
-        && launch::inspect_process(id.pid).ok() == Some(id)
+    groups
 }
 impl Steam {
     fn terminate_game(
@@ -926,9 +974,14 @@ struct Desktop {
     last: Vec<Process>,
 }
 impl Runtime {
+    pub(super) fn observe_windows(&self, processes: Vec<Process>) {
+        self.window_updates.publish(processes);
+    }
+
     pub fn spawn(paths: Paths, groups: Option<wdeck_launcher::SessionGroups>) -> Self {
         let (requests, commands) = bounded::<Start>(32);
         let (tx, messages) = bounded(100);
+        let (window_updates, window_snapshot, window_ready) = WindowUpdates::new();
         thread::spawn(move || {
             let mut active = HashMap::<String, Native>::new();
             let mut desktop = HashMap::<String, Desktop>::new();
@@ -940,19 +993,31 @@ impl Runtime {
             let (open_tx, open_rx) = bounded::<(String, Result<Native, GameOpenError>)>(4);
             let (desk_tx, desk_rx) = bounded::<(String, Uuid, Result<(), &'static str>)>(16);
             let mut starting = HashSet::new();
+            let timer = crossbeam_channel::tick(Duration::from_millis(145));
+            let never = crossbeam_channel::never();
+            let mut force = false;
             loop {
                 let idle =
                     active.is_empty() && !steam.live && desktop.is_empty() && starting.is_empty();
-                let incoming = if idle {
-                    commands.recv().ok()
-                } else {
-                    match commands.recv_timeout(Duration::from_millis(145)) {
-                        Ok(v) => Some(v),
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => None,
+                let tick = if idle { &never } else { &timer };
+                let incoming = crossbeam_channel::select! {
+                    recv(commands) -> result => match result {
+                        Ok(action) => Some(action),
                         Err(_) => break,
-                    }
+                    },
+                    recv(window_ready) -> signal => {
+                        if signal.is_err() {
+                            break;
+                        }
+                        let snapshot = window_snapshot.lock().unwrap().take();
+                        if let Some(ids) = snapshot.filter(|ids| ids != &windows) {
+                            windows = ids;
+                            force = true;
+                        }
+                        None
+                    },
+                    recv(tick) -> _ => None,
                 };
-                let mut force = false;
                 if let Some(action) = incoming {
                     match action {
                         Start::CloseNested { task, run } => {
@@ -1002,12 +1067,6 @@ impl Runtime {
                             force = true;
                         }
                         Start::Stop => break,
-                        Start::Windows(ids) => {
-                            if windows != ids {
-                                windows = ids;
-                                force = true;
-                            }
-                        }
                         Start::Game(record, policy, deadline, ticket) => {
                             let task = record.id();
                             if active.contains_key(&task) || !starting.insert(task.clone()) {
@@ -1121,8 +1180,6 @@ impl Runtime {
                             }
                         }
                     }
-                } else if idle {
-                    break;
                 }
                 for (task, token, result) in desk_rx.try_iter() {
                     let Some(app) = desktop.get_mut(&task).filter(|a| a.token == token) else {
@@ -1174,6 +1231,7 @@ impl Runtime {
                     continue;
                 }
                 last_tick = Instant::now();
+                let force = std::mem::take(&mut force);
                 if steam.live
                     && (force
                         || last_steam.elapsed()
@@ -1184,12 +1242,13 @@ impl Runtime {
                         steam.monitor_failed(&tx, e);
                     }
                 }
+                let mut desktop_groups = if desktop.is_empty() {
+                    HashMap::new()
+                } else {
+                    desktop_processes(&windows, desktop_token)
+                };
                 desktop.retain(|key, app| {
-                    let current = windows
-                        .iter()
-                        .filter(|id| desktop_token(**id, app.token))
-                        .copied()
-                        .collect::<Vec<_>>();
+                    let current = desktop_groups.remove(&app.token).unwrap_or_default();
                     if current != app.last {
                         app.last = current.clone();
                         let _ = tx.send(Update::Processes(key.clone(), current));
@@ -1291,6 +1350,7 @@ impl Runtime {
         Self {
             requests,
             messages,
+            window_updates,
             steam_starting: false,
         }
     }
@@ -1304,6 +1364,88 @@ impl Drop for Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_snapshot_keeps_the_final_unmap_when_commands_are_full() {
+        let (requests, commands) = bounded(2);
+        let (_, messages) = bounded(1);
+        let (window_updates, snapshot, ready) = WindowUpdates::new();
+        let runtime = Runtime {
+            requests,
+            messages,
+            window_updates,
+            steam_starting: false,
+        };
+        let process = |pid| Process {
+            pid,
+            start_ticks: 1,
+        };
+        assert!(runtime.requests.try_send(Start::Client).is_ok());
+        assert!(runtime.requests.try_send(Start::Stop).is_ok());
+        assert!(runtime.requests.is_full());
+        runtime.observe_windows(vec![process(1)]);
+        runtime.observe_windows(vec![process(2)]);
+        runtime.observe_windows(vec![]);
+        assert_eq!(ready.try_recv(), Ok(()));
+        assert_eq!(snapshot.lock().unwrap().take(), Some(vec![]));
+        assert!(ready.is_empty());
+        assert!(matches!(commands.try_recv(), Ok(Start::Client)));
+        assert!(matches!(commands.try_recv(), Ok(Start::Stop)));
+
+        runtime.observe_windows(vec![process(2)]);
+        assert_eq!(ready.try_recv(), Ok(()));
+        assert_eq!(snapshot.lock().unwrap().take(), Some(vec![process(2)]));
+    }
+
+    #[test]
+    fn desktop_windows_read_each_process_identity_once_per_round() {
+        let (updates, snapshot, ready) = WindowUpdates::new();
+        let process = |pid, start_ticks| Process { pid, start_ticks };
+        let first = process(1, 2);
+        let replacement = process(1, 3);
+        let second = process(2, 2);
+        let unknown = process(3, 2);
+        updates.publish(vec![unknown, first, second, first, replacement, second]);
+        ready.try_recv().unwrap();
+        let ids = snapshot.lock().unwrap().take().unwrap();
+        let app = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let mut seen = HashSet::new();
+        let groups = desktop_processes(&ids, |id| {
+            assert!(seen.insert(id), "duplicate observation of {id:?}");
+            if id == first || id == second {
+                Some(app)
+            } else if id == replacement {
+                Some(other)
+            } else {
+                None
+            }
+        });
+        assert_eq!(seen.len(), 4);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[&app], [first, second]);
+        assert_eq!(groups[&other], [replacement]);
+    }
+
+    #[test]
+    fn desktop_token_is_tied_to_the_observed_process_identity() -> anyhow::Result<()> {
+        let token = Uuid::new_v4();
+        let mut child = std::process::Command::new("/usr/bin/sleep")
+            .env("WDECK_APP_RUN_ID", token.to_string())
+            .arg("30")
+            .spawn()?;
+        let observed = launch::inspect_process(child.id()).map(|id| {
+            let stale = Process {
+                start_ticks: id.start_ticks + 1,
+                ..id
+            };
+            (desktop_token(id), desktop_token(stale))
+        });
+        let _ = child.kill();
+        child.wait()?;
+        assert_eq!(observed?, (Some(token), None));
+        Ok(())
+    }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ExitFixture {

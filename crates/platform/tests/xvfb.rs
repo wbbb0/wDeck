@@ -219,6 +219,92 @@ fn focus(connection: &RustConnection, window: Window) {
 
 #[test]
 #[ignore = "requires a private Xvfb display with XRes"]
+fn window_renames_keep_inventory_and_detect_identity_changes() {
+    let server = Server::start();
+    let (connection, root) = server.connect();
+    let renamed = window(&connection, root, b"legacy", true);
+    let other = window(&connection, root, b"unrelated", true);
+    let modern = atom(&connection, b"_NET_WM_NAME");
+    let utf8 = atom(&connection, b"UTF8_STRING");
+    let platform = spawn(Some(server.display.clone())).unwrap();
+    let snapshot = |title: &str| {
+        let Event::Windows(windows) = wait_event(&platform, |event| {
+            matches!(event, Event::Windows(windows) if windows.len() == 2
+                && windows.iter().any(|info| info.window == renamed && info.title == title))
+        }) else {
+            unreachable!()
+        };
+        windows
+    };
+    let mut expected = snapshot("legacy");
+    let index = expected
+        .iter()
+        .position(|info| info.window == renamed)
+        .unwrap();
+    assert_eq!(expected[index].pid, std::process::id());
+    assert!(expected[index].pid_verified && expected[index].mapped);
+    assert!(expected[index].start_time.is_some());
+    assert!(expected.iter().any(|info| info.window == other));
+
+    let set_name = |property: Atom, kind: Atom, value: &[u8]| {
+        connection
+            .change_property8(PropMode::REPLACE, renamed, property, kind, value)
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    for revision in 0..12 {
+        let name = format!("标题 {revision}");
+        set_name(
+            AtomEnum::WM_NAME.into(),
+            AtomEnum::STRING.into(),
+            b"legacy fallback",
+        );
+        set_name(modern, utf8, name.as_bytes());
+        expected[index].title = name.clone();
+        assert_eq!(snapshot(&name), expected);
+    }
+
+    connection
+        .delete_property(renamed, modern)
+        .unwrap()
+        .check()
+        .unwrap();
+    expected[index].title = "legacy fallback".into();
+    assert_eq!(snapshot("legacy fallback"), expected);
+
+    connection
+        .delete_property(renamed, AtomEnum::WM_NAME.into())
+        .unwrap()
+        .check()
+        .unwrap();
+    expected[index].title.clear();
+    assert_eq!(snapshot(""), expected);
+
+    let other_pid = std::process::id() + 1;
+    set(&connection, renamed, b"_NET_WM_PID", &[other_pid]);
+    set_name(modern, utf8, b"identity changed");
+    let changed = snapshot("identity changed");
+    assert_eq!(changed[index].pid, other_pid);
+    assert!(!changed[index].pid_verified);
+
+    connection.destroy_window(renamed).unwrap().check().unwrap();
+    wait_event(
+        &platform,
+        |event| matches!(event, Event::Windows(windows) if windows.len() == 1 && windows[0].window == other),
+    );
+    let later = window(&connection, root, b"new window", true);
+    wait_event(&platform, |event| {
+        matches!(event, Event::Windows(windows) if windows.iter().any(|info| {
+            info.window == later && info.title == "new window" && info.mapped && info.pid_verified
+        }))
+    });
+    platform.commands.send(Command::Shutdown).unwrap();
+    platform.thread.join().unwrap();
+}
+
+#[test]
+#[ignore = "requires a private Xvfb display with XRes"]
 fn only_proven_untyped_main_windows_can_opt_into_preview() {
     let server = Server::start();
     let (connection, root) = server.connect();

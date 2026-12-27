@@ -1340,6 +1340,9 @@ impl Runtime {
                 c.link.generation = generation;
                 c.active = active;
                 c.w.set_scene_visible(visible);
+                if !active && !visible {
+                    c.art.suspend();
+                }
                 c.task = task.clone();
                 if !retain_hold && (changed || !active || c.game_launch.is_none()) {
                     c.exit_token = None;
@@ -1380,7 +1383,10 @@ impl Runtime {
                         slint::Timer::single_shot(Duration::from_secs(8), move || {
                             RT.with(|rt| {
                                 if let Some(rt) = rt.borrow_mut().as_mut() {
-                                    if !rt.c.active && rt.c.link.generation == generation {
+                                    if !rt.c.active
+                                        && !rt.c.w.get_scene_visible()
+                                        && rt.c.link.generation == generation
+                                    {
                                         let c = &mut rt.c;
                                         c.art.clear();
                                         c.w.set_hero(Default::default());
@@ -1535,6 +1541,7 @@ impl Runtime {
             return;
         }
         let c = &mut self.c;
+        c.art.begin_frame();
         let remote_modal = c.remote.as_ref().is_some_and(|p| p.page.dialog());
         let full = c.underlay.is_some() || c.remote.as_ref().is_some_and(|p| !p.page.dialog());
         let editor = c.underlay.as_ref().or(c.remote.as_ref()).is_some_and(|p| {
@@ -1804,5 +1811,6 @@ impl Runtime {
                 c.check_anchors();
             }
         }
+        c.art.end_frame(c.active || c.w.get_scene_visible());
     }
 }

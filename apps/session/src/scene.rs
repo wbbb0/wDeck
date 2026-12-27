@@ -987,7 +987,7 @@ impl Core {
                 }) {
                     self.focus.closing = None;
                 }
-                let _ = self.run.requests.try_send(run::Start::Windows(procs));
+                self.run.observe_windows(procs);
                 self.ready_window()?;
                 self.find_launch()?;
                 if self

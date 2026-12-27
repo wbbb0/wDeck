@@ -11,7 +11,7 @@ use wdeck_protocol::{
     ConnectionInfo, Endpoint, ImportDownload, NetworkError, NetworkProtocol, RemoteSource,
 };
 use wdeck_remote::{FileVersion, Pool};
-use wdeck_workflow::{Installation, Outcome, Workflow, DRAFT_TASK};
+use wdeck_workflow::{Installation, Outcome, Workflow};
 
 fn endpoint(variable: &str, protocol: NetworkProtocol) -> Result<Endpoint> {
     Ok(Endpoint {
@@ -172,7 +172,7 @@ fn workflow_recovery(ep: Endpoint) -> Result<()> {
             .use_reader(None, &|| false, |reader| reader.list(&[]))?;
         let mut location = info.root();
         location.parts.push(folder.into());
-        w.network_source(
+        let created = w.network_source(
             &db,
             None,
             RemoteSource {
@@ -181,7 +181,10 @@ fn workflow_recovery(ep: Endpoint) -> Result<()> {
             },
             None,
         )?;
-        let started = action(&db, &mut w, DRAFT_TASK, "start")?;
+        let [Outcome::Show(draft)] = created.as_slice() else {
+            anyhow::bail!("expected source draft")
+        };
+        let started = action(&db, &mut w, draft, "start")?;
         let [Outcome::Show(key)] = started.as_slice() else {
             anyhow::bail!("fixture did not open the task");
         };
@@ -283,7 +286,7 @@ fn workflow_listed_lengths(ep: Endpoint) -> Result<()> {
     ] {
         let mut location = info.root();
         location.parts.push(folder.into());
-        w.network_source(
+        let created = w.network_source(
             &db,
             None,
             RemoteSource {
@@ -292,7 +295,10 @@ fn workflow_listed_lengths(ep: Endpoint) -> Result<()> {
             },
             None,
         )?;
-        let started = action(&db, &mut w, DRAFT_TASK, "start")?;
+        let [Outcome::Show(draft)] = created.as_slice() else {
+            anyhow::bail!("expected source draft")
+        };
+        let started = action(&db, &mut w, draft, "start")?;
         let [Outcome::Show(key)] = started.as_slice() else {
             anyhow::bail!("fixture did not open the task");
         };
@@ -399,7 +405,7 @@ fn ftp_workflow(info: ConnectionInfo) -> Result<()> {
     w.set_connections(pool.clone(), vec![info.clone()]);
     let mut location = info.root();
     location.parts.push("batch".into());
-    w.network_source(
+    let created = w.network_source(
         &db,
         None,
         RemoteSource {
@@ -408,7 +414,10 @@ fn ftp_workflow(info: ConnectionInfo) -> Result<()> {
         },
         None,
     )?;
-    let started = action(&db, &mut w, DRAFT_TASK, "start")?;
+    let [Outcome::Show(draft)] = created.as_slice() else {
+        anyhow::bail!("expected source draft")
+    };
+    let started = action(&db, &mut w, draft, "start")?;
     let [Outcome::Show(key)] = started.as_slice() else {
         anyhow::bail!("fixture did not open the task");
     };

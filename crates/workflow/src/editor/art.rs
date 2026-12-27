@@ -287,7 +287,10 @@ pub(super) fn preview(page: &mut Page, t: &Task) {
     {
         page.path("entry-path-info", "启动文件", entry);
     }
-    if t.new_import() && t.entry_options().nth(1).is_some() {
+    if t.new_import()
+        && t.entry_options()
+            .any(|(path, _)| Some(path) != t.entry.as_deref())
+    {
         page.push(action("choose-entry", "更换启动文件").off(t.pending_meta.is_some()));
     }
 }

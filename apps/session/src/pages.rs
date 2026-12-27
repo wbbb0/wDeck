@@ -1895,7 +1895,7 @@ mod tests {
     fn import_text_can_cross_a_progress_event_but_never_an_edit_or_a_new_draft() {
         let mut pages = Pages::default();
         let role = Role::Import;
-        let view = View::Import("import:draft".into());
+        let view = View::Import("import:fixture".into());
         pages.stacks.insert(role, vec![view.clone()]);
         let screen = |id: &str, rev: u64, original: &str| {
             let mut p = Page::new(id, "任务").fields([

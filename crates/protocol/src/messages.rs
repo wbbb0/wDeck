@@ -140,6 +140,7 @@ pub enum Command {
         browser: u64,
         serial: u64,
     },
+    DismissPicker,
     Select {
         purpose: Pick,
         #[serde(flatten)]

@@ -139,7 +139,14 @@ impl State {
             self.watch = None;
         }
         self.snapshots.retain(|view| view.ticket.0 != role);
-        for (_, pending) in self.pending.iter().filter(|(ticket, _)| ticket.0 == role) {
+        for (_, pending) in self
+            .pending
+            .iter_mut()
+            .filter(|(ticket, _)| ticket.0 == role)
+        {
+            if role == Role::Import {
+                pending.revoked = true;
+            }
             pending.cancel.store(true, Ordering::Release);
         }
     }
@@ -232,11 +239,17 @@ impl Core {
     }
     pub(super) fn finish_add(&mut self, key: Option<String>) -> Result<()> {
         if let Some((epoch, draft, _)) = self.network.add.take() {
-            if self.workflow.draft_id() == Some(draft) && self.ui.epoch(Role::Import) == Some(epoch)
+            let task = wdeck_workflow::task_key(draft);
+            if self.workflow.picking_network_source(&task)
+                && self.ui.epoch(Role::Import) == Some(epoch)
+                && self
+                    .last_scene
+                    .get(&Role::Import)
+                    .is_some_and(|(_, key)| key == &task)
             {
                 self.ui
                     .emit(Role::Import, Event::Network(NetworkEvent::AddFinished(key)));
-                self.go(wdeck_workflow::DRAFT_TASK)?;
+                self.go(&task)?;
             }
         }
         Ok(())
@@ -257,7 +270,10 @@ impl Core {
         }
         match cmd {
             Add if r == Role::Import => {
-                let draft = self.workflow.draft_id().ok_or(NetworkError::Changed)?;
+                let draft = self
+                    .owner_task()
+                    .and_then(|key| self.workflow.draft_id(&key))
+                    .ok_or(NetworkError::Changed)?;
                 self.network.add = Some((epoch, draft, false));
                 self.go("files")?;
             }

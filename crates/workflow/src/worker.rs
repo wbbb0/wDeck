@@ -81,6 +81,8 @@ impl Active {
 pub(crate) enum Completion {
     Preview(u64, u64, Option<storage::ImportPreview>),
     Progress(Cancellation, Progress),
+    Candidates(crate::discovery::Origin, crate::discovery::Batch),
+    DiscoveryDone(Cancellation),
     // None retires all previews from a failed extraction before another pass.
     Entry(Cancellation, u64, Option<Arc<storage::EntryPreview>>),
     Create(ImportPlan, Result<storage::PreparedJobCreation>),
@@ -314,6 +316,12 @@ pub(crate) fn dispatch(
                 Completion::Create(plan, result)
             }
             Work::Prepare(job, passwords) => {
+                let mut report_entry = crate::discovery::Reporter::new(
+                    send.clone(),
+                    key.clone(),
+                    token_end.clone(),
+                    Some(job.generation),
+                );
                 let mut options = WorkOptions {
                     rar,
                     progress: Some(progress),
@@ -357,7 +365,13 @@ pub(crate) fn dispatch(
                         .check_roots(&protected, &cancel, download.is_some())
                         .and_then(|()| {
                             if let Some(download) = &mut download {
-                                download.prepare(&job, &options, &cancel, &protected)
+                                download.prepare(
+                                    &job,
+                                    &options,
+                                    &cancel,
+                                    &protected,
+                                    &mut report_entry,
+                                )
                             } else if job.plan.mode == storage::ImportMode::Move {
                                 storage::prepare_move(
                                     &job,

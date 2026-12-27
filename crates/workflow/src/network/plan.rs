@@ -49,16 +49,29 @@ struct Scan<'a> {
     phase: Phase,
     protocol: &'a wdeck_protocol::NetworkProtocol,
     cancel: &'a Cancellation,
+    report_entry: Option<&'a mut crate::discovery::Reporter>,
 }
 
-pub(super) struct Selection {
+pub(super) struct Selection<'a> {
     mode: ImportMode,
     recovery: bool,
+    report_entry: Option<&'a mut crate::discovery::Reporter>,
 }
 
-impl Selection {
+impl<'a> Selection<'a> {
     pub fn new(mode: ImportMode, recovery: bool) -> Self {
-        Self { mode, recovery }
+        Self {
+            mode,
+            recovery,
+            report_entry: None,
+        }
+    }
+
+    pub fn report_entries(mut self, report: &'a mut crate::discovery::Reporter) -> Self {
+        if self.mode == ImportMode::Copy {
+            self.report_entry = Some(report);
+        }
+        self
     }
 }
 
@@ -89,12 +102,16 @@ impl Plan {
         reader: &mut Reader,
         source: &RemoteSource,
         protocol: &wdeck_protocol::NetworkProtocol,
-        selection: Selection,
+        selection: Selection<'_>,
         limits: storage::Limits,
         previous: Option<&[Entry]>,
         cancel: &Cancellation,
     ) -> Result<Self> {
-        let Selection { mode, recovery } = selection;
+        let Selection {
+            mode,
+            recovery,
+            report_entry,
+        } = selection;
         let parts = &source.location.parts;
         let name = parts.last().ok_or(NetworkError::Invalid)?;
         let listing = reader
@@ -121,6 +138,7 @@ impl Plan {
             phase,
             protocol,
             cancel,
+            report_entry,
         };
         scan.hash.update(b"wDeck download plan 1");
         scan.hash.update(serde_json::to_vec(&(source, mode))?);
@@ -229,10 +247,16 @@ impl Scan<'_> {
             let next = local.join(&item.name);
             self.push(&next, item, evidence(&listing, i, item, self.protocol))?;
             if item.directory {
+                if let Some(report) = &mut self.report_entry {
+                    report.flush(false);
+                }
                 let mut remote = source.to_vec();
                 remote.push(item.name.clone());
                 self.tree(reader, &remote, &next)?;
             }
+        }
+        if let Some(report) = &mut self.report_entry {
+            report.flush(false);
         }
         Ok(())
     }
@@ -301,6 +325,11 @@ impl Scan<'_> {
                 verify_listing(&[], &[item], self.phase)?;
             }
         } else {
+            if !item.directory {
+                if let Some(report) = &mut self.report_entry {
+                    report.record(local);
+                }
+            }
             self.entries.push(Entry {
                 local: local.into(),
                 item: item.clone(),
@@ -433,6 +462,7 @@ mod tests {
             phase: Phase::DirectoryScan,
             protocol: &wdeck_protocol::NetworkProtocol::default(),
             cancel: &cancel,
+            report_entry: None,
         };
         let item = RemoteItem {
             name: "queued".into(),

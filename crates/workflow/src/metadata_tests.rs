@@ -7,6 +7,7 @@ use wdeck_metadata::{
 struct Fixture {
     workflow: Workflow,
     db: Connection,
+    key: String,
     requests: Receiver<(String, u64, Action)>,
 }
 
@@ -16,18 +17,19 @@ impl Fixture {
         let mut workflow = Workflow::open(&db, "/library".into(), "/cache".into())?;
         let (sender, requests) = unbounded();
         workflow.test_metadata_requests = Some(sender);
-        workflow.add_from(
+        let key = shown_task(workflow.add_from(
             &db,
             PickedPath {
                 entry_hint: None,
                 path: "/fixtures/星の記憶　简体中文版/setup.exe".into(),
                 directory: false,
             },
-        )?;
-        workflow.transition(&db, DRAFT_TASK, Step::Metadata)?;
+        )?);
+        workflow.transition(&db, &key, Step::Metadata)?;
         Ok(Self {
             workflow,
             db,
+            key,
             requests,
         })
     }
@@ -37,7 +39,7 @@ impl Fixture {
         assert!(page.accepts(page.revision, field, value), "{field}");
         self.workflow.field(
             &self.db,
-            DRAFT_TASK,
+            &self.key,
             page.revision,
             field,
             value.into(),
@@ -47,7 +49,7 @@ impl Fixture {
     }
 
     fn page(&self) -> Page {
-        self.workflow.page(DRAFT_TASK).unwrap()
+        self.workflow.page(&self.key).unwrap()
     }
 
     fn no_request(&self) {
@@ -56,11 +58,15 @@ impl Fixture {
 
     fn request(&self) -> (u64, Action) {
         let (key, token, action) = self.requests.try_recv().unwrap();
-        assert_eq!(key, DRAFT_TASK);
+        assert_eq!(key, self.key);
         (token, action)
     }
 
-    fn reply(&mut self, key: &str, token: u64, result: Result<Metadata>) -> Result<()> {
+    fn reply(&mut self, token: u64, result: Result<Metadata>) -> Result<()> {
+        self.reply_for(&self.key.clone(), token, result)
+    }
+
+    fn reply_for(&mut self, key: &str, token: u64, result: Result<Metadata>) -> Result<()> {
         self.workflow.handle(
             &self.db,
             WorkerEvent {
@@ -76,7 +82,7 @@ impl Fixture {
 #[test]
 fn steam_library_images_require_an_explicit_request_and_never_bind_metadata() -> Result<()> {
     let mut f = Fixture::new()?;
-    let t = f.workflow.task(DRAFT_TASK)?;
+    let t = f.workflow.task(&f.key)?;
     t.editor.native_steam = Some(2492660);
     t.query = "2048".into();
     f.field("tab-prev", "")?;
@@ -98,7 +104,6 @@ fn steam_library_images_require_an_explicit_request_and_never_bind_metadata() ->
     w.id = "steamcmd:2492660".into();
     w.matched_by = MatchBasis::ExplicitWorkId;
     f.reply(
-        DRAFT_TASK,
         token,
         Ok(Metadata::Works(
             1,
@@ -110,12 +115,12 @@ fn steam_library_images_require_an_explicit_request_and_never_bind_metadata() ->
     )?;
     let (token, action) = f.request();
     assert!(matches!(action,Action::Vndb(_,ref i,false,_) if i==&candidate));
-    f.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &candidate)))?;
+    f.reply(token, Ok(image_reply(Slot::Cover, &candidate)))?;
     f.field("picture-0", "")?;
     f.field("as-logo", "")?;
     f.field("remove-library-assets", "")?;
     assert!(f.page().field("picture-0").is_none());
-    let t = f.workflow.task(DRAFT_TASK)?;
+    let t = f.workflow.task(&f.key)?;
     assert!(t.details.sources.is_empty() && t.editor.other.is_empty() && t.work.is_none());
     assert!(!t.art.logo.is_empty());
     f.no_request();
@@ -274,7 +279,7 @@ fn gallery_loads_vndb_editions_from_bound_import_and_continues_after_a_missing_c
     let library = source.path().join("library");
     std::fs::create_dir(&library)?;
     std::fs::write(&local, b"fixture")?;
-    let task = fixture.workflow.task(DRAFT_TASK)?;
+    let task = fixture.workflow.task(&fixture.key)?;
     let plan = ImportPlan {
         source: local,
         mode: ImportMode::Copy,
@@ -303,7 +308,6 @@ fn gallery_loads_vndb_editions_from_bound_import_and_continues_after_a_missing_c
     let original = cover(128609);
     let newer = cover(136197);
     fixture.reply(
-        DRAFT_TASK,
         token,
         Ok(Metadata::Works(
             1,
@@ -315,14 +319,13 @@ fn gallery_loads_vndb_editions_from_bound_import_and_continues_after_a_missing_c
     )?;
     let (token, action) = fixture.request();
     assert!(matches!(action, Action::Vndb(_, candidate, false, _) if candidate == original));
-    fixture.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &original)))?;
+    fixture.reply(token, Ok(image_reply(Slot::Cover, &original)))?;
 
     fixture.field("releases", "")?;
     let (token, action) = fixture.request();
     assert!(matches!(action, Action::Releases(id, 1) if id == "v62721"));
     assert!(fixture.page().field("releases").unwrap().disabled);
     fixture.reply(
-        DRAFT_TASK,
         token + 1,
         Ok(Metadata::Releases(
             1,
@@ -334,7 +337,6 @@ fn gallery_loads_vndb_editions_from_bound_import_and_continues_after_a_missing_c
     )?;
     assert!(fixture.page().field("releases").unwrap().disabled);
     fixture.reply(
-        DRAFT_TASK,
         token,
         Ok(Metadata::Releases(
             1,
@@ -354,7 +356,6 @@ fn gallery_loads_vndb_editions_from_bound_import_and_continues_after_a_missing_c
         && candidate.release_id.as_deref() == Some("r149759"))
     );
     fixture.reply(
-        DRAFT_TASK,
         token,
         Err(wdeck_metadata::MetadataError::ProviderResponseInvalid.into()),
     )?;
@@ -365,7 +366,6 @@ fn gallery_loads_vndb_editions_from_bound_import_and_continues_after_a_missing_c
     assert!(matches!(action, Action::Releases(id, 2) if id == "v62721"));
     let later = cover(140000);
     fixture.reply(
-        DRAFT_TASK,
         token,
         Ok(Metadata::Releases(
             2,
@@ -380,9 +380,9 @@ fn gallery_loads_vndb_editions_from_bound_import_and_continues_after_a_missing_c
         panic!("later cover not scheduled")
     };
     assert_eq!(candidate.id, later.id);
-    fixture.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &candidate)))?;
+    fixture.reply(token, Ok(image_reply(Slot::Cover, &candidate)))?;
     fixture.no_request();
-    assert_eq!(fixture.workflow.tasks[DRAFT_TASK].step, Step::Preparing);
+    assert_eq!(fixture.workflow.tasks[&fixture.key].step, Step::Preparing);
     Ok(())
 }
 
@@ -393,20 +393,19 @@ fn invalid_cover_skips_to_the_next_unrated_candidate_then_allows_retry() -> Resu
     let second = image(11, Visibility::Unknown);
     fixture
         .workflow
-        .task(DRAFT_TASK)?
+        .task(&fixture.key)?
         .match_work(work(4, vec![first.clone(), second.clone()]));
     fixture.field("tab-prev", "")?;
     fixture.field("tab-prev", "")?;
     let (token, request) = fixture.request();
     assert!(matches!(request, Action::Vndb(_, candidate, false, _) if candidate == first));
     fixture.reply(
-        DRAFT_TASK,
         token,
         Err(wdeck_metadata::MetadataError::InvalidImage.into()),
     )?;
     let (token, request) = fixture.request();
     assert!(matches!(request, Action::Vndb(_, candidate, false, _) if candidate == second));
-    fixture.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &second)))?;
+    fixture.reply(token, Ok(image_reply(Slot::Cover, &second)))?;
     fixture.no_request();
     assert!(fixture
         .page()
@@ -429,13 +428,13 @@ fn refreshing_releases_resets_gallery_and_upgraded_rating_hides_cached_thumbnail
     pictures.extend((11..22).map(|id| image(id, Visibility::Sensitive)));
     fixture
         .workflow
-        .task(DRAFT_TASK)?
+        .task(&fixture.key)?
         .match_work(work(4, pictures));
     fixture.field("tab-prev", "")?;
     fixture.field("tab-prev", "")?;
     let (token, request) = fixture.request();
     assert!(matches!(request, Action::Vndb(_, candidate, false, _) if candidate == unknown));
-    fixture.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &unknown)))?;
+    fixture.reply(token, Ok(image_reply(Slot::Cover, &unknown)))?;
     fixture.field("next-vndb", "")?;
     fixture.field("releases", "")?;
     let (token, _) = fixture.request();
@@ -445,7 +444,6 @@ fn refreshing_releases_resets_gallery_and_upgraded_rating_hides_cached_thumbnail
         ..unknown
     };
     fixture.reply(
-        DRAFT_TASK,
         token,
         Ok(Metadata::Releases(
             1,
@@ -487,7 +485,6 @@ fn local_candidate_requires_query_action_and_fourth_work_is_selectable() -> Resu
     let (token, action) = fixture.request();
     assert!(matches!(action, Action::Lookup(query, 1) if query.text() == "星の記憶 简体中文版"));
     fixture.reply(
-        DRAFT_TASK,
         token,
         Ok(Metadata::Works(
             1,
@@ -501,9 +498,9 @@ fn local_candidate_requires_query_action_and_fourth_work_is_selectable() -> Resu
     fixture.field("name", "原有手填标题")?;
     fixture.field("maker", "原有手填制作组")?;
     fixture.field("tab-prev", "")?;
-    fixture.workflow.task(DRAFT_TASK)?.art.cover = "/cache/authorized.png".into();
+    fixture.workflow.task(&fixture.key)?.art.cover = "/cache/authorized.png".into();
     fixture.field("work-3", "")?;
-    let t = &fixture.workflow.tasks[DRAFT_TASK];
+    let t = &fixture.workflow.tasks[&fixture.key];
     assert_eq!(t.name, "原有手填标题");
     assert_eq!(t.maker, "原有手填制作组");
     assert_eq!(t.work.as_ref().unwrap().id, "v4");
@@ -514,18 +511,17 @@ fn local_candidate_requires_query_action_and_fourth_work_is_selectable() -> Resu
     fixture.field("tab-next", "")?;
     fixture.field("pick-name", "")?;
     fixture.field("value-0", "")?;
-    assert_eq!(fixture.workflow.tasks[DRAFT_TASK].name, "星の記憶");
+    assert_eq!(fixture.workflow.tasks[&fixture.key].name, "星の記憶");
     fixture.field("tab-prev", "")?;
     fixture.field("chosen-vndb", "")?;
     fixture.field("undo-fields", "")?;
-    assert_eq!(fixture.workflow.tasks[DRAFT_TASK].name, "原有手填标题");
+    assert_eq!(fixture.workflow.tasks[&fixture.key].name, "原有手填标题");
     fixture.field("chosen-vndb", "")?;
     fixture.field("remove-vndb", "")?;
-    assert!(fixture.workflow.tasks[DRAFT_TASK].work.is_none());
+    assert!(fixture.workflow.tasks[&fixture.key].work.is_none());
     fixture.field("search-vndb", "")?;
     let (retry, _) = fixture.request();
     fixture.reply(
-        DRAFT_TASK,
         retry,
         Ok(Metadata::Works(
             1,
@@ -536,7 +532,7 @@ fn local_candidate_requires_query_action_and_fourth_work_is_selectable() -> Resu
         )),
     )?;
     assert_eq!(
-        fixture.workflow.tasks[DRAFT_TASK].details.sources["vndb"],
+        fixture.workflow.tasks[&fixture.key].details.sources["vndb"],
         "v4"
     );
     fixture.field("works-next", "")?;
@@ -544,7 +540,6 @@ fn local_candidate_requires_query_action_and_fourth_work_is_selectable() -> Resu
     assert!(matches!(action, Action::Lookup(_, 2)));
     fixture.field("query", "自訂資料、てすと！")?;
     fixture.reply(
-        DRAFT_TASK,
         token,
         Ok(Metadata::Works(
             2,
@@ -555,7 +550,7 @@ fn local_candidate_requires_query_action_and_fourth_work_is_selectable() -> Resu
         )),
     )?;
     assert_eq!(
-        fixture.workflow.tasks[DRAFT_TASK]
+        fixture.workflow.tasks[&fixture.key]
             .current_results()
             .unwrap()
             .works[0]
@@ -570,14 +565,13 @@ fn local_candidate_requires_query_action_and_fourth_work_is_selectable() -> Resu
     let (token, action) = fixture.request();
     assert!(matches!(action, Action::Lookup(query, 1) if query.text() == "r812"));
     fixture.reply(
-        DRAFT_TASK,
         token,
         Err(wdeck_metadata::MetadataError::NetworkUnavailable.into()),
     )?;
     fixture.field("tab-next", "")?;
     fixture.field("name", "手工填写・星の物語！")?;
     assert_eq!(
-        fixture.workflow.tasks[DRAFT_TASK].name,
+        fixture.workflow.tasks[&fixture.key].name,
         "手工填写・星の物語！"
     );
     fixture.no_request();
@@ -589,10 +583,10 @@ fn metadata_dropdowns_preserve_progress_and_keep_manual_management() -> Result<(
     let mut f = Fixture::new()?;
     let mut w = work(2, vec![]);
     w.aliases = vec!["别名一".into(), "别名二".into()];
-    f.workflow.task(DRAFT_TASK)?.match_work(w);
+    f.workflow.task(&f.key)?.match_work(w);
     f.field("step-1", "")?;
     let old = f.page();
-    f.workflow.task(DRAFT_TASK)?.bump();
+    f.workflow.task(&f.key)?.bump();
     let next = f.page();
     for key in ["category", "name", "released", "aliases"] {
         assert!(old.preserves_edit(&next, key), "{key}");
@@ -603,27 +597,24 @@ fn metadata_dropdowns_preserve_progress_and_keep_manual_management() -> Result<(
     f.field("pick-aliases", "")?;
     f.field("value-1", "")?;
     assert_eq!(
-        f.workflow.tasks[DRAFT_TASK].details.aliases,
+        f.workflow.tasks[&f.key].details.aliases,
         ["别名一", "别名二"]
     );
     f.field("pick-aliases", "")?;
     f.field("drop-alias-0", "")?;
     f.field("back", "")?;
     f.field("aliases", "别名二 / 手动 / 手动")?;
-    assert_eq!(
-        f.workflow.tasks[DRAFT_TASK].details.aliases,
-        ["别名二", "手动"]
-    );
+    assert_eq!(f.workflow.tasks[&f.key].details.aliases, ["别名二", "手动"]);
     f.field("pick-released", "")?;
     f.field("value-0", "")?;
-    assert_eq!(f.workflow.tasks[DRAFT_TASK].details.released, "2002-01-01");
+    assert_eq!(f.workflow.tasks[&f.key].details.released, "2002-01-01");
     Ok(())
 }
 
 #[test]
 fn parked_gallery_waits_for_actual_resume_before_requesting_more_images() -> Result<()> {
     let mut f = Fixture::new()?;
-    f.workflow.task(DRAFT_TASK)?.match_work(work(
+    f.workflow.task(&f.key)?.match_work(work(
         4,
         vec![
             image(10, Visibility::Unknown),
@@ -636,14 +627,14 @@ fn parked_gallery_waits_for_actual_resume_before_requesting_more_images() -> Res
         panic!("first preview")
     };
     assert!(matches!(
-        f.workflow.back(&f.db, DRAFT_TASK)?.as_slice(),
+        f.workflow.back(&f.db, &f.key)?.as_slice(),
         [Outcome::Dismiss(_)]
     ));
-    f.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &first)))?;
+    f.reply(token, Ok(image_reply(Slot::Cover, &first)))?;
     f.no_request();
-    f.workflow.resume_gallery(DRAFT_TASK)?;
+    f.workflow.resume_gallery(&f.key)?;
     assert!(matches!(f.request().1,Action::Vndb(_,next,false,_) if next!=first));
-    f.workflow.resume_gallery(DRAFT_TASK)?;
+    f.workflow.resume_gallery(&f.key)?;
     f.no_request();
     Ok(())
 }
@@ -651,7 +642,7 @@ fn parked_gallery_waits_for_actual_resume_before_requesting_more_images() -> Res
 #[test]
 fn gallery_timeout_leaves_local_actions_available_until_explicit_retry() -> Result<()> {
     let mut fixture = Fixture::new()?;
-    fixture.workflow.task(DRAFT_TASK)?.match_work(work(
+    fixture.workflow.task(&fixture.key)?.match_work(work(
         4,
         vec![
             image(10, Visibility::Visible),
@@ -664,11 +655,7 @@ fn gallery_timeout_leaves_local_actions_available_until_explicit_retry() -> Resu
     let Action::Vndb(_, first, false, _) = action else {
         panic!("auto preview")
     };
-    fixture.reply(
-        DRAFT_TASK,
-        token,
-        Err(wdeck_metadata::MetadataError::TimedOut.into()),
-    )?;
+    fixture.reply(token, Err(wdeck_metadata::MetadataError::TimedOut.into()))?;
     fixture.no_request();
     let page = fixture.page();
     assert!(page.error.contains("图片下载超时"));
@@ -676,7 +663,7 @@ fn gallery_timeout_leaves_local_actions_available_until_explicit_retry() -> Resu
     fixture.field("picture-0", "")?;
     let (token, action) = fixture.request();
     assert!(matches!(action, Action::Vndb(_, ref image, false, _) if image == &first));
-    fixture.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &first)))?;
+    fixture.reply(token, Ok(image_reply(Slot::Cover, &first)))?;
     assert!(fixture.page().field("as-cover").is_some());
     fixture.field("as-cover", "")?;
     assert!(matches!(fixture.request().1, Action::Vndb(_, ref image, false, _) if image != &first));
@@ -689,7 +676,7 @@ fn hidden_candidates_require_individual_consents_and_preview_remains_reversible(
     let sensitive = image(10, Visibility::Sensitive);
     let unknown = image(11, Visibility::Unknown);
     let screenshot = image(12, Visibility::Spoiler);
-    fixture.workflow.task(DRAFT_TASK)?.match_work(work(
+    fixture.workflow.task(&fixture.key)?.match_work(work(
         4,
         vec![sensitive.clone(), unknown.clone(), screenshot],
     ));
@@ -700,7 +687,7 @@ fn hidden_candidates_require_individual_consents_and_preview_remains_reversible(
     assert!(
         matches!(action, Action::Vndb(Slot::Cover, candidate, false, _) if candidate == unknown)
     );
-    fixture.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &unknown)))?;
+    fixture.reply(token, Ok(image_reply(Slot::Cover, &unknown)))?;
     fixture.no_request();
     fixture.field("picture-0", "")?;
     assert!(fixture.page().field("as-cover").is_some());
@@ -710,7 +697,10 @@ fn hidden_candidates_require_individual_consents_and_preview_remains_reversible(
     assert!(fixture.page().field("reveal-preview").is_some());
     assert!(fixture.page().field("tab-prev").is_none());
     fixture.field("reveal-cancel", "")?;
-    assert!(fixture.workflow.tasks[DRAFT_TASK].editor.loading.is_none());
+    assert!(fixture.workflow.tasks[&fixture.key]
+        .editor
+        .loading
+        .is_none());
     fixture.no_request();
     fixture.field("picture-1", "")?;
     fixture.field("reveal-preview", "")?;
@@ -718,57 +708,53 @@ fn hidden_candidates_require_individual_consents_and_preview_remains_reversible(
     let Action::Vndb(_, candidate, true, _) = action else {
         panic!("consent was not scoped")
     };
-    fixture.reply(
-        DRAFT_TASK,
-        token + 1,
-        Ok(image_reply(Slot::Cover, &candidate)),
-    )?;
-    assert!(fixture.workflow.tasks[DRAFT_TASK].preview.is_none());
-    fixture.reply(DRAFT_TASK, token, Ok(image_reply(Slot::Cover, &candidate)))?;
+    fixture.reply(token + 1, Ok(image_reply(Slot::Cover, &candidate)))?;
+    assert!(fixture.workflow.tasks[&fixture.key].preview.is_none());
+    fixture.reply(token, Ok(image_reply(Slot::Cover, &candidate)))?;
     assert!(fixture.page().field("as-cover").is_some());
     fixture.field("as-cover", "")?;
     fixture.field("picture-1", "")?;
     fixture.no_request();
     fixture.field("as-hero", "")?;
-    let art = &fixture.workflow.tasks[DRAFT_TASK].art;
+    let art = &fixture.workflow.tasks[&fixture.key].art;
     assert!(!art.cover.is_empty());
     assert_eq!(art.cover, art.hero);
     for key in ["as-logo", "as-icon"] {
         fixture.field("picture-1", "")?;
         fixture.field(key, "")?;
     }
-    let art = &fixture.workflow.tasks[DRAFT_TASK].art;
+    let art = &fixture.workflow.tasks[&fixture.key].art;
     assert_eq!(art.cover, art.logo);
     assert_eq!(art.cover, art.icon);
     fixture.field("picture-1", "")?;
     fixture.field("unset-hero", "")?;
-    assert!(fixture.workflow.tasks[DRAFT_TASK].art.hero.is_empty());
-    assert!(!fixture.workflow.tasks[DRAFT_TASK].art.cover.is_empty());
+    assert!(fixture.workflow.tasks[&fixture.key].art.hero.is_empty());
+    assert!(!fixture.workflow.tasks[&fixture.key].art.cover.is_empty());
     fixture.field("step-3", "")?;
     assert!(fixture.page().recent.unwrap().art.hero.is_empty());
     fixture.field("step-2", "")?;
     fixture.field("undo-art", "")?;
-    assert!(!fixture.workflow.tasks[DRAFT_TASK].art.hero.is_empty());
-    let before = fixture.workflow.tasks[DRAFT_TASK].art.clone();
-    let origins = fixture.workflow.tasks[DRAFT_TASK]
+    assert!(!fixture.workflow.tasks[&fixture.key].art.hero.is_empty());
+    let before = fixture.workflow.tasks[&fixture.key].art.clone();
+    let origins = fixture.workflow.tasks[&fixture.key]
         .details
         .provenance
         .clone();
     fixture.field("picture-1", "")?;
     fixture.field("unset-all", "")?;
     assert!(
-        fixture.workflow.tasks[DRAFT_TASK].art.cover.is_empty()
-            && fixture.workflow.tasks[DRAFT_TASK].art.hero.is_empty()
+        fixture.workflow.tasks[&fixture.key].art.cover.is_empty()
+            && fixture.workflow.tasks[&fixture.key].art.hero.is_empty()
     );
     fixture.field("undo-art", "")?;
-    assert_eq!(fixture.workflow.tasks[DRAFT_TASK].art, before);
+    assert_eq!(fixture.workflow.tasks[&fixture.key].art, before);
     assert_eq!(
-        fixture.workflow.tasks[DRAFT_TASK].details.provenance,
+        fixture.workflow.tasks[&fixture.key].details.provenance,
         origins
     );
     let data: String = fixture.db.query_row(
         "SELECT data FROM workflow_tasks WHERE task_key=?",
-        [DRAFT_TASK],
+        [&fixture.key],
         |r| r.get(0),
     )?;
     assert!(!data.contains("preview.png") && !data.contains("t.vndb.org"));
@@ -783,7 +769,6 @@ fn lookup_page_one_failed_return_retains_page_two_until_retry_succeeds() -> Resu
         let (token, action) = fixture.request();
         assert!(matches!(action, Action::Lookup(_, requested) if requested == page));
         fixture.reply(
-            DRAFT_TASK,
             token,
             Ok(Metadata::Works(
                 page,
@@ -801,17 +786,15 @@ fn lookup_page_one_failed_return_retains_page_two_until_retry_succeeds() -> Resu
     let (token, action) = fixture.request();
     assert!(matches!(action, Action::Lookup(_, 1)));
     fixture.reply(
-        DRAFT_TASK,
         token,
         Err(wdeck_metadata::MetadataError::NetworkUnavailable.into()),
     )?;
-    let task = &fixture.workflow.tasks[DRAFT_TASK];
+    let task = &fixture.workflow.tasks[&fixture.key];
     assert_eq!(task.current_results().unwrap().page, 2);
     assert_eq!(task.current_results().unwrap().works[0].id, "v7");
     fixture.field("works-prev", "")?;
     let (token, _) = fixture.request();
     fixture.reply(
-        DRAFT_TASK,
         token,
         Ok(Metadata::Works(
             1,
@@ -822,7 +805,7 @@ fn lookup_page_one_failed_return_retains_page_two_until_retry_succeeds() -> Resu
         )),
     )?;
     assert_eq!(
-        fixture.workflow.tasks[DRAFT_TASK]
+        fixture.workflow.tasks[&fixture.key]
             .current_results()
             .unwrap()
             .works[0]
@@ -834,7 +817,7 @@ fn lookup_page_one_failed_return_retains_page_two_until_retry_succeeds() -> Resu
 }
 
 #[test]
-fn editing_and_replacing_draft_cannot_dispatch_past_its_blocked_worker() -> Result<()> {
+fn a_blocked_metadata_worker_stays_with_its_original_task() -> Result<()> {
     let mut fixture = Fixture::new()?;
     fixture.field("search-vndb", "")?;
     let (blocked, _) = fixture.request();
@@ -844,7 +827,7 @@ fn editing_and_replacing_draft_cannot_dispatch_past_its_blocked_worker() -> Resu
         assert!(page.field("query-id").is_none());
         fixture.workflow.field(
             &fixture.db,
-            DRAFT_TASK,
+            &fixture.key,
             page.revision,
             "search-vndb",
             String::new(),
@@ -857,19 +840,26 @@ fn editing_and_replacing_draft_cannot_dispatch_past_its_blocked_worker() -> Resu
         fixture.field("query", &format!("更正 {index}"))?;
         assert_blocked(&mut fixture)?;
     }
-    fixture.workflow.cancel(&fixture.db, DRAFT_TASK)?;
-    assert!(fixture.workflow.busy());
-    let old_page_exists = fixture.workflow.page(DRAFT_TASK).is_some();
-    assert!(!old_page_exists);
-    fixture.workflow.add(&fixture.db)?;
     fixture
         .workflow
-        .transition(&fixture.db, DRAFT_TASK, Step::Metadata)?;
+        .transition(&fixture.db, &fixture.key, Step::Source)?;
+    fixture.workflow.cancel(&fixture.db, &fixture.key)?;
+    assert!(fixture.workflow.busy());
+    assert!(fixture.workflow.page(&fixture.key).is_none());
+    let next = shown_task(fixture.workflow.add(&fixture.db)?);
+    let old = std::mem::replace(&mut fixture.key, next);
+    fixture
+        .workflow
+        .transition(&fixture.db, &fixture.key, Step::Metadata)?;
     fixture.field("query", "新草稿")?;
+    fixture.field("search-vndb", "")?;
+    let (later, action) = fixture.request();
+    assert!(matches!(action, Action::Lookup(query, 1) if query.text() == "新草稿"));
+    assert_ne!(blocked, later);
     assert_blocked(&mut fixture)?;
     let revision = fixture.page().revision;
-    fixture.reply(
-        DRAFT_TASK,
+    fixture.reply_for(
+        &old,
         blocked,
         Ok(Metadata::Works(
             1,
@@ -879,13 +869,11 @@ fn editing_and_replacing_draft_cannot_dispatch_past_its_blocked_worker() -> Resu
             },
         )),
     )?;
-    assert!(fixture.page().revision > revision);
-    assert!(!fixture.workflow.busy());
+    assert_eq!(fixture.page().revision, revision);
+    assert!(fixture.workflow.busy());
     assert!(fixture.page().field("work-0").is_none());
-    fixture.field("search-vndb", "")?;
-    let (later, action) = fixture.request();
-    assert!(matches!(action, Action::Lookup(query, 1) if query.text() == "新草稿"));
-    assert_ne!(blocked, later);
+    fixture.reply(later, Ok(Metadata::Works(1, WorkPage::default())))?;
+    assert!(!fixture.workflow.busy());
     Ok(())
 }
 
@@ -913,12 +901,12 @@ fn blocked_workers_reserve_at_most_four_global_slots() -> Result<()> {
             );
             assert!(fixture.workflow.tasks[&key].message.contains("已满"));
             let (owner, token) = &workers[0];
-            fixture.reply(&key, *token, Ok(Metadata::Works(1, WorkPage::default())))?;
+            fixture.reply_for(&key, *token, Ok(Metadata::Works(1, WorkPage::default())))?;
             assert_eq!(
                 fixture.workflow.metadata_workers.len(),
                 MAX_METADATA_WORKERS
             );
-            fixture.reply(owner, *token, Ok(Metadata::Works(1, WorkPage::default())))?;
+            fixture.reply_for(owner, *token, Ok(Metadata::Works(1, WorkPage::default())))?;
             let retry = ApprovedQuery::new("fixture retry").unwrap();
             fixture.workflow.metadata(&key, Action::Lookup(retry, 1))?;
             assert_eq!(fixture.requests.try_recv()?.0, key);
@@ -937,18 +925,18 @@ fn draft_geometry_and_private_terms_are_not_part_of_the_restart_plan() -> Result
     f.field("released", "2023-02-29")?;
     assert!(f.page().field("released").is_some());
     f.field("released", "2024-02-29")?;
-    assert_eq!(f.workflow.tasks[DRAFT_TASK].details.released, "2024-02-29");
-    f.workflow.task(DRAFT_TASK)?.mode = ImportMode::Copy;
+    assert_eq!(f.workflow.tasks[&f.key].details.released, "2024-02-29");
+    f.workflow.task(&f.key)?.mode = ImportMode::Copy;
     f.field("step-3", "")?;
     assert!(f.page().field("use-title").is_none());
     f.field("art-next", "")?;
     let data: String = f.db.query_row(
         "SELECT data FROM workflow_tasks WHERE task_key=?",
-        [DRAFT_TASK],
+        [&f.key],
         |r| r.get(0),
     )?;
     assert!(!data.contains("private") && !data.contains("RPG") && !data.contains("2024-02-29"));
-    let live = &f.workflow.tasks[DRAFT_TASK];
+    let live = &f.workflow.tasks[&f.key];
     assert_eq!(live.destination_name, "specific private name");
     assert_eq!(live.category, "RPG");
     Ok(())
@@ -964,7 +952,7 @@ fn maker_clear_is_sticky_and_bad_lookup_cannot_relabel_results() -> Result<()> {
         developer: true,
         publisher: false,
     });
-    let t = f.workflow.task(DRAFT_TASK)?;
+    let t = f.workflow.task(&f.key)?;
     t.match_work(candidate);
     t.maker = "old".into();
     let folder = t.destination_name.clone();
@@ -972,7 +960,7 @@ fn maker_clear_is_sticky_and_bad_lookup_cannot_relabel_results() -> Result<()> {
     f.field("pick-maker", "")?;
     f.field("add-maker", "")?;
     f.field("value-0", "")?;
-    assert_eq!(f.workflow.tasks[DRAFT_TASK].details.makers.len(), 2);
+    assert_eq!(f.workflow.tasks[&f.key].details.makers.len(), 2);
     f.field("step-0", "")?;
     f.field("chosen-vndb", "")?;
     f.field("undo-fields", "")?;
@@ -983,10 +971,10 @@ fn maker_clear_is_sticky_and_bad_lookup_cannot_relabel_results() -> Result<()> {
     f.field("chosen-vndb", "")?;
     f.field("fill-preview", "")?;
     f.field("fill", "")?;
-    assert!(f.workflow.tasks[DRAFT_TASK].maker.is_empty());
-    assert_eq!(f.workflow.tasks[DRAFT_TASK].destination_name, folder);
+    assert!(f.workflow.tasks[&f.key].maker.is_empty());
+    assert_eq!(f.workflow.tasks[&f.key].destination_name, folder);
     f.field("query", "steam:620")?;
-    let t = f.workflow.task(DRAFT_TASK)?;
+    let t = f.workflow.task(&f.key)?;
     t.editor.provider = Some(wdeck_metadata::Provider::Steam);
     t.editor
         .searches
@@ -996,49 +984,49 @@ fn maker_clear_is_sticky_and_bad_lookup_cannot_relabel_results() -> Result<()> {
         .push(work(3, vec![]));
     f.field("source-bangumi", "")?;
     f.field("search-bangumi", "")?;
-    assert!(f.workflow.tasks[DRAFT_TASK]
+    assert!(f.workflow.tasks[&f.key]
         .current_results()
         .is_none_or(|r| r.works.is_empty()));
-    assert!(f.workflow.tasks[DRAFT_TASK].work.is_some());
+    assert!(f.workflow.tasks[&f.key].work.is_some());
     Ok(())
 }
 
 #[test]
 fn resume_source_and_refill_after_undo() -> Result<()> {
     let mut f = Fixture::new()?;
-    f.workflow.transition(&f.db, DRAFT_TASK, Step::Source)?;
+    f.workflow.transition(&f.db, &f.key, Step::Source)?;
     f.workflow = Workflow::open(&f.db, "/library".into(), "/cache".into())?;
-    let draft = f.workflow.task(DRAFT_TASK)?;
+    let draft = f.workflow.task(&f.key)?;
     let before = draft.name.clone();
     assert!(!before.is_empty() && draft.editor.auto_title);
     assert_eq!(draft.query, before);
-    f.workflow.transition(&f.db, DRAFT_TASK, Step::Metadata)?;
-    f.workflow.task(DRAFT_TASK)?.match_work(work(1, vec![]));
+    f.workflow.transition(&f.db, &f.key, Step::Metadata)?;
+    f.workflow.task(&f.key)?.match_work(work(1, vec![]));
     f.field("chosen-vndb", "")?;
     f.field("fill-preview", "")?;
     f.field("fill", "")?;
-    assert_eq!(f.workflow.tasks[DRAFT_TASK].name, "星の記憶");
+    assert_eq!(f.workflow.tasks[&f.key].name, "星の記憶");
     f.field("chosen-vndb", "")?;
     f.field("undo-fields", "")?;
-    assert_eq!(f.workflow.tasks[DRAFT_TASK].name, before);
-    assert!(f.workflow.tasks[DRAFT_TASK].editor.auto_title);
+    assert_eq!(f.workflow.tasks[&f.key].name, before);
+    assert!(f.workflow.tasks[&f.key].editor.auto_title);
     f.field("chosen-vndb", "")?;
     f.field("fill-preview", "")?;
     f.field("fill", "")?;
-    assert_eq!(f.workflow.tasks[DRAFT_TASK].name, "星の記憶");
+    assert_eq!(f.workflow.tasks[&f.key].name, "星の記憶");
     Ok(())
 }
 
 #[test]
 fn undoing_fill_keeps_later_manual_text_and_bindings() -> Result<()> {
     let mut f = Fixture::new()?;
-    let draft = f.workflow.task(DRAFT_TASK)?;
+    let draft = f.workflow.task(&f.key)?;
     draft.editor.auto_title = true;
     draft.match_work(work(1, vec![]));
     f.field("chosen-vndb", "")?;
     f.field("fill-preview", "")?;
     f.field("fill", "")?;
-    assert_eq!(f.workflow.tasks[DRAFT_TASK].details.released, "2001-01-01");
+    assert_eq!(f.workflow.tasks[&f.key].details.released, "2001-01-01");
     f.field("step-1", "")?;
     f.field("name", "保留手动修改")?;
     f.field("aliases", "甲 / 乙")?;
@@ -1047,7 +1035,7 @@ fn undoing_fill_keeps_later_manual_text_and_bindings() -> Result<()> {
     f.field("bind-vndb", "")?;
     f.field("chosen-vndb", "")?;
     f.field("undo-fields", "")?;
-    let draft = &f.workflow.tasks[DRAFT_TASK];
+    let draft = &f.workflow.tasks[&f.key];
     assert_eq!(draft.name, "保留手动修改");
     assert!(!draft.editor.auto_title);
     assert_eq!(draft.details.aliases, ["甲", "乙"]);
@@ -1066,7 +1054,6 @@ fn bad_proxy_is_distinct_from_local_file_errors() -> Result<()> {
     f.field("search-steam", "")?;
     let (token, _) = f.request();
     f.reply(
-        DRAFT_TASK,
         token,
         Err(wdeck_metadata::MetadataError::ProxyInvalid.into()),
     )?;
@@ -1079,14 +1066,14 @@ fn bad_proxy_is_distinct_from_local_file_errors() -> Result<()> {
 fn package_reply_preserves_edit_buffers_and_offers_candidates() -> Result<()> {
     for (tab, field) in [(0, "query"), (1, "name"), (1, "aliases")] {
         let mut f = Fixture::new()?;
-        let t = f.workflow.task(DRAFT_TASK)?;
+        let t = f.workflow.task(&f.key)?;
         t.select_entry("Game.nup".into(), Some(wdeck_storage::EntryKind::Nup));
         t.editor.auto_title = true;
         t.switch(tab);
         t.probe = entry::Probe::Reading(42);
         let original = f.page();
         f.workflow.inspected(
-            DRAFT_TASK,
+            &f.key,
             42,
             Ok(Metadata::Nup(wdeck_metadata::NupEvidence {
                 native_id: 0x0400_0000_0000_0000,
@@ -1131,7 +1118,7 @@ fn platform_fill_never_falls_back_to_first_release_date() -> Result<()> {
             edition.released = date.into();
             candidate.selected_release = Some(edition);
         }
-        let t = f.workflow.task(DRAFT_TASK)?;
+        let t = f.workflow.task(&f.key)?;
         t.runner = Runner::Emulated(wdeck_protocol::PlatformId::Switch2);
         t.editor.auto_title = true;
         t.match_work(candidate);
@@ -1140,7 +1127,7 @@ fn platform_fill_never_falls_back_to_first_release_date() -> Result<()> {
         assert_eq!(f.page().field("released").is_some(), eligible);
         f.field("fill", "")?;
         assert_eq!(
-            f.workflow.tasks[DRAFT_TASK].details.released,
+            f.workflow.tasks[&f.key].details.released,
             if eligible { date } else { "" }
         );
     }

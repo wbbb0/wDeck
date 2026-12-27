@@ -80,8 +80,9 @@ impl Task {
             .and_then(|j| j.prepared.as_ref())
             .map(|p| p.bytes);
         let step = match self.step {
+            Step::Creating | Step::Preparing if self.editing_during_prepare() => 2,
+            Step::Creating if self.discovering_entries() => 1,
             Step::Source | Step::Creating => 0,
-            Step::Preparing if self.in_editor() => 2,
             Step::Preparing | Step::Entry => 1,
             Step::Metadata | Step::Artwork => 2,
             _ => 3,
@@ -91,7 +92,7 @@ impl Task {
             step,
             phase: match self.step {
                 Step::Source => "等待开始",
-                Step::Creating => "检查位置",
+                Step::Creating => queued.unwrap_or("检查位置"),
                 Step::Preparing if self.issue.is_some() => "等待处理",
                 Step::Preparing => queued.unwrap_or("准备中"),
                 Step::Publishing => "正在入库",

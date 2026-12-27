@@ -38,7 +38,6 @@ pub(super) struct Network {
     pub connections: Vec<ConnectionInfo>,
     pub credentials: HashMap<String, String>,
     pub sampled: HashMap<String, (u64, RemoteSource, LoginRevision)>,
-    pub replacement: Option<(Uuid, RemoteSource, Option<String>)>,
     pub active: Option<Active>,
 }
 pub(super) struct Download {
@@ -56,6 +55,7 @@ impl Workflow {
     /// Invalidate typed retries which have not acquired their transfer slot yet.
     /// Running work already holds a revocable Client owned by the shared pool.
     pub fn revoke_network_login(&mut self, connection: &str) {
+        self.revoke_remote_discovery(connection);
         self.network
             .sampled
             .retain(|_, (_, source, _)| source.location.key != connection);
@@ -74,7 +74,7 @@ impl Workflow {
         })
     }
     pub fn picking_network_source(&self, key: &str) -> bool {
-        key == DRAFT_TASK && self.pickers.get(key) == Some(&Pick::Source)
+        self.is_draft(key) && self.pickers.get(key) == Some(&Pick::Source)
     }
     pub fn network_source(
         &mut self,
@@ -83,16 +83,6 @@ impl Workflow {
         source: RemoteSource,
         summary: Option<String>,
     ) -> Result<Vec<Outcome>> {
-        self.select_network(db, picker, source, summary, false)
-    }
-    pub(super) fn select_network(
-        &mut self,
-        db: &Connection,
-        picker: Option<&str>,
-        source: RemoteSource,
-        summary: Option<String>,
-        replace: bool,
-    ) -> Result<Vec<Outcome>> {
         wdeck_remote::check_parts(&source.location.parts)?;
         let valid = self
             .network
@@ -100,26 +90,18 @@ impl Workflow {
             .iter()
             .any(|i| i.can_import(&source.location));
         ensure!(valid, "连接已更改");
-        if let Some(key) = picker {
-            ensure!(self.picking_network_source(key), "来源选择已结束");
-        } else if !replace {
-            if let Some(draft) = self.tasks.get_mut(DRAFT_TASK) {
-                if draft.existing.is_some() {
-                    return Ok(vec![self.notice(DRAFT_TASK, "请先完成当前游戏编辑")]);
-                }
-                if draft.source.is_some() {
-                    draft.bump();
-                    self.network.replacement = Some((draft.id, source, summary));
-                    return Ok(vec![Outcome::Show(DRAFT_TASK.into())]);
-                }
+        let mut draft = match picker {
+            Some(key) => {
+                ensure!(self.picking_network_source(key), "来源选择已结束");
+                self.tasks[key].clone()
             }
+            None => Task::new(self.root.clone()),
+        };
+        if draft.remote.as_ref().is_some_and(|old| old != &source) {
+            draft.entry = None;
+            draft.reset_probe();
+            draft.runner = Runner::default();
         }
-        let mut draft = self
-            .tasks
-            .get(DRAFT_TASK)
-            .cloned()
-            .unwrap_or_else(|| Task::new(self.root.clone()));
-        ensure!(draft.existing.is_none(), "正在编辑游戏");
         let path = source.location.parts.iter().collect::<PathBuf>();
         let rar = !source.directory && storage::source_volume_group(&path).is_some();
         choose_source(
@@ -140,12 +122,8 @@ impl Workflow {
         draft.remote_summary = summary;
         draft.bump();
         initial_plan(&draft)?;
-        save(db, DRAFT_TASK, &draft)?;
-        self.pickers.remove(DRAFT_TASK);
-        self.network.replacement = None;
-        self.previews.invalidate();
-        self.tasks.insert(DRAFT_TASK.into(), draft);
-        Ok(vec![Outcome::Show(DRAFT_TASK.into())])
+        let key = self.store_draft(db, draft)?;
+        Ok(vec![Outcome::Show(key)])
     }
     pub(super) fn can_sample(&self, task: &Task) -> bool {
         task.remote.as_ref().is_some_and(|source| {
@@ -194,6 +172,7 @@ impl Download {
         options: &storage::WorkOptions,
         cancel: &Cancellation,
         protected: &[PathBuf],
+        report_entry: &mut crate::discovery::Reporter,
     ) -> Result<storage::Prepared> {
         let parts = &self.source.location.parts;
         wdeck_remote::check_parts(parts)?;
@@ -251,11 +230,16 @@ impl Download {
                         reader,
                         &self.source,
                         &self.protocol,
-                        plan::Selection::new(job.plan.mode, sink.recovery_volumes()),
+                        plan::Selection::new(job.plan.mode, sink.recovery_volumes())
+                            .report_entries(report_entry),
                         options.limits,
                         None,
                         cancel,
-                    )?;
+                    );
+                    if job.plan.mode == ImportMode::Copy {
+                        report_entry.flush(true);
+                    }
+                    let plan = plan?;
                     // Bind the seal to the metadata observed when opening files,
                     // including SMB object numbers and HEAD-only DAV validators.
                     // A second plan containing additions must prove the sealed

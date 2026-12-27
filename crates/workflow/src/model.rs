@@ -8,8 +8,6 @@ use wdeck_metadata::{
 use wdeck_protocol::{Artwork, Runner};
 use wdeck_storage::{ImportMode, Issue, Job, Progress};
 
-pub const DRAFT_TASK: &str = "import:draft";
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ManagedRoot {
     pub root: PathBuf,
@@ -244,6 +242,10 @@ pub(crate) struct Task {
     #[serde(skip)]
     pub copied: Vec<std::sync::Arc<wdeck_storage::EntryPreview>>,
     #[serde(skip)]
+    pub early_entries: Vec<wdeck_storage::EntryCandidate>,
+    #[serde(skip)]
+    pub discovery_finished: bool,
+    #[serde(skip)]
     pub issue: Option<Issue>,
     #[serde(skip)]
     pub failure_detail: Option<String>,
@@ -331,6 +333,8 @@ impl Task {
             rate: Default::default(),
             confirm_cancel: false,
             copied: Vec::new(),
+            early_entries: Vec::new(),
+            discovery_finished: false,
             issue: None,
             failure_detail: None,
             recheck_failed: false,
@@ -400,6 +404,10 @@ impl Task {
 
     pub fn new_import(&self) -> bool {
         self.existing.is_none() && self.relocation.is_none()
+    }
+
+    pub fn is_draft(&self) -> bool {
+        self.step == Step::Source && self.new_import()
     }
 
     pub fn import_failed(&self) -> bool {
@@ -495,17 +503,29 @@ impl Task {
         }
     }
 
-    // The durable file phase stays Preparing while the transient editor is
-    // open. A failed transfer returns to the existing retry/password page.
+    pub fn discovering_entries(&self) -> bool {
+        self.advisory_entry_scan() && self.collecting_entries()
+    }
+
+    fn advisory_entry_scan(&self) -> bool {
+        self.source_directory == Some(true)
+            && (self.mode == ImportMode::Copy
+                || self.mode == ImportMode::Reference && self.remote.is_none())
+    }
+
+    // The durable file phase stays Creating or Preparing while the transient
+    // editor is open. A failed operation returns to the existing retry page.
     pub fn collecting_entries(&self) -> bool {
-        self.step == Step::Preparing
-            && self.issue.is_none()
-            && self.relocation.is_none()
-            && matches!(self.mode, ImportMode::Copy | ImportMode::ExtractRar)
-            && self
-                .prepared
-                .as_ref()
-                .is_some_and(|job| job.state == wdeck_storage::JobState::Pending)
+        self.issue.is_none()
+            && self.new_import()
+            && (self.step == Step::Creating && self.advisory_entry_scan()
+                || self.step == Step::Preparing
+                    && (matches!(self.mode, ImportMode::Copy | ImportMode::ExtractRar)
+                        || self.advisory_entry_scan())
+                    && self
+                        .prepared
+                        .as_ref()
+                        .is_some_and(|job| job.state == wdeck_storage::JobState::Pending))
     }
 
     pub fn editing_during_prepare(&self) -> bool {
@@ -534,6 +554,8 @@ impl Task {
             self.reveal = None;
         }
         self.copied.clear();
+        self.early_entries.clear();
+        self.discovery_finished = false;
         self.reset_probe();
         self.pending_meta = None;
         if self.editor.overlay == crate::editor::Overlay::Entry {
@@ -548,14 +570,44 @@ impl Task {
         }
     }
 
+    pub fn add_early_entries(
+        &mut self,
+        entries: impl IntoIterator<Item = wdeck_storage::EntryCandidate>,
+        limit: usize,
+    ) -> bool {
+        let before = self.early_entries.len();
+        for entry in entries {
+            if self.early_entries.len() >= limit {
+                break;
+            }
+            if self
+                .early_entries
+                .iter()
+                .all(|known| known.path != entry.path)
+            {
+                self.early_entries.push(entry);
+            }
+        }
+        before != self.early_entries.len()
+    }
+
     pub fn entry_choices(&self) -> impl Iterator<Item = &wdeck_storage::EntryCandidate> {
-        self.copied.iter().map(|p| &p.candidate).chain(
-            self.prepared
-                .as_ref()
-                .and_then(|job| job.prepared.as_ref())
-                .into_iter()
-                .flat_map(|p| &p.entries),
-        )
+        let copy = self.mode == ImportMode::Copy;
+        self.early_entries
+            .iter()
+            .chain(
+                self.copied
+                    .iter()
+                    .filter(move |_| !copy)
+                    .map(|p| &p.candidate),
+            )
+            .chain(
+                self.prepared
+                    .as_ref()
+                    .and_then(|job| job.prepared.as_ref())
+                    .into_iter()
+                    .flat_map(|p| &p.entries),
+            )
     }
 
     pub fn needs_entry(&self) -> bool {

@@ -2,6 +2,9 @@
 //! accesses SQLite; file and metadata work report results over the event channel.
 
 mod diagnostics;
+mod discovery;
+#[cfg(test)]
+mod draft_tests;
 mod editor;
 mod entry;
 mod failure_log;
@@ -21,7 +24,7 @@ mod worker;
 #[doc(hidden)]
 pub use local_worker::metadata_worker_main;
 pub use local_worker::LocalBackend;
-pub use model::{task_key, Installation, ManagedRoot, DRAFT_TASK};
+pub use model::{task_key, Installation, ManagedRoot};
 pub use network::remote_volume_family;
 pub use worker::WorkerEvent;
 
@@ -61,6 +64,14 @@ pub enum Outcome {
     Published(Box<Installation>),
 }
 
+#[cfg(test)]
+fn shown_task(outcomes: Vec<Outcome>) -> String {
+    let [Outcome::Show(key)] = outcomes.as_slice() else {
+        panic!("expected a single task route, got {outcomes:?}");
+    };
+    key.clone()
+}
+
 /// Decryption passwords are scoped to the selected archive, not to the
 /// temporary copy's random path or to a filename shared across servers.
 #[derive(Eq, PartialEq)]
@@ -89,6 +100,7 @@ pub struct Workflow {
     active: Option<Active>,
     metadata_workers: BTreeMap<String, u64>,
     inspection: Option<u64>,
+    discovery: discovery::Discovery,
     previews: previews::Previews,
     #[cfg(test)]
     test_metadata_requests: Option<Sender<(String, u64, Action)>>,
@@ -149,7 +161,9 @@ impl Workflow {
         FROM workflow_tasks WHERE json_type(data,'$.remote')='object';",
         )?;
         let mut statement = db.prepare("SELECT task_key, data FROM workflow_tasks")?;
+        const LEGACY_DRAFT: &str = "import:draft";
         let mut tasks = BTreeMap::new();
+        let mut legacy_draft_key = None;
         for row in statement.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })? {
@@ -164,11 +178,11 @@ impl Workflow {
                     previous.entry = entry.to_path_buf();
                 }
             }
-            if key == DRAFT_TASK && task.mode == ImportMode::Move {
+            if task.is_draft() && task.mode == ImportMode::Move {
                 task.mode = ImportMode::Reference;
                 task.message = "重启后请重新选择文件处理方式。".into();
             }
-            if key == DRAFT_TASK && task.source.is_none() {
+            if task.is_draft() && task.source.is_none() {
                 task.root = root.clone();
             }
             if matches!(
@@ -202,9 +216,25 @@ impl Workflow {
                 task.init_folder();
             }
             task.bump();
-            tasks.insert(key, task);
+            let key = if key == LEGACY_DRAFT {
+                let key = task_key(task.id);
+                legacy_draft_key = Some(key.clone());
+                key
+            } else {
+                key
+            };
+            ensure!(
+                tasks.insert(key, task).is_none(),
+                "duplicate workflow task key"
+            );
         }
         drop(statement);
+        if let Some(key) = legacy_draft_key {
+            db.execute(
+                "UPDATE workflow_tasks SET task_key = ?1 WHERE task_key = ?2",
+                params![key, LEGACY_DRAFT],
+            )?;
+        }
         let (send, receive) = unbounded();
         let mut result = Self {
             root,
@@ -218,6 +248,7 @@ impl Workflow {
             network: Default::default(),
             metadata_workers: BTreeMap::new(),
             inspection: None,
+            discovery: Default::default(),
             previews: Default::default(),
             #[cfg(test)]
             test_metadata_requests: None,
@@ -241,9 +272,9 @@ impl Workflow {
         }
         let keys: Vec<_> = result
             .tasks
-            .keys()
-            .filter(|key| key.as_str() != DRAFT_TASK)
-            .cloned()
+            .iter()
+            .filter(|(_, task)| !task.is_draft())
+            .map(|(key, _)| key.clone())
             .collect();
         for key in keys {
             let id = result.tasks[&key].id;
@@ -263,6 +294,7 @@ impl Workflow {
                 task.step = Step::Review;
             } else {
                 result.restore_task(db, &key, job)?;
+                result.request_discovery(&key);
             }
         }
         result.dispatch();
@@ -300,6 +332,7 @@ impl Workflow {
 
     fn invalidate_protection(&mut self) {
         self.protection_epoch = self.protection_epoch.saturating_add(1);
+        self.invalidate_discovery();
         self.invalidate_operation_protection();
         for active in self.active.iter().chain(&self.network.active) {
             if active.staging_pass.is_none() {
@@ -353,7 +386,7 @@ impl Workflow {
         let roots = storage::MoveRoots::new(roots)?;
         if self.move_roots != roots {
             self.move_roots = roots;
-            self.previews.invalidate();
+            self.previews.invalidate_all();
             self.invalidate_protection();
             for task in self.tasks.values_mut() {
                 task.preview_plan = None;
@@ -373,10 +406,16 @@ impl Workflow {
         self.inspect_next();
     }
 
-    /// The draft slot is reusable. UI state and backlinks belong to the
-    /// individual draft, even while its route is still "import:draft".
-    pub fn draft_id(&self) -> Option<Uuid> {
-        self.tasks.get(DRAFT_TASK).map(|t| t.id)
+    /// Whether this route still points to an unsubmitted import.
+    pub fn is_draft(&self, key: &str) -> bool {
+        self.tasks.get(key).is_some_and(Task::is_draft)
+    }
+
+    pub fn draft_id(&self, key: &str) -> Option<Uuid> {
+        self.tasks
+            .get(key)
+            .filter(|task| task.is_draft())
+            .map(|task| task.id)
     }
 
     pub fn root(&self) -> &Path {
@@ -400,11 +439,13 @@ impl Workflow {
             "library root must be an absolute directory path"
         );
         persist(&root)?;
-        if let Some(draft) = self.tasks.get_mut(DRAFT_TASK) {
-            if draft.source.is_none() {
-                draft.root = root.clone();
-                draft.bump();
-            }
+        for draft in self
+            .tasks
+            .values_mut()
+            .filter(|task| task.is_draft() && task.source.is_none())
+        {
+            draft.root = root.clone();
+            draft.bump();
         }
         self.root = root;
         Ok(())
@@ -420,15 +461,24 @@ impl Workflow {
             })
             .map(|(key, task)| Card {
                 id: key.clone(),
-                title: if key == DRAFT_TASK && task.existing.is_none() {
+                title: if task.is_draft() && task.source.is_none() {
                     "添加游戏".into()
                 } else {
                     task.title()
                 },
-                subtitle: self
-                    .storage_status(key, task)
-                    .unwrap_or_else(|| pages::status(task))
-                    .into(),
+                subtitle: if let Some(parent) = task
+                    .source
+                    .as_deref()
+                    .filter(|_| task.is_draft())
+                    .and_then(Path::parent)
+                    .filter(|path| !path.as_os_str().is_empty())
+                {
+                    format!("{} · {}", pages::status(task), parent.display())
+                } else {
+                    self.storage_status(key, task)
+                        .unwrap_or_else(|| pages::status(task))
+                        .into()
+                },
                 art: task.art.icon.clone(),
                 close: Some(wdeck_protocol::TaskClose::Internal {
                     label: if matches!(task.step, Step::Done | Step::Review) {
@@ -467,15 +517,17 @@ impl Workflow {
             .collect()
     }
 
+    pub fn has_card(&self, key: &str) -> bool {
+        !self.parked.contains(key)
+            && (self.operations.contains_key(key)
+                || self.tasks.get(key).is_some_and(|task| !task.hidden))
+    }
+
     /// The session can offer an existing library entry without opening the file.
     /// This is for navigation only. Storage validates ownership separately.
     pub fn local_draft_source(&self, key: &str) -> Option<&Path> {
         let task = self.tasks.get(key)?;
-        if key == DRAFT_TASK
-            && task.new_import()
-            && task.step == Step::Source
-            && task.remote.is_none()
-        {
+        if task.is_draft() && task.remote.is_none() {
             task.source.as_deref()
         } else {
             None
@@ -553,23 +605,6 @@ impl Workflow {
             return Some(page);
         }
         let task = task?;
-        if let Some((_, source, _)) = self
-            .network
-            .replacement
-            .as_ref()
-            .filter(|(id, _, _)| task_key == DRAFT_TASK && *id == task.id)
-        {
-            use wdeck_protocol::{Emphasis, Field, Style};
-            let mut page = Page::new("network-replace", "替换草稿中的来源？")
-                .style(Style::Confirm)
-                .note(format!("新来源  {}", source.location.parts.join("/")))
-                .fields([
-                    Field::new("keep-draft", "保留草稿").cancel(),
-                    Field::new("replace-draft", "替换来源").confirm(Emphasis::Warning),
-                ]);
-            page.revision = task.revision;
-            return Some(page);
-        }
         let metadata_running = self.metadata_workers.contains_key(task_key);
         let mut page = pages::page(
             task_key,
@@ -638,50 +673,25 @@ impl Workflow {
     }
 
     pub fn add(&mut self, db: &Connection) -> Result<Vec<Outcome>> {
-        if self
-            .tasks
-            .get(DRAFT_TASK)
-            .is_some_and(|task| task.existing.is_some())
-        {
-            return Ok(vec![
-                self.notice(DRAFT_TASK, "请先完成或取消当前资料编辑，再添加游戏")
-            ]);
-        }
-        if !self.tasks.contains_key(DRAFT_TASK) {
-            let task = Task::new(self.root.clone());
-            save(db, DRAFT_TASK, &task)?;
-            self.tasks.insert(DRAFT_TASK.into(), task);
-        }
-        Ok(vec![Outcome::Show(DRAFT_TASK.into())])
+        let key = self.store_draft(db, Task::new(self.root.clone()))?;
+        Ok(vec![Outcome::Show(key)])
     }
 
     pub fn add_from(&mut self, db: &Connection, source: PickedPath) -> Result<Vec<Outcome>> {
         ensure!(source.path.is_absolute(), "expected a local source path");
-        if let Some(task) = self.tasks.get_mut(DRAFT_TASK) {
-            if task.existing.is_some()
-                || task
-                    .source
-                    .as_ref()
-                    .is_some_and(|current| *current != source.path)
-            {
-                return Ok(vec![
-                    self.notice(DRAFT_TASK, "请先完成或取消当前草稿，再从此处添加游戏")
-                ]);
-            }
-            if task.source.is_none()
-                || task.source_directory != Some(source.directory)
-                || source.entry_hint.is_some()
-            {
-                choose_source(task, source);
-                self.changed(db, DRAFT_TASK)?;
-            }
-        } else {
-            let mut task = Task::new(self.root.clone());
-            choose_source(&mut task, source);
-            save(db, DRAFT_TASK, &task)?;
-            self.tasks.insert(DRAFT_TASK.into(), task);
-        }
-        Ok(vec![Outcome::Show(DRAFT_TASK.into())])
+        let mut task = Task::new(self.root.clone());
+        choose_source(&mut task, source);
+        let key = self.store_draft(db, task)?;
+        Ok(vec![Outcome::Show(key)])
+    }
+
+    fn store_draft(&mut self, db: &Connection, task: Task) -> Result<String> {
+        let key = task_key(task.id);
+        save(db, &key, &task)?;
+        self.previews.invalidate(&key);
+        self.pickers.remove(&key);
+        self.tasks.insert(key.clone(), task);
+        Ok(key)
     }
 
     pub fn edit(&mut self, _db: &Connection, existing: Installation) -> Result<Vec<Outcome>> {
@@ -764,14 +774,6 @@ impl Workflow {
         }
         if self.operations.contains_key(key) {
             return Ok(self.operation_field(key, field));
-        }
-        if key == DRAFT_TASK && matches!(field, "keep-draft" | "replace-draft") {
-            if let Some((id, source, summary)) = self.network.replacement.take() {
-                if self.draft_id() == Some(id) && field == "replace-draft" {
-                    return self.select_network(db, None, source, summary, true);
-                }
-            }
-            return self.changed(db, key);
         }
         if self.tasks[key].editor.frozen {
             return Ok(vec![]);
@@ -884,17 +886,17 @@ impl Workflow {
         if self.pickers.get(key) != Some(&purpose) || !selection.path.is_absolute() {
             return Ok(Vec::new());
         }
-        self.pickers.remove(key);
-        if key == DRAFT_TASK && purpose == Pick::Source {
-            self.previews.invalidate();
-        }
         match purpose {
-            Pick::Source => {
-                let task = self.task(key)?;
-                choose_source(task, selection);
-                self.changed(db, key)
+            Pick::Source if self.is_draft(key) => {
+                let mut draft = self.tasks[key].clone();
+                choose_source(&mut draft, selection);
+                draft.sync_folder();
+                draft.bump();
+                self.store_draft(db, draft)?;
+                Ok(Vec::new())
             }
             Pick::Cover | Pick::Hero | Pick::Logo | Pick::Icon => {
+                self.pickers.remove(key);
                 if self.tasks.get(key).is_none_or(|task| !task.in_gallery()) {
                     return Ok(Vec::new());
                 }
@@ -951,9 +953,6 @@ impl Workflow {
         if self.dismiss_failure(key) {
             return Ok(Vec::new());
         }
-        if key == DRAFT_TASK && self.network.replacement.take().is_some() {
-            return self.changed(db, key);
-        }
         if self.operations.contains_key(key) {
             return Ok(self.operation_back(key));
         }
@@ -971,6 +970,14 @@ impl Workflow {
         }
         match task.step {
             _ if task.editing_during_prepare() => self.editor_back(db, key),
+            Step::Source
+                if task.is_draft()
+                    && task.source.is_none()
+                    && !task.mode_explicit
+                    && task.mode == ImportMode::Reference =>
+            {
+                self.cancel(db, key)
+            }
             Step::Entry
             | Step::Source
             | Step::Trashing
@@ -1042,7 +1049,7 @@ impl Workflow {
             }
             return Ok(vec![Outcome::Dismiss(key.into())]);
         }
-        if key == DRAFT_TASK || task.existing.is_some() {
+        if task.is_draft() || task.existing.is_some() {
             self.erase(db, key)?;
             self.pending.retain(|(other, _)| other != key);
             if let Some(active) = self.active.as_ref().filter(|a| a.key == key) {
@@ -1068,6 +1075,7 @@ impl Workflow {
         save(&tx, key, &next)?;
         tx.commit()?;
         self.tasks.insert(key.into(), next);
+        self.stop_discovery(key);
         self.pending.retain(|(other, _)| other != key);
         let wait_for_worker = self
             .active
@@ -1097,6 +1105,17 @@ impl Workflow {
         F: FnOnce(&Transaction<'_>, &Installation, Option<&Installation>) -> Result<()>,
     {
         let WorkerEvent { key, completion } = event;
+        let completion = match completion {
+            Completion::Candidates(origin, batch) => {
+                self.accept_candidates(&key, origin, batch);
+                return Ok(Vec::new());
+            }
+            Completion::DiscoveryDone(token) => {
+                self.discovery_done(&key, &token);
+                return Ok(Vec::new());
+            }
+            other => other,
+        };
         if let Completion::Entry(token, generation, preview) = completion {
             let live = self
                 .active
@@ -1110,6 +1129,12 @@ impl Workflow {
                         .is_some_and(|job| job.generation == generation)
             }) {
                 if let Some(preview) = preview {
+                    if t.mode == ImportMode::Copy {
+                        t.add_early_entries(
+                            [preview.candidate.clone()],
+                            discovery::MAX_CANDIDATES + storage::ENTRY_PREVIEW_LIMIT,
+                        );
+                    }
                     t.copied.push(preview);
                 } else {
                     t.clear_copied_entries();
@@ -1193,11 +1218,11 @@ impl Workflow {
             return self.handle_metadata(db, &key, token, output);
         }
         if let Completion::Preview(ticket, epoch, preview) = completion {
-            self.previews.retire(ticket);
+            self.previews.retire(&key, ticket);
             if let Some(task) = self
                 .tasks
                 .get_mut(&key)
-                .filter(|task| task.plan_check == Some(ticket))
+                .filter(|task| task.is_draft() && task.plan_check == Some(ticket))
             {
                 task.plan_check = None;
                 if epoch == self.protection_epoch {
@@ -1369,14 +1394,12 @@ impl Workflow {
 
     fn erase(&mut self, db: &Connection, key: &str) -> Result<()> {
         db.execute("DELETE FROM workflow_tasks WHERE task_key = ?1", [key])?;
+        self.stop_discovery(key);
         if let Some(task) = self.tasks.remove(key) {
             self.approved_moves.remove(&task.id);
         }
         self.network.credentials.remove(key);
-        if key == DRAFT_TASK {
-            self.network.replacement = None;
-            self.previews.invalidate();
-        }
+        self.previews.invalidate(key);
         self.pickers.remove(key);
         self.parked.remove(key);
         Ok(())
@@ -1384,7 +1407,9 @@ impl Workflow {
 
     fn picker(&mut self, key: &str, purpose: Pick) -> Result<Vec<Outcome>> {
         let task = &self.tasks[key];
-        let path = if task.remote.is_some() {
+        let path = if purpose == Pick::Source && task.is_draft() {
+            PathBuf::new()
+        } else if task.remote.is_some() {
             task.root.clone()
         } else {
             task.source
@@ -1395,6 +1420,10 @@ impl Workflow {
         };
         self.pickers.insert(key.into(), purpose);
         Ok(vec![Outcome::OpenPicker(purpose, path)])
+    }
+
+    pub fn dismiss_picker(&mut self, key: &str) {
+        self.pickers.remove(key);
     }
 
     fn transition(&mut self, db: &Connection, key: &str, step: Step) -> Result<Vec<Outcome>> {
@@ -1408,48 +1437,24 @@ impl Workflow {
     }
 
     fn start(&mut self, db: &Connection, key: &str) -> Result<Vec<Outcome>> {
-        ensure!(key == DRAFT_TASK, "only the draft can start an import");
-        let mut task = self
-            .tasks
-            .get(key)
-            .cloned()
-            .ok_or_else(|| anyhow!("draft missing"))?;
-        let key = task_key(task.id);
-        if task.existing.is_some() {
-            task.step = Step::Metadata;
-        } else {
-            let plan = initial_plan(&task)?;
-            self.check_reservation(DRAFT_TASK, &plan)?;
-            task.step = Step::Creating;
-        }
+        ensure!(self.is_draft(key), "only a draft can start an import");
+        let mut task = self.tasks[key].clone();
+        let plan = initial_plan(&task)?;
+        self.check_reservation(key, &plan)?;
+        task.step = Step::Creating;
+        task.plan_check = None;
         task.bump();
-        let transaction = db.unchecked_transaction()?;
-        save(&transaction, &key, &task)?;
-        transaction.execute(
-            "DELETE FROM workflow_tasks WHERE task_key = ?1",
-            [DRAFT_TASK],
-        )?;
-        transaction.commit()?;
-        self.tasks.remove(DRAFT_TASK);
-        self.previews.invalidate();
-        self.pickers.remove(DRAFT_TASK);
-        let create = task.step == Step::Creating;
-        self.tasks.insert(key.clone(), task);
-        let mut outcomes = vec![Outcome::Show(key.clone())];
-        if create {
-            outcomes.extend(self.queue_creation(&key)?);
-        }
+        save(db, key, &task)?;
+        self.previews.invalidate(key);
+        self.pickers.remove(key);
+        self.tasks.insert(key.into(), task);
+        let mut outcomes = vec![Outcome::Show(key.into())];
+        outcomes.extend(self.queue_creation(key)?);
         Ok(outcomes)
     }
 
     fn reopen_plan(&mut self, db: &Connection, key: &str) -> Result<Vec<Outcome>> {
         let old = &self.tasks[key];
-        if self.tasks.contains_key(DRAFT_TASK) {
-            return Ok(vec![
-                Outcome::Show(DRAFT_TASK.into()),
-                Outcome::Inform("已保留现有草稿。原任务仍可在后台打开。"),
-            ]);
-        }
         ensure!(
             old.new_import()
                 && (old.issue.is_some()
@@ -1494,11 +1499,10 @@ impl Workflow {
         draft.runner = old.runner;
         draft.nup.clone_from(&old.nup);
         draft.reset_probe();
-        save(db, DRAFT_TASK, &draft)?;
-        self.tasks.insert(DRAFT_TASK.into(), draft);
+        let draft_key = self.store_draft(db, draft)?;
         // The draft is durable before retiring the previous task or its staging area.
         let mut outcomes = self.cancel(db, key)?;
-        outcomes.push(Outcome::Show(DRAFT_TASK.into()));
+        outcomes.push(Outcome::Show(draft_key));
         Ok(outcomes)
     }
 
@@ -1515,6 +1519,7 @@ impl Workflow {
         task.clear_issue();
         task.bump();
         let expected = selected_source_kind(task);
+        self.request_discovery(key);
         self.queue(key, Work::Create(plan, expected));
         Ok(Vec::new())
     }
@@ -1641,6 +1646,9 @@ impl Workflow {
         }
         self.tasks.insert(key.into(), next);
         if let Some(work) = work {
+            if !sample {
+                self.request_discovery(key);
+            }
             self.queue(key, work);
         }
         Ok(Vec::new())
@@ -1652,9 +1660,10 @@ impl Workflow {
         error: &anyhow::Error,
         notice: Option<&str>,
     ) -> Vec<Outcome> {
+        self.stop_discovery(key);
         let issue = storage::issue(error);
         if let Some(task) = self.tasks.get_mut(key) {
-            if task.step == Step::Preparing {
+            if matches!(task.step, Step::Creating | Step::Preparing) {
                 task.clear_copied_entries();
             }
             task.issue = Some(issue);
@@ -1898,6 +1907,7 @@ impl Workflow {
             let protected = self.protected_for(&key);
             let active = Some(active);
             if remote {
+                self.stop_discovery(&key);
                 self.network.active = active
             } else {
                 self.active = active
@@ -1967,7 +1977,7 @@ impl Workflow {
         normalize_protected(&mut roots)?;
         if self.file_action_roots != roots {
             self.file_action_roots = roots;
-            self.previews.invalidate();
+            self.previews.invalidate_all();
         }
         Ok(())
     }
@@ -2000,7 +2010,7 @@ impl Workflow {
         for (other, task) in &self.tasks {
             paths.push(task.root.join(".wdeck-staging"));
             if other == key
-                || other == DRAFT_TASK
+                || task.is_draft()
                 || task.existing.is_some()
                 || matches!(task.step, Step::Done | Step::TrashConfirm)
             {
@@ -2063,7 +2073,7 @@ impl Workflow {
             if let Some(group) = storage::source_volume_group(&plan.source) {
                 let used = self.tasks.iter().any(|(other_key, task)| {
                     other_key != key
-                        && other_key != DRAFT_TASK
+                        && !task.is_draft()
                         && task.mode == ImportMode::ExtractRar
                         && task.step != Step::Done
                         && task
@@ -2629,6 +2639,7 @@ impl Workflow {
             Completion::Create(plan, result) => self.finish_creation(db, key, &plan, result),
             Completion::Prepare(job, _, result) => {
                 let mut next = task.clone();
+                self.stop_discovery(key);
                 next.recheck_failed = result
                     .as_ref()
                     .is_err_and(|e| e.is::<diagnostics::Recheck>());
@@ -2667,6 +2678,8 @@ impl Workflow {
                         next.clear_copied_entries();
                     } else {
                         next.copied.clear();
+                        next.early_entries.clear();
+                        next.discovery_finished = false;
                         next.download_status = None;
                     }
                     next.prepared = Some(std::sync::Arc::new(storage_job));
@@ -3226,6 +3239,7 @@ fn choose_source(
     }
     task.source_directory = Some(directory);
     task.source = Some(path);
+    task.message.clear();
     task.preview_plan = None;
     task.plan_check = None;
 }
@@ -3323,17 +3337,18 @@ mod protection_tests {
             temporary.path().join("games"),
             temporary.path().join("art"),
         )?;
-        assert!(workflow.source_protection_allows(DRAFT_TASK, "confirm"));
+        let key = shown_task(workflow.add(&db)?);
+        assert!(workflow.source_protection_allows(&key, "confirm"));
         let epoch = workflow.protection_epoch;
         workflow.set_source_protection_complete(false);
         assert!(workflow.protection_epoch > epoch);
-        assert!(!workflow.source_protection_allows(DRAFT_TASK, "confirm"));
-        assert!(!workflow.source_protection_allows(DRAFT_TASK, "confirm-move"));
-        assert!(!workflow.source_protection_allows(DRAFT_TASK, "operation-restore"));
-        assert!(workflow.source_protection_allows(DRAFT_TASK, "close"));
-        assert!(workflow.source_protection_allows(DRAFT_TASK, "operation-check"));
+        assert!(!workflow.source_protection_allows(&key, "confirm"));
+        assert!(!workflow.source_protection_allows(&key, "confirm-move"));
+        assert!(!workflow.source_protection_allows(&key, "operation-restore"));
+        assert!(workflow.source_protection_allows(&key, "close"));
+        assert!(workflow.source_protection_allows(&key, "operation-check"));
         workflow.set_source_protection_complete(true);
-        assert!(workflow.source_protection_allows(DRAFT_TASK, "confirm"));
+        assert!(workflow.source_protection_allows(&key, "confirm"));
         Ok(())
     }
 

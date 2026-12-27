@@ -8,7 +8,7 @@ use std::{
 };
 use wdeck_protocol::*;
 use wdeck_remote::Pool;
-use wdeck_workflow::{Installation, Outcome, Workflow, DRAFT_TASK};
+use wdeck_workflow::{Installation, Outcome, Workflow};
 
 fn register(tx: &Transaction<'_>, game: &Installation, _: Option<&Installation>) -> Result<()> {
     ensure!(
@@ -183,7 +183,7 @@ fn main() -> Result<()> {
             .use_reader(Some(password.clone()), &|| false, |r| r.list(&[]))?;
         let mut path = info.root();
         path.parts.push(name.into());
-        w.network_source(
+        let created = w.network_source(
             &db,
             None,
             RemoteSource {
@@ -192,15 +192,17 @@ fn main() -> Result<()> {
             },
             None,
         )?;
-        ensure!(!w.page(DRAFT_TASK).unwrap().accepts(
-            w.page(DRAFT_TASK).unwrap().revision,
-            "mode",
-            "0"
-        ));
+        let [Outcome::Show(draft)] = created.as_slice() else {
+            anyhow::bail!("expected source draft")
+        };
+        ensure!(!w
+            .page(draft)
+            .unwrap()
+            .accepts(w.page(draft).unwrap().revision, "mode", "0"));
         if name == "single.exe" {
             pool.disconnect(&info.key);
         }
-        let out = run(&db, &mut w, DRAFT_TASK, "start", "")?;
+        let out = run(&db, &mut w, draft, "start", "")?;
         let [Outcome::Show(key)] = out.as_slice() else {
             anyhow::bail!("no task")
         };
@@ -326,7 +328,7 @@ fn recovery_smoke(
 ) -> Result<()> {
     let mut location = info.root();
     location.parts.push("network.part2.rar".into());
-    workflow.network_source(
+    let created = workflow.network_source(
         db,
         None,
         RemoteSource {
@@ -335,7 +337,10 @@ fn recovery_smoke(
         },
         None,
     )?;
-    let result = run(db, workflow, DRAFT_TASK, "start", "")?;
+    let [Outcome::Show(draft)] = created.as_slice() else {
+        anyhow::bail!("expected source draft")
+    };
+    let result = run(db, workflow, draft, "start", "")?;
     let [Outcome::Show(key)] = result.as_slice() else {
         anyhow::bail!("no recovery task")
     };
@@ -437,7 +442,7 @@ fn resume_smoke(
             .use_reader(None, &|| false, |reader| reader.list(&[]))?;
         let mut location = info.root();
         location.parts.push("recovery".into());
-        workflow.network_source(
+        let created = workflow.network_source(
             db,
             None,
             RemoteSource {
@@ -446,7 +451,10 @@ fn resume_smoke(
             },
             None,
         )?;
-        let actions = run(db, workflow, DRAFT_TASK, "start", "")?;
+        let [Outcome::Show(draft)] = created.as_slice() else {
+            anyhow::bail!("expected source draft")
+        };
+        let actions = run(db, workflow, draft, "start", "")?;
         let [Outcome::Show(key)] = actions.as_slice() else {
             anyhow::bail!("expected standalone import task");
         };

@@ -505,6 +505,9 @@ class Installer(unittest.TestCase):
     def test_v7_restores_a_v6_upgrade_and_keeps_its_database(self):
         self._assert_filesystem_rollback(source=7, target=6)
 
+    def test_rollback_to_single_draft_release_requires_snapshot(self):
+        self._assert_filesystem_rollback(source=8, target=7)
+
     def test_v7_cannot_restore_a_v6_snapshot_with_a_completed_import(self):
         previous, _, _ = self._filesystem_upgrade(source=7, target=6)
         card = "import:00000000-0000-4000-8000-000000000042"

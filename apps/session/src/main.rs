@@ -382,7 +382,6 @@ struct Core {
     waiting: Option<(Role, String, bool, Instant)>,
     remove_after: HashSet<Role>,
     last_scene: HashMap<Role, (bool, String)>,
-    notice_draft: Option<uuid::Uuid>,
     bottom_events: u64,
     done: bool,
 }
@@ -561,7 +560,6 @@ impl Core {
             waiting: None,
             remove_after: HashSet::new(),
             last_scene: HashMap::new(),
-            notice_draft: None,
             bottom_events: 0,
             done: false,
         };

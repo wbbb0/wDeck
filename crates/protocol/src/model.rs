@@ -38,7 +38,7 @@ impl Role {
         match self {
             Self::Home => "home",
             Self::Files => "files",
-            Self::Import => "import:draft",
+            Self::Import => "import:idle",
             Self::Shell => "shell",
             Self::Switcher => "switcher",
             Self::Bottom => "bottom",

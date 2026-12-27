@@ -39,9 +39,7 @@ impl wdeck_ui::Application for Wizard {
 
     fn handle(&mut self, c: &mut Context, event: Action) {
         match event {
-            Action::Receive(Event::Activation {
-                task, active: true, ..
-            }) => {
+            Action::Receive(Event::Activation { task, .. }) => {
                 if task != self.task {
                     self.task = task;
                     self.page = None;
@@ -66,11 +64,7 @@ impl wdeck_ui::Application for Wizard {
                 self.page = c.remote.take().map(|p| p.into_page());
                 let mut b = Browser::default();
                 b.picker = Some(purpose);
-                b.path = if purpose == Pick::Source && self.task.ends_with(":draft") {
-                    Default::default()
-                } else {
-                    path
-                };
+                b.path = path;
                 b.refresh(c);
                 self.browser = Some(b);
             }
@@ -118,7 +112,10 @@ impl wdeck_ui::Application for Wizard {
                             self.select(c, purpose, selection);
                         }
                     }
-                    Operation::Back => self.dismiss(c),
+                    Operation::Back => {
+                        self.dismiss(c);
+                        c.send(Command::DismissPicker);
+                    }
                     Operation::None => {}
                 }
             }

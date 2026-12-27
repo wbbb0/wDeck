@@ -935,13 +935,16 @@ def exercise_import(app, out, tmp, brand):
         key("Return")
         selected=read(link)["command"]
         assert selected=={"Select":dict(purpose="Entry", path=parent+"/Test.EXE", directory=False)}, selected
-        # The reusable draft route must not resurrect draft A's picker or
+        # A new draft must not resurrect draft A's picker or
         # scope dialog after it was closed through the switcher.
-        for gen, task in [(2, "import:old:draft"), (3, "import:new:draft")]:
+        for gen, task in [(2, "import:old"), (4, "import:new")]:
+            if gen == 4:
+                # The switcher can swap bases before handing focus to the new draft.
+                send(link, {"Activation":dict(generation=3, active=False,visible=True,task=task)})
             send(link, {"Activation":dict(generation=gen, active=True,visible=True,task=task)})
             send(link, {"Page":dict(page, id=task + "/source",revision=gen)})
             if gen==2:
-                send(link, {"Pick":dict(purpose="Source",path=parent)})
+                send(link, {"Pick":dict(purpose="Source",path="")})
                 request=read(link)["command"]["Browse"]
                 assert request["path"]==""
                 browse_reply(link, request,[dict(entry,path=parent+"/Test.EXE")])
@@ -951,6 +954,12 @@ def exercise_import(app, out, tmp, brand):
             else:
                 send(link, {"Navigate":"b"})
                 assert read(link)["command"]=="Back", "old picker consumed new draft navigation"
+                send(link, {"Pick":dict(purpose="Source",path="")})
+                request=read(link)["command"]["Browse"]
+                browse_reply(link, request, [])
+                browse_applied(link)
+                key("Escape")
+                assert read(link)["command"]=="DismissPicker"
         print("Import header, EXE scope, isolated draft picker and direct launch entry passed")
 
 

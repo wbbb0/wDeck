@@ -513,6 +513,7 @@ pub struct Client(Arc<Slot>);
 
 /// The authenticated generation of a particular pool slot. A queued action
 /// may retain proof without keeping stale credentials or a connection alive.
+#[derive(Clone)]
 pub struct LoginRevision {
     slot: Weak<Slot>,
     generation: u64,
@@ -533,6 +534,10 @@ impl Client {
             slot: Arc::downgrade(&self.0),
             generation: self.0.generation(),
         }
+    }
+
+    pub fn login_is_current(&self, login: &LoginRevision) -> bool {
+        login.matches(&self.0, self.0.generation())
     }
 
     pub fn matches(&self, path: &RemotePath) -> bool {
@@ -635,6 +640,35 @@ impl Client {
         self.use_lane(&self.0.browse, password, cancel, action)
     }
 
+    /// A private list-only reader tied to an established session or saved
+    /// login. It never borrows either cached pipe or changes login state.
+    pub fn discovery_reader<'a>(
+        &'a self,
+        login: &'a LoginRevision,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<DiscoveryReader<'a>> {
+        let slot = &self.0;
+        let stopped = || cancel() || !self.login_is_current(login);
+        if stopped() {
+            return Err(NetworkError::Cancelled);
+        }
+        let password = if slot.endpoint.user.is_empty() {
+            None
+        } else {
+            let password = slot.password(&stopped)?;
+            if !password.keep_for_session && password.saved.is_none() {
+                return Err(NetworkError::Password);
+            }
+            Some(password.secret)
+        };
+        let pipe = Pipe::start(slot.endpoint.clone(), password.as_deref(), &stopped)?;
+        Ok(DiscoveryReader {
+            client: self,
+            login,
+            pipe,
+        })
+    }
+
     pub fn transfer<T, E: From<NetworkError>>(
         &self,
         password: Option<String>,
@@ -698,6 +732,24 @@ impl Client {
             slot.cache(&mut state, reader.pipe, generation);
         }
         result
+    }
+}
+
+pub struct DiscoveryReader<'a> {
+    client: &'a Client,
+    login: &'a LoginRevision,
+    pipe: Pipe,
+}
+
+impl DiscoveryReader<'_> {
+    pub fn list(&mut self, path: &[String], cancel: &dyn Fn() -> bool) -> Result<DirectoryListing> {
+        check_parts(path)?;
+        let stopped = || cancel() || !self.client.login_is_current(self.login);
+        let items = self.pipe.list(path, &stopped)?;
+        if stopped() {
+            return Err(NetworkError::Cancelled);
+        }
+        Ok(items)
     }
 }
 
@@ -828,6 +880,41 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn discovery_cannot_reopen_a_one_shot_or_revoked_login() {
+        let pool = Pool::default();
+        let connection = info();
+        let client = pool.access(&connection);
+        let login = client.login_revision();
+        let password = Arc::new(Secret::new("fixture".into()).unwrap());
+        client.0.login.lock().unwrap().password = Some(Password {
+            secret: password.clone(),
+            saved: None,
+            keep_for_session: false,
+        });
+        assert!(matches!(
+            client.discovery_reader(&login, &|| false),
+            Err(NetworkError::Password)
+        ));
+        assert!(Arc::ptr_eq(
+            &password,
+            &client
+                .0
+                .login
+                .lock()
+                .unwrap()
+                .password
+                .as_ref()
+                .unwrap()
+                .secret,
+        ));
+        pool.disconnect(&connection.key);
+        assert!(matches!(
+            client.discovery_reader(&login, &|| false),
+            Err(NetworkError::Cancelled)
+        ));
     }
 
     #[test]

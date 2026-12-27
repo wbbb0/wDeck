@@ -16,12 +16,12 @@ fn sandbox(fixture: &Fixture) -> Result<Workflow> {
 
 fn start(wizard: &mut Workflow, f: &Fixture, source: PickedPath) -> Result<String> {
     let path = source.path.clone();
-    wizard.add_from(&f.db, source)?;
-    assert_eq!(wizard.local_draft_source(DRAFT_TASK), Some(path.as_path()));
-    let draft = wizard.page(DRAFT_TASK).unwrap();
+    let key = super::shown(wizard.add_from(&f.db, source)?);
+    assert_eq!(wizard.local_draft_source(&key), Some(path.as_path()));
+    let draft = wizard.page(&key).unwrap();
     assert_eq!(draft.import.as_ref().unwrap().step, 0);
     assert!(draft.field("destination").is_none());
-    let out = field(wizard, f, DRAFT_TASK, "start", "")?;
+    let out = field(wizard, f, &key, "start", "")?;
     let [Outcome::Show(key)] = out.as_slice() else {
         panic!("{out:?}")
     };

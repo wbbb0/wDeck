@@ -1,4 +1,5 @@
-//! Startup files come from the worker's completed outputs or sealed manifest.
+//! Startup file choices can be discovered early. Inspection uses the worker's
+//! completed outputs or sealed manifest.
 //! Local inspection shares the isolated metadata worker, without taking the
 //! user's search slot. One background inspection is sufficient for all drafts.
 use super::*;
@@ -207,7 +208,11 @@ impl Task {
             Probe::Ready if self.icon_choices().is_empty() => "已读取 EXE，未找到图标",
             Probe::Ready => "已读取 EXE 资料和图标",
             _ if self.editing_during_prepare() && self.copied_entry().is_none() => {
-                "等待启动文件复制完成"
+                match self.mode {
+                    ImportMode::Reference => "等待启动文件索引并核验",
+                    ImportMode::ExtractRar => "等待启动文件解包完成",
+                    _ => "等待启动文件复制完成",
+                }
             }
             _ if self.runner.platform().is_some() => "等待核验游戏本体",
             _ => "可使用文件名或手动填写资料",

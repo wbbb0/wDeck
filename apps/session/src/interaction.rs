@@ -364,9 +364,16 @@ impl Core {
                     }
                 }
             }
+            Command::DismissPicker if r == Role::Import => {
+                if let Some(key) = self.owner_task() {
+                    self.workflow.dismiss_picker(&key);
+                    self.network.forget_ui(r);
+                }
+            }
             Command::Select { purpose, selection } if r == Role::Import => {
                 if let Some(key) = self.owner_task() {
                     let result = self.workflow.select(&self.db, &key, purpose, selection)?;
+                    self.network.forget_ui(r);
                     self.import_result(result, true)?;
                 }
             }

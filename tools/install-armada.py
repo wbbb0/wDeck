@@ -35,7 +35,7 @@ ALLOWED = FILES | OPTIONAL | X86_ONLY
 DIRS = {"bin", "licenses", "platform", "platform/armada"}
 SCRIPTS = {"arm", "entry", "enter", "supervise", "startup", "wdeck-login"}
 EXECUTABLES = {name for name in ALLOWED if name.startswith("bin/") or Path(name).name in SCRIPTS}
-LIBRARY_VERSION = 7
+LIBRARY_VERSION = 8
 RECOVERY_API = 1  # core.lock identity checks and the final before_switch guard
 
 def check(condition, reason):

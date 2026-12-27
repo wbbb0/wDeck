@@ -440,7 +440,7 @@ impl Core {
             Some(Role::Files) => {
                 self.ui.alive(Role::Files) && !self.remove_after.contains(&Role::Files)
             }
-            Some(Role::Import) => self.workflow.cards().iter().any(|c| c.id == id),
+            Some(Role::Import) => self.workflow.has_card(id),
             Some(_) => false,
             None => self.tasks.target(id, |w, p| self.ui.owns(w, p)).is_some(),
         }
@@ -1630,15 +1630,13 @@ impl Core {
                     .map(|p| p.1.clone())
                     .unwrap_or_else(|| role.task().into())
             };
-            // Keep the stable route inside the session and scope the UI's
-            // transient navigation, edits and picker to the actual draft.
-            let task = if role == Role::Import && task == wdeck_workflow::DRAFT_TASK {
-                self.workflow
-                    .draft_id()
-                    .map_or(task, |id| format!("import:{id}:draft"))
-            } else {
-                task
-            };
+            // A transition can replace the base while the switcher still owns focus.
+            if role == Role::Import {
+                if let Some((_, old)) = self.last_scene.get(&role).filter(|(_, old)| *old != task) {
+                    self.workflow.dismiss_picker(old);
+                    self.network.forget_ui(role);
+                }
+            }
             self.last_scene.insert(role, (active, task.clone()));
             self.ui.emit(
                 role,
@@ -1799,7 +1797,11 @@ impl Core {
             self.revoke_device_view(page);
         }
         eprintln!("wDeck: lost {role:?} UI");
-        self.last_scene.remove(&role);
+        if let Some((_, task)) = self.last_scene.remove(&role) {
+            if role == Role::Import {
+                self.workflow.dismiss_picker(&task);
+            }
+        }
         if role == Role::Home {
             self.monitor.motion.clear_anchors();
         } else if role == Role::Files {

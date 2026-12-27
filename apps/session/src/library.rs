@@ -1577,18 +1577,31 @@ impl Core {
         }
         self.move_guards
             .retain(|id, _| self.workflow.relocating(id));
-        let draft = self.workflow.draft_id();
-        let mut refresh_notices =
-            self.notice_draft != draft && self.notices.retire_task(wdeck_workflow::DRAFT_TASK);
-        self.notice_draft = draft;
+        let mut refresh_notices = false;
         for item in items {
             match item {
                 Outcome::Inform(message) => self.inform(message),
-                Outcome::Show(key) if requested => self.go(&key)?,
+                Outcome::Show(key)
+                    if requested
+                        && self
+                            .focus
+                            .active()
+                            .is_none_or(|a| a.role != Some(Role::Import) || a.task != key) =>
+                {
+                    self.go(&key)?
+                }
                 Outcome::Progress(_) | Outcome::Show(_) => {}
                 Outcome::Dismiss(id) => {
                     self.refresh_task_notice(&id)?;
                     if !self.known_task(&id) {
+                        refresh_notices |= self.notices.retire_task(&id);
+                        if self
+                            .last_scene
+                            .get(&Role::Import)
+                            .is_some_and(|(_, task)| task == &id)
+                        {
+                            self.network.forget_ui(Role::Import);
+                        }
                         self.focus.forget(&id);
                     }
                     self.base_closed(&id)?;
@@ -1619,6 +1632,7 @@ impl Core {
                     }
                 }
                 Outcome::OpenPicker(purpose, path) => {
+                    self.network.forget_ui(Role::Import);
                     self.ui.emit(Role::Import, Event::Pick { purpose, path })
                 }
                 Outcome::Published(_) => self.reload()?,

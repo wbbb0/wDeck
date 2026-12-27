@@ -296,13 +296,22 @@ def execute():
     old=focused_pid();os.kill(old,signal.SIGKILL)
     time.sleep(.55);wait("主页");assert focused_pid()!=old
     snap("17-recovered")
-    key("Return");wait("导入游戏");snap("18-resumed")
+    def active_drafts():
+        with sqlite3.connect(home/".local/share/wdeck/library.sqlite") as db:
+            rows=db.execute("select task_key,data from workflow_tasks").fetchall()
+        assert all(k=="import:"+json.loads(data)["id"] for k,data in rows)
+        return {k for k,_ in rows}
+    original=active_drafts()
+    assert len(original)==1
+    key("Return");wait("导入游戏");snap("18-new-draft")
+    second=active_drafts()
+    assert original < second and len(second)==2
     stop()
     p=start();wait("主页");key("Return");wait("导入游戏")
     snap("19-reboot")
     db=sqlite3.connect(home/".local/share/wdeck/library.sqlite")
     assert db.execute("pragma integrity_check").fetchone()==("ok",)
-    assert db.execute("select count(*) from workflow_tasks").fetchone()==(1,)
+    assert second < active_drafts() and len(active_drafts())==3
     assert json.loads(db.execute("select value from preferences where name='theme'").fetchone()[0])["light"]
     stop()
 with tempfile.TemporaryDirectory(prefix="wd-home-") as d, (out/"smoke.log").open("w") as log:

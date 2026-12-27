@@ -1066,9 +1066,9 @@ mod tests {
     }
 
     #[test]
-    fn a_reused_draft_slot_does_not_retarget_old_notifications() {
+    fn a_retired_import_does_not_retarget_old_notifications() {
         let mut n = isolated();
-        let draft = wdeck_workflow::DRAFT_TASK;
+        let draft = "import:fixture";
         let first = n.push_workflow(task_notice(draft)).unwrap();
         assert!(n.retire_task(draft));
         assert!(!n.retire_task(draft));

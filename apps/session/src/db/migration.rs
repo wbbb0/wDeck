@@ -10,9 +10,9 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
 use wdeck_storage::fs::Dir;
 
-// v7 admits emulated runner records and NUP import jobs. Older clients
-// cannot decode those enums, even though they occupy existing JSON columns.
-pub(super) const VERSION: i64 = 7;
+// v8 identifies each source draft by UUID. Older clients can decode
+// the same JSON but cannot submit or dismiss these independent drafts.
+pub(super) const VERSION: i64 = 8;
 fn version(db: &Connection) -> Result<i64> {
     Ok(db.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }

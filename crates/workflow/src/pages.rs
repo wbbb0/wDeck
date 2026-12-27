@@ -1,4 +1,4 @@
-use crate::model::{Step, Task, DRAFT_TASK};
+use crate::model::{Step, Task};
 use crate::{job_source_kind, selected_source_kind, RESELECT_SOURCE};
 use anyhow::Result;
 use std::path::PathBuf;
@@ -434,7 +434,7 @@ pub(crate) fn page(
     let move_library = move_roots.allows_library(&task.root);
     let mut page = Page::new(
         format!("{key}/{}/{:?}", task.id, task.step),
-        if key == DRAFT_TASK && task.existing.is_none() {
+        if task.is_draft() {
             "添加游戏".into()
         } else {
             task.title()
@@ -687,13 +687,17 @@ pub(crate) fn page(
             page.primary = "start".into();
         }
         Step::Creating => {
-            if let Some(source) = &task.source {
-                page.path("create-source", "来源", source);
-            }
-            if task.issue.is_some() {
-                page.push(create_retry(task));
+            if task.discovering_entries() {
+                entry_fields(&mut page, task);
             } else {
-                page.note = "正在核对导入位置。".into();
+                if let Some(source) = &task.source {
+                    page.path("create-source", "来源", source);
+                }
+                if task.issue.is_some() {
+                    page.push(create_retry(task));
+                } else {
+                    page.note = "正在核对导入位置。".into();
+                }
             }
         }
         Step::Preparing => {
@@ -1030,6 +1034,19 @@ pub(super) fn entry_fields(page: &mut Page, task: &Task) {
         "所选范围内没有文件，请更换来源。"
     } else if manual {
         "没有识别到常见入口，请从本次文件清单中选择启动文件。"
+    } else if task.discovering_entries()
+        || task.collecting_entries() && task.mode == ImportMode::Copy
+    {
+        if rows.peek().is_some() {
+            match task.mode {
+                ImportMode::Reference => "可先选择已发现的启动文件。完成索引和校验后才能确认入库。",
+                _ => "可先选择已发现的启动文件。完成复制和校验后才能确认入库。",
+            }
+        } else if task.discovery_finished {
+            "目前未找到常见启动文件，完整文件清单就绪后可继续选择。"
+        } else {
+            "正在查找启动文件。"
+        }
     } else if rows.peek().is_none() {
         "正在处理文件，确认可用的启动文件会在这里显示。"
     } else if task.collecting_entries() {
@@ -1115,7 +1132,7 @@ mod tests {
         task.source_directory = Some(true);
         task.mode = ImportMode::Copy;
         let roots = MoveRoots::default();
-        let source = page(DRAFT_TASK, &task, &roots, false, false);
+        let source = page(&crate::task_key(task.id), &task, &roots, false, false);
         assert_eq!(field(&source, "pick-source").section, "文件来源");
         assert_eq!(field(&source, "library-root").section, "存放位置");
         assert!(!source.accepts(source.revision, "library-root", ""));
@@ -1187,18 +1204,19 @@ mod tests {
         let mut task = Task::new("/library".into());
         task.step = Step::Metadata;
         task.query = "original query".into();
-        let initial = page(DRAFT_TASK, &task, &roots, false, false);
+        let key = crate::task_key(task.id);
+        let initial = page(&key, &task, &roots, false, false);
         assert!(field(&initial, "query").keep_edit);
         assert!(initial.field("query-id").is_none());
         task.bump();
         task.message = "fixture read finished".into();
-        let refreshed = page(DRAFT_TASK, &task, &roots, false, false);
+        let refreshed = page(&key, &task, &roots, false, false);
         assert_eq!(initial.id, refreshed.id);
         assert_ne!(initial.revision, refreshed.revision);
         assert!(initial.preserves_edit(&refreshed, "query"));
         let mut other = Task::new("/library".into());
         other.step = Step::Metadata;
-        let replaced = page(DRAFT_TASK, &other, &roots, false, false);
+        let replaced = page(&crate::task_key(other.id), &other, &roots, false, false);
         assert_ne!(initial.id, replaced.id);
     }
 

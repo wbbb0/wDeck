@@ -4,7 +4,7 @@ use anyhow::{anyhow, ensure, Result};
 use rusqlite::Connection;
 use std::{env, fs, path::PathBuf, time::Duration};
 use wdeck_protocol::PickedPath;
-use wdeck_workflow::{Installation, Outcome, Workflow, DRAFT_TASK};
+use wdeck_workflow::{Installation, Outcome, Workflow};
 
 fn reject_publish(
     _: &rusqlite::Transaction<'_>,
@@ -42,7 +42,7 @@ fn main() -> Result<()> {
     fs::write(source.join("game.exe"), b"not executed")?;
     let db = Connection::open(data.join("library.sqlite"))?;
     let mut w = Workflow::open(&db, games, data.join("art"))?;
-    w.add_from(
+    let created = w.add_from(
         &db,
         PickedPath {
             #[cfg(not(feature = "baseline"))]
@@ -51,8 +51,9 @@ fn main() -> Result<()> {
             directory: true,
         },
     )?;
-    field(&mut w, &db, DRAFT_TASK, "mode", "1")?;
-    let [Outcome::Show(key)]: [_; 1] = field(&mut w, &db, DRAFT_TASK, "start", "")?
+    let [Outcome::Show(draft)] = created.as_slice() else { anyhow::bail!("expected source draft") };
+    field(&mut w, &db, draft, "mode", "1")?;
+    let [Outcome::Show(key)]: [_; 1] = field(&mut w, &db, draft, "start", "")?
         .try_into()
         .map_err(|_| anyhow!("no task"))?
     else {

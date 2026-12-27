@@ -1077,6 +1077,53 @@ def exercise_sidebar_status(app, out, tmp):
         print("Sidebar status, wireless levels, inert header and full-height edge passed")
 
 
+def exercise_shared_status(home, out, tmp):
+    for role in ("home", "shell"):
+        with client(home.with_name(f"wdeck-{role}"), role, tmp) as (link, _):
+            if role == "shell":
+                send(link, quick_page(1, 55, 40, 0, "rail.controls", "brightness"))
+                # Compare after the initial sidebar slide has settled.
+                time.sleep(.32)
+            serial = 700
+            for light in (False, True):
+                theme = "light" if light else "dark"
+                send(link, {"Theme": dict(light=light, quiet=True, reduced=True)})
+
+                def frame(name, **values):
+                    nonlocal serial
+                    serial += 1
+                    send(link, {"Status": dict(clock="21:36", weekday=0, **values)})
+                    send(link, {"Ping": serial})
+                    assert read(link)["command"] == {"Pong": serial}
+                    image = screenshot(out, f"shared-status-{role}-{theme}-{name}")
+                    unit = min(image.width / 960, image.height / 536)
+                    return image.crop((image.width - round(215 * unit), 0, image.width,
+                                       round((42 if role == "shell" else 60) * unit)))
+
+                unknown = frame("unknown")
+                off = frame("off", wifi=False, wifi_bars=3, bluetooth=False,
+                            bluetooth_connected=True, battery="101%")
+                assert unknown.tobytes() == off.tobytes(), (role, theme, "stale readings shown")
+                enabled = frame("enabled", wifi=True, bluetooth=True)
+                connected = frame("connected", wifi=True, wifi_bars=3, bluetooth=True,
+                                  bluetooth_connected=True)
+                assert unknown.tobytes() != enabled.tobytes(), (role, theme, "enabled radios hidden")
+                assert enabled.tobytes() != connected.tobytes(), (role, theme, "connection unchanged")
+                low = frame("low", battery="9%")
+                plugged = frame("plugged", battery="9%", plugged=True)
+                no_estimate = frame("plugged-unknown", plugged=True)
+                danger = (176, 31, 39) if light else (255, 147, 138)
+
+                def low_color(image):
+                    return any(max(abs(value - target) for value, target in zip(pixel, danger)) <= 16
+                               for pixel in image.getdata())
+
+                assert low_color(low) and not low_color(plugged), (role, theme, "low battery colors")
+                assert no_estimate.tobytes() != unknown.tobytes(), (role, theme, "missing plug")
+                assert plugged.tobytes() != no_estimate.tobytes(), (role, theme, "missing gauge")
+    print("Shared radio, charging and battery states in both themes passed")
+
+
 def exercise_warning_status(home, out, tmp):
     status = dict(clock="21:36", weekday=0, battery="86%", plugged=True,
                   wifi=True, wifi_bars=3, bluetooth=True, bluetooth_connected=True, unread=1)
@@ -1129,17 +1176,20 @@ def exercise_warning_status(home, out, tmp):
             height = round((42 if sidebar else 60) * unit)
             start = active.width - round(320 * unit)
 
-            def warning_points(image):
+            def warning_points(image, light=False):
                 # Exact placement depends on the other live indicators.
-                color = (255, 210, 121)
+                color = (135, 80, 0) if light else (255, 210, 121)
                 return [(x, y) for y in range(height) for x in range(start, image.width)
                         if max(abs(value - target)
                                for value, target in zip(image.getpixel((x, y)), color)) <= 18]
 
             assert not warning_points(idle), role
-            points = warning_points(active)
-            assert len(points) >= 12, (role, len(points))
-            x = (min(p[0] for p in points) + max(p[0] for p in points)) // 2
+            def warning_x(image, light=False):
+                points = warning_points(image, light)
+                assert len(points) >= 12, (role, light, len(points))
+                return (min(p[0] for p in points) + max(p[0] for p in points)) // 2
+
+            x = warning_x(active)
             y = height // 2
 
             def press(*mouse):
@@ -1192,6 +1242,17 @@ def exercise_warning_status(home, out, tmp):
             withdrawn = frame("withdrawn")
             assert not warning_points(withdrawn), role
             press("click", 1)
+            fence()
+
+            send(link, {"Theme": dict(light=True, quiet=True, reduced=True)})
+            send(link, {"Status": dict(status, has_warnings=True, battery="100%")})
+            x = warning_x(frame("light-present"), light=True)
+            open_warnings()
+            press("mousedown", 1)
+            send(link, {"Status": dict(status, has_warnings=False, battery="100%")})
+            assert not warning_points(frame("light-withdrawn"), light=True), role
+            xd("mouseup", 1)
+            time.sleep(.09)
             fence()
     print("Global warnings in Home, Files, Import, Sidebar and nested Sidebar passed")
 
@@ -3099,6 +3160,7 @@ if __name__=="__main__":
         home = args.home.resolve()
         if args.status_only:
             exercise_sidebar_status(home.with_name("wdeck-shell"), args.out, Path(path))
+            exercise_shared_status(home, args.out, Path(path))
             exercise_warning_status(home, args.out, Path(path))
             raise SystemExit(0)
         if not (args.motion_only or args.settings_only or args.shell_only):
@@ -3108,6 +3170,7 @@ if __name__=="__main__":
             exercise_binding_picker(home.with_name("wdeck-shell"), args.out, Path(path), "shell")
         if args.map_only or not (args.settings_only or args.motion_only):
             exercise_sidebar_status(home.with_name("wdeck-shell"), args.out, Path(path))
+            exercise_shared_status(home, args.out, Path(path))
             exercise_warning_status(home, args.out, Path(path))
         if args.map_only:
             raise SystemExit(0)

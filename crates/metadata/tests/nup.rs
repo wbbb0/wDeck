@@ -24,17 +24,21 @@ fn local(tag: &str, bytes: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn packages_have_one_base_and_prefer_localized_metadata_without_running_anything() {
+fn default_title_wins_over_translations_and_icons_keep_their_own_locale() {
     let cache = tempfile::tempdir().unwrap();
     let mut image = Cursor::new(Vec::new());
     image::DynamicImage::new_rgba8(7, 7)
         .write_to(&mut image, image::ImageFormat::Png)
         .unwrap();
+    let mut translated_icon = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgba8(8, 8)
+        .write_to(&mut translated_icon, image::ImageFormat::Png)
+        .unwrap();
     let data = fixture(
         ID,
         &[1, 0, 2],
         &[
-            tlv(5, b"Default title"),
+            tlv(3, image.get_ref()),
             tlv(6, b"Publisher \nExtra"),
             tlv(0x8001, b"ignore"),
             tlv(
@@ -45,7 +49,8 @@ fn packages_have_one_base_and_prefer_localized_metadata_without_running_anything
                 ]
                 .concat(),
             ),
-            tlv(10, &local("zh", image.get_ref())),
+            tlv(5, "原作の名前".as_bytes()),
+            tlv(10, &local("zh", translated_icon.get_ref())),
         ]
         .concat(),
     );
@@ -55,13 +60,35 @@ fn packages_have_one_base_and_prefer_localized_metadata_without_running_anything
     assert_eq!(offset, file.stream_position().unwrap());
     let evidence = inspect_nup_file(file, Some(cache.path())).unwrap();
     assert_eq!(evidence.native_id, ID);
-    assert_eq!(evidence.title.as_deref(), Some("本地标题"));
-    assert_eq!(evidence.aliases, ["Default title", "English"]);
+    assert_eq!(evidence.title.as_deref(), Some("原作の名前"));
+    assert_eq!(evidence.aliases, ["English", "本地标题"]);
     assert_eq!(evidence.publisher.as_deref(), Some("Publisher Extra"));
     let icon = evidence.icon.unwrap();
     assert_eq!(icon.source, ImageSource::Local);
-    assert_eq!((icon.width, icon.height), (7, 7));
+    assert_eq!((icon.width, icon.height), (8, 8));
     assert!(icon.original.is_file() && icon.thumbnail.is_file());
+}
+
+#[test]
+fn missing_or_unusable_defaults_preserve_localized_order_and_unique_aliases() {
+    let names = tlv(
+        9,
+        &[
+            local("fr", b"   "),
+            local("ja", "星の船".as_bytes()),
+            local("zh-CN", "星之船".as_bytes()),
+            local("ja", "星の船".as_bytes()),
+            local("en", b"Starship"),
+            local("zh-Hans", "星之船".as_bytes()),
+        ]
+        .concat(),
+    );
+    for default in [vec![], tlv(5, b"  "), tlv(5, &[0xff])] {
+        let data = fixture(ID, &[0], &[default, names.clone()].concat());
+        let evidence = inspect_nup_file(input(&data), None).unwrap();
+        assert_eq!(evidence.title.as_deref(), Some("星の船"));
+        assert_eq!(evidence.aliases, ["星之船", "Starship"]);
+    }
 }
 
 #[test]

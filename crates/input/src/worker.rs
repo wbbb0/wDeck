@@ -94,6 +94,9 @@ pub(crate) trait Backend: Send + 'static {
     fn gamepad_quiet(&self) -> bool {
         true
     }
+    fn gamepad_off_center(&self) -> bool {
+        false
+    }
     fn update_gamepad(
         &mut self,
         _wanted: bool,
@@ -320,7 +323,7 @@ pub(crate) struct GamepadRoute {
     generation: u64,
     request: Option<u64>,
     wanted: bool,
-    acknowledged: Option<bool>,
+    acknowledged: Option<PadState>,
 }
 
 fn sync_gamepad(
@@ -338,15 +341,33 @@ fn sync_gamepad(
     let wanted = engine.private_route.wanted && engine.wants_private_gamepad();
     let released = can_arm && engine.private_gamepad_released();
     let state = backend.update_gamepad(wanted, released, now)?;
-    let route = &mut engine.private_route;
-    if let (Some(request), Some(active)) = (route.request, state) {
-        if route.acknowledged != Some(active) {
-            route.acknowledged = Some(active);
+    if let (Some(request), Some(active)) = (engine.private_route.request, state) {
+        // Intermediate events cannot arm the route. Do not alternate between
+        // waiting and neutral on every event of a continuous stick movement.
+        if !can_arm
+            && wanted
+            && !active
+            && engine.private_route.acknowledged == Some(PadState::WaitingRelease)
+        {
+            return Ok(());
+        }
+        let state = if active {
+            PadState::Forwarding
+        } else if wanted && can_arm && (!released || backend.gamepad_off_center()) {
+            PadState::WaitingRelease
+        } else if !wanted && engine.private_route.wanted && engine.private_fn_held() {
+            PadState::FunctionLayer
+        } else {
+            PadState::Neutral
+        };
+        let route = &mut engine.private_route;
+        if route.acknowledged != Some(state) {
+            route.acknowledged = Some(state);
             let generation = route.generation;
             engine.event(InputEvent::GamepadState {
                 generation,
                 request,
-                active,
+                state,
             });
         }
     }
@@ -600,7 +621,7 @@ fn drain(
                     | InputEvent::DeviceAdded(_)
                     | InputEvent::DeviceRemoved { .. }
                     | InputEvent::Error { .. }
-                    | InputEvent::GamepadState { active: false, .. }
+                    | InputEvent::GamepadState { state: PadState::Neutral | PadState::FunctionLayer | PadState::WaitingRelease, .. }
                     // The backlight handshake is independent of the current
                     // game output lease. Dropping either edge strands touch.
                     | InputEvent::BottomIdle
@@ -633,7 +654,10 @@ fn fault(
                 | InputEvent::KeyboardCaptureReady { .. }
                 | InputEvent::BottomEditorKey { .. }
                 | InputEvent::System { .. }
-                | InputEvent::GamepadState { active: true, .. }
+                | InputEvent::GamepadState {
+                    state: PadState::Forwarding,
+                    ..
+                }
                 | InputEvent::Stopped { .. }
                 | InputEvent::FocusReady { .. }
         ),

@@ -316,6 +316,12 @@ impl Drop for PairingView {
 }
 
 impl Pages {
+    pub(super) fn showing_game_input(&self) -> bool {
+        matches!(
+            self.stacks.get(&Role::Shell).and_then(|s| s.last()),
+            Some(View::Shelf(ShelfTab::Game))
+        )
+    }
     pub(super) fn view(&self, r: Role) -> Option<View> {
         self.stacks.get(&r)?.last().cloned()
     }

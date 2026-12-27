@@ -201,6 +201,7 @@ impl Core {
     }
 
     fn pause_menu(&mut self, scene: Scene, window: WindowInfo) -> Result<()> {
+        self.remember_game_input();
         let identity = tasks::WindowIdentity::from(&window);
         self.tasks.remember_menu(&window);
         let Some(command) = self.focus_guard.suspend(&mut self.focus, scene, identity) else {
@@ -530,6 +531,7 @@ impl Core {
         }
     }
     fn wait_for(&mut self, role: Role, task: &str, passive: bool) -> Result<()> {
+        self.remember_game_input();
         self.plan_departure_preview(role == Role::Switcher || !role.is_layer());
         self.pages.cancel_sidebar_settings();
         self.reset_keyboard(true);
@@ -643,6 +645,7 @@ impl Core {
         self.layer(role, false)
     }
     pub(super) fn request_focus(&mut self, mut scene: Scene) -> Result<()> {
+        self.remember_game_input();
         self.pages.cancel_sidebar_settings();
         self.keyboard_handoff(&mut scene);
         self.plan_departure_preview(
@@ -1053,13 +1056,13 @@ impl Core {
             InputEvent::GamepadState {
                 generation,
                 request,
-                active,
+                state,
             } => {
                 if self.focus.epoch == generation
                     && self.monitor.native_epoch == Some(generation)
-                    && self.monitor.route.accepts(request, active)
+                    && self.monitor.route.receipt(request, state)
                 {
-                    self.monitor.native_active = active;
+                    self.monitor.native_active = state == wdeck_input::PadState::Forwarding;
                 }
             }
             InputEvent::Stopped { generation }
@@ -1093,10 +1096,13 @@ impl Core {
             {
                 self.mapped_action(action)?;
             }
-            InputEvent::QuickAccess { generation }
-                if generation == self.focus.epoch
-                    && (self.focus.confirmed || self.focus_guard.menu_active(generation)) =>
+            InputEvent::QuickAccess {
+                generation,
+                fn_held,
+            } if generation == self.focus.epoch
+                && (self.focus.confirmed || self.focus_guard.menu_active(generation)) =>
             {
+                self.monitor.route.quick_edge(fn_held);
                 self.toggle(Role::Shell)?
             }
             InputEvent::Home { generation, action }
@@ -1213,6 +1219,8 @@ impl Core {
                 }
             },
             InputEvent::OutputLost { generation, reason } if generation == self.focus.epoch => {
+                self.monitor.input_history.invalidate();
+                self.monitor.route.reset();
                 let return_home = match reason {
                     OutputLoss::TargetGone | OutputLoss::FocusChanged => {
                         return match self.intended_scene().cloned() {
@@ -1281,6 +1289,9 @@ impl Core {
         Ok(())
     }
     fn activated(&mut self, s: Scene, retained: bool, same_sidebar: bool) -> Result<()> {
+        if s.active_host().is_none() || s.base.role.is_some() {
+            self.monitor.input_history.invalidate();
+        }
         self.focus_guard.cancel();
         self.trace("active");
         self.pause_committed(&s);

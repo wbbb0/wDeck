@@ -188,7 +188,7 @@ fn kernel_xbox_handoffs() {
     let active = |wanted: bool| {
         expect(
             &w,
-            |e| matches!(e, InputEvent::GamepadState { active, .. } if *active == wanted),
+            |e| matches!(e, InputEvent::GamepadState { state, .. } if (*state == PadState::Forwarding) == wanted),
         )
     };
     let held = |i: usize| read[i].get_key_state().unwrap().contains(KeyCode(304));

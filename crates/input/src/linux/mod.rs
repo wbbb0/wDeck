@@ -118,6 +118,11 @@ impl Backend for LinuxBackend {
     fn gamepad_quiet(&self) -> bool {
         self.retiring.is_none() && self.private.as_ref().is_none_or(|route| !route.active)
     }
+    fn gamepad_off_center(&self) -> bool {
+        self.private
+            .as_ref()
+            .is_some_and(|route| !route.physical.centered())
+    }
 
     fn update_gamepad(
         &mut self,

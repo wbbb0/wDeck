@@ -34,6 +34,7 @@ pub struct LayoutEffect {
 pub struct LayoutSummary {
     pub name: String,
     pub detail: String,
+    pub mode: OutputMode,
 }
 
 #[derive(Clone, Debug)]

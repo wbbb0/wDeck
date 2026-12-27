@@ -345,6 +345,16 @@ impl Engine {
         !self.pending && self.native() && matches!(self.target, Target::Game { .. })
     }
 
+    pub(crate) fn private_fn_held(&self) -> bool {
+        self.devices.values().any(|device| {
+            device.controller == Controller::InputPlumber
+                && (device.fn_active
+                    || self
+                        .modifier()
+                        .is_some_and(|key| device.held.contains(&key)))
+        })
+    }
+
     pub(crate) fn wants_private_gamepad(&self) -> bool {
         self.can_route_gamepad()
             && self.main_awake
@@ -1000,6 +1010,7 @@ impl Engine {
             if !pressed {
                 self.event(InputEvent::QuickAccess {
                     generation: self.generation,
+                    fn_held: self.can_route_gamepad() && self.private_fn_held(),
                 });
             }
         } else if self.modifier() == Some(button) {

@@ -194,6 +194,7 @@ struct Monitoring {
     native_epoch: Option<u64>,
     native_active: bool,
     route: gamepads::Route,
+    input_history: gamepads::History,
     power_failed: bool,
 }
 impl Monitoring {
@@ -582,6 +583,7 @@ impl Core {
         self.checkpoint()?;
         self.idle_tick()?;
         self.check_controls();
+        self.refresh_game_input()?;
         for (role, epoch) in self.ui.slow() {
             self.lost(role, epoch)?;
         }
@@ -714,9 +716,13 @@ impl Core {
                     Signal::Controller(msg)=>{
                         match &msg {
                             wdeck_input::InputEvent::DeviceAdded(d) => {
+                                self.monitor.input_history.invalidate();
+                                self.monitor.route.clear_evidence();
                                 self.monitor.controller_nodes.insert(d.path.clone(),d.id);
                             },
                             wdeck_input::InputEvent::DeviceRemoved{device} => {
+                                self.monitor.input_history.invalidate();
+                                self.monitor.route.clear_evidence();
                                 self.monitor.controller_nodes.retain(|_,id| id!=device);
                             },
                             _ => {}

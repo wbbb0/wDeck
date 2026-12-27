@@ -6,6 +6,8 @@ use uuid::Uuid;
 use wdeck_input::Gamepad;
 use wdeck_launcher::ProcessIdentity;
 use wdeck_platform::WindowInfo;
+mod diagnostics;
+pub(super) use diagnostics::History;
 
 pub(super) struct Binding {
     pub run: Uuid,
@@ -37,6 +39,7 @@ pub(super) struct Route {
     request: u64,
     desired: Option<Uuid>,
     warning: Option<(Instant, bool)>,
+    last: Option<wdeck_input::PadState>,
 }
 
 impl Route {
@@ -44,6 +47,7 @@ impl Route {
         // BeginFocus closes the last route before acknowledging Stopped.
         self.desired = None;
         self.warning = None;
+        self.last = None;
     }
 
     fn change(&mut self, next: Option<Uuid>) -> Option<u64> {
@@ -51,6 +55,7 @@ impl Route {
             return None;
         }
         self.desired = next;
+        self.last = None;
         self.request = self.request.wrapping_add(1).max(1);
         Some(self.request)
     }
@@ -72,6 +77,14 @@ impl Route {
         }
         false
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Blocked<'a> {
+    Missing,
+    Window,
+    Paused,
+    Other(&'a str),
 }
 
 impl Core {
@@ -131,37 +144,18 @@ impl Core {
             self.monitor.route.reset();
             return Ok(());
         }
-        let target = self
-            .focus
-            .current
-            .as_ref()
-            .filter(|s| {
-                self.managed
-                    && self.focus.confirmed
-                    && self.monitor.controls_ready()
-                    && self.control.leaving.is_none()
-                    && !self.done
-                    && s.base.role.is_none()
-                    && s.layer.as_ref().is_none_or(|l| l.passive())
-                    && scene::owns_target(&self.ui, &self.tasks, &s.base, &self.tasks.windows)
-            })
-            .map(|s| &s.base);
-        let mut blocker = None;
-        let binding = target.and_then(|target| {
-            let binding = self.tasks.pads.get(&target.task)?;
-            let window = self
-                .tasks
-                .windows
-                .iter()
-                .find(|w| w.window == target.window)?;
-            if !binding.pad.is_live() || !binding.owns(window) || self.pause.paused(&target.task) {
-                return None;
-            }
-            blocker = self
-                .tasks
-                .unisolated_game(&target.task, &self.pending_launch);
-            blocker.is_none().then_some(binding)
+        let target = self.focus.game_target(generation).filter(|target| {
+            self.managed
+                && self.monitor.controls_ready()
+                && self.control.leaving.is_none()
+                && !self.done
+                && scene::owns_target(&self.ui, &self.tasks, target, &self.tasks.windows)
         });
+        let verdict = target.map(|target| {
+            self.tasks
+                .isolated_pad(target, &self.pause, &self.pending_launch)
+        });
+        let binding = verdict.and_then(Result::ok);
         if let Some(request) = self.monitor.route.change(binding.map(|b| b.run)) {
             self.send_input(Input::RouteGamepad {
                 generation,
@@ -174,7 +168,7 @@ impl Core {
             .route
             .notify(target.is_some() && binding.is_none(), Instant::now())
         {
-            let message = if let Some(other) = blocker {
+            let message = if let Some(Err(Blocked::Other(other))) = verdict {
                 let name = self
                     .games
                     .iter()
@@ -187,6 +181,35 @@ impl Core {
             self.inform(message);
         }
         Ok(())
+    }
+}
+
+impl Tasks {
+    fn isolated_pad<'a>(
+        &'a self,
+        target: &focus::Target,
+        pause: &pause::State,
+        pending: &'a HashMap<String, Instant>,
+    ) -> std::result::Result<&'a Binding, Blocked<'a>> {
+        let binding = self.pads.get(&target.task).ok_or(Blocked::Missing)?;
+        if !binding.pad.is_live() {
+            return Err(Blocked::Missing);
+        }
+        if !self
+            .windows
+            .iter()
+            .find(|w| w.window == target.window)
+            .is_some_and(|w| binding.owns(w))
+        {
+            return Err(Blocked::Window);
+        }
+        if pause.paused(&target.task) {
+            return Err(Blocked::Paused);
+        }
+        if let Some(other) = self.unisolated_game(&target.task, pending) {
+            return Err(Blocked::Other(other));
+        }
+        Ok(binding)
     }
 }
 

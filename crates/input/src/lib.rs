@@ -307,6 +307,15 @@ pub enum InputErrorKind {
     Calibration,
 }
 
+/// Forwarding is confirmed by the backend, never inferred from a request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PadState {
+    Neutral,
+    Forwarding,
+    WaitingRelease,
+    FunctionLayer,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
     MainGate {
@@ -323,7 +332,7 @@ pub enum InputEvent {
     GamepadState {
         generation: u64,
         request: u64,
-        active: bool,
+        state: PadState,
     },
     FocusReady {
         generation: u64,
@@ -369,6 +378,9 @@ pub enum InputEvent {
     },
     QuickAccess {
         generation: u64,
+        /// Sampled on the release edge, even if the previous rumble route
+        /// is still retiring and cannot acknowledge a neutral report yet.
+        fn_held: bool,
     },
     DeviceAdded(DeviceInfo),
     DeviceRemoved {

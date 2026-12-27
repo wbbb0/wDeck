@@ -274,7 +274,7 @@ fn menu_suspension_keeps_global_controls_but_never_emits_application_output() {
     assert!(take(&mut engine)
         .0
         .iter()
-        .any(|e| matches!(e, InputEvent::QuickAccess { generation: g } if *g == generation)));
+        .any(|e| matches!(e, InputEvent::QuickAccess { generation: g, .. } if *g == generation)));
     engine.configure(InputCommand::SetDoubleClick(false), now);
     button(&mut engine, 1, Button::Home, true, now);
     button(&mut engine, 1, Button::Home, false, now);
@@ -949,7 +949,13 @@ fn reserves_safety_keys_and_only_consumes_one_home_terminal_action() {
     button(&mut engine, 1, Button::QuickAccess, false, at(base, 1210));
     assert_eq!(
         take(&mut engine),
-        (vec![InputEvent::QuickAccess { generation: 1 }], vec![])
+        (
+            vec![InputEvent::QuickAccess {
+                generation: 1,
+                fn_held: false
+            }],
+            vec![]
+        )
     );
 }
 
@@ -1695,7 +1701,10 @@ fn capture_repeats_only_editing_keys_and_routes_globals_shortcut_and_reset() {
                 generation: 1,
                 action: SystemAction::ToggleKeyboard
             },
-            InputEvent::QuickAccess { generation: 1 },
+            InputEvent::QuickAccess {
+                generation: 1,
+                fn_held: false
+            },
         ]
     );
     engine.physical(PhysicalEvent::Disconnect { device: 1 }, at(now, 364));
@@ -1804,7 +1813,10 @@ fn shortcut_pauses_controller_output_until_capture_or_a_bounded_timeout() {
                     generation: 1,
                     action: SystemAction::ToggleKeyboard
                 },
-                InputEvent::QuickAccess { generation: 1 },
+                InputEvent::QuickAccess {
+                    generation: 1,
+                    fn_held: false
+                },
             ],
             vec![]
         )

@@ -531,7 +531,7 @@ impl Core {
         }
         self.update_quick()
     }
-    pub(super) fn playing_page(&self) -> Page {
+    pub(super) fn playing_page(&mut self) -> Page {
         let task = self.owner_task();
         let owner = task.as_deref().and_then(|id| self.tasks.install(id));
         let g = owner.and_then(|id| self.game(id).ok());
@@ -545,10 +545,15 @@ impl Core {
             "外部窗口默认布局"
         };
         let mut layout = Field::new("layout", label).glyph("gamepad");
+        let mut mode = None;
         if let Ok(summary) = self.layouts.summary(&self.db, owner) {
+            mode = Some(summary.mode);
             layout = layout.value(summary.name).note(summary.detail);
         }
         p.push(layout);
+        if let Some(diagnostic) = self.game_input_field(mode) {
+            p.push(diagnostic);
+        }
         if let Some(r) = g {
             if !self.control.capabilities.profiles.is_empty() {
                 p.push(self.profile_field(r.options.performance.profile));

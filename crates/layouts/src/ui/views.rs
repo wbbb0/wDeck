@@ -675,6 +675,7 @@ pub(super) fn summary(
     LayoutSummary {
         name: layout.name.clone(),
         detail,
+        mode: layout.preset.mode,
     }
 }
 

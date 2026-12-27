@@ -5,10 +5,12 @@ type NativeReport = (u16, u16, i32);
 struct NativeLease {
     physical: Receiver<Vec<PhysicalEvent>>,
     reports: Sender<NativeReport>,
+    activated: Sender<()>,
     contacts: [i32; 2],
     emitted: [i32; 2],
     open: bool,
     active: bool,
+    suspending: u8,
 }
 
 impl NativeLease {
@@ -51,6 +53,14 @@ impl Backend for NativeLease {
         Ok(())
     }
 
+    fn gamepad_off_center(&self) -> bool {
+        self.contacts != [0; 2]
+    }
+
+    fn gamepad_quiet(&self) -> bool {
+        !self.active && self.suspending == 0
+    }
+
     fn update_gamepad(
         &mut self,
         wanted: bool,
@@ -59,9 +69,15 @@ impl Backend for NativeLease {
     ) -> Result<Option<bool>, OutputLoss> {
         if self.active && !wanted {
             self.neutralize();
+            self.suspending = 5;
         }
-        if self.open && wanted && released && self.contacts == [0; 2] {
+        if self.suspending != 0 {
+            self.suspending -= 1;
+            return Ok(None);
+        }
+        if self.open && !self.active && wanted && released && self.contacts == [0; 2] {
             self.active = true;
+            self.activated.send(()).unwrap();
         }
         Ok(Some(self.active))
     }
@@ -88,19 +104,25 @@ impl Backend for NativeLease {
 fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
     let (physical, physical_rx) = mpsc::channel();
     let (reports_tx, reports) = mpsc::channel();
+    let (activated, starts) = mpsc::channel();
     let worker = start(NativeLease {
+        activated,
         physical: physical_rx,
         reports: reports_tx,
         contacts: [0; 2],
         emitted: [0; 2],
         open: false,
         active: false,
+        suspending: 0,
     })
     .unwrap();
     let send = |command| worker.send(command).unwrap();
     let deadline = Duration::from_secs(2);
-    let wait = |expected| loop {
-        let event = worker.events.recv_timeout(deadline).unwrap();
+    let wait_for_all = |mut expected: Vec<InputEvent>| loop {
+        let event = worker
+            .events
+            .recv_timeout(deadline)
+            .unwrap_or_else(|_| panic!("waiting for {expected:?}"));
         assert!(
             !matches!(
                 event,
@@ -108,14 +130,18 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
             ),
             "{event:?}"
         );
-        if event == expected {
-            break;
+        if let Some(index) = expected.iter().position(|e| *e == event) {
+            expected.swap_remove(index);
+            if expected.is_empty() {
+                break;
+            }
         }
     };
-    let state = |request, active| InputEvent::GamepadState {
+    let wait = |expected| wait_for_all(vec![expected]);
+    let state = |request, state| InputEvent::GamepadState {
         generation: 7,
         request,
-        active,
+        state,
     };
     let button = |device, button, pressed| PhysicalEvent::Button {
         device,
@@ -166,8 +192,59 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
         request: 6,
         pad: Some(Gamepad::test_handle()),
     });
-    wait(state(6, false));
-    wait(state(6, true));
+    wait(state(6, PadState::Neutral));
+    wait(state(6, PadState::Forwarding));
+    starts.recv_timeout(deadline).unwrap();
+    for (fn_held, expected) in [(false, PadState::Neutral), (true, PadState::FunctionLayer)] {
+        let mut batch = Vec::new();
+        if fn_held {
+            batch.push(button(1, Button::BackLeft, true));
+        }
+        batch.push(button(1, Button::QuickAccess, true));
+        physical.send(batch).unwrap();
+        wait(state(6, expected));
+        physical
+            .send(vec![button(1, Button::QuickAccess, false)])
+            .unwrap();
+        wait(InputEvent::QuickAccess {
+            generation: 7,
+            fn_held,
+        });
+        if fn_held {
+            physical
+                .send(vec![button(1, Button::BackLeft, false)])
+                .unwrap();
+        }
+        wait(state(6, PadState::Forwarding));
+        starts.recv_timeout(deadline).unwrap();
+    }
+    // No backend receipt between these edges. The sidebar must still see
+    // the actual Fn state, without delaying Quick for rumble teardown.
+    for fn_held in [true, false] {
+        let mut batch = vec![
+            button(1, Button::BackLeft, true),
+            button(1, Button::QuickAccess, true),
+        ];
+        if !fn_held {
+            batch.push(button(1, Button::BackLeft, false));
+        }
+        batch.push(button(1, Button::QuickAccess, false));
+        physical.send(batch).unwrap();
+        wait(InputEvent::QuickAccess {
+            generation: 7,
+            fn_held,
+        });
+        if fn_held {
+            wait(state(6, PadState::FunctionLayer));
+            physical
+                .send(vec![button(1, Button::BackLeft, false)])
+                .unwrap();
+            wait(state(6, PadState::Forwarding));
+        }
+        // During a short chord the worker may coalesce equal Forwarding states.
+        // Wait for the real backend restart before sending the next axis value.
+        starts.recv_timeout(deadline).unwrap();
+    }
     physical.send(vec![raw(0, 2187)]).unwrap();
     assert_eq!(reports.recv_timeout(deadline).unwrap(), (3, 0, 2187));
 
@@ -178,11 +255,14 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
             raw(17, -1),
         ])
         .unwrap();
-    wait(state(6, false));
-    wait(InputEvent::System {
-        generation: 7,
-        action: SystemAction::ToggleKeyboard,
-    });
+    // The system shortcut and backend acknowledgement are independent.
+    wait_for_all(vec![
+        state(6, PadState::FunctionLayer),
+        InputEvent::System {
+            generation: 7,
+            action: SystemAction::ToggleKeyboard,
+        },
+    ]);
     assert_eq!(reports.try_iter().collect::<Vec<_>>(), [(3, 0, 0)]);
 
     send(InputCommand::KeyboardCapture {
@@ -205,12 +285,16 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
         ])
         .unwrap();
     // The stick remains off-center even though the decoded buttons are released.
+    wait(state(6, PadState::WaitingRelease));
+    for value in [2200, 3000, 6600, 12000] {
+        physical.send(vec![raw(0, value)]).unwrap();
+    }
     assert!(worker
         .events
         .recv_timeout(Duration::from_millis(60))
         .is_err());
     physical.send(vec![raw(0, 0)]).unwrap();
-    wait(state(6, true));
+    wait(state(6, PadState::Forwarding));
 
     send(InputCommand::RouteGamepad {
         generation: 6,

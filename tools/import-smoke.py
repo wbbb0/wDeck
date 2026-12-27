@@ -154,6 +154,32 @@ def exercise(link, directory, output):
     smoke.send(link, {"ImportProgress": dict(header, done=93 << 25)})
     ping(link, 413)
     assert body(shot("detail-updated")) != body(progress)
+    # A retry can reuse one file and reread another. Both counts and the
+    # explanation must be visible without disturbing the editor underneath.
+    active = dict(header, done=93 << 25, download={"Active": dict(
+        retained=25 << 25, downloaded=68 << 25, restarted="Local")})
+    smoke.send(link, {"ImportProgress": active})
+    ping(link, 415)
+    resumed = shot("detail-resumed")
+    expanded = (frame.height / unit - 54 - 400) / 2
+    for row in (5, 6):
+        y = expanded + 115 + row * 34
+        for dx in (-211, 115):
+            rect = native(width / 2 + dx, y, width / 2 + dx + 96, y + 28)
+            assert resumed.crop(rect).convert("L").getextrema()[1] >= 125, (row, dx)
+    def explanation(img, top, rows):
+        y = top + 115 + rows * 34
+        rect = native(width / 2 - 211, y, width / 2 + 150, y + 26)
+        return img.crop(rect).convert("L").getextrema()[1] >= 110
+    assert explanation(resumed, expanded, 7)
+    smoke.send(link, {"ImportProgress": dict(header, phase="等待处理", done=None, speed=None,
+                                               download={"PendingCheck": {"durable": 25 << 25}})})
+    ping(link, 416)
+    pending = shot("detail-pending")
+    assert explanation(pending, (frame.height / unit - 54 - 230) / 2, 2)
+    smoke.send(link, {"ImportProgress": dict(active, task="another")})
+    ping(link, 417)
+    assert body(shot("detail-stale")) == body(pending)
     # A background transition is projected only after B, without auto-closing
     # or forwarding that B to the new confirmation.
     failure = dict(basic, id="error", style="Confirm", revision=42, tabs=False, steps=[],

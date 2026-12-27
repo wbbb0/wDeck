@@ -932,6 +932,30 @@ pub struct ImportHeader {
     pub total: Option<u64>,
     pub speed: Option<u64>,
     pub details: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download: Option<ImportDownload>,
+}
+
+/// Only a live transfer can claim verified reuse. A failed attempt may
+/// advertise local checkpoints, but they still need checking on retry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ImportDownload {
+    Active {
+        retained: u64,
+        downloaded: u64,
+        restarted: Option<ImportReread>,
+    },
+    PendingCheck {
+        durable: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ImportReread {
+    NoCheckpoint,
+    Source,
+    Local,
+    Unverified,
 }
 
 /// Presentation only. A preview has neither a game ID nor a launch action.

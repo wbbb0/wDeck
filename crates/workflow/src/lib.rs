@@ -1133,9 +1133,15 @@ impl Workflow {
                 if let Some(download) = progress.download {
                     task.download_status = Some(download);
                 }
-                task.rate
-                    .sample(progress, task.progress, std::time::Instant::now());
-                task.progress = Some(progress);
+                // A sealed download is a lifecycle marker with no byte counters.
+                // Never render it as a new transfer at zero.
+                if progress.download.is_some_and(|d| d.completed) {
+                    task.progress = None;
+                } else {
+                    task.rate
+                        .sample(progress, task.progress, std::time::Instant::now());
+                    task.progress = Some(progress);
+                }
                 if task.new_import() && !self.operations.contains_key(&key) {
                     return Ok(vec![Outcome::Progress(key)]);
                 }

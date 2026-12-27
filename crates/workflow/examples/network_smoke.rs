@@ -516,14 +516,20 @@ fn resume_smoke(
             let event = workflow.events().recv_timeout(Duration::from_secs(15))?;
             workflow.handle(db, event, register)?;
             let page = workflow.page(key).context("retry page disappeared")?;
-            reported_retention |=
-                page.progress.contains("已保留") && !page.progress.contains("已保留 0 ");
+            reported_retention |= matches!(
+                page.import.and_then(|h| h.download),
+                Some(ImportDownload::Active { retained: 1.., .. })
+            );
         }
         ensure!(
             local.parent().unwrap().join("received.complete").exists(),
             "retry never sealed"
         );
         if let Some(at) = edited {
+            ensure!(
+                !reported_retention,
+                "ordinary SMB retry reported unverified reuse"
+            );
             let mut file = fs::File::open(local.join("part1.bin"))?;
             file.seek(SeekFrom::Start(at))?;
             let mut bytes = [0; 5];

@@ -7,7 +7,9 @@ use std::{
     io::Read,
     time::{Duration, Instant},
 };
-use wdeck_protocol::{ConnectionInfo, Endpoint, NetworkError, NetworkProtocol, RemoteSource};
+use wdeck_protocol::{
+    ConnectionInfo, Endpoint, ImportDownload, NetworkError, NetworkProtocol, RemoteSource,
+};
 use wdeck_remote::{FileVersion, Pool};
 use wdeck_workflow::{Installation, Outcome, Workflow, DRAFT_TASK};
 
@@ -148,9 +150,10 @@ fn settle(db: &Connection, w: &mut Workflow, key: &str) -> Result<bool> {
     while w.busy() {
         let event = w.events().recv_timeout(Duration::from_secs(15))?;
         w.handle(db, event, no_publish)?;
-        retained |= w.page(key).is_some_and(|page| {
-            page.progress.contains("已保留") && !page.progress.contains("已保留 0 ")
-        });
+        retained |= matches!(
+            w.import_header(key).and_then(|h| h.download),
+            Some(ImportDownload::Active { retained: 1.., .. })
+        );
     }
     Ok(retained)
 }
@@ -164,8 +167,7 @@ fn workflow_recovery(ep: Endpoint) -> Result<()> {
     let pool = Pool::default();
     let info = connection(ep)?;
     w.set_connections(pool.clone(), vec![info.clone()]);
-    for (folder, changed, expected) in [("recovery", false, b'W'), ("changed-recovery", true, b'Z')]
-    {
+    for folder in ["recovery", "changed-recovery", "missing-recovery"] {
         pool.access(&info)
             .use_reader(None, &|| false, |reader| reader.list(&[]))?;
         let mut location = info.root();
@@ -190,18 +192,42 @@ fn workflow_recovery(ep: Endpoint) -> Result<()> {
         settle(&db, &mut w, key)?;
         ensure!(!marker.exists());
         ensure!(index.exists(), "interrupted transfer did not save an index");
+        ensure!(
+            matches!(
+                w.import_header(key).and_then(|h| h.download),
+                Some(ImportDownload::PendingCheck { durable }) if durable >= 32 * 1024 * 1024
+            ),
+            "recheckable checkpoint not reported"
+        );
         ensure!(staging.join("payload/payload.bin").metadata()?.len() >= 32 * 1024 * 1024);
         ensure!(w.page(key).unwrap().field("sample-retry").is_none());
         pool.access(&info)
             .use_reader(None, &|| false, |reader| reader.list(&[]))?;
         action(&db, &mut w, key, "retry")?;
         let retained = settle(&db, &mut w, key)?;
-        if changed {
+        if folder != "recovery" {
+            ensure!(!marker.exists(), "{folder} unexpectedly sealed");
             ensure!(
-                !marker.exists(),
-                "412 unexpectedly allowed the invalid input to seal"
+                !index.exists(),
+                "{folder} left the old versions recoverable"
             );
-            ensure!(!index.exists(), "412 left the old versions recoverable");
+            ensure!(
+                w.import_header(key).unwrap().download.is_none(),
+                "{folder} left a stale checkpoint in the UI"
+            );
+            w.show_pending_failure(key);
+            let failure = w.page(key).unwrap();
+            ensure!(
+                failure.dialog() && failure.field("download-retained").is_none(),
+                "{folder} left a stale checkpoint in the retry dialog"
+            );
+            if folder == "missing-recovery" {
+                ensure!(!retained, "missing source reported reuse");
+                w.cancel(&db, key)?;
+                settle(&db, &mut w, key)?;
+                ensure!(!staging.exists(), "cancel left stale data");
+                continue;
+            }
             pool.access(&info)
                 .use_reader(None, &|| false, |reader| reader.list(&[]))?;
             action(&db, &mut w, key, "retry")?;
@@ -218,6 +244,7 @@ fn workflow_recovery(ep: Endpoint) -> Result<()> {
             w.page(key).map(|p| p.error)
         );
         pool.disconnect(&info.key);
+        let expected = if folder == "recovery" { b'W' } else { b'Z' };
         let mut data = fs::File::open(staging.join("payload/payload.bin"))?;
         let mut buf = vec![0; 256 * 1024];
         let mut total = 0;
@@ -234,7 +261,7 @@ fn workflow_recovery(ep: Endpoint) -> Result<()> {
         settle(&db, &mut w, key)?;
         ensure!(!staging.exists(), "cancel left the fixture's files behind");
     }
-    println!("Workflow WebDAV: validated automatic reuse, 412 invalidation, fresh bytes, seal and cancellation");
+    println!("Workflow WebDAV: validated automatic reuse, 412 and preflight 404 invalidation, fresh bytes, seal and cancellation");
     Ok(())
 }
 

@@ -3,7 +3,7 @@
 use super::{hints, uri::bytes, Action, Context, Deck, Runtime, Surface, TransferView};
 use slint::{ComponentHandle, Timer, TimerMode};
 use std::time::Duration;
-use wdeck_protocol::{Command, Event, ImportHeader, Nav, Page, Role};
+use wdeck_protocol::{Command, Event, ImportDownload, ImportHeader, ImportReread, Nav, Page, Role};
 
 #[derive(Default)]
 pub(super) struct State {
@@ -31,8 +31,38 @@ fn view(header: &ImportHeader) -> TransferView {
         .filter(|&speed| speed > 0 && remaining != Some(0));
     let ratio = known.filter(|&(_, total)| total > 0);
     let size = |n: Option<u64>| n.map(bytes).unwrap_or_else(|| "—".into()).into();
+    let (mut reused, mut fetched, mut note) = (None, None, "");
+    let mut pending = None;
+    match header.download {
+        Some(ImportDownload::Active {
+            retained,
+            downloaded,
+            restarted,
+        }) => {
+            if retained != 0 {
+                reused = Some(retained);
+                fetched = Some(downloaded);
+            }
+            note = match restarted {
+                Some(ImportReread::NoCheckpoint) => "缺少续传记录，需重新读取",
+                Some(ImportReread::Source) => "来源已变化，需重新读取变更的文件",
+                Some(ImportReread::Local) => "暂存校验失败，需重新读取受影响的文件",
+                Some(ImportReread::Unverified) => "无法核对文件版本，需重新读取",
+                None => "",
+            };
+        }
+        Some(ImportDownload::PendingCheck { durable }) => {
+            pending = Some(durable);
+            note = "重试时会先核对暂存文件";
+        }
+        None => {}
+    }
     TransferView {
         visible: true,
+        pending_check: pending.is_some(),
+        reused: reused.map(bytes).unwrap_or_default().into(),
+        fetched: fetched.map(bytes).unwrap_or_default().into(),
+        note: note.into(),
         details: header.details,
         step: header.step.min(3) as i32,
         phase: header.phase.as_str().into(),
@@ -41,7 +71,7 @@ fn view(header: &ImportHeader) -> TransferView {
             .unwrap_or_default()
             .into(),
         fraction: ratio.map_or(0., |(n, total)| n as f32 / total as f32),
-        done: size(header.done),
+        done: size(pending.or(header.done)),
         total: size(header.total),
         remaining: size(remaining),
         speed: speed
@@ -193,6 +223,45 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_discloses_only_verified_reuse_and_never_promises_a_resume() {
+        let mut h = ImportHeader {
+            done: Some(3072),
+            ..Default::default()
+        };
+        for (n, reason, explain) in [
+            (0, None, ""),
+            (1024, Some(ImportReread::Local), "暂存校验失败"),
+            (0, Some(ImportReread::Source), "来源已变化"),
+            (0, Some(ImportReread::NoCheckpoint), "缺少续传记录"),
+            (0, Some(ImportReread::Unverified), "无法核对文件版本"),
+        ] {
+            h.download = Some(ImportDownload::Active {
+                retained: n,
+                downloaded: 3072 - n,
+                restarted: reason,
+            });
+            let v = view(&h);
+            assert_eq!(v.reused.is_empty(), n == 0);
+            assert_eq!(v.fetched.is_empty(), n == 0);
+            if n > 0 {
+                assert_eq!(v.reused, "1.0 KiB");
+                assert_eq!(v.fetched, "2.0 KiB");
+            }
+            assert!(v.note.starts_with(explain));
+            assert_eq!(v.note.is_empty(), reason.is_none());
+            assert_eq!(v.remaining, "—");
+        }
+        h.done = None;
+        h.total = Some(1024);
+        h.download = Some(ImportDownload::PendingCheck { durable: 1024 });
+        let v = view(&h);
+        assert!(v.pending_check && v.reused.is_empty());
+        assert_eq!(v.done, "1.0 KiB");
+        assert_eq!(v.percent, "");
+        assert_eq!(v.eta, "—");
+    }
 
     #[test]
     fn transfer_does_not_guess_totals_or_overflow_at_large_sizes() {

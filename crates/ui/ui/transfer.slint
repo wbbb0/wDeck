@@ -77,10 +77,12 @@ export component ImportSteps inherits Rectangle {
 // A read-only overlay. No dismiss handler on the scrim or controls in the card.
 export component TransferDetails inherits Rectangle {
     in property <TransferView> data;
+    private property <bool> breakdown: data.reused != "";
+    private property <int> rows: data.pending-check ? 2 : breakdown ? 7 : 5;
     background:#000a;
     TouchArea {scroll-event(e)=>{return accept;}}
     Rectangle {
-        width:min(474*Palette.u,parent.width - 42*Palette.u);height:300*Palette.u;
+        width:min(474*Palette.u,parent.width - 42*Palette.u);height:(130 + root.rows * 34 + (root.data.note != "" ? 32 : 0))*Palette.u;
         x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
         background:Palette.paper;border-width:1px;border-color:Palette.line;border-radius:17*Palette.u;
         Rectangle {
@@ -90,14 +92,19 @@ export component TransferDetails inherits Rectangle {
             Label {x:parent.width - self.width;y:29*Palette.u;width:103*Palette.u;height:37*Palette.u;
                 text:root.data.percent;horizontal-alignment:right;color:Palette.accent-ink;font-size:27*Palette.u;font-weight:800;}
             Track {x:0px;y:77*Palette.u;width:parent.width;height:5*Palette.u;fraction:root.data.fraction;}
-            for key[i] in ["已处理","总大小","剩余大小","当前速度","预计剩余时间"] : Rectangle {
+            for key[i] in [root.data.pending-check ? "待核对" : "已处理","总大小","剩余大小","当前速度","预计剩余时间","已复用","本次下载"] : Rectangle {
+                visible:i < root.rows;
                 x:0px;y:(96 + i*34)*Palette.u;width:parent.width;height:30*Palette.u;
                 Label {x:0px;width:parent.width*0.40;height:parent.height;text:key;color:Palette.subtle;}
                 Label {
                     x:parent.width*0.40;width:parent.width - self.x;height:parent.height;
-                    text:[root.data.done,root.data.total,root.data.remaining,root.data.speed,root.data.eta][i];
+                    text:[root.data.done,root.data.total,root.data.remaining,root.data.speed,root.data.eta,root.data.reused,root.data.fetched][i];
                     horizontal-alignment:right;font-weight:650;
                 }
+            }
+            if root.data.note != "" : Label {
+                x:0px;y:(96 + root.rows * 34)*Palette.u;width:parent.width;height:29*Palette.u;
+                color:Palette.subtle;text:root.data.note;font-size:15*Palette.u;
             }
         }
     }

@@ -30,7 +30,7 @@ FILES = {
 }
 TAG = '"synthetic-representation"'
 TRANSFER_SIZE = 64 * 1024 * 1024
-RECOVERY_FOLDERS = ("recovery", "changed-recovery")
+RECOVERY_FOLDERS = ("recovery", "changed-recovery", "missing-recovery")
 RECOVERY_FILES = {"early.exe": b"MZfixture", "payload.bin": None}
 LISTED_DOWNLOADS = {
     "empty-known": (0, b"", TAG),
@@ -204,6 +204,9 @@ class Dav(BaseHTTPRequestHandler):
             for folder in (*RECOVERY_FOLDERS, *LISTED_DOWNLOADS):
                 resources.append(response(f"/source/{folder}/", "<d:resourcetype><d:collection/></d:resourcetype>"))
         elif self.folder() in RECOVERY_FOLDERS:
+            if self.folder() == "missing-recovery" and self.reads["missing-recovery", "payload.bin"]:
+                self.reply(404, 0)
+                return
             for name, data in RECOVERY_FILES.items():
                 tag = '"updated-representation"' if self.folder() == "changed-recovery" and self.changed and name == "payload.bin" else TAG
                 size = len(data) if data is not None else TRANSFER_SIZE
@@ -344,7 +347,9 @@ def main(executable):
             assert Dav.reads["changed-recovery", "payload.bin"] == 3, Dav.reads
             for start in Dav.ranges.values():
                 assert 31 * 1024 * 1024 < start < 36 * 1024 * 1024, Dav.ranges
-            assert set(Dav.ranges) == set(RECOVERY_FOLDERS), Dav.ranges
+            assert Dav.reads["missing-recovery", "payload.bin"] == 1, Dav.reads
+            assert Dav.reads["missing-recovery", "early.exe"] == 1, Dav.reads
+            assert set(Dav.ranges) == {"recovery", "changed-recovery"}, Dav.ranges
             assert PassiveFtp.batch_lists == VerifiedFtps.batch_lists == 2
         finally:
             http.shutdown()

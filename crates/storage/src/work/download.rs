@@ -131,25 +131,29 @@ impl Sink<'_> {
             return Err(problem(Issue::Limit, "invalid download plan size"));
         }
         let room = &self.stage.room;
-        let mut report = DownloadProgress {
+        let index = Checkpoints::open(room, &key, files)?;
+        let report = DownloadProgress {
             total,
+            restarted: match &index {
+                Index::Changed => Some(Reread::Source),
+                Index::Damaged => Some(Reread::Local),
+                Index::Missing if self.dir.read_dir()?.next().transpose()?.is_some() => {
+                    Some(Reread::NoCheckpoint)
+                }
+                _ => None,
+            },
             ..DownloadProgress::default()
         };
-        let checkpoints = match Checkpoints::open(room, &key, files)? {
+        // Drop the last attempt's estimate before discarding its files. Even
+        // creating the replacement index can fail (for example, out of space).
+        self.options.download_progress(report, self.keys.len());
+        let checkpoints = match index {
             Index::Found(index) => {
                 // Reused files were written before this attempt's watch was set.
                 self.changes = None;
                 index
             }
-            status => {
-                report.restarted = match status {
-                    Index::Changed => Some(Reread::Source),
-                    Index::Damaged => Some(Reread::Local),
-                    Index::Missing if self.dir.read_dir()?.next().transpose()?.is_some() => {
-                        Some(Reread::NoCheckpoint)
-                    }
-                    _ => None,
-                };
+            _ => {
                 self.stage.clear_payload()?;
                 self.dir = room.mkdir(self.folder, if self.archive { 0o700 } else { 0o755 })?;
                 self.changes = download_watch(&self.dir);
@@ -162,7 +166,6 @@ impl Sink<'_> {
             pending: Vec::new(),
             report,
         });
-        self.progress();
         Ok(())
     }
 
@@ -171,17 +174,18 @@ impl Sink<'_> {
             return Ok(());
         }
         Checkpoints::remove(&self.stage.room)?;
-        if let Some(resume) = self.resume.take() {
-            self.options.download_progress(
-                DownloadProgress {
-                    downloaded: resume.report.downloaded,
-                    total: resume.report.total,
-                    restarted: Some(Reread::Source),
-                    ..DownloadProgress::default()
-                },
-                self.keys.len(),
-            );
-        }
+        // The new listing can fail before begin_resume, while the owner
+        // still has an estimate from an earlier attempt.
+        let old = self.resume.take().map(|r| r.report).unwrap_or_default();
+        self.options.download_progress(
+            DownloadProgress {
+                downloaded: old.downloaded,
+                total: old.total,
+                restarted: Some(Reread::Source),
+                ..DownloadProgress::default()
+            },
+            self.keys.len(),
+        );
         Ok(())
     }
 

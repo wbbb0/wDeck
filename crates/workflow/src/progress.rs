@@ -1,8 +1,8 @@
 //! Keep the file job independent of the foreground wizard and metadata requests.
 use crate::model::{Step, Task};
 use std::time::{Duration, Instant};
-use wdeck_protocol::ImportHeader;
-use wdeck_storage::{ImportMode, JobState, Progress, WorkPhase};
+use wdeck_protocol::{ImportDownload, ImportHeader, ImportReread};
+use wdeck_storage::{ImportMode, JobState, Progress, Reread, WorkPhase};
 
 #[derive(Default, Clone)]
 pub(crate) struct Rate {
@@ -104,6 +104,16 @@ impl Task {
             details: !matches!(self.step, Step::Source | Step::Creating),
             ..Default::default()
         };
+        if self.step == Step::Preparing && self.import_failed() {
+            if let Some(d) = self
+                .download_status
+                .filter(|d| !d.completed && d.durable > 0)
+            {
+                h.download = Some(ImportDownload::PendingCheck { durable: d.durable });
+                h.total = d.total;
+            }
+            return h;
+        }
         if let Some(p) = self.progress {
             let (phase, total) = match p.phase {
                 WorkPhase::Copy if p.download.is_some() => ("下载中", p.total),
@@ -127,11 +137,21 @@ impl Task {
             h.total = total.filter(|n| *n >= p.bytes && *n > 0);
             if queued.is_none() {
                 h.speed = self.rate.current(Instant::now());
-            }
-        } else if self.step == Step::Preparing {
-            if let Some(d) = self.download_status.filter(|d| !d.completed) {
-                h.done = Some(d.durable);
-                h.total = d.total;
+                if self.step == Step::Preparing && p.phase == WorkPhase::Copy {
+                    h.download =
+                        p.download
+                            .filter(|d| !d.completed)
+                            .map(|d| ImportDownload::Active {
+                                retained: d.retained,
+                                downloaded: d.downloaded,
+                                restarted: d.restarted.map(|reason| match reason {
+                                    Reread::NoCheckpoint => ImportReread::NoCheckpoint,
+                                    Reread::Source => ImportReread::Source,
+                                    Reread::Local => ImportReread::Local,
+                                    Reread::Unverified => ImportReread::Unverified,
+                                }),
+                            });
+                }
             }
         } else if matches!(
             self.step,
@@ -193,6 +213,68 @@ mod tests {
             after(9),
         );
         assert_eq!(rate.current(after(9)), None);
+    }
+
+    #[test]
+    fn download_counts_belong_to_the_current_attempt_only() {
+        let mut t = Task::new("/games".into());
+        t.step = Step::Preparing;
+        let d = DownloadProgress {
+            total: Some(4096),
+            retained: 1024,
+            downloaded: 2048,
+            durable: 2048,
+            restarted: Some(Reread::Local),
+            ..Default::default()
+        };
+        t.download_status = Some(d);
+        t.progress = Some(Progress {
+            phase: WorkPhase::Copy,
+            bytes: 3072,
+            total: d.total,
+            entries: 2,
+            download: Some(d),
+        });
+        let h = t.header(None);
+        assert_eq!((h.done, h.total), (Some(3072), Some(4096)));
+        assert_eq!(
+            h.download,
+            Some(ImportDownload::Active {
+                retained: 1024,
+                downloaded: 2048,
+                restarted: Some(ImportReread::Local),
+            })
+        );
+        t.progress = None;
+        t.issue = Some(wdeck_storage::Issue::SourceUnavailable);
+        let h = t.header(None);
+        assert_eq!(
+            h.download,
+            Some(ImportDownload::PendingCheck { durable: 2048 })
+        );
+        assert_eq!((h.done, h.speed), (None, None));
+        assert!(crate::pages::failure(&t, false)
+            .field("download-retained")
+            .is_some());
+        t.issue = None;
+        for state in [Some("等待网络传输"), None] {
+            let h = t.header(state);
+            assert_eq!((h.download, h.done, h.speed), (None, None, None));
+        }
+        t.issue = Some(wdeck_storage::Issue::SourceUnavailable);
+        for marker in [
+            DownloadProgress {
+                completed: true,
+                ..d
+            },
+            DownloadProgress { durable: 0, ..d },
+        ] {
+            t.download_status = Some(marker);
+            assert!(t.header(None).download.is_none());
+        }
+        t.download_status = Some(d);
+        t.step = Step::Cancelling;
+        assert!(t.header(None).download.is_none());
     }
 
     #[test]

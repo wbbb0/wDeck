@@ -285,26 +285,6 @@ fn retained_text(task: &Task) -> Option<String> {
         .map(|value| format!("已保留 {}，重试时核对", byte_label(Some(value.durable))))
 }
 
-fn download_text(value: wdeck_storage::DownloadProgress) -> String {
-    use wdeck_storage::Reread;
-    let remaining = value
-        .total
-        .map(|total| total.saturating_sub(value.downloaded + value.retained));
-    let reason = match value.restarted {
-        Some(Reread::NoCheckpoint) => " · 暂存没有可用的续传记录，重新读取",
-        Some(Reread::Source) => " · 来源已改变，重新读取",
-        Some(Reread::Local) => " · 暂存校验失败，重新读取",
-        Some(Reread::Unverified) => " · 无法核对文件版本，重新读取",
-        None => "",
-    };
-    format!(
-        "已保留 {} · 本次已下载 {} · 剩余 {}{reason}",
-        byte_label(Some(value.retained)),
-        byte_label(Some(value.downloaded)),
-        byte_label(remaining),
-    )
-}
-
 pub(crate) fn failure(task: &Task, can_sample: bool) -> Page {
     let issue = task.issue.expect("a failure dialog requires an issue");
     let mut page = Page::new(format!("import-failure/{}", task.id), failure_title(task))
@@ -483,39 +463,35 @@ pub(crate) fn page(
         .unwrap_or(&task.message)
         .into();
     if matches!(task.step, Step::Preparing | Step::Publishing) {
+        // Network byte accounting belongs to ImportHeader, including during
+        // metadata editing. Keep legacy counters for other operations.
         if let Some(progress) = task.progress.filter(|progress| {
-            progress.download.is_some() || progress.bytes != 0 || progress.entries != 0
+            progress.download.is_none() && (progress.bytes != 0 || progress.entries != 0)
         }) {
-            if let Some(download) = progress.download.filter(|download| !download.completed) {
-                page.progress = download_text(download);
-            } else {
-                let label = match progress.phase {
-                    WorkPhase::Scan if task.mode == ImportMode::Reference => "已索引文件大小",
-                    WorkPhase::Scan => "已扫描",
-                    WorkPhase::Copy if task.remote.is_some() => "已下载",
-                    WorkPhase::Copy => "已复制",
-                    WorkPhase::ReadVolumes => "已缓存",
-                    WorkPhase::CheckRecovery => "已复制",
-                    WorkPhase::Recover => "已读取恢复数据",
-                    WorkPhase::Reextract => "已解包",
-                    WorkPhase::Extract => "已解包",
-                    WorkPhase::VerifySource if task.mode == ImportMode::ExtractRar => "已校验分卷",
-                    WorkPhase::VerifySource => "已校验来源",
-                    WorkPhase::Verify
-                        if matches!(task.mode, ImportMode::Copy | ImportMode::ExtractRar) =>
-                    {
-                        "已校验暂存"
-                    }
-                    WorkPhase::Verify => "已校验",
-                };
-                page.progress = format!(
-                    "{label} {} · {} 项",
-                    byte_label(Some(progress.bytes)),
-                    progress.entries
-                );
-            }
-        } else if let Some(text) = retained_text(task) {
-            page.progress = text;
+            let label = match progress.phase {
+                WorkPhase::Scan if task.mode == ImportMode::Reference => "已索引文件大小",
+                WorkPhase::Scan => "已扫描",
+                WorkPhase::Copy if task.remote.is_some() => "已下载",
+                WorkPhase::Copy => "已复制",
+                WorkPhase::ReadVolumes => "已缓存",
+                WorkPhase::CheckRecovery => "已复制",
+                WorkPhase::Recover => "已读取恢复数据",
+                WorkPhase::Reextract => "已解包",
+                WorkPhase::Extract => "已解包",
+                WorkPhase::VerifySource if task.mode == ImportMode::ExtractRar => "已校验分卷",
+                WorkPhase::VerifySource => "已校验来源",
+                WorkPhase::Verify
+                    if matches!(task.mode, ImportMode::Copy | ImportMode::ExtractRar) =>
+                {
+                    "已校验暂存"
+                }
+                WorkPhase::Verify => "已校验",
+            };
+            page.progress = format!(
+                "{label} {} · {} 项",
+                byte_label(Some(progress.bytes)),
+                progress.entries
+            );
         }
     }
     if task.in_editor() {

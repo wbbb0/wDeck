@@ -186,6 +186,25 @@ pub(crate) enum Metadata {
 
 pub(super) type ProtectionProbe = fn() -> Result<Vec<PathBuf>>;
 
+/// Admit milestones even when a fast resume finishes inside one reporting
+/// interval. Changes to individual files or positive byte counts stay throttled.
+fn progress_due(last: Option<(Progress, Instant)>, next: Progress, now: Instant) -> bool {
+    let Some((prev, sent)) = last else {
+        return true;
+    };
+    if prev.phase != next.phase || now.duration_since(sent) >= Duration::from_millis(250) {
+        return true;
+    }
+    match (prev.download, next.download) {
+        (Some(a), Some(b)) => {
+            a.completed != b.completed
+                || (a.retained == 0) != (b.retained == 0)
+                || a.restarted.is_none() && b.restarted.is_some()
+        }
+        (a, b) => a.is_some() != b.is_some(),
+    }
+}
+
 pub(crate) fn dispatch(
     send: Sender<WorkerEvent>,
     key: String,
@@ -241,10 +260,8 @@ pub(crate) fn dispatch(
             }
             if let Ok(mut last) = last.lock() {
                 let now = Instant::now();
-                if last.is_none_or(|(phase, sent)| {
-                    phase != progress.phase || now - sent >= Duration::from_millis(250)
-                }) {
-                    *last = Some((progress.phase, now));
+                if progress_due(*last, progress, now) {
+                    *last = Some((progress, now));
                     let _ = sender.send(WorkerEvent {
                         key: progress_key.clone(),
                         completion: Completion::Progress(token.clone(), progress),
@@ -580,5 +597,47 @@ fn image(slot: Slot, response: WorkerResponse) -> Result<Metadata> {
         WorkerResponse::Image { image } => Ok(Metadata::Artwork(slot, image)),
         WorkerResponse::Error { error } => Err(error.into()),
         _ => Err(anyhow!("unexpected local image response")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rapid_reuse_and_seal_do_not_wait_for_the_progress_interval() {
+        let now = Instant::now();
+        let next = |retained, restarted, completed| Progress {
+            phase: storage::WorkPhase::Copy,
+            total: Some(4096),
+            bytes: retained,
+            entries: 0,
+            download: Some(storage::DownloadProgress {
+                retained,
+                restarted,
+                completed,
+                ..Default::default()
+            }),
+        };
+        let start = next(0, None, false);
+        let resumed = next(512, None, false);
+        let more = next(1024, None, false);
+        let reread = next(1024, Some(storage::Reread::Local), false);
+        let failed = next(0, Some(storage::Reread::Source), false);
+        let sealed = next(0, None, true);
+        let due = |old, p| progress_due(Some((old, now)), p, now);
+        assert!(progress_due(None, start, now));
+        assert!(due(start, resumed));
+        assert!(!due(resumed, more));
+        assert!(due(resumed, reread));
+        assert!(!due(reread, reread));
+        assert!(due(reread, failed));
+        assert!(due(start, sealed));
+        assert!(!due(sealed, sealed));
+        assert!(progress_due(
+            Some((resumed, now)),
+            more,
+            now + Duration::from_millis(250)
+        ));
     }
 }

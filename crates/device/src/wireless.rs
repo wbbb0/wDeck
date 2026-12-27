@@ -40,6 +40,29 @@ impl DevicePage {
 }
 
 impl Device {
+    /// Whether the published Wi-Fi root currently allows an automatic scan.
+    pub fn wifi_scan_due(&self) -> bool {
+        self.session.is_some()
+            && self.parents.is_empty()
+            && self.wifi_attempt.is_none()
+            && self.active.as_ref().is_some_and(|page| {
+                page.wifi_scan_due
+                    && page
+                        .page
+                        .accepts(page.page.revision, "device.wifi.scan", "")
+            })
+    }
+
+    pub fn scan_wifi(&self, automatic: bool, live: impl Fn() -> bool) -> Result<()> {
+        let session = self.session.as_ref().ok_or(DeviceError::Inactive)?;
+        command::backend_scoped::<Value>(
+            json!({"op":"wifi.scan", "session":session, "automatic":automatic}),
+            Duration::from_secs(16),
+            live,
+        )
+        .map(drop)
+    }
+
     pub fn set_wifi_power(&self, on: bool, live: impl Fn() -> bool) -> Result<RadioStatus> {
         self.change_radio("wifi.power", "", on, live, |status| {
             status.wifi_switch.then_some(status.wifi).flatten()
@@ -83,11 +106,8 @@ impl Device {
     }
 
     pub(super) fn wifi_page(&mut self) -> DevicePage {
-        match command::backend::<Wifi>(
-            json!({"op":"wifi", "attempt":self.wifi_attempt}),
-            Duration::from_secs(8),
-        ) {
-            Ok(snapshot) => self.wifi_snapshot_page(snapshot),
+        match self.read_wifi_page(|| true) {
+            Ok(page) => page,
             Err(_) => {
                 let mut page =
                     DevicePage::new(Section::Network.page().note("无法读取 NetworkManager"));
@@ -97,10 +117,26 @@ impl Device {
         }
     }
 
+    pub(super) fn read_wifi_page(&mut self, live: impl Fn() -> bool) -> Result<DevicePage> {
+        let snapshot = command::backend_scoped(
+            json!({"op":"wifi", "attempt":self.wifi_attempt}),
+            Duration::from_secs(8),
+            &live,
+        )?;
+        if !live() {
+            return Err(DeviceError::Inactive);
+        }
+        Ok(self.wifi_snapshot_page(snapshot))
+    }
+
     fn wifi_snapshot_page(&mut self, mut snapshot: Wifi) -> DevicePage {
         let activating = snapshot.activating;
         let attempt = snapshot.attempt.take();
+        let scan_due = snapshot.scan_due
+            && !activating
+            && !matches!(attempt, Some(WifiAttemptStatus::Pending));
         let mut page = wifi_list(snapshot, self.session.is_none());
+        page.wifi_scan_due = scan_due;
         match attempt {
             Some(WifiAttemptStatus::Connected) => {
                 self.wifi_attempt = None;
@@ -218,6 +254,103 @@ mod wifi_tests {
             },
         );
         assert_eq!(after.unwrap().wifi, Some(false));
+    }
+
+    #[test]
+    fn automatic_wifi_scan_requires_a_published_writable_idle_root() {
+        let snapshot = json!({
+            "enabled": true, "hardware": true, "scan_due": true, "profiles": [], "points": [{
+                "id": "/test/ap", "bssid": "00:11:22:33:44:55", "network": "sample",
+                "name": "Test Wi-Fi", "strength": 65, "security": "open",
+                "connected": false, "profiles": []
+            }],
+        });
+        let publish = |device: &mut Device, value: Value| {
+            let root = device.wifi_snapshot_page(serde_json::from_value(value).unwrap());
+            device.publish(root)
+        };
+
+        let mut read_only = Device::new();
+        publish(&mut read_only, snapshot.clone());
+        assert!(!read_only.wifi_scan_due());
+
+        let mut device = Device::for_session("test").unwrap();
+        assert!(!device.wifi_scan_due());
+        let root = publish(&mut device, snapshot.clone());
+        assert!(device.wifi_scan_due());
+        let menu = device
+            .apply(root.revision, "device.wifi.network.sample", "")
+            .unwrap();
+        assert!(!device.wifi_scan_due());
+        device.apply(menu.revision, "device.cancel", "").unwrap();
+        assert!(device.wifi_scan_due());
+
+        for (key, value) in [
+            ("enabled", json!(false)),
+            ("hardware", json!(false)),
+            ("activating", json!(true)),
+            ("attempt", json!("pending")),
+            ("scan_due", json!(false)),
+        ] {
+            let mut blocked = snapshot.clone();
+            blocked[key] = value;
+            publish(&mut device, blocked);
+            assert!(!device.wifi_scan_due(), "{key}");
+        }
+        let mut legacy = snapshot.clone();
+        legacy.as_object_mut().unwrap().remove("scan_due");
+        publish(&mut device, legacy);
+        assert!(!device.wifi_scan_due());
+
+        device.wifi_attempt = Some(WifiAttempt {
+            owner: ":1.9".into(),
+            active: "/test/active".into(),
+            device: "/test/device".into(),
+        });
+        publish(&mut device, snapshot.clone());
+        assert!(!device.wifi_scan_due());
+        let mut connected = snapshot;
+        connected["attempt"] = json!("connected");
+        publish(&mut device, connected);
+        assert!(device.wifi_scan_due());
+
+        device.publish(DevicePage::new(Section::Bluetooth.page()));
+        assert!(!device.wifi_scan_due());
+    }
+
+    #[test]
+    fn cancelled_wifi_refresh_preserves_the_published_page_and_revision() {
+        let snapshot = serde_json::from_value(json!({
+            "enabled": true, "hardware": true, "scan_due": true, "profiles": [], "points": [],
+        }))
+        .unwrap();
+        let mut device = Device::for_session("test").unwrap();
+        let root = device.wifi_snapshot_page(snapshot);
+        let published = device.publish(root);
+        let was_checked = Cell::new(false);
+
+        let refreshed = device.apply_scoped(published.revision, "device.wifi.refresh", "", || {
+            !was_checked.replace(true)
+        });
+
+        assert_eq!(refreshed, Err(DeviceError::Inactive));
+        assert_eq!(device.revision, published.revision);
+        assert_eq!(device.active.as_ref().unwrap().page, published);
+        assert!(device.wifi_scan_due());
+    }
+
+    #[test]
+    fn wifi_scan_without_a_session_or_live_scope_is_inactive() {
+        assert_eq!(
+            Device::new().scan_wifi(true, || true),
+            Err(DeviceError::Inactive)
+        );
+        assert_eq!(
+            Device::for_session("test")
+                .unwrap()
+                .scan_wifi(false, || false),
+            Err(DeviceError::Inactive)
+        );
     }
 
     #[test]

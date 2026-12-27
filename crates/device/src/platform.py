@@ -21,6 +21,8 @@ NM_WIRELESS = NM + ".Device.Wireless"
 NM_AP = NM + ".AccessPoint"
 NM_ACTIVE = NM + ".Connection.Active"
 WIFI_CONNECT_WAIT = 14
+WIFI_SCAN_WAIT = 10
+WIFI_SCAN_MAX_AGE_MS = 30_000
 OWE_TRANSITION = 0x1000
 KEY_MGMT = {"wpa-psk": 0x100, "wpa-eap": 0x200, "sae": 0x400,
             "owe": 0x800 | OWE_TRANSITION, "wpa-eap-suite-b-192": 0x2000}
@@ -66,16 +68,25 @@ def interface(service, path, name):
     return dbus.Interface(BUS.get_object(service, path, introspect=False), name)
 
 
-def all_properties(service, path, name):
-    return interface(service, path, PROPERTIES).GetAll(name, timeout=DBUS_TIMEOUT)
+def dbus_timeout(end=None):
+    if end is None:
+        return DBUS_TIMEOUT
+    remaining = end - time.monotonic()
+    if remaining <= 0:
+        fail("timeout")
+    return min(DBUS_TIMEOUT, remaining)
 
 
-def prop(service, path, name, key):
-    return interface(service, path, PROPERTIES).Get(name, key, timeout=DBUS_TIMEOUT)
+def all_properties(service, path, name, *, timeout=DBUS_TIMEOUT):
+    return interface(service, path, PROPERTIES).GetAll(name, timeout=timeout)
+
+
+def prop(service, path, name, key, *, timeout=DBUS_TIMEOUT):
+    return interface(service, path, PROPERTIES).Get(name, key, timeout=timeout)
 
 
 def set_prop(service, path, name, key, value):
-    interface(service, path, PROPERTIES).Set(name, key, value, timeout=DBUS_TIMEOUT)
+    interface(service, path, PROPERTIES).Set(name, key, value, signature="ssv", timeout=DBUS_TIMEOUT)
 
 
 def session_path(session):
@@ -149,9 +160,16 @@ def radio_target(service, session):
     return owner, deadline
 
 
-def verify_radio_owner(service, owner, deadline=None):
-    if owner != service and BUS.get_name_owner(service) != owner:
-        fail("changed")
+def verify_radio_owner(service, owner, deadline=None, *, end=None):
+    if owner != service:
+        if end is None:
+            current = BUS.get_name_owner(service)
+        else:
+            current = BUS.call_blocking(dbus.BUS_DAEMON_NAME, dbus.BUS_DAEMON_PATH,
+                                        dbus.BUS_DAEMON_IFACE, "GetNameOwner", "s", (service,),
+                                        timeout=dbus_timeout(end))
+        if current != owner:
+            fail("changed")
     check_write_deadline(deadline)
 
 
@@ -283,11 +301,15 @@ def nm(service=NM):
     return interface(service, NM_ROOT, NM)
 
 
+def managed_wifi(settings):
+    return int(settings.get("DeviceType", 0)) == 2 and settings.get("Managed", False)
+
+
 def wifi_devices(service=NM):
     result = []
     for device in nm(service).GetDevices(timeout=DBUS_TIMEOUT)[:16]:
         settings = all_properties(service, device, NM + ".Device")
-        if int(settings.get("DeviceType", 0)) == 2 and settings.get("Managed", False):
+        if managed_wifi(settings):
             result.append((device, settings))
     return result[:4]
 
@@ -399,8 +421,7 @@ def read_point(device, settings, wireless, path, connection, service=NM):
 
 def wifi_points(devices, only_active=False):
     result = []
-    for device, settings, connection in devices:
-        wireless = all_properties(NM, device, NM_WIRELESS)
+    for device, settings, connection, wireless in devices:
         active = str(wireless.get("ActiveAccessPoint", "/"))
         live = [active] if active != "/" else []
         points = live if only_active else dict.fromkeys(live + list(
@@ -412,12 +433,12 @@ def wifi_points(devices, only_active=False):
     return sorted(result, key=lambda point: (not point["connected"], -point["strength"], point["name"]))
 
 
-def wifi_active(settings, service=NM):
+def wifi_active(settings, service=NM, *, end=None):
     active = str(settings.get("ActiveConnection", "/"))
     if active == "/":
         return {}
     try:
-        return all_properties(service, active, NM_ACTIVE)
+        return all_properties(service, active, NM_ACTIVE, timeout=dbus_timeout(end))
     except dbus.DBusException as error:
         if dbus_error_name(error) in ("UnknownObject", "UnknownConnection"):
             return {}
@@ -429,27 +450,31 @@ def wifi_activating(settings, connection):
     return 40 <= int(settings.get("State", 0)) <= 90 or int(connection.get("State", 0)) == 1
 
 
-def pending_wifi_devices(service, known=()):
+def pending_wifi_devices(service, known=(), *, end=None):
     # The manager can expose an activating object before the device selects it.
-    active_paths = prop(service, NM_ROOT, NM, "ActiveConnections")
+    active_paths = prop(service, NM_ROOT, NM, "ActiveConnections", timeout=dbus_timeout(end))
     if len(active_paths) > 128:
         fail("unavailable")
     devices = set()
     for path in active_paths:
         if path in known:
             continue
-        connection = wifi_active({"ActiveConnection": path}, service)
+        connection = wifi_active({"ActiveConnection": path}, service, end=end)
         if int(connection.get("State", 0)) == 1:
             devices.update(connection.get("Devices", []))
     return devices
 
 
+def wifi_device_activating(device, settings, service, *, end=None):
+    return (wifi_activating(settings, wifi_active(settings, service, end=end))
+            or device in pending_wifi_devices(service, (settings.get("ActiveConnection"),), end=end))
+
+
 def ensure_wifi_idle(device, owner):
     settings = all_properties(owner, device, NM + ".Device")
-    if int(settings.get("DeviceType", 0)) != 2 or not settings.get("Managed"):
+    if not managed_wifi(settings):
         fail("changed")
-    if (wifi_activating(settings, wifi_active(settings, owner))
-            or device in pending_wifi_devices(owner, (settings.get("ActiveConnection"),))):
+    if wifi_device_activating(device, settings, owner):
         fail("connect_pending")
     if BUS.get_name_owner(NM) != owner:
         fail("changed")
@@ -544,48 +569,110 @@ def network_rows(points, profiles):
             "profiles": matches}
 
 
+def wifi_radio(service, *, end=None):
+    return (bool(prop(service, NM_ROOT, NM, "WirelessEnabled", timeout=dbus_timeout(end))),
+            bool(prop(service, NM_ROOT, NM, "WirelessHardwareEnabled", timeout=dbus_timeout(end))))
+
+
+def wifi_scan_time(value, now):
+    # NetworkManager uses CLOCK_BOOTTIME milliseconds and -1 for never scanned.
+    if isinstance(value, int) and not isinstance(value, (bool, dbus.Boolean)) and 0 <= value <= now:
+        return value
+    return -1
+
+
+def wifi_scan_due(last_scan, now):
+    return last_scan < 0 or now - last_scan >= WIFI_SCAN_MAX_AGE_MS
+
+
 def wifi_snapshot(quick=False, attempt=None):
-    enabled = bool(prop(NM, NM_ROOT, NM, "WirelessEnabled"))
-    hardware = bool(prop(NM, NM_ROOT, NM, "WirelessHardwareEnabled"))
+    enabled, hardware = wifi_radio(NM)
     status = wifi_attempt_status(attempt) if attempt is not None else None
-    devices = [(device, settings, wifi_active(settings)) for device, settings in wifi_devices()] if enabled and hardware else []
+    devices = [(device, settings, wifi_active(settings), all_properties(NM, device, NM_WIRELESS))
+               for device, settings in wifi_devices()] if enabled and hardware else []
     points = wifi_points(devices, quick)
-    activating = {device for device, settings, connection in devices
+    activating = {device for device, settings, connection, _ in devices
                   if wifi_activating(settings, connection)}
     if devices and not quick:
         activating.update(pending_wifi_devices(NM, {settings.get("ActiveConnection")
-                                                   for _, settings, _ in devices}))
+                                                   for _, settings, _, _ in devices}))
     if status == "pending":
         activating.add(attempt["device"])
     for point in points:
         point["activating"] = point["device"] in activating
+    connecting = any(device in activating for device, _, _, _ in devices)
+    scan_due = False
+    if devices and not quick and not connecting:
+        now = boottime_ms()
+        scan_due = any(wifi_scan_due(wifi_scan_time(wireless.get("LastScan"), now), now)
+                       for _, _, _, wireless in devices)
     profiles = [] if quick else saved_wifi()
     return {
         "enabled": enabled,
         "hardware": hardware,
-        "activating": any(device in activating for device, _, _ in devices),
+        "activating": connecting,
+        "scan_due": scan_due,
         "attempt": status,
         "points": list(network_rows(points, profiles)),
         "profiles": [profile_target(profile) | {key: profile[key] for key in ("name", "ssid")} for profile in profiles],
     }
 
 
-def wifi_scan(session=None):
+def wifi_scan(session=None, automatic=False):
     owner, _ = radio_target(NM, session)
-    scanning = []
-    for device, _ in wifi_devices(owner):
-        deadline = ally_claim(session)
-        previous = prop(owner, device, NM_WIRELESS, "LastScan")
-        verify_radio_owner(NM, owner, deadline)
-        interface(owner, device, NM_WIRELESS).RequestScan(dbus.Dictionary({}, signature="sv"), timeout=DBUS_TIMEOUT)
-        scanning.append((device, previous))
-    if not scanning:
+    if owner == NM:
+        owner = BUS.get_name_owner(NM)
+    if not all(wifi_radio(owner)):
         fail("unavailable")
-    end = time.monotonic() + 5
-    while time.monotonic() < end:
-        if all(prop(owner, path, NM_WIRELESS, "LastScan") != previous for path, previous in scanning):
+    waiting = dict.fromkeys((device for device, _ in wifi_devices(owner)), False)
+    if not waiting:
+        fail("unavailable")
+
+    end = time.monotonic() + WIFI_SCAN_WAIT
+    scanning = {}
+    while waiting or scanning:
+        starting = {}
+        for device, was_starting in waiting.items():
+            # UNAVAILABLE can be temporary just after enabling the radio.
+            unavailable = False
+            if automatic:
+                settings = all_properties(owner, device, NM + ".Device", timeout=dbus_timeout(end))
+                if not managed_wifi(settings):
+                    continue
+                unavailable = int(settings.get("State", 0)) == 20
+                if unavailable and was_starting:
+                    starting[device] = True
+                    continue
+                if wifi_device_activating(device, settings, owner, end=end):
+                    continue
+                if not all(wifi_radio(owner, end=end)):
+                    fail("unavailable")
+            deadline = None if unavailable else ally_claim(session)
+            previous = prop(owner, device, NM_WIRELESS, "LastScan", timeout=dbus_timeout(end))
+            now = boottime_ms()
+            previous = wifi_scan_time(previous, now)
+            if automatic and not wifi_scan_due(previous, now):
+                continue
+            if unavailable:
+                starting[device] = True
+                continue
+            verify_radio_owner(NM, owner, deadline, end=end)
+            interface(owner, device, NM_WIRELESS).RequestScan(
+                dbus.Dictionary({}, signature="sv"), timeout=dbus_timeout(end))
+            scanning[device] = previous
+        waiting = starting
+
+        for device, previous in list(scanning.items()):
+            last_scan = prop(owner, device, NM_WIRELESS, "LastScan", timeout=dbus_timeout(end))
+            if wifi_scan_time(last_scan, boottime_ms()) > previous:
+                del scanning[device]
+        remaining = end - time.monotonic()
+        if remaining <= 0:
+            fail("timeout")
+        if not waiting and not scanning:
+            verify_radio_owner(NM, owner, end=end)
             return
-        time.sleep(0.25)
+        time.sleep(min(0.25, remaining))
 
 
 def check_point(target, active_only=False, service=NM):
@@ -943,7 +1030,10 @@ def dispatch(request):
         check_write_deadline(deadline)
         set_prop(owner, NM_ROOT, NM, "WirelessEnabled", dbus.Boolean(request["value"]))
     elif command == "wifi.scan":
-        wifi_scan(session_id)
+        automatic = request.get("automatic", False)
+        if not isinstance(automatic, bool):
+            fail("invalid")
+        wifi_scan(session_id, automatic)
     elif command == "wifi.connect":
         return wifi_connect(request["point"], request.get("secret"), request.get("profile"), session_id)
     elif command == "wifi.forget":

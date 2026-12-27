@@ -155,7 +155,15 @@ pub(crate) fn audio_write_permit() -> Result<WritePermit> {
 }
 
 pub(crate) fn backend<T: DeserializeOwned>(request: Value, timeout: Duration) -> Result<T> {
-    let output = run_command(backend_command(), Some(request), timeout)?;
+    backend_scoped(request, timeout, || true)
+}
+
+pub(crate) fn backend_scoped<T: DeserializeOwned>(
+    request: Value,
+    timeout: Duration,
+    live: impl Fn() -> bool,
+) -> Result<T> {
+    let output = run_command_scoped(backend_command(), Some(request), timeout, live)?;
     let mut result: Value =
         serde_json::from_slice(&output).map_err(|_| DeviceError::Unavailable)?;
     if let Some(error) = result.get("error").and_then(Value::as_str) {
@@ -166,10 +174,22 @@ pub(crate) fn backend<T: DeserializeOwned>(request: Value, timeout: Duration) ->
 }
 
 pub(crate) fn run_command(
-    mut command: Command,
+    command: Command,
     request: Option<Value>,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
+    run_command_scoped(command, request, timeout, || true)
+}
+
+fn run_command_scoped(
+    mut command: Command,
+    request: Option<Value>,
+    timeout: Duration,
+    live: impl Fn() -> bool,
+) -> Result<Vec<u8>> {
+    if !live() {
+        return Err(DeviceError::Inactive);
+    }
     if request.is_some() {
         command.stdin(Stdio::piped());
     }
@@ -178,6 +198,10 @@ pub(crate) fn run_command(
         return privileged::run(command, request, timeout);
     }
     let mut child = command.spawn().map_err(|_| DeviceError::Unavailable)?;
+    if !live() {
+        terminate(&mut child);
+        return Err(DeviceError::Inactive);
+    }
     if let Some(request) = request {
         let Some(mut input) = child.stdin.take() else {
             terminate(&mut child);
@@ -204,13 +228,21 @@ pub(crate) fn run_command(
     });
     let end = Instant::now() + timeout;
     loop {
+        if !live() {
+            terminate(&mut child);
+            return Err(DeviceError::Inactive);
+        }
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
-                return receiver
+                let output = receiver
                     .recv_timeout(end.saturating_duration_since(Instant::now()))
                     .ok()
-                    .flatten()
-                    .ok_or(DeviceError::Unavailable);
+                    .flatten();
+                return if live() {
+                    output.ok_or(DeviceError::Unavailable)
+                } else {
+                    Err(DeviceError::Inactive)
+                };
             }
             Ok(Some(_)) => return Err(DeviceError::Unavailable),
             Ok(None) if Instant::now() < end => thread::sleep(Duration::from_millis(20)),
@@ -220,6 +252,48 @@ pub(crate) fn run_command(
             }
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn revoked_command_does_not_spawn_and_reaps_a_running_child() {
+    assert_eq!(
+        run_command_scoped(
+            Command::new("/nonexistent/wdeck-test-command"),
+            None,
+            Duration::from_secs(1),
+            || false,
+        ),
+        Err(DeviceError::Inactive)
+    );
+
+    let fixture = tempfile::tempdir().unwrap();
+    let started = fixture.path().join("started");
+    let mut cmd = command(
+        "sh",
+        &[
+            "-c",
+            r#"printf '%s\n' "$$" > "$1"; exec /usr/bin/sleep 30"#,
+            "fixture",
+        ],
+    );
+    cmd.arg(&started);
+    let child_pid = std::cell::Cell::new(None);
+    let result = run_command_scoped(cmd, None, Duration::from_secs(5), || {
+        let pid = std::fs::read_to_string(&started)
+            .ok()
+            .and_then(|contents| contents.trim().parse::<libc::pid_t>().ok());
+        child_pid.set(pid);
+        pid.is_none()
+    });
+    assert_eq!(result, Err(DeviceError::Inactive));
+    let pid = child_pid.get().unwrap();
+    // SAFETY: signal 0 queries the fixture child without delivering a signal.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ESRCH)
+    );
 }
 
 // Once pkexec changes uid the caller may be unable to signal the child.

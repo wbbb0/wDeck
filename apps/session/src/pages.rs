@@ -13,6 +13,7 @@ mod update_center;
 #[cfg(test)]
 mod update_tests;
 mod updates;
+mod wifi;
 use super::*;
 pub(super) use quick_layout::QuickLayout;
 use wdeck_device::{AudioStatus, PairingScope};
@@ -305,6 +306,7 @@ pub(super) struct Pages {
     busy: HashMap<Role, (PendingAction, Page)>,
     quick_toggles: HashMap<system::QuickControl, (u64, bool)>,
     pairing: HashMap<Role, PairingView>,
+    wifi_scans: HashMap<Role, wifi::Scan>,
     reread_display: HashSet<Role>,
     proxy: proxy::State,
     layout: Option<Role>,
@@ -392,6 +394,7 @@ impl Pages {
         }
         self.scopes.remove(&role);
         self.pairing.remove(&role);
+        self.wifi_scans.remove(&role);
         self.device.remove(&role);
         self.audio.remove(&role);
         self.busy.remove(&role);
@@ -556,6 +559,7 @@ impl Core {
         if view == View::Shelf(ShelfTab::Controls) {
             self.pages.audio.insert(r, self.audio_snapshot());
         }
+        self.pages.scan_status(r, &mut page);
         self.pages.range_generations(r, &view, &mut page);
         if let Some(old) = self.pages.permits.get(&r) {
             let original = page.revision;
@@ -982,6 +986,7 @@ impl Core {
         ticket: u64,
         result: Result<Page, String>,
         audio: Option<AudioStatus>,
+        wifi_scan_due: bool,
     ) {
         if self.pages.device.get(&r) != Some(&ticket) {
             return;
@@ -1026,6 +1031,9 @@ impl Core {
                             page.note = "列表已更新，请重新选择".into();
                         }
                     }
+                    if wifi_scan_due {
+                        self.start_wifi_scan(r, true);
+                    }
                     self.present(r, view, page);
                 }
                 Err(message) => {
@@ -1043,6 +1051,7 @@ impl Core {
                     }
                 }
             }
+            self.refresh_scanned_wifi(r);
             if again && display {
                 self.refresh_display(r);
             } else if matches!(&self.pages.view(r), Some(View::Device(section))
@@ -1305,6 +1314,13 @@ impl Core {
                 let Some(scope) = self.pages.scope(r).cloned() else {
                     return Ok(());
                 };
+                if key == wifi::SCAN {
+                    self.start_wifi_scan(r, false);
+                    let mut page = self.pages.permits[&r].wire.clone();
+                    page.revision = inner;
+                    self.present(r, view, page);
+                    return Ok(());
+                }
                 if section == "display" && matches!(key, "keyboard.auto" | "keyboard.bottom") {
                     let enabled: bool = value.parse()?;
                     if key == "keyboard.auto" {
@@ -1383,6 +1399,9 @@ impl Core {
                 }) {
                     self.inform("设备正忙，请稍后重试");
                     return Ok(());
+                }
+                if key == "device.wifi.power" || progress == Some(PendingAction::Connect) {
+                    self.pages.wifi_scans.remove(&r);
                 }
                 self.pages.device.insert(r, ticket);
                 if lane == workers::DeviceLane::Audio {

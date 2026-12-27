@@ -18,15 +18,17 @@ pub(crate) enum DeviceLane {
     Wireless,
     Information,
     RadioStatus,
+    WifiScan,
 }
 
 impl DeviceLane {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Local,
         Self::Audio,
         Self::Wireless,
         Self::Information,
         Self::RadioStatus,
+        Self::WifiScan,
     ];
     const STATUS: [Self; 3] = [Self::Local, Self::Audio, Self::RadioStatus];
 
@@ -41,6 +43,7 @@ impl DeviceLane {
 
     fn for_work(work: &Work) -> Self {
         match work {
+            Work::WifiScan { .. } => Self::WifiScan,
             Work::Devices { section, .. } => Self::for_section(section),
             Work::Apply { lane, .. } => *lane,
             Work::Volume(_) | Work::VolumeStep { .. } => Self::Audio,
@@ -269,8 +272,22 @@ impl Worker {
                     DeviceLane::Local => Update::Local(self.device.local_status()),
                     DeviceLane::Audio => Update::Audio(self.device.audio_status()),
                     DeviceLane::RadioStatus => Update::Radio(self.device.radio_status()),
-                    DeviceLane::Wireless | DeviceLane::Information => return None,
+                    DeviceLane::Wireless | DeviceLane::Information | DeviceLane::WifiScan => {
+                        return None
+                    }
                 }
+            }
+            Work::WifiScan {
+                role,
+                scan,
+                automatic,
+            } => {
+                // Waiting for LastScan must not stall Bluetooth pairing or the quick controls.
+                if !scan.live() {
+                    return None;
+                }
+                let result = self.device.scan_wifi(automatic, || scan.live());
+                Update::WifiScanned { role, scan, result }
             }
             Work::Devices {
                 role,
@@ -290,6 +307,7 @@ impl Worker {
                 let pairing_view = pairing.as_ref().map(|_| ticket);
                 let page = device.load_with_pairing_scope(&section, pairing.unwrap_or_default());
                 let audio = (self.lane == DeviceLane::Audio).then(|| device.active_audio());
+                let wifi_scan_due = device.wifi_scan_due();
                 self.panels.insert(
                     role,
                     Panel {
@@ -301,6 +319,7 @@ impl Worker {
                 Update::Page {
                     role,
                     ticket,
+                    wifi_scan_due,
                     bottom_adjusted: false,
                     audio,
                     result: Ok(Box::new(page)),
@@ -355,6 +374,10 @@ impl Worker {
                     role,
                     ticket,
                     audio,
+                    wifi_scan_due: key == "device.wifi.power"
+                        && value == "true"
+                        && result.is_ok()
+                        && panel.device.wifi_scan_due(),
                     bottom_adjusted: key == "device.display.bottom" && result.is_ok(),
                     result: result.map(Box::new).map_err(|e| e.to_string()),
                 }
@@ -566,6 +589,45 @@ mod tests {
         assert!(observed
             .try_iter()
             .all(|(lane, _)| lane != DeviceLane::Wireless));
+    }
+
+    #[test]
+    fn wifi_scan_wait_is_separate_from_pairing_and_quick_controls() {
+        let mut lanes = HashMap::new();
+        let workers = DeviceWorkers::start(|lane, jobs, _| {
+            lanes.insert(lane as usize, jobs);
+        });
+        let scope = audio::Scope::default();
+        assert!(workers.queue(Work::WifiScan {
+            role: Role::Home,
+            scan: scope.clone(),
+            automatic: true,
+        }));
+        assert!(workers.queue(Work::Devices {
+            role: Role::Shell,
+            ticket: 2,
+            section: "bluetooth".into(),
+            scope: scope.clone(),
+            pairing: Some(PairingScope::default()),
+        }));
+        assert!(workers.queue(Work::QuickToggle {
+            ticket: 3,
+            target: QuickTarget::Wifi,
+            scope,
+            on: false,
+        }));
+        assert!(matches!(
+            lanes[&(DeviceLane::Wireless as usize)].try_recv(),
+            Ok(Work::Devices { .. })
+        ));
+        assert!(matches!(
+            lanes[&(DeviceLane::RadioStatus as usize)].try_recv(),
+            Ok(Work::QuickToggle { .. })
+        ));
+        assert!(matches!(
+            lanes[&(DeviceLane::WifiScan as usize)].try_recv(),
+            Ok(Work::WifiScan { .. })
+        ));
     }
 
     #[test]

@@ -241,6 +241,8 @@ struct Wifi {
     hardware: bool,
     #[serde(default)]
     activating: bool,
+    #[serde(default)]
+    scan_due: bool,
     attempt: Option<WifiAttemptStatus>,
     points: Vec<AccessPoint>,
     profiles: Vec<WifiProfile>,
@@ -362,6 +364,7 @@ struct DevicePage {
     page: Page,
     actions: BTreeMap<String, Action>,
     audio: AudioStatus,
+    wifi_scan_due: bool,
 }
 
 impl DevicePage {
@@ -370,6 +373,7 @@ impl DevicePage {
             page,
             actions: BTreeMap::new(),
             audio: AudioStatus::default(),
+            wifi_scan_due: false,
         }
     }
     fn add(&mut self, field: Field, action: Action) {
@@ -610,7 +614,11 @@ impl Device {
                     Err(error) => self.wifi_write_result(Err(error)),
                 };
             }
-            Action::WifiRefresh => return Ok(self.reload()),
+            Action::WifiRefresh => {
+                let page = self.read_wifi_page(live)?;
+                self.parents.clear();
+                return Ok(self.publish(page));
+            }
             Action::Confirm {
                 operation,
                 id,
@@ -619,6 +627,10 @@ impl Device {
             } => {
                 return Ok(self.confirm_page(operation, id, description, args));
             }
+            Action::Backend {
+                operation: "wifi.scan",
+                ..
+            } => self.scan_wifi(false, live)?,
             Action::Backend {
                 operation,
                 id,

@@ -17,6 +17,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::Once;
 use uuid::Uuid;
 use wdeck_storage::fs::{Dir, Identity};
 pub use wdeck_storage::Cancellation;
@@ -289,6 +290,7 @@ pub struct InstallGuard {
     room: Dir,
     store_identity: Identity,
     _lock: File,
+    recover_creating: Once,
     game: Option<(Identity, File)>,
     emulator: Option<(Identity, File)>,
 }
@@ -335,6 +337,7 @@ impl SaveStore {
             room,
             store_identity: self.root.identity()?,
             _lock: lock,
+            recover_creating: Once::new(),
             game: None,
             emulator: None,
         })

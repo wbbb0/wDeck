@@ -6,14 +6,14 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
-use wdeck_storage::fs::{remove_child, Dir, Identity, Stamp};
+use wdeck_storage::fs::{Dir, Identity, Stamp};
 use wdeck_storage::RootIdentity;
 
 const MAX_RECORD: u64 = 64 * 1024 * 1024;
@@ -606,6 +606,10 @@ pub(crate) fn candidate_proofs(
 }
 
 pub(crate) fn write_record<T: Serialize>(directory: &Dir, name: &str, value: &T) -> Result<()> {
+    write_record_file(directory, name, value).map(drop)
+}
+
+fn write_record_file<T: Serialize>(directory: &Dir, name: &str, value: &T) -> Result<File> {
     publish_file(directory, name, |file| {
         let mut writer = RecordWriter {
             inner: io::BufWriter::new(file),
@@ -650,7 +654,7 @@ pub(crate) fn publish_file(
     directory: &Dir,
     name: &str,
     write: impl FnOnce(&mut File) -> Result<()>,
-) -> Result<()> {
+) -> Result<File> {
     let temporary = format!(".{name}.tmp-{}", Uuid::new_v4());
     let temp = OsStr::new(&temporary);
     let mut file = directory.create_file(temp, 0o600)?;
@@ -664,14 +668,17 @@ pub(crate) fn publish_file(
     if result.is_err() {
         let _ = directory.unlink(temp, false);
     }
-    result
+    result.map(|()| file)
 }
 
 pub(crate) fn read_record<T: serde::de::DeserializeOwned>(
     directory: &Dir,
     name: &str,
 ) -> Result<T> {
-    let file = directory.read(OsStr::new(name))?;
+    read_record_file(&directory.read(OsStr::new(name))?)
+}
+
+fn read_record_file<T: serde::de::DeserializeOwned>(file: &File) -> Result<T> {
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_RECORD {
         return Err(fail(SaveIssue::InvalidSnapshot, "invalid snapshot record"));
@@ -777,77 +784,138 @@ fn open_snapshot_at(
 }
 
 #[derive(Serialize, Deserialize)]
-struct Retirement {
+#[serde(deny_unknown_fields)]
+struct SnapshotOwner {
     installation: Uuid,
     snapshot: SnapshotId,
     directory: RootIdentity,
+}
+
+fn creation_names(id: SnapshotId) -> (String, String) {
+    (format!(".creating-{id}"), format!(".creating-{id}.json"))
 }
 
 fn retirement_names(id: SnapshotId) -> (String, String) {
     (format!(".retired-{id}"), format!(".retirement-{id}.json"))
 }
 
-fn retirement_payload(dir: &Dir) -> Result<Vec<std::ffi::OsString>> {
-    let entries = dir.entries(100_001)?;
+fn canonical_uuid(name: &str) -> Option<Uuid> {
+    let id = Uuid::parse_str(name).ok()?;
+    (name == id.to_string()).then_some(id)
+}
+
+fn temporary_record(name: &OsStr) -> bool {
+    name.to_str()
+        .and_then(|name| name.strip_prefix('.'))
+        .and_then(|name| name.split_once(".tmp-"))
+        .is_some_and(|(record, id)| {
+            matches!(record, MANIFEST | crate::exchange::PROVENANCE_RECORD)
+                && canonical_uuid(id).is_some()
+        })
+}
+
+fn snapshot_payload(dir: &Dir, unpublished: bool) -> Result<Vec<OsString>> {
+    // A received snapshot can have a provenance record while its manifest is still temporary.
+    let entries = dir.entries(if unpublished { 100_002 } else { 100_001 })?;
     for name in &entries {
         let blob = name
             .to_str()
             .and_then(|name| name.strip_prefix("blob-"))
             .is_some_and(|index| index.len() == 6 && index.bytes().all(|c| c.is_ascii_digit()));
         let metadata = dir.read(name)?.metadata()?;
-        if (name != MANIFEST && name != crate::exchange::PROVENANCE_RECORD && !blob)
-            || !metadata.is_file()
-            || metadata.nlink() != 1
-        {
+        let known = name == MANIFEST
+            || name == crate::exchange::PROVENANCE_RECORD
+            || blob
+            || (unpublished && temporary_record(name));
+        if !known || !metadata.is_file() || metadata.nlink() != 1 {
             return Err(fail(
                 SaveIssue::InvalidSnapshot,
-                "unrecognized retired snapshot payload retained",
+                "unrecognized snapshot payload retained",
             ));
         }
     }
     Ok(entries)
 }
 
-fn reclaim_retired(root: &Dir, lock: &InstallGuard, id: SnapshotId) -> Result<()> {
-    let (retired, receipt) = retirement_names(id);
-    let proof: Retirement = read_record(root, &receipt)?;
-    if proof.installation != lock.install || proof.snapshot != id {
-        return Err(fail(
-            SaveIssue::InvalidSnapshot,
-            "snapshot retirement identity mismatch",
-        ));
+fn check_directory_name(root: &Dir, name: &OsStr, dir: &Dir) -> Result<()> {
+    if root.child(name)?.identity()? != dir.identity()? {
+        return Err(fail(SaveIssue::Changed, "snapshot directory changed"));
     }
-    let retired = OsStr::new(&retired);
-    match root.child(retired) {
-        Ok(dir) => {
-            dir.check_private()?;
-            if RootIdentity::from_dir(&dir)? != proof.directory {
-                return Err(fail(
-                    SaveIssue::InvalidSnapshot,
-                    "retired snapshot directory changed",
-                ));
-            }
-            for name in retirement_payload(&dir)? {
-                dir.unlink(&name, false)?;
-            }
-            dir.sync()?;
-            if root.child(retired)?.identity()? != dir.identity()? {
-                return Err(fail(
-                    SaveIssue::InvalidSnapshot,
-                    "retired snapshot directory changed",
-                ));
-            }
-            root.unlink(retired, true)?;
-            root.sync()?;
-        }
-        // An intent can survive a crash before the rename or after rmdir.
-        // Neither case authorizes deleting the original UUID directory.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    Ok(())
+}
+
+fn remove_snapshot_dir(root: &Dir, name: &OsStr, dir: &Dir, unpublished: bool) -> Result<()> {
+    dir.check_private()?;
+    let entries = snapshot_payload(dir, unpublished)?;
+    check_directory_name(root, name, dir)?;
+    for entry in entries {
+        dir.unlink(&entry, false)?;
     }
-    root.unlink(OsStr::new(&receipt), false)?;
+    dir.sync()?;
+    check_directory_name(root, name, dir)?;
+    root.unlink(name, true)?;
     root.sync()?;
     Ok(())
+}
+
+fn receipt_stamp(file: &File) -> Result<Stamp> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return Err(fail(SaveIssue::InvalidSnapshot, "snapshot receipt changed"));
+    }
+    Ok(Stamp::of(&metadata))
+}
+
+fn remove_receipt(root: &Dir, name: &str, expected: Stamp) -> Result<()> {
+    let name = OsStr::new(name);
+    let current = root.read(name)?;
+    if receipt_stamp(&current)? != expected {
+        return Err(fail(SaveIssue::Changed, "snapshot receipt changed"));
+    }
+    root.unlink(name, false)?;
+    root.sync()?;
+    Ok(())
+}
+
+fn reclaim_snapshot(
+    root: &Dir,
+    lock: &InstallGuard,
+    id: SnapshotId,
+    (name, receipt): (String, String),
+    unpublished: bool,
+) -> Result<()> {
+    let record = root.read(OsStr::new(&receipt))?;
+    let stamp = receipt_stamp(&record)?;
+    let proof: SnapshotOwner = read_record_file(&record)?;
+    if receipt_stamp(&record)? != stamp
+        || proof.installation != lock.install
+        || proof.snapshot != id
+    {
+        return Err(fail(
+            SaveIssue::InvalidSnapshot,
+            "snapshot receipt identity mismatch",
+        ));
+    }
+    let name = OsStr::new(&name);
+    if let Some(dir) = private_child(root, name)? {
+        if RootIdentity::from_dir(&dir)? != proof.directory {
+            return Err(fail(
+                SaveIssue::InvalidSnapshot,
+                "snapshot directory changed",
+            ));
+        }
+        // Retain a potentially complete ordinary snapshot for manual review.
+        if unpublished && dir.has_name(OsStr::new(MANIFEST))? {
+            return Ok(());
+        }
+        remove_snapshot_dir(root, name, &dir, unpublished)?;
+    }
+    // An orphan receipt alone conveys no authority over the published UUID directory.
+    remove_receipt(root, &receipt, stamp)
+}
+
+fn reclaim_retired(root: &Dir, lock: &InstallGuard, id: SnapshotId) -> Result<()> {
+    reclaim_snapshot(root, lock, id, retirement_names(id), false)
 }
 
 fn publish_retirement(lock: &InstallGuard, root: &Dir, id: SnapshotId, dir: &Dir) -> Result<()> {
@@ -855,7 +923,7 @@ fn publish_retirement(lock: &InstallGuard, root: &Dir, id: SnapshotId, dir: &Dir
     write_record(
         root,
         &receipt,
-        &Retirement {
+        &SnapshotOwner {
             installation: lock.install,
             snapshot: id,
             directory: RootIdentity::from_dir(dir)?,
@@ -906,6 +974,32 @@ fn retry_retirements(root: &Dir, lock: &InstallGuard) {
             }
         }
     }
+}
+
+fn creating_parent(lock: &InstallGuard) -> Result<Dir> {
+    let parent = store_dir(lock)?;
+    lock.recover_creating.call_once(|| {
+        let Ok(entries) = parent.read_dir() else {
+            return;
+        };
+        // Best effort with room for receipts beyond a full catalog. Collect
+        // before deleting entries so changes do not alter this traversal.
+        let ids: Vec<_> = entries
+            .take(MAX_CATALOG + 256)
+            .filter_map(|entry| {
+                let name = entry.ok()?.file_name();
+                canonical_uuid(
+                    name.to_str()?
+                        .strip_prefix(".creating-")?
+                        .strip_suffix(".json")?,
+                )
+            })
+            .collect();
+        for id in ids {
+            let _ = reclaim_snapshot(&parent, lock, id, creation_names(id), true);
+        }
+    });
+    Ok(parent)
 }
 
 fn rotate_automatic(store: &SaveStore, lock: &InstallGuard, committed: &Snapshot, retain: usize) {
@@ -1108,7 +1202,7 @@ pub(crate) fn retire_reviewed(
     for candidate in &review.candidates {
         check_cancel(cancel)?;
         // Reject unrecognized payload before any rename.
-        retirement_payload(&candidate.open(store, lock, &root)?)?;
+        snapshot_payload(&candidate.open(store, lock, &root)?, false)?;
     }
     for candidate in &review.candidates {
         check_cancel(cancel)?;
@@ -1125,24 +1219,49 @@ pub(crate) struct Builder {
     pub dir: Dir,
     pub id: SnapshotId,
     scratch: String,
+    receipt: Option<(String, Stamp)>,
     committed: bool,
     automatic_order: u64,
 }
 
 impl Builder {
     pub fn open(lock: &InstallGuard) -> Result<Self> {
-        Self::open_as(lock, Uuid::new_v4())
+        let mut builder = Self::create(creating_parent(lock)?, Uuid::new_v4())?;
+        // Filesystems without a durable directory identity still support
+        // ordinary snapshots. No cleanup after process loss is authorized there.
+        let directory = match RootIdentity::from_dir(&builder.dir) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => return Ok(builder),
+            Err(error) => return Err(error.into()),
+        };
+        let (_, receipt) = creation_names(builder.id);
+        let record = write_record_file(
+            &builder.parent,
+            &receipt,
+            &SnapshotOwner {
+                installation: lock.install,
+                snapshot: builder.id,
+                directory,
+            },
+        )?;
+        builder.receipt = Some((receipt, receipt_stamp(&record)?));
+        Ok(builder)
     }
 
     pub fn open_as(lock: &InstallGuard, id: SnapshotId) -> Result<Self> {
-        let parent = store_dir(lock)?;
-        let scratch = format!(".creating-{id}");
+        // Exchange already persisted its own receipt before opening the builder.
+        Self::create(store_dir(lock)?, id)
+    }
+
+    fn create(parent: Dir, id: SnapshotId) -> Result<Self> {
+        let (scratch, _) = creation_names(id);
         let dir = parent.mkdir(OsStr::new(&scratch), 0o700)?;
         Ok(Self {
             parent,
             dir,
             id,
             scratch,
+            receipt: None,
             committed: false,
             automatic_order: 0,
         })
@@ -1199,6 +1318,7 @@ impl Builder {
                 entries,
             },
         )?;
+        check_directory_name(&self.parent, OsStr::new(&self.scratch), &self.dir)?;
         self.parent.rename_noreplace(
             OsStr::new(&self.scratch),
             &self.parent,
@@ -1206,20 +1326,19 @@ impl Builder {
         )?;
         self.committed = true;
         self.parent.sync()?;
+        if let Some((receipt, stamp)) = &self.receipt {
+            let _ = remove_receipt(&self.parent, receipt, *stamp);
+        }
         Ok(summary)
     }
 }
 
 pub(crate) fn discard_unpublished(lock: &InstallGuard, id: SnapshotId) -> Result<()> {
     let parent = store_dir(lock)?;
-    let name = format!(".creating-{id}");
+    let (name, _) = creation_names(id);
     let name = OsStr::new(&name);
     if let Some(dir) = private_child(&parent, name)? {
-        for entry in retirement_payload(&dir)? {
-            dir.unlink(&entry, false)?;
-        }
-        parent.unlink(name, true)?;
-        parent.sync()?;
+        remove_snapshot_dir(&parent, name, &dir, true)?;
     }
     Ok(())
 }
@@ -1229,15 +1348,12 @@ impl Drop for Builder {
         if self.committed {
             return;
         }
-        if let Ok((current, expected)) = self
-            .parent
-            .child(OsStr::new(&self.scratch))
-            .and_then(|current| Ok((current.identity()?, self.dir.identity()?)))
-        {
-            if current == expected {
-                let _ = remove_child(&self.parent, OsStr::new(&self.scratch), 3);
-                let _ = self.parent.sync();
-            }
+        let name = OsStr::new(&self.scratch);
+        if remove_snapshot_dir(&self.parent, name, &self.dir, true).is_err() {
+            return;
+        }
+        if let Some((receipt, stamp)) = &self.receipt {
+            let _ = remove_receipt(&self.parent, receipt, *stamp);
         }
     }
 }
@@ -1335,7 +1451,7 @@ fn capture_optional(
     let automatic = matches!(kind, SnapshotKind::Automatic | SnapshotKind::UncertainExit);
     let order = if automatic {
         // Reclaim only previously retired directories before allocating new blobs.
-        let root = store_dir(lock)?;
+        let root = creating_parent(lock)?;
         retry_retirements(&root, lock);
         let (_, last) = catalog(store, lock, &root, true)?;
         last.checked_add(1)
@@ -1542,6 +1658,200 @@ mod tests {
     use serde::ser::SerializeSeq;
     use std::fs;
 
+    #[test]
+    fn creation_recovery_removes_owned_interruption_and_leaves_published_snapshots() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = SaveStore::open(&temp.path().join("store"))?;
+        let install = Uuid::new_v4();
+        let (interrupted_names, published, published_receipt) = {
+            let lock = store.lock(install)?;
+            let mut interrupted = Builder::open(&lock)?;
+            interrupted
+                .dir
+                .create_file(OsStr::new(&blob_name(0)), 0o600)?;
+            let temp = format!(".{MANIFEST}.tmp-{}", Uuid::new_v4());
+            interrupted.dir.create_file(OsStr::new(&temp), 0o600)?;
+            let names = creation_names(interrupted.id);
+            assert!(interrupted.parent.has_name(OsStr::new(&names.1))?);
+            interrupted.committed = true; // Simulate losing the worker before Drop can run.
+
+            let current = Builder::open(&lock)?;
+            let root = current.parent.clone_handle()?;
+            let owner = SnapshotOwner {
+                installation: install,
+                snapshot: current.id,
+                directory: RootIdentity::from_dir(&current.dir)?,
+            };
+            let (_, receipt) = creation_names(current.id);
+            let published = current.commit(&lock, SnapshotKind::Manual, vec![], 0)?;
+            assert!(!root.has_name(OsStr::new(&receipt))?);
+            // Crash after the final rename and its sync, but before deleting the receipt.
+            write_record(&root, &receipt, &owner)?;
+            (names, published, receipt)
+        };
+
+        let lock = store.lock(install)?;
+        let builder = Builder::open(&lock)?;
+        let root = &builder.parent;
+        assert!(!root.has_name(OsStr::new(&interrupted_names.0))?);
+        assert!(!root.has_name(OsStr::new(&interrupted_names.1))?);
+        assert!(!root.has_name(OsStr::new(&published_receipt))?);
+        assert_eq!(store.list(&lock)?, [published]);
+        Ok(())
+    }
+
+    #[test]
+    fn creation_recovery_runs_once_even_with_another_builder_under_the_same_lock() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = SaveStore::open(&temp.path().join("store"))?;
+        let lock = store.lock(Uuid::new_v4())?;
+        let first = Builder::open(&lock)?;
+        first.dir.create_file(OsStr::new(&blob_name(0)), 0o600)?;
+        std::thread::scope(|tasks| -> Result<()> {
+            tasks
+                .spawn(|| -> Result<()> {
+                    let second = Builder::open(&lock)?;
+                    assert!(second.parent.has_name(OsStr::new(&first.scratch))?);
+                    Ok(())
+                })
+                .join()
+                .unwrap()
+        })?;
+        assert!(first.dir.has_name(OsStr::new(&blob_name(0)))?);
+        Ok(())
+    }
+
+    #[test]
+    fn creation_recovery_keeps_unknown_unproven_and_potentially_complete_payloads() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = SaveStore::open(&temp.path().join("store"))?;
+        let install = Uuid::new_v4();
+        let lock = store.lock(install)?;
+        let unknown = Builder::open(&lock)?;
+        unknown.dir.create_file(OsStr::new(&blob_name(0)), 0o600)?;
+        unknown.dir.mkdir(OsStr::new("unexpected"), 0o700)?;
+        let unknown_names = creation_names(unknown.id);
+        drop(unknown); // Normal Drop must not remove even the known sibling.
+
+        let root = store_dir(&lock)?;
+        let foreign = Uuid::new_v4();
+        let foreign_names = creation_names(foreign);
+        root.mkdir(OsStr::new(&foreign_names.0), 0o700)?;
+        write_record(
+            &root,
+            &foreign_names.1,
+            &SnapshotOwner {
+                installation: install,
+                snapshot: foreign,
+                directory: RootIdentity::from_dir(&root)?,
+            },
+        )?;
+
+        let mut complete = Builder::open(&lock)?;
+        complete.dir.create_file(OsStr::new(MANIFEST), 0o600)?;
+        let complete_names = creation_names(complete.id);
+        complete.committed = true;
+
+        let mut exchange = Builder::open_as(&lock, Uuid::new_v4())?;
+        let exchange_names = creation_names(exchange.id);
+        let tmp = format!(
+            ".{}.tmp-{}",
+            crate::exchange::PROVENANCE_RECORD,
+            Uuid::new_v4()
+        );
+        exchange.dir.create_file(OsStr::new(&tmp), 0o600)?;
+        let exchange_id = exchange.id;
+        exchange.committed = true;
+        drop((complete, exchange, lock));
+
+        let lock = store.lock(install)?;
+        let builder = Builder::open(&lock)?;
+        for (directory, receipt) in [unknown_names.clone(), foreign_names, complete_names] {
+            assert!(builder.parent.has_name(OsStr::new(&directory))?);
+            assert!(builder.parent.has_name(OsStr::new(&receipt))?);
+        }
+        assert!(builder
+            .parent
+            .child(OsStr::new(&unknown_names.0))?
+            .has_name(OsStr::new(&blob_name(0)))?);
+        assert!(builder.parent.has_name(OsStr::new(&exchange_names.0))?);
+        assert!(!builder.parent.has_name(OsStr::new(&exchange_names.1))?);
+        discard_unpublished(&lock, exchange_id)?; // Exchange recovery has its own receipt.
+        assert!(!builder.parent.has_name(OsStr::new(&exchange_names.0))?);
+        Ok(())
+    }
+
+    #[test]
+    fn only_unpublished_payloads_allow_canonical_temporary_record_names() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = Dir::open(temp.path())?;
+        let name = format!(".{MANIFEST}.tmp-{}", Uuid::new_v4());
+        dir.create_file(OsStr::new(&name), 0o600)?;
+        assert_eq!(snapshot_payload(&dir, true)?, [OsString::from(&name)]);
+        assert!(snapshot_payload(&dir, false).is_err());
+        let alias = temp.path().join("blob-000000");
+        fs::hard_link(temp.path().join(&name), &alias)?;
+        assert!(snapshot_payload(&dir, true).is_err());
+        fs::remove_file(alias)?;
+        dir.create_file(OsStr::new(".manifest.json.tmp-invalid"), 0o600)?;
+        assert!(snapshot_payload(&dir, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn builder_cannot_publish_a_replaced_scratch_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = SaveStore::open(&temp.path().join("store"))?;
+        let lock = store.lock(Uuid::new_v4())?;
+        let builder = Builder::open(&lock)?;
+        let parent = builder.parent.clone_handle()?;
+        let id = builder.id.to_string();
+        let scratch = OsStr::new(&builder.scratch);
+        let saved = OsStr::new("renamed-scratch");
+        parent.rename_noreplace(scratch, &parent, saved)?;
+        parent.mkdir(scratch, 0o700)?;
+        let error = builder
+            .commit(&lock, SnapshotKind::Manual, vec![], 0)
+            .unwrap_err();
+        assert_eq!(issue(&error), SaveIssue::Changed);
+        assert!(!parent.has_name(OsStr::new(&id))?);
+        assert!(parent.child(saved)?.has_name(OsStr::new(MANIFEST))?);
+        Ok(())
+    }
+
+    #[test]
+    fn builder_commit_and_drop_preserve_a_replaced_creation_receipt() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = SaveStore::open(&temp.path().join("store"))?;
+        let lock = store.lock(Uuid::new_v4())?;
+        for publish in [true, false] {
+            let builder = Builder::open(&lock)?;
+            let id = builder.id;
+            let parent = builder.parent.clone_handle()?;
+            let (scratch, receipt) = creation_names(id);
+            let receipt_name = OsStr::new(&receipt);
+            let proof: SnapshotOwner = read_record(&parent, &receipt)?;
+            let previous = format!(".previous-{id}");
+            parent.rename_noreplace(receipt_name, &parent, OsStr::new(&previous))?;
+            // Use identical contents so only the file identity distinguishes the replacement.
+            write_record(&parent, &receipt, &proof)?;
+            let replacement = receipt_stamp(&parent.read(receipt_name)?)?;
+
+            if publish {
+                assert_eq!(
+                    builder.commit(&lock, SnapshotKind::Manual, vec![], 0)?.id,
+                    id
+                );
+            } else {
+                drop(builder);
+            }
+            assert_eq!(parent.has_name(OsStr::new(&id.to_string()))?, publish);
+            assert!(!parent.has_name(OsStr::new(&scratch))?);
+            assert_eq!(receipt_stamp(&parent.read(receipt_name)?)?, replacement);
+        }
+        Ok(())
+    }
+
     fn set_snapshot_time(root: &Dir, id: SnapshotId, millis: u64) -> Result<()> {
         let directory = root.child(OsStr::new(&id.to_string()))?;
         let mut manifest: Manifest = read_record(&directory, MANIFEST)?;
@@ -1719,7 +2029,7 @@ mod tests {
         write_record(
             &root,
             &receipt,
-            &Retirement {
+            &SnapshotOwner {
                 installation: lock.install,
                 snapshot: old.id,
                 directory: RootIdentity::from_dir(&dir)?,
@@ -1741,7 +2051,7 @@ mod tests {
         write_record(
             &root,
             &foreign_receipt,
-            &Retirement {
+            &SnapshotOwner {
                 installation: lock.install,
                 snapshot: unrelated,
                 directory: RootIdentity::from_dir(&dir)?,
@@ -1752,7 +2062,7 @@ mod tests {
         write_record(
             &root,
             &abandoned,
-            &Retirement {
+            &SnapshotOwner {
                 installation: lock.install,
                 snapshot: manual.id,
                 directory: RootIdentity::from_dir(&manual_dir)?,

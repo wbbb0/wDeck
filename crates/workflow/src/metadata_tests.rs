@@ -612,6 +612,52 @@ fn metadata_dropdowns_preserve_progress_and_keep_manual_management() -> Result<(
 }
 
 #[test]
+fn import_preview_omits_empty_metadata_and_confirmation_keeps_install_details() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.field("step-1", "")?;
+    let fields = f.page();
+    let title = fields.field("name").unwrap();
+    assert!(title.details.is_empty());
+    assert!(fields.accepts(fields.revision, "name", "手工标题"));
+    assert!(fields.candidate_action(&fields.field("maker").unwrap().details));
+    assert!(matches!(
+        fields.field("category").unwrap().control,
+        wdeck_protocol::Control::Choice { .. }
+    ));
+    assert!(fields.field("category").unwrap().details.is_empty());
+    f.field("name", "手工标题")?;
+    f.field("step-3", "")?;
+    let preview = f.page();
+    assert_eq!(preview.recent.unwrap().title, "手工标题");
+    for key in [
+        "aliases",
+        "makers",
+        "released",
+        "art-cover",
+        "art-hero",
+        "art-logo",
+        "art-icon",
+    ] {
+        assert!(!preview.fields.iter().any(|f| f.key == key), "{key}");
+    }
+    f.field("step-1", "")?;
+    f.field("released", "2024")?;
+    f.field("step-3", "")?;
+    assert_eq!(f.page().field("released").unwrap().value, "2024");
+
+    let task = f.workflow.task(&f.key)?;
+    task.mode = ImportMode::Copy;
+    task.entry = Some("setup.exe".into());
+    f.workflow.transition(&f.db, &f.key, Step::Confirm)?;
+    let confirmation = f.page();
+    assert_eq!(confirmation.field("final-name").unwrap().value, "手工标题");
+    assert!(confirmation.field("target-0").is_some());
+    assert!(confirmation.field("entry-final-0").is_some());
+    assert!(confirmation.accepts(confirmation.revision, "confirm", ""));
+    Ok(())
+}
+
+#[test]
 fn parked_gallery_waits_for_actual_resume_before_requesting_more_images() -> Result<()> {
     let mut f = Fixture::new()?;
     f.workflow.task(&f.key)?.match_work(work(

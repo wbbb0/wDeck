@@ -387,7 +387,7 @@ pub(super) fn local_terms(page: &mut Page, task: &Task) {
                 button(&format!("term-{index}"), &term.text).note(source)
             }),
         2,
-        Some("本地候选词 · 选中后可查询"),
+        Some("本地候选词"),
     );
     rows(
         page,
@@ -396,7 +396,7 @@ pub(super) fn local_terms(page: &mut Page, task: &Task) {
             .enumerate()
             .map(|(index, term)| button(&format!("recent-query-{index}"), term)),
         2,
-        Some("本次编辑最近查询"),
+        Some("最近查询"),
     );
 }
 
@@ -576,10 +576,10 @@ pub(crate) fn page(
                 page.row([
                     button("pick-source", "选择来源")
                         .section("文件来源")
-                        .value(source.unwrap_or("尚未选择")),
+                        .value(source.unwrap_or_default()),
                     if task.single_package() && task.remote.is_none() {
                         Field::new("mode", "复制到独立游戏目录")
-                            .note("保留原文件。原地登记请选择已经分好的游戏目录。")
+                            .note("保留原文件")
                             .readonly()
                     } else if task.remote.is_some() {
                         Field::new("mode", "网络来源 · 只读")
@@ -731,12 +731,12 @@ pub(crate) fn page(
         Step::Confirm => {
             if task.existing.is_none() {
                 page.note = match task.mode {
-                    ImportMode::Reference => "原地登记，文件保留在当前位置",
+                    ImportMode::Reference => "原地登记",
                     ImportMode::Copy if task.source_directory == Some(false) => {
                         "复制到库，保留原文件"
                     }
                     ImportMode::Copy => "复制到库，保留原目录",
-                    ImportMode::Move => "移动到库，下一步核对原位置和新位置",
+                    ImportMode::Move => "移动到库",
                     ImportMode::ExtractRar => "解包入库，保留压缩包",
                 }
                 .into();
@@ -761,10 +761,7 @@ pub(crate) fn page(
                             "platform-confirm",
                             format!("确认这是 {} 游戏", platform.label()),
                         )
-                        .note(format!(
-                            "NUP 不限平台，启动时核对 {} 支持情况",
-                            platform.runner_name()
-                        ))
+                        .note("NUP 容器不区分平台")
                         .toggle(task.platform_confirmed),
                     );
                 }
@@ -875,9 +872,9 @@ pub(crate) fn page(
                 let sources = wdeck_storage::cleanup_sources(job, move_roots);
                 if !sources.is_empty() {
                     page.note = if task.mode == ImportMode::Copy {
-                        "已入库。是否清理复制前的原件？"
+                        "清理复制前的原件？"
                     } else {
-                        "已入库。是否清理原压缩分卷？"
+                        "清理原压缩分卷？"
                     }
                     .into();
                     page.push(button("close", "保留原件并关闭").confirm(Emphasis::Primary));
@@ -892,11 +889,11 @@ pub(crate) fn page(
                     return page;
                 }
                 if task.single_package() {
-                    page.note = format!("已将「{}」加入游戏库，原文件已保留。", task.name);
+                    page.note = "已保留原文件".into();
                 } else if job.prepared.as_ref().is_some_and(|p| p.archive_recovered()) {
-                    page.note = "已用恢复数据解包并通过校验。原压缩包和恢复卷已保留。".into();
+                    page.note = "已用恢复数据解包并通过校验，原压缩包和恢复卷已保留".into();
                 } else {
-                    page.note = "已入库。此来源不支持安全清理，原件已保留。".into();
+                    page.note = "已保留原件".into();
                 }
             }
         }
@@ -1030,29 +1027,26 @@ pub(super) fn entry_fields(page: &mut Page, task: &Task) {
         .is_some_and(|p| p.entries.is_empty());
     let offset = task.editor.entry_offset;
     let mut rows = task.entry_options().enumerate().skip(offset).peekable();
-    page.note = if manual && rows.peek().is_none() {
-        "所选范围内没有文件，请更换来源。"
-    } else if manual {
-        "没有识别到常见入口，请从本次文件清单中选择启动文件。"
+    page.note = if manual {
+        if rows.peek().is_none() {
+            "所选范围内没有文件，请更换来源"
+        } else {
+            "请选择启动文件"
+        }
     } else if task.discovering_entries()
         || task.collecting_entries() && task.mode == ImportMode::Copy
     {
         if rows.peek().is_some() {
-            match task.mode {
-                ImportMode::Reference => "可先选择已发现的启动文件。完成索引和校验后才能确认入库。",
-                _ => "可先选择已发现的启动文件。完成复制和校验后才能确认入库。",
-            }
+            "文件校验完成后可入库"
         } else if task.discovery_finished {
-            "目前未找到常见启动文件，完整文件清单就绪后可继续选择。"
+            "未找到常见启动文件，等待文件清单"
         } else {
-            "正在查找启动文件。"
+            "正在查找启动文件"
         }
     } else if rows.peek().is_none() {
-        "正在处理文件，确认可用的启动文件会在这里显示。"
-    } else if task.collecting_entries() {
-        "可先选择已写入的启动文件，其他文件会继续处理。"
+        "正在处理文件"
     } else {
-        "选择后进入游戏资料，稍后可在入库预览中更换。"
+        ""
     }
     .into();
     if manual && rows.peek().is_some() {

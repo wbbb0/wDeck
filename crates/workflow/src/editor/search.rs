@@ -142,7 +142,10 @@ pub(super) fn sources(page: &mut Page, t: &Task, busy: bool) {
     });
     page.sources = Provider::CATALOGUES.len() + 1;
     let Some(p) = selected else {
-        page.push(readonly("entry-status", "启动文件", t.entry_status()));
+        let status = t.entry_status();
+        if !status.is_empty() {
+            page.push(readonly("entry-status", "启动文件", status));
+        }
         if matches!(t.probe, entry::Probe::Failed(_)) {
             page.push(action("retry-inspect", "重新读取"));
             if t.new_import() && t.runner.platform().is_some() && !t.editing_during_prepare() {
@@ -156,13 +159,16 @@ pub(super) fn sources(page: &mut Page, t: &Task, busy: bool) {
                 &format!("{:016X}", nup.native_id),
             ));
             if let Some(title) = &nup.title {
-                page.push(action("package-title", title).note("本体名称 · 用作搜索词"));
+                page.push(action("package-title", title).note("本体名称"));
             }
             if let Some(publisher) = &nup.publisher {
                 page.push(readonly("package-publisher", "发行商", publisher));
             }
         }
-        if let Some(pe) = &t.pe {
+        if let Some(pe) =
+            t.pe.as_ref()
+                .filter(|pe| !pe.evidence.icon_groups.is_empty())
+        {
             page.push(readonly(
                 "icon-count",
                 "EXE 图标组",
@@ -195,14 +201,16 @@ pub(super) fn sources(page: &mut Page, t: &Task, busy: bool) {
     } else if let Some(r) = result.filter(|r| r.page > 0) {
         format!("第 {} 页 · {} 个结果", r.page, r.works.len())
     } else {
-        "尚未搜索".to_owned()
+        String::new()
     };
-    page.push(readonly("search-status", p.label(), &status));
+    if !status.is_empty() {
+        page.push(readonly("search-status", p.label(), &status));
+    }
     let current = provider_works(t).find(|w| w.provider() == p);
     if let Some(w) = current {
         page.push(
             action(&format!("chosen-{key}"), &w.title)
-                .note("已选作品 · 补充资料或关联")
+                .note("已选作品")
                 .off(busy),
         );
     }

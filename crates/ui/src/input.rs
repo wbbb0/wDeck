@@ -253,18 +253,11 @@ impl Context {
         }
         let value = match field.control {
             Control::Read | Control::Path | Control::Progress { .. } => return None,
-            Control::Text { secret, limit } => {
-                self.editor(
-                    &field.label,
-                    &field.value,
-                    limit,
-                    secret,
-                    Edit::Field {
-                        key,
-                        remote,
-                        revision,
-                    },
-                );
+            Control::Text { .. } => {
+                if remote && p.metadata_candidates(&field) {
+                    return self.submit(revision, field.details, String::new(), remote);
+                }
+                self.edit_text(&field, revision, remote);
                 return None;
             }
             Control::Toggle(v) => (!v).to_string(),
@@ -314,6 +307,22 @@ impl Context {
         self.submit(revision, key, value, remote)
     }
 
+    fn edit_text(&mut self, field: &Field, revision: u64, remote: bool) {
+        if let Control::Text { secret, limit } = field.control {
+            self.editor(
+                &field.label,
+                &field.value,
+                limit,
+                secret,
+                Edit::Field {
+                    key: field.key.clone(),
+                    remote,
+                    revision,
+                },
+            );
+        }
+    }
+
     fn write_range(&mut self, field: &Field, next: i32) -> Option<Action> {
         let Control::Range { value, .. } = field.control else {
             return None;
@@ -354,10 +363,10 @@ impl Context {
             return None;
         }
         let panel = self.panel()?;
-        if panel.offers_choices() {
+        let field = panel.field()?;
+        if panel.metadata_text(field) {
             return None;
         }
-        let field = panel.field()?;
         // The focus cursor is by index. Submission uses a unique field key.
         panel.page.field(&field.key)?;
         let (value, unchanged) = field.reset_value()?;
@@ -411,20 +420,22 @@ impl Context {
         )
     }
 
-    fn choose_value(&mut self, key: Option<&str>) -> Option<Action> {
+    fn edit_metadata(&mut self, key: Option<&str>) -> Option<Action> {
         if self.remote_suspended || self.local.is_some() {
             return None;
         }
         let panel = self.remote.as_mut()?;
-        if key.is_some_and(|id| !panel.locate(id)) || !panel.offers_choices() {
-            return None;
+        let field = if let Some(key) = key {
+            panel.page.field(key)
+        } else {
+            panel.field()
         }
-        let field = panel.field()?;
-        if matches!(field.control, Control::Choice { .. }) {
-            return self.field(None, 0);
-        }
-        let (revision, key) = (panel.page.revision, field.details.clone());
-        self.submit(revision, key, String::new(), true)
+        .filter(|field| panel.metadata_text(field))?
+        .clone();
+        let revision = panel.page.revision;
+        panel.locate(&field.key);
+        self.edit_text(&field, revision, true);
+        None
     }
 
     fn page_shortcut(&mut self, nav: Nav, fresh_y: bool) -> Option<Action> {
@@ -755,14 +766,17 @@ impl Context {
                 return None;
             }
         }
-        // Context requests only open declared menus. Never translate a
-        // right click into activation of an arbitrary control or operation.
+        // Context requests can edit metadata text or open a declared menu.
         match &event {
-            Action::Nav(Nav::X) if self.panel()?.offers_choices() => {
-                return self.choose_value(None)
+            Action::Nav(Nav::X)
+                if self
+                    .panel()
+                    .is_some_and(|p| p.field().is_some_and(|f| p.metadata_text(f))) =>
+            {
+                return self.edit_metadata(None)
             }
             Action::Context(id) if self.panel()?.page.tabs && self.panel()?.page.step == 1 => {
-                return self.choose_value(Some(id));
+                return self.edit_metadata(Some(id));
             }
             Action::Nav(Nav::X) if self.reset_field().is_some() => return self.reset_focused(),
             Action::Context(id) => {

@@ -313,14 +313,15 @@ impl Panel {
         }
         Some((self.page.revision, field.key.clone()))
     }
-    pub(crate) fn offers_choices(&self) -> bool {
+    pub(crate) fn metadata_text(&self, field: &Field) -> bool {
         self.page.tabs
             && self.page.step == 1
-            && self.field().is_some_and(|field| {
-                !field.disabled
-                    && (matches!(&field.control, Control::Choice { items, .. } if !items.is_empty())
-                        || self.page.candidate_action(&field.details))
-            })
+            && !field.disabled
+            && matches!(field.control, Control::Text { secret: false, .. })
+    }
+
+    pub(crate) fn metadata_candidates(&self, field: &Field) -> bool {
+        self.metadata_text(field) && self.page.candidate_action(&field.details)
     }
 
     pub fn field(&self) -> Option<&Field> {
@@ -536,6 +537,9 @@ impl Panel {
                 };
                 if p.tabs && matches!(field.control, Control::Text { secret: false, .. }) {
                     item.value = field.value.as_str().into();
+                    if p.step == 1 {
+                        item.details = self.metadata_candidates(field);
+                    }
                 }
                 if item.value.is_empty() {
                     if let Some(size) = self.capacity.size(i) {

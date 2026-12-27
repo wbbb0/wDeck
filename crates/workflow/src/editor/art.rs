@@ -217,22 +217,19 @@ pub(super) fn preview(page: &mut Page, t: &Task) {
         .collect::<Vec<_>>()
         .join(" / ");
     page.push(readonly("title", "游戏名称", display(&t.name)).note(origin("name")));
-    page.push(
-        readonly("aliases", "别名", display(&t.details.aliases.join(" / ")))
-            .note(origin("aliases")),
-    );
+    if !t.details.aliases.is_empty() {
+        page.push(
+            readonly("aliases", "别名", &t.details.aliases.join(" / ")).note(origin("aliases")),
+        );
+    }
     page.push(readonly("type", "游戏分类", category_name(&t.category)));
-    page.push(
-        readonly(
-            "makers",
-            "制作组",
-            display(if makers.is_empty() { &t.maker } else { &makers }),
-        )
-        .note(origin("maker")),
-    );
-    page.push(
-        readonly("released", "发行日期", display(&t.details.released)).note(origin("released")),
-    );
+    let makers = if makers.is_empty() { &t.maker } else { &makers };
+    if !makers.is_empty() {
+        page.push(readonly("makers", "制作组", makers).note(origin("maker")));
+    }
+    if !t.details.released.is_empty() {
+        page.push(readonly("released", "发行日期", &t.details.released).note(origin("released")));
+    }
     if let Some(publisher) = t.nup.as_ref().and_then(|e| e.publisher.as_ref()) {
         page.push(readonly("publisher", "包内发行商", publisher).note("NUP"));
     }
@@ -242,17 +239,10 @@ pub(super) fn preview(page: &mut Page, t: &Task) {
         page.push(readonly(&format!("bound-{key}"), label, id).note(edition));
     }
     for (key, label, path) in art_slots(&t.art) {
-        let info = if path.is_empty() {
-            match key {
-                "hero" => "自动配色",
-                "logo" => "使用游戏名称",
-                _ => "未选择",
-            }
-            .into()
-        } else {
-            resolution(t, path, (0, 0))
-        };
-        page.push(readonly(&format!("art-{key}"), label, &info).note(origin(key)));
+        if !path.is_empty() {
+            let info = resolution(t, path, (0, 0));
+            page.push(readonly(&format!("art-{key}"), label, &info).note(origin(key)));
+        }
     }
     page.push(readonly(
         "platform",

@@ -204,9 +204,8 @@ impl Task {
         match self.probe {
             Probe::Reading(_) => "正在读取启动文件",
             Probe::Failed(why) => why,
-            Probe::Ready if self.nup.is_some() => "已核对 NUP 本体，入库时需确认平台",
-            Probe::Ready if self.icon_choices().is_empty() => "已读取 EXE，未找到图标",
-            Probe::Ready => "已读取 EXE 资料和图标",
+            Probe::Ready if self.nup.is_some() => "已核对 NUP 本体",
+            Probe::Ready => "已读取 EXE 资料",
             _ if self.editing_during_prepare() && self.copied_entry().is_none() => {
                 match self.mode {
                     ImportMode::Reference => "等待启动文件索引并核验",
@@ -215,7 +214,7 @@ impl Task {
                 }
             }
             _ if self.runner.platform().is_some() => "等待核验游戏本体",
-            _ => "可使用文件名或手动填写资料",
+            _ => "",
         }
     }
 }
@@ -293,7 +292,7 @@ impl Workflow {
                     _ if task.runner.platform().is_some() => {
                         "无法核验游戏本体，请重试或更换启动文件"
                     }
-                    _ => "未读到 EXE 资料，可手动填写和选图",
+                    _ => "无法读取 EXE 资料",
                 });
             }
         }

@@ -148,7 +148,7 @@ fn an_empty_early_scan_leaves_manual_selection_to_the_sealed_manifest() -> Resul
     let key = start_path(&mut wizard, &fixture, folder(fixture.source.clone()), false)?;
     loop {
         let page = wizard.page(&key).unwrap();
-        if page.note.starts_with("目前未找到常见启动文件") {
+        if page.note == "未找到常见启动文件，等待文件清单" {
             assert!(page.field("entry-file-0").is_none());
             assert!(page.field("runner").is_none());
             break;

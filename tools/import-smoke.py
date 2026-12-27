@@ -102,18 +102,40 @@ def exercise(link, directory, output):
     basic = editor(1, 41, fields)
     show(link, basic)
     shot("text")
-    navigate(link, "x")
-    expect_field(link, 41, "title-values", "")
-    pointer(150, 175, "click", 3)
-    expect_field(link, 41, "title-values", "")
-    pointer(width / 2 - 32, 175, "click", 1)
-    expect_field(link, 41, "title-values", "")
     navigate(link, "a")
+    expect_field(link, 41, "title-values", "")
+    smoke.key("Return")
+    expect_field(link, 41, "title-values", "")
+    pointer(150, 175, "click", 1)
+    expect_field(link, 41, "title-values", "")
+    navigate(link, "x")
     navigate(link, "lt")
+    smoke.send(link, {"ImportProgress": dict(header, done=85 << 25)})
+    ping(link, 403)
     navigate(link, "y")
     expect_field(link, 41, "title", "星海漫游")
+    smoke.key("space")
+    smoke.xd("type", "New title")
+    show(link, dict(basic, revision=141))
+    smoke.key("Return")
+    expect_field(link, 141, "title", "New title")
+    show(link, basic)
+    pointer(150, 175, "click", 3)
+    smoke.key("Return")
+    expect_field(link, 41, "title", "星海漫游")
+    pointer(width / 2 - 32, 175, "click", 1)
+    smoke.key("End")
+    smoke.xd("type", "!")
+    smoke.key("Return")
+    expect_field(link, 41, "title", "星海漫游!")
+    pointer(121, frame.height / unit - 26, "click", 1)
+    smoke.key("Return")
+    expect_field(link, 41, "title", "星海漫游")
     navigate(link, "right")
+    shot("category-focus")
     navigate(link, "x")
+    ping(link, 404)
+    navigate(link, "a")
     time.sleep(.25)
     shot("category")
     # The dropdown still owns LT and Select.
@@ -125,7 +147,13 @@ def exercise(link, directory, output):
     navigate(link, "select")
     expect_field(link, 41, "cancel", "")
     navigate(link, "left")
-    print("One field, separate edit and select targets, and dropdown priority passed")
+    navigate(link, "down")
+    for nav in ("a", "x"):
+        navigate(link, nav)
+        navigate(link, "y")
+        expect_field(link, 41, "maker", "")
+    navigate(link, "up")
+    print("A selects, X edits, pencil and footer targets, revision refresh and dropdown priority passed")
 
     # A held click cannot straddle entry to and exit from the progress sheet.
     pointer(150, 175, "mousedown", 1)
@@ -144,7 +172,7 @@ def exercise(link, directory, output):
     navigate(link, "b")
     ping(link, 411)
     smoke.xd("mouseup", 1)
-    navigate(link, "x")
+    navigate(link, "a")
     expect_field(link, 41, "title-values", "")
     pointer(75, 30, "click", 1)
     pointer(60, 145, "click", 1)
@@ -221,13 +249,12 @@ def exercise(link, directory, output):
     preview = dict(title="星海漫游", platform="Switch 2", art=pictures[0]["art"])
     notes = [field(f"value-{i}", label, "Read", value=value, disabled=True)
              for i, (label, value) in enumerate([
-                 ("游戏名称", "星海漫游"), ("游戏分类", "RPG"), ("制作组", "—"),
+                 ("游戏名称", "星海漫游"), ("游戏分类", "RPG"),
                  ("发行日期", "2026"), ("别名", "Stellar Tide"), ("平台", "Switch 2"),
                  ("运行器", "Banana Native"), ("关联来源", "Bangumi · 123"),
                  ("多语言别名", "星海漫游 · Stellar Tide " * 12),
                  ("作品编号", "123"), ("卡片图片", "Steam · 720 × 420"),
-                 ("背景图片", "本地 · 720 × 420"), ("标题图", "未选择"), ("启动图标", "未选择"),
-                 ("启动入口", "Game.nup"), ("关联版本", "—")])]
+                 ("背景图片", "本地 · 720 × 420"), ("启动入口", "Game.nup")])]
     notes += [field("path-0", "安装位置", "Path", disabled=True, detail="/example/星海漫游/",
                     value="很长的文件夹/" * 3),
               field("path-1", "续", "Path", disabled=True, detail="更多目录/", value="Game.nup")]
@@ -268,7 +295,7 @@ def exercise(link, directory, output):
 
     def confirm(revision, accepted):
         toggle = field("platform-confirm", "确认这是 Switch 2 游戏", {"Toggle": accepted},
-                       detail="NUP 不限平台，启动时核对 Banana Native 支持情况")
+                       detail="NUP 容器不区分平台")
         rows = [field("origin-0", "来源", "Path", detail="/sample/Game.nup", disabled=True),
                 field("final-name", "游戏名", "Read", value="星海漫游", disabled=True),
                 toggle, *notes[1:], dict(footer("confirm", "确认入库", "y"), disabled=not accepted),

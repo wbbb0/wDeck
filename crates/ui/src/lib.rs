@@ -1501,7 +1501,10 @@ impl Runtime {
             }
             return;
         }
-        c.pointer_action = matches!(event, Action::Click(_) | Action::Custom(_));
+        c.pointer_action = matches!(
+            event,
+            Action::Click(_) | Action::Context(_) | Action::Custom(_)
+        );
         // Only a distinct physical shortcut may bypass the new-dialog guard.
         // Pointer callbacks and A on a focused button also resolve to Y later.
         let fresh_y = match event {
@@ -1688,7 +1691,9 @@ impl Runtime {
                 }
                 if p.page.tabs {
                     if let Some(field) = p.field() {
+                        let metadata = p.metadata_text(field);
                         let caption = match &field.control {
+                            Control::Text { .. } if p.metadata_candidates(field) => Some("选择"),
                             Control::Text { .. } => Some("编辑"),
                             Control::Choice { .. } => Some("选择"),
                             Control::Image(_) => Some("查看图片"),
@@ -1709,9 +1714,11 @@ impl Runtime {
                                     && !matches!(field.control, Control::Read | Control::Path),
                             ));
                         }
-                    }
-                    if p.offers_choices() {
-                        add(hint(Nav::X, "选值", Emphasis::Normal, false));
+                        if metadata {
+                            let mut edit = hint(Nav::X, "输入", Emphasis::Normal, false);
+                            edit.priority = true;
+                            add(edit);
+                        }
                     }
                 }
                 for nav in [Nav::B, Nav::Select, Nav::Lb, Nav::Rb, Nav::X, Nav::Y] {

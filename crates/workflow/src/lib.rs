@@ -2486,7 +2486,7 @@ impl Workflow {
                     result.more = results.more;
                     result.query.clone_from(&task.query);
                     if result.works.is_empty() {
-                        task.message = "未匹配到作品，可手动填写".into();
+                        task.message = "没有匹配的作品".into();
                     }
                 }
             }
@@ -2570,7 +2570,7 @@ impl Workflow {
                             NetworkUnavailable => "无法连接资料来源，请检查网络和代理设置",
                             ProviderResponseInvalid if loading.is_some() => "无法读取这张图片",
                             ProviderUnavailable | AccessDenied | ProviderResponseInvalid => {
-                                "来源暂不可用，可手动填写或稍后重试"
+                                "来源暂不可用，请稍后重试"
                             }
                             TimedOut if loading.is_some() => {
                                 "图片下载超时，请检查 wDeck 代理设置或选择图片重试"

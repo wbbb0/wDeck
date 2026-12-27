@@ -1,5 +1,5 @@
 //! The field is the only focus stop. Editing and choosing a sourced value
-//! have separate page permissions so X cannot be interpreted as a text reset.
+//! use the text field and its declared candidate action respectively.
 use super::*;
 
 enum PickValue {
@@ -70,9 +70,6 @@ fn metadata_field(t: &Task, key: &str) -> Field {
     }
     if key == "aliases" {
         hints.push("多项用「 / 」分隔".into());
-    }
-    if current.is_empty() && hints.is_empty() {
-        hints.push("未填写".into());
     }
     let limit = match key {
         "released" => 10,

@@ -1168,7 +1168,7 @@ impl Page {
             None => false,
         }
     }
-    /// X can open an editor field's declared candidates. An ambiguous key or
+    /// An editor field may declare a candidate picker. An ambiguous key or
     /// collision with another control must never authorize a second action.
     pub fn candidate_action(&self, key: &str) -> bool {
         self.tabs

@@ -2386,7 +2386,7 @@ fn only_current_picker_can_replace_selection() -> Result<()> {
             .find(|field| field.key == "pick-source")
             .unwrap()
             .value,
-        "尚未选择"
+        ""
     );
     let result = field(&mut wizard, &fixture, &draft_key, "pick-source", "")?;
     assert!(matches!(

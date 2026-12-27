@@ -108,7 +108,7 @@ fn readonly(key: &str, title: &str, value: &str) -> Field {
 }
 fn display(s: &str) -> &str {
     if s.is_empty() {
-        "未填写"
+        "—"
     } else {
         s
     }
@@ -792,7 +792,9 @@ pub(crate) fn review(page: &mut Page, t: &Task) {
             &t.details.released,
         ),
     ] {
-        if k == "title-change" && previous.is_none_or(|p| p == next) {
+        if k == "title-change" && previous.is_none_or(|p| p == next)
+            || next.is_empty() && previous.is_none_or(str::is_empty)
+        {
             continue;
         }
         let shown = if let Some(p) = previous.filter(|p| *p != next) {
@@ -802,9 +804,7 @@ pub(crate) fn review(page: &mut Page, t: &Task) {
         };
         page.push(readonly(k, label, &shown));
     }
-    if old.map(|o| &o.details.aliases) != Some(&t.details.aliases)
-        && (!t.details.aliases.is_empty() || old.is_some())
-    {
+    if old.map_or(&[][..], |o| o.details.aliases.as_slice()) != t.details.aliases.as_slice() {
         page.push(readonly(
             "alias-list",
             "游戏别名",
@@ -891,25 +891,21 @@ pub(crate) fn review(page: &mut Page, t: &Task) {
         if prev == next {
             continue;
         }
-        let item = |suffix: &str, v: &str| {
-            let key = format!("{k}-{suffix}");
-            if v.is_empty() {
-                readonly(
-                    &key,
-                    label,
-                    if k == "hero" {
-                        "自动配色"
-                    } else {
-                        "未选择"
-                    },
-                )
-            } else {
-                Field::new(key, format!("{label} · {suffix}"))
-                    .image(v)
-                    .off(true)
-            }
+        let image = |suffix: &str, path: &str| {
+            Field::new(format!("{k}-{suffix}"), format!("{label} · {suffix}"))
+                .image(path)
+                .off(true)
         };
-        page.row([item("原图", prev), item("新图", next)]);
+        let next = if next.is_empty() {
+            readonly(&format!("{k}-新图"), label, "移除")
+        } else {
+            image("新图", next)
+        };
+        if prev.is_empty() {
+            page.push(next);
+        } else {
+            page.row([image("原图", prev), next]);
+        }
     }
     if let Ok(Some(target)) = t.managed_target() {
         page.path("old", "原位置", &old.unwrap().root);

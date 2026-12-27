@@ -181,9 +181,17 @@ impl Context {
         let face = self.map_focus.face;
         let current = self.map_focus.current(page);
         let mut data = MapData {
+            body: match map.device {
+                DeviceKind::PocketDs => "pocket",
+                DeviceKind::Odin3 => "odin",
+                DeviceKind::Ally => "ally",
+                DeviceKind::Generic => "controller",
+            }
+            .into(),
             device: match map.device {
                 DeviceKind::PocketDs => "Pocket DS",
                 DeviceKind::Odin3 => "Odin 3",
+                DeviceKind::Ally => "ROG Ally 系列",
                 DeviceKind::Generic => "通用手柄",
             }
             .into(),

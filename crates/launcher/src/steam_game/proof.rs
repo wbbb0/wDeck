@@ -135,7 +135,7 @@ impl Reservation {
             || !self.node.is_current()
             || owner != self.owner.client
             || !self.owner.still_owned(processes)
-            || !process::is_descendant(processes, root, owner)
+            || !self.owner.game_ancestry(processes, root)
             || !self.owner.bwrap.is_process(root)
         {
             return None;
@@ -360,6 +360,7 @@ mod tests {
             client,
             settings: SteamSettings::armada("/unused".into(), ":0".into()),
             token: "managed-client".into(),
+            native: None,
             bwrap: Executable::open(Path::new("/bin/sh")).unwrap(),
         };
         let group = "/wdeck-test.scope";

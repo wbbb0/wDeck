@@ -161,7 +161,8 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
         backend: LinuxBackend::new(InputOptions {
             display: Some(display),
             devices: Vec::new(),
-        }),
+        })
+        .unwrap(),
         events,
         observed,
     };

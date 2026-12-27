@@ -34,7 +34,8 @@ pub(super) struct Keyboard {
 impl Keyboard {
     pub fn load(db: &rusqlite::Connection, device: DeviceKind) -> Result<Self> {
         Ok(Self {
-            auto: db::preference(db, "auto_keyboard")?.unwrap_or(device == DeviceKind::Odin3),
+            auto: db::preference(db, "auto_keyboard")?
+                .unwrap_or(matches!(device, DeviceKind::Odin3 | DeviceKind::Ally)),
             bottom: db::preference(db, "bottom_keyboard")?.unwrap_or(true),
             dual: device == DeviceKind::PocketDs,
             ..Self::default()
@@ -433,6 +434,8 @@ mod tests {
         assert!(!Keyboard::load(&db, DeviceKind::PocketDs)?.auto);
         assert!(Keyboard::load(&db, DeviceKind::PocketDs)?.auto_bottom());
         assert!(Keyboard::load(&db, DeviceKind::Odin3)?.auto);
+        assert!(Keyboard::load(&db, DeviceKind::Ally)?.auto);
+        assert!(!Keyboard::load(&db, DeviceKind::Ally)?.auto_bottom());
         assert!(!Keyboard::load(&db, DeviceKind::Odin3)?.auto_bottom());
         db::set(&db, "bottom_keyboard", &false)?;
         assert!(!Keyboard::load(&db, DeviceKind::PocketDs)?.auto_bottom());

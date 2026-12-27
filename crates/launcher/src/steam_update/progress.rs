@@ -1,6 +1,6 @@
 //! Best-effort display hints only. A log line cannot authorize a restart,
 //! declare a particular build installed or establish process ownership.
-use crate::{catalogue::steam_root, regular_file};
+use crate::{catalogue::steam_root, gamescope_x86, regular_file, steam_paths::discover_at};
 use std::{
     fs::Metadata,
     io::{Read, Seek, SeekFrom},
@@ -44,7 +44,14 @@ impl Watch {
     /// Snapshot the end before starting the client. Never replay a previous
     /// session's diagnostics, retain paths from log lines or copy them to UI.
     pub fn start(home: &Path) -> Self {
-        let path = steam_root(home).map(|root| root.join("logs/bootstrap_log.txt"));
+        let path = if gamescope_x86() {
+            discover_at(home)
+                .state
+                .ready()
+                .map(|root| root.path().join("logs/bootstrap_log.txt"))
+        } else {
+            steam_root(home).map(|root| root.join("logs/bootstrap_log.txt"))
+        };
         let mut watch = Self {
             path,
             file: None,

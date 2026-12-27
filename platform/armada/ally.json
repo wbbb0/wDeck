@@ -1,0 +1,57 @@
+{
+  "version": 1,
+  "system_vendor": "ASUSTeK COMPUTER INC.",
+  "models": [
+    {
+      "board": "RC71L",
+      "name": "ROG Ally",
+      "composite": "ASUS ROG Ally",
+      "capability_map": "aly1",
+      "usb_vendor": 2821,
+      "usb_product": 6846,
+      "hidraw_interfaces": [2],
+      "legacy_xpad": true
+    },
+    {
+      "board": "RC72LA",
+      "name": "ROG Ally X",
+      "composite": "ASUS ROG Ally X",
+      "capability_map": "aly1",
+      "usb_vendor": 2821,
+      "usb_product": 6988,
+      "hidraw_interfaces": [2, 5],
+      "legacy_xpad": false
+    },
+    {
+      "board": "RC73XA",
+      "name": "ROG Xbox Ally X",
+      "composite": "ASUS ROG Xbox Ally",
+      "capability_map": "aly2",
+      "usb_vendor": 2821,
+      "usb_product": 6988,
+      "hidraw_interfaces": [2, 5],
+      "legacy_xpad": false
+    },
+    {
+      "board": "RC73YA",
+      "name": "ROG Xbox Ally",
+      "composite": "ASUS ROG Xbox Ally",
+      "capability_map": "aly2",
+      "usb_vendor": 2821,
+      "usb_product": 6988,
+      "hidraw_interfaces": [2, 5],
+      "legacy_xpad": false
+    }
+  ],
+  "buttons": {
+    "home": 183,
+    "quick_access": 184,
+    "back_left": 185,
+    "back_right": 186
+  },
+  "stock_targets": ["keyboard", "mouse", "xbox-elite"],
+  "auxiliary": {
+    "imu": "bmi323-imu",
+    "led": "ally:rgb:joystick_rings"
+  }
+}

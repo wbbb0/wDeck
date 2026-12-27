@@ -120,6 +120,9 @@ impl Services {
             if cfg.is_file() {
                 devices = serde_json::from_slice(&fs::read(cfg)?)?;
             }
+            if wdeck_launcher::gamescope_x86() {
+                handheld::ally_controls(&mut devices)?;
+            }
             wdeck_layouts::apply_saved_calibrations(db, &mut devices)?;
         }
         let control = if managed {
@@ -155,7 +158,7 @@ impl Services {
             let _ = power.commands.send(perf::Command::Probe);
         }
         Ok(Self {
-            _chassis: if managed {
+            _chassis: if managed && !wdeck_launcher::gamescope_x86() {
                 hardware::Chassis::start(paths, tx)
                     .map_err(|_| eprintln!("wDeck chassis unavailable"))
                     .ok()
@@ -386,7 +389,7 @@ impl Core {
         let db = paths.database()?;
         let theme = db::theme(&db)?;
         let quick_layout = pages::QuickLayout::load(&db)?;
-        let device_kind = handheld::detect();
+        let (device_kind, device_name) = handheld::detect()?;
         let keyboard = osk::Keyboard::load(&db, device_kind)?;
         let status = Status {
             auto_keyboard: keyboard.auto,
@@ -460,13 +463,8 @@ impl Core {
         )?;
         let network =
             network::State::open(&db, &mut workflow, paths.data.join("network-credentials"))?;
-        let archives = wdeck_archive_ui::Archives::open(paths.saves.clone())?.with_exchange_device(
-            match device_kind {
-                DeviceKind::PocketDs => "Pocket DS",
-                DeviceKind::Odin3 => "Odin 3",
-                _ => "",
-            },
-        );
+        let archives = wdeck_archive_ui::Archives::open(paths.saves.clone())?
+            .with_exchange_device(&device_name);
         let run = run::Runtime::spawn(paths.clone(), ui.resources.groups.clone());
         let workers = workers::Workers::new(&paths, seat);
         workers.queue(Work::Scan);
@@ -691,11 +689,16 @@ impl Core {
             .controller_missing
             .get_or_insert_with(Instant::now)
             .elapsed();
+        let can_wait = self.monitor.sequence > 0 && wdeck_launcher::gamescope_x86();
         if elapsed >= Duration::from_secs(3) && !self.monitor.controller_notified {
             self.monitor.controller_notified = true;
-            self.inform("设备控制异常，任务结束后将返回原会话");
+            self.inform(if can_wait {
+                "手柄暂不可用，可继续使用触摸或键鼠"
+            } else {
+                "设备控制异常，任务结束后将返回原会话"
+            });
         }
-        if elapsed >= Duration::from_secs(15) && !self.busy() {
+        if !can_wait && elapsed >= Duration::from_secs(15) && !self.busy() {
             eprintln!("wDeck control lease unavailable, returning to stock");
             self.done = true;
         }

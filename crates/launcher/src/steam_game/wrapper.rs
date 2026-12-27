@@ -1,5 +1,5 @@
 use super::PrivateNode;
-use crate::process::GAME_TOKEN;
+use crate::process::{GAME_TOKEN, STEAM_TOKEN};
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, OpenOptions, Permissions},
@@ -23,6 +23,7 @@ use uuid::Uuid;
 pub(super) const BWRAP: &str = "/usr/bin/bwrap";
 pub(super) const BROKER: &str = "WDECK_STEAM_GAME_SOCKET";
 pub(super) const WRAPPER_MODE: &str = "--game-bwrap";
+pub(super) const BOOTSTRAP_REPLY: &[u8] = b"bootstrap\n";
 pub(super) const SCOPE_TOKEN: &str = "WDECK_STEAM_SCOPE_ID";
 const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 const REPLY_LIMIT: usize = 1024;
@@ -73,6 +74,11 @@ pub(super) struct Permit {
     pub(super) node: PathBuf,
     pub(super) device_identity: [u64; 3],
     pub(super) scope_procs: Option<PathBuf>,
+}
+
+enum Reply {
+    Bootstrap(PathBuf),
+    Game(Permit),
 }
 
 impl Permit {
@@ -133,7 +139,7 @@ impl Permit {
         })
     }
 
-    fn request() -> Option<Self> {
+    fn request() -> Option<Reply> {
         let socket = std::env::var_os(BROKER)?;
         let mut stream = connect(Path::new(&socket)).ok()?;
         let server = peer_pid(&stream)?;
@@ -151,7 +157,13 @@ impl Permit {
                 .set_read_timeout(Some(remaining.max(Duration::from_micros(1))))
                 .ok()?;
             match stream.read(&mut data[length..]) {
-                Ok(0) => return Self::decode(&data[..length]),
+                Ok(0) => {
+                    return if &data[..length] == BOOTSTRAP_REPLY {
+                        Some(Reply::Bootstrap(PathBuf::from(socket)))
+                    } else {
+                        Self::decode(&data[..length]).map(Reply::Game)
+                    }
+                }
                 Ok(count) => length += count,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => return None,
@@ -320,16 +332,57 @@ fn bwrap_command(args: &[OsString], isolated: bool, permit: Option<(&Permit, boo
     command
 }
 
+fn client_bwrap(args: &[OsString], socket: &Path, token: &OsStr) -> Option<Command> {
+    let directory = socket.parent().filter(|dir| dir.is_absolute())?;
+    if socket.file_name()? != "games.sock"
+        || !directory
+            .file_name()?
+            .as_bytes()
+            .starts_with(b"wdeck-steam-")
+    {
+        return None;
+    }
+    let mut command = Command::new(BWRAP);
+    command
+        .env_remove(GAME_TOKEN)
+        .env_remove(SCOPE_TOKEN)
+        .args(&args[..2])
+        .arg("--ro-bind")
+        .arg(directory)
+        .arg(directory)
+        .args(["--setenv", BROKER])
+        .arg(socket)
+        .args(["--setenv", "PRESSURE_VESSEL_BWRAP"])
+        .arg(directory.join("bwrap"))
+        .args(["--setenv", STEAM_TOKEN])
+        .arg(token)
+        .args(["--unsetenv", GAME_TOKEN, "--unsetenv", SCOPE_TOKEN])
+        .args(&args[2..]);
+    Some(command)
+}
+
 pub fn game_bwrap() -> ! {
     let args: Vec<_> = std::env::args_os().skip(2).collect();
     let invocation = game_invocation(&args);
-    let permit = invocation
+    let reply = invocation
         .filter(|fd| {
             let flags = unsafe { libc::fcntl(*fd, libc::F_GETFD) };
             flags >= 0 && flags & libc::FD_CLOEXEC == 0
         })
-        .and_then(|_| Permit::request())
-        .filter(Permit::node_matches);
+        .and_then(|_| Permit::request());
+    if let Some(Reply::Bootstrap(socket)) = &reply {
+        if let Some(mut command) =
+            std::env::var_os(STEAM_TOKEN).and_then(|token| client_bwrap(&args, socket, &token))
+        {
+            let error = command.exec();
+            eprintln!("wDeck could not execute the Steam client container: {error}");
+            std::process::exit(126);
+        }
+    }
+    let permit = match reply {
+        Some(Reply::Game(permit)) if permit.node_matches() => Some(permit),
+        _ => None,
+    };
     let permit = permit.as_ref().and_then(|permit| {
         // A failed migration disables freezing. The verified node can still
         // be isolated by Bubblewrap independently of cgroup delegation.
@@ -344,6 +397,53 @@ pub fn game_bwrap() -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_container_preserves_the_broker_without_a_game_device_or_scope() {
+        let args = [
+            "--args",
+            "23",
+            "/runtime/pv-adverb",
+            "--",
+            "/steam/steamrt64/steam",
+        ]
+        .map(OsString::from);
+        let socket = Path::new("/run/user/1000/wdeck-steam-case/games.sock");
+        let command = client_bwrap(&args, socket, OsStr::new("session-token")).unwrap();
+        let actual: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            actual,
+            [
+                "--args",
+                "23",
+                "--ro-bind",
+                "/run/user/1000/wdeck-steam-case",
+                "/run/user/1000/wdeck-steam-case",
+                "--setenv",
+                BROKER,
+                socket.to_str().unwrap(),
+                "--setenv",
+                "PRESSURE_VESSEL_BWRAP",
+                "/run/user/1000/wdeck-steam-case/bwrap",
+                "--setenv",
+                STEAM_TOKEN,
+                "session-token",
+                "--unsetenv",
+                GAME_TOKEN,
+                "--unsetenv",
+                SCOPE_TOKEN,
+                "/runtime/pv-adverb",
+                "--",
+                "/steam/steamrt64/steam",
+            ]
+        );
+        assert!(client_bwrap(
+            &args,
+            Path::new("/tmp/unrelated/games.sock"),
+            OsStr::new("session-token")
+        )
+        .is_none());
+    }
 
     #[test]
     fn only_the_serialized_game_invocation_masks_input() {

@@ -1,5 +1,5 @@
 import { Palette, Label, ButtonPrompt } from "theme.slint";
-import { PocketFrame, PocketFront, HandheldFront, ControllerFront, TopCase, RearCase } from "device-cases.slint";
+import { PocketFrame, PocketFront, HandheldFront, AllyCase, ControllerFront, TopCase, RearCase } from "device-cases.slint";
 import { MapKey, MapTap, PhysicalKey, DirectionBacking, KeyTag } from "device-keys.slint";
 
 export struct MapFace { id: string, label: string, }
@@ -10,6 +10,7 @@ export struct MapData {
     can-layer: bool,
     fn-layer: bool,
     device: string,
+    body: string,
     view: string,
     layer: string,
     other-layer: string,
@@ -203,8 +204,9 @@ export component DeviceMapView inherits Rectangle {
     in property <MapData> data;
     in property <bool> interactive;
     callback click(string);
-    private property <bool> pocket: data.device == "Pocket DS";
-    private property <bool> odin: data.device == "Odin 3";
+    private property <bool> pocket: data.body == "pocket";
+    private property <bool> odin: data.body == "odin";
+    private property <bool> ally: data.body == "ally";
     private property <bool> top: data.view == "top";
     private property <bool> rear: data.view == "rear";
     private property <length> unit: min(Palette.u, self.width / 530, self.height / 316);
@@ -238,11 +240,12 @@ export component DeviceMapView inherits Rectangle {
             (root.height - root.toolbar - 22 * root.unit) / (root.data.aspect * (1 - crop))));
         height: self.width * root.data.aspect;
 
-        if root.top : TopCase { pocket: root.pocket; odin: root.odin; }
-        if root.rear : RearCase {}
+        if root.top : TopCase { pocket: root.pocket; handheld: root.odin || root.ally; }
+        if root.rear && !root.ally : RearCase {}
+        if !root.top && root.ally : AllyCase { rear: root.rear; }
         if !root.top && !root.rear && root.pocket : PocketFront {}
         if !root.top && !root.rear && root.odin : HandheldFront {}
-        if !root.top && !root.rear && !root.pocket && !root.odin : ControllerFront {}
+        if !root.top && !root.rear && root.data.body == "controller" : ControllerFront {}
         for key in root.data.keys : Rectangle {
             if key.shape == "direction" && key.label == "↑" : DirectionBacking {
                 key: key;

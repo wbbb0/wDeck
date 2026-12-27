@@ -93,16 +93,22 @@ fn expect(w: &InputWorker, f: impl Fn(&InputEvent) -> bool) {
 #[test]
 #[ignore = "requires isolated Linux uinput, Xvfb and WDECK_TEST_UINPUT=1"]
 fn kernel_xbox_handoffs() {
-    xbox_handoffs(false);
+    xbox_handoffs(false, false);
 }
 
 #[test]
 #[ignore = "requires isolated Linux uinput, Xvfb and WDECK_TEST_UINPUT=1"]
 fn kernel_xbox_mapped_handoffs() {
-    xbox_handoffs(true);
+    xbox_handoffs(true, false);
 }
 
-fn xbox_handoffs(mapped: bool) {
+#[test]
+#[ignore = "requires isolated Linux uinput, Xvfb and WDECK_TEST_UINPUT=1"]
+fn kernel_xbox_seat_reissue() {
+    xbox_handoffs(true, true);
+}
+
+fn xbox_handoffs(mapped: bool, seat: bool) {
     if std::env::var("WDECK_TEST_UINPUT").as_deref() != Ok("1") {
         return;
     }
@@ -110,7 +116,16 @@ fn xbox_handoffs(mapped: bool) {
     if std::env::var_os("WDECK_TEST_ROUTE_CHILD").is_none() {
         let runtime = tempfile::tempdir().unwrap();
         let (_x, display) = super::x11::start();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut controller = seat.then(|| std::process::Command::new("python3")
+            .args(["-I", "-B", "-c", "import time,sys,os\nfor _ in range(4500):\n if os.path.exists(sys.argv[1]): break\n time.sleep(.01)"])
+            .arg(runtime.path().join("stop")).spawn().unwrap());
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        if let Some(watcher) = controller.as_ref() {
+            child
+                .env("WDECK_PLATFORM", "gamescope-x86_64")
+                .env("WDECK_CONTROLLER_PID", watcher.id().to_string());
+        }
+        let status = child
             .args([
                 "--ignored",
                 "--exact",
@@ -123,6 +138,10 @@ fn xbox_handoffs(mapped: bool) {
             .env("XDG_RUNTIME_DIR", runtime.path())
             .status()
             .unwrap();
+        if let Some(ref mut watcher) = controller {
+            let _ = watcher.kill();
+            watcher.wait().unwrap();
+        }
         assert!(status.success());
         return;
     }
@@ -184,11 +203,35 @@ fn xbox_handoffs(mapped: bool) {
     });
     let p = [Gamepad::create().unwrap(), Gamepad::create().unwrap()];
     let read = p.each_ref().map(|p| RawDevice::open(p.node()).unwrap());
+    let blocker = seat.then(|| {
+        let node = m.split_whitespace().nth(1).unwrap();
+        let mut raw = RawDevice::open(format!("/dev/input/{node}")).unwrap();
+        raw.grab().unwrap();
+        raw
+    });
     let w = spawn(InputOptions {
         display: Some(std::env::var("DISPLAY").unwrap()),
         devices: s[..2].to_vec(),
     })
     .unwrap();
+    if let Some(blocker) = blocker {
+        expect(&w, |e| {
+            matches!(
+                e,
+                InputEvent::Error {
+                    kind: InputErrorKind::Device,
+                    ..
+                }
+            )
+        });
+        kb.emit(&[E::new(1, 184, 1), E::new(1, 184, 0)]).unwrap();
+        thread::sleep(Duration::from_millis(90));
+        assert!(!w.events.try_iter().any(|e| matches!(
+            e,
+            InputEvent::DeviceAdded(_) | InputEvent::QuickAccess { .. }
+        )));
+        drop(blocker);
+    }
     for _ in 0..2 {
         expect(&w, |ev| matches!(ev, InputEvent::DeviceAdded(_)));
     }
@@ -409,6 +452,86 @@ fn xbox_handoffs(mapped: bool) {
             assert!(Instant::now() < end);
             thread::sleep(Duration::from_millis(1));
         }
+    }
+    if seat {
+        let manifest = path.join("controller-targets");
+        let ack = path.join("controller-neutral");
+        let stage = path.join("next");
+        let replace = || {
+            fs::write(&stage, &m).unwrap();
+            fs::set_permissions(&stage, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::rename(&stage, &manifest).unwrap();
+        };
+        for round in 0..3 {
+            let meta = fs::metadata(&manifest).unwrap();
+            let expected = format!("neutral {} {}\n", meta.dev(), meta.ino());
+            let start = Instant::now();
+            match round {
+                0 => fs::remove_file(&manifest).unwrap(),
+                1 => replace(),
+                _ => fs::write(path.parent().unwrap().join("stop"), b"").unwrap(),
+            }
+            for _ in 0..2 {
+                expect(&w, |e| matches!(e, InputEvent::DeviceRemoved { .. }));
+            }
+            expect(&w, |e| {
+                matches!(
+                    e,
+                    InputEvent::OutputLost {
+                        reason: OutputLoss::Device(_),
+                        ..
+                    }
+                )
+            });
+            while fs::read_to_string(&ack).ok().as_ref() != Some(&expected) {
+                assert!(
+                    start.elapsed() < Duration::from_millis(250),
+                    "late neutralization"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert!(!held(1) && !keys_down());
+            println!(
+                "seat {round} neutral receipt {} us",
+                start.elapsed().as_micros()
+            );
+            if round != 1 {
+                for line in m.lines() {
+                    let mut raw = RawDevice::open(format!(
+                        "/dev/input/{}",
+                        line.split_whitespace().nth(1).unwrap()
+                    ))
+                    .unwrap();
+                    raw.grab().unwrap();
+                }
+                replace();
+            }
+            if round == 2 {
+                thread::sleep(Duration::from_millis(900));
+                assert!(!w
+                    .events
+                    .try_iter()
+                    .any(|e| matches!(e, InputEvent::DeviceAdded(_))));
+                break;
+            }
+            for _ in 0..2 {
+                expect(&w, |e| matches!(e, InputEvent::DeviceAdded(_)));
+            }
+            focus(11 + round, 1);
+            active(false);
+            assert!(!held(1));
+            xb.emit(&[key(0)]).unwrap();
+            active(true);
+            xb.emit(&[key(1)]).unwrap();
+            let end = Instant::now() + Duration::from_secs(1);
+            while !held(1) {
+                assert!(Instant::now() < end);
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        send(Cmd::Shutdown);
+        w.thread.join().unwrap();
+        return;
     }
     // Replace a held physical controller. Both the source removal and the
     // output failure must arrive, and the game must keep its original node.

@@ -72,11 +72,25 @@ pub struct SteamCatalog {
 }
 
 pub fn default_steam_root() -> Option<PathBuf> {
+    if crate::gamescope_x86() {
+        return crate::steam_root_state()
+            .ready()
+            .map(|root| root.path().to_owned());
+    }
     let home = PathBuf::from(std::env::var_os("HOME")?);
     steam_root(&home)
 }
 
 pub fn steam_root(home: &Path) -> Option<PathBuf> {
+    if crate::gamescope_x86() {
+        return crate::steam_paths::state_at(home)
+            .ready()
+            .map(|root| root.path().to_owned());
+    }
+    armada_steam_root(home)
+}
+
+pub(crate) fn armada_steam_root(home: &Path) -> Option<PathBuf> {
     [home.join(".local/share/Steam"), home.join(".steam/steam")]
         .into_iter()
         .find_map(|path| path.is_dir().then(|| path.canonicalize().ok()).flatten())
@@ -236,7 +250,7 @@ pub(crate) fn scan_manifests(root: &Path) -> Result<ManifestSnapshot> {
     })
 }
 
-fn library_roots(root: &Path) -> (Vec<SteamLibrary>, bool) {
+pub(crate) fn library_roots(root: &Path) -> (Vec<SteamLibrary>, bool) {
     let primary = SteamLibrary {
         root: root.to_owned(),
         available: true,
@@ -296,7 +310,7 @@ pub(crate) fn library_index(root: &Path) -> Option<BTreeMap<String, kv::Value>> 
     kv::parse(&bytes.ok()?)
 }
 
-fn manifest(path: &Path, root: &Path, app: u32) -> Option<Manifest> {
+pub(crate) fn manifest(path: &Path, root: &Path, app: u32) -> Option<Manifest> {
     let bytes = read_bounded(path, 2 * 1024 * 1024).ok()?;
     let data = kv::parse(&bytes)?;
     let fields = data.get("appstate")?.map()?;

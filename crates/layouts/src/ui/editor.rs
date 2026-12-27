@@ -627,6 +627,8 @@ impl Layouts {
         match (self.device, button) {
             (DeviceKind::PocketDs, Button::BackLeft) => "LC",
             (DeviceKind::PocketDs, Button::BackRight) => "RC",
+            (DeviceKind::Ally, Button::BackLeft) => "M2",
+            (DeviceKind::Ally, Button::BackRight) => "M1",
             _ => button_name(button),
         }
     }

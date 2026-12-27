@@ -2,6 +2,7 @@ mod activity;
 mod devices;
 mod gamepad;
 mod output;
+mod seat;
 
 use crate::{
     wake::{readable, wait, Wake},
@@ -47,6 +48,8 @@ impl PrivateGamepad {
 
 pub(crate) struct LinuxBackend {
     devices: devices::Devices,
+    seat: Option<seat::Seat>,
+    observe_activity: bool,
     output: output::Output,
     output_fault: Option<OutputLoss>,
     activity: Option<activity::Monitor>,
@@ -58,9 +61,23 @@ pub(crate) struct LinuxBackend {
 }
 
 impl LinuxBackend {
-    pub fn new(options: InputOptions) -> Self {
-        Self {
+    fn authorized(&self) -> bool {
+        self.seat.as_ref().is_none_or(seat::Seat::active)
+    }
+
+    fn record_cleanup(&mut self, result: &Result<(), OutputLoss>) {
+        if result.is_err() {
+            if let Some(seat) = &mut self.seat {
+                seat.cleanup_failed();
+            }
+        }
+    }
+
+    pub fn new(options: InputOptions) -> std::io::Result<Self> {
+        Ok(Self {
             devices: devices::Devices::new(options.devices),
+            seat: seat::Seat::managed()?,
+            observe_activity: false,
             output: output::Output::new(options.display),
             output_fault: None,
             activity: None,
@@ -69,7 +86,7 @@ impl LinuxBackend {
             private: None,
             mapped: false,
             retiring: None,
-        }
+        })
     }
 }
 
@@ -81,13 +98,58 @@ impl Backend for LinuxBackend {
     fn wait_for_input(&mut self, wake: &Wake, interval: Duration) -> bool {
         self.poll_fds.clear();
         self.poll_fds.push(readable(wake.fd()));
+        if let Some(seat) = &self.seat {
+            if seat.refresh_due() {
+                return true;
+            }
+            self.poll_fds.extend(seat.fds().map(readable));
+        }
         self.poll_fds.extend(self.devices.fds().map(readable));
         self.poll_fds.extend(self.output.focus_fd().map(readable));
-        let timeout = interval.min(self.devices.scan_wait(Instant::now()));
+        let timeout = if self.authorized() {
+            interval.min(self.devices.scan_wait(Instant::now()))
+        } else {
+            interval
+        };
         if let Err(error) = wait(&mut self.poll_fds, Some(timeout)) {
             self.output_fault = Some(OutputLoss::Backend(format!("wait for input: {error}")));
         }
         true
+    }
+
+    fn seat_active(&self) -> bool {
+        self.authorized() && self.devices.pair_ready()
+    }
+
+    fn seat_revoked(&mut self) -> bool {
+        let Some(seat) = &mut self.seat else {
+            return false;
+        };
+        match seat.refresh() {
+            seat::Change::Same => false,
+            seat::Change::Issue(targets) => {
+                self.devices.issue(targets);
+                self.idle_tracking(self.observe_activity);
+                false
+            }
+            seat::Change::Revoke => {
+                self.activity = None;
+                true
+            }
+        }
+    }
+
+    fn detach_seat(&mut self) {
+        self.devices.issue(devices::Targets::default());
+        self.devices.detach();
+    }
+
+    fn released_seat(&mut self, clean: bool) {
+        if let Some(seat) = &mut self.seat {
+            if !clean || self.retiring.is_none() {
+                seat.finish(clean)
+            }
+        }
     }
 
     fn open_gamepad(&mut self, pad: Arc<Gamepad>) -> Result<(), OutputLoss> {
@@ -121,6 +183,7 @@ impl Backend for LinuxBackend {
             self.retiring = retiring;
         }
         self.output.stop_native_watch();
+        self.record_cleanup(&result);
         result
     }
 
@@ -148,9 +211,16 @@ impl Backend for LinuxBackend {
         if let Some(retiring) = &self.retiring {
             match retiring.settled(now) {
                 Ok(false) => return Ok(None),
-                Ok(true) => self.retiring = None,
+                Ok(true) => {
+                    self.retiring = None;
+                    self.released_seat(true);
+                }
                 Err(error) => {
                     self.retiring = None;
+                    if let Some(seat) = &mut self.seat {
+                        seat.cleanup_failed();
+                    }
+                    self.released_seat(false);
                     return Err(OutputLoss::Backend(error.to_string()));
                 }
             }
@@ -161,7 +231,12 @@ impl Backend for LinuxBackend {
         if route.active && !wanted {
             let (retiring, result) = route.suspend(self.wake.as_ref().expect("input wake").clone());
             self.retiring = retiring;
-            result?;
+            if result.is_err() {
+                if let Some(seat) = &mut self.seat {
+                    seat.cleanup_failed();
+                }
+                result?;
+            }
         }
         if !route.active && wanted && released && route.physical.centered() {
             // The two grabbed nodes may have more data queued independently.
@@ -208,12 +283,17 @@ impl Backend for LinuxBackend {
     }
 
     fn idle_tracking(&mut self, enabled: bool) {
+        self.observe_activity = enabled;
+        let enabled = enabled && self.authorized();
         if self.activity.is_some() == enabled {
             return;
         }
         self.activity = enabled.then(|| activity::Monitor::start(self.wake.clone()));
     }
     fn poll(&mut self, now: Instant) -> Vec<Result<PhysicalEvent, String>> {
+        if !self.authorized() {
+            return Vec::new();
+        }
         let preceding_fault = self.output_fault.take();
         let mut batch = self.devices.poll(now);
         if let Some(activity) = &self.activity {
@@ -289,7 +369,9 @@ impl Backend for LinuxBackend {
         self.output.verify_focus()
     }
     fn fence(&mut self) -> Result<(), OutputLoss> {
-        self.output.fence()
+        let result = self.output.fence();
+        self.record_cleanup(&result);
+        result
     }
     fn take_output_fault(&mut self) -> Option<OutputLoss> {
         self.output_fault.take()

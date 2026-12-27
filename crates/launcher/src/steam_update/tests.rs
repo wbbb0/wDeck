@@ -65,7 +65,7 @@ fn accepts_only_a_single_numeric_arm_build() {
         r#""linuxarm64" { "version" "18446744073709551616" }"#,
         r#""linuxarm64" { "version" "1""#,
     ] {
-        assert_eq!(version(bad.as_bytes()), None);
+        assert_eq!(version(bad.as_bytes(), false), None);
     }
 }
 
@@ -174,4 +174,51 @@ fn records_a_late_log_without_exposing_unknown_lines_or_failure_on_cdn_retry() {
     )
     .unwrap();
     assert_eq!(watch.poll(), None);
+}
+
+#[test]
+fn native_update_uses_only_the_current_normal_channel_and_root() {
+    let home = tempfile::tempdir().unwrap();
+    let root = installation(home.path());
+    let package = root.join("package");
+    fs::remove_file(package.join("beta")).unwrap();
+    for (name, build) in [
+        ("steam_client_ubuntu12", 1001),
+        ("steam_client_publicbeta_ubuntu12", 1002),
+    ] {
+        fs::write(
+            package.join(format!("{name}.installed")),
+            b"inventory
+",
+        )
+        .unwrap();
+        fs::write(
+            package.join(format!("{name}.manifest")),
+            format!(r#""ubuntu12" {{ "version" "{build}" }} "linuxarm64" {{ "version" "9999" }}"#),
+        )
+        .unwrap();
+    }
+    let identity = SteamRoot::capture(&root).unwrap();
+    let stable = local_in(&root, Some(&identity)).unwrap();
+    assert_eq!(stable.version, 1001);
+    assert!(
+        request(&stable, &Route::default())
+            .get_args()
+            .last()
+            .unwrap()
+            == "https://client-update.steamstatic.com/steam_client_ubuntu12"
+    );
+    fs::write(
+        package.join("beta"),
+        b"publicbeta
+",
+    )
+    .unwrap();
+    assert_eq!(local_in(&root, Some(&identity)).unwrap().version, 1002);
+    fs::write(package.join("beta"), b"steamdeck_publicbeta").unwrap();
+    assert!(local_in(&root, Some(&identity)).is_err());
+    fs::remove_file(package.join("beta")).unwrap();
+    fs::remove_file(package.join("steam_client_ubuntu12.installed")).unwrap();
+    assert!(local_in(&root, Some(&identity)).is_err());
+    assert_eq!(version(br#""linuxarm64" {"version" "3"}"#, true), None);
 }

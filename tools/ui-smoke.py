@@ -2430,6 +2430,8 @@ def device_map_regions(size, device, face):
     pocket = device == "PocketDs"
     top_view = face == "top"
     aspect = (.184 if pocket else .16) if top_view else (1.055 if pocket else .40)
+    if device == "Ally" and not top_view:
+        aspect = .43
     cropped = pocket and not top_view
     crop = .34 if cropped else 0
     figure_width = min(stage / (1.35 if cropped else 1),
@@ -2594,6 +2596,39 @@ def exercise_device_map(app, out, tmp, role):
         nav("a", "lb", "a")
         expect("button.BackRight")
         expect("button.South")
+        page["revision"] += 1
+        device, face = "Ally", "front"
+        page["device_map"].update(device=device, fn_layer=False)
+        send(link, {"Page": page})
+        snap("ally")
+
+        def hit(x, y):
+            left, top, width, height = device_map_regions(size, device, face)["figure"]
+            xd("mousemove", "--window", win, round(left + x * width), round(top + y * height), "click", 1)
+
+        for x in (.178, .822):
+            hit(x, .302)  # protected system controls
+        hit(.911, .414)
+        expect("button.South")
+        hit(.285, .517)
+        expect("button.LeftStick")
+        nav("lb")
+        face = "top"
+        snap("ally-top")
+        hit(.622, .68)
+        hit(.755, .68)
+        hit(.106, .244)
+        expect("button.LeftTrigger")
+        nav("lb")
+        face = "rear"
+        snap("ally-rear")
+        hit(.174, .567)
+        expect("button.BackRight")
+        hit(.826, .567)
+        expect("button.BackLeft")
+        send(link, {"Theme": dict(light=True, accent=4)})
+        nav("lb")
+        snap("ally-light")
         print(role, "device views, layers, guarded system keys and reset shortcuts passed")
 
 

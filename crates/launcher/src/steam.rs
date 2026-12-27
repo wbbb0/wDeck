@@ -6,13 +6,12 @@ use crate::{
         self, Environment, Process, ProcessEvidence, ProcessIdentity, ProcessMatch, GAME_TOKEN,
         STEAM_TOKEN,
     },
-    LauncherError, Result,
+    LauncherError, Result, SteamRoot,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     time::{Duration, Instant},
@@ -26,6 +25,10 @@ const IDLE_LOG_WINDOW: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "linux")]
 use crate::steam_game::{SteamGameBroker, SteamRun};
+#[cfg(target_os = "linux")]
+mod native;
+#[cfg(target_os = "linux")]
+pub(crate) use native::{native_client_running, NativeSession};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SteamSettings {
@@ -44,8 +47,20 @@ impl SteamSettings {
     }
 
     pub fn for_current_session() -> Result<Self> {
-        let root = default_steam_root().ok_or(LauncherError::SteamUnavailable)?;
         let display = std::env::var("DISPLAY").map_err(|_| LauncherError::SteamUnavailable)?;
+        #[cfg(target_os = "linux")]
+        if crate::gamescope_x86() {
+            let discovered = crate::steam_root_state();
+            let root = discovered
+                .ready()
+                .ok_or(LauncherError::SteamActivityUnknown)?;
+            return Ok(Self {
+                steam_root: root.path().to_owned(),
+                wrapper: native::system_launcher()?,
+                display,
+            });
+        }
+        let root = default_steam_root().ok_or(LauncherError::SteamUnavailable)?;
         Ok(Self::armada(root, display))
     }
 }
@@ -83,6 +98,21 @@ pub struct SteamProcess {
     pub game_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SteamClientLease {
+    pub generation: Uuid,
+    pub client: ProcessIdentity,
+    pub root: SteamRoot,
+}
+
+#[cfg(target_os = "linux")]
+pub struct SteamObservation {
+    pub status: SteamStatus,
+    pub lease: Option<SteamClientLease>,
+    pub processes: Vec<SteamProcess>,
+    pub isolated: Vec<SteamRun>,
+}
+
 // On Armada the wrapper execs the main Steam binary even for -ifrunning.
 // Keep the actual child and its birth identity until reaped. Arguments or
 // inherited environment alone must never excuse another Steam instance.
@@ -93,8 +123,11 @@ struct ControlRequest {
 
 pub struct SteamClient {
     settings: SteamSettings,
-    root_identity: (u64, u64),
+    root: SteamRoot,
+    generation: Uuid,
     token: String,
+    #[cfg(target_os = "linux")]
+    native: Option<NativeSession>,
     bootstrap: Option<Child>,
     started: Option<Instant>,
     restart_requested: Option<Instant>,
@@ -116,10 +149,27 @@ impl SteamClient {
         }
         settings.wrapper =
             executable(&settings.wrapper).map_err(|_| LauncherError::SteamUnavailable)?;
+        let root = SteamRoot::capture(&settings.steam_root)
+            .map_err(|_| LauncherError::SteamUnavailable)?;
+        #[cfg(target_os = "linux")]
+        let native = if crate::gamescope_x86() {
+            if crate::steam_root_state().ready() != Some(&root)
+                || native::system_launcher()? != settings.wrapper
+            {
+                return Err(LauncherError::SteamActivityUnknown);
+            }
+            Some(NativeSession::new(root.clone()))
+        } else {
+            None
+        };
+        let generation = Uuid::new_v4();
         Ok(Self {
-            root_identity: steam_root_identity(&settings.steam_root)?,
             settings,
-            token: Uuid::new_v4().to_string(),
+            root,
+            generation,
+            token: generation.to_string(),
+            #[cfg(target_os = "linux")]
+            native,
             bootstrap: None,
             started: None,
             restart_requested: None,
@@ -137,15 +187,36 @@ impl SteamClient {
 
     fn status_with(
         &mut self,
-        mut snapshot: impl FnMut() -> Result<BTreeMap<u32, Process>>,
+        snapshot: impl FnMut() -> Result<BTreeMap<u32, Process>>,
     ) -> Result<SteamStatus> {
+        self.sample_with(snapshot).map(|(_, status)| status)
+    }
+
+    fn sample_with(
+        &mut self,
+        mut snapshot: impl FnMut() -> Result<BTreeMap<u32, Process>>,
+    ) -> Result<(BTreeMap<u32, Process>, SteamStatus)> {
         self.reap_helpers();
         let (processes, state) = self.census_with(&mut snapshot)?;
+        #[cfg(target_os = "linux")]
+        if state == SteamStatus::Stopped
+            && self.native.as_ref().is_some_and(NativeSession::had_owner)
+        {
+            let _ = self.reap_bootstrap()?;
+            self.started = None;
+            return Ok((processes, state));
+        }
         match state {
             SteamStatus::External | SteamStatus::Ready { .. } | SteamStatus::Stopping => {
+                #[cfg(target_os = "linux")]
+                if state == SteamStatus::External {
+                    if let Some(native) = &self.native {
+                        native.retire();
+                    }
+                }
                 self.restart_requested = None;
                 self.started = None;
-                return Ok(state);
+                return Ok((processes, state));
             }
             SteamStatus::Starting | SteamStatus::Stopped => {}
         }
@@ -153,7 +224,9 @@ impl SteamClient {
         // Only the actual child's exit status requests a restart. Helpers can
         // outlive it briefly. Retain the intent until they drain, never grant
         // another instance control and never run an old intent indefinitely.
-        if bootstrap_status.is_some_and(|status| status.code() == Some(42)) {
+        if !self.native_profile()
+            && bootstrap_status.is_some_and(|status| status.code() == Some(42))
+        {
             if self.relaunched >= 2 {
                 return Err(LauncherError::SteamNotReady);
             }
@@ -165,21 +238,21 @@ impl SteamClient {
                 return Err(LauncherError::SteamNotReady);
             }
             if self.has_steam_helpers(&processes) {
-                return Ok(SteamStatus::Starting);
+                return Ok((processes, SteamStatus::Starting));
             }
             let (fresh, state) = self.census_with(snapshot)?;
             if state != SteamStatus::Stopped {
                 self.restart_requested = None;
-                return Ok(state);
+                return Ok((fresh, state));
             }
             if self.has_steam_helpers(&fresh) {
-                return Ok(SteamStatus::Starting);
+                return Ok((fresh, SteamStatus::Starting));
             }
             self.restart_requested = None;
             self.relaunched += 1;
             self.bootstrap = Some(self.spawn_control(&[])?);
             self.started = Some(Instant::now());
-            return Ok(SteamStatus::Starting);
+            return Ok((processes, SteamStatus::Starting));
         }
         if self
             .started
@@ -187,20 +260,44 @@ impl SteamClient {
         {
             // A verified native updater can spend minutes downloading. The
             // deadline on a queued game or install request is independent.
-            if self.starting_tree(&processes) {
+            #[cfg(target_os = "linux")]
+            let native_updater = self
+                .native
+                .as_ref()
+                .map(|native| native.verified_updater(&processes, &self.settings, &self.token));
+            #[cfg(not(target_os = "linux"))]
+            let native_updater: Option<bool> = None;
+            let updater = native_updater.unwrap_or_else(|| self.starting_tree(&processes));
+            if updater {
                 self.started = Some(Instant::now());
-                return Ok(SteamStatus::Starting);
+                return Ok((processes, SteamStatus::Starting));
             }
             self.started = None;
+            #[cfg(target_os = "linux")]
+            if let Some(native) = &self.native {
+                native.retire();
+                return Err(LauncherError::SteamNotReady);
+            }
             if self.bootstrap.is_some() {
                 return Err(LauncherError::SteamNotReady);
             }
         }
+        #[cfg(target_os = "linux")]
+        if self.started.is_some()
+            && self.native.as_ref().is_some_and(|native| {
+                native.bootstrap_pending(&processes, &self.settings, &self.token)
+            })
+        {
+            return Ok((processes, SteamStatus::Starting));
+        }
         if self.bootstrap.is_some() || self.has_steam_helpers(&processes) {
-            return Ok(SteamStatus::Starting);
+            if self.native_profile() && self.bootstrap.is_none() && self.started.is_none() {
+                return Ok((processes, SteamStatus::External));
+            }
+            return Ok((processes, SteamStatus::Starting));
         }
         self.started = None;
-        Ok(SteamStatus::Stopped)
+        Ok((processes, SteamStatus::Stopped))
     }
 
     pub fn start(&mut self) -> Result<SteamStatus> {
@@ -213,22 +310,43 @@ impl SteamClient {
                 if state != SteamStatus::Stopped || self.has_steam_helpers(&processes) {
                     return Err(LauncherError::SteamExternalClient);
                 }
-                self.root_identity = steam_root_identity(&self.settings.steam_root)?;
-                self.token = Uuid::new_v4().to_string();
+                let current_root = SteamRoot::capture(&self.settings.steam_root)
+                    .map_err(|_| LauncherError::SteamActivityUnknown)?;
+                if self.native_profile() && current_root != self.root {
+                    return Err(LauncherError::SteamActivityUnknown);
+                }
+                self.root = current_root;
+                self.generation = Uuid::new_v4();
+                self.token = self.generation.to_string();
                 self.relaunched = 0;
+                #[cfg(target_os = "linux")]
+                if let Some(native) = &self.native {
+                    native.reset();
+                }
                 #[cfg(target_os = "linux")]
                 {
                     self.game_broker = None;
                     if std::env::var_os("WDECK_MANAGED").as_deref()
                         == Some(std::ffi::OsStr::new("1"))
+                        && (self.native.is_none()
+                            || executable(Path::new("/usr/bin/bwrap")).is_ok())
                     {
                         self.game_broker = Some(
-                            SteamGameBroker::start(self.settings.clone(), self.token.clone())
-                                .map_err(|_| LauncherError::ControllerIsolation)?,
+                            SteamGameBroker::start_with_native(
+                                self.settings.clone(),
+                                self.token.clone(),
+                                self.native.clone(),
+                            )
+                            .map_err(|_| LauncherError::ControllerIsolation)?,
                         );
                     }
                 }
-                self.bootstrap = Some(self.spawn_control(&[])?);
+                let child = self.spawn_control(&[])?;
+                #[cfg(target_os = "linux")]
+                if let Some(native) = &self.native {
+                    native.set_bootstrap(child.id());
+                }
+                self.bootstrap = Some(child);
                 self.started = Some(Instant::now());
                 Ok(SteamStatus::Starting)
             }
@@ -257,6 +375,11 @@ impl SteamClient {
         Ok(())
     }
 
+    pub fn open_library_for(&mut self, lease: &SteamClientLease, deadline: Instant) -> Result<()> {
+        self.check_lease(lease)?;
+        self.open_library_before(lease.client, deadline)
+    }
+
     pub fn install_in_client(
         &mut self,
         id: u32,
@@ -266,17 +389,17 @@ impl SteamClient {
         check: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let id = app_id(&id.to_string())?;
-        if root != self.settings.steam_root || steam_root_identity(root)? != self.root_identity {
+        if root != self.root.path() || SteamRoot::capture(root).ok().as_ref() != Some(&self.root) {
             return Err(LauncherError::SteamActivityUnknown);
         }
-        let root_identity = self.root_identity;
+        let root_identity = self.root.clone();
         self.send_checked(
             client,
             &["-ifrunning", &format!("steam://install/{id}")],
             Some(deadline),
             || {
                 check()?;
-                if steam_root_identity(root)? != root_identity {
+                if SteamRoot::capture(root).ok().as_ref() != Some(&root_identity) {
                     return Err(LauncherError::SteamActivityUnknown);
                 }
                 if process::inspect_process(client.pid).ok() != Some(client) {
@@ -294,6 +417,25 @@ impl SteamClient {
     pub fn open_app_before(&mut self, id: &str, deadline: Instant) -> Result<SteamAppRun> {
         let id = app_id(id)?.to_string();
         let client = self.ready()?;
+        self.open_app_in(client, id, deadline)
+    }
+
+    pub fn open_app_for(
+        &mut self,
+        lease: &SteamClientLease,
+        id: &str,
+        deadline: Instant,
+    ) -> Result<SteamAppRun> {
+        self.check_lease(lease)?;
+        self.open_app_in(lease.client, app_id(id)?.to_string(), deadline)
+    }
+
+    fn open_app_in(
+        &mut self,
+        client: ProcessIdentity,
+        id: String,
+        deadline: Instant,
+    ) -> Result<SteamAppRun> {
         let uri = format!("steam://rungameid/{id}");
         let request = self.send_before(client, &["-ifrunning", &uri], Some(deadline))?;
         Ok(SteamAppRun {
@@ -303,12 +445,47 @@ impl SteamClient {
         })
     }
 
+    pub fn require_ready(&self, lease: &SteamClientLease) -> Result<()> {
+        self.check_lease(lease)?;
+        match self.census()?.1 {
+            SteamStatus::Ready { client } if client == lease.client => Ok(()),
+            _ => Err(LauncherError::SteamExternalClient),
+        }
+    }
+
+    fn check_lease(&self, lease: &SteamClientLease) -> Result<()> {
+        if lease.generation == self.generation && lease.root == self.root {
+            Ok(())
+        } else {
+            Err(LauncherError::SteamExternalClient)
+        }
+    }
+
     pub fn show_install(&mut self, id: &str) -> Result<()> {
         self.show_install_before(id, Instant::now() + START_TIMEOUT)
     }
     pub fn show_install_before(&mut self, id: &str, deadline: Instant) -> Result<()> {
         let id = app_id(id)?;
         let client = self.ready()?;
+        self.show_install_in(client, id, deadline)
+    }
+
+    pub fn show_install_for(
+        &mut self,
+        lease: &SteamClientLease,
+        id: &str,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.check_lease(lease)?;
+        self.show_install_in(lease.client, app_id(id)?, deadline)
+    }
+
+    fn show_install_in(
+        &mut self,
+        client: ProcessIdentity,
+        id: u32,
+        deadline: Instant,
+    ) -> Result<()> {
         self.send_before(
             client,
             &["-ifrunning", &format!("steam://install/{id}")],
@@ -344,15 +521,7 @@ impl SteamClient {
         processes: &BTreeMap<u32, Process>,
         state: &SteamStatus,
     ) -> Result<Vec<SteamProcess>> {
-        let owner = if *state == SteamStatus::Stopping {
-            processes
-                .values()
-                .find(|process| main_candidate(process))
-                .map(|process| process.identity)
-                .ok_or(LauncherError::SteamNotReady)?
-        } else {
-            Self::owner_from(state.clone())?
-        };
+        let owner = Self::owner_from(state.clone())?;
         Ok(processes
             .values()
             .filter_map(|process| {
@@ -361,9 +530,12 @@ impl SteamClient {
                 }
                 if process.identity == owner
                     || steam_helper(process)
-                        && (process::is_descendant(processes, process, owner)
-                            || process::environment(process)
-                                .is_some_and(|env| env.matches(STEAM_TOKEN, &self.token)))
+                        && self.owned_member(
+                            processes,
+                            process,
+                            owner,
+                            process::environment(process).as_ref(),
+                        )
                 {
                     Some(SteamProcess {
                         evidence: process.evidence(ProcessMatch::SteamClient),
@@ -402,6 +574,44 @@ impl SteamClient {
             _ => Vec::new(),
         };
         Ok((rows, runs))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn observe(&mut self) -> Result<SteamObservation> {
+        self.observe_with(process::snapshot)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn observe_with(
+        &mut self,
+        snapshot: impl FnMut() -> Result<BTreeMap<u32, Process>>,
+    ) -> Result<SteamObservation> {
+        let (sample, status) = self.sample_with(snapshot)?;
+        let mut observation = SteamObservation {
+            status,
+            lease: None,
+            processes: Vec::new(),
+            isolated: Vec::new(),
+        };
+        if let SteamStatus::Ready { client } = observation.status {
+            observation.processes = self.owned_in(&sample, &observation.status)?;
+            if !observation
+                .processes
+                .iter()
+                .any(|row| row.evidence.identity == client)
+            {
+                return Err(LauncherError::SteamExternalClient);
+            }
+            if let Some(broker) = &self.game_broker {
+                observation.isolated = broker.runs(client, &sample, &observation.processes);
+            }
+            observation.lease = Some(SteamClientLease {
+                generation: self.generation,
+                client,
+                root: self.root.clone(),
+            });
+        }
+        Ok(observation)
     }
 
     pub fn identify_app_process(&self, identity: ProcessIdentity) -> Result<Option<SteamProcess>> {
@@ -464,8 +674,21 @@ impl SteamClient {
         {
             return Err(LauncherError::SteamActiveGame);
         }
+        let native = self.native_profile();
+        if native {
+            crate::steam_paths::verify_native_game_activity(&processes, Some(client))?;
+        }
         verify_idle(&self.settings.steam_root)?;
-        self.send_checked(client, &["-ifrunning", "-shutdown"], None, check)?;
+        self.send_checked(client, &["-ifrunning", "-shutdown"], None, || {
+            check()?;
+            if native {
+                crate::steam_paths::verify_native_game_activity(
+                    &process::snapshot()?,
+                    Some(client),
+                )?;
+            }
+            Ok(())
+        })?;
         self.stopping = Some(Instant::now());
         Ok(SteamShutdown::Requested)
     }
@@ -537,6 +760,25 @@ impl SteamClient {
                     }
                 }
             }
+            #[cfg(target_os = "linux")]
+            if let Some(native) = &self.native {
+                let controls: Vec<_> = processes
+                    .values()
+                    .filter(|process| {
+                        main_candidate(process)
+                            && native.control_process(
+                                &processes,
+                                &self.settings,
+                                &self.token,
+                                process,
+                            )
+                    })
+                    .map(|process| process.identity.pid)
+                    .collect();
+                for pid in controls {
+                    processes.remove(&pid);
+                }
+            }
             processes
         };
         let processes = sample(snapshot()?);
@@ -580,6 +822,26 @@ impl SteamClient {
     }
 
     fn status_in(&self, processes: &BTreeMap<u32, Process>) -> SteamStatus {
+        #[cfg(target_os = "linux")]
+        if let Some(native) = &self.native {
+            if !native.root_is_current() {
+                return SteamStatus::External;
+            }
+            let status = native.classify(
+                processes,
+                &self.settings,
+                &self.token,
+                self.stopping.is_some(),
+            );
+            return if status == SteamStatus::Stopped
+                && self.bootstrap.is_some()
+                && !native.had_owner()
+            {
+                SteamStatus::Starting
+            } else {
+                status
+            };
+        }
         let mut candidates = processes.values().filter(|process| main_candidate(process));
         if let Some(client) = candidates.next() {
             if candidates.next().is_some() || !self.owns(client) {
@@ -648,8 +910,39 @@ impl SteamClient {
         }
     }
 
+    fn native_profile(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.native.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     fn owns(&self, client: &Process) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(native) = &self.native {
+            return native.owns_client(&self.settings, &self.token, client);
+        }
         owns_client(&self.settings, &self.token, client)
+    }
+
+    fn owned_member(
+        &self,
+        processes: &BTreeMap<u32, Process>,
+        member: &Process,
+        owner: ProcessIdentity,
+        environment: Option<&Environment>,
+    ) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(native) = &self.native {
+            return environment.is_some_and(|env| env.matches(STEAM_TOKEN, &self.token))
+                && native.game_ancestry(processes, member, owner, &self.settings, &self.token);
+        }
+        process::is_descendant(processes, member, owner)
+            || environment.is_some_and(|env| env.matches(STEAM_TOKEN, &self.token))
     }
 
     fn session_matches(&self, client: &Process) -> bool {
@@ -681,9 +974,7 @@ impl SteamClient {
             return None;
         }
         let env = process::environment(process)?;
-        if !env.matches(STEAM_TOKEN, &self.token)
-            && !process::is_descendant(processes, process, owner)
-        {
+        if !self.owned_member(processes, process, owner, Some(&env)) {
             return None;
         }
         let app = env
@@ -738,6 +1029,12 @@ impl SteamClient {
             return Err(LauncherError::SteamNotReady);
         }
         check()?;
+        if self.native_profile() {
+            let (_, status) = self.census()?;
+            if Self::owner_from(status)? != expected {
+                return Err(LauncherError::SteamExternalClient);
+            }
+        }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(LauncherError::SteamNotReady);
         }
@@ -749,10 +1046,20 @@ impl SteamClient {
                 identity: identity.as_ref().ok().copied(),
             });
         }
+        #[cfg(target_os = "linux")]
+        if let (Some(native), Ok(identity)) = (&self.native, &identity) {
+            native.control_started(*identity);
+        }
         identity
     }
 
     fn spawn_control(&self, args: &[&str]) -> Result<Child> {
+        self.control_command(args)?
+            .spawn()
+            .map_err(|_| LauncherError::SteamUnavailable)
+    }
+
+    fn control_command(&self, args: &[&str]) -> Result<Command> {
         let mut cmd = Command::new(&self.settings.wrapper);
         sanitize_environment(&mut cmd);
         for (key, _) in std::env::vars_os() {
@@ -773,14 +1080,20 @@ impl SteamClient {
                 cmd.env_remove(key);
             }
         }
-        cmd.args(["--desktop", "-nojoy"])
-            .args(args)
+        if self.native_profile() {
+            if args.is_empty() && self.game_broker_enabled() {
+                cmd.arg("-nojoy");
+            }
+        } else {
+            cmd.args(["--desktop", "-nojoy"])
+                .env("STEAM_ROOT", &self.settings.steam_root)
+                .env("XDG_CURRENT_DESKTOP", "wDeck")
+                .env("XDG_SESSION_DESKTOP", "wdeck")
+                .env("DESKTOP_SESSION", "wdeck");
+        }
+        cmd.args(args)
             .env(STEAM_TOKEN, &self.token)
-            .env("STEAM_ROOT", &self.settings.steam_root)
             .env("DISPLAY", &self.settings.display)
-            .env("XDG_CURRENT_DESKTOP", "wDeck")
-            .env("XDG_SESSION_DESKTOP", "wdeck")
-            .env("DESKTOP_SESSION", "wdeck")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -792,7 +1105,9 @@ impl SteamClient {
             // Steam still blacklists Xbox hardware in its children's SDL
             // environment with -nojoy. Match the xb360 target leased by
             // Armada's controller.py. The session controls exclusive access.
-            if std::env::var_os("WDECK_MANAGED").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            if std::env::var_os("WDECK_MANAGED").as_deref() == Some(std::ffi::OsStr::new("1"))
+                && (!self.native_profile() || self.game_broker_enabled())
+            {
                 cmd.env("SUPPRESS_STEAM_OVERLAY", "1")
                     .env("SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT", "0x045e/0x028e");
             }
@@ -806,7 +1121,18 @@ impl SteamClient {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        cmd.spawn().map_err(|_| LauncherError::SteamUnavailable)
+        Ok(cmd)
+    }
+
+    fn game_broker_enabled(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.game_broker.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     fn reap_helpers(&mut self) {
@@ -838,6 +1164,31 @@ fn apply_proxy(command: &mut Command, route: &Route) {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_control_arguments_do_not_use_armada_wrapper_flags() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut client = fixture_client(temporary.path());
+        let args = ["-ifrunning", "-shutdown"];
+        let armada = client.control_command(&args).unwrap();
+        assert_eq!(
+            armada.get_args().collect::<Vec<_>>(),
+            ["--desktop", "-nojoy", "-ifrunning", "-shutdown"]
+        );
+        assert!(armada
+            .get_envs()
+            .any(|(key, value)| key == "STEAM_ROOT" && value.is_some()));
+        client.native = Some(NativeSession::new(client.root.clone()));
+        let native = client.control_command(&args).unwrap();
+        assert_eq!(native.get_args().collect::<Vec<_>>(), args);
+        assert!(!native
+            .get_envs()
+            .any(|(key, value)| key == "STEAM_ROOT" && value.is_some()));
+        assert!(native
+            .get_envs()
+            .any(|(key, value)| key == "DISPLAY" && value == Some(":19".as_ref())));
+    }
 
     #[test]
     fn proxy_environment_and_bootstrap_arguments_follow_the_selected_mode() {
@@ -901,11 +1252,22 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        Command::new(binary)
+        use std::io::{BufReader, Write};
+
+        let mut child = Command::new(binary)
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()
-            .unwrap()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(b"ready\n").unwrap();
+        ready(&mut BufReader::new(child.stdout.take().unwrap()));
+        child
+    }
+
+    fn ready(output: &mut impl std::io::BufRead) {
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        assert_eq!(line, "ready\n");
     }
 
     fn fixture_client(root: &Path) -> SteamClient {
@@ -933,7 +1295,7 @@ mod tests {
         let mut child = Command::new(&binary)
             .args([
                 "-c",
-                "read -r line; exit 42",
+                "printf 'ready\\n'; read -r line; exit 42",
                 "steam",
                 "-steamdeck",
                 "-nojoy",
@@ -941,8 +1303,10 @@ mod tests {
             .env(STEAM_TOKEN, &client.token)
             .env("DISPLAY", &client.settings.display)
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .unwrap();
+        ready(&mut std::io::BufReader::new(child.stdout.take().unwrap()));
         let p = process::info(child.id()).unwrap();
         let input = child.stdin.take();
         client.bootstrap = Some(child);
@@ -1125,14 +1489,6 @@ pub(crate) fn steam_helper(process: &Process) -> bool {
             | "steamservice"
             | "steam_crash_upl"
     )
-}
-
-fn steam_root_identity(path: &Path) -> Result<(u64, u64)> {
-    let meta = fs::symlink_metadata(path).map_err(|_| LauncherError::SteamUnavailable)?;
-    if !meta.is_dir() {
-        return Err(LauncherError::SteamUnavailable);
-    }
-    Ok((meta.dev(), meta.ino()))
 }
 
 fn valid_display(display: &str) -> bool {

@@ -687,6 +687,10 @@ def watch(parent, journal, targets):
         os.close(parent_fd)
 
 def main():
+    if os.environ.get("WDECK_PLATFORM") == "gamescope-x86_64":
+        import ally
+        ally.run(sys.argv[1:], sys.modules[__name__])
+        return
     mode = sys.argv[1]
     if mode == "check" and len(sys.argv) == 2:
         device = Adapter()

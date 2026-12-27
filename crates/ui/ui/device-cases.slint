@@ -1,7 +1,7 @@
 import { Palette } from "theme.slint";
 
 // Only the focused control carries the accent. The body, screen and keys
-// use the same three line weights on both themes and on both devices.
+// use the same three line weights across devices and themes.
 export global CaseColors {
     out property <color> shell: Palette.bg;
     out property <color> rim: Palette.light ? #747474 : #929292;
@@ -127,6 +127,47 @@ export component HandheldFront inherits OdinBody {
     }
 }
 
+export component AllyCase inherits Rectangle {
+    in property <bool> rear;
+    Path {
+        width: parent.width; height: parent.height; fit: fill;
+        viewbox-width: 1000; viewbox-height: 430;
+        stroke: CaseColors.detail; stroke-width: CaseColors.thin;
+        commands: "M 29 69 Q 53 3 99 3 H 173 Q 183 3 183 23 M 971 69 Q 947 3 901 3 H 827 Q 817 3 817 23";
+    }
+    Path {
+        width: parent.width; height: parent.height; fit: fill;
+        viewbox-width: 1000; viewbox-height: 430;
+        fill: CaseColors.shell; stroke: CaseColors.rim; stroke-width: CaseColors.stroke;
+        commands: "M 126 16 H 874 Q 969 16 982 99 L 998 353 Q 998 426 940 426 H 879 L 799 398 H 201 L 121 426 H 60 Q 2 426 2 353 L 18 99 Q 31 16 126 16 Z";
+    }
+    if !root.rear : Seam {
+        x: parent.width * 0.218; y: parent.height * 0.115;
+        width: parent.width * 0.564; height: self.width * 0.5625;
+        border-radius: 2px;
+    }
+    if !root.rear : Rectangle {
+        for right in [false, true] : Vent {
+            x: parent.width * (right ? 0.820 : 0.087); y: parent.height * 0.826;
+            width: parent.width * 0.093; height: parent.height * 0.041;
+            slots: 14; tilt: right ? 26deg : -26deg;
+        }
+    }
+    if root.rear : Rectangle {
+        Path {
+            width: parent.width; height: parent.height; fit: fill;
+            viewbox-width: 1000; viewbox-height: 430;
+            stroke: CaseColors.detail; stroke-width: CaseColors.thin;
+            commands: "M 212 16 L 207 154 L 112 294 L 127 424 M 788 16 L 793 154 L 888 294 L 873 424 M 235 88 H 765";
+        }
+        for side in [0.307, 0.545] : Vent {
+            x: parent.width * side; y: parent.height * 0.284;
+            width: parent.width * 0.148; height: parent.height * 0.124;
+            slots: 17; tilt: 24deg;
+        }
+    }
+}
+
 export component ControllerFront inherits Rectangle {
     Path {
         width: parent.width;
@@ -142,7 +183,7 @@ export component ControllerFront inherits Rectangle {
 
 export component TopCase inherits Rectangle {
     in property <bool> pocket;
-    in property <bool> odin;
+    in property <bool> handheld;
     if root.pocket : Rectangle {
         Path {
             width: parent.width; height: parent.height; fit: fill;
@@ -171,16 +212,16 @@ export component TopCase inherits Rectangle {
         }
     }
     if !root.pocket : Outline {
-        y: parent.height * (root.odin ? 0.29 : 0.025);
-        height: parent.height * (root.odin ? 0.625 : 0.95);
+        y: parent.height * (root.handheld ? 0.29 : 0.025);
+        height: parent.height * (root.handheld ? 0.625 : 0.95);
         border-radius: self.height * 0.28;
     }
-    if !root.odin && !root.pocket : Vent {
+    if !root.handheld && !root.pocket : Vent {
         slots: 17;
         x: parent.width * 0.34; y: parent.height * 0.23;
         width: parent.width * 0.32; height: parent.height * 0.16;
     }
-    if root.odin : Rectangle {
+    if root.handheld : Rectangle {
         for edge in [0.245, 0.583] : Vent {
             x: parent.width * edge; y: parent.height * 0.399;
             width: parent.width * 0.172; height: parent.height * 0.16;

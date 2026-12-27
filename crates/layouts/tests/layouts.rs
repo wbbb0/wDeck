@@ -109,6 +109,7 @@ fn device_map_and_fn_settings_only_authorize_available_controls() {
     for (device, back_keys, ds_keys) in [
         (DeviceKind::PocketDs, true, true),
         (DeviceKind::Odin3, true, false),
+        (DeviceKind::Ally, true, false),
         (DeviceKind::Generic, false, false),
     ] {
         let mut ui = Layouts::default().with_device(device);
@@ -150,6 +151,7 @@ fn device_map_and_fn_settings_only_authorize_available_controls() {
             match device {
                 DeviceKind::PocketDs => "LC",
                 DeviceKind::Odin3 => "左背键",
+                DeviceKind::Ally => "M2",
                 DeviceKind::Generic => "未分配",
             }
         );

@@ -35,9 +35,10 @@ impl Face {
     pub(super) fn aspect(self, device: DeviceKind) -> f32 {
         match self {
             Self::Top if device == DeviceKind::PocketDs => 0.184,
-            Self::Top if device == DeviceKind::Odin3 => 0.16,
+            Self::Top if matches!(device, DeviceKind::Odin3 | DeviceKind::Ally) => 0.16,
             Self::Top => 0.30,
             _ if device == DeviceKind::Odin3 => 0.40,
+            _ if device == DeviceKind::Ally => 0.43,
             Self::Front if device == DeviceKind::PocketDs => 1.055,
             _ => 0.46,
         }
@@ -105,11 +106,12 @@ impl Part {
 // sidebar, power and volume outside both focus navigation and pointer input.
 pub(super) fn parts(device: DeviceKind, face: Face) -> impl Iterator<Item = Part> + Clone {
     use std::sync::OnceLock;
-    static FACES: [[OnceLock<Vec<Part>>; 3]; 3] = [const { [const { OnceLock::new() }; 3] }; 3];
+    static FACES: [[OnceLock<Vec<Part>>; 3]; 4] = [const { [const { OnceLock::new() }; 3] }; 4];
     let index = match device {
         DeviceKind::PocketDs => 0,
         DeviceKind::Odin3 => 1,
         DeviceKind::Generic => 2,
+        DeviceKind::Ally => 3,
     };
     FACES[index][face as usize]
         .get_or_init(|| geometry(device, face))
@@ -120,6 +122,7 @@ pub(super) fn parts(device: DeviceKind, face: Face) -> impl Iterator<Item = Part
 fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
     let ds = device == DeviceKind::PocketDs;
     let odin = device == DeviceKind::Odin3;
+    let ally = device == DeviceKind::Ally;
     let aspect = face.aspect(device);
     let mut keys = Vec::with_capacity(24);
     let mut add = |id, label, shape, x, y, w, h, title| {
@@ -155,6 +158,7 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
             let (edge, width, trigger_y, trigger_h, bumper_y, bumper_h) = match device {
                 DeviceKind::PocketDs => (0.068, 0.126, 0.20, 0.37, 0.511, 0.18),
                 DeviceKind::Odin3 => (0.103, 0.162, 0.246, 0.40, 0.679, 0.27),
+                DeviceKind::Ally => (0.106, 0.16, 0.244, 0.39, 0.669, 0.29),
                 DeviceKind::Generic => (0.135, 0.19, 0.27, 0.36, 0.72, 0.36),
             };
             key!(
@@ -218,16 +222,19 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
                     0.173,
                     "右功能键"
                 );
+            } else if ally {
+                add("", "−   +", "volume", 0.622, 0.68, 0.09, 0.15, None);
+                add("", "", "power", 0.755, 0.68, 0.061, 0.15, None);
             } else if odin {
                 add("", "−   +", "volume", 0.601, 0.68, 0.09, 0.15, None);
                 add("", "", "power", 0.706, 0.68, 0.061, 0.15, None);
             }
         }
         Face::Rear => {
-            if odin {
+            if odin || ally {
                 key!(
                     "BackRight",
-                    "R",
+                    if ally { "M1" } else { "R" },
                     "paddle",
                     0.174,
                     0.567,
@@ -237,7 +244,7 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
                 );
                 key!(
                     "BackLeft",
-                    "L",
+                    if ally { "M2" } else { "L" },
                     "paddle",
                     0.826,
                     0.567,
@@ -251,9 +258,10 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
             let (lx, rx, upper, lower) = match device {
                 DeviceKind::PocketDs => (0.103, 0.897, 0.605, 0.757),
                 DeviceKind::Odin3 => (0.099, 0.897, 0.276, 0.626),
+                DeviceKind::Ally => (0.089, 0.911, 0.325, 0.65),
                 DeviceKind::Generic => (0.16, 0.84, 0.275, 0.662),
             };
-            let step = if odin {
+            let step = if odin || ally {
                 0.038
             } else if ds {
                 0.047
@@ -261,7 +269,7 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
                 0.061
             };
             let rise = step / aspect;
-            let w = if odin {
+            let w = if odin || ally {
                 0.038
             } else if ds {
                 0.05
@@ -273,21 +281,25 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
             key!("East", "B", "round", rx + step, upper, w, h, "面键");
             key!("West", "X", "round", rx - step, upper, w, h, "面键");
             key!("North", "Y", "round", rx, upper - rise, w, h, "面键");
-            let dx = if odin {
+            let dx = if ally {
+                0.137
+            } else if odin {
                 0.118
             } else if ds {
                 lx
             } else {
                 0.29
             };
-            let right = if odin {
+            let right = if ally {
+                0.863
+            } else if odin {
                 0.882
             } else if ds {
                 rx
             } else {
                 0.71
             };
-            let step = if odin {
+            let step = if odin || ally {
                 0.033
             } else if ds {
                 step
@@ -295,7 +307,7 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
                 0.057
             };
             let rise = step / aspect;
-            let w = if odin {
+            let w = if odin || ally {
                 0.033
             } else if ds {
                 0.047
@@ -307,7 +319,13 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
             key!("Down", "↓", "direction", dx, lower + rise, w, h, "十字键");
             key!("Left", "←", "direction", dx - step, lower, w, h, "十字键");
             key!("Right", "→", "direction", dx + step, lower, w, h, "十字键");
-            let diameter = if odin { 0.11 } else { 0.134 };
+            let diameter = if ally {
+                0.093
+            } else if odin {
+                0.11
+            } else {
+                0.134
+            };
             for (id, label, x, y) in [
                 ("layout.stick.left", "LS", lx, upper),
                 ("layout.stick.right", "RS", right, lower),
@@ -382,14 +400,16 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
                 add("", "", "power", 0.604, 0.967, 0.074, 0.029, None);
                 add("", "−   +", "volume", 0.731, 0.967, 0.106, 0.027, None);
             } else {
-                let (x, y, size, shape) = if odin {
+                let (x, y, size, shape) = if ally {
+                    (0.178, 0.169, 0.031, "mini")
+                } else if odin {
                     (0.157, 0.113, 0.022, "square")
                 } else {
                     (0.393, 0.262, 0.057, "mini")
                 };
                 key!(
                     "Select",
-                    if odin { "□" } else { "−" },
+                    if odin || ally { "□" } else { "−" },
                     shape,
                     x,
                     y,
@@ -407,28 +427,50 @@ fn geometry(device: DeviceKind, face: Face) -> Vec<Part> {
                     size / aspect,
                     "菜单键"
                 );
-                let (x, y, size) = if odin {
+                let (x, y, size) = if ally {
+                    (0.178, 0.302, 0.031)
+                } else if odin {
                     (0.157, 0.85, 0.028)
                 } else {
                     (0.453, 0.44, 0.055)
                 };
-                add("", "⌂", "mini", x, y, size, size / aspect, None);
-                add("", "···", "mini", 1. - x, y, size, size / aspect, None);
+                add(
+                    "",
+                    if ally { "···" } else { "⌂" },
+                    "mini",
+                    x,
+                    y,
+                    size,
+                    size / aspect,
+                    None,
+                );
+                add(
+                    "",
+                    if ally { "⌂" } else { "···" },
+                    "mini",
+                    1. - x,
+                    y,
+                    size,
+                    size / aspect,
+                    None,
+                );
             }
         }
     }
     for p in &mut keys {
         p.callout = match (face, p.id) {
-            (Face::Front, "layout.button.LeftStick") => {
-                Some((if ds { 0.297 } else { 0.285 }, p.y, 0.108))
-            }
+            (Face::Front, "layout.button.LeftStick") => Some((
+                if ds { 0.297 } else { 0.285 },
+                if ally { 0.517 } else { p.y },
+                0.108,
+            )),
             (Face::Front, "layout.button.RightStick") => {
-                Some((if ds || odin { 0.703 } else { 0.527 }, p.y, 0.108))
+                Some((if ds || odin || ally { 0.703 } else { 0.527 }, p.y, 0.108))
             }
             (Face::Front, "layout.button.Select") if ds => Some((-0.089, p.y, 0.139)),
             (Face::Front, "layout.button.Start") if ds => Some((1.089, p.y, 0.139)),
-            (Face::Front, "layout.button.Select") if odin => Some((0.286, -0.085, 0.108)),
-            (Face::Front, "layout.button.Start") if odin => Some((0.714, -0.085, 0.108)),
+            (Face::Front, "layout.button.Select") if odin || ally => Some((0.286, -0.085, 0.108)),
+            (Face::Front, "layout.button.Start") if odin || ally => Some((0.714, -0.085, 0.108)),
             (Face::Front, "layout.button.Share") => Some((0.274, 0.868, 0.148)),
             (Face::Front, "layout.button.Dots") => Some((0.453, 0.868, 0.148)),
             (Face::Front, "layout.button.Extra") => Some((0.632, 0.868, 0.148)),

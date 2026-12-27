@@ -27,7 +27,12 @@ fn editor(device: DeviceKind) -> Page {
 
 #[test]
 fn every_editable_part_is_reachable_from_every_other_part() {
-    for device in [DeviceKind::PocketDs, DeviceKind::Odin3, DeviceKind::Generic] {
+    for device in [
+        DeviceKind::PocketDs,
+        DeviceKind::Odin3,
+        DeviceKind::Ally,
+        DeviceKind::Generic,
+    ] {
         let page = editor(device);
         let mut pos = MapFocus {
             device,
@@ -38,7 +43,7 @@ fn every_editable_part_is_reachable_from_every_other_part() {
             let all = pos.selectable(&page, face).collect::<Vec<_>>();
             assert_eq!(
                 all.is_empty(),
-                face == Face::Rear && device != DeviceKind::Odin3
+                face == Face::Rear && !matches!(device, DeviceKind::Odin3 | DeviceKind::Ally)
             );
             for start in &all {
                 let mut seen = HashSet::new();
@@ -105,7 +110,12 @@ fn view_memory_and_inert_controls() {
 
 #[test]
 fn callouts_leave_all_physical_controls_and_other_tags_clear() {
-    for device in [DeviceKind::PocketDs, DeviceKind::Odin3, DeviceKind::Generic] {
+    for device in [
+        DeviceKind::PocketDs,
+        DeviceKind::Odin3,
+        DeviceKind::Ally,
+        DeviceKind::Generic,
+    ] {
         for face in Face::ALL {
             let height = 0.079 / face.aspect(device);
             for tag in parts(device, face) {

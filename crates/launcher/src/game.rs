@@ -13,9 +13,15 @@ use std::{
 };
 use uuid::Uuid;
 
-const INSTALL_TOKEN: &str = "WDECK_INSTALL_ID";
+pub(crate) const INSTALL_TOKEN: &str = "WDECK_INSTALL_ID";
 const PROTON: &str = "Proton 11.0 (ARM64)";
 const SLR4: &str = "SteamLinuxRuntime_4-arm64";
+
+mod runtime;
+pub use runtime::{
+    resolve_runtime_choice, runtime_diagnostic, RuntimeCandidate, RuntimeChoice, RuntimeDiagnostic,
+    RuntimeProblem,
+};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -23,6 +29,17 @@ pub enum Runner {
     Native,
     Java { executable: PathBuf },
     ProtonArm64 { steam_root: PathBuf },
+    ProtonX86 { steam_root: PathBuf },
+}
+
+impl Runner {
+    pub fn proton_for_current_session(steam_root: PathBuf) -> Self {
+        if crate::gamescope_x86() {
+            Self::ProtonX86 { steam_root }
+        } else {
+            Self::ProtonArm64 { steam_root }
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -216,7 +233,11 @@ struct ToolPaths {
 }
 
 pub fn resolve_runtime(steam_root: &Path) -> Result<RuntimeFingerprint> {
-    resolve_tools(steam_root).map(|paths| paths.fingerprint)
+    if crate::gamescope_x86() {
+        runtime::recommended_x86(steam_root)
+    } else {
+        resolve_tools(steam_root).map(|paths| paths.fingerprint)
+    }
 }
 
 fn resolve_tools(steam_root: &Path) -> Result<ToolPaths> {
@@ -376,6 +397,7 @@ fn launch_with(
     let mut prefix = None;
     let mut lock = None;
     let mut runtime = None;
+    let mut x86_tools = None;
     let mut command = match &spec.runner {
         Runner::Native => {
             let executable = executable(&entry).map_err(|_| LauncherError::InvalidEntry)?;
@@ -393,15 +415,32 @@ fn launch_with(
             command.arg("-jar").arg(&entry);
             command
         }
-        Runner::ProtonArm64 { steam_root } => {
-            #[cfg(not(target_arch = "aarch64"))]
-            if !cfg!(test) {
+        Runner::ProtonArm64 { steam_root } | Runner::ProtonX86 { steam_root } => {
+            let x86 = matches!(spec.runner, Runner::ProtonX86 { .. });
+            if x86 {
+                if !crate::gamescope_x86()
+                    && !cfg!(all(test, target_os = "linux", target_arch = "x86_64"))
+                {
+                    return Err(LauncherError::RuntimeUnavailable);
+                }
+            } else if !cfg!(target_arch = "aarch64") && !cfg!(test) {
                 return Err(LauncherError::RuntimeUnavailable);
             }
             if !regular_file(&entry).is_ok_and(|file| windows_executable(&file)) {
                 return Err(LauncherError::InvalidEntry);
             }
-            let tools = resolve_tools(steam_root)?;
+            let tools = if x86 {
+                let root = crate::SteamRoot::capture(steam_root)
+                    .map_err(|_| LauncherError::RuntimeUnavailable)?;
+                if crate::gamescope_x86() && crate::steam_root_state().ready() != Some(&root) {
+                    return Err(LauncherError::RuntimeChanged);
+                }
+                let tools = runtime::x86_for_launch(steam_root, spec.expected_runtime.as_ref())?;
+                x86_tools = Some((root, tools.proton.clone(), tools.slr.clone()));
+                tools
+            } else {
+                resolve_tools(steam_root)?
+            };
             if spec
                 .expected_runtime
                 .as_ref()
@@ -469,6 +508,7 @@ fn launch_with(
     sanitize_environment(&mut command);
     command
         .current_dir(working_dir)
+        .env_remove(crate::process::STEAM_TOKEN)
         .env(GAME_TOKEN, run_id.to_string())
         .env(INSTALL_TOKEN, spec.install_id.to_string())
         .stdin(Stdio::null())
@@ -496,7 +536,20 @@ fn launch_with(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    if let Some((root, proton, slr)) = &x86_tools {
+        let tools = runtime::x86_for_launch(root.path(), runtime.as_ref())?;
+        if tools.proton != *proton || tools.slr != *slr {
+            return Err(LauncherError::RuntimeChanged);
+        }
+    }
     check()?;
+    if let Some((root, _, _)) = x86_tools {
+        if crate::SteamRoot::capture(root.path()).as_ref().ok() != Some(&root)
+            || (crate::gamescope_x86() && crate::steam_root_state().ready() != Some(&root))
+        {
+            return Err(LauncherError::RuntimeChanged);
+        }
+    }
     let mut child = command.spawn().map_err(|_| LauncherError::LaunchFailed)?;
     drop(command);
     #[cfg(target_os = "linux")]

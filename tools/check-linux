@@ -15,7 +15,7 @@ for script in arm enter entry supervise startup controller.sh; do
     /usr/bin/bash -n "platform/armada/$script"
 done
 for suite in tests/updates/test_helper.py tests/updates/test_frontend.py tests/session-launch/test_install.py tests/buttons/test_buttons.py \
-    tests/buttons/test_odin_controller.py tests/notifications/test_notifications.py tests/session-launch/test_session_launch.py \
+    tests/buttons/test_odin_controller.py tests/buttons/test_ally_controller.py tests/notifications/test_notifications.py tests/session-launch/test_session_launch.py \
     crates/device/tests/platform_test.py; do
     python3 -I -B "$suite"
 done
@@ -33,6 +33,7 @@ if ! "${ns[@]}" true 2>/dev/null; then
     ns=(unshare --user --map-root-user --net)
     "${ns[@]}" true || { echo "a private network namespace is required for --ui" >&2; exit 1; }
 fi
+"${ns[@]}" dbus-run-session -- bash -ec 'DBUS_SYSTEM_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" WD_ALLY_TEST_BUS=1 /usr/bin/python3 -I -B tests/buttons/test_ally_controller.py DBusTests'
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 export XDG_RUNTIME_DIR="$scratch/runtime"

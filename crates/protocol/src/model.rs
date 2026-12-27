@@ -752,6 +752,7 @@ pub enum DeviceKind {
     Odin3,
     #[default]
     Generic,
+    Ally,
 }
 
 /// Presentation references only. Every action must still belong to Page.fields.

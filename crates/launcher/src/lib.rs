@@ -16,6 +16,7 @@ mod process;
 mod steam;
 #[cfg(target_os = "linux")]
 mod steam_game;
+mod steam_paths;
 pub mod steam_update;
 #[cfg(target_os = "linux")]
 pub use steam_game::{game_bwrap, SteamRun};
@@ -33,8 +34,9 @@ pub use catalogue::{
     SteamInstallState, SteamInstallation, SteamLibrary,
 };
 pub use game::{
-    launch, launch_checked, launch_nested, resolve_runtime, windows_executable, EndDelivery,
-    LaunchSpec, LaunchedGame, Runner, RuntimeFingerprint,
+    launch, launch_checked, launch_nested, resolve_runtime, resolve_runtime_choice,
+    runtime_diagnostic, windows_executable, EndDelivery, LaunchSpec, LaunchedGame, Runner,
+    RuntimeCandidate, RuntimeChoice, RuntimeDiagnostic, RuntimeFingerprint, RuntimeProblem,
 };
 pub use nested::{nested_capabilities, NestedWindows};
 #[cfg(target_os = "linux")]
@@ -43,8 +45,16 @@ pub use process::{
     inspect_process, ProcessEvidence, ProcessIdentity, ProcessMatch, ProcessSnapshot, RunIdentity,
 };
 pub use steam::{
-    verify_idle as verify_steam_idle, SteamAppRun, SteamClient, SteamProcess, SteamSettings,
-    SteamShutdown, SteamStatus, STEAM_SHUTDOWN_TIMEOUT,
+    verify_idle as verify_steam_idle, SteamAppRun, SteamClient, SteamClientLease, SteamProcess,
+    SteamSettings, SteamShutdown, SteamStatus, STEAM_SHUTDOWN_TIMEOUT,
+};
+
+#[cfg(target_os = "linux")]
+pub use steam::SteamObservation;
+
+pub use steam_paths::{
+    gamescope_x86, steam_root_discovery, steam_root_state, verify_session_steam_idle, SteamRoot,
+    SteamRootDiscovery, SteamRootProblem, SteamRootState,
 };
 
 pub type Result<T> = std::result::Result<T, LauncherError>;
@@ -59,6 +69,7 @@ pub enum LauncherError {
     InvalidLocale,
     RuntimeUnavailable,
     RuntimeUpdating,
+    RuntimeApprovalRequired,
     RuntimeChanged,
     GraphicsUnavailable,
     InvalidGraphics,
@@ -92,6 +103,7 @@ impl fmt::Display for LauncherError {
             Self::InvalidLocale => "The requested game locale is invalid",
             Self::RuntimeUnavailable => "The selected runtime is unavailable",
             Self::RuntimeUpdating => "Steam is updating the Proton or Steam Linux Runtime files",
+            Self::RuntimeApprovalRequired => "Confirm the runtime for this game before launching",
             Self::RuntimeChanged => "The Proton or Steam Linux Runtime version changed",
             Self::GraphicsUnavailable => "A dedicated X11 Gamescope backend is unavailable",
             Self::InvalidGraphics => {

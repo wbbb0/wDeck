@@ -59,7 +59,7 @@ impl Target {
 }
 
 #[derive(Default)]
-struct Targets(BTreeMap<String, Target>);
+pub(super) struct Targets(BTreeMap<String, Target>);
 
 impl Targets {
     fn load(selectors: &[DeviceSelector]) -> Self {
@@ -78,31 +78,35 @@ impl Targets {
             return Self::default();
         };
         let root = runtime.join("wdeck");
+        Self::open_manifest(&root)
+            .map(|(targets, _)| targets)
+            .unwrap_or_default()
+    }
+
+    pub(super) fn open_manifest(root: &Path) -> Option<(Self, fs::File)> {
         let uid = unsafe { libc::geteuid() };
         if !root.is_absolute()
-            || !fs::symlink_metadata(&root)
+            || !fs::symlink_metadata(root)
                 .is_ok_and(|meta| meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0)
         {
-            return Self::default();
+            return None;
         }
-        let Ok(file) = fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(root.join("controller-targets"))
-        else {
-            return Self::default();
-        };
+            .ok()?;
         const MAX: u64 = 512;
         if !file.metadata().is_ok_and(|meta| {
             meta.is_file() && meta.uid() == uid && meta.mode() & 0o077 == 0 && meta.len() <= MAX
         }) {
-            return Self::default();
+            return None;
         }
         let mut value = String::new();
-        if file.take(MAX + 1).read_to_string(&mut value).is_err() || value.len() as u64 > MAX {
-            return Self::default();
+        if (&file).take(MAX + 1).read_to_string(&mut value).is_err() || value.len() as u64 > MAX {
+            return None;
         }
-        Self::parse(&value).unwrap_or_default()
+        Some((Self::parse(&value)?, file))
     }
 
     fn parse(value: &str) -> Option<Self> {
@@ -478,6 +482,8 @@ fn resynchronize(
 
 pub(super) struct Devices {
     selectors: Vec<DeviceSelector>,
+    // An active seat lease pins one issuance, even across in-place node reuse.
+    issued: Option<Targets>,
     opened: BTreeMap<PathBuf, Device>,
     next_scan: Option<Instant>,
     failed: BTreeSet<PathBuf>,
@@ -492,6 +498,7 @@ impl Devices {
     pub fn new(selectors: Vec<DeviceSelector>) -> Self {
         Self {
             selectors,
+            issued: None,
             opened: BTreeMap::new(),
             next_scan: None,
             failed: BTreeSet::new(),
@@ -501,6 +508,23 @@ impl Devices {
             ordered: Vec::new(),
             raw_events: Vec::new(),
         }
+    }
+
+    pub fn issue(&mut self, targets: Targets) {
+        self.issued = Some(targets);
+        self.next_scan = None;
+        self.failed.clear();
+    }
+
+    pub fn detach(&mut self) -> Vec<PhysicalEvent> {
+        self.next_scan = None;
+        self.failed.clear();
+        std::mem::take(&mut self.opened)
+            .into_values()
+            .map(|device| PhysicalEvent::Disconnect {
+                device: device.info.id,
+            })
+            .collect()
     }
 
     pub fn fds(&self) -> impl Iterator<Item = libc::c_int> + '_ {
@@ -518,6 +542,18 @@ impl Devices {
     pub fn scan_wait(&self, now: Instant) -> Duration {
         self.next_scan
             .map_or(Duration::ZERO, |next| next.saturating_duration_since(now))
+    }
+
+    pub fn pair_ready(&self) -> bool {
+        self.issued.as_ref().is_none_or(|targets| {
+            self.opened.len() == 2
+                && targets.0.len() == 2
+                && targets.0.values().all(|target| {
+                    self.opened.get(&target.node).is_some_and(|device| {
+                        device.identity == target.identity && device.raw.is_grabbed()
+                    })
+                })
+        })
     }
 
     pub fn native_source(&self) -> Result<(NativeSource, gamepad::Controls), OutputLoss> {
@@ -632,14 +668,7 @@ impl Devices {
             return Vec::new();
         }
         self.selectors = selectors;
-        self.next_scan = None;
-        self.failed.clear();
-        std::mem::take(&mut self.opened)
-            .into_values()
-            .map(|device| PhysicalEvent::Disconnect {
-                device: device.info.id,
-            })
-            .collect()
+        self.detach()
     }
 
     pub fn calibrate(
@@ -778,6 +807,19 @@ impl Devices {
             }
             true
         });
+        // A login grant covers a pair. Never expose one half (even Home or a
+        // keyboard shortcut) while the other half cannot be grabbed. Carry
+        // only disconnects/errors across this boundary and retry at scan cadence.
+        if !self.pair_ready() {
+            self.ordered.clear();
+            out.retain(|ev| matches!(ev, Err(_) | Ok(PhysicalEvent::Disconnect { .. })));
+            for (_, device) in std::mem::take(&mut self.opened) {
+                out.push(Ok(PhysicalEvent::Disconnect {
+                    device: device.info.id,
+                }));
+            }
+            return out;
+        }
         // The two InputPlumber nodes can report different keys in the same poll.
         // Deliver a modifier edge before a later control edge regardless of fd order.
         self.ordered
@@ -796,13 +838,20 @@ impl Devices {
             .filter(|path| is_event(path))
             .collect();
         let sys = Path::new(SYS_INPUT);
-        let targets = Targets::load(&self.selectors);
+        let loaded;
+        let targets = match &self.issued {
+            Some(t) => t,
+            None => {
+                loaded = Targets::load(&self.selectors);
+                &loaded
+            }
+        };
         let selectors = &self.selectors;
         self.failed.retain(|path| paths.contains(path));
         self.opened.retain(|path, device| {
             let same = paths.contains(path)
                 && fs::metadata(path).is_ok_and(|meta| NodeId::from(meta) == device.identity)
-                && selector_path(path, &selectors[device.selector], &targets, sys);
+                && selector_path(path, &selectors[device.selector], targets, sys);
             if !same {
                 out.push(Ok(PhysicalEvent::Disconnect {
                     device: device.info.id,
@@ -817,7 +866,7 @@ impl Devices {
             // Opening unrelated evdev nodes can wake I2C sensors and block
             // the output thread for hundreds of milliseconds. Use sysfs as
             // a negative filter only. Always verify the opened fd again.
-            if !candidate(&path, &self.selectors, &targets, sys) {
+            if !candidate(&path, &self.selectors, targets, sys) {
                 continue;
             }
             let raw = match RawDevice::open(&path) {
@@ -827,7 +876,7 @@ impl Devices {
                         selector
                             .path
                             .as_ref()
-                            .is_some_and(|_| selector_path(&path, selector, &targets, sys))
+                            .is_some_and(|_| selector_path(&path, selector, targets, sys))
                     }) && self.failed.insert(path.clone())
                     {
                         out.push(Err(format!("open {}: {error}", path.display())));
@@ -851,7 +900,7 @@ impl Devices {
             let Some((index, selector)) =
                 self.selectors.iter().enumerate().find(|(_, selector)| {
                     matches(&raw, selector)
-                        && selector_path(&path, selector, &targets, sys)
+                        && selector_path(&path, selector, targets, sys)
                         && targets
                             .target(selector)
                             .is_none_or(|target| target.identity == identity)

@@ -2,6 +2,8 @@
 //! exiting does not imply the end of the application.
 #[cfg(test)]
 mod steam_list_tests;
+#[cfg(test)]
+mod steam_runtime_tests;
 use crate::db::{Paths, Record};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::{
@@ -196,6 +198,7 @@ type SteamGroups = (Vec<Process>, HashMap<String, Vec<Process>>);
 #[derive(Default)]
 struct Steam {
     client: Option<SteamClient>,
+    lease: Option<launch::SteamClientLease>,
     live: bool,
     ready: bool,
     shutdown: bool,
@@ -249,7 +252,11 @@ pub(crate) fn reason(e: launch::LauncherError) -> &'static str {
     use launch::LauncherError::*;
     match e {
         ControllerIsolation => "无法建立独立手柄环境，请检查 Bubblewrap",
+        RuntimeUnavailable if launch::gamescope_x86() => {
+            "未找到完整的 Proton 和 Steam Linux Runtime，请在运行器检查中查看"
+        }
         RuntimeUnavailable => "未找到可用的 Proton ARM64 和 Steam Linux Runtime 4",
+        RuntimeApprovalRequired => "请先在游戏设置中确认 Proton 运行器",
         RuntimeUpdating => "运行器正在更新，请稍后重试",
         RuntimeChanged => "运行器版本已变化，请在游戏设置中重新确认",
         PrefixUnavailable => "无法打开独立前缀",
@@ -289,9 +296,9 @@ fn start_game(
         wdeck_archive_ui::before_launch_with_origin(&paths.saves, g.id, &roots, g.origin.as_ref())
             .map_err(|_| "存档占用或上次恢复尚未完成")?;
     let runner = match g.runner {
-        Runner::Proton => launch::Runner::ProtonArm64 {
-            steam_root: launch::default_steam_root().ok_or("未找到运行器目录")?,
-        },
+        Runner::Proton => launch::Runner::proton_for_current_session(
+            launch::default_steam_root().ok_or("未找到运行器目录")?,
+        ),
         Runner::Native => launch::Runner::Native,
         Runner::Java => launch::Runner::Java {
             executable: if r.options.java.is_empty() {
@@ -371,17 +378,36 @@ impl Steam {
         }
         Ok(self.client.as_mut().unwrap())
     }
+    fn start_client(&mut self) -> launch::Result<SteamStatus> {
+        let lease = self.lease.clone();
+        let follow_existing = launch::gamescope_x86() && self.live;
+        let client = self.init()?;
+        if follow_existing {
+            if let Some(lease) = lease {
+                client.require_ready(&lease)?;
+                return Ok(SteamStatus::Ready {
+                    client: lease.client,
+                });
+            }
+            return match client.status()? {
+                state @ (SteamStatus::Ready { .. } | SteamStatus::Starting) => Ok(state),
+                _ => Err(launch::LauncherError::SteamExternalClient),
+            };
+        }
+        client.start()
+    }
+
     fn start(&mut self, game: Option<SteamOpen>, tx: &Sender<Update>) -> launch::Result<()> {
-        let manager = game.is_none();
         if self.shutdown || game.is_some() && self.pending.is_some() {
             return Err(launch::LauncherError::SteamBusy);
         }
-        let client = self.init()?;
-        let state = if manager {
-            client.manage()?
-        } else {
-            client.start()?
-        };
+        let state = self.start_client()?;
+        if game.is_none() {
+            if let SteamStatus::Ready { client } = state {
+                self.init()?
+                    .open_library_before(client, Instant::now() + LAUNCH_TIMEOUT)?;
+            }
+        }
         if state == SteamStatus::Starting {
             self.starting(tx);
         }
@@ -395,9 +421,8 @@ impl Steam {
         if self.shutdown || Instant::now() >= deadline {
             return Err(launch::LauncherError::SteamNotReady);
         }
-        let client = self.init()?;
-        match client.start()? {
-            SteamStatus::Ready { client: owner } => client.open_library_before(owner, deadline)?,
+        match self.start_client()? {
+            SteamStatus::Ready { client } => self.init()?.open_library_before(client, deadline)?,
             SteamStatus::Starting => {
                 self.library = Some(deadline);
                 self.starting(tx);
@@ -415,6 +440,18 @@ impl Steam {
         let Some(client) = self.client.as_mut() else {
             return Err(launch::LauncherError::SteamNotReady);
         };
+        if launch::gamescope_x86() {
+            let lease = self
+                .lease
+                .as_ref()
+                .filter(|lease| {
+                    lease.client == request.receipt.client && lease.root.path() == request.root()
+                })
+                .ok_or(launch::LauncherError::SteamActivityUnknown)?;
+            if launch::steam_root_state().ready() != Some(&lease.root) {
+                return Err(launch::LauncherError::SteamActivityUnknown);
+            }
+        }
         request.verify()?;
         client.install_in_client(
             request.receipt.app,
@@ -491,7 +528,11 @@ impl Steam {
     // Only an explicit detach can invalidate the old client's game groups.
     fn monitor_failed(&mut self, tx: &Sender<Update>, error: launch::LauncherError) {
         self.invalidate(tx);
-        if error == launch::LauncherError::SteamExternalClient {
+        if error == launch::LauncherError::SteamExternalClient
+            || (launch::gamescope_x86()
+                && !self.ready
+                && error == launch::LauncherError::SteamNotReady)
+        {
             self.detach(tx);
         }
         let _ = tx.send(Update::Warning(reason(error)));
@@ -513,6 +554,14 @@ impl Steam {
             }
         }
     }
+    fn retire_previous(&mut self, tx: &Sender<Update>) {
+        self.lease = None;
+        self.library = None;
+        if let Some(request) = self.pending.take() {
+            let _ = tx.send(request.result(Some("Steam 客户端已更换，请重新打开游戏")));
+        }
+        self.invalidate(tx);
+    }
     fn poll(&mut self, tx: &Sender<Update>) -> launch::Result<()> {
         self.expire_pending(tx, Instant::now());
         if !self.live {
@@ -526,8 +575,15 @@ impl Steam {
         let Some(client) = self.client.as_mut() else {
             return Ok(());
         };
-        let owner = match client.status()? {
+        let observation = client.observe()?;
+        match observation.status {
             SteamStatus::Starting => {
+                if self.lease.is_some() {
+                    if launch::gamescope_x86() {
+                        return Err(launch::LauncherError::SteamExternalClient);
+                    }
+                    self.retire_previous(tx);
+                }
                 self.starting(tx);
                 return Ok(());
             }
@@ -540,24 +596,43 @@ impl Steam {
                 self.detach(tx);
                 return Ok(());
             }
-            SteamStatus::Ready { client } => client,
+            SteamStatus::Ready { .. } => {}
+        }
+        let Some(lease) = observation.lease else {
+            return Err(launch::LauncherError::SteamNotReady);
         };
-        if let Some(Err(error)) = self
-            .library
-            .take()
-            .map(|deadline| client.open_library_before(owner, deadline))
+        if self
+            .lease
+            .as_ref()
+            .is_some_and(|previous| *previous != lease)
         {
-            let _ = tx.send(Update::Warning(reason(error)));
+            if launch::gamescope_x86() {
+                return Err(launch::LauncherError::SteamExternalClient);
+            }
+            self.retire_previous(tx);
+        }
+        self.lease = Some(lease.clone());
+        let client = self
+            .client
+            .as_mut()
+            .ok_or(launch::LauncherError::SteamNotReady)?;
+        if let Some(deadline) = self.library.take() {
+            if let Err(error) = client.open_library_for(&lease, deadline) {
+                if error == launch::LauncherError::SteamExternalClient {
+                    return Err(error);
+                }
+                let _ = tx.send(Update::Warning(reason(error)));
+            }
         }
         if let Some(request) = self.pending.take() {
             let action = if Instant::now() >= request.deadline {
                 Err(launch::LauncherError::SteamNotReady)
             } else if request.installed {
                 client
-                    .open_app_before(&request.app, request.deadline)
+                    .open_app_for(&lease, &request.app, request.deadline)
                     .map(|_| ())
             } else {
-                client.show_install_before(&request.app, request.deadline)
+                client.show_install_for(&lease, &request.app, request.deadline)
             };
             if let Err(e) = action {
                 if e == launch::LauncherError::SteamExternalClient {
@@ -580,8 +655,8 @@ impl Steam {
         }
         let mut clients = vec![];
         let mut games = HashMap::<String, Vec<Process>>::new();
-        let (owned, isolated) = client.owned_processes_with_runs()?;
-        for p in owned {
+        let isolated = observation.isolated;
+        for p in observation.processes {
             if p.evidence.matched_by == ProcessMatch::SteamClient {
                 clients.push(p.evidence.identity);
             } else if let Some(app) = p.app_id {
@@ -620,7 +695,7 @@ impl Steam {
             self.ready = true;
             let _ = tx.send(Update::Steam {
                 ready: true,
-                owner,
+                owner: lease.client,
                 clients,
                 games,
                 isolated,

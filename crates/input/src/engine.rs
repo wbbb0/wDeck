@@ -575,6 +575,12 @@ impl Engine {
         }
     }
 
+    pub(crate) fn disconnect_all(&mut self, now: Instant) {
+        while let Some((&device, _)) = self.devices.first_key_value() {
+            self.physical(PhysicalEvent::Disconnect { device }, now);
+        }
+    }
+
     pub fn close_gate(&mut self) {
         self.revoke_mapped(false);
         self.keyboard_pending_until = None;

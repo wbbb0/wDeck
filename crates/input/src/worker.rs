@@ -55,7 +55,7 @@ impl InputWorker {
 pub fn spawn(options: InputOptions) -> io::Result<InputWorker> {
     #[cfg(target_os = "linux")]
     {
-        start(crate::linux::LinuxBackend::new(options))
+        start(crate::linux::LinuxBackend::new(options)?)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -79,6 +79,14 @@ pub fn spawn_simulated() -> io::Result<(InputWorker, Sender<PhysicalEvent>, Rece
 }
 
 pub(crate) trait Backend: Send + 'static {
+    fn seat_active(&self) -> bool {
+        true
+    }
+    fn seat_revoked(&mut self) -> bool {
+        false
+    }
+    fn detach_seat(&mut self) {}
+    fn released_seat(&mut self, _clean: bool) {}
     #[cfg(target_os = "linux")]
     fn set_wake(&mut self, _wake: Arc<crate::wake::Wake>) {}
     #[cfg(target_os = "linux")]
@@ -190,10 +198,11 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
             let mut next_command = None;
             let mut mapped_frame = Vec::new();
             let mut next_keyboard_focus_check = Instant::now();
-            loop {
+            'input: loop {
                 #[cfg(target_os = "linux")]
                 wake.clear();
                 let now = Instant::now();
+                refresh_seat(&mut engine, &mut backend, &event_tx, now);
                 let mut command_count = 0;
                 let mut stop = false;
                 for _ in 0..128 {
@@ -208,6 +217,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                         Err(mpsc::TryRecvError::Empty) => break,
                         Ok(command) => command,
                     };
+                    refresh_seat(&mut engine, &mut backend, &event_tx, now);
                     handle(&mut engine, &mut backend, &event_tx, command, now);
                     command_count += 1;
                 }
@@ -215,6 +225,11 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                     break;
                 }
                 let batch = backend.poll(now);
+                if refresh_seat(&mut engine, &mut backend, &event_tx, now) {
+                    // Discard the entire old batch, including partial mapped reports.
+                    mapped_frame.clear();
+                    continue;
+                }
                 let mut output_fault = backend.take_output_fault();
                 if output_fault.is_some() {
                     engine.close_gate();
@@ -245,6 +260,17 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                 engine.tick_timeouts(now);
                 let mut frame_device = None;
                 for event in batch {
+                    // A large burst can span a login transition. Each mapped
+                    // report is atomic, and native reports can emit directly.
+                    if matches!(
+                        event,
+                        Ok(PhysicalEvent::MappedFrameEnd { .. }
+                            | PhysicalEvent::NativeControl { .. })
+                    ) && refresh_seat(&mut engine, &mut backend, &event_tx, now)
+                    {
+                        mapped_frame.clear();
+                        continue 'input;
+                    }
                     match event {
                         Ok(PhysicalEvent::Disconnect { .. }) => (),
                         Ok(PhysicalEvent::Connect { ref info, .. })
@@ -315,6 +341,10 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                             break;
                         }
                     }
+                }
+                if refresh_seat(&mut engine, &mut backend, &event_tx, now) {
+                    mapped_frame.clear();
+                    continue;
                 }
                 engine.tick_game_output(now);
                 engine.repeat_navigation(now);
@@ -463,6 +493,31 @@ fn route_gamepad(
     sync_gamepad(engine, backend, now, false)
 }
 
+fn refresh_seat(
+    engine: &mut Engine,
+    backend: &mut impl Backend,
+    events: &Sender<InputEvent>,
+    now: Instant,
+) -> bool {
+    if !backend.seat_revoked() {
+        return false;
+    }
+    // The engine may already have consumed part of a report, or a scan may
+    // have removed an fd whose Disconnect is still in the discarded batch.
+    engine.disconnect_all(now);
+    engine.private_route.wanted = false;
+    // poll() may have detected the same removal just before the watch fired.
+    // Its fault belongs to the discarded grant, never to a subsequent one.
+    let reason = match backend.take_output_fault() {
+        Some(reason @ OutputLoss::Backend(_)) => reason,
+        _ => OutputLoss::Device("controller lease withdrawn".into()),
+    };
+    let clean = fault(engine, backend, events, reason);
+    backend.detach_seat();
+    backend.released_seat(clean);
+    true
+}
+
 fn handle(
     engine: &mut Engine,
     backend: &mut impl Backend,
@@ -471,6 +526,14 @@ fn handle(
     now: Instant,
 ) {
     let result = match command {
+        InputCommand::TouchKey { .. }
+        | InputCommand::BottomAction { .. }
+        | InputCommand::BottomEditorKey { .. }
+        | InputCommand::RouteGamepad { pad: Some(_), .. }
+            if !backend.seat_active() =>
+        {
+            return
+        }
         InputCommand::SuspendFocus { generation }
             if engine.begin_focus(generation)
                 || (generation == engine.generation
@@ -709,7 +772,7 @@ fn fault(
     backend: &mut impl Backend,
     events: &Sender<InputEvent>,
     reason: OutputLoss,
-) {
+) -> bool {
     engine.close_gate();
     engine.pending = false;
     // These actions may have been queued before the route failed.
@@ -719,6 +782,8 @@ fn fault(
             InputEvent::Navigate { pressed: true, .. }
                 | InputEvent::KeyboardPad { pressed: true, .. }
                 | InputEvent::KeyboardCaptureReady { .. }
+                | InputEvent::Home { .. }
+                | InputEvent::QuickAccess { .. }
                 | InputEvent::BottomEditorContact { .. }
                 | InputEvent::BottomEditorKey { .. }
                 | InputEvent::System { .. }
@@ -740,6 +805,7 @@ fn fault(
     // Try to neutralize the previously owned output before closing the lease.
     let neutralize = drain(engine, backend, events);
     let fence = backend.fence();
+    let clean = gamepad.is_ok() && fence.is_ok() && neutralize.is_ok();
     let reason = [gamepad, fence, neutralize]
         .into_iter()
         .find_map(|result| result.err().filter(|error| !error.target_invalid()))
@@ -748,11 +814,36 @@ fn fault(
         generation: engine.generation,
         reason,
     });
+    clean
 }
 
 #[cfg(test)]
 mod fault_tests {
     use super::*;
+
+    #[test]
+    fn losing_output_discards_queued_shortcuts() {
+        let (send, recv) = mpsc::channel();
+        let mut engine = Engine::default();
+        engine.event(InputEvent::QuickAccess {
+            generation: 0,
+            fn_held: false,
+        });
+        engine.event(InputEvent::Home {
+            generation: 0,
+            action: HomeAction::ShowHome,
+        });
+        assert!(fault(
+            &mut engine,
+            &mut FailingOutput::default(),
+            &send,
+            OutputLoss::Device("withdrawn".into())
+        ));
+        assert!(matches!(
+            recv.try_iter().collect::<Vec<_>>().as_slice(),
+            [InputEvent::OutputLost { .. }]
+        ));
+    }
 
     #[derive(Default)]
     struct FailingOutput {

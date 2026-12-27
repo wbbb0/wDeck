@@ -858,13 +858,21 @@ impl Device {
         Err(DeviceError::Changed)
     }
 
-    fn ensure_active(&self) -> Result<()> {
+    /// Validate the active logind seat, then a caller-owned scope (e.g. an input
+    /// authorization). Consume the original deadline *after* both checks.
+    /// Call on a worker immediately before dispatching an external operation.
+    pub fn active_for(&self, still_current: impl FnOnce() -> bool) -> bool {
+        self.verify_session()
+            .is_ok_and(|permit| still_current() && permit.consume().is_ok())
+    }
+
+    fn verify_session(&self) -> Result<command::WritePermit> {
         let session = self.session.as_ref().ok_or(DeviceError::Inactive)?;
-        command::backend::<Value>(
-            json!({"op":"session","session":session}),
-            Duration::from_secs(5),
-        )
-        .map(|_| ())
+        command::session_write_permit(session)
+    }
+
+    fn ensure_active(&self) -> Result<()> {
+        self.verify_session()?.consume()
     }
 
     fn backend_write<T: DeserializeOwned>(

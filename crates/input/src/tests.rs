@@ -1414,11 +1414,15 @@ fn worker_acknowledges_stop_after_releasing_output() {
         }
     };
     worker
-        .send(InputCommand::BeginFocus { generation: 1 })
+        .send(InputCommand::BeginFocus {
+            generation: 1,
+            seat_sequence: None,
+        })
         .unwrap();
     read(&InputEvent::Stopped { generation: 1 });
     worker
         .send(InputCommand::ConfirmFocus {
+            seat_sequence: None,
             generation: 1,
             target: GAME,
             preset: Preset::default(),
@@ -1450,7 +1454,10 @@ fn worker_acknowledges_stop_after_releasing_output() {
         .unwrap();
     assert_eq!(output.recv_timeout(timeout).unwrap(), key(Key::Enter, true));
     worker
-        .send(InputCommand::BeginFocus { generation: 2 })
+        .send(InputCommand::BeginFocus {
+            generation: 2,
+            seat_sequence: None,
+        })
         .unwrap();
     read(&InputEvent::Stopped { generation: 2 });
     assert_eq!(output.try_recv().unwrap(), key(Key::Enter, false));

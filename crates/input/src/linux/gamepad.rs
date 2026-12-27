@@ -473,6 +473,7 @@ struct Feedback {
     alive: AtomicBool,
     settled: AtomicU64,
     cleanup_failed: AtomicU64,
+    source_removed: AtomicU64,
     request: Mutex<FeedbackRequest>,
 }
 
@@ -491,17 +492,24 @@ pub(super) struct Retiring {
 }
 
 impl Retiring {
-    pub fn settled(&self, now: Instant) -> io::Result<bool> {
+    pub fn settled(&self, now: Instant, accept_removed_source: bool) -> io::Result<bool> {
         let feedback = &self.pad.feedback;
-        if feedback.cleanup_failed.load(Ordering::Acquire) == self.serial {
-            return Err(io::Error::other(
-                "physical Xbox rumble could not be stopped",
-            ));
-        }
+        // When the worker just exited, observe its last completion before
+        // deciding that no further cleanup result can arrive.
+        let alive = feedback.alive.load(Ordering::Acquire);
         if feedback.settled.load(Ordering::Acquire) >= self.serial {
-            return Ok(true);
+            let failed = feedback.cleanup_failed.load(Ordering::Acquire) == self.serial;
+            let removed = accept_removed_source
+                && feedback.source_removed.load(Ordering::Acquire) == self.serial;
+            return if failed && !removed {
+                Err(io::Error::other(
+                    "physical Xbox rumble could not be stopped",
+                ))
+            } else {
+                Ok(true)
+            };
         }
-        if !feedback.alive.load(Ordering::Acquire) || now >= self.deadline {
+        if !alive || now >= self.deadline {
             self.pad.invalidate();
             return Err(io::Error::other(
                 "physical Xbox rumble cleanup did not finish",
@@ -519,6 +527,7 @@ impl Feedback {
             alive: AtomicBool::new(true),
             settled: AtomicU64::new(0),
             cleanup_failed: AtomicU64::new(0),
+            source_removed: AtomicU64::new(0),
             request: Mutex::default(),
         })
     }
@@ -534,6 +543,15 @@ impl Feedback {
     fn notify_input(&self) {
         if let Some(wake) = &self.request.lock().unwrap().input_wake {
             wake.notify();
+        }
+    }
+
+    fn finish_stop(&self, serial: u64, stopped: io::Result<()>) {
+        if let Err(error) = stopped {
+            if error.raw_os_error() == Some(libc::ENODEV) {
+                self.source_removed.store(serial, Ordering::Release);
+            }
+            self.cleanup_failed.store(serial, Ordering::Release);
         }
     }
 
@@ -560,11 +578,8 @@ fn service_feedback(device: &mut VirtualDevice, feedback: &Feedback) {
         };
         if serial != next {
             source = None;
-            let stopped = playing
-                .as_mut()
-                .is_none_or(|(_, effect)| effect.stop().is_ok());
-            if !stopped {
-                feedback.cleanup_failed.store(next, Ordering::Release);
+            if let Some((_, effect)) = &mut playing {
+                feedback.finish_stop(next, effect.stop());
             }
             // Erasing an effect can itself emit a stop. Finish that work before
             // another private Xbox route may use this physical controller.
@@ -659,11 +674,9 @@ fn service_feedback(device: &mut VirtualDevice, feedback: &Feedback) {
     }
     let stopped = playing
         .take()
-        .is_none_or(|(_, mut effect)| effect.stop().is_ok());
+        .map_or(Ok(()), |(_, mut effect)| effect.stop());
     let serial = feedback.request.lock().unwrap().serial;
-    if !stopped {
-        feedback.cleanup_failed.store(serial, Ordering::Release);
-    }
+    feedback.finish_stop(serial, stopped);
     feedback.settled.store(serial, Ordering::Release);
 }
 
@@ -840,6 +853,17 @@ mod tests {
     }
 
     #[test]
+    fn physical_stop_evidence_distinguishes_a_removed_device_from_an_io_failure() {
+        let feedback = Feedback::new().unwrap();
+        feedback.finish_stop(1, Err(io::Error::from_raw_os_error(libc::ENODEV)));
+        assert_eq!(feedback.source_removed.load(Ordering::Acquire), 1);
+        assert_eq!(feedback.cleanup_failed.load(Ordering::Acquire), 1);
+        feedback.finish_stop(2, Err(io::Error::from_raw_os_error(libc::EIO)));
+        assert_eq!(feedback.source_removed.load(Ordering::Acquire), 1);
+        assert_eq!(feedback.cleanup_failed.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
     #[ignore = "requires an isolated Linux uinput environment and WDECK_TEST_UINPUT=1"]
     fn kernel_xbox_reports_and_foreground_rumble() {
         if std::env::var("WDECK_TEST_UINPUT").as_deref() != Ok("1") {
@@ -929,7 +953,7 @@ mod tests {
         ));
         let retiring = pad.stop_feedback(wake.clone()).unwrap();
         let mut fds = [readable(wake.fd())];
-        while !retiring.settled(Instant::now()).unwrap() {
+        while !retiring.settled(Instant::now(), false).unwrap() {
             wait(&mut fds, Some(Duration::from_millis(50))).unwrap();
             wake.clear();
         }
@@ -945,6 +969,22 @@ mod tests {
         {
             // EVIOCRMFF may deliver its own stop in addition to the explicit stop.
             assert!(matches!(event, Motor::Play(0)), "{event:?}");
+        }
+        let removed = FakeMotor::start();
+        pad.play_on(Some(removed.fd.clone()), wake.clone());
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            effect.play(1).unwrap();
+            match removed.events.recv_timeout(Duration::from_millis(50)) {
+                Ok(Motor::Play(1)) => break,
+                unexpected => assert!(Instant::now() < until, "{unexpected:?}"),
+            }
+        }
+        drop(removed);
+        let retiring = pad.stop_feedback(wake.clone()).unwrap();
+        while !retiring.settled(Instant::now(), true).unwrap() {
+            wait(&mut fds, Some(Duration::from_millis(50))).unwrap();
+            wake.clear();
         }
         drop(effect);
         pad.invalidate();

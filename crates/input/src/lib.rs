@@ -203,6 +203,8 @@ pub enum InputCommand {
     SetMainAwake(bool),
     BeginFocus {
         generation: u64,
+        /// Active seat observation used by the session when requesting focus.
+        seat_sequence: Option<u64>,
     },
     /// Stop all output for a native menu or an unmanaged switch-only window.
     /// Only global Home/QuickAccess gestures remain available. A ready event
@@ -212,6 +214,7 @@ pub enum InputCommand {
     },
     ConfirmFocus {
         generation: u64,
+        seat_sequence: Option<u64>,
         target: Target,
         preset: Preset,
         /// Reserve the new target for keyboard navigation before opening its input route.
@@ -277,6 +280,7 @@ pub enum InputCommand {
 pub enum OutputLoss {
     TargetGone,
     FocusChanged,
+    SeatUnavailable,
     Device(String),
     Backend(String),
 }
@@ -322,8 +326,64 @@ impl PadState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SeatActivityState {
+    Active,
+    Inactive,
+    Unknown,
+}
+
+/// Proof of the currently observed Ally authorization. A device pair has a
+/// separate lease. Sleeping must recheck this proof immediately before dispatch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SeatTicket {
+    pid: i32,
+    start: u64,
+    root: (u64, u64),
+    revision: u64,
+}
+
+impl SeatTicket {
+    pub fn still_active(self) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        return linux::ticket_active(self);
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        false
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SeatActivity {
+    pub sequence: u64,
+    pub state: SeatActivityState,
+    pub observed_at: std::time::Instant,
+    ticket: Option<SeatTicket>,
+    published: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl SeatActivity {
+    pub fn ticket(&self) -> Option<SeatTicket> {
+        self.ticket
+    }
+
+    /// A check against the input publisher, including edges still queued
+    /// behind another worker's reply. Consume historical events in order
+    /// for timing and cleanup even if they are no longer current.
+    pub fn current(&self) -> bool {
+        self.published.load(std::sync::atomic::Ordering::Acquire) == self.sequence
+    }
+}
+
+impl PartialEq for SeatActivity {
+    fn eq(&self, other: &Self) -> bool {
+        self.sequence == other.sequence && std::sync::Arc::ptr_eq(&self.published, &other.published)
+    }
+}
+impl Eq for SeatActivity {}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
+    SeatActivity(SeatActivity),
     MainGate {
         awake: bool,
     },

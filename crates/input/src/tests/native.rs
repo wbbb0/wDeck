@@ -74,7 +74,7 @@ fn source(s: &DeviceSelector, keys: &[u16], kind: &str, manifest: &mut String) -
     ));
     d
 }
-fn expect(w: &InputWorker, f: impl Fn(&InputEvent) -> bool) {
+fn expect(w: &InputWorker, f: impl Fn(&InputEvent) -> bool) -> InputEvent {
     let end = Instant::now() + Duration::from_secs(3);
     loop {
         let ev = w
@@ -82,7 +82,7 @@ fn expect(w: &InputWorker, f: impl Fn(&InputEvent) -> bool) {
             .recv_timeout(end.saturating_duration_since(Instant::now()))
             .unwrap();
         if f(&ev) {
-            return;
+            return ev;
         }
         match ev {
             InputEvent::OutputLost { .. } | InputEvent::Error { .. } => panic!("{ev:?}"),
@@ -121,6 +121,34 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             .arg(runtime.path().join("stop")).spawn().unwrap());
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         if let Some(watcher) = controller.as_ref() {
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", watcher.id())).unwrap();
+            let start = stat
+                .rsplit_once(')')
+                .unwrap()
+                .1
+                .split_ascii_whitespace()
+                .nth(19)
+                .unwrap();
+            let mut time = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            assert_eq!(
+                unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) },
+                0
+            );
+            let since = time.tv_sec * 1_000_000_000 + time.tv_nsec;
+            let run = runtime.path().join("wdeck");
+            std::fs::create_dir_all(&run).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let marker = run.join("controller-seat");
+            std::fs::write(
+                &marker,
+                format!("seat1 {} {start} 1 active {since} 0\n", watcher.id()),
+            )
+            .unwrap();
+            std::fs::set_permissions(marker, std::fs::Permissions::from_mode(0o600)).unwrap();
             child
                 .env("WDECK_PLATFORM", "gamescope-x86_64")
                 .env("WDECK_CONTROLLER_PID", watcher.id().to_string());
@@ -164,7 +192,7 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
         &mut m,
     );
     let path = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap()).join("wdeck");
-    fs::create_dir(&path).unwrap();
+    fs::create_dir_all(&path).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(path.join("controller-targets"), &m).unwrap();
     fs::set_permissions(
@@ -214,6 +242,19 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
         devices: s[..2].to_vec(),
     })
     .unwrap();
+    let seat_sequence = std::cell::Cell::new(None);
+    let expect_seat = |state| {
+        let InputEvent::SeatActivity(activity) = expect(
+            &w,
+            |event| matches!(event, InputEvent::SeatActivity(activity) if activity.state == state),
+        ) else {
+            unreachable!()
+        };
+        seat_sequence.set(activity.ticket().map(|_| activity.sequence));
+    };
+    if seat {
+        expect_seat(SeatActivityState::Active);
+    }
     if let Some(blocker) = blocker {
         expect(&w, |e| {
             matches!(
@@ -257,7 +298,10 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
     let held = |i: usize| read[i].get_key_state().unwrap().contains(KeyCode(304));
     let focus = |g: u64, i: usize| {
         let window = windows[i];
-        send(Cmd::BeginFocus { generation: g });
+        send(Cmd::BeginFocus {
+            generation: g,
+            seat_sequence: seat_sequence.get(),
+        });
         expect(&w, |e| *e == InputEvent::Stopped { generation: g });
         assert!(!held(1 - i));
         assert!(!keys_down(), "departing window left injected keys held");
@@ -307,6 +351,7 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             }
         }
         send(Cmd::ConfirmFocus {
+            seat_sequence: seat_sequence.get(),
             generation: g,
             target: Target::Game { window },
             preset,
@@ -462,14 +507,49 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             fs::set_permissions(&stage, fs::Permissions::from_mode(0o600)).unwrap();
             fs::rename(&stage, &manifest).unwrap();
         };
-        for round in 0..3 {
+        let authority = path.join("controller-seat");
+        let initial = fs::read_to_string(&authority).unwrap();
+        let fields: Vec<_> = initial.split_ascii_whitespace().collect();
+        let publish = |revision, state, loss: Option<i64>| {
+            let mut current = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            assert_eq!(
+                unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut current) },
+                0
+            );
+            let now = current.tv_sec * 1_000_000_000 + current.tv_nsec;
+            let lost = loss.unwrap_or(now);
+            fs::write(
+                &stage,
+                format!(
+                    "seat1 {} {} {revision} {state} {now} {lost}\n",
+                    fields[1], fields[2]
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&stage, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::rename(&stage, &authority).unwrap();
+            lost
+        };
+        let mut lost = None;
+        for round in 0..4 {
             let meta = fs::metadata(&manifest).unwrap();
             let expected = format!("neutral {} {}\n", meta.dev(), meta.ino());
             let start = Instant::now();
             match round {
                 0 => fs::remove_file(&manifest).unwrap(),
                 1 => replace(),
-                _ => fs::write(path.parent().unwrap().join("stop"), b"").unwrap(),
+                2 => {
+                    lost = Some(publish(2, "inactive", None));
+                    fs::remove_file(&manifest).unwrap();
+                    expect_seat(SeatActivityState::Inactive);
+                }
+                _ => {
+                    fs::write(path.parent().unwrap().join("stop"), b"").unwrap();
+                    expect_seat(SeatActivityState::Unknown);
+                }
             }
             for _ in 0..2 {
                 expect(&w, |e| matches!(e, InputEvent::DeviceRemoved { .. }));
@@ -477,10 +557,10 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             expect(&w, |e| {
                 matches!(
                     e,
-                    InputEvent::OutputLost {
-                        reason: OutputLoss::Device(_),
-                        ..
-                    }
+                    InputEvent::OutputLost { reason: OutputLoss::Device(_), .. } if round < 2
+                ) || matches!(
+                    e,
+                    InputEvent::OutputLost { reason: OutputLoss::SeatUnavailable, .. } if round >= 2
                 )
             });
             while fs::read_to_string(&ack).ok().as_ref() != Some(&expected) {
@@ -507,6 +587,10 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
                 replace();
             }
             if round == 2 {
+                publish(3, "active", lost);
+                expect_seat(SeatActivityState::Active);
+            }
+            if round == 3 {
                 thread::sleep(Duration::from_millis(900));
                 assert!(!w
                     .events
@@ -517,7 +601,7 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             for _ in 0..2 {
                 expect(&w, |e| matches!(e, InputEvent::DeviceAdded(_)));
             }
-            focus(11 + round, 1);
+            focus(if round == 2 { 14 } else { 11 + round }, 1);
             active(false);
             assert!(!held(1));
             xb.emit(&[key(0)]).unwrap();

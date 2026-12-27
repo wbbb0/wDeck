@@ -69,7 +69,8 @@ impl Core {
             return;
         }
         let now = Instant::now();
-        let covered = self.done
+        let covered = !self.monitor.seat.active()
+            || self.done
             || self.control.transition.is_some()
             || covered_by_system(&self.control.idle, &self.control.keyboard, now);
         let owner = candidate(&self.focus, covered).filter(|target| {
@@ -89,6 +90,16 @@ impl Core {
 impl Clock {
     pub(super) fn recheck(&mut self) {
         self.verified = None;
+    }
+
+    pub(super) fn pause_for_seat(&mut self, db: &Connection, observed_at: Instant) {
+        if let Some(interval) = self.active {
+            let end = observed_at
+                .min(Instant::now())
+                .max(interval.unpersisted_since)
+                .max(interval.started);
+            self.observe(db, None, end);
+        }
     }
 
     fn verify(&mut self, ui: &Clients, tasks: &Tasks, epoch: u64, target: &Target) -> Option<Uuid> {

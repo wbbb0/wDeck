@@ -337,6 +337,34 @@ class StateTests(unittest.TestCase):
         self.assertFalse(grant.sleeping)
         self.assertEqual(monitor.session_path, "/fixture/new")
 
+    def test_seat_edge_is_independent_of_device_reissue_and_failures_with_no_pair(self):
+        grant = ally.Grant(controller, self.runtime)
+        grant.publish_seat("unknown")
+        grant.confirm_seat(grant.epoch)
+        active = controller.read_private(grant.authority, 128).split()
+        self.assertEqual(active[0], "seat1")
+        self.assertEqual(int(active[1]), os.getpid())
+        self.assertEqual(active[4], "active")
+        grant.changed()  # ordinary evdev / composite churn
+        self.assertEqual(controller.read_private(grant.authority, 128).split(), active)
+        grant.changed(seat="inactive")
+        stopped = controller.read_private(grant.authority, 128).split()
+        self.assertEqual(stopped[4], "inactive")
+        self.assertEqual(stopped[5], stopped[6])
+        grant.confirm_seat(grant.epoch)
+        resumed = controller.read_private(grant.authority, 128).split()
+        self.assertGreater(int(resumed[3]), int(stopped[3]))
+        self.assertEqual(resumed[6], stopped[6])
+        controller.publish(grant.idle_proof, "old proof")
+        with patch.object(controller, "publish", side_effect=OSError("seat publication failed")):
+            with self.assertRaises(OSError):
+                grant.changed(seat="inactive")
+        self.assertTrue(grant.fatal)
+        self.assertFalse(grant.authority.exists())
+        self.assertFalse(grant.idle_proof.exists())
+        self.assertFalse(grant.targets.exists())
+        grant.shutdown()
+
     def test_revocation_holds_old_inode_and_ignores_wrong_receipt(self):
         targets = self.runtime / "controller-targets"
         controller.publish(targets, "fixture")
@@ -400,9 +428,11 @@ def serve_signals():
     class Session(dbus.service.Object):
         locked = False
         state = "active"
+        queries = 0
 
         @dbus.service.method(ally.PROPS, in_signature="s", out_signature="a{sv}")
         def GetAll(self, _interface):
+            self.queries += 1
             return {
                 "Id": "c99", "User": dbus.Struct((dbus.UInt32(os.getuid()), dbus.ObjectPath(ally.LOGIN_PATH + "/user/_test"))),
                 "Seat": dbus.Struct(("seat0", dbus.ObjectPath(seat_path))),
@@ -475,6 +505,10 @@ def serve_signals():
         def Lock(self, locked):
             session.locked = bool(locked)
             session.PropertiesChanged(ally.SESSION, {"LockedHint": locked}, [])
+
+        @dbus.service.method(ally.MANAGER, out_signature="u")
+        def SeatQueries(self):
+            return session.queries
 
         @dbus.service.method(ally.MANAGER, in_signature="s")
         def State(self, state):
@@ -587,6 +621,9 @@ class DBusTests(unittest.TestCase):
                 self.addCleanup(watcher.terminate)
                 wait_for(targets.exists)
                 first = targets.stat()
+                authority = runtime / "controller-seat"
+                active = controller.read_private(authority, 128).split()
+                self.assertEqual(active[4], "active")
                 time.sleep(2.6)
                 unchanged = targets.stat()
                 self.assertEqual((first.st_ino, first.st_mtime_ns), (unchanged.st_ino, unchanged.st_mtime_ns))
@@ -595,13 +632,22 @@ class DBusTests(unittest.TestCase):
                 wait_for(targets.exists)
                 first = targets.stat()
                 self.assertNotEqual(first.st_ino, unchanged.st_ino)
+                self.assertEqual(controller.read_private(authority, 128).split(), active)
                 manager.Lock(True)
                 wait_for(lambda: not targets.exists())
+                lost = controller.read_private(authority, 128).split()
+                self.assertEqual(lost[4], "inactive")
+                queries = manager.SeatQueries()
+                time.sleep(1.05)
+                self.assertLessEqual(manager.SeatQueries() - queries, 3)
                 self.assertIsNone(watcher.poll())
                 controller.publish(runtime / "controller-neutral", f"neutral {first.st_dev} {first.st_ino}\n")
                 manager.Lock(False)
                 wait_for(targets.exists)
                 self.assertNotEqual(first.st_ino, targets.stat().st_ino)
+                recovered = controller.read_private(authority, 128).split()
+                self.assertEqual(recovered[4], "active")
+                self.assertEqual(recovered[6], lost[6])
                 manager.State("closing")
                 wait_for(lambda: not targets.exists())
                 with self.assertRaises(ally.Unavailable):

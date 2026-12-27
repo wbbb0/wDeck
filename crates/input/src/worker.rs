@@ -82,7 +82,16 @@ pub(crate) trait Backend: Send + 'static {
     fn seat_active(&self) -> bool {
         true
     }
-    fn seat_revoked(&mut self) -> bool {
+    fn seat_authorized(&self) -> bool {
+        true
+    }
+    fn active_seat_sequence(&self) -> Option<u64> {
+        None
+    }
+    fn seat_activity(&mut self) -> Option<crate::SeatActivity> {
+        None
+    }
+    fn seat_revoked(&mut self, _now: Instant) -> bool {
         false
     }
     fn detach_seat(&mut self) {}
@@ -499,7 +508,11 @@ fn refresh_seat(
     events: &Sender<InputEvent>,
     now: Instant,
 ) -> bool {
-    if !backend.seat_revoked() {
+    let revoked = backend.seat_revoked(now);
+    while let Some(activity) = backend.seat_activity() {
+        let _ = events.send(InputEvent::SeatActivity(activity));
+    }
+    if !revoked {
         return false;
     }
     // The engine may already have consumed part of a report, or a scan may
@@ -508,13 +521,25 @@ fn refresh_seat(
     engine.private_route.wanted = false;
     // poll() may have detected the same removal just before the watch fired.
     // Its fault belongs to the discarded grant, never to a subsequent one.
-    let reason = match backend.take_output_fault() {
-        Some(reason @ OutputLoss::Backend(_)) => reason,
-        _ => OutputLoss::Device("controller lease withdrawn".into()),
+    let previous_fault = backend.take_output_fault();
+    let seat_lost = !backend.seat_authorized();
+    let pending = seat_lost && engine.pending;
+    let reason = if seat_lost {
+        OutputLoss::SeatUnavailable
+    } else if let Some(reason @ OutputLoss::Backend(_)) = previous_fault {
+        reason
+    } else {
+        OutputLoss::Device("controller lease withdrawn".into())
     };
     let clean = fault(engine, backend, events, reason);
     backend.detach_seat();
     backend.released_seat(clean);
+    if pending && clean {
+        engine.pending = true;
+        let _ = events.send(InputEvent::Stopped {
+            generation: engine.generation,
+        });
+    }
     true
 }
 
@@ -548,7 +573,11 @@ fn handle(
             }
             result
         }
-        InputCommand::BeginFocus { generation } if engine.begin_focus(generation) => {
+        InputCommand::BeginFocus {
+            generation,
+            seat_sequence,
+        } if engine.begin_focus(generation) => {
+            engine.focus_seat_sequence = seat_sequence;
             let result = stop_output(engine, backend, events, now);
             if result.is_ok() {
                 engine.event(InputEvent::Stopped { generation });
@@ -557,9 +586,29 @@ fn handle(
         }
         InputCommand::ConfirmFocus {
             generation,
+            seat_sequence,
+            preset,
+            keyboard_capture,
+            ..
+        } if engine.pending
+            && generation == engine.generation
+            && (!backend.seat_authorized()
+                || seat_sequence != backend.active_seat_sequence()
+                || seat_sequence != engine.focus_seat_sequence) =>
+        {
+            if let Some(token) = keyboard_capture.filter(|&token| token != 0) {
+                engine.event(InputEvent::KeyboardPadReset { generation, token });
+            }
+            engine
+                .confirm_focus(generation, Target::Disabled, preset, None)
+                .map_err(OutputLoss::from)
+        }
+        InputCommand::ConfirmFocus {
+            generation,
             target,
             preset,
             keyboard_capture,
+            ..
         } if engine.pending && generation == engine.generation => {
             let confirmed = preset
                 .validate()
@@ -614,7 +663,7 @@ fn handle(
             pad,
         } => route_gamepad(engine, backend, generation, request, pad, events, now),
         InputCommand::KeyboardCapture { generation, token } => {
-            let accepted = engine.keyboard_capture(generation, token);
+            let accepted = backend.seat_authorized() && engine.keyboard_capture(generation, token);
             if token == 0 {
                 Ok(())
             } else if accepted {
@@ -805,7 +854,11 @@ fn fault(
     // Try to neutralize the previously owned output before closing the lease.
     let neutralize = drain(engine, backend, events);
     let fence = backend.fence();
-    let clean = gamepad.is_ok() && fence.is_ok() && neutralize.is_ok();
+    let neutralized = neutralize
+        .as_ref()
+        .err()
+        .is_none_or(|error| error.target_invalid());
+    let clean = gamepad.is_ok() && fence.is_ok() && neutralized;
     let reason = [gamepad, fence, neutralize]
         .into_iter()
         .find_map(|result| result.err().filter(|error| !error.target_invalid()))
@@ -845,9 +898,135 @@ mod fault_tests {
         ));
     }
 
+    #[test]
+    fn seat_retirement_requires_a_successful_fence_after_the_window_changes() {
+        for reject_next_fence in [false, true] {
+            let mut engine = Engine::default();
+            let (send, receive) = mpsc::channel();
+            let mut backend = FailingOutput {
+                target_lost_on_flush: Some(OutputLoss::FocusChanged),
+                reject_next_fence,
+                ..Default::default()
+            };
+            engine.effects.push(Effect::Output(OutputEvent::Button(
+                OutputButton::Key(Key::Control),
+                false,
+            )));
+            assert_eq!(
+                fault(
+                    &mut engine,
+                    &mut backend,
+                    &send,
+                    OutputLoss::SeatUnavailable
+                ),
+                !reject_next_fence
+            );
+            assert_eq!(backend.fences, 1);
+            assert!(matches!(
+                receive.try_recv().unwrap(),
+                InputEvent::OutputLost { reason, .. }
+                    if (reason == OutputLoss::SeatUnavailable) != reject_next_fence
+            ));
+        }
+    }
+
+    #[test]
+    fn unavailable_seat_acknowledges_focus_without_binding_real_output() {
+        let mut engine = Engine::default();
+        let mut backend = FailingOutput {
+            seat_blocked: true,
+            reject_prepare: true,
+            ..Default::default()
+        };
+        let (send, receive) = mpsc::channel();
+        let now = Instant::now();
+        handle(
+            &mut engine,
+            &mut backend,
+            &send,
+            InputCommand::BeginFocus {
+                generation: 7,
+                seat_sequence: None,
+            },
+            now,
+        );
+        handle(
+            &mut engine,
+            &mut backend,
+            &send,
+            InputCommand::ConfirmFocus {
+                seat_sequence: None,
+                generation: 7,
+                target: Target::Disabled,
+                preset: Preset::default(),
+                keyboard_capture: Some(4),
+            },
+            now,
+        );
+        assert!(matches!(
+            receive.try_iter().collect::<Vec<_>>().as_slice(),
+            [
+                InputEvent::Stopped { generation: 7 },
+                InputEvent::KeyboardPadReset {
+                    generation: 7,
+                    token: 4
+                },
+                InputEvent::FocusReady { generation: 7 },
+            ]
+        ));
+        assert_eq!(engine.target, Target::Disabled);
+        assert!(backend.sent.is_empty());
+    }
+
+    #[test]
+    fn old_confirmation_and_queued_begin_cannot_bind_the_recovered_seat() {
+        let mut engine = Engine::default();
+        let mut backend = FailingOutput {
+            seat_sequence: Some(1),
+            ..Default::default()
+        };
+        let (send, _) = mpsc::channel();
+        let now = Instant::now();
+        let begin = |generation, seat_sequence| InputCommand::BeginFocus {
+            generation,
+            seat_sequence,
+        };
+        let confirm = |generation, seat_sequence| InputCommand::ConfirmFocus {
+            generation,
+            seat_sequence,
+            target: Target::Game { window: 42 },
+            preset: Preset::native(),
+            keyboard_capture: None,
+        };
+        handle(&mut engine, &mut backend, &send, begin(7, Some(1)), now);
+        backend.seat_blocked = true;
+        backend.seat_sequence = None;
+        fault(
+            &mut engine,
+            &mut backend,
+            &send,
+            OutputLoss::SeatUnavailable,
+        );
+        engine.pending = true;
+        backend.seat_blocked = false;
+        backend.seat_sequence = Some(3);
+        handle(&mut engine, &mut backend, &send, confirm(7, Some(1)), now);
+        handle(&mut engine, &mut backend, &send, begin(8, Some(1)), now);
+        handle(&mut engine, &mut backend, &send, confirm(8, Some(3)), now);
+        assert_eq!(backend.prepared, 0);
+        assert_eq!(engine.target, Target::Disabled);
+        handle(&mut engine, &mut backend, &send, begin(9, Some(3)), now);
+        handle(&mut engine, &mut backend, &send, confirm(9, Some(3)), now);
+        assert_eq!(backend.prepared, 1);
+        assert_eq!(engine.target, Target::Game { window: 42 });
+    }
+
     #[derive(Default)]
     struct FailingOutput {
         reject_prepare: bool,
+        seat_blocked: bool,
+        seat_sequence: Option<u64>,
+        prepared: usize,
         reject_verify: bool,
         reject_next_flush: bool,
         target_lost_on_flush: Option<OutputLoss>,
@@ -865,7 +1044,16 @@ mod fault_tests {
             Vec::new()
         }
 
+        fn seat_authorized(&self) -> bool {
+            !self.seat_blocked
+        }
+
+        fn active_seat_sequence(&self) -> Option<u64> {
+            self.seat_sequence
+        }
+
         fn prepare(&mut self, _: Target, _: OutputMode) -> Result<(), OutputLoss> {
+            self.prepared += 1;
             if self.reject_prepare {
                 Err("prepare failed".into())
             } else {
@@ -956,7 +1144,10 @@ mod fault_tests {
             &mut engine,
             &mut backend,
             &send,
-            InputCommand::BeginFocus { generation: 9 },
+            InputCommand::BeginFocus {
+                generation: 9,
+                seat_sequence: None,
+            },
             now,
         );
         let _ = events.try_iter().count();
@@ -1068,6 +1259,7 @@ mod fault_tests {
                 &mut backend,
                 &send,
                 InputCommand::ConfirmFocus {
+                    seat_sequence: None,
                     generation: 7,
                     target: Target::Game { window: 46 },
                     preset: Preset::native(),
@@ -1169,7 +1361,10 @@ mod fault_tests {
                 &mut engine,
                 &mut backend,
                 &send,
-                InputCommand::BeginFocus { generation: 2 },
+                InputCommand::BeginFocus {
+                    generation: 2,
+                    seat_sequence: None,
+                },
                 now,
             );
             assert!(events
@@ -1181,6 +1376,7 @@ mod fault_tests {
                 &mut backend,
                 &send,
                 InputCommand::ConfirmFocus {
+                    seat_sequence: None,
                     generation: 2,
                     target: game,
                     preset,
@@ -1290,6 +1486,7 @@ mod fault_tests {
             &mut backend,
             &send,
             InputCommand::ConfirmFocus {
+                seat_sequence: None,
                 generation: 7,
                 target: Target::Game { window: 46 },
                 preset: Preset::desktop(),
@@ -1313,7 +1510,10 @@ mod fault_tests {
             &mut engine,
             &mut backend,
             &send,
-            InputCommand::BeginFocus { generation: 8 },
+            InputCommand::BeginFocus {
+                generation: 8,
+                seat_sequence: None,
+            },
             now,
         );
         assert_loss(&events, 8, "flush failed");
@@ -1338,7 +1538,10 @@ mod fault_tests {
                     &mut engine,
                     &mut backend,
                     &send,
-                    InputCommand::BeginFocus { generation: 8 },
+                    InputCommand::BeginFocus {
+                        generation: 8,
+                        seat_sequence: None,
+                    },
                     now,
                 );
                 if failed_cleanup {
@@ -1356,6 +1559,7 @@ mod fault_tests {
                         &mut backend,
                         &send,
                         InputCommand::ConfirmFocus {
+                            seat_sequence: None,
                             generation: 8,
                             target: Target::Game { window: 94 },
                             preset: Preset::desktop(),
@@ -1402,7 +1606,10 @@ mod fault_tests {
             &mut engine,
             &mut backend,
             &send,
-            InputCommand::BeginFocus { generation: 8 },
+            InputCommand::BeginFocus {
+                generation: 8,
+                seat_sequence: None,
+            },
             now,
         );
         assert!(events.try_recv().is_err());

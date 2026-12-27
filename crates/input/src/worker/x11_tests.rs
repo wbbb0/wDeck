@@ -51,7 +51,10 @@ impl InputRoute {
     }
 
     fn begin(&mut self, generation: u64) {
-        self.command(InputCommand::BeginFocus { generation });
+        self.command(InputCommand::BeginFocus {
+            generation,
+            seat_sequence: None,
+        });
         assert_eq!(
             self.observed.try_recv().unwrap(),
             InputEvent::Stopped { generation },
@@ -60,6 +63,7 @@ impl InputRoute {
 
     fn confirm(&mut self, generation: u64, window: u32, preset: &Preset) {
         self.command(InputCommand::ConfirmFocus {
+            seat_sequence: None,
             generation,
             target: Target::Game { window },
             preset: preset.clone(),
@@ -295,6 +299,7 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
     route.begin(generation);
     let token = 87;
     route.command(InputCommand::ConfirmFocus {
+        seat_sequence: None,
         generation,
         target: Target::Game { window: windows[0] },
         preset: Preset::native(),

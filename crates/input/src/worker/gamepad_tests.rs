@@ -172,7 +172,10 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
                 .collect(),
         )
         .unwrap();
-    send(InputCommand::BeginFocus { generation: 7 });
+    send(InputCommand::BeginFocus {
+        generation: 7,
+        seat_sequence: None,
+    });
     wait(InputEvent::Stopped { generation: 7 });
     // A route offered before confirmation cannot authorize any pad.
     send(InputCommand::RouteGamepad {
@@ -181,6 +184,7 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
         pad: Some(Gamepad::test_handle()),
     });
     send(InputCommand::ConfirmFocus {
+        seat_sequence: None,
         generation: 7,
         target: Target::Game { window: 46 },
         preset: Preset::native(),
@@ -310,7 +314,10 @@ fn worker_suspends_before_same_batch_fn_reports_and_waits_for_raw_center() {
         .send(vec![button(2, Button::Up, true), raw(17, -1)])
         .unwrap();
     assert_eq!(reports.recv_timeout(deadline).unwrap(), (3, 17, -1));
-    send(InputCommand::BeginFocus { generation: 8 });
+    send(InputCommand::BeginFocus {
+        generation: 8,
+        seat_sequence: None,
+    });
     wait(InputEvent::Stopped { generation: 8 });
     assert_eq!(reports.try_iter().collect::<Vec<_>>(), [(3, 17, 0)]);
     send(InputCommand::Shutdown);

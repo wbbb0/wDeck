@@ -101,6 +101,10 @@ class Unavailable(RuntimeError):
     """The original authority may reappear without intervention."""
 
 
+class SeatInactive(Unavailable):
+    """The local login is known to be locked, inactive, or suspending."""
+
+
 class SourceProof(NamedTuple):
     fingerprint: str
     events: tuple
@@ -478,7 +482,7 @@ def query_seat(device, identifier, login_pid, detached):
 
 def demand_seat(device, session):
     if not seat_active(device, session):
-        raise Unavailable("Ally controller seat is inactive or locked")
+        raise SeatInactive("Ally controller seat is inactive or locked")
 
 
 def private_dir(path, create=False):
@@ -857,6 +861,12 @@ class Grant:
         self.targets = runtime / "controller-targets"
         self.ack = runtime / "controller-neutral"
         self.idle_proof = runtime / "controller-idle-proof"
+        self.authority = runtime / "controller-seat"
+        self.monitor_pid = os.getpid()
+        self.monitor_start = int(read_text(Path("/proc/self/stat"), 4096).rsplit(")", 1)[1].split()[19])
+        self.seat_state = None
+        self.seat_revision = 0
+        self.seat_lost_at = 0
         self.lock = threading.RLock()
         self.epoch = 0
         self.sleeping = False
@@ -873,14 +883,59 @@ class Grant:
             except (BlockingIOError, OSError):
                 pass
 
-    def changed(self, *, sleeping=None, fatal=False):
+    def changed(self, *, sleeping=None, fatal=False, seat=None, wake=True):
+        try:
+            with self.lock:
+                self.epoch += 1
+                if sleeping is not None:
+                    self.sleeping = sleeping
+                self.fatal |= fatal
+                state = "unknown" if self.fatal else seat or ("inactive" if sleeping else None)
+                if state is not None:
+                    self.publish_seat(state)
+                self.retire()
+        finally:
+            if wake:
+                self.notify()
+
+    def publish_seat(self, state):
         with self.lock:
-            self.epoch += 1
-            if sleeping is not None:
-                self.sleeping = sleeping
-            self.fatal |= fatal
-            self.retire()
-        self.notify()
+            if self.seat_state == state:
+                return
+            now = time.monotonic_ns()
+            lost = now if self.seat_state == "active" and state != "active" else self.seat_lost_at
+            revision = self.seat_revision + 1
+            try:
+                self.helpers.publish(
+                    self.authority, f"seat1 {self.monitor_pid} {self.monitor_start} {revision} {state} {now} {lost}\n",
+                    replace=True,
+                )
+            except (OSError, RuntimeError):
+                self.fatal = True
+                self.seat_state = None
+                # Preserve the old grant for its normal release receipt when possible.
+                # Even without an open device the reader must lose the old authority.
+                try:
+                    self.retire()
+                except (OSError, RuntimeError):
+                    pass
+                finally:
+                    for path in (self.authority, self.targets, self.idle_proof):
+                        try:
+                            path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    self.notify()
+                raise
+            self.seat_state = state
+            self.seat_revision = revision
+            self.seat_lost_at = lost
+
+    def confirm_seat(self, epoch):
+        with self.lock:
+            self.authorize(epoch)
+            if self.acknowledged():
+                self.publish_seat("active")
 
     def retire(self):
         with self.lock:
@@ -942,11 +997,17 @@ class Grant:
             self.retired_fd = None
 
     def shutdown(self):
-        self.changed(fatal=True)
-        while not self.acknowledged():
-            time.sleep(0.01)
-        with self.lock:
-            self.close_retired()
+        try:
+            self.changed(fatal=True)
+            while not self.acknowledged():
+                time.sleep(0.01)
+        finally:
+            with self.lock:
+                if self.pending is not None:
+                    os.close(self.pending[0])
+                    self.pending = None
+                self.close_retired()
+                self.authority.unlink(missing_ok=True)
 
 
 class Signals:
@@ -1054,13 +1115,14 @@ class Signals:
                         or ("State" in changed and str(changed["State"]) != "active")
                         or {"Active", "LockedHint", "State"}.intersection(invalidated))
             if inactive:
-                self.grant.changed()
+                unknown = keys.intersection(invalidated)
+                self.grant.changed(seat="unknown" if unknown else "inactive")
             else:
                 self.grant.notify()
         elif interface == SEAT and path == LOGIN_PATH + "/seat/seat0" and "ActiveSession" in keys:
             new = tuple(map(str, changed.get("ActiveSession", ())))
             if new != (self.login[0], self.session_path):
-                self.grant.changed()
+                self.grant.changed(seat="unknown" if "ActiveSession" in invalidated else "inactive")
             else:
                 self.grant.notify()
 
@@ -1085,7 +1147,7 @@ class Signals:
         if name == BUS and previous == self.owner and current != self.owner:
             self.grant.changed(fatal=True)
         elif name == LOGIN and previous != current:
-            self.grant.changed(sleeping=True)
+            self.grant.changed(sleeping=True, seat="unknown")
             self.release()
             self.session_path = None
             self.login_generation += 1
@@ -1202,6 +1264,7 @@ def run_monitor(helpers, device, journal, runtime, session, lease, grant,
     except (RuntimeError, OSError, device.dbus.DBusException):
         pass
     candidate.unlink(missing_ok=True)
+    grant.publish_seat("unknown")
     grant.retire()
 
     due = time.monotonic()
@@ -1250,12 +1313,21 @@ def run_monitor(helpers, device, journal, runtime, session, lease, grant,
                 if not alive():
                     raise Unavailable("Ally controller supervisor exited")
                 grant.authorize(epoch)
-                demand_seat(device, session)
+                try:
+                    demand_seat(device, session)
+                    if grant.seat_state != "active" and not device.current_owner():
+                        raise Changed("InputPlumber service owner changed")
+                except SeatInactive:
+                    grant.changed(seat="inactive", wake=False)
+                    raise
+                except (Unavailable, OSError, device.dbus.DBusException):
+                    grant.changed(seat="unknown", wake=False)
+                    raise
                 if load(helpers, journal) != lease:
                     raise Changed("Ally durable lease record changed")
                 if not alive():
                     raise Unavailable("Ally controller supervisor exited")
-                grant.authorize(epoch)
+                grant.confirm_seat(epoch)
 
             try:
                 authorize()
@@ -1283,7 +1355,14 @@ def run_monitor(helpers, device, journal, runtime, session, lease, grant,
                         raise Unavailable("Ally virtual nodes are still changing")
                     grant.publish(epoch, found, objects)
                 due = time.monotonic() + 2.5
-            except (Unavailable, OSError, device.dbus.DBusException):
+            except device.dbus.DBusException as error:
+                name = error.get_dbus_name() or ""
+                if name.endswith(("ServiceUnknown", "NameHasNoOwner", "NoReply", "Disconnected")):
+                    grant.changed(seat="unknown", wake=False)
+                else:
+                    grant.retire()
+                due = time.monotonic() + 0.6
+            except (Unavailable, OSError):
                 grant.retire()
                 due = time.monotonic() + 0.6
 

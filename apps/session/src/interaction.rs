@@ -2,6 +2,33 @@ use super::*;
 use wdeck_input::{BottomAction as B, BottomState as Light, MouseButton, Notice};
 use workers::Update;
 
+fn seat_allows_inactive(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::TransitionDone(_)
+            | Command::Back
+            | Command::Editor { visible: false, .. }
+            | Command::HideKeyboard { .. }
+            | Command::LaunchAnchor { rect: None, .. }
+            | Command::CancelBrowse { .. }
+            | Command::FileAction(FileActionCommand::Cancel | FileActionCommand::ClearMark)
+            | Command::FinishFileTab {
+                result: FileTabResult::CancelConnection
+                    | FileTabResult::Pick {
+                        selection: None,
+                        ..
+                    },
+                ..
+            }
+            | Command::Bottom {
+                event: Touch::Contacts(0)
+                    | Touch::Key { down: false, .. }
+                    | Touch::Mouse { down: false, .. },
+                ..
+            }
+    )
+}
+
 impl Core {
     pub(super) fn request(&mut self, r: Role, epoch: u64, msg: Request) -> Result<()> {
         if !self.ui.valid(r, epoch, msg.seq) {
@@ -81,6 +108,16 @@ impl Core {
         // Preserve keepalives, but consume no new commands while a confirmed
         // session exit is outstanding, including requests already in flight.
         if self.control.leaving.is_some() {
+            return Ok(());
+        }
+        // Heartbeats and transaction cleanup still cross the IPC boundary
+        // while the desktop seat cannot authorize fresh activity.
+        if !self.monitor.seat.accepts_input() && !seat_allows_inactive(&msg.command) {
+            if matches!(msg.command, Command::Adjust { .. })
+                && self.focus.page_receiver(generation, r).is_some()
+            {
+                self.emit_page(r, Event::Adjusted(msg.seq));
+            }
             return Ok(());
         }
         if r == Role::Bottom {
@@ -508,8 +545,12 @@ impl Core {
             }
             Update::Startup(result) => self.startup_done(result)?,
             Update::MainIdle(reply) => self.idle_main(reply)?,
-            Update::IdleProbe(probe) => self.idle_probe(probe),
-            Update::AutoSleepRequested(ok) => self.idle_sleep_report(ok)?,
+            Update::IdleProbe(seat, probe) => {
+                if seat.current() {
+                    self.idle_probe(probe);
+                }
+            }
+            Update::AutoSleepRequested(seat, ok) => self.idle_sleep_report(ok, seat.current())?,
             Update::Brightness(reply) => {
                 // The same FIFO delivers status samples, settings and writes.
                 // Only the final write may retire the selected value.
@@ -576,34 +617,42 @@ impl Core {
                     self.show_volume_indicator(indicator)?;
                 }
             }
-            Update::SleepRequested { ok, menu } => {
+            Update::SleepRequested { ok, menu, seat } => {
+                // A real suspend can itself retire the seat. Complete the single
+                // in-flight request but never navigate a different page/seat.
                 self.control.idle.finish_explicit_sleep(ok);
-                self.idle_activity()?;
-                if !ok {
-                    self.inform("系统未接受休眠请求");
-                }
-                if ok && menu {
-                    if let Some(r) = self.focus.active().and_then(|t| t.role) {
-                        if matches!(self.pages.view(r),Some(pages::View::Confirm(ref key)) if key=="sleep")
+                if seat.current() {
+                    self.idle_activity()?;
+                    if !ok {
+                        self.inform("系统未接受休眠请求");
+                    } else if let Some(dialog) = menu {
+                        if self.focus.active().and_then(|t| t.role) == Some(dialog.role)
+                            && self.pages.sleep_dialog(dialog.role) == Some(dialog)
                         {
-                            self.back(r)?;
+                            self.back(dialog.role)?;
                         }
                     }
                 }
                 self.workers.queue(Work::Status);
             }
-            Update::System { result, action } => {
+            Update::System {
+                result,
+                action,
+                seat,
+            } => {
                 let Some(role) = self.control.leaving.take() else {
                     return Ok(());
                 };
-                if result.is_ok() && self.managed && !self.busy() {
-                    self.control.transition = Some(action);
+                if result.is_ok() && seat.current() && self.managed && !self.busy() {
+                    self.control.transition = Some((role, action, seat));
                     self.done = true;
                 } else {
-                    if matches!(self.pages.view(role), Some(pages::View::Confirm(_))) {
+                    if self.pages.waiting_for_exit(role) {
                         self.pop(role)?;
                     }
-                    self.inform(result.err().unwrap_or("系统未接受请求"));
+                    if seat.current() {
+                        self.inform(result.err().unwrap_or("系统未接受请求"));
+                    }
                 }
             }
             Update::Sleeping(slept) => {

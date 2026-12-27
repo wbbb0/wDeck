@@ -38,6 +38,94 @@ struct Recovery {
     menu: Option<tasks::WindowIdentity>,
     started: Instant,
 }
+#[derive(Default)]
+pub(super) struct SeatEvidence {
+    required: bool,
+    ever_active: bool,
+    latest: Option<wdeck_input::SeatActivity>,
+}
+
+impl SeatEvidence {
+    pub(super) fn new(required: bool) -> Self {
+        Self {
+            required,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn active(&self) -> bool {
+        !self.required || self.ticket().is_some()
+    }
+
+    pub(super) fn ticket(&self) -> Option<wdeck_input::SeatTicket> {
+        self.latest
+            .as_ref()
+            .and_then(wdeck_input::SeatActivity::ticket)
+    }
+
+    // Timing consumes all edges in order, whereas an action must still be
+    // current at the publisher even if the next edge is queued.
+    pub(super) fn accepts_input(&self) -> bool {
+        self.active()
+            && self
+                .latest
+                .as_ref()
+                .is_none_or(wdeck_input::SeatActivity::current)
+    }
+
+    pub(super) fn power_seat(&self) -> Option<PowerSeat> {
+        self.accepts_input().then(|| PowerSeat(self.latest.clone()))
+    }
+
+    fn active_sequence(&self) -> Option<u64> {
+        self.latest
+            .as_ref()
+            .filter(|activity| activity.ticket().is_some() && activity.current())
+            .map(|activity| activity.sequence)
+    }
+
+    pub(super) fn checks_focus_timeout(&self) -> bool {
+        !self.ever_active || self.active()
+    }
+
+    fn accept(&mut self, activity: wdeck_input::SeatActivity) -> bool {
+        if !self.required
+            || self
+                .latest
+                .as_ref()
+                .is_some_and(|known| known.sequence >= activity.sequence)
+        {
+            return false;
+        }
+        self.latest = Some(activity);
+        self.ever_active |= self.active();
+        true
+    }
+}
+
+/// Worker-side proof plus the lifetime of the exact input observation.
+/// A plain ARM seat has no monitor ticket and still requires Device::active_for.
+#[derive(Clone)]
+pub(super) struct PowerSeat(Option<wdeck_input::SeatActivity>);
+impl PowerSeat {
+    /// Cheap reply guard. Does not touch the filesystem.
+    pub(super) fn current(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(wdeck_input::SeatActivity::current)
+    }
+    /// Only for workers and the final supervisor handoff, outside the event loop.
+    pub(super) fn still_active(&self) -> bool {
+        self.0.as_ref().is_none_or(|edge| {
+            edge.current()
+                && edge
+                    .ticket()
+                    .is_some_and(wdeck_input::SeatTicket::still_active)
+                && edge.current()
+        })
+    }
+}
+
 impl FocusGuard {
     fn suspend(
         &mut self,
@@ -178,6 +266,9 @@ fn owns_scene(ui: &clients::Clients, tasks: &Tasks, scene: &Scene, windows: &[Wi
 
 impl Core {
     pub(super) fn refresh_focus_guard(&mut self) -> Result<()> {
+        if !self.monitor.seat.checks_focus_timeout() {
+            return Ok(());
+        }
         if self.focus_guard.recovery.as_ref().is_some_and(|r| {
             r.epoch == self.focus.epoch && r.started.elapsed() >= Duration::from_secs(5)
         }) {
@@ -212,6 +303,9 @@ impl Core {
     }
 
     fn refresh_recovery(&mut self) -> Result<()> {
+        if !self.monitor.seat.checks_focus_timeout() {
+            return Ok(());
+        }
         let Some(mut recovery) = self.focus_guard.recovery.take() else {
             return Ok(());
         };
@@ -337,6 +431,9 @@ impl Core {
         self.go("home")
     }
     fn recover_scene(&mut self, scene: Scene) -> Result<()> {
+        if !self.monitor.seat.checks_focus_timeout() {
+            return Ok(());
+        }
         self.pages.cancel_sidebar_settings();
         self.reset_keyboard(true);
         // A failed compositor reply can precede the Windows event. Revalidate
@@ -386,6 +483,7 @@ impl Core {
         });
         self.send_input(Input::BeginFocus {
             generation: self.focus.epoch,
+            seat_sequence: self.monitor.seat.active_sequence(),
         })?;
         self.send_x(Display::Scan)
     }
@@ -556,6 +654,7 @@ impl Core {
         self.focus.since = Some(Instant::now());
         self.send_input(Input::BeginFocus {
             generation: self.focus.epoch,
+            seat_sequence: self.monitor.seat.active_sequence(),
         })
     }
     pub(super) fn layer(&mut self, role: Role, passive: bool) -> Result<()> {
@@ -680,7 +779,10 @@ impl Core {
         self.monitor
             .motion
             .refresh_focus(previous, generation, cold_switcher);
-        self.send_input(Input::BeginFocus { generation })
+        self.send_input(Input::BeginFocus {
+            generation,
+            seat_sequence: self.monitor.seat.active_sequence(),
+        })
     }
     pub(super) fn ready_window(&mut self) -> Result<()> {
         self.ready_keyboard()?;
@@ -924,6 +1026,7 @@ impl Core {
                     let keyboard_capture = self.reserve_keyboard_return();
                     self.send_input(Input::ConfirmFocus {
                         generation: self.focus.epoch,
+                        seat_sequence: self.monitor.seat.active_sequence(),
                         keyboard_capture,
                         target,
                         preset,
@@ -941,7 +1044,9 @@ impl Core {
                     || !self.valid_keyboard_return(scene, &windows)
                 {
                     let scene = scene.clone();
-                    self.launch_focus_failed(&scene.base);
+                    if self.monitor.seat.accepts_input() {
+                        self.launch_focus_failed(&scene.base);
+                    }
                     return self.recover_scene(scene);
                 }
                 let retained = scene.switcher().is_some()
@@ -979,6 +1084,9 @@ impl Core {
                     }
                     return Ok(());
                 }
+                if !self.monitor.seat.checks_focus_timeout() {
+                    return Ok(());
+                }
                 eprintln!("wDeck focus failed: {message}");
                 // A disappearing splash or a game that rejects focus must
                 // never exhaust the recovery budget for the shell itself.
@@ -1004,8 +1112,12 @@ impl Core {
                     self.go("home")?;
                 }
             }
-            X::ExternalFocus { window } => self.external_focus(window)?,
-            X::Shortcut(_) if !self.monitor.interactive(self.managed) => {}
+            X::ExternalFocus { window } if self.monitor.seat.accepts_input() => {
+                self.external_focus(window)?
+            }
+            X::Shortcut(_)
+                if !self.monitor.seat.accepts_input()
+                    || !self.monitor.interactive(self.managed) => {}
             X::Shortcut(action)
                 if self.focus.confirmed || self.focus_guard.menu_active(self.focus.epoch) =>
             {
@@ -1028,7 +1140,7 @@ impl Core {
         self.slide_task(&key)
     }
     fn shortcut(&mut self, action: Shortcut) -> Result<()> {
-        if self.control.leaving.is_some() {
+        if !self.monitor.seat.accepts_input() || self.control.leaving.is_some() {
             return Ok(());
         }
         match action {
@@ -1071,9 +1183,48 @@ impl Core {
         }
     }
 
+    fn seat_activity(&mut self, activity: wdeck_input::SeatActivity) -> Result<()> {
+        let observed_at = activity.observed_at;
+        if !self.monitor.seat.accept(activity) {
+            return Ok(());
+        }
+        let active = self.monitor.seat.active();
+        self.control.idle.seat_changed(active, observed_at);
+        if !active {
+            if self.monitor.sequence == 0 {
+                self.monitor.home_focused = false;
+            }
+            self.monitor.playtime.pause_for_seat(&self.db, observed_at);
+            self.monitor.input_history.invalidate();
+            self.monitor.route.reset();
+            self.monitor.native_active = false;
+            self.monitor.native_epoch = None;
+            self.focus.revoke_mapped_audio();
+            self.monitor.pending_shortcut = None;
+            return Ok(());
+        }
+        if let Some((role, task, passive, _)) = self.waiting.clone() {
+            return self.wait_for(role, &task, passive);
+        }
+        let scene = self.intended_scene().cloned();
+        self.focus_guard.recovery = None;
+        match scene {
+            Some(scene) => self.recover_scene(scene),
+            None => self.go("home"),
+        }
+    }
+
     pub(super) fn input(&mut self, ev: InputEvent) -> Result<()> {
-        self.idle_input(&ev)?;
-        if (self.control.leaving.is_some() || !self.monitor.interactive(self.managed))
+        if let InputEvent::SeatActivity(activity) = ev {
+            return self.seat_activity(activity);
+        }
+        let seat_active = self.monitor.seat.accepts_input();
+        if seat_active {
+            self.idle_input(&ev)?;
+        }
+        if (!seat_active
+            || self.control.leaving.is_some()
+            || !self.monitor.interactive(self.managed))
             && matches!(
                 &ev,
                 InputEvent::Home { .. }
@@ -1206,7 +1357,7 @@ impl Core {
             } => {
                 self.keyboard_pad(generation, token, navigation(action), pressed)?;
             }
-            InputEvent::KeyboardCaptureReady { generation, token } => {
+            InputEvent::KeyboardCaptureReady { generation, token } if seat_active => {
                 self.keyboard_ready(generation, token)?;
             }
             InputEvent::KeyboardPadReset { generation, token } => {
@@ -1262,7 +1413,9 @@ impl Core {
                     if self.monitor.errors.insert("input devices") {
                         eprintln!("wDeck input devices: {message}");
                     }
-                    self.check_controls();
+                    if seat_active {
+                        self.check_controls();
+                    }
                 }
                 InputErrorKind::Preset => {
                     eprintln!("wDeck input preset: {message}");
@@ -1276,7 +1429,14 @@ impl Core {
             InputEvent::OutputLost { generation, reason } if generation == self.focus.epoch => {
                 self.monitor.input_history.invalidate();
                 self.monitor.route.reset();
+                if !seat_active {
+                    if let OutputLoss::Backend(message) = &reason {
+                        eprintln!("wDeck seat input release: {message}");
+                    }
+                    return Ok(());
+                }
                 let return_home = match reason {
+                    OutputLoss::SeatUnavailable => return Ok(()),
                     OutputLoss::TargetGone | OutputLoss::FocusChanged => {
                         return match self.intended_scene().cloned() {
                             Some(scene) => self.recover_scene(scene),
@@ -1360,7 +1520,10 @@ impl Core {
         if self.launch_focused(&s.base.task) {
             self.emit_game_starting(&s.base.task, false);
         }
-        if !self.monitor.home_focused && owner.role == Some(Role::Home) {
+        if !self.monitor.home_focused
+            && self.monitor.seat.accepts_input()
+            && owner.role == Some(Role::Home)
+        {
             self.monitor.home_focused = true;
             self.checkpoint()?;
             if self.managed
@@ -1656,6 +1819,22 @@ impl Core {
 mod tests {
     use super::*;
     use wdeck_launcher::ProcessIdentity;
+
+    #[test]
+    fn seat_timeout_is_kept_for_startup_but_paused_after_authorization_was_lost() {
+        let mut seat = SeatEvidence::new(true);
+        assert!(!seat.active());
+        assert!(seat.power_seat().is_none());
+        assert!(SeatEvidence::new(false)
+            .power_seat()
+            .unwrap()
+            .still_active());
+        assert!(seat.checks_focus_timeout());
+        seat.ever_active = true;
+        assert!(!seat.active());
+        assert!(!seat.checks_focus_timeout());
+        assert!(SeatEvidence::new(false).checks_focus_timeout());
+    }
 
     #[test]
     fn recovering_application_and_ui_bases_never_grants_focus_through_the_cards() {

@@ -1,6 +1,7 @@
 //! Bounded I/O lanes. A busy network mount must not delay input, device
 //! brightness changes or a separate local directory read.
-use crate::pages::proxy;
+use crate::pages::{proxy, SleepDialog};
+use crate::scene::PowerSeat;
 use crate::{audio, brightness, db::Paths};
 use anyhow::{Context, Result};
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -23,14 +24,16 @@ pub(super) use device::DeviceLane;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SystemAction {
+    Logout,
     Desktop,
     Shutdown,
     Restart,
 }
 impl SystemAction {
-    pub fn parse(key: &str) -> Option<Self> {
+    pub fn parse(key: &str, desktop: bool) -> Option<Self> {
         match key {
-            "desktop" => Some(Self::Desktop),
+            "return" if !desktop => Some(Self::Logout),
+            "desktop" if desktop => Some(Self::Desktop),
             "off" => Some(Self::Shutdown),
             "restart" => Some(Self::Restart),
             _ => None,
@@ -41,6 +44,7 @@ impl SystemAction {
     // must release its devices before it calls the OS (platform/armada/supervise).
     pub fn exit_code(self) -> u8 {
         match self {
+            Self::Logout => 0,
             Self::Desktop => 90,
             Self::Shutdown => 91,
             Self::Restart => 92,
@@ -85,14 +89,17 @@ pub enum Work {
     },
     Sleep {
         lid: bool,
-        menu: bool,
+        menu: Option<SleepDialog>,
+        seat: PowerSeat,
     },
     AutoSleep {
+        claim: crate::idle::SleepClaim,
+        seat: PowerSeat,
         generation: Arc<AtomicU64>,
         expected: u64,
         plugged: bool,
     },
-    IdleProbe,
+    IdleProbe(PowerSeat),
     SleepMain {
         generation: Arc<AtomicU64>,
         expected: u64,
@@ -110,7 +117,7 @@ pub enum Work {
     Status,
     Refresh(DeviceLane),
     ReadStatus,
-    System(SystemAction),
+    System(SystemAction, PowerSeat),
     SleepBottom,
     WakeBottom {
         request: u64,
@@ -156,14 +163,16 @@ pub enum Update {
     Brightness(brightness::Readback),
     Main(Option<wdeck_device::Backlight>),
     MainIdle(crate::idle::MainReply),
-    IdleProbe(crate::idle::Probe),
-    AutoSleepRequested(Option<bool>),
+    IdleProbe(PowerSeat, crate::idle::Probe),
+    AutoSleepRequested(PowerSeat, Option<bool>),
     Volume(audio::Readback),
     SleepRequested {
         ok: bool,
-        menu: bool,
+        menu: Option<SleepDialog>,
+        seat: PowerSeat,
     },
     System {
+        seat: PowerSeat,
         result: Result<(), &'static str>,
         action: SystemAction,
     },
@@ -218,31 +227,54 @@ impl Workers {
                     Work::Startup(target) => {
                         Update::Startup(crate::startup::apply(&startup, target, device.active()))
                     }
-                    Work::System(action) => Update::System {
-                        result: if device.active() {
-                            crate::update_guard::check().map_err(crate::run::reason)
+                    Work::System(action, seat) => {
+                        // Logout does not request a system transition and must work
+                        // even on hosts that restrict access to /proc.
+                        let result = if action == SystemAction::Logout {
+                            Ok(())
                         } else {
-                            Err("系统未接受请求")
-                        },
-                        action,
-                    },
-                    Work::Sleep { lid, menu } => Update::SleepRequested {
-                        ok: device.active() && suspend(&runtime, lid).unwrap_or(false),
+                            crate::update_guard::check().map_err(crate::run::reason)
+                        }
+                        .and_then(|_| {
+                            device
+                                .active_for(|| seat.still_active())
+                                .then_some(())
+                                .ok_or("系统未接受请求")
+                        });
+                        Update::System {
+                            result,
+                            action,
+                            seat,
+                        }
+                    }
+                    Work::Sleep { lid, menu, seat } => Update::SleepRequested {
+                        ok: device.active_for(|| {
+                            seat.still_active() && !crate::STOP.load(Ordering::Acquire)
+                        }) && suspend(&runtime, lid).unwrap_or(false),
                         menu,
+                        seat,
                     },
                     Work::AutoSleep {
+                        claim,
+                        seat,
                         generation,
                         expected,
                         plugged,
                     } => {
-                        let ready = crate::idle::probe(&device);
-                        let allowed = ready.active
-                            && !ready.playing
-                            && ready.sleep_allowed
-                            && ready.power.plugged == Some(plugged)
+                        let current = || {
+                            !crate::STOP.load(Ordering::Acquire)
+                                && seat.current()
+                                && generation.load(Ordering::Acquire) == expected
+                        };
+                        let allowed = current()
+                            && crate::idle::probe(&device).allows_sleep(plugged)
                             && crate::idle::sleep_allowed()
-                            && generation.load(Ordering::Acquire) == expected;
+                            && current()
+                            && device.active_for(|| seat.still_active() && current())
+                            && current()
+                            && claim.take();
                         Update::AutoSleepRequested(
+                            seat,
                             allowed.then(|| suspend(&runtime, false).unwrap_or(false)),
                         )
                     }
@@ -257,61 +289,67 @@ impl Workers {
         let (report, probe_seat) = (tx.clone(), seat.clone());
         thread::spawn(move || {
             let device = open_device(probe_seat);
-            for _ in probes {
-                if report
-                    .send(Update::IdleProbe(crate::idle::probe(&device)))
-                    .is_err()
-                {
+            for work in probes {
+                let Work::IdleProbe(seat) = work else {
+                    continue;
+                };
+                if !seat.current() {
+                    continue;
+                }
+                let probe = crate::idle::probe(&device);
+                if seat.still_active() && report.send(Update::IdleProbe(seat, probe)).is_err() {
                     break;
                 }
             }
         });
         let (main, main_commands) = bounded(8);
         let (runtime, main_seat, report) = (paths.runtime.clone(), seat.clone(), tx.clone());
-        let main_thread = thread::spawn(move || {
-            use crate::idle::MainReply;
-            let mut lease = backlight::Lease::with_journal(
-                backlight::MainPanel(open_device(main_seat)),
-                runtime.join("main-idle.json"),
-            );
-            {
-                let _guard = backlight::main_transaction();
-                let restored = lease.restore();
-                let _ = report.send(Update::MainIdle(MainReply::Recovery(
-                    lease.owns_override() && !restored,
-                )));
-            }
-            for action in main_commands {
-                let _guard = backlight::main_transaction();
-                let reply = match action {
-                    Work::SleepMain {
-                        generation,
-                        expected,
-                        plugged,
-                    } => {
-                        let dark = if lease.panel_active(plugged)
-                            && !crate::idle::developer_dark(&runtime)
-                            && generation.load(Ordering::Acquire) == expected
-                        {
-                            lease.dimmed() && lease.owns_override()
-                        } else {
-                            let restored = lease.restore();
-                            lease.owns_override() && !restored
-                        };
-                        MainReply::Blanked(dark)
-                    }
-                    Work::WakeMain => {
-                        let restored = lease.restore();
-                        MainReply::Woke(lease.owns_override() && !restored)
-                    }
-                    _ => continue,
-                };
-                if report.send(Update::MainIdle(reply)).is_err() {
-                    break;
+        let main_thread = crate::idle::controls_display().then(|| {
+            thread::spawn(move || {
+                use crate::idle::MainReply;
+                let mut lease = backlight::Lease::with_journal(
+                    backlight::MainPanel(open_device(main_seat)),
+                    runtime.join("main-idle.json"),
+                );
+                {
+                    let _guard = backlight::main_transaction();
+                    let restored = lease.restore();
+                    let _ = report.send(Update::MainIdle(MainReply::Recovery(
+                        lease.owns_override() && !restored,
+                    )));
                 }
-            }
-            let _guard = backlight::main_transaction();
-            lease.restore();
+                for action in main_commands {
+                    let _guard = backlight::main_transaction();
+                    let reply = match action {
+                        Work::SleepMain {
+                            generation,
+                            expected,
+                            plugged,
+                        } => {
+                            let dark = if lease.panel_active(plugged)
+                                && !crate::idle::developer_dark(&runtime)
+                                && generation.load(Ordering::Acquire) == expected
+                            {
+                                lease.dimmed() && lease.owns_override()
+                            } else {
+                                let restored = lease.restore();
+                                lease.owns_override() && !restored
+                            };
+                            MainReply::Blanked(dark)
+                        }
+                        Work::WakeMain => {
+                            let restored = lease.restore();
+                            MainReply::Woke(lease.owns_override() && !restored)
+                        }
+                        _ => continue,
+                    };
+                    if report.send(Update::MainIdle(reply)).is_err() {
+                        break;
+                    }
+                }
+                let _guard = backlight::main_transaction();
+                lease.restore();
+            })
         });
         let (bottom, commands) = bounded(8);
         let runtime = paths.runtime.clone();
@@ -413,7 +451,7 @@ impl Workers {
             idle_probe,
             library,
             bottom_thread,
-            main_thread: Some(main_thread),
+            main_thread,
         }
     }
     pub fn finish_audio_reset(&self) {
@@ -421,10 +459,10 @@ impl Workers {
     }
     pub fn queue(&self, w: Work) -> bool {
         let tx = match &w {
-            Work::Startup(_) | Work::Sleep { .. } | Work::System(_) | Work::AutoSleep { .. } => {
+            Work::Startup(_) | Work::Sleep { .. } | Work::System(..) | Work::AutoSleep { .. } => {
                 &self.chassis
             }
-            Work::IdleProbe => &self.idle_probe,
+            Work::IdleProbe(_) => &self.idle_probe,
             Work::SleepMain { .. } | Work::WakeMain => &self.main,
             Work::SleepBottom | Work::WakeBottom { .. } => &self.bottom,
             Work::Memory(_)

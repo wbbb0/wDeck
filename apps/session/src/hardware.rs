@@ -208,7 +208,7 @@ impl Core {
             Button::PowerUp => match self.control.idle.finish_power_press() {
                 Some(PowerPress::Lit) => {
                     eprintln!("wDeck chassis power short=suspend-request");
-                    self.sleep_request(false, false)?;
+                    self.sleep_request(false, None)?;
                 }
                 Some(PowerPress::WakeOnly) => {
                     eprintln!("wDeck chassis power short=wake-only");
@@ -275,18 +275,27 @@ impl Core {
                     self.toggle(Role::Shell)?;
                 }
             }
-            Button::Lid => self.sleep_request(true, false)?,
+            Button::Lid => self.sleep_request(true, None)?,
         }
         Ok(())
     }
 
-    pub(super) fn sleep_request(&mut self, lid: bool, menu: bool) -> Result<()> {
+    pub(super) fn sleep_request(
+        &mut self,
+        lid: bool,
+        menu: Option<pages::SleepDialog>,
+    ) -> Result<()> {
+        let Some(seat) = self.monitor.seat.power_seat() else {
+            return Ok(());
+        };
+        if lid && wdeck_launcher::gamescope_x86() {
+            return Ok(());
+        }
         if self.run.steam_starting || self.updater.prevent_sleep() {
             self.inform("正在更新，暂时无法休眠");
             return Ok(());
         }
         ensure!(self.managed, "requires managed seat");
-        self.idle_activity()?;
         if self.control.idle.explicit_sleep_pending(Instant::now())
             || self
                 .control
@@ -295,8 +304,15 @@ impl Core {
         {
             return Ok(());
         }
+        if !self.control.idle.claim_explicit_sleep() {
+            if menu.is_some() {
+                self.inform("正在休眠");
+            }
+            return Ok(());
+        }
+        self.idle_activity()?;
         self.control.idle.begin_explicit_sleep();
-        if self.workers.queue(Work::Sleep { lid, menu }) {
+        if self.workers.queue(Work::Sleep { lid, menu, seat }) {
             self.control.suspended_at = Some(Instant::now());
         } else {
             self.control.idle.finish_explicit_sleep(false);

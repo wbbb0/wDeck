@@ -24,12 +24,13 @@ impl Settings {
         .iter()
         .all(|v| TIMES.contains(v))
     }
-    fn deadlines(&self, ac: bool) -> (u32, u32) {
-        if ac {
+    fn deadlines(&self, ac: bool, display_control: bool) -> (u32, u32) {
+        let (display, sleep) = if ac {
             (self.ac_display, self.ac_sleep)
         } else {
             (self.battery_display, self.battery_sleep)
-        }
+        };
+        (if display_control { display } else { 0 }, sleep)
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,13 +43,13 @@ fn due(
     settings: &Settings,
     ac: bool,
     elapsed: Duration,
-    lit_blocked: bool,
+    display_control: bool,
     sleep_blocked: bool,
 ) -> Action {
-    if !settings.enabled || lit_blocked {
+    if !settings.enabled {
         return Action::None;
     }
-    let (display, sleep) = settings.deadlines(ac);
+    let (display, sleep) = settings.deadlines(ac, display_control);
     // Independent deadlines: a shorter sleep interval goes directly to sleep.
     if !sleep_blocked && sleep != 0 && elapsed >= Duration::from_secs(sleep.into()) {
         Action::Sleep
@@ -154,6 +155,30 @@ pub(super) enum PowerPress {
     SleepInProgress,
 }
 
+/// The worker can finish its checks concurrently with a menu or lid request.
+/// Once either path wins, the other cannot dispatch a second suspend on resume.
+#[derive(Clone, Default)]
+pub(super) struct SleepClaim(Arc<AtomicBool>);
+
+impl SleepClaim {
+    pub(super) fn take(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
+}
+
+struct PendingSleep {
+    offset: Duration,
+    claim: SleepClaim,
+}
+impl PendingSleep {
+    fn new(offset: Duration) -> Self {
+        Self {
+            offset,
+            claim: SleepClaim::default(),
+        }
+    }
+}
+
 pub(crate) struct State {
     pub settings: Settings,
     pub generation: Arc<AtomicU64>,
@@ -163,7 +188,8 @@ pub(crate) struct State {
     probe_at: Option<Instant>,
     probe: Option<(Instant, Probe)>,
     display: MainDisplay,
-    sleeping: Option<Duration>,
+    display_control: bool,
+    sleeping: Option<PendingSleep>,
     explicit_sleeping: Option<Duration>,
     accepted_sleep_until: Option<Instant>,
     power_press: Option<PowerPress>,
@@ -181,6 +207,7 @@ impl Default for State {
             probe_at: None,
             probe: None,
             display: MainDisplay::default(),
+            display_control: controls_display(),
             sleeping: None,
             explicit_sleeping: None,
             accepted_sleep_until: None,
@@ -210,6 +237,9 @@ const REASONS: &[&str] = &[
     "system-sleep-guard",
     "developer-display-protection",
     "disabled",
+    "system-display-policy",
+    "startup-write",
+    "steam-start-or-update",
 ];
 #[derive(Clone, Copy, Default)]
 struct Blockers(u32);
@@ -294,7 +324,9 @@ impl State {
             sleep: sleep.0,
             plugged: self.plugged,
             phase,
-            deadlines: self.settings.deadlines(self.plugged.unwrap_or(false)),
+            deadlines: self
+                .settings
+                .deadlines(self.plugged.unwrap_or(false), self.display_control),
         };
         // No strings or messages are allocated on an unchanged actor tick.
         if self.diagnostic_changed(diagnostic) {
@@ -332,6 +364,11 @@ impl State {
         self.explicit_sleeping.is_some()
             || self.accepted_sleep_until.is_some_and(|until| now < until)
     }
+    pub(super) fn claim_explicit_sleep(&self) -> bool {
+        self.sleeping
+            .as_ref()
+            .is_none_or(|pending| pending.claim.take())
+    }
     pub(super) fn begin_explicit_sleep(&mut self) {
         self.explicit_sleeping = Some(suspend_offset());
     }
@@ -358,6 +395,20 @@ impl State {
         self.last = Instant::now();
         self.generation.fetch_add(1, Ordering::AcqRel);
     }
+    pub(super) fn interrupt_auto_sleep(&self) {
+        if self.sleeping.is_some() {
+            self.generation.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(super) fn seat_changed(&mut self, active: bool, observed_at: Instant) {
+        self.last = self.last.max(observed_at);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.probe = None;
+        self.probe_at = (!active).then_some(observed_at);
+        self.reliable = None;
+    }
+
     fn observe_power(&mut self, plugged: Option<bool>, offset: Duration, now: Instant) -> bool {
         let resumed = offset.saturating_sub(self.suspend_offset) >= RESUME_DELTA;
         let changed = self.plugged != plugged || resumed;
@@ -374,66 +425,89 @@ impl State {
         changed
     }
 }
-// Developer protection can be armed or released after login. Use the
-// helper's live restore journal, not a stale entry ticket.
-pub(super) fn developer_dark(runtime: &std::path::Path) -> bool {
-    runtime.parent().is_some_and(|dir| {
-        ["pds-oled-original", "odin-oled-original"]
-            .iter()
-            .any(|file| dir.join(file).is_file())
-    })
+pub(super) fn controls_display() -> bool {
+    !wdeck_launcher::gamescope_x86()
 }
-impl Core {
-    pub(super) fn idle_page(&self) -> Page {
-        let settings = &self.control.idle.settings;
-        let mut page = Page::new("idle-power", "电源与睡眠")
-            .note(if developer_dark(&self.paths.runtime) {
+
+fn timer_supported(key: &str, display: bool) -> bool {
+    display || !matches!(key, "idle.ac.display" | "idle.battery.display")
+}
+
+fn timer_page(settings: &Settings, managed: bool, display: bool, protected: bool) -> Page {
+    let mut page = Page::new("idle-power", "电源与睡眠")
+            .note(if !display {
+                "只在 wDeck 空闲时自动睡眠。运行游戏、播放媒体、传输文件或更新时保持唤醒。熄屏由系统管理。"
+            } else if protected {
                 "仅在 wDeck 会话生效。当前主屏由开发暗屏保护管理。副屏时间在显示设置中调整，自动睡眠仍遵循下列时间。"
             } else {
                 "仅在 wDeck 会话生效。前台应用或播放时保持亮屏，写入、下载和系统更新时不自动睡眠。主屏熄屏关闭背光，副屏时间在显示设置中调整。"
             })
-            .fields([Field::new("idle.enabled", "自动熄屏与睡眠")
-                .toggle(settings.enabled).unavailable_if(!self.managed, "预览中不控制电源")]);
-        for (key, title, section, seconds) in [
-            (
-                "idle.battery.display",
-                "主屏熄屏",
-                "使用电池",
-                settings.battery_display,
-            ),
-            (
-                "idle.battery.sleep",
-                "整机睡眠",
-                "使用电池",
-                settings.battery_sleep,
-            ),
-            (
-                "idle.ac.display",
-                "主屏熄屏",
-                "连接电源",
-                settings.ac_display,
-            ),
-            ("idle.ac.sleep", "整机睡眠", "连接电源", settings.ac_sleep),
-        ] {
-            page.push(
-                Field::new(key, title)
-                    .section(section)
-                    .choice(
-                        [
-                            "从不",
-                            "1 分钟",
-                            "2 分钟",
-                            "5 分钟",
-                            "10 分钟",
-                            "15 分钟",
-                            "30 分钟",
-                            "1 小时",
-                        ],
-                        TIMES.iter().position(|v| *v == seconds).unwrap_or(0),
-                    )
-                    .unavailable_if(!self.managed, "预览中不控制电源"),
-            );
+            .fields([Field::new("idle.enabled", if display {"自动熄屏与睡眠"} else {"自动睡眠"})
+                .toggle(settings.enabled).unavailable_if(!managed, "预览中不控制电源")]);
+    for (key, title, section, seconds) in [
+        (
+            "idle.battery.display",
+            "主屏熄屏",
+            "使用电池",
+            settings.battery_display,
+        ),
+        (
+            "idle.battery.sleep",
+            "整机睡眠",
+            "使用电池",
+            settings.battery_sleep,
+        ),
+        (
+            "idle.ac.display",
+            "主屏熄屏",
+            "连接电源",
+            settings.ac_display,
+        ),
+        ("idle.ac.sleep", "整机睡眠", "连接电源", settings.ac_sleep),
+    ] {
+        if !timer_supported(key, display) {
+            continue;
         }
+        page.push(
+            Field::new(key, title)
+                .section(section)
+                .choice(
+                    [
+                        "从不",
+                        "1 分钟",
+                        "2 分钟",
+                        "5 分钟",
+                        "10 分钟",
+                        "15 分钟",
+                        "30 分钟",
+                        "1 小时",
+                    ],
+                    TIMES.iter().position(|v| *v == seconds).unwrap_or(0),
+                )
+                .unavailable_if(!managed, "预览中不控制电源"),
+        );
+    }
+    page
+}
+
+// Developer protection can be armed or released after login. Use the
+// helper's live restore journal, not a stale entry ticket.
+pub(super) fn developer_dark(runtime: &std::path::Path) -> bool {
+    controls_display()
+        && runtime.parent().is_some_and(|dir| {
+            ["pds-oled-original", "odin-oled-original"]
+                .iter()
+                .any(|file| dir.join(file).is_file())
+        })
+}
+impl Core {
+    pub(super) fn idle_page(&self) -> Page {
+        let mut page = timer_page(
+            &self.control.idle.settings,
+            self.managed,
+            self.control.idle.display_control,
+            developer_dark(&self.paths.runtime),
+        );
         if self.startup_supported() {
             page.push(self.control.startup.field());
         }
@@ -443,6 +517,9 @@ impl Core {
         ensure!(self.managed, "requires managed seat");
         if key == "startup.default" {
             return self.set_startup(role, value);
+        }
+        if !timer_supported(key, self.control.idle.display_control) {
+            return Ok(());
         }
         let mut settings = self.control.idle.settings.clone();
         if key == "idle.enabled" {
@@ -528,16 +605,23 @@ impl Core {
         self.control.snapshot.power = probe.power.clone();
         self.control.idle.probe = Some((Instant::now(), probe));
     }
-    pub(super) fn idle_sleep_report(&mut self, ok: Option<bool>) -> Result<()> {
-        let requested = self.control.idle.sleeping.take();
+    pub(super) fn idle_sleep_report(&mut self, ok: Option<bool>, current: bool) -> Result<()> {
+        let requested = self
+            .control
+            .idle
+            .sleeping
+            .take()
+            .map(|request| request.offset);
         self.control.idle.sleep_result(
             requested,
             ok == Some(true),
             suspend_offset(),
             Instant::now(),
         );
-        self.idle_activity()?;
-        if ok == Some(false) {
+        if current {
+            self.idle_activity()?;
+        }
+        if current && ok == Some(false) {
             self.inform("系统未接受自动睡眠请求");
         }
         self.workers.queue(Work::Status);
@@ -592,13 +676,18 @@ impl Core {
             );
             return Ok(());
         }
+        let Some(seat) = self.monitor.seat.power_seat() else {
+            let blocked = Blockers::default().with(8, true);
+            self.control.idle.diagnose(blocked, blocked);
+            return Ok(());
+        };
         let now = Instant::now();
         if self
             .control
             .idle
             .probe_at
             .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5))
-            && self.workers.queue(Work::IdleProbe)
+            && self.workers.queue(Work::IdleProbe(seat.clone()))
         {
             self.control.idle.probe_at = Some(now);
         }
@@ -634,7 +723,10 @@ impl Core {
         let sleep_blocks = Blockers::default()
             .with(10, self.tasks.groups.keys().any(|k| k != "steam"))
             .with(11, !self.pending_backups.is_empty())
-            .with(12, self.monitor.install_pending)
+            .with(
+                12,
+                self.monitor.install_pending || self.steam_list.blocks_power(),
+            )
             .with(13, !self.pending_launch.is_empty())
             .with(14, self.workflow.busy())
             .with(
@@ -645,17 +737,20 @@ impl Core {
                     || self.transfers.busy(),
             )
             .with(16, probe.is_some_and(|(_, p)| !p.sleep_allowed))
-            .with(17, self.control.startup.writing())
-            .with(18, self.run.steam_starting || self.updater.prevent_sleep());
+            .with(20, self.control.startup.writing())
+            .with(21, self.run.steam_starting || self.updater.prevent_sleep());
         let lit_blocked = display_blocks.any();
         let sleep_blocked = sleep_blocks.any() || probe.is_none();
-        let developer = developer_dark(&self.paths.runtime);
+        let display_control = self.control.idle.display_control;
+        let developer = display_control && developer_dark(&self.paths.runtime);
         self.control.idle.diagnose(
-            display_blocks.with(17, developer),
+            display_blocks
+                .with(17, developer)
+                .with(19, !display_control),
             Blockers(display_blocks.0 | sleep_blocks.0),
         );
-        if sleep_blocked && self.control.idle.sleeping.is_some() {
-            self.control.idle.generation.fetch_add(1, Ordering::AcqRel);
+        if sleep_blocked {
+            self.control.idle.interrupt_auto_sleep();
         }
         if lit_blocked {
             // Unblocking begins a full new grace interval, including after a
@@ -666,7 +761,7 @@ impl Core {
             &self.control.idle.settings,
             plugged.unwrap_or(false),
             now.duration_since(self.control.idle.last),
-            false,
+            display_control,
             sleep_blocked,
         );
         match action {
@@ -677,13 +772,16 @@ impl Core {
             {
                 let generation = self.control.idle.generation.clone();
                 let expected = generation.load(Ordering::Acquire);
+                let pending = PendingSleep::new(offset);
                 if self.workers.queue(Work::AutoSleep {
+                    claim: pending.claim.clone(),
+                    seat,
                     generation,
                     expected,
                     plugged: plugged.unwrap_or(false),
                 }) {
                     self.control.idle.last = now;
-                    self.control.idle.sleeping = Some(offset);
+                    self.control.idle.sleeping = Some(pending);
                 }
             }
             Action::Display
@@ -820,6 +918,12 @@ pub(crate) fn playing() -> bool {
     })()
     .unwrap_or(true)
 }
+impl Probe {
+    pub(super) fn allows_sleep(&self, plugged: bool) -> bool {
+        self.active && !self.playing && self.sleep_allowed && self.power.plugged == Some(plugged)
+    }
+}
+
 pub(crate) fn probe(device: &wdeck_device::Device) -> Probe {
     let playing = playing();
     Probe {
@@ -843,22 +947,123 @@ mod tests {
             ac_sleep: 120,
         };
         let d = Duration::from_secs;
-        assert_eq!(due(&settings, false, d(59), false, false), Action::None);
-        assert_eq!(due(&settings, false, d(60), false, false), Action::Display);
-        assert_eq!(due(&settings, false, d(300), false, false), Action::Sleep);
-        assert_eq!(due(&settings, true, d(120), false, false), Action::Sleep);
-        assert_eq!(due(&settings, true, d(120), false, true), Action::None);
-        assert_eq!(due(&settings, false, d(600), false, true), Action::Display);
-        assert_eq!(due(&settings, false, d(600), true, false), Action::None);
+        assert_eq!(due(&settings, false, d(59), true, false), Action::None);
+        assert_eq!(due(&settings, false, d(60), true, false), Action::Display);
+        assert_eq!(due(&settings, false, d(300), true, false), Action::Sleep);
+        assert_eq!(due(&settings, true, d(120), true, false), Action::Sleep);
+        assert_eq!(due(&settings, true, d(120), true, true), Action::None);
+        assert_eq!(due(&settings, false, d(600), true, true), Action::Display);
+        assert_eq!(due(&settings, false, d(60), false, false), Action::None);
         settings.battery_display = 0;
         settings.battery_sleep = 0;
         assert_eq!(
-            due(&settings, false, d(u32::MAX.into()), false, false),
+            due(&settings, false, d(u32::MAX.into()), true, false),
             Action::None
         );
         settings.enabled = false;
-        assert_eq!(due(&settings, true, d(600), false, false), Action::None);
+        assert_eq!(due(&settings, true, d(600), true, false), Action::None);
     }
+    #[test]
+    fn system_display_policy_keeps_old_timers_without_ever_turning_off_the_panel() {
+        let settings = Settings {
+            enabled: true,
+            battery_display: 60,
+            ac_display: 60,
+            battery_sleep: 120,
+            ac_sleep: 300,
+        };
+        let page = timer_page(&settings, true, false, true);
+        assert_eq!(
+            page.fields
+                .iter()
+                .map(|f| f.key.as_str())
+                .collect::<Vec<_>>(),
+            ["idle.enabled", "idle.battery.sleep", "idle.ac.sleep"]
+        );
+        assert!(!timer_supported("idle.battery.display", false));
+        assert!(!timer_supported("idle.ac.display", false));
+        assert!(!page.note.contains("开发"));
+        assert!(timer_page(&settings, false, false, false)
+            .fields
+            .iter()
+            .all(|f| f.disabled));
+        assert_eq!(timer_page(&settings, true, true, false).fields.len(), 5);
+        for (ac, sleep) in [(true, 300), (false, 120)] {
+            assert_eq!(settings.deadlines(ac, true).0, 60);
+            assert_eq!(
+                due(&settings, ac, Duration::from_secs(60), false, false),
+                Action::None
+            );
+            assert_eq!(
+                due(&settings, ac, Duration::from_secs(sleep), false, false),
+                Action::Sleep
+            );
+            assert_eq!(
+                due(&settings, ac, Duration::from_secs(sleep), false, true),
+                Action::None
+            );
+        }
+    }
+
+    #[test]
+    fn final_probe_must_still_match_power_source_and_inhibitors() {
+        let mut probe = Probe {
+            active: true,
+            sleep_allowed: true,
+            ..Default::default()
+        };
+        assert!(!probe.allows_sleep(false));
+        probe.power.plugged = Some(false);
+        assert!(probe.allows_sleep(false));
+        assert!(!probe.allows_sleep(true));
+        probe.playing = true;
+        assert!(!probe.allows_sleep(false));
+        probe.playing = false;
+        probe.active = false;
+        assert!(!probe.allows_sleep(false));
+        probe.active = true;
+        probe.sleep_allowed = false;
+        assert!(!probe.allows_sleep(false));
+    }
+
+    #[test]
+    fn manual_sleep_and_final_automatic_dispatch_have_just_one_winner() {
+        for manual_first in [false, true] {
+            let state = State {
+                sleeping: Some(PendingSleep::new(Duration::ZERO)),
+                ..State::default()
+            };
+            let worker = state.sleeping.as_ref().unwrap().claim.clone();
+            let (manual, auto) = if manual_first {
+                (state.claim_explicit_sleep(), worker.take())
+            } else {
+                let claimed = worker.take();
+                (state.claim_explicit_sleep(), claimed)
+            };
+            assert_eq!((manual, auto), (manual_first, !manual_first));
+            assert!(
+                !worker.take(),
+                "a rejected manual queue must not revive the old worker"
+            );
+            assert!(!state.claim_explicit_sleep());
+        }
+    }
+
+    #[test]
+    fn starting_work_retires_only_a_queued_automatic_request() {
+        let mut state = State::default();
+        let first = state.generation.load(Ordering::Acquire);
+        state.interrupt_auto_sleep();
+        assert_eq!(state.generation.load(Ordering::Acquire), first);
+        state.sleeping = Some(PendingSleep::new(state.suspend_offset));
+        state.interrupt_auto_sleep();
+        assert_ne!(state.generation.load(Ordering::Acquire), first);
+        assert!(
+            state.sleeping.is_some(),
+            "the reply must still drain the pending request"
+        );
+    }
+
     #[test]
     fn defaults_disable_new_policy_and_reject_invalid_timers() {
         let settings: Settings = serde_json::from_str("{}").unwrap();
@@ -976,7 +1181,7 @@ mod tests {
             Some(PowerPress::SleepInProgress)
         );
         state.explicit_sleeping = None;
-        state.sleeping = Some(Duration::ZERO);
+        state.sleeping = Some(PendingSleep::new(Duration::ZERO));
         state.power_down(now, None);
         assert_eq!(
             state.finish_power_press(),
@@ -992,6 +1197,28 @@ mod tests {
         );
         assert_eq!(state.finish_power_press(), None);
         assert!(state.input_blocked());
+    }
+
+    #[test]
+    fn seat_transition_invalidates_idle_evidence_without_discarding_pending_sleep() {
+        let mut state = State::default();
+        let before = state.last;
+        let edge = before + Duration::from_secs(1);
+        state.reliable = Some(before);
+        state.probe_at = Some(before);
+        state.probe = Some((before, Probe::default()));
+        state.sleeping = Some(PendingSleep::new(Duration::ZERO));
+        let previous = state.generation.load(Ordering::Acquire);
+        state.seat_changed(false, edge);
+        assert_eq!(state.generation.load(Ordering::Acquire), previous + 1);
+        assert_eq!(state.last, edge);
+        assert_eq!(state.probe_at, Some(edge));
+        assert!(state.reliable.is_none() && state.probe.is_none());
+        assert_eq!(state.sleeping.as_ref().unwrap().offset, Duration::ZERO);
+        state.seat_changed(true, edge + Duration::from_secs(20));
+        assert_eq!(state.generation.load(Ordering::Acquire), previous + 2);
+        assert!(state.probe_at.is_none());
+        assert_eq!(state.last, edge + Duration::from_secs(20));
     }
 
     #[test]

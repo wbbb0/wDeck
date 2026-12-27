@@ -207,7 +207,7 @@ fn run() -> Result<()> {
         display: Some(main_display),
         devices: Vec::new(),
     })?;
-    input.send(InputCommand::BeginFocus { generation: 1 })?;
+    input.send(InputCommand::BeginFocus { generation: 1, seat_sequence: None})?;
     until("input focus fence", || {
         input
             .events
@@ -215,6 +215,7 @@ fn run() -> Result<()> {
             .find(|event| matches!(event, InputEvent::Stopped { generation: 1 }))
     })?;
     input.send(InputCommand::ConfirmFocus {
+        seat_sequence: None,
         keyboard_capture: None,
         generation: 1,
         target: Target::Game { window: xid },

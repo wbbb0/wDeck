@@ -458,6 +458,10 @@ impl State {
         self.busy.is_some_and(|(_, kind)| kind == BusyKind::Write)
     }
 
+    pub(super) fn blocks_power(&self) -> bool {
+        self.writing() || self.install_pending()
+    }
+
     pub(super) fn install_pending(&self) -> bool {
         self.pending.is_some()
     }
@@ -868,6 +872,9 @@ impl Core {
         {
             return self.steam_list_choose(None);
         }
+        // An already queued automatic suspend can be completing its slow
+        // checks between actor ticks. Invalidate it before dispatching a write.
+        self.control.idle.interrupt_auto_sleep();
         if let ("list-install-yes", Screen::Install(receipt)) = (key, &self.steam_list.screen) {
             self.confirm_install_from_list(*receipt)?;
         } else {

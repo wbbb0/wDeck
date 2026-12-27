@@ -17,6 +17,12 @@
 - [Linux AF_UNIX](https://man7.org/linux/man-pages/man7/unix.7.html) 的连接对端凭据对应建立连接或监听时的进程。X11 监听描述符可以由合成器传给 Xwayland，需接受经过核验的这两类进程。
 - [Linux 对可执行文件链接的读取限制](https://man7.org/linux/man-pages/man5/proc_pid_exe.5.html)和[进程目录权限](https://man7.org/linux/man-pages/man5/proc_pid.5.html)。若系统安装了带 CAP_SYS_NICE 的 Gamescope，目录属主可能变化。核对实际 UID 组合，仍要求本次直接拉起的系统 ELF 和对端亲缘。仅在链接读取被拒且文件能力在限定范围内时使用替代证据。可见的文件不符一律拒绝。
 
+## WSL 下的真实合成器测试
+
+- 真实 Weston 和 Xwayland 使用隔离的 Unix 套接字、临时授权和登录进程树。X11 监听套接字由 Weston 交付或由 Xwayland 自行创建时，两次都收到了 `verified`。换成不相关的 Xvfb、替换 Wayland 进程或不返回授权确认都会拒绝。
+- 用 [Ubuntu 软件包](https://packages.ubuntu.com/resolute/gamescope)中的 Gamescope 3.16.20、Xwayland 24.1.10 和 Mesa 26.2.4 分别测试 SDL/Xvfb、headless 和完整的 `--preview` 命令。此 WSL 只有 lavapipe，没有 DRM 渲染节点。登录包的预览校验通过，Gamescope 在创建 Xwayland 前因缺少 `VK_EXT_physical_device_drm` 退出。可对照[该版本 Vulkan 初始化](https://github.com/ValveSoftware/gamescope/blob/3.16.20/src/rendervulkan.cpp)。直接运行 Home 的示例预览和 Weston 对端校验均不能代替这一项。
+- [锁屏与睡眠回归](../plans/ally-seat-activity.md)分别覆盖无设备时失权、已有输出时失权、自动睡眠和手动操作竞争、快速重开弹窗以及授权晚于旧回执到达。
+
 ## 待真机执行
 
 1. 在各款受支持主板上检查默认 InputPlumber 配置、外接手柄、DMI、背键、Guide 和 QuickAccess。未知设备只做窗口预览。核对预览时原桌面及 Steam 无变化。

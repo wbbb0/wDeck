@@ -32,7 +32,9 @@ fn creating_after_cancelled_deletion_never_replaces_unreadable_profile() {
     state.act("list-text", "New list").unwrap();
     state.act("list-draft-review", "").unwrap();
     state.act("list-draft-save", "").unwrap();
+    assert!(state.blocks_power());
     receive(&mut state);
+    assert!(!state.blocks_power());
     assert_ne!(state.selected.as_ref().unwrap().id, original.id);
     assert_eq!(std::fs::read(&original_head).unwrap(), before);
 
@@ -80,8 +82,10 @@ fn late_ack_cannot_reopen_steam_and_client_changes_do_not_cancel_local_writes() 
     state.stop(); // B or focus loss after the worker already claimed the permit.
     state.screen = Screen::Install(receipt);
     assert!(state.install_pending());
+    assert!(state.blocks_power());
     assert_eq!(state.finish_install(receipt, 7), Some(false));
     assert!(!state.install_pending());
+    assert!(!state.blocks_power());
 
     let write = Permit::default();
     state.write_permit = Some(write.clone());

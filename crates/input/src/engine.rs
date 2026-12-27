@@ -145,6 +145,7 @@ struct HomePress {
 
 pub(crate) struct Engine {
     pub generation: u64,
+    pub(crate) focus_seat_sequence: Option<u64>,
     pub pending: bool,
     suspended: bool,
     pub target: Target,
@@ -180,6 +181,7 @@ impl Default for Engine {
     fn default() -> Self {
         Self {
             generation: 0,
+            focus_seat_sequence: None,
             pending: false,
             suspended: false,
             target: Target::Disabled,

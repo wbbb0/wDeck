@@ -339,7 +339,32 @@ impl Drop for PairingView {
     }
 }
 
+/// Identity of one explicit sleep confirmation, even if the same dialog
+/// is closed and reopened while logind is still scheduling the request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct SleepDialog {
+    pub(super) role: Role,
+    revision: u64,
+}
 impl Pages {
+    pub(super) fn sleep_dialog(&self, role: Role) -> Option<SleepDialog> {
+        let permit = self.permits.get(&role)?;
+        (matches!(&permit.view, View::Confirm(key) if key == "sleep")
+            && self.view(role).as_ref() == Some(&permit.view))
+        .then_some(SleepDialog {
+            role,
+            revision: permit.wire.revision,
+        })
+    }
+
+    pub(super) fn waiting_for_exit(&self, role: Role) -> bool {
+        self.permits.get(&role).is_some_and(|p| {
+            p.wire.id == "leaving"
+                && matches!(p.view, View::Confirm(_))
+                && self.view(role).as_ref() == Some(&p.view)
+        })
+    }
+
     pub(super) fn showing_game_input(&self) -> bool {
         matches!(
             self.stacks.get(&Role::Shell).and_then(|s| s.last()),
@@ -1645,6 +1670,35 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sleep_replies_match_only_the_original_confirmation_on_its_original_host() {
+        let mut pages = Pages::default();
+        let show = |pages: &mut Pages, role, view: View, id: &str| {
+            pages.stacks.insert(role, vec![view.clone()]);
+            pages.grant(role, view, Page::new(id, "电源"));
+        };
+        for role in [Role::Home, Role::Shell] {
+            let confirm = View::Confirm("sleep".into());
+            show(&mut pages, role, confirm.clone(), "confirm.sleep");
+            let initial = pages.sleep_dialog(role).unwrap();
+            show(&mut pages, role, View::Power, "power");
+            assert!(pages.sleep_dialog(role).is_none());
+            show(&mut pages, role, confirm, "confirm.sleep");
+            assert_ne!(pages.sleep_dialog(role).unwrap(), initial);
+            assert!(!pages.waiting_for_exit(role));
+            show(&mut pages, role, View::Confirm("restart".into()), "leaving");
+            assert!(pages.waiting_for_exit(role));
+            assert!(pages.sleep_dialog(role).is_none());
+            show(
+                &mut pages,
+                role,
+                View::Confirm("restart".into()),
+                "confirm.restart",
+            );
+            assert!(!pages.waiting_for_exit(role));
+        }
+    }
 
     #[test]
     fn focus_loss_suspends_each_device_page_once_and_retires_repeated_reads() {

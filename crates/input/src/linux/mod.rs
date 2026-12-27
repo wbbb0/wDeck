@@ -3,6 +3,8 @@ mod devices;
 mod gamepad;
 mod output;
 mod seat;
+#[cfg(target_arch = "x86_64")]
+pub(crate) use seat::ticket_active;
 
 use crate::{
     wake::{readable, wait, Wake},
@@ -121,11 +123,23 @@ impl Backend for LinuxBackend {
         self.authorized() && self.devices.pair_ready()
     }
 
-    fn seat_revoked(&mut self) -> bool {
+    fn seat_authorized(&self) -> bool {
+        self.seat.as_ref().is_none_or(seat::Seat::authority_active)
+    }
+
+    fn active_seat_sequence(&self) -> Option<u64> {
+        self.seat.as_ref().and_then(seat::Seat::active_sequence)
+    }
+
+    fn seat_activity(&mut self) -> Option<crate::SeatActivity> {
+        self.seat.as_mut().and_then(seat::Seat::activity)
+    }
+
+    fn seat_revoked(&mut self, now: Instant) -> bool {
         let Some(seat) = &mut self.seat else {
             return false;
         };
-        match seat.refresh() {
+        match seat.refresh(now) {
             seat::Change::Same => false,
             seat::Change::Issue(targets) => {
                 self.devices.issue(targets);
@@ -209,7 +223,9 @@ impl Backend for LinuxBackend {
         now: Instant,
     ) -> Result<Option<bool>, OutputLoss> {
         if let Some(retiring) = &self.retiring {
-            match retiring.settled(now) {
+            // A removed evdev source cannot keep vibrating. For the managed
+            // seat it must not turn a physical unplug into an authority fault.
+            match retiring.settled(now, self.seat.is_some()) {
                 Ok(false) => return Ok(None),
                 Ok(true) => {
                     self.retiring = None;

@@ -51,6 +51,41 @@ fn switching_excludes_pauses_and_keeps_fractions_across_checkpoints() {
 }
 
 #[test]
+fn seat_loss_excludes_inactive_time_and_preserves_the_saved_frontier() {
+    let db = memory();
+    let first = Uuid::new_v4();
+    let next = Uuid::new_v4();
+    let base = Instant::now() - Duration::from_secs(200);
+    let t = |seconds| base + Duration::from_secs(seconds);
+    let mut clock = Clock::default();
+    clock.observe(&db, Some(first), t(0));
+    clock.checkpoint(&db, t(60));
+    // A delayed seat event can be older than a completed database checkpoint.
+    clock.pause_for_seat(&db, t(55));
+    assert_eq!(
+        clock.run_elapsed(first, t(90)),
+        Some(Duration::from_secs(60))
+    );
+    assert_eq!(
+        clock.total(&db, first, t(90)).unwrap(),
+        Duration::from_secs(60)
+    );
+    clock.observe(&db, Some(first), t(90));
+    clock.pause_for_seat(&db, t(95));
+    clock.observe(&db, Some(next), t(130));
+    clock.pause_for_seat(&db, t(145));
+    clock.finish(&db, t(155));
+    assert_eq!(
+        clock.total(&db, first, t(155)).unwrap(),
+        Duration::from_secs(65)
+    );
+    assert_eq!(
+        clock.total(&db, next, t(155)).unwrap(),
+        Duration::from_secs(15)
+    );
+}
+
+#[test]
 fn failed_transaction_is_retried_once_without_duplicates() {
     let db = memory();
     db.execute_batch(

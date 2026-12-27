@@ -2,8 +2,9 @@
 //! watcher publishes an atomic file per grant. Pin it until both grabs and all
 //! output (including asynchronous feedback) have been released.
 use super::devices::Targets;
-use crate::wake::readable;
+use crate::{wake::readable, SeatActivity, SeatActivityState as State, SeatTicket};
 use std::{
+    collections::VecDeque,
     ffi::CString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -11,8 +12,180 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
+
+const AUTHORITY: &str = "controller-seat";
+const TARGETS: &[u8] = b"controller-targets\0";
+const AUTHORITY_EVENT: &[u8] = b"controller-seat\0";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Marker {
+    revision: u64,
+    state: State,
+    changed_at: u64,
+    lost_at: u64,
+}
+
+fn runtime_root() -> io::Result<PathBuf> {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|path| path.join("wdeck"))
+        .ok_or_else(|| io::Error::other("missing runtime directory"))
+}
+
+fn private_root(root: &Path) -> Option<(u64, u64)> {
+    let meta = fs::symlink_metadata(root).ok()?;
+    (root.is_absolute()
+        && meta.is_dir()
+        && meta.uid() == unsafe { libc::geteuid() }
+        && meta.mode() & 0o077 == 0)
+        .then_some((meta.dev(), meta.ino()))
+}
+
+fn process_start(pid: i32) -> Option<u64> {
+    let bytes = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    let close = bytes.iter().rposition(|byte| *byte == b')')?;
+    std::str::from_utf8(&bytes[(close + 1)..])
+        .ok()?
+        .split_ascii_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+fn pidfd(pid: i32) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as RawFd };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn live_marker(root: &Path, scope: SeatTicket) -> Option<Marker> {
+    if private_root(root)? != scope.root {
+        return None;
+    }
+    let path = root.join(AUTHORITY);
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&path)
+        .ok()?;
+    let stamp = |meta: fs::Metadata| {
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+        )
+    };
+    let meta = file.metadata().ok()?;
+    if !meta.is_file()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.mode() & 0o077 != 0
+        || meta.len() > 128
+    {
+        return None;
+    }
+    let before = stamp(meta);
+    let mut data = String::new();
+    (&file).take(129).read_to_string(&mut data).ok()?;
+    if data.len() > 128
+        || !data.ends_with('\n')
+        || data.lines().count() != 1
+        || stamp(fs::symlink_metadata(path).ok()?) != before
+        || private_root(root)? != scope.root
+    {
+        return None;
+    }
+    let mut fields = data.split_ascii_whitespace();
+    if fields.next()? != "seat1"
+        || fields.next()?.parse::<i32>().ok()? != scope.pid
+        || fields.next()?.parse::<u64>().ok()? != scope.start
+    {
+        return None;
+    }
+    let revision = fields.next()?.parse().ok().filter(|value| *value != 0)?;
+    let state = match fields.next()? {
+        "active" => State::Active,
+        "inactive" => State::Inactive,
+        "unknown" => State::Unknown,
+        _ => return None,
+    };
+    let changed_at = fields.next()?.parse().ok()?;
+    let lost_at = fields.next()?.parse().ok()?;
+    (fields.next().is_none()
+        && changed_at > 0
+        && lost_at <= changed_at
+        && monotonic_ns().is_some_and(|now| now >= changed_at))
+    .then_some(Marker {
+        revision,
+        state,
+        changed_at,
+        lost_at,
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn ticket_active(ticket: SeatTicket) -> bool {
+    let Ok(root) = runtime_root() else {
+        return false;
+    };
+    ticket_active_in(&root, ticket)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn ticket_active_in(root: &Path, ticket: SeatTicket) -> bool {
+    let Ok(owner) = pidfd(ticket.pid) else {
+        return false;
+    };
+    if process_start(ticket.pid) != Some(ticket.start)
+        || !live_marker(root, ticket).is_some_and(|marker| {
+            marker.state == State::Active && marker.revision == ticket.revision
+        })
+    {
+        return false;
+    }
+    let mut fd = readable(owner.as_raw_fd());
+    unsafe { libc::poll(&mut fd, 1, 0) == 0 }
+}
+
+fn monotonic_ns() -> Option<u64> {
+    let mut stamp = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut stamp) } != 0 {
+        return None;
+    }
+    u64::try_from(stamp.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(stamp.tv_nsec).ok()?)
+}
+
+fn elapsed_edge(wire_ns: u64, now: Instant) -> Instant {
+    if let Some(delta) = monotonic_ns().and_then(|value| value.checked_sub(wire_ns)) {
+        now.checked_sub(Duration::from_nanos(delta)).unwrap_or(now)
+    } else {
+        now
+    }
+}
+
+#[derive(Default)]
+struct Changes {
+    targets: bool,
+    authority: bool,
+    overflow: bool,
+}
 
 struct Watch {
     events: File,
@@ -41,17 +214,13 @@ impl Watch {
         if unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as RawFd };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
         Ok(Self {
             events,
-            owner: unsafe { OwnedFd::from_raw_fd(fd) },
+            owner: pidfd(pid)?,
         })
     }
 
-    fn changed(&mut self) -> io::Result<bool> {
+    fn changed(&mut self) -> io::Result<Changes> {
         let mut fds = self.fds().map(readable);
         // An interrupted check must not dispatch a queued raw input batch.
         for retry in 0..4 {
@@ -67,9 +236,9 @@ impl Watch {
             return Err(io::Error::other("controller watcher exited"));
         }
         if fds[0].revents == 0 {
-            return Ok(false);
+            return Ok(Changes::default());
         }
-        let mut dirty = false;
+        let mut dirty = Changes::default();
         // Bounded even under directory churn. Never reacquire from an
         // incomplete event stream or a different runtime directory.
         let mut buf = [0u8; 4096];
@@ -104,8 +273,9 @@ impl Watch {
                 let (name, tail) = rest
                     .split_at_checked(event.len as usize)
                     .ok_or_else(|| io::Error::other("short controller filename"))?;
-                dirty |= event.mask & libc::IN_Q_OVERFLOW != 0
-                    || name.starts_with(b"controller-targets\0");
+                dirty.targets |= name.starts_with(TARGETS);
+                dirty.authority |= name.starts_with(AUTHORITY_EVENT);
+                dirty.overflow |= event.mask & libc::IN_Q_OVERFLOW != 0;
                 data = tail;
             }
         }
@@ -119,11 +289,29 @@ impl Watch {
 
 pub(super) struct Seat {
     root: PathBuf,
+    scope: SeatTicket,
     watch: Option<Watch>,
     active: Option<File>,
     retiring: Option<File>,
-    reload: bool,
+    retired: Option<File>,
+    releasing: bool,
+    revalidate_same_target: bool,
+    targets_dirty: bool,
+    authority_dirty: bool,
     cleanup_failed: bool,
+    marker: Option<Marker>,
+    wanted: State,
+    reported: Option<(State, Option<SeatTicket>)>,
+    sequence: u64,
+    published: Arc<AtomicU64>,
+    events: VecDeque<SeatActivity>,
+    last_active: Option<Instant>,
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.published.store(0, Ordering::Release);
+    }
 }
 
 pub(super) enum Change {
@@ -134,16 +322,13 @@ pub(super) enum Change {
 
 impl Seat {
     pub(super) fn managed() -> io::Result<Option<Self>> {
-        if std::env::var("WDECK_MANAGED").as_deref() != Ok("1")
+        if !cfg!(target_arch = "x86_64")
+            || std::env::var("WDECK_MANAGED").as_deref() != Ok("1")
             || std::env::var("WDECK_PLATFORM").as_deref() != Ok("gamescope-x86_64")
         {
             return Ok(None);
         }
-        let root = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .ok_or_else(|| io::Error::other("missing runtime directory"))?
-            .join("wdeck");
+        let root = runtime_root()?;
         let pid = std::env::var("WDECK_CONTROLLER_PID")
             .ok()
             .and_then(|pid| pid.parse().ok())
@@ -153,14 +338,37 @@ impl Seat {
     }
 
     fn open(root: PathBuf, pid: i32) -> io::Result<Self> {
-        let watch = Some(Watch::open(&root, pid)?);
+        let scope = SeatTicket {
+            pid,
+            start: process_start(pid)
+                .ok_or_else(|| io::Error::other("controller process identity unavailable"))?,
+            root: private_root(&root)
+                .ok_or_else(|| io::Error::other("controller directory unavailable"))?,
+            revision: 0,
+        };
+        let watch = Watch::open(&root, pid)?;
+        if process_start(pid) != Some(scope.start) || private_root(&root) != Some(scope.root) {
+            return Err(io::Error::other("controller watcher changed during setup"));
+        }
         Ok(Self {
             root,
-            watch,
+            scope,
+            watch: Some(watch),
             active: None,
             retiring: None,
-            reload: true,
+            retired: None,
+            releasing: false,
+            revalidate_same_target: false,
+            targets_dirty: true,
+            authority_dirty: true,
             cleanup_failed: false,
+            marker: None,
+            wanted: State::Unknown,
+            reported: None,
+            sequence: 0,
+            published: Arc::default(),
+            events: VecDeque::new(),
+            last_active: None,
         })
     }
 
@@ -169,41 +377,148 @@ impl Seat {
     }
 
     pub(super) fn active(&self) -> bool {
-        self.active.is_some()
+        self.active.is_some() && self.authority_active()
     }
 
-    pub(super) fn refresh(&mut self) -> Change {
+    pub(super) fn authority_active(&self) -> bool {
+        self.reported
+            .is_some_and(|(state, _)| state == State::Active)
+    }
+
+    pub(super) fn active_sequence(&self) -> Option<u64> {
+        self.authority_active().then_some(self.sequence)
+    }
+
+    pub(super) fn activity(&mut self) -> Option<SeatActivity> {
+        self.events.pop_front()
+    }
+
+    fn report(&mut self, state: State, ticket: Option<SeatTicket>, observed_at: Instant) {
+        if self.reported == Some((state, ticket)) {
+            return;
+        }
+        self.reported = Some((state, ticket));
+        self.sequence = self.sequence.saturating_add(1);
+        self.published.store(self.sequence, Ordering::Release);
+        self.events.push_back(SeatActivity {
+            published: self.published.clone(),
+            sequence: self.sequence,
+            state,
+            observed_at,
+            ticket,
+        });
+    }
+
+    pub(super) fn refresh(&mut self, now: Instant) -> Change {
+        let mut overflow = false;
         if let Some(watch) = &mut self.watch {
             match watch.changed() {
-                Ok(changed) => self.reload |= changed,
+                Ok(changed) => {
+                    overflow = changed.overflow;
+                    self.authority_dirty |= changed.authority || overflow;
+                    self.targets_dirty |= changed.targets || overflow;
+                }
                 Err(e) => {
                     eprintln!("wDeck controller authority unavailable: {e}");
                     self.watch = None;
-                    self.reload = true;
+                    self.authority_dirty = true;
                 }
             }
         }
-        if !self.reload || self.retiring.is_some() {
-            return Change::Same;
+        let was_active = self.authority_active();
+        let previous = self.marker;
+        if self.authority_dirty {
+            self.authority_dirty = false;
+            let incoming = self
+                .watch
+                .as_ref()
+                .and_then(|_| live_marker(&self.root, self.scope))
+                .filter(|new| {
+                    previous.is_none_or(|old| *new == old || new.revision > old.revision)
+                });
+            self.wanted = incoming.map_or(State::Unknown, |proof| proof.state);
+            if incoming != previous || self.wanted != State::Active {
+                self.revalidate_same_target = false;
+            }
+            if let Some(proof) = incoming {
+                self.marker = Some(proof);
+            }
+            let skipped_loss = was_active
+                && previous.zip(incoming).is_some_and(|(old, new)| {
+                    new.state == State::Active && old.lost_at != new.lost_at
+                });
+            if was_active && (overflow || skipped_loss || self.wanted != State::Active) {
+                let edge = match (previous, incoming) {
+                    (Some(old), Some(new))
+                        if !overflow
+                            && new.revision.saturating_sub(old.revision) <= 2
+                            && new.lost_at != 0 =>
+                    {
+                        elapsed_edge(new.lost_at, now)
+                    }
+                    _ => self.last_active.unwrap_or(now),
+                };
+                let blocked = if self.wanted == State::Active {
+                    State::Unknown
+                } else {
+                    self.wanted
+                };
+                self.report(blocked, None, edge);
+            }
         }
-        if let Some(old) = self.active.take() {
-            self.retiring = Some(old);
+        if self.cleanup_failed {
+            self.wanted = State::Unknown;
+        }
+        if self.wanted != State::Active {
+            self.report(self.wanted, None, now);
+        }
+        let lost = was_active && !self.authority_active();
+        if !self.releasing && (lost || (self.targets_dirty && self.active.is_some())) {
+            self.releasing = true;
+            // An overflow may be unrelated to either private file. Only the
+            // same confirmed seat revision can revalidate an unchanged target
+            // after the old output has been retired.
+            self.revalidate_same_target =
+                overflow && self.wanted == State::Active && self.marker == previous;
+            self.retiring = self.active.take();
+            self.targets_dirty = true;
             return Change::Revoke;
         }
-        self.reload = false;
-        if self.watch.is_none() {
+        if self.releasing || self.cleanup_failed || self.wanted != State::Active {
             return Change::Same;
         }
-        if let Some((targets, file)) = Targets::open_manifest(&self.root) {
-            self.active = Some(file);
-            self.cleanup_failed = false;
-            return Change::Issue(targets);
+        if let Some(marker) = self.marker {
+            self.report(
+                State::Active,
+                Some(SeatTicket {
+                    revision: marker.revision,
+                    ..self.scope
+                }),
+                now,
+            );
+            self.last_active = Some(now);
+        }
+        if self.targets_dirty {
+            self.targets_dirty = false;
+            if let Some((targets, file)) = Targets::open_manifest(&self.root) {
+                if self
+                    .retired
+                    .as_ref()
+                    .is_some_and(|old| same_file(old, &file))
+                {
+                    return Change::Same;
+                }
+                self.retired = None;
+                self.active = Some(file);
+                return Change::Issue(targets);
+            }
         }
         Change::Same
     }
 
     pub(super) fn refresh_due(&self) -> bool {
-        self.reload && self.retiring.is_none()
+        self.authority_dirty
+            || (self.targets_dirty && !self.releasing && self.wanted == State::Active)
     }
 
     pub(super) fn cleanup_failed(&mut self) {
@@ -211,15 +526,19 @@ impl Seat {
     }
 
     pub(super) fn finish(&mut self, clean: bool) {
-        let Some(old) = self
-            .retiring
-            .take()
-            .filter(|_| clean && !self.cleanup_failed)
-        else {
+        if !self.releasing {
             return;
-        };
-        if let Err(error) = self.acknowledge(&old) {
-            eprintln!("wDeck controller release receipt: {error}");
+        }
+        self.releasing = false;
+        self.cleanup_failed |= !clean;
+        let revalidate = std::mem::take(&mut self.revalidate_same_target) && !self.cleanup_failed;
+        if let Some(old) = self.retiring.take() {
+            if !self.cleanup_failed {
+                if let Err(error) = self.acknowledge(&old) {
+                    eprintln!("wDeck controller release receipt: {error}");
+                }
+            }
+            self.retired = (!revalidate).then_some(old);
         }
     }
 
@@ -242,6 +561,13 @@ impl Seat {
     }
 }
 
+fn same_file(old: &File, new: &File) -> bool {
+    match (old.metadata(), new.metadata()) {
+        (Ok(old), Ok(new)) => old.dev() == new.dev() && old.ino() == new.ino(),
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,59 +575,145 @@ mod tests {
 
     const VALID: &str = "xb360 event21 /sys/devices/virtual/input/input20/event21 2 3 4\nkeyboard event23 /sys/devices/virtual/input/input22/event23 5 6 7\n";
 
-    #[test]
-    fn missing_then_same_nodes_reissued_during_cleanup() -> io::Result<()> {
+    fn atomic_file(path: &Path, value: &str) -> io::Result<()> {
+        let mut fresh = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        fresh.write_all(value.as_bytes())?;
+        fs::rename(fresh.path(), path)
+    }
+
+    fn write_state(seat: &Seat, revision: u64, state: &str, lost_at: u64) -> io::Result<()> {
+        let changed_at = monotonic_ns().unwrap();
+        atomic_file(
+            &seat.root.join(AUTHORITY),
+            &format!(
+                "seat1 {} {} {revision} {state} {changed_at} {lost_at}\n",
+                seat.scope.pid, seat.scope.start,
+            ),
+        )
+    }
+
+    fn fixture(pid: i32) -> io::Result<(tempfile::TempDir, Seat)> {
         let root = tempfile::tempdir()?;
         fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700))?;
-        let target = root.path().join("controller-targets");
-        let receipt = root.path().join("controller-neutral");
-        let mut watcher = Seat::open(root.path().to_path_buf(), std::process::id() as _)?;
-        assert!(matches!(watcher.refresh(), Change::Same));
-        assert!(!watcher.active());
-        let publish = || -> io::Result<()> {
-            let mut fresh = tempfile::NamedTempFile::new_in(root.path())?;
-            fresh.write_all(VALID.as_bytes())?;
-            fs::rename(fresh.path(), &target)
+        let seat = Seat::open(root.path().to_path_buf(), pid)?;
+        Ok((root, seat))
+    }
+
+    #[test]
+    fn power_requests_expire_before_the_actor_drains_a_republished_grant() -> io::Result<()> {
+        let (_root, mut seat) = fixture(std::process::id() as _)?;
+        let now = Instant::now();
+        let ticket = SeatTicket {
+            revision: 3,
+            ..seat.scope
         };
-        publish()?;
-        assert!(matches!(watcher.refresh(), Change::Issue(_)));
-        let meta = fs::metadata(&target)?;
-        fs::write(root.path().join("heartbeat"), b"tick")?;
-        assert!(matches!(watcher.refresh(), Change::Same));
-        publish()?;
-        assert!(matches!(watcher.refresh(), Change::Revoke));
-        publish()?;
-        assert!(matches!(watcher.refresh(), Change::Same));
-        assert!(!watcher.active() && !receipt.exists());
-        watcher.finish(true);
-        assert_eq!(
-            fs::read_to_string(&receipt)?,
-            format!("neutral {} {}\n", meta.dev(), meta.ino())
-        );
-        assert!(matches!(watcher.refresh(), Change::Issue(_)));
-        fs::remove_file(&receipt)?;
-        watcher.cleanup_failed();
-        publish()?;
-        assert!(matches!(watcher.refresh(), Change::Revoke));
-        watcher.finish(true);
-        assert!(!receipt.exists());
-        assert!(matches!(watcher.refresh(), Change::Issue(_)));
+        seat.report(State::Active, Some(ticket), now);
+        let old = seat.activity().unwrap();
+        let queued = old.clone();
+        assert!(queued.current());
+        seat.report(State::Unknown, None, now);
+        assert!(!queued.current());
+        // An overflow can revalidate the same marker. The old ticket must
+        // stay unusable, even though neither new event has been drained.
+        seat.report(State::Active, Some(ticket), now);
+        assert!(!old.current());
+        let lost = seat.activity().unwrap();
+        assert_eq!(lost.state, State::Unknown);
+        assert!(!lost.current());
+        let resumed = seat.activity().unwrap();
+        assert_eq!(old.ticket(), resumed.ticket());
+        assert!(resumed.current());
+        drop(seat);
+        assert!(!resumed.current());
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn seat_activity_is_independent_of_the_device_pair_and_old_sleep_ticket() -> io::Result<()> {
+        let (root, mut seat) = fixture(std::process::id() as _)?;
+        let target = root.path().join("controller-targets");
+        let ack = root.path().join("controller-neutral");
+        assert!(matches!(seat.refresh(Instant::now()), Change::Same));
+        assert_eq!(seat.activity().unwrap().state, State::Unknown);
+        write_state(&seat, 1, "active", 0)?;
+        assert!(matches!(seat.refresh(Instant::now()), Change::Same));
+        let first = seat.activity().unwrap();
+        let ticket = first.ticket().unwrap();
+        assert!(ticket_active_in(root.path(), ticket));
+        assert!(!seat.active());
+        atomic_file(&target, VALID)?;
+        assert!(matches!(seat.refresh(Instant::now()), Change::Issue(_)));
+        let old = fs::metadata(&target)?;
         fs::remove_file(&target)?;
-        symlink("heartbeat", &target)?;
-        assert!(matches!(watcher.refresh(), Change::Revoke));
-        watcher.finish(false);
-        assert!(matches!(watcher.refresh(), Change::Same));
-        assert!(!watcher.active() && !receipt.exists());
-        publish()?;
-        assert!(matches!(watcher.refresh(), Change::Issue(_)));
-        let renamed = root.path().with_extension("moved");
-        fs::rename(root.path(), &renamed)?;
-        fs::rename(&renamed, root.path())?;
-        assert!(matches!(watcher.refresh(), Change::Revoke));
-        watcher.finish(true);
-        publish()?;
-        assert!(matches!(watcher.refresh(), Change::Same));
-        assert!(!watcher.active());
+        assert!(matches!(seat.refresh(Instant::now()), Change::Revoke));
+        assert!(seat.activity().is_none());
+        assert!(ticket_active_in(root.path(), ticket));
+        seat.finish(true);
+        assert_eq!(
+            fs::read_to_string(&ack)?,
+            format!("neutral {} {}\n", old.dev(), old.ino())
+        );
+        atomic_file(&target, VALID)?;
+        assert!(matches!(seat.refresh(Instant::now()), Change::Issue(_)));
+
+        let now = monotonic_ns().unwrap();
+        write_state(&seat, 2, "inactive", now)?;
+        write_state(&seat, 3, "active", now)?;
+        atomic_file(&target, VALID)?;
+        assert!(!ticket_active_in(root.path(), ticket));
+        assert!(matches!(seat.refresh(Instant::now()), Change::Revoke));
+        let stopped = seat.activity().unwrap();
+        assert_eq!(stopped.state, State::Unknown);
+        assert!(!seat.active() && seat.activity().is_none());
+        assert!(matches!(seat.refresh(Instant::now()), Change::Same));
+        seat.finish(true);
+        assert!(matches!(seat.refresh(Instant::now()), Change::Issue(_)));
+        let resumed = seat.activity().unwrap();
+        assert_eq!(resumed.state, State::Active);
+        assert!(resumed.sequence > stopped.sequence && stopped.sequence > first.sequence);
+        assert!(ticket_active_in(root.path(), resumed.ticket().unwrap()));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_cleanup_and_untrusted_status_do_not_reopen_the_seat() -> io::Result<()> {
+        let (root, mut seat) = fixture(std::process::id() as _)?;
+        let target = root.path().join("controller-targets");
+        let authority = root.path().join(AUTHORITY);
+        write_state(&seat, 1, "active", 0)?;
+        atomic_file(&target, VALID)?;
+        assert!(matches!(seat.refresh(Instant::now()), Change::Issue(_)));
+        assert_eq!(seat.activity().unwrap().state, State::Active);
+        fs::remove_file(&authority)?;
+        symlink("controller-targets", &authority)?;
+        assert!(matches!(seat.refresh(Instant::now()), Change::Revoke));
+        assert_eq!(seat.activity().unwrap().state, State::Unknown);
+        seat.finish(false);
+        write_state(&seat, 2, "active", 0)?;
+        atomic_file(&target, VALID)?;
+        assert!(matches!(seat.refresh(Instant::now()), Change::Same));
+        assert!(!seat.active());
+        assert!(seat.activity().is_none());
+        assert!(!root.path().join("controller-neutral").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn watcher_death_revokes_an_active_seat_without_a_device() -> io::Result<()> {
+        let mut child = std::process::Command::new("/bin/sleep").arg("5").spawn()?;
+        let (_root, mut seat) = fixture(child.id() as _)?;
+        write_state(&seat, 1, "active", 0)?;
+        assert!(matches!(seat.refresh(Instant::now()), Change::Same));
+        assert_eq!(seat.activity().unwrap().state, State::Active);
+        child.kill()?;
+        child.wait()?;
+        assert!(matches!(seat.refresh(Instant::now()), Change::Revoke));
+        assert_eq!(seat.activity().unwrap().state, State::Unknown);
+        seat.finish(true);
+        write_state(&seat, 2, "active", 0)?;
+        assert!(matches!(seat.refresh(Instant::now()), Change::Same));
+        assert!(!seat.authority_active());
         Ok(())
     }
 }

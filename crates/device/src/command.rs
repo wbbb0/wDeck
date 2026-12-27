@@ -138,14 +138,23 @@ pub(crate) fn audio_write_permit() -> Result<WritePermit> {
     if !ally_platform() {
         return Ok(WritePermit::default());
     }
-    if !managed_ally() {
+    let session = std::env::var("WDECK_SESSION_ID").map_err(|_| DeviceError::Inactive)?;
+    session_write_permit(&session)
+}
+
+pub(crate) fn session_write_permit(session: &str) -> Result<WritePermit> {
+    if ally_platform()
+        && (!managed_ally() || std::env::var("WDECK_SESSION_ID").as_deref() != Ok(session))
+    {
         return Err(DeviceError::Inactive);
     }
-    let session = std::env::var("WDECK_SESSION_ID").map_err(|_| DeviceError::Inactive)?;
     let proof: Value = backend(
         serde_json::json!({"op":"session","session":session}),
         Duration::from_secs(5),
     )?;
+    if !ally_platform() {
+        return Ok(WritePermit::default());
+    }
     let expires_at_ms = proof["expires_at_ms"]
         .as_u64()
         .ok_or(DeviceError::Inactive)?;

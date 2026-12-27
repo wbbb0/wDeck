@@ -176,6 +176,7 @@ impl Services {
 #[derive(Default)]
 struct Monitoring {
     playtime: playtime::Clock,
+    seat: scene::SeatEvidence,
     motion: motion::Motion,
     preview_timer: Option<Receiver<Instant>>,
     departing_preview: Option<u64>,
@@ -232,7 +233,10 @@ impl Monitoring {
         // Startup requires confirmed focus AND both exclusive device grabs.
         // Later disconnections use the reconnection grace period while keeping
         // the watchdog alive, so a running game does not lose the whole seat.
-        self.home_focused && (self.sequence > 0 || !managed || self.controls_ready())
+        self.home_focused
+            && (self.sequence > 0
+                || !managed
+                || (self.seat.accepts_input() && self.controls_ready()))
     }
 }
 #[cfg(test)]
@@ -307,7 +311,7 @@ struct Controls {
     power_menu: bool,
     startup: startup::Startup,
     leaving: Option<Role>,
-    transition: Option<workers::SystemAction>,
+    transition: Option<(Role, workers::SystemAction, scene::PowerSeat)>,
     suspended_at: Option<Instant>,
     close_after_focus: Option<(u64, library::CloseRequest)>,
     snapshot: wdeck_device::DeviceSnapshot,
@@ -529,6 +533,7 @@ impl Core {
             },
             monitor: Monitoring {
                 heartbeat,
+                seat: scene::SeatEvidence::new(managed && wdeck_launcher::gamescope_x86()),
                 status: Some(Instant::now()),
                 last_scan: Some(Instant::now()),
                 ..Default::default()
@@ -646,7 +651,7 @@ impl Core {
             self.lost(role, epoch)?;
         }
         if let Some((role, _, _, at)) = self.waiting.clone() {
-            if at.elapsed() > Duration::from_secs(15) {
+            if self.monitor.seat.checks_focus_timeout() && at.elapsed() > Duration::from_secs(15) {
                 if let Some(epoch) = self.ui.epoch(role) {
                     self.lost(role, epoch)?;
                 } else {
@@ -654,10 +659,11 @@ impl Core {
                 }
             }
         }
-        if self
-            .focus
-            .since
-            .is_some_and(|t| t.elapsed() > Duration::from_secs(17))
+        if self.monitor.seat.checks_focus_timeout()
+            && self
+                .focus
+                .since
+                .is_some_and(|t| t.elapsed() > Duration::from_secs(17))
         {
             anyhow::bail!("focus transition timeout");
         }
@@ -700,6 +706,10 @@ impl Core {
         if !self.managed || !self.monitor.home_focused {
             return;
         }
+        if !self.monitor.seat.checks_focus_timeout() {
+            self.monitor.controller_missing = None;
+            return;
+        }
         if self.monitor.controls_ready() {
             if std::mem::take(&mut self.monitor.controller_notified) {
                 self.inform("手柄已重新连接");
@@ -726,10 +736,36 @@ impl Core {
             self.done = true;
         }
     }
-    fn serve(
+    /// Validate a normal exit while the queues and current UI are still live.
+    /// Returning a zero status would log the user out just as surely as a
+    /// successful request. Losing this grant must instead resume the session.
+    fn serve_until_exit(
         &mut self,
         signals: Receiver<Signal>,
         clients: Receiver<clients::Update>,
+    ) -> Result<Option<workers::SystemAction>> {
+        loop {
+            self.serve(&signals, &clients)?;
+            let Some((role, action, seat)) = self.control.transition.take() else {
+                return Ok(None);
+            };
+            if STOP.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            if self.managed && self.monitor.sequence > 0 && !self.busy() && seat.still_active() {
+                return Ok(Some(action));
+            }
+            self.done = false;
+            if self.pages.waiting_for_exit(role) {
+                self.pop(role)?;
+            }
+        }
+    }
+
+    fn serve(
+        &mut self,
+        signals: &Receiver<Signal>,
+        clients: &Receiver<clients::Update>,
     ) -> Result<()> {
         let ticker = crossbeam_channel::tick(Duration::from_millis(350));
         let jobs = self.workflow.events().clone();
@@ -990,12 +1026,9 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
     let (tx, rx) = bounded(512);
     let (update, clients) = bounded(192);
     let mut core = Core::create(paths, managed, tx, update)?;
-    let result = core.serve(rx, clients);
+    let result = core.serve_until_exit(rx, clients);
     core.monitor.playtime.finish(&core.db, Instant::now());
     core.notices.shutdown();
-    result?;
-    if managed && core.monitor.sequence > 0 && !core.busy() {
-        *action = core.control.transition.take();
-    }
+    *action = result?;
     Ok(())
 }

@@ -1177,13 +1177,17 @@ fn vn_keys_pointer_and_scroll_follow_the_focused_receiver() {
         |expected: InputEvent| assert_eq!(worker.events.recv_timeout(timeout).unwrap(), expected);
     let begin = |generation| {
         worker
-            .send(InputCommand::BeginFocus { generation })
+            .send(InputCommand::BeginFocus {
+                generation,
+                seat_sequence: None,
+            })
             .unwrap();
         event(InputEvent::Stopped { generation });
     };
     let confirm = |generation, target, owner| {
         worker
             .send(InputCommand::ConfirmFocus {
+                seat_sequence: None,
                 keyboard_capture: None,
                 generation,
                 target,

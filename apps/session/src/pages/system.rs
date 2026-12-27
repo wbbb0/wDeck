@@ -62,9 +62,10 @@ impl Controls {
         &mut self,
         role: Role,
         action: SystemAction,
+        seat: crate::scene::PowerSeat,
         submit: impl FnOnce(Work) -> bool,
     ) -> bool {
-        if self.leaving.is_some() || !submit(Work::System(action)) {
+        if self.leaving.is_some() || !submit(Work::System(action, seat)) {
             return false;
         }
         self.leaving = Some(role);
@@ -72,8 +73,15 @@ impl Controls {
     }
 }
 
+fn power_keys(desktop: bool) -> impl Iterator<Item = &'static str> {
+    ["sleep", "return", "desktop", "restart", "off"]
+        .into_iter()
+        .filter(move |key| *key != "desktop" || desktop)
+}
+
 fn power_label(key: &str) -> &'static str {
     match key {
+        "return" if wdeck_launcher::gamescope_x86() => "返回登录界面",
         "return" => "返回原版 Steam",
         "desktop" => "进入桌面",
         "restart" => "重新启动",
@@ -132,7 +140,9 @@ impl Core {
                         .glyph("power"),
                     Field::new(
                         "idle",
-                        if self.startup_supported() {
+                        if !crate::idle::controls_display() {
+                            "电源与睡眠"
+                        } else if self.startup_supported() {
                             "启动、熄屏与睡眠"
                         } else {
                             "熄屏与睡眠"
@@ -258,8 +268,7 @@ impl Core {
             || !self.tasks.groups.is_empty()
             || !self.pending_backups.is_empty()
             || self.monitor.install_pending
-            || self.steam_list.install_pending()
-            || self.steam_list.writing()
+            || self.steam_list.blocks_power()
             || !self.pending_launch.is_empty()
             || self.workflow.busy()
             || self.files_tasks.busy()
@@ -269,7 +278,7 @@ impl Core {
     pub(super) fn power_page(&self) -> Page {
         let mut p = Page::new("power", "电源选项").style(Style::Dialog);
         if self.managed {
-            for k in ["sleep", "return", "desktop", "restart", "off"] {
+            for k in power_keys(!wdeck_launcher::gamescope_x86()) {
                 p.push(Field::new(k, power_label(k)).action());
             }
         } else {
@@ -753,20 +762,27 @@ impl Core {
             self.inform("请先结束正在运行的任务");
             return Ok(());
         }
-        if (key == "exit" && !self.managed) || (key == "return" && self.managed) {
+        let desktop = !wdeck_launcher::gamescope_x86();
+        if (key == "exit" && !self.managed) || (key == "return" && self.managed && desktop) {
             self.done = true;
             return Ok(());
         }
         ensure!(self.managed, "no managed seat");
         if key == "sleep" {
-            return self.sleep_request(false, true);
+            if let Some(dialog) = self.pages.sleep_dialog(role) {
+                self.sleep_request(false, Some(dialog))?;
+            }
+            return Ok(());
         }
-        let Some(action) = SystemAction::parse(key) else {
+        let (Some(action), Some(seat)) = (
+            SystemAction::parse(key, desktop),
+            self.monitor.seat.power_seat(),
+        ) else {
             return Ok(());
         };
         if !self
             .control
-            .request_exit(role, action, |work| self.workers.queue(work))
+            .request_exit(role, action, seat, |work| self.workers.queue(work))
         {
             self.inform("系统正忙，请稍后重试");
             return Ok(());
@@ -798,26 +814,47 @@ mod tests {
     }
 
     #[test]
+    fn login_session_offers_logout_without_an_armada_session_selector() {
+        assert_eq!(
+            power_keys(false).collect::<Vec<_>>(),
+            ["sleep", "return", "restart", "off"]
+        );
+        assert!(SystemAction::parse("desktop", false).is_none());
+        assert_eq!(
+            SystemAction::parse("return", false),
+            Some(SystemAction::Logout)
+        );
+        assert_eq!(SystemAction::Logout.exit_code(), 0);
+        assert!(power_keys(true).any(|k| k == "desktop"));
+    }
+
+    #[test]
     fn accepted_exit_excludes_further_actions_until_a_reply() {
+        let seat = crate::scene::SeatEvidence::new(false).power_seat().unwrap();
         let mut ctrl = Controls::default();
-        assert!(SystemAction::parse("sleep").is_none());
-        assert!(SystemAction::parse("cancel").is_none());
-        assert!(SystemAction::parse("/usr/bin/systemctl").is_none());
-        assert!(!ctrl.request_exit(Role::Shell, SystemAction::Desktop, |_| false));
+        assert!(SystemAction::parse("sleep", true).is_none());
+        assert!(SystemAction::parse("cancel", true).is_none());
+        assert!(SystemAction::parse("/usr/bin/systemctl", true).is_none());
+        assert!(!ctrl.request_exit(Role::Shell, SystemAction::Desktop, seat.clone(), |_| false));
         assert!(ctrl.leaving.is_none());
         for (key, action, status) in [
             ("desktop", SystemAction::Desktop, 90),
             ("off", SystemAction::Shutdown, 91),
             ("restart", SystemAction::Restart, 92),
         ] {
-            assert_eq!(SystemAction::parse(key), Some(action));
+            assert_eq!(SystemAction::parse(key, true), Some(action));
             assert_eq!(action.exit_code(), status);
             assert!(ctrl.request_exit(
                 Role::Home,
                 action,
-                |w| matches!(w, Work::System(a) if a == action)
+                seat.clone(),
+                |w| matches!(w, Work::System(a, _) if a == action)
             ));
-            assert!(!ctrl.request_exit(Role::Shell, action, |_| panic!("second exit was queued")));
+            assert!(
+                !ctrl.request_exit(Role::Shell, action, seat.clone(), |_| panic!(
+                    "second exit was queued"
+                ))
+            );
             assert_eq!(ctrl.leaving.take(), Some(Role::Home));
         }
     }

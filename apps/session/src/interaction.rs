@@ -718,14 +718,26 @@ impl Core {
         }
         Ok(())
     }
-    pub(super) fn restore_performance(&mut self) -> Result<()> {
+    pub(super) fn restore_frame_limit(&mut self) -> Result<()> {
         if !self.control.restore_pending {
+            self.services.power.send(perf::Command::RestoreFrames)?;
             self.control.restore_pending = true;
-            self.services.power.send(perf::Command::Restore)?;
         }
         self.control.applying = None;
         Ok(())
     }
+
+    pub(super) fn focused_game_performance(&self) -> Option<(perf::GameTarget, perf::Settings)> {
+        let (_, record) = self.focused_install()?;
+        let target = self.focus.base()?;
+        Some((
+            perf::GameTarget {
+                app_id: target.app_id,
+            },
+            record.options.performance,
+        ))
+    }
+
     pub(super) fn update_performance(&mut self) -> Result<()> {
         if !self.managed || !self.focus.confirmed || !perf::system_controls_supported() {
             return Ok(());
@@ -736,33 +748,38 @@ impl Core {
         let Some(target) = self.focus.base() else {
             return Ok(());
         };
-        let mut config = perf::Settings::default();
-        let mut game = None;
-        if target.role.is_none() && self.tasks.owned_window(&target.task).is_some() {
-            if let Ok(r) = self.game(&target.task) {
-                config = r.options.performance;
-                game = Some(perf::GameTarget {
-                    app_id: target.app_id,
-                });
-            }
-        }
-        if config.profile.is_none() {
-            config.profile = self.control.default_profile;
-        }
-        let expected = (target.task.clone(), target.app_id, config);
+        let caps = &self.control.capabilities;
+        let (game, mut config) = self
+            .focused_game_performance()
+            .map_or((None, Default::default()), |(game, config)| {
+                (Some(game), config)
+            });
+        config.profile = caps.effective_profile(config.profile, self.control.profile_override);
+        config.frame_limit = config
+            .frame_limit
+            .filter(|fps| caps.frame_limits.contains(fps));
+        let matches = |task: &str, app_id, settings| {
+            settings == config
+                && (config.frame_limit.is_none() || task == target.task && app_id == target.app_id)
+        };
         if self
             .control
             .applying
             .as_ref()
-            .is_some_and(|(_, k, i, c)| k == &expected.0 && *i == expected.1 && *c == config)
-            || self.control.applying.is_none() && self.control.applied.as_ref() == Some(&expected)
+            .map(|(_, task, app, settings)| matches(task, *app, *settings))
+            .unwrap_or_else(|| {
+                self.control
+                    .applied
+                    .as_ref()
+                    .is_some_and(|(task, app, settings)| matches(task, *app, *settings))
+            })
         {
             return Ok(());
         }
-        if config == Default::default() {
-            if self.control.applied.is_some() || self.control.applying.is_some() {
-                self.restore_performance()?;
-            }
+        if config == Default::default()
+            && self.control.applied.is_none()
+            && self.control.applying.is_none()
+        {
             return Ok(());
         }
         self.control.control_serial += 1;
@@ -772,16 +789,20 @@ impl Core {
             target: game,
             settings: config,
         })?;
-        self.control.applying = Some((generation, expected.0, expected.1, config));
+        if config.frame_limit.is_some() {
+            self.control.frame_target = Some((target.task.clone(), target.app_id));
+        }
+        self.control.applying = Some((generation, target.task.clone(), target.app_id, config));
         Ok(())
     }
     pub(super) fn power(&mut self, event: perf::Event) -> Result<()> {
         match event {
             perf::Event::Capabilities(c) => {
                 self.control.capabilities = c;
+                self.update_performance()?;
                 self.update_quick()?;
             }
-            perf::Event::Applied { generation, .. }
+            perf::Event::Applied { generation, state }
                 if self
                     .control
                     .applying
@@ -789,12 +810,23 @@ impl Core {
                     .is_some_and(|t| t.0 == generation) =>
             {
                 if let Some((_, id, app, config)) = self.control.applying.take() {
+                    if state.requested_fps.is_none() {
+                        self.control.frame_target = None;
+                    }
                     self.control.applied = Some((id, app, config));
                 }
             }
-            perf::Event::Restored => {
+            perf::Event::FramesRestored(result) => {
                 self.control.restore_pending = false;
                 self.control.applied = None;
+                if let Err(message) = result {
+                    if self.monitor.errors.insert("perf") {
+                        eprintln!("Performance: {message}");
+                    }
+                    self.inform("帧率上限恢复未完成，将在退出时重试");
+                } else {
+                    self.control.frame_target = None;
+                }
                 if self.focus.phase == focus::Phase::Restore {
                     self.map()?;
                 } else {
@@ -809,13 +841,6 @@ impl Core {
                     eprintln!("Performance: {message}");
                 }
                 if generation.is_none() {
-                    self.control.restore_pending = false;
-                    self.control.applied = None;
-                    self.control.capabilities = Default::default();
-                    self.control.default_profile = None;
-                    if self.focus.phase == focus::Phase::Restore {
-                        self.map()?;
-                    }
                     self.inform("性能恢复未完成，将在退出时重试");
                 } else if self
                     .control
@@ -825,7 +850,7 @@ impl Core {
                 {
                     self.control.applying = None;
                     self.control.applied = None;
-                    self.inform("未能应用性能预设，请检查设备状态");
+                    self.inform("性能设置未完全生效，请检查设备状态");
                 }
             }
             _ => {}

@@ -85,12 +85,17 @@ impl QuickLayout {
             }
         });
     }
-    pub(super) fn page(&self) -> Page {
+    pub(super) fn page(&self, debug_dark: bool) -> Page {
+        let supported = |card: &QuickControl| *card != QuickControl::DebugDark || debug_dark;
         let mut page = Page::new("controls.layout", "控制中心布局").catalog_list(
-            self.visible().count(),
-            QuickControl::ALL.map(card_key).to_vec(),
+            self.visible().filter(supported).count(),
+            QuickControl::ALL
+                .into_iter()
+                .filter(supported)
+                .map(card_key)
+                .collect(),
         );
-        for &(card, _) in &self.cards {
+        for &(card, _) in self.cards.iter().filter(|(id, _)| supported(id)) {
             let (_, label, icon, _) = card.definition();
             page.push(Field::new(card_key(card), label).glyph(icon).action());
         }
@@ -149,7 +154,10 @@ impl QuickLayout {
 impl Core {
     pub(super) fn quick_layout_field(&mut self, role: Role, key: &str, value: &str) -> Result<()> {
         let mut next = self.control.quick_layout.clone();
-        if next.page().accepts(0, key, value) {
+        if next
+            .page(self.control.debug_dark.supported())
+            .accepts(0, key, value)
+        {
             next.edit(key, value);
         }
         if next != self.control.quick_layout {
@@ -199,6 +207,7 @@ mod tests {
                 QuickControl::Light,
                 QuickControl::Keyboard,
                 QuickControl::AutoKeyboard,
+                QuickControl::DebugDark,
             ]
         );
         db::set(&db, PREFERENCE, &"malformed preference")?;
@@ -218,7 +227,10 @@ mod tests {
         assert_eq!(layout.cards, QuickControl::ALL.map(|c| (c, false)));
         layout.save(&db)?;
         let mut layout = QuickLayout::load(&db)?;
-        let page = layout.page();
+        let page = layout.page(true);
+        let debug = card_key(QuickControl::DebugDark);
+        assert!(page.field(&debug).is_some());
+        assert!(layout.page(false).field(&debug).is_none());
         assert_eq!(page.fields.len(), QuickControl::ALL.len() + 1);
         assert!(page.field("brightness").is_none());
         assert!(page.field("volume").is_none());

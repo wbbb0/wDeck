@@ -1,7 +1,10 @@
 use super::*;
 use crate::db::PauseMode;
-use crate::pages::game::selected;
+use crate::pages::game::{select, selected};
 use crate::workers::{QuickReadback, QuickTarget, SystemAction};
+use wdeck_layouts::BuiltinLayout;
+
+const LAYOUTS: [BuiltinLayout; 2] = [BuiltinLayout::Xbox, BuiltinLayout::Desktop];
 
 fn default_pause_field(mode: PauseMode) -> Field {
     Field::new("game-pause", "自动冻结后台游戏")
@@ -19,10 +22,11 @@ pub(crate) enum QuickControl {
     Reduced,
     Keyboard,
     AutoKeyboard,
+    DebugDark,
 }
 
 impl QuickControl {
-    pub(super) const ALL: [Self; 8] = [
+    pub(super) const ALL: [Self; 9] = [
         Self::Wifi,
         Self::Bluetooth,
         Self::Quiet,
@@ -31,6 +35,7 @@ impl QuickControl {
         Self::Reduced,
         Self::Keyboard,
         Self::AutoKeyboard,
+        Self::DebugDark,
     ];
 
     pub(super) fn definition(self) -> (&'static str, &'static str, &'static str, &'static str) {
@@ -42,6 +47,12 @@ impl QuickControl {
             Self::Light => ("quick.light", "浅色模式", "palette", ""),
             Self::Keyboard => ("quick.keyboard", "触摸键盘", "keyboard", ""),
             Self::AutoKeyboard => ("quick.auto_keyboard", "自动弹出键盘", "edit", ""),
+            Self::DebugDark => (
+                crate::workers::debug_dark::KEY,
+                "插电调试暗屏",
+                "hidden",
+                "",
+            ),
             Self::Reduced => ("reduced", "减少动态效果", "quick", ""),
         }
     }
@@ -350,7 +361,9 @@ impl Core {
         let mut p = Page::new("controls", "控制中心").style(Style::ControlCenter);
         let s = &self.control.snapshot;
         for control in self.control.quick_layout.visible() {
-            p.push(self.quick_card(control));
+            if control != QuickControl::DebugDark || self.control.debug_dark.supported() {
+                p.push(self.quick_card(control));
+            }
         }
         let vol = s
             .output_volume
@@ -391,16 +404,15 @@ impl Core {
                 .unavailable_if(!self.managed, "预览模式只读")
                 .unavailable_if(s.output_volume.is_none(), "未找到当前声音输出"),
         );
-        if let Some(field) = self.control.debug_dark.field() {
-            p.push(field);
-        }
         p
     }
 
     fn quick_card(&self, control: QuickControl) -> Field {
         let s = &self.control.snapshot;
         let (key, label, glyph, details) = control.definition();
+        let field = Field::new(key, label).glyph(glyph).details(details).span(1);
         let (actual, can_write) = match control {
+            QuickControl::DebugDark => return self.control.debug_dark.card(field),
             QuickControl::Wifi => (s.wifi, self.managed && s.wifi_switch),
             QuickControl::Bluetooth => (s.bluetooth, self.managed && s.bluetooth_switch.is_some()),
             QuickControl::Mute => (
@@ -410,9 +422,7 @@ impl Core {
             QuickControl::Quiet => (Some(self.theme.quiet), true),
             QuickControl::Light => (Some(self.theme.light), true),
             QuickControl::Keyboard => {
-                return Field::new(key, label)
-                    .glyph(glyph)
-                    .span(1)
+                return field
                     .value("打开")
                     .unavailable_if(self.focus.nested_sidebar(), "请先切换到应用")
             }
@@ -422,7 +432,6 @@ impl Core {
         let pending = self.pages.quick_toggles.get(&control);
         let confirmed = pending.map(|(_, old)| *old).or(actual);
         let state = control.state_label(confirmed);
-        let field = Field::new(key, label).glyph(glyph).details(details).span(1);
         if let Some(on) = confirmed.filter(|_| can_write || pending.is_some()) {
             field
                 .toggle(on)
@@ -431,16 +440,6 @@ impl Core {
         } else {
             field.value(state)
         }
-    }
-
-    pub(super) fn quick_device_page(&self) -> Page {
-        let mut p = Page::new("adjustments", "设备调整");
-        p.push(Field::new("audio", "声音与输出设备").glyph("volume"));
-        p.push(Field::new("display", "屏幕设置").glyph("sun"));
-        if !self.control.capabilities.profiles.is_empty() {
-            p.push(self.profile_field(self.control.default_profile));
-        }
-        p
     }
 
     fn quick_action(&mut self, role: Role, control: QuickControl, value: &str) -> Result<()> {
@@ -558,41 +557,44 @@ impl Core {
         }
         self.update_quick()
     }
-    pub(super) fn playing_page(&mut self) -> Page {
-        let task = self.owner_task();
-        let owner = task.as_deref().and_then(|id| self.tasks.install(id));
-        let g = owner.and_then(|id| self.game(id).ok());
-        let mut p = Page::new("game", "当前游戏");
-        if let Some(record) = &g {
-            p.note = record.install.name.clone();
+    pub(super) fn sidebar_system_page(&mut self) -> Page {
+        let owner = self.focused_install().map(|(id, _)| id);
+        let registered = owner.is_some();
+        let summary = self.layouts.summary(&self.db, owner).ok();
+        let name = summary.as_ref().map_or("默认", |s| s.name.as_str());
+        let mut layout = select(
+            "layout-override",
+            "输入布局",
+            &format!("跟随应用设置（{name}）"),
+            &LAYOUTS,
+            self.control.layout_override,
+            |layout| match layout {
+                BuiltinLayout::Xbox => "Xbox 手柄".into(),
+                BuiltinLayout::Desktop => "键鼠".into(),
+            },
+        );
+        let mode = self
+            .control
+            .manual_layout(None, owner)
+            .map(BuiltinLayout::mode)
+            .or_else(|| summary.map(|s| s.mode));
+        if let Some(note) = self.game_input_note(mode) {
+            layout = layout.note(note);
+        } else if !registered
+            && self.control.layout_override == Some(BuiltinLayout::Xbox)
+            && self.focus.base().is_some_and(|base| base.role.is_none())
+        {
+            layout = layout.note("当前窗口没有独立手柄");
         }
-        let label = if self.focus.base().is_some_and(|base| base.role.is_none()) {
-            "返回窗口后的按键布局"
-        } else {
-            "外部窗口默认布局"
-        };
-        let mut layout = Field::new("layout", label).glyph("gamepad");
-        let mut mode = None;
-        if let Ok(summary) = self.layouts.summary(&self.db, owner) {
-            mode = Some(summary.mode);
-            layout = layout.value(summary.name).note(summary.detail);
-        }
-        p.push(layout);
-        if let Some(diagnostic) = self.game_input_field(mode) {
-            p.push(diagnostic);
-        }
-        if let Some(r) = g {
-            if !self.control.capabilities.profiles.is_empty() {
-                p.push(self.profile_field(r.options.performance.profile));
-            }
-            if !self.control.capabilities.frame_limits.is_empty() {
-                p.push(self.fps_field(r.options.performance.frame_limit));
-            }
-            p.push(Field::new("settings", "游戏设置"));
-        } else {
-            p.push(Field::new("tips", "游戏启动后可单独调整性能").readonly());
-        }
-        p
+        let mut page = Page::new("system", "系统").fields([
+            layout,
+            self.profile_override_field(),
+            Field::new("settings", "打开应用设置").off(!registered),
+            Field::new("audio", "声音设置").glyph("volume"),
+        ]);
+        // The overlay can stay mounted while the underlying window changes.
+        page.revision = self.focus.epoch;
+        page
     }
     pub(super) fn system_field(
         &mut self,
@@ -716,15 +718,9 @@ impl Core {
                     return self.quick_action(r, control, &value);
                 }
             }
-            (View::Shelf(ShelfTab::Device), "profile") => {
-                self.control.default_profile =
-                    selected(&self.control.capabilities.profiles, &value)?;
-                self.update_performance()?;
-            }
-            (View::Shelf(ShelfTab::Game), "fps" | "profile") => {
-                if let Some(id) = self.owner_task() {
-                    return self.game_field(r, &id, key, value);
-                }
+            (View::Shelf(ShelfTab::System), "profile") => self.set_profile_override(&value)?,
+            (View::Shelf(ShelfTab::System), "layout-override") => {
+                self.control.layout_override = selected(&LAYOUTS, &value)?;
             }
             _ => return Ok(()),
         }

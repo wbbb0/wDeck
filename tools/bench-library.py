@@ -674,7 +674,7 @@ def transitions(args, root, out, label, games, env, x, processes):
             side = {"first_open": profile(shell, sd, [side_cold], now(), args.long_frame_ms, continuous=False)}
             side["first_open"]["launch_to_map_sync_ms"] = (
                 round((side_cold["mapped"] - shell.launched) / 1000, 3))
-            shell.commands({"Navigate": "rb"}, expect={"Shelf": {"tab": "device"}})
+            shell.commands({"Navigate": "rb"}, expect={"Shelf": {"tab": "system"}})
             close_sidebar()
             time.sleep(.25)
 

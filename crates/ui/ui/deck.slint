@@ -163,7 +163,9 @@ export component Deck inherits Window {
     in property <float> measure-width;
     out property <float> document-height:ruler.height/Palette.u;
     out property <float> sidebar-width:Palette.sidebar-content/Palette.u;
-    out property <float> sidebar-view-height:(self.height - Palette.sidebar-status-height - Palette.sidebar-footer-height)/Palette.u;
+    in property <bool> sidebar-actions;
+    private property <length> sidebar-actions-height:sidebar-actions ? Palette.sidebar-footer-height : 0px;
+    out property <float> sidebar-view-height:(self.height - Palette.sidebar-status-height - sidebar-actions-height)/Palette.u;
     ruler:=Document {
         visible:false;x:0px;y:0px;width:max(1px,root.measure-width*Palette.u);
         heading:root.measure-title;content:root.measure-body;
@@ -536,6 +538,7 @@ export component Deck inherits Window {
         hit(id,context)=>{root.footer-action(id,context);}wheel(n)=>{root.wheel(0,n);}
     }
     if sidebar-view && active && !wide-editor && !floating-reader : Sidebar {
+        actions-height:root.sidebar-actions-height;
         tabs:root.shelf-tabs;power=>{root.action("Power");}
         indicators:root.status-indicators;quiet:root.quiet;
         warning-interactive:root.warning-interactive;

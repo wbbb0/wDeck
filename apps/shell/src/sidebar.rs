@@ -119,36 +119,18 @@ impl wdeck_ui::Application for Sidebar {
             c.w.set_shelf_tabs(model(tabs.collect()));
         }
         c.w.set_tab(self.tab.index() as i32);
-        let back = if c.w.get_floating_reader()
-            || c.remote.as_ref().is_some_and(|p| p.page.shelf_root())
-        {
-            "收起"
-        } else {
-            "返回"
-        };
-        if c.w.get_on_rail() {
-            hints(&c.w, &[(Nav::B, back)]);
-        } else if c.adjusted_control().is_some() {
-            hints(
-                &c.w,
-                &[
-                    (Nav::Left, "减小"),
-                    (Nav::Right, "增大"),
-                    (Nav::A, "完成"),
-                    (Nav::B, "退出调整"),
-                ],
-            );
-        } else if c.adjustable_control().is_some() {
-            hints(&c.w, &[(Nav::A, "调整"), (Nav::B, back)]);
+        // The regular sidebar shows only actions that need a touch target.
+        // The stand-alone reader retains its dismissal prompt.
+        if c.w.get_floating_reader() {
+            hints(&c.w, &[(Nav::B, "收起")]);
         } else if c
             .remote
             .as_ref()
-            .and_then(|p| p.field())
-            .is_some_and(|f| !f.details.is_empty())
+            .is_some_and(|p| !p.page.shelf_root() && !p.page.dialog())
         {
-            hints(&c.w, &[(Nav::Y, "详情"), (Nav::B, back)]);
+            hints(&c.w, &[(Nav::B, "返回")]);
         } else {
-            hints(&c.w, &[(Nav::B, back)]);
+            hints(&c.w, &[]);
         }
     }
 }
@@ -168,10 +150,11 @@ mod tests {
                 assert_eq!(neighbor(next, target, Nav::Lb), (tab, target));
             }
         }
-        assert_eq!(neighbor(Controls, Tab, Nav::Up), (Controls, Power));
-        assert_eq!(neighbor(Notices, Tab, Nav::Down), (Notices, Power));
-        assert_eq!(neighbor(Controls, Power, Nav::Up), (Notices, Tab));
-        assert_eq!(neighbor(Notices, Power, Nav::Down), (Controls, Tab));
+        assert_eq!(neighbor(Controls, Tab, Nav::Up), (Notices, Tab));
+        assert_eq!(neighbor(Notices, Tab, Nav::Up), (Notices, Power));
+        assert_eq!(neighbor(System, Tab, Nav::Down), (System, Power));
+        assert_eq!(neighbor(Controls, Power, Nav::Up), (System, Tab));
+        assert_eq!(neighbor(Notices, Power, Nav::Down), (Notices, Tab));
         assert_eq!(neighbor(Controls, Power, Nav::Lb), (Notices, Tab));
         assert_eq!(neighbor(Notices, Power, Nav::Rb), (Controls, Tab));
     }

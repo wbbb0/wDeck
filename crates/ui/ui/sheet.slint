@@ -204,7 +204,7 @@ component ItemRow inherits Rectangle {
     }
     private property <bool> forward:data.kind=="link" && !tile && (capacity-row || data.value=="");
     property <length> menu-room: data.kind=="menu" || data.kind=="choice" || (capacity-row && forward) ? 24*Palette.u : 0px;
-    property <length> value-room: data.kind=="toggle" ? 57*Palette.u : data.value!="" ? min(trailing.preferred-width + 14*Palette.u, self.width*0.53) : data.kind=="link" && !tile ? 25*Palette.u : 0px;
+    property <length> value-room: data.kind=="toggle" ? 57*Palette.u : data.value!="" ? min(trailing.preferred-width + 14*Palette.u, self.width*(compact && data.kind=="choice" ? 0.62 : 0.53)) : data.kind=="link" && !tile ? 25*Palette.u : 0px;
     trailing:=Label {
         visible:root.data.kind!="path";
         text:root.data.value!="" ? root.data.value : "";

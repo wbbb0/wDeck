@@ -43,7 +43,7 @@ fn describe_catalog(page: &mut Page, game: &wdeck_protocol::Game, released: &str
     }
 }
 
-fn select<T: Copy + Eq>(
+pub(super) fn select<T: Copy + Eq>(
     key: &str,
     title: &str,
     default: &str,
@@ -65,6 +65,14 @@ pub(super) fn selected<T: Copy>(items: &[T], s: &str) -> Result<Option<T>> {
         Ok(None)
     } else {
         Ok(Some(*items.get(n - 1).context("unsupported option")?))
+    }
+}
+
+fn profile_label(profile: Profile) -> &'static str {
+    match profile {
+        Profile::Eco => "节能",
+        Profile::Balanced => "均衡",
+        Profile::Performance => "性能",
     }
 }
 
@@ -95,23 +103,45 @@ const LOCALES: &[(&str, &str)] = &[
 ];
 
 impl Core {
-    pub(super) fn profile_field(&self, p: Option<Profile>) -> Field {
+    pub(super) fn profile_field(&self, preference: Option<Profile>) -> Field {
+        let caps = &self.control.capabilities;
+        let profile = caps.effective_profile(preference, None);
+        let index = caps
+            .profiles
+            .iter()
+            .position(|&value| Some(value) == profile);
+        Field::new("profile", "性能预设").choice(
+            caps.profiles.iter().copied().map(profile_label),
+            index.unwrap_or_default(),
+        )
+    }
+
+    pub(super) fn profile_override_field(&self) -> Field {
+        let caps = &self.control.capabilities;
+        let game_profile = self
+            .focused_game_performance()
+            .and_then(|(_, settings)| settings.profile);
+        let Some(profile) = caps.effective_profile(game_profile, None) else {
+            return Field::new("profile", "性能预设").value("不可用").readonly();
+        };
         select(
             "profile",
             "性能预设",
-            "跟随系统",
-            &self.control.capabilities.profiles,
-            p,
-            |v| {
-                match v {
-                    Profile::Eco => "节能",
-                    Profile::Balanced => "均衡",
-                    Profile::Performance => "性能",
-                }
-                .into()
-            },
+            &format!("跟随应用设置（{}）", profile_label(profile)),
+            &caps.profiles,
+            self.control.profile_override,
+            |value| profile_label(value).into(),
         )
     }
+
+    pub(super) fn set_profile_override(&mut self, value: &str) -> Result<()> {
+        if !self.control.capabilities.profiles.is_empty() {
+            self.control.profile_override = selected(&self.control.capabilities.profiles, value)?;
+            self.update_performance()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn fps_field(&self, fps: Option<u32>) -> Field {
         select(
             "fps",
@@ -244,7 +274,7 @@ impl Core {
                         if pin.is_some() {
                             "已确认的运行器暂不可用"
                         } else {
-                            "尚未选择"
+                            ""
                         }
                     });
                 let mut row = Field::new("runtime", "选择 Proton 运行器").value(status);
@@ -527,7 +557,13 @@ impl Core {
                 self.reload()?;
                 return self.pop(role);
             }
-            "profile" => settings.performance.profile = selected(&caps.profiles, &value)?,
+            "profile" => {
+                let profile = caps
+                    .profiles
+                    .get(value.parse::<usize>()?)
+                    .context("unsupported performance profile")?;
+                settings.performance.profile = Some(*profile);
+            }
             "blur-task-preview" => settings.blur_task_preview = value.parse()?,
             "game-pause" => settings.pause = selected(PAUSE_MODES, &value)?,
             "fps" => settings.performance.frame_limit = selected(&caps.frame_limits, &value)?,

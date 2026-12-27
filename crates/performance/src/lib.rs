@@ -1,4 +1,4 @@
-//! On-demand performance settings owned by the frontmost verified game session.
+//! Session-owned device profiles and frame limits for the verified foreground game.
 
 mod graphics;
 #[cfg(target_os = "linux")]
@@ -97,6 +97,26 @@ pub struct Capabilities {
     pub profiles: Vec<Profile>,
 }
 
+impl Capabilities {
+    /// Resolve the override, application preference, or device-supported default in that order.
+    pub fn effective_profile(
+        &self,
+        application: Option<Profile>,
+        session_override: Option<Profile>,
+    ) -> Option<Profile> {
+        [
+            session_override,
+            application,
+            Some(Profile::Balanced),
+            Some(Profile::Eco),
+            Some(Profile::Performance),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|profile| self.profiles.contains(profile))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct State {
     /// Last FPS written through the controlled connection and confirmed by the limiter flag.
@@ -125,6 +145,7 @@ pub enum Command {
         target: GameTarget,
         samples: u8,
     },
+    RestoreFrames,
     Restore,
     Shutdown,
 }
@@ -140,6 +161,7 @@ pub enum Event {
         generation: u64,
         sample: FrameSample,
     },
+    FramesRestored(Result<(), String>),
     Restored,
     Error {
         generation: Option<u64>,
@@ -180,5 +202,37 @@ pub fn recover(options: Options) -> Result<(), String> {
     {
         let _ = options;
         Err("performance recovery requires Linux".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_overrides_precede_applications_and_default_to_a_probed_profile() {
+        let mut caps = Capabilities {
+            profiles: Profile::ALL.to_vec(),
+            ..Default::default()
+        };
+        assert_eq!(caps.effective_profile(None, None), Some(Profile::Balanced));
+        assert_eq!(
+            caps.effective_profile(Some(Profile::Eco), None),
+            Some(Profile::Eco)
+        );
+        for application in Profile::ALL {
+            assert_eq!(
+                caps.effective_profile(Some(*application), Some(Profile::Performance)),
+                Some(Profile::Performance)
+            );
+        }
+        caps.profiles = vec![Profile::Performance, Profile::Eco];
+        assert_eq!(caps.effective_profile(None, None), Some(Profile::Eco));
+        assert_eq!(
+            caps.effective_profile(Some(Profile::Performance), Some(Profile::Balanced)),
+            Some(Profile::Performance)
+        );
+        caps.profiles.clear();
+        assert_eq!(caps.effective_profile(Some(Profile::Eco), None), None);
     }
 }

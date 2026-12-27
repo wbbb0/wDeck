@@ -93,6 +93,8 @@ export component Header inherits Rectangle {
 }
 component Action inherits Rectangle {
     in property <Hint> hint;
+    in property <bool> show-key:true;
+    private property <bool> keyed:show-key && hint.key!="";
     in property <bool> included:true;
     in property <int> context;
     callback hit(string,int);
@@ -107,14 +109,14 @@ component Action inherits Rectangle {
         hint.tone == HintTone.warning ? Palette.warning :
         hint.tone == HintTone.danger ? Palette.danger : Palette.ink;
     visible:included;
-    width:included ? (root.hint.key=="" ? 0px : badge.width) + label.preferred-width + 22*Palette.u : 0px;
+    width:included ? (root.keyed ? badge.width : 0px) + label.preferred-width + 22*Palette.u : 0px;
     background: tap.pressed && current-press ? Palette.pick : tap.has-hover ? Palette.raised : transparent;
     border-radius:9*Palette.u;
     badge:=ButtonPrompt {
         x:6*Palette.u;y:(parent.height - self.height)/2;
-        ink:root.ink;code:root.hint.key;visible:root.hint.key!="";
+        ink:root.ink;code:root.hint.key;visible:root.keyed;
     }
-    label:=Label {x:(root.hint.key=="" ? 0px : badge.width) + 13*Palette.u; width:self.preferred-width; text:root.hint.label;
+    label:=Label {x:(root.keyed ? badge.width : 0px) + 13*Palette.u; width:self.preferred-width; text:root.hint.label;
         color:root.ink; font-size:13*Palette.u; font-weight:root.hint.tone==HintTone.normal ? 600 : 750;}
     tap:=TouchArea {
         enabled:root.included && !root.hint.disabled;
@@ -139,6 +141,7 @@ component Action inherits Rectangle {
 }
 export component Footer inherits Rectangle {
     in property <[Hint]> actions;
+    in property <bool> show-keys:true;
     in property <MemoryBar> memory;
     in property <bool> interactive:true;
     in property <int> context;
@@ -158,23 +161,23 @@ export component Footer inherits Rectangle {
     private property <bool> keep-priority: priority-measure.preferred-width + 56*Palette.u <= available;
     measure:=HorizontalLayout {
         visible:false;
-        for hint in root.actions : Action { hint:hint; }
+        for hint in root.actions : Action { hint:hint;show-key:root.show-keys; }
     }
     priority-measure:=HorizontalLayout {
         visible:false;
-        for hint in root.actions : Action { hint:hint; included:hint.priority; }
+        for hint in root.actions : Action { hint:hint;show-key:root.show-keys; included:hint.priority; }
     }
     if !overflow : HorizontalLayout {
         x:root.start; width:self.preferred-width; y:5*Palette.u; height:parent.height - 10*Palette.u;
         for hint in root.actions : Action {
-            hint:hint;context:root.context;
+            hint:hint;show-key:root.show-keys;context:root.context;
             hit(action,context)=>{if root.interactive {root.hit(action,context);}}
         }
     }
     if overflow : HorizontalLayout {
         x:root.start; width:self.preferred-width; y:5*Palette.u; height:parent.height - 10*Palette.u;
         for hint in root.actions : Action {
-            hint:hint; included:root.keep-priority && hint.priority;
+            hint:hint;show-key:root.show-keys; included:root.keep-priority && hint.priority;
             context:root.context;
             hit(action,context)=>{if root.interactive {root.hit(action,context);}}
         }
@@ -197,7 +200,7 @@ export component Footer inherits Rectangle {
                 x:6*Palette.u;y:6*Palette.u;width:parent.width - 12*Palette.u;
                 for hint in root.actions : Action {
                     height:38*Palette.u;
-                    hint:hint;
+                    hint:hint;show-key:root.show-keys;
                     context:root.context;
                     hit(action,context)=>{root.hit(action,context);more.close();}
                 }

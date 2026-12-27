@@ -7,6 +7,8 @@ pub(crate) mod proxy;
 mod quick_layout;
 mod sidebar_settings;
 #[cfg(test)]
+mod sidebar_tests;
+#[cfg(test)]
 mod steam_list_tests;
 mod system;
 mod update_center;
@@ -78,7 +80,7 @@ fn keyboard_fields(page: &mut Page, keyboard: &osk::Keyboard, bottom: bool) {
         Field::new("keyboard.auto", "自动弹出主屏键盘")
             .section("触摸键盘")
             .toggle(keyboard.auto)
-            .note("点击可编辑的输入框时显示，Fn ＋ ↑ 可随时切换"),
+            .note("点按输入框时显示，Fn ＋ ↑ 可随时切换"),
     );
     if bottom && !keyboard.auto {
         page.push(
@@ -413,7 +415,7 @@ impl Pages {
     pub(super) fn showing_game_input(&self) -> bool {
         matches!(
             self.stacks.get(&Role::Shell).and_then(|s| s.last()),
-            Some(View::Shelf(ShelfTab::Game))
+            Some(View::Shelf(ShelfTab::System))
         )
     }
     pub(super) fn view(&self, r: Role) -> Option<View> {
@@ -878,7 +880,10 @@ impl Core {
             View::Activity(id) => self.activity_page(id),
             View::BackgroundExit(id, exit) => self.background_page(id, exit),
             View::Theme => self.theme_page(),
-            View::QuickLayout => self.control.quick_layout.page(),
+            View::QuickLayout => self
+                .control
+                .quick_layout
+                .page(self.control.debug_dark.supported()),
             View::Storage => self.storage_page()?,
             View::Disk(screen) => self.disk_page(screen)?,
             View::Hidden => self.hidden_page(),
@@ -953,8 +958,7 @@ impl Core {
                     self.pages.scopes.entry(r).or_default();
                     self.quick_page()
                 }
-                ShelfTab::Device => self.quick_device_page(),
-                ShelfTab::Game => self.playing_page(),
+                ShelfTab::System => self.sidebar_system_page(),
                 ShelfTab::Notices => {
                     let mut feed = self.notices.page(None, false);
                     self.monitor.warnings.prepend_to_feed(&mut feed);
@@ -1048,9 +1052,7 @@ impl Core {
     pub(super) fn update_quick(&mut self) -> Result<()> {
         if matches!(
             self.pages.view(Role::Shell),
-            Some(View::Shelf(
-                ShelfTab::Controls | ShelfTab::Device | ShelfTab::Game
-            ))
+            Some(View::Shelf(ShelfTab::Controls | ShelfTab::System))
         ) && self
             .focus
             .active()
@@ -1263,6 +1265,9 @@ impl Core {
             return Ok(());
         }
         if r == Role::Shell {
+            if view == View::Shelf(ShelfTab::System) && inner != self.focus.epoch {
+                return self.update_quick();
+            }
             if let Some(action) = sidebar_settings::SidebarAction::from_key(key) {
                 return self.open_sidebar_settings(revision, &view, action, &value);
             }

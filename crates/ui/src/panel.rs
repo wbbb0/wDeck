@@ -288,6 +288,11 @@ impl Panel {
     pub(crate) fn focused_button(&self) -> Option<Nav> {
         self.button
     }
+    pub(crate) fn has_footer_actions(&self) -> bool {
+        self.footer
+            .iter()
+            .any(|f| f.footer.is_some_and(|a| a.show_hint))
+    }
     pub(crate) fn footer(&self, nav: Nav) -> Option<(&Field, Emphasis)> {
         let mut fields = self.footer.iter().filter_map(|field| {
             let hint = field.footer?;
@@ -746,6 +751,7 @@ mod tests {
         ]);
         let mut p = Panel::new(page);
         assert_eq!(p.page.fields.len(), 3);
+        assert!(p.has_footer_actions());
         assert!(!p.locate("next") && !p.locate("prev"));
         assert!(p.step(Nav::Right));
         assert!(p.step(Nav::Down));

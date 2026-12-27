@@ -285,6 +285,9 @@ impl Core {
         }
         self.library();
         self.cards();
+        if self.pages.showing_game_input() {
+            self.update_quick()?;
+        }
         Ok(())
     }
     pub(super) fn save_game(&mut self, r: &db::Record) -> Result<()> {

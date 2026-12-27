@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use wdeck_storage::{self as storage, ImportMode, ImportPlan, RootIdentity};
 use wdeck_workflow::{Installation, ManagedRoot};
 
-fn publish(core: &mut Core) -> Result<db::Record> {
+pub(super) fn publish(core: &mut Core) -> Result<db::Record> {
     let source = core.paths.home.join("Downloads/Fixture");
     let library = core.workflow.root().to_owned();
     fs::create_dir_all(&source)?;

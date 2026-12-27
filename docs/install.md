@@ -122,7 +122,7 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 
 ### 插电调试暗屏
 
-Pocket DS 和 Odin 3 在 wDeck 侧栏控制中心提供「插电调试暗屏」。开关默认关闭，设置随正式库保存。插电时开启或重新进入 wDeck 会先读取供电状态，等下次拔插后才触发。音量键、拔电或 Pocket DS 合盖会退出本次暗屏，侧栏开关保持原值。音量键唤醒后可手动再次暗屏，也可重新拔插电源。关闭开关即停止后续自动触发。
+Pocket DS 和 Odin 3 在 wDeck 侧栏控制中心提供「插电调试暗屏」。开关默认关闭，设置随正式库保存。「控制中心布局」可以移动或隐藏这张卡片。隐藏只改变布局，要停用自动暗屏请先关闭开关。插电时开启或重新进入 wDeck 会先读取供电状态，等下次拔插后才触发。音量键、拔电或 Pocket DS 合盖会退出本次暗屏，侧栏开关保持原值。音量键唤醒后可手动再次暗屏，也可重新拔插电源。关闭开关即停止后续自动触发。
 
 首次安装带有自动调试暗屏的 ARM64 包时，使用随该版本交付的新版安装器。该安装器仍可验证没有此助手的旧 ARM64 包。手动暗屏在游戏模式和 wDeck 都可用。Pocket DS 的命令是 `pds-oled`，Odin 3 用 `odin-oled`。新设备可将随包的 `platform/armada/armada-oled` 安装为对应命令，例如 `install -Dm700 platform/armada/armada-oled ~/.local/bin/odin-oled`。
 

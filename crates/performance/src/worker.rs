@@ -212,22 +212,22 @@ impl<B: Backend> Controller<B> {
         {
             return Err("requested frame limit is unsupported in this session".into());
         }
-        if settings
-            .profile
-            .is_some_and(|profile| !capabilities.profiles.contains(&profile))
-        {
-            return Err("requested performance profile is unavailable".into());
-        }
         if let Some(target) = target.filter(|_| settings.frame_limit.is_some()) {
             self.backend.focus(target)?;
         }
-        let result = self.apply_settings(target, settings);
-        if let Err(message) = result {
-            return match self.restore() {
-                Ok(()) => Err(message),
-                Err(recovery) => Err(format!("{message}. Recovery remains pending: {recovery}")),
-            };
-        }
+        let profile = if settings
+            .profile
+            .is_some_and(|profile| !capabilities.profiles.contains(&profile))
+        {
+            Err("requested performance profile is unavailable".into())
+        } else {
+            self.apply_profile(settings.profile)
+                .map_err(|message| recovery_error(message, self.restore_profile()))
+        };
+        let frames = self
+            .apply_fps(target, settings.frame_limit)
+            .map_err(|message| recovery_error(message, self.restore_fps()));
+        combined_result(profile, frames)?;
         Ok(State {
             requested_fps: self.journal.frames.as_ref().map(|lease| lease.value),
             limiter_active: self.backend.frames().ok().map(|(_, active)| active),
@@ -235,12 +235,8 @@ impl<B: Backend> Controller<B> {
         })
     }
 
-    fn apply_settings(
-        &mut self,
-        target: Option<GameTarget>,
-        settings: Settings,
-    ) -> Result<(), String> {
-        if let Some(value) = settings.profile {
+    fn apply_profile(&mut self, profile: Option<Profile>) -> Result<(), String> {
+        if let Some(value) = profile {
             let (authority, current) = self.backend.power()?;
             if let Some(prior) = &self.journal.power {
                 if prior.authority != authority || prior.value != current {
@@ -272,7 +268,11 @@ impl<B: Backend> Controller<B> {
         } else {
             self.restore_profile()?;
         }
-        if let (Some(target), Some(value)) = (target, settings.frame_limit) {
+        Ok(())
+    }
+
+    fn apply_fps(&mut self, target: Option<GameTarget>, fps: Option<u32>) -> Result<(), String> {
+        if let (Some(target), Some(value)) = (target, fps) {
             self.backend.focus(target)?;
             let (authority, active) = self.backend.frames()?;
             match &self.journal.frames {
@@ -329,10 +329,21 @@ impl<B: Backend> Controller<B> {
     fn restore(&mut self) -> Result<(), String> {
         let frame = self.restore_fps();
         let power = self.restore_profile();
-        match (frame, power) {
-            (Ok(()), result) | (result, Ok(())) => result,
-            (Err(frame), Err(power)) => Err(format!("{frame}. {power}")),
-        }
+        combined_result(frame, power)
+    }
+}
+
+fn recovery_error(message: String, recovery: Result<(), String>) -> String {
+    match recovery {
+        Ok(()) => message,
+        Err(recovery) => format!("{message}. Recovery remains pending: {recovery}"),
+    }
+}
+
+fn combined_result(first: Result<(), String>, second: Result<(), String>) -> Result<(), String> {
+    match (first, second) {
+        (Ok(()), result) | (result, Ok(())) => result,
+        (Err(first), Err(second)) => Err(format!("{first}. {second}")),
     }
 }
 
@@ -426,6 +437,9 @@ pub(crate) fn spawn(options: Options, system_controls: bool) -> io::Result<Perfo
                             }
                         }
                     }
+                    Command::RestoreFrames => Event::FramesRestored(
+                        controller.as_mut().map_or(Ok(()), Controller::restore_fps),
+                    ),
                     Command::Restore => {
                         let result = controller.as_mut().map_or(Ok(()), |controller| {
                             controller.restore()?;
@@ -474,6 +488,7 @@ mod tests {
         frames: u32,
         focus: u32,
         active_owner: String,
+        fail_profile: Option<Profile>,
         fail_fps: bool,
         writes: Vec<String>,
     }
@@ -485,6 +500,7 @@ mod tests {
                 frames: 0,
                 focus: 123,
                 active_owner: ":1.30".into(),
+                fail_profile: None,
                 fail_fps: false,
                 writes: Vec::new(),
             }
@@ -515,7 +531,11 @@ mod tests {
             assert_eq!(authority.owner, self.active_owner);
             self.power = profile;
             self.writes.push(profile.service_name().into());
-            Ok(())
+            if self.fail_profile == Some(profile) {
+                Err("fixture loses profile confirmation after write".into())
+            } else {
+                Ok(())
+            }
         }
         fn frames(&mut self) -> Result<(FrameAuthority, bool), String> {
             Ok((
@@ -591,15 +611,97 @@ mod tests {
     }
 
     #[test]
-    fn partial_backend_failure_restores_other_resource_and_removes_journal() {
+    fn frame_restore_holds_the_profile_lease_across_base_changes() {
+        let (_directory, mut controller) = setup(Fake::default());
+        controller.apply(GAME, settings()).unwrap();
+        controller.restore_fps().unwrap();
+        assert!(controller.store.path.exists());
+        assert_eq!(controller.backend.writes, ["Balanced", "40", "0"]);
+        controller
+            .apply(
+                None,
+                Settings {
+                    profile: Some(Profile::Eco),
+                    frame_limit: None,
+                },
+            )
+            .unwrap();
+        controller.restore().unwrap();
+        assert_eq!(
+            controller.backend.writes,
+            ["Balanced", "40", "0", "Eco", "Performance"]
+        );
+        assert!(!controller.store.path.exists());
+    }
+
+    #[test]
+    fn frame_failure_recovers_the_limiter_and_holds_the_profile_until_exit() {
         let (_directory, mut controller) = setup(Fake {
             fail_fps: true,
             ..Fake::default()
         });
         assert!(controller.apply(GAME, settings()).is_err());
+        assert_eq!(controller.backend.writes, ["Balanced", "40", "0"]);
+        assert!(controller.store.path.exists());
+        controller.restore().unwrap();
         assert_eq!(
             controller.backend.writes,
             ["Balanced", "40", "0", "Performance"]
+        );
+        assert!(!controller.store.path.exists());
+    }
+
+    #[test]
+    fn profile_failure_preserves_an_existing_frame_limiter() {
+        let (_directory, mut controller) = setup(Fake::default());
+        controller.apply(GAME, settings()).unwrap();
+        controller.backend.fail_profile = Some(Profile::Eco);
+        let result = controller.apply(
+            GAME,
+            Settings {
+                profile: Some(Profile::Eco),
+                ..settings()
+            },
+        );
+        assert!(result.unwrap_err().contains("profile confirmation"));
+        assert_eq!(
+            controller.backend.writes,
+            ["Balanced", "40", "Eco", "Performance"]
+        );
+        assert_eq!(controller.backend.frames, 40);
+        let journal = controller.store.read().unwrap();
+        assert!(journal.power.is_none());
+        assert_eq!(journal.frames.unwrap().value, 40);
+        controller.restore().unwrap();
+        assert_eq!(controller.backend.frames, 0);
+    }
+
+    #[test]
+    fn profile_failure_still_applies_the_first_frame_limit() {
+        let (_directory, mut controller) = setup(Fake {
+            fail_profile: Some(Profile::Balanced),
+            ..Fake::default()
+        });
+        let result = controller.apply(GAME, settings());
+        assert!(result.unwrap_err().contains("profile confirmation"));
+        assert_eq!(controller.backend.writes, ["Balanced", "Performance", "40"]);
+        assert_eq!(controller.backend.power, Profile::Performance);
+        assert_eq!(controller.backend.frames, 40);
+    }
+
+    #[test]
+    fn independent_apply_failures_are_both_reported_and_recovered() {
+        let (_directory, mut controller) = setup(Fake {
+            fail_profile: Some(Profile::Balanced),
+            fail_fps: true,
+            ..Fake::default()
+        });
+        let error = controller.apply(GAME, settings()).unwrap_err();
+        assert!(error.contains("profile confirmation"));
+        assert!(error.contains("fixture loses confirmation after write"));
+        assert_eq!(
+            controller.backend.writes,
+            ["Balanced", "Performance", "40", "0"]
         );
         assert!(!controller.store.path.exists());
     }

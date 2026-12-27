@@ -1288,6 +1288,8 @@ def exercise_sidebar_focus(app, out, tmp):
         time.sleep(.22)
         screenshot(out, "sidebar-current-tab")
         nav("up")
+        expect({"Shelf": {"tab": "notices"}})
+        nav("up")
         fence()  # Power receives focus without opening a page.
         time.sleep(.2)
         screenshot(out, "sidebar-power-focus")
@@ -1304,14 +1306,15 @@ def exercise_sidebar_focus(app, out, tmp):
         send(link, {"Page": page})
         nav("a")
         expect({"Open": "Power"})  # Closing the dialog restores the button.
-        nav("right", "left", "down")
-        expect({"Shelf": {"tab": "device"}})
+        nav("right", "left", "down", "down")
+        expect({"Shelf": {"tab": "controls"}})
+        expect({"Shelf": {"tab": "system"}})
         nav("lb", "lb", "rb")
         for tab in ("controls", "notices", "controls"):
             expect({"Shelf": {"tab": tab}})
-        nav("up", "lb", "rb")
-        expect({"Shelf": {"tab": "notices"}})
-        expect({"Shelf": {"tab": "controls"}})
+        nav("up", "up", "lb", "rb", "rb")
+        for tab in ("notices", "system", "notices", "controls"):
+            expect({"Shelf": {"tab": tab}})
         nav("right", "a", "right")
         expect({"Field": {"revision": 1, "key": "brightness", "value": "56"}})
         # A pointer click opens Power even during a slider adjustment.
@@ -1359,7 +1362,7 @@ def exercise_shell(app, out, tmp):
         expect("Back", "B closes from the content root")
         nav("left")
         nav("down")
-        expect({"Shelf": {"tab": "device"}}, "Left moves focus to the rail")
+        expect({"Shelf": {"tab": "system"}}, "Left moves focus to the rail")
         nav("b")
         expect("Back", "B closes from the rail too")
         nav("up")
@@ -1390,16 +1393,16 @@ def exercise_shell(app, out, tmp):
         expect_field(2, "brightness", 63, "returning from the rail restores the slider")
         key("Escape", "Left")
         nav("down")
-        expect({"Shelf": {"tab": "device"}}, "Left reaches the rail outside adjustment")
+        expect({"Shelf": {"tab": "system"}}, "Left reaches the rail outside adjustment")
         send(link, {"Page": None})
-        redraw(3, 62, page="rail.adjustments")
+        redraw(3, 62, page="rail.system")
         for active in [False, True]:
             send(link, {"Activation": {
                 "generation": 1, "active": active, "visible": active, "task": "shell",
             }})
-        send(link, {"Tabs": {"tab": "device"}})
+        send(link, {"Tabs": {"tab": "system"}})
         send(link, {"Page": None})
-        redraw(3, 62, page="rail.adjustments")
+        redraw(3, 62, page="rail.system")
         nav("up")
         expect({"Shelf": {"tab": "controls"}}, "reopening keeps tab and rail focus")
         send(link, {"Page": None})
@@ -2451,6 +2454,10 @@ def exercise_notices(app, out, tmp):
         page["fields"]=entries+[shortcut("read_all","全部已读")]
         show(page)
         snap("feed")
+        # The compact sidebar omits key badges. Footer-only operations still
+        # appear as touch targets after their fields move out of the list.
+        xd("mousemove", 865, 685, "click", 1)
+        field(30,"read_all")
         nav("a")
         field(30,"open.0")
         nav("x")
@@ -3144,7 +3151,7 @@ def exercise_control_center(app, out, tmp):
         nav("left", "right", "y")
         assert read(link)["command"] == {"Details": {"revision": 4, "key": "quick.bluetooth"}}
         nav("left", "left", "down")
-        assert read(link)["command"] == {"Shelf": {"tab": "device"}}
+        assert read(link)["command"] == {"Shelf": {"tab": "system"}}
         nav("up")
         assert read(link)["command"] == {"Shelf": {"tab": "controls"}}
         time.sleep(.25)

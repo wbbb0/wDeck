@@ -312,6 +312,20 @@ impl focus::OutputPreparation {
     }
 }
 
+impl Controls {
+    /// Native output requires an installation with its own virtual gamepad.
+    /// The session override never changes the input of a built-in client.
+    pub(crate) fn manual_layout(
+        &self,
+        role: Option<Role>,
+        install: Option<&str>,
+    ) -> Option<wdeck_layouts::BuiltinLayout> {
+        self.layout_override.filter(|layout| {
+            role.is_none() && (install.is_some() || !layout.mode().private_gamepad())
+        })
+    }
+}
+
 impl Core {
     pub(super) fn refresh_focus_guard(&mut self) -> Result<()> {
         if !self.monitor.seat.checks_focus_timeout() {
@@ -421,6 +435,22 @@ impl Core {
     }
     pub(super) fn owner_task(&self) -> Option<String> {
         self.focus.base().map(|b| b.task.clone())
+    }
+    /// Resolve the application under overlays, never the selected task card.
+    pub(crate) fn focused_install(&self) -> Option<(&str, &db::Record)> {
+        let base = self.focus.base()?;
+        if !self.focus.confirmed
+            || base.role.is_some()
+            || !owns_target(&self.ui, &self.tasks, base, &self.tasks.windows)
+        {
+            return None;
+        }
+        let id = self.tasks.install(&base.task)?;
+        let uuid = uuid::Uuid::try_parse(id).ok()?;
+        self.games
+            .iter()
+            .find(|g| g.install.id == uuid)
+            .map(|game| (id, game))
     }
     pub(super) fn window_for(&self, role: Role) -> Option<u32> {
         let window = self.ui.window(role)?;
@@ -900,21 +930,15 @@ impl Core {
         let Some(scene) = &self.focus.target else {
             return self.go("home");
         };
-        if self
-            .control
-            .applied
-            .as_ref()
-            .is_some_and(|(task, id, _)| *task != scene.base.task || *id != scene.base.app_id)
+        if self.control.restore_pending
             || self
                 .control
-                .applying
+                .frame_target
                 .as_ref()
-                .is_some_and(|(_, task, id, _)| {
-                    *task != scene.base.task || *id != scene.base.app_id
-                })
+                .is_some_and(|(task, id)| *task != scene.base.task || *id != scene.base.app_id)
         {
             self.focus.phase = Phase::Restore;
-            self.restore_performance()?;
+            self.restore_frame_limit()?;
             return Ok(());
         }
         self.map()
@@ -1037,10 +1061,16 @@ impl Core {
                         return Ok(());
                     }
                     let id = self.tasks.install(&w.task);
-                    let preset = match self.layouts.preset(&self.db, id) {
+                    let manual = self.control.manual_layout(w.role, id);
+                    let resolved = match manual {
+                        Some(layout) => layout.preset(&self.db),
+                        None => self.layouts.preset(&self.db, id),
+                    };
+                    let preset = match resolved {
                         Ok(preset) => preset,
                         Err(_)
-                            if w.role.is_none()
+                            if manual.is_none()
+                                && w.role.is_none()
                                 && id.is_some_and(|owner| {
                                     self.layouts.selected_xbox(&self.db, owner).unwrap_or(true)
                                 }) =>

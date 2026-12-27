@@ -159,9 +159,11 @@ def exercise(link, window, output):
     ping(311)
     updated = shot("nested-status")
     assert covered.crop((748, 0, 1280, 54)).tobytes() != updated.crop((748, 0, 1280, 54)).tobytes()
-    navigate("left", "up", "a")
+    navigate("left", "up", "up", "a")
+    expect(link, {"Shelf": {"tab": "notices"}}, 2)
     expect(link, {"Open": "Power"}, 2)
-    navigate("right", "left", "up", "down", "right")
+    navigate("right", "left", "down", "right")
+    expect(link, {"Shelf": {"tab": "controls"}}, 2)
     ping(32)
     left = (0, 0, 610, 670)
     assert covered.crop(left).tobytes() == original.crop(left).tobytes()
@@ -173,14 +175,14 @@ def exercise(link, window, output):
     navigate("a", "right")
     expect(link, {"Adjust": dict(revision=20, key="brightness", value="64", control_generation=8)}, 2)
     navigate("b", "rb")
-    expect(link, {"Shelf": {"tab": "device"}}, 2)
+    expect(link, {"Shelf": {"tab": "system"}}, 2)
 
     # Rebase without exposing an editor, even if a stale page still describes text controls.
     reordered = cards[1:3] + [cards[7]] + cards[3:7] + cards[8:]
     send(link, {"Status": {"keyboard_routing": True}})
     text = dict(page["fields"][0], key="label", label="旧文本字段", value="uneditable",
                 control={"Text": {"limit": 64, "secret": False}})
-    send(link, {"Page": dict(page, revision=21, id="rail.device", style="List", fields=[text], cursor="label")})
+    send(link, {"Page": dict(page, revision=21, id="rail.system", style="List", fields=[text], cursor="label")})
     ping(4)
     activation(3, True)
     send(link, {"Tasks": reordered})
@@ -201,8 +203,8 @@ def exercise(link, window, output):
     expect(link, {"Field": dict(revision=22, key="test-action", value="")}, 3)
     send(link, {"Page": page})
     ping(63)
-    navigate("left", "down")
-    expect(link, {"Shelf": {"tab": "game"}}, 3)
+    navigate("left", "down", "down")
+    expect(link, {"Shelf": {"tab": "notices"}}, 3)
     send(link, {"Tabs": {"tab": "controls"}})
     ping(64)
 

@@ -60,27 +60,20 @@ enum Status {
 }
 
 impl Status {
-    fn field(self) -> Field {
-        let (value, hint) = match self {
-            Self::Unconfirmed => ("窗口未确认", "切回游戏主窗口后再试"),
-            Self::Chassis => ("机身按键服务不可用", "保存进度后重新进入 wDeck"),
-            Self::FunctionLayer => ("Fn 层接管", "松开 Fn 和其他按键，再让摇杆回中"),
-            Self::MappedFunctionLayer => ("混合布局 · Fn 层", "此实例仍接收 Fn 层的映射"),
-            Self::Mapped => ("混合输出已就绪", "手柄与键鼠映射已接管"),
-            Self::Offline => ("手柄未连接", "等待机身手柄重新连接"),
-            Self::Keyboard => ("屏幕键盘接管", "返回游戏后按 B 收起键盘"),
-            Self::Mouse => ("键鼠布局", "需要原生手柄时请切换到 Xbox 布局"),
-            Self::Waiting => ("独立手柄未就绪", "请稍候或切换到键鼠布局"),
-            Self::Paused => ("游戏已暂停", "返回游戏时自动恢复"),
-            Self::Ready => ("Xbox 输出已就绪", "若无响应，请检查游戏内手柄设置"),
-            Self::Release => ("等待回中", "松开按键和扳机，让两根摇杆回中"),
-            Self::Pending => ("等待游戏接管", "返回游戏后再检查输入状态"),
-            Self::Preview => ("预览模式", "掌机会话中可查看游戏输入"),
-        };
-        Field::new("game.input", "游戏输入")
-            .value(value)
-            .note(hint)
-            .readonly()
+    fn note(self) -> Option<&'static str> {
+        Some(match self {
+            Self::Unconfirmed => "窗口未确认",
+            Self::Chassis => "机身按键服务不可用",
+            Self::Offline => "手柄未连接",
+            Self::Keyboard => "屏幕键盘接管中",
+            Self::Waiting => "独立手柄未就绪",
+            Self::Paused => "游戏已暂停",
+            Self::Release => "请松开按键，让摇杆回中",
+            Self::FunctionLayer | Self::MappedFunctionLayer => "Fn 层已按住",
+            Self::Mapped | Self::Mouse | Self::Ready | Self::Pending | Self::Preview => {
+                return None
+            }
+        })
     }
 }
 
@@ -188,24 +181,11 @@ impl Core {
         })
     }
 
-    pub(crate) fn game_input_field(&mut self, mode: Option<OutputMode>) -> Option<Field> {
+    pub(crate) fn game_input_note(&mut self, mode: Option<OutputMode>) -> Option<&'static str> {
         self.monitor.input_history.layout = mode;
         let state = self.game_input_status();
         self.monitor.input_history.shown = state;
-        state.map(|state| {
-            let mut field = state.field();
-            if matches!(
-                state,
-                Status::Ready
-                    | Status::Release
-                    | Status::FunctionLayer
-                    | Status::Mapped
-                    | Status::MappedFunctionLayer
-            ) {
-                field.label = "接管前输入".into();
-            }
-            field
-        })
+        state.and_then(Status::note)
     }
 
     pub(crate) fn refresh_game_input(&mut self) -> Result<()> {

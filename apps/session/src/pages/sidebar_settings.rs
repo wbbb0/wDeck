@@ -74,11 +74,11 @@ fn replacement(view: &View, field: &Field, index: usize) -> Option<Field> {
     let key = field.key.as_str();
     let layout = matches!(
         (view, key),
-        (View::Shelf(ShelfTab::Game) | View::Game(_), "layout") | (View::System(_), "layouts")
+        (View::Game(_), "layout") | (View::System(_), "layouts")
     );
     let game = matches!(
         (view, key),
-        (View::Shelf(ShelfTab::Game) | View::Details(_), "settings")
+        (View::Shelf(ShelfTab::System) | View::Details(_), "settings")
     );
     let proxy = matches!(view, View::System(SettingsCategory::Network)) && key == "proxy";
     let pair =
@@ -107,7 +107,7 @@ fn replacement(view: &View, field: &Field, index: usize) -> Option<Field> {
         let (label, note) = match key {
             "device.wifi.password" => ("输入 Wi-Fi 密码", "前往设置连接"),
             "device.bt.pair" | "device.bt.pin" => ("配对蓝牙设备", "前往设置配对"),
-            _ if game => ("游戏设置", "前往设置"),
+            _ if game => (field.label.as_str(), ""),
             _ => (field.label.as_str(), "前往设置"),
         };
         (format!("{SETTINGS_KEY}open.{index}"), label, note)
@@ -179,8 +179,7 @@ fn device_cursor(section: &str, page: &Page) -> Option<String> {
 
 fn destination(view: &View, action: SidebarAction, owner: Option<String>) -> Option<Destination> {
     Some(match (view, action) {
-        (View::Shelf(ShelfTab::Game), SidebarAction::Layout) => Destination::Layout(owner),
-        (View::Shelf(ShelfTab::Game), SidebarAction::Open) => Destination::Game(owner?),
+        (View::Shelf(ShelfTab::System), SidebarAction::Open) => Destination::Game(owner?),
         (View::Game(id) | View::Details(id), SidebarAction::Layout) => {
             Destination::Layout(Some(id.clone()))
         }
@@ -192,7 +191,7 @@ fn destination(view: &View, action: SidebarAction, owner: Option<String>) -> Opt
         (View::Device(section), _) => Destination::Device(section.clone(), None),
         (View::Layout(owner), _) => Destination::Layout(owner.clone()),
         (View::Saves(id), _) => Destination::Saves(id.clone()),
-        _ => Destination::System(SettingsCategory::Network),
+        _ => return None,
     })
 }
 
@@ -228,9 +227,7 @@ impl Core {
         {
             return Ok(());
         }
-        let owner = self
-            .owner_task()
-            .filter(|id| self.tasks.install(id).is_some());
+        let owner = self.focused_install().map(|(id, _)| id.to_owned());
         let Some(mut destination) = destination(view, action, owner) else {
             return Ok(());
         };
@@ -412,31 +409,28 @@ mod tests {
             (Some(View::System(SettingsCategory::Network)), view)
         );
 
-        let view = View::Shelf(ShelfTab::Game);
-        let mut page = Page::new("game", "当前游戏").fields([
-            Field::new("layout", "布局"),
-            Field::new("settings", "游戏设置"),
-            Field::new("fps", "帧数").choice(["不限", "60 FPS"], 0),
-            Field::new("profile", "性能").choice(["默认", "性能"], 0),
+        let view = View::Shelf(ShelfTab::System);
+        let mut page = Page::new("system", "系统").fields([
+            Field::new("layout-override", "输入布局").choice(["跟随", "Xbox 手柄", "键鼠"], 0),
+            Field::new("profile", "性能预设").choice(["跟随", "性能"], 0),
+            Field::new("settings", "打开应用设置"),
+            Field::new("audio", "声音设置"),
         ]);
         project(&view, &mut page);
-        assert!(page.field("layout").is_none());
         assert!(page.field("settings").is_none());
-        for (key, target) in [
-            (
-                "sidebar.settings.layout.0",
-                Destination::Layout(Some("game".into())),
-            ),
-            ("sidebar.settings.open.1", Destination::Game("game".into())),
-        ] {
-            let action = SidebarAction::from_key(key).unwrap();
-            assert_eq!(
-                destination(&view, action, Some("game".into())),
-                Some(target)
-            );
-            assert!(page.field(key).unwrap().checked(""));
-        }
-        assert!(page.field("fps").unwrap().checked("1"));
+        let key = "sidebar.settings.open.2";
+        let action = SidebarAction::from_key(key).unwrap();
+        assert_eq!(destination(&view, action, None), None);
+        assert_eq!(
+            destination(&view, action, Some("game".into())),
+            Some(Destination::Game("game".into()))
+        );
+        assert_eq!(
+            destination(&view, SidebarAction::Layout, Some("game".into())),
+            None
+        );
+        assert!(page.field(key).unwrap().checked(""));
+        assert!(page.field("layout-override").unwrap().checked("2"));
         assert!(page.field("profile").unwrap().checked("1"));
     }
 

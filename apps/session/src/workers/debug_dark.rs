@@ -74,35 +74,38 @@ impl State {
         Ok(state)
     }
 
-    pub(crate) fn field(&self) -> Option<Field> {
-        self.supported.then(|| {
-            let failed = self.enabled
-                && self
-                    .watcher
-                    .as_ref()
-                    .is_none_or(|watcher| watcher.failed.load(Ordering::Acquire));
-            let note = if self.config.is_none() {
-                "未找到适用的调试暗屏工具"
-            } else if failed {
-                "供电监听未启动，请关闭后重新开启"
+    pub(crate) fn supported(&self) -> bool {
+        self.supported
+    }
+
+    pub(crate) fn card(&self, base: Field) -> Field {
+        let failed = self.enabled
+            && self
+                .watcher
+                .as_ref()
+                .is_none_or(|watcher| watcher.failed.load(Ordering::Acquire));
+        let note = if self.config.is_none() {
+            "未找到适用的调试暗屏工具"
+        } else if failed {
+            "供电监听未启动，请关闭后重新开启"
+        } else {
+            ""
+        };
+        base.toggle(self.enabled)
+            .value(if failed {
+                "监听失败，请重新开启"
+            } else if self.config.is_none() {
+                "工具不可用"
+            } else if self.enabled {
+                "已开启"
             } else {
-                "下次接入电源时暗屏，按音量键恢复"
-            };
-            Field::new(KEY, "插电调试暗屏")
-                .toggle(self.enabled)
-                .span(2)
-                .glyph("hidden")
-                .value(if self.enabled {
-                    "已开启"
-                } else {
-                    "已关闭"
-                })
-                .note(note)
-                .unavailable_if(
-                    !self.enabled && self.config.is_none(),
-                    "未找到适用的调试暗屏工具",
-                )
-        })
+                "已关闭"
+            })
+            .note(note)
+            .unavailable_if(
+                !self.enabled && self.config.is_none(),
+                "未找到适用的调试暗屏工具",
+            )
     }
 
     fn apply(&mut self, enabled: bool) {
@@ -533,6 +536,18 @@ fn usb_event(data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_watcher_is_visible_on_a_compact_card_and_can_be_disabled() {
+        let state = State {
+            enabled: true,
+            supported: true,
+            ..Default::default()
+        };
+        let card = state.card(Field::new(KEY, "插电调试暗屏"));
+        assert!(card.value.contains("失败"));
+        assert!(card.checked("false"));
+    }
 
     #[test]
     fn only_the_named_usb_power_device_supplies_edges() {

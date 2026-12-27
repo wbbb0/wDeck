@@ -1563,6 +1563,16 @@ impl Runtime {
             c.w.set_dropdown(dropdown);
         }
         c.w.set_dropdown_in_dialog(dropdown && remote_modal);
+        // Scroll bounds and Slint must reserve the same space for touch actions.
+        // A popup must not move the list behind it.
+        let reset = c.reset_hint();
+        if compact && !remote_modal && !dropdown && !c.w.get_floating_reader() {
+            c.w.set_sidebar_actions(c.remote.as_ref().is_some_and(|p| {
+                !p.page.shelf_root()
+                    || reset.is_some()
+                    || (!c.w.get_on_rail() && p.has_footer_actions())
+            }));
+        }
         let mut dialog = remote_modal;
         let adjusting = c.adjusted_control().is_some();
         c.w.set_backed_dialog(c.underlay.is_some());
@@ -1598,7 +1608,11 @@ impl Runtime {
         if c.edit.is_some() {
             hints(&c.w, &[]);
         } else if dropdown {
-            hints(&c.w, &[(Nav::B, "取消"), (Nav::A, "选择")]);
+            if compact && !dialog {
+                hints(&c.w, &[]);
+            } else {
+                hints(&c.w, &[(Nav::B, "取消"), (Nav::A, "选择")]);
+            }
         } else if map_visible && !dialog {
             c.map_hints();
         } else if let Some((p, order)) = c.panel().and_then(|p| p.order.as_ref().map(|o| (p, o))) {
@@ -1635,7 +1649,6 @@ impl Runtime {
             let menu = p
                 .field()
                 .is_some_and(|f| !f.disabled && matches!(f.control, Control::Menu));
-            let reset = c.reset_hint();
             if !compact || dialog || !c.w.get_on_rail() {
                 let mut rows = if compact && !dialog {
                     c.w.get_hints().iter().collect::<Vec<_>>()
@@ -1744,7 +1757,7 @@ impl Runtime {
                             Emphasis::Normal,
                             false,
                         ))
-                    } else if nav == Nav::Y && menu {
+                    } else if nav == Nav::Y && menu && (!compact || dialog) {
                         Some(hint(nav, "菜单", Emphasis::Normal, false))
                     } else {
                         None

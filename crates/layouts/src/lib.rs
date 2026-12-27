@@ -10,6 +10,29 @@ pub use store::{
 };
 pub use ui::{LayoutEffect, LayoutSummary, Layouts};
 
+/// A session shortcut, independent of the default, per-install and run patches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinLayout {
+    Xbox,
+    Desktop,
+}
+
+impl BuiltinLayout {
+    pub fn mode(self) -> wdeck_input::OutputMode {
+        match self {
+            Self::Xbox => wdeck_input::OutputMode::Native,
+            Self::Desktop => wdeck_input::OutputMode::KeyboardMouse,
+        }
+    }
+
+    pub fn preset(self, db: &rusqlite::Connection) -> Result<wdeck_input::Preset> {
+        match self {
+            Self::Xbox => Ok(wdeck_input::Preset::native()),
+            Self::Desktop => Ok(store::resolve(db, DESKTOP_ID)?.0.value),
+        }
+    }
+}
+
 pub type Result<T> = std::result::Result<T, LayoutError>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,5 +75,34 @@ impl std::error::Error for LayoutError {}
 impl From<rusqlite::Error> for LayoutError {
     fn from(_: rusqlite::Error) -> Self {
         Self::Database
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn builtin_shortcuts_follow_mouse_speed_without_changing_the_association() -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        install_schema(&db)?;
+        let owner = Some("418f9558-7150-49ca-b2f9-a94650fcd2bd");
+        associate(&db, owner, Some(GAMEPAD_ID), true)?;
+        let saved = name_with_gamepad(&db, owner, true)?;
+        speed::Speed {
+            left: 1250,
+            right: Some(850),
+        }
+        .save(&db, "")?;
+        let mouse = BuiltinLayout::Desktop.preset(&db)?;
+        assert_eq!(mouse.mode, BuiltinLayout::Desktop.mode());
+        assert_eq!(mouse.left_stick.speed, 1250.);
+        assert_eq!(mouse.right_stick.speed, 850.);
+        assert_eq!(
+            BuiltinLayout::Xbox.preset(&db)?.mode,
+            BuiltinLayout::Xbox.mode()
+        );
+        assert_eq!(name_with_gamepad(&db, owner, true)?, saved);
+        Ok(())
     }
 }

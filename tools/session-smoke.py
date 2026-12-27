@@ -144,7 +144,7 @@ def control_layout():
             return [(card["id"], card["visible"]) for card in json.loads(row[0])]
 
         default_order = ["quick.wifi", "quick.bluetooth", "quiet", "quick.mute", "quick.light", "reduced",
-                         "quick.keyboard", "quick.auto_keyboard"]
+                         "quick.keyboard", "quick.auto_keyboard", "sidebar.debug-dark"]
         hidden = [(card, True) for card in default_order[1:]] + [("quick.wifi", False)]
         assert cards() == hidden
         # X grabs the focused inactive row. B cancels without leaving the page.
@@ -283,7 +283,8 @@ def execute():
     key("alt+Tab");wait("后台");snap("09-switcher")
     key("Escape");wait("文件管理")
     key("ctrl+alt+q");wait("全局侧边栏");snap("10-quick")
-    key("e","e","e");snap("11-notices")
+    key("e");snap("10-system-sidebar")
+    key("e");snap("11-notices")
     key("ctrl+alt+q");wait("文件管理")
     key("ctrl+alt+h");wait("主页")
     key("q","q","space");snap("12-library")

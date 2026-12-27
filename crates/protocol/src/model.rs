@@ -799,14 +799,13 @@ pub struct SettingsPage {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShelfTab {
+    Notices,
     #[default]
     Controls,
-    Device,
-    Game,
-    Notices,
+    System,
 }
 impl ShelfTab {
-    pub const ALL: [Self; 4] = [Self::Controls, Self::Device, Self::Game, Self::Notices];
+    pub const ALL: [Self; 3] = [Self::Notices, Self::Controls, Self::System];
 
     pub fn index(self) -> usize {
         self as usize
@@ -815,8 +814,7 @@ impl ShelfTab {
     pub fn id(self) -> &'static str {
         match self {
             Self::Controls => "controls",
-            Self::Device => "device",
-            Self::Game => "game",
+            Self::System => "system",
             Self::Notices => "notices",
         }
     }
@@ -824,8 +822,7 @@ impl ShelfTab {
     pub fn title(self) -> &'static str {
         match self {
             Self::Controls => "控制中心",
-            Self::Device => "设备调整",
-            Self::Game => "当前游戏",
+            Self::System => "系统",
             Self::Notices => "通知",
         }
     }
@@ -833,8 +830,7 @@ impl ShelfTab {
     pub fn icon(self) -> &'static str {
         match self {
             Self::Controls => "quick",
-            Self::Device => "settings",
-            Self::Game => "gamepad",
+            Self::System => "settings",
             Self::Notices => "bell",
         }
     }

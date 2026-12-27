@@ -53,7 +53,7 @@ component RailButton inherits Rectangle {
     in property <bool> interactive;
     callback activate();
     x:6*Palette.u; width:53*Palette.u;
-    height:60*Palette.u; border-radius:10*Palette.u;
+    height:self.width; border-radius:10*Palette.u;
     background:current || area.has-hover ? Palette.pick : transparent;
     accessible-role:button;
     accessible-label:title;
@@ -75,6 +75,7 @@ export component Sidebar inherits Rectangle {
     in property <[ShelfItem]> tabs;
     in property <bool> on-rail;
     in property <bool> power-focused;
+    in property <length> actions-height;
     callback power();
     in property <bool> opened;
     in property <SheetData> data;
@@ -104,7 +105,7 @@ export component Sidebar inherits Rectangle {
             x:0px;y:Palette.sidebar-status-height;width:Palette.sidebar-rail;height:parent.height - self.y;
             background:Palette.bg;
             property <length> start:12*Palette.u;
-            property <length> stride:69*Palette.u;
+            property <length> stride:power-button.width + 10*Palette.u;
             Rectangle {x:parent.width - 1px;width:1px;background:Palette.line;}
             for item[i] in root.tabs : RailButton {
                 y:rail.start + i*rail.stride;
@@ -120,7 +121,7 @@ export component Sidebar inherits Rectangle {
         }
         content:=Sheet {
             x:rail.width;y:Palette.sidebar-status-height;width:parent.width - self.x;
-            height:parent.height - self.y - Palette.sidebar-footer-height;
+            height:parent.height - self.y - root.actions-height;
             visible:!root.modal || root.backed-dialog;
             external-focus:true;
             focus-active:panel.interactive && !root.on-rail;
@@ -139,9 +140,9 @@ export component Sidebar inherits Rectangle {
             radius:root.on-rail ? 14*Palette.u : content.focus-radius;
             direct:!root.on-rail && !root.data.ease;
         }
-        if !root.modal : Footer {
-            x:rail.width;width:parent.width - self.x;height:Palette.sidebar-footer-height;y:parent.height - self.height;
-            actions:root.hints;compact:true;context:root.footer-context;
+        if !root.modal && root.actions-height>0px : Footer {
+            x:rail.width;width:parent.width - self.x;height:root.actions-height;y:parent.height - self.height;
+            actions:root.hints;compact:true;show-keys:false;context:root.footer-context;
             hit(action,context)=>{root.hit(action,context);}}
         SidebarStatus {
             x:0px;y:0px;width:parent.width;data:root.indicators;quiet:root.quiet;

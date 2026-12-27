@@ -234,7 +234,12 @@ def install_pair(h, old, new):
         for line in manifest.read_text().splitlines():
             digest, name = line.split("  ", 1)
             target = path / name
-            if name.startswith("bin/wdeck-"):
+            # M1 predates both helpers. Keep their inert ELF fixtures for the
+            # current installer's platform manifest, never for the candidate.
+            legacy_stub = tag == "one" and name in {
+                "bin/wdeck-network-transfer", "bin/wdeck-rar-recovery",
+            }
+            if name.startswith("bin/wdeck-") and not legacy_stub:
                 src = binary / target.name
                 assert src.is_file(), src
                 sp.run(["strip", "-o", target, src], check=True, timeout=20)

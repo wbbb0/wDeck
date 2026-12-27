@@ -90,7 +90,7 @@ fn game_pause_field(mode: Option<PauseMode>) -> Field {
             PauseMode::Manual => "不冻结".into(),
         },
     )
-    .note("仅影响切到后台后的自动冻结。联机游戏建议选择不冻结。")
+    .note("联机游戏建议选「不冻结」")
 }
 
 const PERCENT: &[u8] = &[50, 60, 67, 75, 80, 90, 100];

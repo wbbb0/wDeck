@@ -9,7 +9,7 @@ const LAYOUTS: [BuiltinLayout; 2] = [BuiltinLayout::Xbox, BuiltinLayout::Desktop
 fn default_pause_field(mode: PauseMode) -> Field {
     Field::new("game-pause", "自动冻结后台游戏")
         .toggle(mode == PauseMode::Auto)
-        .note("切换到其他应用后冻结支持的游戏，切回时自动恢复。可能中断联网。")
+        .note("支持的游戏切回前台时恢复。冻结可能导致掉线。")
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

@@ -720,6 +720,19 @@ pub struct SourceScope {
     choices: Vec<PickedPath>,
 }
 
+fn needs_scope(path: &Path, directory: bool) -> bool {
+    !directory
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+}
+
+fn import_scope(key: &str) -> Page {
+    Page::new(key, "选择导入范围")
+        .style(Style::Dialog)
+        .note("游戏含其他文件时，请选整个目录。")
+}
+
 fn scope_choices(file: PickedPath) -> Vec<PickedPath> {
     let mut choices: Vec<_> = file
         .path
@@ -739,18 +752,11 @@ fn scope_choices(file: PickedPath) -> Vec<PickedPath> {
 
 impl SourceScope {
     pub fn offer(&mut self, c: &mut Context, selection: PickedPath) -> Option<PickedPath> {
-        if selection.directory
-            || !selection
-                .path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        {
+        if !needs_scope(&selection.path, selection.directory) {
             return Some(selection);
         }
         self.choices = scope_choices(selection);
-        let mut page = Page::new("source-scope", "选择导入范围")
-            .style(Style::Dialog)
-            .note("只选 EXE 不会导入其他文件。多文件游戏可选择游戏目录。");
+        let mut page = import_scope("source-scope");
         for (index, choice) in self.choices.iter().enumerate() {
             let name = choice
                 .path
@@ -760,7 +766,7 @@ impl SourceScope {
             let label = if choice.directory {
                 format!("目录  {name}")
             } else {
-                format!("仅此文件  {name}")
+                format!("仅此 EXE  {name}")
             };
             page.push(
                 Field::new(format!("scope-{index}"), label)
@@ -897,6 +903,14 @@ mod tests {
         assert_eq!(b.select(false).unwrap().path, Path::new("/game/focus"));
         assert_eq!(b.panel.offset, 4);
         assert!(b.select(true).unwrap().directory);
+    }
+
+    #[test]
+    fn only_executable_files_need_a_scope_choice() {
+        assert!(needs_scope(Path::new("launch.ExE"), false));
+        assert!(!needs_scope(Path::new("save.exe"), true));
+        assert!(!needs_scope(Path::new("game.exe.rar"), false));
+        assert!(!needs_scope(Path::new("game"), false));
     }
 
     #[test]

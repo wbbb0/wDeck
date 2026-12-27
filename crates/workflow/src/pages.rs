@@ -13,7 +13,7 @@ fn button(key: &str, label: &str) -> Field {
 pub(crate) fn cancel_confirmation(task: &Task) -> Page {
     let mut page = Page::new(format!("cancel-import/{}", task.id), "取消本次导入？")
         .style(Style::Confirm)
-        .note("仅清理本次任务的暂存，保留来源文件和已入库的游戏。")
+        .note("清除本次暂存，保留原文件和已入库的游戏。")
         .fields([
             button("continue-import", "继续导入").cancel(),
             button("confirm-cancel", "取消导入").confirm(Emphasis::Warning),
@@ -180,7 +180,7 @@ pub(crate) fn task_issue(task: &Task, failure: Issue) -> &'static str {
     }
     match (task.mode, failure) {
         (ImportMode::Reference, Issue::Unsupported) => {
-            "此来源不支持原地登记。请取消本次登记，重新添加时选择「复制到库」。"
+            "此来源不支持原地登记。请取消后改用「复制到库」。"
         }
         (ImportMode::Move, Issue::Busy) => "请先关闭正在使用此目录的程序",
         (ImportMode::Move, Issue::Unsupported | Issue::UnsafePath | Issue::Limit) => {
@@ -813,7 +813,7 @@ pub(crate) fn page(
         Step::ReplaceConfirm => {
             page.title = "替换整个目标目录？".into();
             page.steps.clear();
-            page.note = "旧目录及全部内容将移至回收站，文件不会合并。".into();
+            page.note = "整个旧目录将移至回收站，不合并文件。".into();
             if let Some(candidate) = &task.replacement {
                 page.path("replace-target", "目标", &candidate.path);
                 page.push(

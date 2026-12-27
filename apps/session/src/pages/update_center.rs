@@ -4,6 +4,8 @@ use crate::updater::{Proposal, Request, Schedule, Screen};
 use wdeck_device::armada::Action;
 use wdeck_launcher::steam_update::Phase;
 
+const UPDATE_BUSY: &str = "请退出游戏和 Steam，并等待其他任务完成";
+
 fn channel(value: &str) -> &str {
     match value {
         "beta" => "Beta",
@@ -66,7 +68,7 @@ fn prompt(p: &Proposal) -> Page {
         Action::Install(c) => confirm(
             "下载并安装系统更新？",
             format!(
-                "{} → {}。请保持接电，完成后可稍后重启。若新版与 wDeck 不兼容，将返回原版 Steam。",
+                "{} → {}。请保持接电，可稍后重启。若与 wDeck 不兼容，将返回原版 Steam。",
                 p.local.current, c.version
             ),
             "下载并安装",
@@ -512,17 +514,17 @@ impl Core {
             Screen::Banana(game, _) => self.banana_page(*game),
             Screen::BananaInstall(p) if p.rollback => confirm(
                 "回退 Banana Native？",
-                format!("全局切换至 {}。在用游戏退出后生效，游戏文件和存档保留。", p.target.tag),
+                format!("所有游戏切回 {}。退出游戏后生效，保留存档。", p.target.tag),
                 "回退", true,
             ),
             Screen::BananaInstall(p) => confirm(
                 "安装 Banana Native 社区构建？",
-                format!("{} · {}。从 Eden 下载，全局使用。同源 SHA-256 仅校验完整性，无法独立验证发布者。游戏退出后自动切换，准备工具需另行下载。", p.target.tag, amount(p.target.bytes)),
+                format!("Eden · {} · {}。退出游戏后全局生效，准备工具另行下载。同源校验只能检查文件完整性，无法验证发布者。", p.target.tag, amount(p.target.bytes)),
                 "下载并安装", false,
             ),
             Screen::BananaPrepare(p) => confirm(
                 if p.play { "准备并启动游戏？" } else { "提前准备游戏？" },
-                "准备占用较多内存，请至少留 2 GiB 空间，实际用量因游戏而异。可能经 wDeck 代理从 GitHub、PyPI、微软等另行下载工具，安装包校验不涵盖这些下载。可取消，离开后不会自动启动。",
+                "准备时内存占用较高，磁盘至少预留 2 GiB。可能经 wDeck 代理从 GitHub、PyPI、微软等下载工具，安装包校验不包含这些下载。可取消，离开后不会自动启动。",
                 if p.play { "准备并启动" } else { "开始准备" }, false,
             ),
             Screen::PrepareFrontend(proposal) => {
@@ -639,7 +641,7 @@ impl Core {
             }
             (Screen::PrepareFrontend(proposal), "yes") => {
                 if !self.frontend_available() {
-                    self.inform("请先结束游戏、Steam 和正在进行的任务");
+                    self.inform(UPDATE_BUSY);
                     return Ok(());
                 }
                 self.updater.frontend.submit(proposal);
@@ -708,7 +710,7 @@ impl Core {
                     || self.control.leaving.is_some()
                     || self.control.idle.sleep_in_progress(Instant::now())
                 {
-                    self.inform("请先结束游戏、Steam 和其他正在进行的任务");
+                    self.inform(UPDATE_BUSY);
                     return Ok(());
                 }
                 self.updater.submit((**c).clone());

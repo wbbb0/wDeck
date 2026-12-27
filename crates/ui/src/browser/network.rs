@@ -447,12 +447,11 @@ impl Network {
         let Some(source) = self.chosen().filter(|s| self.can_import(&s.location)) else {
             return;
         };
-        if source.directory
-            || !source
-                .location
-                .parts
-                .last()
-                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".exe"))
+        if !source
+            .location
+            .parts
+            .last()
+            .is_some_and(|name| needs_scope(Path::new(name), source.directory))
         {
             send(
                 c,
@@ -463,8 +462,7 @@ impl Network {
             );
             return;
         }
-        let mut page =
-            menu("选择导入范围").note("只选 EXE 不会复制游戏资源。请选择游戏所在的文件夹。");
+        let mut page = import_scope("network-menu");
         self.scope.clear();
         let mut parent = source.location.clone();
         for _ in 0..4 {
@@ -476,7 +474,11 @@ impl Network {
                 break;
             };
             page.push(
-                action(&format!("scope.{}", self.scope.len()), name).note(parent.parts.join("/")),
+                action(
+                    &format!("scope.{}", self.scope.len()),
+                    &format!("目录  {name}"),
+                )
+                .note(parent.parts.join("/")),
             );
             self.scope.push(RemoteSource {
                 location: parent.clone(),

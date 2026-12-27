@@ -212,7 +212,7 @@ Steam 已安装项由本地清单识别。「打开 Steam」会打开客户端�
 
 ## 数据与限制
 
-[功能盘点与下一轮双机验收](docs/feature-gaps.md)列出了导入续传、跨设备存档、手柄诊断等尚未交付的功能和验证顺序。
+[后续功能进度与逐项设计](docs/plans/index.md)跟踪导入续传、跨设备存档、手柄诊断等功能。恢复实机测试时按[双机验收顺序](docs/feature-gaps.md)核对。
 
 普通库默认保存在 `~/.local/share/wdeck`，也会遵守绝对路径的 `XDG_DATA_HOME`。安装目录固定在 `~/.local/share/wdeck/releases`，由 `current` 选择下一次版本。数据库为 `library.sqlite`，正式图片目录为 `art`。本地 Windows 安装分别拥有 `prefixes/<安装 ID>/pfx`，已选存档的快照按安装 ID 存在 `saves`。首次打开版本 1 至 4 的库时会在同目录生成已核验的独立副本，再升级到版本 5。要保留安装关联，优先恢复隐藏记录或修复原安装。换回旧程序前请阅读[回退条件](docs/install.md#回到升级前的游戏库)。
 

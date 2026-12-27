@@ -2,6 +2,8 @@
 
 wDeck 是面向 Linux 掌机的游戏库和游戏会话。主页、输入路由、侧边栏、通知和后台切换器可以独立于 Steam 运行。同一份 ARM64 安装包支持运行 Armada 的 AYANEO Pocket DS 和 AYN Odin 3。按设备树识别机型，单屏设备不启动副屏服务。安装后默认保留原版游戏模式。Pocket DS 可以选择开机进入 wDeck。
 
+Linux x86_64 另提供 [ROG Ally 系列试用入口](docs/install-ally.md)，支持只看示例库的窗口预览。正式登录要求单独的 Gamescope 会话，硬件适配仍待实机验收。开发进度与限制见[逐项设计](docs/plans/index.md)。
+
 [安装、回退与构建](docs/install.md) · [M2.2.1 侧栏与键盘验证](docs/validation/sidebar-keyboard.md) · [M2.2 网络、输入和多任务验证](docs/input-network-next.md) · [整组映射与系统动作验证](docs/validation/controls-m2.md) · [机身选键与 Fn 验证](docs/validation/device-map.md) · [M1.9.1 启动与交互验证](docs/validation/m1.9.1.md) · [M1.9 宽屏与后台验证](docs/validation/m1.9.md) · [M1.8 交互与待机验证](docs/validation/m1.8.md) · [M1.7 机型与会话验证](docs/validation/m1.7.md) · [M1.6 交互与代理验证](docs/validation/m1.6.md) · [M1.5 测试与待验项](docs/validation/m1.5.md) · [M1 历史记录](docs/validation/README.md) · [架构与边界](docs/architecture.md)
 
 ## 开始使用

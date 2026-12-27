@@ -298,6 +298,39 @@ fn discover_for_session(protection: bool) -> SteamRootDiscovery {
         )
 }
 
+/// A new login needs exclusive ownership of the client, not an up-to-date
+/// content library. With no client, stale manifests and an uninitialized
+/// distribution launcher do not prevent opening unrelated local games.
+pub fn verify_login_steam_stopped() -> Result<()> {
+    if !gamescope_x86() {
+        return Err(LauncherError::SteamActivityUnknown);
+    }
+    login_allowed(&discover_for_session(false), &crate::process::snapshot()?)
+}
+
+fn login_allowed(
+    discovery: &SteamRootDiscovery,
+    processes: &std::collections::BTreeMap<u32, crate::process::Process>,
+) -> Result<()> {
+    let usable = match discovery.state {
+        SteamRootState::Absent | SteamRootState::Ready(_) => true,
+        SteamRootState::Unavailable(SteamRootProblem::Uninitialized) => {
+            discovery.protection_complete
+        }
+        SteamRootState::Unavailable(_) => false,
+    };
+    if !usable {
+        return Err(LauncherError::SteamActivityUnknown);
+    }
+    if processes.values().any(|process| {
+        !process.dead()
+            && (crate::steam::main_candidate(process) || crate::steam::steam_helper(process))
+    }) {
+        return Err(LauncherError::SteamBusy);
+    }
+    verify_native_game_activity(processes, None)
+}
+
 pub fn verify_session_steam_idle() -> Result<()> {
     let state = steam_root_state();
     if !gamescope_x86() {
@@ -520,6 +553,35 @@ mod tests {
         );
         assert!(!failed.protection_complete);
         assert!(failed.protected_roots.contains(&current));
+    }
+
+    #[test]
+    fn a_launcher_alone_does_not_block_login_but_broken_data_and_clients_do() {
+        let home = tempfile::tempdir().unwrap();
+        let check = |processes: &_| {
+            login_allowed(&native_discovery(home.path(), None, true, false), processes)
+        };
+        let empty = std::collections::BTreeMap::new();
+        assert_eq!(check(&empty), Ok(()));
+        let mut running = crate::process::info(std::process::id()).unwrap();
+        for name in ["steam", "steamwebhelper"] {
+            running.comm = name.into();
+            assert_eq!(
+                check(&std::collections::BTreeMap::from([(
+                    running.identity.pid,
+                    running.clone()
+                )])),
+                Err(LauncherError::SteamBusy)
+            );
+        }
+        let root = home.path().join(".local/share/Steam");
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(check(&empty), Err(LauncherError::SteamActivityUnknown));
+        std::fs::create_dir(root.join("steamapps")).unwrap();
+        assert_eq!(check(&empty), Ok(()));
+        std::fs::create_dir(home.path().join(".steam")).unwrap();
+        std::os::unix::fs::symlink("missing", home.path().join(".steam/root")).unwrap();
+        assert_eq!(check(&empty), Err(LauncherError::SteamActivityUnknown));
     }
 
     #[test]

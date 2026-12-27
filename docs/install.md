@@ -1,6 +1,8 @@
 # 在 Pocket DS 和 Odin 3 上安装与回退
 
-当前入口只接受已验证的 Armada 厂商启动脚本。设备树须匹配 AYANEO Pocket DS 或 AYN Odin 3。Pocket DS 已验证 Armada `20261010.c3d178c` 和 `20261109.dfed5d6`，后者需要 `wd-m17-03` 或具有相同输入适配的更新版本。Odin 3 实测使用 `20261109.dfed5d6`。两者都使用 Linux AArch64、主屏 Gamescope + Xwayland 和 InputPlumber 原始 Default 配置。机型与启动组合见 [M1.7 验收](validation/m1.7.md)，交互和待机策略见 [M1.8 验收](validation/m1.8.md)。原版 Steam 已初始化，系统提供用户 D-Bus、systemd、X11、KDE、Python 3、PyGObject、dbus-python、Bubblewrap 和显示控制工具。此版本不更改 OpenABL、分区、系统镜像或 SDDM 默认启动项。
+本文适用于 ARM64。Linux x86_64 使用[独立的 ROG Ally 系列入口](install-ally.md)。
+
+ARM64 入口只接受已验证的 Armada 厂商启动脚本。设备树须匹配 AYANEO Pocket DS 或 AYN Odin 3。Pocket DS 已验证 Armada `20261010.c3d178c` 和 `20261109.dfed5d6`，后者需要 `wd-m17-03` 或具有相同输入适配的更新版本。Odin 3 实测使用 `20261109.dfed5d6`。两者都使用 Linux AArch64、主屏 Gamescope + Xwayland 和 InputPlumber 原始 Default 配置。机型与启动组合见 [M1.7 验收](validation/m1.7.md)，交互和待机策略见 [M1.8 验收](validation/m1.8.md)。原版 Steam 已初始化，系统提供用户 D-Bus、systemd、X11、KDE、Python 3、PyGObject、dbus-python、Bubblewrap 和显示控制工具。此版本不更改 OpenABL、分区、系统镜像或 SDDM 默认启动项。
 
 ## 安装
 

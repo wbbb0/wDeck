@@ -27,14 +27,38 @@ OPTIONAL |= {"licenses/Dictionaries.txt", "licenses/WanaKana.txt"}
 OPTIONAL |= {"platform/armada/" + f for f in ("wdeck-update.py", "install-armada.py", "build-target")}
 OPTIONAL |= {"bin/wdeck-rar-recovery", "licenses/UnRAR-rs.txt"}
 OPTIONAL |= {"bin/wdeck-network-transfer", "licenses/curl.txt", "licenses/OpenSSL.txt", "licenses/zlib.txt"}
+TARGETS = {"aarch64": "armada-aarch64", "x86_64": "gamescope-x86_64"}
+ELF_MACHINES = {"aarch64": 183, "x86_64": 62}
+ARM_ONLY = {"platform/armada/" + name for name in ("arm", "entry", "enter", "startup", "buttons.py")}
+X86_ONLY = {"platform/armada/" + name for name in ("ally.py", "ally.json", "compositor.py", "linux-entry.py", "wdeck-login", "wdeck.desktop")}
+ALLOWED = FILES | OPTIONAL | X86_ONLY
 DIRS = {"bin", "licenses", "platform", "platform/armada"}
-EXECUTABLES = {name for name in FILES | OPTIONAL if name.startswith("bin/") or
-               Path(name).name in ("arm", "entry", "enter", "supervise", "startup")}
+SCRIPTS = {"arm", "entry", "enter", "supervise", "startup", "wdeck-login"}
+EXECUTABLES = {name for name in ALLOWED if name.startswith("bin/") or Path(name).name in SCRIPTS}
 LIBRARY_VERSION = 6
 
 def check(condition, reason):
     if not condition:
         raise SystemExit(reason)
+
+def required_files(target):
+    check(target in TARGETS.values(), "unsupported build target")
+    return (FILES | OPTIONAL) if target == TARGETS["aarch64"] else ALLOWED - ARM_ONLY
+
+def compatible(installed, marker, machine):
+    check(machine in TARGETS, "unsupported machine")
+    if marker is None:
+        check(machine == "aarch64" and FILES <= installed <= FILES | OPTIONAL,
+              "missing platform marker or incompatible legacy release")
+    else:
+        target = TARGETS[machine]
+        check(marker == (target + "\n").encode(), "unexpected build target")
+        check(installed == required_files(target), "incomplete or mixed platform release")
+
+def check_elf(header, machine):
+    check(header[:6] == b"\x7fELF\x02\x01" and
+          int.from_bytes(header[18:20], "little") == ELF_MACHINES[machine],
+          "invalid release architecture")
 
 def private(path):
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -50,7 +74,7 @@ def extract(stream, root):
             if m.isdir() and m.name in DIRS:
                 continue
             total += m.size
-            check(m.isreg() and not m.issparse() and m.name in FILES | OPTIONAL and m.name not in names and
+            check(m.isreg() and not m.issparse() and m.name in ALLOWED and m.name not in names and
                   0 < m.size <= 64*1024**2 and total <= 256*1024**2, "unexpected release contents")
             dst = root / m.name
             dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -60,9 +84,9 @@ def extract(stream, root):
             if m.name in EXECUTABLES:
                 dst.chmod(0o700)
             names.add(m.name)
-    check(FILES <= names, "incomplete bundle")
+    check(FILES - ARM_ONLY <= names, "incomplete bundle")
 
-def verify(root, *, expected_tree=None, machine=None):
+def verify(root, *, expected_tree=None, machine=None, recovery_only=False):
     # Validate the filesystem layout before reading anything through it.
     # Rollback operates on an existing directory which may have been edited.
     installed = set()
@@ -73,42 +97,46 @@ def verify(root, *, expected_tree=None, machine=None):
         if name in DIRS:
             check(stat.S_ISDIR(info.st_mode), "unexpected directory")
             continue
-        check(name in FILES | OPTIONAL and stat.S_ISREG(info.st_mode) and
+        check(name in ALLOWED and stat.S_ISREG(info.st_mode) and
               info.st_nlink == 1 and 0 < info.st_size <= 64*1024**2, "unexpected release path")
         if name in EXECUTABLES:
             check(info.st_mode & stat.S_IXUSR and os.access(path, os.X_OK), "unexecutable file " + name)
         installed.add(name)
-    check(FILES <= installed and (root/"SHA256SUMS").stat().st_size <= 16384, "incomplete release")
+    check(FILES - ARM_ONLY <= installed and (root/"SHA256SUMS").stat().st_size <= 16384, "incomplete release")
+    host = os.uname().machine
+    check(machine is None or machine == host, "unexpected machine")
+    marker = "platform/armada/build-target"
+    if marker in installed:
+        check((root / marker).stat().st_size <= 64, "invalid build marker")
+    compatible(installed, (root / marker).read_bytes() if marker in installed else None, host)
     if expected_tree is not None:
         check(hashlib.sha256((root/"SHA256SUMS").read_bytes()).hexdigest() == expected_tree,
               "release is not the approved tree")
     seen = {"SHA256SUMS"}
     for line in (root / "SHA256SUMS").read_text(encoding="ascii").splitlines():
         digest, name = line.split("  ", 1)
-        check(name in (FILES | OPTIONAL) - seen, "bad manifest")
+        check(name in installed - seen, "bad manifest")
         seen.add(name)
         path = root / name
         check(path.is_file() and path.resolve() == path, "unexpected path")
         with path.open("rb") as f:
             check(hashlib.file_digest(f, "sha256").hexdigest() == digest, "release hash mismatch")
-    check(FILES <= seen and seen == installed, "unexpected files")
-    if machine is not None:
-        check(machine == os.uname().machine, "unexpected machine")
-        for f in (root/"bin").iterdir():
-            with f.open("rb") as binary:
-                header = binary.read(20)
-            check(header[:6] == b"\x7fELF\x02\x01" and
-                  int.from_bytes(header[18:20], "little") == {"aarch64": 183, "x86_64": 62}[machine],
-                  "invalid release architecture")
-    if machine is not None or os.uname().machine == "aarch64":
-        for f in (root/"bin").iterdir():
-            result = subprocess.run(["ldd", f], env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
-                                    capture_output=True, check=True, timeout=8)
-            check(b"not found" not in result.stdout + result.stderr, "missing dynamic library for " + f.name)
-    for name in ("arm", "supervise", "entry", "enter", "startup", "controller.sh"):
-        if name in ("enter", "startup") and not (root/"platform/armada"/name).exists():
-            continue
-        subprocess.run(["/usr/bin/bash", "-n", root/"platform/armada"/name], check=True, timeout=8)
+    check(seen == installed, "unexpected files")
+    for f in (root/"bin").iterdir():
+        with f.open("rb") as binary:
+            check_elf(binary.read(20), host)
+    # Controller recovery needs the verified scripts even if a distribution
+    # upgrade has removed a library needed by the graphical programs.
+    if recovery_only:
+        return
+    for f in (root/"bin").iterdir():
+        result = subprocess.run(["/usr/bin/ldd", f], env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
+                                capture_output=True, timeout=8)
+        check(result.returncode == 0 and b"not found" not in result.stdout + result.stderr,
+              "missing dynamic library for " + f.name)
+    for name in SCRIPTS | {"controller.sh"}:
+        if "platform/armada/" + name in installed:
+            subprocess.run(["/usr/bin/bash", "-n", root/"platform/armada"/name], check=True, timeout=8)
 
 def sync_dir(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -265,7 +293,7 @@ def select_release(release, base, restore):
     supported = 1
     if marker.exists():
         value = marker.read_bytes()
-        check(value in {f"{schema}\n".encode() for schema in range(2, LIBRARY_VERSION + 1)},
+        check(value in {f"{schema}\n".encode() for schema in range(1, LIBRARY_VERSION + 1)},
               "unsupported database version marker")
         supported = int(value)
     data = os.environ.get("XDG_DATA_HOME","")

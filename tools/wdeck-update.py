@@ -24,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 INSTALL = runpy.run_path(str(HERE / "install-armada.py"))
 SCHEMA = INSTALL["LIBRARY_VERSION"]
 MACHINE = os.uname().machine
-TARGETS = {"aarch64": "armada-aarch64", "x86_64": "gamescope-x86_64"}
+TARGETS = INSTALL["TARGETS"]
 TARGET = TARGETS.get(MACHINE)
 MAX_BYTES = 256 * 1024**2
 MAX_MANIFEST = 16 * 1024
@@ -35,7 +35,7 @@ HEX = re.compile("[0-9a-f]{64}")
 ED25519 = bytes.fromhex("302a300506032b6570032100")
 SYS = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
 # OPTIONAL exists for manual rollback to older releases only.
-NEEDED = INSTALL["FILES"] | INSTALL["OPTIONAL"]
+NEEDED = INSTALL["required_files"](TARGET) if TARGET else set()
 RELEASE = {"tag", "serial", "tree"}
 MANIFEST = {"kind", "channel", "target", "schema", "issued", "expires",
             "tag", "serial", "sha256", "tree", "size"}
@@ -561,7 +561,7 @@ def reclaim(base):
         require(private_mount(root) == mount, "scratch")
         directories = {"unpacked"} | {"unpacked/" + item for item in INSTALL["DIRS"]}
         regular = {"release.json", "release.sig", "pinned.der", "bundle"}
-        regular.update("unpacked/" + item for item in INSTALL["FILES"] | INSTALL["OPTIONAL"])
+        regular.update("unpacked/" + item for item in INSTALL["ALLOWED"])
         # Validate the bounded shape before removing anything. Don't follow symlinks.
         todo, checked = [root], []
         while todo:

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=wDeck
+Comment=Handheld game library
+Comment[zh_CN]=掌机游戏库
+Exec=/usr/local/libexec/wdeck-login
+TryExec=/usr/local/libexec/wdeck-login
+Type=Application
+DesktopNames=wDeck;

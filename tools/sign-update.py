@@ -26,22 +26,51 @@ def make_index(archive, *, channel, serial, valid_days, now):
     with archive.open("rb") as stream:
         package = hashlib.file_digest(stream, "sha256").hexdigest()
         stream.seek(0)
-        with tarfile.open(fileobj=stream, mode="r:xz") as bundle:
-            names = [entry.name for entry in bundle if not entry.isdir()]
-            if set(names) != api["NEEDED"] or len(names) != len(set(names)):
-                raise SystemExit("Incomplete or unexpected release files")
-
-            def small(name):
-                member = bundle.getmember(name)
-                if not member.isreg() or not 0 < member.size <= 16384:
+        # Read compressed payloads once, in order. Repeated backwards seeks on
+        # XZ archives otherwise decompress large binaries for each ELF check.
+        install = api["INSTALL"]
+        markers = {"SHA256SUMS", "platform/armada/build-target", "platform/armada/library-version"}
+        values, hashes, headers = {}, {}, {}
+        total = 0
+        with tarfile.open(fileobj=stream, mode="r|xz") as bundle:
+            for entry in bundle:
+                name = entry.name
+                if entry.isdir() and name in install["DIRS"]:
+                    continue
+                total += entry.size
+                if (not entry.isreg() or entry.issparse() or name not in install["ALLOWED"]
+                        or name in hashes or not 0 < entry.size <= 64 * 1024**2 or total > api["MAX_BYTES"]):
+                    raise SystemExit("Invalid package entry")
+                if name in markers and entry.size > 16384:
                     raise SystemExit("Invalid package marker")
-                return bundle.extractfile(member).read()
-
-            tree = api["digest"](small("SHA256SUMS"))
-            target = small("platform/armada/build-target").decode("ascii").strip()
-            schema = int(small("platform/armada/library-version"))
-            if target not in api["TARGETS"].values() or schema != api["SCHEMA"]:
-                raise SystemExit("Unsupported release")
+                with bundle.extractfile(entry) as data:
+                    if name in markers:
+                        values[name] = data.read()
+                        hashes[name] = api["digest"](values[name])
+                    else:
+                        header = data.read(20)
+                        if name.startswith("bin/"):
+                            headers[name] = header
+                        digest = hashlib.sha256(header)
+                        while chunk := data.read(512 * 1024):
+                            digest.update(chunk)
+                        hashes[name] = digest.hexdigest()
+        if values.keys() != markers:
+            raise SystemExit("Missing package marker")
+        tree = hashes.pop("SHA256SUMS")
+        if sorted(values["SHA256SUMS"].splitlines()) != sorted(
+                f"{sha}  {name}".encode() for name, sha in hashes.items()):
+            raise SystemExit("Package hashes do not match the release tree")
+        marker = values["platform/armada/build-target"]
+        target = marker.decode("ascii").strip()
+        schema = api["SCHEMA"]
+        if (target not in api["TARGETS"].values()
+                or values["platform/armada/library-version"] != f"{schema}\n".encode()):
+            raise SystemExit("Unsupported release")
+        machine = next(arch for arch, platform in api["TARGETS"].items() if platform == target)
+        install["compatible"](set(hashes) | {"SHA256SUMS"}, marker, machine)
+        for header in headers.values():
+            install["check_elf"](header, machine)
     return {"kind": "wdeck-release-1", "tag": tag, "serial": serial, "size": size, "target": target,
             "tree": tree, "sha256": package, "schema": schema, "channel": channel,
             "issued": now, "expires": now + valid_days * 86400}

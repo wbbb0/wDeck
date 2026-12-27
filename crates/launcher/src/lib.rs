@@ -53,8 +53,8 @@ pub use steam::{
 pub use steam::SteamObservation;
 
 pub use steam_paths::{
-    gamescope_x86, steam_root_discovery, steam_root_state, verify_session_steam_idle, SteamRoot,
-    SteamRootDiscovery, SteamRootProblem, SteamRootState,
+    gamescope_x86, steam_root_discovery, steam_root_state, verify_login_steam_stopped,
+    verify_session_steam_idle, SteamRoot, SteamRootDiscovery, SteamRootProblem, SteamRootState,
 };
 
 pub type Result<T> = std::result::Result<T, LauncherError>;

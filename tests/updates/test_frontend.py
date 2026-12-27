@@ -69,7 +69,7 @@ class Frontend(unittest.TestCase):
 
     def release(self, root):
         root.mkdir(mode=0o700)
-        for name in (INSTALL["FILES"] | INSTALL["OPTIONAL"]) - {"SHA256SUMS"}:
+        for name in API["NEEDED"] - {"SHA256SUMS"}:
             path = root / name
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             if name.startswith("bin/"):
@@ -223,7 +223,7 @@ class Frontend(unittest.TestCase):
         (self.releases/"fixture-b").rmdir()
         self.call("install",proposal["install"],permission=False,error="cancelled")
         published=self.releases/"fixture-b"
-        (published/"platform/armada/entry").write_text("# replaced")
+        (published/"platform/armada/supervise").write_text("# replaced")
         self.seal(published)
         self.call("install",self.call("check")["install"],error="incompatible")
         self.assertEqual(self.current.resolve(),self.old)
@@ -257,7 +257,12 @@ class Frontend(unittest.TestCase):
         binary=self.new/"bin/wdeck-session"
         binary.write_bytes(b"invalid")
         self.seal(self.new)
-        self.pack()
+        with self.assertRaises(sp.CalledProcessError):
+            self.pack()
+        # Simulate a defective publisher bypassing the packaging check. The
+        # client must independently reject it even with a valid signature.
+        self.resign(sha256=sha(self.bundle), size=self.bundle.stat().st_size,
+                    tree=sha(self.new/"SHA256SUMS"))
         approved=self.call("check")
         self.call("install",approved["install"],error="incompatible")
         with sqlite3.connect(self.database) as db:
@@ -278,11 +283,11 @@ class Frontend(unittest.TestCase):
 
 
     def test_grant_rechecks_individual_files_and_live_library(self):
-        target = self.releases / "fixture-b" / "platform/armada/entry"
+        target = self.releases / "fixture-b" / "platform/armada/supervise"
         proof = self.call("check")["install"]
         self.call("install", proof, before=lambda: target.write_text("changed"), error="changed")
         self.assertEqual(self.current.resolve(), self.old)
-        shutil.copyfile(self.new / "platform/armada/entry", target)
+        shutil.copyfile(self.new / "platform/armada/supervise", target)
         displaced = self.database.with_name("detached.sqlite")
         self.call("install", self.call("check")["install"], before=lambda: self.database.rename(displaced),
                   error="incompatible")

@@ -3,6 +3,39 @@ use std::{collections::BTreeMap, fs, path::Path};
 use wdeck_input::{Button, DeviceSelector};
 use wdeck_protocol::DeviceKind;
 
+/// Never infer a managed session from a platform selector. Check the pinned
+/// child and the launching seat before creating data or touching any devices.
+pub(super) fn verify_login() -> Result<()> {
+    use std::process::{Command, Stdio};
+
+    ensure!(
+        wdeck_launcher::gamescope_x86() && std::env::args_os().len() == 1,
+        "请通过 wDeck 登录入口启动"
+    );
+    let exe = std::env::current_exe()?;
+    let release = exe
+        .parent()
+        .and_then(Path::parent)
+        .context("missing release")?;
+    ensure!(
+        exe == release.join("bin/wdeck-session")
+            && std::env::var_os("WDECK_RELEASE_DIR").as_deref() == Some(release.as_os_str()),
+        "会话版本与启动入口不一致"
+    );
+    let helper = release.join("platform/armada/linux-entry.py");
+    ensure!(helper.canonicalize()? == helper, "登录验证路径已变化");
+    let approved = Command::new("/usr/bin/timeout")
+        .args(["-k", "1", "5", "/usr/bin/python3", "-I", "-B"])
+        .arg(helper)
+        .arg("--verify-core")
+        .stdin(Stdio::null())
+        .status()?;
+    ensure!(approved.success(), "未能确认本次图形登录");
+    wdeck_launcher::verify_login_steam_stopped()?;
+    ally_model(Path::new("/sys/class/dmi/id"))?;
+    Ok(())
+}
+
 // Match the same model / board pair as the Armada session launcher. Unknown
 // machines still get the common controls, never synthetic paddle inputs.
 pub(super) fn detect() -> Result<(DeviceKind, String)> {

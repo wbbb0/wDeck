@@ -812,11 +812,21 @@ class SeatBus:
         return self.dbus.Interface(self.bus.get_object(owner, path, introspect=False), name)
 
 
+def owned_process(pid):
+    # /proc/<pid> may be owned by root for a non-dumpable program that has
+    # CAP_SYS_NICE. Inspect the kernel's actual uid tuple for this task.
+    with (Path("/proc") / str(pid) / "status").open("rb") as status:
+        for line in status.read(8192).splitlines():
+            if line.startswith(b"Uid:"):
+                return line.split()[1:] == [str(os.getuid()).encode("ascii")] * 4
+    return False
+
+
 def ancestor_is_login(login_pid):
     current = os.getpid()
     for _ in range(64):
         proc = Path("/proc") / str(current)
-        if current <= 1 or proc.stat().st_uid != os.getuid():
+        if current <= 1 or not owned_process(current):
             return False
         if current == login_pid:
             return True

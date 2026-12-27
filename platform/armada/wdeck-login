@@ -1,0 +1,14 @@
+#!/usr/bin/bash
+# Installed by an administrator. The display manager runs this as the login user.
+set -eu
+umask 077
+if (( UID == 0 || EUID != UID || $# != 0 )) || [[ ${HOME:-} != /* ]]; then
+    echo "wDeck 只能由本机普通用户登录。" >&2
+    exit 1
+fi
+entry="$HOME/.local/share/wdeck/current/platform/armada/linux-entry.py"
+if [[ ! -r $entry ]]; then
+    echo "没有可用的 wDeck 版本。请从桌面检查安装。" >&2
+    exit 1
+fi
+exec /usr/bin/python3 -I -B "$entry" --session

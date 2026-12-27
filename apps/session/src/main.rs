@@ -30,6 +30,7 @@ mod repair;
 mod resources;
 mod run;
 mod scene;
+mod showcase;
 mod startup;
 mod steam_list;
 mod tasks;
@@ -140,7 +141,7 @@ impl Services {
         } else {
             "preview-performance.json"
         });
-        if managed {
+        if managed && perf::system_controls_supported() {
             ensure!(
                 std::env::var_os("WDECK_PERF_JOURNAL").as_deref() == Some(journal.as_os_str()),
                 "performance journal does not match supervisor"
@@ -148,7 +149,7 @@ impl Services {
         }
         let power = perf::spawn(perf::Options::from_environment(
             journal,
-            managed && enabled("WDECK_FPS_EXCLUSIVE"),
+            managed && perf::system_controls_supported() && enabled("WDECK_FPS_EXCLUSIVE"),
         ))?;
         forward("display", x.events, tx.clone(), Signal::Display);
         forward("input", pad.events, tx.clone(), Signal::Controller);
@@ -904,6 +905,10 @@ fn rollback_verifier_checks_the_real_installation_path() -> Result<()> {
 }
 
 fn main() -> Result<std::process::ExitCode> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--showcase")) {
+        showcase::run()?;
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("--verify-rollback-installations"))
     {
@@ -948,6 +953,10 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
         return wdeck_launcher::verify_session_steam_idle()
             .map_err(|e| anyhow::anyhow!("{}", run::reason(e)));
     }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-login")) {
+        return wdeck_launcher::verify_login_steam_stopped()
+            .map_err(|e| anyhow::anyhow!("{}", run::reason(e)));
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-runtime")) {
         return catalog::check_runtime();
     }
@@ -956,6 +965,9 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
         managed || std::env::args().nth(1).as_deref() == Some("--preview"),
         "Use the session supervisor or supply --preview on an isolated X display"
     );
+    if managed && cfg!(target_arch = "x86_64") {
+        handheld::verify_login()?;
+    }
     let paths = Paths::open()?;
     let _lock = paths.lock()?;
     if managed && std::env::args().nth(1).as_deref() == Some("--recover-bottom") {
@@ -964,7 +976,7 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
     if managed && std::env::args().nth(1).as_deref() == Some("--recover-main-idle") {
         return workers::recover_main(&paths, std::env::var("WDECK_SESSION_ID")?);
     }
-    if managed {
+    if managed && !wdeck_launcher::gamescope_x86() {
         let cleanup = std::env::args().nth(1).as_deref() == Some("--recover-audio");
         let recovered = wdeck_device::recover_interrupted_audio();
         if cleanup {

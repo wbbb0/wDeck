@@ -30,10 +30,9 @@ class Installer(unittest.TestCase):
         self.runtime = self.home / "runtime"
         self.runtime.mkdir(mode=0o700)
 
-    def pack(self, omit=None, extra=None, forged=False, library_version=1):
-        names = (SPEC["FILES"] | SPEC["OPTIONAL"]) - {"SHA256SUMS", "platform/armada/library-version", omit}
-        if library_version > 1:
-            names.add("platform/armada/library-version")
+    def pack(self, omit=None, extra=None, forged=False, library_version=1, marker=None, invalid_elf=False):
+        target = SPEC["TARGETS"][os.uname().machine]
+        names = SPEC["required_files"](target) - {"SHA256SUMS", omit}
         binary = Path("/usr/bin/true").read_bytes()
         manifest = []
         with tarfile.open(self.bundle, "w:xz", preset=1) as archive:
@@ -43,6 +42,10 @@ class Installer(unittest.TestCase):
                 archive.addfile(info, io.BytesIO(data))
             for name in sorted(names):
                 data = binary if name.startswith("bin/") else b"#!/bin/sh\nexit 0\n"
+                if name == "bin/wdeck-home" and invalid_elf:
+                    data = data[:18] + b"\0\0" + data[20:]
+                if name == "platform/armada/build-target":
+                    data = ((marker if marker is not None else target) + "\n").encode()
                 if name=="platform/armada/library-version":
                     data=f"{library_version}\n".encode("ascii")
                 add(name, data)
@@ -71,6 +74,25 @@ class Installer(unittest.TestCase):
         self.run_cli("two", self.pack(library_version=2))
         self.assertEqual(self.current.readlink(), Path("releases/two"))
         return self.root / "releases/one"
+
+    def test_platform_manifest_and_legacy_rollbacks(self):
+        arm, x86 = (SPEC["required_files"](SPEC["TARGETS"][machine]) for machine in ("aarch64", "x86_64"))
+        compatible = SPEC["compatible"]
+        compatible(arm, b"armada-aarch64\n", "aarch64")
+        compatible(x86, b"gamescope-x86_64\n", "x86_64")
+        compatible(SPEC["FILES"], None, "aarch64")
+        for manifest, marker, host in [
+                (x86, None, "x86_64"), (arm, None, "x86_64"),
+                (arm, b"gamescope-x86_64\n", "x86_64"),
+                (x86, b"armada-aarch64\n", "aarch64"),
+                (arm | x86, b"gamescope-x86_64\n", "x86_64"),
+                (x86 - {"platform/armada/ally.json"}, b"gamescope-x86_64\n", "x86_64")]:
+            with self.assertRaises(SystemExit):
+                compatible(manifest, marker, host)
+        self.run_cli("good", self.pack())
+        for option in (dict(marker="other"), dict(invalid_elf=True)):
+            self.run_cli("invalid", self.pack(**option), success=False)
+            self.assertEqual(self.current.readlink(), Path("releases/good"))
 
     def test_desktop_shortcuts_are_repeatable_and_do_not_replace_user_files(self):
         self.two_releases()
@@ -117,6 +139,7 @@ class Installer(unittest.TestCase):
         (self.home / ".config/user-dirs.dirs").write_text('XDG_DESKTOP_DIR="$HOME/我的 桌面"\n')
         wrapper = self.current / "platform/armada/enter"
         wrapper.write_text('#!/usr/bin/bash\n# --from-plasma --desktop\nprintf "launched %s" "$1"\n')
+        wrapper.chmod(0o700)
         (self.current / "SHA256SUMS").write_text(
             f"{hashlib.sha256(wrapper.read_bytes()).hexdigest()}  platform/armada/enter\n"
         )

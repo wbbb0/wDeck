@@ -1363,7 +1363,10 @@ impl Core {
         if !self.monitor.home_focused && owner.role == Some(Role::Home) {
             self.monitor.home_focused = true;
             self.checkpoint()?;
-            if self.managed && std::path::Path::new("/usr/bin/armada-run-bottom").is_file() {
+            if self.managed
+                && !wdeck_launcher::gamescope_x86()
+                && std::path::Path::new("/usr/bin/armada-run-bottom").is_file()
+            {
                 self.start_bottom();
             }
         }

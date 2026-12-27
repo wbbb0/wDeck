@@ -669,7 +669,7 @@ impl Core {
         Ok(())
     }
     pub(super) fn update_performance(&mut self) -> Result<()> {
-        if !self.managed || !self.focus.confirmed {
+        if !self.managed || !self.focus.confirmed || !perf::system_controls_supported() {
             return Ok(());
         }
         if self.control.restore_pending {

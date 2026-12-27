@@ -97,7 +97,22 @@ prepare_oled() {
     fi
 }
 
+linux_entry() {
+    [[ ${WDECK_PLATFORM:-} == gamescope-x86_64 ]]
+}
+
+verify_linux() {
+    /usr/bin/timeout -k 1 5 /usr/bin/python3 -I -B \
+        "$resolved_release/platform/armada/linux-entry.py" "$1"
+}
+
 owns_current_seat() {
+    if linux_entry; then
+        # A bare return in an EXIT trap can reuse the exit status of the
+        # original core. A failed seat check must always veto the request.
+        verify_linux --verify-seat || return 1
+        return 0
+    fi
     local seat props
     seat=$(timeout 3 /usr/bin/loginctl show-seat seat0 --property=ActiveSession --value) || return 1
     [[ $seat == "$WDECK_SESSION_ID" && $seat =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
@@ -110,7 +125,7 @@ owns_current_seat() {
 issue_system_action() {
     unset ARMADA_PLASMA_NESTED ARMADA_STEAMOSCTL ARMADA_PLASMA_SESSION_LIB
     case "$1" in
-        90) timeout -k 2 12 /usr/bin/steamos-session-select desktop ;;
+        90) ! linux_entry && timeout -k 2 12 /usr/bin/steamos-session-select desktop ;;
         91) timeout -k 2 12 /usr/bin/systemctl --no-ask-password poweroff ;;
         92) timeout -k 2 12 /usr/bin/systemctl --no-ask-password reboot ;;
         *) return 1 ;;
@@ -122,17 +137,17 @@ cleanup_supervisor() {
     trap - EXIT INT TERM HUP
     finish_controller_watch
     finish_child
-    if [[ -n ${core:-} && -f "${HOME:-}/.local/state/wdeck/audio-recovery.json" ]]; then
+    if ! linux_entry && [[ -n ${core:-} && -f "${HOME:-}/.local/state/wdeck/audio-recovery.json" ]]; then
         timeout 16s "$core" --recover-audio || say 'audio profile recovery pending'
     fi
     recover_stock_power || { clean=0; say 'stock power handler recovery is pending'; }
-    if [[ -f "$run_state/main-idle.json" && ! -L "$run_state/main-idle.json" ]]; then
+    if ! linux_entry && [[ -f "$run_state/main-idle.json" && ! -L "$run_state/main-idle.json" ]]; then
         timeout 8s "$core" --recover-main-idle || { clean=0; say 'main idle backlight recovery pending'; }
     fi
     if [[ ${WDECK_HAS_BOTTOM:-0} == 1 && -f "$run_state/bottom.json" && ! -L "$run_state/bottom.json" ]]; then
         timeout 8s "$core" --recover-bottom || { clean=0; say 'bottom backlight recovery pending'; }
     fi
-    if [[ -f "$WDECK_PERF_JOURNAL" ]]; then
+    if ! linux_entry && [[ -f "$WDECK_PERF_JOURNAL" ]]; then
         if ! timeout 20s "$perf_recover" "$WDECK_PERF_JOURNAL" --exclusive-fps; then
             clean=0
             say 'performance recovery left a pending journal'
@@ -155,6 +170,8 @@ cleanup_supervisor() {
             say 'system request discarded because recovery or seat verification failed'
         elif ! /usr/bin/timeout -k 1 3 "$core" --check-system-idle; then
             say '系统正在更新或无法确认更新状态，已取消系统操作，将返回原版入口'
+        elif linux_entry && ! owns_current_seat; then
+            say 'system request cancelled after a seat change'
         elif ! issue_system_action "$transition"; then
             say 'system request declined; returning to the original session entry'
         fi
@@ -163,6 +180,7 @@ cleanup_supervisor() {
 }
 
 recover_stock_power() {
+    if linux_entry; then return 0; fi
     /usr/bin/timeout --foreground --kill-after=1s 14s /usr/bin/python3 -I -B \
         "$resolved_release/platform/armada/buttons.py" --recover-lease --legacy-lease
 }
@@ -203,8 +221,16 @@ supervise_main() {
     [[ -S "$wayland_socket" ]] || { say 'main Gamescope socket is unavailable'; return 1; }
     wayland_socket=$(realpath -e -- "$wayland_socket") || return 1
     run_state="$XDG_RUNTIME_DIR/wdeck"
-    export WDECK_MANAGED=1 WDECK_FPS_EXCLUSIVE=1 WAYLAND_DISPLAY="$GAMESCOPE_WAYLAND_DISPLAY"
-    export WDECK_PERF_JOURNAL="$run_state/performance.json" WDECK_HEARTBEAT="$run_state/heartbeat"
+    export WDECK_MANAGED=1 WAYLAND_DISPLAY="$GAMESCOPE_WAYLAND_DISPLAY"
+    export WDECK_HEARTBEAT="$run_state/heartbeat"
+    if linux_entry; then
+        verify_linux --verify-inside || { say 'unverified Linux session'; return 1; }
+        unset WDECK_FPS_EXCLUSIVE WDECK_PERF_JOURNAL WDECK_OLED_HELPER WDECK_CONTROLLER_PID
+        /usr/bin/timeout -k 1 10 "$core" --check-login || { say 'Steam is busy'; return 1; }
+    else
+        [[ ! -e "$resolved_release/platform/armada/linux-entry.py" ]] || return 1
+        export WDECK_FPS_EXCLUSIVE=1 WDECK_PERF_JOURNAL="$run_state/performance.json"
+    fi
     export XDG_CURRENT_DESKTOP=wDeck XDG_SESSION_DESKTOP=wdeck DESKTOP_SESSION=wdeck
     [[ ${QT_IM_MODULE:-} != steam ]] || unset QT_IM_MODULE
     [[ ${GTK_IM_MODULE:-} != Steam ]] || unset GTK_IM_MODULE
@@ -218,8 +244,10 @@ supervise_main() {
     trap 'exit 130' INT
     trap 'exit 129' HUP
     recover_stock_power || { say 'previous power handoff has not recovered'; exit 1; }
-    prepare_primary || { say 'could not verify the primary Gamescope socket'; exit 1; }
-    prepare_oled || { say 'could not resume recorded OLED protection'; exit 1; }
+    if ! linux_entry; then
+        prepare_primary || { say 'could not verify the primary Gamescope socket'; exit 1; }
+        prepare_oled || { say 'could not resume recorded OLED protection'; exit 1; }
+    fi
     controller="$resolved_release/platform/armada/controller.sh"
     if [[ -r "$controller" ]]; then
         source "$controller"
@@ -237,7 +265,21 @@ supervise_main() {
     fi
     # The one-shot unit override has already expired. A child scope delegates
     # only this incarnation. systemd-run --scope execs in place, preserving PID.
-    if [[ -n ${WDECK_RUN_DIR:-} && -x /usr/bin/systemd-run ]]; then
+    if linux_entry; then
+        [[ -n "$controller_start" && $(process_start "$controller_pid") == "$controller_start" ]] ||
+            { say 'controller monitor did not start'; exit 1; }
+        export WDECK_CONTROLLER_PID="$controller_pid"
+        # Probe delegation with a disposable command. Never retry the core:
+        # a failed scope after exec could already have modified the library.
+        if [[ -x /usr/bin/systemd-run ]] &&
+           /usr/bin/timeout -k 1 4 /usr/bin/systemd-run --user --scope --quiet --collect \
+                -p Delegate=yes -- /usr/bin/true; then
+            /usr/bin/systemd-run --user --scope --quiet --collect --unit="wdeck-core-$$" \
+                -p Delegate=yes -- "$core" &
+        else
+            "$core" &
+        fi
+    elif [[ -n ${WDECK_RUN_DIR:-} && -x /usr/bin/systemd-run ]]; then
         /usr/bin/systemd-run --user --scope --quiet --collect --unit="wdeck-core-$$" \
             -p Delegate=yes -p PartOf=gamescope-session-plus@steam.service -- "$core" &
     else
@@ -274,7 +316,10 @@ supervise_main() {
     wait "$child_pid" || status=$?
     # Only accept the dedicated result of our own ready client. No pending
     # command file is left behind that could replay after a fault or reboot.
-    if (( status >= 90 && status <= 92 )); then
+    if (( status == 90 )) && linux_entry; then
+        say 'desktop selection does not apply to the login session'
+        status=1
+    elif (( status >= 90 && status <= 92 )); then
         if counter=$(heartbeat) && (( counter > 0 && counter >= last_counter )); then
             transition=$status
             status=0

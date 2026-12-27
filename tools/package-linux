@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Run with the lockfile from this tree. Keep the build cache outside the checkout.
+set -euo pipefail
+umask 077
+root=$(cd "$(dirname -- "$0")/.." && pwd -P)
+cd "$root"
+case "${1:-}" in
+    arm64)
+        arch=arm64; triple=aarch64-unknown-linux-gnu
+        platform=armada-aarch64; machine=AArch64; cross=${WDECK_CROSS-aarch64-linux-gnu-} ;;
+    x86_64)
+        arch=x86_64; triple=x86_64-unknown-linux-gnu
+        platform=gamescope-x86_64; machine="Advanced Micro Devices X86-64"; cross=${WDECK_CROSS-} ;;
+    *) echo "usage: bash tools/package-linux {arm64|x86_64} [output.tar.xz]" >&2; exit 2 ;;
+esac
+(( $# <= 2 )) || exit 2
+out=$(realpath -m "${2:-dist/wdeck-$arch.tar.xz}")
+target=${CARGO_TARGET_DIR:-"$root/target"}
+cache=${WDECK_CACHE:-"${XDG_CACHE_HOME:-$HOME/.cache}/wdeck-build"}
+mkdir -p -- "$cache" "$(dirname "$out")"
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+if [[ ${WDECK_PREBUILT:-0} != 1 ]]; then
+    cargo build --locked --workspace --profile device --target "$triple"
+fi
+src="$cache/unrar-7.3.3.tar.gz"
+digest=d4221a218c58be33154e0aba4249b6f5eb022e9f72fa7ba3d61906f63be8c970
+if [[ ! -f "$src" ]]; then
+    curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 \
+       https://www.rarlab.com/rar/unrarsrc-7.3.3.tar.gz -o "$tmp/source"
+    printf '%s  %s\n' "$digest" "$tmp/source" | sha256sum -c -
+    install -m 600 "$tmp/source" "$src"
+fi
+printf '%s  %s\n' "$digest" "$src" | sha256sum -c -
+tar -xzf "$src" -C "$tmp" --no-same-owner
+make -C "$tmp/unrar" -j "${CARGO_BUILD_JOBS:-4}" lib CXX="${cross}g++" >"$tmp/build.log" || { tail "$tmp/build.log"; exit 1; }
+"${cross}strip" -s "$tmp/unrar/libunrar.so"
+stage="$tmp/pack"
+mkdir -p "$stage"/{platform/armada,bin,licenses}
+for b in session home switcher shell import files metadata-worker workflow-metadata performance-recover rar-worker rar-recovery game-host network-transfer; do
+    install -m 755 "$target/$triple/device/wdeck-$b" "$stage/bin/"
+done
+install -m 644 crates/ui/ui/tabler/LICENSE.txt "$stage/licenses/Tabler.txt"
+install -m 644 crates/ui/dictionaries/{Dictionaries,WanaKana}.txt "$stage/licenses/"
+install -m 644 "$tmp/unrar/license.txt" "$stage/licenses/UnRAR.txt"
+# Include the licenses of the isolated network and repair helpers.
+cargo metadata --locked --format-version 1 --filter-platform "$triple" |
+    python3 -c '
+import json
+from pathlib import Path
+import shutil
+import sys
+
+packages = {p["name"]: Path(p["manifest_path"]).parent for p in json.load(sys.stdin)["packages"]}
+licenses = {
+    "unrar-rs": ("LICENSE", "UnRAR-rs.txt"),
+    "curl-sys": ("curl/COPYING", "curl.txt"),
+    "openssl-src": ("openssl/LICENSE.txt", "OpenSSL.txt"),
+    "libz-sys": ("src/zlib/LICENSE", "zlib.txt"),
+}
+destination = Path(sys.argv[1])
+for package, (source, name) in licenses.items():
+    target = destination / name
+    shutil.copyfile(packages[package] / source, target)
+    target.chmod(0o644)
+' "$stage/licenses"
+install -m 755 "$tmp/unrar/libunrar.so" "$stage/bin/"
+for binary in "$stage/bin/"*; do
+    LC_ALL=C readelf -h "$binary" | grep -Eq "Machine: +${machine}$"
+done
+install -m 755 platform/armada/supervise "$stage/platform/armada/"
+if [[ "$arch" == arm64 ]]; then
+    install -m 755 platform/armada/{arm,entry,enter,startup} "$stage/platform/armada/"
+    install -m 644 platform/armada/buttons.py "$stage/platform/armada/"
+else
+    install -m 755 platform/armada/wdeck-login "$stage/platform/armada/"
+    install -m 644 platform/armada/{ally.py,ally.json,compositor.py,linux-entry.py,wdeck.desktop} "$stage/platform/armada/"
+fi
+install -m 644 tools/{wdeck-update.py,install-armada.py} "$stage/platform/armada/"
+printf '%s\n' "$platform" > "$stage/platform/armada/build-target"
+printf '6\n' > "$stage/platform/armada/library-version"
+install -m 644 platform/armada/{notifications.py,handheld.py,controller.py,controller.sh,devices.json} "$stage/platform/armada/"
+python3 -I -B - "$stage" "$platform" <<'PY'
+from pathlib import Path
+import runpy, sys
+stage = Path(sys.argv[1])
+expected = runpy.run_path("tools/install-armada.py")["required_files"](sys.argv[2])
+actual = {str(p.relative_to(stage)) for p in stage.rglob("*") if p.is_file()} | {"SHA256SUMS"}
+if actual != expected:
+    raise SystemExit(f"Package layout differs from installer: {sorted(actual ^ expected)}")
+PY
+(
+    cd "$stage"
+    find bin licenses platform -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >SHA256SUMS
+    tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf - bin licenses platform SHA256SUMS |
+        xz -T4 -2 -c >"$tmp/package.tar.xz"
+)
+install -m 600 "$tmp/package.tar.xz" "$out"
+sha256sum -- "$out"

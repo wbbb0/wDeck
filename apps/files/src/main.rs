@@ -83,6 +83,33 @@ impl Organize {
 }
 
 impl Files {
+    // Local exchange pickers hold a one-focus authorization in Session.
+    // Retiring that tab is not a user cancellation: no command may be sent
+    // for the expired ticket. Keep unrelated tabs and their selection intact.
+    fn retire_pickers(
+        &mut self,
+        matches: impl Fn(Pick) -> bool,
+        mut release: impl FnMut(&mut Browser),
+    ) -> bool {
+        let mut active_retired = false;
+        let mut next = self.index;
+        let mut pos = 0usize;
+        self.tabs.retain_mut(|tab| {
+            let remove = tab.picker.is_some_and(&matches);
+            if remove {
+                release(tab);
+                active_retired |= pos == self.index;
+                if pos < self.index {
+                    next -= 1;
+                }
+            }
+            pos += 1;
+            !remove
+        });
+        self.index = next.min(self.tabs.len().saturating_sub(1));
+        active_retired
+    }
+
     fn active_browser(&mut self, c: &mut Context) {
         if !self.organize.enabled || !c.active {
             return;
@@ -285,27 +312,20 @@ impl wdeck_ui::Application for Files {
             Action::Receive(Event::OpenPath(path)) => self.open(c, path, false, None),
             Action::Receive(Event::Pick { path, purpose }) => {
                 if purpose.is_repair() || purpose.is_local() {
-                    for tab in &mut self.tabs {
-                        if tab.picker.is_some_and(|pick| {
+                    self.retire_pickers(
+                        |pick| {
                             (purpose.is_repair() && pick.is_repair())
                                 || (purpose.is_local() && pick.is_local())
-                        }) {
-                            tab.cancel(c);
-                        }
-                    }
-                    self.tabs.retain(|tab| {
-                        !tab.picker.is_some_and(|pick| {
-                            (purpose.is_repair() && pick.is_repair())
-                                || (purpose.is_local() && pick.is_local())
-                        })
-                    });
-                    self.index = self.index.min(self.tabs.len().saturating_sub(1));
+                        },
+                        |tab| tab.cancel(c),
+                    );
                 }
                 self.open(c, path, false, Some(purpose))
             }
             Action::Receive(Event::Activation { active, .. }) => {
                 if !active {
-                    if self.organize.revision.take().is_some() {
+                    let expired = self.retire_pickers(Pick::is_local, |tab| tab.cancel(c));
+                    if self.organize.revision.take().is_some() || expired {
                         c.clear();
                     }
                     self.organize = Organize::default();
@@ -450,5 +470,36 @@ impl wdeck_ui::Application for Files {
                 ],
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expired_local_picker_leaves_normal_tabs_and_import_sources_in_place() {
+        let mut files = Files::default();
+        for pick in [
+            None,
+            Some(Pick::LocalDirectory(7)),
+            Some(Pick::Source),
+            Some(Pick::RepairEntry(3)),
+        ] {
+            let mut tab = Browser::default();
+            tab.picker = pick;
+            files.tabs.push(tab);
+        }
+        files.index = 2;
+        let mut released = Vec::new();
+        assert!(!files.retire_pickers(Pick::is_local, |tab| released.push(tab.picker)));
+        assert_eq!(released, [Some(Pick::LocalDirectory(7))]);
+        assert_eq!(files.index, 1);
+        assert_eq!(files.tabs[1].picker, Some(Pick::Source));
+        assert_eq!(files.tabs[2].picker, Some(Pick::RepairEntry(3)));
+        files.tabs[1].picker = Some(Pick::LocalFile(10));
+        assert!(files.retire_pickers(Pick::is_local, |_| {}));
+        assert_eq!(files.index, 1);
+        assert_eq!(files.tabs.len(), 2);
     }
 }

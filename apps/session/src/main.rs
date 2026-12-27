@@ -39,6 +39,7 @@ mod steam_list;
 mod tasks;
 mod update_guard;
 mod updater;
+mod warnings;
 mod workers;
 
 use anyhow::{ensure, Context as _, Result};
@@ -205,6 +206,7 @@ struct Monitoring {
     controller_notified: bool,
     route: gamepads::Route,
     input_history: gamepads::History,
+    warnings: warnings::Warnings,
     power_failed: bool,
 }
 impl Monitoring {
@@ -628,6 +630,7 @@ impl Core {
         s.bottom_keyboard =
             self.control.keyboard.auto_bottom() && self.ui.window(Role::Bottom).is_some();
         s.unread = self.notices.unread();
+        s.has_warnings = self.monitor.warnings.visible();
         if self.status != s {
             self.status = s;
             self.ui.broadcast(Event::Status(self.status.clone()));
@@ -639,6 +642,7 @@ impl Core {
         let saves = self.archives.exchange_tick();
         self.save_result(saves)?;
         self.network_tick();
+        self.refresh_warnings()?;
         self.update_tick()?;
         self.keyboard_tick()?;
         self.sample_memory(false);

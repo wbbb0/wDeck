@@ -117,6 +117,8 @@ pub struct Status {
     pub wifi_bars: Option<u8>,
     pub bluetooth_connected: bool,
     pub unread: usize,
+    /// The session currently has an actionable global warning.
+    pub has_warnings: bool,
 }
 
 #[derive(Clone, Default, Debug, Eq, PartialEq, Serialize, Deserialize)]

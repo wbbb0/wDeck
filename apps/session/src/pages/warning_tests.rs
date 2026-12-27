@@ -1,0 +1,160 @@
+//! Exercise page grants and the non-activating state change on a disposable host.
+use super::*;
+use crate::focus::{Layer, Scene, Target};
+use wdeck_launcher::ProcessIdentity;
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn warnings_actor_shares_one_reader_and_never_steals_focus() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+    let home = Role::Home;
+    let shell = Role::Shell;
+    let base = Target::ui(home, 1, "home".into());
+    core.focus.current = Some(Scene {
+        base: base.clone(),
+        layer: None,
+    });
+    core.focus.confirmed = true;
+    core.push(home, View::Theme)?;
+    let previous = core.pages.permits[&home].wire.revision;
+    let game = uuid::Uuid::new_v4().to_string();
+    core.tasks.groups.insert(game.clone(), vec![]);
+    core.pending_launch.insert(game.clone(), Instant::now());
+    core.monitor.warnings.confirm_for_test(&core.tasks);
+    core.status();
+    assert!(!core.status.has_warnings);
+    core.open(home, Route::Warnings)?;
+    assert!(core.pages.pending_reader.is_none());
+    let unread = core.status.unread;
+    core.tasks.groups.insert(
+        game.clone(),
+        vec![ProcessIdentity {
+            pid: 101,
+            start_ticks: 202,
+        }],
+    );
+    core.monitor.warnings.confirm_for_test(&core.tasks);
+    core.status();
+    assert!(core.status.has_warnings);
+    assert_eq!(core.status.unread, unread);
+    assert_eq!(core.focus.active(), Some(base.clone()));
+    assert_eq!(core.pages.permits[&home].wire.revision, previous);
+    assert!(core.pages.pending_reader.is_none());
+
+    core.focus.current = Some(Scene {
+        base,
+        layer: Some(Layer::new(shell, 2, false)),
+    });
+    core.pages.shelf = ShelfTab::Notices;
+    core.open_shelf(None)?;
+    let feed = &core.pages.permits[&shell].wire;
+    let token = feed.revision;
+    assert!(feed.accepts(token, warnings::OPEN, ""));
+    assert!(feed.shelf_root());
+    core.field(shell, token, warnings::OPEN, String::new())?;
+    assert_eq!(core.pages.view(shell), Some(View::Warnings));
+    let nested = &core.pages.permits[&shell].wire;
+    assert!(!nested.floating_reader());
+    assert!(nested.accepts(nested.revision, warnings::SWITCHER, ""));
+    core.back(shell)?;
+    assert_eq!(core.pages.view(shell), Some(View::Shelf(ShelfTab::Notices)));
+    core.open(shell, Route::Warnings)?;
+    core.back(shell)?;
+    assert_eq!(core.pages.view(shell), Some(View::Shelf(ShelfTab::Notices)));
+    core.open_shelf(Some(Reader::Warnings))?;
+    let popup = &core.pages.permits[&shell].wire;
+    assert!(popup.floating_reader());
+    let stale = popup.revision;
+    core.tasks.remove(&game);
+    core.monitor.warnings.confirm_for_test(&core.tasks);
+    core.render_page(shell)?;
+    assert!(!core.status.has_warnings);
+    assert_eq!(core.status.unread, unread);
+    assert!(core.pages.permits[&shell].wire.fields.is_empty());
+    core.field(shell, stale, warnings::SWITCHER, String::new())?;
+    assert_eq!(core.pages.view(shell), Some(View::Warnings));
+    assert!(core.focus.valid(core.focus.epoch, shell));
+    assert_eq!(core.pages.view(home), Some(View::Theme));
+    assert_eq!(core.pages.shelf, ShelfTab::Notices);
+    Ok(())
+}
+
+fn focus_host(
+    core: &mut Core,
+    signals: &crossbeam_channel::Receiver<Signal>,
+    updates: &crossbeam_channel::Receiver<clients::Update>,
+    role: Role,
+) -> Result<()> {
+    let timeout = crossbeam_channel::after(Duration::from_secs(12));
+    while !core.focus.valid(core.focus.epoch, role) {
+        crossbeam_channel::select! {
+            recv(timeout) -> _ => anyhow::bail!("no {role:?} focus at epoch {}", core.focus.epoch),
+            recv(updates) -> event => match event? {
+                clients::Update::Request(r, epoch, request) => core.request(r, epoch, request)?,
+                clients::Update::Lost(r, _) => anyhow::bail!("lost client {r:?}"),
+            },
+            recv(signals) -> event => match event? {
+                Signal::Controller(x) => core.input(x)?,
+                Signal::Display(x) => core.display(x)?,
+                Signal::Power(x) => core.power(x)?,
+                Signal::Ended(name) => anyhow::bail!("lost {name} service"),
+                Signal::Chassis(_) => unreachable!(),
+            },
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home and Shell"]
+fn warnings_actor_waits_for_cold_shell_and_drops_retargeted_requests() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+    let temp = tempfile::tempdir()?;
+    let (tx, signals) = crossbeam_channel::unbounded();
+    let (updates, requests) = crossbeam_channel::unbounded();
+    let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+    core.theme.reduced = true;
+    focus_host(&mut core, &signals, &requests, Role::Home)?;
+    let original = core.focus.base().cloned();
+    core.push(Role::Home, View::Theme)?;
+    core.tasks.groups.insert(
+        uuid::Uuid::new_v4().to_string(),
+        vec![ProcessIdentity {
+            pid: 888,
+            start_ticks: 333,
+        }],
+    );
+    core.monitor.warnings.confirm_for_test(&core.tasks);
+    core.status();
+    assert!(core.status.has_warnings);
+    assert!(core.window_for(Role::Shell).is_none());
+    core.open(Role::Home, Route::Warnings)?;
+    let cold = core.focus.epoch;
+    assert!(matches!(core.waiting, Some((Role::Shell, _, false, _))));
+    core.go("home")?;
+    focus_host(&mut core, &signals, &requests, Role::Home)?;
+    assert!(core.focus.epoch > cold);
+    assert!(core.pages.pending_reader.is_none());
+    assert!(core.pages.view(Role::Shell).is_none());
+
+    for warm in [false, true] {
+        assert_eq!(core.window_for(Role::Shell).is_some(), warm);
+        core.open(Role::Home, Route::Warnings)?;
+        let start = core.focus.epoch;
+        focus_host(&mut core, &signals, &requests, Role::Shell)?;
+        assert_eq!(core.focus.epoch, start + u64::from(!warm));
+        assert!(core.pages.pending_reader.is_none());
+        assert_eq!(core.pages.view(Role::Shell), Some(View::Warnings));
+        assert!(core.pages.permits[&Role::Shell].wire.floating_reader());
+        assert_eq!(core.focus.base(), original.as_ref());
+        core.back(Role::Shell)?;
+        focus_host(&mut core, &signals, &requests, Role::Home)?;
+        assert_eq!(core.focus.base(), original.as_ref());
+        assert_eq!(core.pages.view(Role::Home), Some(View::Theme));
+    }
+    Ok(())
+}

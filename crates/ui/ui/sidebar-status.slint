@@ -1,11 +1,16 @@
 import {Palette,Glyph,Label} from "theme.slint";
 
-export struct SidebarIndicators {
+export struct StatusIndicators {
+    header-text: string,
+    has-warnings: bool,
+    unread: bool,
+    wifi-enabled: bool,
+    bluetooth-enabled: bool,
     clock: string,
     detail: string,
     playing: bool,
     wifi-bars: int,
-    bluetooth: bool,
+    bluetooth-connected: bool,
     plugged: bool,
     battery-percent: int,
 }
@@ -52,10 +57,77 @@ component BatteryGauge inherits Rectangle {
     }
 }
 
-export component SidebarStatus inherits Rectangle {
-    in property <SidebarIndicators> data;
+component WarningIndicator inherits Rectangle {
+    in property <bool> interactive;
+    in property <int> input-context;
+    callback hit();
+    width:42*Palette.u;
+    accessible-role:button;
+    accessible-label:"查看全局警告";
+    accessible-action-default=>{if root.interactive {root.hit();}}
+    Rectangle {
+        x:1*Palette.u;y:4*Palette.u;width:parent.width - 2*self.x;height:parent.height - 2*self.y;
+        border-radius:9*Palette.u;
+        background:tap.enabled && (tap.pressed || tap.has-hover) ? Palette.pick : transparent;
+    }
+    Path {
+        x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;
+        width:19*Palette.u;height:self.width;
+        viewbox-width:24;viewbox-height:24;stroke:Palette.warning;stroke-width:1.65*Palette.u;
+        commands:"M 10.4 4.9 L 3.1 18 Q 2.3 19.6 4.1 19.6 H 19.9 Q 21.7 19.6 20.9 18 L 13.6 4.9 Q 12 2 10.4 4.9 Z M 12 9 V 13.5 M 12 15.7 V 17";
+    }
+    tap:=TouchArea {
+        enabled:root.interactive;
+        mouse-cursor:pointer;
+        property <int> pressed-context;
+        pointer-event(e)=>{if e.kind==PointerEventKind.down {self.pressed-context=root.input-context;}}
+        clicked=>{if self.pressed-context==root.input-context {root.hit();}}
+    }
+}
+
+export component StatusIcons inherits HorizontalLayout {
+    in property <StatusIndicators> data;
+    in property <bool> sidebar;
     in property <bool> quiet;
+    in property <bool> interactive;
+    in property <int> input-context;
+    callback open-warnings();
     private property <color> battery-ink: data.battery-percent<=12 && !data.plugged ? Palette.danger : Palette.ink;
+    spacing:(sidebar ? 8 : 9)*Palette.u;
+    if root.data.has-warnings : WarningIndicator {
+        height:parent.height;
+        interactive:root.interactive;input-context:root.input-context;
+        hit=>{root.open-warnings();}
+    }
+    if !root.sidebar && root.data.unread : Glyph {y:(parent.height - self.height)/2;kind:"bell";width:16*Palette.u;}
+    if !root.sidebar && root.data.wifi-enabled : Glyph {y:(parent.height - self.height)/2;ink:Palette.ink;kind:"wifi";width:17*Palette.u;}
+    if !root.sidebar && root.data.bluetooth-enabled : Glyph {y:(parent.height - self.height)/2;ink:Palette.ink;kind:"bluetooth";width:16*Palette.u;}
+    if !root.sidebar : Label {text:root.data.header-text;font-size:13*Palette.u;font-weight:650;}
+    if root.sidebar && root.quiet : Path {
+        y:(parent.height - self.height)/2;width:15*Palette.u;height:self.width;
+        viewbox-width:20;viewbox-height:20;stroke:Palette.ink;stroke-width:1.5*Palette.u;
+        commands:"M 17.5 12.2 A 7.6 7.6 0 1 1 7.8 2.5 A 6.9 6.9 0 0 0 17.5 12.2 Z";
+    }
+    if root.sidebar && root.data.bluetooth-connected : Glyph {y:(parent.height - self.height)/2;width:16*Palette.u;kind:"bluetooth";ink:Palette.ink;}
+    if root.sidebar && root.data.wifi-bars>0 : Signal {y:(parent.height - self.height)/2;bars:root.data.wifi-bars;}
+    if root.sidebar && root.data.plugged : Path {
+        y:(parent.height - self.height)/2;width:12*Palette.u;height:17*Palette.u;
+        viewbox-width:12;viewbox-height:17;fill:Palette.ink;
+        commands:"M 6.5 0.8 L 1 9.2 H 5.2 L 4.8 16.2 L 11 6.8 H 6.6 Z";
+    }
+    if root.sidebar && root.data.battery-percent>=0 : HorizontalLayout {
+        spacing:5*Palette.u;
+        BatteryGauge {y:(parent.height - self.height)/2;percent:root.data.battery-percent;ink:root.battery-ink;}
+        Label {text:"\{root.data.battery-percent}%";font-size:13*Palette.u;font-weight:650;color:root.battery-ink;}
+    }
+}
+
+export component SidebarStatus inherits Rectangle {
+    in property <StatusIndicators> data;
+    in property <bool> quiet;
+    in property <bool> interactive;
+    in property <int> input-context;
+    callback open-warnings();
     height:Palette.sidebar-status-height;
     background:Palette.paper;
     TouchArea {}
@@ -67,25 +139,10 @@ export component SidebarStatus inherits Rectangle {
         if root.data.playing : Glyph {width:16*Palette.u;y:(parent.height - self.height)/2;kind:"gamepad";ink:Palette.subtle;}
         if root.data.detail!="" : Label {text:root.data.detail;font-size:13*Palette.u;color:Palette.subtle;}
     }
-    indicators:=HorizontalLayout {
+    indicators:=StatusIcons {
         x:parent.width - self.width - 16*Palette.u;y:0px;width:self.preferred-width;height:parent.height;
-        spacing:8*Palette.u;
-        if root.quiet : Path {
-            y:(parent.height - self.height)/2;width:15*Palette.u;height:self.width;
-            viewbox-width:20;viewbox-height:20;stroke:Palette.ink;stroke-width:1.5*Palette.u;
-            commands:"M 17.5 12.2 A 7.6 7.6 0 1 1 7.8 2.5 A 6.9 6.9 0 0 0 17.5 12.2 Z";
-        }
-        if root.data.bluetooth : Glyph {y:(parent.height - self.height)/2;width:16*Palette.u;kind:"bluetooth";ink:Palette.ink;}
-        if root.data.wifi-bars>0 : Signal {y:(parent.height - self.height)/2;bars:root.data.wifi-bars;}
-        if root.data.plugged : Path {
-            y:(parent.height - self.height)/2;width:12*Palette.u;height:17*Palette.u;
-            viewbox-width:12;viewbox-height:17;fill:Palette.ink;
-            commands:"M 6.5 0.8 L 1 9.2 H 5.2 L 4.8 16.2 L 11 6.8 H 6.6 Z";
-        }
-        if root.data.battery-percent>=0 : HorizontalLayout {
-            spacing:5*Palette.u;
-            BatteryGauge {y:(parent.height - self.height)/2;percent:root.data.battery-percent;ink:root.battery-ink;}
-            Label {text:"\{root.data.battery-percent}%";font-size:13*Palette.u;font-weight:650;color:root.battery-ink;}
-        }
+        data:root.data;sidebar:true;quiet:root.quiet;
+        interactive:root.interactive;input-context:root.input-context;
+        open-warnings=>{root.open-warnings();}
     }
 }

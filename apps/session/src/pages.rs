@@ -13,11 +13,34 @@ mod update_center;
 #[cfg(test)]
 mod update_tests;
 mod updates;
+#[cfg(test)]
+mod warning_tests;
 mod wifi;
 use super::*;
 pub(super) use quick_layout::QuickLayout;
 use wdeck_device::{AudioStatus, PairingScope};
 use wdeck_layouts::LayoutEffect;
+
+#[cfg(test)]
+fn fixture_paths(home: &std::path::Path) -> Result<Paths> {
+    use std::os::unix::fs::PermissionsExt;
+    let data = home.join("data");
+    let paths = Paths {
+        prefixes: data.join("prefixes"),
+        saves: data.join("saves"),
+        art: data.join("art"),
+        bin: std::env::var("WD_STORAGE_BIN")?.into(),
+        runtime: home.join("runtime"),
+        platform: home.join("platform"),
+        home: home.to_path_buf(),
+        data,
+    };
+    for path in [&paths.prefixes, &paths.saves, &paths.art, &paths.runtime] {
+        fs::create_dir_all(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(paths)
+}
 
 const BOTTOM_PRESETS: &[u32] = &[0, 30, 60, 120];
 fn bottom_time_fields(page: &mut Page, timeout: u32) {
@@ -119,6 +142,7 @@ pub(super) enum View {
     Import(String),
     Shelf(ShelfTab),
     Notice(String),
+    Warnings,
     Activity(String),
     BackgroundExit(String, tasks::BackgroundExit),
     Runtime(Box<updates::Review>),
@@ -298,6 +322,24 @@ fn device_waiting(page: Page, action: PendingAction) -> Page {
     pending
 }
 
+/// A floating reader stays on the Shell surface. It never replaces an
+/// importer draft or the underlying Home settings stack. A local picker
+/// still expires on loss of focus, just as it does for a regular sidebar.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum Reader {
+    Notice(String),
+    Warnings,
+}
+
+impl Reader {
+    fn view(self) -> View {
+        match self {
+            Self::Notice(id) => View::Notice(id),
+            Self::Warnings => View::Warnings,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Pages {
     stacks: HashMap<Role, Vec<View>>,
@@ -314,7 +356,7 @@ pub(super) struct Pages {
     proxy: proxy::State,
     layout: Option<Role>,
     pub(super) shelf: ShelfTab,
-    pub(super) pending_notice: Option<(u64, String)>,
+    pub(super) pending_reader: Option<(u64, Reader)>,
     sidebar_settings: Option<(u64, sidebar_settings::Destination)>,
     retained_home_device: bool,
     device_cursor: Option<(u64, String)>,
@@ -377,14 +419,14 @@ impl Pages {
     pub(super) fn view(&self, r: Role) -> Option<View> {
         self.stacks.get(&r)?.last().cloned()
     }
-    pub(super) fn notice_root(&self) -> bool {
+    pub(super) fn reader_root(&self) -> bool {
         matches!(
             self.stacks.get(&Role::Shell).map(Vec::as_slice),
-            Some([View::Notice(_)])
+            Some([View::Notice(_) | View::Warnings])
         )
     }
-    pub(super) fn take_notice(&mut self, epoch: u64) -> Option<String> {
-        self.pending_notice
+    pub(super) fn take_reader(&mut self, epoch: u64) -> Option<Reader> {
+        self.pending_reader
             .take()
             .filter(|(generation, _)| *generation == epoch)
             .map(|(_, id)| id)
@@ -600,6 +642,8 @@ impl Core {
         if r == Role::Shell {
             if matches!(view, View::Shelf(_)) {
                 page.id = format!("rail.{}", page.id);
+            } else if self.pages.reader_root() {
+                page.id = format!("popup.{}", page.id);
             }
             sidebar_settings::project(&view, &mut page);
         }
@@ -765,6 +809,16 @@ impl Core {
     }
     pub(super) fn open(&mut self, r: Role, route: Route) -> Result<()> {
         match route {
+            Route::Warnings => {
+                if !self.monitor.warnings.visible() {
+                    return Ok(());
+                }
+                match r {
+                    Role::Home | Role::Files | Role::Import => self.open_reader(Reader::Warnings),
+                    Role::Shell => self.push(r, View::Warnings),
+                    _ => Ok(()),
+                }
+            }
             Route::Power => self.push(r, View::Power),
             Route::Add => {
                 let out = self.workflow.add(&self.db)?;
@@ -791,14 +845,14 @@ impl Core {
             Route::Steam => self.steam(),
         }
     }
-    pub(super) fn open_shelf(&mut self, notice: Option<String>) -> Result<()> {
+    pub(super) fn open_shelf(&mut self, reader: Option<Reader>) -> Result<()> {
         let role = Role::Shell;
         if self.pages.layout == Some(role) {
             self.leave_layouts()?;
         }
         self.clear(role);
-        if let Some(id) = notice {
-            return self.push(role, View::Notice(id));
+        if let Some(reader) = reader {
+            return self.push(role, reader.view());
         }
         let tab = self.pages.shelf;
         if tab == ShelfTab::Controls {
@@ -901,19 +955,20 @@ impl Core {
                 }
                 ShelfTab::Device => self.quick_device_page(),
                 ShelfTab::Game => self.playing_page(),
-                ShelfTab::Notices => self.notices.page(None, false),
+                ShelfTab::Notices => {
+                    let mut feed = self.notices.page(None, false);
+                    self.monitor.warnings.prepend_to_feed(&mut feed);
+                    feed
+                }
             },
             View::Notice(id) => {
                 let live = self
                     .notices
                     .task(id)
                     .is_some_and(|task| self.openable_task(&task));
-                let mut page = self.notices.page(Some(id), live);
-                if self.pages.notice_root() {
-                    page.id = format!("popup.{}", page.id);
-                }
-                page
+                self.notices.page(Some(id), live)
             }
+            View::Warnings => self.monitor.warnings.page(&self.games),
         };
         self.present(r, view, p);
         self.status();
@@ -921,7 +976,7 @@ impl Core {
     }
     pub(super) fn system_notice(&mut self, event: notices::Wire) -> Result<()> {
         let done = self.focus.valid(self.focus.epoch, Role::Shell)
-            && self.pages.notice_root()
+            && self.pages.reader_root()
             && matches!(self.pages.view(Role::Shell), Some(View::Notice(id)) if self.notices.action_succeeded(&id, &event));
         if let Some(toast) = self.notices.handle(event) {
             self.toast(toast);
@@ -1485,6 +1540,15 @@ impl Core {
                 }
                 Ok(())
             }
+            View::Shelf(ShelfTab::Notices) if key == warnings::OPEN => {
+                self.open(r, Route::Warnings)
+            }
+            View::Warnings => {
+                if key == warnings::SWITCHER && self.monitor.warnings.visible() {
+                    self.toggle(Role::Switcher)?;
+                }
+                Ok(())
+            }
             View::Shelf(ShelfTab::Notices) | View::Notice(_) => {
                 let detail = if let View::Notice(ref id) = view {
                     Some(id.as_str())
@@ -1772,20 +1836,27 @@ mod tests {
     #[test]
     fn banner_promotion_is_one_shot_and_does_not_retarget_the_shelf() {
         let mut pages = Pages {
-            pending_notice: Some((42, "old".into())),
+            pending_reader: Some((42, Reader::Notice("old".into()))),
             ..Pages::default()
         };
-        assert!(pages.take_notice(43).is_none());
-        assert!(pages.take_notice(42).is_none());
-        pages.pending_notice = Some((44, "live".into()));
-        let item = View::Notice(pages.take_notice(44).unwrap());
-        assert!(pages.take_notice(44).is_none());
+        assert!(pages.take_reader(43).is_none());
+        assert!(pages.take_reader(42).is_none());
+        pages.pending_reader = Some((44, Reader::Notice("live".into())));
+        let item = pages.take_reader(44).unwrap().view();
+        assert!(pages.take_reader(44).is_none());
         pages.stacks.insert(Role::Shell, vec![item.clone()]);
-        assert!(pages.notice_root());
+        assert!(pages.reader_root());
         pages
             .stacks
             .insert(Role::Shell, vec![View::Shelf(ShelfTab::Notices), item]);
-        assert!(!pages.notice_root());
+        assert!(!pages.reader_root());
+        pages.pending_reader = Some((45, Reader::Warnings));
+        assert!(pages.take_reader(46).is_none());
+        assert!(pages.take_reader(45).is_none());
+        pages
+            .stacks
+            .insert(Role::Shell, vec![Reader::Warnings.view()]);
+        assert!(pages.reader_root());
     }
 
     #[test]

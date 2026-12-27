@@ -52,7 +52,6 @@ enum Status {
     Keyboard,
     Mouse,
     Waiting,
-    Blocked,
     Paused,
     Ready,
     Release,
@@ -72,7 +71,6 @@ impl Status {
             Self::Keyboard => ("屏幕键盘接管", "返回游戏后按 B 收起键盘"),
             Self::Mouse => ("键鼠布局", "需要原生手柄时请切换到 Xbox 布局"),
             Self::Waiting => ("独立手柄未就绪", "请稍候或切换到键鼠布局"),
-            Self::Blocked => ("其他游戏未隔离", "关闭未隔离的游戏或切换到键鼠布局"),
             Self::Paused => ("游戏已暂停", "返回游戏时自动恢复"),
             Self::Ready => ("Xbox 输出已就绪", "若无响应，请检查游戏内手柄设置"),
             Self::Release => ("等待回中", "松开按键和扳机，让两根摇杆回中"),
@@ -181,12 +179,8 @@ impl Core {
         {
             Status::Pending
         } else {
-            match self
-                .tasks
-                .isolated_pad(target, &self.pause, &self.pending_launch)
-            {
+            match self.tasks.isolated_pad(target, &self.pause) {
                 Err(Blocked::Missing) => Status::Waiting,
-                Err(Blocked::Other(_)) => Status::Blocked,
                 Err(Blocked::Window) => Status::Unconfirmed,
                 Err(Blocked::Paused) => Status::Paused,
                 Ok(_) => before.unwrap_or(Status::Pending),

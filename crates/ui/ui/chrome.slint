@@ -1,5 +1,6 @@
 import { Palette, Glyph, Label, Hint, HintTone, ButtonPrompt } from "theme.slint";
 import { MemoryBar, MemoryMeter } from "memory.slint";
+import { StatusIcons, StatusIndicators } from "sidebar-status.slint";
 
 export component Pill inherits Rectangle {
     in property <string> label;
@@ -33,10 +34,11 @@ export component Pill inherits Rectangle {
 export component Header inherits Rectangle {
     in property <[string]> labels;
     in property <int> selected;
-    in property <string> status;
-    in property <bool> wifi;
-    in property <bool> bluetooth;
-    in property <bool> notice;
+    in property <StatusIndicators> indicators;
+    in property <bool> warning-interactive;
+    in property <int> input-context;
+    out property <length> status-start:status-group.x;
+    callback open-warnings();
     in property <bool> show-brand;
     in property <bool> subpage;
     in property <string> page-title;
@@ -83,11 +85,10 @@ export component Header inherits Rectangle {
             }
         }
     }
-    status-group:=HorizontalLayout { x:parent.width - self.width - 26*Palette.u; width:self.preferred-width; height:parent.height; spacing:9*Palette.u;
-        if root.notice : Glyph { y:(parent.height - self.height)/2;kind:"bell";width:16*Palette.u; }
-        if root.wifi : Glyph { y:(parent.height - self.height)/2;ink:Palette.ink;kind:"wifi";width:17*Palette.u; }
-        if root.bluetooth : Glyph { y:(parent.height - self.height)/2;ink:Palette.ink;kind:"bluetooth";width:16*Palette.u; }
-        Label { text:root.status; font-size:13*Palette.u; font-weight:650; }
+    status-group:=StatusIcons {
+        x:parent.width - self.width - 26*Palette.u;width:self.preferred-width;height:parent.height;
+        data:root.indicators;interactive:root.warning-interactive;input-context:root.input-context;
+        open-warnings=>{root.open-warnings();}
     }
 }
 component Action inherits Rectangle {

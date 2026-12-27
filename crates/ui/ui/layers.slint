@@ -3,7 +3,7 @@ import {FocusRing} from "focus.slint";
 import {Footer} from "chrome.slint";
 import {Sheet} from "sheet.slint";
 import {ScrollSurface,ScrollViewport} from "scroll.slint";
-import {SidebarStatus,SidebarIndicators} from "sidebar-status.slint";
+import {SidebarStatus,StatusIndicators} from "sidebar-status.slint";
 
 // The passive banner and its focused reader share an anchor. Clip only the
 // reveal, keeping text layout and the scroll viewport stable during motion.
@@ -67,8 +67,10 @@ component RailButton inherits Rectangle {
 
 export component Sidebar inherits Rectangle {
     in property <float> progress;
-    in property <SidebarIndicators> indicators;
+    in property <StatusIndicators> indicators;
     in property <bool> quiet;
+    in property <bool> warning-interactive;
+    callback open-warnings();
     in property <int> tab;
     in property <[ShelfItem]> tabs;
     in property <bool> on-rail;
@@ -141,7 +143,11 @@ export component Sidebar inherits Rectangle {
             x:rail.width;width:parent.width - self.x;height:Palette.sidebar-footer-height;y:parent.height - self.height;
             actions:root.hints;compact:true;context:root.footer-context;
             hit(action,context)=>{root.hit(action,context);}}
-        SidebarStatus {x:0px;y:0px;width:parent.width;data:root.indicators;quiet:root.quiet;}
+        SidebarStatus {
+            x:0px;y:0px;width:parent.width;data:root.indicators;quiet:root.quiet;
+            interactive:root.warning-interactive;input-context:root.input-context;
+            open-warnings=>{root.open-warnings();}
+        }
         Rectangle {x:0px;y:0px;width:max(1px,Palette.u);height:parent.height;background:Palette.line;}
     }
 }

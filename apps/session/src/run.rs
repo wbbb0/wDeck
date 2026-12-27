@@ -70,6 +70,7 @@ pub enum Update {
         result: launch::Result<launch::EndDelivery>,
     },
     Warning(&'static str),
+    LocalCensusLost(bool),
     SteamProofLost {
         isolation_lost: bool,
     },
@@ -614,11 +615,13 @@ impl Steam {
     fn invalidate(&mut self, tx: &Sender<Update>) {
         let isolation_lost = !self.verified.is_empty();
         self.verified.clear();
-        let unassigned_lost = self
+        // Never retire tasks on a failed census. Invalidate the comparison
+        // cache so a successful *identical* census also restores evidence.
+        let census_lost = self
             .last
-            .as_mut()
-            .is_some_and(|groups| !std::mem::take(&mut groups.unassigned_steam).is_empty());
-        if isolation_lost || unassigned_lost {
+            .take()
+            .is_some_and(|groups| !groups.games.is_empty() || !groups.unassigned_steam.is_empty());
+        if isolation_lost || census_lost {
             let _ = tx.send(Update::SteamProofLost { isolation_lost });
         }
     }
@@ -869,6 +872,7 @@ impl Runtime {
             let mut windows = vec![];
             let mut last_tick = Instant::now();
             let mut last_steam = Instant::now();
+            let mut local_census_lost = false;
             let (open_tx, open_rx) = bounded::<(String, Result<Native, GameOpenError>)>(4);
             let (desk_tx, desk_rx) = bounded::<(String, Uuid, Result<(), &'static str>)>(16);
             let mut starting = HashSet::new();
@@ -1152,11 +1156,17 @@ impl Runtime {
                     }
                 }
                 let Ok(snapshot) = launch::ProcessSnapshot::capture() else {
+                    if !std::mem::replace(&mut local_census_lost, true) {
+                        let _ = tx.send(Update::LocalCensusLost(true));
+                    }
                     for (key, game) in &mut active {
                         game.publish_controller(key, vec![], &tx);
                     }
                     continue;
                 };
+                if std::mem::take(&mut local_census_lost) {
+                    let _ = tx.send(Update::LocalCensusLost(false));
+                }
                 for (key, game) in &mut active {
                     let group = game.handle.processes_in(&snapshot);
                     let ids: Vec<_> = group.iter().map(|p| p.identity).collect();
@@ -1639,6 +1649,39 @@ exit 0
     }
 
     #[test]
+    fn an_unavailable_census_expires_named_reports_and_requires_a_new_sample() {
+        for isolated in [true, false] {
+            let (tx, rx) = bounded(4);
+            let process = Process {
+                pid: 3,
+                start_ticks: 12,
+            };
+            let observed = SteamGroups {
+                games: HashMap::from([("42".into(), vec![process])]),
+                ..Default::default()
+            };
+            let mut steam = Steam {
+                last: Some(observed.clone()),
+                ready: true,
+                ..Default::default()
+            };
+            if isolated {
+                steam
+                    .verified
+                    .insert(Uuid::new_v4(), (vec![process], false));
+            }
+            steam.invalidate(&tx);
+            assert!(
+                matches!(rx.try_recv(), Ok(Update::SteamProofLost { isolation_lost }) if isolation_lost == isolated)
+            );
+            assert!(steam.last.as_ref() != Some(&observed));
+            assert!(steam.ready);
+            steam.invalidate(&tx);
+            assert!(rx.is_empty());
+        }
+    }
+
+    #[test]
     fn lost_unassigned_evidence_does_not_revoke_isolated_state_or_block_reobservation() {
         let (tx, rx) = bounded(4);
         let client = Process {
@@ -1667,10 +1710,7 @@ exit 0
                 isolation_lost: false
             })
         ));
-        let last = steam.last.as_ref().unwrap();
-        assert_eq!(last.clients, vec![client]);
-        assert!(last.unassigned_steam.is_empty());
-        assert!(last != &observed);
+        assert!(steam.last.is_none());
         steam.invalidate(&tx);
         assert!(rx.is_empty());
 

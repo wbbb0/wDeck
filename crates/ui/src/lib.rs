@@ -175,6 +175,7 @@ pub enum Action {
     Nav(Nav),
     Tab(usize),
     Click(String),
+    OpenWarnings,
     Context(String),
     Change(String, String),
     Range(String, f32),
@@ -1051,6 +1052,7 @@ impl Runtime {
             | Action::Wheel(..)
             | Action::Resize
             | Action::Click(_)
+            | Action::OpenWarnings
             | Action::Context(_)
             | Action::Custom(_)
             | Action::Change(..)
@@ -1491,6 +1493,12 @@ impl Runtime {
         if (!c.active || c.w.get_motion_busy())
             && !matches!(event, Action::Receive(_) | Action::Render | Action::Resize)
         {
+            return;
+        }
+        if matches!(event, Action::OpenWarnings) {
+            if c.status.has_warnings && c.w.get_warning_interactive() {
+                c.send(Command::Open(Route::Warnings));
+            }
             return;
         }
         c.pointer_action = matches!(event, Action::Click(_) | Action::Custom(_));

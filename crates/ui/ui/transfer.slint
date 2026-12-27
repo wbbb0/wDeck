@@ -15,6 +15,7 @@ export component ImportSteps inherits Rectangle {
     in property <bool> interactive;
     in property <bool> picker;
     in property <int> input-context;
+    in property <length> status-start;
     callback inspect();
     summary:=Rectangle {
         x:24*Palette.u;y:4*Palette.u;height:parent.height - self.y*2;
@@ -43,9 +44,12 @@ export component ImportSteps inherits Rectangle {
             clicked=>{if self.pressed-context==root.input-context {root.inspect();}}
         }
     }
-    // The expanded step takes the same amount of space at all four positions.
+    // Keep the current step centered when the status area leaves enough space.
     HorizontalLayout {
-        x:(parent.width - self.width)/2;width:self.preferred-width;height:parent.height;
+        private property <length> left-edge:summary.x + summary.width + 12*Palette.u;
+        private property <length> right-edge:root.status-start - 12*Palette.u;
+        x:max(left-edge, min((parent.width - self.width)/2, right-edge - self.width));
+        width:min(self.preferred-width,max(0px,right-edge - left-edge));height:parent.height;
         spacing:6*Palette.u;
         for name[i] in ["选择来源","启动入口","游戏资料","核对入库"] : HorizontalLayout {
             spacing:6*Palette.u;

@@ -56,6 +56,10 @@ pub struct Tasks {
     pub steam_games: HashSet<String>,
     /// Warning-only Steam identities without a reliable store AppID.
     pub(super) unassigned_steam: Vec<Process>,
+    // Warning freshness is independent from the lifecycle of the last known
+    // tasks. A missing census cannot clear Steam shutdown or file guards.
+    pub(super) steam_census_current: bool,
+    pub(super) local_census_lost: bool,
     pub steam_ready: bool,
     selected: HashMap<String, WindowIdentity>,
     ephemeral: HashSet<WindowIdentity>,
@@ -100,28 +104,6 @@ impl Tasks {
         (!self.steam_games.contains(id) && games.iter().any(|r| r.steam.is_none() && r.id() == id))
             .then_some(BackgroundExit::Local(*offer))
     }
-    // A private pad is safe only when no other known game can also read
-    // it. Include launches whose first process scan is still pending.
-    pub(super) fn unisolated_game<'a>(
-        &'a self,
-        id: &str,
-        pending: &'a HashMap<String, std::time::Instant>,
-    ) -> Option<&'a str> {
-        self.groups
-            .keys()
-            .chain(pending.keys())
-            .chain(self.steam_games.iter())
-            .find(|other| {
-                other.as_str() != id
-                    && self.install(other).is_some()
-                    && self
-                        .pads
-                        .get(*other)
-                        .is_none_or(|binding| binding.members.is_empty())
-            })
-            .map(String::as_str)
-    }
-
     pub fn present(&self, id: &str) -> bool {
         self.groups.contains_key(id)
     }
@@ -140,6 +122,10 @@ impl Tasks {
         self.ids
             .insert(id.into(), app.unwrap_or(903000 + self.serial));
     }
+    pub(super) fn expire_steam_census(&mut self) {
+        self.steam_census_current = false;
+        self.unassigned_steam.clear();
+    }
     pub fn remove(&mut self, id: &str) {
         self.pads.remove(id);
         self.groups.remove(id);
@@ -148,7 +134,7 @@ impl Tasks {
         self.selected.remove(id);
         self.steam_games.remove(id);
         if id == "steam" {
-            self.unassigned_steam.clear();
+            self.expire_steam_census();
         }
         self.ids.remove(id);
     }
@@ -371,36 +357,6 @@ impl Tasks {
 mod tests {
     use super::*;
     #[test]
-    fn unverified_peers_block_private_input_even_during_launch() {
-        let mut tasks = Tasks::default();
-        let mut pending = HashMap::new();
-        let first = uuid::Uuid::new_v4().to_string();
-        let other = uuid::Uuid::new_v4().to_string();
-        tasks.groups.insert("steam".into(), vec![]);
-
-        tasks.groups.insert(first.clone(), vec![]);
-        tasks.steam_games.insert(first.clone());
-        assert_eq!(tasks.unisolated_game(&first, &pending), None);
-        pending.insert(other.clone(), std::time::Instant::now());
-        assert_eq!(
-            tasks.unisolated_game(&first, &pending),
-            Some(other.as_str())
-        );
-        pending.clear();
-        tasks.steam_games.insert(other.clone());
-        assert_eq!(
-            tasks.unisolated_game(&first, &pending),
-            Some(other.as_str())
-        );
-        tasks.steam_games.remove(&other);
-        tasks.groups.insert(other.clone(), vec![]);
-        assert_eq!(
-            tasks.unisolated_game(&first, &pending),
-            Some(other.as_str())
-        );
-    }
-
-    #[test]
     fn dispatch_does_not_create_a_gap_in_steam_shutdown_protection() {
         let mut tasks = Tasks {
             steam_ready: true,
@@ -488,6 +444,30 @@ mod tests {
         }
     }
     #[test]
+    fn isolation_reports_follow_live_process_evidence_not_launch_intents() {
+        let mut tasks = Tasks::default();
+        let game = uuid::Uuid::new_v4().to_string();
+        tasks.groups.insert("steam".into(), vec![process()]);
+        tasks.groups.insert("app:demo".into(), vec![process()]);
+        tasks.groups.insert(game.clone(), vec![]);
+        assert!(!tasks.isolation_uncertain(&game));
+        tasks.groups.insert(game.clone(), vec![process()]);
+        assert!(tasks.isolation_uncertain(&game));
+        tasks.local_census_lost = true;
+        assert!(!tasks.isolation_uncertain(&game));
+        tasks.steam_games.insert(game.clone());
+        tasks.steam_census_current = true;
+        assert!(tasks.isolation_uncertain(&game));
+        tasks.expire_steam_census();
+        assert!(!tasks.isolation_uncertain(&game));
+        assert!(tasks.present(&game));
+        tasks.steam_census_current = true;
+        assert!(tasks.isolation_uncertain(&game));
+        tasks.remove(&game);
+        assert!(!tasks.isolation_uncertain(&game));
+    }
+
+    #[test]
     #[ignore = "requires isolated Linux uinput and WDECK_TEST_UINPUT=1"]
     fn kernel_xbox_isolation_and_freeze_are_independent() {
         if std::env::var("WDECK_TEST_UINPUT").as_deref() != Ok("1") {
@@ -496,9 +476,16 @@ mod tests {
         let mut tasks = Tasks::default();
         let active = uuid::Uuid::new_v4().to_string();
         let other = uuid::Uuid::new_v4().to_string();
-        let pending = HashMap::new();
+        let pause = crate::pause::State::new(crate::db::PauseMode::Auto);
+        let target = Target {
+            task: active.clone(),
+            role: None,
+            window: 501,
+            app_id: 0,
+        };
         tasks.groups.insert(active.clone(), vec![process()]);
         tasks.steam_games.insert(active.clone());
+        tasks.steam_census_current = true;
         tasks.windows.push(window());
         let eligible = |t: &Tasks| crate::pause::can_pause_window(t, &active);
         assert!(!eligible(&tasks));
@@ -514,15 +501,45 @@ mod tests {
         tasks.pads.get_mut(&active).unwrap().can_freeze = true;
         assert!(eligible(&tasks));
         tasks.groups.insert(other.clone(), vec![]);
-        assert!(tasks.unisolated_game(&active, &pending).is_some());
+        let run = tasks.pads[&active].run;
+        let routed = |tasks: &Tasks| tasks.isolated_pad(&target, &pause).map(|pad| pad.run);
+        assert_eq!(routed(&tasks), Ok(run));
+        assert!(!tasks.isolation_uncertain(&other));
         let mut second = make();
         second.members[0].pid += 1;
         tasks.groups.insert(other.clone(), second.members.clone());
+        assert!(tasks.isolation_uncertain(&other));
+        assert_eq!(routed(&tasks), Ok(run));
         tasks.pads.insert(other.clone(), second);
-        assert_eq!(tasks.unisolated_game(&active, &pending), None);
+        assert!(!tasks.isolation_uncertain(&other));
         tasks.pads.get_mut(&other).unwrap().members.clear();
-        assert!(tasks.unisolated_game(&active, &pending).is_some());
+        assert!(tasks.isolation_uncertain(&other));
+        assert_eq!(routed(&tasks), Ok(run));
+        // A second process with the same AppID and its own main window
+        // should warn, but cannot acquire the first process's private pad.
+        let mut peer = window();
+        peer.kind = wdeck_platform::WindowKind::ImplicitNormal;
+        peer.window += 1;
+        peer.pid += 2;
+        tasks.groups.get_mut(&active).unwrap().push(Process {
+            pid: peer.pid,
+            start_ticks: peer.start_time.unwrap(),
+        });
+        tasks.windows.push(peer);
+        assert!(tasks.isolation_uncertain(&active));
+        assert_eq!(routed(&tasks), Ok(run));
+        let wrong = Target {
+            window: 502,
+            ..target.clone()
+        };
+        assert!(matches!(
+            tasks.isolated_pad(&wrong, &pause),
+            Err(crate::gamepads::Blocked::Window)
+        ));
+        tasks.windows.pop();
+        assert!(!tasks.isolation_uncertain(&active));
         tasks.pads.get_mut(&active).unwrap().members[0].start_ticks += 1;
+        assert!(routed(&tasks).is_err());
         assert!(!eligible(&tasks));
     }
     #[test]

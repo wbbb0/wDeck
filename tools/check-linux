@@ -50,6 +50,7 @@ x=(xvfb-run -a -s '-screen 0 1280x720x24 -nolisten tcp +extension RANDR +extensi
 "${ns[@]}" dbus-run-session -- "${x[@]}" env WD_SHOWCASE_BIN="$bin/wdeck-session" python3 -B tools/test-showcase.py
 "${ns[@]}" dbus-run-session -- "${x[@]}" env WD_STORAGE_BIN="$bin" WD_UPDATE_BRIDGE=1 python3 -I -B tests/updates/test_frontend.py Frontend.test_frontend_actor
 "${ns[@]}" dbus-run-session -- "${x[@]}" env WD_STORAGE_BIN="$bin" cargo test --locked -p wdeck-session storage_actor -- --ignored
+"${ns[@]}" dbus-run-session -- "${x[@]}" env WD_STORAGE_BIN="$bin" cargo test --locked -p wdeck-session warnings_actor -- --ignored
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/session"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/motion" --motion-only
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/preferences" --preferences-only
@@ -62,6 +63,8 @@ WD_SAVE_EXCHANGE_FIXTURE="$scratch/out/save-fixture" cargo test --locked -p wdec
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/home-hero-smoke.py "$bin/wdeck-home" "$scratch/out/hero"
 for size in 1024x768 1280x720; do
     if [[ $size == 1024x768 ]]; then
+        "${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp +extension RANDR +extension GLX" \
+            python3 -B tools/ui-smoke.py "$bin/wdeck-home" "$scratch/out/status-$size" --status-only
         "${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp +extension RANDR +extension GLX" \
             python3 -B tools/ui-smoke.py "$bin/wdeck-home" "$scratch/out/map-$size" --map-only
     fi

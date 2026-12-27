@@ -1077,6 +1077,125 @@ def exercise_sidebar_status(app, out, tmp):
         print("Sidebar status, wireless levels, inert header and full-height edge passed")
 
 
+def exercise_warning_status(home, out, tmp):
+    status = dict(clock="21:36", weekday=0, battery="86%", plugged=True,
+                  wifi=True, wifi_bars=3, bluetooth=True, bluetooth_connected=True, unread=1)
+
+    for role in ("home", "files", "import", "shell", "switcher"):
+        app = home.with_name(f"wdeck-{role}")
+        sidebar = role in ("shell", "switcher")
+        with client(app, role, tmp) as (link, win):
+            generation = 1
+            serial = 400
+
+            def activate(active, next_generation):
+                send(link, {"Activation": dict(generation=next_generation, active=active,
+                                               visible=True, sidebar=role == "switcher", task=role)})
+
+            def fence(allow=()):
+                nonlocal serial
+                serial += 1
+                send(link, {"Ping": serial})
+                received = read(link)["command"]
+                while received in allow:
+                    received = read(link)["command"]
+                assert received == {"Pong": serial}, (role, received)
+
+            def frame(name):
+                fence()
+                return screenshot(out, f"global-warning-{role}-{name}")
+
+            if role == "files":
+                browse_reply(link, read(link)["command"]["Browse"], [])
+            if role == "switcher":
+                generation += 1
+                activate(True, generation)
+                send(link, {"Tabs": {"tab": "controls"}})
+            if sidebar or role == "import":
+                page = quick_page(1, 55, 40, 0, "import:fixture" if role == "import" else "rail.controls",
+                                  "brightness")
+                if role == "import":
+                    page["Page"].update(style="List", **{"import": dict(
+                        task="fixture", step=1, phase="复制中", done=1, total=4, details=True)})
+                send(link, page)
+
+            # The missing field also exercises the default on old Session messages.
+            send(link, {"Status": status})
+            time.sleep(.34)
+            idle = frame("absent")
+            send(link, {"Status": dict(status, has_warnings=True)})
+            active = frame("present")
+            unit = min(active.width / 960, active.height / 536)
+            height = round((42 if sidebar else 60) * unit)
+            start = active.width - round(320 * unit)
+
+            def warning_points(image):
+                # Exact placement depends on the other live indicators.
+                color = (255, 210, 121)
+                return [(x, y) for y in range(height) for x in range(start, image.width)
+                        if max(abs(value - target)
+                               for value, target in zip(image.getpixel((x, y)), color)) <= 18]
+
+            assert not warning_points(idle), role
+            points = warning_points(active)
+            assert len(points) >= 12, (role, len(points))
+            x = (min(p[0] for p in points) + max(p[0] for p in points)) // 2
+            y = height // 2
+
+            def press(*mouse):
+                xd("mousemove", "--window", win, x, y, *mouse)
+                time.sleep(.09)
+
+            def open_warnings():
+                press("click", 1)
+                response = read(link)
+                assert response["command"] == {"Open": "Warnings"}, (role, response)
+                assert response["generation"] == generation, (role, response)
+
+            open_warnings()
+            if role == "import":
+                # The step titles keep their space and LT's detail overlay owns the pointer.
+                center = header_coordinates(active, (275, 9, 686, 52))
+                assert idle.crop(center).tobytes() == active.crop(center).tobytes()
+                send(link, {"Navigate": "lt"})
+                overlay = frame("transfer-details")
+                assert overlay.tobytes() != active.tobytes()
+                press("click", 1)
+                fence()
+                send(link, {"Navigate": "b"})
+                fence()
+                open_warnings()
+
+            if role == "home":
+                dialog = quick_page(2, 0, 0, 0, "warning-modal", "")["Page"]
+                dialog.update(style="Dialog", fields=[])
+                send(link, {"Page": dialog})
+                frame("modal")
+                press("click", 1)
+                fence(allow=("Back",))
+                send(link, {"Page": None})
+                time.sleep(.28)
+                fence()
+                # A status click begun by the old receiver cannot follow a focus handoff.
+                press("mousedown", 1)
+                activate(False, generation + 1)
+                fence()
+                generation += 2
+                activate(True, generation)
+                fence()
+                xd("mouseup", 1)
+                time.sleep(.09)
+                fence()
+                open_warnings()
+
+            send(link, {"Status": dict(status, has_warnings=False)})
+            withdrawn = frame("withdrawn")
+            assert not warning_points(withdrawn), role
+            press("click", 1)
+            fence()
+    print("Global warnings in Home, Files, Import, Sidebar and nested Sidebar passed")
+
+
 def exercise_sidebar_focus(app, out, tmp):
     with client(app, "shell", tmp) as (link, win):
         link.settimeout(3)
@@ -2973,10 +3092,15 @@ if __name__=="__main__":
     parser.add_argument("--settings-only", action="store_true", help="run only settings and Control Center")
     parser.add_argument("--motion-only", action="store_true", help="run only Home and switcher transition checks")
     parser.add_argument("--map-only", action="store_true", help="check both device editors and binding pickers")
+    parser.add_argument("--status-only", action="store_true", help="check only status indicators and warning actions")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="wdeck-ui-") as path:
         args.out.mkdir(exist_ok=True, parents=True)
         home = args.home.resolve()
+        if args.status_only:
+            exercise_sidebar_status(home.with_name("wdeck-shell"), args.out, Path(path))
+            exercise_warning_status(home, args.out, Path(path))
+            raise SystemExit(0)
         if not (args.motion_only or args.settings_only or args.shell_only):
             exercise_device_map(home, args.out, Path(path), "home")
             exercise_device_map(home.with_name("wdeck-shell"), args.out, Path(path), "shell")
@@ -2984,6 +3108,7 @@ if __name__=="__main__":
             exercise_binding_picker(home.with_name("wdeck-shell"), args.out, Path(path), "shell")
         if args.map_only or not (args.settings_only or args.motion_only):
             exercise_sidebar_status(home.with_name("wdeck-shell"), args.out, Path(path))
+            exercise_warning_status(home, args.out, Path(path))
         if args.map_only:
             raise SystemExit(0)
         if args.motion_only:

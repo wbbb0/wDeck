@@ -122,11 +122,10 @@ impl Route {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Blocked<'a> {
+pub(super) enum Blocked {
     Missing,
     Window,
     Paused,
-    Other(&'a str),
 }
 
 impl Core {
@@ -210,10 +209,7 @@ impl Core {
         }) else {
             return false;
         };
-        let current = self
-            .tasks
-            .isolated_pad(target, &self.pause, &self.pending_launch)
-            .ok();
+        let current = self.tasks.isolated_pad(target, &self.pause).ok();
         let same = current.is_some_and(|binding| self.monitor.route.desired == Some(binding.run));
         same && !self.monitor.route.temporary_stale(
             self.layouts.xbox_temporary_run(&target.task),
@@ -243,11 +239,7 @@ impl Core {
                 && !self.done
                 && scene::owns_target(&self.ui, &self.tasks, target, &self.tasks.windows)
         });
-        let verdict = target.map(|target| {
-            self.tasks
-                .isolated_pad(target, &self.pause, &self.pending_launch)
-        });
-        let binding = verdict.and_then(Result::ok);
+        let binding = target.and_then(|target| self.tasks.isolated_pad(target, &self.pause).ok());
         let blocked = target.is_some() && binding.is_none();
         if target.is_some_and(|target| {
             self.monitor.route.temporary_stale(
@@ -280,29 +272,20 @@ impl Core {
             })?;
         }
         if self.monitor.route.notify(blocked, Instant::now()) {
-            let message = if let Some(Err(Blocked::Other(other))) = verdict {
-                let name = self
-                    .games
-                    .iter()
-                    .find(|r| r.id() == other)
-                    .map_or("其他游戏", |r| r.install.name.as_str());
-                format!("无法确认「{name}」的手柄隔离，Xbox 输入已暂停")
-            } else {
-                "未能确认当前游戏的独立手柄，可在侧栏切换到键鼠布局".to_owned()
-            };
-            self.inform(message);
+            self.inform("未能确认当前游戏的独立手柄，可在侧栏切换到键鼠布局");
         }
         Ok(())
     }
 }
 
 impl Tasks {
-    fn isolated_pad<'a>(
-        &'a self,
+    pub(super) fn isolated_pad(
+        &self,
         target: &focus::Target,
         pause: &pause::State,
-        pending: &'a HashMap<String, Instant>,
-    ) -> std::result::Result<&'a Binding, Blocked<'a>> {
+    ) -> std::result::Result<&Binding, Blocked> {
+        // Only the foreground window can confer or revoke this route. Global
+        // warnings are observations, never a source of input authority.
         let binding = self.pads.get(&target.task).ok_or(Blocked::Missing)?;
         if !binding.pad.is_live() {
             return Err(Blocked::Missing);
@@ -317,9 +300,6 @@ impl Tasks {
         }
         if pause.paused(&target.task) {
             return Err(Blocked::Paused);
-        }
-        if let Some(other) = self.unisolated_game(&target.task, pending) {
-            return Err(Blocked::Other(other));
         }
         Ok(binding)
     }

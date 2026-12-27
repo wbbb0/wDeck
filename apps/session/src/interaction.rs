@@ -231,6 +231,8 @@ impl Core {
             Command::Open(route)
                 if r == Role::Home
                     || (r == Role::Shell && route == Route::Power)
+                    || (matches!(r, Role::Shell | Role::Files | Role::Import)
+                        && route == Route::Warnings)
                     || (r == Role::Files && route == Route::Library) =>
             {
                 self.open(r, route)?
@@ -248,7 +250,7 @@ impl Core {
             Command::Pause { id, run, paused } if r == Role::Switcher => {
                 self.manual_pause(&id, &run, paused)?
             }
-            Command::Shelf { tab } if r == Role::Shell && !self.pages.notice_root() => {
+            Command::Shelf { tab } if r == Role::Shell && !self.pages.reader_root() => {
                 self.pages.shelf = tab;
                 self.open_shelf(None)?;
             }
@@ -911,8 +913,12 @@ impl Core {
         {
             return Ok(());
         }
+        self.open_reader(pages::Reader::Notice(id.to_owned()))
+    }
+
+    pub(super) fn open_reader(&mut self, reader: pages::Reader) -> Result<()> {
         self.layer(Role::Shell, false)?;
-        self.pages.pending_notice = Some((self.focus.epoch, id.to_owned()));
+        self.pages.pending_reader = Some((self.focus.epoch, reader));
         Ok(())
     }
 }

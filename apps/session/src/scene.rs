@@ -863,6 +863,14 @@ impl Core {
         }
         if role == Role::Switcher && id != role.task() {
             self.switcher_over(&id)
+        } else if role == Role::Shell && !passive {
+            // The cold host acquires a fresh epoch once its window exists.
+            // Carry a reader only through that exact pending acquisition.
+            if let Some(reader) = self.pages.take_reader(self.focus.epoch) {
+                self.open_reader(reader)
+            } else {
+                self.layer(role, false)
+            }
         } else if role.is_layer() {
             self.layer(role, passive)
         } else if role == Role::Home
@@ -1570,8 +1578,13 @@ impl Core {
         }
         // Prepare the document before the active frame. Keep the compact
         // banner painted until the same window owns focus.
-        let popup = self.pages.take_notice(generation).filter(|id| {
-            owner.role == Some(Role::Shell) && self.notices.contains(id) && !self.control.power_menu
+        let popup = self.pages.take_reader(generation).filter(|reader| {
+            owner.role == Some(Role::Shell)
+                && !self.control.power_menu
+                && match reader {
+                    pages::Reader::Notice(id) => self.notices.contains(id),
+                    pages::Reader::Warnings => true,
+                }
         });
         let expanding = popup.is_some();
         if expanding {

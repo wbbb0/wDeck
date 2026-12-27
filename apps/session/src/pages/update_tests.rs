@@ -1,6 +1,5 @@
 //! Exercise update flows through the actual session and page permissions.
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 use updater::Screen;
 
 const HOME: Role = Role::Home;
@@ -104,24 +103,6 @@ fn finish(core: &mut Core) -> Result<()> {
         std::thread::sleep(Duration::from_millis(8));
     }
     Ok(())
-}
-fn fixture_paths(home: &std::path::Path) -> Result<Paths> {
-    let data = home.join("data");
-    let paths = Paths {
-        prefixes: data.join("prefixes"),
-        saves: data.join("saves"),
-        art: data.join("art"),
-        bin: std::env::var("WD_STORAGE_BIN")?.into(),
-        runtime: home.join("runtime"),
-        platform: home.join("platform"),
-        home: home.to_path_buf(),
-        data,
-    };
-    for path in [&paths.prefixes, &paths.saves, &paths.art, &paths.runtime] {
-        fs::create_dir_all(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(paths)
 }
 
 #[test]

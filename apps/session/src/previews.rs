@@ -12,12 +12,23 @@ fn eligible(role: Option<Role>, task: &str) -> bool {
     }
 }
 
-fn source(cards: &[Card], base: &focus::Target) -> Option<WindowPreview> {
+fn source(
+    cards: &[Card],
+    windows: &[platform::WindowInfo],
+    base: &focus::Target,
+    stable: bool,
+) -> Option<(WindowPreview, bool)> {
     let card = cards.iter().find(|c| c.id == base.task && !c.paused)?;
-    card.preview
-        .as_ref()
-        .filter(|p| p.window == base.window)
-        .cloned()
+    let preview = card.preview.as_ref().filter(|p| p.window == base.window)?;
+    let window = windows.iter().find(|w| {
+        w.window == preview.window
+            && w.pid == preview.pid
+            && w.start_time == Some(preview.start_time)
+    })?;
+    let implicit = window.kind == platform::WindowKind::ImplicitNormal;
+    // An untyped window may be a short-lived surface from the same game.
+    // Its first capture must have survived the normal foreground dwell.
+    (!implicit || stable).then(|| (preview.clone(), implicit))
 }
 
 impl Core {
@@ -38,7 +49,7 @@ impl Core {
     pub(super) fn capture_stable_preview(&mut self) {
         self.monitor.preview_timer = None;
         if self.focus.confirmed {
-            self.capture_base();
+            self.capture_base(true);
         }
     }
 
@@ -52,11 +63,11 @@ impl Core {
             .and_then(|epoch| epoch.checked_add(1))
             == Some(self.focus.epoch)
         {
-            self.capture_base();
+            self.capture_base(false);
         }
     }
 
-    fn capture_base(&mut self) {
+    fn capture_base(&mut self, stable: bool) {
         let Some(base) = self.focus.base().filter(|b| {
             eligible(b.role, &b.task)
                 && self.control.leaving.is_none()
@@ -65,7 +76,9 @@ impl Core {
             return;
         };
         let cards = self.card_list();
-        let Some(source) = source(&cards, base) else {
+        let Some((source, allow_implicit_normal)) =
+            source(&cards, &self.tasks.windows, base, stable && self.managed)
+        else {
             return;
         };
         let id = base.task.clone();
@@ -76,8 +89,14 @@ impl Core {
         {
             // Authorize the same identity in the worker before issuing a capture.
             self.ui.emit(Role::Switcher, Event::Tasks(cards));
-            self.ui
-                .emit(Role::Switcher, Event::CapturePreview { id, source });
+            self.ui.emit(
+                Role::Switcher,
+                Event::CapturePreview {
+                    id,
+                    source,
+                    allow_implicit_normal,
+                },
+            );
         }
     }
 }
@@ -99,12 +118,43 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(source(std::slice::from_ref(&card), &base).unwrap().blurred);
+        let mut window = platform::WindowInfo {
+            window: 12,
+            pid: 4,
+            start_time: Some(45),
+            app_id: 0,
+            class: String::new(),
+            title: String::new(),
+            transient_for: None,
+            kind: platform::WindowKind::Normal,
+            override_redirect: false,
+            modal: false,
+            mapped: true,
+            supports_delete: true,
+            pid_verified: true,
+            overlay: false,
+        };
+        let plan = |card: &Card, window: &platform::WindowInfo, stable| {
+            source(
+                std::slice::from_ref(card),
+                std::slice::from_ref(window),
+                &base,
+                stable,
+            )
+        };
+        let (preview, implicit) = plan(&card, &window, false).unwrap();
+        assert!(preview.blurred && !implicit);
+        window.kind = platform::WindowKind::ImplicitNormal;
+        assert!(plan(&card, &window, false).is_none());
+        assert!(plan(&card, &window, true).unwrap().1);
         card.paused = true;
-        assert!(source(std::slice::from_ref(&card), &base).is_none());
+        assert!(plan(&card, &window, true).is_none());
         card.paused = false;
+        window.start_time = Some(46);
+        assert!(plan(&card, &window, true).is_none());
+        window.start_time = Some(45);
         card.preview.as_mut().unwrap().window = 13;
-        assert!(source(&[card], &base).is_none());
+        assert!(plan(&card, &window, true).is_none());
         assert!(!eligible(Some(Role::Import), "import:1"));
         assert!(!eligible(None, "window:12:4:45"));
         assert!(eligible(None, "steam"));

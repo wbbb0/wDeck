@@ -5,8 +5,6 @@ use super::*;
 use std::time::{Duration, Instant};
 use x11rb::protocol::xproto::{PropertyNotifyEvent, Timecoord};
 
-const STEAM_CLIENT: u32 = 769;
-
 #[derive(Default)]
 pub(crate) enum Hover {
     #[default]
@@ -48,7 +46,7 @@ impl Display {
             || event.atom != self.atoms.GAMESCOPE_CURSOR_VISIBLE_FEEDBACK
             || !self.gamescope
             || self.focus_control != crate::FocusControl::SessionOwner
-            || expected.app_id != STEAM_CLIENT
+            || expected.app_id != STEAM_CLIENT_APP_ID
             || expected.layer.is_some()
         {
             return;
@@ -108,7 +106,7 @@ impl Display {
             .windows
             .as_ref()?
             .iter()
-            .find(|w| w.window == base && w.app_id == STEAM_CLIENT && w.previewable())?;
+            .find(|w| w.window == base && w.app_id == STEAM_CLIENT_APP_ID && w.previewable())?;
         let (pid, true) = self.pid(base) else {
             return None;
         };

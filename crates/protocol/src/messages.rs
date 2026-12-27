@@ -350,6 +350,8 @@ pub enum Event {
     CapturePreview {
         id: String,
         source: WindowPreview,
+        #[serde(default)]
+        allow_implicit_normal: bool,
     },
     ForgetPreview {
         id: String,

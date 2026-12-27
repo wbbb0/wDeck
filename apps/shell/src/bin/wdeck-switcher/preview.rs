@@ -51,13 +51,18 @@ impl Source {
     }
 }
 
+struct Request {
+    source: Source,
+    allow_implicit_normal: bool,
+}
+
 struct Capture {
     source: Option<Source>,
     deadline: Instant,
 }
 
 struct Worker {
-    send: mpsc::SyncSender<WindowPreview>,
+    send: mpsc::SyncSender<(WindowPreview, bool)>,
     receive: mpsc::Receiver<Option<PreviewPixels>>,
     capture: Option<Capture>,
 }
@@ -65,16 +70,17 @@ struct Worker {
 impl Worker {
     #[cfg(unix)]
     fn spawn() -> Option<Self> {
-        let (send, requests) = mpsc::sync_channel::<WindowPreview>(1);
+        let (send, requests) = mpsc::sync_channel::<(WindowPreview, bool)>(1);
         let (results, receive) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("task-preview".into())
             .spawn(move || {
-                while let Ok(source) = requests.recv() {
+                while let Ok((source, allow_implicit_normal)) = requests.recv() {
                     let pixels = wdeck_platform::capture_preview(
                         source.window,
                         source.pid,
                         source.start_time,
+                        allow_implicit_normal,
                     )
                     .and_then(|pixels| prepare(pixels, source.blurred));
                     if results.send(pixels).is_err() {
@@ -107,18 +113,28 @@ struct CachedImage {
 #[derive(Default)]
 pub(super) struct Previews {
     worker: Option<Worker>,
-    pending: VecDeque<Source>,
+    pending: VecDeque<Request>,
     cache: VecDeque<CachedImage>,
 }
 
 impl Previews {
-    pub fn capture(&mut self, id: String, source: WindowPreview, cards: &[Card]) {
+    pub fn capture(
+        &mut self,
+        id: String,
+        source: WindowPreview,
+        allow_implicit_normal: bool,
+        cards: &[Card],
+    ) {
         let source = Source { id, window: source };
         if !cards.iter().any(|card| source.matches(card)) {
             return;
         }
-        self.pending.retain(|pending| pending.id != source.id);
-        self.pending.push_back(source);
+        self.pending
+            .retain(|pending| pending.source.id != source.id);
+        self.pending.push_back(Request {
+            source,
+            allow_implicit_normal,
+        });
         if self.pending.len() > MAX_PENDING {
             self.pending.pop_front();
         }
@@ -135,7 +151,7 @@ impl Previews {
 
     fn retain(&mut self, keep: impl Fn(&Source) -> bool) {
         self.cache.retain(|entry| keep(&entry.source));
-        self.pending.retain(&keep);
+        self.pending.retain(|request| keep(&request.source));
         if let Some(capture) = self
             .worker
             .as_mut()
@@ -156,7 +172,11 @@ impl Previews {
             return;
         }
         // The latest request is most likely to still hold focus in X11.
-        let Some(source) = self.pending.pop_back() else {
+        let Some(Request {
+            source,
+            allow_implicit_normal,
+        }) = self.pending.pop_back()
+        else {
             return;
         };
         if self.worker.is_none() {
@@ -166,7 +186,11 @@ impl Previews {
             self.pending.clear();
             return;
         };
-        if worker.send.try_send(source.window.clone()).is_ok() {
+        if worker
+            .send
+            .try_send((source.window.clone(), allow_implicit_normal))
+            .is_ok()
+        {
             worker.capture = Some(Capture {
                 source: Some(source),
                 deadline: Instant::now() + CAPTURE_DEADLINE,
@@ -272,7 +296,7 @@ mod tests {
     }
 
     struct TestWorker {
-        requests: mpsc::Receiver<WindowPreview>,
+        requests: mpsc::Receiver<(WindowPreview, bool)>,
         results: mpsc::SyncSender<Option<PreviewPixels>>,
     }
 
@@ -292,7 +316,10 @@ mod tests {
         }
 
         fn assert_started(&self, card: &Card) {
-            assert_eq!(self.requests.try_recv().ok(), card.preview);
+            assert_eq!(
+                self.requests.try_recv().ok(),
+                card.preview.clone().map(|p| (p, false))
+            );
         }
 
         fn complete(&self, previews: &mut Previews, frame: Option<PreviewPixels>, cards: &[Card]) {
@@ -302,7 +329,7 @@ mod tests {
     }
 
     fn capture(previews: &mut Previews, card: &Card, cards: &[Card]) {
-        previews.capture(card.id.clone(), card.preview.clone().unwrap(), cards);
+        previews.capture(card.id.clone(), card.preview.clone().unwrap(), false, cards);
     }
 
     fn transition(kind: MotionKind, source: &str, anchor: Option<&str>) -> Option<TransitionSpec> {
@@ -387,6 +414,23 @@ mod tests {
         worker.assert_started(&cards[1]);
         worker.complete(&mut previews, None, &cards);
         assert_eq!(previews.image(&cards[1]).unwrap().size().width, 2);
+    }
+
+    #[test]
+    fn implicit_capture_keeps_its_permission_and_still_revokes_stale_results() {
+        let (mut previews, worker) = TestWorker::previews();
+        let card = card("game", 1);
+        let source = card.preview.clone().unwrap();
+        let cards = std::slice::from_ref(&card);
+        previews.capture(card.id.clone(), source.clone(), true, cards);
+        assert_eq!(worker.requests.try_recv().ok(), Some((source, true)));
+
+        let mut next = card.clone();
+        next.preview.as_mut().unwrap().start_time += 1;
+        let cards = std::slice::from_ref(&next);
+        previews.reconcile(cards);
+        worker.complete(&mut previews, Some(pixels(1, 1)), cards);
+        assert!(previews.image(&next).is_none());
     }
 
     #[test]

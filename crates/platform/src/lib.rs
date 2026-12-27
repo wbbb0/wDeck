@@ -42,6 +42,8 @@ pub enum Shortcut {
 pub enum WindowKind {
     Unknown,
     Normal,
+    /// A genuinely absent EWMH type, with conservative top-level evidence.
+    ImplicitNormal,
     Dialog,
     Menu,
     Tooltip,
@@ -69,6 +71,11 @@ pub struct WindowInfo {
 
 impl WindowInfo {
     pub fn previewable(&self) -> bool {
+        self.previewable_with_implicit(false)
+    }
+
+    /// The caller must have verified that this is a registered local game.
+    pub fn previewable_with_implicit(&self, allow_implicit_normal: bool) -> bool {
         self.pid_verified
             && self.pid != 0
             && self.start_time.is_some()
@@ -77,7 +84,8 @@ impl WindowInfo {
             && !self.override_redirect
             && !self.dialog()
             && self.transient_for.is_none()
-            && self.kind == WindowKind::Normal
+            && (self.kind == WindowKind::Normal
+                || (allow_implicit_normal && self.kind == WindowKind::ImplicitNormal))
     }
 
     pub fn ephemeral(&self) -> bool {

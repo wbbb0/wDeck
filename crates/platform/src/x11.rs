@@ -24,6 +24,8 @@ use x11rb::{
     CURRENT_TIME,
 };
 
+const STEAM_CLIENT_APP_ID: u32 = 769;
+
 atom_manager! {
     pub(crate) Atoms: AtomCookies {
         _NET_ACTIVE_WINDOW, _NET_CLIENT_LIST, _NET_SUPPORTING_WM_CHECK,
@@ -332,6 +334,23 @@ impl Display {
             .to_owned();
         let title = Self::text(title?);
         let (pid, pid_verified) = Self::merge_pid(Self::read_word(pid?), local);
+        let (app_id, transient_for, overlay, external, kind, state) =
+            (app_id?, transient_for?, overlay?, external?, kind?, state?);
+        let supports_delete = Self::declares_delete(protocols?, a.WM_DELETE_WINDOW);
+        // EWMH §5.6 gives a managed non-transient window a default type.
+        // Keep the fallback distinct from an explicitly declared main window.
+        let implicit_normal = attrs.class == WindowClass::INPUT_OUTPUT
+            && !attrs.override_redirect
+            && supports_delete
+            && Self::property_absent(&kind)
+            && Self::property_absent(&transient_for)
+            && Self::allows_implicit_window(
+                &app_id,
+                &state,
+                &overlay,
+                &external,
+                a._NET_WM_STATE_MODAL,
+            );
         Ok(WindowInfo {
             window,
             pid,
@@ -342,24 +361,61 @@ impl Display {
             } else {
                 title
             },
-            app_id: Self::read_word(app_id?).unwrap_or(0),
-            transient_for: Self::read_word(transient_for?).filter(|&parent| parent != 0),
-            kind: self.window_kind(kind?),
+            app_id: Self::read_word(app_id).unwrap_or(0),
+            transient_for: Self::read_word(transient_for).filter(|&parent| parent != 0),
+            kind: if implicit_normal {
+                WindowKind::ImplicitNormal
+            } else {
+                Self::classify(a, kind)
+            },
             override_redirect: attrs.override_redirect,
-            modal: state?
+            modal: state
                 .value32()
                 .is_some_and(|mut values| values.any(|v| v == a._NET_WM_STATE_MODAL)),
             mapped: attrs.map_state == MapState::VIEWABLE,
-            supports_delete: Self::declares_delete(protocols?, a.WM_DELETE_WINDOW),
+            supports_delete,
             start_time: process_start(pid),
             overlay: self.layers.contains_key(&window)
-                || Self::read_word(overlay?).unwrap_or(0) != 0
-                || Self::read_word(external?).unwrap_or(0) != 0,
+                || Self::read_word(overlay).unwrap_or(0) != 0
+                || Self::read_word(external).unwrap_or(0) != 0,
         })
     }
 
-    fn window_kind(&self, reply: GetPropertyReply) -> WindowKind {
-        Self::classify(&self.atoms, reply)
+    fn property_absent(reply: &GetPropertyReply) -> bool {
+        reply.type_ == AtomEnum::NONE.into()
+            && reply.format == 0
+            && reply.bytes_after == 0
+            && reply.value_len == 0
+            && reply.value.is_empty()
+    }
+
+    fn optional_cardinal(reply: &GetPropertyReply) -> Option<u32> {
+        if Self::property_absent(reply) {
+            return Some(0);
+        }
+        (reply.type_ == AtomEnum::CARDINAL.into()
+            && reply.bytes_after == 0
+            && reply.value_len == 1)
+            .then_some(())?;
+        reply.value32()?.next()
+    }
+
+    fn allows_implicit_window(
+        app_id: &GetPropertyReply,
+        state: &GetPropertyReply,
+        overlay: &GetPropertyReply,
+        external: &GetPropertyReply,
+        modal: Atom,
+    ) -> bool {
+        Self::optional_cardinal(app_id).is_some_and(|id| id != STEAM_CLIENT_APP_ID)
+            && Self::optional_cardinal(overlay) == Some(0)
+            && Self::optional_cardinal(external) == Some(0)
+            && (Self::property_absent(state)
+                || (state.type_ == AtomEnum::ATOM.into()
+                    && state.bytes_after == 0
+                    && state
+                        .value32()
+                        .is_some_and(|mut v| !v.any(|atom| atom == modal))))
     }
 
     fn classify(a: &Atoms, reply: GetPropertyReply) -> WindowKind {
@@ -1070,6 +1126,62 @@ fn process_start(pid: u32) -> Option<u64> {
 
 fn xerror(error: impl std::fmt::Display) -> String {
     format!("main X11 display: {error}")
+}
+
+#[cfg(test)]
+mod implicit_window_tests {
+    use super::*;
+
+    fn property(kind: AtomEnum, words: &[u32]) -> GetPropertyReply {
+        GetPropertyReply {
+            format: if kind == AtomEnum::NONE { 0 } else { 32 },
+            sequence: 0,
+            length: words.len() as u32,
+            type_: kind.into(),
+            bytes_after: 0,
+            value_len: words.len() as u32,
+            value: words.iter().flat_map(|n| n.to_ne_bytes()).collect(),
+        }
+    }
+
+    #[test]
+    fn implicit_window_requires_strictly_absent_type_and_unambiguous_hints() {
+        let missing = property(AtomEnum::NONE, &[]);
+        let zero = property(AtomEnum::CARDINAL, &[0]);
+        let empty = property(AtomEnum::ATOM, &[]);
+        let proprietary_type = property(AtomEnum::ATOM, &[402]);
+        let mut truncated = property(AtomEnum::CARDINAL, &[0]);
+        truncated.bytes_after = 4;
+        assert!(Display::property_absent(&missing));
+        for reply in [&zero, &empty, &proprietary_type, &truncated] {
+            assert!(!Display::property_absent(reply));
+        }
+
+        let modal = 404;
+        assert!(Display::allows_implicit_window(
+            &missing, &missing, &missing, &missing, modal
+        ));
+        assert!(Display::allows_implicit_window(
+            &zero, &empty, &zero, &zero, modal
+        ));
+        let steam = property(AtomEnum::CARDINAL, &[STEAM_CLIENT_APP_ID]);
+        let active_overlay = property(AtomEnum::CARDINAL, &[1]);
+        let modal_state = property(AtomEnum::ATOM, &[modal]);
+        for (app, state, overlay, external) in [
+            (&steam, &missing, &missing, &missing),
+            (&empty, &missing, &missing, &missing),
+            (&missing, &modal_state, &missing, &missing),
+            (&missing, &zero, &missing, &missing),
+            (&missing, &missing, &active_overlay, &missing),
+            (&missing, &missing, &missing, &active_overlay),
+            (&missing, &missing, &truncated, &missing),
+            (&missing, &missing, &missing, &empty),
+        ] {
+            assert!(!Display::allows_implicit_window(
+                app, state, overlay, external, modal
+            ));
+        }
+    }
 }
 
 pub mod capture;

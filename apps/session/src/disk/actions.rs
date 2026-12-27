@@ -238,7 +238,10 @@ impl Core {
         let managed = self.managed;
         match intent {
             Intent::Remove(r, policy) => {
-                ensure!(!self.disk.blocks(r.install.id), "此安装已有未完成的卸载");
+                ensure!(
+                    !self.disk.blocks(r.install.id) && !self.transfers.blocks(r.install.id),
+                    "此安装已有未完成的卸载或迁移"
+                );
                 let op = Box::new(Uninstall::new(r)?);
                 let policy = policy.clone();
                 self.disk.spawn(move || {
@@ -253,7 +256,10 @@ impl Core {
             }
             Intent::Attach(old, new) => {
                 ensure!(
-                    !self.disk.blocks(old.install.id) && !self.disk.blocks(new.install.id),
+                    !self.disk.blocks(old.install.id)
+                        && !self.disk.blocks(new.install.id)
+                        && !self.transfers.blocks(old.install.id)
+                        && !self.transfers.blocks(new.install.id),
                     "未完成的卸载"
                 );
                 let (old, new) = (old.clone(), new.clone());

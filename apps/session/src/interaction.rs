@@ -274,6 +274,11 @@ impl Core {
                 let previous = self.focus.epoch;
                 match result {
                     FileTabResult::CancelConnection => self.finish_add(None)?,
+                    FileTabResult::Pick { purpose, selection }
+                        if self.transfers.match_picker(purpose) =>
+                    {
+                        self.transfer_selected(purpose, selection)?;
+                    }
                     FileTabResult::Pick { purpose, selection } if purpose.is_local() => {
                         if let Some(pages::View::Saves(id)) = self.pages.view(Role::Home) {
                             if self.archives.picker_matches(purpose) {

@@ -131,7 +131,8 @@ impl Workflow {
                 && next.runner == game.runner,
             "原安装位置已变，请重新核对"
         );
-        if !self.move_roots.allows(&game.root) || !self.move_roots.allows_library(&library.root) {
+        let move_roots = self.install_move_roots(&game)?;
+        if !move_roots.allows(&game.root) || !move_roots.allows_library(&library.root) {
             return Ok(vec![Outcome::Inform(
                 "此位置不支持移动，可撤销位置修改后保存其他资料",
             )]);

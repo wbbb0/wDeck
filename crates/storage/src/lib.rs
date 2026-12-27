@@ -51,7 +51,7 @@ pub use rar::{
 pub use rar::{
     recovery_space, recovery_worker_entry, worker_entry, RecoveryStep, RECOVERY_MAX_VOLUMES,
 };
-pub use relocation::{MoveRoots, PathWatch};
+pub use relocation::{MoveRoots, MoveSourceScope, PathWatch};
 pub use trash::{
     cleanup_sources, replacement_candidate, trash_sources, verify_replacement, Replacement,
 };

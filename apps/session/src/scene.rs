@@ -1519,7 +1519,10 @@ impl Core {
         if !self.ui.lost(role, epoch) {
             return Ok(());
         }
-        if role == Role::Home || (role == Role::Files && self.archives.exchange_picker_open()) {
+        if role == Role::Home
+            || (role == Role::Files
+                && (self.archives.exchange_picker_open() || self.transfers.picker_open()))
+        {
             self.exchange_focus_to(None)?;
         }
         let intended = self.intended_scene().cloned();

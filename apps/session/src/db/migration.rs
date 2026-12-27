@@ -286,6 +286,10 @@ pub(super) fn configure(db: &Connection) -> Result<()> {
     wdeck_workflow::makers::init(&tx)?;
     detached::install_schema(&tx)?;
     crate::file_tasks::install_schema(&tx)?;
+    tx.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS remove_current_directory_proof AFTER DELETE ON library
+        BEGIN DELETE FROM current_directory_proofs WHERE installation=OLD.id; END;",
+    )?;
     if (1..4).contains(&version) {
         upgrade_installations(&tx)?;
     }

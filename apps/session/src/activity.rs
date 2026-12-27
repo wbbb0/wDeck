@@ -323,12 +323,17 @@ impl Core {
     }
     pub(super) fn openable_task(&self, id: &str) -> bool {
         matches!(id, updater::SYSTEM | updater::CLIENT)
+            || self.transfer_notice(id).is_some()
             || self.switchable_task(id)
             || self.tasks.present(id)
             || self.pending_backups.contains(id)
             || self.activity.failure(id).is_some()
     }
     pub(super) fn visit_task(&mut self, id: &str) -> Result<()> {
+        if let Some(install) = self.transfer_notice(id) {
+            self.begin_transfer(install)?;
+            return self.go("home");
+        }
         if matches!(id, updater::SYSTEM | updater::CLIENT) {
             return self.update_task(id == updater::SYSTEM);
         }

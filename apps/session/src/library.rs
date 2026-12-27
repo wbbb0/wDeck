@@ -696,6 +696,9 @@ impl Core {
             return Ok(());
         }
         let home = Role::Home;
+        if self.transfers.blocks(r.install.id) && action != GameAction::Details {
+            return self.begin_transfer(r.install.id);
+        }
         if r.hidden && !matches!(action, GameAction::Restore) {
             self.inform("请先从已隐藏的游戏中恢复");
             return Ok(());
@@ -731,6 +734,8 @@ impl Core {
                     && self.archives.removal_guard(r.install.id).is_err()
                 {
                     self.inform("无法确认存档可安全移动，请先在存档页处理未完成的操作");
+                } else if !self.workflow.relocating(&r.install.id) {
+                    self.route_default_move(r)?;
                 } else {
                     match self.workflow.relocate(&self.db, r.install) {
                         Ok(out) => self.import_result(out, true)?,

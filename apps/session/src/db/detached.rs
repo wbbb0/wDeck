@@ -56,6 +56,22 @@ pub(crate) fn directory_registration(
     id: Uuid,
     origin: &RootIdentity,
 ) -> Result<bool> {
+    let current: Option<(i64, String)> = db
+        .query_row(
+            "SELECT position,data FROM current_directory_proofs WHERE installation=?1",
+            [id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    if let Some((position, data)) = current {
+        let proof: RootIdentity = serde_json::from_str(&data)?;
+        return Ok(&proof == origin
+            && get(db, &id.to_string())?.is_some_and(|record| {
+                record.install.origin.as_ref() == Some(origin)
+                    && u64::try_from(position)
+                        .is_ok_and(|position| record.install.position_version >= position)
+            }));
+    }
     let adopted: Option<String> = db
         .query_row(
             "SELECT job FROM reattached_jobs WHERE installation=?1 AND active=1",
@@ -160,6 +176,10 @@ pub(crate) fn reattach(
         .context("位置版本已失效")?;
     restored.available = true;
 
+    tx.execute(
+        "DELETE FROM current_directory_proofs WHERE installation=?1 OR installation=?2",
+        params![id, job],
+    )?;
     tx.execute("DELETE FROM library WHERE id=?1", [&job])?;
     tx.execute("DELETE FROM detached_games WHERE id=?1", [&id])?;
     tx.execute(

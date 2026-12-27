@@ -460,7 +460,7 @@ impl Workflow {
         let mut page = pages::page(
             task_key,
             task,
-            &self.move_roots,
+            &self.task_move_roots(task),
             metadata_running,
             self.can_sample(task),
         );
@@ -1732,6 +1732,10 @@ impl Workflow {
             } else {
                 self.download(&key)
             };
+            let move_roots = self.tasks.get(&key).map_or_else(
+                || self.move_roots.clone(),
+                |task| self.task_move_roots(task),
+            );
             worker::dispatch(
                 self.send.clone(),
                 key,
@@ -1739,7 +1743,7 @@ impl Workflow {
                 self.rar.clone(),
                 cancel,
                 protected,
-                (self.move_roots.clone(), download),
+                (move_roots, download),
             );
         }
     }
@@ -1755,6 +1759,31 @@ impl Workflow {
 
     /// Repair can rebind only the verified installation's own root. Keep
     /// all other reservations, including unfinished file operations.
+    fn install_move_roots(&self, install: &Installation) -> Result<storage::MoveRoots> {
+        if let Some(library) = install.managed.as_ref() {
+            ensure!(install.managed_location(), "托管安装路径已变化");
+            storage::MoveRoots::default().with_managed_library(&library.root, &library.origin)
+        } else {
+            Ok(self.move_roots.clone())
+        }
+    }
+
+    fn task_move_roots(&self, task: &Task) -> storage::MoveRoots {
+        match task.relocation.as_ref().or(task.existing.as_ref()) {
+            Some(install) => self.install_move_roots(install).unwrap_or_default(),
+            None => self.move_roots.clone(),
+        }
+    }
+
+    pub fn cross_volume_source(&self, install: &Installation) -> Result<storage::MoveSourceScope> {
+        self.install_move_roots(install)?
+            .source_scope(&install.root)
+    }
+
+    pub fn repair_protected_without_file_actions(&self, install: &Installation) -> Vec<PathBuf> {
+        self.active_protected_paths("", Some(&install.root))
+    }
+
     pub fn repair_protected_paths(&self, install: &Installation) -> Vec<PathBuf> {
         self.protected_except("", Some(&install.root))
     }
@@ -3285,6 +3314,73 @@ mod protection_tests {
         })?;
         assert_eq!(storage::load(&db, job.id)?.unwrap().state, JobState::Review);
         assert_eq!(fs::read(destination.join("game.exe"))?, b"game data");
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod managed_move_scope_tests {
+    use super::*;
+    use anyhow::Context;
+
+    #[test]
+    fn a_migrated_managed_library_enables_its_same_volume_confirmation() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let default = data.path().join("Games");
+        let other = data.path().join("external-library");
+        let game = other.join("VN/original");
+        let art = data.path().join("art");
+        std::fs::create_dir(&default)?;
+        std::fs::create_dir_all(&game)?;
+        std::fs::create_dir(&art)?;
+        std::fs::write(game.join("launch"), b"fixture")?;
+        let db = Connection::open_in_memory()?;
+        let mut workflow = Workflow::open_with_roots(
+            &db,
+            default.clone(),
+            art,
+            vec![game.clone()],
+            storage::MoveRoots::new(vec![default])?,
+        )?;
+        let install = Installation {
+            id: Uuid::new_v4(),
+            name: "Managed".into(),
+            developer: String::new(),
+            root: game.clone(),
+            entry: "launch".into(),
+            runner: Runner::Native,
+            origin: Some(storage::RootIdentity::capture(&game)?),
+            position_version: 1,
+            category: "VN".into(),
+            details: Default::default(),
+            managed: Some(ManagedRoot {
+                root: other.clone(),
+                origin: storage::RootIdentity::capture(&other)?,
+            }),
+            art: Default::default(),
+            vndb_work: None,
+            vndb_release: None,
+        };
+        let mut edit = Task::edit(install, other.clone());
+        edit.step = Step::MoveConfirm;
+        edit.destination_name = "renamed".into();
+        let edit_key = task_key(edit.id);
+        workflow.tasks.insert(edit_key.clone(), edit);
+        let page = workflow
+            .page(&edit_key)
+            .context("missing confirmed editor page")?;
+        assert!(page.accepts(page.revision, "confirm-move", ""));
+
+        let mut unrelated = Task::new(other);
+        unrelated.source = Some(game);
+        unrelated.step = Step::MoveConfirm;
+        unrelated.destination_name = "unrelated".into();
+        let unrelated_key = task_key(unrelated.id);
+        workflow.tasks.insert(unrelated_key.clone(), unrelated);
+        let page = workflow
+            .page(&unrelated_key)
+            .context("missing ordinary move page")?;
+        assert!(!page.accepts(page.revision, "confirm-move", ""));
         Ok(())
     }
 }

@@ -1,6 +1,7 @@
 use crate::fs::{Dir, RootIdentity, Stamp};
 use crate::tree::Tree;
 use crate::{problem, Cancellation, Issue, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, Metadata};
@@ -19,6 +20,23 @@ const VERIFICATION_LIFETIME: Duration = Duration::from_secs(2);
 /// The caller must pass the Downloads and Games directories of its home.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct MoveRoots(Vec<(PathBuf, RootIdentity)>);
+
+/// The recorded parent boundary authorizing movement of an installation.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MoveSourceScope {
+    root: PathBuf,
+    identity: RootIdentity,
+}
+
+impl MoveSourceScope {
+    pub fn verify(&self, path: &Path, origin: &RootIdentity) -> Result<()> {
+        self.check(path, &origin.open_verified(path)?)
+    }
+
+    pub(crate) fn check(&self, path: &Path, directory: &Dir) -> Result<()> {
+        MoveRoots(vec![(self.root.clone(), self.identity.clone())]).check_source(path, directory)
+    }
+}
 
 impl MoveRoots {
     pub fn new(mut paths: Vec<PathBuf>) -> Result<Self> {
@@ -45,6 +63,27 @@ impl MoveRoots {
             roots.push((path, RootIdentity::from_dir(&dir)?));
         }
         Ok(Self(roots))
+    }
+
+    /// Extend the move boundary for one game in its registered managed library.
+    /// The worker verifies this exact root before authorizing either endpoint.
+    pub fn with_managed_library(&self, root: &Path, origin: &RootIdentity) -> Result<Self> {
+        crate::names::absolute_path(root)?;
+        if root == Path::new("/") || !origin.supports_relocation() {
+            return Err(unsafe_location());
+        }
+        let mut scope = self.clone();
+        scope.0.retain(|(path, _)| path != root);
+        scope.0.insert(0, (root.to_path_buf(), origin.clone()));
+        Ok(scope)
+    }
+
+    pub fn source_scope(&self, path: &Path) -> Result<MoveSourceScope> {
+        let (root, identity) = self.roots_for(path).ok_or_else(unsafe_location)?;
+        Ok(MoveSourceScope {
+            root: root.to_path_buf(),
+            identity: identity.clone(),
+        })
     }
 
     /// A lexical hint for the source picker. Storage verifies the open handles.
@@ -141,7 +180,7 @@ impl MoveRoots {
     }
 }
 
-fn reject_steam_library(dir: &Dir) -> Result<()> {
+pub(crate) fn reject_steam_library(dir: &Dir) -> Result<()> {
     if dir.has_name(OsStr::new("steamapps"))? {
         return Err(problem(Issue::UnsafePath, "move overlaps a Steam library"));
     }

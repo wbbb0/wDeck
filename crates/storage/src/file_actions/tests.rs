@@ -32,6 +32,7 @@ impl Fixture {
             protected: &[],
             cancel: &self.cancel,
             options: &self.options,
+            source_scope: None,
         }
     }
 }

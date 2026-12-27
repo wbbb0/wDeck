@@ -298,6 +298,17 @@ impl Core {
         if g.steam.is_none() && !g.hidden {
             p.push(Field::new("repair-entry", "更换启动程序").action());
             p.push(Field::new("repair-relocate", "重新定位游戏目录").action());
+            p.push(
+                Field::new(
+                    "library-transfer",
+                    if self.transfers.blocks(g.install.id) {
+                        "查看跨盘迁移"
+                    } else {
+                        "跨盘迁移"
+                    },
+                )
+                .action(),
+            );
         }
         if i.runner == Runner::Proton {
             p.push(
@@ -351,6 +362,13 @@ impl Core {
         value: String,
     ) -> Result<()> {
         let mut g = self.game(id)?;
+        if key == "library-transfer" {
+            return self.begin_transfer(g.install.id);
+        }
+        if self.transfers.blocks(g.install.id) && key != "back" {
+            self.inform("请先完成此游戏的跨盘迁移");
+            return Ok(());
+        }
         if self.disk.blocks(g.install.id) && key != "back" {
             self.inform("请先完成存储管理操作");
             return Ok(());

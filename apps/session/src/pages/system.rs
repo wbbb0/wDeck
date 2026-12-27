@@ -258,6 +258,7 @@ impl Core {
             || !self.pending_launch.is_empty()
             || self.workflow.busy()
             || self.files_tasks.busy()
+            || self.transfers.busy()
             || self.archives.busy()
     }
     pub(super) fn power_page(&self) -> Page {

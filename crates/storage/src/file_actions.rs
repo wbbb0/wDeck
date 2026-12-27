@@ -1,6 +1,7 @@
 mod path;
 pub(crate) mod payload;
 mod recycle;
+pub mod transfer;
 
 pub use path::{private_component, Folder, ListedDirectory, Row};
 
@@ -266,6 +267,7 @@ pub struct Execution<'a> {
     pub protected: &'a [PathBuf],
     pub cancel: &'a Cancellation,
     pub options: &'a WorkOptions,
+    pub source_scope: Option<&'a crate::MoveSourceScope>,
 }
 
 impl Intent {
@@ -280,6 +282,7 @@ impl Intent {
             return Err(changed());
         }
         check_protection(self, run.protected, run.cancel)?;
+        self.check_source_scope(run.source_scope)?;
         if self.restore_ticket.is_some() {
             return self.execute_restore(run, &mut checkpoint);
         }
@@ -349,6 +352,21 @@ impl Intent {
         }
         self.phase = Phase::Done;
         checkpoint(self)
+    }
+
+    pub fn restore_retired_copy(&self) -> Result<Self> {
+        if self.kind != Kind::Move || !self.cross_volume || self.phase != Phase::Done {
+            return Err(changed());
+        }
+        let mut restore = self.reverse()?;
+        if restore.restore_ticket.is_none() {
+            return Err(changed());
+        }
+        restore.kind = Kind::Trash;
+        restore.source = None;
+        restore.cross_volume = false;
+        restore.case_intermediate = None;
+        Ok(restore)
     }
 
     pub fn reverse(&self) -> Result<Self> {
@@ -449,9 +467,19 @@ impl Intent {
             object_file(result, false)?;
         }
         refresh_guard(&mut guard, source, run.cancel)?;
+        self.check_source_scope(run.source_scope)?;
         ticket.apply(source, run.cancel)?;
         self.phase = Phase::Retired;
         checkpoint(self)
+    }
+
+    fn check_source_scope(&self, scope: Option<&crate::MoveSourceScope>) -> Result<()> {
+        if let Some(scope) = scope {
+            let source = self.source.as_ref().ok_or_else(changed)?;
+            let (_, file) = object_file(source, false)?;
+            scope.check(&source.at.path, &Dir::from_file(file)?)?;
+        }
+        Ok(())
     }
 
     fn finish_published_staging(&mut self, cancel: &Cancellation) -> Result<()> {

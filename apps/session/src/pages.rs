@@ -103,6 +103,7 @@ pub(super) enum View {
     Game(String),
     Details(String),
     Repair(uuid::Uuid),
+    LibraryTransfer(uuid::Uuid),
     Remove(String),
     SteamInstall(String),
     Saves(String),
@@ -654,6 +655,7 @@ impl Core {
                 self.save_result(out)
             }
             Some(View::Repair(id)) => self.repair_back(id),
+            Some(View::LibraryTransfer(_)) => self.transfer_back(),
             Some(View::Import(ref id)) => {
                 let out = self.workflow.back(&self.db, id)?;
                 self.import_result(out, true)
@@ -739,6 +741,7 @@ impl Core {
             View::Game(id) => self.game_page(&self.game(id)?)?,
             View::Details(id) => self.details(&self.game(id)?),
             View::Repair(id) => self.repair_page(*id),
+            View::LibraryTransfer(id) => self.transfer_page(*id),
             View::Remove(id) => self.remove_page(&self.game(id)?),
             View::SteamInstall(id) => self.steam_install_page(&self.game(id)?),
             View::Device(section) => {
@@ -1379,6 +1382,7 @@ impl Core {
                 self.game_field(r, id, key, value)
             }
             View::Repair(id) => self.repair_field(*id, key),
+            View::LibraryTransfer(id) => self.transfer_field(*id, key, value),
             _ => self.system_field(r, view, key, value),
         }
     }

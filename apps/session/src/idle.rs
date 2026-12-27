@@ -639,7 +639,10 @@ impl Core {
             .with(14, self.workflow.busy())
             .with(
                 15,
-                self.archives.busy() || self.disk.busy() || self.files_tasks.busy(),
+                self.archives.busy()
+                    || self.disk.busy()
+                    || self.files_tasks.busy()
+                    || self.transfers.busy(),
             )
             .with(16, probe.is_some_and(|(_, p)| !p.sleep_allowed))
             .with(17, self.control.startup.writing())

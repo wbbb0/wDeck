@@ -570,7 +570,7 @@ impl Core {
 
     fn repair_scope(&self, original: &Record, check_entry_scope: bool) -> Result<Scope> {
         ensure!(
-            !self.disk.blocks(original.install.id),
+            !self.disk.blocks(original.install.id) && !self.transfers.blocks(original.install.id),
             "请先完成存储管理操作"
         );
         let id = original.id();

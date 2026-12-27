@@ -203,3 +203,116 @@ fn storage_actor_uninstall_and_reassociate() -> Result<()> {
     assert!(!core.disk.blocks(id));
     Ok(())
 }
+
+#[test]
+#[ignore = "needs isolated Xvfb, network namespace and a second local volume"]
+fn library_transfer_actor_picker_review_and_focus() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().to_path_buf();
+    let data = home.join("data");
+    let paths = Paths {
+        prefixes: data.join("prefixes"),
+        saves: data.join("saves"),
+        art: data.join("art"),
+        bin: std::env::var("WD_STORAGE_BIN")?.into(),
+        runtime: home.join("runtime"),
+        platform: home.join("platform"),
+        home,
+        data,
+    };
+    for path in [&paths.prefixes, &paths.saves, &paths.art, &paths.runtime] {
+        fs::create_dir_all(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(paths, false, tx, updates)?;
+    let original = publish(&mut core)?;
+    // The old same-volume workflow may reject a request after discovery.
+    core.route_default_move(original.clone())?;
+    let rejected_route = core.transfers.reports.recv_timeout(WAIT)?;
+    core.transfer_report(rejected_route)?;
+    assert!(original.install.root.is_dir());
+
+    core.route_default_move(original.clone())?;
+    core.db
+        .execute("DELETE FROM library WHERE id=?1", [original.id()])?;
+    core.reload()?;
+    let removed_game = core.transfers.reports.recv_timeout(WAIT)?;
+    core.transfer_report(removed_game)?;
+    assert!(core.game(&original.id()).is_err());
+    db::save(&core.db, &original)?;
+    core.reload()?;
+
+    let id = original.install.id;
+    let target = tempfile::tempdir_in(
+        std::env::var_os("WDECK_FILE_ACTIONS_TEST_VOLUME")
+            .context("missing isolated test volume")?,
+    )?;
+    let destination = target.path().join("VN/Fixture");
+    core.push(HOME, View::Details(original.id()))?;
+    press(&mut core, "library-transfer")?;
+    press(&mut core, "transfer-choose")?;
+    let Some((Some(Pick::LocalDirectory(serial)), _)) = &core.pending_files else {
+        anyhow::bail!("missing local directory picker");
+    };
+    let serial = *serial;
+    let selection = || {
+        Some(PickedPath {
+            path: target.path().into(),
+            directory: true,
+        })
+    };
+    assert!(!core.transfer_selected(Pick::LocalDirectory(serial + 1), selection())?);
+    assert!(core.transfer_selected(Pick::LocalDirectory(serial), selection())?);
+    assert!(!core.transfer_selected(Pick::LocalDirectory(serial), selection())?);
+    press(&mut core, "transfer-review")?;
+    let message = core.transfers.reports.recv_timeout(WAIT)?;
+    core.transfer_report(message)?;
+    assert!(page(&core).field("transfer-prepare").is_some());
+    assert!(!target.path().join("VN").exists());
+
+    press(&mut core, "transfer-prepare")?;
+    let message = core.transfers.reports.recv_timeout(WAIT)?;
+    core.transfer_report(message)?;
+    assert!(target.path().join("VN").is_dir());
+    assert!(!destination.exists());
+    assert_eq!(page(&core).style, Style::Confirm);
+    assert_eq!(page(&core).cursor, "back");
+    assert_eq!(
+        page(&core)
+            .field("destination")
+            .context("missing confirmation path")?
+            .detail,
+        destination.to_string_lossy()
+    );
+
+    press(&mut core, "transfer-confirm")?;
+    assert!(core.transfers.blocks(id));
+    assert!(core.transfers.busy());
+    assert!(!core.archive_available(&original.id())?);
+    // A resumed operation may finish with no foreground draft in memory.
+    core.transfer_focus_to(Some(Role::Shell), None);
+    while core.transfers.busy() {
+        let message = core.transfers.reports.recv_timeout(WAIT)?;
+        core.transfer_report(message)?;
+    }
+    let moved = core.game(&original.id())?;
+    assert_eq!(moved.install.root, destination);
+    assert!(moved.install.verify_origin());
+    assert_eq!(moved.install.position_version, 1);
+    assert!(!original.install.root.exists());
+    assert!(!core.transfers.blocks(id));
+    assert!(core.archive_available(&original.id())?);
+    assert!(page(&core).field("transfer-current").is_some());
+    press(&mut core, "transfer-use-old")?;
+    press(&mut core, "transfer-use-old-confirm")?;
+    assert!(page(&core).field("transfer-stop").is_some());
+    press(&mut core, "transfer-stop")?;
+    let cancelled = core.transfers.reports.recv_timeout(WAIT)?;
+    core.transfer_report(cancelled)?;
+    assert_eq!(core.game(&original.id())?.install.root, destination);
+    assert!(!core.transfers.busy());
+    Ok(())
+}

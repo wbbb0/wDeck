@@ -264,7 +264,7 @@ impl Core {
 
     pub(super) fn archive_available(&self, id: &str) -> Result<bool> {
         let uuid = Uuid::parse_str(id)?;
-        if self.disk.blocks(uuid) || self.repairing(uuid) {
+        if self.disk.blocks(uuid) || self.transfers.blocks(uuid) || self.repairing(uuid) {
             return Ok(false);
         }
         if let Ok(game) = self.game(id) {
@@ -298,8 +298,11 @@ impl Core {
             .pending_files
             .as_ref()
             .and_then(|(pick, _)| pick.filter(|pick| pick.is_local()));
+        self.transfer_focus_to(role, picker);
         let outcomes = self.archives.exchange_focus(role, picker);
-        if picker.is_some_and(|pick| !self.archives.picker_matches(pick)) {
+        if picker.is_some_and(|pick| {
+            !self.archives.picker_matches(pick) && !self.transfers.match_picker(pick)
+        }) {
             self.pending_files = None;
         }
         self.save_result(outcomes)

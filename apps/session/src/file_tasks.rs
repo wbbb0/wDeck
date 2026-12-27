@@ -110,15 +110,20 @@ pub(super) struct FileTasks {
 }
 
 impl FileTasks {
-    pub(super) fn open(db: &rusqlite::Connection, data: &Path) -> Result<Self> {
-        let undecided = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM library_transfers WHERE settled=0)",
+    pub(super) fn open(
+        db: &rusqlite::Connection,
+        data: &Path,
+        recovered: Option<&library_transfer::Transfers>,
+    ) -> Result<Self> {
+        let undecided: i64 = db.query_row(
+            "SELECT COUNT(*) FROM library_transfers WHERE settled=0",
             [],
-            |r| r.get::<_, bool>(0),
+            |row| row.get(0),
         )?;
         ensure!(
-            !undecided,
-            "there is an unfinished game migration requiring a newer session"
+            usize::try_from(undecided).ok()
+                == Some(recovered.map_or(0, library_transfer::Transfers::verified_reservations)),
+            "unfinished game migrations must have verified startup reservations"
         );
         let (send, reports) = bounded(8);
         let mut load = db.prepare(
@@ -585,6 +590,7 @@ enum RunKind {
 impl Core {
     pub(super) fn file_protected(&self, owner: Option<uuid::Uuid>) -> Vec<PathBuf> {
         let mut protected = self.workflow.protected_without_file_actions();
+        protected.extend(self.transfers.claims());
         for record in self
             .files_tasks
             .records
@@ -599,8 +605,13 @@ impl Core {
     }
 
     pub(super) fn update_file_claims(&mut self) -> Result<()> {
-        self.workflow
-            .set_file_action_roots(self.files_tasks.claims())
+        self.workflow.set_file_action_roots(
+            self.files_tasks
+                .claims()
+                .into_iter()
+                .chain(self.transfers.claims())
+                .collect(),
+        )
     }
 
     pub(super) fn file_action(&mut self, epoch: u64, command: FileActionCommand) -> Result<()> {
@@ -843,8 +854,12 @@ impl Core {
         Ok(())
     }
 
+    pub(super) fn restore_old_installation_copy(&mut self, intent: Intent) -> Result<()> {
+        self.run_file_action(intent, RunKind::Execute)
+    }
+
     fn run_file_action(&mut self, intent: Intent, kind: RunKind) -> Result<()> {
-        if self.files_tasks.busy() || self.updater.prevent_sleep() {
+        if self.files_tasks.busy() || self.transfers.busy() || self.updater.prevent_sleep() {
             self.inform("请先完成正在处理的系统或文件操作");
             return Ok(());
         }
@@ -886,6 +901,7 @@ impl Core {
                 protected: &protected,
                 cancel: &cancel,
                 options: &options,
+                source_scope: None,
             };
             let checkpoint = |state: &Intent| -> Result<()> {
                 let (send, receive) = bounded(1);
@@ -1066,7 +1082,7 @@ mod tests {
                 &Cancellation::default(),
             )
         };
-        let mut tasks = FileTasks::open(&db, root.path())?;
+        let mut tasks = FileTasks::open(&db, root.path(), None)?;
         let pending = review_new()?;
         tasks.record(&db, pending.clone(), false, String::new())?;
         let mut oldest = None;

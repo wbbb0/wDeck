@@ -26,6 +26,62 @@ fn finish(core: &mut Core) -> Result<()> {
     }
     Ok(())
 }
+fn fixture_paths(home: &std::path::Path) -> Result<Paths> {
+    let data = home.join("data");
+    let paths = Paths {
+        prefixes: data.join("prefixes"),
+        saves: data.join("saves"),
+        art: data.join("art"),
+        bin: std::env::var("WD_STORAGE_BIN")?.into(),
+        runtime: home.join("runtime"),
+        platform: home.join("platform"),
+        home: home.to_path_buf(),
+        data,
+    };
+    for path in [&paths.prefixes, &paths.saves, &paths.art, &paths.runtime] {
+        fs::create_dir_all(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(paths)
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn ally_update_center_routes_only_supported_sources() -> Result<()> {
+    ensure!(
+        enabled("WD_ISOLATED") && !crate::update_guard::armada_supported(),
+        "isolated Ally checks only"
+    );
+    let temp = tempfile::tempdir()?;
+    let paths = fixture_paths(temp.path())?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(paths, false, tx, updates)?;
+    core.push(HOME, View::Updates(Screen::Hub))?;
+    let hub = page(&core);
+    assert!(hub.field("armada").is_none());
+    assert!(hub.field("client").is_some());
+    assert!(hub.field("version.wdeck").is_some());
+    assert!(hub.field("online").is_some());
+    core.update_field(HOME, &Screen::Hub, "armada", "")?;
+    assert_eq!(core.pages.view(HOME), Some(View::Updates(Screen::Hub)));
+    core.update_task(true)?;
+    assert_eq!(core.pages.view(HOME), Some(View::Updates(Screen::Hub)));
+
+    core.push(HOME, View::Updates(Screen::Armada))?;
+    assert_eq!(page(&core).note, "系统更新由当前发行版管理");
+    assert!(page(&core).field("reboot").is_none());
+    core.update_field(HOME, &Screen::Armada, "reboot", "")?;
+    assert_eq!(core.pages.view(HOME), Some(View::Updates(Screen::Armada)));
+    core.pop(HOME)?;
+    press(&mut core, "client")?;
+    assert_eq!(core.pages.view(HOME), Some(View::Updates(Screen::Steam)));
+    core.pop(HOME)?;
+    press(&mut core, "version.wdeck")?;
+    assert_eq!(core.pages.view(HOME), Some(View::Updates(Screen::Frontend)));
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires signed temporary release, isolated X11 and network namespaces"]
 fn frontend_actor_bridge() -> Result<()> {
@@ -34,22 +90,7 @@ fn frontend_actor_bridge() -> Result<()> {
         "isolated checks only"
     );
     let temp = tempfile::tempdir()?;
-    let home = temp.path().to_path_buf();
-    let data = home.join("data");
-    let mut paths = Paths {
-        prefixes: data.join("prefixes"),
-        saves: data.join("saves"),
-        art: data.join("art"),
-        bin: std::env::var("WD_STORAGE_BIN")?.into(),
-        runtime: home.join("runtime"),
-        platform: home.join("platform"),
-        home,
-        data,
-    };
-    for path in [&paths.prefixes, &paths.saves, &paths.art, &paths.runtime] {
-        fs::create_dir_all(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
+    let mut paths = fixture_paths(temp.path())?;
     let (tx, _signals) = crossbeam_channel::unbounded();
     let (updates, _clients) = crossbeam_channel::unbounded();
     let mut core = Core::create(paths.clone(), false, tx, updates)?;

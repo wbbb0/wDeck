@@ -61,7 +61,7 @@ fn cache_is_bound_to_route_channel_and_build_without_storing_proxy_text() {
 #[test]
 fn status_poll_and_sleep_guards_follow_the_task_not_the_visible_page() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
-    let mut c = Center::new(&db, false);
+    let mut c = Center::for_platform(&db, false, true);
     assert!(!c.writable);
     assert!(!c.active());
     c.expected = Some("ticket".into());
@@ -83,6 +83,57 @@ fn status_poll_and_sleep_guards_follow_the_task_not_the_visible_page() {
     assert!(!c.prevent_sleep());
 }
 
+#[test]
+fn ally_never_probes_armada_while_managed_steam_checks_and_guards_continue() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut center = Center::for_platform(&db, true, false);
+    center.writable = true;
+    assert!(!center.armada_supported());
+    assert!(center.next_job.is_none());
+    center.prefs.deployment = Some("an old Armada target".into());
+    let local = os::Local {
+        current: "1".into(),
+        digest: "current".into(),
+        channel: "stable".into(),
+        previous: Some("0".into()),
+        previous_checksum: Some("previous".into()),
+        pending: None,
+        pending_digest: None,
+        rollback: false,
+        channels: vec!["stable".into(), "preview".into()],
+        repository: "fixture".into(),
+        helper: true,
+    };
+    center.system.local = Some(local.clone());
+    center.system.key = "fixture".into();
+    center.os_probe(Request::Check);
+    center.submit(Proposal {
+        local,
+        action: os::Action::Rollback,
+        key: "fixture".into(),
+    });
+    assert!(center.system.pending.is_none());
+    assert!(!center.submitting);
+    assert!(center.job_error.is_empty());
+    assert!(center.rx.try_recv().is_err());
+
+    center.next_auto = Instant::now();
+    center.next_job = Some(Instant::now());
+    center.maintain(home.path());
+    assert!(!center.warmup);
+    assert!(!center.polling);
+    assert!(center.system.pending.is_none());
+    assert!(matches!(
+        center.rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        Reply::Steam(_)
+    ));
+    assert!(center.rx.try_recv().is_err());
+    assert!(!center.prevent_sleep());
+    center.phase = Some(Phase::Installing);
+    assert!(center.prevent_sleep());
+}
+
 fn job(id: &str, state: &str, action: &str) -> Result<Option<os::Job>, String> {
     Ok(Some(os::Job {
         id: id.into(),
@@ -96,7 +147,7 @@ fn job(id: &str, state: &str, action: &str) -> Result<Option<os::Job>, String> {
 fn only_the_accepted_receipt_can_complete_or_refresh_the_channel() {
     use jobs::Change;
     let db = rusqlite::Connection::open_in_memory().unwrap();
-    let mut c = Center::new(&db, false);
+    let mut c = Center::for_platform(&db, false, true);
     c.expected = Some("new".into());
     assert_eq!(
         c.observe_job(job("old", "done", "channel"), false),
@@ -125,7 +176,7 @@ fn only_the_accepted_receipt_can_complete_or_refresh_the_channel() {
 fn recovering_a_running_task_waits_for_independent_service_verification() {
     use jobs::Change;
     let db = rusqlite::Connection::open_in_memory().unwrap();
-    let mut c = Center::new(&db, false);
+    let mut c = Center::for_platform(&db, false, true);
     c.observe_job(job("session-a", "running", "install"), false);
     assert!(c.active());
     c.observe_job(Ok(None), false);

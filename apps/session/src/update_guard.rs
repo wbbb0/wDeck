@@ -1,5 +1,4 @@
-//! Best-effort preflight at session transitions only. Armada's updater is
-//! independent of Steam library, game and download state. This check is read-only.
+//! Read-only preflight for system deployment activity at session transitions.
 use std::{
     fs,
     io::{self, Read},
@@ -7,23 +6,40 @@ use std::{
 };
 use wdeck_launcher::LauncherError;
 
-pub(crate) const BUSY: &str = "Armada 正在检查或安装系统更新，请完成后重试";
+pub(crate) const BUSY: &str = "正在检查或安装系统更新，请完成后重试";
 pub(crate) const UNKNOWN: &str = "暂时无法确认系统更新状态，请稍后重试";
 
-pub(crate) fn check() -> wdeck_launcher::Result<()> {
-    match wdeck_device::armada::job() {
-        Ok(Some(job)) if job.state == "running" => match wdeck_device::armada::worker_active() {
-            Ok(true) => return Err(LauncherError::SystemUpdating),
-            Err(_) => return Err(LauncherError::SystemActivityUnknown),
-            Ok(false) => {}
-        },
-        Err(_) => return Err(LauncherError::SystemActivityUnknown),
-        _ => {}
-    }
-    vendor_idle()
+pub(crate) fn armada_supported() -> bool {
+    std::env::var_os("WDECK_PLATFORM").is_none_or(|value| value != "gamescope-x86_64")
 }
+
+pub(crate) fn check() -> wdeck_launcher::Result<()> {
+    let armada = armada_supported();
+    if armada {
+        match wdeck_device::armada::job() {
+            Ok(Some(job)) if job.state == "running" => {
+                match wdeck_device::armada::worker_active() {
+                    Ok(true) => return Err(LauncherError::SystemUpdating),
+                    Err(_) => return Err(LauncherError::SystemActivityUnknown),
+                    Ok(false) => {}
+                }
+            }
+            Err(_) => return Err(LauncherError::SystemActivityUnknown),
+            _ => {}
+        }
+    }
+    system_idle(armada)
+}
+
 pub(crate) fn vendor_idle() -> wdeck_launcher::Result<()> {
-    match updating(Path::new("/proc")) {
+    if armada_supported() {
+        return system_idle(true);
+    }
+    Ok(())
+}
+
+fn system_idle(armada: bool) -> wdeck_launcher::Result<()> {
+    match updating(Path::new("/proc"), armada) {
         Ok(false) => Ok(()),
         Ok(true) => Err(LauncherError::SystemUpdating),
         Err(_) => Err(LauncherError::SystemActivityUnknown),
@@ -54,12 +70,13 @@ fn live_root(path: &Path) -> io::Result<bool> {
     Ok(uid == 0 && !zombie)
 }
 
-fn updater(path: &Path) -> io::Result<bool> {
+fn updater(path: &Path, armada: bool) -> io::Result<bool> {
     // comm may contain non-UTF-8 bytes. Only inspect command arguments for
     // the OS image manager, and only enough to identify its subcommand.
     let name = fs::read(path.join("comm"))?;
     let name = name.strip_suffix(b"\n").unwrap_or(&name);
-    if !matches!(name, b"armada-update" | b"steamos-update" | b"bootc") || !live_root(path)? {
+    let vendor = armada && matches!(name, b"armada-update" | b"steamos-update");
+    if !(vendor || name == b"bootc") || !live_root(path)? {
         return Ok(false);
     }
     if name != b"bootc" {
@@ -80,7 +97,7 @@ fn updater(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn updating(root: &Path) -> io::Result<bool> {
+fn updating(root: &Path, armada: bool) -> io::Result<bool> {
     // A restricted process view must not look like an idle device.
     if !live_root(&root.join("1"))? {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -95,7 +112,7 @@ fn updating(root: &Path) -> io::Result<bool> {
         {
             continue;
         }
-        match updater(&d.path()) {
+        match updater(&d.path(), armada) {
             Ok(true) => return Ok(true),
             Ok(false) => {}
             Err(e)
@@ -132,26 +149,47 @@ mod tests {
     fn exact_name_and_effective_root_are_required() -> io::Result<()> {
         let d = tempfile::tempdir()?;
         let root = d.path();
-        assert!(updating(root).is_err());
+        assert!(updating(root, true).is_err());
         let init = process(root, 1, b"systemd\n", 1000)?;
-        assert!(updating(root).is_err());
+        assert!(updating(root, true).is_err());
         fs::write(init.join("status"), "Uid:\t0\t0\t0\t0\n")?;
         process(root, 2, b"armada-update\n", 1000)?;
         process(root, 3, b"armada-update-x\n", 0)?;
         process(root, 4, b"\xff\n", 0)?;
         let p = process(root, 5, b"steam\n", 0)?;
-        assert!(!updating(root)?);
+        assert!(!updating(root, true)?);
         for name in ["steamos-update\n", "armada-update\n"] {
             fs::write(p.join("comm"), name)?;
-            assert!(updating(root)?);
+            assert!(updating(root, true)?);
         }
         fs::write(p.join("status"), "State:\tZ (zombie)\nUid:\t0\t0\t0\t0\n")?;
-        assert!(!updating(root)?);
+        assert!(!updating(root, true)?);
         process(root, 6, b"steamos-update\n", 0)?;
-        assert!(updating(root)?);
+        assert!(updating(root, true)?);
         fs::remove_dir_all(root.join("6"))?;
         fs::write(p.join("status"), "Uid:\t0\n")?;
-        assert!(updating(root).is_err());
+        assert!(updating(root, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn generic_guard_ignores_vendor_processes_and_still_detects_real_deployment() -> io::Result<()>
+    {
+        let d = tempfile::tempdir()?;
+        let root = d.path();
+        process(root, 1, b"systemd\n", 0)?;
+        let vendor = process(root, 2, b"armada-update\n", 0)?;
+        process(root, 3, b"steamos-update\n", 0)?;
+        fs::remove_file(vendor.join("status"))?;
+        assert!(!updating(root, false)?);
+
+        let bootc = process(root, 4, b"bootc\n", 0)?;
+        fs::write(bootc.join("cmdline"), b"bootc\0status\0--json\0")?;
+        assert!(!updating(root, false)?);
+        fs::write(bootc.join("cmdline"), b"bootc\0upgrade\0")?;
+        assert!(updating(root, false)?);
+        fs::remove_file(bootc.join("status"))?;
+        assert!(updating(root, false).is_err());
         Ok(())
     }
 
@@ -161,11 +199,11 @@ mod tests {
         let root = d.path();
         process(root, 1, b"systemd\n", 0)?;
         let p = process(root, 2, b"bootc\n", 0)?;
-        assert!(updating(root).is_err());
+        assert!(updating(root, true).is_err());
         fs::write(p.join("cmdline"), b"bootc\0status")?;
-        assert!(updating(root).is_err());
+        assert!(updating(root, true).is_err());
         fs::write(p.join("cmdline"), b"/usr/bin/bootc\0status\0--json\0")?;
-        assert!(!updating(root)?);
+        assert!(!updating(root, true)?);
         let other = process(root, 3, b"bootc\n", 0)?;
         for args in [
             "bootc\0switch\0status\0",
@@ -173,7 +211,7 @@ mod tests {
             "bootc\0rollback\0",
         ] {
             fs::write(other.join("cmdline"), args)?;
-            assert!(updating(root)?);
+            assert!(updating(root, true)?);
         }
         Ok(())
     }

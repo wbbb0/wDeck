@@ -2,6 +2,8 @@
 use super::*;
 use wdeck_proxy::{integration, Endpoint, Scope, Settings};
 
+const LEGACY_ARMADA_REFERENCE: &str = "此代理仍用于 Armada 更新，请先在 Armada 的代理页面解除分配";
+
 const ASSIGNMENTS: [(Scope, &str, &str); 4] = [
     (Scope::Wdeck, "proxy.wdeck", "wDeck 代理"),
     (Scope::System, "proxy.system", "系统应用代理"),
@@ -35,8 +37,15 @@ impl Request {
                 Err(_) => Reply::Error("无法读取代理配置，请检查 proxy.json"),
             };
         };
+        let hooks = integration::external_hooks_supported();
+        if !hooks
+            && (change.approval.is_some()
+                || change.original.selected(Scope::Armada) != change.next.selected(Scope::Armada))
+        {
+            return Reply::Error("当前平台不使用 Armada 更新代理或外部启动设置");
+        }
         let result = (|| {
-            if change.approval.is_none() && change.next.managed(Scope::System) {
+            if hooks && change.approval.is_none() && change.next.managed(Scope::System) {
                 let plan = integration::inspect(&change.next)?;
                 if !plan.conflicts().is_empty() {
                     change.approval = Some(plan);
@@ -132,14 +141,16 @@ impl Draft {
                         .edit(Endpoint::MAX_LENGTH),
                 ]);
                 if let Some(id) = id {
-                    let users = ASSIGNMENTS
-                        .into_iter()
+                    let hooks = integration::external_hooks_supported();
+                    let users = assignments(hooks)
                         .filter(|(scope, _, _)| settings.selected(*scope) == Some(id.as_str()))
                         .map(|(_, _, label)| label)
                         .collect::<Vec<_>>()
                         .join("、");
                     let mut delete = delete_action();
-                    if !users.is_empty() {
+                    if !hooks && settings.selected(Scope::Armada) == Some(id.as_str()) {
+                        delete = delete.unavailable(LEGACY_ARMADA_REFERENCE);
+                    } else if !users.is_empty() {
                         delete = delete.unavailable(format!("请先解除分配 · {users}"));
                     }
                     page.push(delete);
@@ -188,12 +199,27 @@ fn delete_action() -> Field {
     Field::new("delete", "删除").action().danger()
 }
 
+fn assignments(hooks: bool) -> impl Iterator<Item = (Scope, &'static str, &'static str)> {
+    ASSIGNMENTS
+        .into_iter()
+        .filter(move |(scope, _, _)| hooks || *scope != Scope::Armada)
+        .map(move |(scope, key, label)| {
+            let label = if !hooks && scope == Scope::System {
+                "wDeck 启动的应用代理"
+            } else {
+                label
+            };
+            (scope, key, label)
+        })
+}
+
 fn overview(settings: &Settings) -> Page {
     let mut page = Page::new("proxy", "网络代理");
     page.push(
         Field::new("profiles", "代理配置").value(format!("{} 项", settings.profiles().len())),
     );
-    for (scope, key, title) in ASSIGNMENTS {
+    let hooks = integration::external_hooks_supported();
+    for (scope, key, title) in assignments(hooks) {
         let selected = settings.selected(scope);
         let index = settings
             .profiles()
@@ -213,6 +239,11 @@ fn overview(settings: &Settings) -> Page {
             }
             Scope::Armada => field.note("从 wDeck 检查和下载系统更新"),
             Scope::Wdeck => field.section("分配代理").note("游戏资料与 wDeck 更新"),
+            Scope::System if !hooks && !settings.managed(scope) => {
+                field.note("仅适用于从 wDeck 启动的应用 · 当前沿用会话设置")
+            }
+            Scope::System if !hooks => field.note("仅对从 wDeck 启动的应用生效"),
+            Scope::Steam if !hooks => field.note("仅用于从 wDeck 启动的客户端 · 重启 Steam 后生效"),
             Scope::System if !settings.managed(scope) => {
                 field.note("尚未接管 · 当前沿用用户会话设置")
             }
@@ -278,8 +309,12 @@ impl State {
             page.push(Field::new("reload", "重新读取").action());
             return page;
         };
-        let mut page = if let Some(plan) = self.approval.as_ref().and_then(|c| c.approval.as_ref())
-        {
+        let approval = if integration::external_hooks_supported() {
+            self.approval.as_ref().and_then(|c| c.approval.as_ref())
+        } else {
+            None
+        };
+        let mut page = if let Some(plan) = approval {
             confirm(
                 "proxy.takeover",
                 "接管已有代理设置？",
@@ -357,6 +392,10 @@ impl State {
             return Ok(None);
         }
         if self.approval.is_some() {
+            if !integration::external_hooks_supported() {
+                self.approval = None;
+                return Ok(None);
+            }
             return Ok(if key == "yes" {
                 self.approval.take().map(Request::Save)
             } else {
@@ -376,7 +415,8 @@ impl State {
         match (&mut self.panel, key) {
             (Panel::Overview, "profiles") => self.panel = Panel::Profiles,
             (Panel::Overview, _) => {
-                let Some((scope, _, _)) = ASSIGNMENTS.into_iter().find(|(_, k, _)| key == *k)
+                let Some((scope, _, _)) = assignments(integration::external_hooks_supported())
+                    .find(|(_, k, _)| key == *k)
                 else {
                     return Ok(None);
                 };
@@ -493,7 +533,10 @@ impl State {
                     self.panel = draft.parent();
                 }
             }
-            Reply::Confirm(change) => self.approval = Some(change),
+            Reply::Confirm(change) if integration::external_hooks_supported() => {
+                self.approval = Some(change);
+            }
+            Reply::Confirm(_) => self.error = "当前平台不使用外部代理启动设置".into(),
             Reply::Error(message) => {
                 if matches!(self.panel, Panel::Delete(_)) {
                     self.back();
@@ -534,8 +577,10 @@ impl Core {
             let before = self.pages.proxy.settings.as_ref();
             let changed =
                 |scope| before.and_then(|s| s.route(scope).ok()) != after.route(scope).ok();
-            self.updater
-                .invalidate(changed(Scope::Armada), changed(Scope::Steam));
+            self.updater.invalidate(
+                self.updater.armada_supported() && changed(Scope::Armada),
+                changed(Scope::Steam),
+            );
         }
         if !self.pages.proxy.complete(ticket, reply) {
             return Ok(());

@@ -247,6 +247,7 @@ pub(super) struct Center {
     pub client: Source<steam::Local>,
     prefs: Preferences,
     pub writable: bool,
+    armada: bool,
     warmup: bool,
     last_receipt: Instant,
     next_auto: Instant,
@@ -263,6 +264,10 @@ pub(super) struct Center {
 }
 impl Center {
     pub fn new(db: &rusqlite::Connection, managed: bool) -> Self {
+        Self::for_platform(db, managed, update_guard::armada_supported())
+    }
+
+    fn for_platform(db: &rusqlite::Connection, managed: bool, armada: bool) -> Self {
         let (tx, rx) = bounded(8);
         let now = Instant::now();
         let writable = managed && !enabled("WDECK_TRIAL");
@@ -277,10 +282,11 @@ impl Center {
             frontend: frontend::Frontend::default(),
             client: Source::default(),
             writable,
+            armada,
             warmup: true,
             last_receipt: now,
             next_auto: now + Duration::from_secs(12),
-            next_job: Some(now),
+            next_job: armada.then_some(now),
             polling: false,
             submitting: false,
             expected: None,
@@ -292,11 +298,18 @@ impl Center {
             restart: None,
         }
     }
+    pub fn armada_supported(&self) -> bool {
+        self.armada
+    }
+
     pub fn attach_frontend(&mut self, paths: &Paths) {
         self.frontend
             .attach(paths, self.writable, self.prefs.last_frontend);
     }
     pub fn candidate(&self) -> Option<&os::Candidate> {
+        if !self.armada {
+            return None;
+        }
         self.prefs
             .system
             .as_ref()
@@ -312,6 +325,9 @@ impl Center {
     }
     pub fn last(&self, system: bool) -> Option<i64> {
         if system {
+            if !self.armada {
+                return None;
+            }
             self.prefs
                 .system
                 .as_ref()
@@ -329,12 +345,12 @@ impl Center {
         self.prefs.schedule
     }
     pub fn unverified_deployment(&self) -> bool {
-        self.prefs.deployment.as_ref().is_some_and(|target| {
-            self.system
-                .local
-                .as_ref()
-                .is_some_and(|l| l.pending.is_some() && l.pending_digest.as_ref() != Some(target))
-        })
+        self.armada
+            && self.prefs.deployment.as_ref().is_some_and(|target| {
+                self.system.local.as_ref().is_some_and(|local| {
+                    local.pending.is_some() && local.pending_digest.as_ref() != Some(target)
+                })
+            })
     }
     pub fn notify(&self) -> bool {
         self.prefs.notify
@@ -370,9 +386,10 @@ impl Center {
             .is_ok()
     }
     pub fn active(&self) -> bool {
-        self.submitting
-            || self.expected.is_some()
-            || self.job.as_ref().is_some_and(|j| j.state == "running")
+        self.armada
+            && (self.submitting
+                || self.expected.is_some()
+                || self.job.as_ref().is_some_and(|j| j.state == "running"))
     }
     pub fn prevent_sleep(&self) -> bool {
         self.active() || self.frontend.writing() || self.restart.is_some() || self.steam_updating()
@@ -384,9 +401,12 @@ impl Center {
         )
     }
     pub fn system_busy(&self) -> bool {
-        self.active() || self.system.busy() || self.frontend.writing()
+        self.frontend.writing() || self.active() || (self.armada && self.system.busy())
     }
     pub fn system_status(&self) -> Option<String> {
+        if !self.armada {
+            return None;
+        }
         if self.submitting {
             return Some("正在提交".into());
         }
@@ -433,7 +453,7 @@ impl Center {
         })
     }
     pub fn os_probe(&mut self, req: Request) {
-        if self.active() || !self.system.begin(req) {
+        if !self.armada || self.active() || !self.system.begin(req) {
             return;
         }
         self.next_job = Some(Instant::now());
@@ -481,7 +501,7 @@ impl Center {
         }
     }
     pub fn invalidate(&mut self, system: bool, client: bool) {
-        if system {
+        if self.armada && system {
             self.system.invalidate();
         }
         if client {
@@ -489,6 +509,9 @@ impl Center {
         }
     }
     pub fn submit(&mut self, proposal: Proposal) {
+        if !self.armada {
+            return;
+        }
         if !self.writable
             || self.system_busy()
             || self.system.local.as_ref() != Some(&proposal.local)
@@ -525,13 +548,15 @@ impl Center {
         let now = db::now();
         let sched = self.schedule();
         self.frontend.auto(sched);
-        if sched.due(
-            self.last(true)
-                .unwrap_or_default()
-                .max(self.system.last_attempt),
-            now,
-            !self.system.checked_this_boot,
-        ) {
+        if self.armada
+            && sched.due(
+                self.last(true)
+                    .unwrap_or_default()
+                    .max(self.system.last_attempt),
+                now,
+                !self.system.checked_this_boot,
+            )
+        {
             self.os_probe(Request::Automatic)
         }
         if sched.due(
@@ -593,7 +618,9 @@ impl Center {
         if self.writable && now >= self.next_auto {
             if self.warmup {
                 self.warmup = false;
-                if self.prefs.deployment.is_some() || self.schedule() != Schedule::Off {
+                if self.armada
+                    && (self.prefs.deployment.is_some() || self.schedule() != Schedule::Off)
+                {
                     self.os_probe(Request::Local);
                 }
                 if self.schedule() != Schedule::Off {
@@ -605,7 +632,8 @@ impl Center {
                 self.auto(home);
             }
         }
-        if self.writable
+        if self.armada
+            && self.writable
             && !self.submitting
             && !self.polling
             && self.next_job.is_some_and(|t| now >= t)
@@ -633,6 +661,9 @@ impl Center {
 
 impl Core {
     pub(super) fn update_notice(&mut self, system: bool, body: &str) {
+        if system && !self.updater.armada_supported() {
+            return;
+        }
         self.banner(Toast {
             id: if system { SYSTEM } else { CLIENT }.into(),
             title: if system {
@@ -646,6 +677,9 @@ impl Core {
         });
     }
     pub(super) fn update_task(&mut self, system: bool) -> Result<()> {
+        if system && !self.updater.armada_supported() {
+            return Ok(());
+        }
         if self
             .pages
             .view(Role::Home)
@@ -718,6 +752,14 @@ impl Core {
             let mut save = false;
             let mut notice = None;
             let u = &mut self.updater;
+            if !u.armada_supported()
+                && matches!(
+                    &reply,
+                    Reply::System(_) | Reply::Accepted(_, _) | Reply::Job(_, _)
+                )
+            {
+                continue;
+            }
             match reply {
                 Reply::System(r) => {
                     let old = u.candidate().map(|c| c.digest.clone());

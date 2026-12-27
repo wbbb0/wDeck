@@ -157,15 +157,17 @@ impl Core {
             .and_then(|s| s.to_str())
             .unwrap_or(env!("CARGO_PKG_VERSION"));
         let mut page = Page::new("updates", "更新");
-        page.push(
-            Field::new("armada", "Armada 系统")
-                .section("系统与应用")
-                .value(self.armada_summary())
-                .note(u.system.local.as_ref().map_or_else(
-                    || u.system.error.clone(),
-                    |l| format!("{} · {}", channel(&l.channel), l.current),
-                )),
-        );
+        if u.armada_supported() {
+            page.push(
+                Field::new("armada", "Armada 系统")
+                    .section("系统与应用")
+                    .value(self.armada_summary())
+                    .note(u.system.local.as_ref().map_or_else(
+                        || u.system.error.clone(),
+                        |l| format!("{} · {}", channel(&l.channel), l.current),
+                    )),
+            );
+        }
         page.push(
             Field::new("client", "Steam 客户端")
                 .glyph("steam")
@@ -193,9 +195,12 @@ impl Core {
         self.runtime_fields(&mut page);
         page.push(Field::new("preferences", "更新设置").section("其他"));
         page.push(Field::new("updates.diagnostics", "本机诊断"));
-        page.push(check_button(
-            (u.system.checking() || u.active()) && u.client.checking(),
-        ));
+        let all_checking = if u.armada_supported() {
+            (u.system.checking() || u.active()) && u.client.checking()
+        } else {
+            u.client.checking() && u.frontend.busy()
+        };
+        page.push(check_button(all_checking));
         page
     }
     fn armada_page(&self) -> Page {
@@ -396,6 +401,9 @@ impl Core {
     pub(super) fn update_page(&self, screen: &Screen) -> Page {
         let u = &self.updater;
         match screen {
+            Screen::Armada | Screen::Confirm(_) if !u.armada_supported() => {
+                Page::new("updates.system", "系统更新").note("系统更新由当前发行版管理")
+            }
             Screen::Hub => self.hub(),
             Screen::Armada => self.armada_page(),
             Screen::Steam => self.steam_page(),
@@ -461,6 +469,12 @@ impl Core {
         if r != Role::Home {
             return Ok(());
         }
+        if !self.updater.armada_supported()
+            && (matches!(screen, Screen::Armada | Screen::Confirm(_))
+                || (screen == &Screen::Hub && key == "armada"))
+        {
+            return if key == "cancel" { self.pop(r) } else { Ok(()) };
+        }
         match (screen, key) {
             (_, "cancel") => return self.pop(r),
             (Screen::Hub, "version.wdeck") => return self.push(r, View::Updates(Screen::Frontend)),
@@ -494,7 +508,7 @@ impl Core {
                 if screen == &Screen::Hub {
                     self.updater.frontend.request(Request::Check);
                 }
-                if screen != &Screen::Steam {
+                if self.updater.armada_supported() && screen != &Screen::Steam {
                     self.updater.job_error.clear();
                     self.updater.os_probe(Request::Check);
                 }

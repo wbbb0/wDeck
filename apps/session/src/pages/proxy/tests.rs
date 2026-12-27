@@ -113,6 +113,79 @@ fn bypass_draft_discard_and_failed_save_never_publish() {
 }
 
 #[test]
+fn ally_proxy_hides_vendor_assignment_and_explains_legacy_profile_protection() {
+    const CASE: &str = "WDECK_TEST_ALLY_PROXY_PAGE";
+    if std::env::var_os(CASE).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pages::proxy::tests::ally_proxy_hides_vendor_assignment_and_explains_legacy_profile_protection",
+            ])
+            .env(CASE, "1")
+            .env("WDECK_PLATFORM", "gamescope-x86_64")
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("XDG_DATA_HOME", home.path().join("share"))
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        return;
+    }
+
+    let path = std::path::PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap())
+        .join("wdeck/proxy.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut legacy = Settings::default();
+    let id = legacy
+        .put_profile(None, "Imported", "http://proxy.test:8080")
+        .unwrap();
+    let mut wire = serde_json::to_value(&legacy).unwrap();
+    wire["armada_update_profile"] = serde_json::json!(&id);
+    std::fs::write(path, serde_json::to_vec(&wire).unwrap()).unwrap();
+
+    let mut state = State {
+        settings: Some(Settings::load().unwrap()),
+        ..State::default()
+    };
+    let page = state.page();
+    assert!(page.field("proxy.armada").is_none());
+    assert_eq!(
+        page.field("proxy.system").unwrap().label,
+        "wDeck 启动的应用代理"
+    );
+    assert!(page
+        .field("proxy.system")
+        .unwrap()
+        .detail
+        .contains("仅适用于"));
+    assert!(page.field("proxy.steam").unwrap().detail.contains("仅用于"));
+    assert!(page.field("proxy.wdeck").is_some());
+    assert!(state.act("proxy.armada", "0").unwrap().is_none());
+
+    let Some(Request::Save(change)) = state.act("proxy.system", "1").unwrap() else {
+        panic!("local app proxy must be configurable");
+    };
+    let Reply::Saved(saved) = Request::Save(change).run() else {
+        panic!("local app proxy must save without desktop hook approval");
+    };
+    assert!(saved.managed(Scope::System));
+    assert_eq!(saved.selected(Scope::Armada), Some(id.as_str()));
+    state.settings = Some(saved);
+    enter(&mut state, "profiles", "");
+    enter(&mut state, &format!("profile.{id}"), "");
+    let page = state.page();
+    let delete = page.field("delete").unwrap();
+    assert!(delete.disabled);
+    assert_eq!(delete.unavailable, LEGACY_ARMADA_REFERENCE);
+}
+
+#[test]
 fn invalid_values_stay_out_of_the_saved_catalog() {
     let mut state = state();
     enter(&mut state, "profiles", "");

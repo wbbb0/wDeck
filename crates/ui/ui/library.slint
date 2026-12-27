@@ -158,7 +158,7 @@ export component RecentHero inherits Rectangle {
     more-btn:=Pill {interactive:root.interactive;visible:!root.library-entry;x:play-btn.x + play-btn.width + 12*Palette.u;y:play-btn.y;over-art:true;
         press-target:root.game-id;prompt:"Y";label:"更多操作";hit=>{root.action("HeroOptions");}}
     stop-btn:=Pill {interactive:root.interactive && root.stoppable;visible:root.stoppable;
-        x:more-btn.x + more-btn.width + 12*Palette.u;y:play-btn.y;width:116*Palette.u;over-art:true;
+        x:more-btn.x + more-btn.width + 12*Palette.u;y:play-btn.y;over-art:true;
         press-target:root.game-id;prompt:"Select";label:"停止";hit=>{root.action("HeroStop");}}
 }
 

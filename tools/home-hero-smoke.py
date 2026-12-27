@@ -200,6 +200,14 @@ def visited_and_stop(app, out, tmp):
         key("Up", "Right", "Right", "Return")
         expect("active", "Stop")
         frame = ui["screenshot"](out, "hero-stop")
+        # The long Select keycap and the two label characters must be
+        # separated, even on fonts with wider Latin glyphs. Exclude the ring.
+        content = frame.crop(ui["header_coordinates"](frame, (298, 249, 393, 277)))
+        ink = [x for x in range(content.width)
+               if any(min(content.getpixel((x, y))) > 120 for y in range(content.height))]
+        scale = content.width / 95
+        assert any(b - a > 4 * scale and a - ink[0] > 30 * scale and ink[-1] - b > 20 * scale
+                   for a, b in zip(ink, ink[1:])), "Select overlaps Stop or the label is clipped"
         xd("mousemove", *ui["header_coordinates"](frame, (354, 264)), "click", 1)
         expect("active", "Stop")
 

@@ -1,0 +1,738 @@
+//! Signed release selection is separate from the vendor system updater.
+//! All I/O runs off the event loop. Only this session can approve the last step.
+use super::{route, Request, Schedule, Scope};
+use crate::{db, update_guard, Paths};
+use crossbeam_channel::{bounded, Receiver, Sender};
+use serde::{Deserialize, Serialize};
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::{fs::MetadataExt, process::CommandExt};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
+
+const ERROR: &str = "未能核对版本，请检查安装文件";
+const CHANGED: &str = "版本或来源已变化，请重新检查";
+const CANCELLED: &str = "操作已取消，启动版本未更改";
+type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Action {
+    Inspect,
+    Check,
+    Install,
+    Rollback,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct Proposal {
+    pub action: Action,
+    pub proof: String,
+    pub target: String,
+    pub bytes: Option<u64>,
+    pub withdraw: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Status {
+    pub selected: String,
+    pub channel: String,
+    pub previous: Option<String>,
+    rollback: Option<String>,
+    pub candidate: Option<String>,
+    install: Option<String>,
+    pub size: Option<u64>,
+}
+
+fn valid_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 80
+        && tag.as_bytes()[0].is_ascii_alphanumeric()
+        && tag
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+}
+
+impl Status {
+    fn checked(self) -> Result<Self> {
+        let proof = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if !valid_tag(&self.selected)
+            || !valid_tag(&self.channel)
+            || self
+                .previous
+                .iter()
+                .chain(self.candidate.iter())
+                .any(|s| !valid_tag(s))
+            || self
+                .rollback
+                .iter()
+                .chain(self.install.iter())
+                .any(|s| !proof(s))
+            || self.previous.is_some() != self.rollback.is_some()
+            || self.candidate.is_some() != self.install.is_some()
+            || self.candidate.is_some() != self.size.is_some()
+            || self
+                .size
+                .is_some_and(|bytes| bytes == 0 || bytes > 256 * 1024 * 1024)
+        {
+            return Err(ERROR);
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum Message {
+    Progress { bytes: u64 },
+    Verifying,
+    Ready { proof: String },
+    Status(Status),
+    Error { code: String },
+}
+
+fn reason(code: &str) -> &'static str {
+    match code {
+        "unconfigured" => "未配置可信发布源，请先由发行方绑定公钥和频道",
+        "unmanaged" => "请从正式安装的 wDeck 中检查更新",
+        "state" => "本机更新记录与安装不一致，请重新核对可信版本",
+        "source" => "无法读取更新源，请检查网络、代理或发布目录",
+        "signature" => "发布签名无效，已停止更新",
+        "incompatible" => "版本、架构或游戏库不兼容，请使用独立安装器",
+        "expired" => "发布清单已过期或时间异常，请核对系统时间",
+        "checksum" | "size" => "安装包不完整或校验失败，请重新检查",
+        "older" => "发布序号早于本机记录，或同一序号内容已变化",
+        "busy" => "另一个安装任务正在运行，请稍后重试",
+        "scratch" => "更新暂存目录已变化，请检查后再试",
+        "space" => "本机存储空间不足，请先清理空间",
+        "cancelled" => CANCELLED,
+        "conflict" => "同名版本已存在，无法安全替换",
+        "changed" => CHANGED,
+        _ => ERROR,
+    }
+}
+
+enum Reply {
+    Progress(u64),
+    Verifying,
+    Ready(Sender<bool>),
+    Complete(Box<Outcome>),
+}
+struct Outcome {
+    result: Result<Status>,
+    local: Option<Status>,
+}
+impl Reply {
+    fn complete(result: Result<Status>, local: Option<Status>) -> Self {
+        Self::Complete(Box::new(Outcome { result, local }))
+    }
+}
+struct Process(Child);
+impl Drop for Process {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            // The child is the leader of a dedicated process group.
+            let group = -(self.0.id() as i32);
+            unsafe {
+                libc::kill(group, libc::SIGTERM);
+            }
+            let end = Instant::now() + Duration::from_millis(900);
+            while Instant::now() < end {
+                if self.0.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            unsafe {
+                libc::kill(group, libc::SIGKILL);
+            }
+            let _ = self.0.wait();
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Installation {
+    root: PathBuf,
+    home: PathBuf,
+    data: PathBuf,
+    library: [u64; 2],
+}
+
+impl Installation {
+    fn identify(paths: &Paths) -> Option<Self> {
+        let root = paths.bin.parent()?;
+        if root.parent()? != paths.home.join(".local/share/wdeck/releases")
+            || !valid_tag(root.file_name()?.to_str()?)
+        {
+            return None;
+        }
+        let meta = paths.data.join("library.sqlite").symlink_metadata().ok()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return None;
+        }
+        Some(Self {
+            root: root.to_owned(),
+            home: paths.home.clone(),
+            data: paths.data.parent()?.to_owned(),
+            library: [meta.dev(), meta.ino()],
+        })
+    }
+
+    fn command(&self) -> Command {
+        let mut c = Command::new("/usr/bin/python3");
+        c.args(["-I", "-B"])
+            .arg(self.root.join("platform/armada/wdeck-update.py"))
+            .env_clear()
+            .env("HOME", &self.home)
+            .env("XDG_DATA_HOME", &self.data)
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C.UTF-8")
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let parent = std::process::id();
+        // No filesystem or allocator calls in the forked child.
+        unsafe {
+            c.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::getppid() as u32 != parent {
+                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+        c
+    }
+}
+
+struct Job {
+    install: Installation,
+    request: Action,
+    proposal: Option<Proposal>,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<Reply>,
+}
+impl Job {
+    fn stop(&self, start: Instant, committed: bool) -> Result<()> {
+        let deadline = if self.proposal.is_some() { 1350 } else { 48 };
+        if start.elapsed() >= Duration::from_secs(deadline) {
+            return Err("操作超时，请稍后重试");
+        }
+        if !committed && self.cancel.load(Ordering::Acquire) {
+            return Err(CANCELLED);
+        }
+        Ok(())
+    }
+
+    fn ready(&self, proof: &str, start: Instant) -> Result<()> {
+        if self.proposal.as_ref().is_none_or(|p| p.proof != proof) {
+            return Err(CHANGED);
+        }
+        // Vendor checks may perform I/O. Only signal the UI thread for the
+        // short-lived grant after they have completed.
+        update_guard::check().map_err(|_| "请先确认系统更新已结束")?;
+        let (give, take) = bounded(1);
+        self.tx
+            .send_timeout(Reply::Ready(give), Duration::from_millis(500))
+            .map_err(|_| CANCELLED)?;
+        if !take.recv_timeout(Duration::from_secs(2)).unwrap_or(false) {
+            return Err(CANCELLED);
+        }
+        self.stop(start, false)
+    }
+
+    fn perform(&self) {
+        let result = self.run();
+        // Failure can follow an accepted manifest, staging or an interrupted
+        // link switch. Always obtain a fresh local decision, even offline.
+        let local = if result.is_err() && self.request != Action::Inspect {
+            Self {
+                request: Action::Inspect,
+                install: self.install.clone(),
+                proposal: None,
+                tx: self.tx.clone(),
+                cancel: Arc::new(AtomicBool::new(false)),
+            }
+            .run()
+            .ok()
+        } else {
+            None
+        };
+        let _ = self.tx.send(Reply::complete(result, local));
+    }
+
+    fn run(&self) -> Result<Status> {
+        let start = Instant::now();
+        let mut cmd = self.install.command();
+        if matches!(self.request, Action::Check | Action::Install) {
+            route(Scope::Wdeck)
+                .map_err(|_| "代理设置不可用，请重新选择")?
+                .apply(&mut cmd);
+        }
+        if self.proposal.is_some() {
+            update_guard::check().map_err(|_| "请先确认系统更新已结束")?;
+        }
+        self.stop(start, false)?;
+        let mut child = Process(cmd.spawn().map_err(|_| ERROR)?);
+        let mut input = child.0.stdin.take().ok_or(ERROR)?;
+        let mut output = child.0.stdout.take().ok_or(ERROR)?;
+        let query = serde_json::json!({"op":self.request,"library":self.install.library,"proof":self.proposal.as_ref().map(|p| &p.proof)});
+        writeln!(input, "{query}").map_err(|_| ERROR)?;
+        let mut buffer = [0; 2048];
+        let mut line = Vec::with_capacity(256);
+        let mut committed = false;
+        let mut last = None;
+        let mut count = 0;
+        loop {
+            self.stop(start, committed)?;
+            let mut descriptor = libc::pollfd {
+                fd: output.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut descriptor, 1, 100) };
+            if ready == 0
+                || ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            if ready < 0 {
+                return Err(ERROR);
+            }
+            let size = output.read(&mut buffer).map_err(|_| ERROR)?;
+            if size == 0 {
+                break;
+            }
+            for &byte in &buffer[..size] {
+                if line.len() > 2048 || last.is_some() {
+                    return Err(ERROR);
+                }
+                if byte != b'\n' {
+                    line.push(byte);
+                    continue;
+                }
+                count += 1;
+                if count > 6000 {
+                    return Err(ERROR);
+                }
+                let message: Message = serde_json::from_slice(&line).map_err(|_| ERROR)?;
+                line.clear();
+                match message {
+                    Message::Progress { bytes }
+                        if !committed
+                            && self
+                                .proposal
+                                .as_ref()
+                                .and_then(|p| p.bytes)
+                                .is_some_and(|n| bytes <= n) =>
+                    {
+                        let _ = self.tx.try_send(Reply::Progress(bytes));
+                    }
+                    Message::Verifying if !committed => {
+                        let _ = self.tx.try_send(Reply::Verifying);
+                    }
+                    Message::Ready { proof } if !committed => {
+                        self.ready(&proof, start)?;
+                        writeln!(input, "{}", serde_json::json!({"commit":proof}))
+                            .map_err(|_| ERROR)?;
+                        committed = true;
+                    }
+                    Message::Status(status) if self.proposal.is_none() || committed => {
+                        let status = status.checked()?;
+                        if self
+                            .proposal
+                            .as_ref()
+                            .is_some_and(|p| p.target != status.selected)
+                        {
+                            return Err(CHANGED);
+                        }
+                        last = Some(status)
+                    }
+                    Message::Error { code } => return Err(reason(&code)),
+                    _ => return Err(ERROR),
+                }
+            }
+        }
+        if !line.is_empty() {
+            return Err(ERROR);
+        }
+        while child.0.try_wait().map_err(|_| ERROR)?.is_none() {
+            self.stop(start, committed)?;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !child.0.wait().is_ok_and(|s| s.success()) {
+            return Err(ERROR);
+        }
+        last.ok_or(ERROR)
+    }
+}
+
+struct Task {
+    request: Action,
+    proposal: Option<Proposal>,
+    cancel: Arc<AtomicBool>,
+    events: Receiver<Reply>,
+    automatic: bool,
+    check_after_inspect: bool,
+    committing: bool,
+}
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Frontend {
+    installation: Option<Installation>,
+    task: Option<Task>,
+    pub status: Option<Status>,
+    pub progress: String,
+    pub generation: u64,
+    pub message: String,
+    pub checked: bool,
+    pub last: i64,
+}
+
+pub(super) struct Changed {
+    pub message: Option<String>,
+    pub checked: bool,
+    pub progress_only: bool,
+}
+impl Frontend {
+    pub fn attach(&mut self, paths: &Paths, writable: bool, last: i64) {
+        self.installation = writable.then(|| Installation::identify(paths)).flatten();
+        self.last = last;
+    }
+    pub fn running(&self) -> Option<&str> {
+        self.installation.as_ref()?.root.file_name()?.to_str()
+    }
+    pub fn writing(&self) -> bool {
+        self.task.as_ref().is_some_and(|t| t.proposal.is_some())
+    }
+    pub fn busy(&self) -> bool {
+        self.task.is_some()
+    }
+
+    pub fn cancellable(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(|t| !t.committing && !t.cancel.load(Ordering::Acquire))
+    }
+    pub fn cancel(&mut self) {
+        if let Some(t) = self.task.as_ref().filter(|t| !t.committing) {
+            t.cancel.store(true, Ordering::Release);
+            self.progress = "正在取消".into();
+        }
+    }
+    pub fn offer(&self, rollback: bool) -> Option<Proposal> {
+        let status = self.status.as_ref()?;
+        let withdraw = Some(status.selected.as_str()) != self.running();
+        if rollback {
+            Some(Proposal {
+                action: Action::Rollback,
+                proof: status.rollback.clone()?,
+                target: status.previous.clone()?,
+                bytes: None,
+                withdraw,
+            })
+        } else if !withdraw {
+            Some(Proposal {
+                action: Action::Install,
+                proof: status.install.clone()?,
+                target: status.candidate.clone()?,
+                bytes: status.size,
+                withdraw: false,
+            })
+        } else {
+            None
+        }
+    }
+    fn begin(&mut self, action: Action, proposal: Option<Proposal>, automatic: bool) {
+        if self.busy() {
+            return;
+        }
+        let Some(install) = self.installation.clone() else {
+            return;
+        };
+        let (tx, events) = bounded(8);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = Job {
+            install,
+            request: action.clone(),
+            proposal: proposal.clone(),
+            cancel: cancel.clone(),
+            tx,
+        };
+        if std::thread::Builder::new()
+            .name("wdeck-release".into())
+            .spawn(move || {
+                job.perform();
+            })
+            .is_err()
+        {
+            self.message = "无法启动检查任务".into();
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.progress = match action {
+            Action::Inspect => "读取本机版本",
+            Action::Check => "正在检查更新",
+            Action::Install => "核对更新与剩余空间",
+            Action::Rollback => "正在核对本机版本",
+        }
+        .into();
+        self.message.clear();
+        self.task = Some(Task {
+            request: action,
+            proposal,
+            cancel,
+            events,
+            automatic,
+            check_after_inspect: false,
+            committing: false,
+        });
+    }
+    pub fn request(&mut self, req: Request) {
+        if let Some(t) = self.task.as_mut() {
+            if req == Request::Check
+                && t.request == Action::Inspect
+                && !t.cancel.load(Ordering::Acquire)
+            {
+                t.check_after_inspect = true;
+            }
+            return;
+        }
+        if req == Request::Local && self.status.is_some() {
+            return;
+        }
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|s| self.running() != Some(s.selected.as_str()))
+        {
+            return;
+        }
+        let action = if req == Request::Local {
+            Action::Inspect
+        } else {
+            Action::Check
+        };
+        self.begin(action, None, req == Request::Automatic)
+    }
+    pub fn submit(&mut self, proposal: &Proposal) {
+        if self.busy() || self.offer(proposal.action == Action::Rollback).as_ref() != Some(proposal)
+        {
+            self.message = CHANGED.into();
+            return;
+        }
+        self.begin(proposal.action.clone(), Some(proposal.clone()), false)
+    }
+    pub fn auto(&mut self, schedule: Schedule) {
+        if self.running().is_some() && schedule.due(self.last, db::now(), !self.checked) {
+            self.request(Request::Automatic);
+        }
+    }
+
+    pub(super) fn poll(&mut self, allow: bool) -> Option<Changed> {
+        let task = self.task.as_mut()?;
+        let reply = match task.events.try_recv() {
+            Ok(value) => value,
+            Err(crossbeam_channel::TryRecvError::Empty) => return None,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => Reply::complete(Err(ERROR), None),
+        };
+        let mut effect = Changed {
+            progress_only: matches!(reply, Reply::Progress(_) | Reply::Verifying),
+            message: None,
+            checked: false,
+        };
+        match reply {
+            Reply::Progress(_) | Reply::Verifying if task.cancel.load(Ordering::Acquire) => {}
+            Reply::Progress(bytes) => {
+                if let Some(n) = task.proposal.as_ref().and_then(|p| p.bytes) {
+                    self.progress = format!(
+                        "正在下载 · {}% · {} / {} MiB",
+                        bytes.saturating_mul(100) / n,
+                        bytes / 1048576,
+                        n.div_ceil(1048576)
+                    );
+                }
+            }
+            Reply::Verifying => self.progress = "正在校验安装包".into(),
+            Reply::Ready(permit) => {
+                let grant = allow
+                    && task.proposal.is_some()
+                    && !task.committing
+                    && !task.cancel.load(Ordering::Acquire)
+                    && !crate::STOP.load(Ordering::Acquire);
+                if permit.try_send(grant).is_ok() && grant {
+                    task.committing = true;
+                    self.progress = "正在选择启动版本".into();
+                }
+            }
+            Reply::Complete(outcome) => {
+                let Outcome { result, local } = *outcome;
+                let task = self.task.take().unwrap();
+                self.progress.clear();
+                let previous = self.status.as_ref().and_then(|s| s.candidate.clone());
+                if task.request == Action::Check {
+                    self.checked = true;
+                    self.last = db::now();
+                    effect.checked = true;
+                }
+                match result {
+                    Err(reason) => {
+                        self.message = reason.into();
+                        self.status = local;
+                        if task.committing {
+                            self.message = "请核对下次启动版本，切换结果需要确认".into();
+                        }
+                        if task.proposal.is_some() {
+                            effect.message = Some(self.message.clone());
+                        }
+                    }
+                    Ok(status) => {
+                        if task.proposal.is_some() {
+                            self.message = if self.running() == Some(&status.selected) {
+                                "已撤回，继续使用当前版本".into()
+                            } else {
+                                format!("下次启动将使用 {}", status.selected)
+                            };
+                            effect.message = Some(self.message.clone());
+                        } else if let Some(tag) = &status.candidate {
+                            if task.automatic && previous.as_ref() != Some(tag) {
+                                effect.message = Some(format!("可更新至 {tag}"));
+                            }
+                        } else if task.request == Action::Check {
+                            self.message = "已是最新版本".into();
+                        }
+                        self.status = Some(status);
+                        if task.check_after_inspect && !task.cancel.load(Ordering::Acquire) {
+                            self.request(Request::Check);
+                        }
+                    }
+                }
+            }
+        }
+        Some(effect)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (Frontend, Sender<Reply>) {
+        let (sender, events) = bounded(8);
+        let status = Status {
+            selected: "A".into(),
+            channel: "test".into(),
+            previous: Some("old".into()),
+            rollback: Some("e".repeat(64)),
+            candidate: Some("B".into()),
+            install: Some("c".repeat(64)),
+            size: Some(16),
+        };
+        let mut f = Frontend {
+            installation: Some(Installation {
+                root: "releases/A".into(),
+                home: "/unused".into(),
+                data: "/unused".into(),
+                library: [0, 0],
+            }),
+            status: Some(status),
+            ..Default::default()
+        };
+        f.task = Some(Task {
+            request: Action::Install,
+            proposal: f.offer(false),
+            events,
+            automatic: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            check_after_inspect: false,
+            committing: false,
+        });
+        (f, sender)
+    }
+    #[test]
+    fn proof_and_grant_are_bound_to_the_proposal() {
+        let (mut f, sender) = fixture();
+        assert!(f.writing());
+        let stale = f.offer(false).unwrap();
+        let (give, take) = bounded(1);
+        sender.send(Reply::Ready(give)).unwrap();
+        f.poll(false);
+        assert!(!take.recv().unwrap());
+        f.cancel();
+        let (give, take) = bounded(1);
+        sender.send(Reply::Ready(give)).unwrap();
+        f.poll(true);
+        assert!(!take.recv().unwrap());
+        let mut local = f.status.clone().unwrap();
+        local.candidate = None;
+        local.install = None;
+        local.size = None;
+        sender
+            .send(Reply::complete(Err(CANCELLED), Some(local)))
+            .unwrap();
+        f.poll(true);
+        assert!(!f.writing());
+        assert!(f.offer(true).is_some());
+        f.submit(&stale);
+        assert_eq!(f.message, CHANGED);
+        assert!(!f.busy());
+    }
+    #[test]
+    fn committed_task_cannot_be_cancelled_or_reentered() {
+        let (mut f, sender) = fixture();
+        let (give, take) = bounded(1);
+        sender.send(Reply::Ready(give)).unwrap();
+        f.poll(true);
+        assert!(take.recv().unwrap());
+        f.cancel();
+        assert!(!f.cancellable());
+        assert!(!f.task.as_ref().unwrap().cancel.load(Ordering::Acquire));
+        let (give, take) = bounded(1);
+        sender.send(Reply::Ready(give)).unwrap();
+        f.poll(true);
+        assert!(!take.recv().unwrap());
+        let mut switched = f.status.take().unwrap();
+        switched.previous = Some("A".into());
+        switched.selected = "B".into();
+        sender.send(Reply::complete(Ok(switched), None)).unwrap();
+        assert!(f.poll(true).unwrap().message.is_some());
+        assert!(f.offer(false).is_none());
+        assert!(f.offer(true).unwrap().withdraw);
+        f.request(Request::Automatic);
+        assert!(!f.busy());
+    }
+
+    #[test]
+    fn automatic_check_notifies_once_and_never_installs() {
+        let (mut f, sender) = fixture();
+        let task = f.task.as_mut().unwrap();
+        task.automatic = true;
+        task.proposal = None;
+        task.request = Action::Check;
+        let status = f.status.take().unwrap();
+        sender.send(Reply::complete(Ok(status), None)).unwrap();
+        let change = f.poll(true).unwrap();
+        assert!(change.checked && change.message.is_some());
+        assert!(!f.busy());
+        f.auto(Schedule::Startup);
+        assert!(!f.busy());
+        let mut invalid = f.status.take().unwrap();
+        invalid.candidate = Some("outside/root".into());
+        assert!(invalid.checked().is_err());
+    }
+}

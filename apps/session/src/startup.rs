@@ -83,6 +83,10 @@ impl Core {
         {
             return Ok(());
         }
+        if self.updater.frontend.writing() {
+            self.inform("请等待 wDeck 更新准备完成");
+            return self.render_page(role);
+        }
         if self.workers.queue(Work::Startup(Some(enabled))) {
             self.control.startup.pending = Some(Request::Set(enabled));
         } else {

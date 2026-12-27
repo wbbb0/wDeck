@@ -472,11 +472,13 @@ impl Core {
         workers.queue(Work::Status);
         let notices = notices::Notices::open(paths.platform.join("notifications.py"), managed);
         ui.start(&paths.bin, Role::Home, &theme, &status)?;
+        let mut updater = updater::Center::new(&db, managed);
+        updater.attach_frontend(&paths);
         let mut core = Self {
             paths,
             managed,
             pause: pause::State::new(db::preference(&db, "game-pause")?.unwrap_or_default()),
-            updater: updater::Center::new(&db, managed),
+            updater,
             db,
             theme,
             status,

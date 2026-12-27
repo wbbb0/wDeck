@@ -247,6 +247,9 @@ impl Core {
         p
     }
     pub(crate) fn busy(&self) -> bool {
+        self.updater.frontend.writing() || self.busy_except_frontend()
+    }
+    pub(crate) fn busy_except_frontend(&self) -> bool {
         self.disk.busy()
             || self.updater.active()
             || self.run.steam_starting
@@ -289,8 +292,11 @@ impl Core {
             ])
     }
 
+    fn power_blocked(&self, key: &str) -> bool {
+        self.updater.frontend.writing() || (key != "sleep" && self.busy_except_frontend())
+    }
     pub(super) fn confirm_page(&self, key: &str) -> Page {
-        let blocked = self.busy() && key != "sleep";
+        let blocked = self.power_blocked(key);
         let message = if blocked {
             let items = self
                 .card_list()
@@ -741,7 +747,7 @@ impl Core {
         if self.control.leaving.is_some() {
             return Ok(());
         }
-        if self.busy() && key != "sleep" {
+        if self.power_blocked(key) {
             self.inform("请先结束正在运行的任务");
             return Ok(());
         }

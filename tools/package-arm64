@@ -61,11 +61,11 @@ for binary in "$stage/bin/"*; do
     LC_ALL=C readelf -h "$binary" | grep -Eq 'Machine: +AArch64$'
 done
 install -m 755 platform/armada/{arm,entry,enter,supervise,startup} "$stage/platform/armada/"
+install -m 644 tools/{wdeck-update.py,install-armada.py} "$stage/platform/armada/"
+printf 'armada-aarch64\n' > "$stage/platform/armada/build-target"
 printf '6\n' > "$stage/platform/armada/library-version"
 install -m 644 platform/armada/{notifications.py,handheld.py,controller.py,controller.sh,devices.json} "$stage/platform/armada/"
-if [[ -e platform/armada/buttons.py ]]; then
-    install -m 644 platform/armada/buttons.py "$stage/platform/armada/"
-fi
+install -m 644 platform/armada/buttons.py "$stage/platform/armada/"
 (
     cd "$stage"
     find bin licenses platform -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum >SHA256SUMS

@@ -8,6 +8,8 @@ mod quick_layout;
 mod sidebar_settings;
 mod system;
 mod update_center;
+#[cfg(test)]
+mod update_tests;
 mod updates;
 use super::*;
 pub(super) use quick_layout::QuickLayout;
@@ -138,6 +140,22 @@ impl Permit {
         scope: &Option<audio::Scope>,
         audio: &AudioStatus,
     ) -> bool {
+        if self.view == View::Updates(updater::Screen::Frontend)
+            && next.revision != 0
+            && next.revision == self.original
+        {
+            // Only keep cancel enabled across progress of this exact job.
+            let mut old = self.wire.clone();
+            old.revision = self.original;
+            if let (Some(a), Some(b)) = (
+                old.fields.iter_mut().find(|f| f.key == "frontend.progress"),
+                next.field("frontend.progress"),
+            ) {
+                a.value.clone_from(&b.value);
+                return old == *next;
+            }
+            return false;
+        }
         let quick = self.view == View::Shelf(ShelfTab::Controls);
         if !(quick || self.view == View::Device("audio".into()))
             || self.original != next.revision
@@ -588,9 +606,11 @@ impl Core {
             use updater::{Request, Screen};
             match &view {
                 View::Updates(Screen::Hub) => {
+                    self.updater.frontend.request(Request::Local);
                     self.updater.os_probe(Request::Local);
                     self.updater.client_probe(&self.paths.home, Request::Local);
                 }
+                View::Updates(Screen::Frontend) => self.updater.frontend.request(Request::Local),
                 View::Updates(Screen::Armada) => self.updater.os_probe(Request::Local),
                 View::Updates(Screen::Steam) => {
                     self.updater.client_probe(&self.paths.home, Request::Local)
@@ -1103,6 +1123,10 @@ impl Core {
         let Some((view, inner)) = self.pages.authorize(r, revision, key, &value) else {
             return Ok(());
         };
+        if self.updater.frontend.writing() && matches!(view, View::Import(_) | View::Saves(_)) {
+            self.inform("请等待 wDeck 更新准备完成");
+            return Ok(());
+        }
         if r == Role::Shell {
             if let Some(action) = sidebar_settings::SidebarAction::from_key(key) {
                 return self.open_sidebar_settings(revision, &view, action, &value);

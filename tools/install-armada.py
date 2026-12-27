@@ -24,6 +24,7 @@ FILES |= {"platform/armada/" + f for f in "arm entry supervise controller.sh con
 FILES |= {"bin/libunrar.so", "licenses/UnRAR.txt", "SHA256SUMS"}
 OPTIONAL = {"platform/armada/startup", "platform/armada/handheld.py", "platform/armada/library-version", "licenses/Tabler.txt", "platform/armada/buttons.py", "platform/armada/enter", "bin/wdeck-game-host"}
 OPTIONAL |= {"licenses/Dictionaries.txt", "licenses/WanaKana.txt"}
+OPTIONAL |= {"platform/armada/" + f for f in ("wdeck-update.py", "install-armada.py", "build-target")}
 OPTIONAL |= {"bin/wdeck-rar-recovery", "licenses/UnRAR-rs.txt"}
 OPTIONAL |= {"bin/wdeck-network-transfer", "licenses/curl.txt", "licenses/OpenSSL.txt", "licenses/zlib.txt"}
 DIRS = {"bin", "licenses", "platform", "platform/armada"}
@@ -61,7 +62,7 @@ def extract(stream, root):
             names.add(m.name)
     check(FILES <= names, "incomplete bundle")
 
-def verify(root):
+def verify(root, *, expected_tree=None, machine=None):
     # Validate the filesystem layout before reading anything through it.
     # Rollback operates on an existing directory which may have been edited.
     installed = set()
@@ -78,6 +79,9 @@ def verify(root):
             check(info.st_mode & stat.S_IXUSR and os.access(path, os.X_OK), "unexecutable file " + name)
         installed.add(name)
     check(FILES <= installed and (root/"SHA256SUMS").stat().st_size <= 16384, "incomplete release")
+    if expected_tree is not None:
+        check(hashlib.sha256((root/"SHA256SUMS").read_bytes()).hexdigest() == expected_tree,
+              "release is not the approved tree")
     seen = {"SHA256SUMS"}
     for line in (root / "SHA256SUMS").read_text(encoding="ascii").splitlines():
         digest, name = line.split("  ", 1)
@@ -88,7 +92,15 @@ def verify(root):
         with path.open("rb") as f:
             check(hashlib.file_digest(f, "sha256").hexdigest() == digest, "release hash mismatch")
     check(FILES <= seen and seen == installed, "unexpected files")
-    if os.uname().machine == "aarch64":
+    if machine is not None:
+        check(machine == os.uname().machine, "unexpected machine")
+        for f in (root/"bin").iterdir():
+            with f.open("rb") as binary:
+                header = binary.read(20)
+            check(header[:6] == b"\x7fELF\x02\x01" and
+                  int.from_bytes(header[18:20], "little") == {"aarch64": 183, "x86_64": 62}[machine],
+                  "invalid release architecture")
+    if machine is not None or os.uname().machine == "aarch64":
         for f in (root/"bin").iterdir():
             result = subprocess.run(["ldd", f], env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
                                     capture_output=True, check=True, timeout=8)

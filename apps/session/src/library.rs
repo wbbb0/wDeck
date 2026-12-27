@@ -540,8 +540,9 @@ impl Core {
         Ok(())
     }
     fn launch(&mut self, id: &str, action: Start, app: Option<u32>) -> Result<()> {
-        if (self.updater.active() || self.updater.restart.is_some())
-            && matches!(&action, Start::Steam { .. } | Start::Client)
+        if self.updater.frontend.writing()
+            || (self.updater.active() || self.updater.restart.is_some())
+                && matches!(&action, Start::Steam { .. } | Start::Client)
         {
             self.inform("请等待更新任务完成");
             return Ok(());
@@ -1242,6 +1243,7 @@ impl Core {
                 if restart
                     && ticket > Instant::now()
                     && !self.updater.active()
+                    && !self.updater.frontend.writing()
                     && !self.tasks.present("steam")
                     && self.control.leaving.is_none()
                 {

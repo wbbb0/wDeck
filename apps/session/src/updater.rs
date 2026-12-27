@@ -1,5 +1,6 @@
 //! Update workers report facts only. Authorization, UI and SQLite stay with the session.
 use super::*;
+pub(super) mod frontend;
 mod jobs;
 use pages::View;
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,8 @@ pub(super) enum Screen {
     Hub,
     Armada,
     Steam,
+    Frontend,
+    PrepareFrontend(frontend::Proposal),
     Preferences,
     Confirm(Box<Proposal>),
     OpenSteam(bool),
@@ -65,6 +68,7 @@ struct Preferences {
     system: Option<Cache<os::Candidate>>,
     client: Option<Cache<u64>>,
     deployment: Option<String>,
+    last_frontend: i64,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -74,6 +78,7 @@ impl Default for Preferences {
             system: None,
             client: None,
             deployment: None,
+            last_frontend: 0,
         }
     }
 }
@@ -238,6 +243,7 @@ pub(super) struct Center {
     tx: Sender<Reply>,
     rx: Receiver<Reply>,
     pub system: Source<os::Local>,
+    pub frontend: frontend::Frontend,
     pub client: Source<steam::Local>,
     prefs: Preferences,
     pub writable: bool,
@@ -268,6 +274,7 @@ impl Center {
                 .flatten()
                 .unwrap_or_default(),
             system: Source::default(),
+            frontend: frontend::Frontend::default(),
             client: Source::default(),
             writable,
             warmup: true,
@@ -284,6 +291,10 @@ impl Center {
             phase: None,
             restart: None,
         }
+    }
+    pub fn attach_frontend(&mut self, paths: &Paths) {
+        self.frontend
+            .attach(paths, self.writable, self.prefs.last_frontend);
     }
     pub fn candidate(&self) -> Option<&os::Candidate> {
         self.prefs
@@ -364,20 +375,16 @@ impl Center {
             || self.job.as_ref().is_some_and(|j| j.state == "running")
     }
     pub fn prevent_sleep(&self) -> bool {
-        self.active()
-            || self.restart.is_some()
-            || matches!(
-                self.phase,
-                Some(
-                    Phase::Downloading(_)
-                        | Phase::Installing
-                        | Phase::Verifying
-                        | Phase::Restarting
-                )
-            )
+        self.active() || self.frontend.writing() || self.restart.is_some() || self.steam_updating()
+    }
+    fn steam_updating(&self) -> bool {
+        matches!(
+            self.phase,
+            Some(Phase::Downloading(_) | Phase::Installing | Phase::Verifying | Phase::Restarting)
+        )
     }
     pub fn system_busy(&self) -> bool {
-        self.active() || self.system.busy()
+        self.active() || self.system.busy() || self.frontend.writing()
     }
     pub fn system_status(&self) -> Option<String> {
         if self.submitting {
@@ -517,6 +524,7 @@ impl Center {
     fn auto(&mut self, home: &std::path::Path) {
         let now = db::now();
         let sched = self.schedule();
+        self.frontend.auto(sched);
         if sched.due(
             self.last(true)
                 .unwrap_or_default()
@@ -652,7 +660,10 @@ impl Core {
             Screen::Steam
         };
         if let Some(View::Updates(current)) = self.pages.view(Role::Home) {
-            if matches!(current, Screen::Confirm(_) | Screen::OpenSteam(_)) {
+            if matches!(
+                current,
+                Screen::Confirm(_) | Screen::OpenSteam(_) | Screen::PrepareFrontend(_)
+            ) {
                 return self.go("home");
             }
             if current != Screen::Hub && current != target {
@@ -664,6 +675,42 @@ impl Core {
         }
         self.push(Role::Home, View::Updates(target))?;
         self.go("home")
+    }
+    pub(super) fn frontend_available(&self) -> bool {
+        !self.busy_except_frontend()
+            && self.control.leaving.is_none()
+            && !self.control.idle.sleep_in_progress(Instant::now())
+            && !self.updater.steam_updating()
+    }
+    fn poll_frontend(&mut self, render: &mut bool) {
+        if !self.updater.frontend.busy() {
+            return;
+        }
+        let allow = self.updater.frontend.writing() && self.frontend_available();
+        let writing = self.updater.frontend.writing();
+        while let Some(change) = self.updater.frontend.poll(allow) {
+            *render |= match self.pages.view(Role::Home) {
+                Some(View::Updates(Screen::Frontend)) => true,
+                Some(View::Updates(Screen::Hub)) => !change.progress_only,
+                _ => writing != self.updater.frontend.writing(),
+            };
+            if change.checked {
+                self.updater.prefs.last_frontend = self.updater.frontend.last;
+                if db::set(&self.db, "update_center", &self.updater.prefs).is_err() {
+                    self.inform("更新检查记录未能保存");
+                }
+            }
+            if let Some(message) = change.message {
+                if !change.checked || self.updater.notify() {
+                    self.banner(Toast {
+                        id: "updates.frontend".into(),
+                        title: "wDeck 更新".into(),
+                        body: message,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
     }
     pub(super) fn update_tick(&mut self) -> Result<()> {
         let mut render = false;
@@ -785,13 +832,16 @@ impl Core {
             }
             render = true;
         }
+        self.poll_frontend(&mut render);
         if self.control.leaving.is_none() {
             self.updater.maintain(&self.paths.home);
         }
         if render
             && matches!(
                 self.pages.view(Role::Home),
-                Some(View::Updates(Screen::Hub | Screen::Steam | Screen::Armada))
+                Some(View::Updates(
+                    Screen::Hub | Screen::Steam | Screen::Armada | Screen::Frontend
+                ))
             )
         {
             self.render_page(Role::Home)?;

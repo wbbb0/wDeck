@@ -175,7 +175,21 @@ impl Core {
                     |l| format!("{} · {}", l.channel, l.version),
                 )),
         );
-        page.push(row("version.wdeck", "wDeck", version));
+        let status = &u.frontend;
+        let note = if status.busy() {
+            "正在处理 · 查看进度".to_owned()
+        } else if let Some(next) = status.status.as_ref().filter(|s| s.selected != version) {
+            format!("下次启动 · {}", next.selected)
+        } else if let Some(tag) = status.status.as_ref().and_then(|s| s.candidate.as_ref()) {
+            format!("可更新至 {tag}")
+        } else {
+            status.message.clone()
+        };
+        page.push(
+            Field::new("version.wdeck", "wDeck")
+                .value(version)
+                .note(note),
+        );
         self.runtime_fields(&mut page);
         page.push(Field::new("preferences", "更新设置").section("其他"));
         page.push(Field::new("updates.diagnostics", "本机诊断"));
@@ -306,10 +320,78 @@ impl Core {
             Field::new(key, label)
                 .action()
                 .glyph("steam")
-                .unavailable_if(u.active() || u.restart.is_some(), "更新任务进行中"),
+                .unavailable_if(
+                    u.active() || u.frontend.writing() || u.restart.is_some(),
+                    "更新任务进行中",
+                ),
         );
         p.push(check_button(u.client.checking()));
         p
+    }
+    fn frontend_page(&self) -> Page {
+        let f = &self.updater.frontend;
+        let mut page = Page::new("updates.frontend", "wDeck 更新");
+        let Some(running) = f.running() else {
+            page.push(row(
+                "frontend.current",
+                "当前版本",
+                env!("CARGO_PKG_VERSION"),
+            ));
+            page.note = "开发和诊断会话不切换安装版本".into();
+            return page;
+        };
+        page.push(row("frontend.current", "正在运行", running));
+        let mut switched = false;
+        if let Some(status) = &f.status {
+            switched = status.selected != running;
+            if switched {
+                page.push(row("frontend.selected", "下次启动", &status.selected));
+            }
+            page.push(row("frontend.channel", "发布频道", &status.channel));
+            if let Some(offer) = f.offer(false) {
+                page.push(
+                    Field::new("frontend.install", "准备更新")
+                        .value(&offer.target)
+                        .note(format!(
+                            "{} · 下次启动生效",
+                            amount(offer.bytes.unwrap_or_default())
+                        ))
+                        .off(f.busy()),
+                );
+            }
+            if let Some(offer) = f.offer(true) {
+                page.push(
+                    Field::new(
+                        "frontend.rollback",
+                        if switched {
+                            "撤回切换"
+                        } else {
+                            "回退到上一版"
+                        },
+                    )
+                    .value(&offer.target)
+                    .off(f.busy()),
+                );
+            }
+        }
+        if f.busy() {
+            page.revision = f.generation;
+            page.push(row("frontend.progress", "更新任务", &f.progress));
+            if f.cancellable() {
+                page.push(Field::new("frontend.cancel", "取消任务"));
+            }
+        } else {
+            if !f.message.is_empty() {
+                page.note = f.message.clone();
+            }
+            if !switched {
+                page.push(check_button(false).note(format!(
+                    "上次检查 · {}",
+                    when((f.last > 0).then_some(f.last))
+                )));
+            }
+        }
+        page
     }
     pub(super) fn update_page(&self, screen: &Screen) -> Page {
         let u = &self.updater;
@@ -317,6 +399,30 @@ impl Core {
             Screen::Hub => self.hub(),
             Screen::Armada => self.armada_page(),
             Screen::Steam => self.steam_page(),
+            Screen::Frontend => self.frontend_page(),
+            Screen::PrepareFrontend(proposal) => {
+                let current = u.frontend.running().unwrap_or_default();
+                if proposal.withdraw {
+                    confirm(
+                        "撤回版本切换？",
+                        format!("下次仍启动 {current}，两个版本的文件都会保留。"),
+                        "撤回",
+                        false,
+                    )
+                } else if let Some(size) = proposal.bytes {
+                    confirm("准备 wDeck 更新？",format!("{current} → {} · 包大小 {}。首次准备需留 {}，下次启动生效，保留当前版。",proposal.target,amount(size),amount(size+320*1024*1024)),"准备更新",false)
+                } else {
+                    confirm(
+                        "回退 wDeck？",
+                        format!(
+                            "{current} → {}。下次启动生效，游戏库和存档保持不变。",
+                            proposal.target
+                        ),
+                        "回退",
+                        true,
+                    )
+                }
+            }
             Screen::Preferences => Page::new("updates.preferences", "更新设置").fields([
                 Field::new("frequency", "自动检查更新").choice(
                     ["关闭", "每次启动", "每天一次", "每周一次"],
@@ -357,6 +463,22 @@ impl Core {
         }
         match (screen, key) {
             (_, "cancel") => return self.pop(r),
+            (Screen::Hub, "version.wdeck") => return self.push(r, View::Updates(Screen::Frontend)),
+            (Screen::Frontend, "frontend.cancel") => self.updater.frontend.cancel(),
+            (Screen::Frontend, "frontend.install" | "frontend.rollback") => {
+                let Some(proposal) = self.updater.frontend.offer(key == "frontend.rollback") else {
+                    return Ok(());
+                };
+                return self.push(r, View::Updates(Screen::PrepareFrontend(proposal)));
+            }
+            (Screen::PrepareFrontend(proposal), "yes") => {
+                if !self.frontend_available() {
+                    self.inform("请先结束游戏、Steam 和正在进行的任务");
+                    return Ok(());
+                }
+                self.updater.frontend.submit(proposal);
+                return self.pop(r);
+            }
             (Screen::Hub, "armada") => return self.push(r, View::Updates(Screen::Armada)),
             (Screen::Hub, "client") => return self.push(r, View::Updates(Screen::Steam)),
             (Screen::Hub, "preferences") => {
@@ -367,7 +489,11 @@ impl Core {
             (Screen::Hub, "updates.check") => self.scan_runtimes(),
             (Screen::Preferences, "proxy") => return self.push(r, View::Proxy),
             (Screen::Preferences, _) => self.updater.option(&self.db, key, value)?,
+            (Screen::Frontend, "online") => self.updater.frontend.request(Request::Check),
             (Screen::Hub | Screen::Armada | Screen::Steam, "online") => {
+                if screen == &Screen::Hub {
+                    self.updater.frontend.request(Request::Check);
+                }
                 if screen != &Screen::Steam {
                     self.updater.job_error.clear();
                     self.updater.os_probe(Request::Check);
@@ -431,7 +557,10 @@ impl Core {
             }
             (Screen::OpenSteam(restart), "yes") => {
                 self.pop(r)?;
-                if self.updater.active() || self.control.leaving.is_some() {
+                if self.updater.active()
+                    || self.updater.frontend.writing()
+                    || self.control.leaving.is_some()
+                {
                     return Ok(());
                 }
                 if *restart {

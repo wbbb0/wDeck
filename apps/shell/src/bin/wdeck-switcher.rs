@@ -149,8 +149,6 @@ fn pause_hint(card: &Card) -> Option<&'static str> {
     card.pause_run.as_ref()?;
     Some(if card.paused {
         "恢复后台运行"
-    } else if card.foreground {
-        "暂停并返回主页"
     } else {
         "暂停运行"
     })
@@ -576,14 +574,14 @@ mod tests {
     }
 
     #[test]
-    fn pause_hint_depends_on_permission_state_and_focus() {
+    fn pause_hint_depends_on_permission_and_state_not_focus() {
         let mut card = Card {
             pause_run: Some("game-run".into()),
             ..Default::default()
         };
         assert_eq!(pause_hint(&card), Some("暂停运行"));
         card.foreground = true;
-        assert_eq!(pause_hint(&card), Some("暂停并返回主页"));
+        assert_eq!(pause_hint(&card), Some("暂停运行"));
         card.paused = true;
         assert_eq!(pause_hint(&card), Some("恢复后台运行"));
         card.pause_run = None;

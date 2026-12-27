@@ -203,7 +203,6 @@ claim_default() {
        ! -e "$ticket" && ! -L "$ticket" && ! -e "$drop_in" && ! -L "$drop_in" ]] || return 1
     record_boot automatic || return 1
     ticket_mode=once
-    ticket_oled=
 }
 
 entry_main() {
@@ -236,7 +235,6 @@ entry_main() {
            -x "$release/bin/wdeck-session" && -x "$release/bin/wdeck-performance-recover" ]] ||
             stock_fallback 'automatic entry is not supported on this installation'
         check_controller || stock_fallback 'stock controller is unavailable'
-        ticket_oled=$(find_oled || true)
     fi
     for try in {1..12}; do
         if session=$(local_session); then break; fi
@@ -255,8 +253,7 @@ entry_main() {
             stock_fallback 'could not publish the one-shot session'
     fi
     export WDECK_RUN_DIR="$entry_run_dir" WDECK_PATCHED_STEAM="$entry_run_dir/steam"
-    if [[ $panel_layout == single && $ticket_oled != "$HOME/.local/bin/odin-oled" ]]; then ticket_oled=; fi
-    export WDECK_SUPERVISOR="$armada_dir/supervise" WDECK_OLED_HELPER="$ticket_oled"
+    export WDECK_SUPERVISOR="$armada_dir/supervise"
     export WDECK_SESSION_ID="$session" WDECK_RELEASE_DIR="$release"
     unset WDECK_TRIAL WDECK_TIMING
     if [[ "$ticket_mode" == trial ]]; then

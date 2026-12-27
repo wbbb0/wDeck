@@ -71,6 +71,7 @@ done
 install -m 755 platform/armada/supervise "$stage/platform/armada/"
 if [[ "$arch" == arm64 ]]; then
     install -m 755 platform/armada/{arm,entry,enter,startup} "$stage/platform/armada/"
+    install -m 755 tools/armada-oled "$stage/platform/armada/"
     install -m 644 platform/armada/buttons.py "$stage/platform/armada/"
 else
     install -m 755 platform/armada/wdeck-login "$stage/platform/armada/"

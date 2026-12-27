@@ -122,11 +122,13 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 
 ### 插电调试暗屏
 
-在游戏模式或 wDeck 中使用。Pocket DS 的命令是 `pds-oled`，Odin 3 用 `odin-oled`。两台已部署的掌机都可以直接运行自己的命令。新设备可将随包提供的 `armada-oled` 安装为对应的文件名，例如在 Odin 3 上运行 `install -Dm700 armada-oled ~/.local/bin/odin-oled`。
+Pocket DS 和 Odin 3 在 wDeck 侧栏控制中心提供「插电调试暗屏」。开关默认关闭，设置随正式库保存。插电时开启或重新进入 wDeck 会先读取供电状态，等下次拔插后才触发。音量键、拔电或 Pocket DS 合盖会退出本次暗屏，侧栏开关保持原值。音量键唤醒后可手动再次暗屏，也可重新拔插电源。关闭开关即停止后续自动触发。
+
+首次安装带有自动调试暗屏的 ARM64 包时，使用随该版本交付的新版安装器。该安装器仍可验证没有此助手的旧 ARM64 包。手动暗屏在游戏模式和 wDeck 都可用。Pocket DS 的命令是 `pds-oled`，Odin 3 用 `odin-oled`。新设备可将随包的 `platform/armada/armada-oled` 安装为对应命令，例如 `install -Dm700 platform/armada/armada-oled ~/.local/bin/odin-oled`。
 
 - `odin-oled off ac` 在本次插电调试时保持主屏亮度为零。先保存实际使用的亮度，普通手柄操作不会点亮屏幕。只在游戏模式服务和 USB 电源都可用时启动。
 - `odin-oled status` 显示开关、亮度读数、保存值和供电状态。`odin-oled on` 手动恢复。按任一音量键或断开 USB 供电也会退出，音量键仍会调整音量。
-- 也可以指定分钟数，例如 `odin-oled off 15`。服务使用临时 systemd 用户单元，结束时恢复亮度。进入 wDeck 时只接续已开启的无限期插电保护。重启、拔电或按键退出后，再次插电不会自行开启。
+- 也可以指定分钟数，例如 `odin-oled off 15`。服务使用临时 systemd 用户单元，结束时恢复亮度。侧栏自动启动的暗屏随本次 wDeck 会话结束。手动启动的暗屏随原厂游戏模式服务重启而结束，随后恢复亮度。
 - 普通的闲置熄屏和调试暗屏各自保存亮度。屏幕已经因闲置熄灭时，先唤醒再进入调试暗屏。检查亮度设置之前先退出调试暗屏。
 
 ## 从源码构建

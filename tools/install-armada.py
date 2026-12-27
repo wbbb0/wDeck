@@ -27,13 +27,14 @@ OPTIONAL |= {"licenses/Dictionaries.txt", "licenses/WanaKana.txt"}
 OPTIONAL |= {"platform/armada/" + f for f in ("wdeck-update.py", "install-armada.py", "build-target")}
 OPTIONAL |= {"bin/wdeck-rar-recovery", "licenses/UnRAR-rs.txt"}
 OPTIONAL |= {"bin/wdeck-network-transfer", "licenses/curl.txt", "licenses/OpenSSL.txt", "licenses/zlib.txt"}
+ARM_OLED = {"platform/armada/armada-oled"}
 TARGETS = {"aarch64": "armada-aarch64", "x86_64": "gamescope-x86_64"}
 ELF_MACHINES = {"aarch64": 183, "x86_64": 62}
-ARM_ONLY = {"platform/armada/" + name for name in ("arm", "entry", "enter", "startup", "buttons.py")}
+ARM_ONLY = ARM_OLED | {"platform/armada/" + name for name in ("arm", "entry", "enter", "startup", "buttons.py")}
 X86_ONLY = {"platform/armada/" + name for name in ("ally.py", "ally.json", "compositor.py", "linux-entry.py", "wdeck-login", "wdeck.desktop")}
-ALLOWED = FILES | OPTIONAL | X86_ONLY
+ALLOWED = FILES | OPTIONAL | X86_ONLY | ARM_OLED
 DIRS = {"bin", "licenses", "platform", "platform/armada"}
-SCRIPTS = {"arm", "entry", "enter", "supervise", "startup", "wdeck-login"}
+SCRIPTS = {"arm", "entry", "enter", "supervise", "startup", "wdeck-login", "armada-oled"}
 EXECUTABLES = {name for name in ALLOWED if name.startswith("bin/") or Path(name).name in SCRIPTS}
 LIBRARY_VERSION = 8
 RECOVERY_API = 1  # core.lock identity checks and the final before_switch guard
@@ -44,7 +45,7 @@ def check(condition, reason):
 
 def required_files(target):
     check(target in TARGETS.values(), "unsupported build target")
-    return (FILES | OPTIONAL) if target == TARGETS["aarch64"] else ALLOWED - ARM_ONLY
+    return (FILES | OPTIONAL | ARM_OLED) if target == TARGETS["aarch64"] else ALLOWED - ARM_ONLY
 
 def compatible(installed, marker, machine):
     check(machine in TARGETS, "unsupported machine")
@@ -54,7 +55,9 @@ def compatible(installed, marker, machine):
     else:
         target = TARGETS[machine]
         check(marker == (target + "\n").encode(), "unexpected build target")
-        check(installed == required_files(target), "incomplete or mixed platform release")
+        expected = required_files(target)
+        check(installed == expected or machine == "aarch64" and installed == expected - ARM_OLED,
+              "incomplete or mixed platform release")
 
 def check_elf(header, machine):
     check(header[:6] == b"\x7fELF\x02\x01" and

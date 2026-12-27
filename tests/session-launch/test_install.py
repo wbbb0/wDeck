@@ -79,12 +79,14 @@ class Installer(unittest.TestCase):
         arm, x86 = (SPEC["required_files"](SPEC["TARGETS"][machine]) for machine in ("aarch64", "x86_64"))
         compatible = SPEC["compatible"]
         compatible(arm, b"armada-aarch64\n", "aarch64")
+        compatible(arm - SPEC["ARM_OLED"], b"armada-aarch64\n", "aarch64")
         compatible(x86, b"gamescope-x86_64\n", "x86_64")
         compatible(SPEC["FILES"], None, "aarch64")
         for manifest, marker, host in [
                 (x86, None, "x86_64"), (arm, None, "x86_64"),
                 (arm, b"gamescope-x86_64\n", "x86_64"),
                 (x86, b"armada-aarch64\n", "aarch64"),
+                (x86 | SPEC["ARM_OLED"], b"gamescope-x86_64\n", "x86_64"),
                 (arm | x86, b"gamescope-x86_64\n", "x86_64"),
                 (x86 - {"platform/armada/ally.json"}, b"gamescope-x86_64\n", "x86_64")]:
             with self.assertRaises(SystemExit):

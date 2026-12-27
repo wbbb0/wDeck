@@ -76,25 +76,18 @@ prepare_primary() {
     fi
 }
 
-prepare_oled() {
-    [[ -n "$oled_helper" ]] || return 0
-    [[ ${WDECK_HAS_BOTTOM:-0} == 1 || "$oled_helper" == "$HOME/.local/bin/odin-oled" ]] || return 0
-    local status
-    [[ -x "$oled_helper" ]] || { say 'recorded OLED helper is unavailable'; return 1; }
-    status=$(timeout 5s "$oled_helper" status) || return 1
-    if [[ ! "$status" =~ USB:\ 1([[:space:]]|$) ]]; then
-        say 'left OLED developer protection off because USB power is disconnected'
-        return 0
-    fi
-    if [[ "$status" == *'mode: active '* ]]; then
-        [[ "$status" == *'brightness: 0 actual: 0 '* ]] || return 1
-        return 0
-    fi
-    if timeout 12s "$oled_helper" off ac >&2; then
-        started_oled=1
-    else
+prepare_automatic_oled() {
+    [[ -x "$oled_helper" && ${WDECK_TRIAL:-0} != 1 ]] || return 0
+    local pid=$BASHPID start staging
+    start=$(process_start "$pid") || return 1
+    oled_owner="$pid-$start"
+    staging="$run_state/debug-dark-owner.$oled_owner"
+    (set -o noclobber; printf '%s\n' "$oled_owner" >"$staging") || return 1
+    if ! mv -fT -- "$staging" "$run_state/debug-dark-owner"; then
+        rm -- "$staging"
         return 1
     fi
+    export WDECK_DEBUG_DARK_OWNER="$oled_owner"
 }
 
 linux_entry() {
@@ -133,8 +126,13 @@ issue_system_action() {
 }
 
 cleanup_supervisor() {
-    local exit_code=$1 clean=1
+    local exit_code=$1 clean=1 oled_recovered=1
+    local request token
     trap - EXIT INT TERM HUP
+    if [[ -n "$oled_owner" && -f "$run_state/debug-dark-owner" &&
+          $(<"$run_state/debug-dark-owner") == "$oled_owner" ]]; then
+        rm -- "$run_state/debug-dark-owner" || { clean=0; oled_recovered=0; }
+    fi
     finish_controller_watch
     finish_child
     if ! linux_entry && [[ -n ${core:-} && -f "${HOME:-}/.local/state/wdeck/audio-recovery.json" ]]; then
@@ -156,10 +154,19 @@ cleanup_supervisor() {
     if (( controller_prepared )) && declare -F wdeck_restore >/dev/null; then
         wdeck_restore || { clean=0; say 'controller cleanup did not complete'; }
     fi
-    if (( started_oled )); then
-        timeout 12s "$oled_helper" on >&2 || { clean=0; say 'OLED helper did not complete cleanup'; }
+    if [[ -n "$oled_owner" && -f "$run_state/debug-dark-$oled_owner.active" ]]; then
+        timeout -k 1s 15s "$oled_helper" _await "$oled_owner" >&2 || {
+            clean=0; oled_recovered=0; say 'automatic OLED recovery is pending';
+        }
     fi
-    if (( created_oled_alias )) && [[ -L "$oled_alias" && $(readlink -- "$oled_alias") == "$wayland_socket" ]]; then
+    if [[ -n "$oled_owner" ]]; then
+        for request in "$run_state/debug-dark-$oled_owner-"*.request; do
+            token=${request##*-}
+            [[ "$token" =~ ^[0-9a-f]{32}\.request$ && -f "$request" && -O "$request" && ! -L "$request" ]] || continue
+            rm -- "$request" || true
+        done
+    fi
+    if (( created_oled_alias && oled_recovered )) && [[ -L "$oled_alias" && $(readlink -- "$oled_alias") == "$wayland_socket" ]]; then
         rm -- "$oled_alias" || true
     fi
     if [[ -f "$WDECK_HEARTBEAT" && -O "$WDECK_HEARTBEAT" && ! -L "$WDECK_HEARTBEAT" ]]; then
@@ -202,9 +209,9 @@ supervise_with_lock() {
 
 supervise_main() {
     local startup=$1 stale=$2 resolved_release started now latest last_counter=-1 controller transition=0
-    local child_pid='' child_start='' oled_alias='' started_oled=0 created_oled_alias=0 controller_prepared=0
+    local child_pid='' child_start='' oled_alias='' oled_owner='' created_oled_alias=0 controller_prepared=0
     local controller_pid='' controller_start=''
-    local run_state core perf_recover wayland_socket oled_helper=${WDECK_OLED_HELPER:-}
+    local run_state core perf_recover wayland_socket oled_helper
     [[ -n ${WDECK_SESSION_ID:-} && -n ${WDECK_RELEASE_DIR:-} && -n ${DISPLAY:-} &&
        -n ${GAMESCOPE_WAYLAND_DISPLAY:-} && -n ${XDG_RUNTIME_DIR:-} ]] || { say 'managed session environment is incomplete'; return 1; }
     resolved_release=$(realpath -e -- "$WDECK_RELEASE_DIR") || return 1
@@ -212,6 +219,7 @@ supervise_main() {
        -d "$XDG_RUNTIME_DIR" && -O "$XDG_RUNTIME_DIR" ]] || return 1
     core="$resolved_release/bin/wdeck-session"
     perf_recover="$resolved_release/bin/wdeck-performance-recover"
+    oled_helper="$resolved_release/platform/armada/armada-oled"
     [[ -x "$core" && -x "$perf_recover" ]] || return 1
     if [[ "$GAMESCOPE_WAYLAND_DISPLAY" == /* ]]; then
         wayland_socket="$GAMESCOPE_WAYLAND_DISPLAY"
@@ -232,6 +240,7 @@ supervise_main() {
         export WDECK_FPS_EXCLUSIVE=1 WDECK_PERF_JOURNAL="$run_state/performance.json"
     fi
     export XDG_CURRENT_DESKTOP=wDeck XDG_SESSION_DESKTOP=wdeck DESKTOP_SESSION=wdeck
+    unset WDECK_DEBUG_DARK_OWNER
     [[ ${QT_IM_MODULE:-} != steam ]] || unset QT_IM_MODULE
     [[ ${GTK_IM_MODULE:-} != Steam ]] || unset GTK_IM_MODULE
     unset CLIENTCMD STEAMCMD STEAM_USE_MANGOAPP STEAM_MANGOAPP_PRESETS_SUPPORTED STEAM_ENABLE_VOLUME_HANDLER
@@ -246,7 +255,7 @@ supervise_main() {
     recover_stock_power || { say 'previous power handoff has not recovered'; exit 1; }
     if ! linux_entry; then
         prepare_primary || { say 'could not verify the primary Gamescope socket'; exit 1; }
-        prepare_oled || { say 'could not resume recorded OLED protection'; exit 1; }
+        prepare_automatic_oled || say 'automatic OLED protection is unavailable'
     fi
     controller="$resolved_release/platform/armada/controller.sh"
     if [[ -r "$controller" ]]; then

@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+import runpy
 import shutil
 import socket
 import signal
@@ -9,6 +10,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -85,14 +87,12 @@ exit 1
     def arm(self, action):
         return self.shell(self.scripts / "arm", '''
 verify_vendor() { return 0; }
-find_oled() { return 1; }
 arm_main "$@"
 ''', action)
 
     def entry(self, token):
         return self.shell(self.scripts / "entry", '''
 verify_vendor() { panel_layout=dual; }
-find_oled() { return 1; }
 stock_launcher="$WDECK_RELEASE_DIR/bin/stock"
 local_session() { printf 'c7\n'; }
 prepare_vendor() {
@@ -107,7 +107,6 @@ entry_main "$@"
 source "$1"; shift
 export PATH="$WDECK_FIXTURE_PATH"
 verify_vendor() { return 0; }
-find_oled() { return 1; }
 check_seat() { active_seat=c7; }
 plasma_owner() { [[ "$1" == c7 ]]; }
 steam_process() { printf '%s\n' '123 456 :0'; }
@@ -1037,28 +1036,101 @@ exit 13
         self.assertFalse(self.log.exists() and "touched" in self.log.read_text())
         self.assertEqual((state / "bottom.json").read_text(), "unrelated")
 
-    def test_single_panel_developer_guard(self):
-        self.environment["WDECK_HAS_BOTTOM"] = "0"
-        helper = Path(self.environment["HOME"]) / ".local/bin/odin-oled"
-        helper.parent.mkdir(parents=True, exist_ok=True)
-        self.check_oled_ownership(helper)
-
-    def test_oled_requires_usb_and_restores_only_its_own_protection(self):
-        helper = self.release / "bin/pds-oled"
-        self.check_oled_ownership(helper)
-
-    def check_oled_ownership(self, helper):
-        self.make_executable(helper, '''#!/usr/bin/bash
-if [[ "$1" == status ]]; then
-    printf 'mode: inactive brightness: 42 actual: 42 DPMS: On guard: False saved: - USB: 1\n'
-else
-    printf 'oled:%s\n' "$*" >>"$WDECK_FIXTURE_LOG"
-fi
+    def test_oled_lease_revokes_before_waiting_and_alias_cleanup(self):
+        self.make_executable(self.scripts / "armada-oled", '''#!/usr/bin/bash
+[[ "$1" == _await && "$2" == "$WDECK_DEBUG_DARK_OWNER" &&
+   ! -e "$XDG_RUNTIME_DIR/wdeck/debug-dark-owner" &&
+   -S "$XDG_RUNTIME_DIR/gamescope-primary" ]] || exit 1
+echo retired >>"$WDECK_FIXTURE_LOG"
+rm -- "$XDG_RUNTIME_DIR/wdeck/debug-dark-$2.active"
 ''')
-        self.environment["WDECK_OLED_HELPER"] = str(helper)
+        self.make_executable(self.release / "bin/wdeck-session", '''#!/usr/bin/bash
+[[ "$WDECK_DEBUG_DARK_OWNER" =~ ^[0-9]+-[0-9]+$ &&
+   $(<"$XDG_RUNTIME_DIR/wdeck/debug-dark-owner") == "$WDECK_DEBUG_DARK_OWNER" ]] || exit 14
+: >"$XDG_RUNTIME_DIR/wdeck/debug-dark-$WDECK_DEBUG_DARK_OWNER.active"
+exit 13
+''')
+        for has_bottom in ("0", "1"):
+            with self.subTest(has_bottom=has_bottom):
+                self.environment["WDECK_HAS_BOTTOM"] = has_bottom
+                self.assert_command(self.supervisor(), 13)
+                self.assertFalse((self.runtime / "gamescope-primary").is_symlink())
+                self.assertFalse((self.runtime / "wdeck/debug-dark-owner").exists())
+                (self.runtime / "fixture-wayland").unlink()
+        self.assertEqual(self.log.read_text().splitlines(), ["retired", "retired"])
+
+    def test_oled_trial_does_not_start_automatic_monitor(self):
+        self.environment["WDECK_TRIAL"] = "1"
+        self.make_executable(self.scripts / "armada-oled", '''#!/usr/bin/bash
+echo unexpected >>"$WDECK_FIXTURE_LOG"
+''')
+        self.make_executable(self.release / "bin/wdeck-session", '''#!/usr/bin/bash
+[[ ! -v WDECK_DEBUG_DARK_OWNER && ! -e "$XDG_RUNTIME_DIR/wdeck/debug-dark-owner" ]] || exit 14
+exit 13
+''')
         self.assert_command(self.supervisor(), 13)
-        self.assertEqual(self.log.read_text().splitlines(), ["oled:off ac", "oled:on"])
-        self.assertFalse((self.runtime / "gamescope-primary").is_symlink())
+        self.assertFalse(self.log.exists())
+
+    def test_oled_restore_failure_keeps_the_gamescope_alias(self):
+        self.make_executable(self.scripts / "armada-oled", '''#!/usr/bin/bash
+exit 1
+''')
+        self.make_executable(self.release / "bin/wdeck-session", '''#!/usr/bin/bash
+: >"$XDG_RUNTIME_DIR/wdeck/debug-dark-$WDECK_DEBUG_DARK_OWNER.active"
+exit 13
+''')
+        result = self.supervisor()
+        self.assert_command(result, 13)
+        self.assertIn("automatic OLED recovery is pending", result.stderr)
+        self.assertTrue((self.runtime / "gamescope-primary").is_symlink())
+
+    def load_oled_helper(self):
+        (self.runtime / "wdeck").mkdir()
+        with (mock.patch.object(Path, "read_bytes", return_value=b"AYN Odin 3\0"),
+              mock.patch.object(Path, "glob", return_value=[self.runtime / "dpms"]),
+              mock.patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.runtime))):
+            helper = runpy.run_path(str(ROOT / "tools/armada-oled"))
+        return helper["main"].__globals__
+
+    def test_oled_automatic_readiness_failure_revokes_exact_request(self):
+        helper = self.load_oled_helper()
+        owner = "1-2"
+        token = "1" * 32
+        other = "2" * 32
+        request = helper["request_path"](owner, token)
+        other_request = helper["request_path"](owner, other)
+        request.touch()
+        other_request.touch()
+        helper["owner_active"] = lambda _: True
+        helper["active"] = lambda _: False
+        with (mock.patch.object(helper["sys"], "argv", ["oled", "off", "ac", "--auto-owner", owner, token]),
+              mock.patch.object(helper["time"], "sleep"),
+              mock.patch.object(helper["sp"], "run") as run,
+              self.assertRaises(SystemExit)):
+            helper["main"]()
+        self.assertFalse(helper["request_active"](owner, token))
+        self.assertTrue(helper["request_active"](owner, other))
+        self.assertEqual(len(run.call_args_list), 1)
+        self.assertEqual(run.call_args.args[0][0], "systemd-run")
+
+    def test_oled_automatic_restore_requires_the_matching_receipt(self):
+        helper = self.load_oled_helper()
+        owner = "1-2"
+        token = "1" * 32
+        other = "2" * 32
+        receipt = helper["receipt"](owner)
+        receipt.write_text(token + "\n")
+        helper["STATE"].write_text("42")
+        writes = []
+        helper["set_level"] = writes.append
+        helper["level"] = lambda *_: 42
+        helper["restore"](owner, other)
+        self.assertEqual(writes, [])
+        self.assertTrue(receipt.exists())
+        helper["restore"](owner, token)
+        self.assertEqual(writes, [42])
+        self.assertFalse(receipt.exists())
+        self.assertFalse(helper["STATE"].exists())
 
 
 if __name__ == "__main__":

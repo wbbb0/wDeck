@@ -52,6 +52,15 @@ impl QuickControl {
             .find(|control| control.definition().0 == key)
     }
 
+    fn state_label(self, state: Option<bool>) -> &'static str {
+        match state {
+            Some(true) => "已开启",
+            Some(false) => "已关闭",
+            None if self.radio() => "状态未知",
+            None => "设备详情",
+        }
+    }
+
     fn radio(self) -> bool {
         matches!(self, Self::Wifi | Self::Bluetooth)
     }
@@ -93,11 +102,6 @@ fn power_label(key: &str) -> &'static str {
 }
 impl Core {
     pub(super) fn system_page(&self, active: SettingsCategory) -> Result<Page> {
-        let b = |v: Option<bool>| match v {
-            Some(true) => "已开启",
-            Some(false) => "已关闭",
-            None => "未连接",
-        };
         use SettingsCategory::*;
         let categories = vec![
             (
@@ -108,11 +112,11 @@ impl Core {
                             .snapshot
                             .wifi_name
                             .as_deref()
-                            .unwrap_or(b(self.status.wifi)),
+                            .unwrap_or(QuickControl::Wifi.state_label(self.status.wifi)),
                     ),
                     Field::new("bluetooth", "蓝牙")
                         .glyph("bluetooth")
-                        .value(b(self.status.bluetooth)),
+                        .value(QuickControl::Bluetooth.state_label(self.status.bluetooth)),
                     Field::new("proxy", "网络代理").glyph("settings"),
                 ],
             ),
@@ -387,6 +391,9 @@ impl Core {
                 .unavailable_if(!self.managed, "预览模式只读")
                 .unavailable_if(s.output_volume.is_none(), "未找到当前声音输出"),
         );
+        if let Some(field) = self.control.debug_dark.field() {
+            p.push(field);
+        }
         p
     }
 
@@ -414,7 +421,7 @@ impl Core {
         };
         let pending = self.pages.quick_toggles.get(&control);
         let confirmed = pending.map(|(_, old)| *old).or(actual);
-        let state = confirmed.map_or("设备详情", |on| if on { "已开启" } else { "已关闭" });
+        let state = control.state_label(confirmed);
         let field = Field::new(key, label).glyph(glyph).details(details).span(1);
         if let Some(on) = confirmed.filter(|_| can_write || pending.is_some()) {
             field
@@ -699,6 +706,11 @@ impl Core {
             (View::Shelf(ShelfTab::Controls), "brightness") => {
                 return self.request_main_brightness(value.parse()?);
             }
+            (View::Shelf(ShelfTab::Controls), crate::workers::debug_dark::KEY)
+                if r == Role::Shell =>
+            {
+                return self.debug_dark_field(&value);
+            }
             (View::Shelf(ShelfTab::Controls), key) => {
                 if let Some(control) = QuickControl::for_key(key) {
                     return self.quick_action(r, control, &value);
@@ -802,6 +814,16 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unavailable_radio_is_distinct_from_powered_off() {
+        for control in [QuickControl::Wifi, QuickControl::Bluetooth] {
+            assert_eq!(control.state_label(None), "状态未知");
+            assert_eq!(control.state_label(Some(false)), "已关闭");
+            assert_eq!(control.state_label(Some(true)), "已开启");
+        }
+        assert_eq!(QuickControl::Mute.state_label(None), "设备详情");
+    }
+
     #[test]
     fn automatic_freezing_defaults_to_on() {
         assert_eq!(

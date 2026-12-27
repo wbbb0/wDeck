@@ -320,6 +320,7 @@ struct Controls {
     brightness: brightness::Quick,
     quick_layout: pages::QuickLayout,
     idle: idle::State,
+    debug_dark: workers::debug_dark::State,
     audio: audio::Controls,
     capabilities: perf::Capabilities,
     nested: perf::NestedCapabilities,
@@ -432,6 +433,8 @@ impl Core {
         let idle_settings = db::preference::<idle::Settings>(&db, "idle_power")?
             .filter(idle::Settings::valid)
             .unwrap_or_default();
+        let debug_dark =
+            workers::debug_dark::State::open(&db, &paths, device_kind, seat.as_deref())?;
         services
             .input
             .send(Input::SetIdleTracking(managed && idle_settings.enabled))?;
@@ -525,6 +528,7 @@ impl Core {
                 quick_layout,
                 bottom_timeout,
                 idle: idle::State::new(idle_settings),
+                debug_dark,
                 runtime: catalog::RuntimeState {
                     steam: steam.map(|steam| steam.state),
                     protection_complete,

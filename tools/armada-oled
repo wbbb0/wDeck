@@ -2,6 +2,7 @@
 """Temporary OLED dark mode for Armada on Pocket DS and Odin 3."""
 import os
 from pathlib import Path
+import re
 import select
 import struct
 import subprocess as sp
@@ -20,6 +21,7 @@ AC = Path("/sys/class/power_supply/qcom-battmgr-usb/online")
 RUNTIME = Path(os.environ["XDG_RUNTIME_DIR"])
 STATE = RUNTIME / (NAME + "-original")
 GUARD = RUNTIME / (NAME + "-main-sleep")
+OWNER = RUNTIME / "wdeck/debug-dark-owner"
 DPMS, = Path("/sys/class/drm").glob("card*-DSI-1/dpms")
 CONTROL = ["systemctl", "--user"]
 SESSION = "gamescope-session-plus@steam.service"
@@ -64,7 +66,45 @@ def brightness():
     return level(), level("actual_brightness")
 
 
-def restore():
+def owner_pid(owner):
+    if not re.fullmatch(r"[1-9][0-9]{0,9}-[1-9][0-9]{0,20}", owner):
+        raise ValueError("Invalid dark mode owner")
+    return owner.split("-")
+
+
+def owner_active(owner):
+    pid, start = owner_pid(owner)
+    try:
+        if OWNER.read_text() != owner + "\n":
+            return False
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+        return len(fields) > 19 and fields[0] != "Z" and fields[19] == start
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def receipt(owner):
+    owner_pid(owner)
+    return OWNER.with_name(f"debug-dark-{owner}.active")
+
+
+def request_path(owner, request):
+    owner_pid(owner)
+    if not re.fullmatch(r"[0-9a-f]{32}", request):
+        raise ValueError("Invalid dark mode request")
+    return OWNER.with_name(f"debug-dark-{owner}-{request}.request")
+
+
+def request_active(owner, request):
+    return owner_active(owner) and request_path(owner, request).is_file()
+
+
+def restore(owner=None, request=None):
+    if owner:
+        request_path(owner, request).unlink(missing_ok=True)
+        marker = receipt(owner)
+        if not marker.is_file() or marker.read_text() != request + "\n":
+            return
     try:
         if STATE.exists():
             n = int(STATE.read_text())
@@ -81,9 +121,11 @@ def restore():
             print("Restored OLED:", level(), flush=True)
     finally:
         release_guard()
+    if owner:
+        marker.unlink(missing_ok=True)
 
 
-def watch(seconds):
+def watch(seconds, owner=None, request=None, begin_by=None):
     # No EVIOCGRAB. The volume service must still receive the key.
     expected = {"gpio-keys": 115, "pmic_resin": 114}
     if DUAL:
@@ -116,8 +158,20 @@ def watch(seconds):
         import fcntl
         if fcntl.ioctl(lid, 0x8001451b, bytes(1))[0] & 1:  # EVIOCGSW(1)
             raise RuntimeError("Open the lid first")
-    with STATE.open("x") as f:
-        f.write(str(initial))
+    if owner:
+        if not request_active(owner, request) or time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= int(begin_by):
+            return
+        with receipt(owner).open("x") as marker:
+            marker.write(request + "\n")
+        if not request_active(owner, request):
+            return
+    try:
+        with STATE.open("x") as f:
+            f.write(str(initial))
+    except FileExistsError:
+        if owner:
+            receipt(owner).unlink()
+        raise
     darken()
     previous = (0, 0)
     changed = retry = guard_retry = 0
@@ -140,6 +194,9 @@ def watch(seconds):
                     return
         if AC.read_text().strip() != "1":
             print("USB power disconnected", flush=True)
+            return
+        if owner and not request_active(owner, request):
+            print("Development session ended", flush=True)
             return
         # Steam can animate brightness for tens of seconds despite the inhibitor.
         # Keep the primary panel asleep during the burst, without racing each write.
@@ -174,12 +231,28 @@ def status():
         sp.run(CONTROL + ["show", UNIT, "-p", "RuntimeMaxUSec", "-p", "ActiveEnterTimestamp"])
 
 
+def await_restore(owner):
+    marker = receipt(owner)
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        # An exiting watch still owns the marker until ExecStopPost restores
+        # both brightness and the temporary display-sleep override.
+        unit = sp.run(CONTROL + ["show", UNIT, "-p", "Environment", "--value"],
+                      stdout=sp.PIPE, stderr=sp.DEVNULL, text=True, timeout=2)
+        if not marker.exists() and f"WDECK_DEBUG_DARK_UNIT={owner}" not in unit.stdout.split():
+            return
+        time.sleep(.1)
+    sys.exit("Automatic OLED recovery is still pending")
+
+
 def main():
     args = sys.argv[1:] or ["status"]
-    if args[0] == "_watch" and len(args) == 2:
-        watch(int(args[1]))
-    elif args == ["_restore"]:
-        restore()
+    if args[0] == "_watch" and len(args) in (2, 5):
+        watch(int(args[1]), *args[2:])
+    elif args[0] == "_restore" and len(args) in (1, 3):
+        restore(*args[1:])
+    elif args[0] == "_await" and len(args) == 2:
+        await_restore(args[1])
     elif args == ["status"]:
         status()
     elif args == ["on"]:
@@ -189,8 +262,15 @@ def main():
             sp.run(["systemd-run", "--user", "--quiet", "--wait", "--collect",
                     HERE, "_restore"], check=True)
         status()
-    elif args[0] == "off" and len(args) <= 2:
-        duration = args[1] if len(args) == 2 else "60"
+    elif args[0] == "off" and (len(args) <= 2 or len(args) == 5 and args[1:3] == ["ac", "--auto-owner"]):
+        owner = args[3] if len(args) == 5 else None
+        request = args[4] if owner else None
+        if owner and not request_active(owner, request):
+            sys.exit("Automatic dark mode has no active session")
+        properties = ["--setenv=WDECK_DEBUG_DARK_UNIT=" + owner] if owner else []
+        owner_args = [owner, request] if owner else []
+        start_args = [str(time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 6_000_000_000)] if owner else []
+        duration = args[1] if len(args) > 1 else "60"
         if duration == "ac":
             seconds = 0
             runtime = "infinity"
@@ -206,10 +286,11 @@ def main():
                 "--property=PartOf=" + SESSION, "--property=After=" + SESSION,
                 "--property=RuntimeMaxSec=" + runtime,
                 "--property=TimeoutStopSec=10s", "--property=UMask=0077",
-                "--property=ExecStopPost=" + HERE + " _restore",
+                "--property=ExecStopPost=" + " ".join([HERE, "_restore", *owner_args]),
+                *properties,
                 "/usr/bin/systemd-inhibit", "--what=idle:sleep", "--mode=block",
                 "--who=" + NAME, "--why=Temporary plugged-in development",
-                HERE, "_watch", str(seconds)], check=True)
+                HERE, "_watch", str(seconds), *owner_args, *start_args], check=True)
         for _ in range(50):
             if active(UNIT) and STATE.exists() and (
                 brightness() == (0, 0) or (GUARD.exists() and DPMS.read_text().strip() == "Off")
@@ -217,7 +298,10 @@ def main():
                 status()
                 return
             time.sleep(.1)
-        sp.run(CONTROL + ["stop", UNIT])
+        if owner:
+            request_path(owner, request).unlink(missing_ok=True)
+        else:
+            sp.run(CONTROL + ["stop", UNIT])
         sys.exit("Failed to start. Check journalctl --user -u " + UNIT)
     else:
         sys.exit("Usage: "+NAME+" off [minutes|ac] | on | status")

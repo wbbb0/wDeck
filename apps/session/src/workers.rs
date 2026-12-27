@@ -18,6 +18,7 @@ use wdeck_launcher::{
 };
 use wdeck_protocol::*;
 mod backlight;
+pub(crate) mod debug_dark;
 mod device;
 pub(crate) mod directory;
 pub(super) use device::DeviceLane;

@@ -196,29 +196,8 @@ live_process_start() {
 
 reload_units() { timeout 12s systemctl --user daemon-reload; }
 
-find_oled() {
-    local helper=${WDECK_PDS_OLED:-} status
-    if [[ $panel_layout == single ]]; then
-        helper="$HOME/.local/bin/odin-oled"
-    fi
-    if [[ -z "$helper" ]]; then
-        helper=$(type -P pds-oled || true)
-    fi
-    if [[ -z "$helper" ]]; then
-        for helper in "$HOME/.local/bin/pds-oled" "$HOME/.local/share/pds-oled/pds-oled"; do
-            [[ -x "$helper" ]] && break
-        done
-    fi
-    [[ -n "$helper" && -x "$helper" ]] || return 1
-    helper=$(realpath -e -- "$helper") || return 1
-    status=$(timeout 5s "$helper" status 2>/dev/null) || return 1
-    [[ "$status" =~ mode:\ active\ brightness:\ 0\ actual:\ 0\ .*USB:\ 1([[:space:]]|$) ]] || return 1
-    grep -qxF RuntimeMaxUSec=infinity <<<"$status" || return 1
-    printf '%s\n' "$helper"
-}
-
 arm_once() {
-    local entry="$release/platform/armada/entry" oled drop_temp ticket_temp id mode=$1
+    local entry="$release/platform/armada/entry" drop_temp ticket_temp id mode=$1
     local +x token=$2
     [[ ( "$mode" == once || "$mode" == trial ) && "$token" =~ ^[a-f0-9]{32}$ ]] || return 2
     valid_entry_path "$entry" || { log 'install this release before arming it'; return 1; }
@@ -235,12 +214,10 @@ arm_once() {
     id=$(attempt_id "$token") || return 1
     find "$results" -regextype posix-extended -mindepth 1 -maxdepth 1 -type f -mmin +15 \
         -regex '.*/([a-f0-9]{64}|\.status\.[A-Za-z0-9]{8})' -delete || true
-    oled=
-    oled=$(find_oled || true)
     check_system_idle || return 1
     ticket_temp="$state/.ticket.$id"
     drop_temp="$drop_dir/.wdeck.$id"
-    if ! (set -o noclobber; printf '%s\n%s\n%s\n%s\n2\n' "$token" "$entry" "$oled" "$mode" >"$ticket_temp") ||
+    if ! (set -o noclobber; printf '%s\n%s\n\n%s\n2\n' "$token" "$entry" "$mode" >"$ticket_temp") ||
        ! (set -o noclobber; write_drop_in "$entry" "$token" >"$drop_temp") ||
        ! ln -- "$ticket_temp" "$ticket" || ! ln -- "$drop_temp" "$drop_in"; then
         log 'could not publish the one-shot ticket and override'

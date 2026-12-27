@@ -34,8 +34,8 @@ ARM_ONLY = ARM_OLED | {"platform/armada/" + name for name in ("arm", "entry", "e
 X86_ONLY = {"platform/armada/" + name for name in ("ally.py", "ally.json", "compositor.py", "linux-entry.py", "wdeck-login", "wdeck.desktop")}
 ALLOWED = FILES | OPTIONAL | X86_ONLY | ARM_OLED
 DIRS = {"bin", "licenses", "platform", "platform/armada"}
-SCRIPTS = {"arm", "entry", "enter", "supervise", "startup", "wdeck-login", "armada-oled"}
-EXECUTABLES = {name for name in ALLOWED if name.startswith("bin/") or Path(name).name in SCRIPTS}
+SHELL_COMMANDS = {"arm", "entry", "enter", "supervise", "startup", "wdeck-login"}
+EXECUTABLES = ARM_OLED | {name for name in ALLOWED if name.startswith("bin/") or Path(name).name in SHELL_COMMANDS}
 LIBRARY_VERSION = 8
 RECOVERY_API = 1  # core.lock identity checks and the final before_switch guard
 
@@ -138,9 +138,14 @@ def verify(root, *, expected_tree=None, machine=None, recovery_only=False):
                                 capture_output=True, timeout=8)
         check(result.returncode == 0 and b"not found" not in result.stdout + result.stderr,
               "missing dynamic library for " + f.name)
-    for name in SCRIPTS | {"controller.sh"}:
+    verify_scripts(root, installed)
+
+def verify_scripts(root, installed):
+    for name in SHELL_COMMANDS | {"controller.sh"}:
         if "platform/armada/" + name in installed:
             subprocess.run(["/usr/bin/bash", "-n", root/"platform/armada"/name], check=True, timeout=8)
+    for name in ARM_OLED & installed:
+        compile((root / name).read_bytes(), name, "exec", dont_inherit=True)
 
 def sync_dir(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)

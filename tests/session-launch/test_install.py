@@ -42,6 +42,8 @@ class Installer(unittest.TestCase):
                 archive.addfile(info, io.BytesIO(data))
             for name in sorted(names):
                 data = binary if name.startswith("bin/") else b"#!/bin/sh\nexit 0\n"
+                if name in SPEC["ARM_OLED"]:
+                    data = INSTALL.with_name("armada-oled").read_bytes()
                 if name == "bin/wdeck-home" and invalid_elf:
                     data = data[:18] + b"\0\0" + data[20:]
                 if name == "platform/armada/build-target":
@@ -74,6 +76,20 @@ class Installer(unittest.TestCase):
         self.run_cli("two", self.pack(library_version=2))
         self.assertEqual(self.current.readlink(), Path("releases/two"))
         return self.root / "releases/one"
+
+    def test_arm_helper_syntax_is_checked_without_executing_it_on_any_host(self):
+        path = self.home / "platform/armada/armada-oled"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(INSTALL.with_name("armada-oled").read_bytes())
+        scripts = SPEC["ARM_OLED"]
+        self.assertTrue(scripts <= SPEC["EXECUTABLES"])
+        SPEC["verify_scripts"](self.home, scripts)
+        path.write_text("raise RuntimeError('installer must not run the helper')\n")
+        SPEC["verify_scripts"](self.home, scripts)
+        path.write_text("exit 0\n")
+        with self.assertRaises(SyntaxError):
+            SPEC["verify_scripts"](self.home, scripts)
+        SPEC["verify_scripts"](self.home, set())
 
     def test_platform_manifest_and_legacy_rollbacks(self):
         arm, x86 = (SPEC["required_files"](SPEC["TARGETS"][machine]) for machine in ("aarch64", "x86_64"))

@@ -132,11 +132,10 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 ```sh
 cargo fetch --locked
 bash tools/check-linux
-mkdir -p dist/arm64
-bash tools/package-arm64 "$PWD/dist/arm64/wd-offline-36.tar.xz"
-install -m 644 tools/{install-armada.py,wdeck-update.py,desktop-shortcut.py} dist/arm64/
-(cd dist/arm64 && sha256sum wd-offline-36.tar.xz install-armada.py wdeck-update.py desktop-shortcut.py > SHA256SUMS)
+python3 -I -B tools/package-delivery.py arm64 wd-offline-36 dist/arm64
 ```
+
+完整交付命令会建立新目录，包含安装包、安装器、恢复工具、桌面快捷方式工具和 `SHA256SUMS`，已有目录不会被覆盖。通过独立可信渠道提供命令最后输出的清单摘要。仅构建压缩包仍可使用 `bash tools/package-arm64 "$PWD/dist/wd-offline-36.tar.xz"`。
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。
 

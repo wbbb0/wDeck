@@ -16,13 +16,12 @@ import time
 api = runpy.run_path(str(Path(__file__).resolve().with_name("wdeck-update.py")))
 
 
-def make_index(archive, *, channel, serial, valid_days, now):
+def inspect_package(archive):
     size = archive.stat().st_size
     tag = archive.name.removesuffix(".tar.xz")
     if (archive.name != tag + ".tar.xz" or not api["valid_name"](tag)
-            or not api["valid_name"](channel) or not api["valid_number"](serial)
-            or not api["valid_number"](size, api["MAX_BYTES"]) or not 1 <= valid_days <= 90):
-        raise SystemExit("Invalid release, serial, channel or validity")
+            or not api["valid_number"](size, api["MAX_BYTES"])):
+        raise SystemExit("Invalid release archive")
     with archive.open("rb") as stream:
         package = hashlib.file_digest(stream, "sha256").hexdigest()
         stream.seek(0)
@@ -71,8 +70,16 @@ def make_index(archive, *, channel, serial, valid_days, now):
         install["compatible"](set(hashes) | {"SHA256SUMS"}, marker, machine)
         for header in headers.values():
             install["check_elf"](header, machine)
-    return {"kind": "wdeck-release-1", "tag": tag, "serial": serial, "size": size, "target": target,
-            "tree": tree, "sha256": package, "schema": schema, "channel": channel,
+    return ({"tag": tag, "size": size, "target": target, "tree": tree, "sha256": package,
+             "schema": schema}, hashes)
+
+
+def make_index(archive, *, channel, serial, valid_days, now):
+    if (not api["valid_name"](channel) or not api["valid_number"](serial)
+            or not 1 <= valid_days <= 90):
+        raise SystemExit("Invalid serial, channel or validity")
+    release, _ = inspect_package(archive)
+    return {"kind": "wdeck-release-1", **release, "serial": serial, "channel": channel,
             "issued": now, "expires": now + valid_days * 86400}
 
 

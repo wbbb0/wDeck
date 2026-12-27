@@ -46,11 +46,7 @@ install -Dm644 wdeck.desktop /usr/share/wayland-sessions/wdeck.desktop
 在确认过的同一份源码中打包。交付目录同时包含安装器、独立恢复工具和登录项。请通过独立可信渠道提供清单摘要。
 
 ```sh
-mkdir -p dist/x86_64
-bash tools/package-linux x86_64 "$PWD/dist/x86_64/wd-offline-36.tar.xz"
-install -m 644 tools/{install-armada.py,wdeck-update.py} platform/armada/wdeck.desktop dist/x86_64/
-install -m 755 platform/armada/wdeck-login dist/x86_64/
-(cd dist/x86_64 && sha256sum wd-offline-36.tar.xz install-armada.py wdeck-update.py wdeck-login wdeck.desktop > SHA256SUMS)
+python3 -I -B tools/package-delivery.py x86_64 wd-offline-36 dist/x86_64
 ```
 
-ARM64 的原命令 `bash tools/package-arm64` 继续可用。入口和合成显示验证见[登录测试](validation/ally-session.md)。
+目标必须是新目录。仅需压缩包时，仍可运行 `bash tools/package-linux x86_64` 或 `bash tools/package-arm64`。入口和合成显示验证见[登录测试](validation/ally-session.md)。

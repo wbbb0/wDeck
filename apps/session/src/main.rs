@@ -130,7 +130,6 @@ impl Services {
         let pad = wdeck_input::spawn(wdeck_input::InputOptions {
             devices,
             display: Some(display),
-            allow_virtual_gamepad: false,
         })?;
         let journal = paths.runtime.join(if managed {
             "performance.json"
@@ -196,6 +195,7 @@ struct Monitoring {
     controller_missing: Option<Instant>,
     controller_notified: bool,
     native_epoch: Option<u64>,
+    mapped_xbox_epoch: Option<u64>,
     native_active: bool,
     route: gamepads::Route,
     input_history: gamepads::History,

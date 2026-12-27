@@ -2415,8 +2415,42 @@ def exercise_settings_categories(app, out, tmp):
         print("Settings category preview, touch, separate scroll, restored focus and narrow navigation passed")
 
 
+def device_map_regions(size, device, face):
+    # Only the outer regions move between screen sizes. Keep the reference
+    # points inside each region, independent of individual key hit boxes.
+    width, height = size
+    unit = min(width / 960, height / 536)
+    top = 60 * unit
+    content = height - top - 54 * unit
+    toolbar = 56 * unit
+    inset = min(32 * unit, width * .038)
+    gap = min(24 * unit, width * .04)
+    stage = (width - 2 * inset - gap) * .638
+
+    pocket = device == "PocketDs"
+    top_view = face == "top"
+    aspect = (.184 if pocket else .16) if top_view else (1.055 if pocket else .40)
+    cropped = pocket and not top_view
+    crop = .34 if cropped else 0
+    figure_width = min(stage / (1.35 if cropped else 1),
+                       (content - toolbar - 22 * unit) / (aspect * (1 - crop)))
+    figure_height = figure_width * aspect
+    figure_x = inset + (stage - figure_width) / 2
+    figure_y = top + toolbar + (content - toolbar - figure_height * (1 + crop)) / 2
+    if pocket and top_view:
+        figure_y -= .23 * figure_height
+
+    preview_x = inset + stage + gap
+    return {
+        "figure": (figure_x, figure_y, figure_width, figure_height),
+        "preview": (preview_x, top + (content + toolbar) / 2, width - inset - preview_x, unit),
+        "faces": (inset, top, unit, unit),
+        "layer": (width - inset, top, unit, unit),
+    }
+
+
 def exercise_device_map(app, out, tmp, role):
-    with client(app, role, tmp) as (link, _):
+    with client(app, role, tmp) as (link, win):
         page = quick_page(40, 60, 40, 0, "layout.editor", "")["Page"]
         row = dict(page["fields"][2], icon="", value="", control="Action")
         page.update(style="List", title="VN 阅读", fields=[
@@ -2452,9 +2486,22 @@ def exercise_device_map(app, out, tmp, role):
             if role == "home":
                 screenshot(out, "map-" + name)
 
+        geometry = dict(line.split("=", 1) for line in xd("getwindowgeometry", "--shell", win).splitlines())
+        size = (int(geometry["WIDTH"]), int(geometry["HEIGHT"]))
+        device, face = "PocketDs", "front"
+
+        def pointer(region, x, y, action="click"):
+            # The original 1280×720 clicks were recorded on 1152×648 screenshots.
+            ref_x, ref_y, ref_w, ref_h = device_map_regions((1280, 720), device, face)[region]
+            left, top, width, height = device_map_regions(size, device, face)[region]
+            px = round(left + (x / .9 - ref_x) * width / ref_w)
+            py = round(top + (y / .9 - ref_y) * height / ref_h)
+            assert 0 <= px < size[0] and 0 <= py < size[1], (size, region, x, y, px, py)
+            xd("mousemove", "--window", win, px, py, action, 1)
+
         send(link, {"Page": page})
         snap("ds")
-        xd("mousemove", 1000, 509, "mousedown", 1)
+        pointer("preview", 900, 458.1, "mousedown")
         nav("lb", "lb")
         time.sleep(.15)
         xd("mouseup", 1)
@@ -2462,41 +2509,41 @@ def exercise_device_map(app, out, tmp, role):
         send(link, {"Ping": 77})
         assert read(link)["command"] == {"Pong": 77}, "held map action survived a view change"
 
-        def click(x, y):
-            xd("mousemove", round(x / .9), round(y / .9), "click", 1)
-        click(193, 467)  # Home
-        click(551, 467)  # sidebar
-        click(424, 516)  # power
-        click(486, 516)  # volume
-        click(923, 106)  # left end is the active base layer, not a cycle action
-        click(910, 458)
+        pointer("figure", 193, 467)  # Home
+        pointer("figure", 551, 467)  # sidebar
+        pointer("figure", 424, 516)  # power
+        pointer("figure", 486, 516)  # volume
+        pointer("layer", 923, 106)  # left end is the active base layer, not a cycle action
+        pointer("preview", 910, 458)
         expect("button.South")
-        click(910, 518)
+        pointer("preview", 910, 518)
         expect("reset.South")
         for x, y, part in [(81, 485, "Select"), (664, 485, "Start"),
                            (272, 327, "LeftStick"), (473, 406, "RightStick"),
                            (260, 464, "Share"), (349, 464, "Dots"),
                            (437, 464, "Extra"), (264, 516, "Dots")]:
-            click(x, y)
+            pointer("figure", x, y)
             expect("button." + part)
         snap("ds-callout")
-        click(1018, 105)  # Fn
+        pointer("layer", 1018, 105)  # Fn
         expect("layer")
-        click(1084, 105)  # right-hand RB cycles layers
+        pointer("layer", 1084, 105)  # right-hand RB cycles layers
         expect("layer")
-        click(209, 104)
+        pointer("faces", 209, 104)
+        face = "top"
         time.sleep(.14)
-        click(154, 433)
+        pointer("figure", 154, 433)
         expect("button.BackLeft")
-        click(589, 433)
+        pointer("figure", 589, 433)
         expect("button.BackRight")
-        click(84, 296)
+        pointer("figure", 84, 296)
         expect("button.LeftTrigger")
-        click(68, 106)  # LB cycles back to front, with last selection
+        pointer("faces", 68, 106)  # LB cycles back to front, with last selection
+        face = "front"
         time.sleep(.15)
         nav("a")
         expect("button.Dots")
-        click(569, 351)
+        pointer("figure", 569, 351)
         expect("button.South")
         nav("a", "x", "rb", "lt", "y")
         for action in ("button.South", "reset.South", "layer", "options", "save"):
@@ -2510,36 +2557,39 @@ def exercise_device_map(app, out, tmp, role):
         snap("ds-light")
         send(link, {"Theme": dict(light=False, accent=0)})
         page["revision"] += 1
-        page["device_map"].update(device="Odin3", fn_layer=True)
+        device, face = "Odin3", "front"
+        page["device_map"].update(device=device, fn_layer=True)
         send(link, {"Page": page})
         snap("odin")
-        click(143, 455)  # Home
-        click(601, 455)  # sidebar
+        pointer("figure", 143, 455)  # Home
+        pointer("figure", 601, 455)  # sidebar
         for x, y, part in [(143, 258, "Select"), (515, 206, "Start"),
                            (228, 302, "LeftStick"), (508, 395, "RightStick"),
                            (117, 375, "Up"), (637, 327, "South")]:
-            click(x, y)
+            pointer("figure", x, y)
             expect("button." + part)
-        click(295, 105)
+        pointer("faces", 295, 105)
         nav("a")
         expect("button.BackRight")
-        click(128, 105)
-        click(1018, 105)  # active Fn
-        click(1084, 105)  # RB still cycles when Fn is active
+        pointer("faces", 128, 105)
+        pointer("layer", 1018, 105)  # active Fn
+        pointer("layer", 1084, 105)  # RB still cycles when Fn is active
         expect("layer")
-        click(938, 105)  # base
+        pointer("layer", 938, 105)  # base
         expect("layer")
         nav("lb")
+        face = "top"
         snap("odin-top")
-        click(440, 380)  # volume
-        click(510, 380)  # power
-        click(107, 334)
+        pointer("figure", 440, 380)  # volume
+        pointer("figure", 510, 380)  # power
+        pointer("figure", 107, 334)
         expect("button.LeftTrigger")
         nav("lb")
+        face = "rear"
         snap("odin-rear")
-        click(508, 379)
+        pointer("figure", 508, 379)
         expect("button.BackLeft")
-        click(154, 379)
+        pointer("figure", 154, 379)
         expect("button.BackRight")
         nav("a", "lb", "a")
         expect("button.BackRight")
@@ -2580,18 +2630,19 @@ def exercise_binding_picker(app, out, tmp, role):
             expected = {"Field": dict(revision=revision, key=prefix + name, value=value)}
             assert actual == expected, (actual, expected)
 
-        def show(tab, fields, cursor="", selected=""):
+        def show(tab, fields, cursor="", selected="", mixed=False):
             nonlocal revision
             revision += 1
             utilities = [field("inherit", "继承 Enter"), field("disable", "禁用", inline=True)]
             tabs = []
             footer = []
-            if tab in names:
+            categories = dict(gamepad="手柄", **names) if mixed else names
+            if tab in categories:
                 utilities += [dict(field("keys", "按键或组合键", inline=True), value="Ctrl+S",
                                    detail="例如 Enter、Ctrl+Shift+S", control={"Text": dict(secret=False, limit=100)}),
                               field("group", "整组设置", inline=True)]
                 tabs = [dict(field("tab." + name, label, inline=i > 0), value="selected" if name == tab else "")
-                        for i, (name, label) in enumerate(names.items())]
+                        for i, (name, label) in enumerate(categories.items())]
                 footer = [field("prev", "上一个分类", footer=dict(nav="lb", emphasis="Normal")),
                           field("next", "下一个分类", footer=dict(nav="rb", emphasis="Normal"))]
             current = "Ctrl+S"
@@ -2606,7 +2657,7 @@ def exercise_binding_picker(app, out, tmp, role):
             time.sleep(.16)
             if role == "home":
                 xd("mousemove", 0, 0)
-                screenshot(out, "binding-" + tab)
+                screenshot(out, "binding-" + ("mixed-" if mixed else "") + tab)
 
         def click(x_offset, y):
             dimensions = [int(value.split("=")[1]) for value in xd("getwindowgeometry", "--shell", win).splitlines()
@@ -2726,11 +2777,11 @@ def exercise_binding_picker(app, out, tmp, role):
         nav("b")
         assert read(link)["command"] == "Back"
 
-        show("gamepad", row("pad", ["LeftTrigger", "LeftShoulder", "RightShoulder", "RightTrigger"], ["LT", "LB", "RB", "RT"])
-             + row("pad", ["Up", "North"], ["↑", "Y"])
-             + row("pad", ["Left", "Down", "Right", "West", "South", "East"], ["←", "↓", "→", "X", "A", "B"])
-             + row("pad", ["LeftStick", "Select", "Start", "RightStick"], ["LS", "View", "Menu", "RS"])
-             + row("pad", ["BackLeft", "BackRight"], ["左背键", "右背键"]),
+        xbox = (row("pad", ["LeftTrigger", "LeftShoulder", "RightShoulder", "RightTrigger"], ["LT", "LB", "RB", "RT"])
+               + row("pad", ["Up", "North"], ["↑", "Y"])
+               + row("pad", ["Left", "Down", "Right", "West", "South", "East"], ["←", "↓", "→", "X", "A", "B"])
+               + row("pad", ["LeftStick", "Select", "Start", "RightStick"], ["LS", "View", "Menu", "RS"]))
+        show("gamepad", xbox + row("pad", ["BackLeft", "BackRight"], ["左背键", "右背键"]),
              selected="pad.LeftTrigger")
         nav("lb", "rb")
         fence()
@@ -2741,6 +2792,19 @@ def exercise_binding_picker(app, out, tmp, role):
         nav("down", "down", "a", "left", "a")
         expect("pad.BackRight")
         expect("pad.BackLeft")
+
+        show("gamepad", xbox, cursor="pad.LeftTrigger", mixed=True)
+        nav("right", "a")
+        expect("pad.LeftShoulder")
+        click(240, 243)
+        expect("pad.RightShoulder")
+        nav("rb")
+        expect("next")
+        show("mouse", mouse, mixed=True)
+        nav("lb")
+        expect("prev")
+        click(-256, 181)
+        expect("tab.gamepad")
         print(role, "binding tabs, physical rows, group entry and combo editing passed")
 
 

@@ -22,6 +22,6 @@ Pocket DS 和 Odin 3 使用临时 `xb360`、`keyboard` 和 `mouse` 目标。`Gui
 
 设备树决定使用哪组身份校验。Odin 3 的 InputPlumber 把合成设备路径当作持久标识，适配器还会核对内置串口手柄、GPIO 背键和 FastRPC 三个来源。仅验证来源，不直接打开 FastRPC。Pocket DS 核对两组 USB 输入与控制器 hidraw。新版系统另带 `fastrpc-adsp`，将其加入本次会话的身份校验，旧版三来源指纹保持不变。两款掌机的 FastRPC 节点不能互换。缺少来源时不接管其他手柄。
 
-两款设备都将 `allow_virtual_gamepad` 设为 `false`，此选项控制可重映射的 Gamepad 预设。Xbox 布局仍使用 `Native`，持续抓取已核实的 InputPlumber 键盘和 Xbox 来源，按事件顺序向前台实例的独立手柄转发轴键。焦点切换时先中和并停震。普通窗口消失触发焦点恢复，真实来源断开才走设备恢复。见[手柄与暂停](../../docs/gamepad-runs.md)。
+默认 `Native` 按原有顺序转发已核实的 InputPlumber Xbox 轴键。应用 Xbox 自定义布局时，`MappedXbox` 按报告处理同一对保留键盘与 Xbox 来源，向同一前台实例输出独立 Xbox 和窗口键鼠输入。两种模式共用私有节点和已核验的游戏授权。焦点切换时先中和并停震。普通窗口消失触发焦点恢复，真实来源断开才走设备恢复。见[手柄与暂停](../../docs/gamepad-runs.md)。
 
 本模块使用支持标准手柄轴、按钮和十字键的 `/dev/uinput` 输出，排除 Home 和 QuickAccess。XTest 输出只连传入的主屏 `display`，在应用窗口或其子窗口实际拥有 X 焦点时发送。副屏亮度和屏幕接触采样由显示端完成。XTest 是全局输入，外部抢焦点导致路由失效时只尽力清理已经按下的输出并封闭旧上下文。进程被强制杀死、Gamescope 指针锁定、真机可见性、震动、SDL/Wine 和 Steam Input 互操作需另验收。

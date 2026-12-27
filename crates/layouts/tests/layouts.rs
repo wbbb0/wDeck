@@ -1475,7 +1475,8 @@ fn follow_default_and_native_are_explicit_per_install_choices() {
         Preset::desktop()
     );
     p = ui.open(&db, Some(&id)).unwrap().page.unwrap();
-    assert!(p.field("layout.owner_edit").is_none());
+    assert!(p.field("layout.owner_edit").is_some());
+    assert!(field(&p, "layout.temporary_edit").disabled);
     edit(&mut ui, &db, &mut p, "layout.assign", "0");
     assert_eq!(ui.preset(&db, Some(&id)).unwrap(), Preset::desktop());
     assert!(!ui.needs_choice(&db, &id).unwrap());
@@ -1595,5 +1596,232 @@ fn library_order_survives_renames_and_preserves_hidden_rows_and_assignments() {
         )
         .unwrap(),
         0
+    );
+}
+
+fn choose(ui: &mut Layouts, db: &Connection, page: &mut Page, key: &str, label: &str) {
+    let Control::Choice { items, .. } = &field(page, key).control else {
+        panic!("{key} is not a choice");
+    };
+    let index = items
+        .iter()
+        .position(|item| item == label)
+        .unwrap_or_else(|| panic!("{label} missing in {items:?}"));
+    edit(ui, db, page, key, &index.to_string());
+}
+
+#[test]
+fn xbox_game_overrides_keep_keyboard_associations_and_can_return_to_raw() {
+    let db = db();
+    let owner = Uuid::new_v4().to_string();
+    let keyboard = copy(&db, DESKTOP_ID, "Keyboard", false).unwrap();
+    associate(&db, Some(&owner), Some(&keyboard), false).unwrap();
+    let mut ui = Layouts::default()
+        .with_native(true)
+        .with_device(DeviceKind::PocketDs);
+    let mut page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
+    choose(&mut ui, &db, &mut page, "layout.assign", "Xbox 手柄");
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::native());
+    let old_assignment: String = db
+        .query_row(
+            "SELECT preset FROM wdeck_layout_owners WHERE owner=?1",
+            [&owner],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(old_assignment, keyboard);
+    edit(&mut ui, &db, &mut page, "layout.owner_edit", "");
+    edit(&mut ui, &db, &mut page, "layout.button.South", "");
+    assert!(page.field("layout.binding.pad.BackLeft").is_none());
+    assert!(page.field("layout.binding.tab.function").is_some());
+    edit(&mut ui, &db, &mut page, "layout.binding.pad.East", "");
+    edit(&mut ui, &db, &mut page, "layout.layer", "");
+    edit(&mut ui, &db, &mut page, "layout.button.South", "");
+    edit(
+        &mut ui,
+        &db,
+        &mut page,
+        "layout.binding.keys",
+        "Ctrl+Shift+S",
+    );
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    let profile = ui.preset(&db, Some(&owner)).unwrap();
+    assert_eq!(profile.mode, OutputMode::MappedXbox);
+    assert_eq!(
+        profile.binding(Button::South),
+        Binding::GamepadButton {
+            button: Button::East
+        }
+    );
+    assert_eq!(
+        profile.binding_for_layer(Button::South, true),
+        Binding::Chord {
+            keys: vec![Key::Control, Key::Shift, Key::S]
+        }
+    );
+    choose(&mut ui, &db, &mut page, "layout.assign", "Xbox 手柄");
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::native());
+    choose(&mut ui, &db, &mut page, "layout.assign", "Xbox 游戏覆盖");
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), profile);
+
+    // The earlier program selects its own Xbox mode and advances the legacy
+    // owner revision. No Xbox companion row is visible to it.
+    db.execute(
+        "UPDATE wdeck_layout_owners SET preset=NULL,revision=revision+1 WHERE owner=?1",
+        [&owner],
+    )
+    .unwrap();
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::native());
+    page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
+    choose(&mut ui, &db, &mut page, "layout.assign", "Xbox 游戏覆盖");
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), profile);
+}
+
+#[test]
+fn named_xbox_retains_a_legacy_placeholder_and_swaps_stick_targets_atomically() {
+    let db = db();
+    let mut ui = Layouts::default().with_native(true);
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.library", "");
+    edit(&mut ui, &db, &mut page, "layout.new", "");
+    choose(&mut ui, &db, &mut page, "layout.base", "Xbox 手柄");
+    edit(&mut ui, &db, &mut page, "layout.name", "Game mix");
+    edit(&mut ui, &db, &mut page, "layout.stick.left", "");
+    edit(&mut ui, &db, &mut page, "layout.stick.xbox-target", "1");
+    edit(
+        &mut ui,
+        &db,
+        &mut page,
+        "layout.stick.xbox-adjusted",
+        "true",
+    );
+    edit(&mut ui, &db, &mut page, "layout.back", "");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    let (id, base, patch): (String, String, String) = db
+        .query_row(
+            "SELECT id,base,patch FROM wdeck_layout_presets WHERE name='Game mix'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(base, GAMEPAD_ID);
+    assert!(!patch.contains("xbox"));
+    assert!(!list(&db, false).unwrap().iter().any(|item| item.id == id));
+    let owner = Uuid::new_v4().to_string();
+    page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
+    choose(&mut ui, &db, &mut page, "layout.assign", "Game mix");
+    let profile = ui.preset(&db, Some(&owner)).unwrap();
+    use wdeck_input::StickSide;
+    let left = profile.xbox_stick_for_layer(StickSide::Left, false);
+    let right = profile.xbox_stick_for_layer(StickSide::Right, false);
+    assert_eq!(
+        (left.target, right.target),
+        (StickSide::Right, StickSide::Left)
+    );
+    assert!(left.adjusted);
+    assert!(delete(&db, &id).is_err());
+}
+
+#[test]
+fn xbox_temporary_draft_cannot_follow_a_different_run() {
+    let db = db();
+    let owner = Uuid::new_v4().to_string();
+    let mut ui = Layouts::default()
+        .with_native(true)
+        .with_device(DeviceKind::PocketDs);
+    let mut page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
+    choose(&mut ui, &db, &mut page, "layout.assign", "Xbox 手柄");
+    assert!(field(&page, "layout.temporary_edit").disabled);
+    ui.set_xbox_run(&owner, Some(Uuid::new_v4()));
+    page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
+    edit(&mut ui, &db, &mut page, "layout.button.South", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.disable", "");
+    ui.set_xbox_run(&owner, Some(Uuid::new_v4()));
+    assert_eq!(
+        ui.edit(&db, page.revision, "layout.save", "").unwrap_err(),
+        LayoutError::Changed
+    );
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::native());
+
+    let run = Uuid::new_v4();
+    ui.set_xbox_run(&owner, Some(run));
+    page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.temporary_edit", "");
+    edit(&mut ui, &db, &mut page, "layout.button.South", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.disable", "");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    assert_eq!(ui.xbox_temporary_run(&owner), Some(run));
+    assert_eq!(
+        ui.preset(&db, Some(&owner)).unwrap().binding(Button::South),
+        Binding::Disabled
+    );
+    ui.set_xbox_run(&owner, None);
+    ui.set_xbox_run(&owner, Some(run));
+    assert_eq!(ui.xbox_temporary_run(&owner), None);
+    assert_eq!(ui.preset(&db, Some(&owner)).unwrap(), Preset::native());
+}
+
+#[test]
+fn xbox_stick_reset_repairs_the_shared_axis_target_on_both_layers() {
+    let db = db();
+    let owner = Uuid::new_v4().to_string();
+    let mut ui = Layouts::default()
+        .with_native(true)
+        .with_device(DeviceKind::PocketDs);
+    let mut page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
+    choose(&mut ui, &db, &mut page, "layout.assign", "Xbox 手柄");
+    edit(&mut ui, &db, &mut page, "layout.owner_edit", "");
+    for fn_layer in [false, true] {
+        if fn_layer {
+            edit(&mut ui, &db, &mut page, "layout.layer", "");
+        }
+        edit(&mut ui, &db, &mut page, "layout.stick.left", "");
+        edit(&mut ui, &db, &mut page, "layout.stick.xbox-target", "1");
+        edit(&mut ui, &db, &mut page, "layout.back", "");
+        edit(&mut ui, &db, &mut page, "layout.reset.left", "");
+        assert!(page.note.contains("右摇杆"));
+        edit(&mut ui, &db, &mut page, "layout.back", "");
+        // Cancellation leaves both sources swapped and can be reopened.
+        edit(&mut ui, &db, &mut page, "layout.reset.left", "");
+        assert!(page.note.contains("右摇杆"));
+        edit(&mut ui, &db, &mut page, "layout.reset.confirm", "");
+    }
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    let profile = ui.preset(&db, Some(&owner)).unwrap();
+    for &side in wdeck_input::StickSide::ALL {
+        for layer in [false, true] {
+            assert_eq!(profile.xbox_stick_for_layer(side, layer).target, side);
+        }
+    }
+}
+
+#[test]
+fn xbox_game_override_is_preserved_when_switching_to_a_named_base() {
+    let db = db();
+    let owner = Uuid::new_v4().to_string();
+    let mut ui = Layouts::default()
+        .with_native(true)
+        .with_device(DeviceKind::PocketDs);
+    let mut page = ui.open(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.library", "");
+    edit(&mut ui, &db, &mut page, "layout.new", "");
+    choose(&mut ui, &db, &mut page, "layout.base", "Xbox 手柄");
+    edit(&mut ui, &db, &mut page, "layout.name", "Named base");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    page = ui.open(&db, Some(&owner)).unwrap().page.unwrap();
+    choose(&mut ui, &db, &mut page, "layout.assign", "Xbox 手柄");
+    edit(&mut ui, &db, &mut page, "layout.owner_edit", "");
+    edit(&mut ui, &db, &mut page, "layout.button.South", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.disable", "");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+
+    choose(&mut ui, &db, &mut page, "layout.assign", "Named base");
+    edit(&mut ui, &db, &mut page, "layout.owner_edit", "");
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    choose(&mut ui, &db, &mut page, "layout.assign", "Xbox 游戏覆盖");
+    assert_eq!(
+        ui.preset(&db, Some(&owner)).unwrap().binding(Button::South),
+        Binding::Disabled
     );
 }

@@ -882,22 +882,45 @@ impl Core {
                         ReceiverTarget::Game { window }
                     };
                     let id = self.tasks.install(&w.task);
-                    let preset = self
-                        .layouts
-                        .preset(&self.db, id)
-                        .unwrap_or_else(|_| Preset::desktop());
+                    let preset = match self.layouts.preset(&self.db, id) {
+                        Ok(preset) => preset,
+                        Err(_)
+                            if w.role.is_none()
+                                && id.is_some_and(|owner| {
+                                    self.layouts.selected_xbox(&self.db, owner).unwrap_or(true)
+                                }) =>
+                        {
+                            self.monitor.native_epoch = None;
+                            self.monitor.mapped_xbox_epoch = None;
+                            self.monitor.native_active = false;
+                            self.monitor.route.reset();
+                            self.monitor.input_history.invalidate();
+                            self.inform("Xbox 布局无法读取，请重新选择原样或键鼠布局");
+                            self.send_input(Input::SuspendFocus { generation })?;
+                            return Ok(());
+                        }
+                        Err(_) => Preset::desktop(),
+                    };
                     if self.managed
                         && w.role.is_none()
                         && preset.mode == wdeck_input::OutputMode::KeyboardMouse
                     {
                         self.send_x(Display::FollowMenus { generation })?;
                     }
-                    self.monitor.native_epoch = (preset.mode == wdeck_input::OutputMode::Native
-                        && id.is_some()
-                        && w.role.is_none())
-                    .then_some(self.focus.epoch);
+                    self.monitor.native_epoch =
+                        (preset.mode.private_gamepad() && id.is_some() && w.role.is_none())
+                            .then_some(generation);
+                    self.monitor.mapped_xbox_epoch = self
+                        .monitor
+                        .native_epoch
+                        .filter(|_| preset.mode == wdeck_input::OutputMode::MappedXbox);
                     self.monitor.native_active = false;
                     self.monitor.route.reset();
+                    if self.monitor.mapped_xbox_epoch.is_some() {
+                        self.monitor.route.set_compiled_temporary(
+                            id.and_then(|owner| self.layouts.xbox_temporary_run(owner)),
+                        );
+                    }
                     let keyboard_capture = self.reserve_keyboard_return();
                     self.send_input(Input::ConfirmFocus {
                         generation: self.focus.epoch,
@@ -1055,6 +1078,7 @@ impl Core {
                 &ev,
                 InputEvent::Home { .. }
                     | InputEvent::System { .. }
+                    | InputEvent::MappedSystem { .. }
                     | InputEvent::QuickAccess { .. }
                     | InputEvent::Navigate { .. }
                     | InputEvent::KeyboardPad { .. }
@@ -1074,7 +1098,7 @@ impl Core {
                     && self.monitor.native_epoch == Some(generation)
                     && self.monitor.route.receipt(request, state)
                 {
-                    self.monitor.native_active = state == wdeck_input::PadState::Forwarding;
+                    self.monitor.native_active = state.forwarding();
                 }
             }
             InputEvent::Stopped { generation }
@@ -1097,6 +1121,17 @@ impl Core {
                 && !self.monitor.motion.closing(generation) =>
             {
                 self.toggle_keyboard()?;
+            }
+            InputEvent::MappedSystem {
+                generation,
+                request,
+                action,
+            } if self.accepts_mapped_system(generation, request, action) => {
+                if action == wdeck_input::SystemAction::ToggleKeyboard {
+                    self.toggle_keyboard()?;
+                } else {
+                    self.mapped_action(action)?;
+                }
             }
             InputEvent::System { generation, action }
                 if self.managed

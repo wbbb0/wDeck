@@ -38,6 +38,7 @@ pub(super) fn proven(members: &[ProcessIdentity], w: &WindowInfo) -> bool {
 pub(super) struct Route {
     request: u64,
     desired: Option<Uuid>,
+    compiled_temporary: Option<Uuid>,
     warning: Option<(Instant, bool)>,
     last: Option<wdeck_input::PadState>,
 }
@@ -46,8 +47,18 @@ impl Route {
     pub fn reset(&mut self) {
         // BeginFocus closes the last route before acknowledging Stopped.
         self.desired = None;
+        self.compiled_temporary = None;
         self.warning = None;
         self.last = None;
+    }
+
+    pub fn set_compiled_temporary(&mut self, run: Option<Uuid>) {
+        self.compiled_temporary = run;
+    }
+
+    fn temporary_stale(&self, selected: Option<Uuid>, live: Option<Uuid>) -> bool {
+        self.compiled_temporary
+            .is_some_and(|run| selected != Some(run) || live != Some(run))
     }
 
     fn change(&mut self, next: Option<Uuid>) -> Option<u64> {
@@ -91,6 +102,13 @@ impl Core {
     pub(super) fn steam_bindings(&mut self, isolated: Vec<wdeck_launcher::SteamRun>) {
         // Revoke missing evidence immediately. Keep a registered guard during
         // transient scan failures so the worker can thaw and revalidate it.
+        let previous: Vec<_> = self
+            .tasks
+            .pads
+            .keys()
+            .filter(|id| self.tasks.steam_games.contains(*id))
+            .cloned()
+            .collect();
         self.tasks
             .pads
             .retain(|id, _| !self.tasks.steam_games.contains(id));
@@ -130,8 +148,51 @@ impl Core {
             {
                 self.pause.observe_foreground(&id);
             }
+            self.layouts.set_xbox_run(&id, Some(binding.run));
             self.tasks.pads.insert(id, binding);
         }
+        for id in previous {
+            if !self.tasks.pads.contains_key(&id) {
+                self.layouts.set_xbox_run(&id, None);
+            }
+        }
+    }
+
+    pub(super) fn accepts_mapped_system(
+        &self,
+        generation: u64,
+        request: u64,
+        action: wdeck_input::SystemAction,
+    ) -> bool {
+        if self.monitor.mapped_xbox_epoch != Some(generation)
+            || !self.managed
+            || !self.monitor.controls_ready()
+            || !self.monitor.route.accepts(request, true)
+            || self.control.idle.input_blocked()
+            || self.monitor.motion.closing(generation)
+        {
+            return false;
+        }
+        let Some(target) = self.focus.game_target(generation).filter(|target| {
+            scene::owns_target(&self.ui, &self.tasks, target, &self.tasks.windows)
+        }) else {
+            return false;
+        };
+        let current = self
+            .tasks
+            .isolated_pad(target, &self.pause, &self.pending_launch)
+            .ok();
+        let same = current.is_some_and(|binding| self.monitor.route.desired == Some(binding.run));
+        same && !self.monitor.route.temporary_stale(
+            self.layouts.xbox_temporary_run(&target.task),
+            current.map(|binding| binding.run),
+        ) && (self.monitor.native_active
+            || action == wdeck_input::SystemAction::ToggleKeyboard
+                && self
+                    .monitor
+                    .route
+                    .last
+                    .is_some_and(wdeck_input::PadState::forwarding))
     }
 
     pub(super) fn sync_native(&mut self) -> Result<()> {
@@ -140,6 +201,7 @@ impl Core {
         };
         if generation != self.focus.epoch {
             self.monitor.native_epoch = None;
+            self.monitor.mapped_xbox_epoch = None;
             self.monitor.native_active = false;
             self.monitor.route.reset();
             return Ok(());
@@ -156,18 +218,40 @@ impl Core {
                 .isolated_pad(target, &self.pause, &self.pending_launch)
         });
         let binding = verdict.and_then(Result::ok);
+        let blocked = target.is_some() && binding.is_none();
+        if target.is_some_and(|target| {
+            self.monitor.route.temporary_stale(
+                self.layouts.xbox_temporary_run(&target.task),
+                binding.map(|binding| binding.run),
+            )
+        }) {
+            if let Some(request) = self.monitor.route.change(None) {
+                self.monitor.native_active = false;
+                self.focus.revoke_mapped_audio();
+                self.send_input(Input::RouteGamepad {
+                    generation,
+                    request,
+                    pad: None,
+                })?;
+            }
+            // Even a reappearing UUID may have lost its temporary patch during
+            // proof loss. Reconfirm the window before compiling and routing it.
+            if let (Some(_), Some(scene)) = (binding, self.focus.current.clone()) {
+                return self.request_focus(scene);
+            }
+        }
         if let Some(request) = self.monitor.route.change(binding.map(|b| b.run)) {
+            if self.monitor.mapped_xbox_epoch == Some(generation) {
+                self.monitor.native_active = false;
+                self.focus.revoke_mapped_audio();
+            }
             self.send_input(Input::RouteGamepad {
                 generation,
                 request,
                 pad: binding.map(|b| b.pad.clone()),
             })?;
         }
-        if self
-            .monitor
-            .route
-            .notify(target.is_some() && binding.is_none(), Instant::now())
-        {
+        if self.monitor.route.notify(blocked, Instant::now()) {
             let message = if let Some(Err(Blocked::Other(other))) = verdict {
                 let name = self
                     .games
@@ -232,6 +316,22 @@ mod tests {
         assert!(route.accepts(again, true));
         route.reset();
         assert!(!route.accepts(again, true));
+    }
+    #[test]
+    fn temporary_compilation_is_invalid_even_if_the_same_run_regains_proof() {
+        let id = Uuid::new_v4();
+        let mut route = Route::default();
+        route.set_compiled_temporary(Some(id));
+        let first = route.change(Some(id)).unwrap();
+        assert!(!route.temporary_stale(Some(id), Some(id)));
+        assert!(route.temporary_stale(Some(id), None));
+        let retired = route.change(None).unwrap();
+        assert!(!route.accepts(first, true));
+        assert!(route.accepts(retired, false));
+        assert!(route.temporary_stale(None, Some(id)));
+        assert!(route.temporary_stale(None, Some(Uuid::new_v4())));
+        route.reset();
+        assert!(!route.temporary_stale(None, Some(id)));
     }
     #[test]
     fn only_sustained_unverified_routes_notify() {

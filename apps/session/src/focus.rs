@@ -270,10 +270,14 @@ impl Focus {
         self.mapped_audio.get_or_insert_default().clone()
     }
 
-    pub fn retire_input(&mut self) {
+    pub fn revoke_mapped_audio(&mut self) {
         if let Some(scope) = self.mapped_audio.take() {
             scope.revoke();
         }
+    }
+
+    pub fn retire_input(&mut self) {
+        self.revoke_mapped_audio();
         self.epoch += 1;
         self.confirmed = false;
     }

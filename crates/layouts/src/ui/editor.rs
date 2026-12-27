@@ -24,6 +24,14 @@ impl BindingTab {
         Self::System,
     ];
 
+    const XBOX: [Self; 5] = [
+        Self::Gamepad,
+        Self::Mouse,
+        Self::MainKeys,
+        Self::FunctionKeys,
+        Self::System,
+    ];
+
     fn key(self) -> &'static str {
         match self {
             Self::Mouse => "mouse",
@@ -57,7 +65,7 @@ impl Layouts {
             Field::new("layout.save", "保存布局").confirm(Emphasis::Primary),
             Action::Save,
         );
-        if preset.mode == OutputMode::KeyboardMouse {
+        if preset.mode.game_mappings() {
             model.button("layout.layer", "切换编辑层", Action::ChangeLayer);
         }
         model.button(
@@ -164,7 +172,7 @@ impl Layouts {
             Some(button) => format!("{}（此机型不可用）", button_name(*button)),
             None => "未分配".into(),
         };
-        if preset.mode == OutputMode::KeyboardMouse {
+        if preset.mode.game_mappings() {
             if self
                 .active
                 .as_ref()
@@ -307,7 +315,25 @@ impl Layouts {
                 )
             }
         };
-        model.page.note = format!("当前：{old_value}\n{target}：{restored_value}",);
+        model.page.note = format!("当前：{old_value}\n{target}：{restored_value}");
+        if let (MapPart::Stick(right), OutputMode::MappedXbox) = (part, current.mode) {
+            let other = StickSide::from_right(!right);
+            for layer in [false, true]
+                .into_iter()
+                .filter(|layer| *layer || !draft.fn_layer)
+            {
+                if current.xbox_stick_for_layer(other, layer).target
+                    != restored.xbox_stick_for_layer(other, layer).target
+                {
+                    let value = groups::stick_layer_value(&restored, !right, layer);
+                    model.page.note.push_str(&format!(
+                        "\n{} · {} 同时调整为 {value}",
+                        groups::stick_title(!right),
+                        layer_name(layer),
+                    ));
+                }
+            }
+        }
         model.add(
             Field::new("layout.reset.confirm", "恢复").confirm(Emphasis::Primary),
             Action::ConfirmReset(part),
@@ -347,7 +373,8 @@ impl Layouts {
             Binding::Disabled,
             true,
         );
-        if draft.lower.mode == OutputMode::KeyboardMouse {
+        let mapped = draft.lower.mode == OutputMode::MappedXbox;
+        if draft.lower.mode.game_mappings() {
             let value = match &current {
                 Binding::Key { key } => format!("{key:?}"),
                 Binding::Chord { keys } => keys
@@ -372,12 +399,16 @@ impl Layouts {
                     model.add(field, Action::Open(View::Group(button, tab)));
                 }
             }
-            let tabs = BindingTab::KEYBOARD_MOUSE;
+            let tabs: &[BindingTab] = if mapped {
+                &BindingTab::XBOX
+            } else {
+                &BindingTab::KEYBOARD_MOUSE
+            };
             let index = tabs
                 .iter()
                 .position(|&candidate| candidate == tab)
                 .ok_or(LayoutError::Changed)?;
-            for (index, target) in tabs.into_iter().enumerate() {
+            for (index, target) in tabs.iter().copied().enumerate() {
                 let mut field = Field::new(
                     format!("layout.binding.tab.{}", target.key()),
                     target.title(),
@@ -400,7 +431,7 @@ impl Layouts {
                 );
             }
         }
-        add_binding_targets(&mut model, source, &current, tab);
+        add_binding_targets(&mut model, source, &current, tab, mapped);
         Ok(model)
     }
 
@@ -411,7 +442,7 @@ impl Layouts {
         let mut model = Model::page("layout.stick", stick_title(right));
         model.page.note = layer_name(draft.fn_layer).into();
         use StickOutput::{Arrows, Custom, Mode};
-        let modes = if draft.lower.mode == OutputMode::Gamepad {
+        let mut modes = if draft.lower.mode == OutputMode::Gamepad {
             vec![Mode(StickMode::Disabled), Mode(StickMode::Gamepad)]
         } else {
             vec![
@@ -422,6 +453,10 @@ impl Layouts {
                 Custom,
             ]
         };
+        let xbox = draft.lower.mode == OutputMode::MappedXbox;
+        if xbox {
+            modes.insert(0, Mode(StickMode::Gamepad));
+        }
         let selected = StickOutput::current(&effective, right, draft.fn_layer);
         let index = modes
             .iter()
@@ -432,7 +467,7 @@ impl Layouts {
                 .choice(modes.iter().map(|mode| mode.title()), index),
             Action::StickMode(right, modes),
         );
-        if draft.lower.mode == OutputMode::KeyboardMouse {
+        if draft.lower.mode.game_mappings() {
             model.button(
                 "layout.stick.custom",
                 if selected == Custom {
@@ -443,50 +478,77 @@ impl Layouts {
                 Action::Custom(GroupSource::Stick(right)),
             );
         }
-        model.add(
-            Field::new("layout.stick.deadzone", "死区 %").range(
-                0,
-                80,
-                1,
-                (stick.deadzone * 100.0).round() as i32,
-            ),
-            Action::StickValue(right, "deadzone"),
-        );
-        model.add(
-            Field::new("layout.stick.hysteresis", "滞回 %").range(
-                0,
-                20,
-                1,
-                (stick.hysteresis * 100.0).round() as i32,
-            ),
-            Action::StickValue(right, "hysteresis"),
-        );
-        if stick.mode == StickMode::Scroll {
+        let policy = effective.xbox_stick_for_layer(StickSide::from_right(right), draft.fn_layer);
+        let xbox_axis = xbox && stick.mode == StickMode::Gamepad;
+        if xbox_axis {
+            let other = effective.stick_for_layer(usize::from(!right), draft.fn_layer);
+            let occupied = effective
+                .xbox_stick_for_layer(StickSide::from_right(!right), draft.fn_layer)
+                .target;
+            let labels = [false, true].map(|is_right| {
+                let name = stick_title(is_right);
+                if other.mode == StickMode::Gamepad && StickSide::from_right(is_right) == occupied {
+                    format!("{name}（交换两根摇杆）")
+                } else {
+                    name.into()
+                }
+            });
             model.add(
-                Field::new("layout.stick.speed", "滚轮速度").range(
-                    1,
-                    60,
-                    1,
-                    stick.speed.round() as i32,
-                ),
-                Action::StickValue(right, "speed"),
+                Field::new("layout.stick.xbox-target", "Xbox 摇杆目标")
+                    .choice(labels, policy.target.index()),
+                Action::XboxStickTarget(right),
+            );
+            model.add(
+                Field::new("layout.stick.xbox-adjusted", "使用轴参数").toggle(policy.adjusted),
+                Action::XboxStickAdjusted(right),
             );
         }
-        if stick.mode != StickMode::Directions {
+        if !xbox_axis || policy.adjusted {
             model.add(
-                Field::new("layout.stick.exponent", "曲线指数 × 100").range(
-                    25,
-                    500,
+                Field::new("layout.stick.deadzone", "死区 %").range(
+                    0,
+                    80,
                     1,
-                    (stick.exponent * 100.0).round() as i32,
+                    (stick.deadzone * 100.0).round() as i32,
                 ),
-                Action::StickValue(right, "exponent"),
+                Action::StickValue(right, "deadzone"),
+            );
+            model.add(
+                Field::new("layout.stick.hysteresis", "滞回 %").range(
+                    0,
+                    20,
+                    1,
+                    (stick.hysteresis * 100.0).round() as i32,
+                ),
+                Action::StickValue(right, "hysteresis"),
+            );
+            if stick.mode == StickMode::Scroll {
+                model.add(
+                    Field::new("layout.stick.speed", "滚轮速度").range(
+                        1,
+                        60,
+                        1,
+                        stick.speed.round() as i32,
+                    ),
+                    Action::StickValue(right, "speed"),
+                );
+            }
+            if stick.mode != StickMode::Directions {
+                model.add(
+                    Field::new("layout.stick.exponent", "曲线指数 × 100").range(
+                        25,
+                        500,
+                        1,
+                        (stick.exponent * 100.0).round() as i32,
+                    ),
+                    Action::StickValue(right, "exponent"),
+                );
+            }
+            model.add(
+                Field::new("layout.stick.invert", "反转纵轴").toggle(stick.invert_y),
+                Action::StickValue(right, "invert"),
             );
         }
-        model.add(
-            Field::new("layout.stick.invert", "反转纵轴").toggle(stick.invert_y),
-            Action::StickValue(right, "invert"),
-        );
         let inherited = stick_layer_value(
             if draft.fn_layer {
                 &effective
@@ -509,6 +571,11 @@ impl Layouts {
             EditTarget::New(id) if id == store::VN_EXAMPLE_ID => Ok(Some(Speed::READING)),
             EditTarget::New(_) => Speed::global(db).map(Some),
             EditTarget::Named(id) => Speed::resolve(db, id).map(Some),
+            EditTarget::Owner(owner) | EditTarget::Temporary(Some(owner))
+                if draft.lower.mode == OutputMode::MappedXbox =>
+            {
+                Ok(store::xbox::configured(db, owner)?.speed)
+            }
             EditTarget::Owner(_) | EditTarget::Temporary(_) => {
                 Ok(
                     store::configured(db, self.owner.as_deref(), self.allow_virtual_gamepad)?
@@ -625,10 +692,7 @@ impl MapPart {
     fn has_fn_override(self, preset: &Preset) -> bool {
         match self {
             Self::Button(button) => preset.fn_bindings.contains_key(&button),
-            Self::Stick(right) => {
-                fn_stick(preset, right).is_some()
-                    || preset.fn_stick_directions[usize::from(right)].is_some()
-            }
+            Self::Stick(right) => views::has_fn_stick(preset, right),
         }
     }
 }
@@ -654,6 +718,7 @@ fn add_binding_targets(
     source: BindingSource,
     current: &Binding,
     tab: BindingTab,
+    mapped: bool,
 ) {
     match tab {
         BindingTab::MainKeys | BindingTab::FunctionKeys => {
@@ -727,7 +792,13 @@ fn add_binding_targets(
             for row in GAMEPAD_TARGETS {
                 for (index, &output) in row
                     .iter()
-                    .filter(|button| button.virtual_target())
+                    .filter(|button| {
+                        if mapped {
+                            button.xbox_target().is_some()
+                        } else {
+                            button.virtual_target()
+                        }
+                    })
                     .enumerate()
                 {
                     add_target(

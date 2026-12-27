@@ -206,7 +206,6 @@ fn run() -> Result<()> {
     let input = wdeck_input::spawn(InputOptions {
         display: Some(main_display),
         devices: Vec::new(),
-        allow_virtual_gamepad: false,
     })?;
     input.send(InputCommand::BeginFocus { generation: 1 })?;
     until("input focus fence", || {

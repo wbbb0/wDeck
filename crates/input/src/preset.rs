@@ -48,6 +48,20 @@ impl Button {
         )
     }
 
+    pub fn xbox_target(self) -> Option<XboxTarget> {
+        if let Some(index) = self.dpad_index() {
+            return Some(XboxTarget::Hat(index));
+        }
+        match self {
+            Self::LeftTrigger => Some(XboxTarget::Trigger(Axis::LeftTrigger)),
+            Self::RightTrigger => Some(XboxTarget::Trigger(Axis::RightTrigger)),
+            _ => XBOX_KEYS
+                .iter()
+                .find(|&&(button, _)| button == self)
+                .map(|&(_, code)| XboxTarget::Key(code)),
+        }
+    }
+
     pub(crate) const fn dpad_index(self) -> Option<usize> {
         Some(match self {
             Self::Up => 0,
@@ -57,6 +71,26 @@ impl Button {
             _ => return None,
         })
     }
+}
+
+pub(crate) const XBOX_KEYS: [(Button, u16); 10] = [
+    (Button::South, 0x130),
+    (Button::East, 0x131),
+    (Button::West, 0x133),
+    (Button::North, 0x134),
+    (Button::LeftShoulder, 0x136),
+    (Button::RightShoulder, 0x137),
+    (Button::Select, 0x13a),
+    (Button::Start, 0x13b),
+    (Button::LeftStick, 0x13d),
+    (Button::RightStick, 0x13e),
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum XboxTarget {
+    Key(u16),
+    Hat(usize),
+    Trigger(Axis),
 }
 
 choices!(Axis {
@@ -172,8 +206,51 @@ choices!(MouseButton {
 choices!(OutputMode {
     KeyboardMouse,
     Native,
-    Gamepad
+    Gamepad,
+    MappedXbox,
 });
+
+impl OutputMode {
+    pub const fn private_gamepad(self) -> bool {
+        matches!(self, Self::Native | Self::MappedXbox)
+    }
+
+    pub const fn game_mappings(self) -> bool {
+        matches!(self, Self::KeyboardMouse | Self::MappedXbox)
+    }
+}
+
+choices!(StickSide { Left, Right });
+
+impl StickSide {
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn from_right(right: bool) -> Self {
+        if right {
+            Self::Right
+        } else {
+            Self::Left
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct XboxStick {
+    pub target: StickSide,
+    pub adjusted: bool,
+}
+
+impl XboxStick {
+    pub const fn direct(source: StickSide) -> Self {
+        Self {
+            target: source,
+            adjusted: false,
+        }
+    }
+}
 choices!(StickMode {
     Disabled,
     Mouse,
@@ -301,6 +378,14 @@ pub struct Preset {
     /// Marks slots already resolved from the base directions during layout composition.
     #[serde(skip_serializing_if = "no_inherited_stick_directions")]
     pub fn_stick_direction_inherit: [[bool; 4]; 2],
+    #[serde(skip_serializing_if = "no_xbox_sticks")]
+    pub xbox_sticks: [Option<XboxStick>; 2],
+    #[serde(skip_serializing_if = "no_xbox_sticks")]
+    pub fn_xbox_sticks: [Option<XboxStick>; 2],
+}
+
+fn no_xbox_sticks(sticks: &[Option<XboxStick>; 2]) -> bool {
+    sticks.iter().all(Option::is_none)
 }
 
 fn disabled_stick_directions(directions: &[[Binding; 4]; 2]) -> bool {
@@ -351,6 +436,8 @@ impl Preset {
             stick_directions: std::array::from_fn(|_| std::array::from_fn(|_| Binding::Disabled)),
             fn_stick_directions: [None, None],
             fn_stick_direction_inherit: [[false; 4]; 2],
+            xbox_sticks: [None; 2],
+            fn_xbox_sticks: [None; 2],
         }
     }
 
@@ -359,6 +446,22 @@ impl Preset {
             mode: OutputMode::Native,
             ..Self::gamepad()
         }
+    }
+
+    pub fn mapped_xbox() -> Self {
+        Self {
+            mode: OutputMode::MappedXbox,
+            ..Self::native()
+        }
+    }
+
+    pub fn xbox_stick_for_layer(&self, source: StickSide, fn_layer: bool) -> XboxStick {
+        let index = source.index();
+        fn_layer
+            .then_some(self.fn_xbox_sticks[index])
+            .flatten()
+            .or(self.xbox_sticks[index])
+            .unwrap_or_else(|| XboxStick::direct(source))
     }
 
     pub fn gamepad() -> Self {
@@ -379,7 +482,12 @@ impl Preset {
             return binding.clone();
         }
         if self.mode != OutputMode::KeyboardMouse {
-            return if button.virtual_target() {
+            let available = if self.mode == OutputMode::MappedXbox {
+                button.xbox_target().is_some()
+            } else {
+                button.virtual_target()
+            };
+            return if available {
                 Binding::GamepadButton { button }
             } else {
                 Binding::Disabled
@@ -450,7 +558,7 @@ impl Preset {
                 Err(PresetError("native controller mappings are fixed".into()))
             };
         }
-        if self.mode != OutputMode::KeyboardMouse
+        if self.mode == OutputMode::Gamepad
             && (!self.safe_gamepad_fn()
                 || self.fn_left_stick.is_some()
                 || self.fn_right_stick.is_some()
@@ -458,9 +566,7 @@ impl Preset {
         {
             return Err(PresetError("Fn requires keyboard and mouse output".into()));
         }
-        if self.mode != OutputMode::KeyboardMouse
-            && !disabled_stick_directions(&self.stick_directions)
-        {
+        if self.mode == OutputMode::Gamepad && !disabled_stick_directions(&self.stick_directions) {
             return Err(PresetError(
                 "digital stick directions require keyboard and mouse output".into(),
             ));
@@ -490,13 +596,29 @@ impl Preset {
             {
                 return Err(PresetError(format!("invalid {name} calibration")));
             }
-            if stick.mode != StickMode::Disabled
-                && (stick.mode == StickMode::Gamepad) != (self.mode == OutputMode::Gamepad)
+            if (self.mode == OutputMode::KeyboardMouse && stick.mode == StickMode::Gamepad)
+                || (self.mode == OutputMode::Gamepad
+                    && !matches!(stick.mode, StickMode::Gamepad | StickMode::Disabled))
             {
                 return Err(PresetError(format!(
                     "{name} cannot use a separate output path"
                 )));
             }
+        }
+        if self.mode == OutputMode::MappedXbox {
+            for fn_layer in [false, true] {
+                let [left, right] = [StickSide::Left, StickSide::Right].map(|source| {
+                    (self.stick_for_layer(source.index(), fn_layer).mode == StickMode::Gamepad)
+                        .then(|| self.xbox_stick_for_layer(source, fn_layer).target)
+                });
+                if left.is_some() && left == right {
+                    return Err(PresetError("Xbox stick target is already in use".into()));
+                }
+            }
+        } else if !no_xbox_sticks(&self.xbox_sticks) || !no_xbox_sticks(&self.fn_xbox_sticks) {
+            return Err(PresetError(
+                "Xbox stick settings require a managed mapped controller".into(),
+            ));
         }
         let TriggerConfig { press, release } = self.triggers;
         if !(0.0..1.0).contains(&release) || !(0.0..=1.0).contains(&press) || press <= release {
@@ -542,11 +664,14 @@ impl Preset {
                 },
             ) => true,
             (OutputMode::Gamepad, Binding::GamepadButton { button }) => button.virtual_target(),
+            (OutputMode::MappedXbox, Binding::GamepadButton { button }) => {
+                button.xbox_target().is_some()
+            }
             (
-                OutputMode::KeyboardMouse,
+                OutputMode::KeyboardMouse | OutputMode::MappedXbox,
                 Binding::Key { .. } | Binding::MouseButton { .. } | Binding::System { .. },
             ) => true,
-            (OutputMode::KeyboardMouse, Binding::Chord { keys }) => {
+            (OutputMode::KeyboardMouse | OutputMode::MappedXbox, Binding::Chord { keys }) => {
                 (2..=Self::MAX_CHORD_KEYS).contains(&keys.len())
                     && keys
                         .iter()
@@ -554,7 +679,7 @@ impl Preset {
                         .all(|(i, key)| !keys[..i].contains(key))
             }
             (
-                OutputMode::KeyboardMouse,
+                OutputMode::KeyboardMouse | OutputMode::MappedXbox,
                 Binding::Scroll {
                     horizontal,
                     vertical,
@@ -564,7 +689,7 @@ impl Preset {
                     && (-32..=32).contains(vertical)
                     && (*horizontal != 0 || *vertical != 0)
             }
-            (OutputMode::KeyboardMouse, Binding::Pointer) => dpad,
+            (OutputMode::KeyboardMouse | OutputMode::MappedXbox, Binding::Pointer) => dpad,
             _ => false,
         }
     }

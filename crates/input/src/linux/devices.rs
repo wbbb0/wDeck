@@ -186,6 +186,8 @@ struct Device {
     hat: [Option<Button>; 2],
     has_hat: [bool; 2],
     selector: usize,
+    frame: Vec<InputEvent>,
+    frame_retired: bool,
 }
 
 impl Device {
@@ -319,6 +321,8 @@ impl Device {
             hat: [None; 2],
             has_hat,
             selector: selector_index,
+            frame: Vec::new(),
+            frame_retired: false,
         };
         device.raw.grab()?;
         Ok(device)
@@ -419,6 +423,59 @@ pub(super) struct NativeSource {
     reserved: Target,
 }
 
+const MAX_MAPPED_REPORT: usize = 64;
+
+fn decode_managed(
+    device: &mut Device,
+    input: InputEvent,
+    time: SystemTime,
+    xbox: bool,
+    capture_private: bool,
+    ordered: &mut Vec<(SystemTime, bool, PhysicalEvent)>,
+) {
+    device.decode(input.destructure(), |event| {
+        ordered.push((time, xbox, event))
+    });
+    let (kind, code, value) = (input.event_type().0, input.code(), input.value());
+    if capture_private && xbox && gamepad::Controls::accepts(kind, code, value) {
+        ordered.push((
+            time,
+            xbox,
+            PhysicalEvent::NativeControl {
+                device: device.info.id,
+                kind,
+                code,
+                value,
+            },
+        ));
+    }
+}
+
+fn resynchronize(
+    device: &mut Device,
+    path: &Path,
+    generation: &mut u64,
+    output: &mut Vec<Result<PhysicalEvent, String>>,
+) -> bool {
+    output.push(Ok(PhysicalEvent::Disconnect {
+        device: device.info.id,
+    }));
+    device.frame.clear();
+    device.frame_retired = false;
+    *generation += 1;
+    device.info.id = *generation;
+    match device.snapshot() {
+        Ok(snapshot) => {
+            output.push(Ok(snapshot));
+            true
+        }
+        Err(error) => {
+            output.push(Err(format!("resynchronize {}: {error}", path.display())));
+            false
+        }
+    }
+}
+
 pub(super) struct Devices {
     selectors: Vec<DeviceSelector>,
     opened: BTreeMap<PathBuf, Device>,
@@ -426,6 +483,7 @@ pub(super) struct Devices {
     failed: BTreeSet<PathBuf>,
     generation: u64,
     capture_private: bool,
+    mapped_sources: Option<[u64; 2]>,
     ordered: Vec<(SystemTime, bool, PhysicalEvent)>,
     raw_events: Vec<InputEvent>,
 }
@@ -439,6 +497,7 @@ impl Devices {
             failed: BTreeSet::new(),
             generation: 0,
             capture_private: false,
+            mapped_sources: None,
             ordered: Vec::new(),
             raw_events: Vec::new(),
         }
@@ -448,8 +507,12 @@ impl Devices {
         self.opened.values().map(|device| device.raw.as_raw_fd())
     }
 
-    pub fn capture_private(&mut self, enabled: bool) {
+    pub fn capture_private(&mut self, enabled: bool, mapped: Option<[u64; 2]>) {
         self.capture_private = enabled;
+        self.mapped_sources = mapped;
+        for device in self.opened.values_mut() {
+            device.frame_retired |= !device.frame.is_empty();
+        }
     }
 
     pub fn scan_wait(&self, now: Instant) -> Duration {
@@ -535,6 +598,17 @@ impl Devices {
         Ok(())
     }
 
+    pub fn native_controls(&self, source: &NativeSource) -> Result<gamepad::Controls, OutputLoss> {
+        let device = self
+            .opened
+            .get(&source.target.node)
+            .filter(|device| device.info.id == source.xbox)
+            .ok_or_else(|| OutputLoss::Device("verified Xbox source is unavailable".into()))?;
+        gamepad::Controls::read(&device.raw).map_err(|error| {
+            OutputLoss::Device(format!("resynchronize native Xbox state: {error}"))
+        })
+    }
+
     pub fn native_queue_drained(&self, source: &NativeSource) -> Result<bool, OutputLoss> {
         let mut fds = [&source.target, &source.reserved].map(|target| {
             crate::wake::readable(
@@ -545,7 +619,12 @@ impl Devices {
         });
         crate::wake::wait(&mut fds, Some(Duration::ZERO))
             .map_err(|error| OutputLoss::Device(format!("check Xbox event backlog: {error}")))?;
-        Ok(fds.iter().all(|fd| fd.fd >= 0 && fd.revents == 0))
+        Ok(fds.iter().all(|fd| fd.fd >= 0 && fd.revents == 0)
+            && self
+                .opened
+                .values()
+                .filter(|device| device.info.id == source.xbox || device.info.id == source.keyboard)
+                .all(|device| device.frame.is_empty()))
     }
 
     pub fn configure(&mut self, selectors: Vec<DeviceSelector>) -> Vec<PhysicalEvent> {
@@ -627,44 +706,72 @@ impl Devices {
                     EventSummary::Synchronization(_, SynchronizationCode::SYN_DROPPED, _)
                 )
             }) {
-                out.push(Ok(PhysicalEvent::Disconnect {
-                    device: device.info.id,
-                }));
-                self.generation += 1;
-                device.info.id = self.generation;
-                return match device.snapshot() {
-                    Ok(snapshot) => {
-                        out.push(Ok(snapshot));
-                        true
+                return resynchronize(device, path, &mut self.generation, &mut out);
+            }
+            if device.frame_retired
+                || self
+                    .mapped_sources
+                    .is_some_and(|ids| ids.contains(&device.info.id))
+            {
+                let xbox = managed_kind(&self.selectors[device.selector]) == Some("xb360");
+                for event in self.raw_events.drain(..) {
+                    if matches!(
+                        event.destructure(),
+                        EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _)
+                    ) {
+                        if device.frame_retired {
+                            device.frame.clear();
+                            device.frame_retired = false;
+                            return match device.read_state() {
+                                Ok((held, axes)) => {
+                                    out.push(Ok(PhysicalEvent::Resynchronized {
+                                        device: device.info.id,
+                                        held,
+                                        axes,
+                                    }));
+                                    true
+                                }
+                                Err(_) => {
+                                    resynchronize(device, path, &mut self.generation, &mut out)
+                                }
+                            };
+                        }
+                        if device.frame.is_empty() {
+                            continue;
+                        }
+                        let at = event.timestamp();
+                        let id = device.info.id;
+                        self.ordered.push((
+                            at,
+                            xbox,
+                            PhysicalEvent::MappedFrameStart { device: id },
+                        ));
+                        let mut frame = std::mem::take(&mut device.frame);
+                        for input in frame.drain(..) {
+                            decode_managed(device, input, at, xbox, true, &mut self.ordered);
+                        }
+                        device.frame = frame;
+                        self.ordered
+                            .push((at, xbox, PhysicalEvent::MappedFrameEnd { device: id }));
+                    } else if device.frame.len() == MAX_MAPPED_REPORT {
+                        return resynchronize(device, path, &mut self.generation, &mut out);
+                    } else {
+                        device.frame.push(event);
                     }
-                    Err(error) => {
-                        out.push(Err(format!("resynchronize {}: {error}", path.display())));
-                        false
-                    }
-                };
+                }
+                return true;
             }
             let managed = managed_kind(&self.selectors[device.selector]);
             for event in self.raw_events.drain(..) {
                 if managed.is_some() {
-                    let timestamp = event.timestamp();
-                    let xbox = managed == Some("xb360");
-                    device.decode(event.destructure(), |event| {
-                        self.ordered.push((timestamp, xbox, event))
-                    });
-                    let (kind, code, value) = (event.event_type().0, event.code(), event.value());
-                    if self.capture_private && xbox && gamepad::Controls::accepts(kind, code, value)
-                    {
-                        self.ordered.push((
-                            timestamp,
-                            xbox,
-                            PhysicalEvent::NativeControl {
-                                device: device.info.id,
-                                kind,
-                                code,
-                                value,
-                            },
-                        ));
-                    }
+                    decode_managed(
+                        device,
+                        event,
+                        event.timestamp(),
+                        managed == Some("xb360"),
+                        self.capture_private,
+                        &mut self.ordered,
+                    );
                 } else {
                     device.decode(event.destructure(), |event| out.push(Ok(event)));
                 }

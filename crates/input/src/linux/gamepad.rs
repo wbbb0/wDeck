@@ -1,6 +1,9 @@
 use super::devices::VIRTUAL_NAME;
 use crate::wake::{readable, wait, Wake};
-use crate::{Axis, AxisCalibration, StickConfig, StickMode};
+use crate::{
+    Axis, AxisCalibration, OutputButton, OutputEvent, OutputLoss, StickConfig, StickMode,
+    XboxTarget, XBOX_KEYS,
+};
 use evdev::{
     raw_stream::RawDevice, uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AttributeSet, BusType,
     EventSummary, FFEffect, FFEffectCode, FFEffectData, FFEffectKind, FFReplay, FFTrigger,
@@ -29,9 +32,6 @@ const MAX_MAGNITUDE: u16 = 49151;
 const UI_DEV_DESTROY: libc::Ioctl = 0x5502;
 const NODE_WAIT: Duration = Duration::from_millis(650);
 const RETIRE_WAIT: Duration = Duration::from_millis(750);
-const XBOX_KEYS: [u16; 10] = [
-    0x130, 0x131, 0x133, 0x134, 0x136, 0x137, 0x13a, 0x13b, 0x13d, 0x13e,
-];
 const XBOX_AXES: [u16; 8] = [0, 1, 2, 3, 4, 5, 16, 17];
 const KEY: u16 = 1;
 const ABS: u16 = 3;
@@ -72,7 +72,7 @@ impl Gamepad {
     pub fn create() -> io::Result<Arc<Self>> {
         let slot = Arc::new(PadSlot::reserve()?);
         let mut keys = AttributeSet::new();
-        for code in XBOX_KEYS {
+        for (_, code) in XBOX_KEYS {
             keys.insert(KeyCode(code));
         }
         let mut feedback = AttributeSet::new();
@@ -317,14 +317,14 @@ impl Controls {
         let keys = raw.get_key_state()?;
         let axes = raw.get_abs_state()?;
         Ok(Self {
-            keys: XBOX_KEYS.map(|code| keys.contains(KeyCode(code))),
+            keys: XBOX_KEYS.map(|(_, code)| keys.contains(KeyCode(code))),
             axes: XBOX_AXES.map(|code| axes[usize::from(code)].value),
         })
     }
 
     pub fn accepts(kind: u16, code: u16, value: i32) -> bool {
         match kind {
-            KEY => matches!(value, 0 | 1) && XBOX_KEYS.contains(&code),
+            KEY => matches!(value, 0 | 1) && XBOX_KEYS.iter().any(|&(_, key)| key == code),
             ABS => XBOX_AXES.contains(&code),
             _ => false,
         }
@@ -332,7 +332,7 @@ impl Controls {
 
     pub fn update(&mut self, kind: u16, code: u16, value: i32) -> bool {
         if kind == KEY {
-            let Some(index) = XBOX_KEYS.iter().position(|&key| key == code) else {
+            let Some(index) = XBOX_KEYS.iter().position(|&(_, key)| key == code) else {
                 return false;
             };
             return std::mem::replace(&mut self.keys[index], value != 0) != (value != 0);
@@ -372,7 +372,7 @@ impl Controls {
         let mut report = [sync; XBOX_KEYS.len() + XBOX_AXES.len() + 1];
         let mut events = report.iter_mut();
         let mut count = 0;
-        for (code, &pressed) in XBOX_KEYS.iter().zip(&self.keys) {
+        for ((_, code), &pressed) in XBOX_KEYS.iter().zip(&self.keys) {
             if pressed {
                 *events.next().unwrap() = InputEvent::new(KEY, *code, 0);
                 count += 1;
@@ -387,6 +387,80 @@ impl Controls {
         if count != 0 {
             pad.emit(&report[..=count])?;
             *self = Self::default();
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct MappedReport {
+    desired: Controls,
+    hat: [bool; 4],
+    dirty: bool,
+}
+
+impl MappedReport {
+    pub fn accept(&mut self, event: OutputEvent) -> Result<(), OutputLoss> {
+        match event {
+            OutputEvent::RawAxis(axis, raw) => {
+                let raw = raw.clamp(
+                    if axis.trigger() { 0 } else { -32768 },
+                    if axis.trigger() { 255 } else { 32767 },
+                );
+                self.dirty |= self
+                    .desired
+                    .update(ABS, super::devices::default_axis(axis), raw);
+            }
+            OutputEvent::Button(OutputButton::Gamepad(button), pressed) => {
+                match button.xbox_target() {
+                    Some(XboxTarget::Key(code)) => {
+                        self.dirty |= self.desired.update(KEY, code, i32::from(pressed))
+                    }
+                    Some(XboxTarget::Hat(direction)) => {
+                        self.hat[direction] = pressed;
+                        let [up, right, down, left] = self.hat;
+                        self.dirty |=
+                            self.desired
+                                .update(ABS, 16, i32::from(right) - i32::from(left));
+                        self.dirty |= self
+                            .desired
+                            .update(ABS, 17, i32::from(down) - i32::from(up));
+                    }
+                    _ => return Err("invalid digital Xbox target".into()),
+                }
+            }
+            _ => return Err("invalid private Xbox event".into()),
+        }
+        Ok(())
+    }
+
+    pub fn flush(&mut self, emitted: &mut Controls, pad: &Gamepad) -> io::Result<()> {
+        if !std::mem::take(&mut self.dirty) {
+            return Ok(());
+        }
+        let mut report = [InputEvent::new(0, 0, 0); XBOX_KEYS.len() + XBOX_AXES.len() + 1];
+        let mut count = 0;
+        for (index, (_, code)) in XBOX_KEYS.into_iter().enumerate() {
+            let value = self.desired.keys[index];
+            if emitted.keys[index] != value {
+                report[count] = InputEvent::new(KEY, code, i32::from(value));
+                count += 1;
+            }
+        }
+        for (index, code) in XBOX_AXES.into_iter().enumerate() {
+            let value = self.desired.axes[index];
+            if emitted.axes[index] != value {
+                report[count] = InputEvent::new(ABS, code, value);
+                count += 1;
+            }
+        }
+        if count != 0 {
+            if let Err(error) = pad.emit(&report[..=count]) {
+                emitted.fence_all();
+                return Err(error);
+            }
+            emitted.keys = self.desired.keys;
+            emitted.axes = self.desired.axes;
         }
         Ok(())
     }

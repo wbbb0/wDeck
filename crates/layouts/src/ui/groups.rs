@@ -96,15 +96,20 @@ impl ButtonGroup {
         }
     }
 
-    fn schemes(self) -> impl Iterator<Item = ButtonScheme> {
+    fn schemes(self, xbox: bool) -> impl Iterator<Item = ButtonScheme> {
         [
+            ButtonScheme::Xbox,
             ButtonScheme::Arrows,
             ButtonScheme::Scroll,
             ButtonScheme::Pointer,
             ButtonScheme::Disabled,
         ]
         .into_iter()
-        .filter(move |&scheme| scheme != ButtonScheme::Pointer || matches!(self, Self::Dpad))
+        .filter(move |&scheme| match scheme {
+            ButtonScheme::Pointer => matches!(self, Self::Dpad),
+            ButtonScheme::Xbox => xbox,
+            _ => true,
+        })
     }
 
     fn active<'a>(
@@ -123,6 +128,7 @@ impl ButtonGroup {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum ButtonScheme {
+    Xbox,
     Arrows,
     Scroll,
     Pointer,
@@ -132,6 +138,7 @@ pub(super) enum ButtonScheme {
 impl ButtonScheme {
     fn key(self) -> &'static str {
         match self {
+            Self::Xbox => "xbox",
             Self::Arrows => "arrows",
             Self::Scroll => "scroll",
             Self::Pointer => "pointer",
@@ -141,6 +148,7 @@ impl ButtonScheme {
 
     fn title(self) -> &'static str {
         match self {
+            Self::Xbox => "Xbox 原样",
             Self::Arrows => "方向键",
             Self::Scroll => "滚轮",
             Self::Pointer => "移动鼠标",
@@ -148,8 +156,17 @@ impl ButtonScheme {
         }
     }
 
+    fn group_binding(self, direction: Direction, button: Button) -> Binding {
+        if self == Self::Xbox && button.xbox_target().is_some() {
+            Binding::GamepadButton { button }
+        } else {
+            self.binding(direction)
+        }
+    }
+
     fn binding(self, direction: Direction) -> Binding {
         match self {
+            Self::Xbox => Binding::Disabled,
             Self::Arrows => Binding::Key {
                 key: match direction {
                     Direction::Up => Key::Up,
@@ -270,8 +287,10 @@ impl Layouts {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
         let effective = draft.effective()?;
         let group = ButtonGroup::of(source).ok_or(LayoutError::Changed)?;
-        if effective.mode != OutputMode::KeyboardMouse
-            || !group.schemes().any(|available| available == scheme)
+        if !effective.mode.game_mappings()
+            || !group
+                .schemes(effective.mode == OutputMode::MappedXbox)
+                .any(|available| available == scheme)
         {
             return Err(LayoutError::InvalidBinding);
         }
@@ -283,7 +302,7 @@ impl Layouts {
                     lower,
                     fn_layer,
                     button,
-                    Some(scheme.binding(direction)),
+                    Some(scheme.group_binding(direction, button)),
                 );
             }
         })
@@ -293,11 +312,39 @@ impl Layouts {
         if output == StickOutput::Custom {
             return self.enter_custom(GroupSource::Stick(right));
         }
+        let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
+        if output == StickOutput::Arrows
+            && draft.lower.mode == OutputMode::MappedXbox
+            && !matches!(self.view, View::ConfirmXboxArrows(_))
+            && draft
+                .effective()?
+                .stick_for_layer(usize::from(right), draft.fn_layer)
+                .mode
+                == StickMode::Gamepad
+        {
+            self.view = View::ConfirmXboxArrows(right);
+            return Ok(());
+        }
         self.change_patch(|patch, effective, lower, fn_layer| {
             let stick = effective.stick_for_layer(usize::from(right), fn_layer);
             match output {
                 StickOutput::Mode(mode) => {
                     set_stick(patch, right, fn_layer, change_mode(stick, mode));
+                    if mode == StickMode::Gamepad && effective.mode == OutputMode::MappedXbox {
+                        let other = StickSide::from_right(!right);
+                        let source = StickSide::from_right(right);
+                        if effective.stick_for_layer(other.index(), fn_layer).mode
+                            == StickMode::Gamepad
+                        {
+                            let occupied = effective.xbox_stick_for_layer(other, fn_layer).target;
+                            let mut policy = effective.xbox_stick_for_layer(source, fn_layer);
+                            if occupied == policy.target {
+                                policy.target = StickSide::from_right(occupied == StickSide::Left);
+                                set_xbox_stick(patch, source, fn_layer, policy);
+                            }
+                        }
+                        avoid_xbox_stick_collision(patch, lower, right, fn_layer);
+                    }
                 }
                 StickOutput::Arrows => {
                     set_stick(
@@ -319,20 +366,64 @@ impl Layouts {
                 }
                 StickOutput::Custom => {}
             }
+        })?;
+        self.view = View::Stick(right);
+        Ok(())
+    }
+
+    pub(super) fn change_xbox_stick(
+        &mut self,
+        right: bool,
+        target: Option<StickSide>,
+    ) -> Result<()> {
+        let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
+        if draft.lower.mode != OutputMode::MappedXbox {
+            return Err(LayoutError::InvalidBinding);
+        }
+        let source = StickSide::from_right(right);
+        self.change_patch(|patch, effective, lower, fn_layer| {
+            let mut policy = effective.xbox_stick_for_layer(source, fn_layer);
+            if let Some(target) = target {
+                policy.target = target;
+            } else {
+                policy.adjusted = !policy.adjusted;
+            }
+            set_xbox_stick(patch, source, fn_layer, policy);
+            avoid_xbox_stick_collision(patch, lower, right, fn_layer);
         })
+    }
+
+    pub(super) fn confirm_xbox_arrows(&self, right: bool) -> Model {
+        let mut model = Model::page("layout.group.confirm", "改为方向键？");
+        model.page.style = Style::Confirm;
+        model.page.cursor = "layout.back".into();
+        model.page.note = format!(
+            "{}将停止使用连续的 Xbox 摇杆轴，改为四个键盘方向键。",
+            stick_title(right)
+        );
+        model.add(
+            Field::new("layout.group.confirm", "继续").confirm(Emphasis::Primary),
+            Action::XboxArrows(right),
+        );
+        model
     }
 
     pub(super) fn enter_custom(&mut self, group: GroupSource) -> Result<()> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
         let effective = draft.effective()?;
-        if effective.mode != OutputMode::KeyboardMouse {
+        if !effective.mode.game_mappings() {
             return Err(LayoutError::InvalidBinding);
         }
         let confirmed = matches!(self.view, View::ConfirmCustom(_));
         match group {
             GroupSource::Stick(right) => {
                 let stick = effective.stick_for_layer(usize::from(right), draft.fn_layer);
-                if !confirmed && matches!(stick.mode, StickMode::Mouse | StickMode::Scroll) {
+                if !confirmed
+                    && matches!(
+                        stick.mode,
+                        StickMode::Mouse | StickMode::Scroll | StickMode::Gamepad
+                    )
+                {
                     self.view = View::ConfirmCustom(group);
                     return Ok(());
                 }
@@ -375,10 +466,12 @@ impl Layouts {
         let effective = draft.effective()?;
         let group = ButtonGroup::of(source).ok_or(LayoutError::Changed)?;
         let active: Vec<_> = group.active(self, &effective).collect();
-        let current = group.schemes().find(|&scheme| {
+        let xbox = effective.mode == OutputMode::MappedXbox;
+        let current = group.schemes(xbox).find(|&scheme| {
             !active.is_empty()
                 && active.iter().all(|&(direction, button)| {
-                    effective.binding_for_layer(button, draft.fn_layer) == scheme.binding(direction)
+                    effective.binding_for_layer(button, draft.fn_layer)
+                        == scheme.group_binding(direction, button)
                 })
         });
         let mut model = Model::menu(
@@ -389,7 +482,7 @@ impl Layouts {
             "layout.group.{}",
             current.map_or("custom", ButtonScheme::key)
         );
-        for scheme in group.schemes() {
+        for scheme in group.schemes(xbox) {
             model.add(
                 Field::new(format!("layout.group.{}", scheme.key()), scheme.title())
                     .value(if current == Some(scheme) {
@@ -444,7 +537,14 @@ impl Layouts {
                 Field::new(key, source.title(self))
                     .value(binding_name(&source.binding(&effective, draft.fn_layer)))
                     .action(),
-                Action::Open(View::Binding(source, BindingTab::MainKeys)),
+                Action::Open(View::Binding(
+                    source,
+                    if effective.mode == OutputMode::MappedXbox {
+                        BindingTab::Gamepad
+                    } else {
+                        BindingTab::MainKeys
+                    },
+                )),
             );
         }
         Ok(model)
@@ -455,9 +555,7 @@ impl Layouts {
         model.page.style = Style::Confirm;
         model.page.cursor = "layout.back".into();
         model.page.note = match group {
-            GroupSource::Stick(_) => {
-                "连续移动或滚动无法直接换成单向绑定。继续后可分别设置四个方向。"
-            }
+            GroupSource::Stick(_) => "继续将停止原有的连续轴输出，随后可分别设置四个方向。",
             GroupSource::Buttons(..) => "鼠标移动只支持整组设置。继续会禁用仍用于鼠标移动的方向。",
         }
         .into();
@@ -496,6 +594,48 @@ impl Layouts {
     }
 }
 
+pub(super) fn avoid_xbox_stick_collision(
+    patch: &mut LayoutPatch,
+    lower: &Preset,
+    right: bool,
+    fn_layer: bool,
+) {
+    if lower.mode != OutputMode::MappedXbox {
+        return;
+    }
+    let source = StickSide::from_right(right);
+    let other = StickSide::from_right(!right);
+    for layer in [false, true]
+        .into_iter()
+        .filter(|layer| *layer || !fn_layer)
+    {
+        let Ok(candidate) = patch.preview(lower.clone()) else {
+            return;
+        };
+        if [source, other]
+            .into_iter()
+            .any(|side| candidate.stick_for_layer(side.index(), layer).mode != StickMode::Gamepad)
+        {
+            continue;
+        }
+        let target = candidate.xbox_stick_for_layer(source, layer).target;
+        let mut sibling = candidate.xbox_stick_for_layer(other, layer);
+        if sibling.target == target {
+            sibling.target = StickSide::from_right(target == StickSide::Left);
+            set_xbox_stick(patch, other, layer, sibling);
+        }
+    }
+}
+
+fn set_xbox_stick(patch: &mut LayoutPatch, source: StickSide, fn_layer: bool, policy: XboxStick) {
+    match (source, fn_layer) {
+        (StickSide::Left, false) => patch.xbox_left = Some(policy),
+        (StickSide::Right, false) => patch.xbox_right = Some(policy),
+        (StickSide::Left, true) => patch.fn_xbox_left = Some(Some(policy)),
+        (StickSide::Right, true) => patch.fn_xbox_right = Some(Some(policy)),
+    }
+}
+
 pub(super) fn stick_title(right: bool) -> &'static str {
     if right {
         "右摇杆"
@@ -508,6 +648,18 @@ pub(super) fn stick_layer_value(preset: &Preset, right: bool, fn_layer: bool) ->
     let index = usize::from(right);
     let stick = preset.stick_for_layer(index, fn_layer);
     match StickOutput::current(preset, right, fn_layer) {
+        StickOutput::Mode(StickMode::Gamepad) if preset.mode == OutputMode::MappedXbox => {
+            let policy = preset.xbox_stick_for_layer(StickSide::from_right(right), fn_layer);
+            let quality = if policy.adjusted {
+                "使用轴参数"
+            } else {
+                "原样"
+            };
+            format!(
+                "Xbox {} · {quality}",
+                stick_title(policy.target == StickSide::Right)
+            )
+        }
         StickOutput::Mode(_) => stick_value(stick),
         StickOutput::Arrows => ButtonScheme::Arrows.title().into(),
         StickOutput::Custom => Direction::ALL

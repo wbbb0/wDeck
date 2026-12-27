@@ -54,6 +54,10 @@ WD_SAVE_EXCHANGE_FIXTURE="$scratch/out/save-fixture" cargo test --locked -p wdec
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/test-nested-sidebar.py "$bin/wdeck-switcher"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/home-hero-smoke.py "$bin/wdeck-home" "$scratch/out/hero"
 for size in 1024x768 1280x720; do
+    if [[ $size == 1024x768 ]]; then
+        "${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp +extension RANDR +extension GLX" \
+            python3 -B tools/ui-smoke.py "$bin/wdeck-home" "$scratch/out/map-$size" --map-only
+    fi
     "${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp +extension RANDR +extension GLX" \
         python3 -B tools/test-bottom-keyboard.py "$bin/wdeck-shell"
     "${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp +extension RANDR +extension GLX" \

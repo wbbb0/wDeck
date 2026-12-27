@@ -46,6 +46,110 @@ pub(crate) mod x11 {
     }
 }
 
+#[test]
+fn mapped_canceled_report_coalesces_keyboard_switch_and_release() {
+    let now = Instant::now();
+    let mut preset = Preset::mapped_xbox();
+    preset
+        .bindings
+        .insert(Button::West, Binding::Key { key: Key::Control });
+    for button in [Button::South, Button::East] {
+        preset.bindings.insert(
+            button,
+            Binding::System {
+                action: SystemAction::ToggleKeyboard,
+            },
+        );
+    }
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.0; 6], now);
+    focus(&mut engine, GAME, preset);
+    engine.set_mapped_sources(Some([1, 2]));
+    engine.private_route.request = Some(1);
+    engine.set_mapped_active(true);
+    engine.effects.clear();
+    let mut frame = [Button::West, Button::South, Button::East]
+        .map(|button| PhysicalEvent::Button {
+            device: 1,
+            button,
+            pressed: true,
+        })
+        .to_vec();
+    engine.mapped_frame(1, &mut frame, now);
+    engine.revoke_mapped(true);
+    assert_eq!(
+        engine
+            .effects
+            .iter()
+            .filter(|effect| matches!(
+                effect,
+                Effect::Event(InputEvent::MappedSystem {
+                    action: SystemAction::ToggleKeyboard,
+                    ..
+                })
+            ))
+            .count(),
+        1
+    );
+    assert!(!engine.effects.iter().any(|effect| matches!(
+        effect,
+        Effect::Output(OutputEvent::Button(OutputButton::Key(Key::Control), true))
+    )));
+}
+
+#[test]
+fn mapped_rearm_ignores_old_stick_movement_inside_hardware_tolerance() {
+    let now = Instant::now();
+    let mut preset = Preset::mapped_xbox();
+    preset.left_stick = StickConfig::for_mode(StickMode::Mouse);
+    preset.left_stick.deadzone = 0.01;
+    preset.left_stick.hysteresis = 0.01;
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![], [0.0; 6], now);
+    focus(&mut engine, GAME, preset);
+    engine.set_mapped_sources(Some([1, 2]));
+    axis(&mut engine, 1, Axis::LeftX, 0.05, now);
+    engine.set_mapped_active(true);
+    engine.effects.clear();
+    engine.tick(now);
+    engine.tick(at(now, 25));
+    assert!(!engine
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Output(OutputEvent::Move(..)))));
+    axis(&mut engine, 1, Axis::LeftX, 0.0, at(now, 26));
+    axis(&mut engine, 1, Axis::LeftX, 0.8, at(now, 27));
+    engine.tick(at(now, 40));
+    assert!(engine
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Output(OutputEvent::Move(..)))));
+}
+
+#[test]
+fn retired_mapped_frame_can_reconcile_held_input_without_replaying_it() {
+    let now = Instant::now();
+    let mut engine = Engine::default();
+    attach(&mut engine, 1, vec![Button::South], [0.0; 6], now);
+    focus(&mut engine, GAME, Preset::mapped_xbox());
+    engine.set_mapped_sources(Some([1, 2]));
+    assert!(!engine.private_gamepad_released());
+    engine.effects.clear();
+    engine.physical(
+        PhysicalEvent::Resynchronized {
+            device: 1,
+            held: vec![],
+            axes: [0.0; 6],
+        },
+        now,
+    );
+    assert!(engine.private_gamepad_released());
+    assert!(!engine
+        .effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Output(_))));
+}
+
 const GAME: Target = Target::Game { window: 11 };
 const UI: Target = Target::Ui { window: 22 };
 

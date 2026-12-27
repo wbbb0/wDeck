@@ -4,9 +4,10 @@ use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
 };
+use uuid::Uuid;
 use wdeck_input::{
     Axis, AxisCalibration, Binding, Button, DeviceInfo, InputCommand, InputEvent, Key, MouseButton,
-    OutputMode, Preset, StickConfig, StickMode,
+    OutputMode, Preset, StickConfig, StickMode, StickSide, XboxStick,
 };
 use wdeck_protocol::{DeviceKind, Field, Page, Style};
 
@@ -58,6 +59,7 @@ enum View {
     Group(Button, BindingTab),
     Custom(GroupSource, Option<Direction>),
     ConfirmCustom(GroupSource),
+    ConfirmXboxArrows(bool),
     ConfirmPointerEdit(BindingSource, BindingTab, Option<Binding>),
     Stick(bool),
     Devices,
@@ -81,6 +83,14 @@ struct Draft {
     patch: LayoutPatch,
     revision: i64,
     fn_layer: bool,
+    xbox_stamp: Option<XboxDraftStamp>,
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct XboxDraftStamp {
+    lineage: Vec<(String, i64)>,
+    owner_revision: Option<i64>,
+    run: Option<Uuid>,
 }
 
 impl Draft {
@@ -100,17 +110,8 @@ impl MapPart {
         match self {
             Self::Button(button) if draft.fn_layer => effective.fn_bindings.contains_key(&button),
             Self::Button(button) => draft.patch.bindings.contains_key(&button),
-            Self::Stick(right) if draft.fn_layer => {
-                fn_stick(effective, right).is_some()
-                    || effective.fn_stick_directions[usize::from(right)].is_some()
-            }
-            Self::Stick(right) => {
-                if right {
-                    draft.patch.right_stick.is_some() || !draft.patch.right_directions.is_empty()
-                } else {
-                    draft.patch.left_stick.is_some() || !draft.patch.left_directions.is_empty()
-                }
-            }
+            Self::Stick(right) if draft.fn_layer => views::has_fn_stick(effective, right),
+            Self::Stick(right) => draft.patch.changes_stick(right, false),
         }
     }
 
@@ -119,6 +120,11 @@ impl MapPart {
             Self::Button(button) => set_binding(patch, lower, fn_layer, button, None),
             Self::Stick(right) if fn_layer => {
                 *fn_stick_patch(patch, right) = fn_stick(lower, right).map(|_| None);
+                if right {
+                    patch.fn_xbox_right = lower.fn_xbox_sticks[1].map(|_| None);
+                } else {
+                    patch.fn_xbox_left = lower.fn_xbox_sticks[0].map(|_| None);
+                }
                 *groups::fn_direction_patch(patch, right) = lower.fn_stick_directions
                     [usize::from(right)]
                 .as_ref()
@@ -126,8 +132,16 @@ impl MapPart {
             }
             Self::Stick(right) => {
                 *stick_patch(patch, right) = None;
+                if right {
+                    patch.xbox_right = None;
+                } else {
+                    patch.xbox_left = None;
+                }
                 groups::direction_patch(patch, right).clear();
             }
+        }
+        if let Self::Stick(right) = self {
+            groups::avoid_xbox_stick_collision(patch, lower, right, fn_layer);
         }
     }
 }
@@ -156,6 +170,9 @@ enum Action {
     ButtonScheme(Button, ButtonScheme),
     Custom(GroupSource),
     StickMode(bool, Vec<StickOutput>),
+    XboxStickTarget(bool),
+    XboxStickAdjusted(bool),
+    XboxArrows(bool),
     StickValue(bool, &'static str),
     StickReset(bool),
     TriggerValue(bool),
@@ -257,6 +274,8 @@ pub struct Layouts {
     revision: u64,
     draft: Option<Draft>,
     temporary: BTreeMap<Option<String>, store::ModePatches>,
+    xbox_runs: BTreeMap<String, Uuid>,
+    xbox_temporary: BTreeMap<Uuid, LayoutPatch>,
     devices: BTreeMap<u64, DeviceInfo>,
     observed: Option<u64>,
     live: Live,
@@ -284,6 +303,8 @@ impl Layouts {
             revision: 0,
             draft: None,
             temporary: BTreeMap::new(),
+            xbox_runs: BTreeMap::new(),
+            xbox_temporary: BTreeMap::new(),
             devices: BTreeMap::new(),
             observed: None,
             live: Live::default(),
@@ -313,6 +334,29 @@ impl Layouts {
         Ok(effect)
     }
 
+    pub fn selected_xbox(&self, db: &Connection, owner: &str) -> Result<bool> {
+        Ok(store::choice(db, owner)? == Some(true))
+    }
+
+    pub fn set_xbox_run(&mut self, owner: &str, run: Option<Uuid>) {
+        let previous = match run {
+            Some(run) => self.xbox_runs.insert(owner.into(), run),
+            None => self.xbox_runs.remove(owner),
+        };
+        if let Some(old) = previous.filter(|old| Some(*old) != run) {
+            self.xbox_temporary.remove(&old);
+        }
+    }
+
+    fn xbox_run(&self, owner: &str) -> Option<Uuid> {
+        self.xbox_runs.get(owner).copied()
+    }
+
+    pub fn xbox_temporary_run(&self, owner: &str) -> Option<Uuid> {
+        self.xbox_run(owner)
+            .filter(|run| self.xbox_temporary.contains_key(run))
+    }
+
     pub fn preset(&self, db: &Connection, owner: Option<&str>) -> Result<Preset> {
         Ok(self.resolved(db, owner)?.1.preset.value)
     }
@@ -328,26 +372,24 @@ impl Layouts {
         owner: Option<&str>,
     ) -> Result<(store::Selection, store::ResolvedLayout)> {
         let owner = owner.map(store::owner_id).transpose()?;
-        if self.native
-            && owner
-                .as_ref()
-                .map(|id| store::choice(db, id))
-                .transpose()?
-                .flatten()
-                == Some(true)
-        {
-            return Ok((
-                store::Selection::Installation,
-                store::ResolvedLayout {
-                    speed: None,
-                    name: store::XBOX_NAME.to_owned(),
-                    preset: store::LayoutPreset::builtin(Preset::native()),
-                    builtin: store::XBOX_NAME,
-                    layers: vec![],
-                    temporary_patch: LayoutPatch::default(),
-                    owner_patch: LayoutPatch::default(),
-                },
-            ));
+        if let Some(owner) = owner.as_deref() {
+            if self.native && self.selected_xbox(db, owner)? {
+                let mut layout = store::xbox::configured(db, owner)?;
+                if let Some(patch) = self
+                    .xbox_run(owner)
+                    .and_then(|run| self.xbox_temporary.get(&run))
+                {
+                    layout.temporary_patch = patch.clone();
+                    layout.preset = layout.preset.apply(patch)?;
+                    if let Some(speed) = layout.speed {
+                        speed.apply(&mut layout.preset.value);
+                    }
+                }
+                if layout.preset.value == Preset::mapped_xbox() {
+                    layout.preset.value = Preset::native();
+                }
+                return Ok((store::Selection::Installation, layout));
+            }
         }
         let (selection, mut layout) =
             store::configured(db, owner.as_deref(), self.allow_virtual_gamepad)?;
@@ -436,7 +478,7 @@ impl Layouts {
                     Some(ListDrop::End) => None,
                     _ => return Err(LayoutError::Changed),
                 };
-                store::reorder(db, self.allow_virtual_gamepad, &id, before)?;
+                store::reorder(db, self.allow_virtual_gamepad, self.native, &id, before)?;
             }
             Action::Open(view) => self.view = view,
             Action::Speed => {
@@ -453,6 +495,9 @@ impl Layouts {
                     self.allow_virtual_gamepad,
                     self.native,
                 )?;
+                if let Some(run) = self.owner.as_deref().and_then(|owner| self.xbox_run(owner)) {
+                    self.xbox_temporary.remove(&run);
+                }
                 effect.changed = true;
             }
             Action::Select(ids) => self.selected = choice(&ids, value)?.clone(),
@@ -467,19 +512,22 @@ impl Layouts {
                 } else {
                     (store::resolve(db, &self.base)?.0, LayoutPatch::default())
                 };
-                if store::list(db, false)?
+                if store::library(db, false, self.native, false)?
                     .iter()
                     .any(|p| p.name.to_lowercase() == title.to_lowercase())
                 {
                     return Err(LayoutError::DuplicateName);
                 }
+                let target = EditTarget::New(self.base.clone());
+                let xbox_stamp = self.xbox_draft_stamp(db, &target, lower.mode)?;
                 self.draft = Some(Draft {
-                    target: EditTarget::New(self.base.clone()),
+                    target,
                     title,
                     lower,
                     patch,
                     revision: 0,
                     fn_layer: false,
+                    xbox_stamp,
                 });
                 self.view = View::Editor;
             }
@@ -517,7 +565,17 @@ impl Layouts {
                 effect.changed = true;
             }
             Action::ClearTemporary => {
-                effect.changed = self.temporary.remove(&self.owner).is_some();
+                effect.changed = if let Some(owner) = self
+                    .owner
+                    .as_deref()
+                    .filter(|owner| self.selected_xbox(db, owner).unwrap_or(false))
+                {
+                    self.xbox_run(owner)
+                        .and_then(|run| self.xbox_temporary.remove(&run))
+                        .is_some()
+                } else {
+                    self.temporary.remove(&self.owner).is_some()
+                };
             }
             Action::ChangeLayer => {
                 let draft = self.draft.as_mut().ok_or(LayoutError::Changed)?;
@@ -544,6 +602,12 @@ impl Layouts {
             Action::StickMode(right, choices) => {
                 self.change_stick_output(right, *choice(&choices, value)?)?;
             }
+            Action::XboxStickTarget(right) => self.change_xbox_stick(
+                right,
+                Some(StickSide::from_right(*choice(&[false, true], value)?)),
+            )?,
+            Action::XboxStickAdjusted(right) => self.change_xbox_stick(right, None)?,
+            Action::XboxArrows(right) => self.change_stick_output(right, StickOutput::Arrows)?,
             Action::StickValue(right, field) => {
                 self.change_patch(|patch, effective, _, fn_layer| {
                     let mut stick = effective.stick_for_layer(usize::from(right), fn_layer);
@@ -679,6 +743,7 @@ impl Layouts {
             View::Binding(source, _) => source.back(),
             View::Group(button, tab) => View::Binding(BindingSource::Button(*button), *tab),
             View::Custom(group, _) | View::ConfirmCustom(group) => group.back(),
+            View::ConfirmXboxArrows(right) => View::Stick(*right),
             View::ConfirmPointerEdit(source, tab, _) => View::Binding(*source, *tab),
             View::Test(_) => {
                 self.observed = None;
@@ -774,11 +839,28 @@ impl Layouts {
                 let lower = store::resolve(db, &row.base)?.0;
                 (row.name, lower, row.patch, row.revision)
             }
+            EditTarget::Owner(owner) if self.selected_xbox(db, owner)? => {
+                let (lower, patch, revision) = store::xbox::editor_base(db, owner)?;
+                ("Xbox 游戏覆盖".into(), lower, patch, revision)
+            }
             EditTarget::Owner(owner) => {
                 let row = store::owner_row(db, owner)?;
                 let lower = store::effective_base(db, Some(owner), self.allow_virtual_gamepad)?;
                 let patch = row.patches.for_mode(lower.mode).clone();
                 ("游戏布局覆盖".into(), lower, patch, row.revision)
+            }
+            EditTarget::Temporary(Some(owner)) if self.selected_xbox(db, owner)? => {
+                let run = self
+                    .xbox_run(owner)
+                    .ok_or(LayoutError::GamepadUnavailable)?;
+                let lower = store::xbox::configured(db, owner)?.preset;
+                let patch = self.xbox_temporary.get(&run).cloned().unwrap_or_default();
+                (
+                    "本次 Xbox 覆盖".into(),
+                    lower,
+                    patch,
+                    store::owner_row(db, owner)?.revision,
+                )
             }
             EditTarget::Temporary(owner) => {
                 let lower = store::configured(db, owner.as_deref(), self.allow_virtual_gamepad)?
@@ -795,6 +877,7 @@ impl Layouts {
         if lower.mode == OutputMode::Gamepad && !self.allow_virtual_gamepad {
             return Err(LayoutError::GamepadUnavailable);
         }
+        let xbox_stamp = self.xbox_draft_stamp(db, &target, lower.mode)?;
         self.draft = Some(Draft {
             target,
             title,
@@ -802,9 +885,52 @@ impl Layouts {
             patch,
             revision,
             fn_layer: false,
+            xbox_stamp,
         });
         self.view = View::Editor;
         Ok(())
+    }
+
+    fn xbox_draft_stamp(
+        &self,
+        db: &Connection,
+        edit: &EditTarget,
+        mode: OutputMode,
+    ) -> Result<Option<XboxDraftStamp>> {
+        if mode != OutputMode::MappedXbox {
+            return Ok(None);
+        }
+        let (base, owner_revision, run) = match edit {
+            EditTarget::New(base) => (base.clone(), None, None),
+            EditTarget::Named(id) => (id.clone(), None, None),
+            EditTarget::Owner(owner) | EditTarget::Temporary(Some(owner)) => {
+                if !self.selected_xbox(db, owner)? {
+                    return Err(LayoutError::Changed);
+                }
+                let run = if matches!(edit, EditTarget::Temporary(_)) {
+                    Some(
+                        self.xbox_run(owner)
+                            .ok_or(LayoutError::GamepadUnavailable)?,
+                    )
+                } else {
+                    None
+                };
+                let base = store::xbox::assigned(db, owner)?;
+                let base = if base == store::xbox::GAME_XBOX_ID {
+                    store::XBOX_ID.into()
+                } else {
+                    base
+                };
+                (base, Some(store::owner_row(db, owner)?.revision), run)
+            }
+            EditTarget::Temporary(None) => return Err(LayoutError::GamepadUnavailable),
+        };
+        let lineage = store::lineage(db, &base)?;
+        Ok(Some(XboxDraftStamp {
+            lineage,
+            owner_revision,
+            run,
+        }))
     }
 
     fn change_patch(
@@ -826,6 +952,17 @@ impl Layouts {
 
     fn check_reset_target(&self, db: &Connection, part: MapPart) -> Result<()> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
+        if let Some(stamp) = &draft.xbox_stamp {
+            if Some(stamp)
+                != self
+                    .xbox_draft_stamp(db, &draft.target, draft.lower.mode)?
+                    .as_ref()
+                || !part.overridden(draft, &draft.effective()?.value)
+            {
+                return Err(LayoutError::Changed);
+            }
+            return Ok(());
+        }
         let (revision, lower) = match &draft.target {
             EditTarget::New(source) if source == store::VN_EXAMPLE_ID => {
                 (0, store::LayoutPreset::builtin(Preset::desktop()))
@@ -857,6 +994,9 @@ impl Layouts {
 
     fn save_draft(&mut self, db: &Connection) -> Result<()> {
         let draft = self.draft.as_ref().ok_or(LayoutError::Changed)?;
+        if draft.xbox_stamp != self.xbox_draft_stamp(db, &draft.target, draft.lower.mode)? {
+            return Err(LayoutError::Changed);
+        }
         let target = match &draft.target {
             EditTarget::New(source) => {
                 let created = store::create(db, source, &draft.title, false, Some(&draft.patch))?;
@@ -878,6 +1018,10 @@ impl Layouts {
                 )?;
                 View::Preset(id.clone())
             }
+            EditTarget::Owner(owner) if draft.xbox_stamp.is_some() => {
+                store::xbox::save_game_override(db, owner, draft.patch.clone(), draft.revision)?;
+                View::Main
+            }
             EditTarget::Owner(owner) => {
                 store::put_owner_patch(
                     db,
@@ -887,6 +1031,20 @@ impl Layouts {
                     draft.revision,
                     self.allow_virtual_gamepad,
                 )?;
+                View::Main
+            }
+            EditTarget::Temporary(_) if draft.xbox_stamp.is_some() => {
+                let run = draft
+                    .xbox_stamp
+                    .as_ref()
+                    .and_then(|stamp| stamp.run)
+                    .ok_or(LayoutError::Changed)?;
+                draft.effective()?;
+                if draft.patch == LayoutPatch::default() {
+                    self.xbox_temporary.remove(&run);
+                } else {
+                    self.xbox_temporary.insert(run, draft.patch.clone());
+                }
                 View::Main
             }
             EditTarget::Temporary(owner) => {

@@ -93,6 +93,16 @@ fn expect(w: &InputWorker, f: impl Fn(&InputEvent) -> bool) {
 #[test]
 #[ignore = "requires isolated Linux uinput, Xvfb and WDECK_TEST_UINPUT=1"]
 fn kernel_xbox_handoffs() {
+    xbox_handoffs(false);
+}
+
+#[test]
+#[ignore = "requires isolated Linux uinput, Xvfb and WDECK_TEST_UINPUT=1"]
+fn kernel_xbox_mapped_handoffs() {
+    xbox_handoffs(true);
+}
+
+fn xbox_handoffs(mapped: bool) {
     if std::env::var("WDECK_TEST_UINPUT").as_deref() != Ok("1") {
         return;
     }
@@ -177,18 +187,28 @@ fn kernel_xbox_handoffs() {
     let w = spawn(InputOptions {
         display: Some(std::env::var("DISPLAY").unwrap()),
         devices: s[..2].to_vec(),
-        allow_virtual_gamepad: false,
     })
     .unwrap();
     for _ in 0..2 {
         expect(&w, |ev| matches!(ev, InputEvent::DeviceAdded(_)));
     }
     let key = |pressed| E::new(1, 304, pressed);
+    let keyboard = |pressed| E::new(1, 307, pressed);
+    let mouse = |pressed| E::new(1, 305, pressed);
+    let keys_down = || {
+        x.query_keymap()
+            .unwrap()
+            .reply()
+            .unwrap()
+            .keys
+            .into_iter()
+            .any(|byte| byte != 0)
+    };
     let send = |cmd| w.send(cmd).unwrap();
     let active = |wanted: bool| {
         expect(
             &w,
-            |e| matches!(e, InputEvent::GamepadState { state, .. } if (*state == PadState::Forwarding) == wanted),
+            |e| matches!(e, InputEvent::GamepadState { state, .. } if state.forwarding() == wanted),
         )
     };
     let held = |i: usize| read[i].get_key_state().unwrap().contains(KeyCode(304));
@@ -197,6 +217,8 @@ fn kernel_xbox_handoffs() {
         send(Cmd::BeginFocus { generation: g });
         expect(&w, |e| *e == InputEvent::Stopped { generation: g });
         assert!(!held(1 - i));
+        assert!(!keys_down(), "departing window left injected keys held");
+        assert_eq!(read[1 - i].get_abs_state().unwrap()[2].value, 0);
         x.change_property32(PropMode::REPLACE, root, atom, AtomEnum::CARDINAL, &[window])
             .unwrap()
             .check()
@@ -205,10 +227,46 @@ fn kernel_xbox_handoffs() {
             .unwrap()
             .check()
             .unwrap();
+        let mut preset = if mapped {
+            Preset::mapped_xbox()
+        } else {
+            Preset::native()
+        };
+        if mapped {
+            preset.bindings.insert(
+                Button::West,
+                Binding::Chord {
+                    keys: vec![Key::Control, Key::S],
+                },
+            );
+            preset.bindings.insert(
+                Button::East,
+                Binding::MouseButton {
+                    button: MouseButton::Right,
+                },
+            );
+            preset.fn_bindings.insert(Button::South, Binding::Disabled);
+            if g == 12 {
+                preset.fn_button = Some(Button::LeftTrigger);
+            }
+            if g == 13 {
+                preset
+                    .bindings
+                    .insert(Button::West, Binding::Key { key: Key::Control });
+                for button in [Button::South, Button::East] {
+                    preset.bindings.insert(
+                        button,
+                        Binding::System {
+                            action: SystemAction::ToggleKeyboard,
+                        },
+                    );
+                }
+            }
+        }
         send(Cmd::ConfirmFocus {
             generation: g,
             target: Target::Game { window },
-            preset: Preset::native(),
+            preset,
             keyboard_capture: None,
         });
         expect(&w, |e| *e == InputEvent::FocusReady { generation: g });
@@ -226,13 +284,29 @@ fn kernel_xbox_handoffs() {
         focus(g, i);
         if g > 1 {
             active(false);
-            xb.emit(&[key(0)]).unwrap();
+            let mut released = vec![key(0)];
+            if mapped {
+                released.extend([keyboard(0), E::new(3, 2, 0)]);
+            }
+            xb.emit(&released).unwrap();
         }
         active(true);
         // A residual axis must not be replayed into the newly focused game.
         assert_eq!(read[i].get_abs_state().unwrap()[0].value, 0);
         kb.emit(&[E::new(1, 185, 1)]).unwrap();
-        active(false);
+        if mapped {
+            expect(&w, |e| {
+                matches!(
+                    e,
+                    InputEvent::GamepadState {
+                        state: PadState::MappedFunctionLayer,
+                        ..
+                    }
+                )
+            });
+        } else {
+            active(false);
+        }
         for _ in 0..48 {
             xb.emit(&[key(1), key(0)]).unwrap();
         }
@@ -242,6 +316,30 @@ fn kernel_xbox_handoffs() {
         xb.emit(&[key(0)]).unwrap();
         kb.emit(&[E::new(1, 185, 0)]).unwrap();
         active(true);
+        if mapped && g == 1 {
+            use x11rb::protocol::xproto::KeyButMask;
+            x.warp_pointer(0u32, windows[i], 0, 0, 0, 0, 40, 40)
+                .unwrap()
+                .check()
+                .unwrap();
+            xb.emit(&[mouse(1)]).unwrap();
+            let end = Instant::now() + Duration::from_secs(1);
+            while !x
+                .query_pointer(windows[i])
+                .unwrap()
+                .reply()
+                .unwrap()
+                .mask
+                .contains(KeyButMask::BUTTON3)
+            {
+                assert!(Instant::now() < end, "mapped mouse press never arrived");
+                thread::sleep(Duration::from_millis(1));
+            }
+            xb.emit(&[mouse(0)]).unwrap();
+        }
+        if g == 1 && std::env::var_os("WDECK_XBOX_MEASURE").is_some() {
+            measure(|value| xb.emit(&[E::new(3, 0, value)]).unwrap());
+        }
         for t in 1..=50 {
             let now = Instant::now();
             xb.emit(&[E::new(3, 0, t * 251)]).unwrap();
@@ -253,13 +351,64 @@ fn kernel_xbox_handoffs() {
             assert_eq!(read[1 - i].get_abs_state().unwrap()[0].value, 0);
             thread::sleep(Duration::from_millis(4));
         }
-        xb.emit(&[E::new(3, 0, 639), key(1)]).unwrap();
+        let mut pressed = vec![E::new(3, 0, 639), key(1)];
+        if mapped {
+            pressed.extend([keyboard(1), E::new(3, 2, 193)]);
+        }
+        xb.emit(&pressed).unwrap();
         let limit = Instant::now() + Duration::from_secs(1);
         while !held(i) {
             assert!(Instant::now() < limit);
             thread::sleep(Duration::from_millis(1));
         }
         assert!(!held(1 - i));
+        if mapped {
+            assert!(keys_down(), "mapped chord did not arrive");
+            assert_eq!(read[i].get_abs_state().unwrap()[2].value, 193);
+        }
+    }
+    if mapped {
+        send(Cmd::RouteGamepad {
+            generation: 10,
+            request: 20,
+            pad: None,
+        });
+        expect(&w, |event| {
+            matches!(
+                event,
+                InputEvent::GamepadState {
+                    generation: 10,
+                    request: 20,
+                    state: PadState::Neutral
+                }
+            )
+        });
+        assert!(!held(1));
+        assert!(!keys_down());
+        assert_eq!(read[1].get_abs_state().unwrap()[2].value, 0);
+        send(Cmd::RouteGamepad {
+            generation: 10,
+            request: 21,
+            pad: Some(p[1].clone()),
+        });
+        expect(&w, |event| {
+            matches!(
+                event,
+                InputEvent::GamepadState {
+                    generation: 10,
+                    request: 21,
+                    state: PadState::WaitingRelease
+                }
+            )
+        });
+        xb.emit(&[key(0), keyboard(0), E::new(3, 2, 0)]).unwrap();
+        active(true);
+        xb.emit(&[key(1)]).unwrap();
+        let end = Instant::now() + Duration::from_secs(1);
+        while !held(1) {
+            assert!(Instant::now() < end);
+            thread::sleep(Duration::from_millis(1));
+        }
     }
     // Replace a held physical controller. Both the source removal and the
     // output failure must arrive, and the game must keep its original node.
@@ -297,12 +446,182 @@ fn kernel_xbox_handoffs() {
         thread::sleep(Duration::from_millis(1));
     }
     assert!(!held(0));
+    if mapped {
+        replacement.emit(&[key(0), E::new(3, 2, 200)]).unwrap();
+        focus(12, 0);
+        active(false);
+        let fn_layer = || {
+            expect(&w, |event| {
+                matches!(
+                    event,
+                    InputEvent::GamepadState {
+                        generation: 12,
+                        state: PadState::MappedFunctionLayer,
+                        ..
+                    }
+                )
+            })
+        };
+        replacement.emit(&[E::new(3, 2, 0)]).unwrap();
+        active(true);
+        // The release eventually re-arms LT independently of how the held
+        // sample was ingested, and the report's last LT edge sets the Fn layer.
+        replacement.emit(&[key(1), E::new(3, 2, 200)]).unwrap();
+        fn_layer();
+        assert!(!held(0));
+        send(Cmd::KeyboardCapture {
+            generation: 12,
+            token: 4,
+        });
+        active(false);
+        send(Cmd::KeyboardCapture {
+            generation: 12,
+            token: 0,
+        });
+        expect(&w, |event| {
+            matches!(
+                event,
+                InputEvent::GamepadState {
+                    generation: 12,
+                    state: PadState::WaitingRelease,
+                    ..
+                }
+            )
+        });
+        replacement.emit(&[key(0), E::new(3, 2, 0)]).unwrap();
+        active(true);
+        replacement.emit(&[E::new(3, 2, 200), key(1)]).unwrap();
+        fn_layer();
+        assert!(!held(0));
+
+        replacement.emit(&[key(0), E::new(3, 2, 0)]).unwrap();
+        focus(13, 0);
+        active(true);
+        use x11rb::protocol::{xproto, xtest::ConnectionExt as _};
+        let min = x.setup().min_keycode;
+        let map = x
+            .get_keyboard_mapping(min, x.setup().max_keycode - min + 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let ctrl = min
+            + map
+                .keysyms
+                .chunks_exact(usize::from(map.keysyms_per_keycode))
+                .position(|level| level[0] == 0xffe3)
+                .unwrap() as u8;
+        let external_control = |pressed: bool| {
+            x.xtest_fake_input(
+                xproto::KEY_PRESS_EVENT + u8::from(!pressed),
+                ctrl,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        };
+        let ctrl_down = || {
+            let keys = x.query_keymap().unwrap().reply().unwrap().keys;
+            keys[usize::from(ctrl / 8)] & (1 << (ctrl % 8)) != 0
+        };
+        let keyboard_request = |event: &InputEvent| {
+            matches!(
+                event,
+                InputEvent::MappedSystem {
+                    generation: 13,
+                    action: SystemAction::ToggleKeyboard,
+                    ..
+                }
+            )
+        };
+        external_control(true);
+        assert!(ctrl_down());
+        replacement.emit(&[keyboard(1), key(1), mouse(1)]).unwrap();
+        expect(&w, keyboard_request);
+        assert!(
+            ctrl_down(),
+            "a canceled CTRL press released a key held by another X11 client"
+        );
+        let end = Instant::now() + Duration::from_millis(50);
+        while let Ok(event) = w
+            .events
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+        {
+            assert!(
+                !keyboard_request(&event),
+                "one SYN_REPORT produced a duplicate keyboard toggle"
+            );
+        }
+        external_control(false);
+        assert!(!ctrl_down());
+    }
     send(Cmd::Shutdown);
     w.thread.join().unwrap();
     assert!(!held(1));
     elapsed.sort();
     println!(
-        "10 handoffs, Fn, 500 axis events us p50={} p95={} max={}",
-        elapsed[249], elapsed[474], elapsed[499]
+        "10 handoffs, Fn, 500 axis events us mapped={mapped} p50={} p95={} p99={} max={}",
+        elapsed[249], elapsed[474], elapsed[494], elapsed[499]
     );
+}
+
+// Used by the identical baseline and candidate fixtures. Linux reports
+// thread CPU runtime in nanoseconds and process CPU in clock ticks.
+fn counters() -> (u64, u64, u64) {
+    let process = fs::read_to_string("/proc/self/stat").unwrap();
+    let process: Vec<_> = process
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .collect();
+    let cpu = process[11].parse::<u64>().unwrap() + process[12].parse::<u64>().unwrap();
+    let task = fs::read_dir("/proc/self/task")
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            fs::read_to_string(entry.path().join("comm"))
+                .is_ok_and(|name| name.trim() == "wdeck-input")
+        })
+        .unwrap()
+        .path();
+    let sched = fs::read_to_string(task.join("schedstat")).unwrap();
+    let runtime = sched.split_whitespace().next().unwrap().parse().unwrap();
+    let stat = fs::read_to_string(task.join("status")).unwrap();
+    let wakes = stat
+        .lines()
+        .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    (cpu, runtime, wakes)
+}
+
+fn measure(mut emit: impl FnMut(i32)) {
+    let report = |phase, start: (u64, u64, u64), end: (u64, u64, u64), elapsed: Duration| {
+        println!(
+            "input cpu phase={phase} elapsed_ms={} proc_cpu_ticks={} worker_cpu_us={} worker_voluntary={}",
+            elapsed.as_millis(), end.0 - start.0, (end.1 - start.1) / 1000, end.2 - start.2,
+        );
+    };
+    thread::sleep(Duration::from_millis(250));
+    let before = counters();
+    let started = Instant::now();
+    thread::sleep(Duration::from_secs(5));
+    report("idle", before, counters(), started.elapsed());
+    let before = counters();
+    let started = Instant::now();
+    for n in 1..=1250 {
+        emit(7000 + n % 300);
+        thread::sleep(
+            (started + Duration::from_millis(n as u64 * 4))
+                .saturating_duration_since(Instant::now()),
+        );
+    }
+    report("axis", before, counters(), started.elapsed());
 }

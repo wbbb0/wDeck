@@ -97,6 +97,9 @@ pub(crate) trait Backend: Send + 'static {
     fn gamepad_off_center(&self) -> bool {
         false
     }
+    fn managed_sources(&self) -> Option<[u64; 2]> {
+        None
+    }
     fn update_gamepad(
         &mut self,
         _wanted: bool,
@@ -185,6 +188,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
         .spawn(move || {
             let mut engine = Engine::default();
             let mut next_command = None;
+            let mut mapped_frame = Vec::new();
             let mut next_keyboard_focus_check = Instant::now();
             loop {
                 #[cfg(target_os = "linux")]
@@ -239,6 +243,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                     engine.hold_keyboard_request(now);
                 }
                 engine.tick_timeouts(now);
+                let mut frame_device = None;
                 for event in batch {
                     match event {
                         Ok(PhysicalEvent::Disconnect { .. }) => (),
@@ -247,8 +252,39 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                         Ok(
                             PhysicalEvent::Button { device, .. }
                             | PhysicalEvent::Axis { device, .. }
-                            | PhysicalEvent::NativeControl { device, .. },
+                            | PhysicalEvent::NativeControl { device, .. }
+                            | PhysicalEvent::MappedFrameStart { device }
+                            | PhysicalEvent::MappedFrameEnd { device },
                         ) if retired.contains(&device) => (),
+                        Ok(PhysicalEvent::MappedFrameStart { device }) => {
+                            mapped_frame.clear();
+                            frame_device = Some(device);
+                            continue;
+                        }
+                        Ok(PhysicalEvent::MappedFrameEnd { device }) => {
+                            if frame_device.take() != Some(device) {
+                                output_fault =
+                                    Some(OutputLoss::Device("invalid mapped input frame".into()));
+                                break;
+                            }
+                            engine.mapped_frame(device, &mut mapped_frame, now);
+                            if output_fault.is_none() {
+                                if let Err(error) =
+                                    sync_gamepad(&mut engine, &mut backend, now, false)
+                                        .and_then(|()| drain(&mut engine, &mut backend, &event_tx))
+                                {
+                                    output_fault = Some(error);
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        Ok(event @ (PhysicalEvent::Button { .. } | PhysicalEvent::Axis { .. }))
+                            if frame_device.is_some() =>
+                        {
+                            mapped_frame.push(event);
+                            continue;
+                        }
                         Ok(PhysicalEvent::NativeControl {
                             device,
                             kind,
@@ -262,6 +298,9 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
                                     output_fault = Some(error);
                                     break;
                                 }
+                            }
+                            if frame_device.is_some() {
+                                continue;
                             }
                         }
                         Ok(event) => engine.physical(event, now),
@@ -321,7 +360,7 @@ fn start(mut backend: impl Backend) -> io::Result<InputWorker> {
 #[derive(Default)]
 pub(crate) struct GamepadRoute {
     generation: u64,
-    request: Option<u64>,
+    pub(crate) request: Option<u64>,
     wanted: bool,
     acknowledged: Option<PadState>,
 }
@@ -336,11 +375,14 @@ fn sync_gamepad(
         && (engine.private_route.generation != engine.generation || !engine.can_route_gamepad())
     {
         engine.private_route.wanted = false;
+        engine.revoke_mapped(false);
         backend.close_gamepad()?;
+        engine.set_mapped_sources(None);
     }
     let wanted = engine.private_route.wanted && engine.wants_private_gamepad();
     let released = can_arm && engine.private_gamepad_released();
     let state = backend.update_gamepad(wanted, released, now)?;
+    engine.set_mapped_active(state == Some(true));
     if let (Some(request), Some(active)) = (engine.private_route.request, state) {
         // Intermediate events cannot arm the route. Do not alternate between
         // waiting and neutral on every event of a continuous stick movement.
@@ -352,7 +394,11 @@ fn sync_gamepad(
             return Ok(());
         }
         let state = if active {
-            PadState::Forwarding
+            if engine.mapped_mode() && engine.private_fn_held() {
+                PadState::MappedFunctionLayer
+            } else {
+                PadState::Forwarding
+            }
         } else if wanted && can_arm && (!released || backend.gamepad_off_center()) {
             PadState::WaitingRelease
         } else if !wanted && engine.private_route.wanted && engine.private_fn_held() {
@@ -380,6 +426,7 @@ fn route_gamepad(
     generation: u64,
     request: u64,
     pad: Option<Arc<Gamepad>>,
+    events: &Sender<InputEvent>,
     now: Instant,
 ) -> Result<(), OutputLoss> {
     if generation != engine.generation
@@ -392,15 +439,26 @@ fn route_gamepad(
     {
         return Ok(());
     }
+    if engine.mapped_mode() {
+        engine.revoke_mapped(false);
+        backend.close_gamepad()?;
+        engine.set_mapped_sources(None);
+        drain(engine, backend, events)?;
+    } else {
+        backend.close_gamepad()?;
+    }
     engine.private_route = GamepadRoute {
         generation,
         request: Some(request),
         wanted: pad.is_some(),
         acknowledged: None,
     };
-    backend.close_gamepad()?;
     if let Some(pad) = pad {
         backend.open_gamepad(pad)?;
+        if engine.mapped_mode() && backend.managed_sources().is_none() {
+            return Err("mapped input requires verified source identities".into());
+        }
+        engine.set_mapped_sources(backend.managed_sources());
     }
     sync_gamepad(engine, backend, now, false)
 }
@@ -479,6 +537,8 @@ fn handle(
         }
         InputCommand::ConfigureDevices(selectors) => {
             engine.private_route.wanted = false;
+            engine.revoke_mapped(false);
+            engine.set_mapped_sources(None);
             backend.close_gamepad().map(|()| {
                 for event in backend.devices(selectors) {
                     engine.physical(event, now);
@@ -489,7 +549,7 @@ fn handle(
             generation,
             request,
             pad,
-        } => route_gamepad(engine, backend, generation, request, pad, now),
+        } => route_gamepad(engine, backend, generation, request, pad, events, now),
         InputCommand::KeyboardCapture { generation, token } => {
             let accepted = engine.keyboard_capture(generation, token);
             if token == 0 {
@@ -585,6 +645,11 @@ fn drain(
             | InputEvent::System {
                 generation,
                 action: SystemAction::ToggleKeyboard,
+            }
+            | InputEvent::MappedSystem {
+                generation,
+                action: SystemAction::ToggleKeyboard,
+                ..
             } => *generation,
             _ => return true,
         };
@@ -607,6 +672,7 @@ fn drain(
                     | InputEvent::BottomEditorContact { .. }
                     | InputEvent::BottomEditorKey { .. }
                     | InputEvent::System { .. }
+                    | InputEvent::MappedSystem { .. }
             )
         })
     {
@@ -656,8 +722,9 @@ fn fault(
                 | InputEvent::BottomEditorContact { .. }
                 | InputEvent::BottomEditorKey { .. }
                 | InputEvent::System { .. }
+                | InputEvent::MappedSystem { .. }
                 | InputEvent::GamepadState {
-                    state: PadState::Forwarding,
+                    state: PadState::Forwarding | PadState::MappedFunctionLayer,
                     ..
                 }
                 | InputEvent::Stopped { .. }
@@ -665,6 +732,7 @@ fn fault(
         ),
         Effect::Output(OutputEvent::Button(_, false)) => true,
         Effect::Output(OutputEvent::Axis(_, center)) => *center == 0.0,
+        Effect::Output(OutputEvent::RawAxis(_, center)) => *center == 0,
         Effect::Output(_) => false,
         Effect::KeyboardOutput { pressed, .. } => !pressed,
     });

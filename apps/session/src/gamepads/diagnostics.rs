@@ -19,7 +19,7 @@ impl Route {
     }
 
     pub(crate) fn receipt(&mut self, request: u64, state: PadState) -> bool {
-        if !self.accepts(request, state == PadState::Forwarding) {
+        if !self.accepts(request, state.forwarding()) {
             return false;
         }
         if self.desired.is_some() {
@@ -46,6 +46,8 @@ enum Status {
     Offline,
     Chassis,
     FunctionLayer,
+    MappedFunctionLayer,
+    Mapped,
     Keyboard,
     Mouse,
     Waiting,
@@ -63,6 +65,8 @@ impl Status {
             Self::Unconfirmed => ("窗口未确认", "切回游戏主窗口后再试"),
             Self::Chassis => ("机身按键服务不可用", "保存进度后重新进入 wDeck"),
             Self::FunctionLayer => ("Fn 层接管", "松开 Fn 和其他按键，再让摇杆回中"),
+            Self::MappedFunctionLayer => ("混合布局 · Fn 层", "此实例仍接收 Fn 层的映射"),
+            Self::Mapped => ("混合输出已就绪", "手柄与键鼠映射已接管"),
             Self::Offline => ("手柄未连接", "等待机身手柄重新连接"),
             Self::Keyboard => ("屏幕键盘接管", "返回游戏后按 B 收起键盘"),
             Self::Mouse => ("键鼠布局", "需要原生手柄时请切换到 Xbox 布局"),
@@ -83,7 +87,7 @@ impl Status {
 
 #[derive(Default)]
 pub(crate) struct History {
-    snapshot: Option<(Subject, Status)>,
+    snapshot: Option<(Subject, Option<OutputMode>, Status)>,
     shown: Option<Status>,
     layout: Option<OutputMode>,
 }
@@ -95,8 +99,8 @@ impl History {
 
     fn read(&self, subject: Subject) -> Option<Status> {
         self.snapshot
-            .filter(|(key, _)| *key == subject)
-            .map(|(_, state)| state)
+            .filter(|(key, mode, _)| *key == subject && *mode == self.layout)
+            .map(|(_, _, state)| state)
     }
 }
 
@@ -124,19 +128,30 @@ impl Core {
         };
         self.monitor.input_history.snapshot = self.input_subject(target).map(|subject| {
             let route = &self.monitor.route;
+            let mode = if self.monitor.mapped_xbox_epoch == Some(self.focus.epoch) {
+                Some(OutputMode::MappedXbox)
+            } else if self.monitor.native_epoch == Some(self.focus.epoch) {
+                Some(OutputMode::Native)
+            } else {
+                Some(OutputMode::KeyboardMouse)
+            };
             let status = if self.monitor.native_epoch != Some(self.focus.epoch) {
                 Status::Mouse
             } else if subject.run.is_none() || subject.run != route.desired {
                 Status::Pending
             } else {
                 match route.last {
+                    Some(PadState::Forwarding) if mode == Some(OutputMode::MappedXbox) => {
+                        Status::Mapped
+                    }
                     Some(PadState::Forwarding) => Status::Ready,
+                    Some(PadState::MappedFunctionLayer) => Status::MappedFunctionLayer,
                     Some(PadState::WaitingRelease) => Status::Release,
                     Some(PadState::FunctionLayer) => Status::FunctionLayer,
                     Some(PadState::Neutral) | None => Status::Pending,
                 }
             };
-            (subject, status)
+            (subject, mode, status)
         });
     }
 
@@ -162,7 +177,11 @@ impl Core {
             Status::Keyboard
         } else if self.monitor.input_history.layout == Some(OutputMode::KeyboardMouse) {
             Status::Mouse
-        } else if self.monitor.input_history.layout != Some(OutputMode::Native)
+        } else if !self
+            .monitor
+            .input_history
+            .layout
+            .is_some_and(OutputMode::private_gamepad)
             || before == Some(Status::Mouse)
         {
             Status::Pending
@@ -188,7 +207,11 @@ impl Core {
             let mut field = state.field();
             if matches!(
                 state,
-                Status::Ready | Status::Release | Status::FunctionLayer
+                Status::Ready
+                    | Status::Release
+                    | Status::FunctionLayer
+                    | Status::Mapped
+                    | Status::MappedFunctionLayer
             ) {
                 field.label = "接管前输入".into();
             }
@@ -247,7 +270,7 @@ mod tests {
             run: Some(Uuid::new_v4()),
         };
         let mut history = History {
-            snapshot: Some((subject, Status::Ready)),
+            snapshot: Some((subject, None, Status::Ready)),
             ..Default::default()
         };
         assert_eq!(history.read(subject), Some(Status::Ready));

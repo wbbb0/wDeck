@@ -1,13 +1,7 @@
-use super::devices::{default_axis, default_button, VIRTUAL_NAME};
 use crate::*;
-use evdev::{
-    uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AttributeSet, BusType, InputEvent, InputId,
-    KeyCode, UinputAbsSetup,
-};
 use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
-    io,
     os::fd::{AsRawFd, RawFd},
     time::{Duration, Instant},
 };
@@ -26,9 +20,7 @@ const FOCUS_RECHECK: Duration = Duration::from_millis(50);
 
 pub(super) struct Output {
     display: Option<String>,
-    virtual_allowed: bool,
     x11: Option<X11>,
-    gamepad: Option<Gamepad>,
     window: Option<u32>,
     game_target: bool,
     native: bool,
@@ -40,12 +32,10 @@ pub(super) struct Output {
 }
 
 impl Output {
-    pub fn new(display: Option<String>, virtual_allowed: bool) -> Self {
+    pub fn new(display: Option<String>) -> Self {
         Self {
             display,
-            virtual_allowed,
             x11: None,
-            gamepad: None,
             window: None,
             game_target: false,
             native: false,
@@ -60,9 +50,6 @@ impl Output {
     pub fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), OutputLoss> {
         self.stop_native_watch();
         self.native = false;
-        if mode == OutputMode::Native {
-            self.gamepad = None;
-        }
         let window = match target {
             Target::Disabled | Target::Ui { window: 0 } => {
                 self.window = None;
@@ -80,6 +67,9 @@ impl Output {
             self.x11 = Some(X11::connect(display)?);
         }
         let game_target = matches!(target, Target::Game { .. });
+        if game_target && mode == OutputMode::Gamepad {
+            return Err("legacy gamepad layouts require a managed Xbox preset".into());
+        }
         let x11 = self.x11.as_mut().expect("connected");
         x11.follow_menus = game_target && mode == OutputMode::KeyboardMouse;
         let check = if game_target {
@@ -92,20 +82,9 @@ impl Output {
             self.window = None;
             return Err(message);
         }
-        if matches!(target, Target::Game { .. })
-            && mode == OutputMode::Gamepad
-            && self.gamepad.is_none()
-        {
-            if !self.virtual_allowed {
-                return Err("virtual gamepad requires an isolated input view".into());
-            }
-            self.gamepad = Some(
-                Gamepad::create().map_err(|error| format!("create wDeck controller: {error}"))?,
-            );
-        }
         self.window = Some(window);
         self.game_target = game_target;
-        self.native = game_target && mode == OutputMode::Native;
+        self.native = game_target && mode.private_gamepad();
         Ok(())
     }
 
@@ -233,25 +212,10 @@ impl Output {
             .x11
             .as_mut()
             .ok_or("main Xwayland connection unavailable")?;
-        let (gamepad, keyboard_mouse): (Vec<_>, Vec<_>) =
-            self.pending.drain(..).partition(|event| {
-                matches!(
-                    event,
-                    OutputEvent::Axis(..) | OutputEvent::Button(OutputButton::Gamepad(_), _)
-                )
-            });
         let base_scope = self.game_target.then_some(&self.gamescope_seen);
         let allow_menus = !std::mem::take(&mut self.pending_exact_focus);
-        if !gamepad.is_empty() {
-            x11.check_focus(window, base_scope, true)?;
-            self.gamepad
-                .as_mut()
-                .ok_or("virtual controller unavailable")?
-                .emit(gamepad)
-                .map_err(|error| format!("output to wDeck controller: {error}"))?;
-        }
-        if !keyboard_mouse.is_empty() {
-            x11.emit(window, base_scope, allow_menus, keyboard_mouse)?;
+        if !self.pending.is_empty() {
+            x11.emit(window, base_scope, allow_menus, self.pending.drain(..))?;
         }
         Ok(())
     }
@@ -264,16 +228,9 @@ impl Output {
         self.native = false;
         self.watch = None;
         self.next_focus_check = None;
-        let x11 = self
-            .x11
+        self.x11
             .take()
-            .map_or(Ok(()), |mut x11| x11.release_injected());
-        let gamepad = self.gamepad.take().map_or(Ok(()), |mut gamepad| {
-            gamepad.neutralize().map_err(|error| {
-                OutputLoss::Backend(format!("neutralize wDeck controller: {error}"))
-            })
-        });
-        x11.and(gamepad)
+            .map_or(Ok(()), |mut x11| x11.release_injected())
     }
 }
 
@@ -450,7 +407,7 @@ impl X11 {
         target: u32,
         base_scope: Option<&Cell<bool>>,
         allow_menus: bool,
-        events: Vec<OutputEvent>,
+        events: impl IntoIterator<Item = OutputEvent>,
     ) -> Result<(), OutputLoss> {
         // Keep a checked X11 focus stable through the short XTest batch.
         self.connection
@@ -472,7 +429,7 @@ impl X11 {
         target: u32,
         base_scope: Option<&Cell<bool>>,
         allow_menus: bool,
-        events: Vec<OutputEvent>,
+        events: impl IntoIterator<Item = OutputEvent>,
     ) -> Result<(), OutputLoss> {
         self.check_focus(target, base_scope, allow_menus)?;
         for event in events {
@@ -481,7 +438,9 @@ impl X11 {
                     let code = *self.keys.get(&key).ok_or_else(|| {
                         format!("{key:?} has no keycode in the main display layout")
                     })?;
-                    self.button(xproto::KEY_PRESS_EVENT, code, pressed)?;
+                    if pressed || self.held.contains(&(xproto::KEY_PRESS_EVENT, code)) {
+                        self.button(xproto::KEY_PRESS_EVENT, code, pressed)?;
+                    }
                 }
                 OutputEvent::Button(OutputButton::Mouse(button), pressed) => {
                     let code = mouse_code(button);
@@ -710,124 +669,6 @@ fn keysym(key: Key) -> u32 {
     }
 }
 
-struct Gamepad {
-    device: VirtualDevice,
-    directions: BTreeSet<Button>,
-}
-
-impl Gamepad {
-    fn neutralize(&mut self) -> io::Result<()> {
-        let events = Axis::ALL
-            .iter()
-            .map(|&axis| OutputEvent::Axis(axis, 0.0))
-            .chain(
-                Button::ALL
-                    .iter()
-                    .map(|&button| OutputEvent::Button(OutputButton::Gamepad(button), false)),
-            )
-            .collect();
-        self.emit(events)
-    }
-
-    fn create() -> io::Result<Self> {
-        let mut keys = AttributeSet::new();
-        for &button in Button::ALL {
-            if let Some(code) = gamepad_button(button) {
-                keys.insert(KeyCode(code));
-            }
-        }
-        let name = VIRTUAL_NAME.as_bytes();
-        let mut builder = VirtualDevice::builder()?
-            .name(&name)
-            .input_id(InputId::new(BusType::BUS_USB, 0x045e, 0x028e, 0x0114))
-            .with_keys(&keys)?;
-        for &axis in Axis::ALL {
-            let (min, max) = if axis.trigger() {
-                (0, 255)
-            } else {
-                (-32768, 32767)
-            };
-            builder = builder.with_absolute_axis(&UinputAbsSetup::new(
-                AbsoluteAxisCode(default_axis(axis)),
-                AbsInfo::new(0, min, max, 0, 0, 0),
-            ))?;
-        }
-        for code in [0x10, 0x11] {
-            builder = builder.with_absolute_axis(&UinputAbsSetup::new(
-                AbsoluteAxisCode(code),
-                AbsInfo::new(0, -1, 1, 0, 0, 0),
-            ))?;
-        }
-        Ok(Self {
-            device: builder.build()?,
-            directions: BTreeSet::new(),
-        })
-    }
-
-    fn emit(&mut self, events: Vec<OutputEvent>) -> io::Result<()> {
-        let mut encoded = Vec::with_capacity(events.len());
-        for event in events {
-            match event {
-                OutputEvent::Axis(axis, value) => {
-                    let scale = if axis.trigger() { 255.0 } else { 32767.0 };
-                    encoded.push(InputEvent::new(
-                        3,
-                        default_axis(axis),
-                        (scale * value).round() as i32,
-                    ));
-                }
-                OutputEvent::Button(OutputButton::Gamepad(button), pressed) => {
-                    if let Some(code) = gamepad_button(button) {
-                        encoded.push(InputEvent::new(1, code, i32::from(pressed)));
-                    } else if matches!(
-                        button,
-                        Button::Up | Button::Down | Button::Left | Button::Right
-                    ) {
-                        if pressed {
-                            self.directions.insert(button);
-                        } else {
-                            self.directions.remove(&button);
-                        }
-                        let (code, positive, negative) =
-                            if matches!(button, Button::Left | Button::Right) {
-                                (0x10, Button::Right, Button::Left)
-                            } else {
-                                (0x11, Button::Down, Button::Up)
-                            };
-                        let value = i32::from(self.directions.contains(&positive))
-                            - i32::from(self.directions.contains(&negative));
-                        encoded.push(InputEvent::new(3, code, value));
-                    }
-                }
-                _ => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "keyboard/mouse input entered gamepad output",
-                    ))
-                }
-            }
-        }
-        if !encoded.is_empty() {
-            self.device.emit(&encoded)?;
-        }
-        Ok(())
-    }
-}
-
-fn gamepad_button(button: Button) -> Option<u16> {
-    match button {
-        Button::Home
-        | Button::QuickAccess
-        | Button::Up
-        | Button::Down
-        | Button::Left
-        | Button::Right => None,
-        Button::BackLeft => Some(0x2c4),
-        Button::BackRight => Some(0x2c5),
-        _ => default_button(button),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -910,7 +751,7 @@ mod tests {
         prop(root, b"GAMESCOPE_FOCUSED_WINDOW", main);
         focus(main);
         kind(b"_NET_WM_WINDOW_TYPE_POPUP_MENU");
-        let mut output = Output::new(Some(display), false);
+        let mut output = Output::new(Some(display));
         output
             .prepare(Target::Game { window: main }, OutputMode::KeyboardMouse)
             .unwrap();
@@ -1091,7 +932,7 @@ mod tests {
                 .unwrap()
         };
 
-        let mut output = Output::new(Some(display), false);
+        let mut output = Output::new(Some(display));
         // The platform interns this name on ordinary X11 without setting the root property.
         output
             .prepare(Target::Game { window }, OutputMode::KeyboardMouse)
@@ -1113,7 +954,6 @@ mod tests {
             .prepare(Target::Game { window }, OutputMode::Native)
             .unwrap();
         output.verify_native_focus().unwrap();
-        assert!(output.gamepad.is_none());
         output.watch_native().unwrap();
         let before_fallback = output.next_focus_check.unwrap() - FOCUS_RECHECK;
         connection

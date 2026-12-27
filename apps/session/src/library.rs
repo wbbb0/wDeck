@@ -1144,6 +1144,7 @@ impl Core {
         self.focus.forget(id);
         self.ui.resources.forget(id);
         self.pause.forget(id);
+        self.layouts.set_xbox_run(id, None);
         self.tasks.remove(id);
         self.activity.clear_exit(id);
         self.refresh_task_notice(id)?;
@@ -1177,6 +1178,7 @@ impl Core {
             }
             Update::Controller(task, binding) => {
                 if self.tasks.present(&task) {
+                    self.layouts.set_xbox_run(&task, Some(binding.run));
                     self.tasks.pads.insert(task, binding);
                 }
                 return Ok(());

@@ -137,8 +137,6 @@ pub struct InputOptions {
     pub devices: Vec<DeviceSelector>,
     /// Supply the main session Xwayland display explicitly. Retains its original value.
     pub display: Option<String>,
-    /// Enable only when the runtime isolates clients from raw and intermediate controllers.
-    pub allow_virtual_gamepad: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -315,6 +313,13 @@ pub enum PadState {
     Forwarding,
     WaitingRelease,
     FunctionLayer,
+    MappedFunctionLayer,
+}
+
+impl PadState {
+    pub const fn forwarding(self) -> bool {
+        matches!(self, Self::Forwarding | Self::MappedFunctionLayer)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -379,6 +384,11 @@ pub enum InputEvent {
         generation: u64,
         action: SystemAction,
     },
+    MappedSystem {
+        generation: u64,
+        request: u64,
+        action: SystemAction,
+    },
     Home {
         generation: u64,
         action: HomeAction,
@@ -417,6 +427,20 @@ pub enum InputEvent {
 /// Synthetic events are available through `spawn_simulated`, without Linux devices.
 #[derive(Clone, Debug)]
 pub enum PhysicalEvent {
+    #[doc(hidden)]
+    MappedFrameStart {
+        device: u64,
+    },
+    #[doc(hidden)]
+    MappedFrameEnd {
+        device: u64,
+    },
+    #[doc(hidden)]
+    Resynchronized {
+        device: u64,
+        held: Vec<Button>,
+        axes: [f32; 6],
+    },
     /// Raw Xbox report, ordered after its decoded controls on the input thread.
     #[doc(hidden)]
     NativeControl {
@@ -464,4 +488,5 @@ pub enum OutputEvent {
     Move(i16, i16),
     Scroll(i8, i8),
     Axis(Axis, f32),
+    RawAxis(Axis, i32),
 }

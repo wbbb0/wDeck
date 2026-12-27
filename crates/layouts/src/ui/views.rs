@@ -68,6 +68,7 @@ impl Layouts {
             View::Group(button, tab) => self.button_group_page(*button, *tab)?,
             View::Custom(group, focus) => self.custom_group_page(*group, *focus)?,
             View::ConfirmCustom(group) => self.confirm_custom_page(*group)?,
+            View::ConfirmXboxArrows(right) => self.confirm_xbox_arrows(*right),
             View::ConfirmPointerEdit(source, _, binding) => {
                 self.confirm_pointer_page(*source, binding.clone())
             }
@@ -93,7 +94,11 @@ impl Layouts {
         }
         if matches!(
             self.view,
-            View::Launch | View::Reset(_) | View::ConfirmCustom(_) | View::ConfirmPointerEdit(..)
+            View::Launch
+                | View::Reset(_)
+                | View::ConfirmCustom(_)
+                | View::ConfirmXboxArrows(_)
+                | View::ConfirmPointerEdit(..)
         ) {
             model.add(Field::new("layout.back", "取消").cancel(), Action::Back);
         } else if model.page.style == Style::Menu || matches!(self.view, View::Library) {
@@ -123,11 +128,9 @@ impl Layouts {
         m.page.style = Style::Dialog;
         let mut names = vec![format!("跟随默认 · {}", self.name(db, None)?)];
         let mut ids = vec![None];
-        if self.native {
-            names.push(store::XBOX_NAME.into());
-            ids.push(Some(store::XBOX_ID.into()));
-        }
-        for layout in store::list(db, self.allow_virtual_gamepad)? {
+        let mut available = store::library(db, self.allow_virtual_gamepad, self.native, false)?;
+        available.sort_by_key(|layout| layout.id != store::XBOX_ID);
+        for layout in available {
             names.push(layout.name);
             ids.push(Some(layout.id));
         }
@@ -135,8 +138,16 @@ impl Layouts {
             .iter()
             .position(|id| *id == self.selected)
             .ok_or(LayoutError::Changed)?;
-        m.page.note = if self.selected.as_deref() == Some(store::XBOX_ID) {
-            "仅向已确认的前台游戏发送输入。Home 和侧栏键保留给系统。".into()
+        m.page.note = if let Some(id) = self
+            .selected
+            .as_deref()
+            .filter(|id| *id != store::DESKTOP_ID)
+        {
+            if store::resolve(db, id)?.0.mode == OutputMode::MappedXbox {
+                "仅向已确认的前台游戏发送输入。Home 和侧栏键保留给系统。".into()
+            } else {
+                "记住本次选择。以后可在游戏菜单中更改。".into()
+            }
         } else {
             "记住本次选择。以后可在游戏菜单中更改。".into()
         };
@@ -157,7 +168,7 @@ impl Layouts {
         m.page.style = Style::Dialog;
         let mut names = Vec::new();
         let mut ids = Vec::new();
-        for layout in store::ordered_list(db, false, true)? {
+        for layout in store::library(db, false, self.native, true)? {
             names.push(layout.name);
             ids.push(layout.id);
         }
@@ -187,16 +198,33 @@ impl Layouts {
         };
         let mut model = Model::page("layout.main", title);
         let current = store::assigned_id(db, self.owner.as_deref())?;
-        let effective = self.summary(db, self.owner.as_deref())?;
-        let available = store::list(db, self.allow_virtual_gamepad)?;
+        let selected_xbox = self
+            .owner
+            .as_deref()
+            .map(|owner| self.selected_xbox(db, owner))
+            .transpose()?
+            .unwrap_or(false);
+        let effective = match self.summary(db, self.owner.as_deref()) {
+            Ok(layout) => Some(layout),
+            Err(_) if selected_xbox => None,
+            Err(error) => return Err(error),
+        };
+        let mut available =
+            store::library(db, self.allow_virtual_gamepad, self.native && game, false)?;
+        available.sort_by_key(|layout| layout.id != store::XBOX_ID);
         let mut names = Vec::new();
         let mut ids = Vec::new();
         if game {
             names.push("跟随默认布局".into());
             ids.push(None);
-            if self.native {
-                names.push(store::XBOX_NAME.into());
-                ids.push(Some(store::XBOX_ID.into()));
+            if self.native
+                && self
+                    .owner
+                    .as_deref()
+                    .is_some_and(|owner| store::xbox::has_game_override(db, owner).unwrap_or(false))
+            {
+                names.push(store::xbox::GAME_XBOX_NAME.into());
+                ids.push(Some(store::xbox::GAME_XBOX_ID.into()));
             }
         }
         for layout in available {
@@ -211,22 +239,24 @@ impl Layouts {
             ids.push(current);
             ids.len() - 1
         };
-        let native = self.native && ids[selected].as_deref() == Some(store::XBOX_ID);
+        let xbox = selected_xbox;
+        let run = self.owner.as_deref().and_then(|owner| self.xbox_run(owner));
         model.add(
             Field::new("layout.assign", if game { "关联布局" } else { "默认布局" })
                 .choice(names, selected),
             Action::Association(ids),
         );
-        if native {
-            model.page.note =
-                "每次启动使用独立的 Xbox 手柄，不应用键鼠覆盖。切回游戏后请松开按键并让摇杆回中。"
-                    .into();
-            model.button(
-                "layout.devices",
-                "按键测试与校准",
-                Action::Open(View::Devices),
-            );
+        let Some(effective) = effective else {
+            model.page.error = "无法读取 Xbox 布局。可重新选择 Xbox 手柄原样或键鼠布局。".into();
+            model.button("layout.library", "预设库", Action::Open(View::Library));
             return Ok(model);
+        };
+        if xbox {
+            model.page.note = if effective.mode == OutputMode::Native {
+                "原样传递至已核验的独立 Xbox 手柄。可编辑游戏覆盖或选择其他预设。".into()
+            } else {
+                "独立 Xbox 手柄与键鼠映射共用前台许可。切回后请松开按键并让摇杆回中。".into()
+            };
         }
         model.add(
             Field::new(
@@ -249,12 +279,23 @@ impl Layouts {
                 Action::Edit(EditTarget::Owner(owner)),
             );
         }
-        model.button(
-            "layout.temporary_edit",
-            "编辑本次覆盖",
+        model.add(
+            Field::new("layout.temporary_edit", "编辑本次覆盖")
+                .action()
+                .off(xbox && run.is_none())
+                .note(if xbox && run.is_none() {
+                    "游戏的独立手柄就绪后可用"
+                } else {
+                    ""
+                }),
             Action::Edit(EditTarget::Temporary(self.owner.clone())),
         );
-        if self.temporary.contains_key(&self.owner) {
+        let temporary = if xbox {
+            run.is_some_and(|run| self.xbox_temporary.contains_key(&run))
+        } else {
+            self.temporary.contains_key(&self.owner)
+        };
+        if temporary {
             model.button(
                 "layout.temporary_clear",
                 "撤销本次覆盖",
@@ -308,14 +349,9 @@ impl Layouts {
                 "左摇杆",
                 stick_value_with_fn(&layout.preset, false),
                 with_fn(
-                    source(&layout, |patch| {
-                        patch.left_stick.is_some() || !patch.left_directions.is_empty()
-                    }),
-                    has_fn_stick(&layout.preset, false).then(|| {
-                        source(&layout, |patch| {
-                            patch.fn_left_stick.is_some() || patch.fn_left_directions.is_some()
-                        })
-                    }),
+                    source(&layout, |patch| patch.changes_stick(false, false)),
+                    has_fn_stick(&layout.preset, false)
+                        .then(|| source(&layout, |patch| patch.changes_stick(false, true))),
                 ),
             ),
             (
@@ -323,14 +359,9 @@ impl Layouts {
                 "右摇杆",
                 stick_value_with_fn(&layout.preset, true),
                 with_fn(
-                    source(&layout, |patch| {
-                        patch.right_stick.is_some() || !patch.right_directions.is_empty()
-                    }),
-                    has_fn_stick(&layout.preset, true).then(|| {
-                        source(&layout, |patch| {
-                            patch.fn_right_stick.is_some() || patch.fn_right_directions.is_some()
-                        })
-                    }),
+                    source(&layout, |patch| patch.changes_stick(true, false)),
+                    has_fn_stick(&layout.preset, true)
+                        .then(|| source(&layout, |patch| patch.changes_stick(true, true))),
                 ),
             ),
             (
@@ -352,7 +383,7 @@ impl Layouts {
 
     fn library_page(&self, db: &Connection) -> Result<Model> {
         let mut model = Model::page("layout.library", "预设库");
-        let layouts = store::ordered_list(db, self.allow_virtual_gamepad, true)?;
+        let layouts = store::library(db, self.allow_virtual_gamepad, self.native, true)?;
         let names: BTreeMap<_, _> = layouts
             .iter()
             .map(|layout| (layout.id.clone(), layout.name.clone()))
@@ -362,6 +393,8 @@ impl Layouts {
                 "复制后可编辑 · X/Y 滚轮 · 左摇杆精细移动".into()
             } else if let Some(base) = layout.base.as_ref() {
                 format!("继承自 {}", names.get(base).map_or(base, |name| name))
+            } else if layout.mode == OutputMode::MappedXbox {
+                "内置 · Xbox 原样模板".into()
             } else if layout.mode == OutputMode::Gamepad {
                 "内置 · 手柄输出".into()
             } else {
@@ -384,7 +417,7 @@ impl Layouts {
 
     fn preset_page(&self, db: &Connection, id: &str) -> Result<Model> {
         let example = id == store::VN_EXAMPLE_ID;
-        let builtin = matches!(id, store::DESKTOP_ID | store::GAMEPAD_ID);
+        let builtin = matches!(id, store::DESKTOP_ID | store::GAMEPAD_ID | store::XBOX_ID);
         let (mut preset, name, comparison) = if builtin {
             let (preset, name) = store::resolve(db, id)?;
             (preset, name, None)
@@ -410,7 +443,7 @@ impl Layouts {
             crate::speed::Speed::resolve(db, id)?.apply(&mut preset.value);
         }
         let mut model = Model::page("layout.preset", name);
-        if !example && !builtin && preset.mode == OutputMode::KeyboardMouse {
+        if !example && !builtin && preset.mode.game_mappings() {
             model.button(
                 "layout.speed",
                 "摇杆鼠标灵敏度",
@@ -435,7 +468,7 @@ impl Layouts {
             Action::Open(View::Copy(id.to_owned())),
         );
         if !example && !builtin {
-            if preset.mode == OutputMode::KeyboardMouse || self.allow_virtual_gamepad {
+            if preset.mode.game_mappings() || self.allow_virtual_gamepad {
                 model.button(
                     "layout.edit",
                     "编辑",
@@ -496,20 +529,14 @@ impl Layouts {
                     "左摇杆",
                     stick_value_with_fn(&preset, false),
                     stick_value_with_fn(&lower, false),
-                    patch.left_stick.is_some()
-                        || patch.fn_left_stick.is_some()
-                        || !patch.left_directions.is_empty()
-                        || patch.fn_left_directions.is_some(),
+                    patch.changes_stick(false, false) || patch.changes_stick(false, true),
                 ),
                 (
                     "right",
                     "右摇杆",
                     stick_value_with_fn(&preset, true),
                     stick_value_with_fn(&lower, true),
-                    patch.right_stick.is_some()
-                        || patch.fn_right_stick.is_some()
-                        || !patch.right_directions.is_empty()
-                        || patch.fn_right_directions.is_some(),
+                    patch.changes_stick(true, false) || patch.changes_stick(true, true),
                 ),
                 (
                     "triggers",
@@ -704,6 +731,7 @@ pub(super) fn difference(patched: bool, inherited: impl FnOnce() -> String) -> S
 fn mode_name(mode: OutputMode) -> &'static str {
     match mode {
         OutputMode::Native => "Xbox 手柄",
+        OutputMode::MappedXbox => "Xbox 与键鼠映射",
         OutputMode::Gamepad => "手柄输出",
         OutputMode::KeyboardMouse => "键鼠输出",
     }
@@ -741,8 +769,10 @@ fn button_value(preset: &Preset, button: Button) -> String {
     }
 }
 
-fn has_fn_stick(preset: &Preset, right: bool) -> bool {
-    fn_stick(preset, right).is_some() || preset.fn_stick_directions[usize::from(right)].is_some()
+pub(super) fn has_fn_stick(preset: &Preset, right: bool) -> bool {
+    fn_stick(preset, right).is_some()
+        || preset.fn_stick_directions[usize::from(right)].is_some()
+        || preset.fn_xbox_sticks[usize::from(right)].is_some()
 }
 
 fn stick_value_with_fn(preset: &Preset, right: bool) -> String {

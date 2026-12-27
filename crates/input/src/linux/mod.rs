@@ -22,6 +22,7 @@ struct PrivateGamepad {
     source: devices::NativeSource,
     physical: gamepad::Controls,
     emitted: gamepad::Controls,
+    mapped: Option<gamepad::MappedReport>,
     active: bool,
     check_at: Instant,
 }
@@ -29,6 +30,9 @@ struct PrivateGamepad {
 impl PrivateGamepad {
     fn suspend(&mut self, wake: Arc<Wake>) -> (Option<gamepad::Retiring>, Result<(), OutputLoss>) {
         self.active = false;
+        if let Some(report) = &mut self.mapped {
+            *report = gamepad::MappedReport::default();
+        }
         let retiring = self.pad.stop_feedback(wake);
         let result = self
             .emitted
@@ -49,6 +53,7 @@ pub(crate) struct LinuxBackend {
     wake: Option<Arc<Wake>>,
     poll_fds: Vec<libc::pollfd>,
     private: Option<PrivateGamepad>,
+    mapped: bool,
     retiring: Option<gamepad::Retiring>,
 }
 
@@ -56,12 +61,13 @@ impl LinuxBackend {
     pub fn new(options: InputOptions) -> Self {
         Self {
             devices: devices::Devices::new(options.devices),
-            output: output::Output::new(options.display, options.allow_virtual_gamepad),
+            output: output::Output::new(options.display),
             output_fault: None,
             activity: None,
             wake: None,
             poll_fds: Vec::new(),
             private: None,
+            mapped: false,
             retiring: None,
         }
     }
@@ -90,15 +96,18 @@ impl Backend for LinuxBackend {
         }
         let (source, physical) = self.devices.native_source()?;
         self.output.watch_native()?;
+        let sources = [source.xbox, source.keyboard];
         self.private = Some(PrivateGamepad {
             pad,
             source,
             physical,
             emitted: gamepad::Controls::default(),
+            mapped: self.mapped.then(gamepad::MappedReport::default),
             active: false,
             check_at: Instant::now() + SOURCE_RECHECK,
         });
-        self.devices.capture_private(true);
+        self.devices
+            .capture_private(true, self.mapped.then_some(sources));
         Ok(())
     }
 
@@ -106,7 +115,7 @@ impl Backend for LinuxBackend {
         let Some(mut route) = self.private.take() else {
             return Ok(());
         };
-        self.devices.capture_private(false);
+        self.devices.capture_private(false, None);
         let (retiring, result) = route.suspend(self.wake.as_ref().expect("input wake").clone());
         if retiring.is_some() {
             self.retiring = retiring;
@@ -118,6 +127,12 @@ impl Backend for LinuxBackend {
     fn gamepad_quiet(&self) -> bool {
         self.retiring.is_none() && self.private.as_ref().is_none_or(|route| !route.active)
     }
+    fn managed_sources(&self) -> Option<[u64; 2]> {
+        self.private
+            .as_ref()
+            .map(|route| [route.source.xbox, route.source.keyboard])
+    }
+
     fn gamepad_off_center(&self) -> bool {
         self.private
             .as_ref()
@@ -178,7 +193,7 @@ impl Backend for LinuxBackend {
             return Ok(());
         };
         route.physical.update(kind, code, value);
-        if route.active && route.emitted.update(kind, code, value) {
+        if route.mapped.is_none() && route.active && route.emitted.update(kind, code, value) {
             if let Err(error) = route.pad.emit(&[
                 evdev::InputEvent::new(kind, code, value),
                 evdev::InputEvent::new(0, 0, 0),
@@ -210,6 +225,9 @@ impl Backend for LinuxBackend {
                 .devices
                 .verify_native_source(&route.source, recheck)
                 .and_then(|()| {
+                    if batch.iter().any(|event| matches!(event, Ok(PhysicalEvent::Resynchronized { device, .. }) if *device == route.source.xbox)) {
+                        route.physical = self.devices.native_controls(&route.source)?;
+                    }
                     if recheck {
                         route.check_at = now + SOURCE_RECHECK;
                         if !route.pad.usable() {
@@ -226,16 +244,46 @@ impl Backend for LinuxBackend {
         batch
     }
     fn prepare(&mut self, target: Target, mode: OutputMode) -> Result<(), OutputLoss> {
+        self.mapped = matches!(target, Target::Game { .. }) && mode == OutputMode::MappedXbox;
         self.output.prepare(target, mode)
     }
     fn output(&mut self, event: OutputEvent) -> Result<(), OutputLoss> {
-        self.output.write(event)
+        match event {
+            OutputEvent::RawAxis(..) | OutputEvent::Button(OutputButton::Gamepad(_), _) => {
+                if let Some(report) = self
+                    .private
+                    .as_mut()
+                    .filter(|route| route.active)
+                    .and_then(|route| route.mapped.as_mut())
+                {
+                    report.accept(event)
+                } else if matches!(
+                    event,
+                    OutputEvent::RawAxis(_, 0)
+                        | OutputEvent::Button(OutputButton::Gamepad(_), false)
+                ) {
+                    // close_gamepad already neutralized this instance.
+                    Ok(())
+                } else {
+                    Err("mapped Xbox output has no live private route".into())
+                }
+            }
+            _ => self.output.write(event),
+        }
     }
     fn keyboard_output(&mut self, key: Key, pressed: bool) -> Result<(), OutputLoss> {
         self.output.write_keyboard(key, pressed)
     }
     fn flush(&mut self) -> Result<(), OutputLoss> {
-        self.output.flush()
+        self.output.flush()?;
+        if let Some(route) = self.private.as_mut().filter(|route| route.active) {
+            if let Some(report) = &mut route.mapped {
+                report
+                    .flush(&mut route.emitted, &route.pad)
+                    .map_err(|error| OutputLoss::Backend(format!("write mapped Xbox: {error}")))?;
+            }
+        }
+        Ok(())
     }
     fn verify_focus(&self) -> Result<(), OutputLoss> {
         self.output.verify_focus()

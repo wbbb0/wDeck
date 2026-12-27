@@ -292,15 +292,36 @@ pub(super) struct Prepared {
     room: StageRoom,
 }
 
+fn require_payload_room(room: &Dir, payload: &OsStr) -> Result<()> {
+    let names = room.entries(3)?;
+    if payload == "owner"
+        || names.len() != 2
+        || !names.iter().any(|name| name == "owner")
+        || !names.iter().any(|name| name == payload)
+    {
+        return Err(changed());
+    }
+    Ok(())
+}
+
 impl Prepared {
     pub fn publish(&self, target: &Location, cancel: &Cancellation) -> Result<Object> {
-        let (_, staged, _) = self.room.open()?;
+        cancel.check()?;
+        let (root, staged, owner) = self.room.open()?;
+        let payload = self.object.at.leaf()?;
+        require_payload_room(&staged, payload)?;
         verify(&self.object, false, cancel)?;
         let destination = target.open()?;
         target.require_empty(&destination)?;
-        cancel.check()?;
         crate::relocation::same_mount(&staged, &destination)?;
-        staged.rename_noreplace(self.object.at.leaf()?, &destination, target.leaf()?)?;
+        self.room.same_room(&root, &staged)?;
+        require_payload_room(&staged, payload)?;
+        if Stamp::of(&staged.read(OsStr::new("owner"))?.metadata()?) != owner {
+            return Err(changed());
+        }
+        self.object.evidence.check(&staged.read(payload)?, false)?;
+        cancel.check()?;
+        staged.rename_noreplace(payload, &destination, target.leaf()?)?;
         staged.sync()?;
         destination.sync()?;
         let output = Object {
@@ -318,20 +339,14 @@ impl Prepared {
         cancel.check()?;
         let (root, room, owner) = self.room.open()?;
         let payload = self.object.at.leaf()?;
-        let names = room.entries(3)?;
-        if names.len() != 2
-            || !names.iter().any(|n| n == "owner")
-            || !names.iter().any(|n| n == payload)
-        {
-            return Err(changed());
-        }
+        require_payload_room(&room, payload)?;
         let file = verify(&self.object, false, cancel)?;
         let metadata = file.metadata()?;
         let stamp = Stamp::of(&metadata);
         let recheck = || -> Result<()> {
             self.room.same_room(&root, &room)?;
-            if room.entries(3)? != names
-                || Stamp::of(&room.read(OsStr::new("owner"))?.metadata()?) != owner
+            require_payload_room(&room, payload)?;
+            if Stamp::of(&room.read(OsStr::new("owner"))?.metadata()?) != owner
                 || Stamp::of(&room.read(payload)?.metadata()?) != stamp
             {
                 return Err(changed());
@@ -377,7 +392,7 @@ pub(super) fn stage(intent: &Intent, owned: &StageRoom, run: &Execution<'_>) -> 
         return Err(changed());
     }
     let leaf = OsStr::new("payload");
-    if let Some(source) = &intent.source {
+    let copied = if let Some(source) = &intent.source {
         let file = verify(source, false, run.cancel)?;
         let metadata = file.metadata()?;
         let mut walk = TreeWalk::for_user_files(run.options, run.cancel, WorkPhase::Copy);
@@ -399,23 +414,42 @@ pub(super) fn stage(intent: &Intent, owned: &StageRoom, run: &Execution<'_>) -> 
         };
         source.evidence.check_digest(digest)?;
         verify(source, false, run.cancel)?;
+        Some((metadata.is_dir(), digest))
     } else if intent.kind == Kind::NewFolder {
         room.mkdir(leaf, 0o755)?.sync()?;
+        None
     } else {
         room.create_file(leaf, 0o644)?.sync_all()?;
-    }
+        None
+    };
     room.sync()?;
     let at = Location::capture(owned.folder.join(leaf), &room)?;
-    let (verified, _) = evidence(room.read(leaf)?, run.cancel)?;
-    if let Some(source) = &intent.source {
-        if verified.digest() != source.evidence.digest() {
+    let file = room.read(leaf)?;
+    let expected = if intent.kind == Kind::Copy {
+        let (directory, digest) = copied.ok_or_else(changed)?;
+        require_payload_room(&room, leaf)?;
+        let metadata = file.metadata()?;
+        if metadata.is_dir() != directory
+            || (!directory
+                && (!metadata.is_file() || metadata.nlink() != 1 || metadata.len() != intent.bytes))
+        {
             return Err(changed());
         }
-    }
+        // The journal records the approved contents. Publication still reads
+        // and checks the synced payload before making its name visible.
+        Evidence::capture(&file, Some(digest))?
+    } else {
+        let (verified, _) = evidence(file, run.cancel)?;
+        if copied.is_some_and(|(_, digest)| verified.digest() != Some(digest)) {
+            return Err(changed());
+        }
+        verified
+    };
+    run.cancel.check()?;
     Ok(Prepared {
         object: Object {
             at,
-            evidence: verified,
+            evidence: expected,
         },
         room: owned.clone(),
     })

@@ -296,6 +296,188 @@ fn interrupted_staging_and_changed_prepared_content_keep_the_recovery_record() -
 }
 
 #[test]
+fn plain_copy_rechecks_the_payload_and_room_after_its_prepared_checkpoint() -> Result<()> {
+    for (directory, changed_path) in [
+        (false, "payload"),
+        (true, "payload/nested/save"),
+        (true, "payload/nested/unrelated"),
+        (false, "unrelated"),
+    ] {
+        let fixture = Fixture::new()?;
+        let mut original = fixture.first.path().join("original");
+        if directory {
+            original = original.join("nested/save");
+            fs::create_dir_all(original.parent().ok_or_else(changed)?)?;
+        }
+        fs::write(&original, b"original")?;
+        let source = row(&fixture.first, "original")?;
+        let mut intent = review(
+            Request {
+                kind: Kind::Copy,
+                source: Some(&source),
+                target: Some((&fixture.second, "output")),
+            },
+            &[],
+            &fixture.cancel,
+        )?;
+        let mut receipt = None;
+        let error = intent
+            .execute(&fixture.execution(), |state| {
+                if state.phase == Phase::Prepared {
+                    receipt = Some(serde_json::to_string(state)?);
+                    let stage = state.staging_path().ok_or_else(changed)?;
+                    fs::write(stage.join(changed_path), b"modified")?;
+                }
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(crate::issue(&error), Issue::SourceChanged);
+        let mut recovered: Intent = serde_json::from_str(&receipt.ok_or_else(changed)?)?;
+        recovered.inspect(&fixture.cancel)?;
+        assert_eq!(recovered.phase, Phase::Prepared);
+        assert!(!fixture.second.path().join("output").exists());
+        assert!(recovered.discard_private_stage(&fixture.cancel).is_err());
+        recovered.preserve_interrupted_copy(&fixture.cancel)?;
+        assert_eq!(recovered.phase, Phase::KeptBoth);
+        assert!(recovered
+            .preserved_stage_path()
+            .ok_or_else(changed)?
+            .join("payload")
+            .exists());
+        assert_eq!(fs::read(&original)?, b"original");
+    }
+    Ok(())
+}
+
+#[test]
+fn cancelled_prepared_plain_copy_can_be_discarded_after_restart() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let original = fixture.first.path().join("original");
+    fs::write(&original, b"original")?;
+    let source = row(&fixture.first, "original")?;
+    let mut intent = review(
+        Request {
+            kind: Kind::Copy,
+            source: Some(&source),
+            target: Some((&fixture.second, "output")),
+        },
+        &[],
+        &fixture.cancel,
+    )?;
+    let error = intent
+        .execute(&fixture.execution(), |state| {
+            if state.phase == Phase::Prepared {
+                fixture.cancel.cancel();
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(crate::issue(&error), Issue::Cancelled);
+    assert_eq!(intent.phase, Phase::Prepared);
+    let stage = intent.staging_path().ok_or_else(changed)?.to_owned();
+    let mut recovered: Intent = serde_json::from_str(&serde_json::to_string(&intent)?)?;
+    recovered.discard_private_stage(&Cancellation::default())?;
+    assert_eq!(recovered.phase, Phase::KeptBoth);
+    assert!(!stage.exists());
+    assert!(!fixture.second.path().join("output").exists());
+    assert_eq!(fs::read(original)?, b"original");
+    Ok(())
+}
+
+#[test]
+#[ignore = "copies 256 MiB per sample on the filesystem selected by TMPDIR"]
+fn measure_plain_copy_verification_cost() -> Result<()> {
+    use std::io::{self, Write};
+    use std::time::{Duration, Instant};
+
+    fn io_counts() -> Result<(u64, u64)> {
+        let counts = fs::read_to_string("/proc/self/io")?;
+        let count = |key| -> Result<u64> {
+            Ok(counts
+                .lines()
+                .find_map(|line| line.strip_prefix(key))
+                .ok_or_else(changed)?
+                .parse()?)
+        };
+        Ok((count("rchar: ")?, count("read_bytes: ")?))
+    }
+
+    fn cpu_time() -> io::Result<Duration> {
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Duration::new(time.tv_sec as u64, time.tv_nsec as u32))
+    }
+
+    let chunk = vec![42; 1024 * 1024];
+    for (files, chunks_per_file) in [(1, 256), (256, 1)] {
+        let fixture = Fixture::new()?;
+        let root = fixture.first.path().join("original");
+        if files != 1 {
+            fs::create_dir(&root)?;
+        }
+        for index in 0..files {
+            let path = if files == 1 {
+                root.clone()
+            } else {
+                root.join(format!("file-{index}"))
+            };
+            let mut file = fs::File::create(path)?;
+            for _ in 0..chunks_per_file {
+                file.write_all(&chunk)?;
+            }
+            file.sync_all()?;
+        }
+        let source = row(&fixture.first, "original")?;
+        let bytes = (files * chunks_per_file * chunk.len()) as u64;
+        let mut logical_reads = Vec::new();
+        for (target, baseline) in [("merged", false), ("extra-pass", true)] {
+            let started = Instant::now();
+            let cpu_start = cpu_time()?;
+            let (logical_start, disk_start) = io_counts()?;
+            let mut intent = review(
+                Request {
+                    kind: Kind::Copy,
+                    source: Some(&source),
+                    target: Some((&fixture.second, target)),
+                },
+                &[],
+                &fixture.cancel,
+            )?;
+            intent.execute(&fixture.execution(), |state| {
+                if baseline && state.phase == Phase::Prepared {
+                    // Repeat the old staged-content scan with the same build and fixture.
+                    let staged = state.staged.as_ref().ok_or_else(changed)?;
+                    let (_, file) = object_file(&staged.object, false)?;
+                    payload::evidence(file, &fixture.cancel)?;
+                }
+                Ok(())
+            })?;
+            let (logical_end, disk_end) = io_counts()?;
+            let cpu = cpu_time()?.saturating_sub(cpu_start);
+            let logical = logical_end - logical_start;
+            eprintln!(
+                "{target} files={files} payload={bytes} logical_read={logical} disk_read={} cpu={cpu:?} elapsed={:?}",
+                disk_end - disk_start,
+                started.elapsed()
+            );
+            logical_reads.push(logical);
+            assert!(intent.complete() && fixture.second.path().join(target).exists());
+        }
+        let extra = logical_reads[1].saturating_sub(logical_reads[0]);
+        assert!(
+            extra.abs_diff(bytes) < bytes / 8,
+            "one full read is {bytes}, observed {extra}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn preserve_incomplete_stage_and_unrecorded_allocation_without_touching_any_payload() -> Result<()>
 {
     let fixture = Fixture::new()?;

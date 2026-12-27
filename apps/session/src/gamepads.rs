@@ -36,6 +36,8 @@ pub(super) fn proven(members: &[ProcessIdentity], w: &WindowInfo) -> bool {
 
 #[derive(Default)]
 pub(super) struct Route {
+    focus: Option<(u64, wdeck_input::OutputMode)>,
+    active: bool,
     request: u64,
     desired: Option<Uuid>,
     compiled_temporary: Option<Uuid>,
@@ -46,14 +48,42 @@ pub(super) struct Route {
 impl Route {
     pub fn reset(&mut self) {
         // BeginFocus closes the last route before acknowledging Stopped.
+        self.focus = None;
+        self.active = false;
         self.desired = None;
         self.compiled_temporary = None;
         self.warning = None;
         self.last = None;
     }
 
-    pub fn set_compiled_temporary(&mut self, run: Option<Uuid>) {
-        self.compiled_temporary = run;
+    pub(super) fn prepare(
+        &mut self,
+        output: &focus::OutputPreparation,
+        mode: wdeck_input::OutputMode,
+        installation: Option<&str>,
+        layouts: &wdeck_layouts::Layouts,
+    ) {
+        self.reset();
+        if mode.private_gamepad() && output.target.role.is_none() {
+            if let Some(id) = installation {
+                self.focus = Some((output.input_epoch, mode));
+                if mode == wdeck_input::OutputMode::MappedXbox {
+                    self.compiled_temporary = layouts.xbox_temporary_run(id);
+                }
+            }
+        }
+    }
+
+    pub(super) fn epoch(&self) -> Option<u64> {
+        self.focus.map(|(epoch, _)| epoch)
+    }
+
+    pub(super) fn mode(&self, epoch: u64) -> Option<wdeck_input::OutputMode> {
+        self.focus.filter(|p| p.0 == epoch).map(|p| p.1)
+    }
+
+    pub(super) fn forwarding(&self) -> bool {
+        self.active
     }
 
     fn temporary_stale(&self, selected: Option<Uuid>, live: Option<Uuid>) -> bool {
@@ -61,10 +91,11 @@ impl Route {
             .is_some_and(|run| selected != Some(run) || live != Some(run))
     }
 
-    fn change(&mut self, next: Option<Uuid>) -> Option<u64> {
+    pub(super) fn change(&mut self, next: Option<Uuid>) -> Option<u64> {
         if self.desired == next {
             return None;
         }
+        self.active = false;
         self.desired = next;
         self.last = None;
         self.request = self.request.wrapping_add(1).max(1);
@@ -164,8 +195,9 @@ impl Core {
         request: u64,
         action: wdeck_input::SystemAction,
     ) -> bool {
-        if self.monitor.mapped_xbox_epoch != Some(generation)
+        if self.monitor.route.mode(generation) != Some(wdeck_input::OutputMode::MappedXbox)
             || !self.managed
+            || !self.monitor.seat.accepts_input()
             || !self.monitor.controls_ready()
             || !self.monitor.route.accepts(request, true)
             || self.control.idle.input_blocked()
@@ -186,7 +218,7 @@ impl Core {
         same && !self.monitor.route.temporary_stale(
             self.layouts.xbox_temporary_run(&target.task),
             current.map(|binding| binding.run),
-        ) && (self.monitor.native_active
+        ) && (self.monitor.route.forwarding()
             || action == wdeck_input::SystemAction::ToggleKeyboard
                 && self
                     .monitor
@@ -196,18 +228,16 @@ impl Core {
     }
 
     pub(super) fn sync_native(&mut self) -> Result<()> {
-        let Some(generation) = self.monitor.native_epoch else {
+        let Some(generation) = self.monitor.route.epoch() else {
             return Ok(());
         };
         if generation != self.focus.epoch {
-            self.monitor.native_epoch = None;
-            self.monitor.mapped_xbox_epoch = None;
-            self.monitor.native_active = false;
             self.monitor.route.reset();
             return Ok(());
         }
         let target = self.focus.game_target(generation).filter(|target| {
             self.managed
+                && self.monitor.seat.accepts_input()
                 && self.monitor.controls_ready()
                 && self.control.leaving.is_none()
                 && !self.done
@@ -226,7 +256,6 @@ impl Core {
             )
         }) {
             if let Some(request) = self.monitor.route.change(None) {
-                self.monitor.native_active = false;
                 self.focus.revoke_mapped_audio();
                 self.send_input(Input::RouteGamepad {
                     generation,
@@ -241,8 +270,7 @@ impl Core {
             }
         }
         if let Some(request) = self.monitor.route.change(binding.map(|b| b.run)) {
-            if self.monitor.mapped_xbox_epoch == Some(generation) {
-                self.monitor.native_active = false;
+            if self.monitor.route.mode(generation) == Some(wdeck_input::OutputMode::MappedXbox) {
                 self.focus.revoke_mapped_audio();
             }
             self.send_input(Input::RouteGamepad {
@@ -320,8 +348,10 @@ mod tests {
     #[test]
     fn temporary_compilation_is_invalid_even_if_the_same_run_regains_proof() {
         let id = Uuid::new_v4();
-        let mut route = Route::default();
-        route.set_compiled_temporary(Some(id));
+        let mut route = Route {
+            compiled_temporary: Some(id),
+            ..Route::default()
+        };
         let first = route.change(Some(id)).unwrap();
         assert!(!route.temporary_stale(Some(id), Some(id)));
         assert!(route.temporary_stale(Some(id), None));

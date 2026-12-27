@@ -200,9 +200,6 @@ struct Monitoring {
     controller_nodes: HashMap<String, u64>,
     controller_missing: Option<Instant>,
     controller_notified: bool,
-    native_epoch: Option<u64>,
-    mapped_xbox_epoch: Option<u64>,
-    native_active: bool,
     route: gamepads::Route,
     input_history: gamepads::History,
     power_failed: bool,
@@ -855,7 +852,7 @@ impl Core {
                 recv(steam_list_reports)->ev=>self.steam_list_report(ev?)?,
                 recv(system)->ev=>self.system_notice(ev?)?,
             }
-            if self.monitor.native_epoch.is_some() {
+            if self.monitor.route.epoch().is_some() {
                 self.sync_native()?;
             }
             self.track_playtime();

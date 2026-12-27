@@ -713,7 +713,7 @@ impl Core {
             .with(0, !reliable)
             .with(1, plugged.is_none())
             .with(2, !self.focus.confirmed)
-            .with(3, self.monitor.native_active)
+            .with(3, self.monitor.route.forwarding())
             .with(4, !self.monitor.controls_ready())
             .with(5, self.control.leaving.is_some())
             .with(6, application)

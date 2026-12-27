@@ -21,6 +21,13 @@ impl Target {
         }
     }
 }
+/// Only a verified compositor acknowledgement may prepare an input target.
+/// The input worker has its own counter. Passive layers advance only the compositor.
+#[derive(Debug)]
+pub(super) struct OutputPreparation {
+    pub target: Target,
+    pub input_epoch: u64,
+}
 /// A scene has exactly one physical overlay host. The logical page receiver
 /// may differ from that client only while its task cards remain underneath.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -377,7 +384,7 @@ impl Focus {
         // have left the old passive layer behind. Try one cleanup at most.
         Some(requested.or(old))
     }
-    pub fn ack_window(&mut self, generation: u64, window: u32) -> Option<Target> {
+    pub fn ack_window(&mut self, generation: u64, window: u32) -> Option<OutputPreparation> {
         if generation != self.compositor || self.phase != Phase::Compositor {
             return None;
         }
@@ -386,7 +393,10 @@ impl Focus {
             return None;
         }
         self.phase = Phase::Output;
-        Some(owner)
+        Some(OutputPreparation {
+            target: owner,
+            input_epoch: self.epoch,
+        })
     }
     pub fn output_ready(&mut self, epoch: u64) -> Option<u64> {
         if epoch != self.epoch || self.phase != Phase::Output {

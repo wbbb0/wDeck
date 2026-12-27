@@ -264,6 +264,54 @@ fn owns_scene(ui: &clients::Clients, tasks: &Tasks, scene: &Scene, windows: &[Wi
             })
 }
 
+// The verification reply can precede the next Windows snapshot. A game
+// launcher and its child may both belong to one task, but only the child
+// may own the private controller. Never authorize an old process by XID.
+fn same_output_owner(tasks: &Tasks, window: u32, verified: &[WindowInfo]) -> bool {
+    let identity = |snapshot: &[WindowInfo]| {
+        snapshot
+            .iter()
+            .find(|w| w.window == window && w.mapped && w.pid_verified && w.start_time.is_some())
+            .map(tasks::WindowIdentity::from)
+    };
+    identity(&tasks.windows).is_some_and(|owner| identity(verified) == Some(owner))
+}
+
+impl focus::OutputPreparation {
+    fn suspend(self, monitor: &mut Monitoring) -> Input {
+        monitor.route.reset();
+        monitor.input_history.invalidate();
+        Input::SuspendFocus {
+            generation: self.input_epoch,
+        }
+    }
+
+    fn confirm(
+        &self,
+        monitor: &mut Monitoring,
+        layouts: &wdeck_layouts::Layouts,
+        installation: Option<&str>,
+        preset: Preset,
+        keyboard_capture: Option<u64>,
+    ) -> Input {
+        monitor
+            .route
+            .prepare(self, preset.mode, installation, layouts);
+        let window = self.target.window;
+        Input::ConfirmFocus {
+            generation: self.input_epoch,
+            seat_sequence: monitor.seat.active_sequence(),
+            keyboard_capture,
+            target: if self.target.role.is_some() {
+                ReceiverTarget::Ui { window }
+            } else {
+                ReceiverTarget::Game { window }
+            },
+            preset,
+        }
+    }
+}
+
 impl Core {
     pub(super) fn refresh_focus_guard(&mut self) -> Result<()> {
         if !self.monitor.seat.checks_focus_timeout() {
@@ -948,9 +996,12 @@ impl Core {
                 self.cards();
                 self.refresh_activity()?;
             }
-            X::Focused { generation, window } => {
-                if let Some(show) = self.focus.ack_banner(generation, window) {
-                    self.keyboard_ack(generation)?;
+            X::Focused {
+                generation: compositor_generation,
+                window,
+            } => {
+                if let Some(show) = self.focus.ack_banner(compositor_generation, window) {
+                    self.keyboard_ack(compositor_generation)?;
                     if show {
                         if let Some(t) = self.deferred_toast.take() {
                             self.publish_toast(t)?;
@@ -960,29 +1011,23 @@ impl Core {
                     }
                     return Ok(());
                 }
-                if let Some(w) = self.focus.ack_window(generation, window) {
+                if let Some(output) = self.focus.ack_window(compositor_generation, window) {
+                    let w = &output.target;
                     self.trace("compositor");
                     if w.role.is_none() && w.task.starts_with("window:") {
                         // Unmanaged windows keep their switch-only contract.
                         // Never prepare an injected output lease for them.
-                        self.send_input(Input::SuspendFocus {
-                            generation: self.focus.epoch,
-                        })?;
-                        return Ok(());
+                        let command = output.suspend(&mut self.monitor);
+                        return self.send_input(command);
                     }
                     if w.role.is_none()
-                        && !owns_target(&self.ui, &self.tasks, &w, &self.tasks.windows)
+                        && !owns_target(&self.ui, &self.tasks, w, &self.tasks.windows)
                     {
                         if let Some(scene) = self.focus.target.clone() {
                             self.recover_scene(scene)?;
                         }
                         return Ok(());
                     }
-                    let target = if w.role.is_some() {
-                        ReceiverTarget::Ui { window }
-                    } else {
-                        ReceiverTarget::Game { window }
-                    };
                     let id = self.tasks.install(&w.task);
                     let preset = match self.layouts.preset(&self.db, id) {
                         Ok(preset) => preset,
@@ -992,14 +1037,9 @@ impl Core {
                                     self.layouts.selected_xbox(&self.db, owner).unwrap_or(true)
                                 }) =>
                         {
-                            self.monitor.native_epoch = None;
-                            self.monitor.mapped_xbox_epoch = None;
-                            self.monitor.native_active = false;
-                            self.monitor.route.reset();
-                            self.monitor.input_history.invalidate();
+                            let command = output.suspend(&mut self.monitor);
                             self.inform("Xbox 布局无法读取，请重新选择原样或键鼠布局");
-                            self.send_input(Input::SuspendFocus { generation })?;
-                            return Ok(());
+                            return self.send_input(command);
                         }
                         Err(_) => Preset::desktop(),
                     };
@@ -1007,30 +1047,19 @@ impl Core {
                         && w.role.is_none()
                         && preset.mode == wdeck_input::OutputMode::KeyboardMouse
                     {
-                        self.send_x(Display::FollowMenus { generation })?;
-                    }
-                    self.monitor.native_epoch =
-                        (preset.mode.private_gamepad() && id.is_some() && w.role.is_none())
-                            .then_some(generation);
-                    self.monitor.mapped_xbox_epoch = self
-                        .monitor
-                        .native_epoch
-                        .filter(|_| preset.mode == wdeck_input::OutputMode::MappedXbox);
-                    self.monitor.native_active = false;
-                    self.monitor.route.reset();
-                    if self.monitor.mapped_xbox_epoch.is_some() {
-                        self.monitor.route.set_compiled_temporary(
-                            id.and_then(|owner| self.layouts.xbox_temporary_run(owner)),
-                        );
+                        self.send_x(Display::FollowMenus {
+                            generation: compositor_generation,
+                        })?;
                     }
                     let keyboard_capture = self.reserve_keyboard_return();
-                    self.send_input(Input::ConfirmFocus {
-                        generation: self.focus.epoch,
-                        seat_sequence: self.monitor.seat.active_sequence(),
-                        keyboard_capture,
-                        target,
+                    let command = output.confirm(
+                        &mut self.monitor,
+                        &self.layouts,
+                        id,
                         preset,
-                    })?;
+                        keyboard_capture,
+                    );
+                    self.send_input(command)?;
                 }
             }
             X::FocusVerified {
@@ -1040,6 +1069,11 @@ impl Core {
                 let Some(scene) = self.focus.target.as_ref() else {
                     return Ok(());
                 };
+                if self.monitor.route.epoch() == Some(self.focus.epoch)
+                    && !same_output_owner(&self.tasks, scene.base.window, &windows)
+                {
+                    return self.recover_scene(scene.clone());
+                }
                 if !owns_scene(&self.ui, &self.tasks, scene, &windows)
                     || !self.valid_keyboard_return(scene, &windows)
                 {
@@ -1197,8 +1231,6 @@ impl Core {
             self.monitor.playtime.pause_for_seat(&self.db, observed_at);
             self.monitor.input_history.invalidate();
             self.monitor.route.reset();
-            self.monitor.native_active = false;
-            self.monitor.native_epoch = None;
             self.focus.revoke_mapped_audio();
             self.monitor.pending_shortcut = None;
             return Ok(());
@@ -1245,11 +1277,9 @@ impl Core {
                 request,
                 state,
             } => {
-                if self.focus.epoch == generation
-                    && self.monitor.native_epoch == Some(generation)
-                    && self.monitor.route.receipt(request, state)
+                if self.focus.epoch == generation && self.monitor.route.epoch() == Some(generation)
                 {
-                    self.monitor.native_active = state.forwarding();
+                    self.monitor.route.receipt(request, state);
                 }
             }
             InputEvent::Stopped { generation }
@@ -1257,9 +1287,13 @@ impl Core {
             {
                 self.released()?
             }
-            InputEvent::FocusReady { generation } => {
-                if let Some(generation) = self.focus.output_ready(generation) {
-                    self.send_x(Display::VerifyFocus { generation })?;
+            InputEvent::FocusReady {
+                generation: input_epoch,
+            } => {
+                if let Some(compositor_generation) = self.focus.output_ready(input_epoch) {
+                    self.send_x(Display::VerifyFocus {
+                        generation: compositor_generation,
+                    })?;
                 }
             }
             InputEvent::System {
@@ -1287,7 +1321,7 @@ impl Core {
             InputEvent::System { generation, action }
                 if self.managed
                     && action != wdeck_input::SystemAction::ToggleKeyboard
-                    && self.monitor.native_epoch != Some(generation)
+                    && self.monitor.route.epoch() != Some(generation)
                     && self.focus.game_target(generation).is_some_and(|owner| {
                         owns_target(&self.ui, &self.tasks, owner, &self.tasks.windows)
                     }) =>
@@ -1821,6 +1855,81 @@ mod tests {
     use wdeck_launcher::ProcessIdentity;
 
     #[test]
+    fn output_authority_uses_the_input_epoch_even_after_passive_compositor_work() {
+        let mut focus = Focus::default();
+        let mut monitor = Monitoring::default();
+        let layouts = wdeck_layouts::Layouts::new(false).with_native(true);
+        let task = uuid::Uuid::new_v4().to_string();
+        let scene = Scene {
+            base: Target {
+                task: task.clone(),
+                role: None,
+                window: 42,
+                app_id: 123,
+            },
+            layer: None,
+        };
+        // An unreadable preset suspends output. The next request must not
+        // be rejected because the input worker advanced to a display sequence.
+        let mut previous_dispatch = None;
+        for preset in [
+            Some(Preset::native()),
+            None,
+            Some(Preset::mapped_xbox()),
+            Some(Preset::desktop()),
+        ] {
+            let epoch = focus.request(scene.clone());
+            focus.commands();
+            let compositor = focus.compositor;
+            assert_ne!(epoch, compositor);
+            assert!(focus.ack_window(compositor - 1, 42).is_none());
+            let output = focus.ack_window(compositor, 42).unwrap();
+            if let Some(preset) = preset {
+                let mode = preset.mode;
+                let command = output.confirm(&mut monitor, &layouts, Some(&task), preset, None);
+                assert!(matches!(command, Input::ConfirmFocus {
+                    generation, target: ReceiverTarget::Game { window: 42 }, ..
+                } if generation == epoch));
+                assert_eq!(
+                    monitor.route.mode(epoch),
+                    mode.private_gamepad().then_some(mode)
+                );
+                assert_eq!(monitor.route.mode(compositor), None);
+            } else {
+                assert!(matches!(
+                    output.suspend(&mut monitor),
+                    Input::SuspendFocus {generation} if generation == epoch
+                ));
+                assert_eq!(monitor.route.epoch(), None);
+            }
+            if let Some(stale) = previous_dispatch.take() {
+                assert!(!monitor
+                    .route
+                    .receipt(stale, wdeck_input::PadState::Forwarding));
+            }
+            assert!(!monitor.route.forwarding());
+            assert!(focus.game_target(epoch).is_none());
+            assert!(focus.output_ready(compositor).is_none());
+            assert_eq!(focus.output_ready(epoch), Some(compositor));
+            assert!(focus.game_target(epoch).is_none());
+            focus.commit(compositor).unwrap();
+            assert_eq!(focus.game_target(epoch), Some(&scene.base));
+            if monitor.route.mode(epoch).is_some() {
+                let request = monitor.route.change(Some(uuid::Uuid::new_v4())).unwrap();
+                assert!(monitor
+                    .route
+                    .receipt(request, wdeck_input::PadState::Forwarding));
+                previous_dispatch = Some(request);
+            }
+            focus.banner(78, true).unwrap();
+            assert_eq!(focus.ack_banner(focus.compositor, 42), Some(true));
+            assert_eq!(focus.epoch, epoch);
+            assert_eq!(monitor.route.forwarding(), previous_dispatch.is_some());
+            assert_eq!(focus.game_target(epoch), Some(&scene.base));
+        }
+    }
+
+    #[test]
     fn seat_timeout_is_kept_for_startup_but_paused_after_authorization_was_lost() {
         let mut seat = SeatEvidence::new(true);
         assert!(!seat.active());
@@ -2049,7 +2158,20 @@ mod tests {
             start_time: Some(21),
             ..original.clone()
         };
-        assert!(!owns_scene(&ui, &tasks, &scene, &[reused_xid]));
+        tasks.windows.push(original.clone());
+        let verified = std::slice::from_ref(&reused_xid);
+        assert!(!owns_scene(&ui, &tasks, &scene, verified));
+        tasks.groups.get_mut("game").unwrap().push(ProcessIdentity {
+            pid: 10,
+            start_ticks: 21,
+        });
+        assert!(owns_scene(&ui, &tasks, &scene, verified));
+        assert!(!same_output_owner(&tasks, 50, verified));
+        assert!(same_output_owner(
+            &tasks,
+            50,
+            std::slice::from_ref(&original)
+        ));
         tasks.groups.insert(
             "other".into(),
             vec![ProcessIdentity {

@@ -22,6 +22,7 @@ impl Route {
         if !self.accepts(request, state.forwarding()) {
             return false;
         }
+        self.active = state.forwarding();
         if self.desired.is_some() {
             // A system shortcut neutralizes the output before opening Quick.
             // Its stop report has no evidence about the stick position.
@@ -128,22 +129,16 @@ impl Core {
         };
         self.monitor.input_history.snapshot = self.input_subject(target).map(|subject| {
             let route = &self.monitor.route;
-            let mode = if self.monitor.mapped_xbox_epoch == Some(self.focus.epoch) {
-                Some(OutputMode::MappedXbox)
-            } else if self.monitor.native_epoch == Some(self.focus.epoch) {
-                Some(OutputMode::Native)
-            } else {
-                Some(OutputMode::KeyboardMouse)
-            };
-            let status = if self.monitor.native_epoch != Some(self.focus.epoch) {
+            let mode = route
+                .mode(self.focus.epoch)
+                .unwrap_or(OutputMode::KeyboardMouse);
+            let status = if mode == OutputMode::KeyboardMouse {
                 Status::Mouse
             } else if subject.run.is_none() || subject.run != route.desired {
                 Status::Pending
             } else {
                 match route.last {
-                    Some(PadState::Forwarding) if mode == Some(OutputMode::MappedXbox) => {
-                        Status::Mapped
-                    }
+                    Some(PadState::Forwarding) if mode == OutputMode::MappedXbox => Status::Mapped,
                     Some(PadState::Forwarding) => Status::Ready,
                     Some(PadState::MappedFunctionLayer) => Status::MappedFunctionLayer,
                     Some(PadState::WaitingRelease) => Status::Release,
@@ -151,7 +146,7 @@ impl Core {
                     Some(PadState::Neutral) | None => Status::Pending,
                 }
             };
-            (subject, mode, status)
+            (subject, Some(mode), status)
         });
     }
 

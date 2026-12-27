@@ -9,7 +9,7 @@
 
 ```sh
 sha256sum --check SHA256SUMS
-tag=wd-linux-example
+tag=wd-offline-36
 bundle="$tag.tar.xz"
 python3 -I -B install-armada.py "$tag" --archive "$bundle" --sha256 "$(sha256sum "$bundle" | cut -d' ' -f1)"
 entry="$HOME/.local/share/wdeck/current/platform/armada/linux-entry.py"
@@ -39,8 +39,18 @@ install -Dm644 wdeck.desktop /usr/share/wayland-sessions/wdeck.desktop
 - **Steam**。当前面向原生软件包，未覆盖 Flatpak 或 Snap。先从桌面初始化官方客户端及所需的 Proton 和 Linux Runtime，再完全退出客户端。wDeck 只会在用户请求时启动受管实例。首次运行本地 Windows 游戏前可核对、选择组合。详见[运行器](plans/linux-runtime.md)。个人代理只影响 wDeck 和由它启动的软件，原有桌面设置不变。系统更新由发行版负责。
 - **手柄恢复**。先确认没有活动的 wDeck 会话。在桌面运行 `python3 -I -B "$entry" --recover`。只尝试恢复本机、对应服务和已登记的临时租约。若用户后来改过配置、服务已经更换或记录不足，恢复会停止并保留记录。缺少图形运行库时仍可验证恢复脚本。不要直接删除租约。
 - **查看日志**。使用 `journalctl -b _UID="$(id -u)" --grep='wDeck|gamescope'` 查看当前启动日志。部分登录管理器另有独立会话日志。分享前检查用户名、目录、设备和网络名称。
-- **升级与回退**。重新安装同平台的新版本，或运行 `python3 -I -B install-armada.py 之前的版本名` 选择仍在本地的版本，下一次登录生效。若库版本不兼容，按[回退说明](install.md#回到升级前的游戏库)先保护当前数据。此平台只接收同架构和同平台的 wDeck 签名更新。要移除登录项，请管理员按原安装方法撤回这两个固定文件，保留用户的游戏、设置和备份。
+- **升级与回退**。签名更新后无法登录时，使用交付包里的两个独立工具，按[签名更新后的离线恢复](install.md#签名更新后的离线恢复)处理。普通安装可重新安装同平台的新版本，或运行 `python3 -I -B install-armada.py 之前的版本名` 选择仍在本地的版本，下一次登录生效。若库版本不兼容，按[回退说明](install.md#回到升级前的游戏库)先保护当前数据。此平台只接收同架构和同平台的 wDeck 签名更新。要移除登录项，请管理员按原安装方法撤回这两个固定文件，保留用户的游戏、设置和备份。
 
 ## 构建和验证
 
-从同一份源码运行 `bash tools/package-linux x86_64`，可另行指定输出文件。ARM64 的原命令 `bash tools/package-arm64` 继续可用。入口和合成显示验证见[登录测试](validation/ally-session.md)。
+在确认过的同一份源码中打包。交付目录同时包含安装器、独立恢复工具和登录项。请通过独立可信渠道提供清单摘要。
+
+```sh
+mkdir -p dist/x86_64
+bash tools/package-linux x86_64 "$PWD/dist/x86_64/wd-offline-36.tar.xz"
+install -m 644 tools/{install-armada.py,wdeck-update.py} platform/armada/wdeck.desktop dist/x86_64/
+install -m 755 platform/armada/wdeck-login dist/x86_64/
+(cd dist/x86_64 && sha256sum wd-offline-36.tar.xz install-armada.py wdeck-update.py wdeck-login wdeck.desktop > SHA256SUMS)
+```
+
+ARM64 的原命令 `bash tools/package-arm64` 继续可用。入口和合成显示验证见[登录测试](validation/ally-session.md)。

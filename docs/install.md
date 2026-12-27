@@ -8,12 +8,12 @@ ARM64 入口只接受已验证的 Armada 厂商启动脚本。设备树须匹配
 
 本版可沿用已有按键预设和游戏关联。旧版可能无法读取新增的逐向绑定与系统动作。若计划回退，请在升级前退出 wDeck，备份数据目录中的游戏库数据库及其配套文件。
 
-使用设备的普通登录用户执行。安装包包含按版本隔离的二进制、平台脚本、UnRAR 共享库、许可和内部校验清单。包外的安装器及快捷方式工具需来自同一份可信交付。先对照可信来源提供的 SHA-256，不能单靠同时收到的文件和清单判定来源可靠。
+使用设备的普通登录用户执行。安装包包含按版本隔离的二进制、平台脚本、UnRAR 共享库、许可和内部校验清单。包外的安装器、恢复工具及快捷方式工具需来自同一份可信交付。先对照可信来源提供的 SHA-256，不能单靠同时收到的文件和清单判定来源可靠。
 
 ```sh
 cd /path/to/arm64
 sha256sum --check SHA256SUMS
-tag=wd-list-26d
+tag=wd-offline-36
 bundle="$tag.tar.xz"
 digest=$(sha256sum "$bundle" | cut -d' ' -f1)
 python3 -I -B install-armada.py "$tag" --archive "$bundle" --sha256 "$digest"
@@ -36,7 +36,7 @@ python3 -I -B desktop-shortcut.py
 
 ### 首次打开旧版本的游戏库
 
-存储管理使用数据库版本 5。此前的 `wd-list-26d` 与 `wd-keys-26c` 均使用版本 4。首次读取版本 1 至 4 的库时，核心在同目录写出独立副本 `library-v<原版本>-<UUID>.sqlite`，核对版本和完整性，保存 SHA-256 后在事务中升级。备份失败或存储空间不足会阻止升级。全新空库直接创建为版本 5。
+文件整理和跨盘迁移使用数据库版本 6。此前的 `wd-list-26d` 与 `wd-keys-26c` 均使用版本 4。首次读取版本 1 至 5 的库时，核心在同目录写出独立副本 `library-v<原版本>-<UUID>.sqlite`，核对版本和完整性，保存 SHA-256 后在事务中升级。备份失败或存储空间不足会阻止升级。全新空库直接创建为版本 6。
 
 升级保留已有游戏目录、安装 ID、制作组和 VNDB 关联。能核实位于游戏目录内的本地启动入口会转换为相对路径。旧安装保留当前位置，默认分类为 OTHER。改分类不会自动整理旧目录。升级前请先完成资料编辑，旧版未确认的资料和图片选择需要重新核对。没有明确来源类型或原安装身份的旧导入任务需要重选文件或目录。
 
@@ -73,13 +73,13 @@ startup="$HOME/.local/share/wdeck/current/platform/armada/startup"
 
 将 `status` 换成 `wdeck` 即可开启，换成 `steam` 关闭。无需 sudo。备用入口仍可用 `enter` 手动进入。自动启动跟随安装器选中的版本，校验安装清单、已支持的厂商脚本、机型、手柄、活动座席和更新状态。预检失败时执行原版启动命令。wDeck 运行后退出或崩溃，由原会话管理器接续游戏模式。同一开机周期不会再次自动进入 wDeck，重启系统才会重试。
 
-若需要回到旧包，先关闭开关，再退出 wDeck 并用安装器选择旧包。若已回退，可从保留的 `~/.local/share/wdeck/releases/wd-list-26d/platform/armada/startup` 执行 `steam`。启动文件损坏时，在桌面或 SSH 中检查 `~/.config/systemd/user/gamescope-session-plus@steam.service.d/80-wdeck-startup.conf`。仅在确认为 wDeck 写入的文件时移走它，再执行 `systemctl --user daemon-reload`。采用自定义 XDG 配置目录时，将上述 `~/.config` 替换为该目录。
+需要回退时，先关闭开关并退出 wDeck。已启用签名更新的安装请用[签名更新后的离线恢复](#签名更新后的离线恢复)，普通安装可直接用安装器选择旧包。若已回退，可从保留的 `~/.local/share/wdeck/releases/wd-list-26d/platform/armada/startup` 执行 `steam`。启动文件损坏时，在桌面或 SSH 中检查 `~/.config/systemd/user/gamescope-session-plus@steam.service.d/80-wdeck-startup.conf`。仅在确认为 wDeck 写入的文件时移走它，再执行 `systemctl --user daemon-reload`。采用自定义 XDG 配置目录时，将上述 `~/.config` 替换为该目录。
 
 ## 退出、回退与排查
 
 1. 在 wDeck 的后台页退出游戏和 Steam，完成或取消导入。主页按 B 或 Esc，在 **电源选项** 选择 **返回原版 Steam**。也可选择 **进入桌面**。
 2. 手动启动创建的一次性预约在启动时消费，优先于开机选项。若正在准备切换时中断，可用 `bash ~/.local/share/wdeck/current/platform/armada/arm cancel` 撤销仍未消费的预约。它不会结束已在运行的应用。
-3. 关闭 wDeck 后，运行 `ls "$HOME/.local/share/wdeck/releases"` 查看已有版本。在交付包的 `arm64` 目录用新安装器选择与当前库兼容的版本。库升级至版本 6 后，切回只支持版本 5 的包须恢复相匹配的升级前快照。未完成的文件整理、跨盘迁移或仍待核对的文件操作标记都会阻止回退。先在新版「文件操作记录」核对并完成处理。
+3. 签名更新后无法启动时，先看[离线恢复](#签名更新后的离线恢复)。普通安装关闭 wDeck 后，运行 `ls "$HOME/.local/share/wdeck/releases"` 查看已有版本。在交付包的 `arm64` 目录用新安装器选择与当前库兼容的版本。库升级至版本 6 后，切回只支持版本 5 的包须恢复相匹配的升级前快照。未完成的文件整理、跨盘迁移或仍待核对的文件操作标记都会阻止回退。先在新版「文件操作记录」核对并完成处理。
 
 ### 回到升级前的游戏库
 
@@ -132,7 +132,10 @@ journalctl --user -b -o cat -g '^wDeck brightness ' -f
 ```sh
 cargo fetch --locked
 bash tools/check-linux
-bash tools/package-arm64 "$PWD/dist/wd-list-26d.tar.xz"
+mkdir -p dist/arm64
+bash tools/package-arm64 "$PWD/dist/arm64/wd-offline-36.tar.xz"
+install -m 644 tools/{install-armada.py,wdeck-update.py,desktop-shortcut.py} dist/arm64/
+(cd dist/arm64 && sha256sum wd-offline-36.tar.xz install-armada.py wdeck-update.py desktop-shortcut.py > SHA256SUMS)
 ```
 
 基础检查覆盖格式、Clippy、常规 Rust 测试和平台测试。平台测试使用系统 Python、dbus-python、PyGObject 与私有 D-Bus。将 `WDECK_VENDOR_FIXTURES` 设为只读的 `gamescope-session-plus` 和 `steam` 两个已核验脚本的副本目录，可额外验证临时启动脚本生成。缺少副本时对应测试明确跳过。
@@ -157,7 +160,18 @@ bash tools/package-arm64 "$PWD/dist/wd-list-26d.tar.xz"
 
 ## 前端签名更新
 
-用户可在「系统 → 更新 → wDeck」查看运行版和下次启动版。可用更新会显示包体积与预计需要的空间。确认后可以离开更新页面，直到最后一次核对前都能取消。准备完成仍然运行当前版本，重开前可以撤回，进入新版本后可以在离线状态回退到上次实际启动过的兼容版本。切换不会更换存档、前缀或数据库。旧版首次启动时不会主动运行新版，版本不能启动时使用上面的手动回退流程。数据库版本不兼容时请使用带快照的独立安装流程。
+用户可在「系统 → 更新 → wDeck」查看运行版和下次启动版。可用更新会显示包体积与预计需要的空间。确认后可以离开更新页面，直到最后一次核对前都能取消。准备完成仍然运行当前版本，重开前可以撤回，进入新版本后可以在离线状态回退到上次实际启动过的兼容版本。切换不会更换存档、前缀或数据库。签名安装不能启动时，先按下文恢复。数据库版本不兼容时请使用[带快照的回退流程](#回到升级前的游戏库)。
+
+### 签名更新后的离线恢复
+
+适用于已启用签名更新、当前版本无法启动或已经手动选回上一版的情况。ARM64 和 x86_64 的操作相同。退出 wDeck，使用原登录用户和原来的 `HOME`、`XDG_RUNTIME_DIR`、`XDG_DATA_HOME` 环境。不要用 sudo，也不要在损坏的安装目录里运行脚本。
+
+1. 进入对应平台的可信交付目录。核对独立提供的摘要，确认 `wdeck-update.py` 和 `install-armada.py` 来自同一批交付。在该目录运行 `python3 -I -B wdeck-update.py recover`。记下当前选择 `selected` 和建议恢复目标 `target`。这一步不联网或切换版本。
+2. 核对目标标签。刚恢复过但还没启动时，请重复指定上次的目标。出现 `withdraw` 时，只有想撤销刚才的回退才选它。如果新版和上次运行的版本都已损坏，可选 `alternative` 所列的更早版本。这些标签来自启动记录，仍需核验文件。
+3. 确认后运行 `python3 -I -B wdeck-update.py recover 目标标签`，把最后一项替换为选定的标签。工具会检查目标安装的文件、平台和数据库兼容性。出现 `recovered` 后按平常的方式重新进入 wDeck，在更新页确认实际版本。重复指定同一标签不会再向前退一版。
+4. 遇到 `busy`，先等会话和安装任务退出。`unconfigured` 表示未配置签名更新，按普通安装步骤处理。`no-fallback` 表示没有符合条件的历史版本。`changed`、`state` 或 `incompatible` 表示记录、链接、文件或运行环境未通过核对。请保留版本目录、更新记录和游戏库，核对原始交付材料。不要用 `enroll --replace`、删除记录或手改链接来强制回退。
+
+恢复只选择已登记的兼容版本，保留未启用的下载、发行公钥和已见的最高序号。它不会更换数据库或替用户启动应用。
 
 ### 发行方初始化
 

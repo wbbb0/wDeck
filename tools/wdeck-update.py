@@ -273,11 +273,15 @@ def check_space(path, size):
     require(shutil.disk_usage(path).free >= size + MAX_BYTES + RESERVE, "space")
 
 
+def library_path(base):
+    value = os.environ.get("XDG_DATA_HOME", "")
+    return (Path(value) / "wdeck" if os.path.isabs(value) else base) / "library.sqlite"
+
+
 def database_ready(base, identity):
     import sqlite3
     from contextlib import closing
-    value = os.environ.get("XDG_DATA_HOME", "")
-    library = (Path(value) / "wdeck" if os.path.isabs(value) else base) / "library.sqlite"
+    library = library_path(base)
     try:
         require(library.parent.resolve(strict=True) == library.parent, "incompatible")
         INSTALL["owned_file"](library)
@@ -292,8 +296,9 @@ def database_ready(base, identity):
 
 def save(path, state):
     temporary = path.with_name(".update-" + secrets.token_hex(12))
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
-        with temporary.open("xb") as output:
+        with os.fdopen(fd, "wb") as output:
             output.write(encode(state))
             output.flush()
             os.fsync(output.fileno())
@@ -304,11 +309,18 @@ def save(path, state):
 
 
 @contextmanager
-def installation():
+def installation(*, recovery=False):
     base = Path.home().resolve() / ".local/share/wdeck"
-    require(TARGET and HERE.parent.parent.parent == base / "releases"
-            and HERE.parent.name == "platform" and HERE.name == "armada"
-            and valid_name(HERE.parent.parent.name), "unmanaged")
+    require(TARGET, "unmanaged")
+    if recovery:
+        # Recovery runs from the independently verified distribution tools.
+        # Never ask a failed or only partially installed release to repair itself.
+        require(not HERE.is_relative_to(base / "releases")
+                and os.environ.get("WDECK_TRIAL") != "1", "unmanaged")
+    else:
+        require(HERE.parent.parent.parent == base / "releases"
+                and HERE.parent.name == "platform" and HERE.name == "armada"
+                and valid_name(HERE.parent.parent.name), "unmanaged")
     for root in (base, base / "releases"):
         require(root.resolve(strict=True) == root, "unmanaged")
         INSTALL["private"](root)
@@ -320,7 +332,13 @@ def installation():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise Failure("busy") from None
+        require(os.path.samestat(info, (base / "install.lock").lstat()), "changed")
         yield base
+
+
+def compatible_record(first, second):
+    return (not first or not second or first == second or
+            (first["serial"] != second["serial"] and first["tag"] != second["tag"]))
 
 
 class Journal:
@@ -333,10 +351,9 @@ class Journal:
         self.library = None
 
     def selected(self):
-        path = self.base / "current"
-        target = path.resolve(strict=True)
-        require(path.is_symlink() and target.parent == self.releases and valid_name(target.name))
-        return target.name
+        tag = self.selection_link()[0]
+        require((self.releases / tag).is_dir(), "changed")
+        return tag
 
     def bootstrap(self, args):
         require(self.selected() == self.running and valid_number(args.serial)
@@ -361,18 +378,22 @@ class Journal:
 
     def state(self):
         state = decode(read_regular(self.file, 8192, private=True))
-        require(set(state) == STATE and state["version"] == 1 and valid_number(state["high"])
+        require(set(state) == STATE and valid_number(state["version"], 1) and valid_number(state["high"])
                 and HEX.fullmatch(state["trust"])
                 and (state["seen"] is None or HEX.fullmatch(state["seen"])))
         validate_release(state["current"])
         validate_release(state["active"])
+        records = []
         for record in ("current", "active", "previous", "pending", "prepared"):
-            if state[record] is not None:
-                validate_release(state[record])
-                require(state[record]["serial"] <= state["high"])
+            item = state[record]
+            if item is not None:
+                validate_release(item)
+                require(item["serial"] <= state["high"]
+                        and all(compatible_record(item, other) for other in records))
+                records.append(item)
         return state
 
-    def load(self):
+    def read_trusted(self):
         if not os.path.lexists(self.file) and not os.path.lexists(self.config):
             raise Failure("unconfigured")
         trust = decode(read_regular(self.config, 8192, private=True))
@@ -383,6 +404,10 @@ class Journal:
         key = bytes.fromhex(trust["key"])
         require(key.startswith(ED25519) and len(key) == len(ED25519) + 32)
         self.trust, self.data = trust, state
+
+    def load(self):
+        self.read_trusted()
+        state = self.data
         chosen = self.selected()
         pending = state["pending"]
         if pending and pending["tag"] == chosen:
@@ -404,6 +429,97 @@ class Journal:
             state["previous"] = state["active"]
             state["active"] = state["current"]
             save(self.file, state)
+
+    def selection_link(self):
+        # A failed release may have disappeared. Inspect the exact symlink made
+        # by the installer without reading any code through that link.
+        path = self.base / "current"
+        info = path.lstat()
+        require(stat.S_ISLNK(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid(),
+                "changed")
+        raw = os.readlink(path)
+        tag = raw.removeprefix("releases/")
+        require(valid_name(tag) and raw == "releases/" + tag, "changed")
+        directory = self.releases / tag
+        if os.path.lexists(directory):
+            require(stat.S_ISDIR(directory.lstat().st_mode), "changed")
+        return tag, info.st_dev, info.st_ino, info.st_ctime_ns
+
+    def recovery_options(self, chosen, requested):
+        state = self.data
+        active, current = state["active"], state["current"]
+        prior, pending = state["previous"], state["pending"]
+        if prior is not None and prior["serial"] >= active["serial"]:
+            prior = None
+
+        # A selection can be ahead of its journal write, or already point to
+        # a known rollback after a manual repair. A download is not history.
+        switched = pending is not None and chosen == pending["tag"] and pending != current
+        if switched:
+            require(pending in (active, prior, state["prepared"]), "changed")
+        was_prior = prior is not None and chosen == prior["tag"]
+        require(switched or was_prior or chosen in (active["tag"], current["tag"]), "changed")
+
+        # Always describe the actual selection. Retrying a recovery, including
+        # after the rename but before finish(), must not undo it by default.
+        if was_prior:
+            options = {"target": prior, "withdraw": active}
+        elif chosen == active["tag"] and current in (active, prior):
+            if prior is not None:
+                options = {"target": prior}
+            else:
+                require(pending or requested == chosen, "no-fallback")
+                options = {"target": active}
+        else:
+            # The newer copy was selected but never booted. This also covers
+            # a manual return to the active copy that has not been recorded.
+            options = {"target": active}
+            if prior is not None:
+                options["alternative"] = prior
+        return options, switched
+
+    def recover(self, requested):
+        """Explicit offline rollback. Never adopt a version or rotate trust here."""
+        self.read_trusted()
+        link = self.selection_link()
+        options, switched = self.recovery_options(link[0], requested)
+        if requested is None:
+            emit(event="recovery", selected=link[0],
+                 **{kind: record["tag"] for kind, record in options.items()})
+            return
+        if requested == link[0] == self.data["active"]["tag"]:
+            item = self.data["active"]  # retry or withdraw an unselected intent
+        else:
+            item = next((r for r in options.values() if r["tag"] == requested), None)
+            require(item is not None, "changed")
+
+        library = library_path(self.base).lstat()
+        self.library = [library.st_dev, library.st_ino]
+        final = self.releases / item["tag"]
+        tree = validated(final, item)
+
+        def recheck():
+            require(self.selection_link() == link and self.state() == self.data
+                    and decode(read_regular(self.config, 8192, private=True)) == self.trust, "changed")
+            database_ready(self.base, self.library)
+            require(final.resolve(strict=True) == final and evidence(final) == tree, "changed")
+
+        recheck()
+        if switched:
+            # Commit the observed pointer before replacing its only intent.
+            # Another interruption here must still leave a known selection.
+            self.finish()
+            recheck()
+        if link[0] != requested or self.data["current"] != item or self.data["pending"] is not None:
+            self.intent(item)
+            recheck()
+            if link[0] != requested:
+                INSTALL["select_release"](final, self.base, False, before_switch=recheck)
+                link = self.selection_link()
+            require(link[0] == requested, "changed")
+            recheck()
+            self.finish()
+        emit(event="recovered", selected=requested)
 
     def fallback(self):
         if self.data["current"] != self.data["active"]:
@@ -428,8 +544,7 @@ class Journal:
                     (self.data["seen"] is None and item == self.data["current"]), "older")
         for name in ("current", "active", "previous", "pending", "prepared"):
             record = self.data[name]
-            if record and record["tag"] == item["tag"]:
-                require(record == item, "changed")
+            require(compatible_record(record, item), "changed")
         if self.data["seen"] != stamp:
             self.data.update(high=doc["serial"], seen=stamp)
             save(self.file, self.data)
@@ -617,6 +732,17 @@ def run():
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGALRM, interrupt)
     signal.alarm(1350)
+    if sys.argv[1:2] == ["recover"]:
+        require(INSTALL.get("RECOVERY_API") == 1, "incompatible")
+        require(len(sys.argv) in (2, 3) and (len(sys.argv) == 2 or valid_name(sys.argv[2])), "invalid")
+        try:
+            with installation(recovery=True) as base, INSTALL["session_lock"]():
+                Journal(base).recover(sys.argv[2] if len(sys.argv) == 3 else None)
+        except BlockingIOError:
+            raise Failure("busy") from None
+        except (OSError, SystemExit):
+            raise Failure("incompatible") from None
+        return
     with installation() as base:
         reclaim(base)
         journal = Journal(base)

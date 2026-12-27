@@ -36,6 +36,7 @@ DIRS = {"bin", "licenses", "platform", "platform/armada"}
 SCRIPTS = {"arm", "entry", "enter", "supervise", "startup", "wdeck-login"}
 EXECUTABLES = {name for name in ALLOWED if name.startswith("bin/") or Path(name).name in SCRIPTS}
 LIBRARY_VERSION = 6
+RECOVERY_API = 1  # core.lock identity checks and the final before_switch guard
 
 def check(condition, reason):
     if not condition:
@@ -199,12 +200,18 @@ def independent(path, expected):
 def session_lock():
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR", ""))
     check(runtime.is_absolute() and runtime.resolve() == runtime and runtime.is_dir(),
-          "the session runtime directory is required for a legacy release")
+          "the private session runtime directory is required")
     private(runtime)
     state = runtime / "wdeck"
     private(state)
-    with os.fdopen(os.open(state/"core.lock", os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW, 0o600), "r+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
+    path = state / "core.lock"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "r+b") as lock:
+        info = os.fstat(fd)
+        check(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid(),
+              "invalid session lock")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check(os.path.samestat(info, path.lstat()), "session lock was replaced")
         yield
 
 
@@ -288,7 +295,7 @@ def restore_previous(library, pending, selected, undo, source, target):
             print("Preserved the newer database as", retained.name)
 
 
-def select_release(release, base, restore):
+def select_release(release, base, restore, *, before_switch=None):
     marker = release/"platform/armada/library-version"
     supported = 1
     if marker.exists():
@@ -324,6 +331,8 @@ def select_release(release, base, restore):
                 check(0 <= found <= supported, "release cannot open this database, see the rollback guide")
             else:
                 check(not restore,"no database to restore")
+            if before_switch is not None:
+                before_switch()
             pending.replace(current)
             sync_dir(base)
     finally:

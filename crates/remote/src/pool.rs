@@ -835,7 +835,34 @@ impl Reader<'_> {
                 .collect(),
         };
         spec.validate(spec.expected.as_ref().and_then(|details| details.size))?;
-        let result = self.pipe.stream(path, spec, probes, self.stopped, sink);
+        let result = self
+            .pipe
+            .stream(path, spec, probes, self.stopped, |_| true, sink);
+        self.failed |= result.is_err();
+        result
+    }
+
+    /// Read from the beginning, checking the opened handle before forwarding any bytes.
+    /// This never authorizes a range request or reuse of a previous download.
+    pub fn read_fresh(
+        &mut self,
+        path: &[String],
+        limit: u64,
+        check_open: impl FnOnce(&FileDetails) -> bool,
+        sink: impl FnMut(&[u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<bool> {
+        check_parts(path)?;
+        self.root = None;
+        let spec = crate::reader::ReadSpec {
+            expected: None,
+            offset: 0,
+            probes: Vec::new(),
+            limit,
+        };
+        spec.validate(None)?;
+        let result = self
+            .pipe
+            .stream(path, spec, &[], self.stopped, check_open, sink);
         self.failed |= result.is_err();
         result
     }

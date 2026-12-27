@@ -283,8 +283,14 @@ impl Download {
                             .as_ref()
                             .map(|e| &e.stamp)
                             .ok_or(NetworkError::Invalid)?;
+                        // Non-resumable SMB files need only one open. Compare the
+                        // listing with the live handle before consuming its first byte.
+                        let fresh =
+                            archive.is_none() && !sink.recovering() && fresh_smb_file(listed);
                         let (expected, verified) = if let Some(opened) = archive.as_ref() {
                             opened[index].clone()
+                        } else if fresh {
+                            (listed.clone(), false)
                         } else {
                             open_versions(reader, &source, listed, &self.protocol)?
                         };
@@ -325,7 +331,7 @@ impl Download {
                         };
                         let reuse = if verified {
                             storage::download::Reuse::Verified
-                        } else if sample && smb_metadata_agrees(listed, &expected) {
+                        } else if !fresh && sample && smb_metadata_agrees(listed, &expected) {
                             // SMB attributes expose some changes but do not
                             // establish an independent content version.
                             storage::download::Reuse::Sampled
@@ -341,8 +347,19 @@ impl Download {
                                 reuse,
                             },
                             |offset, boundary, out| {
-                                reader
-                                    .read(
+                                let read = if fresh {
+                                    ensure!(
+                                        offset == 0 && boundary.is_empty(),
+                                        NetworkError::Invalid
+                                    );
+                                    reader.read_fresh(
+                                        &source,
+                                        options.limits.bytes,
+                                        |opened| live_smb_matches(listed, opened),
+                                        out,
+                                    )
+                                } else {
+                                    reader.read(
                                         &source,
                                         Some(expected.clone()),
                                         offset,
@@ -350,13 +367,14 @@ impl Download {
                                         options.limits.bytes,
                                         out,
                                     )
-                                    .map_err(|error| {
-                                        diagnostics::track(
-                                            error,
-                                            Phase::FileRead,
-                                            Some(&entry.item.name),
-                                        )
-                                    })
+                                };
+                                read.map_err(|error| {
+                                    diagnostics::track(
+                                        error,
+                                        Phase::FileRead,
+                                        Some(&entry.item.name),
+                                    )
+                                })
                             },
                         )?;
                         if retained && archive.is_none() {
@@ -510,6 +528,21 @@ fn open_versions(
     Ok((expected, verified))
 }
 
+fn fresh_smb_file(listed: &FileDetails) -> bool {
+    matches!(listed.version, FileVersion::Smb { .. })
+        && listed
+            .size
+            .is_some_and(|bytes| !storage::download::can_sample(bytes))
+        && listed.modified.is_some()
+}
+
+fn live_smb_matches(listed: &FileDetails, opened: &FileDetails) -> bool {
+    matches!(opened.version, FileVersion::Smb { .. })
+        && opened.size.is_some()
+        && opened.modified.is_some()
+        && compatible_metadata(listed, opened)
+}
+
 fn compatible_metadata(listed: &FileDetails, opened: &FileDetails) -> bool {
     if matches!(listed.version, FileVersion::Smb { .. }) {
         listed
@@ -617,6 +650,35 @@ fn verify_listing<T: Borrow<RemoteItem> + PartialEq>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_open_only_for_small_unambiguous_smb_reads() {
+        let mut listed = FileDetails {
+            size: Some(256 * 1024),
+            modified: Some((12, 0)),
+            version: FileVersion::Smb {
+                change: None,
+                number: None,
+            },
+        };
+        let mut opened = listed.clone();
+        opened.modified = Some((12, 10));
+        assert!(fresh_smb_file(&listed));
+        assert!(live_smb_matches(&listed, &opened));
+        opened.modified = Some((13, 10));
+        assert!(!live_smb_matches(&listed, &opened));
+        opened.modified = listed.modified;
+        opened.size = Some(1);
+        assert!(!live_smb_matches(&listed, &opened));
+        listed.size = Some(256 * 1024 + 1);
+        assert!(!fresh_smb_file(&listed));
+        listed.size = None;
+        assert!(!fresh_smb_file(&listed));
+        listed.size = Some(1);
+        listed.version = FileVersion::Ftp { unique: None };
+        assert!(!fresh_smb_file(&listed));
+        assert!(!live_smb_matches(&opened, &listed));
+    }
 
     fn item(name: &str) -> RemoteItem {
         RemoteItem {

@@ -229,6 +229,7 @@ impl Pipe {
         spec: ReadSpec,
         probes: &[(u64, Vec<u8>)],
         stop: &dyn Fn() -> bool,
+        check_open: impl FnOnce(&FileDetails) -> bool,
         mut sink: impl FnMut(&[u8]) -> anyhow::Result<()>,
     ) -> anyhow::Result<bool> {
         let offset = spec.offset;
@@ -246,7 +247,7 @@ impl Pipe {
         if offset != 0 && stamp.size.is_none_or(|size| offset > size) {
             return Err(NetworkError::Invalid.into());
         }
-        if expected.is_some_and(|expected| !expected.permits(&stamp)) {
+        if expected.is_some_and(|expected| !expected.permits(&stamp)) || !check_open(&stamp) {
             return Err(NetworkError::Changed.into());
         }
         let mut buf = vec![0; CHUNK];

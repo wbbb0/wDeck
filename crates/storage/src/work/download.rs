@@ -74,6 +74,10 @@ type Probes = Vec<(u64, Vec<u8>)>;
 const CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
 const SYNC_FILES: usize = 16;
 const PROBE_BYTES: usize = 64 * 1024;
+/// Smaller prefixes cannot have four non-overlapping sample windows.
+pub fn can_sample(bytes: u64) -> bool {
+    bytes > 4 * PROBE_BYTES as u64
+}
 
 struct Content {
     hash: Sha256,
@@ -298,7 +302,7 @@ impl Sink<'_> {
         if let Some(info) = source {
             if let (Some(output), Some(record), Some(version)) = (&existing, saved, info.version) {
                 let can_check = info.reuse == Reuse::Verified
-                    || (info.reuse == Reuse::Sampled && record.bytes > 4 * PROBE_BYTES as u64);
+                    || (info.reuse == Reuse::Sampled && can_sample(record.bytes));
                 if can_check
                     && record.version == version
                     && info.size.is_some_and(|size| {
@@ -343,6 +347,14 @@ impl Sink<'_> {
             if !restored && (saved.is_some() || existing.is_some()) {
                 let reason = match (saved, info.version) {
                     (_, None) => Reread::Unverified,
+                    // An unsampleable file may have a pre-upgrade handle
+                    // stamp instead of today's listing stamp. It always
+                    // needs a full read, even when the source is unchanged.
+                    _ if info.reuse == Reuse::Disabled
+                        && info.size.is_some_and(|s| !can_sample(s)) =>
+                    {
+                        Reread::Unverified
+                    }
                     (Some(saved), Some(version)) if saved.version != version => Reread::Source,
                     _ if info.reuse != Reuse::Verified => Reread::Unverified,
                     _ => Reread::Local,
@@ -1061,6 +1073,62 @@ mod tests {
         prepare_resumable(&job, &options, &cancel, &[], |_| {
             panic!("opened network for sealed input")
         })?;
+        Ok(())
+    }
+
+    #[test]
+    fn small_files_from_older_handle_checkpoints_reread_without_reporting_source_changes(
+    ) -> Result<()> {
+        let db = rusqlite::Connection::open_in_memory()?;
+        install_schema(&db)?;
+        let temp = tempfile::tempdir()?;
+        let id = JobId::new_v4();
+        let source = input_path(temp.path(), id, ImportMode::Copy, true, "game")?;
+        let plan = ImportPlan {
+            source,
+            library_root: Some(temp.path().into()),
+            destination: None,
+            mode: ImportMode::Copy,
+        };
+        let job = create_prepared_idempotent(
+            &db,
+            id,
+            prepare_job_creation_with_source_kind(plan, None, Some(SourceKind::Directory))?,
+        )?;
+        for version in [1u8, 2] {
+            let result = prepare_resumable(
+                &job,
+                &WorkOptions::default(),
+                &Cancellation::default(),
+                &[],
+                |sink| {
+                    sink.begin_resume([8; 32], 2, Some(8))?;
+                    let reused = sink.remote_file(
+                        Path::new("game.exe"),
+                        RemoteFile {
+                            index: 0,
+                            size: Some(4),
+                            version: Some([version; 32]),
+                            reuse: Reuse::Disabled,
+                        },
+                        |offset, _, out| {
+                            assert_eq!(offset, 0);
+                            out(b"game")?;
+                            Ok(true)
+                        },
+                    )?;
+                    assert!(!reused);
+                    sink.finish_batch()?;
+                    let report = sink.resume.as_ref().unwrap().report;
+                    assert_eq!(report.durable, 4);
+                    if version == 2 {
+                        assert_eq!(report.restarted, Some(Reread::Unverified));
+                    }
+                    anyhow::bail!("fixture stopped")
+                },
+            );
+            assert_eq!(result.err().unwrap().to_string(), "fixture stopped");
+        }
         Ok(())
     }
 

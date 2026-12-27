@@ -280,7 +280,7 @@ impl Smb {
         spec.validate(Some(before.size)).map_err(before_error)?;
         let read_error = ReadFailure::operation(ReadPhase::Read);
         out(ReadEvent::Start(observed)).map_err(read_error)?;
-        let mut buf = vec![0u8; super::CHUNK];
+        let mut buf = vec![0u8; read_size(before.size - spec.offset)];
         if spec.offset != 0 {
             let mut at = 0;
             let mut position = 0;
@@ -316,17 +316,20 @@ impl Smb {
             }
         }
         let mut total = spec.offset;
+        let mut request = super::CHUNK.min(buf.len());
         loop {
-            let size = (self.read)(self.ctx, file, buf.as_mut_ptr().cast(), buf.len());
+            let start = std::time::Instant::now();
+            let size = (self.read)(self.ctx, file, buf.as_mut_ptr().cast(), request);
             if size < 0 {
                 return Err(read_error(last_error()));
             }
             if size == 0 {
                 break;
             }
-            let chunk = buf
+            let chunk = buf[..request]
                 .get(..size as usize)
                 .ok_or_else(|| read_error(Error::Invalid))?;
+            request = next_read(request, chunk.len(), start.elapsed()).min(buf.len());
             total += size as u64;
             if total > before.size {
                 return Err(ReadFailure::LongRead {
@@ -334,7 +337,10 @@ impl Smb {
                     read: total,
                 });
             }
-            out(ReadEvent::Data(chunk)).map_err(read_error)?;
+            // SMB request size is independent of IPC frames and cancellation points.
+            for frame in chunk.chunks(super::CHUNK) {
+                out(ReadEvent::Data(frame)).map_err(read_error)?;
+            }
         }
         let after = self
             .stamp(file)
@@ -528,6 +534,42 @@ impl Provider for Smb {
     ) -> std::result::Result<bool, ReadFailure> {
         self.with_file(path, |file| unsafe { self.stream_open(file, spec, out) })
     }
+}
+
+// Start with one frame. Only grow on a complete, timely response, keeping
+// slow servers well inside the existing per-call and pipe deadlines.
+fn next_read(request: usize, received: usize, elapsed: std::time::Duration) -> usize {
+    if received < request || elapsed.as_millis() > 500 {
+        super::CHUNK
+    } else if elapsed.as_millis() < 200 {
+        request * 2
+    } else {
+        request
+    }
+}
+
+fn read_size(remaining: u64) -> usize {
+    // The lower bound also covers the four 64 KiB resume probes.
+    remaining.clamp(super::CHUNK as u64, 1024 * 1024) as usize
+}
+
+#[test]
+fn smb_reads_are_bounded_and_still_fit_resume_probes() {
+    use std::time::Duration;
+    let frame = super::CHUNK;
+    assert_eq!(
+        next_read(frame, frame, Duration::from_millis(40)),
+        frame * 2
+    );
+    assert_eq!(next_read(frame, frame, Duration::from_millis(400)), frame);
+    assert_eq!(
+        next_read(frame * 4, frame * 4, Duration::from_secs(1)),
+        frame
+    );
+    assert_eq!(next_read(frame * 4, frame, Duration::from_millis(8)), frame);
+    assert_eq!(read_size(0), super::CHUNK);
+    assert_eq!(read_size(524288), 524288);
+    assert_eq!(read_size(u64::MAX), 1024 * 1024);
 }
 
 #[test]

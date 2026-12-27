@@ -408,7 +408,33 @@ fn resume_smoke(
 
     let client = pool.access(info);
     let large = vec!["probe.bin".into()];
+    let tiny = vec!["recovery".into(), "game.exe".into()];
+    let mut delivered = false;
+    let mismatch: Result<()> = client.transfer(None, &|| false, |reader| {
+        reader.read_fresh(
+            &tiny,
+            1024,
+            |_| false,
+            |_| {
+                delivered = true;
+                Ok(())
+            },
+        )?;
+        Ok(())
+    });
+    ensure!(mismatch.is_err() && !delivered);
     client.transfer(None, &|| false, |reader| {
+        let mut received = Vec::new();
+        ensure!(reader.read_fresh(
+            &tiny,
+            1024,
+            |opened| opened.size == Some(19),
+            |data| {
+                received.extend_from_slice(data);
+                Ok(())
+            }
+        )?);
+        ensure!(received == b"MZsynthetic fixture");
         let stamp = reader.stat(&large)?;
         let offset = 5 * 1024 * 1024 * 1024;
         let mut suffix = Vec::new();

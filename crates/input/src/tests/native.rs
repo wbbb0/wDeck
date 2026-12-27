@@ -219,6 +219,8 @@ fn kernel_xbox_handoffs() {
         });
     };
     let mut elapsed = vec![];
+    // Resting Xbox axes need not be exactly zero across a focus handoff.
+    xb.emit(&[E::new(3, 0, 639), E::new(3, 1, 95)]).unwrap();
     for g in 1..=10u64 {
         let i = (g as usize - 1) % 2;
         focus(g, i);
@@ -227,6 +229,8 @@ fn kernel_xbox_handoffs() {
             xb.emit(&[key(0)]).unwrap();
         }
         active(true);
+        // A residual axis must not be replayed into the newly focused game.
+        assert_eq!(read[i].get_abs_state().unwrap()[0].value, 0);
         kb.emit(&[E::new(1, 185, 1)]).unwrap();
         active(false);
         for _ in 0..48 {
@@ -249,7 +253,7 @@ fn kernel_xbox_handoffs() {
             assert_eq!(read[1 - i].get_abs_state().unwrap()[0].value, 0);
             thread::sleep(Duration::from_millis(4));
         }
-        xb.emit(&[E::new(3, 0, 0), key(1)]).unwrap();
+        xb.emit(&[E::new(3, 0, 639), key(1)]).unwrap();
         let limit = Instant::now() + Duration::from_secs(1);
         while !held(i) {
             assert!(Instant::now() < limit);

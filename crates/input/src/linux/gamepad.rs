@@ -1,5 +1,6 @@
 use super::devices::VIRTUAL_NAME;
 use crate::wake::{readable, wait, Wake};
+use crate::{Axis, AxisCalibration, StickConfig, StickMode};
 use evdev::{
     raw_stream::RawDevice, uinput::VirtualDevice, AbsInfo, AbsoluteAxisCode, AttributeSet, BusType,
     EventSummary, FFEffect, FFEffectCode, FFEffectData, FFEffectKind, FFReplay, FFTrigger,
@@ -343,15 +344,22 @@ impl Controls {
     }
 
     pub fn centered(&self) -> bool {
+        // The verified xb360 source uses signed 16-bit sticks. Match the
+        // native preset's radial release threshold only while arming. Once
+        // active, forward the raw reports, including small movements.
+        let [lx, ly, lt, rx, ry, rt, hat_x, hat_y] = self.axes;
+        let deadzone = StickConfig::for_mode(StickMode::Gamepad).deadzone;
+        let stick = AxisCalibration::default();
         self.keys.iter().all(|&held| !held)
-            && self.axes.iter().enumerate().all(|(index, value)| {
-                let tolerance = if matches!(index, 0 | 1 | 3 | 4) {
-                    256
-                } else {
-                    0
-                };
-                value.unsigned_abs() <= tolerance
-            })
+            && [lt, rt, hat_x, hat_y] == [0; 4]
+            && stick
+                .normalize(Axis::LeftX, lx)
+                .hypot(stick.normalize(Axis::LeftY, ly))
+                <= deadzone
+            && stick
+                .normalize(Axis::RightX, rx)
+                .hypot(stick.normalize(Axis::RightY, ry))
+                <= deadzone
     }
 
     pub fn fence_all(&mut self) {
@@ -619,9 +627,23 @@ mod tests {
         assert!(Controls::accepts(ABS, 0, 13));
         assert!(controls.update(ABS, 0, 13));
         assert!(controls.centered());
-        assert!(controls.update(ABS, 0, 257));
+        assert!(controls.update(ABS, 0, 639));
+        assert!(controls.update(ABS, 1, 95));
+        assert!(controls.update(ABS, 3, -511));
+        assert!(controls.update(ABS, 4, -224));
+        assert!(controls.centered());
+        assert!(controls.update(ABS, 3, -1500));
+        assert!(controls.update(ABS, 4, 1500));
+        assert!(!controls.centered());
+        assert!(controls.update(ABS, 4, 0));
+        assert!(controls.centered());
+        assert!(controls.update(ABS, 0, 2187));
         assert!(!controls.centered());
         assert!(controls.update(ABS, 0, 0));
+        assert!(controls.update(KEY, 0x130, 1));
+        assert!(!controls.centered());
+        assert!(controls.update(KEY, 0x130, 0));
+        assert!(controls.centered());
         assert!(controls.update(ABS, 16, -1));
         assert!(!controls.centered());
         assert!(controls.update(ABS, 16, 0));

@@ -440,6 +440,7 @@ pub enum Control {
     },
     Progress {
         done: u64,
+        /// Zero means that the work remaining cannot be measured.
         total: u64,
     },
     Image(String),

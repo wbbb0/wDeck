@@ -152,7 +152,8 @@ component ItemRow inherits Rectangle {
     private property <bool> keycap: data.columns >= 5 && data.kind=="action" && !icon && data.note=="";
     in property <length> margin: (keycap ? 2 : compact ? 12 : tile ? 23 : 18)*Palette.u;
     in property <length> start: margin + (icon ? (tile ? 58 : compact ? 31 : 41) : 0)*Palette.u;
-    in property <bool> meter: data.kind=="range" || data.kind=="progress";
+    private property <bool> indeterminate: data.kind=="indeterminate";
+    in property <bool> meter: data.kind=="range" || data.kind=="progress" || indeterminate;
     property <float> pointer-fraction: clamp((area.mouse-x - root.margin)/max(1px,root.width - root.margin*2),0,1);
     property <float> fraction: area.sliding && !root.data.live-range ? root.pointer-fraction : root.data.fraction;
     callback click(string);
@@ -222,7 +223,23 @@ component ItemRow inherits Rectangle {
     if meter : Rectangle {
         x:root.margin;y:parent.height - 13*Palette.u;width:root.width - 2*self.x;height:4*Palette.u;
         background:Palette.line;border-radius:self.height/2;
-        Rectangle {x:0px;width:parent.width*root.fraction;background:root.hot ? Palette.on-accent : Palette.accent;border-radius:parent.border-radius;}
+        if !root.indeterminate : Rectangle {x:0px;width:parent.width*root.fraction;background:root.hot ? Palette.on-accent : Palette.accent;border-radius:parent.border-radius;}
+        if root.indeterminate : Rectangle {
+            width:parent.width;height:parent.height;
+            property <int> active-part;
+            Timer {
+                interval:180ms;
+                running:root.interactive && !Palette.reduced;
+                triggered=>{parent.active-part=mod(parent.active-part+1,5);}
+            }
+            for part in 5 : Rectangle {
+                x:part*parent.width/5;
+                width:max(0px,parent.width/5 - 3*Palette.u);
+                height:parent.height;
+                border-radius:self.height/2;
+                background:Palette.accent.with-alpha(part==parent.active-part ? 0.88 : 0.3);
+            }
+        }
         if root.data.kind=="range" : Rectangle {x:parent.width*root.fraction - self.width/2; y:(parent.height - self.height)/2;
             width:13*Palette.u; height:self.width;border-radius:self.width/2; background:root.hot ? Palette.on-accent : Palette.accent;}
     }

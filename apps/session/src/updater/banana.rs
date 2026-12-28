@@ -9,7 +9,7 @@ mod slots;
 mod tests;
 mod tools;
 
-use super::{route, Schedule, Scope, Screen};
+use super::{route, Progress, Schedule, Scope, Screen};
 use crate::{
     db::{self, Paths, Record},
     pages::View,
@@ -110,7 +110,7 @@ enum Completed {
 }
 
 enum Event {
-    Progress(String),
+    Progress(Progress),
     Commit(Sender<Result<()>>),
     Done(Result<Completed>),
 }
@@ -121,6 +121,7 @@ struct Task {
     cancel: Arc<AtomicBool>,
     permit: Option<Sender<Result<()>>>,
     committed: bool,
+    check_after_local: bool,
 }
 impl Drop for Task {
     fn drop(&mut self) {
@@ -139,7 +140,7 @@ pub(crate) struct State {
     ready: HashMap<Uuid, Arc<ReadyPack>>,
     task: Option<Task>,
     pub latest: Option<Release>,
-    pub progress: String,
+    pub progress: Progress,
     pub message: String,
     pub generation: u64,
     pub last: i64,
@@ -155,6 +156,10 @@ impl State {
             return;
         }
         self.data = Some(paths.data.clone());
+        self.load();
+    }
+
+    fn load(&mut self) {
         self.begin(Kind::Local, "正在核验本机运行器", |job, data| {
             let (local, damaged) = install::local(&data, &job)?;
             let ready = cache::load(&data);
@@ -164,10 +169,18 @@ impl State {
     }
 
     pub fn available(&self) -> bool {
-        self.data.is_some() && !self.broken
+        self.supported() && !self.broken
+    }
+    pub fn supported(&self) -> bool {
+        self.data.is_some()
     }
     pub fn busy(&self) -> bool {
         self.task.is_some()
+    }
+    pub fn checking(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(|t| matches!(t.kind, Kind::Check { .. }) || t.check_after_local)
     }
     pub fn writing(&self) -> bool {
         self.task
@@ -266,11 +279,24 @@ impl State {
             cancel,
             permit: None,
             committed: false,
+            check_after_local: false,
         });
     }
 
     pub fn check(&mut self, automatic: bool) {
-        if !self.available() || self.busy() {
+        if !self.supported() {
+            return;
+        }
+        if self.broken && !self.busy() && !automatic {
+            self.load();
+        }
+        if let Some(task) = self.task.as_mut() {
+            if !automatic && matches!(task.kind, Kind::Local) {
+                task.check_after_local = true;
+            }
+            return;
+        }
+        if self.broken {
             return;
         }
         self.attempted = db::now();
@@ -467,9 +493,9 @@ impl Core {
         let mut refresh = false;
         let finished = loop {
             match task.events.try_recv() {
-                Ok(Event::Progress(text)) => {
+                Ok(Event::Progress(progress)) => {
                     if !task.cancel.load(Ordering::Acquire) {
-                        self.updater.banana.progress = text;
+                        self.updater.banana.progress = progress;
                         redraw = true;
                     }
                 }
@@ -489,6 +515,8 @@ impl Core {
             }
             let mut launch = None;
             let mut notice = !matches!(task.kind, Kind::Local | Kind::Check { .. });
+            let mut check_again = false;
+            let mut reload = false;
             let b = &mut self.updater.banana;
             let message = match result {
                 Ok(Completed::Local(selection, damaged, tools, ready)) => {
@@ -499,6 +527,8 @@ impl Core {
                         .into_iter()
                         .map(|(id, r)| (id, Arc::new(r.into())))
                         .collect();
+                    b.broken = false;
+                    check_again = task.check_after_local;
                     ""
                 }
                 Ok(Completed::Checked(release)) => {
@@ -541,12 +571,22 @@ impl Core {
                 Err(error) => {
                     if matches!(task.kind, Kind::Local) {
                         b.broken = true;
+                    } else if matches!(task.kind, Kind::Switch) {
+                        check_again = error == CHANGED;
+                        reload = task.committed || check_again;
                     }
                     error
                 }
             };
+            b.progress = Progress::default();
+            if reload {
+                b.latest = None;
+                b.load();
+            }
+            if check_again {
+                b.check(false);
+            }
             b.message = message.into();
-            b.progress.clear();
             self.library();
             if let Some(id) = launch.filter(|_| {
                 self.control.leaving.is_none()
@@ -602,7 +642,7 @@ impl Core {
             || redraw
                 && matches!(
                     self.pages.view(HOME),
-                    Some(View::Updates(Screen::Banana(..)))
+                    Some(View::Updates(Screen::Hub | Screen::Banana(..)))
                 ))
     }
 }

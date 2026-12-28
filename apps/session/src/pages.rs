@@ -186,7 +186,11 @@ impl Permit {
                 old.fields.iter_mut().find(|f| f.key == key),
                 next.field(key),
             ) {
-                a.value.clone_from(&b.value);
+                if matches!(a.control, Control::Progress { .. })
+                    && matches!(b.control, Control::Progress { .. })
+                {
+                    a.clone_from(b);
+                }
                 return old == *next;
             }
             return false;

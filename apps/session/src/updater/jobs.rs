@@ -88,7 +88,11 @@ impl Center {
                     .unwrap_or_else(|| "更新未完成，请重新检查".into());
                 Change::Finished {
                     message: self.job_error.clone(),
-                    refresh: Request::Local,
+                    refresh: if job.action == "install" {
+                        Request::Check
+                    } else {
+                        Request::Local
+                    },
                 }
             } else if job.action == "channel" {
                 Change::Finished {

@@ -1,6 +1,7 @@
 //! A worker may stage files, but the session must approve the final rename.
 //! Cancellation never depends on a network read or an AppRun message arriving.
 use super::{Event, Result};
+use crate::updater::Progress;
 use crossbeam_channel::{bounded, Sender};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
@@ -40,8 +41,12 @@ impl Job {
         }
     }
 
-    pub fn progress(&self, text: impl Into<String>) {
-        let _ = self.events.try_send(Event::Progress(text.into()));
+    pub fn progress(&self, progress: impl Into<Progress>) {
+        let _ = self.events.try_send(Event::Progress(progress.into()));
+    }
+
+    pub fn stage(&self, progress: impl Into<Progress>) {
+        let _ = self.events.send(Event::Progress(progress.into()));
     }
 
     pub fn check(&self) -> Result<()> {

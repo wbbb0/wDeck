@@ -1,10 +1,11 @@
 //! Update center. Rows carry view-scoped requests, never executable paths.
 use super::*;
-use crate::updater::{Proposal, Request, Schedule, Screen};
+use crate::updater::{Progress, Proposal, Reboot, Request, Schedule, Screen};
 use wdeck_device::armada::Action;
 use wdeck_launcher::steam_update::Phase;
 
 const UPDATE_BUSY: &str = "请退出游戏和 Steam，并等待其他任务完成";
+const REBOOT_UNVERIFIED: &str = "待重启的系统版本尚未核实";
 
 fn channel(value: &str) -> &str {
     match value {
@@ -21,6 +22,24 @@ fn amount(bytes: u64) -> String {
         format!("{} MiB", bytes.div_ceil(1 << 20))
     }
 }
+fn progress(key: &str, p: &Progress) -> Field {
+    let (done, total) = p.units.unwrap_or_default();
+    let mut field = Field::new(key, &p.label);
+    field.control = Control::Progress { done, total };
+    if total > 0 {
+        field.value = format!("{}%", u128::from(done) * 100 / u128::from(total));
+    }
+    field
+}
+
+fn with_size(field: Field, size: Option<u64>) -> Field {
+    match size {
+        Some(0) => field.note("已缓存"),
+        Some(bytes) => field.note(format!("下载 {}", amount(bytes))),
+        None => field,
+    }
+}
+
 fn when(time: Option<i64>) -> String {
     let Some(at) = time else {
         return "未检查".into();
@@ -94,8 +113,8 @@ fn prompt(p: &Proposal) -> Page {
 impl Core {
     fn armada_summary(&self) -> String {
         let u = &self.updater;
-        if let Some(s) = u.system_status() {
-            return s;
+        if u.active() {
+            return "处理中".into();
         }
         if let Some(l) = &u.system.local {
             if l.rollback {
@@ -127,11 +146,13 @@ impl Core {
     }
     fn steam_summary(&self) -> String {
         let u = &self.updater;
-        if let Some(s) = u.steam_status() {
-            return s;
+        if u.steam_progress().is_some() {
+            return "处理中".into();
         }
-        if u.client.checking() {
-            return "检查中".into();
+        match u.phase {
+            Some(Phase::Pending) => return "等待重启 Steam".into(),
+            Some(Phase::Failed) => return "客户端更新失败".into(),
+            _ => {}
         }
         if u.client.local.is_none() && !u.client.error.is_empty() {
             return "无法读取".into();
@@ -144,150 +165,177 @@ impl Core {
             (Some(l), Some(v)) if v == l.version => "已是最新版本",
             (Some(_), Some(_)) => "版本不同",
             _ if u.client.busy() => "读取中",
+            _ if u.phase == Some(Phase::Ready) => "客户端已就绪",
             _ => "未检查",
         }
         .into()
     }
     fn hub(&self) -> Page {
         let u = &self.updater;
-        let version = self
-            .paths
-            .bin
-            .parent()
-            .filter(|p| p.parent().is_some_and(|d| d.ends_with("releases")))
-            .and_then(|p| p.file_name())
-            .and_then(|s| s.to_str())
-            .unwrap_or(env!("CARGO_PKG_VERSION"));
+        let checking = u.system.checking()
+            || u.client.checking()
+            || u.frontend.checking()
+            || u.banana.checking();
         let mut page = Page::new("updates", "更新");
+        page.push(
+            Field::new(
+                "online",
+                if checking {
+                    "正在检查更新…"
+                } else {
+                    "检查更新"
+                },
+            )
+            .action()
+            .primary()
+            .off(checking),
+        );
         if u.armada_supported() {
             page.push(
                 Field::new("armada", "Armada 系统")
                     .section("系统与应用")
                     .value(self.armada_summary())
-                    .note(u.system.local.as_ref().map_or_else(
-                        || u.system.error.clone(),
-                        |l| format!("{} · {}", channel(&l.channel), l.current),
-                    )),
+                    .note(u.system.local.as_ref().map_or("", |l| l.current.as_str())),
             );
+            self.armada_actions(&mut page);
         }
         page.push(
             Field::new("client", "Steam 客户端")
                 .glyph("steam")
-                .value(self.steam_summary())
-                .note(u.client.local.as_ref().map_or_else(
-                    || u.client.error.clone(),
-                    |l| format!("{} · {}", l.channel, l.version),
-                )),
+                .value(self.steam_summary()),
         );
-        let status = &u.frontend;
-        let note = if status.busy() {
-            "正在处理 · 查看进度".to_owned()
-        } else if let Some(next) = status.status.as_ref().filter(|s| s.selected != version) {
-            format!("下次启动 · {}", next.selected)
-        } else if let Some(tag) = status.status.as_ref().and_then(|s| s.candidate.as_ref()) {
-            format!("可更新至 {tag}")
+        self.steam_actions(&mut page, false);
+        let f = &u.frontend;
+        let frontend_status = if f.busy() {
+            "处理中"
+        } else if self.frontend_pending().is_some() {
+            "待生效"
+        } else if f.offer(false).is_some() {
+            "有更新"
+        } else if f.running().is_none() {
+            "当前会话不可更新"
+        } else if f.message.is_empty() {
+            "未检查"
         } else {
-            status.message.clone()
+            &f.message
         };
         page.push(
             Field::new("version.wdeck", "wDeck")
-                .value(version)
-                .note(note),
+                .value(frontend_status)
+                .note(f.running().unwrap_or(env!("CARGO_PKG_VERSION"))),
         );
-        self.runtime_fields(&mut page);
-        let b = &self.updater.banana;
+        self.frontend_actions(&mut page);
+        let b = &u.banana;
+        let banana_status = if b.busy() {
+            "处理中"
+        } else if b.damaged {
+            "需要重新安装"
+        } else if b.offer(false).is_some() {
+            if b.current().is_some() {
+                "有更新"
+            } else {
+                "可安装"
+            }
+        } else if !b.message.is_empty() {
+            &b.message
+        } else if b.supported() {
+            "未检查"
+        } else {
+            "此会话不支持"
+        };
         page.push(
             Field::new("updates.banana", "Banana Native")
-                .value(b.current().map_or("未安装", |v| v.tag.as_str()))
-                .note(if b.busy() {
-                    &b.progress
-                } else if b.damaged {
-                    "当前版本异常，请重装或回退"
-                } else if !b.available() && !b.message.is_empty() {
-                    &b.message
-                } else if !b.available() {
-                    "仅支持 Linux ARM64 正式会话"
-                } else if b.offer(false).is_some() {
-                    "可安装最新社区构建"
-                } else {
-                    "Switch 2 · 社区构建"
-                }),
+                .section("运行器")
+                .value(banana_status)
+                .note(b.current().map_or("", |v| v.tag.as_str())),
         );
-        page.push(Field::new("preferences", "更新设置").section("其他"));
-        page.push(Field::new("updates.diagnostics", "本机诊断"));
-        let all_checking = if u.armada_supported() {
-            (u.system.checking() || u.active()) && u.client.checking()
-        } else {
-            u.client.checking() && u.frontend.busy()
-        };
-        page.push(check_button(all_checking));
+        self.banana_actions(&mut page);
+        page.push(Field::new("advanced", "高级选项"));
         page
     }
+
+    fn armada_actions(&self, page: &mut Page) {
+        let u = &self.updater;
+        if let Some(p) = u.system_progress() {
+            page.push(progress("armada.progress", &p));
+            return;
+        }
+        let Some(l) = &u.system.local else {
+            return;
+        };
+        if l.pending.is_some() || l.rollback {
+            let pending = l.pending.as_ref().or(l.previous.as_ref());
+            page.push(
+                Field::new("armada.reboot", "重启设备")
+                    .action()
+                    .primary()
+                    .note(
+                        pending
+                            .map_or_else(|| "重启后生效".to_owned(), |v| format!("重启后使用 {v}")),
+                    )
+                    .unavailable_if(!u.writable || u.system_busy(), "正在核对待重启的系统版本")
+                    .unavailable_if(u.unverified_deployment(), REBOOT_UNVERIFIED),
+            );
+        } else if let Some(candidate) = u.candidate().filter(|c| c.available) {
+            page.push(
+                with_size(
+                    Field::new("install", "更新 Armada 系统")
+                        .action()
+                        .primary()
+                        .value(&candidate.version),
+                    candidate.download_bytes,
+                )
+                .unavailable_if(!u.writable || !l.helper, "请使用 Armada 原厂工具安装")
+                .unavailable_if(u.system_busy() || u.system.key.is_empty(), "系统操作进行中")
+                .unavailable_if(!u.system.error.is_empty(), "请重新检查有效的更新")
+                .unavailable_if(candidate.enough_space == Some(false), "存储空间不足"),
+            );
+        }
+    }
+
     fn armada_page(&self) -> Page {
         let u = &self.updater;
-        let mut p = Page::new("updates.armada", "Armada 系统").note(self.armada_summary());
-        p.error = if !u.job_error.is_empty() {
+        let mut page = Page::new("updates.armada", "Armada 系统");
+        if u.system_progress().is_none() {
+            page.note = self.armada_summary();
+        }
+        page.error = if u.active() {
+            String::new()
+        } else if !u.job_error.is_empty() {
             u.job_error.clone()
         } else {
             u.system.error.clone()
         };
-        if let Some(l) = &u.system.local {
-            let pending = l.pending.is_some() || l.rollback;
-            let locked =
-                !u.writable || !l.helper || u.system_busy() || pending || u.system.key.is_empty();
-            p.push(row("current", "当前版本", &l.current));
-            let selection = l.channels.iter().position(|v| v == &l.channel);
-            p.push(if let Some(idx) = selection.filter(|_| !locked) {
-                Field::new("channel", "更新通道").choice(l.channels.iter().map(|v| channel(v)), idx)
+        if let Some(local) = &u.system.local {
+            page.push(row("current", "当前版本", &local.current));
+        }
+        self.armada_actions(&mut page);
+        page.push(check_button(u.active() || u.system.checking()));
+        page.push(Field::new("armada.advanced", "通道与恢复"));
+        page
+    }
+
+    fn armada_advanced(&self) -> Page {
+        let u = &self.updater;
+        let mut page = Page::new("updates.armada.advanced", "Armada 通道与恢复");
+        if let Some(local) = &u.system.local {
+            let pending = local.pending.is_some() || local.rollback;
+            let locked = !u.writable
+                || !local.helper
+                || u.system_busy()
+                || pending
+                || u.system.key.is_empty();
+            let selected = local.channels.iter().position(|v| v == &local.channel);
+            page.push(if let Some(index) = selected.filter(|_| !locked) {
+                Field::new("channel", "更新通道")
+                    .choice(local.channels.iter().map(|v| channel(v)), index)
             } else {
-                row("channel", "更新通道", channel(&l.channel))
+                row("channel", "更新通道", channel(&local.channel))
             });
-            if pending {
-                if let Some(v) = l
-                    .pending
-                    .as_ref()
-                    .or(l.previous.as_ref().filter(|_| l.rollback))
-                {
-                    p.push(row("pending", "重启后版本", v));
-                }
-                p.push(Field::new("reboot", "立即重启").action().unavailable_if(
-                    !u.writable || u.system_busy() || u.unverified_deployment(),
-                    "请先核对待重启的系统版本",
-                ));
-            } else if let Some(c) = u.candidate() {
-                p.push(row("latest", "通道版本", &c.version));
-                if c.available {
-                    if let Some(size) = c.download_bytes {
-                        p.push(row(
-                            "size",
-                            "预计下载",
-                            if size == 0 {
-                                "已缓存".into()
-                            } else {
-                                amount(size)
-                            },
-                        ))
-                    }
-                    if let Some(free) = c.free_bytes {
-                        p.push(row("free", "可用于更新", amount(free)))
-                    }
-                    p.push(
-                        Field::new("install", "下载并安装")
-                            .action()
-                            .primary()
-                            .unavailable_if(
-                                locked || !u.system.error.is_empty(),
-                                "请先完成检查并确认更新助手可用",
-                            )
-                            .unavailable_if(c.enough_space == Some(false), "存储空间不足"),
-                    );
-                }
-            }
-            p.push(row("checked", "上次成功检查", when(u.last(true))));
-            if let Some(old) = &l.previous {
-                p.push(row("previous", "上一版本", old).section("恢复"));
-                if !pending && l.previous_checksum.is_some() {
-                    p.push(
+            if let Some(previous) = &local.previous {
+                page.push(row("previous", "上一版本", previous));
+                if !pending && local.previous_checksum.is_some() {
+                    page.push(
                         Field::new("rollback", "回退到上一版本")
                             .action()
                             .danger()
@@ -295,223 +343,293 @@ impl Core {
                     );
                 }
             }
-            if !l.helper {
-                p.push(
-                    Field::new("helper", "系统更新助手未安装")
-                        .readonly()
-                        .note("可检查版本，安装和回退请使用原版系统工具"),
-                )
+            if !local.helper {
+                page.note = "系统更新助手未安装。安装或回退可使用 Armada 原厂工具。".into();
             }
-        } else {
-            p.push(row(
-                "local",
-                "当前版本",
-                if u.system.busy() {
-                    "读取中"
-                } else {
-                    "未知"
-                },
-            ))
         }
-        p.push(check_button(u.active() || u.system.checking()));
-        p
+        page.push(row("checked", "上次成功检查", when(u.last(true))));
+        page
     }
-    fn steam_page(&self) -> Page {
+
+    fn steam_actions(&self, page: &mut Page, details: bool) {
         let u = &self.updater;
-        let mut p = Page::new("updates.steam", "Steam 客户端").note(self.steam_summary());
-        p.error = u.client.error.clone();
-        if let Some(l) = &u.client.local {
-            p.push(row("current", "当前构建号", l.version.to_string()));
-            p.push(row("channel", "更新通道", &l.channel));
-            if let Some(v) = u.latest() {
-                p.push(row("latest", "通道构建号", v.to_string()));
-            }
-            p.push(row("checked", "上次成功检查", when(u.last(false))));
+        if let Some(p) = u.steam_progress() {
+            page.push(progress("steam.progress", &p));
+            return;
+        }
+        if self.run.steam_starting || self.pending_launch.contains_key("steam") {
+            page.push(progress("steam.progress", &"正在启动 Steam".into()));
+            return;
         }
         let running = self.tasks.present("steam");
-        let (key, label) = if running && u.phase == Some(Phase::Pending) {
-            ("steam.restart", "重启 Steam")
-        } else if !running
-            && u.client
-                .local
-                .as_ref()
-                .is_some_and(|l| u.latest().is_some_and(|v| v > l.version))
-        {
-            ("steam.update", "启动 Steam 更新")
+        let latest = u.latest().filter(|v| {
+            u.client.error.is_empty() && u.client.local.as_ref().is_some_and(|l| *v > l.version)
+        });
+        let field = if running && u.phase == Some(Phase::Pending) {
+            Field::new("steam.restart", "重启 Steam").primary()
+        } else if let Some(version) = latest {
+            if running {
+                Field::new("steam.open", "转到 Steam 更新")
+                    .primary()
+                    .value(version.to_string())
+            } else {
+                Field::new("steam.update", "启动 Steam 更新")
+                    .primary()
+                    .value(version.to_string())
+            }
+        } else if details {
+            Field::new("steam.open", "打开 Steam")
         } else {
-            ("steam.open", "打开 Steam")
+            return;
         };
-        p.push(
-            Field::new(key, label)
-                .action()
-                .glyph("steam")
-                .unavailable_if(
-                    u.active() || u.frontend.writing() || u.restart.is_some(),
-                    "更新任务进行中",
-                ),
-        );
-        p.push(check_button(u.client.checking()));
-        p
+        page.push(field.action().glyph("steam").unavailable_if(
+            u.active() || u.frontend.writing() || u.restart.is_some(),
+            "更新任务进行中",
+        ));
     }
+
+    fn steam_page(&self) -> Page {
+        let u = &self.updater;
+        let mut page = Page::new("updates.steam", "Steam 客户端");
+        if u.steam_progress().is_none() {
+            page.note = self.steam_summary();
+            page.error = u.client.error.clone();
+        }
+        if let Some(local) = &u.client.local {
+            page.push(row("current", "当前版本", local.version.to_string()));
+        }
+        self.steam_actions(&mut page, true);
+        page.push(check_button(u.client.checking()));
+        page
+    }
+
+    fn frontend_pending(&self) -> Option<&str> {
+        let f = &self.updater.frontend;
+        let running = f.running()?;
+        let selected = f.status.as_ref()?.selected.as_str();
+        (running != selected).then_some(selected)
+    }
+
+    fn frontend_actions(&self, page: &mut Page) {
+        let f = &self.updater.frontend;
+        if f.busy() {
+            page.push(progress("frontend.progress", &f.progress));
+        } else if let Some(version) = self.frontend_pending() {
+            page.push(row("frontend.selected", "下次启动 wDeck 生效", version));
+            page.push(
+                Field::new("frontend.reboot", "重启设备")
+                    .action()
+                    .primary()
+                    .unavailable_if(self.updater.unverified_deployment(), REBOOT_UNVERIFIED),
+            );
+        } else if let Some(offer) = f.offer(false) {
+            let note = offer.bytes.map_or_else(
+                || "下次启动生效".into(),
+                |bytes| format!("下载 {} · 下次启动生效", amount(bytes)),
+            );
+            page.push(
+                Field::new("frontend.install", "更新 wDeck")
+                    .action()
+                    .primary()
+                    .value(&offer.target)
+                    .note(note),
+            );
+        }
+    }
+
     fn frontend_page(&self) -> Page {
         let f = &self.updater.frontend;
         let mut page = Page::new("updates.frontend", "wDeck 更新");
-        let Some(running) = f.running() else {
-            page.push(row(
-                "frontend.current",
-                "当前版本",
-                env!("CARGO_PKG_VERSION"),
-            ));
-            page.note = "开发和诊断会话不切换安装版本".into();
-            return page;
-        };
-        page.push(row("frontend.current", "正在运行", running));
-        let mut switched = false;
+        page.push(row(
+            "frontend.current",
+            "当前版本",
+            f.running().unwrap_or(env!("CARGO_PKG_VERSION")),
+        ));
+        if f.running().is_none() {
+            return page.note("开发和诊断会话不切换安装版本");
+        }
+        self.frontend_actions(&mut page);
+        if f.busy() {
+            page.revision = f.generation;
+            if f.cancellable() {
+                page.push(Field::new("frontend.cancel", "取消任务").action());
+            }
+        } else {
+            if self.frontend_pending().is_none() {
+                page.note = f.message.clone();
+                page.push(check_button(false));
+            }
+            page.push(Field::new("frontend.advanced", "版本与恢复"));
+        }
+        page
+    }
+
+    fn frontend_advanced(&self) -> Page {
+        let f = &self.updater.frontend;
+        let mut page = Page::new("updates.frontend.advanced", "wDeck 版本与恢复");
         if let Some(status) = &f.status {
-            switched = status.selected != running;
-            if switched {
-                page.push(row("frontend.selected", "下次启动", &status.selected));
-            }
             page.push(row("frontend.channel", "发布频道", &status.channel));
-            if let Some(offer) = f.offer(false) {
-                page.push(
-                    Field::new("frontend.install", "准备更新")
-                        .value(&offer.target)
-                        .note(format!(
-                            "{} · 下次启动生效",
-                            amount(offer.bytes.unwrap_or_default())
-                        ))
-                        .off(f.busy()),
-                );
-            }
-            if let Some(offer) = f.offer(true) {
+            if let Some(offer) = f.offer(true).filter(|_| !f.busy()) {
                 page.push(
                     Field::new(
                         "frontend.rollback",
-                        if switched {
+                        if offer.withdraw {
                             "撤回切换"
                         } else {
                             "回退到上一版"
                         },
                     )
-                    .value(&offer.target)
-                    .off(f.busy()),
+                    .action()
+                    .value(&offer.target),
                 );
             }
         }
-        if f.busy() {
-            page.revision = f.generation;
-            page.push(row("frontend.progress", "更新任务", &f.progress));
-            if f.cancellable() {
-                page.push(Field::new("frontend.cancel", "取消任务"));
-            }
-        } else {
-            if !f.message.is_empty() {
-                page.note = f.message.clone();
-            }
-            if !switched {
-                page.push(check_button(false).note(format!(
-                    "上次检查 · {}",
-                    when((f.last > 0).then_some(f.last))
-                )));
-            }
-        }
+        page.push(row(
+            "frontend.checked",
+            "上次检查",
+            when((f.last > 0).then_some(f.last)),
+        ));
         page
     }
+
+    fn banana_actions(&self, page: &mut Page) {
+        let b = &self.updater.banana;
+        if b.busy() {
+            page.push(progress("banana.progress", &b.progress));
+        } else if let Some(offer) = b.offer(false) {
+            let label = if offer.repair {
+                "重新安装 Banana Native"
+            } else if b.current().is_some() {
+                "更新 Banana Native"
+            } else {
+                "安装 Banana Native"
+            };
+            page.push(with_size(
+                Field::new("banana.install", label)
+                    .action()
+                    .primary()
+                    .value(offer.target.tag),
+                Some(offer.target.bytes),
+            ));
+        }
+    }
+
     fn banana_page(&self, target: Option<uuid::Uuid>) -> Page {
         let b = &self.updater.banana;
-        let mut page = Page::new("updates.banana", "Banana Native");
+        let mut page = Page::new("updates.banana", "Banana Native").note(&b.message);
+        if !b.supported() {
+            return page.note("需要 Linux ARM64 掌机和正式会话。游戏可以先离线入库。");
+        }
         page.push(row(
             "banana.current",
             "当前版本",
             b.current().map_or("未安装", |r| r.tag.as_str()),
         ));
-        if !b.available() {
-            page.note = if !b.message.is_empty() {
-                b.message.clone()
-            } else {
-                "需要 Linux ARM64 掌机和正式会话。游戏可以先离线入库。".into()
-            };
-            return page;
-        }
-        if b.damaged {
-            page.push(row(
-                "banana.damaged",
-                "当前版本异常",
-                "请检查更新后重装或回退",
-            ));
-        }
-        page.push(
-            row("banana.source", "发布来源", "Eden · endSly 社区构建")
-                .note("使用 wDeck 网络代理 · 需要支持 VK_EXT_map_memory_placed 的 Vulkan 驱动"),
-        );
-        let mut prepare = false;
         if let Some(g) = target.and_then(|id| self.games.iter().find(|g| g.install.id == id)) {
             let state = self.runner_readiness(g);
             let note = match state {
                 Some(RunnerReadiness::Unsupported) => "当前构建未提供对应宿主，可检查更新",
                 Some(RunnerReadiness::Prepare) => "已找到游戏宿主，尚需准备",
                 Some(RunnerReadiness::Ready) => "游戏已准备好",
-                Some(RunnerReadiness::Busy) => "请查看下方任务进度",
+                Some(RunnerReadiness::Busy) => "请查看任务进度",
                 _ => "安装后将核对游戏宿主",
             };
-            prepare = state == Some(RunnerReadiness::Prepare) && g.available && !g.hidden;
             page.push(row("banana.game", "游戏", &g.install.name).note(note));
-        } else if b.current().is_some() {
-            page.push(
-                row("banana.hosts", "Switch 2 宿主", format!("{} 个", b.hosts()))
-                    .note("宿主列表只用于识别可尝试启动的游戏"),
-            );
-        }
-        if let Some(v) = &b.latest {
-            page.push(row("banana.latest", "最新版本", &v.tag).note(amount(v.bytes)));
-        }
-        if b.busy() {
-            page.revision = b.generation;
-            page.push(row("banana.progress", "当前任务", &b.progress));
-            if b.cancellable() {
-                page.push(Field::new("banana.cancel", "取消任务"));
-            }
-        } else {
-            page.note = b.message.clone();
-            if prepare {
+            if state == Some(RunnerReadiness::Prepare) && g.available && !g.hidden {
                 page.push(Field::new("banana.prepare", "提前准备"));
             }
-            if let Some(p) = b.offer(false) {
-                let label = if p.repair {
-                    "重新安装最新版"
-                } else if b.current().is_some() {
-                    "更新到最新版"
-                } else {
-                    "安装最新版"
-                };
-                page.push(Field::new("banana.install", label).value(amount(p.target.bytes)));
+        }
+        self.banana_actions(&mut page);
+        if b.busy() {
+            page.revision = b.generation;
+            if b.cancellable() {
+                page.push(Field::new("banana.cancel", "取消任务").action());
             }
-            if let Some(p) = b.offer(true) {
-                page.push(Field::new("banana.rollback", "回退上一版").value(p.target.tag));
-            }
-            page.push(check_button(false).note(format!(
-                "上次成功检查 · {}",
-                when((b.last > 0).then_some(b.last))
-            )));
+        } else {
+            page.push(check_button(false));
+            page.push(Field::new("banana.advanced", "版本与恢复"));
+        }
+        page
+    }
+
+    fn banana_advanced(&self) -> Page {
+        let b = &self.updater.banana;
+        let mut page = Page::new("updates.banana.advanced", "Banana Native 版本与恢复").fields([
+            row("banana.source", "发布来源", "Eden · endSly 社区构建"),
+            row(
+                "banana.checked",
+                "上次成功检查",
+                when((b.last > 0).then_some(b.last)),
+            ),
+            Field::new("banana.proxy", "网络代理").note("运行器和准备工具使用 wDeck 代理"),
+        ]);
+        if b.current().is_some() {
+            page.push(row(
+                "banana.hosts",
+                "Switch 2 宿主",
+                format!("{} 个", b.hosts()),
+            ));
+        }
+        if let Some(offer) = b.offer(true) {
             page.push(
-                Field::new("banana.proxy", "网络代理").note("运行器和准备工具使用 wDeck 代理"),
+                Field::new("banana.rollback", "回退上一版")
+                    .action()
+                    .value(offer.target.tag),
             );
         }
         page
     }
 
+    fn reboot_offer(&self, key: &str) -> Option<Reboot> {
+        let u = &self.updater;
+        if u.unverified_deployment() {
+            return None;
+        }
+        match key {
+            "armada.reboot" if u.armada_supported() && u.writable && !u.system_busy() => {
+                let local = u
+                    .system
+                    .local
+                    .as_ref()
+                    .filter(|l| l.pending.is_some() || l.rollback)?;
+                Some(Reboot::Armada(Box::new(local.clone())))
+            }
+            "frontend.reboot" if !u.frontend.busy() => self
+                .frontend_pending()
+                .map(|v| Reboot::Frontend(v.to_owned())),
+            _ => None,
+        }
+    }
+
+    fn reboot_key(reboot: &Reboot) -> &'static str {
+        match reboot {
+            Reboot::Armada(_) => "armada.reboot",
+            Reboot::Frontend(_) => "frontend.reboot",
+        }
+    }
+
     pub(super) fn update_page(&self, screen: &Screen) -> Page {
         let u = &self.updater;
         match screen {
-            Screen::Armada | Screen::Confirm(_) if !u.armada_supported() => {
+            Screen::Armada | Screen::ArmadaAdvanced | Screen::Confirm(_) if !u.armada_supported() => {
                 Page::new("updates.system", "系统更新").note("系统更新由当前发行版管理")
             }
             Screen::Hub => self.hub(),
+            Screen::Advanced => {
+                let mut page = Page::new("updates.advanced", "高级选项").fields([
+                    Field::new("preferences", "更新设置"),
+                    Field::new("updates.diagnostics", "本机诊断"),
+                ]);
+                self.runtime_fields(&mut page);
+                page
+            }
             Screen::Armada => self.armada_page(),
+            Screen::ArmadaAdvanced => self.armada_advanced(),
             Screen::Steam => self.steam_page(),
             Screen::Frontend => self.frontend_page(),
+            Screen::FrontendAdvanced => self.frontend_advanced(),
             Screen::Banana(game, _) => self.banana_page(*game),
+            Screen::BananaAdvanced => self.banana_advanced(),
             Screen::BananaInstall(p) if p.rollback => confirm(
                 "回退 Banana Native？",
                 format!("所有游戏切回 {}。退出游戏后生效，保留存档。", p.target.tag),
@@ -536,8 +654,6 @@ impl Core {
                         "撤回",
                         false,
                     )
-                } else if let Some(size) = proposal.bytes {
-                    confirm("准备 wDeck 更新？",format!("{current} → {} · 包大小 {}。首次准备需留 {}，下次启动生效，保留当前版。",proposal.target,amount(size),amount(size+320*1024*1024)),"准备更新",false)
                 } else {
                     confirm(
                         "回退 wDeck？",
@@ -562,20 +678,19 @@ impl Core {
                 Field::new("proxy", "网络代理"),
             ]),
             Screen::Confirm(c) => prompt(c),
-            Screen::OpenSteam(restart) => confirm(
-                if *restart {
-                    "重启 Steam？"
-                } else {
-                    "启动 Steam 更新？"
-                },
-                "Steam 将自行检查、下载并安装客户端更新，过程中可能重启客户端。",
-                if *restart {
-                    "重启 Steam"
-                } else {
-                    "启动 Steam"
-                },
+            Screen::RestartSteam => confirm(
+                "重启 Steam？",
+                "Steam 将在客户端重启时应用待安装更新。",
+                "重启 Steam",
                 false,
             ),
+            Screen::Reboot(reboot) if self.reboot_offer(Self::reboot_key(reboot)).as_ref() == Some(reboot) => {
+                self.confirm_page("restart")
+            }
+            Screen::Reboot(_) => Page::new("confirm.restart", "重启设备")
+                .style(Style::Confirm)
+                .note("待生效的版本已变化或尚未核实。")
+                .fields([Field::new("cancel", "返回").cancel()]),
         }
     }
     pub(super) fn update_field(
@@ -589,8 +704,11 @@ impl Core {
             return Ok(());
         }
         if !self.updater.armada_supported()
-            && (matches!(screen, Screen::Armada | Screen::Confirm(_))
-                || (screen == &Screen::Hub && key == "armada"))
+            && (matches!(
+                screen,
+                Screen::Armada | Screen::ArmadaAdvanced | Screen::Confirm(_)
+            ) || (screen == &Screen::Hub
+                && matches!(key, "armada" | "armada.reboot" | "install")))
         {
             return if key == "cancel" { self.pop(r) } else { Ok(()) };
         }
@@ -599,10 +717,14 @@ impl Core {
             (Screen::Hub, "updates.banana") => {
                 return self.push(r, View::Updates(Screen::Banana(None, uuid::Uuid::new_v4())));
             }
-            (Screen::Banana(..), "banana.proxy") => return self.push(r, View::Proxy),
+            (Screen::Banana(..), "banana.advanced") => {
+                return self.push(r, View::Updates(Screen::BananaAdvanced))
+            }
+            (Screen::BananaAdvanced, "banana.proxy") => return self.push(r, View::Proxy),
             (Screen::Banana(..), "online") => self.updater.banana.check(false),
             (Screen::Banana(..), "banana.cancel") => self.updater.banana.cancel(),
-            (Screen::Banana(..), "banana.install" | "banana.rollback") => {
+            (Screen::Hub | Screen::Banana(..), "banana.install")
+            | (Screen::BananaAdvanced, "banana.rollback") => {
                 let Some(proposal) = self.updater.banana.offer(key == "banana.rollback") else {
                     return Ok(());
                 };
@@ -625,6 +747,13 @@ impl Core {
                     Screen::BananaInstall(p) => {
                         self.updater.banana.submit(p);
                         self.library();
+                        self.pop(r)?;
+                        if p.rollback
+                            && self.pages.view(r) == Some(View::Updates(Screen::BananaAdvanced))
+                        {
+                            return self.pop(r);
+                        }
+                        return Ok(());
                     }
                     Screen::BananaPrepare(p) => self.submit_banana(p),
                     _ => unreachable!(),
@@ -633,8 +762,20 @@ impl Core {
             }
             (Screen::Hub, "version.wdeck") => return self.push(r, View::Updates(Screen::Frontend)),
             (Screen::Frontend, "frontend.cancel") => self.updater.frontend.cancel(),
-            (Screen::Frontend, "frontend.install" | "frontend.rollback") => {
-                let Some(proposal) = self.updater.frontend.offer(key == "frontend.rollback") else {
+            (Screen::Frontend, "frontend.advanced") => {
+                return self.push(r, View::Updates(Screen::FrontendAdvanced))
+            }
+            (Screen::Hub | Screen::Frontend, "frontend.install") => {
+                if !self.frontend_available() {
+                    self.inform(UPDATE_BUSY);
+                    return Ok(());
+                }
+                if let Some(proposal) = self.updater.frontend.offer(false) {
+                    self.updater.frontend.submit(&proposal);
+                }
+            }
+            (Screen::FrontendAdvanced, "frontend.rollback") => {
+                let Some(proposal) = self.updater.frontend.offer(true) else {
                     return Ok(());
                 };
                 return self.push(r, View::Updates(Screen::PrepareFrontend(proposal)));
@@ -645,16 +786,21 @@ impl Core {
                     return Ok(());
                 }
                 self.updater.frontend.submit(proposal);
+                self.pop(r)?;
                 return self.pop(r);
             }
             (Screen::Hub, "armada") => return self.push(r, View::Updates(Screen::Armada)),
+            (Screen::Armada, "armada.advanced") => {
+                return self.push(r, View::Updates(Screen::ArmadaAdvanced))
+            }
             (Screen::Hub, "client") => return self.push(r, View::Updates(Screen::Steam)),
-            (Screen::Hub, "preferences") => {
+            (Screen::Hub, "advanced") => return self.push(r, View::Updates(Screen::Advanced)),
+            (Screen::Advanced, "preferences") => {
                 return self.push(r, View::Updates(Screen::Preferences))
             }
-            (Screen::Hub, "updates.games") => return self.push(r, View::Runtimes(0)),
-            (Screen::Hub, "updates.diagnostics") => return self.push(r, View::Diagnostics),
-            (Screen::Hub, "updates.check") => self.scan_runtimes(),
+            (Screen::Advanced, "updates.games") => return self.push(r, View::Runtimes(0)),
+            (Screen::Advanced, "updates.diagnostics") => return self.push(r, View::Diagnostics),
+            (Screen::Advanced, "updates.check") => self.scan_runtimes(),
             (Screen::Preferences, "proxy") => return self.push(r, View::Proxy),
             (Screen::Preferences, _) => self.updater.option(&self.db, key, value)?,
             (Screen::Frontend, "online") => self.updater.frontend.request(Request::Check),
@@ -663,7 +809,10 @@ impl Core {
                     self.updater.frontend.request(Request::Check);
                     self.updater.banana.check(false);
                 }
-                if self.updater.armada_supported() && screen != &Screen::Steam {
+                if self.updater.armada_supported()
+                    && !self.updater.active()
+                    && screen != &Screen::Steam
+                {
                     self.updater.job_error.clear();
                     self.updater.os_probe(Request::Check);
                 }
@@ -671,8 +820,19 @@ impl Core {
                     self.updater.client_probe(&self.paths.home, Request::Check);
                 }
             }
-            (Screen::Armada, "reboot") => return self.push(r, View::Confirm("restart".into())),
-            (Screen::Armada, "install" | "rollback" | "channel") => {
+            (Screen::Hub | Screen::Armada, "armada.reboot")
+            | (Screen::Hub | Screen::Frontend, "frontend.reboot") => {
+                if let Some(reboot) = self.reboot_offer(key) {
+                    return self.push(r, View::Updates(Screen::Reboot(reboot)));
+                }
+            }
+            (Screen::Reboot(reboot), "yes") => {
+                if self.reboot_offer(Self::reboot_key(reboot)).as_ref() == Some(reboot) {
+                    return self.execute(r, "restart");
+                }
+            }
+            (Screen::Hub | Screen::Armada, "install")
+            | (Screen::ArmadaAdvanced, "rollback" | "channel") => {
                 let u = &self.updater;
                 let Some(l) = &u.system.local else {
                     return Ok(());
@@ -715,16 +875,19 @@ impl Core {
                 }
                 self.updater.submit((**c).clone());
                 self.cards();
+                if !matches!(c.action, Action::Install(_)) {
+                    self.pop(r)?;
+                }
                 return self.pop(r);
             }
-            (Screen::Steam, "steam.open") => {
+            (Screen::Hub | Screen::Steam, "steam.open" | "steam.update") => {
                 self.updater.watch_steam(&self.paths.home);
                 return self.steam();
             }
-            (Screen::Steam, "steam.restart" | "steam.update") => {
-                return self.push(r, View::Updates(Screen::OpenSteam(key == "steam.restart")))
+            (Screen::Hub | Screen::Steam, "steam.restart") => {
+                return self.push(r, View::Updates(Screen::RestartSteam))
             }
-            (Screen::OpenSteam(restart), "yes") => {
+            (Screen::RestartSteam, "yes") => {
                 self.pop(r)?;
                 if self.updater.active()
                     || self.updater.frontend.writing()
@@ -732,16 +895,11 @@ impl Core {
                 {
                     return Ok(());
                 }
-                if *restart {
-                    if !self.tasks.present("steam") || self.updater.phase != Some(Phase::Pending) {
-                        self.inform("客户端状态已变，请重新检查");
-                        return Ok(());
-                    }
-                    self.restart_steam()?;
-                } else {
-                    self.updater.watch_steam(&self.paths.home);
-                    return self.steam();
+                if !self.tasks.present("steam") || self.updater.phase != Some(Phase::Pending) {
+                    self.inform("客户端状态已变，请重新检查");
+                    return Ok(());
                 }
+                self.restart_steam()?;
             }
             _ => return Ok(()),
         }

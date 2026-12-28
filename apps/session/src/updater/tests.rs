@@ -1,4 +1,15 @@
 use super::*;
+
+impl Center {
+    pub(crate) fn without_armada_fixture(db: &rusqlite::Connection) -> Self {
+        Self::for_platform(db, false, false)
+    }
+
+    pub(crate) fn expected_deployment_fixture(&mut self, digest: Option<&str>) {
+        self.prefs.deployment = digest.map(str::to_owned);
+    }
+}
+
 #[test]
 fn daily_and_weekly_are_not_repeated_on_startup() {
     let stamp = 50 * DAY;
@@ -27,10 +38,16 @@ fn stale_query_does_not_repopulate_the_cache_or_keep_the_action() {
     assert!(!source.begin(Request::Check));
     source.invalidate();
     assert!(!source.accept(&mut cache, report("old", Ok(Some(5)))));
-    assert_eq!(source.retry.take(), Some(Request::Local));
+    assert_eq!(source.retry.take(), Some(Request::Recheck));
     assert!(cache.is_none() && source.local.is_none());
+    assert!(source.begin(Request::Recheck));
+    source.invalidate();
+    assert!(!source.accept(&mut cache, report("first-retry", Ok(Some(5)))));
+    assert_eq!(source.retry.take(), Some(Request::Local));
     assert!(source.begin(Request::Local));
     assert!(!source.begin(Request::Check));
+    source.invalidate();
+    assert!(!source.begin(Request::Automatic));
     assert!(!source.accept(&mut cache, report("new", Ok(None))));
     assert_eq!(source.retry.take(), Some(Request::Check));
     assert!(source.begin(Request::Check));
@@ -58,6 +75,45 @@ fn cache_is_bound_to_route_channel_and_build_without_storing_proxy_text() {
     assert_ne!(k, identity("stable|1", &proxy));
     assert!(!k.contains("example.com"));
 }
+
+#[test]
+fn check_retries_once_when_its_source_changes() {
+    use std::cell::Cell;
+    let version = Cell::new(1);
+    let checks = Cell::new(0);
+    let read = || Ok(version.get());
+    let network = || {
+        Ok(NetworkRoute::Direct {
+            no_proxy: String::new(),
+        })
+    };
+    let key = |v: &u64| v.to_string();
+    let checked = probe(read, network, key, Request::Check, |current, _| {
+        checks.set(checks.get() + 1);
+        version.set(2);
+        Ok(*current + 10)
+    });
+    assert_eq!(checks.get(), 2);
+    assert_eq!(checked.local, Some(2));
+    assert_eq!(checked.online, Ok(Some(12)));
+    assert_eq!(checked.key, identity("2", &network().unwrap()));
+
+    let checked = probe(read, network, key, Request::Check, |current, _| {
+        version.set(current + 1);
+        Ok(*current + 10)
+    });
+    assert_eq!(version.get(), 4);
+    assert_eq!(checked.local, Some(4));
+    assert!(checked.online.is_err());
+    assert!(checked.key.is_empty());
+
+    let checked = probe(read, network, key, Request::Automatic, |current, _| {
+        version.set(current + 1);
+        Ok(*current + 10)
+    });
+    assert_eq!(version.get(), 5);
+    assert!(checked.online.is_err());
+}
 #[test]
 fn status_poll_and_sleep_guards_follow_the_task_not_the_visible_page() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
@@ -75,6 +131,8 @@ fn status_poll_and_sleep_guards_follow_the_task_not_the_visible_page() {
         error: None,
     });
     assert!(c.system_status().unwrap().contains("71%"));
+    assert_eq!(c.system_progress().unwrap().units, Some((71, 100)));
+    assert_eq!(c.system_progress().unwrap().label, "正在下载并安装");
     c.job.as_mut().unwrap().state = "done".into();
     assert!(!c.prevent_sleep());
     c.phase = Some(Phase::Installing);

@@ -504,10 +504,9 @@ impl Core {
     }
 
     pub(crate) fn disk_field(&mut self, screen: &Screen, key: &str, value: &str) -> Result<()> {
-        let home = Role::Home;
         self.disk.message.clear();
         let next = match (screen, key) {
-            (_, "back") => return self.pop(home),
+            (_, "back") => return self.pop(STORAGE),
             (_, "prev" | "next") => {
                 let advance = |n: usize| {
                     if key == "prev" {
@@ -563,7 +562,7 @@ impl Core {
                 } else {
                     self.paths.art.clone()
                 };
-                return self.open(home, Route::Files(Some(path)));
+                return self.open(STORAGE, Route::Files(Some(path)));
             }
             (Screen::Category(..) | Screen::Detached(_) | Screen::Unmeasured(_), k) => {
                 Screen::Game(k.strip_prefix("game:").context("游戏已变化")?.parse()?)
@@ -573,7 +572,7 @@ impl Core {
             (Screen::Game(id), "associate") => Screen::Candidates(*id, 0),
             (Screen::Prefix(id), "folder") => {
                 return self.open(
-                    home,
+                    STORAGE,
                     Route::Files(Some(self.paths.prefixes.join(id.to_string()).join("pfx"))),
                 )
             }
@@ -582,7 +581,11 @@ impl Core {
                 return self.game_action(&id.to_string(), GameAction::Remove)
             }
             (Screen::Body(id) | Screen::Prefix(id) | Screen::Game(id), "saves") => {
-                return self.push(home, View::Saves(id.to_string()))
+                return self.open_management(
+                    ManagementKind::Saves,
+                    Some(*id),
+                    Some(View::Saves(id.to_string())),
+                )
             }
             (Screen::Body(id), "uninstall") => {
                 let r = self.game(&id.to_string())?;
@@ -599,7 +602,7 @@ impl Core {
             (Screen::Confirm(intent), "yes") => return self.start_disk_action(intent),
             _ => return Ok(()),
         };
-        self.push(home, View::Disk(next))
+        self.push(STORAGE, View::Disk(next))
     }
 }
 

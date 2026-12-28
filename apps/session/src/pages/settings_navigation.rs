@@ -149,7 +149,7 @@ impl Core {
         ensure!(
             matches!(
                 view,
-                View::Storage | View::Hidden | View::Sensitivity | View::Layout(None) | View::Power
+                View::Hidden | View::Sensitivity | View::Layout(None) | View::Power
             ),
             "unexpected settings destination"
         );

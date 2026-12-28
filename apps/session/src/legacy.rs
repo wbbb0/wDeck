@@ -1,7 +1,7 @@
 //! Inventory only. A UUID-shaped directory and an old job are useful clues,
 //! never permission to attach a prefix or restore saves to a new installation.
 use super::*;
-use crate::pages::View;
+use crate::pages::{View, STORAGE};
 use std::{collections::BTreeMap, ffi::OsStr};
 use uuid::Uuid;
 use wdeck_storage::fs::Dir;
@@ -88,6 +88,12 @@ pub(super) struct LegacyView {
     offset: usize,
 }
 impl LegacyView {
+    pub(super) fn leave(&mut self) {
+        self.pending = false;
+        self.data = None;
+        self.offset = 0;
+    }
+
     fn page(&self, games: &[db::Record]) -> Page {
         let mut page = Page::new("legacy", "未关联的本地数据");
         if self.pending {
@@ -162,10 +168,8 @@ impl Core {
         if view.pending && view.serial == ticket {
             view.data = Some(data);
             view.pending = false;
-            for r in [Role::Home, Role::Shell] {
-                if self.pages.view(r) == Some(View::Legacy) {
-                    self.render_page(r)?;
-                }
+            if self.pages.view(STORAGE) == Some(View::Legacy) {
+                self.render_page(STORAGE)?;
             }
         }
         Ok(())

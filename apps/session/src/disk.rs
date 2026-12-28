@@ -5,7 +5,10 @@ mod pages;
 mod transaction;
 
 use super::*;
-use crate::{db::Record, pages::View};
+use crate::{
+    db::Record,
+    pages::{View, STORAGE},
+};
 use actions::Completion;
 use index::{Report, Resource};
 use std::sync::Arc;
@@ -246,8 +249,8 @@ impl Core {
     }
 
     fn refresh_disk(&mut self) -> Result<()> {
-        if matches!(self.pages.view(Role::Home), Some(View::Disk(_))) {
-            self.render_page(Role::Home)?;
+        if matches!(self.pages.view(STORAGE), Some(View::Disk(_))) {
+            self.render_page(STORAGE)?;
         }
         Ok(())
     }

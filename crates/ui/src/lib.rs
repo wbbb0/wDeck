@@ -1922,11 +1922,10 @@ impl Runtime {
         let reset = c.reset_hint();
         if compact && !remote_modal && !dropdown && !c.w.get_floating_reader() {
             c.w.set_sidebar_actions(c.remote.as_ref().is_some_and(|p| {
-                !p.page.shelf_root()
-                    || p.page.style == Style::ControlCenter
+                matches!(p.page.style, Style::ControlCenter | Style::ControlDetail)
                     || reset.is_some()
                     || ((!c.w.get_on_rail() || p.page.style == Style::Feed)
-                        && p.has_footer_actions())
+                        && p.has_sidebar_footer_actions())
             }));
         }
         let mut dialog = remote_modal || local_dialog;
@@ -2093,7 +2092,9 @@ impl Runtime {
                     }
                 }
                 for nav in [Nav::B, Nav::Select, Nav::Lb, Nav::Rb, Nav::X, Nav::Y] {
-                    if p.has_buttons() && matches!(nav, Nav::B | Nav::Y) {
+                    if p.has_buttons() && matches!(nav, Nav::B | Nav::Y)
+                        || compact && !p.sidebar_hint(nav)
+                    {
                         continue;
                     }
                     let item = if let Some((field, emphasis)) = p.footer(nav) {

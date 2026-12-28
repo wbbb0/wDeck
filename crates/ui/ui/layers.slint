@@ -97,7 +97,8 @@ export component Sidebar inherits Rectangle {
     callback outside();
     callback dismiss();
     clip:true;
-    TouchArea {clicked=>{root.dismiss();}}
+    // Blank space inside the sidebar (including an empty footer) is inert.
+    TouchArea {x:0px;width:max(0px,panel.x);clicked=>{root.dismiss();}}
     panel:=Rectangle {
         width:Palette.sidebar-content + Palette.sidebar-rail;
         x:root.width - root.progress*self.width;
@@ -129,8 +130,8 @@ export component Sidebar inherits Rectangle {
         property <float> amount:expanded ? 1 : 0;
         animate amount {duration:panel.grid.style=="controlcenter" ? Palette.smooth : 0ms;easing:ease-out;}
         property <bool> collapsing:!panel.expanded && panel.amount>0 && root.previous-control.style=="controldetail";
-        // Keep moving cards and the dismiss target below them out of the
-        // pointer route. Controller navigation can still reverse the motion.
+        // Moving cards stay out of the pointer route. Controller navigation
+        // can still reverse the motion.
         if panel.collapsing || (panel.expanded && panel.amount<1) : TouchArea {
             x:content.x;y:content.y;width:content.width;height:content.height;
             scroll-event(e)=>{return accept;}

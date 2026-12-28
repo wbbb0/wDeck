@@ -3021,7 +3021,11 @@ def exercise_notices(app, out, tmp):
         clear = shortcut("notices.clear", "清空通知")
         latest = shortcut("notices.latest", "回到最新", "y")
         page["fields"] = entries + [clear, latest]
+        show(dict(page, revision=29, fields=[], note="暂无通知"))
+        presented(29, "")
         show(page)
+        presented(30, "")  # A later arrival cannot take focus from the tab.
+        nav("right")
         presented(30, header(0))
         snap("feed")
         # Merely moving the cursor must not invoke a business operation.
@@ -3129,7 +3133,28 @@ def exercise_notices(app, out, tmp):
         snap("light")
         show(dict(page,revision=38,fields=[],note="暂无通知"))
         snap("empty")
-        nav("a","x")
+        presented(38, "")
+        nav("a", "x", "up", "a")
+        expect({"Open": "Power"})  # Up wraps from the first tab to Power.
+        show(dict(page, revision=38, fields=[], note="暂无通知"))
+        nav("a")
+        expect({"Open": "Power"})  # Refresh must not steal Power focus.
+        nav("down", "right", "down")
+        expect({"Shelf": {"tab": "controls"}})  # Right cannot enter an empty list.
+        nav("up")
+        expect({"Shelf": {"tab": "notices"}})
+        # The old empty feed must not steal a pointer selection while the
+        # new tab's page is still in flight.
+        xd("mousemove", 786, 190, "click", 1)
+        expect({"Shelf": {"tab": "controls"}})
+        show(dict(page, id="rail.controls", style="ControlCenter", fields=[dict(base, key="sound")]))
+        nav("a")
+        field(30, "sound")
+        send(link, {"Tabs": {"tab": "notices"}})
+        show(dict(page, revision=38, fields=[], note="暂无通知"))
+        nav("down")
+        expect({"Shelf": {"tab": "controls"}})
+        send(link, {"Tabs": {"tab": "notices"}})
         fence()
         # A passive banner has no pointer target. The physical sidebar
         # route, simulated here by its validated projection, opens the feed.
@@ -3159,6 +3184,7 @@ def exercise_notices(app, out, tmp):
         presented(39, header(0))
         landed = snap("expanded")
         assert landed.getpixel((920, 340)) != landed.getpixel((0, 0)), "missing expanded shelf"
+        assert landed.getpixel((852, 210)) == landed.getpixel((835, 210)), "body differs from shelf"
         nav("down", "a")
         field(39, "notices.task")
         nav("down", "a")
@@ -3238,6 +3264,16 @@ def exercise_notices(app, out, tmp):
         send(link, {"Navigate": "x"})
         assert read(link)["command"] == {"Field": dict(revision=39, key="notices.clear", value="")}
         screenshot(out, "notice-nested-expanded")
+        # A global warning survives clearing history and is still a real row.
+        warning = dict(base, key="warnings.open", label="全局警告")
+        send(link, {"Page": dict(page, revision=40, fields=[warning])})
+        assert read(link)["command"] == {"NoticePresented": dict(revision=40, key="")}
+        send(link, {"Navigate": "a"})
+        expect_page_field(link, 40, warning["key"], generation=2)
+        send(link, {"Page": dict(page, revision=41, fields=[], note="暂无通知")})
+        assert read(link)["command"] == {"NoticePresented": dict(revision=41, key="")}
+        send(link, {"Navigate": "down"})
+        assert read(link)["command"] == {"Shelf": {"tab": "controls"}}
     print("Both notification hosts, inline actions, scrolling and independent readers passed")
 
 
@@ -3984,7 +4020,11 @@ def exercise_control_center(app, out, tmp):
         nav("a")
         idle(1)
         time.sleep(.22)
-        screenshot(out, "control-center")
+        grid = screenshot(out, "control-center")
+        # A disabled card has no operation. No stray back prompt or touch target.
+        assert grid.crop((845, 663, 1025, 705)).getcolors(1), "unexpected grid footer hint"
+        xd("mousemove", 865, 685, "click", 1)
+        idle(101)
         nav("right", "a")
         assert read(link)["command"] == {"Details": {"revision": 2, "key": "quick.bluetooth"}}
         rows = [dict(label, key=f"device.bt.device.{i}", label=f"耳机 {i}", control="Action")

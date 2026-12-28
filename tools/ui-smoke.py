@@ -744,14 +744,70 @@ def exercise_patch_pickers(home, out, tmp):
         browse_applied(link)
         xd("click", 1)
         expect(ticket, {"Select": 2})
-        nav("x", "down", "a")
+        # A prefetched page must retire old presses but keep the user's
+        # local filter menu and unsubmitted search text on the same query.
+        nav("x", "down")
+        ticket = dict(ticket, revision=2)
+        send(link, {"Patch": dict(picker, ticket=ticket)})
+        nav("a")
         expect(ticket, {"Query": dict(query, favorites=True)})
+        nav("x", "a")
+        browse_applied(link)
+        time.sleep(.2)
+        xd("type", "123")
+        time.sleep(.1)
+        ticket = dict(ticket, revision=3)
+        send(link, {"Patch": dict(picker, ticket=ticket)})
+        nav("y")
+        expect(ticket, {"Query": dict(query, text="123")})
+        nav("x", "a")
+        browse_applied(link)
+        activate_client(link, "files", 2, active=False, visible=False)
+        activate_client(link, "files", 3)
         nav("b")
         expect(ticket, "Back")
         send(link, {"Patch": None})
         browse_applied(link)
+
+        # A later ordinary tab B must not become the patch return target.
+        send(link, {"OpenPath": "/second"})
+        other = read(link)["command"]["Browse"]
+        assert other["browser"] != listing["browser"]
+        browse_reply(link, other)
+        browse_applied(link)
+        send(link, {"RestoreFileTab": listing["browser"]})
+        restored = read(link)["command"]["Browse"]
+        assert restored["path"] == "/mods" and restored["browser"] == listing["browser"]
+        assert restored["serial"] != listing["serial"] and restored["focus"]["path"] == "/mods/Data"
+        browse_reply(link, listing, [dict(folder, path="stale")], parent="/mods")
         nav("a")
-        assert read(link)["command"]["Browse"]["path"] == "/mods/Data"
+        browse_applied(link)
+        browse_reply(link, restored, [dict(folder, path="Data", name="Data")], parent="/mods")
+        browse_applied(link)
+        nav("a")
+        child = read(link)["command"]["Browse"]
+        assert child["path"] == "/mods/Data"
+        browse_reply(link, child)
+        browse_applied(link)
+        nav("close")
+        network_closed(link, listing["browser"])
+        # Neither a missing A nor a delegated target can recreate a tab or
+        # adopt its old request. Use B and leave the delegate to its owner.
+        send(link, {"RestoreFileTab": listing["browser"]})
+        fallback = read(link)["command"]["Browse"]
+        assert fallback["browser"] == other["browser"] and fallback["path"] == "/second"
+        browse_reply(link, fallback)
+        browse_applied(link)
+        delegated = file_request(link, 601, "Source", "/picker")
+        browse_reply(link, delegated)
+        browse_applied(link)
+        send(link, {"RestoreFileTab": delegated["browser"]})
+        assert read(link)["command"] == {"FileTab": {"Current": dict(browser=other["browser"])}}
+        fallback = read(link)["command"]["Browse"]
+        assert fallback["browser"] == other["browser"]
+        browse_reply(link, fallback)
+        browse_applied(link)
+        retire_network_tab(link, 601, delegated["browser"])
 
     def page(revision, mode="Members", **options):
         ticket = dict(request=8, step=5, revision=revision)

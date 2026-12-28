@@ -20,6 +20,15 @@ enum Intent {
 }
 
 impl Picker {
+    fn same_games(&self, next: &PatchPicker) -> bool {
+        self.view.ticket.request == next.ticket.request
+            && self.view.ticket.step == next.ticket.step
+            && matches!(
+                (&self.view.content, &next.content),
+                (PatchContent::Games { query: a, .. }, PatchContent::Games { query: b, .. }) if a == b
+            )
+    }
+
     fn new(view: PatchPicker) -> Self {
         let mut this = Self {
             view,
@@ -290,7 +299,30 @@ impl Context {
                 return;
             }
         }
-        self.clear();
+        // A prefetched grid page does not end a search or invalidate its
+        // sort/filter dialog. The fresh ticket still cancels all grid presses.
+        let keep_query = self.active
+            && self.role == Role::Files
+            && self
+                .picker
+                .as_ref()
+                .zip(next.as_deref())
+                .is_some_and(|(old, next)| old.same_games(next))
+            && self.pending_secret.is_none()
+            && self
+                .edit
+                .as_ref()
+                .is_none_or(|edit| matches!(edit, Edit::Custom(key) if key == "patch.query"))
+            && self.local.as_ref().is_none_or(|menu| {
+                let parent = menu
+                    .choice
+                    .as_ref()
+                    .and_then(|choice| choice.local_parent.as_deref());
+                parent.unwrap_or(menu).page.id == "patch.options"
+            });
+        if !keep_query {
+            self.clear();
+        }
         self.invalidate_dialog_press();
         self.w
             .set_footer_context(self.w.get_footer_context().wrapping_add(1));

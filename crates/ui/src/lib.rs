@@ -234,6 +234,7 @@ impl Action {
                     | Event::Pick { .. }
                     | Event::OpenPath(_)
                     | Event::OpenFiles
+                    | Event::RestoreFileTab(_)
                     | Event::FileRequest { .. }
                     | Event::RetireFileRequest(_)
                     | Event::LocationsChanged
@@ -1251,7 +1252,10 @@ impl Runtime {
                 }
                 Action::Receive(Event::Navigate(_)) => return,
                 Action::Receive(
-                    Event::Activation { .. } | Event::OpenPath(_) | Event::Pick { .. },
+                    Event::Activation { .. }
+                    | Event::OpenPath(_)
+                    | Event::RestoreFileTab(_)
+                    | Event::Pick { .. },
                 )
                 | Action::WindowBlur => self.c.end_edit(),
                 Action::Receive(_) | Action::Render | Action::Resize => {}
@@ -1347,6 +1351,7 @@ impl Runtime {
                 | Event::HomeTab(_)
                 | Event::OpenPath(_)
                 | Event::OpenFiles
+                | Event::RestoreFileTab(_)
                 | Event::FileRequest { .. }
                 | Event::RetireFileRequest(_)
                 | Event::Pick { .. }
@@ -1379,6 +1384,10 @@ impl Runtime {
         if matches!(event, Action::WindowBlur | Action::Resize | Action::Dismiss) {
             c.cancel_order();
             c.cancel_picker_press();
+        }
+        if matches!(event, Action::WindowBlur) && c.picker_active() {
+            c.invalidate_dialog_press();
+            c.clear();
         }
         if matches!(event, Action::WindowBlur) && c.game_launch.is_some() {
             c.w.set_launch_context(c.w.get_launch_context().wrapping_add(1));
@@ -1709,6 +1718,9 @@ impl Runtime {
                     }
                 }
                 if !active || switched {
+                    if c.picker_active() {
+                        c.clear();
+                    }
                     c.adjusting = None;
                     if c.w.get_secret() {
                         c.end_edit();
@@ -1778,6 +1790,7 @@ impl Runtime {
             Action::Receive(Event::Patch(ref mut picker)) if c.role == Role::Files => {
                 c.set_picker(picker.take());
             }
+            Action::Receive(Event::RestoreFileTab(_)) => c.invalidate_dialog_press(),
             // Import must attach the task's panels before resolving focus and edit continuity.
             Action::Receive(Event::Page(ref mut page)) if c.role != Role::Import => {
                 let token = c.editor_token;

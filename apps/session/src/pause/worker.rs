@@ -2,14 +2,35 @@
 //! Each run has one latest value. A full signal queue already guarantees
 //! another reconciliation, so even a burst cannot drop a wake-up request.
 use super::*;
-use std::sync::{atomic::AtomicU64, Arc, Mutex, Weak};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64},
+    Arc, Mutex, Weak,
+};
 
 #[derive(Default)]
-pub(super) struct Intent(Arc<AtomicU64>);
+struct Desired {
+    revision: AtomicU64,
+    recheck: AtomicBool,
+}
+
+impl Desired {
+    fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    fn take(&self) -> (u64, bool) {
+        // Clear before starting any I/O so a concurrent update can rearm it.
+        let recheck = self.recheck.swap(false, Ordering::AcqRel);
+        (self.revision(), recheck)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Intent(Arc<Desired>);
 
 impl Intent {
     pub fn revision(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
+        self.0.revision()
     }
     pub fn wants_pause(&self) -> bool {
         self.revision() % 2 == 1
@@ -17,7 +38,13 @@ impl Intent {
     pub fn request(&self, pause: bool, worker: &Worker) {
         if pause != self.wants_pause() {
             // The session is the only writer. Even revisions mean running.
-            self.0.fetch_add(1, Ordering::Release);
+            self.0.revision.fetch_add(1, Ordering::Release);
+            worker.signal();
+        }
+    }
+
+    pub fn recheck(&self, worker: &Worker) {
+        if self.wants_pause() && !self.0.recheck.swap(true, Ordering::Release) {
             worker.signal();
         }
     }
@@ -30,7 +57,7 @@ pub(crate) struct Reply {
 }
 struct Lease {
     run: Uuid,
-    intent: Weak<AtomicU64>,
+    intent: Weak<Desired>,
     freezer: Box<GameFreezer>,
     seen: u64,
     check: Option<Instant>,
@@ -85,30 +112,40 @@ impl Worker {
 }
 
 impl Lease {
-    fn revision(&self) -> Option<u64> {
-        self.intent.upgrade().map(|i| i.load(Ordering::Acquire))
-    }
     fn priority(&self, now: Instant) -> Option<u8> {
         if self.retiring {
-            return self.check.filter(|t| *t <= now).map(|_| 2);
+            return self.check.filter(|t| *t <= now).map(|_| 3);
         }
-        let Some(revision) = self.revision() else {
+        let Some(intent) = self.intent.upgrade() else {
             return Some(0);
         };
+        let revision = intent.revision();
         if revision != self.seen {
-            return Some(if revision.is_multiple_of(2) { 0 } else { 1 });
+            return Some(if revision.is_multiple_of(2) { 0 } else { 2 });
         }
-        self.check.filter(|due| *due <= now).map(|_| 2)
+        if revision % 2 == 1 && intent.recheck.load(Ordering::Acquire) {
+            return Some(1);
+        }
+        self.check.filter(|due| *due <= now).map(|_| 3)
     }
-    fn apply(&mut self, revision: u64) -> Option<Reply> {
+
+    fn confirm_frozen(&mut self, changed: bool, recheck: bool) -> bool {
+        if changed && !self.freezer.pending() {
+            self.freezer.freeze()
+        } else if recheck {
+            self.freezer.verify_frozen()
+        } else {
+            self.freezer.frozen()
+        }
+    }
+
+    fn apply(&mut self, revision: u64, recheck: bool) -> Option<Reply> {
         let changed = self.seen != revision;
         self.seen = revision;
-        let state = if revision % 2 == 1 && changed && self.freezer.freeze() {
+        let wants_pause = revision % 2 == 1;
+        let state = if wants_pause && self.confirm_frozen(changed, recheck) {
             Actual::Paused
-        } else if !changed && revision % 2 == 1 && self.freezer.frozen() {
-            self.check = Some(Instant::now() + Duration::from_secs(2));
-            return None;
-        } else if !self.freezer.pending() || revision.is_multiple_of(2) && self.freezer.thaw() {
+        } else if !self.freezer.pending() || !wants_pause && self.freezer.thaw() {
             Actual::Running
         } else {
             Actual::Recovering
@@ -140,7 +177,7 @@ fn serve(rx: Receiver<()>, events: Sender<Reply>, pending: Pending) {
             .min_by_key(|(_, priority)| *priority)
             .map(|(i, _)| i)
         {
-            let Some(rev) = leases[index].revision() else {
+            let Some((revision, recheck)) = leases[index].intent.upgrade().map(|i| i.take()) else {
                 if leases[index].freezer.thaw() {
                     leases.swap_remove(index);
                 } else {
@@ -149,7 +186,7 @@ fn serve(rx: Receiver<()>, events: Sender<Reply>, pending: Pending) {
                 }
                 continue;
             };
-            if let Some(reply) = leases[index].apply(rev) {
+            if let Some(reply) = leases[index].apply(revision, recheck) {
                 if events.send(reply).is_err() {
                     break;
                 }
@@ -167,5 +204,45 @@ fn serve(rx: Receiver<()>, events: Sender<Reply>, pending: Pending) {
             Some(()) => leases.append(&mut pending.lock().unwrap()),
             None => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_updates_coalesce_and_rearm_during_a_check() {
+        let (tx, signals) = bounded(1);
+        let worker = Worker {
+            tx,
+            pending: Pending::default(),
+            events: crossbeam_channel::never(),
+        };
+        let intent = Intent::default();
+        intent.recheck(&worker);
+        assert!(signals.is_empty());
+        assert_eq!(intent.0.take(), (0, false));
+        intent.request(true, &worker);
+        assert_eq!(signals.try_recv(), Ok(()));
+        intent.recheck(&worker);
+        assert_eq!(signals.try_recv(), Ok(()));
+        for _ in 0..10 {
+            intent.recheck(&worker);
+        }
+        assert!(signals.is_empty());
+        assert_eq!(intent.0.take(), (1, true));
+
+        // Another update arrives while the worker is checking the first.
+        intent.recheck(&worker);
+        assert_eq!(signals.try_recv(), Ok(()));
+        assert_eq!(intent.0.take(), (1, true));
+        assert_eq!(intent.0.take(), (1, false));
+
+        intent.recheck(&worker);
+        intent.request(false, &worker);
+        assert_eq!(signals.try_recv(), Ok(()));
+        assert_eq!(intent.0.take(), (2, true));
+        assert_eq!(intent.0.take(), (2, false));
     }
 }

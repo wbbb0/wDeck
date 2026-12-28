@@ -186,15 +186,23 @@ impl State {
             }
         }
     }
-    pub fn members_changed(&mut self, task: &str) {
-        // During the grace period the wrapper can still exit. The freezer
-        // takes a fresh census when it actually executes the request.
+    pub fn accepts_processes(&self, task: &str, id: Option<Uuid>) -> bool {
+        self.runs.get(task).is_none_or(|run| Some(run.id) == id)
+    }
+
+    pub fn members_changed(&mut self, task: &str, tasks: &Tasks) {
         if let Some(run) = self
             .runs
             .get_mut(task)
             .filter(|run| run.intent.wants_pause())
         {
-            run.wake(&self.worker);
+            if can_pause_window(tasks, task) {
+                // The runtime's census can report a change the freezer has
+                // already verified. Recheck against the live scope and run.
+                run.intent.recheck(&self.worker);
+            } else {
+                run.wake(&self.worker);
+            }
         }
     }
 }

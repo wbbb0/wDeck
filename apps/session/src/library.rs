@@ -1452,9 +1452,12 @@ impl Core {
                     self.find_launch()?;
                 }
             }
-            Update::Processes(id, list) => {
-                self.pause.members_changed(&id);
-                self.tasks.groups.insert(id, list);
+            Update::Processes { task, run, members } => {
+                if !self.pause.accepts_processes(&task, run) {
+                    return Ok(());
+                }
+                self.tasks.groups.insert(task.clone(), members);
+                self.pause.members_changed(&task, &self.tasks);
                 self.find_launch()?;
                 self.cards();
             }

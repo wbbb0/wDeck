@@ -70,7 +70,7 @@ fn only_a_committed_departure_arms_the_timer() {
     }
     r.scene(false, start, true, false);
     s.runs.insert("game".into(), r);
-    s.members_changed("game");
+    s.members_changed("game", &Tasks::default());
     let r = s.runs.get_mut("game").unwrap();
     assert_eq!(r.due, Some(start + GRACE));
     r.scene(false, start + GRACE, true, false);
@@ -84,6 +84,80 @@ fn only_a_committed_departure_arms_the_timer() {
     assert!(s.awaiting_close("game"));
     s.forget("game");
     assert!(!s.awaiting_close("game"));
+}
+
+#[test]
+fn delayed_process_update_does_not_cancel_a_valid_freeze() {
+    let mut tasks = Tasks::default();
+    let owner = wdeck_launcher::ProcessIdentity {
+        pid: 23,
+        start_ticks: 100,
+    };
+    tasks.windows.push(wdeck_platform::WindowInfo {
+        window: 123,
+        pid: owner.pid,
+        pid_verified: true,
+        start_time: Some(owner.start_ticks),
+        app_id: 0,
+        class: String::new(),
+        title: String::new(),
+        transient_for: None,
+        kind: wdeck_platform::WindowKind::Normal,
+        override_redirect: false,
+        modal: false,
+        mapped: true,
+        supports_delete: false,
+        overlay: false,
+    });
+    for reply_first in [false, true] {
+        let mut state = State::new(PauseMode::Auto);
+        let mut run = Run {
+            id: Uuid::new_v4(),
+            ..Default::default()
+        };
+        let now = Instant::now();
+        run.scene(true, now, true, false);
+        run.scene(false, now, true, false);
+        assert_eq!(run.due.take(), Some(now + GRACE));
+        run.intent.request(true, &state.worker);
+        let reply = worker::Reply {
+            run: run.id,
+            revision: run.intent.revision(),
+            state: Actual::Paused,
+        };
+        if reply_first {
+            assert!(run.accept(&reply));
+        }
+        state.runs.insert("game".into(), run);
+        assert!(state.accepts_processes("game", Some(reply.run)));
+        assert!(!state.accepts_processes("game", Some(Uuid::new_v4())));
+        assert!(!state.accepts_processes("game", None));
+
+        // The freeze verified these members. Only the short-lived helper changed.
+        tasks.groups.insert(
+            "game".into(),
+            vec![
+                owner,
+                wdeck_launcher::ProcessIdentity {
+                    pid: 34,
+                    start_ticks: 110,
+                },
+            ],
+        );
+        state.members_changed("game", &tasks);
+        let run = state.runs.get_mut("game").unwrap();
+        if !reply_first {
+            assert!(run.accept(&reply));
+        }
+        assert!(run.intent.wants_pause());
+        assert!(run.paused);
+
+        tasks.groups.clear();
+        state.members_changed("game", &tasks);
+        let run = state.runs.get_mut("game").unwrap();
+        assert!(!run.intent.wants_pause());
+        assert!(!run.accept(&reply));
+    }
 }
 
 #[test]

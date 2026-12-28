@@ -73,7 +73,7 @@ impl GameFreezer {
     }
 
     fn freeze_with(&mut self, command: &mut Command) -> bool {
-        let Some(members) = self.verified_members() else {
+        let Some(members) = self.authority.verified_members(&self.scope) else {
             return false;
         };
         let Ok(mut pending) = self.scope.freeze_pending.try_lock() else {
@@ -106,7 +106,7 @@ impl GameFreezer {
             (guard.progress == FROZEN && active.files.is_frozen()).then_some(true)
         }) == Some(true)
         {
-            let current = self.verified_members();
+            let current = self.authority.verified_members(&self.scope);
             let active = self.active.as_mut().unwrap();
             active.confirmed = current.as_ref() == Some(&active.members);
             return self.frozen();
@@ -117,12 +117,23 @@ impl GameFreezer {
 
     /// Recheck the confirmed freeze and release it if any of its evidence changed.
     pub fn frozen(&mut self) -> bool {
+        self.check_frozen(false)
+    }
+
+    /// Revalidate ownership after a process update, including helpers outside the scope.
+    pub fn verify_frozen(&mut self) -> bool {
+        self.check_frozen(true)
+    }
+
+    fn check_frozen(&mut self, verify_ownership: bool) -> bool {
         let Some(active) = self.active.as_mut() else {
             return false;
         };
         if active.confirmed
             && active.guard.as_mut().is_some_and(Guard::running)
-            && self.authority.members_intact(&self.scope, &active.members)
+            && self
+                .authority
+                .members_intact(&self.scope, &active.members, verify_ownership)
             && active.files.is_frozen()
         {
             return true;
@@ -170,20 +181,25 @@ impl GameFreezer {
         *pending = false;
         true
     }
-
-    fn verified_members(&self) -> Option<Vec<ProcessIdentity>> {
-        match &self.authority {
-            Authority::Local(run) => verified_local_members(&self.scope, run),
-            Authority::Steam(proof) => proof.verified_members(&self.scope),
-        }
-    }
 }
 
 impl Authority {
-    fn members_intact(&self, scope: &OwnedScope, members: &[ProcessIdentity]) -> bool {
+    fn verified_members(&self, scope: &OwnedScope) -> Option<Vec<ProcessIdentity>> {
         match self {
-            Self::Local(run) => members_intact(scope, run, members),
-            Self::Steam(proof) => proof.verified_members(scope).as_deref() == Some(members),
+            Self::Local(run) => verified_local_members(scope, run),
+            Self::Steam(proof) => proof.verified_members(scope),
+        }
+    }
+
+    fn members_intact(
+        &self,
+        scope: &OwnedScope,
+        members: &[ProcessIdentity],
+        verify_ownership: bool,
+    ) -> bool {
+        match self {
+            Self::Local(run) if !verify_ownership => members_intact(scope, run, members),
+            _ => self.verified_members(scope).as_deref() == Some(members),
         }
     }
 }

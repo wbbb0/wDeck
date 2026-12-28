@@ -83,7 +83,11 @@ pub enum Update {
     GameStarted(String),
     InstallSubmitted(Option<&'static str>),
     SteamListSubmitted(crate::steam_list::Receipt, Option<&'static str>),
-    Processes(String, Vec<Process>),
+    Processes {
+        task: String,
+        run: Option<Uuid>,
+        members: Vec<Process>,
+    },
     Finished(String),
     Error(String, &'static str),
     RuntimeRejected(String, launch::LauncherError),
@@ -1251,7 +1255,11 @@ impl Runtime {
                     let current = desktop_groups.remove(&app.token).unwrap_or_default();
                     if current != app.last {
                         app.last = current.clone();
-                        let _ = tx.send(Update::Processes(key.clone(), current));
+                        let _ = tx.send(Update::Processes {
+                            task: key.clone(),
+                            run: None,
+                            members: current,
+                        });
                     }
                     if !app.last.is_empty() {
                         app.seen = true;
@@ -1313,7 +1321,11 @@ impl Runtime {
                     let changed = ids != game.last;
                     if changed {
                         game.last = ids.clone();
-                        let _ = tx.send(Update::Processes(key.clone(), ids));
+                        let _ = tx.send(Update::Processes {
+                            task: key.clone(),
+                            run: Some(game.handle.identity().run_id),
+                            members: ids,
+                        });
                     }
                     game.refresh_offer(key, changed || census_restored, &tx);
                     if game.last.is_empty() {
@@ -1717,12 +1729,16 @@ exit 0
                     assert_eq!(result, Ok(launch::EndDelivery::Complete));
                     saw_writer = true;
                 }
-                Update::Processes(_, ids) if exit == ExitFixture::Normal && !ids.is_empty() => {
+                Update::Processes { members, .. }
+                    if exit == ExitFixture::Normal && !members.is_empty() =>
+                {
                     saw_writer = true;
                 }
-                Update::Processes(_, ids) if exit == ExitFixture::DetachedWriter && !saw_writer => {
+                Update::Processes { members, .. }
+                    if exit == ExitFixture::DetachedWriter && !saw_writer =>
+                {
                     if let Ok(writer) = fs::read_to_string(game.join("入口/writer")) {
-                        if ids.iter().any(|p| p.pid.to_string() == writer.trim()) {
+                        if members.iter().any(|p| p.pid.to_string() == writer.trim()) {
                             saw_writer = true;
                             fs::write(game.join("入口/release"), "")?;
                         }

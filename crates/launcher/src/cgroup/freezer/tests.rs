@@ -55,19 +55,12 @@ fn guard_thaws_when_its_owner_is_killed() {
     assert!(wait_until(|| files.is_released().then_some(())).is_some());
 }
 
-#[test]
-#[ignore = "requires an isolated delegated cgroup-v2 unit and WDECK_MANAGED=1"]
-fn freezes_only_verified_members_and_recovers_if_the_guard_dies() {
+fn launch_fixture(script: &str) -> (tempfile::TempDir, crate::LaunchedGame) {
     let install = tempfile::tempdir().unwrap();
     let entry = install.path().join("launch");
-    fs::write(
-        &entry,
-        "#!/bin/sh\n/usr/bin/setsid /bin/sleep 12 &\n".to_owned()
-            + "child=$!\nprintf '%s\\n' \"$child\" > child\nwait \"$child\"\n",
-    )
-    .unwrap();
+    fs::write(&entry, script).unwrap();
     fs::set_permissions(entry, fs::Permissions::from_mode(0o700)).unwrap();
-    let mut game = launch(&LaunchSpec {
+    let game = launch(&LaunchSpec {
         install_id: Uuid::new_v4(),
         install_root: install.path().to_owned(),
         working_dir: None,
@@ -80,6 +73,16 @@ fn freezes_only_verified_members_and_recovers_if_the_guard_dies() {
         cgroup: None,
     })
     .unwrap();
+    (install, game)
+}
+
+#[test]
+#[ignore = "requires an isolated delegated cgroup-v2 unit and WDECK_MANAGED=1"]
+fn freezes_only_verified_members_and_recovers_if_the_guard_dies() {
+    let (install, mut game) = launch_fixture(concat!(
+        "#!/bin/sh\n/usr/bin/setsid /bin/sleep 12 &\n",
+        "child=$!\nprintf '%s\\n' \"$child\" > child\nwait \"$child\"\n",
+    ));
     let game_child = wait_until(|| {
         let value = fs::read_to_string(install.path().join("child")).ok()?;
         let pid = value.trim().parse().ok()?;
@@ -147,6 +150,64 @@ fn freezes_only_verified_members_and_recovers_if_the_guard_dies() {
     assert!(files.is_released());
     assert!(game.freezer().is_some());
     // Only this test's two launched processes are in this scope.
+    fs::write(path.join("cgroup.kill"), "1").unwrap();
+    game.wait().unwrap();
+}
+
+#[test]
+#[ignore = "requires an isolated delegated cgroup-v2 unit and WDECK_MANAGED=1"]
+fn revalidates_a_freeze_against_current_members_and_ownership() {
+    let (_install, mut game) = launch_fixture("#!/bin/sh\nexec /bin/sleep 12\n");
+    let mut freezer = game.freezer().unwrap();
+    let path = freezer.scope.path.clone();
+    let files = FreezeFiles::open(&freezer.scope).unwrap();
+    let token = game.identity().run_id.to_string();
+    let start_helper = |inside: bool| {
+        let child = Command::new("/bin/sleep")
+            .arg("12")
+            .env(GAME_TOKEN, &token)
+            .spawn()
+            .unwrap();
+        if inside {
+            fs::write(path.join("cgroup.procs"), child.id().to_string()).unwrap();
+        }
+        child
+    };
+
+    let mut old_helper = start_helper(true);
+    let before = game.processes().unwrap();
+    assert!(before.iter().any(|m| m.identity.pid == old_helper.id()));
+    old_helper.kill().unwrap();
+    old_helper.wait().unwrap();
+    let mut helper = start_helper(true);
+    let update = game.processes().unwrap();
+    assert!(update.iter().any(|m| m.identity.pid == helper.id()));
+    assert!(!update.iter().any(|m| m.identity.pid == old_helper.id()));
+    assert!(freezer.freeze_with(&mut reenter("guard_child")));
+    assert!(freezer.verify_frozen());
+    assert!(files.is_frozen());
+
+    // Another member changes after the freeze. The same recheck must release it.
+    helper.kill().unwrap();
+    helper.wait().unwrap();
+    let mut newer = start_helper(true);
+    assert!(!freezer.verify_frozen());
+    assert!(!freezer.pending());
+    assert!(files.is_released());
+
+    assert!(freezer.freeze_with(&mut reenter("guard_child")));
+    // Matching in-scope PIDs alone do not establish exclusive ownership.
+    let mut escaped = start_helper(false);
+    assert!(freezer.frozen());
+    assert!(!freezer.verify_frozen());
+    assert!(!freezer.pending());
+    assert!(files.is_released());
+    escaped.kill().unwrap();
+    escaped.wait().unwrap();
+    newer.kill().unwrap();
+    newer.wait().unwrap();
+    assert!(freezer.freeze_with(&mut reenter("guard_child")));
+    assert!(freezer.thaw());
     fs::write(path.join("cgroup.kill"), "1").unwrap();
     game.wait().unwrap();
 }

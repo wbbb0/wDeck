@@ -197,7 +197,9 @@ def exercise_sidebar(app, temporary):
         show(link, page)
         navigate(link, "b")
         ping(link, 711)
-        smoke.xd("mousemove", 867, 690, "mousedown", 1)
+        # The range hint for A precedes the reset hint in Control Center.
+        reset_point = (961, 685)
+        smoke.xd("mousemove", *reset_point, "mousedown", 1)
         ping(link, 712)
         smoke.xd("mouseup", 1)
         reset = expect(link, {"Adjust": dict(revision=71, key="brightness", value="35", control_generation=8)})
@@ -205,7 +207,7 @@ def exercise_sidebar(app, temporary):
 
         page["revision"] = 72
         show(link, page)
-        smoke.xd("mousemove", 867, 690, "mousedown", 1)
+        smoke.xd("mousemove", *reset_point, "mousedown", 1)
         navigate(link, "down")
         ping(link, 721)
         smoke.xd("mouseup", 1)

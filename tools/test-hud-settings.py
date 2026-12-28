@@ -22,11 +22,12 @@ send, read, xd = ui["send"], ui["read"], ui["xd"]
 def exercise(link, window, x, size, pages, output):
     width, height = size
     unit = min(width / 960, height / 536)
-    target = dict(window=window, task="settings", sidebar=False, generation=1)
+    task = "app:00000000-0000-4000-8000-000000000001"
+    target = dict(window=window, task=task, sidebar=False, generation=1)
     frame = dict(target=target, content=1)
     send(link, {"PrepareFrame": target})
     ui["frame_reply"](link, "FramePrepared", target)
-    send(link, {"Activation": dict(task="settings", active=True, visible=True, generation=1)})
+    send(link, {"Activation": dict(task=task, active=True, visible=True, generation=1)})
     send(link, {"Page": pages[0]})
     send(link, {"PresentFrame": frame})
     ui["frame_reply"](link, "FrameReady", frame)

@@ -2,7 +2,6 @@ use super::{
     stage::{matches_renamed, name, regular, Stage},
     *,
 };
-use crate::relocation::owned;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 
@@ -111,13 +110,40 @@ impl Parents {
         })
     }
 
+    // A rename updates its parent's stamp and can mask a simultaneous alias
+    // creation. Check each modified directory once, even on a partial stop.
+    // The original listing and newly published names have separate budgets.
+    fn check_names(
+        &self,
+        stage: &Stage,
+        committed: HashMap<&Path, Vec<&Path>>,
+        entries: usize,
+    ) -> Result<()> {
+        let mut budget = NameBudget {
+            entries_left: entries,
+            names_left: PATH_BYTES * 2,
+        };
+        let settle = Cancellation::default();
+        for (base, paths) in committed {
+            let dir = self.open(stage, base)?;
+            let names = budget.read(&dir, base, &settle)?;
+            for path in paths {
+                if !require_exact(&names, path).with_context(|| ConflictAt(path.into()))? {
+                    return Err(changed()).context(ConflictAt(path.into()));
+                }
+            }
+            self.open(stage, base)?;
+        }
+        Ok(())
+    }
+
     fn open(&self, stage: &Stage, path: &Path) -> Result<Dir> {
         let mut directory = stage.current_parent()?.child(&self.game)?;
         let mut base = PathBuf::new();
         let mut names = path.iter();
         loop {
             let info = directory.metadata()?;
-            owned(&info)?;
+            stage::directory_mode(&info, false)?;
             if self.stamps.get(&base) != Some(&Stamp::of(&info)) {
                 return Err(changed());
             }
@@ -188,28 +214,45 @@ impl Prepared {
             }
         }
         crate::tree::check_space(&self.stage.dir, 0, self.folder.index.limits.keep_free_bytes)?;
-        for change in &self.plan.changes {
-            cancel.check()?;
-            if change.action == Action::MergeDirectory {
-                continue;
-            }
-            let path = &change.destination;
-            check(path, *done)?;
-            cancel.check()?;
-            if let Some(watch) = &watch {
-                watch.changes.check()?;
-            }
-            let member = self.folder.index.member(change.member)?;
-            let source = self.folder.open_current()?.metadata_path(&member.path)?;
-            if member.stamp != Some(Stamp::of(&source)) || (source.is_file() && source.nlink() != 1)
-            {
-                return Err(changed());
-            }
-            self.stage
-                .install(change, &mut parents, cancel, done)
-                .with_context(|| ConflictAt(path.clone()))?;
+        let mut committed: HashMap<&Path, Vec<&Path>> = HashMap::new();
+        let result = self
+            .plan
+            .changes
+            .iter()
+            .try_for_each(|change| -> Result<()> {
+                cancel.check()?;
+                if change.action == Action::MergeDirectory {
+                    return Ok(());
+                }
+                let path = &change.destination;
+                check(path, *done)?;
+                cancel.check()?;
+                if let Some(watch) = &watch {
+                    watch.changes.check()?;
+                }
+                let member = self.folder.index.member(change.member)?;
+                let source = self.folder.open_current()?.metadata_path(&member.path)?;
+                if member.stamp != Some(Stamp::of(&source))
+                    || (source.is_file() && source.nlink() != 1)
+                {
+                    return Err(changed());
+                }
+                self.stage
+                    .install(change, &mut parents, cancel, done)
+                    .with_context(|| ConflictAt(path.clone()))?;
+                committed
+                    .entry(path.parent().ok_or_else(changed)?)
+                    .or_default()
+                    .push(path);
+                Ok(())
+            });
+        if !self.stage.review && !committed.is_empty() {
+            self.stage.review = true;
+            let entries = self.folder.index.limits.entries + done.added + done.directories;
+            parents.check_names(&self.stage, committed, entries)?;
+            self.stage.review = false;
         }
-        Ok(())
+        result
     }
 }
 
@@ -292,6 +335,9 @@ impl Stage {
                     return Err(changed());
                 }
                 self.dir.rename_exchange(&staged, &dir, leaf)?;
+                parents
+                    .stamps
+                    .insert(parent.to_owned(), Stamp::of(&dir.metadata()?));
                 dir.sync().and(self.dir.sync())?;
                 let restored = stamp(&self.dir, &staged)?;
                 if !matches_renamed(

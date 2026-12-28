@@ -75,6 +75,43 @@ fn stream(
     Ok(hash.finalize().into())
 }
 
+// A same-size rewrite can preserve coarse timestamps. Plan equality binds
+// ordered member identities, paths and lengths. Fold a fixed-width hash per
+// file in that order, without retaining one digest per index entry.
+pub(super) fn selected_digest(
+    folder: &Folder,
+    plan: &Preview,
+    cancel: &Cancellation,
+) -> Result<[u8; 32]> {
+    let source = folder.open_current()?;
+    let options = WorkOptions {
+        progress: cancel.progress.clone(),
+        ..Default::default()
+    };
+    let mut buffer = vec![0; 256 * 1024];
+    let mut hash = Sha256::new();
+    let mut bytes = 0;
+    for (i, change) in plan.changes.iter().enumerate() {
+        cancel.check()?;
+        let member = folder.index.member(change.member)?;
+        if member.bytes.is_none() {
+            continue;
+        }
+        hash.update(stream(
+            source.read_path(&member.path)?,
+            member.stamp.ok_or_else(changed)?,
+            &mut buffer,
+            cancel,
+            |chunk| {
+                bytes += chunk.len() as u64;
+                options.progress_with_total(WorkPhase::VerifySource, bytes, i, Some(plan.bytes));
+                Ok(())
+            },
+        )?);
+    }
+    Ok(hash.finalize().into())
+}
+
 // Never interrupt verification between an atomic exchange and its outcome.
 // Rename changes ctime, so the remaining stamp alone cannot prove content.
 pub(super) fn matches_renamed(
@@ -99,21 +136,52 @@ pub(super) fn matches_renamed(
     Ok(Stamp::of(&child.metadata()?) == observed && child.read_dir()?.next().is_none())
 }
 
+// Preview and publication use the same owner and mode policy. Traversing
+// an existing directory does not require modifying its direct children.
+pub(super) fn directory_mode(info: &Metadata, write: bool) -> Result<()> {
+    owned(info)?;
+    let required = if write { 0o700 } else { 0o500 };
+    if info.mode() & required != required {
+        return Err(problem(
+            Issue::UnsafePath,
+            "insufficient patch directory permissions",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn replacement_mode(info: &Metadata) -> Result<u32> {
+    owned(info)?;
+    if info.mode() & 0o7000 != 0 || info.mode() & 0o400 == 0 {
+        return Err(problem(
+            Issue::UnsafePath,
+            "unsafe patch target permissions",
+        ));
+    }
+    Ok(info.mode() & 0o777)
+}
+
+pub(super) fn staging_parent(plan: &Preview) -> Result<Dir> {
+    let parent = RootIdentity::open_local_dir(plan.game.parent().ok_or_else(changed)?)?;
+    directory_mode(&parent.metadata()?, true)?;
+    if parent.mount_id()? != plan.mount || !parent.supports_live_stamps() {
+        return Err(problem(
+            Issue::Unsupported,
+            "patch requires a local writable sibling",
+        ));
+    }
+    let game = parent.child(plan.game.file_name().ok_or_else(changed)?)?;
+    let info = game.metadata()?;
+    directory_mode(&info, false)?;
+    if Stamp::of(&info) != plan.game_stamp {
+        return Err(changed());
+    }
+    Ok(parent)
+}
+
 impl Stage {
     pub fn new(plan: &Preview) -> Result<Self> {
-        let parent = RootIdentity::open_local_dir(plan.game.parent().ok_or_else(changed)?)?;
-        owned(&parent.metadata()?)?;
-        if parent.mount_id()? != plan.mount || !parent.supports_live_stamps() {
-            return Err(problem(
-                Issue::Unsupported,
-                "patch requires a local writable sibling",
-            ));
-        }
-        let game = parent.child(plan.game.file_name().ok_or_else(changed)?)?;
-        owned(&game.metadata()?)?;
-        if Stamp::of(&game.metadata()?) != plan.game_stamp {
-            return Err(changed());
-        }
+        let parent = staging_parent(plan)?;
         check_space(&parent, plan.peak_bytes, 0)?;
         let path = plan
             .game
@@ -149,7 +217,7 @@ impl Stage {
         {
             return Err(changed());
         }
-        owned(&parent.metadata()?)?;
+        directory_mode(&parent.metadata()?, true)?;
         current.check_private()?;
         Ok(&self.parent)
     }
@@ -167,6 +235,7 @@ impl Stage {
             ..Default::default()
         };
         let mut copied = 0;
+        let mut selected = plan.selected_digest.map(|_| Sha256::new());
         let mut remaining = folder.index.limits.bytes;
         for (i, change) in plan.changes.iter().enumerate() {
             cancel.check()?;
@@ -191,17 +260,11 @@ impl Stage {
                     let (mode, original) = if let Some(expected) = change.previous {
                         let file = game.read_path(&change.destination)?;
                         let info = file.metadata()?;
-                        owned(&info)?;
-                        if info.mode() & 0o7000 != 0 {
-                            return Err(problem(
-                                Issue::UnsafePath,
-                                "special patch target permissions",
-                            ));
-                        }
+                        let mode = replacement_mode(&info)?;
                         remaining = remaining.checked_sub(info.len()).ok_or_else(limit)?;
                         let original =
                             stream(file, expected, &mut self.buffer, cancel, |_| Ok(()))?;
-                        (info.mode() & 0o777, Some(original))
+                        (mode, Some(original))
                     } else {
                         (0o644, None)
                     };
@@ -224,6 +287,9 @@ impl Stage {
                             Ok(())
                         },
                     )?;
+                    if let Some(hash) = &mut selected {
+                        hash.update(digest);
+                    }
                     output.set_permissions(Permissions::from_mode(mode))?;
                     output.sync_all()?;
                     self.dir.link_unnamed_file(&output, &leaf)?;
@@ -250,6 +316,9 @@ impl Stage {
             }
         }
         cancel.check()?;
+        if selected.map(|hash| hash.finalize().into()) != plan.selected_digest {
+            return Err(changed());
+        }
         options.progress_with_total(
             WorkPhase::Copy,
             copied,

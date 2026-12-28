@@ -1952,6 +1952,8 @@ impl Core {
         {
             self.focus.overlay = None;
         }
+        // A disconnected base can own a keyboard rectangle on a different host.
+        self.overlay_disconnected(role, epoch)?;
         if role.is_management() {
             self.lost_management(role)?;
             if failed_frame {
@@ -1964,7 +1966,6 @@ impl Core {
             return Ok(());
         }
         if role.is_layer() {
-            self.overlay_disconnected(role, epoch)?;
             if role == Role::Shell {
                 self.focus.forget_passive_shell();
                 self.cancel_passive_volume_indicator();

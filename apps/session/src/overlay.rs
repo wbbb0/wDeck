@@ -15,6 +15,35 @@ fn overlay_role(scene: &Scene) -> Option<Role> {
     scene.layer.as_ref().map(focus::Layer::host)
 }
 
+// An inert rectangle can survive a sidebar covering exactly the same base.
+// It never keeps an input grant alive or supplies an editor to a new task.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct EditorBounds {
+    base: focus::Target,
+    client: u64,
+    generation: u64,
+    token: u64,
+    edge: KeyboardEdge,
+}
+
+impl EditorBounds {
+    fn matches(&self, scene: &Scene, generation: u64, client: Option<u64>, window: Option<u32>) -> bool {
+        self.generation == generation && self.base == scene.base
+            && Some(self.client) == client && Some(self.base.window) == window
+    }
+
+    fn cover(&mut self, old: &focus::Target, next: &Scene, generation: u64) -> bool {
+        if self.generation.checked_add(1) != Some(generation)
+            || old != &self.base || next.base != self.base
+            || !next.active_host().is_some_and(Role::is_layer)
+        {
+            return false;
+        }
+        self.generation = generation;
+        true
+    }
+}
+
 struct Banner {
     toast: Toast,
     notice: Arc<Notice>,
@@ -43,6 +72,7 @@ pub(super) struct Overlays {
     toast_host: Option<Host>,
     hud_host: Option<Host>,
     hud: Option<HudView>,
+    editor: Option<EditorBounds>,
     rejected: Option<u64>,
     last_gesture: [u64; 2],
     promotion: Option<(u64, Arc<Notice>)>,
@@ -54,7 +84,7 @@ impl Overlays {
         history.record(now, SidebarBanner::None);
         Self {
             banner: None, history, recorded: SidebarBanner::None, toast_host: None,
-            hud_host: None, hud: None, rejected: None, last_gesture: [0; 2], promotion: None,
+            hud_host: None, hud: None, editor: None, rejected: None, last_gesture: [0; 2], promotion: None,
         }
     }
 
@@ -162,8 +192,62 @@ impl Core {
         self.record_banner()
     }
 
+    // Called only after the authenticated Editor / ManagementEditor checks.
+    // A change of edge must move an otherwise static HUD without a sample tick.
+    pub(super) fn editor_bounds(&mut self, role: Role, token: u64, edge: Option<KeyboardEdge>) -> Result<()> {
+        if !self.hud_enabled() || !role.is_builtin_app() {
+            return Ok(());
+        }
+        let Some(base) = self.focus.displayed_base().filter(|base|
+            base.role == Some(role) && self.ui.window(role) == Some(base.window))
+        else { return Ok(()) };
+        let Some(client) = self.ui.epoch(role) else { return Ok(()) };
+        let next = edge.filter(|_| token != 0).map(|edge| EditorBounds {
+            base: base.clone(), client, generation: self.focus.epoch, token, edge,
+        });
+        if self.overlays.editor != next {
+            self.overlays.editor = next;
+            self.sync_hud_host()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn release_editor_bounds(&mut self, role: Role, token: u64) -> Result<()> {
+        if self.overlays.editor.as_ref().is_some_and(|e| e.token == token && e.base.role == Some(role))
+            && self.hud_keyboard().is_some()
+        {
+            self.editor_bounds(role, token, None)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn hud_keyboard(&self) -> Option<KeyboardEdge> {
+        let editor = self.overlays.editor.as_ref()?;
+        let role = editor.base.role?;
+        editor.matches(self.focus.displayed_scene()?, self.focus.epoch,
+            self.ui.epoch(role), self.ui.window(role)).then_some(editor.edge)
+    }
+
+    fn holding_overlay_source(&self) -> bool {
+        !self.focus.confirmed && self.focus.displayed_scene().is_none()
+    }
+
     pub(super) fn sync_hud_host(&mut self) -> Result<()> {
-        let next = self.hud_view();
+        if let (Some(editor), Some(current), Some(scene)) = (
+            &mut self.overlays.editor, self.focus.current.as_ref(), self.focus.displayed_scene(),
+        ) {
+            editor.cover(&current.base, scene, self.focus.epoch);
+        }
+        let mut next = self.hud_view();
+        match &mut next {
+            // A sample can arrive between input retirement and presentation.
+            // Keep the old host's painted bounds only until its handoff.
+            Some(view) if self.holding_overlay_source() && self.overlays.editor.is_some() => {
+                view.keyboard = self.overlays.hud.as_ref().and_then(|old| old.keyboard);
+            }
+            Some(view) if view.keyboard.is_some() => {}
+            _ => self.overlays.editor = None,
+        }
         let changed = self.overlays.hud != next;
         self.overlays.hud = next;
         self.sync_overlay_content(false, changed)
@@ -182,7 +266,7 @@ impl Core {
         }
         // Before the candidate is presented the committed source still owns
         // its surface. Do not route an asynchronous sample to an unbound host.
-        let switching = !self.focus.confirmed && self.focus.displayed_scene().is_none();
+        let switching = self.holding_overlay_source();
         let host = self.overlay_host();
         let sidebar = self.focus.displayed_scene().is_some_and(|s|
             s.sidebar_host().is_some() || s.sidebar_over_switcher());
@@ -246,6 +330,10 @@ impl Core {
     }
 
     pub(super) fn overlay_disconnected(&mut self, role: Role, epoch: u64) -> Result<()> {
+        if self.overlays.editor.as_ref().is_some_and(|e| e.base.role == Some(role) && e.client == epoch) {
+            self.overlays.editor = None;
+            self.sync_hud_host()?;
+        }
         let old = Some(Host { role, epoch });
         if self.overlays.hud_host == old {
             self.overlays.hud_host = None;
@@ -393,6 +481,39 @@ mod tests {
     }
 
     #[test]
+    fn editor_occupancy_follows_only_the_same_covered_base_and_expires_on_reuse() {
+        let base = Target::ui(Role::App(ManagementKind::Game), 17, "game:one".into());
+        let editor = EditorBounds {
+            base: base.clone(), client: 9, generation: 40, token: 7, edge: KeyboardEdge::Top,
+        };
+        let shell = Scene { base: base.clone(), layer: Some(Layer::new(Role::Shell, 4, true)) };
+        let covered = Scene { base: base.clone(), layer: Some(Layer::new(Role::Switcher, 8, false)) };
+        assert!(editor.matches(&shell, 40, Some(9), Some(17)));
+        assert!(!editor.matches(&shell, 41, Some(9), Some(17)));
+        assert!(!editor.matches(&shell, 40, Some(10), Some(17)));
+        assert!(!editor.matches(&shell, 40, Some(9), Some(18)));
+        assert!(!editor.matches(&shell, 40, None, None));
+        let mut carried = editor.clone();
+        assert!(carried.cover(&base, &covered, 41));
+        assert!(carried.matches(&covered, 41, Some(9), Some(17)));
+        assert!(!carried.matches(&covered, 40, Some(9), Some(17)));
+        let nested = covered.with_sidebar(true).unwrap();
+        assert!(carried.cover(&base, &nested, 42));
+        assert!(!carried.cover(&base, &shell, 43));
+        assert!(!editor.clone().cover(&base, &covered, 42));
+        for different in [
+            Target::ui(Role::App(ManagementKind::Game), 17, "game:two".into()),
+            Target::ui(Role::Home, 17, base.task.clone()),
+            Target::ui(Role::App(ManagementKind::Game), 18, base.task.clone()),
+        ] {
+            let other = Scene { base: different.clone(), layer: covered.layer.clone() };
+            assert!(!editor.matches(&other, 40, Some(9), Some(17)));
+            assert!(!editor.clone().cover(&base, &other, 41));
+            assert!(!editor.clone().cover(&different, &covered, 41));
+        }
+    }
+
+    #[test]
     fn a_handoff_never_extends_the_banner_or_retargets_a_press() {
         let now = Instant::now();
         let n = |generation| Toast { id: "task".into(), generation, ..Toast::default() };
@@ -455,6 +576,30 @@ mod tests {
         core.show_volume_indicator(VolumeIndicator { percent: 40, muted: false })?;
         core.hide_toast()?;
         assert!(core.focus.passive_shell_visible());
+
+        // Exercise the real Home -> Editor -> Session -> Shell projection.
+        // This fixture is unmanaged: geometry must never reserve input.
+        core.set_hud_enabled(true)?;
+        core.ui.emit(Role::Home, Event::HomeTab(HomeTab::Library));
+        core.ui.emit(Role::Home, Event::Navigate(Nav::Search));
+        wait(&mut core, |c| c.hud_keyboard() == Some(KeyboardEdge::Bottom))?;
+        assert!(!core.has_internal_editor());
+        assert_eq!(core.overlays.hud_host, Some(shell));
+        let editor = core.overlays.editor.as_ref().unwrap().token;
+        // F -> space -> Fn -> Move on the existing primary keyboard.
+        for key in [Nav::Down, Nav::Down, Nav::Right, Nav::Right, Nav::A] {
+            core.ui.emit(Role::Home, Event::Navigate(key));
+        }
+        wait(&mut core, |c| c.hud_keyboard() == Some(KeyboardEdge::Top))?;
+        assert_eq!(core.overlays.editor.as_ref().unwrap().token, editor);
+        assert_eq!(core.overlays.hud.as_ref().unwrap().keyboard, Some(KeyboardEdge::Top));
+        core.ui.emit(Role::Home, Event::Navigate(Nav::B));
+        wait(&mut core, |c| c.hud_keyboard().is_none())?;
+        assert_eq!(core.overlays.hud.as_ref().unwrap().keyboard, None);
+        assert!(!core.has_internal_editor());
+        assert_eq!(core.focus.epoch, home);
+        core.ui.emit(Role::Home, Event::Navigate(Nav::B));
+        core.set_hud_enabled(false)?;
         core.local_banner("first", "one");
         let first = core.overlays.history.capture(home, 1,
             SidebarSource::QuickAccess { device: 3 }, Some(Instant::now()));

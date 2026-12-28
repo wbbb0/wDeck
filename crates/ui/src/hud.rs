@@ -3,7 +3,7 @@
 //! opens a window, injects input, or advances a frame or focus generation.
 use crate::{model, sync_rows, Deck, HudArea, HudData, HudReading, HudRect};
 use slint::{Image, Model, Rgba8Pixel, SharedPixelBuffer};
-use wdeck_protocol::{HudDock, HudEditor, HudItem, HudLayout, HudSample, HudView};
+use wdeck_protocol::{HudDock, HudEditor, HudItem, HudLayout, HudSample, HudView, KeyboardEdge};
 
 #[cfg(test)]
 mod tests;
@@ -101,6 +101,7 @@ fn same_readings(a: &HudView, b: &HudView) -> bool {
 fn same_display(a: &HudView, b: &HudView) -> bool {
     a.layout == b.layout
         && a.dock == b.dock
+        && a.keyboard == b.keyboard
         && items(a) == items(b)
         && history(a) == history(b)
         && same_readings(a, b)
@@ -137,6 +138,8 @@ pub(crate) fn project(view: &HudView) -> HudData {
         height: 10. + 22. * items.len().div_ceil(columns) as f32 + if vertical { 74. } else { 0. },
         right,
         bottom,
+        editor_visible: view.keyboard.is_some(),
+        editor_top: view.keyboard == Some(KeyboardEdge::Top),
         vertical,
         curve,
         scale_label,
@@ -150,6 +153,7 @@ pub(crate) fn preview(editor: &HudEditor) -> HudData {
         layout: editor.layout,
         items: editor.items.clone(),
         dock: HudDock::TopLeft,
+        keyboard: None,
         sample: HudSample {
             fps_tenths: Some(600),
             frame_us: Some(16_667),
@@ -198,7 +202,8 @@ impl State {
             (Some(old), Some(view)) if old.layout == view.layout && items(old) == items(view) => {
                 let mut data = w.get_hud();
                 let graph_changed = history(old) != history(view);
-                let mut replace = old.dock != view.dock || graph_changed;
+                let mut replace =
+                    old.dock != view.dock || graph_changed || old.keyboard != view.keyboard;
                 if !same_readings(old, view) {
                     let rows = items(view)
                         .iter()
@@ -211,6 +216,11 @@ impl State {
                 }
                 if replace {
                     (data.right, data.bottom) = dock_edges(view.dock);
+                    data.editor_visible = view.keyboard.is_some();
+                    // Keep the old edge while a top keyboard slides out.
+                    if let Some(edge) = view.keyboard {
+                        data.editor_top = edge == KeyboardEdge::Top;
+                    }
                     if graph_changed {
                         (data.curve, data.scale_label) = curve(history(view));
                     }

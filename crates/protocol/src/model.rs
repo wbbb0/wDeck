@@ -164,6 +164,9 @@ pub struct Status {
     pub auto_keyboard: bool,
     pub bottom_keyboard: bool,
     pub keyboard_routing: bool,
+    /// Report the editor's occupied edge even when input routing is disabled.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hud_enabled: bool,
     pub clock: String,
     /// Local day of week, Sunday = 0.
     pub weekday: Option<u8>,

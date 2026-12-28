@@ -117,6 +117,7 @@ impl Core {
             items: config.items(config.layout).to_vec(),
             dock: config.dock,
             sample: self.hud_sample(),
+            keyboard: self.hud_keyboard(),
         })
     }
 
@@ -143,7 +144,8 @@ impl Core {
             }
             return Ok(());
         }
-        let refresh_host = old.enabled != next.enabled
+        let visibility_changed = old.enabled != next.enabled;
+        let refresh_host = visibility_changed
             || next.enabled
                 && (old.layout != next.layout
                     || old.dock != next.dock
@@ -155,6 +157,9 @@ impl Core {
                 self.replay(SETTINGS);
             }
             return Ok(());
+        }
+        if visibility_changed {
+            self.status();
         }
         if settings {
             self.render_page(SETTINGS)?;

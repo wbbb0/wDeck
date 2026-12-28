@@ -711,7 +711,11 @@ impl Context {
         self.publish_editor();
     }
     fn publish_editor(&mut self) {
-        if self.active && self.status.keyboard_routing {
+        if self.active && self.role.is_builtin_app()
+            && (self.status.keyboard_routing || self.status.hud_enabled)
+        {
+            let visible = self.edit.is_some() && self.w.get_editor_keys();
+            let top = visible && self.w.get_keyboard_top();
             if self.role.is_management() {
                 let (revision, field) = match &self.edit {
                     Some(Edit::Field {
@@ -728,7 +732,8 @@ impl Context {
                     revision,
                     field,
                     token: self.editor_token,
-                    visible: revision != 0 && self.w.get_editor_keys(),
+                    visible: revision != 0 && visible,
+                    top: revision != 0 && top,
                 });
                 return;
             }
@@ -738,7 +743,8 @@ impl Context {
                 } else {
                     0
                 },
-                visible: self.edit.is_some() && self.w.get_editor_keys(),
+                visible,
+                top,
             });
         }
     }
@@ -1536,12 +1542,13 @@ impl Runtime {
                 event = Action::Render;
             }
             Action::Receive(Event::Status(status)) => {
-                let routing_started = status.keyboard_routing && !c.status.keyboard_routing;
+                let publish = (status.keyboard_routing && !c.status.keyboard_routing)
+                    || (status.hud_enabled && !c.status.hud_enabled);
                 let auto_ended = c.status.auto_keyboard && !status.auto_keyboard;
                 c.status = status;
                 if auto_ended && c.edit.is_some() && !c.editor_manual && c.w.get_editor_keys() {
                     c.editor_keyboard(false);
-                } else if routing_started && c.edit.is_some() {
+                } else if publish && c.edit.is_some() {
                     c.publish_editor();
                 }
                 window::status(&c.w, &c.status);

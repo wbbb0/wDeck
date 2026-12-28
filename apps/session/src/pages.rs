@@ -858,6 +858,15 @@ impl Core {
         }
         self.emit_page(r, Event::Page(p.map(Box::new)));
     }
+    fn saves_install(&self, role: Role, id: &str) -> Result<uuid::Uuid> {
+        let install = uuid::Uuid::parse_str(id)?;
+        ensure!(
+            role == SAVES && self.management_install(role) == Some(install),
+            "wrong Saves instance"
+        );
+        Ok(install)
+    }
+
     fn release_tool_view(&mut self, view: View) {
         match view {
             View::Repair(id) => self.release_repair(id),
@@ -925,6 +934,11 @@ impl Core {
             "wrong hidden games host"
         );
         ensure!(view.update_view() == (role == UPDATES), "wrong update host");
+        // A rejected Saves handoff must not revoke the current installation's
+        // grant. Validate before changing the step, and again on live refresh.
+        if let View::Saves(id) = &view {
+            self.saves_install(role, id)?;
+        }
         if view == View::SteamList {
             ensure!(role == STEAM_LIST, "wrong Steam list host");
             if self.pages.view(role).is_none() {
@@ -1075,9 +1089,7 @@ impl Core {
                 self.layout_result(effect)
             }
             Some(View::Saves(id)) => {
-                if role != SAVES
-                    || self.management_install(role) != Some(uuid::Uuid::parse_str(&id)?)
-                {
+                if self.saves_install(role, &id).is_err() {
                     return Ok(());
                 }
                 let Some(owner) = self.pages.archive else {
@@ -1281,11 +1293,7 @@ impl Core {
                 }
             }
             View::Saves(id) => {
-                let install = uuid::Uuid::parse_str(id)?;
-                ensure!(
-                    r == SAVES && self.management_install(r) == Some(install),
-                    "wrong Saves instance"
-                );
+                let install = self.saves_install(r, id)?;
                 if self.archive_available(id)? {
                     let page = self.archive_page(id)?;
                     self.pages.archive = self.archives.view_ref(install);

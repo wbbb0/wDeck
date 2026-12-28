@@ -31,9 +31,9 @@ impl FrameReader {
         Some(Self { app, wire })
     }
 
-    /// Presentation interval in ns. Drop this feed on any missed reply.
+    /// A measured presentation interval in ns. Drop this feed on `None`.
     pub fn interval_ns(&mut self) -> Option<u64> {
-        self.wire.interval(self.app, Instant::now() + WAIT).ok()
+        self.wire.observe_interval(self.app, Instant::now() + WAIT)
     }
 }
 

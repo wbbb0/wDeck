@@ -89,6 +89,9 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     let list_contact = std::cell::Cell::new(None);
     let keyboard_contact = std::cell::Cell::new(None);
     let on_window_event = move |event: &WindowEvent| {
+        if super::frame::blocked(event) {
+            return EventResult::PreventDefault;
+        }
         if let WindowEvent::Touch(touch) = event {
             // The Slint backend emulates one mouse. Never let another finger
             // or a cancelled contact commit a held main/bottom key.
@@ -265,6 +268,7 @@ pub fn run(role: Role, app: impl Application) -> Result<()> {
     link.listen();
     let c = Context {
         input_epoch: 0,
+        frame: Default::default(),
         w,
         role,
         task: role.task().into(),
@@ -474,7 +478,7 @@ pub fn timing(role: Role, event: &str) {
     );
 }
 
-fn mark_window(w: &Deck, role: Role, conn: &x11rb::rust_connection::RustConnection) -> Result<u32> {
+pub(super) fn window_id(w: &Deck) -> Result<u32> {
     let handle = w.window().window_handle();
     let key = match handle
         .window_handle()
@@ -485,6 +489,10 @@ fn mark_window(w: &Deck, role: Role, conn: &x11rb::rust_connection::RustConnecti
         RawWindowHandle::Xcb(h) => h.window.get(),
         _ => anyhow::bail!("requires X11"),
     };
+    Ok(key)
+}
+fn mark_window(w: &Deck, role: Role, conn: &x11rb::rust_connection::RustConnection) -> Result<u32> {
+    let key = window_id(w)?;
     let property = |name: &[u8], value: u32| -> Result<()> {
         let atom = conn.intern_atom(false, name)?.reply()?.atom;
         conn.change_property32(PropMode::REPLACE, key, atom, AtomEnum::CARDINAL, &[value])?

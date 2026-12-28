@@ -25,6 +25,7 @@ struct Client {
     tx: Sender<Event>,
     child: Child,
     seq: u64,
+    content: std::cell::Cell<u64>,
     failed: Arc<AtomicBool>,
     window: u32,
     private_surface: bool,
@@ -174,6 +175,7 @@ impl Clients {
                 tx,
                 socket,
                 seq: 0,
+                content: Default::default(),
                 failed,
                 spawned: Instant::now(),
                 probe: None,
@@ -249,8 +251,12 @@ impl Clients {
             false
         }
     }
+    pub fn content(&self, role: Role) -> Option<u64> {
+        self.active.get(&role).map(|c| c.content.get())
+    }
     pub fn emit(&self, role: Role, event: Event) {
         if let Some(c) = self.active.get(&role) {
+            c.content.set(event.frame_content(c.content.get()));
             if c.tx.try_send(event).is_err() && !c.failed.swap(true, Ordering::AcqRel) {
                 let _ = c.socket.shutdown(std::net::Shutdown::Both);
             }

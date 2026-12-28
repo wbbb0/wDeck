@@ -10,6 +10,7 @@ mod db;
 mod disk;
 mod file_tasks;
 mod focus;
+mod frame;
 mod gamepads;
 mod handheld;
 mod hardware;
@@ -186,6 +187,7 @@ struct Monitoring {
     departing_preview: Option<u64>,
     heartbeat: Option<PathBuf>,
     home_focused: bool,
+    frame: Option<frame::Plan>,
     sequence: u64,
     next: Option<Instant>,
     status: Option<Instant>,
@@ -219,7 +221,7 @@ impl Monitoring {
     }
 
     fn interactive(&self, managed: bool) -> bool {
-        !managed || self.sequence != 0
+        self.frame.is_none() && (!managed || self.sequence != 0)
     }
 
     fn accepts(&self, managed: bool, cmd: &Command) -> bool {
@@ -265,14 +267,14 @@ impl Monitoring {
         (notice, !can_wait && elapsed >= Duration::from_secs(15))
     }
 
-    fn can_publish(&self, managed: bool) -> bool {
+    fn can_publish(&self, managed: bool, home_frame: bool) -> bool {
         // Startup requires confirmed focus AND both exclusive device grabs.
         // Later disconnections use the reconnection grace period while keeping
         // the watchdog alive, so a running game does not lose the whole seat.
         self.home_focused
             && (self.sequence > 0
                 || !managed
-                || (self.seat.accepts_input() && self.controls_ready()))
+                || (home_frame && self.seat.accepts_input() && self.controls_ready()))
     }
 }
 #[cfg(test)]
@@ -298,6 +300,18 @@ mod monitoring_tests {
     }
 
     #[test]
+    fn exclusive_devices_and_focus_alone_cannot_publish_startup() {
+        let mut m = Monitoring {
+            home_focused: true,
+            ..Default::default()
+        };
+        m.controller_nodes.insert("inputplumber:xb360".into(), 1);
+        m.controller_nodes.insert("inputplumber:keyboard".into(), 2);
+        assert!(!m.can_publish(true, false));
+        assert!(!m.accepts(true, &Command::Open(Route::Add)));
+    }
+
+    #[test]
     fn no_launch_or_import_while_the_first_heartbeat_is_pending() {
         let mut m = Monitoring {
             home_focused: true,
@@ -309,13 +323,13 @@ mod monitoring_tests {
             action: GameAction::Play,
         };
         let add = Command::Open(Route::Add);
-        assert!(!m.can_publish(true));
+        assert!(!m.can_publish(true, true));
         assert!(m.accepts(true, &Command::Pong(1)));
         assert!(m.accepts(true, &Command::Online { window: 1 }));
         assert!(!m.accepts(true, &play) && !m.accepts(true, &add));
         assert!(m.accepts(false, &play));
         m.controller_nodes.insert("inputplumber:keyboard".into(), 2);
-        assert!(m.can_publish(true) && !m.accepts(true, &play));
+        assert!(m.can_publish(true, true) && !m.accepts(true, &play));
         m.sequence = 1;
         assert!(m.accepts(true, &play) && m.accepts(true, &add));
     }
@@ -352,20 +366,20 @@ mod monitoring_tests {
     #[test]
     fn readiness_waits_for_both_grabs_and_keeps_heartbeats_during_rebinding() {
         let mut m = Monitoring::default();
-        assert!(!m.can_publish(false));
+        assert!(!m.can_publish(false, false));
         m.home_focused = true;
-        assert!(m.can_publish(false));
-        assert!(!m.can_publish(true));
+        assert!(m.can_publish(false, false));
+        assert!(!m.can_publish(true, true));
         m.controller_nodes.insert("inputplumber:keyboard".into(), 1);
-        assert!(!m.can_publish(true));
+        assert!(!m.can_publish(true, true));
         m.controller_nodes.insert("inputplumber:xb360".into(), 2);
-        assert!(m.can_publish(true));
+        assert!(m.can_publish(true, true));
         m.power_failed = true;
-        assert!(!m.can_publish(true));
+        assert!(!m.can_publish(true, true));
         m.power_failed = false;
         m.sequence = 1;
         m.controller_nodes.remove("inputplumber:xb360");
-        assert!(m.can_publish(true) && !m.controls_ready());
+        assert!(m.can_publish(true, true) && !m.controls_ready());
         m.controller_nodes.insert("inputplumber:xb360".into(), 3);
         assert!(m.controls_ready());
     }
@@ -663,20 +677,21 @@ impl Core {
             self.local_banner("wDeck", &text);
         }
     }
-    fn checkpoint(&mut self) -> Result<()> {
-        if self.monitor.can_publish(self.managed)
+    fn checkpoint(&mut self, home_frame: bool) -> Result<()> {
+        if self.monitor.can_publish(self.managed, home_frame)
             && self.monitor.next.is_none_or(|t| t <= Instant::now())
         {
-            self.monitor.sequence += 1;
-            self.trace("heartbeat");
+            let sequence = self.monitor.sequence + 1;
             if let Some(path) = &self.monitor.heartbeat {
                 let tmp = path.with_extension("part");
                 fs::write(
                     &tmp,
-                    format!("{} {}\n", std::process::id(), self.monitor.sequence),
+                    format!("{} {}\n", std::process::id(), sequence),
                 )?;
                 fs::rename(tmp, path)?;
             }
+            self.monitor.sequence = sequence;
+            self.trace("heartbeat");
             self.monitor.next = Some(Instant::now() + Duration::from_secs(6));
             if self.monitor.sequence == 1 {
                 eprintln!("wDeck ready");
@@ -714,7 +729,8 @@ impl Core {
         self.keyboard_tick()?;
         self.sample_memory(false);
         self.refresh_focus_guard()?;
-        self.checkpoint()?;
+        self.check_frame_timeout()?;
+        self.checkpoint(false)?;
         self.idle_tick()?;
         self.refresh_game_input()?;
         self.release_unused_importer();
@@ -846,7 +862,9 @@ impl Core {
             let pause_due = self.pause.timer.as_ref().unwrap_or(&never);
             let preview = self.monitor.preview_timer.as_ref().unwrap_or(&never);
             let launched = self.monitor.launch_timer.as_ref().unwrap_or(&never);
-            let motion = self.monitor.motion.timer.as_ref().unwrap_or(&never);
+            // An animation timeout is not a first-frame acknowledgement.
+            let motion = self.monitor.motion.timer.as_ref()
+                .filter(|_| self.monitor.frame.is_none()).unwrap_or(&never);
             let keyboard = self.control.keyboard.events();
             let keyboard_exit = self.control.keyboard.exit.as_ref().unwrap_or(&never);
             crossbeam_channel::select! {
@@ -890,6 +908,7 @@ impl Core {
                                     // A new loss can arrive before the next periodic tick.
                                     self.check_controls();
                                 }
+                                self.release_frame_output()?;
                             },
                             wdeck_input::InputEvent::DeviceRemoved{device} => {
                                 self.monitor.input_history.invalidate();

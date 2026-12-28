@@ -21,11 +21,20 @@ def key(*keys):
         run("xdotool","key","--delay","35",k);time.sleep(.105)
 def active():
     return run("xdotool","getwindowfocus","getwindowname").removeprefix("wDeck · ")
+def ready(name):
+    roles = {"主页": "home", "文件管理": "files", "导入游戏": "import:idle",
+             "后台": "switcher", "全局侧边栏": "shell"}
+    # Focus can precede the first drawable update. Require the UI's commit
+    # receipt for this handoff before injecting the next ordinary command.
+    lines = (out/"smoke.log").read_bytes()[session_start:].rpartition(b"timing session request ")[2]
+    return f"timing {roles[name]} input-ready ".encode() in lines
+
+
 def wait(name,delay=6):
     until=time.monotonic()+delay
     while time.monotonic()<until:
         if p.poll() is not None: break
-        if active()==name:return
+        if active()==name and ready(name):return
         time.sleep(.06)
     print(run("xwininfo","-root","-tree"))
     raise AssertionError((name,active()))
@@ -38,6 +47,8 @@ def snap(name):
 def focused_pid():
     return int(run("xdotool","getwindowfocus","getwindowpid"))
 def start():
+    global session_start
+    session_start = (out/"smoke.log").stat().st_size
     return subprocess.Popen([binary,"--preview"],env=env,cwd=home,stderr=log,stdout=log)
 def stop():
     p.terminate();p.wait(timeout=10)
@@ -281,7 +292,9 @@ def importer_lifetime():
         until=time.monotonic()+4
         while time.monotonic()<until:
             lines=(out/"smoke.log").read_bytes()[offset:]
-            if f"timing {role} render ".encode() in lines.partition(b"timing session active ")[2]:
+            rendered, _, after = lines.partition(b"timing session frame-ready ")
+            if (f"timing {role} render ".encode() in rendered
+                    and f"timing {role} input-ready ".encode() in after.partition(b"timing session active ")[2]):
                 return
             time.sleep(.03)
         raise AssertionError(f"no active {role} frame")

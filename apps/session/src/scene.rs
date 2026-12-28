@@ -518,6 +518,7 @@ impl Core {
         self.go("home")
     }
     fn recover_scene(&mut self, scene: Scene) -> Result<()> {
+        self.cancel_frame();
         if !self.monitor.seat.checks_focus_timeout() {
             return Ok(());
         }
@@ -719,6 +720,7 @@ impl Core {
     }
     fn wait_for(&mut self, role: Role, task: &str, passive: bool) -> Result<()> {
         self.stop_layout_observation()?;
+        self.cancel_frame();
         self.remember_game_input();
         let owner = if passive {
             self.focus.base().and_then(|target| target.role)
@@ -844,6 +846,7 @@ impl Core {
         // BeginFocus closes the input gate. A passive banner uses Focus::banner
         // without changing the input generation and never comes through here.
         self.stop_layout_observation()?;
+        self.cancel_frame();
         self.remember_game_input();
         self.pages.cancel_sidebar_settings();
         self.keyboard_handoff(&mut scene);
@@ -1111,7 +1114,11 @@ impl Core {
                         keyboard_capture,
                     );
                     self.send_input(routes)?;
-                    self.send_input(command)?;
+                    if w.role.is_some() {
+                        self.prepare_frame(command)?;
+                    } else {
+                        self.send_input(command)?;
+                    }
                 }
             }
             X::FocusVerified {
@@ -1135,18 +1142,7 @@ impl Core {
                     }
                     return self.recover_scene(scene);
                 }
-                let retained = scene.switcher().is_some()
-                    && self.focus.current.as_ref().and_then(Scene::switcher) == scene.switcher();
-                let same_sidebar = retained
-                    && scene.sidebar_over_switcher()
-                    && self
-                        .focus
-                        .current
-                        .as_ref()
-                        .is_some_and(Scene::sidebar_over_switcher);
-                if let Some(scene) = self.focus.commit(generation) {
-                    self.activated(scene, retained, same_sidebar)?;
-                }
+                self.commit_scene(generation)?;
             }
             X::Failed {
                 generation,
@@ -1281,6 +1277,7 @@ impl Core {
             if !self.monitor.seat.checks_control_timeout() || self.monitor.sequence == 0 {
                 self.monitor.clear_control_loss();
             }
+            self.cancel_frame();
             if self.monitor.sequence == 0 {
                 self.monitor.home_focused = false;
             }
@@ -1588,12 +1585,11 @@ impl Core {
             self.retire_client(Role::Import);
         }
     }
-    fn activated(&mut self, s: Scene, retained: bool, same_sidebar: bool) -> Result<()> {
+    pub(super) fn activated(&mut self, s: Scene) -> Result<()> {
         if s.active_host().is_none() || s.base.role.is_some() {
             self.monitor.input_history.invalidate();
         }
         self.focus_guard.cancel();
-        self.trace("active");
         self.pause_committed(&s);
         self.ui.resources.focus(&s);
         let owner = s.owner();
@@ -1605,19 +1601,67 @@ impl Core {
         if self.launch_focused(&s.base.task) {
             self.sync_home_runs();
         }
-        if !self.monitor.home_focused
-            && self.monitor.seat.accepts_input()
-            && owner.role == Some(Role::Home)
+        if owner.role == Some(Role::Home)
+            && self.managed
+            && !self.ui.alive(Role::Bottom)
+            && !wdeck_launcher::gamescope_x86()
+            && std::path::Path::new("/usr/bin/armada-run-bottom").is_file()
         {
-            self.monitor.home_focused = true;
-            self.checkpoint()?;
-            if self.managed
-                && !wdeck_launcher::gamescope_x86()
-                && std::path::Path::new("/usr/bin/armada-run-bottom").is_file()
-            {
-                self.start_bottom();
+            self.start_bottom();
+        }
+        if owner.role.is_none() {
+            self.present_scene(&s)?;
+        }
+        if self.remove_after.contains(&Role::Files) && s.base.role != Some(Role::Files) {
+            self.retire_client(Role::Files);
+        }
+        // Retire the previous task only after the new binding is committed.
+        if let Some((_, old)) = self
+            .last_scene
+            .get(&Role::Import)
+            .filter(|(_, old)| s.base.role == Some(Role::Import) && *old != s.base.task)
+        {
+            self.workflow.dismiss_picker(old);
+            self.network.forget_ui(Role::Import);
+        }
+        if let Some(role) = s.base.role {
+            self.last_scene.insert(role, (s.active_host() == Some(role), s.base.task.clone()));
+        }
+        self.keyboard_focus(&s)?;
+        self.update_performance()?;
+        if let Some((epoch, close)) = self.control.close_after_focus.take() {
+            if epoch == generation && self.focus.epoch == generation {
+                self.send_close(close, true)?;
             }
         }
+        if let Some((epoch, action, at)) = self.monitor.pending_shortcut.take() {
+            if epoch == generation
+                && self.focus.epoch == generation
+                && at.elapsed() < Duration::from_millis(700)
+            {
+                self.shortcut(action)?;
+            }
+        }
+        self.refresh_volume_surface()?;
+        if self.focus.valid(generation, Role::Home) {
+            if let Some(id) = self.monitor.motion.take_restored_launch(generation) {
+                if self.game_launch_active(&id, Instant::now()) {
+                    self.wait_for_game(&id)?;
+                } else if self.application_launch_active(&id) {
+                    self.show_launch_card(&id, None);
+                    self.find_launch()?;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn present_scene(&mut self, s: &Scene) -> Result<()> {
+        let owner = s.owner();
+        let generation = self.focus.epoch;
+        let retained = s.switcher().is_some()
+            && self.focus.current.as_ref().and_then(Scene::switcher) == s.switcher();
+        let same_sidebar = retained && s.sidebar_over_switcher()
+            && self.focus.current.as_ref().is_some_and(Scene::sidebar_over_switcher);
         // Prepare the document before the active frame. Keep the compact
         // banner painted until the same window owns focus.
         let popup = self.pages.take_reader(generation).filter(|reader| {
@@ -1642,9 +1686,6 @@ impl Core {
         // A deep link retires Home's local dialogs and editor before Activation
         // can republish their input lease. A normal dismissal leaves them alone.
         let entering_settings = owner.role == Some(Role::Home) && self.enter_sidebar_settings()?;
-        if self.remove_after.contains(&Role::Files) && s.base.role != Some(Role::Files) {
-            self.retire_client(Role::Files);
-        }
         // Both hosts receive the status before the first active sidebar frame.
         if owner.role == Some(Role::Shell) || self.status.play_minutes.is_some() {
             self.status();
@@ -1669,14 +1710,6 @@ impl Core {
                     .map(|p| p.1.clone())
                     .unwrap_or_else(|| role.task().into())
             };
-            // A transition can replace the base while the switcher still owns focus.
-            if role == Role::Import {
-                if let Some((_, old)) = self.last_scene.get(&role).filter(|(_, old)| *old != task) {
-                    self.workflow.dismiss_picker(old);
-                    self.network.forget_ui(role);
-                }
-            }
-            self.last_scene.insert(role, (active, task.clone()));
             self.ui.emit(
                 role,
                 Event::Activation {
@@ -1756,38 +1789,9 @@ impl Core {
             Some(Role::Switcher) => {
                 self.cards();
                 self.sample_memory(true);
-                self.animate_switcher(&s, retained)?;
-                if generation != self.focus.epoch {
-                    return Ok(());
-                }
+                self.animate_switcher(s, retained)?;
             }
             _ => {}
-        }
-        self.keyboard_focus(&s)?;
-        self.update_performance()?;
-        if let Some((epoch, close)) = self.control.close_after_focus.take() {
-            if epoch == generation && self.focus.epoch == generation {
-                self.send_close(close, true)?;
-            }
-        }
-        if let Some((epoch, action, at)) = self.monitor.pending_shortcut.take() {
-            if epoch == generation
-                && self.focus.epoch == generation
-                && at.elapsed() < Duration::from_millis(700)
-            {
-                self.shortcut(action)?;
-            }
-        }
-        self.refresh_volume_surface()?;
-        if self.focus.valid(generation, Role::Home) {
-            if let Some(id) = self.monitor.motion.take_restored_launch(generation) {
-                if self.game_launch_active(&id, Instant::now()) {
-                    self.wait_for_game(&id)?;
-                } else if self.application_launch_active(&id) {
-                    self.show_launch_card(&id, None);
-                    self.find_launch()?;
-                }
-            }
         }
         Ok(())
     }
@@ -1817,6 +1821,7 @@ impl Core {
         } else if role == Role::Files {
             self.cancel_storage_pickers()?;
         }
+        let failed_frame = self.monitor.frame.as_ref().is_some_and(|plan| plan.host == role);
         let intended = self.intended_scene().cloned();
         let owns_input = intended.as_ref().and_then(Scene::active_host) == Some(role);
         if (role == Role::Shell && self.control.keyboard.holds_surface()) || owns_input {
@@ -1889,8 +1894,17 @@ impl Core {
                 }
                 self.deferred_toast = None;
             }
+            if failed_frame {
+                return self.abort_frame();
+            }
             if waiting.is_some() || owns_input {
                 self.resume()?;
+            }
+        } else if failed_frame {
+            self.abort_frame()?;
+            if role == Role::Home && self.waiting.is_none() {
+                self.ui.start(&self.paths.bin, role, &self.theme, &self.status)?;
+                self.library();
             }
         } else if let Some(task) = waiting.or(replace) {
             if role != Role::Home

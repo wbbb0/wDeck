@@ -223,7 +223,8 @@ impl Core {
             return self.refresh_pad_routes(None);
         }
         if self.control.keyboard.request_manual() {
-            return Ok(());
+            let id = self.control.keyboard.routing.capture.map(|g| g.id);
+            return self.refresh_pad_routes(id);
         }
         if let Some(editor) = self.control.keyboard.routing.editor {
             if self.focus.valid(self.focus.epoch, editor.role) {

@@ -20,6 +20,26 @@ impl State {
     }
 }
 
+/// Produced by the library worker. Keep the displayable directories tied
+/// to this scan, separate from the conservative, persisted protection set.
+#[derive(Default)]
+pub(crate) struct CatalogScan {
+    catalog: Option<SteamCatalog>,
+    locations: wdeck_browse::SteamLocations,
+}
+
+impl CatalogScan {
+    pub(crate) fn read(catalog: Option<SteamCatalog>) -> Self {
+        let available = catalog
+            .iter()
+            .flat_map(|scan| &scan.libraries)
+            .filter(|library| library.available)
+            .map(|library| library.root.as_path());
+        let locations = wdeck_browse::SteamLocations::discover(available);
+        Self { catalog, locations }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ScanState {
     visible: HashSet<uuid::Uuid>,
@@ -276,10 +296,16 @@ impl Core {
 
     pub(super) fn apply_catalog(
         &mut self,
-        catalog: Option<SteamCatalog>,
+        scan: CatalogScan,
         discovered: &wdeck_launcher::SteamRootDiscovery,
         manual: bool,
     ) -> Result<()> {
+        let CatalogScan { catalog, locations } = scan;
+        if self.workers.set_steam_locations(locations) {
+            for role in [Role::Files, Role::Import] {
+                self.ui.emit(role, Event::LocationsChanged);
+            }
+        }
         let previous_status = self.monitor.catalog.status().to_owned();
         let native = wdeck_launcher::gamescope_x86();
         let tracking = native && (self.tasks.present("steam") || self.run.steam_starting);
@@ -393,6 +419,43 @@ mod tests {
             &[],
             [source, target].into_iter()
         ));
+    }
+
+    #[test]
+    fn game_locations_use_only_this_scans_available_and_readable_libraries() {
+        let home = tempfile::tempdir().unwrap();
+        let present = home.path().join("present");
+        let offline = home.path().join("offline");
+        let missing = home.path().join("missing");
+        for root in [&present, &offline] {
+            std::fs::create_dir_all(root.join("steamapps/common")).unwrap();
+        }
+        std::fs::create_dir_all(missing.join("steamapps")).unwrap();
+        let mut catalog = sample(&[], false);
+        catalog.libraries = vec![
+            SteamLibrary {
+                root: offline,
+                available: false,
+            },
+            SteamLibrary {
+                root: missing,
+                available: true,
+            },
+            SteamLibrary {
+                root: present.clone(),
+                available: true,
+            },
+        ];
+        let scan = CatalogScan::read(Some(catalog));
+        assert_eq!(
+            scan.locations,
+            wdeck_browse::SteamLocations::discover([present.as_path()])
+        );
+        assert_ne!(scan.locations, wdeck_browse::SteamLocations::default());
+        assert_eq!(
+            CatalogScan::read(None).locations,
+            wdeck_browse::SteamLocations::default()
+        );
     }
 
     #[test]

@@ -544,7 +544,7 @@ impl Network {
                 if picker {
                     "选择"
                 } else {
-                    "发送到导入器"
+                    "作为游戏导入"
                 },
             ))
         }

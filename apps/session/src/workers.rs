@@ -1,5 +1,6 @@
 //! Bounded I/O lanes. A busy network mount must not delay input, device
 //! brightness changes or a separate local directory read.
+use crate::catalog::CatalogScan;
 use crate::pages::{proxy, SleepDialog};
 use crate::scene::PowerSeat;
 use crate::{audio, brightness, db::Paths};
@@ -13,8 +14,8 @@ use std::{fs, path::PathBuf, thread};
 use wdeck_browse::DesktopApp;
 use wdeck_device::{AudioStatus, AudioTarget, Device, LocalStatus, PairingScope, RadioStatus};
 use wdeck_launcher::{
-    RuntimeChoice, RuntimeDiagnostic, RuntimeFingerprint, SteamCatalog, SteamRoot,
-    SteamRootDiscovery, SteamRootState,
+    RuntimeChoice, RuntimeDiagnostic, RuntimeFingerprint, SteamRoot, SteamRootDiscovery,
+    SteamRootState,
 };
 use wdeck_protocol::*;
 mod backlight;
@@ -155,12 +156,7 @@ pub enum Update {
         epoch: u64,
         proof: Option<directory::PageProof>,
     },
-    Catalog(
-        Option<SteamCatalog>,
-        RuntimeDiagnostic,
-        SteamRootDiscovery,
-        bool,
-    ),
+    Catalog(CatalogScan, RuntimeDiagnostic, SteamRootDiscovery, bool),
     RuntimeChecked(Role, u64, Option<RuntimeFingerprint>),
     Applications(Vec<DesktopApp>),
     Proxy(u64, proxy::Reply),
@@ -430,8 +426,9 @@ impl Workers {
                         let runtime = root
                             .map(wdeck_launcher::runtime_diagnostic)
                             .unwrap_or_default();
-                        let catalog =
-                            root.and_then(|path| wdeck_launcher::discover_steam(path).ok());
+                        let catalog = CatalogScan::read(
+                            root.and_then(|path| wdeck_launcher::discover_steam(path).ok()),
+                        );
                         if wdeck_launcher::gamescope_x86()
                             && wdeck_launcher::steam_root_state() != steam.state
                         {
@@ -441,7 +438,12 @@ impl Workers {
                             );
                             steam.protection_complete = false;
                             steam.protected_roots.extend(latest.protected_roots);
-                            Update::Catalog(None, RuntimeDiagnostic::default(), steam, user)
+                            Update::Catalog(
+                                CatalogScan::default(),
+                                RuntimeDiagnostic::default(),
+                                steam,
+                                user,
+                            )
                         } else {
                             Update::Catalog(catalog, runtime, steam, user)
                         }
@@ -514,6 +516,10 @@ impl Workers {
             _ => return self.devices.queue(w),
         };
         tx.try_send(w).is_ok()
+    }
+
+    pub(super) fn set_steam_locations(&mut self, locations: wdeck_browse::SteamLocations) -> bool {
+        self.directories.set_steam_locations(locations)
     }
 
     pub fn browse(

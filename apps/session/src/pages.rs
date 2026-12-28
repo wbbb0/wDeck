@@ -26,6 +26,7 @@ mod wifi;
 use super::*;
 pub(super) use quick_layout::QuickLayout;
 pub(super) const SETTINGS: Role = Role::App(ManagementKind::Settings);
+pub(super) const GAME: Role = Role::App(ManagementKind::Game);
 use wdeck_device::{AudioStatus, PairingScope};
 use wdeck_layouts::LayoutEffect;
 
@@ -146,7 +147,12 @@ pub(super) enum View {
     Repair(uuid::Uuid),
     LibraryTransfer(uuid::Uuid),
     Remove(String),
-    SteamInstall(String),
+    SteamInstall {
+        id: String,
+        app: String,
+        position: u64,
+        root: Option<wdeck_launcher::SteamRoot>,
+    },
     SteamList,
     Saves(String),
     Layout(Option<String>),
@@ -818,10 +824,10 @@ impl Core {
         }
         let stack = self.pages.stacks.entry(role).or_default();
         let added = stack.last() != Some(&view);
-        let reuse = matches!(
+        let reuse = (matches!(
             view,
             View::Repair(_) | View::LibraryTransfer(_) | View::Saves(_)
-        )
+        ) || (role == GAME && matches!(view, View::Game(_) | View::Details(_))))
         .then(|| stack.iter().position(|entry| entry == &view))
         .flatten();
         if added {
@@ -915,7 +921,11 @@ impl Core {
                 let out = self.archives.back();
                 self.save_result(out)
             }
-            Some(View::Repair(id)) => self.repair_back(id),
+            Some(View::Repair(id)) if self.repair_install(role, id).is_some() => self.repair_back(id),
+            Some(View::Runtime(review)) => {
+                self.cancel_runtime_review(&review);
+                self.pop(role)
+            }
             Some(View::LibraryTransfer(_)) => self.transfer_back(),
             Some(View::SteamList) => self.steam_list_back(),
             Some(View::Import(ref id)) => {
@@ -988,9 +998,22 @@ impl Core {
         self.push(role, View::Shelf(tab))
     }
     pub(super) fn render_page(&mut self, r: Role) -> Result<()> {
+        if r == GAME && self.focus.valid(self.focus.epoch, GAME) {
+            if let Some(View::Runtime(review)) =
+                self.pages.stacks.get_mut(&r).and_then(|stack| stack.last_mut())
+            {
+                review.retire_stale_check(self.focus.epoch);
+            }
+        }
         let Some(view) = self.pages.view(r) else {
             return self.clear(r);
         };
+        if !self.game_view_live(r, &view) {
+            let expired = Page::new("game.expired", "此游戏已不可用")
+                .fields([Field::new("back", "返回").cancel()]);
+            self.present(r, view, expired);
+            return Ok(());
+        }
         if self.pages.layout == Some(r) {
             let retained = match &view {
                 View::Layout(owner) => self.layouts.retained_page(owner.as_deref(), false),
@@ -1030,7 +1053,7 @@ impl Core {
             View::Repair(id) => self.repair_page(*id),
             View::LibraryTransfer(id) => self.transfer_page(*id),
             View::Remove(id) => self.remove_page(&self.game(id)?),
-            View::SteamInstall(id) => self.steam_install_page(&self.game(id)?),
+            View::SteamInstall { id, .. } => self.steam_install_page(&self.game(id)?),
             View::SteamList => self.steam_list_page(),
             View::Device(section) => {
                 let ticket = self.pages.next();
@@ -1440,6 +1463,12 @@ impl Core {
         let Some((view, inner)) = self.pages.authorize(r, revision, key, &value) else {
             return Ok(());
         };
+        if r == GAME && !self.accepts_page_reply(r, self.focus.epoch) {
+            return Ok(());
+        }
+        if !self.game_view_live(r, &view) {
+            return if key == "back" { self.pop(r) } else { self.render_page(r) };
+        }
         if matches!(view, View::Import(_) | View::Saves(_)) && !self.admit_task() {
             self.inform("系统正忙，请稍后重试");
             return Ok(());
@@ -1468,7 +1497,6 @@ impl Core {
                         .registered_import(id)
                         .is_some_and(|g| g.id() == existing)
                     {
-                        self.go("home")?;
                         return self.game_action(existing, GameAction::Details);
                     }
                     return self.refresh_import();
@@ -1765,7 +1793,7 @@ impl Core {
                 }
                 Ok(())
             }
-            View::Game(id) | View::Details(id) | View::Remove(id) | View::SteamInstall(id) => {
+            View::Game(id) | View::Details(id) | View::Remove(id) | View::SteamInstall { id, .. } => {
                 self.game_field(r, id, key, value)
             }
             View::Repair(id) => self.repair_field(*id, key),

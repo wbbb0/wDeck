@@ -40,11 +40,10 @@ pub(super) enum Destination {
 impl Destination {
     fn legacy_views(self) -> Option<(Option<View>, View)> {
         Some(match self {
-            Self::Settings(_) => return None,
-            Self::Game(id) => (None, View::Game(id)),
-            Self::Layout(Some(id)) => (Some(View::Game(id.clone())), View::Layout(Some(id))),
+            Self::Settings(_) | Self::Game(_) => return None,
+            Self::Layout(Some(id)) => (None, View::Layout(Some(id))),
             Self::Layout(None) => (None, View::Layout(None)),
-            Self::Saves(id) => (Some(View::Game(id.clone())), View::Saves(id)),
+            Self::Saves(id) => (None, View::Saves(id)),
         })
     }
 
@@ -229,6 +228,12 @@ impl Core {
                 *cursor = device_cursor(device.section(), &self.pages.permits[&role].wire);
             }
             return self.open_management(ManagementKind::Settings, None, Some(target));
+        }
+        if let Destination::Game(id) = destination {
+            let Ok(install) = uuid::Uuid::parse_str(&id) else {
+                return Ok(());
+            };
+            return self.open_game_view(install, View::Game(id));
         }
         if self.window_for(Role::Home).is_none() {
             self.inform("设置窗口尚未就绪，请稍后重试");

@@ -264,8 +264,8 @@ impl Core {
     }
 
     pub(super) fn refresh_steam_details(&mut self) -> Result<()> {
-        for role in [Role::Home, Role::Shell] {
-            if let Some(View::Details(id) | View::SteamInstall(id)) = self.pages.view(role) {
+        for role in [Role::Home, Role::Shell, pages::GAME] {
+            if let Some(View::Details(id) | View::SteamInstall { id, .. }) = self.pages.view(role) {
                 if self.game(&id).is_ok_and(|g| g.steam.is_some()) {
                     self.render_page(role)?;
                 }

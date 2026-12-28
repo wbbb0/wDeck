@@ -3,6 +3,9 @@ use crate::pages::View;
 use run::{Start, Update};
 use wdeck_workflow::Outcome;
 
+pub(super) mod intent;
+use intent::{LaunchIntent, Step};
+
 pub(super) fn same_published_root(
     game: &db::Record,
     publication: &wdeck_storage::Published,
@@ -328,8 +331,20 @@ impl Core {
     pub(super) fn reload(&mut self) -> Result<()> {
         let games = db::list(&self.db)?;
         let refresh_disk = self.disk.active && games != self.games;
+        let refresh_game = self.management_install(pages::GAME).is_some_and(|id| {
+            self.games.iter().find(|game| game.install.id == id)
+                != games.iter().find(|game| game.install.id == id)
+        });
         self.maker_aliases = wdeck_workflow::makers::aliases(&self.db)?;
         self.games = games;
+        if self.monitor.launch_intent.as_ref().is_some_and(|intent| {
+            !self.games.iter().any(|record| intent.applies(record))
+        }) {
+            self.cancel_launch_intent();
+        }
+        if refresh_game && self.pages.view(pages::GAME).is_some() {
+            self.render_page(pages::GAME)?;
+        }
         self.monitor.playtime.recheck();
         self.protect_roots()?;
         if refresh_disk {
@@ -660,6 +675,9 @@ impl Core {
             _ => None,
         };
         let already_open = self.known_task(id);
+        if game_launch.is_some() && self.pending_launch.contains_key(id) {
+            return Ok(());
+        }
         // Resume the existing request even before the first process/window scan.
         if matches!(&action, Start::Desktop(..) | Start::Client)
             && self.pending_launch.contains_key(id)
@@ -742,12 +760,21 @@ impl Core {
         game.steam.is_some()
             && !game.hidden
             && !self.tasks.present(&game.id())
+            && !self.pending_launch.contains_key(&game.id())
+            && !self.disk.blocks(game.install.id)
+            && !self.transfers.blocks(game.install.id)
+            && !self.workflow.reserves_install(&game.install)
             && !self.steam_install_pending()
             && (!wdeck_launcher::gamescope_x86() || self.monitor.catalog.steam_root.is_some())
             && self.monitor.catalog.state(game) == catalog::State::Absent
     }
     pub(super) fn install_steam(&mut self, game: &db::Record) -> Result<()> {
-        let Some(app) = game.steam.clone().filter(|_| self.can_install(game)) else {
+        let Some(app) = game.steam.clone().filter(|_| {
+            self.accepts_page_reply(pages::GAME, self.focus.epoch)
+                && self.management_install(pages::GAME) == Some(game.install.id)
+                && self.games.iter().any(|record| record == game)
+                && self.can_install(game)
+        }) else {
             self.inform("安装状态已变化，请重新检查");
             return Ok(());
         };
@@ -814,12 +841,28 @@ impl Core {
         }
     }
     pub(super) fn game_action(&mut self, id: &str, action: GameAction) -> Result<()> {
-        let mut r = self.game(id)?;
+        self.game_action_inner(id, action, None)
+    }
+
+    fn game_action_inner(
+        &mut self,
+        id: &str,
+        action: GameAction,
+        continuation: Option<LaunchIntent>,
+    ) -> Result<()> {
+        let Ok(mut r) = self.game(id) else {
+            self.inform("游戏已不可用，请重新选择");
+            return Ok(());
+        };
         if self.disk.blocks(r.install.id) {
             self.inform("请先完成存储管理操作");
             return Ok(());
         }
         let home = Role::Home;
+        if self.transfers.blocks(r.install.id) && continuation.is_some() {
+            self.inform("请先完成此游戏的跨盘迁移");
+            return Ok(());
+        }
         if self.transfers.blocks(r.install.id) && action != GameAction::Details {
             return self.begin_transfer(r.install.id);
         }
@@ -891,6 +934,17 @@ impl Core {
                 }
             }
             GameAction::Play => {
+                let Some(source) = self.focus.active().filter(|target| {
+                    target.role.is_some_and(|role| self.accepts_page_reply(role, self.focus.epoch))
+                }) else {
+                    return Ok(());
+                };
+                if self.monitor.launch_intent.as_ref().is_some_and(|launch| {
+                    launch.repeated(&r, &source)
+                }) && !self.tasks.present(id) {
+                    return Ok(());
+                }
+                self.cancel_launch_intent();
                 if self.ending_task(id) {
                     return self.push(home, View::Activity(id.into()));
                 }
@@ -915,6 +969,13 @@ impl Core {
                 if self.tasks.present(id) || self.pending_backups.contains(id) {
                     return self.push(home, View::Activity(id.into()));
                 }
+                if self.pending_launch.contains_key(id) || self.dispatched.contains(id) {
+                    return Ok(());
+                }
+                if self.preparing_game(r.install.id) || self.archives.busy_for_repair(r.install.id) {
+                    self.inform("请先完成游戏准备或存档操作");
+                    return Ok(());
+                }
                 if r.install.runner.platform().is_some()
                     && self.library_game(&r).primary_action() != GameAction::Play
                 {
@@ -922,14 +983,20 @@ impl Core {
                     self.library();
                     return Ok(());
                 }
-                let first = r.last_played == 0
-                    && !self.pending_launch.contains_key(id)
-                    && self.layouts.needs_choice(&self.db, id)?;
+                let first = r.last_played == 0 && self.layouts.needs_choice(&self.db, id)?;
+                let at_home = source.role == Some(home);
+                let launch = continuation.unwrap_or_else(|| LaunchIntent::new(&r, source));
+                if first && matches!(launch.step, Some(Step::Layout | Step::Home)) {
+                    self.inform("启动布局已变化，请重新选择");
+                    return Ok(());
+                }
                 if let Some(app) = r.steam.clone() {
                     if !self.monitor.catalog.ready(&r) {
-                        self.push(home, View::Details(id.into()))?;
+                        self.open_game_view(r.install.id, View::Details(id.into()))?;
                     } else if first {
-                        return self.push(home, View::LaunchLayout(id.into()));
+                        return self.plan_launch(launch, Step::Layout);
+                    } else if !at_home {
+                        return self.plan_launch(launch, Step::Home);
                     } else {
                         self.launch(
                             id,
@@ -954,7 +1021,14 @@ impl Core {
                             self.control.runtime.installs.exact(fingerprint).is_none()
                         })
                     {
-                        return self.review_before_play(&r);
+                        if launch.step.is_some() {
+                            self.inform("运行器已变化，请重新确认启动");
+                            return Ok(());
+                        }
+                        return self.plan_launch(launch, Step::Runtime);
+                    }
+                    if !first && !at_home {
+                        return self.plan_launch(launch, Step::Home);
                     }
                     match pin_for_launch(&mut r, self.control.runtime.recommended()) {
                         Some(true) if !first => self.save_game(&r)?,
@@ -968,7 +1042,7 @@ impl Core {
                         }
                     }
                     if first {
-                        return self.push(home, View::LaunchLayout(id.into()));
+                        return self.plan_launch(launch, Step::Layout);
                     }
                     let policy = wdeck_archive_ui::policy(&self.db, r.install.id)?;
                     let ticket = self.runner_ticket(&r)?;
@@ -984,7 +1058,7 @@ impl Core {
                     )?;
                 }
             }
-            GameAction::Details => self.push(home, View::Details(id.into()))?,
+            GameAction::Details => self.open_game_view(r.install.id, View::Details(id.into()))?,
             GameAction::Profile => self.push(home, View::Layout(Some(id.into())))?,
             GameAction::Saves if r.steam.is_none() => self.push(home, View::Saves(id.into()))?,
             GameAction::Saves => self.inform("Steam 游戏使用客户端管理的存档"),
@@ -999,7 +1073,7 @@ impl Core {
                 )?;
                 self.import_result(out, true)?;
             }
-            GameAction::Settings => self.push(home, View::Game(id.into()))?,
+            GameAction::Settings => self.open_game_view(r.install.id, View::Game(id.into()))?,
             GameAction::Remove
                 if self.tasks.present(id) || self.pending_launch.contains_key(id) =>
             {
@@ -1008,7 +1082,10 @@ impl Core {
             GameAction::Remove if self.workflow.editing(&r.install.id) => {
                 self.inform("请先结束资料编辑")
             }
-            GameAction::Remove => self.push(home, View::Remove(id.into()))?,
+            GameAction::Remove if self.focus.valid(self.focus.epoch, home) => {
+                self.push(home, View::Remove(id.into()))?
+            }
+            GameAction::Remove => self.open_game_view(r.install.id, View::Remove(id.into()))?,
             GameAction::Restore => {
                 if r.hidden {
                     db::set_hidden(&self.db, id, false)?;
@@ -1579,10 +1656,7 @@ impl Core {
             }
             Update::RuntimeRejected(task, error) => {
                 let pending = self.pending_launch.contains_key(&task);
-                let home = self
-                    .focus
-                    .active()
-                    .is_some_and(|target| target.role == Some(Role::Home));
+                let waiting = self.waiting_game() == Some(task.as_str());
                 let matches_page = match self.pages.view(Role::Home) {
                     None => true,
                     Some(View::Details(id) | View::Game(id) | View::Activity(id)) => id == task,
@@ -1590,10 +1664,12 @@ impl Core {
                 };
                 self.runtime(Update::Error(task.clone(), run::reason(error)))?;
                 self.workers.queue(Work::Scan);
-                if pending && home && matches_page {
+                if pending && waiting && matches_page {
                     let game = self.game(&task);
                     if let Ok(game) = game {
-                        self.review_before_play(&game)?;
+                        // A rejection is a settled request. A later review may
+                        // change the pin, never resume that request.
+                        self.start_review(Role::Home, &game)?;
                     }
                 }
                 return Ok(());
@@ -1749,7 +1825,7 @@ impl Core {
     fn refresh_save_summary(&mut self, install: uuid::Uuid) -> Result<()> {
         self.invalidate_usage(install)?;
         let id = install.to_string();
-        for role in [Role::Home, Role::Shell] {
+        for role in [Role::Home, Role::Shell, pages::GAME] {
             if self.pages.view(role) == Some(View::Details(id.clone())) {
                 self.render_page(role)?;
             }

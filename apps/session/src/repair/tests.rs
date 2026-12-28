@@ -207,7 +207,8 @@ fn covering_a_read_keeps_the_inspection_and_its_protection() -> Result<()> {
             id,
             Draft {
                 id,
-                home: Some(1),
+                owner: pages::GAME,
+                client: Some(1),
                 kind: Kind::Entry,
                 record: f.record.clone(),
                 picker: None,
@@ -223,6 +224,10 @@ fn covering_a_read_keeps_the_inspection_and_its_protection() -> Result<()> {
         ..Default::default()
     };
     state.covered(id);
+    assert!(state.drafts[&id].belongs_to(pages::GAME, Some(1), f.record.install.id));
+    assert!(!state.drafts[&id].belongs_to(Role::Home, Some(1), f.record.install.id));
+    assert!(!state.drafts[&id].belongs_to(pages::GAME, Some(2), f.record.install.id));
+    assert!(!state.drafts[&id].belongs_to(pages::GAME, Some(1), Uuid::new_v4()));
     assert!(matches!(state.drafts[&id].stage, Stage::Checking));
     assert!(state.blocks(f.record.install.id));
     assert!(!state.blocks(Uuid::new_v4()));
@@ -242,7 +247,8 @@ fn covering_a_confirmation_revokes_it_even_if_the_user_returns_before_completion
             id,
             Draft {
                 id,
-                home: Some(1),
+                owner: pages::GAME,
+                client: Some(1),
                 kind: Kind::Entry,
                 record: f.record.clone(),
                 picker: None,

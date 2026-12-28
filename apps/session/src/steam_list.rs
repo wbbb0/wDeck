@@ -892,12 +892,10 @@ impl Core {
         if let ("list-game-details", Screen::Detail(app)) = (key, &self.steam_list.screen) {
             let id = db::steam_id(&app.to_string());
             if let Some(record) = self.games.iter().find(|g| Some(g.install.id) == id) {
-                let view = if record.hidden {
-                    View::Hidden
-                } else {
-                    View::Details(record.id())
-                };
-                return self.push(Role::Home, view);
+                if record.hidden {
+                    return self.push(Role::Home, View::Hidden);
+                }
+                return self.open_game_view(record.install.id, View::Details(record.id()));
             }
         }
         if key == "list-pick"

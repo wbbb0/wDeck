@@ -199,6 +199,7 @@ struct Monitoring {
     launch_gate: library::LaunchGate,
     launch_timer: Option<Receiver<Instant>>,
     game_launches: HashMap<String, library::GameLaunch>,
+    launch_intent: Option<library::intent::LaunchIntent>,
     home_runs: HashMap<String, GameState>,
     last_scan: Option<Instant>,
     catalog: catalog::ScanState,

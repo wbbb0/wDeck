@@ -188,6 +188,29 @@ fn storage_actor_archive_replies_follow_the_install_and_generation() -> Result<(
 #[test]
 #[ignore = "needs isolated Xvfb, network namespace and built Home"]
 fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()> {
+    fn page(core: &Core) -> &Page {
+        &core.pages.permits[&GAME].wire
+    }
+    fn press(core: &mut Core, key: &str) -> Result<()> {
+        let page = page(core);
+        assert!(page.accepts(page.revision, key, ""), "missing {key} on {}", page.id);
+        core.field(GAME, page.revision, key, String::new())
+    }
+    // Only the final compositor acknowledgement is simulated. Exercise the
+    // actual instance registry, per-window stack and page permissions.
+    fn focus_game(core: &mut Core, window: u32) -> Result<String> {
+        let (role, task, _, _) = core.waiting.take().context("missing Game destination")?;
+        assert_eq!(role, GAME);
+        core.focus.current = Some(crate::focus::Scene {
+            base: crate::focus::Target::ui(GAME, window, task.clone()),
+            layer: None,
+        });
+        core.focus.phase = crate::focus::Phase::Idle;
+        core.focus.confirmed = true;
+        core.present_management(GAME, &task)?;
+        Ok(task)
+    }
+
     ensure!(enabled("WD_ISOLATED"), "isolated check only");
     let temp = tempfile::tempdir()?;
     let (tx, _signals) = crossbeam_channel::unbounded();
@@ -197,17 +220,29 @@ fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()
     let second = publish_named(&mut core, "Second")?;
     let replacement = first.install.root.join("other");
     fs::copy(first.install.root.join("launch"), &replacement)?;
-    core.start_repair(HOME, first.clone(), repair::Kind::Entry)?;
-    let a = core.pages.view(HOME);
+    core.game_action(&first.id(), GameAction::Details)?;
+    let first_task = focus_game(&mut core, 1)?;
+    press(&mut core, "repair-entry")?;
+    let a = core.pages.view(GAME);
+    let old_revision = page(&core).revision;
     press(&mut core, "choose")?;
     let ticket = core
         .pending_files
         .as_ref()
         .and_then(|(pick, _)| *pick)
         .context("missing repair ticket")?;
-    core.start_repair(HOME, second.clone(), repair::Kind::Entry)?;
-    let b = core.pages.view(HOME);
+    let (draft, install) = core.repair_picker_owner(ticket).context("missing draft")?;
+    assert_eq!(Some(View::Repair(draft)), a);
+    assert_eq!(install, first.install.id);
+    core.game_action(&second.id(), GameAction::Details)?;
+    let second_task = focus_game(&mut core, 2)?;
+    assert_ne!(first_task, second_task);
+    assert!(core.start_repair(GAME, first.clone(), repair::Kind::Entry).is_err());
+    press(&mut core, "repair-entry")?;
+    let b = core.pages.view(GAME);
     assert_ne!(a, b);
+    core.field(GAME, old_revision, "choose", String::new())?;
+    assert_eq!(core.pages.view(GAME), b);
     core.repair_selection(
         ticket,
         Some(PickedPath {
@@ -218,6 +253,7 @@ fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()
     )?;
     assert!(core.repairing(first.install.id));
     assert!(!core.repairing(second.install.id));
+    assert!(core.repair_picker_owner(ticket).is_none());
     assert!(!core.archive_available(&first.id())?);
     press(&mut core, "choose")?;
     let other = core
@@ -239,16 +275,20 @@ fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()
     );
     let result = core.repair.receive.recv_timeout(WAIT)?;
     core.repair_complete(result)?;
-    assert_eq!(core.pages.view(HOME), b);
+    assert_eq!(core.pages.view(GAME), b);
     assert!(core.repairing(first.install.id));
     assert!(page(&core).field("check").is_some());
-    core.start_repair(HOME, first.clone(), repair::Kind::Entry)?;
-    assert_eq!(core.pages.view(HOME), a);
-    assert_eq!(core.pages.stacks[&HOME].len(), 2);
+    core.go(&first_task)?;
+    assert_eq!(focus_game(&mut core, 1)?, first_task);
+    assert_eq!(core.pages.view(GAME), a);
+    assert_eq!(core.pages.stacks[&GAME].len(), 2);
     press(&mut core, "apply")?;
-    core.start_repair(HOME, second, repair::Kind::Entry)?;
-    core.back(HOME)?;
-    assert_eq!(core.pages.view(HOME), a);
+    core.go(&second_task)?;
+    assert_eq!(focus_game(&mut core, 2)?, second_task);
+    assert_eq!(core.pages.view(GAME), b);
+    core.go(&first_task)?;
+    assert_eq!(focus_game(&mut core, 1)?, first_task);
+    assert_eq!(core.pages.view(GAME), a);
     assert!(core.repairing(first.install.id));
     let result = core.repair.receive.recv_timeout(WAIT)?;
     core.repair_complete(result)?;
@@ -264,9 +304,9 @@ fn storage_actor_repair_read_survives_cover_but_approval_does_not() -> Result<()
     core.cancel_storage_pickers()?;
     core.repair_selection(ticket, None)?;
     assert!(core.pending_files.is_none());
-    assert_eq!(core.pages.view(HOME), a);
-    core.forget_page_client(HOME)?;
-    assert!(core.pages.view(HOME).is_none());
+    assert_eq!(core.pages.view(GAME), a);
+    core.forget_page_client(GAME)?;
+    assert!(core.pages.view(GAME).is_none());
     core.pages.root_picker = true;
     core.pending_files = Some((Some(Pick::Root), temp.path().to_owned()));
     core.pages.layout = Some(HOME);

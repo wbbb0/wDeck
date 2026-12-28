@@ -84,7 +84,19 @@ impl SteamPatchTarget {
         drop(mounts);
         let (build, manifest) =
             scan.check_manifests(&mut libraries, id, &location, &directory, &stopped)?;
-        let info = appinfo::read_info_limited(steam_root, &BTreeSet::from([id]), &stopped);
+        // Probe the exact shard even if its parent is missing. Its appearance
+        // can supersede the monolithic record before verification finishes.
+        let info = appinfo::read_info_limited_with(
+            &BTreeSet::from([id]),
+            &stopped,
+            || true,
+            |path| match libraries[0].observe_file(path) {
+                Ok((file, _)) => Ok(Some(file)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
+            },
+        )
+        .map_err(|_| UNKNOWN)?;
         if !info
             .get(&id)
             .is_some_and(|info| info.kind != appinfo::Kind::Other)
@@ -119,7 +131,9 @@ impl SteamPatchTarget {
         &self.build
     }
 
-    /// Repeat at every boundary with the currently discovered Steam root.
+    /// Evidence is checked sequentially, not as an atomic filesystem snapshot.
+    /// Revalidate with the current Steam root at every boundary, including
+    /// immediately before publishing.
     /// Use the returned pinned handle for relative access, not a path reopen.
     pub fn revalidate(&self, steam_root: &Path) -> Result<File> {
         self.revalidate_cancellable(steam_root, &|| false)
@@ -225,18 +239,26 @@ impl Library {
         Ok(file)
     }
 
-    fn read(&mut self, name: &Path, max: usize, scan: &mut Scan) -> io::Result<(Vec<u8>, Stamp)> {
+    fn observe_file(&mut self, name: &Path) -> io::Result<(File, Stamp)> {
         let file = open(Some(&self.directory), name, libc::O_RDONLY).inspect_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
                 self.watched.push((name.to_owned(), None));
             }
         })?;
         let meta = file.metadata()?;
-        if !meta.is_file() || meta.nlink() != 1 || scan.files == 8192 {
+        if !meta.is_file() || meta.nlink() != 1 {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let stamp = Stamp::from(&meta);
         self.watched.push((name.to_owned(), Some(stamp.clone())));
+        Ok((file, stamp))
+    }
+
+    fn read(&mut self, name: &Path, max: usize, scan: &mut Scan) -> io::Result<(Vec<u8>, Stamp)> {
+        if scan.files == 8192 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let (file, stamp) = self.observe_file(name)?;
         let bytes = read_file_bounded(file, max.min(128 * 1024 * 1024 - scan.bytes))?;
         scan.files += 1;
         scan.bytes += bytes.len();

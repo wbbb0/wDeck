@@ -349,6 +349,86 @@ fn reading_appinfo(lib: &Library) -> bool {
 }
 
 #[test]
+fn rechecks_open_appinfo_after_atomic_game_to_tool_replacement() {
+    use std::cell::Cell;
+
+    let lib = Library::new();
+    let target = lib.capture().unwrap();
+    let replacement = lib.root.join("tool.vdf");
+    fs::write(&replacement, binary_info(&[(42, "Tool", "Test")])).unwrap();
+    let changed = Cell::new(false);
+    let result = target.revalidate_cancellable(&lib.root, &|| {
+        if !changed.get() && reading_appinfo(&lib) {
+            fs::rename(&replacement, lib.root.join("appcache/appinfo.vdf")).unwrap();
+            changed.set(true);
+        }
+        false
+    });
+    assert!(changed.get());
+    assert!(lib.capture().is_err());
+    assert_eq!(result.unwrap_err(), LauncherError::SteamLibraryChanged);
+}
+
+#[test]
+fn rechecks_missing_and_unclassified_shards_used_for_appinfo_fallback() {
+    use std::cell::Cell;
+
+    // AppID 42 maps to shard 5c. A non-game summary needs no payload.
+    let mut tool = Vec::new();
+    for word in [
+        0x0756442a_u32,
+        1,
+        0x5c,
+        256,
+        1,
+        57,
+        0,
+        0,
+        0,
+        0,
+        0,
+        42,
+        0,
+        0,
+        41,
+    ] {
+        tool.extend_from_slice(&word.to_le_bytes());
+    }
+    tool.extend_from_slice(&[0; 37]);
+    tool.extend_from_slice(&2_u32.to_le_bytes());
+    for state in ["no directory", "missing", "unclassified"] {
+        let lib = Library::new();
+        let dir = lib.root.join("appcache/appinfo");
+        let shard = dir.join("appinfo_5c.vdf");
+        if state != "no directory" {
+            fs::create_dir(&dir).unwrap();
+        }
+        if state == "unclassified" {
+            fs::write(&shard, b"no summary").unwrap();
+        }
+        let replacement = lib.root.join("tool.vdf");
+        fs::write(&replacement, &tool).unwrap();
+        let target = lib.capture().unwrap();
+        let changed = Cell::new(false);
+        let result = target.revalidate_cancellable(&lib.root, &|| {
+            if !changed.get() && reading_appinfo(&lib) {
+                fs::create_dir_all(&dir).unwrap();
+                fs::rename(&replacement, &shard).unwrap();
+                changed.set(true);
+            }
+            false
+        });
+        assert!(changed.get(), "{state}");
+        assert!(discover_steam(&lib.root).unwrap().games.is_empty());
+        assert_eq!(
+            result.unwrap_err(),
+            LauncherError::SteamLibraryChanged,
+            "{state}"
+        );
+    }
+}
+
+#[test]
 fn rechecks_common_existing_and_absent_installations_after_appinfo() {
     use std::cell::Cell;
     for change in ["existing", "absent", "common"] {

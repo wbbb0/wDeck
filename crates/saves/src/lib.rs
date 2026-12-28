@@ -5,6 +5,8 @@
 
 mod emulator;
 pub mod exchange;
+#[cfg(test)]
+mod lock_tests;
 mod restore;
 mod snapshot;
 
@@ -289,10 +291,11 @@ pub struct InstallGuard {
     install: Uuid,
     room: Dir,
     store_identity: Identity,
-    _lock: File,
     recover_creating: Once,
-    game: Option<(Identity, File)>,
-    emulator: Option<(Identity, File)>,
+    // Drop the physical directory locks before making this install available.
+    emulator: Option<(Identity, ExclusiveLock)>,
+    game: Option<(Identity, ExclusiveLock)>,
+    install_lock: ExclusiveLock,
 }
 
 impl SaveStore {
@@ -336,10 +339,10 @@ impl SaveStore {
             install,
             room,
             store_identity: self.root.identity()?,
-            _lock: lock,
             recover_creating: Once::new(),
-            game: None,
             emulator: None,
+            game: None,
+            install_lock: lock,
         })
     }
 
@@ -356,7 +359,7 @@ impl SaveStore {
         check_origin(&game, origin)?;
         let directory = self.root.ensure_child(OsStr::new(".game-locks"), 0o700)?;
         directory.check_private()?;
-        let lock_dir = |dir: &Dir, path: &Path| -> Result<(Identity, File)> {
+        let lock_dir = |dir: &Dir, path: &Path| -> Result<(Identity, ExclusiveLock)> {
             let identity = dir.identity()?;
             let key = format!("{:x}", Sha256::digest(serde_json::to_vec(&identity)?));
             let lock = exclusive_lock(&directory, OsStr::new(&key))?;
@@ -383,6 +386,12 @@ impl SaveStore {
     }
 
     fn check_guard(&self, lock: &InstallGuard) -> Result<()> {
+        if !lock.install_lock.owned_here() {
+            return Err(fail(
+                SaveIssue::Busy,
+                "installation lock belongs to another process",
+            ));
+        }
         if self.root.identity()? != lock.store_identity {
             return Err(fail(
                 SaveIssue::UnsafePath,
@@ -635,7 +644,28 @@ impl SaveStore {
     }
 }
 
-fn exclusive_lock(room: &Dir, name: &OsStr) -> Result<File> {
+struct ExclusiveLock {
+    file: File,
+    owner: u32,
+}
+
+impl ExclusiveLock {
+    fn owned_here(&self) -> bool {
+        self.owner == std::process::id()
+    }
+}
+
+impl Drop for ExclusiveLock {
+    fn drop(&mut self) {
+        // A concurrent fork shares this open file description until exec,
+        // even with O_CLOEXEC. Only the acquiring process may release it.
+        if self.owned_here() {
+            unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+    }
+}
+
+fn exclusive_lock(room: &Dir, name: &OsStr) -> Result<ExclusiveLock> {
     let lock = match room.create_file(name, 0o600) {
         Ok(lock) => {
             lock.sync_all()?;
@@ -655,7 +685,10 @@ fn exclusive_lock(room: &Dir, name: &OsStr) -> Result<File> {
         }
         return Err(error.into());
     }
-    Ok(lock)
+    Ok(ExclusiveLock {
+        file: lock,
+        owner: std::process::id(),
+    })
 }
 
 impl InstallGuard {

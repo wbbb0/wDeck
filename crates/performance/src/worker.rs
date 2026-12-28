@@ -1,5 +1,5 @@
 use crate::{
-    linux::{Backend, FrameAuthority, PowerAuthority, System},
+    linux::{cpu, Backend, FrameAuthority, PowerAuthority, System},
     *,
 };
 use serde::{Deserialize, Serialize};
@@ -363,14 +363,28 @@ pub(crate) fn spawn(options: Options, system_controls: bool) -> io::Result<Perfo
         .spawn(move || {
             let mut current: Option<(u64, Option<GameTarget>)> = None;
             let sampling = Arc::new(AtomicBool::new(false));
+            let mut cpu = None;
             for command in command_rx {
                 let event = match command {
-                    Command::Probe => Event::Capabilities(
-                        controller
+                    Command::Probe => {
+                        let mut capabilities = controller
                             .as_mut()
                             .map(Controller::probe)
-                            .unwrap_or_default(),
-                    ),
+                            .unwrap_or_default();
+                        if controller.is_some() && cpu.is_none() {
+                            cpu = cpu::Lease::connect().ok();
+                        }
+                        capabilities.cpu_acceleration = cpu.as_ref().map(|lease| lease.mode);
+                        Event::Capabilities(capabilities)
+                    }
+                    Command::CpuAcceleration(mode) => {
+                        if let Some(lease) = &mut cpu {
+                            if lease.set(mode).is_err() {
+                                cpu = None;
+                            }
+                        }
+                        Event::CpuAcceleration(cpu.as_ref().map(|lease| lease.mode))
+                    }
                     Command::Apply {
                         generation,
                         target,
@@ -512,6 +526,7 @@ mod tests {
             Capabilities {
                 frame_limits: vec![30, 40, 60],
                 profiles: Profile::ALL.to_vec(),
+                ..Default::default()
             }
         }
         fn power(&mut self) -> Result<(PowerAuthority, Profile), String> {

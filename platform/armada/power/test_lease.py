@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 
 loader = SourceFileLoader("power_lease", str(Path(__file__).with_name("lease")))
@@ -168,6 +168,73 @@ class LeaseTest(unittest.TestCase):
             if child.poll() is None:
                 child.kill()
             child.wait(timeout=5)
+
+    def test_cpu_socket_is_limited_to_the_supervisors_core(self):
+        client, peer = lease.socket.socketpair()
+        with client, peer, patch.object(
+                lease.os, "readlink", return_value="/example/wdeck-session"):
+            owner = [os.getuid(), os.getppid(), 0]
+            self.assertTrue(lease.is_core(client, owner))
+            self.assertFalse(lease.is_core(client, [owner[0] + 1, owner[1], 0]))
+            self.assertFalse(lease.is_core(client, [owner[0], owner[1] + 1, 0]))
+            lease.os.readlink.return_value = "/example/game"
+            self.assertFalse(lease.is_core(client, owner))
+
+    def test_cpu_disconnect_returns_to_static_profiles_without_ending_lease(self):
+        for failure in ("eof", "broken-pipe", "bad-command", "readback"):
+            with self.subTest(failure=failure):
+                events, listener, client = Mock(), Mock(), MagicMock()
+                listener.fileno.return_value = 4
+                listener.accept.return_value = (client, None)
+                client.fileno.return_value = 5
+                client.recv.side_effect = [b"2", b"?" if failure == "bad-command" else b""]
+                events.poll.side_effect = [
+                    [(4, 1)], [(5, 1)], [(5, 1)], [], [(3, 1)]
+                ]
+                if failure in ("broken-pipe", "readback"):
+                    events.poll.side_effect = [[(4, 1)], [(5, 1)], [], [(3, 1)]]
+                if failure == "broken-pipe":
+                    client.sendall.side_effect = [None, BrokenPipeError()]
+                device = Mock()
+                device.tick.side_effect = [True, failure != "readback", True]
+                with patch.object(lease, "is_core", return_value=True), patch.dict(
+                        sys.modules, cpu=Mock(AUTO=b"1", OFF=b"0", SUSTAINED=b"2", SAMPLE=.25)):
+                    lease.serve_cpu(events, OWNER, listener, device)
+                self.assertEqual(device.tick.call_args_list, [call(b"1"), call(b"2"), call(None)])
+                self.assertEqual(events.poll.call_args_list[-2:], [call(0), call()])
+                listener.close.assert_called_once_with()
+                if failure == "readback":
+                    client.sendall.assert_called_once_with(b"1")
+
+    def test_cpu_ignores_transient_limits_while_owner_is_alive(self):
+        client, events, device = Mock(), Mock(), Mock()
+        client.fileno.return_value = 5
+        events.poll.side_effect = [[], [], [(3, 1)]]
+        device.tick.side_effect = [True, False, True]
+        with patch.dict(sys.modules, cpu=Mock(AUTO=b"1", OFF=b"0", SUSTAINED=b"2", SAMPLE=.25)):
+            lease.cpu_commands(events, client, device)
+        self.assertEqual(device.tick.call_args_list, [call(b"1")] * 3)
+        client.sendall.assert_called_once_with(b"1")
+        client.recv.assert_not_called()
+
+    def test_failed_cpu_release_hands_the_intact_record_to_stop_post(self):
+        self.seed_lease()
+        for failure in (False, OSError(), ValueError()):
+            with self.subTest(failure=failure):
+                events, listener, client = Mock(), Mock(), MagicMock()
+                listener.fileno.return_value = 4
+                listener.accept.return_value = (client, None)
+                events.poll.side_effect = [[(4, 1)], []]
+                device = Mock()
+                device.tick.side_effect = [failure]
+                with patch.object(lease, "is_core", return_value=True), patch.object(
+                        lease, "cpu_commands", side_effect=BrokenPipeError()):
+                    with self.assertRaisesRegex(lease.Refused, "CPU ceiling release unconfirmed"):
+                        lease.serve_cpu(events, OWNER, listener, device)
+                device.tick.assert_called_once_with(None)
+                self.assertEqual(lease.record()["owner"], OWNER)
+                self.assertTrue((self.state / "profiles.conf").exists())
+                self.assertEqual(events.poll.call_args_list, [call(), call(0)])
 
     def test_supervisor_releases_after_per_game_restore_and_before_leaving(self):
         script = Path(__file__).resolve().parents[1] / "supervise"

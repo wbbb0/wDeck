@@ -587,9 +587,20 @@ impl Core {
         {
             layout = layout.note("当前窗口没有独立手柄");
         }
-        let mut page = Page::new("system", "系统").fields([
-            layout,
-            self.profile_override_field(),
+        let mut page = Page::new("system", "系统").fields([layout, self.profile_override_field()]);
+        if let Some(mode) = self.control.capabilities.cpu_acceleration {
+            page.push(
+                Field::new("cpu-acceleration", "CPU 加速")
+                    .choice(["关闭", "自动", "持续"], mode as usize)
+                    .note(match mode {
+                        perf::CpuAcceleration::Off => "限制大核最高频率，降低发热",
+                        perf::CpuAcceleration::Auto => "低温时按需短时加速，性能档保持原上限",
+                        perf::CpuAcceleration::Sustained => "持续加速，高温回落。性能档保持原上限",
+                    })
+                    .off(self.control.cpu_pending),
+            );
+        }
+        page.fields.extend([
             Field::new("settings", "打开应用设置").off(!registered),
             Field::new("audio", "声音设置").glyph("volume"),
         ]);
@@ -720,6 +731,21 @@ impl Core {
                 }
             }
             (View::Shelf(ShelfTab::System), "profile") => self.set_profile_override(&value)?,
+            (View::Shelf(ShelfTab::System), "cpu-acceleration")
+                if r == Role::Shell && self.managed && !self.control.cpu_pending =>
+            {
+                if let (Some(current), Some(&mode)) = (
+                    self.control.capabilities.cpu_acceleration,
+                    perf::CpuAcceleration::ALL.get(value.parse::<usize>()?),
+                ) {
+                    if mode != current {
+                        self.services
+                            .power
+                            .send(perf::Command::CpuAcceleration(mode))?;
+                        self.control.cpu_pending = true;
+                    }
+                }
+            }
             (View::Shelf(ShelfTab::System), "layout-override") => {
                 self.control.layout_override = selected(&LAYOUTS, &value)?;
             }

@@ -329,6 +329,7 @@ struct Controls {
     applied: Option<(String, u32, perf::Settings)>,
     layout_override: Option<wdeck_layouts::BuiltinLayout>,
     profile_override: Option<perf::Profile>,
+    cpu_pending: bool,
     applying: Option<(u64, String, u32, perf::Settings)>,
     control_serial: u64,
     frame_target: Option<(String, u32)>,

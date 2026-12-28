@@ -12,6 +12,7 @@ import re
 import select
 import socket
 import stat
+import struct
 import subprocess
 import sys
 
@@ -191,7 +192,8 @@ def settings_for_board():
     from handheld import detect
     from profiles import for_board
 
-    return for_board(detect().compatible)
+    board = detect().compatible
+    return board, for_board(board)
 
 
 def write_overlay(settings):
@@ -207,8 +209,8 @@ def write_overlay(settings):
         config.write(output)
 
 
-def status():
-    values = properties(run(ARMADA_POWER, "status"))
+def status(timeout=3):
+    values = properties(run(ARMADA_POWER, "status", timeout=timeout))
     fields = ("profile", "default_profile", "cpu_underclock", "cpu_caps", "gpu_level",
               "gpu_auto_max", "manual_gpu_clock", "fan_mode", "suspended")
     require(all(name in values for name in fields), "unsupported Armada power status")
@@ -246,6 +248,109 @@ def notify_ready():
         notify.sendto(b"READY=1", address)
 
 
+def is_core(client, owner):
+    uid, parent, _ = owner
+    pid, peer_uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if peer_uid != uid or pid <= 0:
+        return False
+    try:
+        proc = Path("/proc") / str(pid)
+        fields = (proc / "stat").read_bytes().rsplit(b") ", 1)[-1].split()
+        return (int(fields[1]) == parent and
+                Path(os.readlink(proc / "exe")).name == "wdeck-session")
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def current_profile():
+    try:
+        state = status(timeout=0.3)
+        if state["suspended"].lower() not in ("true", "1", "yes"):
+            return state["profile"].lower()
+    except (Refused, ValueError, SyntaxError):
+        pass
+    return None
+
+
+def cpu_listener(owner, board):
+    # The three-file installation and clients without CPU support retain
+    # the static lease. No policy changes until a verified core connects.
+    try:
+        regular_file(DATA / "cpu.py")
+        from cpu import Cpu
+        from profiles import cpu_limits
+        cpu = Cpu(cpu_limits(board), current_profile)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            listener.bind(f"\0wdeck-power-v1-{owner[1]}")
+            listener.listen(2)
+            listener.setblocking(False)
+            return listener, cpu
+        except OSError:
+            listener.close()
+            raise
+    except (Refused, ImportError, OSError, ValueError):
+        print("wDeck CPU acceleration unavailable; retaining static profiles", file=sys.stderr)
+        return None
+
+
+def cpu_commands(events, connection, cpu):
+    from cpu import AUTO, OFF, SUSTAINED, SAMPLE
+    mode = AUTO
+    request = True
+    while True:
+        applied = cpu.tick(mode)
+        if request:
+            if not applied:
+                return
+            connection.sendall(mode)
+        pending = events.poll(round(SAMPLE * 1000))
+        if any(fd != connection.fileno() for fd, _ in pending):
+            return
+        request = bool(pending)
+        if request:
+            mode = connection.recv(1)
+            if mode not in (OFF, AUTO, SUSTAINED):
+                return
+
+
+def serve_cpu(events, owner, listener, cpu):
+    events.register(listener, select.POLLIN)
+    while True:
+        ready = events.poll()
+        if any(fd != listener.fileno() for fd, _ in ready):
+            return
+        try:
+            connection, _ = listener.accept()
+        except (BlockingIOError, ConnectionAbortedError):
+            continue
+        with connection:
+            if not is_core(connection, owner):
+                continue
+            events.unregister(listener)
+            listener.close()
+            connection.setblocking(False)
+            events.register(connection, select.POLLIN)
+            try:
+                cpu_commands(events, connection, cpu)
+            except (OSError, ValueError):
+                print("wDeck CPU acceleration disconnected", file=sys.stderr)
+            finally:
+                events.unregister(connection)
+        # Disconnect or failed receipt: relinquish only the cap we still
+        # own. The supervisor retains its static lease through game cleanup.
+        if not events.poll(0):
+            try:
+                released = cpu.tick(None)
+            except (OSError, ValueError):
+                released = False
+            # Leaving the watch with a recorded failure invokes the existing
+            # systemd ExecStopPost recovery, including its verification.
+            require(released, "CPU ceiling release unconfirmed; restoring Armada profiles")
+            events.poll()
+        return
+
+
 def watch(owner):
     require(record() == {"owner": owner}, "lease registration changed")
     with owner_event(owner) as event:
@@ -257,7 +362,7 @@ def watch(owner):
         pid = daemon_pid()
         original = original_config()
         before = status()
-        settings = settings_for_board()
+        board, settings = settings_for_board()
         require("profile." + before["profile"].lower() in settings, "unsupported Armada profile")
         write_overlay(settings)
         require(not event.poll(0) and pid == daemon_pid() and not overlay_mounts() and
@@ -274,8 +379,20 @@ def watch(owner):
                 "Armada power environment changed during reload")
         check_applied(settings, before, status())
         require(not event.poll(0), "owner exited during reload")
-        notify_ready()
-        event.poll()
+        control = cpu_listener(owner, board)
+        if control is None:
+            notify_ready()
+            event.poll()
+            return
+        listener, cpu = control
+        with listener:
+            daemon = os.pidfd_open(pid)
+            try:
+                event.register(daemon, select.POLLIN)
+                notify_ready()
+                serve_cpu(event, owner, listener, cpu)
+            finally:
+                os.close(daemon)
 
 
 def restore(owner):

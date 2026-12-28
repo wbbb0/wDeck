@@ -805,6 +805,14 @@ impl Core {
                 self.update_performance()?;
                 self.update_quick()?;
             }
+            perf::Event::CpuAcceleration(mode) => {
+                self.control.cpu_pending = false;
+                self.control.capabilities.cpu_acceleration = mode;
+                if mode.is_none() {
+                    self.inform("CPU 加速控制已断开，请检查电源服务");
+                }
+                self.update_quick()?;
+            }
             perf::Event::Applied { generation, state }
                 if self
                     .control

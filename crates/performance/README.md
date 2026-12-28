@@ -5,6 +5,7 @@
 ## 可用能力
 
 - Armada 性能档从会话 D-Bus `PerformanceProfile1.AvailablePerformanceProfiles` 取得。写入时绑定当前 D-Bus 实例和服务唯一名称，通过同一接口读回实际值。用户另行切换了性能档时保留新值。
+- CPU 加速由[管理员助手](../../platform/armada/power/README.md)的会话租约管理。性能线程在 `Probe` 时确认连接和默认自动模式，控制中心用单独的 `CpuAcceleration` 请求等待回读。无法确认时撤下控件，不写入游戏设置、限帧或性能恢复日志。核心断开时助手撤回自己的大核上限，租约结束时由 Armada 恢复原始配置。
 - 限帧仅用于由 wDeck 启动、初始无上限并由本模块独占写入的主 Gamescope。会话启动方显式选择 `exclusive_fps`，提供主屏 DISPLAY 与 Wayland socket，实际前台还需匹配 AppID。使用 `gamescope_control` v6 的内部显示路径并保持原刷新率。当前只公开已有 Pocket DS 120 Hz 试验依据的 30、40、60 档。`State` 分开记录发出的请求值和合成器 limiter 生效标志。v6 未提供精确上限回读。需要实测应用呈现时发送 `Measure`，获得同一 AppID 的帧时间样本数量和中位值。测量在单独的短时线程进行，切走时按焦点代次丢弃旧结果。
 - 缩放模式、滤镜和渲染比例可通过明确独立的游戏嵌套 Gamescope 在下次启动时生效。`NestedCapabilities::from_help` 从已确认专用的启动路径中提取实际选项，`LaunchGraphics::arguments` 生成参数。普通会话的 Gamescope 缩放属性会同时改主合成器的缩放器或滤镜，Xwayland 分辨率属性会影响整个 Xwayland 实例。当前隐藏普通会话中的这三项实时控制，专用嵌套路径未确认时也隐藏对应启动选项。
 

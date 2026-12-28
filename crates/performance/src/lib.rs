@@ -91,10 +91,23 @@ pub struct Settings {
     pub profile: Option<Profile>,
 }
 
+/// Session-only big-cluster ceiling, independent of the saved game settings.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CpuAcceleration {
+    Off,
+    Auto,
+    Sustained,
+}
+
+impl CpuAcceleration {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Auto, Self::Sustained];
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Capabilities {
     pub frame_limits: Vec<u32>,
     pub profiles: Vec<Profile>,
+    pub cpu_acceleration: Option<CpuAcceleration>,
 }
 
 impl Capabilities {
@@ -135,6 +148,7 @@ pub struct FrameSample {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
     Probe,
+    CpuAcceleration(CpuAcceleration),
     Apply {
         generation: u64,
         target: Option<GameTarget>,
@@ -153,6 +167,7 @@ pub enum Command {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Event {
     Capabilities(Capabilities),
+    CpuAcceleration(Option<CpuAcceleration>),
     Applied {
         generation: u64,
         state: State,

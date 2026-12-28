@@ -1,3 +1,4 @@
+pub(super) mod cpu;
 mod wayland;
 
 use crate::{Capabilities, FrameSample, GameTarget, Options, Profile};
@@ -181,6 +182,7 @@ impl Backend for System {
         Capabilities {
             frame_limits,
             profiles,
+            ..Default::default()
         }
     }
 
@@ -325,7 +327,7 @@ fn socket_peer(socket: &UnixStream) -> Result<(u32, u32), String> {
         )
     };
     if result != 0 || peer.pid <= 0 || size as usize != std::mem::size_of::<libc::ucred>() {
-        return Err("cannot identify compositor socket peer".into());
+        return Err("cannot identify socket peer".into());
     }
     Ok((peer.uid, peer.pid as u32))
 }

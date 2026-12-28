@@ -55,6 +55,10 @@ fn verify_worker(journal: &Path) {
 
     send(perf::Command::Probe);
     assert_eq!(receive(), Event::Capabilities(Capabilities::default()));
+    send(perf::Command::CpuAcceleration(
+        perf::CpuAcceleration::Sustained,
+    ));
+    assert_eq!(receive(), Event::CpuAcceleration(None));
     send(perf::Command::Apply {
         generation: 4,
         target: Some(GameTarget { app_id: 12 }),

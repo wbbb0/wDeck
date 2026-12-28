@@ -196,6 +196,21 @@ impl Actor {
                 }
                 return;
             }
+            Command::CheckedClose {
+                generation,
+                window,
+                pid,
+                start_time,
+                request,
+            } => {
+                let sent = self.generation == generation
+                    && self
+                        .display
+                        .close_checked(window, pid, start_time, || request.check())
+                        .is_ok();
+                request.complete(sent);
+                return;
+            }
             Command::FollowMenus { generation }
                 if self.confirmed.is_some_and(|(g, _)| g == generation) =>
             {

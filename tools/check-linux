@@ -14,7 +14,7 @@ cargo test --workspace --locked
 for script in arm enter entry supervise startup controller.sh wdeck-login; do
     /usr/bin/bash -n "platform/armada/$script"
 done
-for suite in tests/updates/test_helper.py tests/updates/test_frontend.py tests/updates/test_delivery.py tests/updates/test_verify_release.py \
+for suite in tools/test-handoff.py tests/updates/test_guard.py tests/updates/test_helper.py tests/updates/test_frontend.py tests/updates/test_delivery.py tests/updates/test_verify_release.py \
     tests/session-launch/test_install.py tests/session-launch/test_linux_entry.py \
     tests/session-launch/test_device_status.py tests/session-launch/test_stage_armada.py \
     tests/buttons/test_buttons.py tests/buttons/test_odin_controller.py tests/buttons/test_ally_controller.py \
@@ -71,7 +71,8 @@ if command -v bwrap >/dev/null; then
 fi
 "${ns[@]}" dbus-run-session -- "${x[@]}" env WD_STORAGE_BIN="$bin" cargo test --locked -p wdeck-session storage_actor -- --ignored
 # Each actor starts a session that owns focus and grabs keys on this X server.
-"${ns[@]}" dbus-run-session -- "${x[@]}" env WD_STORAGE_BIN="$bin" WD_HUD_SETTINGS_FIXTURE="$scratch/out/hud-settings.json" cargo test --locked -p wdeck-session -- --ignored --test-threads=1 frame_actor warnings_actor sidebar_actor stop_actor
+"${ns[@]}" dbus-run-session -- "${x[@]}" env WD_STORAGE_BIN="$bin" WD_HUD_SETTINGS_FIXTURE="$scratch/out/hud-settings.json" WD_SWITCH_REVIEW_FIXTURE="$scratch/out/switch-review.json" cargo test --locked -p wdeck-session -- --ignored --test-threads=1 frame_actor warnings_actor sidebar_actor stop_actor
+"${ns[@]}" dbus-run-session -- "${x[@]}" python3 -I -B tests/updates/test_switch_ui.py "$bin/wdeck-home" "$scratch/out/switch-review.json"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/session"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/import-lifetime" --import-lifetime
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/session-smoke.py "$bin/wdeck-session" "$scratch/out/motion" --motion-only

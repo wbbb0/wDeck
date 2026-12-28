@@ -870,7 +870,12 @@ impl Core {
                     || self.network.writing(),
             )
             .with(20, self.control.startup.writing())
-            .with(21, self.run.steam_starting || self.updater.prevent_sleep());
+            .with(
+                21,
+                self.switching.exclusive()
+                    || self.run.steam_starting
+                    || self.updater.prevent_sleep(),
+            );
         let lit_blocked = display_blocks.any();
         let sleep_blocked = sleep_blocks.any() || probe.is_none();
         let display_control = self.control.idle.display_control;

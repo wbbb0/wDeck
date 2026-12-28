@@ -16,6 +16,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 const ERROR: &str = "未能核对版本，请检查安装文件";
+const CANDIDATE_CHANGED: &str = "发布版本已变化，正在重新检查";
 const CHANGED: &str = "版本或来源已变化，请重新检查";
 const CANCELLED: &str = "操作已取消，启动版本未更改";
 const SEAT_CHANGED: &str = "当前会话已变化，启动版本未更改";
@@ -25,6 +26,7 @@ type Result<T> = std::result::Result<T, &'static str>;
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Action {
     Inspect,
+    Activate,
     Check,
     Install,
     Rollback,
@@ -43,6 +45,8 @@ pub(crate) struct Proposal {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Status {
     pub selected: String,
+    pub active: Option<String>,
+    pub notes: Option<String>,
     pub channel: String,
     pub previous: Option<String>,
     rollback: Option<String>,
@@ -63,7 +67,12 @@ fn valid_tag(tag: &str) -> bool {
 impl Status {
     fn checked(self) -> Result<Self> {
         let proof = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
-        if !valid_tag(&self.selected)
+        if self.active.as_ref().is_some_and(|s| !valid_tag(s))
+            || self
+                .notes
+                .as_ref()
+                .is_some_and(|s| s.len() > 2048 || s.chars().any(|c| c.is_control() && c != '\n'))
+            || !valid_tag(&self.selected)
             || !valid_tag(&self.channel)
             || self
                 .previous
@@ -91,11 +100,34 @@ impl Status {
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 enum Message {
-    Progress { bytes: u64 },
+    Progress {
+        bytes: u64,
+    },
+    VerifyProgress {
+        bytes: u64,
+        total: u64,
+    },
     Verifying,
-    Ready { proof: String },
+    Phase {
+        phase: Phase,
+    },
+    Ready {
+        proof: String,
+    },
     Status(Status),
-    Error { code: String },
+    Error {
+        code: String,
+        retry_after: Option<u64>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Checking,
+    Extracting,
+    Committing,
+    Retrying,
 }
 
 fn reason(code: &str) -> &'static str {
@@ -103,6 +135,7 @@ fn reason(code: &str) -> &'static str {
         "unconfigured" => "未配置可信发布源，请先由发行方绑定公钥和频道",
         "unmanaged" => "请从正式安装的 wDeck 中检查更新",
         "state" => "本机更新记录与安装不一致，请重新核对可信版本",
+        "rate-limit" => "发布服务暂时限制访问，请稍后再试",
         "source" => "无法读取更新源，请检查网络、代理或发布目录",
         "signature" => "发布签名无效，已停止更新",
         "incompatible" => "版本、架构或游戏库不兼容，请使用独立安装器",
@@ -115,13 +148,15 @@ fn reason(code: &str) -> &'static str {
         "cancelled" => CANCELLED,
         "conflict" => "同名版本已存在，无法安全替换",
         "changed" => CHANGED,
+        "candidate-changed" => CANDIDATE_CHANGED,
         _ => ERROR,
     }
 }
 
 enum Reply {
-    Progress(u64),
-    Verifying,
+    Progress(&'static str, u64),
+    Stage(&'static str),
+    Backoff(u64),
     Ready(Sender<bool>),
     Complete(Box<Outcome>),
 }
@@ -222,6 +257,7 @@ struct Job {
     proposal: Option<(Proposal, PowerSeat)>,
     cancel: Arc<AtomicBool>,
     tx: Sender<Reply>,
+    require_selected: bool,
 }
 impl Job {
     fn stop(&self, start: Instant, committed: bool) -> Result<()> {
@@ -236,12 +272,29 @@ impl Job {
     }
 
     fn ready(&self, proof: &str, start: Instant) -> Result<()> {
-        let Some((_, seat)) = self.proposal.as_ref().filter(|(p, _)| p.proof == proof) else {
-            return Err(CHANGED);
-        };
         // Vendor checks may perform I/O. Only signal the UI thread for the
         // short-lived grant after they have completed.
-        update_guard::check().map_err(|_| "请先确认系统更新已结束")?;
+        let seat = if self.request == Action::Activate {
+            if self.install.root.file_name().and_then(|tag| tag.to_str()) != Some(proof) {
+                return Err(CHANGED);
+            }
+            None
+        } else {
+            let Some((_, seat)) = self.proposal.as_ref().filter(|(p, _)| p.proof == proof) else {
+                return Err(CHANGED);
+            };
+            update_guard::check().map_err(|_| "请先确认系统更新已结束")?;
+            Some(seat)
+        };
+        if cfg!(target_arch = "aarch64")
+            && crate::enabled("WDECK_MANAGED")
+            && !std::env::var("WDECK_SESSION_ID")
+                .ok()
+                .and_then(|id| wdeck_device::Device::for_session(id).ok())
+                .is_some_and(|device| device.active())
+        {
+            return Err(SEAT_CHANGED);
+        }
         let (give, take) = bounded(1);
         self.tx
             .send_timeout(Reply::Ready(give), Duration::from_millis(500))
@@ -250,7 +303,7 @@ impl Job {
         self.stop(start, false)?;
         // Check the original seat. Dropping and reacquiring the seat while
         // downloading must not authorize an old installation request.
-        if !seat.still_active() {
+        if seat.is_some_and(|s| !s.still_active()) {
             return Err(SEAT_CHANGED);
         }
         if !granted {
@@ -266,6 +319,7 @@ impl Job {
         let local = if result.is_err() && self.request != Action::Inspect {
             Self {
                 request: Action::Inspect,
+                require_selected: false,
                 install: self.install.clone(),
                 proposal: None,
                 tx: self.tx.clone(),
@@ -287,6 +341,15 @@ impl Job {
                 .map_err(|_| "代理设置不可用，请重新选择")?
                 .apply(&mut cmd);
         }
+        if self.request == Action::Activate
+            && self.require_selected
+            && crate::enabled("WDECK_MANAGED")
+        {
+            let id = std::env::var("WDECK_SESSION_ID").map_err(|_| SEAT_CHANGED)?;
+            if !wdeck_device::Device::for_session(id).is_ok_and(|device| device.active()) {
+                return Err(SEAT_CHANGED);
+            }
+        }
         if self.proposal.is_some() {
             update_guard::check().map_err(|_| "请先确认系统更新已结束")?;
         }
@@ -294,7 +357,10 @@ impl Job {
         let mut child = Process(cmd.spawn().map_err(|_| ERROR)?);
         let mut input = child.0.stdin.take().ok_or(ERROR)?;
         let mut output = child.0.stdout.take().ok_or(ERROR)?;
-        let query = serde_json::json!({"op":self.request,"library":self.install.library,"proof":self.proposal.as_ref().map(|(p, _)| &p.proof)});
+        let mut query = serde_json::json!({"op":self.request,"library":self.install.library,"proof":self.proposal.as_ref().map(|(p, _)| &p.proof)});
+        if self.require_selected {
+            query["require_selected"] = true.into();
+        }
         writeln!(input, "{query}").map_err(|_| ERROR)?;
         let mut buffer = [0; 2048];
         let mut line = Vec::with_capacity(256);
@@ -344,10 +410,28 @@ impl Job {
                                 .and_then(|(p, _)| p.bytes)
                                 .is_some_and(|n| bytes <= n) =>
                     {
-                        let _ = self.tx.try_send(Reply::Progress(bytes));
+                        let _ = self.tx.try_send(Reply::Progress("正在下载", bytes));
+                    }
+                    Message::VerifyProgress { bytes, total }
+                        if !committed
+                            && bytes <= total
+                            && self.proposal.as_ref().and_then(|(p, _)| p.bytes) == Some(total) =>
+                    {
+                        let _ = self.tx.try_send(Reply::Progress("正在校验安装包", bytes));
                     }
                     Message::Verifying if !committed => {
-                        self.tx.send(Reply::Verifying).map_err(|_| CANCELLED)?;
+                        self.tx
+                            .send(Reply::Stage("正在校验安装包"))
+                            .map_err(|_| CANCELLED)?;
+                    }
+                    Message::Phase { phase } if !committed => {
+                        let label = match phase {
+                            Phase::Checking => "正在核对版本文件",
+                            Phase::Extracting => "正在解包",
+                            Phase::Committing => "正在提交启动版本",
+                            Phase::Retrying => "网络中断，正在重试",
+                        };
+                        self.tx.send(Reply::Stage(label)).map_err(|_| CANCELLED)?;
                     }
                     Message::Ready { proof } if !committed => {
                         self.ready(&proof, start)?;
@@ -366,7 +450,14 @@ impl Job {
                         }
                         last = Some(status)
                     }
-                    Message::Error { code } => return Err(reason(&code)),
+                    Message::Error { code, retry_after } => {
+                        if code == "rate-limit" {
+                            self.tx
+                                .send(Reply::Backoff(retry_after.unwrap_or(60).clamp(1, 86400)))
+                                .map_err(|_| CANCELLED)?;
+                        }
+                        return Err(reason(&code));
+                    }
                     _ => return Err(ERROR),
                 }
             }
@@ -410,16 +501,45 @@ pub(crate) struct Frontend {
     pub message: String,
     pub checked: bool,
     pub last: i64,
+    wait_for_heartbeat: bool,
+    require_selected: bool,
+    retry_at: Option<Instant>,
 }
 
 pub(super) struct Changed {
     pub message: Option<String>,
     pub checked: bool,
+    pub activation: Option<bool>,
+    pub installed: bool,
 }
 impl Frontend {
     pub fn attach(&mut self, paths: &Paths, writable: bool, last: i64) {
         self.installation = writable.then(|| Installation::identify(paths)).flatten();
         self.last = last;
+    }
+    pub fn gate_startup(&mut self) {
+        self.wait_for_heartbeat = self.installation.is_some();
+    }
+    pub fn activate(&mut self, require_selected: bool) -> bool {
+        self.wait_for_heartbeat = false;
+        self.require_selected = require_selected;
+        self.begin(Action::Activate, None, false);
+        self.task
+            .as_ref()
+            .is_some_and(|t| t.request == Action::Activate)
+    }
+    pub fn activating(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(|t| t.request == Action::Activate)
+    }
+    pub fn installing(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(|t| t.request == Action::Install)
+    }
+    pub fn library_identity(&self) -> Option<[u64; 2]> {
+        Some(self.installation.as_ref()?.library)
     }
     pub fn running(&self) -> Option<&str> {
         self.installation.as_ref()?.root.file_name()?.to_str()
@@ -438,12 +558,16 @@ impl Frontend {
     }
 
     pub fn cancellable(&self) -> bool {
-        self.task
-            .as_ref()
-            .is_some_and(|t| !t.committing && !t.cancel.load(Ordering::Acquire))
+        self.task.as_ref().is_some_and(|t| {
+            t.request != Action::Activate && !t.committing && !t.cancel.load(Ordering::Acquire)
+        })
     }
     pub fn cancel(&mut self) {
-        if let Some(t) = self.task.as_ref().filter(|t| !t.committing) {
+        if let Some(t) = self
+            .task
+            .as_ref()
+            .filter(|t| t.request != Action::Activate && !t.committing)
+        {
             t.cancel.store(true, Ordering::Release);
             self.progress = "正在取消".into();
         }
@@ -472,7 +596,13 @@ impl Frontend {
         }
     }
     fn begin(&mut self, action: Action, proposal: Option<(Proposal, PowerSeat)>, automatic: bool) {
-        if self.busy() {
+        if self.busy() || self.wait_for_heartbeat {
+            return;
+        }
+        if matches!(action, Action::Check | Action::Install)
+            && self.retry_at.is_some_and(|until| until > Instant::now())
+        {
+            self.message = reason("rate-limit").into();
             return;
         }
         let Some(install) = self.installation.clone() else {
@@ -482,6 +612,7 @@ impl Frontend {
         let cancel = Arc::new(AtomicBool::new(false));
         let job = Job {
             install,
+            require_selected: action == Action::Activate && self.require_selected,
             request: action.clone(),
             proposal: proposal.clone(),
             cancel: cancel.clone(),
@@ -500,6 +631,7 @@ impl Frontend {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.progress = match action {
             Action::Inspect => "读取本机版本",
+            Action::Activate => "核验正在运行的版本",
             Action::Check => "正在检查更新",
             Action::Install => "核对更新与剩余空间",
             Action::Rollback => "正在核对本机版本",
@@ -519,7 +651,7 @@ impl Frontend {
     pub fn request(&mut self, req: Request) {
         if let Some(t) = self.task.as_mut() {
             if req == Request::Check
-                && t.request == Action::Inspect
+                && matches!(t.request, Action::Inspect | Action::Activate)
                 && !t.cancel.load(Ordering::Acquire)
             {
                 t.check_after_inspect = true;
@@ -571,30 +703,56 @@ impl Frontend {
         let mut effect = Changed {
             message: None,
             checked: false,
+            activation: None,
+            installed: false,
         };
         match reply {
-            Reply::Progress(_) | Reply::Verifying if task.cancel.load(Ordering::Acquire) => {}
-            Reply::Progress(bytes) => {
+            Reply::Progress(..) | Reply::Stage(_) if task.cancel.load(Ordering::Acquire) => {}
+            Reply::Progress(label, bytes) => {
                 if let Some(n) = task.proposal.as_ref().and_then(|p| p.bytes) {
-                    self.progress = Progress::measured("正在下载", bytes, n);
+                    self.progress = Progress::measured(label, bytes, n);
                 }
             }
-            Reply::Verifying => self.progress = "正在校验并安装".into(),
+            Reply::Stage(label) => self.progress = label.into(),
+            Reply::Backoff(seconds) => {
+                self.retry_at = Some(Instant::now() + Duration::from_secs(seconds));
+            }
             Reply::Ready(permit) => {
                 let grant = allow
-                    && task.proposal.is_some()
+                    && (task.request == Action::Activate || task.proposal.is_some())
                     && !task.committing
                     && !task.cancel.load(Ordering::Acquire)
                     && !crate::STOP.load(Ordering::Acquire);
                 if permit.try_send(grant).is_ok() && grant {
                     task.committing = true;
-                    self.progress = "正在选择启动版本".into();
+                    if task.request != Action::Activate {
+                        self.progress = "正在选择启动版本".into();
+                    }
                 }
             }
             Reply::Complete(outcome) => {
                 let Outcome { result, local } = *outcome;
                 let task = self.task.take().unwrap();
                 self.progress = Progress::default();
+                if task.request == Action::Activate {
+                    // The journal may have been durably written before the pipe closed.
+                    effect.activation = Some(
+                        result
+                            .as_ref()
+                            .ok()
+                            .or_else(|| {
+                                (result.as_ref().err() == Some(&ERROR))
+                                    .then_some(local.as_ref())
+                                    .flatten()
+                            })
+                            .is_some_and(|s| {
+                                self.running().is_some_and(|tag| {
+                                    s.active.as_deref() == Some(tag)
+                                        && (!self.require_selected || s.selected == tag)
+                                })
+                            }),
+                    );
+                }
                 let previous = self.status.as_ref().and_then(|s| s.candidate.clone());
                 if task.request == Action::Check {
                     self.checked = true;
@@ -605,23 +763,27 @@ impl Frontend {
                     Err(reason) => {
                         self.message = reason.into();
                         self.status = local;
-                        if task.committing && reason != SEAT_CHANGED {
+                        if task.proposal.is_some() && task.committing && reason != SEAT_CHANGED {
                             self.message = "请核对下次启动版本，切换结果需要确认".into();
                         }
                         if task.proposal.is_some() {
                             effect.message = Some(self.message.clone());
                         }
-                        if task.request == Action::Install && reason == CHANGED && !task.committing
+                        if task.request == Action::Install
+                            && reason == CANDIDATE_CHANGED
+                            && !task.committing
                         {
                             self.request(Request::Check);
                         }
                     }
                     Ok(status) => {
                         if task.proposal.is_some() {
+                            effect.installed = task.request == Action::Install
+                                && self.running() != Some(&status.selected);
                             self.message = if self.running() == Some(&status.selected) {
                                 "已撤回，继续使用当前版本".into()
                             } else {
-                                format!("下次启动将使用 {}", status.selected)
+                                format!("更新已就绪 · 下次启动将使用 {}", status.selected)
                             };
                             effect.message = Some(self.message.clone());
                         } else if let Some(tag) = &status.candidate {
@@ -651,6 +813,8 @@ mod tests {
         let (sender, events) = bounded(8);
         let status = Status {
             selected: "A".into(),
+            active: Some("A".into()),
+            notes: None,
             channel: "test".into(),
             previous: Some("old".into()),
             rollback: Some("e".repeat(64)),
@@ -679,6 +843,33 @@ mod tests {
         });
         (f, sender)
     }
+    #[test]
+    fn activation_and_backoff_are_independent_of_automatic_checks() {
+        let (mut frontend, events) = fixture();
+        let task = frontend.task.as_mut().unwrap();
+        task.proposal = None;
+        task.request = Action::Activate;
+        assert!(!frontend.cancellable());
+        let (give, take) = bounded(1);
+        events.send(Reply::Ready(give)).unwrap();
+        frontend.poll(false);
+        assert!(!take.recv().unwrap());
+        let mut local = frontend.status.clone().unwrap();
+        local.active = Some("A".into());
+        events
+            .send(Reply::complete(Err(SEAT_CHANGED), Some(local)))
+            .unwrap();
+        assert_eq!(frontend.poll(true).unwrap().activation, Some(false));
+        frontend.gate_startup();
+        frontend.request(Request::Check);
+        assert!(!frontend.busy());
+        frontend.wait_for_heartbeat = false;
+        frontend.retry_at = Some(Instant::now() + Duration::from_secs(60));
+        frontend.request(Request::Check);
+        assert!(!frontend.busy());
+        assert_eq!(frontend.message, reason("rate-limit"));
+    }
+
     #[test]
     fn proof_and_grant_are_bound_to_the_proposal() {
         let (mut f, sender) = fixture();

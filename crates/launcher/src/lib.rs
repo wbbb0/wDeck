@@ -48,7 +48,8 @@ pub use nested::{nested_capabilities, NestedWindows};
 #[cfg(target_os = "linux")]
 pub use process::process_memory;
 pub use process::{
-    inspect_process, ProcessEvidence, ProcessIdentity, ProcessMatch, ProcessSnapshot, RunIdentity,
+    inspect_process, process_exited, verify_switch_local_games, ProcessEvidence, ProcessIdentity,
+    ProcessMatch, ProcessSnapshot, RunIdentity,
 };
 pub use steam::{
     verify_idle as verify_steam_idle, SteamAppRun, SteamClient, SteamClientLease, SteamProcess,
@@ -60,7 +61,8 @@ pub use steam::SteamObservation;
 
 pub use steam_paths::{
     gamescope_x86, steam_root_discovery, steam_root_state, verify_login_steam_stopped,
-    verify_session_steam_idle, SteamRoot, SteamRootDiscovery, SteamRootProblem, SteamRootState,
+    verify_session_steam_idle, verify_switch_steam, SteamRoot, SteamRootDiscovery,
+    SteamRootProblem, SteamRootState,
 };
 
 pub type Result<T> = std::result::Result<T, LauncherError>;

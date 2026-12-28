@@ -492,6 +492,18 @@ impl State {
         self.busy.is_some_and(|(_, kind)| kind == BusyKind::Write)
     }
 
+    pub(super) fn blocks_switch(&self) -> bool {
+        self.busy.is_some()
+            || matches!(
+                self.screen,
+                Screen::Draft(_)
+                    | Screen::Pick(..)
+                    | Screen::PendingImport(_)
+                    | Screen::Review(..)
+                    | Screen::Undo(..)
+            )
+    }
+
     pub(super) fn blocks_power(&self) -> bool {
         self.writing() || self.install_pending()
     }

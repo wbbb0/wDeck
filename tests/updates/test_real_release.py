@@ -3,11 +3,11 @@
 
 Run as a disposable numeric account in a private network namespace with only
 loopback. Give --scratch a private directory owned by that account. Packages
-are read-only inputs copied into the isolated test as needed. The optional
-second package defaults to a second label for the first archive. See
+are read-only inputs copied into the isolated test as needed. Supply two
+different release trees. See
 tests/updates/README.md for two-version, foreign-target and rollback checks.
 
-    timeout -k 10s 300s python3 -I -B tests/updates/test_real_release.py A.tar.xz [B.tar.xz] --scratch /private/work
+    timeout -k 10s 300s python3 -I -B tests/updates/test_real_release.py A.tar.xz B.tar.xz --scratch /private/work
 
 Run the script from the source version that supplies install-armada.py and
 sign-update.py for the packages. A temporary SQLite fixture and a scratch
@@ -136,11 +136,21 @@ class RealRelease(unittest.TestCase):
             self.assertFalse(self.database.with_name(self.database.name + suffix).exists())
         return state
 
+    def boot(self, release=None):
+        observed = self.call(running=release)
+        return self.call("activate", running=release) if "active" in observed else observed
+
+    def install_next(self, bootstrap):
+        if bootstrap:
+            self.run_tool(*PY, TOOLS / "wdeck-update.py", "direct", self.feed, NEXT)
+        else:
+            self.call("install", self.call("check")["install"])
+
     def runTest(self):
         first_hash, next_hash = sha(self.base_input), sha(self.next_input)
+        self.assertNotEqual(first_hash, next_hash, "the two archives are identical")
         self.install_first(first_hash)
         if self.old_tools:
-            self.assertNotEqual(first_hash, next_hash, "the two archives are identical")
             for name in ("install-armada.py", "wdeck-update.py"):
                 self.assertEqual(sha(self.old / "platform/armada" / name), sha(self.old_tools / name))
         self.create_library()
@@ -158,12 +168,21 @@ class RealRelease(unittest.TestCase):
 
         offer = self.call("check")
         self.assertEqual(offer["candidate"], NEXT)
-        self.call("install", offer["install"], permission=False, error="cancelled")
-        staged = self.selection(FIRST, FIRST, None)
-        self.assertEqual(staged["prepared"]["tag"], NEXT)
+        # The first ARM build with handoff needs the independent new tools
+        # when the starting release has a narrower package whitelist.
+        bootstrap = (self.target == "armada-aarch64" and self.old_tools is not None
+                     and "ARM_HANDOFF" not in (self.old_tools / "install-armada.py").read_text())
+        if bootstrap:
+            self.call("install", offer["install"], error="invalid")
+            self.install_next(bootstrap)
+        else:
+            self.call("install", offer["install"], permission=False, error="cancelled")
+            staged = self.selection(FIRST, FIRST, None)
+            self.assertEqual(staged["prepared"]["tag"], NEXT)
         persisted_tree = (self.new.stat().st_dev, self.new.stat().st_ino, sha(self.new / "SHA256SUMS"))
         self.assertEqual(persisted_tree[-1], manifest["tree"])
-        self.call("install", self.call("check")["install"])
+        if not bootstrap:
+            self.install_next(bootstrap)
         self.selection(NEXT, FIRST, None)
         # B failed before it could start. Use the independently supplied tools,
         # without executing anything from B, then repeat the normal update.
@@ -171,27 +190,37 @@ class RealRelease(unittest.TestCase):
         self.assertEqual(json.loads(self.run_tool(*rescue).stdout)["target"], FIRST)
         self.run_tool(*rescue, FIRST)
         self.selection(FIRST, FIRST, None)
-        self.call("install", self.call("check")["install"])
+        # Exercise signed direct installation and withdrawal on the same
+        # journal before retrying through the original registered source.
+        self.install_next(True)
         self.selection(NEXT, FIRST, None)
-        running = self.call(running=self.new)
+        if bootstrap:
+            self.run_tool(*rescue, FIRST)
+        else:
+            self.call("rollback", self.call()["rollback"])
+        self.selection(FIRST, FIRST, None)
+        self.install_next(bootstrap)
+        self.selection(NEXT, FIRST, None)
+        running = self.boot(self.new)
         self.selection(NEXT, NEXT, FIRST)
 
         offline = self.feed.with_name("feed-offline")
         self.feed.rename(offline)
         self.call("rollback", running["rollback"], running=self.new)
         self.selection(FIRST, NEXT, FIRST)
-        restarted = self.call()
+        restarted = self.boot()
         self.assertNotIn("rollback", restarted)
         self.selection(FIRST, FIRST, NEXT)
         self.call("check", error="source")
 
         offline.rename(self.feed)
         self.bundle.unlink()
-        self.call("install", offer["install"], error="changed")
+        error = "candidate-changed" if "active" in restarted else "changed"
+        self.call("install", offer["install"], error=error)
         self.selection(FIRST, FIRST, NEXT)
-        self.call("install", self.call("check")["install"])
+        self.install_next(bootstrap)
         self.selection(NEXT, FIRST, NEXT)
-        self.call(running=self.new)
+        self.boot(self.new)
         self.selection(NEXT, NEXT, FIRST)
         self.assertEqual(
             (self.new.stat().st_dev, self.new.stat().st_ino, sha(self.new / "SHA256SUMS")),
@@ -325,7 +354,7 @@ def inspect_pair(base, upgrade, old_tools, target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", type=Path)
-    parser.add_argument("upgrade", nargs="?", type=Path)
+    parser.add_argument("upgrade", type=Path)
     parser.add_argument("--old-tools", type=Path, help="retained tools directory matching the base package")
     parser.add_argument("--inspect-only", choices=TARGETS.values(), help="static two-version package checks")
     parser.add_argument("--scratch", type=Path)
@@ -334,13 +363,11 @@ def main():
     args = parser.parse_args()
     old_tools = args.old_tools.resolve(strict=True) if args.old_tools else None
     base = args.base.resolve(strict=True)
-    next_release = args.upgrade.resolve(strict=True) if args.upgrade else base
+    next_release = args.upgrade.resolve(strict=True)
     previous = args.rollback_base.resolve(strict=True) if args.rollback_base else None
     for path in (base, next_release, previous):
         if path is not None and not (path.is_file() and path.name.endswith(".tar.xz")):
             parser.error("inputs must be regular .tar.xz package files")
-    if args.old_tools and not args.upgrade:
-        parser.error("--old-tools requires a distinct upgrade package")
     if previous and not args.rollback_identity:
         parser.error("--rollback-base requires --rollback-identity")
     if args.inspect_only:

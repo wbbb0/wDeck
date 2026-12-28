@@ -411,6 +411,14 @@ impl Core {
         Ok(false)
     }
 
+    pub(super) fn wake_for_switch_close(&mut self, task: &str) -> bool {
+        let Some(run) = self.pause.runs.get_mut(task) else {
+            return true;
+        };
+        run.wake(&self.pause.worker);
+        run.awake()
+    }
+
     pub(super) fn wake_before_close(&mut self, task: &str, window: Option<u32>) -> bool {
         let Some(run) = self.pause.runs.get_mut(task) else {
             return false;

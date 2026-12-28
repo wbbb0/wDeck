@@ -523,6 +523,12 @@ impl Layouts {
         self.active.as_ref().map(|model| model.page.clone())
     }
 
+    pub fn has_draft(&self) -> bool {
+        self.draft.is_some()
+            || self.text_editor.is_some()
+            || self.suspended.values().any(|saved| saved.draft.is_some())
+    }
+
     /// A modal overlay may cover a draft, but must never leave a hardware
     /// test or calibration recording the buttons used in that overlay.
     pub fn observing_device(&self) -> bool {

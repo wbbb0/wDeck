@@ -166,6 +166,14 @@ impl LaunchedGame {
     /// and compositor of a nested launch must be allowed to reap the game.
     /// An error means that authorization failed or no target was reached.
     pub fn terminate_owned(&self, deadline: std::time::Instant) -> Result<EndDelivery> {
+        self.terminate_owned_checked(deadline, || true)
+    }
+
+    pub fn terminate_owned_checked(
+        &self,
+        deadline: std::time::Instant,
+        authorize: impl FnOnce() -> bool,
+    ) -> Result<EndDelivery> {
         #[cfg(target_os = "linux")]
         {
             if std::time::Instant::now() >= deadline {
@@ -177,10 +185,14 @@ impl LaunchedGame {
                 .as_ref()
                 .ok_or(LauncherError::CgroupUnavailable)?;
             let _thawed = scope.lock_thawed()?;
+            if !authorize() {
+                return Err(LauncherError::ProcessUnavailable);
+            }
             process::deliver_termination(&group, targets, deadline)
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let _ = (deadline, authorize);
             Err(LauncherError::CgroupUnavailable)
         }
     }

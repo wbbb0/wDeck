@@ -312,6 +312,23 @@ supervise_main() {
         fi
     fi
     acquire_power_profiles
+    # Only the formal Armada entry participates. Keep the shell's session lock,
+    # device leases and original recovery tools across all core generations.
+    unset WDECK_HANDOFF_SOCKET WDECK_HANDOFF_INCOMING
+    if ! linux_entry && [[ -n ${WDECK_RUN_DIR:-} && ${WDECK_TRIAL:-0} != 1 &&
+         -r "$resolved_release/platform/armada/core-supervisor.py" && -x /usr/bin/systemd-run ]]; then
+        /usr/bin/python3 -I -B "$resolved_release/platform/armada/core-supervisor.py" "$startup" "$stale" &
+        child_pid=$!
+        child_start=$(process_start "$child_pid" 2>/dev/null || true)
+        local status=0
+        wait "$child_pid" || status=$?
+        child_pid=''
+        if (( status >= 90 && status <= 92 )); then
+            transition=$status
+            status=0
+        fi
+        exit "$status"
+    fi
     # The one-shot unit override has already expired. A child scope delegates
     # only this incarnation. systemd-run --scope execs in place, preserving PID.
     if linux_entry; then

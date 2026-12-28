@@ -566,6 +566,16 @@ impl Display {
     }
 
     pub fn close(&self, window: Window, pid: u32, start_time: u64) -> Result<(), String> {
+        self.close_checked(window, pid, start_time, || true)
+    }
+
+    pub(super) fn close_checked(
+        &self,
+        window: Window,
+        pid: u32,
+        start_time: u64,
+        authorize: impl FnOnce() -> bool,
+    ) -> Result<(), String> {
         let (current, verified) = self.pid(window);
         let cached = self
             .windows
@@ -585,6 +595,9 @@ impl Display {
         }
         if !self.supports_delete(window) {
             return Err(format!("window {window} does not support WM_DELETE_WINDOW"));
+        }
+        if !authorize() {
+            return Err("window close authorization expired".into());
         }
         let event = ClientMessageEvent::new(
             32,

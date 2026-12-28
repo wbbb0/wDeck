@@ -30,6 +30,7 @@ pub enum SystemAction {
     Desktop,
     Shutdown,
     Restart,
+    SwitchCore(u64),
 }
 impl SystemAction {
     pub fn parse(key: &str, desktop: bool) -> Option<Self> {
@@ -50,6 +51,7 @@ impl SystemAction {
             Self::Desktop => 90,
             Self::Shutdown => 91,
             Self::Restart => 92,
+            Self::SwitchCore(_) => 93,
         }
     }
 }

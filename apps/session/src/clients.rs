@@ -173,6 +173,8 @@ impl Clients {
             .env_remove("GAMESCOPE_WAYLAND_DISPLAY")
             .env_remove("STEAM_GAME")
             .env_remove("SDL_GAMECONTROLLERCONFIG")
+            .env_remove("WDECK_HANDOFF_SOCKET")
+            .env_remove("WDECK_HANDOFF_INCOMING")
             .env_remove("WDECK_HEARTBEAT")
             .env_remove("WDECK_PERF_JOURNAL")
             .stdin(Stdio::from(fd))
@@ -422,6 +424,20 @@ impl Clients {
         }
         old.reopen
     }
+    pub(super) fn drain_for_switch(&mut self) -> Result<()> {
+        self.resources.keyboard(None);
+        self.resources.select("");
+        for role in self.active.keys().copied().collect::<Vec<_>>() {
+            self.remove(role, true);
+        }
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while self.retiring.values().any(|client| !client.reaped) {
+            let exit = self.exits.recv_deadline(deadline)?;
+            self.reaped(exit.role, exit.epoch, exit.success);
+        }
+        Ok(())
+    }
+
     fn remove(&mut self, role: Role, requested: bool) {
         let Some(mut c) = self.active.remove(&role) else {
             return;

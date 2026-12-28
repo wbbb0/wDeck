@@ -19,6 +19,8 @@ import sys
 import time
 import urllib.parse
 from contextlib import contextmanager
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 
 HERE = Path(__file__).resolve().parent
 INSTALL = runpy.run_path(str(HERE / "install-armada.py"))
@@ -28,6 +30,12 @@ TARGETS = INSTALL["TARGETS"]
 TARGET = TARGETS.get(MACHINE)
 MAX_BYTES = 256 * 1024**2
 MAX_MANIFEST = 16 * 1024
+MAX_RELEASE = 256 * 1024
+MAX_LINE = 2048
+GITHUB_RELEASES = "https://api.github.com/repos/wbbb0/wDeck/releases"
+GITHUB_LATEST = GITHUB_RELEASES + "/latest"
+GITHUB_ASSETS = {"release-assets.githubusercontent.com", "objects.githubusercontent.com",
+                 "objects-origin.githubusercontent.com", "github-releases.githubusercontent.com"}
 MAX_SERIAL = 2**63 - 1
 RESERVE = 64 * 1024**2
 TAG = re.compile("[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}")
@@ -45,6 +53,16 @@ TRUST = {"source", "channel", "key", "target"}
 
 class Failure(Exception):
     pass
+
+
+class Transient(Failure):
+    pass
+
+
+class RateLimit(Failure):
+    def __init__(self, seconds):
+        super().__init__("rate-limit")
+        self.seconds = seconds
 
 
 def require(ok, reason="state"):
@@ -110,54 +128,32 @@ def valid_location(source):
     if source.startswith("/"):
         path = Path(source)
         return ".." not in path.parts and source == str(path) and path != Path("/")
-    parsed = urllib.parse.urlsplit(source)
-    return (source.startswith("https://") and parsed.hostname and parsed.username is None
-            and parsed.password is None and not parsed.query and not parsed.fragment
-            and not source.endswith("/") and not any(c.isspace() for c in source)
-            and parsed.port != 0 and parsed.netloc.isascii())
+    try:
+        parsed = urllib.parse.urlsplit(source)
+        return (source.startswith("https://") and parsed.hostname and parsed.username is None
+                and parsed.password is None and not parsed.query and not parsed.fragment
+                and not source.endswith("/") and not any(c.isspace() for c in source)
+                and parsed.port != 0 and parsed.netloc.isascii())
+    except ValueError:
+        return False
 
 
 def emit(**message):
     print(encode(message).decode("ascii"), flush=True)
 
 
-def fetch(source, file, destination, maximum, *, progress=False):
+def local_file(source, file, destination, maximum, progress):
+    root = Path(source)
     try:
-        transfer(source, file, destination, maximum, progress=progress)
-    except (OSError, subprocess.TimeoutExpired):
-        raise Failure("source") from None
-
-
-def transfer(source, file, destination, maximum, *, progress=False):
-    """Read only a fixed child of the trusted source. Curl never reads user configs."""
-    require(valid_name(file) or TAG.fullmatch(file.removesuffix(".tar.xz")), "source")
-    if source.startswith("/"):
-        root = Path(source)
         require(root.resolve(strict=True) == root, "source")
         fd = os.open(root / file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(fd)
             require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= maximum, "size")
-            copy_limited(stream, destination, maximum, progress)
-            require(destination.stat().st_size == info.st_size, "changed")
-        return
-    # The sole configurable network options are wDeck's selected proxy and bypass rules.
-    env = dict(SYS)
-    for name in ("https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY"):
-        if name in os.environ:
-            env[name] = os.environ[name]
-    command = ["/usr/bin/curl", "-q", "--proto", "=https", "--globoff", "--silent",
-               "--fail", "--connect-timeout", "8", "--speed-time", "25", "--speed-limit", "256",
-               "--max-time", "1200" if progress else "16", "--max-filesize", str(maximum),
-               "--write-out", "%{stderr}%{response_code}", "--", source + "/" + file]
-    with subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE) as curl:
-        try:
-            copy_limited(curl.stdout, destination, maximum, progress)
-            require(curl.wait(timeout=3) == 0 and curl.stderr.read(4) == b"200", "source")
-        finally:
-            if curl.poll() is None:
-                curl.kill()
+            length = copy_limited(stream, destination, maximum, progress)
+            require(length == info.st_size, "changed")
+    except OSError:
+        raise Failure("source") from None
 
 
 def copy_limited(stream, destination, maximum, progress):
@@ -171,7 +167,194 @@ def copy_limited(stream, destination, maximum, progress):
             if progress and time.monotonic() - last >= 0.25:
                 last = time.monotonic()
                 emit(event="progress", bytes=length)
-    require(length, "source")
+    return length
+
+
+def limited_response(stream):
+    status = stream.readline(512)
+    if not status:
+        return None
+    match = re.fullmatch(rb"HTTP/\d(?:\.\d)? (\d{3})(?: [^\r\n]*)?\r\n", status)
+    require(match, "source")
+    pending = 16 * 1024
+    headers = {}
+    while pending > 0:
+        line = stream.readline(pending)
+        if line == b"\r\n":
+            return int(match[1]), headers
+        require(line.endswith(b"\r\n") and b":" in line, "source")
+        pending -= len(line)
+        key, value = line[:-2].split(b":", 1)
+        key = key.lower()
+        if key in (b"location", b"retry-after", b"x-ratelimit-remaining", b"x-ratelimit-reset"):
+            require(key not in headers, "source")
+            headers[key] = value.strip()
+    raise Failure("source")
+
+
+def rate_delay(headers):
+    retry = headers.get(b"retry-after", b"")
+    reset = headers.get(b"x-ratelimit-reset", b"")
+    now = int(time.time())
+    if re.fullmatch(rb"\d{1,12}", retry):
+        seconds = int(retry)
+    elif retry:
+        try:
+            stamp = parsedate_to_datetime(retry.decode("ascii"))
+            seconds = int(stamp.replace(tzinfo=stamp.tzinfo or timezone.utc).timestamp()) - now + 1
+        except (ValueError, TypeError, OverflowError):
+            seconds = 60
+    elif headers.get(b"x-ratelimit-remaining") == b"0" and re.fullmatch(rb"\d{1,12}", reset):
+        seconds = int(reset) - now + 1
+    else:
+        seconds = 60  # Secondary limit without an explicit delay.
+    return max(1, min(86400, seconds))
+
+
+def redirect_url(raw):
+    require(raw and len(raw) <= 8192 and all(33 <= c < 127 for c in raw) and b"\\" not in raw, "source")
+    url = raw.decode("ascii")
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        require(parsed.scheme == "https" and parsed.netloc in GITHUB_ASSETS
+                and parsed.path.startswith("/") and not parsed.fragment, "source")
+    except ValueError:
+        raise Failure("source") from None
+    return url
+
+
+def curl_exit(code):
+    if code == 63:
+        raise Failure("size")
+    if code in (5, 6, 7, 16, 18, 28, 52, 55, 56, 92):
+        raise Transient("source")
+    require(code == 0, "source")
+
+
+def http_request(url, destination, maximum, deadline, *, progress, accept=None, api=False,
+                 redirect=False):
+    # No ambient curl configs, credentials, cookies, or automatic redirects.
+    env = dict(SYS)
+    for name in ("https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY"):
+        if name in os.environ:
+            env[name] = os.environ[name]
+    remaining = deadline - time.monotonic()
+    require(remaining >= 0.1, "source")
+    command = ["/usr/bin/curl", "-q", "--proto", "=https", "--globoff", "--silent", "--include",
+               "--suppress-connect-headers", "--connect-timeout", "8",
+               "--speed-time", "25", "--speed-limit", "256",
+               "--max-time", f"{remaining:.3f}", "--max-filesize", str(maximum),
+               "--user-agent", "wDeck-updater", "--config", "-"]
+    if api:
+        command += ["--header", "X-GitHub-Api-Version: 2022-11-28"]
+    if accept:
+        command += ["--header", "Accept: " + accept]
+    with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as curl:
+        try:
+            try:
+                # CDN URLs can contain a short-lived access grant. Pass it through the pipe.
+                curl.stdin.write(("url = " + json.dumps(url, ensure_ascii=False) + "\n").encode("utf-8"))
+                curl.stdin.close()
+            except BrokenPipeError:
+                curl_exit(curl.wait(timeout=2))
+                raise Failure("source") from None
+            response = limited_response(curl.stdout)
+            if response is None:
+                curl_exit(curl.wait(timeout=2))
+                raise Failure("source")
+            status, headers = response
+            if status == 302 and redirect:
+                return redirect_url(headers.get(b"location"))
+            if api and status in (403, 429):
+                if (status == 429 or b"retry-after" in headers or headers.get(b"x-ratelimit-remaining") == b"0"
+                        or b"rate limit" in curl.stdout.read(4096).lower()):
+                    raise RateLimit(rate_delay(headers))
+            if status in (408, 500, 502, 503, 504):
+                raise Transient("source")
+            require(status == 200, "source")
+            length = copy_limited(curl.stdout, destination, maximum, progress)
+            curl_exit(curl.wait(timeout=2))
+            require(length > 0, "source")
+            return None
+        finally:
+            if curl.poll() is None:
+                curl.kill()
+
+
+def fetch_http(url, destination, maximum, deadline, *, progress=False, api=False, asset=False):
+    accept = "application/octet-stream" if asset else "application/vnd.github+json" if api else None
+    try:
+        for attempt in range(3):
+            try:
+                location = http_request(url, destination, maximum, deadline, progress=progress,
+                                        accept=accept, api=api, redirect=asset)
+                if location:
+                    http_request(location, destination, maximum, deadline, progress=progress)
+                return
+            except Transient:
+                if attempt == 2 or deadline - time.monotonic() < 2:
+                    raise
+                destination.unlink(missing_ok=True)
+                if progress:
+                    emit(event="phase", phase="retrying")
+                time.sleep(0.5 * (attempt + 1))
+    except (OSError, subprocess.TimeoutExpired):
+        raise Failure("source") from None
+
+
+def fetch(source, file, destination, maximum, *, progress=False, deadline=None):
+    """Read a fixed child of a local or direct HTTPS source."""
+    require(valid_name(file) or TAG.fullmatch(file.removesuffix(".tar.xz")), "source")
+    if source.startswith("/"):
+        local_file(source, file, destination, maximum, progress)
+    else:
+        fetch_http(source + "/" + file, destination, maximum,
+                   deadline or time.monotonic() + (1200 if progress else 16), progress=progress)
+
+
+def release_notes(raw):
+    if not isinstance(raw, str):
+        return None
+    # Output is plain text. Drop formatting controls, including direction
+    # overrides, and collapse lines and whitespace into a short summary.
+    return " ".join("".join(c if c.isprintable() else " " for c in raw[:4096]).split()) or None
+
+
+class Github:
+    def __init__(self, scratch, deadline):
+        metadata = scratch / "github.json"
+        fetch_http(GITHUB_LATEST, metadata, MAX_RELEASE, deadline, api=True)
+        doc = decode(read_regular(metadata, MAX_RELEASE))
+        self.tag = doc.get("tag_name")
+        self.id = doc.get("id")
+        require(valid_name(self.tag) and valid_number(self.id) and doc.get("draft") is False
+                and doc.get("prerelease") is False and doc.get("published_at")
+                and doc.get("url") == f"{GITHUB_RELEASES}/{self.id}", "source")
+        listing = doc.get("assets")
+        require(type(listing) is list and len(listing) == 3, "source")
+        limits = {"release.json": MAX_MANIFEST, "release.sig": 64, self.tag + ".tar.xz": MAX_BYTES}
+        self.assets = {}
+        for asset in listing:
+            require(type(asset) is dict, "source")
+            name, asset_id, size = asset.get("name"), asset.get("id"), asset.get("size")
+            require(isinstance(name, str) and name in limits and name not in self.assets and valid_number(asset_id)
+                    and valid_number(size, limits[name]) and asset.get("state") == "uploaded"
+                    and asset.get("url") == f"{GITHUB_RELEASES}/assets/{asset_id}", "source")
+            self.assets[name] = (asset_id, size)
+        require(len({value[0] for value in self.assets.values()}) == len(limits)
+                and self.assets["release.sig"][1] == 64, "source")
+        self.notes = release_notes(doc.get("body"))
+
+    def identity(self):
+        return [self.id, self.tag, self.assets, self.notes]
+
+    def download(self, file, destination, maximum, *, progress=False, deadline=None):
+        asset, size = self.assets[file]
+        require(size <= maximum, "size")
+        fetch_http(f"{GITHUB_RELEASES}/assets/{asset}", destination, size,
+                   deadline or time.monotonic() + 1200, progress=progress, api=True, asset=True)
+        require(destination.stat().st_size == size, "size")
 
 
 def validity(doc):
@@ -181,12 +364,16 @@ def validity(doc):
             and 0 < doc["expires"] - doc["issued"] <= 90 * 86400, "expired")
 
 
-def manifest(trust, scratch):
+def manifest(trust, scratch, source=None, github=None, deadline=None, *, expected_target=None):
     payload = scratch / "release.json"
     sig = scratch / "release.sig"
     key = scratch / "pinned.der"
-    fetch(trust["source"], payload.name, payload, MAX_MANIFEST)
-    fetch(trust["source"], sig.name, sig, 64)
+    if github is None:
+        fetch(source or trust["source"], payload.name, payload, MAX_MANIFEST, deadline=deadline)
+        fetch(source or trust["source"], sig.name, sig, 64, deadline=deadline)
+    else:
+        github.download(payload.name, payload, MAX_MANIFEST, deadline=deadline)
+        github.download(sig.name, sig, 64, deadline=deadline)
     require(sig.stat().st_size == 64, "signature")
     key.write_bytes(bytes.fromhex(trust["key"]))
     verified = subprocess.run(["/usr/bin/openssl", "pkeyutl", "-verify", "-rawin", "-pubin",
@@ -198,7 +385,7 @@ def manifest(trust, scratch):
     require(set(doc) == MANIFEST and doc["kind"] == "wdeck-release-1" and valid_name(doc["tag"])
             and valid_number(doc["serial"]) and valid_number(doc["size"], MAX_BYTES)
             and HEX.fullmatch(doc["sha256"]) and HEX.fullmatch(doc["tree"]), "malformed")
-    require(doc["channel"] == trust["channel"] and doc["target"] == TARGET
+    require(doc["channel"] == trust["channel"] and doc["target"] == (expected_target or TARGET)
             and doc["schema"] == SCHEMA and type(doc["schema"]) is int, "incompatible")
     validity(doc)
     return doc, digest(raw)
@@ -232,7 +419,8 @@ def evidence(directory):
     # Reuse the exact file set the installer verified. Check every file again
     # on the far side of the authorization barrier without launching tools.
     snapshot = {}
-    for name in NEEDED | INSTALL["DIRS"] | {""}:
+    handoff = {name for name in INSTALL["ARM_HANDOFF"] if os.path.lexists(directory / name)}
+    for name in NEEDED | handoff | INSTALL["DIRS"] | {""}:
         meta = (directory / name).lstat()
         snapshot[name] = (meta.st_dev, meta.st_ino, meta.st_ctime_ns, meta.st_mtime_ns,
                           meta.st_size, meta.st_mode, meta.st_nlink)
@@ -276,6 +464,11 @@ def check_space(path, size):
 def library_path(base):
     value = os.environ.get("XDG_DATA_HOME", "")
     return (Path(value) / "wdeck" if os.path.isabs(value) else base) / "library.sqlite"
+
+
+def database_identity(base):
+    info = library_path(base).lstat()
+    return [info.st_dev, info.st_ino]
 
 
 def database_ready(base, identity):
@@ -356,23 +549,30 @@ class Journal:
         return tag
 
     def bootstrap(self, args):
-        require(self.selected() == self.running and valid_number(args.serial)
+        require(not os.path.lexists(self.config), "enrolled")
+        link = self.selection_link()
+        require(link[0] == self.running and valid_number(args.serial)
                 and valid_name(args.channel) and HEX.fullmatch(args.tree)
                 and valid_location(args.source), "unmanaged")
+        require(args.source != GITHUB_LATEST or args.channel == "stable" and TARGET == "armada-aarch64",
+                "incompatible")
         item = {"tag": self.running, "tree": args.tree, "serial": args.serial}
-        verify(self.releases / self.running, item)
         trust = {"key": key_bytes(read_regular(args.public, 1024)), "source": args.source,
                  "target": TARGET, "channel": args.channel}
-        high, seen = args.serial, None
-        if os.path.lexists(self.file) or os.path.lexists(self.config):
-            require(args.replace, "changed")
-            old = self.state()
-            high, seen = max(old["high"], args.serial), old["seen"]
-            if args.serial > old["high"]:
-                seen = None
-            require(args.serial > old["high"] or item in (old["current"], old["previous"]), "older")
-        save(self.file, {"version": 1, "trust": digest(encode(trust)), "high": high, "seen": seen,
-                         "current": item, "active": item, "previous": None, "pending": None, "prepared": None})
+        initial = {"version": 1, "trust": digest(encode(trust)), "high": args.serial, "seen": None,
+                   "current": item, "active": item, "previous": None, "pending": None, "prepared": None}
+        interrupted = os.path.lexists(self.file)
+        if interrupted:
+            # The first save can survive a failed trust write. Complete only
+            # that exact initial enrollment and leave the journal intact.
+            require(self.state() == initial, "enrolled")
+        directory = self.releases / self.running
+        tree = validated(directory, item)
+        if not interrupted:
+            require(not os.path.lexists(self.file) and self.selection_link() == link, "changed")
+            save(self.file, initial)
+        require(self.state() == initial and self.selection_link() == link and evidence(directory) == tree
+                and not os.path.lexists(self.config), "changed")
         save(self.config, trust)
         emit(event="enrolled", tag=self.running)
 
@@ -422,13 +622,30 @@ class Journal:
                 require(digest(read_regular(self.releases / item["tag"] / "SHA256SUMS", 16384))
                         == item["tree"], "changed")
 
-        # A selection only becomes history once the selected copy actually
-        # runs. Withdrawing an unbooted update preserves the real predecessor.
-        if chosen == self.running and state["active"] != state["current"]:
-            verify(self.releases / chosen, state["current"])
-            state["previous"] = state["active"]
-            state["active"] = state["current"]
+    def activate(self, library, require_selected=False):
+        # Only the ready session requests activation. Inspect and recovery
+        # can open the journal without treating the selected tree as booted.
+        state = self.data
+        link = self.selection_link()
+        current, active = state["current"], state["active"]
+        require(link[0] == current["tag"] and (not require_selected or self.running == link[0]), "changed")
+        item = current if self.running == link[0] else active
+        require(item["tag"] == self.running, "changed")
+        self.library = library
+        self.consistent(None, link)
+        directory = self.releases / self.running
+        tree = validated(directory, item)
+        if require_selected or item != active:
+            # Ask the ready core again after the slow file checks. The reply
+            # is private to this invocation and cannot authorize an install.
+            approve(self.running)
+        self.consistent(None, link)
+        require(evidence(directory) == tree, "changed")
+        if item != active:
+            state["previous"] = active
+            state["active"] = item
             save(self.file, state)
+        self.report()
 
     def selection_link(self):
         # A failed release may have disappeared. Inspect the exact symlink made
@@ -478,7 +695,7 @@ class Journal:
                 options["alternative"] = prior
         return options, switched
 
-    def recover(self, requested):
+    def recover(self, requested, *, expected_library=None):
         """Explicit offline rollback. Never adopt a version or rotate trust here."""
         self.read_trusted()
         link = self.selection_link()
@@ -493,8 +710,8 @@ class Journal:
             item = next((r for r in options.values() if r["tag"] == requested), None)
             require(item is not None, "changed")
 
-        library = library_path(self.base).lstat()
-        self.library = [library.st_dev, library.st_ino]
+        self.library = database_identity(self.base)
+        require(expected_library is None or self.library == expected_library, "incompatible")
         final = self.releases / item["tag"]
         tree = validated(final, item)
 
@@ -542,108 +759,177 @@ class Journal:
         if doc["serial"] == high:
             require(self.data["seen"] == stamp or
                     (self.data["seen"] is None and item == self.data["current"]), "older")
+        # A renewal of a registered tree advances replay protection only.
+        # An original signed release can still be reselected after rollback.
+        renewed = False
         for name in ("current", "active", "previous", "pending", "prepared"):
             record = self.data[name]
-            require(compatible_record(record, item), "changed")
+            same_tree = record is not None and record["tree"] == item["tree"]
+            require(compatible_record(record, item) or
+                    same_tree and doc["serial"] > record["serial"], "changed")
+            if same_tree and item != record and name in ("current", "active", "previous"):
+                renewed = True
         if self.data["seen"] != stamp:
             self.data.update(high=doc["serial"], seen=stamp)
             save(self.file, self.data)
+        return renewed
 
     def token(self, operation, target):
         return digest(encode([operation, self.running, self.data, target]))
 
-    def report(self, candidate=None):
+    def report(self, candidate=None, github=None):
         current = self.data["current"]
         previous = self.fallback()
         changing = current["tag"] != self.running
-        result = {"event": "status", "selected": current["tag"], "channel": self.trust["channel"]}
+        result = {"event": "status", "selected": current["tag"], "active": self.data["active"]["tag"],
+                  "channel": self.trust["channel"]}
         if previous and previous["tag"] != current["tag"]:
             result.update(previous=previous["tag"], rollback=self.token("rollback", previous))
         if candidate and not changing and candidate["serial"] > current["serial"]:
             result.update(candidate=candidate["tag"], size=candidate["size"],
-                          install=self.token("install", candidate))
+                          install=self.install_token(candidate, github))
+            notes = github.notes if github else None
+            if notes:
+                remaining = MAX_LINE - len(encode(dict(result, notes=""))) - 1
+                for i, char in enumerate(notes):
+                    remaining -= len(encode(char)) - 2  # outside quotes, after JSON escaping
+                    if remaining < 0:
+                        notes = notes[:i].rstrip()
+                        break
+                if notes:
+                    result["notes"] = notes
         emit(**result)
 
-    def prepare(self, doc, scratch):
+    def install_token(self, candidate, github):
+        return self.token("install", [candidate, github.identity()] if github else candidate)
+
+    def prepare(self, doc, scratch, source, github):
         item = release(doc)
         final = self.releases / item["tag"]
+        emit(event="phase", phase="checking")
         if os.path.lexists(final):
             # A previously withdrawn tree can only be reused with a fresh,
             # matching release manifest and verification of the complete tree.
             require(item in (self.data["previous"], self.data["pending"], self.data["prepared"]),
                     "conflict")
-            verify(final, item)
-            return final
+            return final, validated(final, item)
         check_space(self.releases, doc["size"])
         archive = scratch / "bundle"
-        fetch(self.trust["source"], item["tag"] + ".tar.xz", archive, doc["size"], progress=True)
+        package = item["tag"] + ".tar.xz"
+        if github:
+            github.download(package, archive, doc["size"], progress=True)
+        else:
+            fetch(source, package, archive, doc["size"], progress=True)
         require(archive.stat().st_size == doc["size"], "size")
         fresh = scratch / "unpacked"
         fresh.mkdir(mode=0o700)
         emit(event="verifying")
         with archive.open("rb") as stream:
-            require(hashlib.file_digest(stream, "sha256").hexdigest() == doc["sha256"], "checksum")
+            verified = hashlib.sha256()
+            count = 0
+            last = time.monotonic()
+            while chunk := stream.read(512 * 1024):
+                verified.update(chunk)
+                count += len(chunk)
+                require(count <= doc["size"], "size")
+                now = time.monotonic()
+                if now - last >= 0.25 or count == doc["size"]:
+                    emit(event="verify_progress", bytes=count, total=doc["size"])
+                    last = now
+            require(count == doc["size"] and verified.hexdigest() == doc["sha256"], "checksum")
             stream.seek(0)
+            emit(event="phase", phase="extracting")
             INSTALL["extract"](stream, fresh)
-        verify(fresh, item)
+        emit(event="phase", phase="checking")
+        tree = validated(fresh, item)
         sync_tree(fresh)
         self.data["prepared"] = item
         self.intent(item)
         require(not os.path.lexists(final), "conflict")
         fresh.rename(final)
         INSTALL["sync_dir"](self.releases)
-        return final
+        # rename changes the directory ctime. Require all member identities
+        # and the directory inode, relative paths and remaining metadata.
+        published = evidence(final)
+        require(tree[""][:2] == published[""][:2] and tree[""][3:] == published[""][3:]
+                and all(meta == published[name] for name, meta in tree.items() if name), "changed")
+        return final, published
 
     def intent(self, item):
         self.data["pending"] = item
         save(self.file, self.data)
 
-    def consistent(self, doc):
-        require(self.state() == self.data and self.selected() == self.data["current"]["tag"]
+    def consistent(self, doc, link):
+        require(self.state() == self.data and self.selection_link() == link
+                and link[0] == self.data["current"]["tag"]
                 and decode(read_regular(self.config, 8192, private=True)) == self.trust, "changed")
         if doc:
             validity(doc)
         database_ready(self.base, self.library)
 
-    def action(self, request, scratch):
+    def action(self, request, scratch, *, local=None):
         op = request["op"]
-        if op == "inspect":
-            self.report()
-            return
-        doc = None
+        doc = github = None
+        source = self.trust["source"] if local is None else request["source"]
         current = self.data["current"]
         if op == "rollback":
             item = self.fallback()
             require(item and item["tag"] != current["tag"], "changed")
             token = self.token(op, item)
         else:
-            require(current["tag"] == self.running, "changed")
-            doc, stamp = manifest(self.trust, scratch)
-            self.accept(doc, stamp)
-            if op == "check":
-                self.report(doc)
+            require(current["tag"] == self.running and self.data["active"] == current, "changed")
+            deadline = time.monotonic() + 40
+            if source == GITHUB_LATEST:
+                require(self.trust["channel"] == "stable" and TARGET == "armada-aarch64", "incompatible")
+                github = Github(scratch, deadline)
+            doc, stamp = manifest(self.trust, scratch, source, github, deadline)
+            if github:
+                require(doc["tag"] == github.tag
+                        and doc["size"] == github.assets[github.tag + ".tar.xz"][1], "changed")
+            require(local is None or local == doc["tag"], "changed")
+            renewal = self.accept(doc, stamp)
+            if op == "check" or local is not None and renewal:
+                self.report(None if renewal else doc, github)
                 return
-            require(op == "install" and doc["serial"] > current["serial"], "changed")
-            token = self.token(op, doc)
+            require(op == "install" and not renewal and doc["serial"] > current["serial"],
+                    "candidate-changed" if local is None else "older")
+            token = self.install_token(doc, github)
             item = release(doc)
-        require(request.get("proof") == token, "changed")
+        require(local is not None or request.get("proof") == token,
+                "candidate-changed" if op == "install" else "changed")
         self.library = request.get("library")
-        self.consistent(doc)
+        link = self.selection_link()
+
+        def consistent():
+            self.consistent(doc, link)
+
+        consistent()
         active = self.releases / current["tag"]
         current_tree = validated(active, current)
-        final = self.releases / item["tag"] if not doc else self.prepare(doc, scratch)
-        target_tree = validated(final, item)
+        if doc:
+            final, target_tree = self.prepare(doc, scratch, source, github)
+        else:
+            final = self.releases / item["tag"]
+            target_tree = validated(final, item)
         if self.data["pending"] != item:
             self.intent(item)
-        self.consistent(doc)
-        approve(token)
-        self.consistent(doc)
-        try:
-            require(final.resolve(strict=True) == final and active.resolve(strict=True) == active
-                    and current_tree == evidence(active) and target_tree == evidence(final), "changed")
-        except OSError:
-            raise Failure("changed") from None
-        INSTALL["select_release"](final, self.base, False)
+
+        def before_switch():
+            consistent()
+            try:
+                require(final.resolve(strict=True) == final and active.resolve(strict=True) == active
+                        and current_tree == evidence(active) and target_tree == evidence(final), "changed")
+            except OSError:
+                raise Failure("changed") from None
+
+        before_switch()
+        if local is None:
+            approve(token)
+        else:
+            emit(event="phase", phase="committing")
+        INSTALL["select_release"](final, self.base, False, before_switch=before_switch)
+        require(self.selection_link()[0] == item["tag"] and self.state() == self.data
+                and decode(read_regular(self.config, 8192, private=True)) == self.trust, "changed")
         self.finish()
         self.report()
 
@@ -675,7 +961,7 @@ def reclaim(base):
         mount = private_mount(releases)
         require(private_mount(root) == mount, "scratch")
         directories = {"unpacked"} | {"unpacked/" + item for item in INSTALL["DIRS"]}
-        regular = {"release.json", "release.sig", "pinned.der", "bundle"}
+        regular = {"release.json", "release.sig", "pinned.der", "bundle", "github.json"}
         regular.update("unpacked/" + item for item in INSTALL["ALLOWED"])
         # Validate the bounded shape before removing anything. Don't follow symlinks.
         todo, checked = [root], []
@@ -743,6 +1029,32 @@ def run():
         except (OSError, SystemExit):
             raise Failure("incompatible") from None
         return
+    if sys.argv[1:2] == ["direct"]:
+        cli = argparse.ArgumentParser(description="Use a locally supplied signed package once.")
+        cli.add_argument("directory", help="absolute directory with release.json, release.sig and package")
+        cli.add_argument("tag", help="signed tag expected for this installation")
+        args = cli.parse_args(sys.argv[2:])
+        require(os.environ.get("WDECK_TRIAL") != "1", "unmanaged")
+        require(args.directory.startswith("/") and valid_location(args.directory) and valid_name(args.tag),
+                "source")
+        installed = HERE.is_relative_to(Path.home().resolve() / ".local/share/wdeck/releases")
+        try:
+            with installation(recovery=not installed) as base, INSTALL["session_lock"]():
+                reclaim(base)
+                journal = Journal(base)
+                journal.read_trusted()
+                if not installed:
+                    journal.running = journal.data["active"]["tag"]
+                journal.load()
+                require(journal.running == journal.data["active"]["tag"], "changed")
+                with workspace(base) as root:
+                    journal.action({"op": "install", "source": args.directory,
+                                    "library": database_identity(base)}, root, local=args.tag)
+        except BlockingIOError:
+            raise Failure("busy") from None
+        except (OSError, SystemExit):
+            raise Failure("incompatible") from None
+        return
     with installation() as base:
         reclaim(base)
         journal = Journal(base)
@@ -753,13 +1065,18 @@ def run():
             cli.add_argument("--serial", type=int, required=True)
             cli.add_argument("--tree", required=True)
             cli.add_argument("--source", required=True)
-            cli.add_argument("--replace", action="store_true")
-            journal.bootstrap(cli.parse_args(sys.argv[2:]))
+            cli.add_argument("--replace", action="store_true", help=argparse.SUPPRESS)
+            args = cli.parse_args(sys.argv[2:])
+            require(not args.replace, "enrolled")
+            journal.bootstrap(args)
             return
         require(len(sys.argv) == 1)
         request = read_command()
-        require(request.get("op") in ("inspect", "check", "install", "rollback"))
+        require(request.get("op") in ("activate", "inspect", "check", "install", "rollback"))
         journal.load()
+        if request["op"] == "activate":
+            journal.activate(request.get("library"), request.get("require_selected") is True)
+            return
         if request["op"] == "inspect":
             journal.report()
             return
@@ -770,6 +1087,9 @@ def run():
 if __name__ == "__main__":
     try:
         run()
+    except RateLimit as failure:
+        emit(event="error", code=str(failure), retry_after=failure.seconds)
+        sys.exit(1)
     except Failure as failure:
         emit(event="error", code=str(failure))
         sys.exit(1)

@@ -57,6 +57,8 @@ pub(super) enum Screen {
     BananaInstall(Box<banana::Proposal>),
     BananaPrepare(Box<banana::Prepare>),
     PrepareFrontend(frontend::Proposal),
+    FrontendNotes,
+    SwitchCore,
     Advanced,
     ArmadaAdvanced,
     FrontendAdvanced,
@@ -70,7 +72,6 @@ pub(super) enum Screen {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Reboot {
     Armada(Box<os::Local>),
-    Frontend(String),
 }
 
 #[derive(Default)]
@@ -510,7 +511,7 @@ impl Center {
             || self.restart.is_some()
             || self.steam_updating()
     }
-    fn steam_updating(&self) -> bool {
+    pub(crate) fn steam_updating(&self) -> bool {
         matches!(
             self.phase,
             Some(Phase::Downloading(_) | Phase::Installing | Phase::Verifying | Phase::Restarting)
@@ -838,16 +839,29 @@ impl Core {
 
     pub(super) fn frontend_available(&self) -> bool {
         self.monitor.seat.accepts_input()
-            && !self.busy_except_frontend()
+            && !self.update_conflict()
+            && !self.switching.exclusive()
+            && self.pending_backups.is_empty()
+            && self.launching.is_none()
+            && self.monitor.launch_intent.is_none()
             && self.control.leaving.is_none()
             && !self.control.idle.sleep_in_progress(Instant::now())
             && !self.updater.steam_updating()
     }
-    fn poll_frontend(&mut self, render: &mut bool) {
+    fn poll_frontend(&mut self, render: &mut bool) -> Result<()> {
         if !self.updater.frontend.busy() {
-            return;
+            return Ok(());
         }
-        let allow = self.updater.frontend.writing() && self.frontend_available();
+        let allow = if self.updater.frontend.activating() {
+            self.monitor.sequence > 0
+                && self.monitor.seat.accepts_input()
+                && (!self.managed || self.monitor.controls_ready())
+                && self.control.leaving.is_none()
+        } else {
+            self.updater.frontend.writing()
+                && self.frontend_available()
+                && (self.updater.frontend.installing() || self.tasks.groups.is_empty())
+        };
         let writing = self.updater.frontend.writing();
         while let Some(change) = self.updater.frontend.poll(allow) {
             *render |= match self.pages.view(UPDATES) {
@@ -860,6 +874,12 @@ impl Core {
                     self.inform("更新检查记录未能保存");
                 }
             }
+            if let Some(ok) = change.activation {
+                self.finish_core_activation(ok)?;
+            }
+            if change.installed && self.offer_installed_switch()? {
+                continue;
+            }
             if let Some(message) = change.message {
                 if !change.checked || self.updater.notify() {
                     self.banner(Toast {
@@ -871,6 +891,7 @@ impl Core {
                 }
             }
         }
+        Ok(())
     }
     pub(super) fn update_tick(&mut self) -> Result<()> {
         let mut render = false;
@@ -1000,9 +1021,9 @@ impl Core {
             }
             render = true;
         }
-        self.poll_frontend(&mut render);
+        self.poll_frontend(&mut render)?;
         render |= self.poll_banana()?;
-        if self.control.leaving.is_none() {
+        if self.control.leaving.is_none() && !self.switching.exclusive() {
             self.updater.maintain(&self.paths.home);
         }
         if render

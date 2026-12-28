@@ -318,6 +318,12 @@ impl State {
         };
     }
 
+    pub(super) fn has_draft(&self) -> bool {
+        !self.idle()
+            || self.approval.is_some()
+            || matches!(self.panel, Panel::Editor(_) | Panel::Delete(_))
+    }
+
     pub(super) fn exclusive(&self) -> bool {
         self.approval.is_some() || matches!(self.panel, Panel::Delete(_))
     }

@@ -5,6 +5,7 @@ mod steam_list_tests;
 #[cfg(test)]
 mod steam_runtime_tests;
 use crate::db::{Paths, Record};
+use crate::switch_tasks::{DesktopRun, ExitProof, Permit, Probe, SteamClose, Verdict};
 use crate::updater::banana::Ticket;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::{
@@ -29,12 +30,14 @@ pub enum Start {
     CloseNested {
         task: String,
         run: Uuid,
+        switch: Option<(Permit, Sender<Verdict>)>,
     },
     Terminate {
         deadline: Instant,
         task: String,
         run: Uuid,
         steam: Option<String>,
+        permit: Option<Permit>,
     },
     Game(
         Box<Record>,
@@ -56,7 +59,22 @@ pub enum Start {
     ShutdownSteam {
         busy: bool,
         restart: Option<Instant>,
+        switch: Option<SteamClose>,
     },
+    SwitchProbe {
+        probe: Probe,
+        permit: Option<Permit>,
+        reply: Sender<Verdict>,
+    },
+    SwitchExitProof {
+        proof: ExitProof,
+        reply: Sender<Verdict>,
+    },
+    SwitchWindowSeat {
+        permit: Permit,
+        reply: Sender<Result<Instant, &'static str>>,
+    },
+    RestoreDesktops(Vec<DesktopRun>),
     Stop,
 }
 pub enum Update {
@@ -89,11 +107,20 @@ pub enum Update {
         members: Vec<Process>,
     },
     Finished(String),
+    LocalExited {
+        task: String,
+        run: Uuid,
+    },
+    DesktopRun {
+        task: String,
+        run: Option<DesktopRun>,
+    },
+    DesktopsRestored(Vec<DesktopRun>),
     Error(String, &'static str),
     RuntimeRejected(String, launch::LauncherError),
     Steam {
         ready: bool,
-        owner: Process,
+        lease: launch::SteamClientLease,
         clients: Vec<Process>,
         games: HashMap<String, Vec<Process>>,
         unassigned_steam: Vec<Process>,
@@ -101,12 +128,14 @@ pub enum Update {
     },
     Backup {
         task: String,
+        run: Uuid,
         status: wdeck_archive_ui::BackupReport,
     },
 }
 pub struct Runtime {
     pub requests: Sender<Start>,
     pub messages: Receiver<Update>,
+    retired: Receiver<()>,
     window_updates: WindowUpdates,
     // The last observed bootstrap state. It grants no window or shutdown rights.
     pub(super) steam_starting: bool,
@@ -367,6 +396,7 @@ struct Steam {
     ready: bool,
     shutdown: bool,
     restart: Option<Instant>,
+    switch_close: Option<Sender<Verdict>>,
     pending: Option<SteamOpen>,
     library: Option<Instant>,
     last: Option<SteamGroups>,
@@ -375,13 +405,17 @@ struct Steam {
 
 // A wedged inner X server must not stall process tracking or backup. Run a
 // single, time-limited X11 query without any of the UI control sockets.
-fn request_inner_close(target: launch::NestedWindows) -> bool {
+fn request_inner_close(
+    target: launch::NestedWindows,
+    switch: bool,
+    authorize: impl FnOnce() -> bool,
+) -> bool {
     use std::io::Write;
     use std::process::{Command, Stdio};
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let Ok(data) = serde_json::to_vec(&(target.display, target.owners)) else {
+    let Ok(data) = serde_json::to_vec(&(target.display, target.owners, switch)) else {
         return false;
     };
     if data.len() > 64 * 1024 {
@@ -401,16 +435,21 @@ fn request_inner_close(target: launch::NestedWindows) -> bool {
     let sent = child
         .stdin
         .take()
-        .is_some_and(|mut pipe| pipe.write_all(&data).is_ok());
+        .is_some_and(|mut pipe| authorize() && pipe.write_all(&data).is_ok());
     child.wait().is_ok_and(|s| s.success()) && sent
 }
 
 pub(super) fn deliver_inner_close() -> anyhow::Result<()> {
     use std::io::Read;
-    let (display, owners): (String, Vec<Process>) =
+    let (display, owners, switch): (String, Vec<Process>, bool) =
         serde_json::from_reader(std::io::stdin().take(64 * 1024 + 1))?;
     let identities: Vec<_> = owners.iter().map(|p| (p.pid, p.start_ticks)).collect();
-    wdeck_platform::close_inner_window(&display, &identities).map_err(anyhow::Error::msg)
+    if switch {
+        wdeck_platform::close_inner_window_for_switch(&display, &identities)
+    } else {
+        wdeck_platform::close_inner_window(&display, &identities)
+    }
+    .map_err(anyhow::Error::msg)
 }
 pub(crate) fn reason(e: launch::LauncherError) -> &'static str {
     use launch::LauncherError::*;
@@ -600,6 +639,7 @@ impl Steam {
         app: &str,
         run: Uuid,
         deadline: Instant,
+        permit: Option<&Permit>,
     ) -> launch::Result<launch::EndDelivery> {
         use launch::LauncherError::{ProcessUnavailable, SteamNotReady};
 
@@ -610,6 +650,9 @@ impl Steam {
             return Err(ProcessUnavailable);
         }
         let lease = self.lease.as_ref().ok_or(SteamNotReady)?;
+        if permit.is_some_and(|permit| permit.steam.as_ref() != Some(lease)) {
+            return Err(SteamNotReady);
+        }
         let groups = self.last.as_ref().ok_or(ProcessUnavailable)?;
         let group = groups.games.get(app).ok_or(ProcessUnavailable)?;
         let binding = self.verified.get(&run).ok_or(ProcessUnavailable)?;
@@ -624,7 +667,9 @@ impl Steam {
         self.client
             .as_ref()
             .ok_or(SteamNotReady)?
-            .terminate_game_for(lease, app, run, deadline)
+            .terminate_game_checked(lease, app, run, deadline, || {
+                permit.is_none_or(Permit::active)
+            })
     }
 
     fn init(&mut self) -> launch::Result<&mut SteamClient> {
@@ -746,18 +791,58 @@ impl Steam {
         restart: Option<Instant>,
         tx: &Sender<Update>,
     ) -> launch::Result<()> {
+        self.close_with(busy, restart, None, tx)
+    }
+
+    fn close_with(
+        &mut self,
+        busy: bool,
+        restart: Option<Instant>,
+        switch: Option<SteamClose>,
+        tx: &Sender<Update>,
+    ) -> launch::Result<()> {
         if restart
             .is_some_and(|deadline| deadline <= Instant::now() || !self.ready || self.shutdown)
         {
             return Err(launch::LauncherError::SteamNotReady);
         }
         if self.shutdown {
-            return Ok(());
+            return if switch.is_some() {
+                Err(launch::LauncherError::SteamNotReady)
+            } else {
+                Ok(())
+            };
         }
         let active = self.pending.is_some() || busy;
-        let state = self
-            .init()?
-            .shutdown_checked(active, crate::update_guard::check)?;
+        let state = if let Some(request) = switch {
+            if !self.ready || self.lease.as_ref() != Some(&request.steam) {
+                return Err(launch::LauncherError::SteamExternalClient);
+            }
+            let state = self.init()?.shutdown_checked_for(
+                &request.steam,
+                active,
+                || {
+                    crate::update_guard::check()?;
+                    if request.permit.active() {
+                        Ok(())
+                    } else {
+                        Err(launch::LauncherError::SteamNotReady)
+                    }
+                },
+                || {
+                    if Instant::now() < request.deadline && request.permit.current() {
+                        Ok(())
+                    } else {
+                        Err(launch::LauncherError::SteamNotReady)
+                    }
+                },
+            )?;
+            self.switch_close = Some(request.receipt);
+            state
+        } else {
+            self.init()?
+                .shutdown_checked(active, crate::update_guard::check)?
+        };
         // Only a shutdown actually dispatched to the verified client can
         // authorize restarting. An already stopped client is not a receipt.
         if state == SteamShutdown::Requested {
@@ -775,6 +860,7 @@ impl Steam {
         if let Some(request) = self.pending.take() {
             let _ = tx.send(request.result(Some("Steam 未能完成启动")));
         }
+        self.switch_result(Err("Steam 客户端失去归属，无法确认已退出"));
         *self = Self::default();
         if was_live {
             let _ = tx.send(match restart {
@@ -808,14 +894,27 @@ impl Steam {
         }
         let _ = tx.send(Update::SteamCloseFailed(reason(error)));
     }
+    fn switch_result(&mut self, result: Verdict) {
+        if let Some(reply) = self.switch_close.take() {
+            let _ = reply.try_send(result);
+        }
+    }
     fn shutdown_state(&mut self, state: SteamShutdown, tx: &Sender<Update>) {
         match state {
             SteamShutdown::Requested | SteamShutdown::Waiting => self.shutdown = true,
-            SteamShutdown::Complete => self.finish(tx, self.restart),
+            SteamShutdown::Complete => {
+                let reply = self.switch_close.take();
+                self.finish(tx, self.restart);
+                if let Some(reply) = reply {
+                    let _ = reply.try_send(Ok(()));
+                }
+            }
             SteamShutdown::TimedOut => {
                 self.shutdown = false;
                 self.restart = None;
-                let _ = tx.send(Update::SteamCloseFailed("Steam 尚未退出，已停止等待"));
+                let message = "Steam 尚未退出，已停止等待";
+                self.switch_result(Err(message));
+                let _ = tx.send(Update::SteamCloseFailed(message));
             }
         }
     }
@@ -953,7 +1052,7 @@ impl Steam {
             self.ready = true;
             let _ = tx.send(Update::Steam {
                 ready: true,
-                owner: lease.client,
+                lease,
                 clients: groups.clients,
                 games: groups.games,
                 unassigned_steam: groups.unassigned_steam,
@@ -962,6 +1061,39 @@ impl Steam {
         }
         Ok(())
     }
+    fn prove_exit(&self, proof: ExitProof) -> Verdict {
+        match proof {
+            ExitProof::Client(lease) => {
+                if self.live || self.lease.is_some() || !launch::process_exited(lease.client) {
+                    return Err("Steam 原客户端仍在运行或已失去归属");
+                }
+                launch::verify_switch_steam(None, &[], &[]).map_err(reason)
+            }
+            ExitProof::Game {
+                lease,
+                app,
+                members,
+            } => {
+                if !self.ready || self.shutdown || self.lease.as_ref() != Some(&lease) {
+                    return Err("Steam 游戏失去原客户端归属");
+                }
+                let groups = self.last.as_ref().ok_or("无法核对 Steam 游戏进程")?;
+                if groups.games.contains_key(&app.to_string())
+                    || !groups.unassigned_steam.is_empty()
+                    || members.is_empty()
+                    || !members.into_iter().all(launch::process_exited)
+                {
+                    return Err("无法确认原 Steam 游戏已退出");
+                }
+                self.client
+                    .as_ref()
+                    .ok_or("无法核对 Steam 客户端")?
+                    .require_ready(&lease)
+                    .map_err(reason)
+            }
+        }
+    }
+
     fn expire_pending(&mut self, tx: &Sender<Update>, now: Instant) {
         if self.pending.as_ref().is_some_and(|r| now >= r.deadline) {
             if let Some(r) = self.pending.take() {
@@ -971,21 +1103,138 @@ impl Steam {
     }
 }
 struct Desktop {
+    id: String,
     token: Uuid,
     start: Instant,
     seen: bool,
     opening: bool,
     last: Vec<Process>,
 }
+impl Desktop {
+    fn identity(&self) -> Option<DesktopRun> {
+        (!self.last.is_empty()).then(|| DesktopRun {
+            desktop_id: self.id.clone(),
+            token: self.token,
+            members: self.last.clone(),
+        })
+    }
+}
+
+fn probe_switch_state(
+    steam: &Steam,
+    active: &HashMap<String, Native>,
+    starting: &HashSet<String>,
+    desktop: &HashMap<String, Desktop>,
+    probe: &Probe,
+) -> Verdict {
+    if !starting.is_empty()
+        || desktop.values().any(|app| app.opening)
+        || active
+            .iter()
+            .any(|(key, game)| probe.local.get(key) != Some(&game.handle.identity().run_id))
+    {
+        return Err("有启动中或尚未确认的游戏");
+    }
+    if steam.lease != probe.steam
+        || steam.shutdown
+        || steam.pending.is_some()
+        || steam.library.is_some()
+        || steam.live && !steam.ready
+    {
+        return Err("Steam 客户端或活动已经变化，请重新确认");
+    }
+    Ok(())
+}
+
+struct SwitchProbe {
+    probe: Probe,
+    permit: Option<Permit>,
+    reply: Sender<Verdict>,
+}
+
+fn probe_switch(
+    SwitchProbe {
+        probe,
+        permit,
+        reply,
+    }: SwitchProbe,
+) {
+    let verdict = (|| {
+        let known_runs: Vec<_> = probe.local.into_values().collect();
+        launch::verify_switch_local_games(&known_runs)
+            .map_err(|_| "发现无法确认归属的本地游戏进程")?;
+        let apps: Vec<_> = probe.steam_games.iter().map(|(app, _)| *app).collect();
+        let members: Vec<_> = probe
+            .steam_games
+            .into_iter()
+            .flat_map(|(_, members)| members)
+            .collect();
+        launch::verify_switch_steam(probe.steam.as_ref(), &apps, &members).map_err(reason)?;
+        if permit.as_ref().is_some_and(|permit| !permit.active()) {
+            return Err("会话已失去座席或关闭许可");
+        }
+        Ok(())
+    })();
+    let _ = reply.try_send(verdict);
+}
+
+fn restore_desktops(
+    desktop: &mut HashMap<String, Desktop>,
+    apps: Vec<DesktopRun>,
+) -> Vec<DesktopRun> {
+    let mut verified = Vec::with_capacity(apps.len());
+    for run in apps {
+        let task = format!("app:{}", run.desktop_id);
+        if desktop.contains_key(&task) {
+            continue;
+        }
+        let last: Vec<_> = run
+            .members
+            .into_iter()
+            .filter(|&member| desktop_token(member) == Some(run.token))
+            .collect();
+        if last.is_empty() {
+            continue;
+        }
+        let app = Desktop {
+            id: run.desktop_id,
+            token: run.token,
+            start: Instant::now(),
+            seen: true,
+            opening: false,
+            last,
+        };
+        verified.extend(app.identity());
+        desktop.insert(task, app);
+    }
+    verified
+}
+
 impl Runtime {
     pub(super) fn observe_windows(&self, processes: Vec<Process>) {
         self.window_updates.publish(processes);
     }
 
+    pub(super) fn drain_for_switch(self) -> anyhow::Result<()> {
+        // Disconnect the update receiver as well as the commands. A full
+        // reply queue must not prevent the runtime from retiring its handles.
+        let retired = self.retired.clone();
+        drop(self);
+        retired.recv_timeout(Duration::from_secs(2))?;
+        Ok(())
+    }
+
     pub fn spawn(paths: Paths, groups: Option<wdeck_launcher::SessionGroups>) -> Self {
+        let (retire, retired) = bounded(1);
         let (requests, commands) = bounded::<Start>(32);
         let (tx, messages) = bounded(100);
         let (window_updates, window_snapshot, window_ready) = WindowUpdates::new();
+        let (switch_probes, probe_jobs) = bounded::<SwitchProbe>(0);
+        thread::spawn(move || {
+            for job in probe_jobs {
+                probe_switch(job);
+            }
+        });
         thread::spawn(move || {
             let mut active = HashMap::<String, Native>::new();
             let mut desktop = HashMap::<String, Desktop>::new();
@@ -1024,18 +1273,30 @@ impl Runtime {
                 };
                 if let Some(action) = incoming {
                     match action {
-                        Start::CloseNested { task, run } => {
-                            let Some(game) = active.get_mut(&task).filter(|g| {
-                                g.handle.identity().run_id == run && g.handle.is_nested()
-                            }) else {
-                                continue;
-                            };
-                            let target = game.handle.nested_windows();
+                        Start::CloseNested { task, run, switch } => {
+                            let target = active
+                                .get(&task)
+                                .filter(|g| {
+                                    g.handle.identity().run_id == run && g.handle.is_nested()
+                                })
+                                .ok_or(launch::LauncherError::ProcessUnavailable)
+                                .and_then(|game| game.handle.nested_windows());
                             let report = tx.clone();
                             thread::spawn(move || {
-                                if !target.is_ok_and(request_inner_close) {
-                                    let _ = report
-                                        .send(Update::Warning("无法确认游戏窗口，请在游戏中退出"));
+                                let message = "无法确认游戏窗口，请在游戏中退出";
+                                let delivered = target.is_ok_and(|target| {
+                                    request_inner_close(target, switch.is_some(), || {
+                                        switch.as_ref().is_none_or(|(permit, _)| permit.active())
+                                    })
+                                });
+                                if let Some((_, receipt)) = switch {
+                                    let _ = receipt.try_send(if delivered {
+                                        Ok(())
+                                    } else {
+                                        Err(message)
+                                    });
+                                } else if !delivered {
+                                    let _ = report.send(Update::Warning(message));
                                 }
                             });
                         }
@@ -1044,16 +1305,21 @@ impl Runtime {
                             run,
                             steam: app,
                             deadline,
+                            permit,
                         } => {
-                            let result = if Instant::now() >= deadline {
+                            let result = if Instant::now() >= deadline
+                                || permit.as_ref().is_some_and(|p| !p.current())
+                            {
                                 Err(launch::LauncherError::ProcessUnavailable)
                             } else if let Some(app) = app {
-                                steam.terminate_game(&task, &app, run, deadline)
+                                steam.terminate_game(&task, &app, run, deadline, permit.as_ref())
                             } else if let Some(game) = active
                                 .get_mut(&task)
                                 .filter(|g| g.handle.identity().run_id == run)
                             {
-                                let result = game.handle.terminate_owned(deadline);
+                                let result = game.handle.terminate_owned_checked(deadline, || {
+                                    permit.as_ref().is_none_or(Permit::active)
+                                });
                                 game.exit.stopped |= result.is_ok();
                                 if !matches!(result, Ok(launch::EndDelivery::Complete)) {
                                     game.refresh_offer(&task, true, &tx);
@@ -1096,6 +1362,7 @@ impl Runtime {
                             desktop.insert(
                                 task.clone(),
                                 Desktop {
+                                    id: app.id.clone(),
                                     token,
                                     start: Instant::now(),
                                     seen: false,
@@ -1178,10 +1445,63 @@ impl Runtime {
                                 let _ = tx.send(request.result(Some(reason(error))));
                             }
                         }
-                        Start::ShutdownSteam { busy, restart } => {
-                            if let Err(e) = steam.close(busy, restart, &tx) {
+                        Start::ShutdownSteam {
+                            busy,
+                            restart,
+                            switch,
+                        } => {
+                            let receipt = switch.as_ref().map(|request| request.receipt.clone());
+                            let result = if switch.is_some() {
+                                steam.close_with(busy, restart, switch, &tx)
+                            } else {
+                                steam.close(busy, restart, &tx)
+                            };
+                            if let Err(e) = result {
+                                if let Some(receipt) = receipt {
+                                    let _ = receipt.try_send(Err(reason(e.clone())));
+                                }
                                 steam.close_failed(&tx, e);
                             }
+                            force = true;
+                        }
+                        Start::SwitchProbe {
+                            probe,
+                            permit,
+                            reply,
+                        } => {
+                            match probe_switch_state(&steam, &active, &starting, &desktop, &probe) {
+                                Ok(()) => {
+                                    if let Err(error) = switch_probes.try_send(SwitchProbe {
+                                        probe,
+                                        permit,
+                                        reply,
+                                    }) {
+                                        let _ = error
+                                            .into_inner()
+                                            .reply
+                                            .try_send(Err("应用核验任务繁忙"));
+                                    }
+                                }
+                                Err(message) => {
+                                    let _ = reply.try_send(Err(message));
+                                }
+                            }
+                        }
+                        Start::SwitchWindowSeat { permit, reply } => {
+                            let result = if permit.active() {
+                                Ok(Instant::now() + Duration::from_millis(750))
+                            } else {
+                                Err("会话已失去座席或关闭许可")
+                            };
+                            let _ = reply.try_send(result);
+                        }
+                        Start::SwitchExitProof { proof, reply } => {
+                            let _ = reply.try_send(steam.prove_exit(proof));
+                        }
+                        Start::RestoreDesktops(apps) => {
+                            let verified = restore_desktops(&mut desktop, apps);
+                            let _ = tx.send(Update::DesktopsRestored(verified));
+                            force = true;
                         }
                     }
                 }
@@ -1252,13 +1572,20 @@ impl Runtime {
                     desktop_processes(&windows, desktop_token)
                 };
                 desktop.retain(|key, app| {
-                    let current = desktop_groups.remove(&app.token).unwrap_or_default();
+                    let mut current = desktop_groups.remove(&app.token).unwrap_or_default();
+                    // An application can temporarily leave no mapped windows.
+                    // Keep only revalidated members that still carry its run marker.
+                    for &member in &app.last {
+                        if !current.contains(&member) && desktop_token(member) == Some(app.token) {
+                            current.push(member);
+                        }
+                    }
+                    current.sort_unstable_by_key(|p| (p.pid, p.start_ticks));
                     if current != app.last {
-                        app.last = current.clone();
-                        let _ = tx.send(Update::Processes {
+                        app.last = current;
+                        let _ = tx.send(Update::DesktopRun {
                             task: key.clone(),
-                            run: None,
-                            members: current,
+                            run: app.identity(),
                         });
                     }
                     if !app.last.is_empty() {
@@ -1342,6 +1669,11 @@ impl Runtime {
                     let Some(game) = active.remove(&key) else {
                         continue;
                     };
+                    let run = game.handle.identity().run_id;
+                    let _ = tx.send(Update::LocalExited {
+                        task: key.clone(),
+                        run,
+                    });
                     let _ = tx.send(Update::Finished(key.clone()));
                     let root = paths.saves.clone();
                     let report = tx.clone();
@@ -1354,14 +1686,21 @@ impl Runtime {
                             game.policy,
                             game.exit.reason(),
                         );
-                        let _ = report.send(Update::Backup { task: key, status });
+                        let _ = report.send(Update::Backup {
+                            task: key,
+                            run,
+                            status,
+                        });
                     });
                 }
             }
+            drop((active, steam, desktop, groups));
+            let _ = retire.send(());
         });
         Self {
             requests,
             messages,
+            retired,
             window_updates,
             steam_starting: false,
         }
@@ -1378,11 +1717,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn handoff_waits_for_tracking_handles_to_retire() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        Runtime::spawn(fixture_paths(home.path()), None).drain_for_switch()
+    }
+
+    #[test]
     fn window_snapshot_keeps_the_final_unmap_when_commands_are_full() {
         let (requests, commands) = bounded(2);
         let (_, messages) = bounded(1);
         let (window_updates, snapshot, ready) = WindowUpdates::new();
         let runtime = Runtime {
+            retired: crossbeam_channel::never(),
             requests,
             messages,
             window_updates,
@@ -1459,6 +1805,78 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn restored_desktop_requires_the_original_birth_identity_and_marker() -> anyhow::Result<()> {
+        let token = Uuid::new_v4();
+        let mut child = std::process::Command::new("/usr/bin/sleep")
+            .env("WDECK_APP_RUN_ID", token.to_string())
+            .arg("30")
+            .spawn()?;
+        let checked = (|| -> anyhow::Result<_> {
+            let id = launch::inspect_process(child.id())?;
+            let mut desktop = HashMap::new();
+            let verified = restore_desktops(
+                &mut desktop,
+                vec![
+                    DesktopRun {
+                        desktop_id: "correct.desktop".into(),
+                        token,
+                        members: vec![id],
+                    },
+                    DesktopRun {
+                        desktop_id: "wrong-marker.desktop".into(),
+                        token: Uuid::new_v4(),
+                        members: vec![id],
+                    },
+                    DesktopRun {
+                        desktop_id: "wrong-birth.desktop".into(),
+                        token,
+                        members: vec![Process {
+                            start_ticks: id.start_ticks + 1,
+                            ..id
+                        }],
+                    },
+                ],
+            );
+            Ok((desktop, id, verified))
+        })();
+        let _ = child.kill();
+        child.wait()?;
+        let (desktop, id, verified) = checked?;
+        assert_eq!(desktop.len(), 1);
+        assert_eq!(desktop["app:correct.desktop"].last, vec![id]);
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].desktop_id, "correct.desktop");
+        assert_eq!(verified[0].members, vec![id]);
+        Ok(())
+    }
+
+    #[test]
+    fn switch_steam_requires_a_completion_receipt_even_if_finished_is_emitted() {
+        let (events, rx) = bounded(4);
+        let (receipt, result) = bounded(1);
+        let mut steam = Steam {
+            live: true,
+            ready: true,
+            switch_close: Some(receipt),
+            ..Default::default()
+        };
+        steam.detach(&events);
+        assert!(matches!(rx.try_recv(), Ok(Update::Finished(task)) if task == "steam"));
+        assert!(result.try_recv().unwrap().is_err());
+
+        let (receipt, result) = bounded(1);
+        let mut steam = Steam {
+            live: true,
+            shutdown: true,
+            switch_close: Some(receipt),
+            ..Default::default()
+        };
+        steam.shutdown_state(SteamShutdown::Complete, &events);
+        assert!(matches!(rx.try_recv(), Ok(Update::Finished(task)) if task == "steam"));
+        assert_eq!(result.try_recv(), Ok(Ok(())));
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ExitFixture {
         Normal,
@@ -1518,6 +1936,7 @@ mod tests {
                     run,
                     steam,
                     deadline,
+                    permit: None,
                 })
                 .unwrap();
             assert!(matches!(
@@ -1721,6 +2140,7 @@ exit 0
                             run,
                             steam: None,
                             deadline,
+                            permit: None,
                         })
                         .unwrap();
                 }
@@ -1750,7 +2170,7 @@ exit 0
                     assert_eq!(fs::read(game.join("入口/save/記録"))?, b"late");
                     finished = true;
                 }
-                Update::Backup { task, status } => {
+                Update::Backup { task, status, .. } => {
                     assert_eq!(task, id.to_string());
                     assert!(finished && !status.failed());
                     assert_eq!(status.message() == "已关闭自动备份", !automatic);

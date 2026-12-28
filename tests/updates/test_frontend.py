@@ -1,6 +1,9 @@
 #!/usr/bin/python3
 """All state, keys, executables and the update feed are disposable fixtures."""
+import errno
+import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -13,6 +16,8 @@ import tarfile
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[2] / "tools"
 API = runpy.run_path(str(TOOLS / "wdeck-update.py"))
@@ -119,18 +124,20 @@ class Frontend(unittest.TestCase):
                 "-in", doc, "-out", self.feed / "release.sig"], check=True)
 
     def call(self, op="inspect", proof=None, *, running=None, error=None, permission=True,
-             before=None):
+             before=None, **options):
         with sp.Popen([*PY, self.tool(running)], env=self.env, text=True, stdin=sp.PIPE,
                       stdout=sp.PIPE, stderr=sp.PIPE) as child:
             meta = self.database.stat()
-            child.stdin.write(json.dumps({"op": op, "proof": proof,
-                                         "library": [meta.st_dev, meta.st_ino]}) + "\n")
+            request = {"op": op, "proof": proof, "library": [meta.st_dev, meta.st_ino]}
+            child.stdin.write(json.dumps(dict(request, **options)) + "\n")
             child.stdin.flush()
             events = []
             for line in child.stdout:
                 event=json.loads(line)
                 events.append(event)
                 if event["event"] == "ready":
+                    if op == "activate":
+                        proof = (running or self.old).name
                     self.assertEqual(event["proof"], proof)
                     if before:
                         before()
@@ -216,10 +223,13 @@ class Frontend(unittest.TestCase):
         self.assertEqual(self.call()["selected"], self.old.name)
 
     def test_manual_return_requires_explicit_reconciliation_and_busy_checks(self):
-        import fcntl
         self.call("install", self.call("check")["install"])
-        sp.run([*PY, TOOLS / "install-armada.py", self.old.name],
-               env=self.env, capture_output=True, timeout=45, check=True)
+        bypass = sp.run([*PY, TOOLS / "install-armada.py", self.old.name],
+                        env=self.env, capture_output=True, timeout=45)
+        self.assertNotEqual(bypass.returncode, 0)
+        self.assertEqual(self.current.resolve(), self.releases / self.new.name)
+        self.current.unlink()
+        self.current.symlink_to("releases/" + self.old.name)
         self.call(error="changed")
         self.assertEqual(self.offline()["target"], self.old.name)
         for lock in (self.runtime / "wdeck/core.lock", self.base / "install.lock"):
@@ -244,7 +254,7 @@ class Frontend(unittest.TestCase):
     def test_offline_recovery_remembers_boot_history_and_never_selects_a_newer_previous(self):
         self.call("install", self.call("check")["install"])
         running = self.releases / self.new.name
-        self.call(running=running)
+        self.call("activate", running=running)
         self.new = self.release(self.home.parent / "fixture-c")
         self.bundle = self.feed / "fixture-c.tar.xz"
         self.pack()
@@ -256,7 +266,7 @@ class Frontend(unittest.TestCase):
         self.assertEqual(self.call(running=running)["previous"], self.old.name)
         self.offline(self.old.name)
         self.offline(self.old.name)
-        self.assertNotIn("previous", self.call())
+        self.assertNotIn("previous", self.call("activate"))
         self.offline(running.name, error="no-fallback")
         self.assertEqual(json.loads(self.state.read_bytes())["high"], 13)
         self.assertEqual(sha(self.database), self.initial)
@@ -264,7 +274,7 @@ class Frontend(unittest.TestCase):
     def test_offline_cancelled_third_version_still_allows_the_booted_predecessor(self):
         self.call("install", self.call("check")["install"])
         running = self.releases / self.new.name
-        self.call(running=running)
+        self.call("activate", running=running)
         self.new = self.release(self.home.parent / "fixture-c")
         self.bundle = self.feed / "fixture-c.tar.xz"
         self.pack()
@@ -326,7 +336,7 @@ class Frontend(unittest.TestCase):
     def test_offline_recovery_can_withdraw_a_failed_rollback_without_executing_it(self):
         self.call("install", self.call("check")["install"])
         current = self.releases / self.new.name
-        offer = self.call(running=current)
+        offer = self.call("activate", running=current)
         self.call("rollback", offer["rollback"], running=current, permission=False, error="cancelled")
         self.current.unlink()
         self.current.symlink_to("releases/" + self.old.name)
@@ -341,7 +351,7 @@ class Frontend(unittest.TestCase):
     def test_offline_interrupted_withdrawal_and_repeated_preview_follow_the_link(self):
         self.call("install", self.call("check")["install"])
         running = self.releases / self.new.name
-        self.call(running=running)
+        self.call("activate", running=running)
         older, newer = self.old.name, running.name
         self.offline(older)
         self.assertEqual(self.offline(), {"event": "recovery", "selected": older,
@@ -358,13 +368,13 @@ class Frontend(unittest.TestCase):
         self.offline(newer, error="incompatible")
         self.offline(older)
         self.assertEqual(self.offline()["target"], older)
-        self.assertEqual(self.call()["selected"], older)
+        self.assertEqual(self.call("activate")["selected"], older)
         self.offline(newer, error="no-fallback")
 
     def test_offline_two_unusable_releases_may_skip_to_a_booted_older_copy(self):
         self.call("install", self.call("check")["install"])
         running = self.releases / self.new.name
-        self.call(running=running)
+        self.call("activate", running=running)
         self.new = self.release(self.home.parent / "fixture-c")
         self.bundle = self.feed / "fixture-c.tar.xz"
         self.pack()
@@ -494,9 +504,9 @@ class Frontend(unittest.TestCase):
         restored = self.call("rollback",status["rollback"])
         self.assertNotIn("previous", restored)
         self.assertEqual(self.current.resolve(),self.old)
-        self.call("install",update["install"],error="changed")
+        self.call("install",update["install"],error="candidate-changed")
         self.call("install",self.call("check")["install"])
-        prior=self.call(running=target)
+        prior=self.call("activate", running=target)
         self.assertEqual(prior["previous"],self.old.name)
         selected=self.call("rollback",prior["rollback"],running=target)
         self.assertEqual(self.current.resolve(),self.old)
@@ -507,10 +517,10 @@ class Frontend(unittest.TestCase):
     def test_booted_rollback_needs_fresh_manifest_to_select_newer_release(self):
         self.call("install", self.call("check")["install"])
         current = self.releases / "fixture-b"
-        back = self.call(running=current)["rollback"]
+        back = self.call("activate", running=current)["rollback"]
         chosen = self.call("rollback", back, running=current)
         self.assertIn("rollback", chosen)  # still running B, can withdraw
-        prior = self.call()
+        prior = self.call("activate")
         self.assertNotIn("rollback", prior)  # actually restarted A
         saved = {name: (self.feed / name).read_bytes() for name in ("release.json", "release.sig")}
         self.resign(expires=int(time.time()) - 1)
@@ -636,7 +646,7 @@ class Frontend(unittest.TestCase):
     def test_withdraw_preserves_predecessor_and_signer_rejects_missing_file(self):
         self.call("install", self.call("check")["install"])
         current = self.releases / "fixture-b"
-        self.call(running=current)
+        self.call("activate", running=current)
         self.new = self.release(self.home.parent / "fixture-c")
         self.bundle = self.feed / "fixture-c.tar.xz"
         self.pack()
@@ -686,6 +696,253 @@ class Frontend(unittest.TestCase):
         self.call(error="scratch")
         self.assertTrue(invalid.is_dir())
 
+    def test_activation_requires_readiness_command_identity_and_selection(self):
+        self.call("install", self.call("check")["install"])
+        before = self.state.read_bytes()
+        current = self.releases / self.new.name
+        self.assertEqual(self.call(running=current)["active"], self.old.name)
+        self.assertEqual(self.call("activate")["active"], self.old.name)
+        self.call("activate", require_selected=True, error="changed")
+        self.call("activate", running=current, library=[0, 0], error="incompatible")
+        self.assertEqual(self.state.read_bytes(), before)
+        self.call("activate", running=current, require_selected=True, permission=False, error="cancelled")
+        self.assertEqual(self.state.read_bytes(), before)
+        selected = self.call("activate", running=current, require_selected=True)
+        self.assertEqual(selected["active"], current.name)
+        self.assertEqual(self.call(running=current)["active"], current.name)
+        self.assertEqual(json.loads(self.state.read_bytes())["previous"]["tag"], self.old.name)
+
+    def test_interrupted_enrollment_recovers_only_the_missing_trust_file(self):
+        config = self.base / "update-trust.json"
+        original_trust = config.read_bytes()
+        original_state = self.state.read_bytes()
+        args = SimpleNamespace(public=self.public, channel="stable", serial=11,
+                               tree=sha(self.old / "SHA256SUMS"), source=str(self.feed))
+        journal = API["Journal"](self.base)
+        journal.running = self.old.name
+        real_save = API["save"]
+
+        for failure in (errno.ENOSPC, errno.EIO):
+            with self.subTest(failure=failure):
+                self.state.unlink()
+                config.unlink()
+
+                def fail_second_write(path, document):
+                    if path != config:
+                        return real_save(path, document)
+                    if failure == errno.ENOSPC:
+                        raise OSError(failure, "fixture write fault")
+
+                    def lose_unflushed_rename(_):
+                        # Model the trust rename disappearing on restart.
+                        config.unlink()
+                        raise OSError(failure, "fixture directory sync fault")
+
+                    with patch.dict(INSTALL, sync_dir=lose_unflushed_rename):
+                        return real_save(path, document)
+
+                with patch.dict(journal.bootstrap.__globals__, save=fail_second_write):
+                    with self.assertRaises(OSError) as raised:
+                        journal.bootstrap(args)
+                self.assertEqual(raised.exception.errno, failure)
+                self.assertFalse(config.exists())
+                self.assertEqual(self.state.read_bytes(), original_state)
+                identity = self.state.stat().st_ino
+                self.enroll()
+                self.assertEqual(config.read_bytes(), original_trust)
+                self.assertEqual(self.state.read_bytes(), original_state)
+                self.assertEqual(self.state.stat().st_ino, identity)
+                self.assertEqual(self.call()["active"], self.old.name)
+
+    def test_interrupted_enrollment_rechecks_trust_tree_and_link(self):
+        config = self.base / "update-trust.json"
+        config.unlink()
+        before = self.state.read_bytes()
+        args = dict(public=self.public, channel="stable", serial=11,
+                    tree=sha(self.old / "SHA256SUMS"), source=str(self.feed))
+        journal = API["Journal"](self.base)
+        journal.running = self.old.name
+        other_private = self.home.parent / "other.pem"
+        other_public = self.home.parent / "other.pub"
+        sp.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", other_private], check=True)
+        sp.run(["openssl", "pkey", "-in", other_private, "-pubout", "-out", other_public], check=True)
+        for new in ({"serial": 12}, {"tree": "0" * 64}, {"public": other_public},
+                    {"source": str(self.feed.with_name("other"))}, {"channel": "preview"}):
+            with self.subTest(new=new), self.assertRaisesRegex(API["Failure"], "enrolled"):
+                journal.bootstrap(SimpleNamespace(**dict(args, **new)))
+        program = self.old / "bin/wdeck-home"
+        original = program.read_bytes()
+        program.write_bytes(b"changed")
+        with self.assertRaisesRegex(API["Failure"], "incompatible"):
+            journal.bootstrap(SimpleNamespace(**args))
+        program.write_bytes(original)
+
+        def replace_link(directory, item):
+            snapshots = API["validated"](directory, item)
+            self.current.unlink()
+            self.current.symlink_to("releases/" + self.old.name)
+            return snapshots
+
+        with patch.dict(journal.bootstrap.__globals__, validated=replace_link):
+            with self.assertRaisesRegex(API["Failure"], "changed"):
+                journal.bootstrap(SimpleNamespace(**args))
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertFalse(config.exists())
+        self.enroll()
+
+    def test_missing_trust_cannot_reset_update_history(self):
+        self.call("install", self.call("check")["install"])
+        selected = self.call()["selected"]
+        self.call("rollback", self.call()["rollback"])
+        config = self.base / "update-trust.json"
+        config.unlink()
+        before = self.state.read_bytes()
+        journal = API["Journal"](self.base)
+        journal.running = self.old.name
+        self.assertNotEqual(selected, self.old.name)
+        for serial in (11, 12):
+            args = SimpleNamespace(public=self.public, channel="stable", serial=serial,
+                                   tree=sha(self.old / "SHA256SUMS"), source=str(self.feed))
+            with self.assertRaisesRegex(API["Failure"], "enrolled"):
+                journal.bootstrap(args)
+        self.assertFalse(config.exists())
+        self.assertEqual(self.state.read_bytes(), before)
+
+    def test_unbooted_selection_cannot_check_or_install_another_release(self):
+        self.call("install", self.call("check")["install"])
+        selected = self.releases / self.new.name
+        self.new = self.release(self.home.parent / "fixture-c")
+        self.bundle = self.feed / "fixture-c.tar.xz"
+        self.pack()
+        self.resign(serial=13)
+        before = self.state.read_bytes()
+        self.call("check", running=selected, error="changed")
+        self.call("install", "0" * 64, running=selected, error="changed")
+        self.assertEqual(self.state.read_bytes(), before)
+        self.call("activate", running=selected, require_selected=True)
+        self.assertEqual(self.call("check", running=selected)["candidate"], self.new.name)
+
+    def test_renewal_updates_replay_protection_without_reinstalling(self):
+        self.call("install", self.call("check")["install"])
+        active = self.releases / self.new.name
+        self.call("activate", running=active)
+        before = json.loads(self.state.read_bytes())
+        identity = (active.stat().st_dev, active.stat().st_ino)
+        previous_index = (self.feed / "release.json").read_bytes()
+        previous_signature = (self.feed / "release.sig").read_bytes()
+        self.resign(tag="fixture-renewal", serial=13)
+        self.assertNotIn("candidate", self.call("check", running=active))
+        after = json.loads(self.state.read_bytes())
+        self.assertEqual(after, dict(before, high=13, seen=sha(self.feed / "release.json")))
+        self.assertEqual((active.stat().st_dev, active.stat().st_ino), identity)
+        self.assertFalse((self.releases / "fixture-renewal").exists())
+        (self.feed / "release.json").write_bytes(previous_index)
+        (self.feed / "release.sig").write_bytes(previous_signature)
+        self.call("check", running=active, error="older")
+
+    def test_direct_uses_the_same_history_and_cannot_reenroll(self):
+        offer = self.call("check")
+        local = self.feed.with_name("direct")
+        self.feed.rename(local)
+        trust = (self.base / "update-trust.json").read_bytes()
+        direct = [*PY, self.tool(), "direct", local, self.new.name]
+        independent = [*PY, TOOLS / "wdeck-update.py", "direct", local, self.new.name]
+
+        def apply(command):
+            result = sp.run(command, env=self.env, capture_output=True, text=True, timeout=15)
+            return result.returncode, json.loads(result.stdout.splitlines()[-1])
+
+        lock = self.runtime / "wdeck/core.lock"
+        lock.parent.mkdir(mode=0o700)
+        with lock.open("w+b") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertEqual(apply(direct), (1, {"event": "error", "code": "busy"}))
+        code, selected = apply(independent)
+        self.assertEqual(code, 0, selected)
+        self.assertEqual(selected["active"], self.old.name)
+        self.assertEqual(selected["selected"], self.new.name)
+        self.assertEqual((self.base / "update-trust.json").read_bytes(), trust)
+        before = self.state.read_bytes()
+        for args in ([], ["--replace"]):
+            result = apply([*PY, self.tool(self.current.resolve()), "enroll", "--tree",
+                            sha(self.current.resolve() / "SHA256SUMS"), "--public", self.public,
+                            "--serial", "13", "--channel", "stable", "--source", local, *args])
+            self.assertEqual(result, (1, {"event": "error", "code": "enrolled"}))
+        self.assertEqual(self.state.read_bytes(), before)
+        self.call("rollback", selected["rollback"])
+        local.rename(self.feed)
+        self.call("install", offer["install"], error="candidate-changed")
+        self.call("install", self.call("check")["install"])
+        self.assertEqual(self.current.resolve(), self.releases / self.new.name)
+
+    def test_recovery_refuses_a_different_expected_library(self):
+        self.call("install", self.call("check")["install"])
+        journal = API["Journal"](self.base)
+        before = self.state.read_bytes()
+        with patch.dict(os.environ, self.env, clear=True), self.assertRaisesRegex(API["Failure"], "incompatible"):
+            journal.recover(self.old.name, expected_library=[0, 0])
+        self.assertEqual(self.state.read_bytes(), before)
+        self.assertEqual(self.current.resolve(), self.releases / self.new.name)
+
+    def test_github_asset_identity_change_invalidates_offer(self):
+        url = API["GITHUB_RELEASES"]
+        self.resign(target="armada-aarch64")
+        doc = (self.feed / "release.json").read_bytes()
+        sig = (self.feed / "release.sig").read_bytes()
+        tag = self.new.name
+        files = {"release.json": doc, "release.sig": sig, f"{tag}.tar.xz": self.bundle.read_bytes()}
+        route = {}
+        ids = {}
+        for i, name in enumerate(files, 10):
+            ids[name] = i
+            route[f"{url}/assets/{i}"] = files[name]
+
+        def metadata(release_id, ids):
+            return API["encode"]({"id": release_id, "url": f"{url}/{release_id}", "published_at": "today",
+                                  "draft": False, "prerelease": False, "tag_name": tag,
+                                  "body": "\u202e你好\\\"\n👾" * 1000,
+                                  "assets": [{"id": i, "name": name, "url": f"{url}/assets/{i}",
+                                              "state": "uploaded", "size": len(files[name])}
+                                             for name, i in ids.items()]})
+
+        latest = API["GITHUB_LATEST"]
+        route[latest] = metadata(42, ids)
+        requested = []
+
+        def fetch_http(address, destination, limit, deadline, **options):
+            requested.append(address)
+            self.assertLessEqual(len(route[address]), limit)
+            destination.write_bytes(route[address])
+
+        journal = API["Journal"](self.base)
+        journal.running = self.old.name
+        journal.read_trusted()
+        journal.trust["source"] = latest
+        globals_ = journal.action.__globals__
+        replies = []
+        with tempfile.TemporaryDirectory(dir=self.home) as scratch, patch.dict(
+                globals_, fetch_http=fetch_http, TARGET="armada-aarch64",
+                emit=lambda **event: replies.append(event)):
+            scratch = Path(scratch)
+            check = scratch / "check"
+            check.mkdir()
+            journal.action({"op": "check"}, check)
+            offer, = replies
+            self.assertEqual(offer["candidate"], tag)
+            self.assertIn("你好", offer["notes"])
+            self.assertNotIn("\u202e", offer["notes"])
+            self.assertLessEqual(len(API["encode"](offer)) + 1, 2048)
+            install = scratch / "install"
+            install.mkdir()
+            # Signed bytes and tag stay identical, but GitHub replaced an asset.
+            ids[f"{tag}.tar.xz"] = 53
+            route[latest] = metadata(42, ids)
+            with self.assertRaisesRegex(API["Failure"], "candidate-changed"):
+                journal.action({"op": "install", "proof": offer["install"]}, install)
+        self.assertEqual(requested,
+                         [latest, f"{url}/assets/10", f"{url}/assets/11"] * 2)
+        self.assertEqual(self.current.resolve(), self.old)
+
     @unittest.skipUnless(os.getenv("WD_UPDATE_BRIDGE"), "offline X11 suite only")
     def test_frontend_actor(self):
         env = dict(os.environ, WD_FRONTEND_HOME=str(self.home), WD_FRONTEND_DATA=str(self.data),
@@ -694,6 +951,114 @@ class Frontend(unittest.TestCase):
                 "--ignored", "--nocapture"], env=env, check=True, timeout=240)
         self.assertEqual(self.current.resolve(), self.old)
         self.assertEqual(sha(self.database), self.initial)
+
+class GithubTransport(unittest.TestCase):
+    class Curl:
+        def __init__(self, response=b"", code=0):
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(response)
+            self.code = code
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def wait(self, *, timeout):
+            return self.code
+
+        def poll(self):
+            return self.code
+
+    def request(self, response, directory, *, code=0, redirect=False, api=True, limit=64):
+        process = self.Curl(response, code)
+        deadline = time.monotonic() + 15
+        with patch.object(sp, "Popen", return_value=process) as run:
+            url = API["GITHUB_LATEST"]
+            result = API["http_request"](url, directory / "out", limit, deadline,
+                                         progress=False, api=api, redirect=redirect)
+            command, = run.call_args.args
+            self.assertNotIn(url, command)
+            self.assertNotIn("--location", command)
+            self.assertIn("--suppress-connect-headers", command)
+            return result
+
+    def test_direct_response_rate_limit_and_bounded_redirect(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            self.assertIsNone(self.request(b"HTTP/2 200 \r\ncontent-length: 3\r\n\r\nabc", root))
+            self.assertEqual((root / "out").read_bytes(), b"abc")
+            for status in (b"HTTP/2 429 \r\n", b"HTTP/1.1 403 Forbidden\r\n"):
+                with self.assertRaises(API["RateLimit"]) as captured:
+                    self.request(status + b"retry-after: 37\r\n\r\n", root)
+                self.assertEqual(captured.exception.seconds, 37)
+            self.assertGreaterEqual(API["rate_delay"]({b"x-ratelimit-remaining": b"0",
+                                                        b"x-ratelimit-reset": str(int(time.time())+40).encode()}),
+                                    39)
+            cdn = b"https://release-assets.githubusercontent.com/asset?grant=opaque"
+            for bad in (b"http://release-assets.githubusercontent.com/asset",
+                        b"https://release-assets.githubusercontent.com.example.org/asset",
+                        b"https://release-assets.githubusercontent.com@evil.example/asset",
+                        b"https://release-assets.githubusercontent.com:8443/asset",
+                        b"https://127.0.0.1/asset"):
+                with self.assertRaisesRegex(API["Failure"], "source"):
+                    self.request(b"HTTP/2 302 \r\nlocation: " + bad + b"\r\n\r\n", root, redirect=True)
+            redirect = b"HTTP/2 302 \r\nlocation: " + cdn + b"\r\n\r\n"
+            self.assertEqual(self.request(redirect, root, redirect=True), cdn.decode())
+            with self.assertRaisesRegex(API["Failure"], "source"):
+                self.request(redirect, root, api=False)
+
+    def test_network_retry_discards_partial_output_with_one_deadline(self):
+        response = b"HTTP/2 200 \r\n\r\n"
+        attempts = [self.Curl(response + b"partial", code=18), self.Curl(response + b"finished")]
+        end = time.monotonic() + 10
+        with tempfile.TemporaryDirectory() as root, patch.object(sp, "Popen", side_effect=attempts) as curl:
+            path = Path(root) / "output"
+            API["fetch_http"](API["GITHUB_LATEST"], path, 64, end)
+            self.assertEqual(path.read_bytes(), b"finished")
+            self.assertEqual(curl.call_count, 2)
+            timeouts = [c.args[0][c.args[0].index("--max-time") + 1] for c in curl.call_args_list]
+            self.assertLess(float(timeouts[1]), float(timeouts[0]))
+
+    def test_asset_follows_one_cdn_redirect_without_api_headers(self):
+        cdn = b"https://release-assets.githubusercontent.com/asset?grant=opaque"
+        response = b"HTTP/2 302 \r\nlocation: " + cdn + b"\r\n\r\n"
+        for payload in (b"HTTP/2 200 \r\n\r\nbundle", response):
+            with tempfile.TemporaryDirectory() as root, patch.object(
+                    sp, "Popen", side_effect=[self.Curl(response), self.Curl(payload)]) as curl:
+                path = Path(root) / "output"
+                deadline = time.monotonic() + 10
+                if payload == response:
+                    with self.assertRaisesRegex(API["Failure"], "source"):
+                        API["fetch_http"](API["GITHUB_RELEASES"] + "/assets/3", path, 64,
+                                          deadline, api=True, asset=True)
+                else:
+                    API["fetch_http"](API["GITHUB_RELEASES"] + "/assets/3", path, 64,
+                                      deadline, api=True, asset=True)
+                    self.assertEqual(path.read_bytes(), b"bundle")
+                request, redirected = [call.args[0] for call in curl.call_args_list]
+                self.assertIn("Accept: application/octet-stream", request)
+                self.assertNotIn("--header", redirected)
+                self.assertNotIn(cdn.decode(), redirected)
+
+    def test_rate_limit_wait_is_reported_without_retrying(self):
+        limited = self.Curl(b"HTTP/2 429 \r\nretry-after: 80\r\n\r\n")
+        with tempfile.TemporaryDirectory() as root, patch.object(sp, "Popen", return_value=limited) as curl:
+            with self.assertRaises(API["RateLimit"]) as captured:
+                API["fetch_http"](API["GITHUB_LATEST"], Path(root) / "output", 64,
+                                  time.monotonic() + 10, api=True)
+            self.assertEqual(captured.exception.seconds, 80)
+            curl.assert_called_once()
+
+    def test_bounded_body_and_status_errors_are_not_retried_as_downloads(self):
+        response = b"HTTP/2 200 \r\n\r\n" + b"X" * 65
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            with self.assertRaisesRegex(API["Failure"], "size"):
+                self.request(response, root)
+            with self.assertRaisesRegex(API["Failure"], "source"):
+                self.request(b"HTTP/2 200 \r\nheader: " + b"X" * 16384 + b"\r\n\r\n", root)
 
 
 if __name__ == "__main__":

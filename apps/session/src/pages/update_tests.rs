@@ -502,6 +502,13 @@ fn frontend_actor_bridge() -> Result<()> {
         "{}",
         page(&core).note
     );
+    let notes = "支持离线切换。".repeat(64);
+    core.updater.frontend.status.as_mut().unwrap().notes = Some(notes.clone());
+    core.render_page(UPDATES)?;
+    press(&mut core, "frontend.notes")?;
+    assert_eq!(page(&core).style, Style::Reader);
+    assert_eq!(page(&core).body, notes);
+    core.back(UPDATES)?;
     press(&mut core, "frontend.advanced")?;
     assert!(page(&core).field("frontend.channel").is_some());
     core.pop(UPDATES)?;
@@ -554,29 +561,20 @@ fn frontend_actor_bridge() -> Result<()> {
     core.updater.expected_deployment_fixture(Some("boot-B"));
     core.render_page(UPDATES)?;
     assert!(!page(&core).field("armada.reboot").unwrap().disabled);
-    assert!(!page(&core).field("frontend.reboot").unwrap().disabled);
-    press(&mut core, "frontend.reboot")?;
-    assert_eq!(page(&core).id, "confirm.restart");
-    assert_eq!(page(&core).fields.first().unwrap().key, "cancel");
+    assert!(page(&core).field("frontend.reboot").is_none());
+    assert!(page(&core).field("frontend.switch").unwrap().disabled);
+    press(&mut core, "armada.reboot")?;
     let stale_reboot = page(&core).revision;
     core.updater.expected_deployment_fixture(Some("boot-C"));
-    // Also reject an action already in flight, before the next page redraw.
     core.field(UPDATES, stale_reboot, "yes", String::new())?;
     assert!(core.control.leaving.is_none());
     assert!(page(&core).field("yes").is_none());
     press(&mut core, "cancel")?;
-    for key in ["armada.reboot", "frontend.reboot"] {
-        let action = page(&core).field(key).unwrap();
-        assert!(action.disabled);
-        assert!(!action.unavailable.is_empty());
-    }
+    assert!(page(&core).field("armada.reboot").unwrap().disabled);
     core.updater.system.local = None;
-    core.render_page(UPDATES)?;
-    assert!(page(&core).field("frontend.reboot").unwrap().disabled);
     core.updater.writable = false;
     core.updater.expected_deployment_fixture(None);
     core.render_page(UPDATES)?;
-    assert!(!page(&core).field("frontend.reboot").unwrap().disabled);
     press(&mut core, "version.wdeck")?;
     assert!(page(&core).field("online").is_none());
     press(&mut core, "frontend.advanced")?;
@@ -595,6 +593,17 @@ fn frontend_actor_bridge() -> Result<()> {
     core.updater.frontend.attach(&paths, true, 0);
     core.push(UPDATES, View::Updates(Screen::Frontend))?;
     finish(&mut core)?;
+    core.monitor.sequence = 1;
+    assert!(core.updater.frontend.activate(true));
+    finish(&mut core)?;
+    assert_eq!(
+        core.updater
+            .frontend
+            .status
+            .as_ref()
+            .and_then(|s| s.active.as_deref()),
+        Some("fixture-b")
+    );
     let feed = paths.home.parent().unwrap().join("channel");
     fs::rename(&feed, feed.with_file_name("offline"))?;
     press(&mut core, "online")?;

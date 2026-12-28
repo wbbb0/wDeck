@@ -475,31 +475,62 @@ impl Core {
             self.cards();
             return Ok(());
         }
+        if self.queue_end_game(task, run, None).is_err() {
+            self.inform("任务繁忙，请稍后重试");
+        }
+        Ok(())
+    }
+
+    pub(super) fn queue_end_game(
+        &mut self,
+        task: &str,
+        run: uuid::Uuid,
+        permit: Option<crate::switch_tasks::Permit>,
+    ) -> Result<Instant> {
         let deadline = Instant::now() + Duration::from_secs(8);
         let steam = self
             .games
             .iter()
             .find(|r| r.id() == task)
             .and_then(|r| r.steam.clone());
-        if self
-            .run
+        self.run
             .requests
             .try_send(Start::Terminate {
                 deadline,
                 task: task.into(),
                 run,
                 steam,
+                permit,
             })
-            .is_err()
-        {
-            self.inform("任务繁忙，请稍后重试");
-            return Ok(());
-        }
+            .map_err(|_| anyhow::anyhow!("launch queue full"))?;
         self.activity.end_game(task, run, deadline);
         self.cards();
-        Ok(())
+        Ok(deadline)
     }
     pub(super) fn send_close(&mut self, request: CloseRequest, foreground: bool) -> Result<()> {
+        self.send_close_with(request, foreground, None, None)
+            .map(|_| ())
+    }
+
+    pub(super) fn send_switch_window_close(
+        &mut self,
+        request: CloseRequest,
+        permit: crate::switch_tasks::Permit,
+        x11_valid_until: Option<Instant>,
+    ) -> Result<crate::switch_tasks::Delivery> {
+        self.send_close_with(request, false, Some(permit), x11_valid_until)?
+            .context("window close was not sent")
+    }
+
+    fn send_close_with(
+        &mut self,
+        request: CloseRequest,
+        foreground: bool,
+        permit: Option<crate::switch_tasks::Permit>,
+        x11_valid_until: Option<Instant>,
+    ) -> Result<Option<crate::switch_tasks::Delivery>> {
+        use crate::switch_tasks::Delivery;
+        let mut delivery = None;
         match request {
             CloseRequest::Window {
                 task,
@@ -514,16 +545,33 @@ impl Core {
                         && w.supports_delete
                 }) {
                     self.inform("窗口已变化，请重新选择");
-                    return Ok(());
+                    return Ok(None);
                 }
-                if self.wake_before_close(&task, Some(window)) {
-                    return Ok(());
-                }
-                self.services.display.send(platform::Command::Close {
-                    window,
-                    pid,
-                    start_time,
-                })?;
+                let command = if let Some(permit) = permit {
+                    let deadline =
+                        x11_valid_until.context("missing seat preflight for window close")?;
+                    let request = platform::CheckedClose::new(move || {
+                        permit.current() && Instant::now() < deadline
+                    });
+                    delivery = Some(Delivery::Window(request.clone()));
+                    platform::Command::CheckedClose {
+                        generation: self.focus.compositor,
+                        window,
+                        pid,
+                        start_time,
+                        request,
+                    }
+                } else {
+                    if self.wake_before_close(&task, Some(window)) {
+                        return Ok(None);
+                    }
+                    platform::Command::Close {
+                        window,
+                        pid,
+                        start_time,
+                    }
+                };
+                self.services.display.send(command)?;
                 self.activity.requested_exit(&task);
                 if foreground {
                     self.focus.closing = Some(window);
@@ -531,24 +579,36 @@ impl Core {
             }
             CloseRequest::Nested { task, run } => {
                 if self.tasks.nested.get(&task) == Some(&run) {
+                    let switch = permit.map(|permit| {
+                        let (reply, receipt) = crossbeam_channel::bounded(1);
+                        delivery = Some(Delivery::Nested(receipt));
+                        (permit, reply)
+                    });
                     self.run
                         .requests
                         .try_send(Start::CloseNested {
                             task: task.clone(),
                             run,
+                            switch,
                         })
                         .map_err(|_| anyhow::anyhow!("launch queue full"))?;
                     self.activity.requested_exit(&task);
                 }
             }
         }
-        Ok(())
+        Ok(delivery)
     }
     pub(super) fn steam_install_pending(&self) -> bool {
         self.monitor.install_pending || self.steam_list.install_pending()
     }
     pub(super) fn shutdown_steam(&mut self) -> Result<()> {
-        self.request_steam_exit(None)
+        self.request_steam_exit(None, None)
+    }
+    pub(super) fn request_switch_steam_exit(
+        &mut self,
+        switch: crate::switch_tasks::SteamClose,
+    ) -> Result<()> {
+        self.request_steam_exit(None, Some(switch))
     }
     pub(super) fn restart_steam(&mut self) -> Result<()> {
         if !self.tasks.steam_ready || self.updater.restart.is_some() {
@@ -556,15 +616,20 @@ impl Core {
             return Ok(());
         }
         let ticket = Instant::now() + wdeck_launcher::STEAM_SHUTDOWN_TIMEOUT;
-        self.request_steam_exit(Some(ticket))?;
+        self.request_steam_exit(Some(ticket), None)?;
         self.updater.restart = Some(ticket);
         Ok(())
     }
-    fn request_steam_exit(&mut self, restart: Option<Instant>) -> Result<()> {
+    fn request_steam_exit(
+        &mut self,
+        restart: Option<Instant>,
+        switch: Option<crate::switch_tasks::SteamClose>,
+    ) -> Result<()> {
         self.run
             .requests
             .try_send(Start::ShutdownSteam {
                 restart,
+                switch,
                 busy: self.steam_install_pending()
                     || self.tasks.steam_busy(&self.games, &self.pending_launch),
             })
@@ -1428,6 +1493,12 @@ impl Core {
         self.cards();
         Ok(())
     }
+    fn register_desktop_run(&mut self, task: String, run: crate::switch_tasks::DesktopRun) {
+        self.tasks.bind(&task, None);
+        self.tasks.groups.insert(task.clone(), run.members.clone());
+        self.tasks.desktop_runs.insert(task, run);
+    }
+
     pub(super) fn runtime(&mut self, event: Update) -> Result<()> {
         self.monitor.playtime.recheck();
         let steam_refresh = match &event {
@@ -1492,6 +1563,8 @@ impl Core {
                 deadline,
                 result,
             } => {
+                self.switch_close
+                    .end_delivery(&task, run, deadline, &result);
                 if !self.activity.ending_run(&task, run, deadline) {
                     return Ok(());
                 }
@@ -1517,6 +1590,7 @@ impl Core {
                 self.updater.watch_steam(&self.paths.home);
                 self.run.steam_starting = true;
                 self.tasks.steam_ready = false;
+                self.tasks.steam_lease = None;
                 self.tasks.bind("steam", Some(769));
                 self.tasks.groups.entry("steam".into()).or_default().clear();
                 if wdeck_launcher::gamescope_x86() {
@@ -1573,9 +1647,34 @@ impl Core {
                 if !self.pause.accepts_processes(&task, run) {
                     return Ok(());
                 }
+                if let Some(run) = run {
+                    self.tasks.local_runs.insert(task.clone(), run);
+                }
                 self.tasks.groups.insert(task.clone(), members);
                 self.pause.members_changed(&task, &self.tasks);
                 self.find_launch()?;
+                self.cards();
+            }
+            Update::LocalExited { task, run } => {
+                self.switch_close.local_exited(&task, run);
+            }
+            Update::DesktopRun { task, run } => {
+                if let Some(run) = run {
+                    self.register_desktop_run(task, run);
+                } else {
+                    self.tasks.desktop_runs.remove(&task);
+                    if let Some(group) = self.tasks.groups.get_mut(&task) {
+                        group.clear();
+                    }
+                }
+                self.find_launch()?;
+                self.cards();
+            }
+            Update::DesktopsRestored(apps) => {
+                for run in apps {
+                    self.register_desktop_run(format!("app:{}", run.desktop_id), run);
+                }
+                self.mark_switch_desktops_restored()?;
                 self.cards();
             }
             Update::Finished(id) => {
@@ -1626,7 +1725,7 @@ impl Core {
             }
             Update::Steam {
                 ready,
-                owner,
+                lease,
                 clients,
                 games,
                 unassigned_steam,
@@ -1638,7 +1737,8 @@ impl Core {
                 self.tasks.steam_ready = ready;
                 self.tasks.steam_census_current = ready;
                 self.tasks.unassigned_steam = unassigned_steam;
-                self.steam_list_client(ready.then_some(owner))?;
+                self.steam_list_client(ready.then_some(lease.client))?;
+                self.tasks.steam_lease = ready.then_some(lease);
                 self.tasks.bind("steam", Some(769));
                 self.tasks.groups.insert("steam".into(), clients);
                 for (appid, group) in games {
@@ -1667,7 +1767,8 @@ impl Core {
                     self.library();
                 }
             }
-            Update::Backup { task, status } => {
+            Update::Backup { task, run, status } => {
+                self.switch_close.backup(&task, run, status.failed());
                 self.pending_backups.remove(&task);
                 if let Ok(install) = uuid::Uuid::parse_str(&task) {
                     if wdeck_archive_ui::record_backup(&self.db, install, &status).is_err() {

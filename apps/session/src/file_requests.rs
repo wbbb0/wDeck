@@ -110,6 +110,12 @@ struct Receipt {
 }
 
 impl Requests {
+    pub(super) fn has_delegation(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| !matches!(entry.phase, Phase::Retiring))
+    }
+
     #[cfg(test)]
     pub(super) fn pending_for(&self, role: Role) -> bool {
         self.entries

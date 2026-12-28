@@ -126,6 +126,7 @@ impl SteamGameBroker {
         app: &str,
         id: Uuid,
         deadline: Instant,
+        authorize: impl FnOnce() -> bool,
     ) -> Result<EndDelivery> {
         let run = Registry::only_app(&self.registry.runs.lock().unwrap(), app)
             .filter(|run| run.id == id && run.owner.client == client)
@@ -178,6 +179,9 @@ impl SteamGameBroker {
             return Err(LauncherError::ProcessUnavailable);
         }
         let _thawed = scope.lock_thawed()?;
+        if !authorize() {
+            return Err(LauncherError::ProcessUnavailable);
+        }
         process::deliver_termination(&group, targets, deadline)
     }
 

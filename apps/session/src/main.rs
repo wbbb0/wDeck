@@ -14,6 +14,7 @@ mod focus;
 mod frame;
 mod gamepads;
 mod handheld;
+mod handoff;
 mod hardware;
 mod hud_sample;
 mod idle;
@@ -43,6 +44,7 @@ mod scene;
 mod showcase;
 mod startup;
 mod steam_list;
+mod switch_tasks;
 mod tasks;
 mod update_guard;
 mod updater;
@@ -455,6 +457,8 @@ struct Core {
     control: Controls,
     monitor: Monitoring,
     updater: updater::Center,
+    switching: pages::switch::State,
+    switch_close: switch_tasks::Execution,
     games: Vec<db::Record>,
     maker_aliases: HashMap<String, Vec<String>>,
     apps: Vec<wdeck_browse::DesktopApp>,
@@ -593,12 +597,15 @@ impl Core {
         ui.start(&paths.bin, Role::Home, &theme, &status)?;
         let mut updater = updater::Center::new(&db, managed);
         updater.attach_frontend(&paths);
+        updater.frontend.gate_startup();
         let mut core = Self {
             steam_list: steam_list::State::new(&paths.data, paths.home.clone()),
             paths,
             managed,
             pause: pause::State::new(db::preference(&db, "game-pause")?.unwrap_or_default()),
             updater,
+            switching: Default::default(),
+            switch_close: Default::default(),
             db,
             theme,
             status,
@@ -667,7 +674,11 @@ impl Core {
             bottom_events: 0,
             done: false,
         };
-        core.resume_uninstalls()?;
+        if core.updater.writable && pages::switch::registered(&core.paths)? {
+            core.switching.gate_activation();
+        } else {
+            core.resume_uninstalls()?;
+        }
         core.library();
         core.go("home")?;
         Ok(core)
@@ -714,6 +725,7 @@ impl Core {
             self.monitor.next = Some(Instant::now() + Duration::from_secs(6));
             if self.monitor.sequence == 1 {
                 eprintln!("wDeck ready");
+                self.activate_running_core()?;
             }
         }
         Ok(())
@@ -745,6 +757,7 @@ impl Core {
         self.network_tick();
         self.refresh_warnings()?;
         self.update_tick()?;
+        self.switch_tick()?;
         self.keyboard_tick()?;
         self.sample_memory(false);
         self.refresh_focus_guard()?;
@@ -854,6 +867,14 @@ impl Core {
             };
             if STOP.load(Ordering::Acquire) {
                 return Ok(None);
+            }
+            if matches!(action, workers::SystemAction::SwitchCore(_)) {
+                if seat.still_active() && self.may_switch_core() {
+                    return Ok(Some(action));
+                }
+                self.done = false;
+                self.reject_core_exit()?;
+                continue;
             }
             if self.may_finish_exit(&seat) && seat.still_active() {
                 return Ok(Some(action));
@@ -971,6 +992,7 @@ impl Core {
             if self.monitor.route.epoch().is_some() {
                 self.sync_native()?;
             }
+            self.revoke_stale_switch()?;
             self.retire_stale_hud();
             self.track_playtime();
         }
@@ -1177,7 +1199,16 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
         handheld::verify_login()?;
     }
     let paths = Paths::open()?;
-    let _lock = paths.lock()?;
+    let mut startup = if entry == SessionEntry::Managed && !gamescope_x86 && !enabled("WDECK_TRIAL")
+    {
+        handoff::Channel::connect(&paths)?
+    } else {
+        None
+    };
+    let lock = match startup.as_mut().and_then(|start| start.lock.take()) {
+        Some(file) => file,
+        None => paths.lock()?,
+    };
     match entry {
         SessionEntry::Bottom => {
             return workers::recover_backlight(&paths, std::env::var("WDECK_SESSION_ID")?);
@@ -1199,9 +1230,25 @@ fn run_session(action: &mut Option<workers::SystemAction>) -> Result<()> {
     let (tx, rx) = bounded(512);
     let (update, clients) = bounded(192);
     let mut core = Core::create(paths, managed, tx, update)?;
+    if let Some(start) = startup {
+        core.attach_handoff(start, lock.try_clone()?)?;
+    }
     let result = core.serve_until_exit(rx, clients);
     core.monitor.playtime.finish(&core.db, Instant::now());
     core.notices.shutdown();
     *action = result?;
+    if matches!(*action, Some(workers::SystemAction::SwitchCore(_))) {
+        let channel = core.switching.channel.clone().context("missing handoff")?;
+        core.release_switch_input()?;
+        core.ui.drain_for_switch()?;
+        // Keep the original locked description until all core-owned resources
+        // and the last SQLite handle have been released.
+        drop(core.services);
+        drop(core.workers);
+        core.run.drain_for_switch()?;
+        core.db.close().map_err(|(_, err)| err)?;
+        ensure!(!STOP.load(Ordering::Acquire), "interrupted handoff");
+        channel.commit()?;
+    }
     Ok(())
 }

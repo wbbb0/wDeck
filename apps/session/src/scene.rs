@@ -430,6 +430,15 @@ impl Core {
             .send(x)
             .map_err(|_| anyhow::anyhow!("display closed"))
     }
+    pub(super) fn release_switch_input(&mut self) -> Result<()> {
+        self.reset_keyboard(true);
+        self.focus.retire_input();
+        self.send_input(Input::BeginFocus {
+            generation: self.focus.epoch,
+            seat_sequence: self.monitor.seat.active_sequence(),
+        })
+    }
+
     pub(super) fn send_input(&self, cmd: Input) -> Result<()> {
         self.services
             .input
@@ -1262,6 +1271,7 @@ impl Core {
             X::ExternalFocus { window } if self.monitor.seat.accepts_input() => {
                 self.external_focus(window)?
             }
+            X::Sidebar(_) | X::Shortcut(_) if self.switching.blocks_commands() => (),
             X::Sidebar(edge) => self.x_sidebar(edge)?,
             X::Shortcut(_)
                 if !self.monitor.seat.accepts_input()
@@ -1391,10 +1401,15 @@ impl Core {
             self.idle_input(&ev)?;
         }
         if let InputEvent::SidebarGesture { press, fn_held } = ev {
+            if self.switching.blocks_commands() {
+                return Ok(());
+            }
             return self.sidebar_gesture(press, fn_held);
         }
-        let interactive =
-            seat_active && self.control.leaving.is_none() && self.monitor.interactive(self.managed);
+        let interactive = seat_active
+            && !self.switching.blocks_commands()
+            && self.control.leaving.is_none()
+            && self.monitor.interactive(self.managed);
         // The worker has already fenced ordinary controls for this shortcut.
         // Resolve a denied request even in the frame/verification gap.
         match &ev {
@@ -1741,6 +1756,7 @@ impl Core {
         }
         if let Some((epoch, action, at)) = self.monitor.pending_shortcut.take() {
             if epoch == generation
+                && !self.switching.blocks_commands()
                 && self.focus.epoch == generation
                 && at.elapsed() <= Duration::from_millis(700)
             {

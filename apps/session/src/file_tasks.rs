@@ -235,6 +235,10 @@ impl FileTasks {
         }
     }
 
+    pub(super) fn blocks_switch(&self) -> bool {
+        self.reading.is_some() || self.view.is_some() || self.busy()
+    }
+
     pub(super) fn busy(&self) -> bool {
         self.running.is_some()
     }

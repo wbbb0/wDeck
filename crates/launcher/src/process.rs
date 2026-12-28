@@ -118,6 +118,24 @@ impl ProcessSnapshot {
     }
 }
 
+/// A local launch marker without a known live run may denote a game that
+/// cannot safely be stopped or restored. This scan grants no process rights.
+pub fn verify_switch_local_games(planned: &[Uuid]) -> Result<()> {
+    if snapshot()?.values().filter(|p| !p.dead()).any(|process| {
+        environment(process).is_some_and(|env| {
+            env.get(crate::game::INSTALL_TOKEN).is_some()
+                && env.get(STEAM_TOKEN).is_none()
+                && env
+                    .get(GAME_TOKEN)
+                    .and_then(|value| Uuid::parse_str(value).ok())
+                    .is_some_and(|run| !planned.contains(&run))
+        })
+    }) {
+        return Err(LauncherError::ProcessUnavailable);
+    }
+    Ok(())
+}
+
 /// Read only a tracked process. Recheck start time across the procfs reads
 /// so an exiting game cannot donate a recycled PID to another card.
 #[cfg(target_os = "linux")]
@@ -199,6 +217,10 @@ pub(crate) fn same_process(expected: ProcessIdentity) -> bool {
 }
 
 /// Absence from the filtered census does not prove that a process exited.
+pub fn process_exited(expected: ProcessIdentity) -> bool {
+    exited(expected)
+}
+
 pub(crate) fn exited(expected: ProcessIdentity) -> bool {
     match read_bounded(&proc_path(expected.pid, "stat"), 4096) {
         Ok(bytes) => parse_stat(expected.pid, &String::from_utf8_lossy(&bytes))

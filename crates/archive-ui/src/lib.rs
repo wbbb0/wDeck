@@ -546,6 +546,15 @@ impl Archives {
         Ok(())
     }
 
+    pub fn blocks_switch(&self) -> bool {
+        !self.workers.is_empty()
+            || !self.history_pending.is_empty()
+            || self
+                .views
+                .values()
+                .any(|view| !view.manual_path.is_empty() || view.exchange.is_open())
+    }
+
     pub fn busy(&self) -> bool {
         self.workers.values().any(|(_, mutates)| *mutates)
     }

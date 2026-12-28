@@ -454,7 +454,7 @@ impl Core {
     pub(super) fn review_action(&mut self, role: Role, review: &Review, key: &str) -> Result<()> {
         if key == "back" {
             self.cancel_runtime_review(review);
-            return self.pop(role);
+            return self.pop_back(role);
         }
         if review.intent.is_some() && self.known_task(&review.id) {
             if self.take_review_launch(review).is_some() {

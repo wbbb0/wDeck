@@ -480,6 +480,93 @@ impl Core {
 mod tests {
     use super::*;
 
+    fn frame_pump(
+        signals: Receiver<Signal>,
+        requests: Receiver<clients::Update>,
+    ) -> impl Fn(&mut Core, bool) -> Result<Option<(Role, u64, Request)>> {
+        move |core, hold| {
+            let timeout = crossbeam_channel::after(Duration::from_secs(15));
+            while !core.focus.confirmed {
+                crossbeam_channel::select! {
+                    recv(timeout) -> _ => anyhow::bail!("no frame at {:?}", core.focus.phase),
+                    recv(requests) -> event => match event? {
+                        clients::Update::Request(r, epoch, msg) => {
+                            if hold && matches!(msg.command, Command::FrameReady(_)) {
+                                return Ok(Some((r, epoch, msg)));
+                            }
+                            core.request(r, epoch, msg)?;
+                        }
+                        clients::Update::Lost(r, _) => anyhow::bail!("lost client {r:?}"),
+                    },
+                    recv(signals) -> event => match event? {
+                        Signal::Controller(x) => core.input(x)?,
+                        Signal::Display(x) => core.display(x)?,
+                        Signal::Power(x) => core.power(x)?,
+                        Signal::Ended(name) => anyhow::bail!("lost {name} service"),
+                        Signal::Chassis(_) => unreachable!(),
+                    },
+                }
+            }
+            Ok(None)
+        }
+    }
+
+    #[test]
+    #[ignore = "requires isolated X11 and built Home, Files and Import"]
+    fn frame_actor_back_releases_the_host_after_home_and_keeps_import_work() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+        for role in [Role::Files, Role::Import] {
+            let dir = tempfile::tempdir()?;
+            let (tx, signals) = crossbeam_channel::unbounded();
+            let (updates, requests) = crossbeam_channel::unbounded();
+            let mut core = Core::create(pages::fixture_paths(dir.path())?, false, tx, updates)?;
+            core.theme.reduced = true;
+            let pump = frame_pump(signals, requests);
+            pump(&mut core, false)?;
+            let path = dir.path().join("draft");
+            if role == Role::Files {
+                core.open(Role::Home, Route::Files(None))?;
+            } else {
+                let out = core.workflow.add_from(
+                    &core.db,
+                    PickedPath {
+                        path: path.clone(),
+                        directory: true,
+                        entry_hint: None,
+                    },
+                )?;
+                core.import_result(out, true)?;
+            }
+            pump(&mut core, false)?;
+            let task = core.owner_task().context("missing app")?;
+            assert!(core.focus.valid(core.focus.epoch, role));
+            if role == Role::Files {
+                // Sent only after the ordinary root confirmation is accepted.
+                core.open(role, Route::Library)?;
+            } else {
+                core.back(role)?;
+            }
+            let (host, epoch, proof) = pump(&mut core, true)?.context("missing Home proof")?;
+            assert_eq!(host, Role::Home);
+            assert!(core.ui.alive(role));
+            core.request(host, epoch, proof)?;
+            pump(&mut core, false)?;
+            assert!(!core.ui.alive(role));
+            assert!(!core.focus.history.contains(&task));
+            if role == Role::Files {
+                assert!(!core.known_task(&task));
+            } else {
+                assert!(!core.imports.any_open());
+                assert_eq!(
+                    core.workflow.local_draft_source(&task),
+                    Some(path.as_path())
+                );
+                assert!(core.known_task(&task), "draft must remain accessible");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires isolated X11 and built Home and Shell"]
     fn frame_actor_requires_home_proof_and_restores_on_missing_sidebar_frame() -> Result<()> {
@@ -508,31 +595,7 @@ mod tests {
             if devices_first {
                 devices(&mut core)?;
             }
-            let pump = |core: &mut Core, hold: bool| -> Result<Option<(Role, u64, Request)>> {
-                let timeout = crossbeam_channel::after(Duration::from_secs(15));
-                while !core.focus.confirmed {
-                    crossbeam_channel::select! {
-                        recv(timeout) -> _ => anyhow::bail!("no frame at {:?}", core.focus.phase),
-                        recv(requests) -> event => match event? {
-                            clients::Update::Request(r, epoch, msg) => {
-                                if hold && matches!(msg.command, Command::FrameReady(_)) {
-                                    return Ok(Some((r, epoch, msg)));
-                                }
-                                core.request(r, epoch, msg)?;
-                            }
-                            clients::Update::Lost(r, _) => anyhow::bail!("lost client {r:?}"),
-                        },
-                        recv(signals) -> event => match event? {
-                            Signal::Controller(x) => core.input(x)?,
-                            Signal::Display(x) => core.display(x)?,
-                            Signal::Power(x) => core.power(x)?,
-                            Signal::Ended(name) => anyhow::bail!("lost {name} service"),
-                            Signal::Chassis(_) => unreachable!(),
-                        },
-                    }
-                }
-                Ok(None)
-            };
+            let pump = frame_pump(signals, requests);
             let (home, epoch, msg) = pump(&mut core, true)?.unwrap();
             assert_eq!(home, Role::Home);
             assert!(core.focus.page_receiver(msg.generation, home).is_none());

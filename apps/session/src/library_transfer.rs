@@ -1165,7 +1165,7 @@ impl Core {
         if self.transfers.decisions.remove(&id).is_some() {
             return self.render_page(STORAGE);
         }
-        self.pop(STORAGE)
+        self.pop_back(STORAGE)
     }
 
     pub(super) fn transfer_selected(

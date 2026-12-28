@@ -506,7 +506,7 @@ impl Core {
     pub(crate) fn disk_field(&mut self, screen: &Screen, key: &str, value: &str) -> Result<()> {
         self.disk.message.clear();
         let next = match (screen, key) {
-            (_, "back") => return self.pop(STORAGE),
+            (_, "back") => return self.pop_back(STORAGE),
             (_, "prev" | "next") => {
                 let advance = |n: usize| {
                     if key == "prev" {

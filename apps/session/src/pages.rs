@@ -1054,6 +1054,14 @@ impl Core {
         Ok(())
     }
 
+    pub(super) fn pop_back(&mut self, role: Role) -> Result<()> {
+        if self.pages.at_tool_root(role) {
+            self.back_from_app(role)
+        } else {
+            self.pop(role)
+        }
+    }
+
     pub(super) fn pop(&mut self, role: Role) -> Result<()> {
         if role == SETTINGS {
             return self.request_settings_back();
@@ -1103,9 +1111,7 @@ impl Core {
             Some(View::Updates(updater::Screen::SwitchCore)) if role == UPDATES => {
                 self.dismiss_core_switch()
             }
-            Some(View::Updates(updater::Screen::Hub)) if role == UPDATES => {
-                self.return_from_management(role)
-            }
+            Some(View::Updates(updater::Screen::Hub)) if role == UPDATES => self.pop_back(role),
             Some(View::Proxy) if self.pages.proxy.back() => self.render_page(role),
             Some(View::Sensitivity | View::Layout(_) | View::LaunchLayout { .. }) => {
                 ensure!(role == LAYOUTS, "layout host required");
@@ -1115,7 +1121,7 @@ impl Core {
                     .get(&role)
                     .is_some_and(|p| p.wire.id == "layout.unavailable")
                 {
-                    return self.return_from_management(role);
+                    return self.back_from_app(role);
                 }
                 let effect = self.layouts.back(&self.db)?;
                 self.layout_result(effect)
@@ -1125,7 +1131,7 @@ impl Core {
                     return Ok(());
                 }
                 let Some(owner) = self.pages.archive else {
-                    return self.return_from_management(role);
+                    return self.back_from_app(role);
                 };
                 if !self.archive_visible(owner) {
                     return Ok(());
@@ -1138,23 +1144,25 @@ impl Core {
             }
             Some(View::Runtime(review)) => {
                 self.cancel_runtime_review(&review);
-                self.pop(role)
+                self.pop_back(role)
             }
             Some(View::LibraryTransfer(_)) => self.transfer_back(),
             // Explicit Storage entries can prune disk/legacy drill-downs.
             // Only the service knows which of those steps still exist.
-            Some(View::Storage | View::Disk(_) | View::Legacy) if role == STORAGE => self.pop(role),
+            Some(View::Storage | View::Disk(_) | View::Legacy) if role == STORAGE => {
+                self.pop_back(role)
+            }
             Some(View::SteamList) => self.steam_list_back(),
             Some(View::Hidden) if role == Role::Home => self.leave_hidden_games(),
             Some(View::Import(ref id)) => {
                 let out = self.workflow.back(&self.db, id)?;
-                self.import_result(out, true)
+                self.import_reply(id, "back", out)
             }
             Some(_) if self.pages.management_task(role).is_some() => self.request_tool_back(role),
             Some(_) => self.pop(role),
             None => match role {
                 Role::Shell | Role::Switcher => self.return_from_layer(),
-                Role::Files | Role::Import => self.go("home"),
+                Role::Files | Role::Import => self.back_from_app(role),
                 _ => Ok(()),
             },
         }
@@ -1205,6 +1213,7 @@ impl Core {
                 self.open_hidden_games(r)
             }
             Route::Hidden => Ok(()),
+            Route::Library if r == Role::Files => self.back_from_app(r),
             Route::Library => self.go("home"),
             Route::Appearance => {
                 self.open_management(ManagementKind::Settings, None, Some(View::Theme))
@@ -1714,7 +1723,7 @@ impl Core {
         }
         if !self.game_view_live(r, &view) {
             return if key == "back" {
-                self.pop(r)
+                self.pop_back(r)
             } else {
                 self.render_page(r)
             };
@@ -1847,7 +1856,7 @@ impl Core {
                 self.move_guards
                     .retain(|id, _| self.workflow.relocating(id));
                 let out = result?;
-                self.import_result(out, true)
+                self.import_reply(id, key, out)
             }
             View::Sensitivity | View::Layout(_) | View::LaunchLayout { .. } => {
                 if r != LAYOUTS

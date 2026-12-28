@@ -17,6 +17,22 @@ struct Entry {
     origin: Option<String>,
 }
 
+struct Return {
+    from: String,
+    target: String,
+    close: bool,
+}
+
+impl Return {
+    fn resume(from: String, target: &str) -> Self {
+        Self {
+            from,
+            target: target.into(),
+            close: false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Instances {
     live: HashMap<String, Instance>,
@@ -25,7 +41,7 @@ pub(super) struct Instances {
     entry: Option<Entry>,
     // A return may end in Home, Files or an external application. Keep
     // the outgoing origin in place until that exact destination commits.
-    returning: Option<(String, String)>,
+    returning: Option<Return>,
     // Home is a permanent root, not a live task card. Only its Hidden
     // sheet can be called from a management application.
     hidden_origin: Option<String>,
@@ -70,19 +86,17 @@ impl Instances {
         if self
             .returning
             .as_ref()
-            .is_some_and(|(_, target)| target != keep)
+            .is_some_and(|pending| pending.target != keep)
         {
             self.returning = None;
         }
         self.entry.take_if(|entry| entry.task != keep)
     }
 
-    pub(super) fn finish_return(&mut self, task: &str) {
-        if let Some((from, target)) = self.returning.take() {
-            if target == task {
-                let _ = self.take_source(&from);
-            }
-        }
+    fn finish_return(&mut self, task: &str) -> Option<Return> {
+        let pending = self.returning.take().filter(|r| r.target == task)?;
+        let _ = self.take_source(&pending.from);
+        Some(pending)
     }
 
     fn destination(&self, task: &str) -> Option<View> {
@@ -112,7 +126,7 @@ impl Instances {
         if self
             .returning
             .as_ref()
-            .is_some_and(|(from, target)| from == task || target == task)
+            .is_some_and(|r| r.from == task || r.target == task)
         {
             self.returning = None;
         }
@@ -275,22 +289,30 @@ impl Core {
         };
         // Keep the sheet until the caller actually presents. A failed return
         // still has its original grant and can be attempted again.
-        self.management.returning = Some((Role::Home.task().into(), origin.clone()));
+        self.management.returning = Some(Return::resume(Role::Home.task().into(), &origin));
         self.resume_management_source(&origin)
     }
 
     pub(super) fn finish_app_return(&mut self, task: &str) -> Result<()> {
-        let close_hidden = self
-            .management
-            .returning
-            .as_ref()
-            .is_some_and(|(from, target)| from == Role::Home.task() && target == task);
-        self.management.finish_return(task);
+        let pending = self.management.finish_return(task);
         if task != Role::Home.task() {
             self.management.forget_hidden_origin();
         }
-        if close_hidden && self.pages.view(Role::Home) == Some(View::Hidden) {
+        let Some(pending) = pending else {
+            return Ok(());
+        };
+        if pending.from == Role::Home.task() && self.pages.view(Role::Home) == Some(View::Hidden) {
             self.pop(Role::Home)?;
+        } else if pending.close {
+            // Recheck shared work at commit. Back only retires the outgoing UI,
+            // never another picker, an unsaved layout or an import job.
+            match self.task_role(&pending.from) {
+                Some(Role::Files) if self.file_requests.has_delegation() => {}
+                Some(pages::LAYOUTS) if self.layouts.has_draft() => {}
+                Some(Role::Import) => self.detach_import_view(&pending.from)?,
+                Some(Role::App(_) | Role::Files) => self.close_internal(&pending.from)?,
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -377,20 +399,36 @@ impl Core {
     }
 
     pub(crate) fn return_from_management(&mut self, role: Role) -> Result<()> {
-        let Some(active) = self
-            .focus
-            .active()
-            .filter(|t| t.role == Some(role) && self.management.role(&t.task) == Some(role))
-        else {
+        self.leave_app(role, false)
+    }
+
+    // A business completion may also resume the caller. Only an explicit root
+    // Back which reaches Home is permission to retire the source instance.
+    pub(crate) fn back_from_app(&mut self, role: Role) -> Result<()> {
+        self.leave_app(role, true)
+    }
+
+    fn leave_app(&mut self, role: Role, back: bool) -> Result<()> {
+        let Some(active) = self.focus.active().filter(|t| {
+            t.role == Some(role)
+                && self.task_role(&t.task) == Some(role)
+                && (!back || self.focus.confirmed)
+        }) else {
             return Ok(());
         };
-        let target = self.management.live[&active.task]
-            .origin
-            .as_deref()
+        let target = self
+            .management
+            .live
+            .get(&active.task)
+            .and_then(|item| item.origin.as_deref())
             .filter(|task| self.switchable_task(task))
-            .unwrap_or("home")
+            .unwrap_or(Role::Home.task())
             .to_owned();
-        self.management.returning = Some((active.task, target.clone()));
+        self.management.returning = Some(Return {
+            from: active.task,
+            target: target.clone(),
+            close: back && target == Role::Home.task(),
+        });
         self.resume_management_source(&target)
     }
 
@@ -512,11 +550,11 @@ mod tests {
         assert!(live.hidden_origin.is_none());
         live.commit(home, Some(&settings));
         assert_eq!(live.hidden_origin.as_ref(), Some(&settings));
-        live.returning = Some((home.into(), settings.clone()));
+        live.returning = Some(Return::resume(home.into(), &settings));
         let _ = live.abandon_other_entry(home);
         live.commit(home, Some(home));
         assert_eq!(live.hidden_origin.as_ref(), Some(&settings));
-        live.returning = Some((home.into(), settings.clone()));
+        live.returning = Some(Return::resume(home.into(), &settings));
         live.finish_return(&settings);
         assert!(live.hidden_origin.is_none());
         assert_eq!(live.take_source(&settings).as_deref(), Some(home));
@@ -594,11 +632,11 @@ mod tests {
         live.commit(&child, Some(&parent));
         assert!(live.live[&child].committed);
         assert!(live.destination(&child).is_none());
-        live.returning = Some((child.clone(), parent.clone()));
+        live.returning = Some(Return::resume(child.clone(), &parent));
         assert!(live.abandon_other_entry("home").is_none());
         live.finish_return(&parent);
         assert_eq!(live.live[&child].origin.as_ref(), Some(&parent));
-        live.returning = Some((child.clone(), parent.clone()));
+        live.returning = Some(Return::resume(child.clone(), &parent));
         live.entry = Some(Entry {
             task: parent.clone(),
             view: None,

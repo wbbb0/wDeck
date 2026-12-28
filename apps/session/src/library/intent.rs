@@ -370,7 +370,7 @@ impl Core {
         if accepted {
             self.continue_play(launch)
         } else {
-            self.return_from_management(pages::LAYOUTS)
+            self.back_from_app(pages::LAYOUTS)
         }
     }
 

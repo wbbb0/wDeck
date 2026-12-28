@@ -838,7 +838,11 @@ impl Core {
             ) || (screen == &Screen::Hub
                 && matches!(key, "armada" | "armada.reboot" | "install")))
         {
-            return if key == "cancel" { self.pop(r) } else { Ok(()) };
+            return if key == "cancel" {
+                self.pop_back(r)
+            } else {
+                Ok(())
+            };
         }
         match (screen, key) {
             (Screen::SwitchCore, "cancel") => return self.dismiss_core_switch(),
@@ -847,7 +851,7 @@ impl Core {
             (Screen::Hub | Screen::Frontend, "frontend.notes") => {
                 return self.push(r, View::Updates(Screen::FrontendNotes));
             }
-            (_, "cancel") => return self.pop(r),
+            (_, "cancel") => return self.pop_back(r),
             (Screen::Hub, "updates.banana") => {
                 return self.push(r, View::Updates(Screen::Banana(None, uuid::Uuid::new_v4())));
             }

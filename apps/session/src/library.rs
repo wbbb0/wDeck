@@ -1849,6 +1849,19 @@ impl Core {
         Ok(())
     }
     pub(super) fn import_result(&mut self, items: Vec<Outcome>, requested: bool) -> Result<()> {
+        self.apply_import_result(items, requested, None)
+    }
+
+    pub(super) fn import_reply(&mut self, id: &str, key: &str, items: Vec<Outcome>) -> Result<()> {
+        self.apply_import_result(items, true, (key == "back").then_some(id))
+    }
+
+    fn apply_import_result(
+        &mut self,
+        items: Vec<Outcome>,
+        requested: bool,
+        back: Option<&str>,
+    ) -> Result<()> {
         // A byte counter never changes a page's controls or authorization.
         if let [Outcome::Progress(key)] = items.as_slice() {
             if self
@@ -1880,7 +1893,14 @@ impl Core {
                 Outcome::Progress(_) | Outcome::Show(_) => {}
                 Outcome::Dismiss(id) => {
                     self.refresh_task_notice(&id)?;
-                    self.base_closed(&id)?;
+                    if back == Some(id.as_str())
+                        && self.workflow.has_card(&id)
+                        && self.owner_task().as_ref() == Some(&id)
+                    {
+                        self.back_from_app(Role::Import)?;
+                    } else {
+                        self.base_closed(&id)?;
+                    }
                 }
                 Outcome::Notify(t) => {
                     let popup = self.focus.active().is_none_or(|a| a.task != t.id);
@@ -1942,7 +1962,7 @@ impl Core {
                 }
                 S::Close(owner) => {
                     if self.archive_visible(owner) {
-                        self.return_from_management(pages::SAVES)?;
+                        self.back_from_app(pages::SAVES)?;
                     }
                 }
                 S::Notify(t) => self.banner(t),

@@ -758,7 +758,7 @@ impl Core {
 
     pub(super) fn steam_list_back(&mut self) -> Result<()> {
         if matches!(self.steam_list.screen, Screen::Lists) {
-            return self.return_from_management(ROLE);
+            return self.back_from_app(ROLE);
         }
         self.withdraw_file_view(ROLE, &View::SteamList);
         self.steam_list.stop();

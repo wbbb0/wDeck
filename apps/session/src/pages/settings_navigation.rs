@@ -320,7 +320,10 @@ impl Core {
         }
         match target {
             Some(route) => self.navigate_settings(settings_view(route), SettingsMove::Back),
-            None => self.return_from_management(SETTINGS),
+            None => match self.pages.view_ref(SETTINGS).and_then(settings_route) {
+                Some(SettingsRoute::Category(_)) => self.back_from_app(SETTINGS),
+                _ => Ok(()),
+            },
         }
     }
 

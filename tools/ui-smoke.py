@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import weakref
 from collections import deque
 from PIL import ImageGrab, Image, ImageDraw
@@ -27,6 +28,10 @@ def read_exact(link, size):
 PROTOCOL = 2
 windows = weakref.WeakKeyDictionary()
 pending = weakref.WeakKeyDictionary()
+# Some actor fixtures drive PrepareFrame/Activation via write() themselves.
+# Scope the current binding to the registered socket, never to the binary.
+management_tasks = weakref.WeakKeyDictionary()
+settings_hosts = weakref.WeakSet()
 
 
 def packet(link):
@@ -43,7 +48,34 @@ def read(link, anchors=False):
         if anchors or "LaunchAnchor" not in request["command"]:
             return request
 
+
+def management_task():
+    return f"app:{uuid.uuid4()}"
+
+
+def management_page(page, task, entry=1, movement="replay"):
+    """Bind a copy of a service fixture to one instance and navigation entry."""
+    assert isinstance(task, str) and task.startswith("app:") and task[4:], task
+    assert type(entry) is int and 0 < entry < 1 << 64, entry
+    assert movement in ("open", "push", "back", "replay", "category"), movement
+    return dict(page, management_navigation=dict(task=task, entry=entry, movement=movement))
+
+
 def write(link, obj):
+    if isinstance(obj, dict) and link in windows and link not in settings_hosts:
+        active = obj.get("Activation")
+        if active and active["active"]:
+            task = active["task"]
+            if task.startswith("app:"):
+                management_tasks[link] = task
+            else:
+                management_tasks.pop(link, None)
+        page = obj.get("Page")
+        if (page is not None and link in management_tasks
+                and "management_navigation" not in page and "settings_navigation" not in page):
+            # Unadorned actor fixtures are replays of one root entry. Keep an
+            # explicit plan (even null or a stale task) intact for negative tests.
+            obj = {"Page": management_page(page, management_tasks[link])}
     data = json.dumps(obj).encode()
     link.sendall(struct.pack("<HI", PROTOCOL, len(data)) + data)
 
@@ -60,19 +92,36 @@ def frame_reply(link, key, expected):
         pending.setdefault(link, deque()).append(request)
 
 
-def send(link, obj):
+def send(link, obj, *, page=None):
     active = obj.get("Activation") if isinstance(obj, dict) else None
     if not active or not active["active"] or link not in windows:
+        assert page is None, "a first-frame page requires an active registered window"
         return write(link, obj)
     target = dict(window=windows[link], task=active["task"], sidebar=active.get("sidebar", False),
                   generation=active["generation"])
     write(link, {"PrepareFrame": target})
     frame_reply(link, "FramePrepared", target)
     write(link, obj)
-    frame = dict(target=target, content=0)
+    if page is not None:
+        write(link, {"Page": page})
+    frame = dict(target=target, content=int(page is not None))
     write(link, {"PresentFrame": frame})
     frame_reply(link, "FrameReady", frame)
     write(link, {"CommitFrame": frame})
+
+
+def activate_client(link, task, generation, *, active=True, visible=True, page=None):
+    send(link, {"Activation": dict(task=task, generation=generation, active=active,
+                                   visible=visible)}, page=page)
+
+
+def expect_page_field(link, revision, key, value="", *, generation=None):
+    request = read(link)
+    expected = {"Field": dict(revision=revision, key=key, value=value)}
+    if generation is not None:
+        assert request["generation"] == generation, request
+    assert request["command"] == expected, (expected, request)
+
 
 def xd(*args):
     return subprocess.check_output(["xdotool",*map(str,args)], text=True)
@@ -136,7 +185,13 @@ def fixtures(tmp):
     return entries
 
 @contextmanager
-def client(app, role, tmp, *, standby=False, before_show=None):
+def client(app, role, tmp, *, task=None, page=None, standby=False, before_show=None):
+    """Start the requested host. Activation uses its instance task, never a role object."""
+    if task is None:
+        task = management_task() if isinstance(role, dict) else role
+    assert isinstance(task, str) and task, task
+    if isinstance(role, dict):
+        assert set(role) == {"app"} and task.startswith("app:") and task[4:], (role, task)
     link,child=socket.socketpair()
     link.settimeout(10)
     env=dict(os.environ,WDECK_PIPE="stdin")
@@ -162,7 +217,9 @@ def client(app, role, tmp, *, standby=False, before_show=None):
             xd("windowmap", "--sync", win)
         xd("windowfocus","--sync",win)
         windows[link] = win
-        send(link,{"Activation":{"generation":1,"active":True,"visible":True,"task":role}})
+        if role == {"app": "settings"}:
+            settings_hosts.add(link)
+        activate_client(link, task, 1, page=page)
         if role == "files":
             send(link, "OpenFiles")
         if role == "switcher" and not standby:
@@ -171,6 +228,10 @@ def client(app, role, tmp, *, standby=False, before_show=None):
     finally:
         try: send(link,"Exit")
         except OSError:pass
+        windows.pop(link, None)
+        management_tasks.pop(link, None)
+        settings_hosts.discard(link)
+        pending.pop(link, None)
         link.close()
         try: p.wait(timeout=4)
         except subprocess.TimeoutExpired:
@@ -1346,8 +1407,71 @@ def exercise_import(app, out, tmp, brand):
         print("Import header, EXE scope, isolated draft picker and direct launch entry passed")
 
 
+def exercise_management_instances(app, tmp):
+    """Run the host's editor and frame checks, then switch installations using X11 input."""
+    import runpy
+    # The host fixture owns the editor wire contract, including token renewal,
+    # secret drafts and cancellation between PrepareFrame and CommitFrame.
+    suite = runpy.run_path(str(Path(__file__).resolve().parents[1] / "apps/home/tests/management.py"))
+    suite["main"](app)
+
+    a, b = management_task(), management_task()
+    installations = {task: str(uuid.uuid4()) for task in (a, b)}
+    root = (1 << 53) + 17  # Entry is u64, independent of both task and page revision.
+    for kind, prefix, action, field, limit in (
+        ("game", "settings.", "layout", "args", 2048),
+        ("saves", "saves:", "manual-add", "manual-path", 1024),
+    ):
+        def projection(task, revision, movement="replay", entry=root):
+            page = quick_page(revision, 40, 40, 0, prefix + installations[task], action)["Page"]
+            row = dict(page["fields"][2], icon="", value="", control="Action")
+            page.update(style="List", cursor_request=1, fields=[
+                dict(row, key=action, label=action),
+                dict(row, key=field, label=field, keep_edit=True,
+                     control={"Text": dict(secret=False, limit=limit)}),
+            ])
+            return management_page(page, task, entry, movement)
+
+        with client(app, {"app": kind}, tmp, task=a, page=projection(a, 1, "open")) as (link, _):
+            send(link, {"Navigate": "down"})
+            send(link, {"Navigate": "a"})
+            browse_applied(link)
+            key("x")
+            send(link, {"SuspendPage": dict(revision=1)})
+            activate_client(link, a, 2, active=False, visible=False)
+            send(link, {"Navigate": "a"})
+            browse_applied(link)  # no hidden submission
+            activate_client(link, b, 3, page=projection(b, 9, "open"))
+            send(link, {"Page": projection(a, 99)})  # newer, but from the wrong installation
+            send(link, {"Navigate": "a"})
+            expect_page_field(link, 9, action, generation=3)
+            # B's higher revision cannot invalidate A's parked edit.
+            activate_client(link, a, 4, page=projection(a, 2))
+            browse_applied(link)
+            key("Return")
+            expect_page_field(link, 2, field, "x", generation=4)
+
+            send(link, {"Page": projection(a, 3, "push", root + 1)})
+            send(link, {"ManagementBack": dict(revision=2)})
+            send(link, {"ManagementBack": dict(revision=3)})
+            back = read(link)
+            assert back["generation"] == 4, back
+            assert back["command"] == {"ManagementReturn": dict(revision=3, target=root)}, back
+            send(link, {"Page": projection(a, 4, "back")})
+            send(link, {"RetireManagement": dict(task=b)})
+            send(link, {"Page": projection(b, 100)})
+            send(link, {"Navigate": "up"})
+            send(link, {"Navigate": "a"})
+            expect_page_field(link, 4, action, generation=4)
+            send(link, {"RetireManagement": dict(task=a)})
+            send(link, {"Page": projection(a, 101)})
+            send(link, {"Navigate": "a"})
+            browse_applied(link)
+        print(kind, "isolated installation drafts, navigation and retirement passed")
+
+
 def exercise_dialog(app, out, tmp):
-    with client(app, "home", tmp) as (link, _):
+    with client(app, {"app": "storage"}, tmp) as (link, _):
         link.settimeout(3)
         page=quick_page(36, 60, 40, 0, "test-confirm", "")["Page"]
         page.update(title="替换整个目标目录？", style="Confirm", note="旧目录及全部内容将移至回收站。")
@@ -1360,7 +1484,7 @@ def exercise_dialog(app, out, tmp):
         send(link, {"Ping":20})
         assert read(link)["command"]=={"Field":dict(revision=36,key="commit",value="")}, "fresh Y lost on new dialog"
         assert read(link)["command"]=={"Pong":20}
-        page.update(revision=37, note="另一项危险操作")
+        page.update(revision=38, note="另一项危险操作")
         send(link, {"Page":page})
         send(link, {"Navigate":"y"})
         send(link, {"Ping":120})
@@ -1369,8 +1493,7 @@ def exercise_dialog(app, out, tmp):
         screenshot(out, "confirm-dialog")
 
         def expect(name):
-            got=read(link)["command"]
-            assert got=={"Field":dict(revision=page["revision"],key=name,value="")},got
+            expect_page_field(link, page["revision"], name)
 
         key("Return")
         expect("back")
@@ -1384,7 +1507,7 @@ def exercise_dialog(app, out, tmp):
             xd("mousemove",x,432,"click",1)
             expect(which)
         old = dict(page)
-        page.update(revision=38,fields=[cancel,dict(accept,disabled=True)])
+        page.update(revision=39,fields=[cancel,dict(accept,disabled=True)])
         send(link,{"Page":page})
         send(link,{"Page":old})  # A late enabled revision cannot restore approval.
         time.sleep(.5)
@@ -1395,7 +1518,7 @@ def exercise_dialog(app, out, tmp):
         assert got=={"Pong":21},got
         key("Return")
         expect("back")
-        page.update(revision=39,fields=[
+        page.update(revision=40,fields=[
             dict(row,key=f"row{i}",label=f"目录 {i}",disabled=True,control="Read") for i in range(30)
         ]+[cancel,accept])
         send(link,{"Page":page})
@@ -1407,7 +1530,10 @@ def exercise_dialog(app, out, tmp):
         assert frame.crop((370,140,900,560)).tobytes()!=end.crop((370,140,900,560)).tobytes()
         xd("mousemove",777,645,"click",1)
         expect("commit")
-        # First-launch preset selection is nested in an existing dialog.
+
+    # The dropdown belongs to a first-launch dialog on the independent layout host.
+    with client(app, {"app": "layouts"}, tmp) as (link, _):
+        link.settimeout(3)
         choice=quick_page(40, 60, 40, 1, "layout.launch", "profile")["Page"]
         choice.update(title="选择按键预设", style="Dialog",
                       fields=[choice["fields"][4],cancel,accept])
@@ -1419,9 +1545,9 @@ def exercise_dialog(app, out, tmp):
         send(link, {"Ping":22})
         assert read(link)["command"]=={"Pong":22}, "dropdown leaked to the outer dialog"
         key("Return","Down","Return")
-        assert read(link)["command"]=={"Field":dict(revision=40,key="profile",value="2")}
+        expect_page_field(link, 40, "profile", "2")
         key("Escape")
-        assert read(link)["command"]=={"Field":dict(revision=40,key="back",value="")}
+        expect_page_field(link, 40, "back")
         print("Dialog shortcuts, nested dropdown, disabled state and fixed buttons passed")
 
 
@@ -2576,8 +2702,9 @@ def exercise_range_bursts(app, tmp, role):
             fixture = quick_page(revision, 40, volume, 0, ident, key)["Page"]
             field = fixture["fields"][0]
             field.update(key=key, control_generation=generation, live_range=True)
-            if role == "home":
-                fixture.update(style="List", fields=[field])
+            if role == {"app": "settings"}:
+                plan = dict(route={"device": "audio"}, movement="replay")
+                fixture.update(style="List", fields=[field], settings_navigation=plan)
             send(link, {"Page":fixture})
             fence()
 
@@ -2646,7 +2773,8 @@ def exercise_range_bursts(app, tmp, role):
         print(f"{role} range gestures, delayed readbacks and control identity passed")
 
 def exercise_deferred_range(app, tmp, role):
-    with client(app, role, tmp) as (link, win):
+    task = management_task() if role == {"app": "layouts"} else role
+    with client(app, role, tmp, task=task) as (link, win):
         key, ident, maximum, start, middle, end, row = (
             ("device.display.main", "device.display", 100, 1005, 1090, 1170, 169)
             if role == "shell" else
@@ -2666,7 +2794,7 @@ def exercise_deferred_range(app, tmp, role):
             slider = dict(fixture["fields"][0], key=key, control_generation=64,
                           label="主屏亮度" if role == "shell" else "移动速度",
                           control={"Range":{"min":1,"max":maximum,"step":1,"value":value}})
-            if role == "home":
+            if role == {"app": "layouts"}:
                 rows = [
                     dict(fixture["fields"][4], key="layout.stick.mode"),
                     dict(fixture["fields"][0], key="layout.stick.deadzone"),
@@ -2715,8 +2843,8 @@ def exercise_deferred_range(app, tmp, role):
         move(start, row, "mousedown", 1)
         move(middle)
         fence()
-        for active in (False, True):
-            send(link, {"Activation":{"generation":1,"active":active,"visible":True,"task":role}})
+        for generation, active in enumerate((False, True), 2):
+            activate_client(link, task, generation, active=active)
             fence()
         move(end, row, "mouseup", 1)
         fence()
@@ -3060,7 +3188,8 @@ def exercise_covered_library(app, tmp):
 
 
 def exercise_settings_categories(app, out, tmp):
-    with client(app, "home", tmp) as (link, win):
+    task = management_task()
+    with client(app, {"app": "settings"}, tmp, task=task) as (link, win):
         sample = quick_page(1, 38, 42, 0, "settings.network", "")["Page"]
         label = sample["fields"][2]
         categories = [
@@ -3072,7 +3201,8 @@ def exercise_settings_categories(app, out, tmp):
         def page(category, revision):
             fields = dict(categories)[category]
             return dict(sample, revision=revision, id=f"settings.{category}", title="系统设置",
-                        style="List", fields=fields, settings=dict(active=category, categories=categories))
+                        style="List", fields=fields, settings=dict(active=category, categories=categories),
+                        settings_navigation=dict(route={"category": category}, movement="category"))
 
         ping = 0
 
@@ -3083,8 +3213,7 @@ def exercise_settings_categories(app, out, tmp):
             assert read(link)["command"] == {"Pong": ping}
 
         def expect(category, revision, index):
-            expected = {"Field": {"revision": revision, "key": f"{category}.{index}", "value": ""}}
-            assert read(link)["command"] == expected
+            expect_page_field(link, revision, f"{category}.{index}", generation=generation)
 
         send(link, {"Page": page("network", 1)})
         fence()
@@ -3097,8 +3226,7 @@ def exercise_settings_categories(app, out, tmp):
         def activate(active, visible=True):
             nonlocal generation
             generation += 1
-            send(link, {"Activation": dict(generation=generation, active=active,
-                                           visible=visible, task="home")})
+            activate_client(link, task, generation, active=active, visible=visible)
 
         def covered(region, replay=None):
             # The session keeps the base visible while another window owns input.
@@ -3171,7 +3299,8 @@ def exercise_settings_categories(app, out, tmp):
         send(link, {"Page": None})
         xd("windowsize", "--sync", win, 1280, 720)
         choice = quick_page(7, 42, 40, 0, "device.display", "wifi")["Page"]
-        choice.update(style="List", fields=choice["fields"][2:5])
+        choice.update(style="List", fields=choice["fields"][2:5],
+                      settings_navigation=dict(route={"device": "display"}, movement="push"))
         choice["fields"][-1]["keep_edit"] = True
         send(link, {"Page": choice})
         fence()
@@ -3193,7 +3322,7 @@ def exercise_settings_categories(app, out, tmp):
         fence()
         send(link, {"Page": dict(choice, revision=8)})
         nav("a")
-        assert read(link)["command"] == {"Field": dict(revision=8, key="profile", value="1")}
+        expect_page_field(link, 8, "profile", "1", generation=generation)
         # A hidden instance can release its display models, not the logical selection.
         nav("a", "down")
         activate(False, visible=False)
@@ -3202,17 +3331,17 @@ def exercise_settings_categories(app, out, tmp):
         activate(True)
         send(link, {"Page": dict(choice, revision=8)})
         nav("a")
-        assert read(link)["command"] == {"Field": dict(revision=8, key="profile", value="1")}
+        expect_page_field(link, 8, "profile", "1", generation=generation)
 
         # Explicitly target the same key again. Replays of this request are inert.
         jump = dict(choice, revision=9, cursor_request=21)
         send(link, {"Page": jump})
         nav("a")
-        assert read(link)["command"] == {"Field": dict(revision=9, key="wifi", value="")}
+        expect_page_field(link, 9, "wifi", generation=generation)
         nav("down", "down", "a", "down")
         send(link, {"Page": jump})
         nav("a")
-        assert read(link)["command"] == {"Field": dict(revision=9, key="profile", value="1")}
+        expect_page_field(link, 9, "profile", "1", generation=generation)
 
         # Identically labelled options can move. Only their values identify them.
         field = choice["fields"][-1]
@@ -3232,7 +3361,7 @@ def exercise_settings_categories(app, out, tmp):
         send(link, {"Page": dict(choice, revision=11)})
         send(link, {"Page": jump})  # stale read cannot regain permission
         nav("a")
-        assert read(link)["command"] == {"Field": dict(revision=11, key="profile", value="fast")}
+        expect_page_field(link, 11, "profile", "fast", generation=generation)
 
         # Removing the highlighted option dismisses just the dropdown.
         nav("a", "down")
@@ -3242,7 +3371,7 @@ def exercise_settings_categories(app, out, tmp):
         nav("a")
         fence()
         nav("a")
-        assert read(link)["command"] == {"Field": dict(revision=12, key="profile", value="base")}
+        expect_page_field(link, 12, "profile", "base", generation=generation)
         print("Settings category preview, touch, separate scroll, restored focus and narrow navigation passed")
 
 
@@ -3311,12 +3440,11 @@ def exercise_device_map(app, out, tmp, role):
                 send(link, {"Navigate": k})
 
         def expect(field):
-            command = read(link)["command"]
-            assert command == {"Field": dict(revision=page["revision"], key="layout." + field, value="")}, command
+            expect_page_field(link, page["revision"], "layout." + field)
 
         def snap(name):
             time.sleep(.21)
-            if role == "home":
+            if role == {"app": "layouts"}:
                 screenshot(out, "map-" + name)
 
         geometry = dict(line.split("=", 1) for line in xd("getwindowgeometry", "--shell", win).splitlines())
@@ -3358,6 +3486,17 @@ def exercise_device_map(app, out, tmp, role):
             pointer("figure", x, y)
             expect("button." + part)
         snap("ds-callout")
+        if role == {"app": "layouts"}:
+            # Two layout tasks share the same window, device and page id.
+            # Only the first has selected Dots. Its selection must survive B.
+            first = management_tasks[link]
+            other = management_task()
+            for generation, task, selected in ((2, other, "South"), (3, first, "Dots")):
+                send(link, {"SuspendPage": dict(revision=page["revision"])})
+                page["revision"] += 1
+                activate_client(link, task, generation, page=page)
+                nav("a")
+                expect("button." + selected)
         pointer("layer", 1018, 105)  # Fn
         expect("layer")
         pointer("layer", 1084, 105)  # right-hand RB cycles layers
@@ -3492,9 +3631,7 @@ def exercise_binding_picker(app, out, tmp, role):
                 send(link, {"Navigate": value})
 
         def expect(name, value=""):
-            actual = read(link)["command"]
-            expected = {"Field": dict(revision=revision, key=prefix + name, value=value)}
-            assert actual == expected, (actual, expected)
+            expect_page_field(link, revision, prefix + name, value)
 
         def show(tab, fields, cursor="", selected="", mixed=False):
             nonlocal revision
@@ -3521,7 +3658,7 @@ def exercise_binding_picker(app, out, tmp, role):
                                      fields=utilities + tabs + fields + footer)})
             fence()
             time.sleep(.16)
-            if role == "home":
+            if role == {"app": "layouts"}:
                 xd("mousemove", 0, 0)
                 screenshot(out, "binding-" + ("mixed-" if mixed else "") + tab)
 
@@ -3618,20 +3755,20 @@ def exercise_binding_picker(app, out, tmp, role):
             time.sleep(.22)
 
         group_menu()
-        screenshot(out, "binding-menu-" + role)
+        screenshot(out, "binding-menu-" + ("shell" if role == "shell" else "layouts"))
         nav("lb", "rb", "up", "a")
-        assert read(link)["command"] == {"Field": dict(revision=revision, key="layout.group.disable", value="")}
+        expect_page_field(link, revision, "layout.group.disable")
         show("system", system)
         nav("a")
         expect("group")
         group_menu()
         # The underlying tab is outside the dialog. It can only dismiss the menu.
         click(240, 181)
-        assert read(link)["command"] == {"Field": dict(revision=revision, key="layout.back", value="")}
+        expect_page_field(link, revision, "layout.back")
         show("system", system)
         click(110, 119)
         time.sleep(.25)
-        if role == "home":
+        if role == {"app": "layouts"}:
             key("ctrl+a")
             xd("type", "Ctrl+Shift+S")
             key("Return")
@@ -3753,9 +3890,9 @@ if __name__=="__main__":
             exercise_warning_status(home, args.out, Path(path))
             raise SystemExit(0)
         if not (args.motion_only or args.settings_only or args.shell_only):
-            exercise_device_map(home, args.out, Path(path), "home")
+            exercise_device_map(home, args.out, Path(path), {"app": "layouts"})
             exercise_device_map(home.with_name("wdeck-shell"), args.out, Path(path), "shell")
-            exercise_binding_picker(home, args.out, Path(path), "home")
+            exercise_binding_picker(home, args.out, Path(path), {"app": "layouts"})
             exercise_binding_picker(home.with_name("wdeck-shell"), args.out, Path(path), "shell")
         if args.map_only or not (args.settings_only or args.motion_only):
             exercise_sidebar_status(home.with_name("wdeck-shell"), args.out, Path(path))
@@ -3783,6 +3920,7 @@ if __name__=="__main__":
             raise SystemExit(0)
         if not args.shell_only:
             brand=exercise(home, args.out, Path(path))
+            exercise_management_instances(home, Path(path))
             exercise_dialog(home,args.out,Path(path))
             exercise_files_frame_setup(home.with_name("wdeck-files"), Path(path))
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
@@ -3804,8 +3942,8 @@ if __name__=="__main__":
         exercise_deferred_range(home.with_name("wdeck-shell"), Path(path), "shell")
         exercise_wireless(home.with_name("wdeck-shell"), args.out, Path(path))
         if not args.shell_only:
-            exercise_range_bursts(home, Path(path), "home")
-            exercise_deferred_range(home, Path(path), "home")
+            exercise_range_bursts(home, Path(path), {"app": "settings"})
+            exercise_deferred_range(home, Path(path), {"app": "layouts"})
             exercise_wireless(home, args.out, Path(path), "home")
         exercise_notices(home.with_name("wdeck-shell"), args.out, Path(path))
         if not args.shell_only:

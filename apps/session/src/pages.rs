@@ -424,8 +424,6 @@ impl Reader {
 pub(super) struct Pages {
     stacks: HashMap<Role, Vec<View>>,
     tools: tool_navigation::Projections,
-    // Index of the one replaceable component path above the user's stack.
-    update_link: Option<usize>,
     permits: HashMap<Role, Permit>,
     serial: u64,
     device: HashMap<Role, u64>,
@@ -524,13 +522,14 @@ impl Pages {
     }
 
     pub(super) fn contains_view(&self, role: Role, view: &View) -> bool {
-        self.stacks
-            .get(&role)
-            .is_some_and(|stack| stack.contains(view))
+        if let Some(task) = self.management_task(role) {
+            return self.tool_contains(role, task, view);
+        }
+        self.stacks.get(&role).is_some_and(|stack| stack.contains(view))
     }
 
     pub(super) fn view(&self, r: Role) -> Option<View> {
-        self.stacks.get(&r)?.last().cloned()
+        self.view_ref(r).cloned()
     }
     pub(super) fn reader_root(&self) -> bool {
         matches!(
@@ -579,9 +578,6 @@ impl Pages {
         self.retire_device(role);
         self.permits.remove(&role);
         self.stacks.remove(&role);
-        if role == UPDATES {
-            self.update_link = None;
-        }
         self.forget_management_editor(role);
         if role == SETTINGS {
             self.settings_back = None;
@@ -730,12 +726,7 @@ impl Core {
     }
 
     pub(super) fn replace_disk_screen(&mut self, screen: disk::Screen) -> Result<()> {
-        if let Some(view @ View::Disk(_)) = self
-            .pages
-            .stacks
-            .get_mut(&STORAGE)
-            .and_then(|s| s.last_mut())
-        {
+        if let Some(view @ View::Disk(_)) = self.pages.view_mut(STORAGE) {
             *view = View::Disk(screen);
             self.render_page(STORAGE)?;
         }
@@ -912,6 +903,10 @@ impl Core {
         Ok(())
     }
     pub(super) fn push(&mut self, role: Role, view: View) -> Result<()> {
+        self.push_with_movement(role, view, SettingsMove::Push)
+    }
+
+    fn push_with_movement(&mut self, role: Role, view: View, movement: SettingsMove) -> Result<()> {
         ensure!(view.update_view() == (role == UPDATES), "wrong update host");
         if view == View::SteamList {
             ensure!(role == STEAM_LIST, "wrong Steam list host");
@@ -939,19 +934,24 @@ impl Core {
             ) == (role == STORAGE),
             "wrong storage host"
         );
-        let stack = self.pages.stacks.entry(role).or_default();
-        let added = stack.last() != Some(&view);
-        let reuse = (role.is_management() || matches!(
-            view,
-            View::Repair(_) | View::LibraryTransfer(_) | View::Saves(_) | View::SteamList
-        ))
-        .then(|| stack.iter().position(|entry| entry == &view))
-        .flatten();
+        let added = self.pages.view_ref(role) != Some(&view);
+        let mut previous = None;
+        let mut reuse = None;
+        let retire_legacy = view == View::Storage
+            && self.pages.contains_view(role, &View::Storage)
+            && self.pages.contains_view(role, &View::Legacy);
         if added {
-            let limit = if role.is_management() { 32 } else { 12 };
-            ensure!(stack.len() < limit || reuse.is_some(), "too many views");
-            stack.push(view.clone());
-            self.pages.step_push(role, reuse);
+            if let Some(tool) = self.pages.tool(role) {
+                previous = Some(tool.clone());
+                self.pages.change_tool(role, tool_navigation::Change::Enter(view.clone(), movement))?;
+            } else {
+                let stack = self.pages.stacks.entry(role).or_default();
+                if matches!(view, View::Repair(_) | View::LibraryTransfer(_) | View::Saves(_) | View::SteamList) {
+                    reuse = stack.iter().position(|entry| entry == &view);
+                }
+                ensure!(stack.len() < 12 || reuse.is_some(), "too many views");
+                stack.push(view.clone());
+            }
             self.pages.retire_device(role);
         }
         if let (true, View::Updates(screen)) = (added, &view) {
@@ -967,9 +967,10 @@ impl Core {
             if start_scan {
                 self.disk.leave();
             }
-            if added {
+            if let Some(original) = previous {
+                self.pages.undo_tool_push(role, original);
+            } else if added {
                 self.pages.stacks.entry(role).or_default().pop();
-                self.pages.undo_step_push(role, reuse);
             }
             return Err(error);
         }
@@ -977,59 +978,43 @@ impl Core {
             if matches!(role, Role::Home | Role::App(ManagementKind::Game)) {
                 self.transfers.revoke_route();
             }
-            let stack = self.pages.stacks.get_mut(&role).expect("pushed view");
             if let Some(index) = reuse {
-                stack.remove(index);
-                // A new explicit entry supersedes the previous drill-down.
-                // Keep unrelated installations and their outstanding picks.
-                match view {
-                    View::Storage => {
-                        stack.retain(|v| !matches!(v, View::Legacy));
-                        self.monitor.legacy.leave();
-                    }
-                    View::Disk(disk::Screen::Overview) => {
-                        stack.retain(|v| !matches!(v, View::Disk(_)) || *v == view);
-                    }
-                    _ => {}
-                }
+                self.pages.stacks.get_mut(&role).expect("pushed view").remove(index);
             }
-            if let Some((_, covered)) = stack.split_last_mut() {
-                match covered.last_mut() {
-                    Some(View::Runtime(review)) => review.covered(),
-                    Some(View::SteamList) => self.steam_list.covered(),
-                    Some(View::Repair(id)) => self.repair.covered(*id),
-                    Some(View::LibraryTransfer(id)) => {
-                        self.transfers.covered(*id);
-                    }
-                    Some(View::Disk(disk::Screen::Confirm(_))) => {
-                        stack.remove(stack.len() - 2);
-                    }
-                    _ => {}
+            if retire_legacy {
+                self.monitor.legacy.leave();
+            }
+            match self.pages.covered_view(role) {
+                Some(View::Runtime(review)) => review.covered(),
+                Some(View::SteamList) => self.steam_list.covered(),
+                Some(View::Repair(id)) => self.repair.covered(*id),
+                Some(View::LibraryTransfer(id)) => {
+                    self.transfers.covered(*id);
                 }
+                _ => {}
             }
         }
         Ok(())
     }
+
     pub(super) fn pop(&mut self, role: Role) -> Result<()> {
         if role == SETTINGS {
             return self.request_settings_back();
         }
-        if self.pages.management_task(role).is_some()
-            && self.pages.stacks.get(&role).is_none_or(|s| s.len() <= 1) {
+        if self.pages.at_tool_root(role) {
             return self.return_from_management(role);
         }
         self.pages.retire_device(role);
-        let stack = self.pages.stacks.entry(role).or_default();
-        // Leave the root painted while sliding out. A reversal can reuse it.
-        if role == Role::Shell && stack.len() <= 1 {
-            return self.return_from_layer();
-        }
-        let removed = stack.pop();
-        if role == UPDATES && self.pages.update_link == Some(stack.len()) {
-            self.pages.update_link = None;
-        }
-        let empty = stack.is_empty();
-        self.pages.step_pop(role);
+        let (removed, empty) = if self.pages.management_task(role).is_some() {
+            (self.pages.change_tool(role, tool_navigation::Change::Pop)?, false)
+        } else {
+            let stack = self.pages.stacks.entry(role).or_default();
+            // Leave the root painted while sliding out. A reversal can reuse it.
+            if role == Role::Shell && stack.len() <= 1 {
+                return self.return_from_layer();
+            }
+            (stack.pop(), stack.is_empty())
+        };
         if removed == Some(View::Disk(disk::Screen::Overview)) {
             self.disk.leave();
         }
@@ -1093,6 +1078,9 @@ impl Core {
                 self.pop(role)
             }
             Some(View::LibraryTransfer(_)) => self.transfer_back(),
+            // Explicit Storage entries can prune disk/legacy drill-downs.
+            // Only the service knows which of those steps still exist.
+            Some(View::Storage | View::Disk(_) | View::Legacy) if role == STORAGE => self.pop(role),
             Some(View::SteamList) => self.steam_list_back(),
             Some(View::Import(ref id)) => {
                 let out = self.workflow.back(&self.db, id)?;

@@ -858,7 +858,7 @@ impl Core {
 
     pub(super) fn show_exit_wait(&mut self, role: Role, key: &str) {
         let view = View::Confirm(key.to_owned());
-        if let Some(current) = self.pages.stacks.get_mut(&role).and_then(|s| s.last_mut()) {
+        if let Some(current) = self.pages.view_mut(role) {
             *current = view.clone();
         }
         self.present(

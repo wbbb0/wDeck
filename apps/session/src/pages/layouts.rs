@@ -104,8 +104,7 @@ impl Core {
         };
         // Revoke the previous permit before switching the service. A failed
         // open must leave no way to send edits to either installation.
-        self.pages.stacks.insert(LAYOUTS, vec![view.clone()]);
-        self.pages.permits.remove(&LAYOUTS);
+        self.pages.replace_tool_root(LAYOUTS, view.clone())?;
         let effect = match &view {
             View::LaunchLayout { install, .. } => self.layouts.open_launch(&self.db, &install.to_string()),
             View::Layout(owner) => self.layouts.resume(&self.db, owner.as_deref()),
@@ -213,7 +212,7 @@ impl Core {
                 .as_ref()
                 .is_some_and(|s| s.active_host() == Some(LAYOUTS))
             && matches!(
-                self.pages.stacks.get(&LAYOUTS).and_then(|s| s.last()),
+                self.pages.view_ref(LAYOUTS),
                 Some(View::Layout(_))
             )
             && self.monitor.seat.accepts_input()
@@ -283,7 +282,8 @@ mod tests {
         let mut pages = Pages::default();
         let a = View::Layout(Some(Uuid::new_v4().to_string()));
         let b = View::Layout(Some(Uuid::new_v4().to_string()));
-        pages.stacks.insert(LAYOUTS, vec![a.clone()]);
+        pages.bind_tool(LAYOUTS, "app:layouts", None);
+        pages.replace_tool_root(LAYOUTS, a.clone()).unwrap();
         let name = "layout.name";
         let keys = "layout.binding.keys";
         let grant = pages.grant(
@@ -298,7 +298,7 @@ mod tests {
         assert!(pages.layout_editor_allowed(grant.revision, name));
         assert!(pages.layout_editor_allowed(grant.revision, keys));
         assert!(!pages.layout_editor_allowed(grant.revision, "other"));
-        pages.stacks.insert(LAYOUTS, vec![b.clone()]);
+        pages.replace_tool_root(LAYOUTS, b.clone()).unwrap();
         assert!(!pages.layout_editor_allowed(grant.revision, name));
         for field in [
             Field::new(name, "名称").password(),
@@ -333,7 +333,8 @@ mod tests {
         // Reopening the same owner for a new intent must invalidate even
         // identical controls issued for an earlier choice.
         let mut pages = Pages::default();
-        pages.stacks.insert(LAYOUTS, vec![view.clone()]);
+        pages.bind_tool(LAYOUTS, "app:layouts", None);
+        pages.replace_tool_root(LAYOUTS, view.clone()).unwrap();
         let wire = pages.grant(
             LAYOUTS,
             view,
@@ -342,7 +343,7 @@ mod tests {
             ]),
         );
         assert!(pages.authorize(LAYOUTS, wire.revision, "layout.launch", "").is_some());
-        pages.stacks.insert(LAYOUTS, vec![View::LaunchLayout { install, intent: Uuid::new_v4() }]);
+        pages.replace_tool_root(LAYOUTS, View::LaunchLayout { install, intent: Uuid::new_v4() }).unwrap();
         assert!(pages.authorize(LAYOUTS, wire.revision, "layout.launch", "").is_none());
     }
 }

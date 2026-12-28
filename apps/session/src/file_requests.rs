@@ -545,7 +545,11 @@ impl Core {
             .file_requests
             .entries
             .iter()
-            .filter(|entry| entry.owner.role == role && entry.step.view().as_ref() == Some(view))
+            .filter(|entry| {
+                entry.owner.role == role
+                    && (!role.is_management() || self.pages.management_task(role) == Some(entry.owner.task.as_str()))
+                    && entry.step.view().as_ref() == Some(view)
+            })
             .map(|entry| entry.id)
             .collect();
         for id in ids {
@@ -806,13 +810,19 @@ impl Core {
         if self.return_selection(&receipt.step, selection).is_err() {
             self.inform("文件选择未能应用，请重新核对");
         }
-        if return_to_owner
-            && target.is_some()
-            && self.pages.view(owner.role) == target
-            && (!owner.role.is_management() || self.pages.management_task(owner.role) == Some(owner.task.as_str()))
-            && self.ui.epoch(owner.role) == owner.epoch
-        {
-            self.resume_file_owner(&owner.task)?;
+        // A parked owner's task may no longer be the role's displayed task.
+        // Never interpret the current projection of another installation as
+        // the recipient of this operation.
+        let top = target.as_ref().is_some_and(|view| {
+            if owner.role.is_management() {
+                self.management.role(&owner.task) == Some(owner.role)
+                    && self.pages.tool_top(owner.role, &owner.task, view)
+            } else {
+                self.pages.view(owner.role).as_ref() == Some(view)
+            }
+        });
+        if return_to_owner && top && self.ui.epoch(owner.role) == owner.epoch {
+            self.resume_management_source(&owner.task)?;
         }
         Ok(())
     }

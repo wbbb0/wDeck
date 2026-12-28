@@ -701,7 +701,6 @@ impl Core {
         if self.ending_task(id) {
             return Ok(());
         }
-        self.abandon_management_entry(id);
         let role = self.task_role(id);
         if let Some(role) = role {
             self.launch_window_requested(role, id);
@@ -712,7 +711,7 @@ impl Core {
     }
 
     fn go_registered(&mut self, id: &str, role: Option<Role>) -> Result<()> {
-        self.management.abandon_other_entry(id);
+        self.abandon_management_entry(id)?;
         if let Some(role) = role {
             if role == Role::Import && !self.known_task(id) {
                 return Ok(());
@@ -872,6 +871,7 @@ impl Core {
         // without changing the input generation and never comes through here.
         self.stop_layout_observation()?;
         self.cancel_frame();
+        self.abandon_management_entry(&scene.base.task)?;
         self.remember_game_input();
         self.keyboard_handoff(&mut scene);
         let owner = scene.owner();
@@ -1346,7 +1346,7 @@ impl Core {
             if !self.monitor.seat.checks_control_timeout() || self.monitor.sequence == 0 {
                 self.monitor.clear_control_loss();
             }
-            self.cancel_frame();
+            self.cancel_frame_on_seat_loss();
             if self.monitor.sequence == 0 {
                 self.monitor.home_focused = false;
             }

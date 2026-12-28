@@ -3,7 +3,7 @@ use super::*;
 pub(super) mod banana;
 pub(super) mod frontend;
 mod jobs;
-use pages::View;
+use pages::{View, UPDATES};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use steam::Phase;
@@ -13,6 +13,38 @@ use wdeck_proxy::{Route as NetworkRoute, Scope, Settings};
 
 pub(super) const SYSTEM: &str = "updates.armada";
 pub(super) const CLIENT: &str = "updates.client";
+pub(super) const FRONTEND: &str = "updates.frontend";
+pub(super) const BANANA: &str = "updates.banana";
+
+/// A deep link selects a service or an installation, never a proposal or a grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Destination {
+    Resume,
+    Work(u64),
+    Armada,
+    Steam,
+    Frontend,
+    Banana,
+    Runner {
+        install: uuid::Uuid,
+        position: u64,
+        readiness: RunnerReadiness,
+        play: bool,
+    },
+}
+
+impl Destination {
+    pub(super) fn component(id: &str, armada: bool) -> Option<Self> {
+        match id {
+            SYSTEM if armada => Some(Self::Armada),
+            CLIENT => Some(Self::Steam),
+            FRONTEND => Some(Self::Frontend),
+            BANANA => Some(Self::Banana),
+            _ => None,
+        }
+    }
+}
+
 const DAY: i64 = 86_400_000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -325,6 +357,7 @@ pub(super) struct Center {
     next_job: Option<Instant>,
     polling: bool,
     submitting: bool,
+    work_epoch: u64,
     expected: Option<String>,
     pub job: Option<os::Job>,
     pub job_error: String,
@@ -361,6 +394,7 @@ impl Center {
             next_job: armada.then_some(now),
             polling: false,
             submitting: false,
+            work_epoch: 0,
             expected: None,
             job: None,
             job_error: String::new(),
@@ -488,6 +522,32 @@ impl Center {
             || self.active()
             || (self.armada && self.system.busy())
     }
+    fn work_key(&self) -> String {
+        format!("{SYSTEM}:{}", self.work_epoch)
+    }
+
+    pub(super) fn work_card(&self) -> Option<Card> {
+        let subtitle = self.system_status()?;
+        Some(Card {
+            id: self.work_key(),
+            title: "Armada 系统更新".into(),
+            subtitle,
+            ..Default::default()
+        })
+    }
+
+    pub(super) fn work_target(&self, id: &str) -> Option<Destination> {
+        (self.active() && id == self.work_key()).then_some(Destination::Work(self.work_epoch))
+    }
+
+    pub(super) fn current_target(&self, target: Destination) -> bool {
+        match target {
+            Destination::Armada => self.armada_supported(),
+            Destination::Work(epoch) => self.active() && self.work_epoch == epoch,
+            _ => true,
+        }
+    }
+
     pub fn system_status(&self) -> Option<String> {
         if !self.armada {
             return None;
@@ -626,7 +686,9 @@ impl Center {
                 target,
             )
         });
-        if !self.submitting {
+        if self.submitting {
+            self.work_epoch += 1;
+        } else {
             self.job_error = "无法提交系统更新".into()
         }
     }
@@ -763,46 +825,17 @@ impl Core {
             ..Default::default()
         });
     }
-    pub(super) fn update_task(&mut self, system: bool) -> Result<()> {
-        if system && !self.updater.armada_supported() {
+    pub(super) fn open_updates(&mut self, target: Destination) -> Result<()> {
+        if !self.updater.current_target(target) {
             return Ok(());
         }
-        if self
-            .pages
-            .view(Role::Home)
-            .is_some_and(|v| !matches!(v, View::Updates(_)))
-        {
-            self.inform("请先退出当前操作，再打开更新");
-            return Ok(());
-        }
-        let target = if system {
-            Screen::Armada
-        } else {
-            Screen::Steam
-        };
-        while let Some(View::Updates(current)) = self.pages.view(Role::Home) {
-            if matches!(
-                current,
-                Screen::Confirm(_)
-                    | Screen::RestartSteam
-                    | Screen::Reboot(_)
-                    | Screen::PrepareFrontend(_)
-                    | Screen::BananaInstall(_)
-                    | Screen::BananaPrepare(_)
-            ) {
-                return self.go("home");
-            }
-            if current == Screen::Hub || current == target {
-                break;
-            }
-            self.pop(Role::Home)?;
-        }
-        if self.pages.view(Role::Home).is_none() {
-            self.push(Role::Home, View::Updates(Screen::Hub))?;
-        }
-        self.push(Role::Home, View::Updates(target))?;
-        self.go("home")
+        self.open_management(
+            ManagementKind::Updates,
+            None,
+            Some(View::UpdateTarget(target)),
+        )
     }
+
     pub(super) fn frontend_available(&self) -> bool {
         self.monitor.seat.accepts_input()
             && !self.busy_except_frontend()
@@ -817,7 +850,7 @@ impl Core {
         let allow = self.updater.frontend.writing() && self.frontend_available();
         let writing = self.updater.frontend.writing();
         while let Some(change) = self.updater.frontend.poll(allow) {
-            *render |= match self.pages.view(Role::Home) {
+            *render |= match self.pages.view(UPDATES) {
                 Some(View::Updates(Screen::Frontend | Screen::Hub)) => true,
                 _ => writing != self.updater.frontend.writing(),
             };
@@ -830,7 +863,7 @@ impl Core {
             if let Some(message) = change.message {
                 if !change.checked || self.updater.notify() {
                     self.banner(Toast {
-                        id: "updates.frontend".into(),
+                        id: FRONTEND.into(),
                         title: "wDeck 更新".into(),
                         body: message,
                         ..Default::default()
@@ -974,7 +1007,7 @@ impl Core {
         }
         if render
             && matches!(
-                self.pages.view(Role::Home),
+                self.pages.view(UPDATES),
                 Some(View::Updates(
                     Screen::Hub
                         | Screen::Steam
@@ -988,7 +1021,7 @@ impl Core {
                 ))
             )
         {
-            self.render_page(Role::Home)?;
+            self.render_page(UPDATES)?;
         }
         Ok(())
     }

@@ -335,6 +335,7 @@ impl Core {
         if refresh_disk {
             self.scan_disk(true)?;
         }
+        self.refresh_update_catalog()?;
         self.library();
         self.cards();
         if self.pages.showing_game_input() {
@@ -390,15 +391,18 @@ impl Core {
                 ..Default::default()
             });
         }
-        if let Some(status) = self.updater.system_status() {
-            list.push(Card {
-                id: updater::SYSTEM.into(),
-                title: "Armada 系统更新".into(),
-                subtitle: status,
-                ..Default::default()
-            });
-        }
         list.extend(self.management_cards());
+        if let Some(work) = self.updater.work_card() {
+            if let Some(live) = list
+                .iter_mut()
+                .find(|card| self.management.role(&card.id) == Some(pages::UPDATES))
+            {
+                // The close action still targets only this live UI instance.
+                live.subtitle = format!("Armada · {}", work.subtitle);
+            } else {
+                list.push(work);
+            }
+        }
         list.extend(self.workflow.cards().into_iter().filter_map(|mut card| {
             if self.imports.hidden(&card.id) {
                 return None;
@@ -787,7 +791,9 @@ impl Core {
             }
             self.open_task("steam")
         } else {
-            self.launch("steam", request, Some(769))
+            self.launch("steam", request, Some(769))?;
+            self.expect_steam_library();
+            Ok(())
         }
     }
     pub(super) fn application(&mut self, id: &str, pin: bool) -> Result<()> {
@@ -985,8 +991,7 @@ impl Core {
             }
             GameAction::Details => self.push(home, View::Details(id.into()))?,
             GameAction::Profile => self.push(home, View::Layout(Some(id.into())))?,
-            GameAction::Saves if r.steam.is_none() => self.push(home, View::Saves(id.into()))?,
-            GameAction::Saves => self.inform("Steam 游戏使用客户端管理的存档"),
+            GameAction::Saves => self.open_saves(&r)?,
             GameAction::Favorite => {
                 r.favorite = !r.favorite;
                 self.save_game(&r)?;
@@ -1223,7 +1228,8 @@ impl Core {
         }
         if let Some(target) = target.filter(|_| {
             decision == LaunchDecision::Focus
-                && self.waiting_launch() == Some(id.as_str())
+                && (self.waiting_launch() == Some(id.as_str())
+                    || (id == "steam" && self.waiting_steam_library()))
                 && self.application_launch_active(&id)
                 && self.launch_handoff_allowed()
         }) {
@@ -1618,10 +1624,10 @@ impl Core {
         if steam_refresh {
             self.refresh_steam_details()?;
             if matches!(
-                self.pages.view(Role::Home),
+                self.pages.view(pages::UPDATES),
                 Some(View::Updates(updater::Screen::Hub | updater::Screen::Steam))
             ) {
-                self.render_page(Role::Home)?;
+                self.render_page(pages::UPDATES)?;
             }
         }
         Ok(())
@@ -1725,6 +1731,18 @@ impl Core {
         self.cards();
         self.refresh_import()
     }
+    pub(super) fn open_saves(&mut self, game: &db::Record) -> Result<()> {
+        if game.steam.is_some() {
+            self.inform("Steam 游戏使用客户端管理的存档");
+            return Ok(());
+        }
+        self.open_management(
+            ManagementKind::Saves,
+            Some(game.install.id),
+            Some(View::Saves(game.id())),
+        )
+    }
+
     pub(super) fn save_result(&mut self, items: Vec<wdeck_archive_ui::Outcome>) -> Result<()> {
         use wdeck_archive_ui::Outcome as S;
         for item in items {
@@ -1733,12 +1751,12 @@ impl Core {
                     if self.archive_visible(owner)
                         && self.archives.current_revision(owner, page.revision)
                     {
-                        self.present(Role::Home, View::Saves(owner.install.to_string()), *page);
+                        self.present(pages::SAVES, View::Saves(owner.install.to_string()), *page);
                     }
                 }
                 S::Close(owner) => {
                     if self.archive_visible(owner) {
-                        self.pop(Role::Home)?;
+                        self.return_from_management(pages::SAVES)?;
                     }
                 }
                 S::Notify(t) => self.banner(t),
@@ -1748,7 +1766,7 @@ impl Core {
                         && self.archives.picker_owner(purpose) == Some(owner)
                     {
                         self.request_file_pick(
-                            Role::Home,
+                            pages::SAVES,
                             file_requests::Step::Archive {
                                 view: owner,
                                 purpose,
@@ -1765,7 +1783,7 @@ impl Core {
     fn refresh_save_summary(&mut self, install: uuid::Uuid) -> Result<()> {
         self.invalidate_usage(install)?;
         let id = install.to_string();
-        for role in [Role::Home, Role::Shell] {
+        for role in [Role::App(ManagementKind::Game), Role::Shell] {
             if self.pages.view(role) == Some(View::Details(id.clone())) {
                 self.render_page(role)?;
             }

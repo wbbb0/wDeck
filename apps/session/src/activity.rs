@@ -318,7 +318,7 @@ impl Core {
         self.update_notices()
     }
     pub(super) fn openable_task(&self, id: &str) -> bool {
-        matches!(id, updater::SYSTEM | updater::CLIENT)
+        updater::Destination::component(id, self.updater.armada_supported()).is_some()
             || self.transfer_notice(id).is_some()
             || self.switchable_task(id)
             || self.tasks.present(id)
@@ -330,8 +330,8 @@ impl Core {
             self.begin_transfer(install)?;
             return self.go("home");
         }
-        if matches!(id, updater::SYSTEM | updater::CLIENT) {
-            return self.update_task(id == updater::SYSTEM);
+        if let Some(target) = updater::Destination::component(id, self.updater.armada_supported()) {
+            return self.open_updates(target);
         }
         if self.switchable_task(id) {
             return self.go(id);

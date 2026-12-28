@@ -1,7 +1,7 @@
 //! The database keeps a last-known catalogue. Only a fresh complete scan can
 //! prove absence. In particular, a missing mount is never an install request.
 use super::*;
-use crate::pages::View;
+use crate::pages::{View, STORAGE};
 use wdeck_launcher::SteamCatalog;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -361,12 +361,8 @@ impl Core {
         {
             self.inform(status.clone());
         }
-        if previous_status != status || manual {
-            for r in [Role::Home, Role::Shell] {
-                if self.pages.view(r) == Some(View::Storage) {
-                    self.render_page(r)?;
-                }
-            }
+        if (previous_status != status || manual) && self.pages.view(STORAGE) == Some(View::Storage) {
+            self.render_page(STORAGE)?;
         }
         if change || changed || manual {
             self.refresh_steam_details()?;

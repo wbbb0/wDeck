@@ -12,7 +12,7 @@ mod tools;
 use super::{route, Progress, Schedule, Scope, Screen};
 use crate::{
     db::{self, Paths, Record},
-    pages::View,
+    pages::{View, UPDATES},
     Core,
 };
 use cache::Receipt;
@@ -30,12 +30,13 @@ use std::{
     time::Instant,
 };
 use uuid::Uuid;
-use wdeck_protocol::{GameAction, PlatformId, Role, Runner, RunnerReadiness as Ready, Toast};
+use wdeck_protocol::{
+    GameAction, ManagementKind, PlatformId, Role, Runner, RunnerReadiness as Ready, Toast,
+};
 use wdeck_workflow::Installation;
 
 type Result<T> = std::result::Result<T, &'static str>;
 const PROXY: &str = "无法读取 wDeck 代理，请在网络代理设置中重新选择";
-const HOME: Role = Role::Home;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Proposal {
@@ -398,15 +399,12 @@ impl Core {
         let Some(state) = self.runner_readiness(r) else {
             return Ok(());
         };
-        let view = Uuid::new_v4();
-        self.push(
-            HOME,
-            View::Updates(Screen::Banana(Some(r.install.id), view)),
-        )?;
-        if state == Ready::Prepare && r.available && !r.hidden {
-            self.confirm_banana(r, view, play)?;
-        }
-        Ok(())
+        self.open_updates(super::Destination::Runner {
+            install: r.install.id,
+            position: r.install.position_version,
+            readiness: state,
+            play,
+        })
     }
 
     pub(crate) fn confirm_banana(
@@ -437,7 +435,7 @@ impl Core {
                 .digest
                 .clone(),
         };
-        self.push(HOME, View::Updates(Screen::BananaPrepare(Box::new(plan))))
+        self.push(UPDATES, View::Updates(Screen::BananaPrepare(Box::new(plan))))
     }
 
     fn preparable(&self, p: &Prepare) -> Option<Installation> {
@@ -464,7 +462,7 @@ impl Core {
     pub(crate) fn submit_banana(&mut self, p: &Prepare) {
         let Some(game) = self
             .preparable(p)
-            .filter(|_| !self.updater.banana.busy() && self.focus.valid(p.epoch, HOME))
+            .filter(|_| !self.updater.banana.busy() && self.accepts_page_reply(UPDATES, p.epoch))
         else {
             self.inform("运行状态或文件已变化，请重新选择准备");
             return;
@@ -559,11 +557,10 @@ impl Core {
                     b.ready.insert(receipt.install, Arc::new(receipt.into()));
                     if let Kind::Prepare(p) = &task.kind {
                         if p.play
-                            && self.focus.valid(p.epoch, HOME)
-                            && self.pages.view(HOME)
+                            && self.pages.view(UPDATES)
                                 == Some(View::Updates(Screen::Banana(Some(p.install), p.view)))
                         {
-                            launch = Some(p.install.to_string());
+                            launch = Some((p.install.to_string(), p.epoch));
                         }
                     }
                     "游戏准备完成"
@@ -588,24 +585,27 @@ impl Core {
             }
             b.message = message.into();
             self.library();
-            if let Some(id) = launch.filter(|_| {
-                self.control.leaving.is_none()
-                    && !self.control.idle.sleep_in_progress(Instant::now())
-            }) {
-                self.pop(HOME)?;
+            if let Some((id, _)) =
+                launch.filter(|(_, epoch)| self.accepts_page_reply(UPDATES, *epoch))
+            {
+                self.pop(UPDATES)?;
                 self.game_action(&id, GameAction::Play)?;
                 return Ok(false);
             }
             if notice {
                 self.banner(Toast {
-                    id: "updates.banana".into(),
+                    id: super::BANANA.into(),
                     title: "Banana Native".into(),
                     body: message.into(),
                     ..Default::default()
                 });
             }
-            if matches!(self.pages.view(HOME), Some(View::Details(_))) {
-                self.render_page(HOME)?;
+            for role in [Role::Home, Role::App(ManagementKind::Game)] {
+                if matches!(self.pages.view(role), Some(View::Details(id))
+                    if self.games.iter().any(|game| game.id() == id))
+                {
+                    self.render_page(role)?;
+                }
             }
             return Ok(true);
         }
@@ -641,7 +641,7 @@ impl Core {
         Ok(refresh
             || redraw
                 && matches!(
-                    self.pages.view(HOME),
+                    self.pages.view(UPDATES),
                     Some(View::Updates(Screen::Hub | Screen::Banana(..)))
                 ))
     }

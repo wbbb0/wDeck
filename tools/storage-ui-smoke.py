@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the storage overview in the Home client on an isolated X server."""
+"""Exercise the Home entry and independent Storage client on an isolated X server."""
 import argparse
 from pathlib import Path
 from runpy import run_path
@@ -42,11 +42,26 @@ def exercise(home, out, tmp):
                                   capacity_item("saves", 1.2, .7, .35, .15),
                               ]))
 
-    with client(home, "home", tmp) as (link, window):
-        def nav(*buttons):
-            for button in buttons:
-                send(link, {"Navigate": button})
+    def nav(*buttons):
+        for button in buttons:
+            send(link, {"Navigate": button})
 
+    with client(home, "home", tmp) as (link, window):
+        nav("rb", "rb", "a")
+        assert read(link)["command"] == {"Open": "Layouts"}
+        nav("right", "a")
+        assert read(link)["command"] == {"Open": "Updates"}
+        nav("down", "a")
+        assert read(link)["command"] == {"Open": "System"}
+        nav("left", "a")
+        assert read(link)["command"] == {"Open": {"Files": None}}
+        nav("down", "a")
+        assert read(link)["command"] == {"Open": "Disk"}
+        nav("lb", "lb", "x", *(["down"] * 6), "a")
+        assert read(link)["command"] == {"Open": "Storage"}
+
+    task = "app:40b115d8-b605-4fea-b902-2c716b93d100"
+    with client(home, {"app": "storage"}, tmp, task=task) as (link, window):
         def expect(name, value="", revision=41):
             command = read(link)["command"]
             assert command == {"Field": dict(revision=revision, key=name, value=value)}, command
@@ -62,17 +77,6 @@ def exercise(home, out, tmp):
 
         def click(frame, x, y):
             xd("mousemove", "--window", window, *point(frame, x, y), "click", 1)
-
-        nav("rb", "rb", "a")
-        assert read(link)["command"] == {"Open": "Layouts"}
-        nav("right", "a")
-        assert read(link)["command"] == {"Open": "Updates"}
-        nav("down", "a")
-        assert read(link)["command"] == {"Open": "System"}
-        nav("left", "a")
-        assert read(link)["command"] == {"Open": {"Files": None}}
-        nav("down", "a")
-        assert read(link)["command"] == {"Open": "Disk"}
 
         send(link, {"Page": page})
         base = screenshot(out, "disk-volume")
@@ -110,6 +114,11 @@ def exercise(home, out, tmp):
         flushed(94)
         nav("a")
         expect("other", revision=43)
+        send(link, {"Activation": dict(generation=2, active=False, visible=False, task=task)})
+        flushed(96)
+        send(link, {"Activation": dict(generation=3, active=True, visible=True, task=task)})
+        nav("a")
+        expect("other", revision=43)
         nav("x")
         expect("scope", revision=43)
 
@@ -140,8 +149,7 @@ def exercise(home, out, tmp):
         nav("b")
         expect("back", revision=47)
         send(link, {"Page": None})
-        nav("lb", "lb", "x", *(["down"] * 6), "a")
-        assert read(link)["command"] == {"Open": "Storage"}
+        flushed(97)
     print("Storage entry, volume renewal and cancellation, map/list focus, stale press and scope passed")
 
 

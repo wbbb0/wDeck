@@ -60,6 +60,7 @@ pub(crate) enum Completion {
         Box<Uninstall>,
         Vec<PathBuf>,
         Result<(Verified, InstallGuard)>,
+        u64,
     ),
     Isolated(
         Box<Uninstall>,
@@ -250,7 +251,7 @@ impl Core {
             return Ok(());
         }
         let scope = self.action_scope(intent);
-        self.pop(Role::Home)?;
+        self.pop(STORAGE)?;
         if self.disk.busy() || scope.is_err() || !self.admit_task() {
             self.inform("游戏、设置或任务状态已变化，请重新核对");
             return Ok(());
@@ -266,6 +267,7 @@ impl Core {
                 );
                 let op = Box::new(Uninstall::new(r)?);
                 let policy = policy.clone();
+                let epoch = self.focus.epoch;
                 self.disk.spawn(move || {
                     let result = (|| {
                         if managed {
@@ -274,7 +276,7 @@ impl Core {
                         let live = crate::catalog::live_steam_protection(protected.clone())?;
                         prepare(&paths, &op, &live, &policy)
                     })();
-                    Completion::Prepared(op, protected, result)
+                    Completion::Prepared(op, protected, result, epoch)
                 })?;
             }
             Intent::Attach(old, new) => {
@@ -360,14 +362,19 @@ impl Core {
 
     fn apply_completion(&mut self, event: Option<Completion>) -> Result<()> {
         match event.context("工作线程已停止")? {
-            Completion::Prepared(op, protected, result) => {
+            Completion::Prepared(op, protected, result, epoch) => {
                 let (proof, guard) = match result {
                     Err(e) if e.to_string() == wdeck_archive_ui::UNINSTALL_REVIEW_REQUIRED => {
                         self.disk.running = None;
-                        if self.pages.view(Role::Home)
-                            == Some(View::Disk(Screen::Body(op.record.install.id)))
+                        let id = op.record.install.id;
+                        if self.accepts_page_reply(STORAGE, epoch)
+                            && self.pages.view(STORAGE) == Some(View::Disk(Screen::Body(id)))
                         {
-                            self.push(Role::Home, View::Saves(op.record.id()))?;
+                            self.open_management(
+                                ManagementKind::Saves,
+                                Some(id),
+                                Some(View::Saves(op.record.id())),
+                            )?;
                         }
                         return Err(e);
                     }
@@ -447,9 +454,11 @@ impl Core {
                 self.reload()?;
                 self.invalidate_usage(restored.install.id)?;
                 self.inform("已关联原游戏，可在存档页选择要恢复的备份");
-                if matches!(self.pages.view(Role::Home), Some(View::Disk(Screen::Candidates(id,_))) if id==restored.install.id)
-                {
-                    self.pop(Role::Home)?;
+                if matches!(
+                    self.pages.view(STORAGE),
+                    Some(View::Disk(Screen::Candidates(id, _))) if id == restored.install.id
+                ) {
+                    self.pop(STORAGE)?;
                 }
             }
         }

@@ -12,6 +12,7 @@ mod tool_navigation;
 mod sidebar_settings;
 #[cfg(test)]
 mod sidebar_tests;
+mod steam_list;
 #[cfg(test)]
 mod steam_list_tests;
 #[cfg(test)]
@@ -25,8 +26,12 @@ mod updates;
 mod warning_tests;
 mod wifi;
 use super::*;
+use crate::steam_list::ROLE as STEAM_LIST;
 pub(super) use quick_layout::QuickLayout;
+pub(super) const UPDATES: Role = Role::App(ManagementKind::Updates);
 pub(super) const SETTINGS: Role = Role::App(ManagementKind::Settings);
+pub(super) const STORAGE: Role = Role::App(ManagementKind::Storage);
+pub(super) const SAVES: Role = Role::App(ManagementKind::Saves);
 use wdeck_device::{AudioStatus, PairingScope};
 use wdeck_layouts::LayoutEffect;
 
@@ -163,6 +168,14 @@ pub(super) enum View {
     Runtimes(usize),
     Diagnostics,
     Updates(updater::Screen),
+    // Only Session may request a component or a game-specific preparation.
+    UpdateTarget(updater::Destination),
+}
+
+impl View {
+    fn update_view(&self) -> bool {
+        matches!(self, View::Updates(_) | View::Runtimes(_) | View::Diagnostics)
+    }
 }
 #[derive(Clone)]
 struct Permit {
@@ -362,6 +375,8 @@ impl Reader {
 pub(super) struct Pages {
     stacks: HashMap<Role, Vec<View>>,
     tools: tool_navigation::Projections,
+    // Index of the one replaceable component path above the user's stack.
+    update_link: Option<usize>,
     permits: HashMap<Role, Permit>,
     serial: u64,
     device: HashMap<Role, u64>,
@@ -384,6 +399,8 @@ pub(super) struct Pages {
     settings_back: Option<u64>,
     // Client identity and focus generation are checked before dispatch.
     settings_editor: Option<(u64, u64, String)>,
+    // Only the projection currently granted to the shared Saves window.
+    // Other instances keep their own draft and generation in Archives.
     pub(super) archive: Option<wdeck_archive_ui::ViewRef>,
 }
 
@@ -443,6 +460,26 @@ impl Pages {
             Some(View::Shelf(ShelfTab::System))
         )
     }
+
+    pub(crate) fn storage_editor_allowed(&self, revision: u64, key: &str) -> bool {
+        self.permits.get(&STORAGE).is_some_and(|permit| {
+            key == "transfer-name"
+                && permit.wire.revision == revision
+                && matches!(permit.view, View::LibraryTransfer(_))
+                && self.view(STORAGE).as_ref() == Some(&permit.view)
+                && permit.wire.field(key).is_some_and(|field| {
+                    !field.disabled
+                        && matches!(
+                            field.control,
+                            Control::Text {
+                                secret: false,
+                                limit: library_transfer::NAME_LIMIT
+                            }
+                        )
+                })
+        })
+    }
+
     pub(super) fn contains_view(&self, role: Role, view: &View) -> bool {
         self.stacks
             .get(&role)
@@ -499,6 +536,9 @@ impl Pages {
         self.retire_device(role);
         self.permits.remove(&role);
         self.stacks.remove(&role);
+        if role == UPDATES {
+            self.update_link = None;
+        }
         if role == SETTINGS {
             self.settings_back = None;
             self.settings_editor = None;
@@ -616,7 +656,9 @@ impl Pages {
     }
     fn authorize(&self, r: Role, revision: u64, key: &str, value: &str) -> Option<(View, u64)> {
         let p = self.permits.get(&r)?;
-        if p.scope.as_ref().is_some_and(|scope| !scope.live())
+        if matches!(p.view, View::Saves(_)) != (r == SAVES)
+            || p.view.update_view() != (r == UPDATES)
+            || p.scope.as_ref().is_some_and(|scope| !scope.live())
             || self.view(r).as_ref() != Some(&p.view)
         {
             return None;
@@ -635,15 +677,25 @@ impl Pages {
     }
 }
 impl Core {
+    pub(crate) fn cover_storage(&mut self) -> Result<()> {
+        match self.pages.view(STORAGE) {
+            Some(View::Disk(disk::Screen::Confirm(_))) => self.pop(STORAGE),
+            Some(View::LibraryTransfer(id)) if self.transfers.covered(id) => {
+                self.render_page(STORAGE)
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn replace_disk_screen(&mut self, screen: disk::Screen) -> Result<()> {
         if let Some(view @ View::Disk(_)) = self
             .pages
             .stacks
-            .get_mut(&Role::Home)
+            .get_mut(&STORAGE)
             .and_then(|s| s.last_mut())
         {
             *view = View::Disk(screen);
-            self.render_page(Role::Home)?;
+            self.render_page(STORAGE)?;
         }
         Ok(())
     }
@@ -764,7 +816,6 @@ impl Core {
     }
     fn release_tool_view(&mut self, view: View) {
         match view {
-            View::SteamList => self.steam_list_leave(),
             View::Repair(id) => self.release_repair(id),
             View::LibraryTransfer(id) => self.release_transfer(id),
             View::Saves(id) => {
@@ -785,15 +836,23 @@ impl Core {
 
     pub(super) fn forget_page_client(&mut self, role: Role) -> Result<()> {
         self.withdraw_file_client(role);
-        if role == Role::Home {
+        if role == STEAM_LIST {
+            self.steam_list.close();
+        }
+        if matches!(role, Role::Home | Role::App(ManagementKind::Game)) {
             self.transfers.revoke_route();
+        }
+        if role == Role::Home {
             for view in self.pages.stacks.remove(&role).unwrap_or_default() {
                 self.release_tool_view(view);
             }
         }
         self.pages.forget_client(role);
-        if role == Role::Home {
+        if role == STORAGE {
             self.disk.leave();
+            self.monitor.legacy.leave();
+        }
+        if role == Role::Home {
             self.pages.retained_home_device = false;
         }
         if self.pages.layout == Some(role) {
@@ -808,12 +867,26 @@ impl Core {
         Ok(())
     }
     pub(super) fn push(&mut self, role: Role, view: View) -> Result<()> {
+        ensure!(view.update_view() == (role == UPDATES), "wrong update host");
+        if view == View::SteamList {
+            ensure!(role == STEAM_LIST, "wrong Steam list host");
+            if self.pages.view(role).is_none() {
+                self.steam_list.open();
+            }
+        }
         if self.pages.layout == Some(role) && self.pages.view(role).as_ref() != Some(&view) {
             self.stop_layout_observation()?;
         }
         if role == SETTINGS {
             return self.push_settings(view);
         }
+        ensure!(
+            matches!(
+                view,
+                View::Storage | View::Disk(_) | View::Legacy | View::LibraryTransfer(_)
+            ) == (role == STORAGE),
+            "wrong storage host"
+        );
         let stack = self.pages.stacks.entry(role).or_default();
         let added = stack.last() != Some(&view);
         let reuse = (role.is_management() || matches!(
@@ -829,24 +902,20 @@ impl Core {
             self.pages.step_push(role, reuse);
             self.pages.retire_device(role);
         }
-        if added {
-            use updater::{Request, Screen};
-            match &view {
-                View::Updates(Screen::Hub) => {
-                    self.updater.frontend.request(Request::Local);
-                    self.updater.os_probe(Request::Local);
-                    self.updater.client_probe(&self.paths.home, Request::Local);
-                }
-                View::Updates(Screen::Frontend) => self.updater.frontend.request(Request::Local),
-                View::Updates(Screen::Armada) => self.updater.os_probe(Request::Local),
-                View::Updates(Screen::Steam) => {
-                    self.updater.client_probe(&self.paths.home, Request::Local)
-                }
-                _ => {}
-            }
+        if let (true, View::Updates(screen)) = (added, &view) {
+            self.probe_update_screen(screen);
         }
         let prior = self.pages.layout;
-        if let Err(error) = self.render_page(role) {
+        let start_scan = view == View::Disk(disk::Screen::Overview) && !self.disk.active;
+        let result = if start_scan {
+            self.scan_disk(false).and_then(|()| self.render_page(role))
+        } else {
+            self.render_page(role)
+        };
+        if let Err(error) = result {
+            if start_scan {
+                self.disk.leave();
+            }
             self.pages.layout = prior;
             if added {
                 self.pages.stacks.entry(role).or_default().pop();
@@ -855,18 +924,36 @@ impl Core {
             return Err(error);
         }
         if added {
-            if role == Role::Home {
+            if matches!(role, Role::Home | Role::App(ManagementKind::Game)) {
                 self.transfers.revoke_route();
             }
             let stack = self.pages.stacks.get_mut(&role).expect("pushed view");
             if let Some(index) = reuse {
                 stack.remove(index);
+                // A new explicit entry supersedes the previous drill-down.
+                // Keep unrelated installations and their outstanding picks.
+                match view {
+                    View::Storage => {
+                        stack.retain(|v| !matches!(v, View::Legacy));
+                        self.monitor.legacy.leave();
+                    }
+                    View::Disk(disk::Screen::Overview) => {
+                        stack.retain(|v| !matches!(v, View::Disk(_)) || *v == view);
+                    }
+                    _ => {}
+                }
             }
             if let Some((_, covered)) = stack.split_last_mut() {
                 match covered.last_mut() {
                     Some(View::Runtime(review)) => review.covered(),
                     Some(View::SteamList) => self.steam_list.covered(),
                     Some(View::Repair(id)) => self.repair.covered(*id),
+                    Some(View::LibraryTransfer(id)) => {
+                        self.transfers.covered(*id);
+                    }
+                    Some(View::Disk(disk::Screen::Confirm(_))) => {
+                        stack.remove(stack.len() - 2);
+                    }
                     _ => {}
                 }
             }
@@ -888,17 +975,23 @@ impl Core {
             return self.return_from_layer();
         }
         let removed = stack.pop();
+        if role == UPDATES && self.pages.update_link == Some(stack.len()) {
+            self.pages.update_link = None;
+        }
         let empty = stack.is_empty();
         self.pages.step_pop(role);
         if removed == Some(View::Disk(disk::Screen::Overview)) {
             self.disk.leave();
+        }
+        if removed == Some(View::Legacy) {
+            self.monitor.legacy.leave();
         }
         if removed == Some(View::Proxy) && self.pages.proxy.idle() {
             self.pages.proxy = proxy::State::default();
         }
         if let Some(view) = removed {
             self.withdraw_file_view(role, &view);
-            if role == Role::Home {
+            if matches!(role, Role::Home | Role::App(ManagementKind::Game)) {
                 self.transfers.revoke_route();
             }
             self.release_tool_view(view);
@@ -912,14 +1005,27 @@ impl Core {
     }
     pub(super) fn back(&mut self, role: Role) -> Result<()> {
         match self.pages.view(role) {
+            Some(View::Updates(updater::Screen::Hub)) if role == UPDATES => {
+                self.return_from_management(role)
+            }
             Some(View::Proxy) if self.pages.proxy.back() => self.render_page(role),
             Some(View::Sensitivity | View::Layout(_) | View::LaunchLayout(_)) => {
                 let effect = self.layouts.back(&self.db)?;
                 self.layout_result(effect)
             }
-            Some(View::Saves(_)) if self.pages.archive.is_none() => self.pop(role),
-            Some(View::Saves(_)) => {
-                let out = self.archives.back();
+            Some(View::Saves(id)) => {
+                if role != SAVES
+                    || self.management_install(role) != Some(uuid::Uuid::parse_str(&id)?)
+                {
+                    return Ok(());
+                }
+                let Some(owner) = self.pages.archive else {
+                    return self.return_from_management(role);
+                };
+                if !self.archive_visible(owner) {
+                    return Ok(());
+                }
+                let out = self.archives.back(owner);
                 self.save_result(out)
             }
             Some(View::Repair(id)) => self.repair_back(id),
@@ -957,14 +1063,22 @@ impl Core {
             }
             Route::Layouts => self.push(r, View::Layout(None)),
             Route::Files(path) => self.open_files(path),
-            Route::Updates => self.push(r, View::Updates(updater::Screen::Hub)),
+            Route::Updates => self.open_updates(updater::Destination::Resume),
             Route::System => self.open_management(ManagementKind::Settings, None, None),
-            Route::Storage => self.push(r, View::Storage),
-            Route::SteamList if r == Role::Home => self.open_steam_list(),
+            Route::Storage => {
+                self.open_management(ManagementKind::Storage, None, Some(View::Storage))
+            }
+            Route::SteamList if r == Role::Home => {
+                let first = self.pages.view(STEAM_LIST).is_none().then_some(View::SteamList);
+                self.open_management(ManagementKind::SteamList, None, first)
+            }
             Route::SteamList => Ok(()),
             Route::Disk if r == Role::Home && self.pages.view(r).is_none() => {
-                self.scan_disk(false)?;
-                self.push(r, View::Disk(disk::Screen::Overview))
+                self.open_management(
+                    ManagementKind::Storage,
+                    None,
+                    Some(View::Disk(disk::Screen::Overview)),
+                )
             }
             Route::Disk => Ok(()),
             Route::Hidden => self.push(r, View::Hidden),
@@ -1006,6 +1120,7 @@ impl Core {
         }
         let p = match &view {
             View::SettingsTarget { .. } => anyhow::bail!("unresolved settings destination"),
+            View::UpdateTarget(_) => anyhow::bail!("unresolved update destination"),
             View::System(category) => self.system_page(*category)?,
             View::Idle => self.idle_page(),
             View::Proxy => self.pages.proxy.page(),
@@ -1089,9 +1204,14 @@ impl Core {
                 }
             }
             View::Saves(id) => {
+                let install = uuid::Uuid::parse_str(id)?;
+                ensure!(
+                    r == SAVES && self.management_install(r) == Some(install),
+                    "wrong Saves instance"
+                );
                 if self.archive_available(id)? {
                     let page = self.archive_page(id)?;
-                    self.pages.archive = self.archives.current_ref();
+                    self.pages.archive = self.archives.view_ref(install);
                     page
                 } else {
                     self.pages.archive = None;
@@ -1475,6 +1595,15 @@ impl Core {
             View::Disk(screen) => self.disk_field(screen, key, &value),
             View::Runtime(review) => self.review_action(r, review, key),
             View::Runtimes(n) => self.runtime_list_action(r, *n, key),
+            View::Diagnostics => match key {
+                "storage" => self.open_management(ManagementKind::Storage, None, Some(View::Storage)),
+                "display" => self.open_management(
+                    ManagementKind::Settings,
+                    None,
+                    Some(View::Device("display".into())),
+                ),
+                _ => Ok(()),
+            },
             View::Updates(screen) => self.update_field(r, screen, key, &value),
             View::Activity(id) => self.activity_action(id, key),
             View::BackgroundExit(id, exit) => self.background_action(r, id, exit, key),
@@ -1584,6 +1713,11 @@ impl Core {
                 if key == "back" {
                     return self.back(r);
                 }
+                let Some(owner) = self.pages.archive.filter(|&owner| {
+                    self.archive_visible(owner) && self.archives.current_revision(owner, inner)
+                }) else {
+                    return Ok(());
+                };
                 if !self.archive_available(id)? || !self.archive_binding_matches(id)? {
                     self.inform("游戏或存档配置已变化，请重新核对");
                     return self.render_page(r);
@@ -1595,28 +1729,21 @@ impl Core {
                     self.inform("请退出此游戏并完成相关文件操作，再重新核对存档");
                     return self.render_page(r);
                 }
-                if key == "change-confirm" {
+                if matches!(key, "change-confirm" | "restore-confirm" | "recover" | "snapshot") {
                     let scope = self
                         .game(id)
                         .ok()
                         .map(|g| self.clear_scope(&g))
                         .transpose()?
                         .flatten();
-                    if !self
-                        .archives
-                        .clearance_matches(uuid::Uuid::parse_str(id)?, scope.as_ref())
-                        || self.tasks.present(id)
-                        || self.pending_launch.contains_key(id)
-                        || self.dispatched.contains(id)
-                        || self.pending_backups.contains(id)
-                        || self.updater.prevent_sleep()
-                        || self.workflow.busy()
+                    if !self.archives.clearance_matches(owner.install, scope.as_ref())
+                        || !self.archive_write_ready(id)
                     {
                         self.inform("游戏或文件操作状态已变化，请重新核对");
                         return self.render_page(r);
                     }
                 }
-                let outcome = self.archives.edit(&self.db, inner, key, value)?;
+                let outcome = self.archives.edit(&self.db, owner, inner, key, value)?;
                 self.save_result(outcome)
             }
             View::Device(section) => {
@@ -2021,12 +2148,13 @@ impl Core {
         );
         self.workflow
             .save_root(path, |root| db::set(&self.db, "games", &root))?;
+        self.transfers.revoke_route();
         for role in [Role::Import, Role::Files] {
             self.ui.emit(role, Event::LocationsChanged);
         }
         self.library();
-        if self.pages.view(Role::Home) == Some(View::Storage) {
-            self.render_page(Role::Home)?;
+        if self.pages.view(STORAGE) == Some(View::Storage) {
+            self.render_page(STORAGE)?;
         }
         Ok(())
     }

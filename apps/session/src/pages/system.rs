@@ -650,7 +650,11 @@ impl Core {
             }
             (_, "battery") => return self.push(r, View::Device("power".into())),
             (_, "theme") => return self.push(r, View::Theme),
-            (_, "storage") => return self.push(r, View::Storage),
+            (_, "storage") => return self.open(r, Route::Storage),
+            (View::Storage, "hidden") => {
+                self.push(Role::Home, View::Hidden)?;
+                return self.go("home");
+            }
             (_, "hidden") => return self.push(r, View::Hidden),
             (_, "power") => return self.push(r, View::Power),
             (_, "cancel") => return self.pop(r),

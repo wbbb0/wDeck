@@ -137,6 +137,24 @@ impl State {
             .unwrap_or_else(|| format!("AppID {}", game.appid))
     }
 
+    pub(super) fn library_game<'a>(
+        &self,
+        app: u32,
+        records: &'a [db::Record],
+    ) -> Option<&'a db::Record> {
+        if self.status(app) != SteamPresenceKind::Installed
+            || !self.presence.as_ref()?.game_entry(app)
+            || !self.content.as_ref()?.games.contains_key(&app)
+        {
+            return None;
+        }
+        let app = app.to_string();
+        let id = db::steam_id(&app)?;
+        records.iter().find(|record| {
+            record.install.id == id && record.steam.as_deref() == Some(app.as_str())
+        })
+    }
+
     fn page(&self, records: &[db::Record]) -> Page {
         let list_name = self
             .selected
@@ -188,8 +206,9 @@ impl State {
                 let mut fields: Vec<_> = vec![
                     Field::new("list-query", "搜索标题或 AppID")
                         .value(&browse.query)
+                        .keep_edit()
                         .edit(120),
-                    Field::new("list-filter", "安装状态").choice(
+                    Field::new("list-filter", "安装状态").keep_edit().choice(
                         ["全部", "未检测到安装", "本机已安装", "待核实及处理中"],
                         browse.filter as usize,
                     ),
@@ -243,8 +262,6 @@ impl State {
                     return Page::new("steam-list-empty-detail", list_name).fields([back()]);
                 };
                 let state = self.status(*id);
-                let record = db::steam_id(&id.to_string())
-                    .and_then(|id| records.iter().find(|record| record.install.id == id));
                 let kind = self
                     .presence
                     .as_ref()
@@ -260,8 +277,10 @@ impl State {
                         .note(state_label(state))
                         .readonly(),
                 ];
-                if state == SteamPresenceKind::Installed {
-                    match record {
+                if kind.is_some_and(|kind| !kind.game) {
+                    fields.push(Field::new("app-kind", "本机目录将该条目标为非游戏").readonly());
+                } else if state == SteamPresenceKind::Installed {
+                    match self.library_game(*id, records) {
                         Some(r) => fields.push(action(
                             "list-game-details",
                             if r.hidden {
@@ -272,8 +291,6 @@ impl State {
                         )),
                         None => fields.push(Field::new("sync", "游戏库同步中").readonly()),
                     }
-                } else if kind.is_some_and(|kind| !kind.game) {
-                    fields.push(Field::new("app-kind", "本机目录将该条目标为非游戏").readonly());
                 } else if state == SteamPresenceKind::Absent {
                     fields.push(action("list-install", "用 Steam 安装"));
                     if kind.is_none() {
@@ -344,7 +361,7 @@ impl State {
                     fields.push(if matches!(draft.edit, Edit::Game(_)) {
                         identity.readonly()
                     } else {
-                        identity.edit(540)
+                        identity.keep_edit().edit(540)
                     });
                     let source = match draft.source {
                         Source::Owned => 0,
@@ -354,9 +371,10 @@ impl State {
                     fields.push(
                         Field::new("list-title", "标题（可选）")
                             .value(&draft.title)
+                            .keep_edit()
                             .edit(120),
                     );
-                    fields.push(Field::new("list-source", "来源标注").choice(
+                    fields.push(Field::new("list-source", "来源标注").keep_edit().choice(
                         [
                             Source::Owned.label(),
                             Source::Family.label(),
@@ -368,6 +386,7 @@ impl State {
                     fields.push(
                         Field::new("list-text", "清单名称")
                             .value(&draft.text)
+                            .keep_edit()
                             .edit(60),
                     );
                 }

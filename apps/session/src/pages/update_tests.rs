@@ -2,9 +2,70 @@
 use super::*;
 use updater::Screen;
 
-const HOME: Role = Role::Home;
+#[test]
+fn update_projections_never_authorize_a_different_host() {
+    let mut pages = Pages::default();
+    for role in [Role::Home, SETTINGS, Role::App(ManagementKind::Game), UPDATES] {
+        for view in [
+            View::Updates(Screen::Hub),
+            View::Runtimes(0),
+            View::Diagnostics,
+        ] {
+            pages.stacks.insert(role, vec![view.clone()]);
+            let page = Page::new("fixture", "更新").fields([Field::new("online", "检查更新")]);
+            let wire = pages.grant(role, view, page);
+            assert_eq!(
+                pages.authorize(role, wire.revision, "online", "").is_some(),
+                role == UPDATES
+            );
+            pages.forget_client(role);
+            assert!(pages.authorize(role, wire.revision, "online", "").is_none());
+        }
+    }
+    pages.stacks.insert(UPDATES, vec![View::Proxy]);
+    let proxy = Page::new("proxy", "网络代理").fields([Field::new("apply", "应用")]);
+    let wire = pages.grant(UPDATES, View::Proxy, proxy);
+    assert!(pages.authorize(UPDATES, wire.revision, "apply", "").is_none());
+}
+
+#[test]
+fn component_links_do_not_cross_platform_boundaries() {
+    use updater::Destination::*;
+    for (id, target) in [
+        (updater::CLIENT, Steam),
+        (updater::FRONTEND, Frontend),
+        (updater::BANANA, Banana),
+    ] {
+        assert_eq!(updater::Destination::component(id, false), Some(target));
+    }
+    assert_eq!(updater::Destination::component(updater::SYSTEM, false), None);
+    assert_eq!(updater::Destination::component(updater::SYSTEM, true), Some(Armada));
+    assert_eq!(updater::Destination::component("updates.unknown", true), None);
+}
+
 fn page(core: &Core) -> &Page {
-    &core.pages.permits[&HOME].wire
+    &core.pages.permits[&UPDATES].wire
+}
+
+// Drive the same post-focus dispatch as the actor. The separate Xvfb smoke
+// test exercises actual processes and first-frame acknowledgement.
+pub(super) fn present_updates(core: &mut Core) -> Result<String> {
+    let mut ids = core
+        .management_cards()
+        .filter(|c| core.management.role(&c.id) == Some(UPDATES))
+        .map(|c| c.id)
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 1);
+    let id = ids.pop().unwrap();
+    core.focus.current = Some(crate::focus::Scene {
+        base: crate::focus::Target::ui(UPDATES, 2, id.clone()),
+        layer: None,
+    });
+    core.focus.confirmed = true;
+    core.focus.phase = crate::focus::Phase::Idle;
+    core.waiting = None;
+    core.present_management(UPDATES, &id)?;
+    Ok(id)
 }
 
 fn pending_armada() -> wdeck_device::armada::Local {
@@ -37,7 +98,7 @@ fn banana_actor_prepares_in_background_and_switches_only_when_idle() -> Result<(
     core.save_game(&record)?;
     let id = record.id();
     core.focus.current = Some(crate::focus::Scene {
-        base: crate::focus::Target::ui(HOME, 1, "home".into()),
+        base: crate::focus::Target::ui(Role::Home, 1, "home".into()),
         layer: None,
     });
     core.focus.confirmed = true;
@@ -51,15 +112,19 @@ fn banana_actor_prepares_in_background_and_switches_only_when_idle() -> Result<(
         Ok(())
     };
     core.game_action(&id, GameAction::Runner(RunnerReadiness::Prepare))?;
+    let task = present_updates(&mut core)?;
+    assert!(core.pages.view(Role::Home).is_none());
     assert_eq!(page(&core).fields[0].key, "cancel");
     core.focus.epoch += 1;
     press(&mut core, "yes")?;
     assert!(!core.updater.banana.busy());
-    core.pop(HOME)?;
+    core.pop(UPDATES)?;
     core.game_action(&id, GameAction::Runner(RunnerReadiness::Prepare))?;
+    assert_eq!(present_updates(&mut core)?, task);
     press(&mut core, "yes")?;
     assert!(core.preparing_game(record.install.id));
-    core.pop(HOME)?;
+    core.lost_management(UPDATES)?;
+    assert!(core.preparing_game(record.install.id));
     wait(&mut core, false)?;
     assert_eq!(
         core.runner_readiness(&record),
@@ -68,15 +133,17 @@ fn banana_actor_prepares_in_background_and_switches_only_when_idle() -> Result<(
         core.updater.banana.message
     );
     assert!(core.pending_launch.is_empty());
-    assert!(core.pages.view(HOME).is_none());
+    assert!(core.pages.view(UPDATES).is_none());
+    assert!(core.pages.update_link.is_none());
     let ticket = core.runner_ticket(&record)?.unwrap();
-    core.push(HOME, View::Updates(Screen::Hub))?;
+    core.open(Role::Home, Route::Updates)?;
+    assert_ne!(present_updates(&mut core)?, task);
     press(&mut core, "updates.banana")?;
     press(&mut core, "banana.advanced")?;
     press(&mut core, "banana.rollback")?;
     let stale = page(&core).revision;
     press(&mut core, "cancel")?;
-    core.field(HOME, stale, "yes", String::new())?;
+    core.field(UPDATES, stale, "yes", String::new())?;
     assert!(!core.updater.banana.busy());
     press(&mut core, "banana.rollback")?;
     press(&mut core, "yes")?;
@@ -86,7 +153,7 @@ fn banana_actor_prepares_in_background_and_switches_only_when_idle() -> Result<(
     assert_eq!(core.runner_readiness(&record), Some(RunnerReadiness::Busy));
     let cancel = page(&core).revision;
     core.updater.banana.progress = "等待游戏退出".into();
-    core.render_page(HOME)?;
+    core.render_page(UPDATES)?;
     assert_eq!(page(&core).revision, cancel);
     press(&mut core, "banana.cancel")?;
     wait(&mut core, false)?;
@@ -95,7 +162,7 @@ fn banana_actor_prepares_in_background_and_switches_only_when_idle() -> Result<(
     press(&mut core, "banana.rollback")?;
     press(&mut core, "yes")?;
     wait(&mut core, true)?;
-    core.field(HOME, cancel, "banana.cancel", String::new())?;
+    core.field(UPDATES, cancel, "banana.cancel", String::new())?;
     assert!(core.updater.banana.cancellable());
     drop(ticket);
     wait(&mut core, false)?;
@@ -111,7 +178,7 @@ fn press(core: &mut Core, key: &str) -> Result<()> {
         p.id,
         p.note
     );
-    core.field(HOME, p.revision, key, String::new())
+    core.field(UPDATES, p.revision, key, String::new())
 }
 fn finish(core: &mut Core) -> Result<()> {
     let stop = Instant::now() + Duration::from_secs(25);
@@ -134,7 +201,12 @@ fn ally_update_center_routes_only_supported_sources() -> Result<()> {
     let mut core = Core::create(paths, false, tx, updates)?;
     // Exercise the Ally source configuration without requiring actual Ally DMI.
     core.updater = updater::Center::without_armada_fixture(&core.db);
-    core.push(HOME, View::Updates(Screen::Hub))?;
+    core.pages.stacks.insert(Role::Home, vec![View::Hidden]);
+    core.open(Role::Home, Route::Updates)?;
+    let task = present_updates(&mut core)?;
+    assert_eq!(core.pages.view(Role::Home), Some(View::Hidden));
+    assert!(!core.openable_task(updater::SYSTEM));
+    assert!(core.openable_task(updater::CLIENT));
     let hub = page(&core);
     assert!(hub.field("armada").is_none());
     assert!(hub.field("client").is_some());
@@ -142,27 +214,60 @@ fn ally_update_center_routes_only_supported_sources() -> Result<()> {
     assert_eq!(hub.fields.first().unwrap().key, "online");
     assert!(hub.field("updates.games").is_none());
     assert!(hub.field("updates.diagnostics").is_none());
-    core.update_field(HOME, &Screen::Hub, "armada", "")?;
-    assert_eq!(core.pages.view(HOME), Some(View::Updates(Screen::Hub)));
-    core.update_task(true)?;
-    assert_eq!(core.pages.view(HOME), Some(View::Updates(Screen::Hub)));
+    core.update_field(UPDATES, &Screen::Hub, "armada", "")?;
+    assert_eq!(core.pages.view(UPDATES), Some(View::Updates(Screen::Hub)));
+    core.open_updates(updater::Destination::Armada)?;
+    assert_eq!(core.pages.view(UPDATES), Some(View::Updates(Screen::Hub)));
 
-    core.push(HOME, View::Updates(Screen::Armada))?;
+    core.push(UPDATES, View::Updates(Screen::Armada))?;
     assert_eq!(page(&core).note, "系统更新由当前发行版管理");
     assert!(page(&core).field("armada.reboot").is_none());
-    core.update_field(HOME, &Screen::Armada, "armada.reboot", "")?;
-    assert_eq!(core.pages.view(HOME), Some(View::Updates(Screen::Armada)));
-    core.pop(HOME)?;
+    core.update_field(UPDATES, &Screen::Armada, "armada.reboot", "")?;
+    assert_eq!(core.pages.view(UPDATES), Some(View::Updates(Screen::Armada)));
+    core.pop(UPDATES)?;
     press(&mut core, "client")?;
-    assert_eq!(core.pages.view(HOME), Some(View::Updates(Screen::Steam)));
-    core.pop(HOME)?;
+    assert_eq!(core.pages.view(UPDATES), Some(View::Updates(Screen::Steam)));
+    core.pop(UPDATES)?;
     press(&mut core, "version.wdeck")?;
-    assert_eq!(core.pages.view(HOME), Some(View::Updates(Screen::Frontend)));
-    core.pop(HOME)?;
+    assert_eq!(core.pages.view(UPDATES), Some(View::Updates(Screen::Frontend)));
+    core.pop(UPDATES)?;
     press(&mut core, "advanced")?;
     assert!(page(&core).field("updates.games").is_some());
     assert!(page(&core).field("updates.diagnostics").is_some());
-    core.pop(HOME)?;
+    press(&mut core, "updates.diagnostics")?;
+    assert_eq!(core.pages.view(UPDATES), Some(View::Diagnostics));
+    core.open(Role::Home, Route::Updates)?;
+    assert_eq!(present_updates(&mut core)?, task);
+    assert_eq!(core.pages.view(UPDATES), Some(View::Diagnostics));
+    core.pop(UPDATES)?;
+    press(&mut core, "updates.games")?;
+    assert_eq!(core.pages.view(UPDATES), Some(View::Runtimes(0)));
+    let stale = page(&core).revision;
+    for (id, expected) in [
+        (updater::FRONTEND, Screen::Frontend),
+        (updater::CLIENT, Screen::Steam),
+    ] {
+        core.visit_task(id)?;
+        assert_eq!(present_updates(&mut core)?, task);
+        assert_eq!(core.pages.view(UPDATES), Some(View::Updates(expected)));
+        assert_eq!(core.pages.view(Role::Home), Some(View::Hidden));
+        assert!(!core.updater.writable);
+    }
+    core.visit_task(updater::BANANA)?;
+    assert_eq!(present_updates(&mut core)?, task);
+    assert!(matches!(
+        core.pages.view(UPDATES),
+        Some(View::Updates(Screen::Banana(None, _)))
+    ));
+    assert!(!core.updater.banana.busy());
+    core.field(UPDATES, stale, "online", String::new())?;
+    assert!(!core.updater.banana.busy());
+    core.pop(UPDATES)?;
+    assert_eq!(core.pages.view(UPDATES), Some(View::Runtimes(0)));
+    assert!(core.pages.update_link.is_none());
+    core.pop(UPDATES)?;
+    core.pop(UPDATES)?;
+    assert_eq!(core.pages.view(UPDATES), Some(View::Updates(Screen::Hub)));
 
     use wdeck_launcher::steam_update::Phase;
     for (phase, label, done, total) in [
@@ -172,7 +277,7 @@ fn ally_update_center_routes_only_supported_sources() -> Result<()> {
         (Phase::Verifying, "正在校验安装", 0, 0),
     ] {
         core.updater.phase = Some(phase);
-        core.render_page(HOME)?;
+        core.render_page(UPDATES)?;
         let meter = page(&core).field("steam.progress").unwrap();
         assert_eq!(meter.label, label);
         assert_eq!(meter.control, Control::Progress { done, total });
@@ -190,9 +295,36 @@ fn ally_update_center_routes_only_supported_sources() -> Result<()> {
     press(&mut core, "client")?;
     assert!(page(&core).field("steam.progress").is_some());
     core.updater.phase = Some(Phase::Ready);
-    core.pop(HOME)?;
+    core.pop(UPDATES)?;
     assert!(page(&core).field("steam.progress").is_none());
     assert!(page(&core).field("steam.restart").is_none());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn ally_update_center_shortcuts_keep_the_source_and_do_not_lend_its_grant() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"));
+    let home = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(fixture_paths(home.path())?, false, tx, updates)?;
+    for (source, key, target) in [
+        (View::Diagnostics, "storage", Role::App(ManagementKind::Storage)),
+        (View::Diagnostics, "display", SETTINGS),
+        (View::Updates(Screen::Preferences), "proxy", SETTINGS),
+        (View::Updates(Screen::BananaAdvanced), "banana.proxy", SETTINGS),
+    ] {
+        core.open(Role::Home, Route::Updates)?;
+        present_updates(&mut core)?;
+        core.push(UPDATES, source.clone())?;
+        let revision = page(&core).revision;
+        press(&mut core, key)?;
+        assert_eq!(core.waiting.as_ref().map(|pending| pending.0), Some(target));
+        assert_eq!(core.pages.view(UPDATES), Some(source));
+        assert!(core.pages.authorize(target, revision, key, "").is_none());
+        core.pop(UPDATES)?;
+    }
     Ok(())
 }
 
@@ -206,7 +338,8 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
     let (tx, _signals) = crossbeam_channel::unbounded();
     let (updates, _clients) = crossbeam_channel::unbounded();
     let mut core = Core::create(paths, false, tx, updates)?;
-    core.push(HOME, View::Updates(Screen::Hub))?;
+    core.open(Role::Home, Route::Updates)?;
+    let live = present_updates(&mut core)?;
     let limit = Instant::now() + Duration::from_secs(10);
     while core.updater.system.busy() {
         ensure!(
@@ -223,24 +356,51 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
         progress: Some(72),
         error: None,
     });
-    core.render_page(HOME)?;
+    core.render_page(UPDATES)?;
     let meter = page(&core).field("armada.progress").unwrap();
     assert_eq!(meter.label, "正在下载并安装");
     assert_eq!(meter.value, "72%");
     assert!(page(&core).field("armada.reboot").is_none());
-
+    let work = core.updater.work_card().unwrap();
+    let cards = core.card_list();
+    assert!(!cards.iter().any(|c| c.id == work.id));
+    let card = cards.iter().find(|c| c.id == live).unwrap();
+    assert!(card.subtitle.contains("72%") && card.close.is_some());
+    core.focus.current = None;
+    core.focus.confirmed = false;
+    core.close_internal(&live)?;
+    assert!(core.updater.prevent_sleep());
+    assert!(core.pages.view(UPDATES).is_none());
+    assert!(core
+        .card_list()
+        .iter()
+        .any(|c| c.id == work.id && c.close.is_none()));
+    core.open_updates(core.updater.work_target(&work.id).unwrap())?;
+    let reopened = present_updates(&mut core)?;
+    assert_ne!(reopened, live);
+    assert_eq!(core.pages.view(UPDATES), Some(View::Updates(Screen::Armada)));
+    assert_eq!(page(&core).field("armada.progress").unwrap().value, "72%");
+    assert!(!core.card_list().iter().any(|c| c.id == work.id));
+    core.pop(UPDATES)?;
     core.updater.job.as_mut().unwrap().state = "done".into();
     core.updater.writable = true;
     core.updater.system.local = Some(pending_armada());
-    core.render_page(HOME)?;
+    core.render_page(UPDATES)?;
     assert!(page(&core).field("armada.progress").is_none());
     press(&mut core, "armada.reboot")?;
     let stale = page(&core).revision;
     assert!(page(&core).field("yes").is_some());
+    core.visit_task(updater::CLIENT)?;
+    assert_eq!(present_updates(&mut core)?, reopened);
+    assert_eq!(
+        page(&core).revision,
+        stale,
+        "a link cannot replace a confirmation"
+    );
     core.updater.system.local.as_mut().unwrap().pending = Some("版本 C".into());
-    core.render_page(HOME)?;
+    core.render_page(UPDATES)?;
     assert!(page(&core).field("yes").is_none());
-    core.field(HOME, stale, "yes", String::new())?;
+    core.field(UPDATES, stale, "yes", String::new())?;
     assert!(core.control.leaving.is_none());
     press(&mut core, "cancel")?;
     assert_eq!(
@@ -249,10 +409,10 @@ fn armada_update_center_uses_vendor_total_and_revokes_stale_reboot() -> Result<(
     );
     press(&mut core, "armada.reboot")?;
     // Project the already authorized exit without queuing a real power action.
-    core.show_exit_wait(HOME, "restart");
-    assert!(core.pages.waiting_for_exit(HOME));
+    core.show_exit_wait(UPDATES, "restart");
+    assert!(core.pages.waiting_for_exit(UPDATES));
     assert_eq!(page(&core).id, "leaving");
-    core.pop(HOME)?;
+    core.pop(UPDATES)?;
     assert_eq!(page(&core).id, "updates");
     Ok(())
 }
@@ -271,13 +431,13 @@ fn frontend_actor_bridge() -> Result<()> {
     let mut core = Core::create(paths.clone(), false, tx, updates)?;
     // Leave the actual session and UI in the sandbox. The isolated installer
     // targets a second temporary data directory with an independent database.
-    paths.home = std::env::var("WD_FRONTEND_HOME")?.into();
+    paths.home = std::env::var("WD_FRONTEND_UPDATES")?.into();
     paths.data = std::path::PathBuf::from(std::env::var("WD_FRONTEND_DATA")?).join("wdeck");
     let root = paths.home.join(".local/share/wdeck");
     let selected = root.join("current");
     paths.bin = root.join("releases/fixture-a/bin");
     core.updater.frontend.attach(&paths, true, 0);
-    core.push(HOME, View::Updates(Screen::Frontend))?;
+    core.push(UPDATES, View::Updates(Screen::Frontend))?;
     let generation = core.updater.frontend.generation;
     // The hub allows querying all sources as soon as it opens, including
     // while the local inspection is still in progress. Coalesce presses.
@@ -293,11 +453,11 @@ fn frontend_actor_bridge() -> Result<()> {
     );
     press(&mut core, "frontend.advanced")?;
     assert!(page(&core).field("frontend.channel").is_some());
-    core.pop(HOME)?;
+    core.pop(UPDATES)?;
     let install = page(&core).revision;
     press(&mut core, "frontend.install")?;
     assert!(core.updater.prevent_sleep() && core.busy());
-    core.field(HOME, install, "frontend.install", String::new())?;
+    core.field(UPDATES, install, "frontend.install", String::new())?;
     assert!(page(&core).field("frontend.install").is_none());
     core.open_full_steam_library()?;
     assert!(!core.pending_launch.contains_key("steam"));
@@ -306,7 +466,7 @@ fn frontend_actor_bridge() -> Result<()> {
         label: "正在下载".into(),
         units: Some((42, 100)),
     };
-    core.render_page(HOME)?;
+    core.render_page(UPDATES)?;
     assert_eq!(page(&core).revision, cancel);
     press(&mut core, "frontend.cancel")?;
     finish(&mut core)?;
@@ -314,19 +474,19 @@ fn frontend_actor_bridge() -> Result<()> {
     assert!(page(&core).field("frontend.install").is_none());
     press(&mut core, "online")?;
     finish(&mut core)?;
-    core.pop(HOME)?;
-    core.push(HOME, View::Updates(Screen::Hub))?;
+    core.pop(UPDATES)?;
+    core.push(UPDATES, View::Updates(Screen::Hub))?;
     press(&mut core, "frontend.install")?;
     assert!(page(&core).field("frontend.progress").is_some());
     press(&mut core, "version.wdeck")?;
-    core.field(HOME, cancel, "frontend.cancel", String::new())?;
+    core.field(UPDATES, cancel, "frontend.cancel", String::new())?;
     assert!(core.updater.frontend.cancellable());
-    core.pop(HOME)?;
-    core.pop(HOME)?;
+    core.pop(UPDATES)?;
+    core.pop(UPDATES)?;
     assert!(core.busy() && core.frontend_available() && !core.admit_task());
-    core.execute(HOME, "exit")?;
+    core.execute(UPDATES, "exit")?;
     assert!(!core.done);
-    core.push(HOME, View::Updates(Screen::Hub))?;
+    core.push(UPDATES, View::Updates(Screen::Hub))?;
     finish(&mut core)?;
     assert!(
         selected.canonicalize()?.ends_with("fixture-b"),
@@ -341,7 +501,7 @@ fn frontend_actor_bridge() -> Result<()> {
     core.updater.writable = true;
     core.updater.system.local = Some(pending_armada());
     core.updater.expected_deployment_fixture(Some("boot-B"));
-    core.render_page(HOME)?;
+    core.render_page(UPDATES)?;
     assert!(!page(&core).field("armada.reboot").unwrap().disabled);
     assert!(!page(&core).field("frontend.reboot").unwrap().disabled);
     press(&mut core, "frontend.reboot")?;
@@ -350,7 +510,7 @@ fn frontend_actor_bridge() -> Result<()> {
     let stale_reboot = page(&core).revision;
     core.updater.expected_deployment_fixture(Some("boot-C"));
     // Also reject an action already in flight, before the next page redraw.
-    core.field(HOME, stale_reboot, "yes", String::new())?;
+    core.field(UPDATES, stale_reboot, "yes", String::new())?;
     assert!(core.control.leaving.is_none());
     assert!(page(&core).field("yes").is_none());
     press(&mut core, "cancel")?;
@@ -360,11 +520,11 @@ fn frontend_actor_bridge() -> Result<()> {
         assert!(!action.unavailable.is_empty());
     }
     core.updater.system.local = None;
-    core.render_page(HOME)?;
+    core.render_page(UPDATES)?;
     assert!(page(&core).field("frontend.reboot").unwrap().disabled);
     core.updater.writable = false;
     core.updater.expected_deployment_fixture(None);
-    core.render_page(HOME)?;
+    core.render_page(UPDATES)?;
     assert!(!page(&core).field("frontend.reboot").unwrap().disabled);
     press(&mut core, "version.wdeck")?;
     assert!(page(&core).field("online").is_none());
@@ -378,11 +538,11 @@ fn frontend_actor_bridge() -> Result<()> {
     finish(&mut core)?;
     press(&mut core, "frontend.install")?;
     finish(&mut core)?;
-    core.pop(HOME)?;
+    core.pop(UPDATES)?;
     paths.bin = root.join("releases/fixture-b/bin");
     core.updater.frontend = Default::default();
     core.updater.frontend.attach(&paths, true, 0);
-    core.push(HOME, View::Updates(Screen::Frontend))?;
+    core.push(UPDATES, View::Updates(Screen::Frontend))?;
     finish(&mut core)?;
     let feed = paths.home.parent().unwrap().join("channel");
     fs::rename(&feed, feed.with_file_name("offline"))?;

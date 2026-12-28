@@ -270,8 +270,16 @@ impl Core {
         page
     }
     pub(super) fn runtime_list_action(&mut self, role: Role, n: usize, key: &str) -> Result<()> {
+        if role != UPDATES {
+            return Ok(());
+        }
         if let Some(id) = key.strip_prefix("runtime:") {
-            let game = self.game(id)?;
+            let current = affected(&self.games, &self.control.runtime.installs)
+                .find(|game| game.id() == id && !game.hidden)
+                .cloned();
+            let Some(game) = current else {
+                return self.render_page(role);
+            };
             return self.start_review(role, &game);
         }
         let total = affected(&self.games, &self.control.runtime.installs).count();
@@ -326,7 +334,11 @@ impl Core {
         } else if !self.monitor.catalog.busy() && runtime.installs.candidates.is_empty() {
             self.workers.queue(Work::Scan);
         }
-        self.push(role, View::Runtime(Box::new(review)))
+        let view = View::Runtime(Box::new(review));
+        if role == UPDATES {
+            return self.open_management(ManagementKind::Game, Some(game.install.id), Some(view));
+        }
+        self.push(role, view)
     }
     fn review_permitted(&self, review: &Review) -> bool {
         let Ok(game) = self.game(&review.id) else {
@@ -514,25 +526,34 @@ impl Core {
         }
         Ok(())
     }
-    pub(crate) fn refresh_updates(&mut self) -> Result<()> {
-        for r in [Role::Home, Role::Shell] {
-            if matches!(
-                self.pages.view(r),
-                Some(View::Runtime(_) | View::Runtimes(_) | View::Diagnostics | View::Game(_))
-            ) {
-                self.render_page(r)?;
-                continue;
-            }
-            if matches!(
-                self.pages.view(r),
-                Some(View::Updates(updater::Screen::Advanced))
-            ) && !self.pages.device.contains_key(&r)
-                && self.focus.active().is_some_and(|v| v.role == Some(r))
-            {
-                self.render_page(r)?;
-            }
+    pub(crate) fn refresh_update_catalog(&mut self) -> Result<()> {
+        if matches!(
+            self.pages.view(UPDATES),
+            Some(
+                View::Runtimes(_)
+                    | View::Updates(updater::Screen::Advanced | updater::Screen::Banana(Some(_), _))
+            )
+        ) {
+            self.render_page(UPDATES)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn refresh_updates(&mut self) -> Result<()> {
+        for role in [Role::Home, Role::Shell, Role::App(ManagementKind::Game)] {
+            let refresh = match self.pages.view(role) {
+                Some(View::Runtime(_)) => true,
+                Some(View::Game(id)) => self.games.iter().any(|game| game.id() == id),
+                _ => false,
+            };
+            if refresh {
+                self.render_page(role)?;
+            }
+        }
+        if self.pages.view(UPDATES) == Some(View::Diagnostics) {
+            self.render_page(UPDATES)?;
+        }
+        self.refresh_update_catalog()
     }
 }
 
@@ -603,6 +624,57 @@ mod tests {
             available: true,
         }
     }
+    #[test]
+    #[ignore = "requires isolated X11 and built Home"]
+    fn ally_update_center_routes_only_a_current_installation_to_game() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"));
+        let home = tempfile::tempdir()?;
+        let paths = fixture_paths(home.path())?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(paths, false, tx, updates)?;
+        let record = game(Some("A"));
+        let key = format!("runtime:{}", record.id());
+        let game_host = Role::App(ManagementKind::Game);
+        core.games = vec![record.clone()];
+        core.control.runtime.installs =
+            diagnostic(&[(RuntimeChoice::ArmadaProton11, runtime("B"))]);
+        core.open(Role::Home, Route::Updates)?;
+        super::super::update_tests::present_updates(&mut core)?;
+        core.push(UPDATES, View::Runtimes(0))?;
+        let stale = core.pages.permits[&UPDATES].wire.revision;
+        core.games.clear();
+        core.field(UPDATES, stale, &key, String::new())?;
+        assert!(core
+            .management_cards()
+            .all(|c| core.management.role(&c.id) != Some(game_host)));
+        core.games.push(record.clone());
+        core.refresh_updates()?;
+        let revision = core.pages.permits[&UPDATES].wire.revision;
+        assert_ne!(revision, stale);
+        core.field(UPDATES, revision, &key, String::new())?;
+        let game = core
+            .management_cards()
+            .find(|card| core.management.role(&card.id) == Some(game_host))
+            .context("no Game instance")?;
+        core.focus.current = Some(crate::focus::Scene {
+            base: crate::focus::Target::ui(game_host, 3, game.id.clone()),
+            layer: None,
+        });
+        core.focus.confirmed = true;
+        core.focus.phase = crate::focus::Phase::Idle;
+        core.waiting = None;
+        core.present_management(game_host, &game.id)?;
+        assert!(matches!(
+            core.pages.view(game_host),
+            Some(View::Runtime(review)) if review.id == record.id()
+        ));
+        assert!(core.pages.permits[&game_host].wire.id.starts_with("runtime."));
+        assert_eq!(core.pages.view(UPDATES), Some(View::Runtimes(0)));
+        assert!(core.pending_launch.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn a_covered_check_never_applies_or_leaves_a_dead_ticket() {
         let review = Review {

@@ -195,6 +195,10 @@ impl Pages {
 impl Core {
     pub(crate) fn enter_management_page(&mut self, role: Role, view: View) -> Result<()> {
         ensure!(role.is_management(), "management role required");
+        if let View::UpdateTarget(target) = view {
+            ensure!(role == UPDATES, "wrong update target host");
+            return self.enter_updates(target);
+        }
         if role != SETTINGS {
             return self.open_tool_step(role, view);
         }
@@ -210,7 +214,7 @@ impl Core {
         ensure!(
             matches!(
                 view,
-                View::Storage | View::Hidden | View::Sensitivity | View::Layout(None) | View::Power
+                View::Hidden | View::Sensitivity | View::Layout(None) | View::Power
             ),
             "unexpected settings destination"
         );

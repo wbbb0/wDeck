@@ -6,6 +6,7 @@ import {MemoryBar} from "memory.slint";
 export {MemoryBar}
 import {Library, LibraryBackdrop, LibraryView} from "library.slint";
 export {LibraryView}
+export {GridViewport} from "game-grid.slint";
 import {AppGrid} from "appgrid.slint";
 import {OrderedList} from "ordered-list.slint";
 import {EditorTabs} from "editor-tabs.slint";
@@ -125,8 +126,10 @@ export component Deck inherits Window {
     in property <bool> favorite-focus-direct;
     in property <int> library-grid-first;
     in property <LibraryView> painted-library;
+    out property <bool> game-grid-active: (library.visible && library.interactive) || (favorites.visible && favorites.interactive);
     public pure function library-view() -> LibraryView {
-        return self.tab==2 ? favorites.viewport() : library.viewport();
+        if favorites.visible && favorites.interactive {return favorites.viewport();}
+        return library.viewport();
     }
     in property <StatusIndicators> status-indicators:{battery-percent:-1};
     in property <bool> quiet;

@@ -4,6 +4,7 @@ use applications::{AppGrid, CELL_WIDTH, HEADING_HEIGHT, ROW_HEIGHT};
 use library::{can_stop, Gesture, HeroAction, Library, FILTERS, SORTS};
 use std::time::Instant;
 use wdeck_protocol::*;
+use wdeck_ui::game_grid::{cover, grid_slots};
 use wdeck_ui::slint::{Model, SharedString};
 use wdeck_ui::{
     hints, operation_hints, scroll::Surface, sync_rows, Action, Context, Cover, Line,
@@ -20,19 +21,6 @@ fn application(role: Role) -> anyhow::Result<Box<dyn wdeck_ui::Application>> {
         Role::App(kind) => Ok(Box::new(wdeck_home::Management::new(kind))),
         _ => anyhow::bail!("wrong UI role"),
     }
-}
-
-/// Tiles are drawn and hit-tested by absolute index. Keep overlapping
-/// items in the same repeater slots on a scroll of a fixed-size window.
-/// Collect in logical order first so image requests retain their priority.
-fn grid_slots<T>(window: std::ops::Range<usize>, item: impl FnMut(usize) -> T) -> Vec<T> {
-    let start = window.start;
-    let mut slots: Vec<_> = window.map(item).collect();
-    let len = slots.len();
-    if len != 0 {
-        slots.rotate_right(start % len);
-    }
-    slots
 }
 
 // Resolve only the current identities. A late decode can warm the cache but
@@ -599,20 +587,20 @@ impl Home {
         let filter = l.filter_label();
         if n == 2 {
             w.set_favorite_count(l.grid.len() as i32);
-            w.set_favorite_columns(l.columns as i32);
-            w.set_favorite_current(l.index as i32);
+            w.set_favorite_columns(l.view.columns as i32);
+            w.set_favorite_current(l.view.index as i32);
             w.set_favorite_dragging(l.dragged);
             w.set_favorite_focus_direct(l.direct);
-            w.set_favorite_scroll(l.scroll);
+            w.set_favorite_scroll(l.view.scroll);
             w.set_favorite_sort(SORTS[l.sort].into());
             w.set_favorite_filter(filter.into());
             w.set_favorite_condition(l.filtered());
             w.set_favorite_query(l.query.as_str().into());
         } else {
             w.set_count(l.grid.len() as i32);
-            w.set_columns(l.columns as i32);
+            w.set_columns(l.view.columns as i32);
             w.set_featured_index(l.featured_index as i32);
-            w.set_current(l.index as i32);
+            w.set_current(l.view.index as i32);
             w.set_top(l.top);
             w.set_hero_focus(
                 match l.hero_action() {
@@ -627,7 +615,7 @@ impl Home {
             w.set_dragging(l.dragged);
             w.set_library_focus_direct(l.direct);
             w.set_displacement(l.snap);
-            w.set_scroll(l.scroll);
+            w.set_scroll(l.view.scroll);
             w.set_shift(l.shift);
             w.set_sort(SORTS[l.sort].into());
             w.set_filter(filter.into());
@@ -664,29 +652,10 @@ impl Home {
             w.set_library_entry(l.library_entry());
             let blank = Artwork::default();
             update_backdrop(c, &w, featured.map_or(&blank, |g| &g.art), false);
-            let grid = l.grid.get(l.index).map(|&i| &l.games[i]);
+            let grid = l.grid.get(l.view.index).map(|&i| &l.games[i]);
             update_backdrop(c, &w, grid.map_or(&blank, |g| &g.art), true);
         }
-        let mut tile = |index, idx: usize| {
-            let game = &l.games[idx];
-            Cover {
-                index,
-                id: game.id.as_str().into(),
-                title: game.name.as_str().into(),
-                detail: game.origin().into(),
-                platform: game.runner.platform().map_or("", PlatformId::label).into(),
-                icon: if game.art.cover.is_empty() && !game.art.icon.is_empty() {
-                    c.image(&game.art.icon, Size::Icon)
-                } else {
-                    Default::default()
-                },
-                pix: c.image(&game.art.cover, Size::Cover),
-                favorite: game.favorite,
-                running: game.state.running,
-                starting: game.state.starting,
-                paused: game.state.paused,
-            }
-        };
+        let mut tile = |index, idx: usize| cover(c, index, &l.games[idx]);
         if n != 2 {
             sync_rows(
                 w.get_featured(),
@@ -957,35 +926,6 @@ mod tests {
     }
 
     #[test]
-    fn grid_reuses_overlap_without_reusing_the_wrong_cover() {
-        use std::ops::Range;
-        // One of seven visible rows changes. Reversing keeps the same six.
-        let render = |range: Range<usize>| grid_slots(range, |i| i);
-        let a = render(21..70);
-        let b = render(28..77);
-        assert_eq!(a.iter().zip(&b).filter(|(a, b)| a != b).count(), 7);
-        assert_eq!(render(21..70), a);
-
-        for range in [0..0, 0..21, 4..24, 7..56, 14..70, 21..70, 98..101, 98..99] {
-            let expected: Vec<_> = range.clone().collect();
-            let mut got = render(range.clone());
-            for (slot, i) in got.iter().enumerate() {
-                assert_eq!(*i % got.len(), slot);
-            }
-            got.sort_unstable();
-            assert_eq!(got, expected);
-
-            // The slot is only a position. Reordering, filtering or an
-            // asynchronously decoded cover still supplies the new payload.
-            let updated = grid_slots(range, |i| (i, 101 - i, true));
-            for (index, value, loaded) in updated {
-                assert_eq!(value, 101 - index);
-                assert!(loaded);
-            }
-        }
-    }
-
-    #[test]
     fn detail_command_cannot_turn_into_a_launch_when_the_scan_finishes() {
         let mut g = Game {
             runner: Runner::Steam,
@@ -1077,7 +1017,7 @@ mod tests {
             home.current().nav(Nav::Down);
         }
         let id = home.current().select().unwrap().id.clone();
-        let scroll = home.favorites.scroll;
+        let scroll = home.favorites.view.scroll;
         assert!(scroll > 0.);
         assert!(!home.favorites.top);
 
@@ -1086,7 +1026,7 @@ mod tests {
         assert_eq!(home.lib.select().unwrap().id, "0");
         home.go(2);
         assert_eq!(home.current().select().unwrap().id, id);
-        assert_eq!(home.favorites.scroll, scroll);
+        assert_eq!(home.favorites.view.scroll, scroll);
         home.current().conditions("missing".into(), 2);
         assert!(home.favorites.select().is_none());
         home.go(1);
@@ -1095,7 +1035,7 @@ mod tests {
         assert!(home.go_back());
         assert_eq!(home.tab, 2);
         assert_eq!(home.current().select().unwrap().id, id);
-        assert_eq!(home.favorites.scroll, scroll);
+        assert_eq!(home.favorites.view.scroll, scroll);
         assert!(home.go_back());
         assert_eq!(home.tab, 1);
         assert_eq!(home.lib.query, "Game 04");

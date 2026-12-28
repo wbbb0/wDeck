@@ -56,6 +56,7 @@ fn read_base(file: &File) -> Result<Base> {
         .map_err(|_| MetadataError::LocalFileUnavailable)?;
     let header = block(file, 0, 128, 128)?;
     let toc_len = u64_at(&header, 0x10);
+    let toc_end = toc_len.checked_add(128).ok_or(INVALID)?;
     let blob = u64_at(&header, 0x38);
     let packages = u32_at(&header, 0x48) as usize;
     require(
@@ -63,7 +64,7 @@ fn read_base(file: &File) -> Result<Base> {
             && &header[..8] == b"NUP\x01\x80\0\x01\0"
             && u64_at(&header, 8) == 128
             && toc_len >= 48
-            && toc_len.checked_add(128).is_some_and(|end| end <= blob)
+            && toc_end <= blob
             && blob.is_multiple_of(16)
             && blob <= info.len()
             && u64_at(&header, 0x40) == info.len()
@@ -83,13 +84,16 @@ fn read_base(file: &File) -> Result<Base> {
     let files = u64_at(&toc, 16);
     let pool = u64_at(&toc, 24);
     let strings = u64_at(&toc, 32);
+    let pool_end = pool.checked_add(strings).ok_or(INVALID)?;
     // Bound every count before narrowing or multiplying. There is one tree
     // per package. Its root is not the child of another directory.
     require(
         dirs >= packages as u64
             && dirs <= toc_len / 24
             && files <= toc_len / 80
-            && pool.checked_add(strings) == Some(toc_len),
+            // Producers may include zero alignment bytes in the hashed TOC.
+            && (pool_end == toc_len || pool_end.checked_next_multiple_of(16) == Some(toc_len))
+            && toc[pool_end as usize..].iter().all(|&byte| byte == 0),
     )?;
     let (dirs, files, pool) = (dirs as usize, files as usize, pool as usize);
     let dir_start = 48 + 64 * packages;
@@ -118,10 +122,11 @@ fn read_base(file: &File) -> Result<Base> {
         roots.push(root);
         if len > 0 {
             let end = meta.checked_add(len).ok_or(INVALID)?;
-            require(meta >= blob && end <= info.len())?;
+            // Metadata may precede the blob or live inside it, never straddle it.
+            require(meta >= toc_end && end <= info.len() && (end <= blob || meta >= blob))?;
             occupied.push((meta, end, None));
         } else {
-            require(meta == 0 || (meta >= blob && meta <= info.len()))?;
+            require(meta == 0 || (toc_end..=info.len()).contains(&meta))?;
         }
         match record[24] {
             0 if base.is_none() && record[25] == 0 => base = Some(Base { id, meta, len }),

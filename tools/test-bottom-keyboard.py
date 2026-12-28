@@ -37,7 +37,7 @@ class Test:
                         xd("getwindowgeometry", "--shell", win).splitlines() if "=" in line)
         self.width = int(geometry["WIDTH"])
         self.height = int(geometry["HEIGHT"])
-        assert (self.width, self.height) in [(1024, 768), (1280, 720)], geometry
+        assert (self.width, self.height) in [(1024, 768), (1280, 720), (1920, 1080)], geometry
         self.scale = min(self.width / 960, self.height / 536)
 
     def exchange(self, expected):

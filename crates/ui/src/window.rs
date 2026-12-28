@@ -75,6 +75,12 @@ pub fn run_with(factory: impl FnOnce(Role) -> Result<Box<dyn Application>>) -> R
     if std::env::var_os("SLINT_BACKEND").is_none() {
         std::env::set_var("SLINT_BACKEND", "winit-femtovg");
     }
+    // Deck already scales its layout to the physical X11 surface. Feeding
+    // the panel DPI to FemtoVG as well shrinks its antialias fringe below
+    // one pixel. Keep this override local to the built-in UI process.
+    if std::env::var_os("SLINT_SCALE_FACTOR").is_none() {
+        std::env::set_var("SLINT_SCALE_FACTOR", "1");
+    }
     let (mut link, hello) = Link::open()?;
     let Event::Hello {
         role,

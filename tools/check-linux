@@ -86,6 +86,10 @@ WD_SAVE_EXCHANGE_FIXTURE="$scratch/out/save-fixture" cargo test --locked -p wdec
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B tools/home-hero-smoke.py "$bin/wdeck-home" "$scratch/out/hero"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B apps/home/tests/management.py "$bin/wdeck-home"
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -B crates/ui/tests/hud.py "$bin"
+# Exercise physical pointer coordinates on a high-DPI X11 output. Only the
+# built-in client chooses the logical scale, never the compositor or caller.
+"${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 1920x1080x24 -nolisten tcp +extension RANDR +extension GLX" \
+    env -u SLINT_SCALE_FACTOR WINIT_X11_SCALE_FACTOR=3.1666667 python3 -B tools/test-bottom-keyboard.py "$bin/wdeck-shell"
 for size in 1024x768 1280x720; do
     "${ns[@]}" dbus-run-session -- xvfb-run -a -s "-screen 0 ${size}x24 -nolisten tcp +extension RANDR +extension GLX" \
         python3 -B tools/test-hud-settings.py "$bin/wdeck-home" "$scratch/out/hud-settings.json" "$scratch/out/hud-$size" --size "$size"

@@ -1831,8 +1831,7 @@ impl Core {
         }
         match owner.role {
             Some(Role::Home) => {
-                self.restore_home_device_view()?;
-                self.replay(Role::Home);
+                self.present_home_page()?;
             }
             Some(role @ Role::App(_)) => self.present_management(role, &owner.task)?,
             Some(Role::Import) => {

@@ -92,6 +92,7 @@ fn storage_saves_steam_and_updates_cannot_borrow_each_others_grants() {
     let roles = [HOME, SETTINGS, SAVES, STEAM_LIST, STORAGE, UPDATES];
     let id = uuid::Uuid::new_v4();
     for (owner, view) in [
+        (HOME, View::Hidden),
         (SAVES, View::Saves(id.to_string())),
         (STORAGE, View::Storage),
         (STORAGE, View::Legacy),
@@ -113,6 +114,21 @@ fn storage_saves_steam_and_updates_cannot_borrow_each_others_grants() {
             );
         }
     }
+}
+
+#[test]
+fn hidden_rows_stay_inert_until_the_home_frame_commits() {
+    let mut pages = Pages::default();
+    pages.stacks.insert(HOME, vec![View::Hidden]);
+    let wire = pages.grant(
+        HOME,
+        View::Hidden,
+        Page::new("hidden", "已隐藏的游戏").fields([Field::new("unhide:id", "恢复").action()]),
+    );
+    pages.hidden_candidate = Some(42);
+    assert!(pages.authorize(HOME, wire.revision, "unhide:id", "").is_none());
+    pages.hidden_candidate = None;
+    assert!(pages.authorize(HOME, wire.revision, "unhide:id", "").is_some());
 }
 
 #[test]
@@ -494,11 +510,11 @@ fn storage_actor_settings_keeps_its_page_and_storage_owns_the_inventory() -> Res
     let mut core = Core::create(actor_paths(&temp)?, false, tx, updates)?;
     let category = View::System(SettingsCategory::Storage);
     core.open_management(ManagementKind::Settings, None, Some(category.clone()))?;
-    present_actor(&mut core, SETTINGS)?;
+    let settings = present_actor(&mut core, SETTINGS)?;
     let revision = core.pages.permits[&SETTINGS].wire.revision;
     core.field(SETTINGS, revision, "storage", String::new())?;
-    present_actor(&mut core, STORAGE)?;
-    assert_eq!(core.pages.view(SETTINGS), Some(category));
+    let storage = present_actor(&mut core, STORAGE)?;
+    assert_eq!(core.pages.view(SETTINGS), Some(category.clone()));
     assert!(core.pages.view(HOME).is_none());
     assert!(core.push(HOME, View::Storage).is_err());
     assert!(core.push(STORAGE, View::Hidden).is_err());
@@ -507,15 +523,83 @@ fn storage_actor_settings_keeps_its_page_and_storage_owns_the_inventory() -> Res
     core.field(STORAGE, revision, "game-pause", enable.to_string())?;
     assert_eq!(core.pause_default() == db::PauseMode::Auto, enable);
 
+    let mut root = storage_page(&core).clone();
+    core.pages.tool_wire(STORAGE, &mut root, SettingsMove::Replay);
+    let parent = root.management_navigation.context("storage projection")?.entry;
     storage_press(&mut core, "legacy")?;
     assert_eq!(core.pages.view(STORAGE), Some(View::Legacy));
+    let legacy = storage_page(&core).revision;
     core.back(STORAGE)?;
+    core.tool_return(STORAGE, legacy, Some(parent))?;
+    assert_eq!(core.pages.view(STORAGE), Some(View::Storage));
     let root = storage_page(&core).revision;
     core.legacy_complete(1, legacy::Inventory::default())?;
     assert_eq!(storage_page(&core).revision, root);
+    let id = publish(&mut core)?.id();
     storage_press(&mut core, "hidden")?;
+    assert!(core.pages.view(HOME).is_none(), "no early Home mutation");
+    core.present_home_page()?;
+    core.finish_hidden_frame(core.focus.epoch, false);
+    assert!(core.pages.view(HOME).is_none());
+    assert!(!core.pages.permits.contains_key(&HOME));
+    assert_eq!(present_actor(&mut core, HOME)?, "home");
     assert_eq!(core.pages.view(HOME), Some(View::Hidden));
     assert_eq!(core.pages.view(STORAGE), Some(View::Storage));
+
+    // A rescan while the sheet is open must replace its grant. A late row
+    // from before the rescan cannot restore a newly hidden installation.
+    let key = format!("unhide:{id}");
+    let old = core.pages.permits[&HOME].wire.revision;
+    db::set_hidden(&core.db, &id, true)?;
+    core.reload()?;
+    let hidden = &core.pages.permits[&HOME].wire;
+    assert_ne!(old, hidden.revision);
+    assert!(hidden.field(&key).is_some());
+    let revision = hidden.revision;
+    core.field(HOME, old, &key, String::new())?;
+    assert!(core.game(&id)?.hidden);
+    core.field(HOME, revision, &key, String::new())?;
+    assert!(!core.game(&id)?.hidden);
+    assert!(core.pages.permits[&HOME].wire.field(&key).is_none());
+
+    // B resumes the exact source. That return must preserve the older
+    // Settings -> Storage call chain, even though both hosts stay alive.
+    core.back(HOME)?;
+    assert_eq!(core.pages.view(HOME), Some(View::Hidden));
+    core.abandon_management_entry("")?;
+    core.go("home")?;
+    present_actor(&mut core, HOME)?;
+    assert_eq!(core.pages.view(HOME), Some(View::Hidden));
+    core.back(HOME)?;
+    assert_eq!(present_actor(&mut core, STORAGE)?, storage);
+    assert!(core.pages.view(HOME).is_none());
+    assert_eq!(core.pages.view(STORAGE), Some(View::Storage));
+    assert_eq!(storage_page(&core).field("hidden").unwrap().value, "0");
+    let revision = storage_page(&core).revision;
+    core.back(STORAGE)?;
+    core.tool_return(STORAGE, revision, None)?;
+    assert_eq!(present_actor(&mut core, SETTINGS)?, settings);
+    assert_eq!(core.pages.view(SETTINGS), Some(category.clone()));
+
+    let revision = core.pages.permits[&SETTINGS].wire.revision;
+    core.field(SETTINGS, revision, "hidden", String::new())?;
+    present_actor(&mut core, HOME)?;
+    core.back(HOME)?;
+    assert_eq!(present_actor(&mut core, SETTINGS)?, settings);
+    assert_eq!(core.pages.view(SETTINGS), Some(category));
+
+    // A lost source is not a new application entry. Local visits keep the
+    // normal Home B behavior and never inherit the obsolete return path.
+    let revision = core.pages.permits[&SETTINGS].wire.revision;
+    core.field(SETTINGS, revision, "hidden", String::new())?;
+    present_actor(&mut core, HOME)?;
+    core.lost_management(SETTINGS)?;
+    core.back(HOME)?;
+    assert!(core.waiting.is_none() && core.pages.view(HOME).is_none());
+    core.open(HOME, Route::Hidden)?;
+    assert_eq!(core.pages.view(HOME), Some(View::Hidden));
+    core.back(HOME)?;
+    assert!(core.waiting.is_none() && core.pages.view(HOME).is_none());
     Ok(())
 }
 

@@ -181,12 +181,7 @@ impl Core {
         if settings_route(&view).is_some() {
             return self.navigate_settings(view, SettingsMove::Push);
         }
-        // P6 will give these tools their own hosts. Until then they continue
-        // in Home above its existing sheet, without extending Settings' grants.
-        ensure!(
-            matches!(view, View::Hidden | View::Power),
-            "unexpected settings destination"
-        );
+        ensure!(view == View::Power, "unexpected settings destination");
         self.push(Role::Home, view)?;
         self.go("home")
     }

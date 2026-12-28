@@ -16,7 +16,7 @@ use anyhow::{ensure, Context, Result};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use uuid::Uuid;
 use wdeck_launcher::{ProcessIdentity, SteamPresenceKind};
-use wdeck_protocol::{ManagementKind, Pick, PickedPath, Role};
+use wdeck_protocol::{ManagementKind, Pick, PickedPath, Role, Route};
 use wdeck_storage::Cancellation;
 
 use crate::{db, pages::View, run, Core};
@@ -915,8 +915,7 @@ impl Core {
                 return self.render_page(ROLE);
             };
             if record.hidden {
-                self.push(Role::Home, View::Hidden)?;
-                return self.go("home");
+                return self.open(ROLE, Route::Hidden);
             }
             return self.open_management(
                 ManagementKind::Game,

@@ -786,6 +786,7 @@ impl Core {
         let transfer_reports = self.transfers.reports.clone();
         let steam_list_reports = self.steam_list.reports.clone();
         let system = self.notices.events().clone();
+        let exits = self.ui.exits.clone();
         let never = crossbeam_channel::never();
         while !self.done && !STOP.load(Ordering::Acquire) {
             let pause_due = self.pause.timer.as_ref().unwrap_or(&never);
@@ -807,6 +808,7 @@ impl Core {
                 recv(launched)->_=>{
                     self.find_launch()?;
                 },
+                recv(exits)->exit=>self.client_reaped(exit?)?,
                 recv(clients)->event=>match event?{
                     clients::Update::Lost(r,e)=>self.lost(r,e)?,
                     clients::Update::Request(r,e,msg)=>{

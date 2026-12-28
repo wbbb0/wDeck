@@ -83,7 +83,7 @@ impl Core {
         // A launcher may have replaced its active window while the sidebar was open.
         let base = match saved.base.role {
             Some(role) => Target::ui(role, self.window_for(role)?, destination.into()),
-            None => self.tasks.target(destination, |w, p| self.ui.owns(w, p))?,
+            None => self.tasks.target(destination, |w| self.ui.owns(w))?,
         };
         if base != saved.base {
             return None;
@@ -146,8 +146,9 @@ impl Core {
             .is_some_and(|saved| {
                 saved.sidebar_epoch + 1 == self.focus.epoch
                     && saved.matches(scene, windows, self.ui.epoch(Role::Shell))
-                    && identity(saved.shell, windows)
-                        .is_some_and(|w| self.ui.pid(Role::Shell) == Some(w.pid))
+                    && windows.iter().any(|w| {
+                        w.mapped && w.window == saved.shell && self.ui.verified(Role::Shell, w)
+                    })
             })
     }
 

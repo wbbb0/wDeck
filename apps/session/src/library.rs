@@ -399,7 +399,7 @@ impl Core {
             &self.apps,
             &self.blurred_apps,
             &self.pending_launch,
-            |w, p| self.ui.owns(w, p),
+            |w| self.ui.owns(w),
         ));
         let task = self.owner_task();
         for c in &mut list {
@@ -883,7 +883,7 @@ impl Core {
                     self.expire_launches()?;
                 }
                 if let Some(launch) = self.monitor.game_launches.get(id) {
-                    let target = self.tasks.target(id, |w, p| self.ui.owns(w, p));
+                    let target = self.tasks.target(id, |w| self.ui.owns(w));
                     if let Some(target) =
                         target.filter(|target| launch.gate.ready(Some(target), Instant::now()))
                     {
@@ -1100,7 +1100,7 @@ impl Core {
             {
                 continue;
             }
-            let target = self.tasks.target(&id, |w, p| self.ui.owns(w, p));
+            let target = self.tasks.target(&id, |w| self.ui.owns(w));
             let launch = self.monitor.game_launches.get_mut(&id).expect("launch");
             let decision = launch.gate.observe(target.clone(), now);
             let status = launch.status(self.tasks.steam_ready);
@@ -1200,7 +1200,7 @@ impl Core {
         let Some(id) = self.launching.clone() else {
             return Ok(());
         };
-        let target = self.tasks.target(&id, |w, p| self.ui.owns(w, p));
+        let target = self.tasks.target(&id, |w| self.ui.owns(w));
         let decision = self.monitor.launch_gate.observe(target.clone(), now);
         if decision == LaunchDecision::Wait {
             return Ok(());
@@ -1841,7 +1841,7 @@ mod launch_tests {
         assert!(!launch.needs_prompt(&tasks, false, true));
         assert!(launch.needs_prompt(&tasks, true, true));
         assert_eq!(
-            tasks.target("steam", |_, _| false).unwrap().window,
+            tasks.target("steam", |_| false).unwrap().window,
             prompt.window
         );
 

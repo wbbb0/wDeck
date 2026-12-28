@@ -692,7 +692,7 @@ impl Core {
                 }
                 if self
                     .tasks
-                    .target(&target.task, |w, p| self.ui.owns(w, p))
+                    .target(&target.task, |w| self.ui.owns(w))
                     .as_ref()
                     != Some(target)
                 {

@@ -231,11 +231,7 @@ pub(super) fn owns_target(
         return false;
     };
     if let Some(role) = target.role {
-        return ui.window(role) == Some(window.window)
-            && ui.pid(role) == Some(window.pid)
-            && window.pid_verified
-            && window.start_time.is_some()
-            && (role.is_layer() || window.app_id == role.app_id());
+        return ui.verified(role, window);
     }
     if window.overlay
         || tasks.ephemeral(window)
@@ -245,7 +241,8 @@ pub(super) fn owns_target(
     }
     if target.task.starts_with("window:") {
         tasks.owner(window).is_none()
-            && !ui.owns(window.window, window.pid)
+            && !Role::reserved_app_id(window.app_id)
+            && !ui.owns(window)
             && Tasks::foreign_id(window) == target.task
     } else {
         tasks.owner(window) == Some(&target.task)
@@ -394,7 +391,7 @@ impl Core {
                 .window_for(role)
                 .map(|w| Target::ui(role, w, task.clone())),
             Some(_) => None,
-            None => self.tasks.target(task, |w, p| self.ui.owns(w, p)),
+            None => self.tasks.target(task, |w| self.ui.owns(w)),
         }
         .filter(|base| self.focus.closing != Some(base.window));
         recovery.scans += 1;
@@ -453,10 +450,7 @@ impl Core {
             .map(|game| (id, game))
     }
     pub(super) fn window_for(&self, role: Role) -> Option<u32> {
-        let window = self.ui.window(role)?;
-        self.tasks
-            .verified(role, self.ui.pid(role)?, window)
-            .then_some(window)
+        self.ui.window(role)
     }
     pub(super) fn ending_task(&self, id: &str) -> bool {
         self.activity.ending(id) || self.pause.awaiting_close(id)
@@ -472,7 +466,7 @@ impl Core {
             }
             Some(Role::Import) => self.workflow.has_card(id),
             Some(_) => false,
-            None => self.tasks.target(id, |w, p| self.ui.owns(w, p)).is_some(),
+            None => self.tasks.target(id, |w| self.ui.owns(w)).is_some(),
         }
     }
     fn home_target(&self) -> Option<Target> {
@@ -694,7 +688,7 @@ impl Core {
             }
             return self.wait_for(role, id, false);
         }
-        if let Some(target) = self.tasks.target(id, |w, p| self.ui.owns(w, p)) {
+        if let Some(target) = self.tasks.target(id, |w| self.ui.owns(w)) {
             if self.focus.closing == Some(target.window) {
                 self.focus.closing = None;
             }
@@ -757,7 +751,7 @@ impl Core {
                 .window_for(role)
                 .map(|window| Target::ui(role, window, id.into())),
             Some(_) => None,
-            None => self.tasks.target(id, |w, p| self.ui.owns(w, p)),
+            None => self.tasks.target(id, |w| self.ui.owns(w)),
         }
         .filter(|base| self.focus.closing != Some(base.window))
     }
@@ -915,17 +909,38 @@ impl Core {
             self.go(&id)
         }
     }
+    pub(super) fn client_reaped(&mut self, exit: clients::Reaped) -> Result<()> {
+        let role = exit.role;
+        let reopen = self.ui.reaped(role, exit.epoch, exit.success);
+        // Ask for a fresh inventory before dropping the retired identity.
+        if reopen && self.waiting.as_ref().is_some_and(|w| w.0 == role) {
+            self.start_waiting(role)
+        } else {
+            self.send_x(Display::Scan)
+        }
+    }
+    fn start_waiting(&mut self, role: Role) -> Result<()> {
+        if let Err(error) = self
+            .ui
+            .start(&self.paths.bin, role, &self.theme, &self.status)
+        {
+            if role.is_builtin_app() && role != Role::Home {
+                self.inform("应用未能启动，请稍后重试");
+                return self.go("home");
+            }
+            return Err(error);
+        }
+        if role == Role::Home {
+            self.library();
+        }
+        self.send_x(Display::Scan)?;
+        self.ready_window()
+    }
     fn released(&mut self) -> Result<()> {
         self.trace("output-stopped");
         self.capture_departure_preview();
         if let Some((role, _, _, _)) = self.waiting.clone() {
-            self.ui
-                .start(&self.paths.bin, role, &self.theme, &self.status)?;
-            if role == Role::Home {
-                self.library();
-            }
-            self.send_x(Display::Scan)?;
-            return self.ready_window();
+            return self.start_waiting(role);
         }
         let Some(scene) = &self.focus.target else {
             return self.go("home");
@@ -974,6 +989,7 @@ impl Core {
                         })
                     })
                     .collect();
+                self.ui.observe_windows(&windows);
                 self.tasks.windows = windows;
                 self.monitor.playtime.recheck();
                 self.tasks.prune_windows();
@@ -1579,9 +1595,11 @@ impl Core {
         Ok(())
     }
     pub(super) fn retire_client(&mut self, role: Role) {
-        debug_assert!(matches!(role, Role::Import | Role::Files));
-        if let Some(epoch) = self.ui.epoch(role) {
-            self.workers.retire_browser(role, epoch);
+        debug_assert!(role.is_builtin_app() && role != Role::Home);
+        if matches!(role, Role::Import | Role::Files) {
+            if let Some(epoch) = self.ui.epoch(role) {
+                self.workers.retire_browser(role, epoch);
+            }
         }
         self.network.forget_ui(role);
         self.last_scene.remove(&role);
@@ -1665,14 +1683,7 @@ impl Core {
         if owner.role == Some(Role::Shell) || self.status.play_minutes.is_some() {
             self.status();
         }
-        for role in [
-            Role::Home,
-            Role::Files,
-            Role::Import,
-            Role::Shell,
-            Role::Switcher,
-            Role::Bottom,
-        ] {
+        for &role in Role::ALL {
             if self.ui.window(role).is_none() {
                 continue;
             }

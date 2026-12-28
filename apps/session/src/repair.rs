@@ -418,11 +418,18 @@ enum Stage {
 
 struct Draft {
     id: Uuid,
-    home: Option<u64>,
+    owner: Role,
+    client: Option<u64>,
     kind: Kind,
     record: Record,
     picker: Option<Pick>,
     stage: Stage,
+}
+
+impl Draft {
+    fn belongs_to(&self, owner: Role, client: Option<u64>, install: Uuid) -> bool {
+        self.owner == owner && self.client == client && self.record.install.id == install
+    }
 }
 
 struct Worker {
@@ -613,12 +620,20 @@ impl Core {
         self.repair
             .drafts
             .get(&id)
-            .filter(|draft| draft.home == self.ui.epoch(Role::Home))
+            .filter(|draft| draft.client == self.ui.epoch(draft.owner))
+    }
+
+    pub(super) fn repair_install(&self, role: Role, id: Uuid) -> Option<Uuid> {
+        let draft = self.repair_draft(id)?;
+        (draft.owner == role).then_some(draft.record.install.id)
     }
 
     fn refresh_repair(&mut self, id: Uuid) -> Result<()> {
-        if self.pages.view(Role::Home) == Some(View::Repair(id)) {
-            self.render_page(Role::Home)?;
+        let Some(role) = self.repair_draft(id).map(|draft| draft.owner) else {
+            return Ok(());
+        };
+        if self.pages.view(role) == Some(View::Repair(id)) {
+            self.render_page(role)?;
         }
         Ok(())
     }
@@ -662,6 +677,10 @@ impl Core {
 
     pub(super) fn start_repair(&mut self, role: Role, record: Record, kind: Kind) -> Result<()> {
         ensure!(
+            role == pages::GAME && self.management_install(role) == Some(record.install.id),
+            "游戏管理窗口已变化"
+        );
+        ensure!(
             record.steam.is_none() && !record.hidden && record.install.runner != Runner::Steam,
             "仅可修复库中可见的本地游戏"
         );
@@ -669,17 +688,10 @@ impl Core {
             .repair
             .drafts
             .values()
-            .find(|draft| {
-                draft.home == self.ui.epoch(Role::Home)
-                    && draft.record.install.id == record.install.id
-            })
+            .find(|draft| draft.belongs_to(role, self.ui.epoch(role), record.install.id))
             .map(|draft| draft.id)
         {
-            self.push(Role::Home, View::Repair(id))?;
-            if role != Role::Home {
-                self.go("home")?;
-            }
-            return Ok(());
+            return self.push(role, View::Repair(id));
         }
         let id = Uuid::new_v4();
         let stage = match self.repair_scope(&record, kind == Kind::Entry) {
@@ -693,19 +705,17 @@ impl Core {
             id,
             Draft {
                 id,
-                home: self.ui.epoch(Role::Home),
+                owner: role,
+                client: self.ui.epoch(role),
                 kind,
                 record,
                 picker: None,
                 stage,
             },
         );
-        if let Err(error) = self.push(Role::Home, View::Repair(id)) {
+        if let Err(error) = self.push(role, View::Repair(id)) {
             self.release_repair(id);
             return Err(error);
-        }
-        if role != Role::Home {
-            self.go("home")?;
         }
         Ok(())
     }
@@ -723,8 +733,11 @@ impl Core {
     }
 
     pub(super) fn repair_back(&mut self, id: Uuid) -> Result<()> {
-        if self.pages.view(Role::Home) == Some(View::Repair(id)) {
-            self.pop(Role::Home)?;
+        let Some(role) = self.repair.drafts.get(&id).map(|draft| draft.owner) else {
+            return Ok(());
+        };
+        if self.pages.view(role) == Some(View::Repair(id)) {
+            self.pop(role)?;
         }
         Ok(())
     }
@@ -734,8 +747,14 @@ impl Core {
             return self.repair_back(id);
         }
         let Some(draft) = self.repair_draft(id) else {
-            return self.render_page(Role::Home);
+            return Ok(());
         };
+        let role = draft.owner;
+        if self.pages.view(role) != Some(View::Repair(id))
+            || self.management_install(role) != Some(draft.record.install.id)
+        {
+            return Ok(());
+        }
         match key {
             "choose" => {
                 let scope = self.repair_scope(&draft.record, draft.kind == Kind::Entry);
@@ -747,7 +766,7 @@ impl Core {
                             || "此游戏只允许使用原启动文件".into(),
                             |err| err.to_string(),
                         ));
-                        return self.render_page(Role::Home);
+                        return self.render_page(role);
                     }
                 }
                 let purpose = draft.picker.unwrap_or_else(|| draft.kind.picker());
@@ -758,9 +777,9 @@ impl Core {
                 };
                 draft.stage = Stage::Choose;
                 draft.picker = Some(purpose);
-                self.render_page(Role::Home)?;
+                self.render_page(role)?;
                 self.request_file_pick(
-                    Role::Home,
+                    role,
                     file_requests::Step::Repair { draft: id, purpose },
                     path,
                 )
@@ -781,6 +800,12 @@ impl Core {
             }
             _ => Ok(()),
         }
+    }
+
+    pub(crate) fn repair_picker_owner(&self, purpose: Pick) -> Option<(Uuid, Uuid)> {
+        self.repair.drafts.values().find(|draft| {
+            draft.client == self.ui.epoch(draft.owner) && draft.picker == Some(purpose)
+        }).map(|draft| (draft.id, draft.record.install.id))
     }
 
     pub(super) fn repair_selection(
@@ -899,6 +924,7 @@ impl Core {
             self.release_repair(id);
             return Ok(());
         };
+        let role = draft.owner;
         let original = draft.record.clone();
         let fresh = self.repair_scope(&original, draft.kind == Kind::Entry);
         match fresh {
@@ -914,8 +940,9 @@ impl Core {
             Err(error) => return self.repair_error(id, error),
         };
         if let Some(shown) = shown {
-            if !self.focus.valid(epoch, Role::Home)
-                || self.pages.view(Role::Home) != Some(View::Repair(id))
+            if !self.accepts_page_reply(role, epoch)
+                || self.pages.view(role) != Some(View::Repair(id))
+                || self.management_install(role) != Some(original.install.id)
             {
                 return self
                     .repair_error(id, anyhow::anyhow!("确认时游戏详情已离开前台，请重新核对"));

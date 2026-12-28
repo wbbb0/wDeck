@@ -25,6 +25,7 @@ hosts = {
     "后台": Host("switcher", 902615, "wdeck-switcher"),
     "系统设置": Host("settings", 902617, "wdeck-home"),
     "更新中心": Host("updates", 902622, "wdeck-home"),
+    "按键布局": Host("layouts", 902620, "wdeck-home"),
 }
 
 
@@ -474,8 +475,21 @@ def execute():
     p=start()
     wait("主页",12)
     snap("01-home")
-    key("e","e","Return");snap("02-layouts")
-    key("Escape","Right","Return");snap("03-update")
+    home_pid = focused_pid()
+    key("e","e","Return")
+    wait("按键布局", 12)
+    layouts_pid = focused_pid()
+    assert layouts_pid != home_pid, "Layouts opened inside Home"
+    snap("02-layouts")
+    key("Escape")
+    wait("主页")
+    assert focused_pid() == home_pid
+    key("Return")
+    wait("按键布局")
+    assert focused_pid() == layouts_pid, "hot entry created a second Layouts host"
+    key("Escape")
+    wait("主页")
+    key("Right","Return");snap("03-update")
     origin, settings = enter_settings()
     snap("04-system")
     key("Down","Down","Down","Down","Down","Return")

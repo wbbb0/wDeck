@@ -11,11 +11,25 @@ pub(crate) struct Review {
     selected: Option<(RuntimeChoice, RuntimeFingerprint)>,
     checked_root: Option<wdeck_launcher::SteamRoot>,
     checking: Option<(u64, u64)>,
-    play: bool,
+    intent: Option<uuid::Uuid>,
 }
 impl Review {
+    pub(super) fn install(&self) -> Option<uuid::Uuid> {
+        uuid::Uuid::parse_str(&self.id).ok()
+    }
+
+    pub(crate) fn launches(&self, install: uuid::Uuid, intent: uuid::Uuid) -> bool {
+        self.install() == Some(install) && self.intent == Some(intent)
+    }
+
     pub(super) fn covered(&mut self) {
         self.checking = None;
+    }
+
+    pub(super) fn retire_stale_check(&mut self, epoch: u64) {
+        if self.checking.is_some_and(|(_, issued)| issued != epoch) {
+            self.covered();
+        }
     }
     fn applies(&self, game: &db::Record) -> bool {
         game.id() == self.id
@@ -296,15 +310,21 @@ impl Core {
         }
         self.render_page(role)
     }
-    pub(super) fn start_review(&mut self, role: Role, game: &db::Record) -> Result<()> {
-        self.open_runtime_review(role, game, false)
+    pub(crate) fn start_review(&mut self, role: Role, game: &db::Record) -> Result<()> {
+        self.open_runtime_review(role, game, None)
     }
 
-    pub(crate) fn review_before_play(&mut self, game: &db::Record) -> Result<()> {
-        self.open_runtime_review(Role::Home, game, true)
+    pub(crate) fn review_before_play(&mut self, install: uuid::Uuid, intent: uuid::Uuid) -> Result<()> {
+        let game = self.game(&install.to_string())?;
+        self.open_runtime_review(Role::Home, &game, Some(intent))
     }
 
-    fn open_runtime_review(&mut self, role: Role, game: &db::Record, play: bool) -> Result<()> {
+    fn open_runtime_review(
+        &mut self,
+        role: Role,
+        game: &db::Record,
+        intent: Option<uuid::Uuid>,
+    ) -> Result<()> {
         let runtime = &self.control.runtime;
         let mut review = Review {
             id: game.id(),
@@ -313,7 +333,7 @@ impl Core {
             selected: None,
             checked_root: None,
             checking: None,
-            play,
+            intent,
         };
         if !review.applies(game) {
             return self.render_page(role);
@@ -335,10 +355,16 @@ impl Core {
             self.workers.queue(Work::Scan);
         }
         let view = View::Runtime(Box::new(review));
-        if role == UPDATES {
-            return self.open_management(ManagementKind::Game, Some(game.install.id), Some(view));
+        if role == GAME && self.management_install(role) == Some(game.install.id) && intent.is_none() {
+            return self.push(role, view);
         }
-        self.push(role, view)
+        self.open_game_view(game.install.id, view)
+    }
+
+    pub(crate) fn cancel_runtime_review(&mut self, review: &Review) {
+        if let (Some(install), Some(intent)) = (review.install(), review.intent) {
+            self.cancel_launch_step(install, intent, crate::library::intent::Step::Runtime);
+        }
     }
     fn review_permitted(&self, review: &Review) -> bool {
         let Ok(game) = self.game(&review.id) else {
@@ -354,14 +380,7 @@ impl Core {
                         .as_ref()
                         .and_then(|state| state.ready())
                         == review.checked_root.as_ref()))
-            && !self.disk.blocks(game.install.id)
-            && !self.transfers.blocks(game.install.id)
-            && !self.workflow.reserves_install(&game.install)
-            && !self.repairing(game.install.id)
-            && !self.pending_backups.contains(&review.id)
-            && !self.archives.busy_for_repair(game.install.id)
-            && !self.tasks.present(&review.id)
-            && !self.pending_launch.contains_key(&review.id)
+            && self.launch_step_available(&game)
     }
     pub(super) fn review_page(&self, review: &Review) -> Page {
         let game = self.game(&review.id).ok();
@@ -426,7 +445,14 @@ impl Core {
     }
     pub(super) fn review_action(&mut self, role: Role, review: &Review, key: &str) -> Result<()> {
         if key == "back" {
+            self.cancel_runtime_review(review);
             return self.pop(role);
+        }
+        if review.intent.is_some() && self.known_task(&review.id) {
+            if self.take_review_launch(review).is_some() {
+                return self.open_task(&review.id);
+            }
+            return self.render_page(role);
         }
         let Some((choice, _)) = &review.selected else {
             if key == "rescan" {
@@ -447,6 +473,13 @@ impl Core {
                 return self.render_page(role);
             };
             let mut confirm = review.clone();
+            // An explicit new selection may change a pin after a switch.
+            // It cannot inherit a cancelled Play.
+            if let (Some(install), Some(intent)) = (review.install(), review.intent) {
+                if !self.current_launch_step(install, intent, crate::library::intent::Step::Runtime) {
+                    confirm.intent = None;
+                }
+            }
             confirm.selected = Some((candidate.choice, value.clone()));
             confirm.checked_root = self
                 .control
@@ -481,6 +514,14 @@ impl Core {
         }
         self.render_page(role)
     }
+    fn take_review_launch(&mut self, review: &Review) -> Option<crate::library::intent::LaunchIntent> {
+        self.take_launch_step(
+            review.install()?,
+            review.intent?,
+            crate::library::intent::Step::Runtime,
+        )
+    }
+
     pub(crate) fn adoption_checked(
         &mut self,
         role: Role,
@@ -495,7 +536,21 @@ impl Core {
         else {
             return Ok(());
         };
-        let approved = self.accepts_page_reply(role, epoch)
+        let current = role == GAME
+            && self.focus.confirmed
+            && self.accepts_page_reply(role, epoch)
+            && self.management_install(role).is_some_and(|install| Some(install) == review.install());
+        let launch = if current {
+            self.take_review_launch(&review)
+        } else {
+            self.cancel_runtime_review(&review);
+            None
+        };
+        if launch.is_some() && self.known_task(&review.id) {
+            return self.open_task(&review.id);
+        }
+        let approved = current
+            && (review.intent.is_none() || launch.is_some())
             && review
                 .selected
                 .as_ref()
@@ -503,7 +558,11 @@ impl Core {
             && self.review_permitted(&review)
             && self.admit_task();
         if !approved {
-            self.pop(role)?;
+            if self.pages.stacks.get(&role).is_some_and(|stack| stack.len() > 1) {
+                self.pop(role)?;
+            } else {
+                self.render_page(role)?;
+            }
             if wdeck_launcher::gamescope_x86() {
                 self.workers.queue(Work::Scan);
             }
@@ -513,16 +572,26 @@ impl Core {
         let mut game = self.game(&review.id)?;
         game.options.runtime = read;
         self.save_game(&game)?;
-        self.pop(role)?;
-        if wdeck_launcher::gamescope_x86()
-            && matches!(self.pages.view(role), Some(View::Runtime(chooser)) if chooser.selected.is_none() && chooser.id == review.id)
-        {
-            self.pop(role)?;
+        // Finish both review pages without initiating a return transition
+        // between confirmation and the next explicitly planned window.
+        let stack = self.pages.stacks.entry(role).or_default();
+        stack.pop();
+        if matches!(stack.last(), Some(View::Runtime(chooser))
+            if chooser.selected.is_none() && chooser.id == review.id) {
+            stack.pop();
         }
-        if review.play {
-            self.game_action(&review.id, GameAction::Play)?;
+        let root = stack.is_empty();
+        if root {
+            stack.push(View::Game(review.id.clone()));
+        }
+        self.render_page(role)?;
+        if let Some(launch) = launch {
+            self.finish_launch_runtime(launch, &game)?;
         } else {
             self.inform("已为这款游戏确认运行器");
+            if root {
+                self.return_from_management(role)?;
+            }
         }
         Ok(())
     }
@@ -669,6 +738,64 @@ mod tests {
     }
 
     #[test]
+    fn launch_requires_the_planned_window_step_and_original_installation() {
+        use crate::focus::Target;
+        use crate::library::intent::{LaunchIntent, Step};
+
+        let original = game(None);
+        let home = Target::ui(Role::Home, 1, "home".into());
+        let game_window = Target::ui(GAME, 2, "app:game-a".into());
+        let other = Target::ui(GAME, 2, "app:game-b".into());
+        let mut launch = LaunchIntent::new(&original, home);
+        let token = launch.id;
+        launch.plan(Step::Runtime);
+        assert!(!launch.activate(&game_window, 4));
+        assert!(launch.register(GAME, &game_window.task));
+        assert!(launch.awaiting(GAME, &game_window.task));
+        assert!(!launch.awaiting(GAME, &other.task));
+        assert!(!launch.awaiting(Role::Home, &game_window.task));
+        assert!(launch.depends_on_task("home"));
+        assert!(!launch.depends_on_task(&other.task));
+        assert!(!launch.activate(&other, 4));
+        assert!(launch.activate(&game_window, 4));
+        assert!(!launch.awaiting(GAME, &game_window.task));
+        assert!(launch.accepts(token, Step::Runtime, &game_window, 4));
+        assert!(!launch.accepts(token, Step::Layout, &game_window, 4));
+        assert!(!launch.accepts(uuid::Uuid::new_v4(), Step::Runtime, &game_window, 4));
+        assert!(!launch.accepts(token, Step::Runtime, &game_window, 5));
+        assert!(!launch.accepts(token, Step::Runtime, &other, 4));
+
+        let mut changed = original.clone();
+        changed.install.position_version += 1;
+        assert!(!launch.applies(&changed));
+        changed = original.clone();
+        changed.options.args = "--other".into();
+        assert!(!launch.applies(&changed));
+        changed = original.clone();
+        changed.hidden = true;
+        assert!(!launch.applies(&changed));
+        assert!(!launch.applies(&game(None)));
+        assert!(launch.applies(&original));
+        launch.plan(Step::Layout);
+        assert!(launch.depends_on_task(&game_window.task));
+        assert!(launch.depends_on_role(GAME));
+        assert!(!launch.accepts(token, Step::Runtime, &game_window, 4));
+        assert!(!launch.register(GAME, &game_window.task));
+        assert!(!launch.activate(&game_window, 6));
+        let layouts = Target::ui(Role::App(ManagementKind::Layouts), 3, "app:layouts".into());
+        assert!(launch.register(layouts.role.unwrap(), &layouts.task));
+        assert!(!launch.register(layouts.role.unwrap(), &layouts.task));
+        assert!(launch.activate(&layouts, 6));
+        assert!(launch.accepts(token, Step::Layout, &layouts, 6));
+        assert!(!launch.activate(&layouts, 7));
+        launch.plan(Step::Home);
+        assert!(!launch.accepts(token, Step::Layout, &layouts, 6));
+        assert!(!launch.activate(&Target::ui(Role::Home, 1, "home".into()), 8));
+        assert!(launch.register(Role::Home, "home"));
+        assert!(launch.activate(&Target::ui(Role::Home, 1, "home".into()), 8));
+    }
+
+    #[test]
     fn a_covered_check_never_applies_or_leaves_a_dead_ticket() {
         let review = Review {
             id: "g".into(),
@@ -677,12 +804,17 @@ mod tests {
             selected: Some((RuntimeChoice::GamescopeProton11, runtime("B"))),
             checked_root: None,
             checking: Some((9, 12)),
-            play: false,
+            intent: None,
         };
         let mut stack = vec![
             View::Runtime(Box::new(review.clone())),
             View::Activity("g".into()),
         ];
+        let mut restored = review.clone();
+        restored.retire_stale_check(12);
+        assert_eq!(restored.checking, Some((9, 12)));
+        restored.retire_stale_check(13);
+        assert!(restored.checking.is_none());
         assert!(finish_check(&mut stack, 8).is_none());
         assert_eq!(stack[0], View::Runtime(Box::new(review.clone())));
         assert!(finish_check(&mut stack, 9).is_none());
@@ -744,7 +876,7 @@ mod tests {
             selected: Some((choice, now.clone())),
             checked_root: None,
             checking: None,
-            play: true,
+            intent: Some(uuid::Uuid::new_v4()),
         };
         assert!(review.matches(g, &live));
         let mut changed = now.clone();
@@ -850,6 +982,8 @@ mod tests {
         let (tx, _signals) = crossbeam_channel::unbounded();
         let (updates, _clients) = crossbeam_channel::unbounded();
         let mut core = Core::create(paths, false, tx, updates)?;
+        let (sender, launches) = crossbeam_channel::unbounded();
+        core.run.requests = sender;
         let root = core.paths.home.join("Example Game");
         fs::create_dir_all(&root)?;
         let mut record = game(None);
@@ -871,13 +1005,13 @@ mod tests {
         });
         core.focus.confirmed = true;
         let press = |core: &mut Core, field: &str| -> Result<()> {
-            let page = &core.pages.permits[&Role::Home].wire;
+            let page = &core.pages.permits[&GAME].wire;
             assert!(
                 page.accepts(page.revision, field, ""),
                 "missing {field} on {}",
                 page.id
             );
-            core.field(Role::Home, page.revision, field, String::new())
+            core.field(GAME, page.revision, field, String::new())
         };
         let finish = |core: &mut Core| -> Result<()> {
             loop {
@@ -890,7 +1024,25 @@ mod tests {
             }
         };
         core.game_action(&id, GameAction::Play)?;
-        assert_eq!(core.pages.permits[&Role::Home].wire.id, "runtime.choose");
+        let first_intent = core.monitor.launch_intent.as_ref().context("planned Play")?.id;
+        core.game_action(&id, GameAction::Play)?;
+        assert_eq!(core.monitor.launch_intent.as_ref().map(|launch| launch.id), Some(first_intent));
+        core.finish_launch_layout(record.install.id, first_intent, true)?;
+        assert_eq!(core.monitor.launch_intent.as_ref().map(|launch| launch.id), Some(first_intent));
+        let (role, task, _, _) = core.waiting.take().context("pending Game window")?;
+        assert_eq!(role, GAME);
+        assert!(!core.pages.permits.contains_key(&Role::Home));
+        core.focus.current = Some(crate::focus::Scene {
+            base: crate::focus::Target::ui(GAME, 2, task.clone()),
+            layer: None,
+        });
+        core.focus.phase = crate::focus::Phase::Idle;
+        core.focus.confirmed = true;
+        core.present_management(GAME, &task)?;
+        let committed = core.focus.current.clone().context("Game focus")?;
+        core.activated(committed)?;
+        assert!(core.monitor.launch_intent.is_some());
+        assert_eq!(core.pages.permits[&GAME].wire.id, "runtime.choose");
         assert!(
             core.game(&id)?.options.runtime.is_none() && !core.pending_launch.contains_key(&id)
         );
@@ -899,21 +1051,29 @@ mod tests {
         core.focus.epoch += 1;
         finish(&mut core)?;
         assert!(core.game(&id)?.options.runtime.is_none());
-        assert_eq!(core.pages.permits[&Role::Home].wire.id, "runtime.choose");
+        assert!(core.monitor.launch_intent.is_none());
+        assert_eq!(core.pages.permits[&GAME].wire.id, "runtime.choose");
+        core.finish_launch_layout(record.install.id, first_intent, true)?;
+        assert!(!core.pending_launch.contains_key(&id));
 
         // A queued reply can beat the compositor handoff during session exit.
         press(&mut core, "proton-10")?;
         press(&mut core, "adopt")?;
-        core.control.leaving = Some(Role::Home);
+        core.control.leaving = Some(GAME);
         finish(&mut core)?;
         assert!(core.game(&id)?.options.runtime.is_none());
         assert!(!core.pending_launch.contains_key(&id));
         core.control.leaving = None;
-        assert_eq!(core.pages.permits[&Role::Home].wire.id, "runtime.choose");
+        assert_eq!(core.pages.permits[&GAME].wire.id, "runtime.choose");
 
         // Apply from the settings entry without dispatching a real game.
-        core.pop(Role::Home)?;
-        core.start_review(Role::Home, &core.game(&id)?)?;
+        core.push(GAME, View::Game(id.clone()))?;
+        let revision = core.pages.permits[&GAME].wire.revision;
+        assert!(core.game_editor_allowed(revision, "args"));
+        assert!(!core.game_editor_allowed(revision, "profile"));
+        assert!(!core.game_editor_allowed(revision.wrapping_add(1), "args"));
+        core.start_review(GAME, &core.game(&id)?)?;
+        assert!(!core.game_editor_allowed(revision, "args"));
         press(&mut core, "proton-10")?;
         press(&mut core, "adopt")?;
         finish(&mut core)?;
@@ -926,6 +1086,38 @@ mod tests {
             0
         );
         assert!(!core.pending_launch.contains_key(&id));
+
+        // A fresh Play may adopt a runtime and hand the same intent to the
+        // singleton layout chooser. Closing that cold destination revokes it.
+        core.save_game(&record)?;
+        core.focus.current = Some(crate::focus::Scene {
+            base: crate::focus::Target::ui(Role::Home, 1, "home".into()),
+            layer: None,
+        });
+        core.game_action(&id, GameAction::Play)?;
+        let intent = core.monitor.launch_intent.as_ref().context("second Play")?.id;
+        let (role, destination, ..) = core.waiting.take().context("Game review")?;
+        assert_eq!((role, &destination), (GAME, &task));
+        let review = crate::focus::Scene {
+            base: crate::focus::Target::ui(role, 2, destination.clone()),
+            layer: None,
+        };
+        core.focus.current = Some(review.clone());
+        core.focus.phase = crate::focus::Phase::Idle;
+        core.focus.confirmed = true;
+        core.present_management(role, &destination)?;
+        core.activated(review)?;
+        press(&mut core, "proton-10")?;
+        press(&mut core, "adopt")?;
+        finish(&mut core)?;
+        let (role, layout, ..) = core.waiting.clone().context("layout after adoption")?;
+        assert_eq!(role, LAYOUTS);
+        assert_eq!(core.monitor.launch_intent.as_ref().map(|call| call.id), Some(intent));
+        assert_eq!(core.game(&id)?.options.runtime, Some(pin));
+        core.close_internal(&layout)?;
+        assert!(core.monitor.launch_intent.is_none());
+        core.finish_launch_layout(record.install.id, intent, true)?;
+        assert!(launches.is_empty());
 
         let new_library = core.paths.home.join("new-external-library");
         let destination = new_library.join("published-game");

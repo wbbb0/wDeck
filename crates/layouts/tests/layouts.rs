@@ -1317,6 +1317,145 @@ fn observed_axis(observation: Observation, raw: i32) -> InputEvent {
 }
 
 #[test]
+fn independent_layout_contexts_keep_drafts_but_never_reuse_a_page_or_device_grant() {
+    let db = db();
+    let mut ui = Layouts::default().with_device(DeviceKind::PocketDs);
+    let a = Uuid::new_v4().to_string();
+    let b = Uuid::new_v4().to_string();
+    ui.event(&db, &InputEvent::DeviceAdded(fixture_pad())).unwrap();
+    let mut global = ui.resume(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut global, "layout.temporary_edit", "");
+    edit(&mut ui, &db, &mut global, "layout.button.South", "");
+    edit(&mut ui, &db, &mut global, "layout.binding.keys", "Tab");
+    let mut game = ui.resume(&db, Some(&a)).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut game, "layout.owner_edit", "");
+    edit(&mut ui, &db, &mut game, "layout.button.South", "");
+    edit(&mut ui, &db, &mut game, "layout.binding.keys", "Space");
+    let mut other = ui.resume(&db, Some(&b)).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut other, "layout.devices", "");
+    let old = edit(&mut ui, &db, &mut other, "layout.device.22", "")
+        .start_observation
+        .unwrap();
+    let speed = ui.open_sensitivity(&db).unwrap();
+    assert!(matches!(
+        speed.commands.as_slice(),
+        [InputCommand::StopObservation(stopped)] if *stopped == old
+    ));
+    assert_eq!(speed.page.unwrap().id, "layout.speed");
+    assert!(ui.back(&db).unwrap().back);
+    let launch = ui.open_launch(&db, &a).unwrap().page.unwrap();
+    assert_eq!(launch.id, "layout.launch");
+    assert!(ui.back(&db).unwrap().back);
+    let mut restored = ui.resume(&db, Some(&a)).unwrap().page.unwrap();
+    assert_eq!(restored.device_map, game.device_map);
+    assert!(restored.device_map.is_some());
+    assert_ne!(restored.revision, game.revision);
+    for issued in [game.revision, global.revision, launch.revision] {
+        assert!(ui.edit(&db, issued, "layout.save", "").is_err());
+    }
+    let saved = edit(&mut ui, &db, &mut restored, "layout.save", "");
+    assert!(saved.launch.is_none());
+    assert_eq!(
+        ui.preset(&db, Some(&a)).unwrap().binding(Button::South),
+        Binding::Key { key: Key::Space }
+    );
+    let mut restored = ui.resume(&db, None).unwrap().page.unwrap();
+    assert_eq!(restored.device_map, global.device_map);
+    edit(&mut ui, &db, &mut restored, "layout.save", "");
+    assert_eq!(
+        ui.preset(&db, None).unwrap().binding(Button::South),
+        Binding::Key { key: Key::Tab }
+    );
+    let mut devices = ui.resume(&db, Some(&b)).unwrap().page.unwrap();
+    assert_eq!(devices.id, "layout.devices");
+    assert!(!ui.observing_device());
+    let new = edit(&mut ui, &db, &mut devices, "layout.device.22", "")
+        .start_observation
+        .unwrap();
+    assert_ne!(new, old);
+    let stale = InputEvent::Observed {
+        observation: old,
+        sample: DeviceSample::Button {
+            button: Button::South,
+            pressed: true,
+        },
+    };
+    assert!(ui.event(&db, &stale).unwrap().page.is_none());
+    ui.resume(&db, None).unwrap();
+    ui.close();
+    assert_eq!(
+        ui.resume(&db, Some(&b)).unwrap().page.unwrap().id,
+        "layout.main"
+    );
+}
+
+#[test]
+fn resumed_draft_does_not_overwrite_another_contexts_shared_preset() {
+    let db = db();
+    let id = copy(&db, DESKTOP_ID, "Shared", false).unwrap();
+    let a = Uuid::new_v4().to_string();
+    let b = Uuid::new_v4().to_string();
+    let mut ui = Layouts::default();
+    for (owner, key) in [(&a, "Tab"), (&b, "Space")] {
+        let mut page = ui.resume(&db, Some(owner)).unwrap().page.unwrap();
+        edit(&mut ui, &db, &mut page, "layout.library", "");
+        edit(&mut ui, &db, &mut page, &format!("layout.preset.{id}"), "");
+        edit(&mut ui, &db, &mut page, "layout.edit", "");
+        edit(&mut ui, &db, &mut page, "layout.button.South", "");
+        edit(&mut ui, &db, &mut page, "layout.binding.keys", key);
+        if owner == &b {
+            edit(&mut ui, &db, &mut page, "layout.save", "");
+        }
+    }
+    let restored = ui.resume(&db, Some(&a)).unwrap().page.unwrap();
+    assert_eq!(restored.id, "layout.editor");
+    assert_eq!(
+        ui.edit(&db, restored.revision, "layout.save", "").unwrap_err(),
+        LayoutError::Changed
+    );
+    associate(&db, Some(&a), Some(&id), false).unwrap();
+    assert_eq!(
+        ui.preset(&db, Some(&a)).unwrap().binding(Button::South),
+        Binding::Key { key: Key::Space }
+    );
+}
+
+#[test]
+fn suspended_game_override_rechecks_its_parent_but_tracks_independent_speed_changes() {
+    let db = db();
+    let id = copy(&db, DESKTOP_ID, "Parent", false).unwrap();
+    let game = Uuid::new_v4().to_string();
+    associate(&db, Some(&game), Some(&id), false).unwrap();
+    let mut ui = Layouts::default();
+    let mut page = ui.resume(&db, Some(&game)).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.owner_edit", "");
+    edit(&mut ui, &db, &mut page, "layout.button.South", "");
+    edit(&mut ui, &db, &mut page, "layout.binding.keys", "Tab");
+    let mut speed = ui.open_sensitivity(&db).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut speed, "mouse.left", "1500");
+    page = ui.resume(&db, Some(&game)).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut page, "layout.save", "");
+    assert_eq!(ui.preset(&db, Some(&game)).unwrap().left_stick.speed, 1500.);
+    edit(&mut ui, &db, &mut page, "layout.owner_edit", "");
+    let mut global = ui.resume(&db, None).unwrap().page.unwrap();
+    edit(&mut ui, &db, &mut global, "layout.library", "");
+    edit(&mut ui, &db, &mut global, &format!("layout.preset.{id}"), "");
+    edit(&mut ui, &db, &mut global, "layout.edit", "");
+    edit(&mut ui, &db, &mut global, "layout.button.East", "");
+    edit(&mut ui, &db, &mut global, "layout.binding.keys", "Space");
+    edit(&mut ui, &db, &mut global, "layout.save", "");
+    page = ui.resume(&db, Some(&game)).unwrap().page.unwrap();
+    assert_eq!(
+        ui.edit(&db, page.revision, "layout.save", "").unwrap_err(),
+        LayoutError::Changed
+    );
+    ui.resume(&db, None).unwrap();
+    ui.retain_installations(std::iter::empty());
+    let fresh = ui.resume(&db, Some(&game)).unwrap().page.unwrap();
+    assert_eq!(fresh.id, "layout.main");
+}
+
+#[test]
 fn observation_interruption_retains_the_mapping_draft() {
     let db = db();
     let mut ui = Layouts::default();

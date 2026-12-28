@@ -4,6 +4,7 @@
 mod disk_tests;
 mod game;
 mod management_editor;
+mod layouts;
 #[cfg(test)]
 mod observation_tests;
 pub(crate) mod proxy;
@@ -33,6 +34,8 @@ pub(super) const UPDATES: Role = Role::App(ManagementKind::Updates);
 pub(super) const SETTINGS: Role = Role::App(ManagementKind::Settings);
 pub(super) const STORAGE: Role = Role::App(ManagementKind::Storage);
 pub(super) const SAVES: Role = Role::App(ManagementKind::Saves);
+pub(super) const LAYOUTS: Role = Role::App(ManagementKind::Layouts);
+pub(super) const GAME: Role = Role::App(ManagementKind::Game);
 use wdeck_device::{AudioStatus, PairingScope};
 use wdeck_layouts::LayoutEffect;
 
@@ -177,12 +180,20 @@ pub(super) enum View {
     Repair(uuid::Uuid),
     LibraryTransfer(uuid::Uuid),
     Remove(String),
-    SteamInstall(String),
+    SteamInstall {
+        id: String,
+        app: String,
+        position: u64,
+        root: Option<wdeck_launcher::SteamRoot>,
+    },
     SteamList,
     Saves(String),
     Layout(Option<String>),
     Sensitivity,
-    LaunchLayout(String),
+    LaunchLayout {
+        install: uuid::Uuid,
+        intent: uuid::Uuid,
+    },
     Import(String),
     Shelf(ShelfTab),
     Notice(String),
@@ -426,7 +437,6 @@ pub(super) struct Pages {
     wifi_scans: HashMap<Role, wifi::Scan>,
     reread_display: HashSet<Role>,
     proxy: proxy::State,
-    layout: Option<Role>,
     pub(super) shelf: ShelfTab,
     pub(super) pending_reader: Option<(u64, Reader)>,
     sidebar_settings: Option<(u64, sidebar_settings::Destination)>,
@@ -488,9 +498,6 @@ impl Pages {
         })
     }
 
-    pub(super) fn layout_host(&self) -> Option<Role> {
-        self.layout
-    }
     pub(super) fn showing_game_input(&self) -> bool {
         matches!(
             self.stacks.get(&Role::Shell).and_then(|s| s.last()),
@@ -891,8 +898,11 @@ impl Core {
         if role == Role::Home {
             self.pages.retained_home_device = false;
         }
-        if self.pages.layout == Some(role) {
-            self.close_layout_editor()?;
+        if role == LAYOUTS {
+            self.cancel_launch_host(role);
+            for command in self.layouts.close().commands {
+                self.send_input(command)?;
+            }
         }
         Ok(())
     }
@@ -910,9 +920,16 @@ impl Core {
                 self.steam_list.open();
             }
         }
-        if self.pages.layout == Some(role) && self.pages.view(role).as_ref() != Some(&view) {
-            self.stop_layout_observation()?;
+        if role == LAYOUTS {
+            return self.enter_layout(view);
         }
+        if let View::Layout(owner) = view {
+            return self.open_layout(owner);
+        }
+        ensure!(
+            !matches!(view, View::LaunchLayout { .. } | View::Sensitivity),
+            "layout host required"
+        );
         if role == SETTINGS {
             return self.push_settings(view);
         }
@@ -941,7 +958,6 @@ impl Core {
         if let (true, View::Updates(screen)) = (added, &view) {
             self.probe_update_screen(screen);
         }
-        let prior = self.pages.layout;
         let start_scan = view == View::Disk(disk::Screen::Overview) && !self.disk.active;
         let result = if start_scan {
             self.scan_disk(false).and_then(|()| self.render_page(role))
@@ -952,7 +968,6 @@ impl Core {
             if start_scan {
                 self.disk.leave();
             }
-            self.pages.layout = prior;
             if added {
                 self.pages.stacks.entry(role).or_default().pop();
                 self.pages.undo_step_push(role, reuse);
@@ -1045,7 +1060,16 @@ impl Core {
                 self.return_from_management(role)
             }
             Some(View::Proxy) if self.pages.proxy.back() => self.render_page(role),
-            Some(View::Sensitivity | View::Layout(_) | View::LaunchLayout(_)) => {
+            Some(View::Sensitivity | View::Layout(_) | View::LaunchLayout { .. }) => {
+                ensure!(role == LAYOUTS, "layout host required");
+                if self
+                    .pages
+                    .permits
+                    .get(&role)
+                    .is_some_and(|p| p.wire.id == "layout.unavailable")
+                {
+                    return self.return_from_management(role);
+                }
                 let effect = self.layouts.back(&self.db)?;
                 self.layout_result(effect)
             }
@@ -1064,7 +1088,11 @@ impl Core {
                 let out = self.archives.back(owner);
                 self.save_result(out)
             }
-            Some(View::Repair(id)) => self.repair_back(id),
+            Some(View::Repair(id)) if self.repair_install(role, id).is_some() => self.repair_back(id),
+            Some(View::Runtime(review)) => {
+                self.cancel_runtime_review(&review);
+                self.pop(role)
+            }
             Some(View::LibraryTransfer(_)) => self.transfer_back(),
             Some(View::SteamList) => self.steam_list_back(),
             Some(View::Import(ref id)) => {
@@ -1097,7 +1125,7 @@ impl Core {
                 let out = self.workflow.add(&self.db)?;
                 self.import_result(out, true)
             }
-            Route::Layouts => self.push(r, View::Layout(None)),
+            Route::Layouts => self.open_layout(None),
             Route::Files(path) => self.open_files(path),
             Route::Updates => self.open_updates(updater::Destination::Resume),
             Route::System => self.open_management(ManagementKind::Settings, None, None),
@@ -1140,19 +1168,21 @@ impl Core {
         self.push(role, View::Shelf(tab))
     }
     pub(super) fn render_page(&mut self, r: Role) -> Result<()> {
+        if r == GAME && self.focus.valid(self.focus.epoch, GAME) {
+            if let Some(View::Runtime(review)) =
+                self.pages.stacks.get_mut(&r).and_then(|stack| stack.last_mut())
+            {
+                review.retire_stale_check(self.focus.epoch);
+            }
+        }
         let Some(view) = self.pages.view(r) else {
             return self.clear(r);
         };
-        if self.pages.layout == Some(r) {
-            let retained = match &view {
-                View::Layout(owner) => self.layouts.retained_page(owner.as_deref(), false),
-                View::LaunchLayout(owner) => self.layouts.retained_page(Some(owner), true),
-                _ => None,
-            };
-            if let Some(page) = retained {
-                self.present(r, view, page);
-                return Ok(());
-            }
+        if !self.game_view_live(r, &view) {
+            let expired = Page::new("game.expired", "此游戏已不可用")
+                .fields([Field::new("back", "返回").cancel()]);
+            self.present(r, view, expired);
+            return Ok(());
         }
         let p = match &view {
             View::SettingsTarget { .. } => anyhow::bail!("unresolved settings destination"),
@@ -1183,7 +1213,7 @@ impl Core {
             View::Repair(id) => self.repair_page(*id),
             View::LibraryTransfer(id) => self.transfer_page(*id),
             View::Remove(id) => self.remove_page(&self.game(id)?),
-            View::SteamInstall(id) => self.steam_install_page(&self.game(id)?),
+            View::SteamInstall { id, .. } => self.steam_install_page(&self.game(id)?),
             View::SteamList => self.steam_list_page(),
             View::Device(section) => {
                 let ticket = self.pages.next();
@@ -1256,20 +1286,9 @@ impl Core {
                         .fields([Field::new("back", "返回").cancel()])
                 }
             }
-            View::LaunchLayout(id) => {
-                self.pages.layout = Some(r);
-                let effect = self.layouts.open_launch(&self.db, id)?;
-                return self.layout_result(effect);
-            }
-            View::Sensitivity => {
-                self.pages.layout = Some(r);
-                let effect = self.layouts.open_sensitivity(&self.db)?;
-                return self.layout_result(effect);
-            }
-            View::Layout(owner) => {
-                self.pages.layout = Some(r);
-                let effect = self.layouts.open(&self.db, owner.as_deref())?;
-                return self.layout_result(effect);
+            View::Layout(_) | View::LaunchLayout { .. } | View::Sensitivity => {
+                ensure!(r == LAYOUTS, "layout host required");
+                return self.repaint_layout(view);
             }
             View::Import(id) => self.workflow.page(id).context("missing import")?,
             View::Shelf(tab) => match tab {
@@ -1615,6 +1634,12 @@ impl Core {
         let Some((view, inner)) = self.pages.authorize(r, revision, key, &value) else {
             return Ok(());
         };
+        if r == GAME && (!self.focus.confirmed || !self.accepts_page_reply(r, self.focus.epoch)) {
+            return Ok(());
+        }
+        if !self.game_view_live(r, &view) {
+            return if key == "back" { self.pop(r) } else { self.render_page(r) };
+        }
         if matches!(view, View::Import(_) | View::Saves(_)) && !self.admit_task() {
             self.inform("系统正忙，请稍后重试");
             return Ok(());
@@ -1652,7 +1677,6 @@ impl Core {
                         .registered_import(id)
                         .is_some_and(|g| g.id() == existing)
                     {
-                        self.go("home")?;
                         return self.game_action(existing, GameAction::Details);
                     }
                     return self.refresh_import();
@@ -1727,8 +1751,19 @@ impl Core {
                 let out = result?;
                 self.import_result(out, true)
             }
-            View::Sensitivity | View::Layout(_) | View::LaunchLayout(_) => {
-                if self.pages.layout != Some(r) {
+            View::Sensitivity | View::Layout(_) | View::LaunchLayout { .. } => {
+                if r != LAYOUTS || !self.focus.confirmed || !self.accepts_page_reply(r, self.focus.epoch) {
+                    return Ok(());
+                }
+                if !self.layout_target_live(&view) {
+                    return self.retire_missing_layout();
+                }
+                if key == "layout.launch" && !self.layout_launch_allowed(&view)? {
+                    return Ok(());
+                }
+                if matches!(key, "layout.name" | "layout.binding.keys")
+                    && !self.pages.layout_editor_allowed(revision, key)
+                {
                     return Ok(());
                 }
                 if self.layouts.observing_device() && !self.layout_observation_allowed() {
@@ -1947,7 +1982,7 @@ impl Core {
                 }
                 Ok(())
             }
-            View::Game(id) | View::Details(id) | View::Remove(id) | View::SteamInstall(id) => {
+            View::Game(id) | View::Details(id) | View::Remove(id) | View::SteamInstall { id, .. } => {
                 self.game_field(r, id, key, value)
             }
             View::Repair(id) => self.repair_field(*id, key),
@@ -2074,102 +2109,6 @@ impl Core {
         }
         self.update_quick()
     }
-    pub(super) fn layout_observation_allowed(&self) -> bool {
-        self.pages.layout.is_some_and(|role| {
-            self.focus.confirmed
-                && self
-                    .focus
-                    .current
-                    .as_ref()
-                    .is_some_and(|scene| scene.active_host() == Some(self.focus.page_host(role)))
-                && matches!(
-                    self.pages.stacks.get(&role).and_then(|s| s.last()),
-                    Some(View::Layout(_) | View::LaunchLayout(_))
-                )
-        }) && self.monitor.seat.accepts_input()
-            && self.monitor.interactive(self.managed)
-            && self.control.leaving.is_none()
-            && !self.control.idle.input_blocked()
-            && !self.control.idle.sleep_in_progress(Instant::now())
-            && !self.control.keyboard.holds_surface()
-            && !self.has_internal_editor()
-    }
-
-    pub(super) fn stop_layout_observation(&mut self) -> Result<()> {
-        if self.layouts.observing_device() {
-            // Revoke the local token and page before issuing the matching stop.
-            let effect = self.layouts.stop_observation(&self.db)?;
-            self.layout_result(effect)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn layout_result(&mut self, effect: LayoutEffect) -> Result<()> {
-        for cmd in effect.commands {
-            self.send_input(cmd)?;
-        }
-        if let Some(observation) = effect.start_observation {
-            if !self.layout_observation_allowed() {
-                return self.stop_layout_observation();
-            }
-            self.send_input(Input::StartObservation {
-                generation: self.focus.epoch,
-                observation,
-            })?;
-        }
-        if effect.changed {
-            self.library();
-        }
-        if effect.changed || effect.speed_changed {
-            // Changing output mode must renew the route and the X11 menu
-            // policy together, including Native -> Native preset edits.
-            if let Some(scene) = self
-                .focus
-                .current
-                .clone()
-                .filter(|scene| self.focus.confirmed && scene.owner().role.is_none())
-            {
-                self.request_focus(scene)?;
-            }
-        }
-        if let Some(role) = self.pages.layout {
-            if effect.back {
-                self.pages.layout = None;
-                let origin = self.pages.view(role);
-                self.pop(role)?;
-                if let Some(id) = effect.launch {
-                    ensure!(
-                        role == Role::Home && origin == Some(View::LaunchLayout(id.clone())),
-                        "stale launch"
-                    );
-                    return self.game_action(&id, GameAction::Play);
-                }
-            } else if let Some(p) = effect.page {
-                if let Some(view @ (View::Sensitivity | View::Layout(_) | View::LaunchLayout(_))) =
-                    self.pages.view(role)
-                {
-                    self.present(role, view, p);
-                }
-            }
-        }
-        Ok(())
-    }
-    fn close_layout_editor(&mut self) -> Result<()> {
-        self.pages.layout = None;
-        for command in self.layouts.close().commands {
-            self.send_input(command)?;
-        }
-        Ok(())
-    }
-    pub(super) fn leave_layouts(&mut self) -> Result<()> {
-        if let Some(role) = self.pages.layout {
-            self.close_layout_editor()?;
-            if role == Role::Home {
-                self.pop(role)?;
-            }
-        }
-        Ok(())
-    }
     pub(super) fn choose_root(&mut self, path: PathBuf) -> Result<()> {
         ensure!(
             path.is_absolute() && path.parent().is_some() && !path.starts_with(&self.paths.data),
@@ -2287,7 +2226,7 @@ mod tests {
         wdeck_layouts::install_schema(&db).unwrap();
         let mut layouts = wdeck_layouts::Layouts::default();
         let mut pages = Pages::default();
-        let role = Role::Home;
+        let role = LAYOUTS;
         let view = View::Sensitivity;
         pages.stacks.insert(role, vec![view.clone()]);
         let mut wire = pages.grant(

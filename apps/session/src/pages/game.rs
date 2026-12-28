@@ -103,6 +103,59 @@ const LOCALES: &[(&str, &str)] = &[
 ];
 
 impl Core {
+    pub(crate) fn open_game_view(&mut self, install: uuid::Uuid, view: View) -> Result<()> {
+        if !self.games.iter().any(|game| game.install.id == install && !game.hidden) {
+            self.inform("游戏已不可用，请重新选择");
+            return Ok(());
+        }
+        self.open_management(ManagementKind::Game, Some(install), Some(view))
+    }
+
+    // A page revision identifies the projected controls. The installation
+    // belongs to the window, independently of the strings in those controls.
+    pub(super) fn game_view_live(&self, role: Role, view: &View) -> bool {
+        let install = match view {
+            View::Game(id) | View::Details(id) | View::Remove(id) => {
+                uuid::Uuid::parse_str(id).ok()
+            }
+            View::SteamInstall { id, app, position, root } => {
+                let Ok(install) = uuid::Uuid::parse_str(id) else {
+                    return false;
+                };
+                return role == GAME
+                    && self.management_install(role) == Some(install)
+                    && self.monitor.catalog.steam_root.as_ref() == root.as_ref()
+                    && self.games.iter().any(|record| {
+                        record.install.id == install
+                            && !record.hidden
+                            && record.install.position_version == *position
+                            && record.steam.as_ref() == Some(app)
+                    });
+            }
+            View::Runtime(review) => review.install(),
+            View::Repair(id) => self.repair_install(role, *id),
+            _ => return true,
+        };
+        install.is_some_and(|install| {
+            (role != GAME || self.management_install(role) == Some(install))
+                && self.games.iter().any(|game| game.install.id == install && !game.hidden)
+        })
+    }
+
+    pub(crate) fn game_editor_allowed(&self, revision: u64, key: &str) -> bool {
+        let Some(permit) = self.pages.permits.get(&GAME) else {
+            return false;
+        };
+        matches!(key, "args" | "cwd" | "java")
+            && matches!(permit.view, View::Game(_))
+            && self.pages.view(GAME).as_ref() == Some(&permit.view)
+            && self.game_view_live(GAME, &permit.view)
+            && permit.wire.revision == revision
+            && permit.wire.field(key).is_some_and(|field| {
+                !field.disabled && matches!(field.control, Control::Text { secret: false, .. })
+            })
+    }
+
     pub(super) fn profile_field(&self, preference: Option<Profile>) -> Field {
         let caps = &self.control.capabilities;
         let profile = caps.effective_profile(preference, None);
@@ -492,7 +545,7 @@ impl Core {
             "runner" if !g.hidden && g.install.runner.platform().is_some() => {
                 return self.open_runner(&g, false);
             }
-            "layout" => return self.push(role, View::Layout(Some(id.into()))),
+            "layout" => return self.open_layout(Some(id.into())),
             "saves" => return self.open_saves(&g),
             "folder" => return self.open(role, Route::Files(Some(g.install.root))),
             "prefix" => {
@@ -501,12 +554,22 @@ impl Core {
                     Route::Files(Some(self.paths.prefixes.join(id).join("pfx"))),
                 )
             }
-            "settings" => return self.push(role, View::Game(id.into())),
+            "settings" if role == GAME => return self.push(role, View::Game(id.into())),
+            "settings" => return self.open_game_view(g.install.id, View::Game(id.into())),
             "steam" => return self.steam(),
-            "install" if offer_install => return self.push(role, View::SteamInstall(id.into())),
-            "steam.install" if self.pages.view(role) == Some(View::SteamInstall(id.into())) => {
-                self.pop(role)?;
-                return self.install_steam(&g);
+            "install" if offer_install && role == GAME => {
+                let view = View::SteamInstall {
+                    id: id.into(),
+                    app: g.steam.context("missing Steam app")?,
+                    position: g.install.position_version,
+                    root: self.monitor.catalog.steam_root.clone(),
+                };
+                return self.push(role, view);
+            }
+            "steam.install" if matches!(self.pages.view(role),
+                Some(View::SteamInstall { id: ref owner, .. }) if owner == id) => {
+                self.install_steam(&g)?;
+                return self.pop(role);
             }
             "install" | "steam.install" => {
                 self.inform("安装状态已变化，请重新检查");
@@ -514,7 +577,12 @@ impl Core {
             }
             "back" => return self.pop(role),
             "remove" => {
-                if self.tasks.present(id) || self.pending_launch.contains_key(id) {
+                if self.pages.view(role) != Some(View::Remove(id.into())) {
+                    return Ok(());
+                }
+                if self.tasks.present(id) || self.pending_launch.contains_key(id)
+                    || self.dispatched.contains(id)
+                {
                     self.inform("请先退出游戏");
                     return Ok(());
                 }

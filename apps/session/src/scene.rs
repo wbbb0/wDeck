@@ -370,6 +370,7 @@ impl Core {
         let Some(command) = self.focus_guard.suspend(&mut self.focus, scene, identity) else {
             return Ok(());
         };
+        self.cancel_launch_intent();
         self.stop_layout_observation()?;
         self.send_input(command)?;
         self.refresh_focus_guard()
@@ -526,6 +527,7 @@ impl Core {
         self.go("home")
     }
     fn recover_scene(&mut self, scene: Scene) -> Result<()> {
+        self.cancel_launch_intent();
         self.cancel_frame();
         if !self.monitor.seat.checks_focus_timeout() {
             return Ok(());
@@ -605,6 +607,7 @@ impl Core {
         else {
             return Ok(());
         };
+        self.cancel_launch_intent();
         // A passive toast shares the app's focus. Remove it before following
         // a dialog instead of sending a new layer request to the old parent.
         if scene.layer.as_ref().is_some_and(|l| l.passive())
@@ -700,7 +703,18 @@ impl Core {
             return Ok(());
         }
         self.abandon_management_entry(id);
-        if let Some(role) = self.task_role(id) {
+        let role = self.task_role(id);
+        if let Some(role) = role {
+            self.launch_window_requested(role, id);
+        } else {
+            self.cancel_launch_intent();
+        }
+        self.go_registered(id, role)
+    }
+
+    fn go_registered(&mut self, id: &str, role: Option<Role>) -> Result<()> {
+        self.management.abandon_other_entry(id);
+        if let Some(role) = role {
             if role == Role::Import && !self.known_task(id) {
                 return Ok(());
             }
@@ -737,6 +751,9 @@ impl Core {
         } else {
             Some(role)
         };
+        if !passive {
+            self.launch_focus_to(owner, task);
+        }
         self.exchange_focus_to(owner)?;
         self.files_tasks.retire_focus();
         self.plan_departure_preview(role == Role::Switcher || !role.is_layer());
@@ -860,6 +877,8 @@ impl Core {
         self.remember_game_input();
         self.pages.cancel_sidebar_settings();
         self.keyboard_handoff(&mut scene);
+        let owner = scene.owner();
+        self.launch_focus_to(owner.role, &owner.task);
         self.plan_departure_preview(
             self.focus.base() != Some(&scene.base)
                 || (scene.active_host() == Some(Role::Switcher)
@@ -939,7 +958,11 @@ impl Core {
             self.pause.continue_home(self.focus.epoch);
             Ok(())
         } else {
-            self.go(&id)
+            if self.ending_task(&id) || self.task_role(&id) != Some(role) {
+                self.cancel_launch_task(&id);
+                return self.go("home");
+            }
+            self.go_registered(&id, Some(role))
         }
     }
     pub(super) fn client_reaped(&mut self, exit: clients::Reaped) -> Result<()> {
@@ -969,6 +992,7 @@ impl Core {
             .ui
             .start(&self.paths.bin, role, &self.theme, &self.status)
         {
+            self.cancel_launch_host(role);
             if role.is_builtin_app() && role != Role::Home {
                 self.waiting = None;
                 if role == Role::Files {
@@ -1016,24 +1040,6 @@ impl Core {
         if self.focus.current.as_ref().zip(self.focus.target.as_ref()).is_some_and(|(old, next)|
             old.base.role == Some(pages::STORAGE) && old.base.task != next.base.task) {
             self.cover_storage()?;
-        }
-        // Home owns its page stack while covered or in the background. Only
-        // transient layout hosts are dismissed when their scene is replaced.
-        if self
-            .pages
-            .layout_host()
-            .is_some_and(|role| role != Role::Home)
-            && self
-                .focus
-                .current
-                .as_ref()
-                .zip(self.focus.target.as_ref())
-                .is_some_and(|(old, next)| {
-                    old.base.task != next.base.task
-                        || old.owner().role != next.owner().role && !old.covers_same_home(next)
-                })
-        {
-            self.leave_layouts()?;
         }
         for cmd in self.focus.commands() {
             self.send_x(cmd)?;
@@ -1338,6 +1344,7 @@ impl Core {
         let active = self.monitor.seat.active();
         self.control.idle.seat_changed(active, observed_at);
         if !active {
+            self.cancel_launch_intent();
             self.stop_layout_observation()?;
             if !self.monitor.seat.checks_control_timeout() || self.monitor.sequence == 0 {
                 self.monitor.clear_control_loss();
@@ -1554,6 +1561,7 @@ impl Core {
                 }
             },
             InputEvent::OutputLost { generation, reason } if generation == self.focus.epoch => {
+                self.cancel_launch_intent();
                 self.stop_layout_observation()?;
                 self.monitor.input_history.invalidate();
                 self.monitor.route.reset();
@@ -1639,6 +1647,7 @@ impl Core {
         if role == Role::Import {
             self.withdraw_file_client(role);
         }
+        self.cancel_launch_host(role);
         if matches!(role, Role::Import | Role::Files) {
             self.local_sources.retire(role);
             if let Some(epoch) = self.ui.epoch(role) {
@@ -1730,6 +1739,11 @@ impl Core {
                     self.find_launch()?;
                 }
             }
+        }
+        // present_scene() is provisional. Only a committed input generation
+        // may arm a chooser or dispatch the final return to Home.
+        if self.focus.epoch == generation && self.focus.current.as_ref() == Some(&s) {
+            self.launch_window_focused()?;
         }
         Ok(())
     }
@@ -1888,6 +1902,7 @@ impl Core {
         if !self.ui.lost(role, epoch) {
             return Ok(());
         }
+        self.cancel_launch_host(role);
         if matches!(role, Role::Import | Role::Files) {
             self.local_sources.retire(role);
             self.workers.retire_browser(role, epoch);
@@ -1924,7 +1939,7 @@ impl Core {
             Some(role)
         };
         if let Some(page) = page {
-            if self.pages.layout_host() == Some(page) {
+            if page == pages::LAYOUTS {
                 self.stop_layout_observation()?;
             }
             self.revoke_device_view(page);

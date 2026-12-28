@@ -201,6 +201,7 @@ struct Monitoring {
     launch_gate: library::LaunchGate,
     launch_timer: Option<Receiver<Instant>>,
     game_launches: HashMap<String, library::GameLaunch>,
+    launch_intent: Option<library::intent::LaunchIntent>,
     home_runs: HashMap<String, GameState>,
     last_scan: Option<Instant>,
     catalog: catalog::ScanState,
@@ -749,6 +750,7 @@ impl Core {
         }
         if let Some((role, _, _, at)) = self.waiting.clone() {
             if self.monitor.seat.checks_focus_timeout() && at.elapsed() > Duration::from_secs(15) {
+                self.cancel_launch_host(role);
                 if let Some(epoch) = self.ui.epoch(role) {
                     self.lost(role, epoch)?;
                 } else {

@@ -496,13 +496,7 @@ impl Core {
                 return self.open_runner(&g, false);
             }
             "layout" => return self.push(role, View::Layout(Some(id.into()))),
-            "saves" => {
-                if role == Role::Shell {
-                    self.push(Role::Home, View::Saves(id.into()))?;
-                    return self.go("home");
-                }
-                return self.push(role, View::Saves(id.into()));
-            }
+            "saves" => return self.open_saves(&g),
             "folder" => return self.open(role, Route::Files(Some(g.install.root))),
             "prefix" => {
                 return self.open(

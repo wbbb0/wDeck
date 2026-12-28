@@ -117,6 +117,55 @@ fn actor_paths(temp: &tempfile::TempDir) -> Result<Paths> {
     Ok(paths)
 }
 
+#[test]
+fn save_field_grants_are_exclusive_to_the_bound_form_and_revision() {
+    let mut pages = Pages::default();
+    let path = "manual-path";
+    let mut old = Vec::new();
+    for (role, id) in [(HOME, "a"), (Role::Shell, "a"), (SAVES, "a"), (SAVES, "b"), (SAVES, "a")] {
+        let view = View::Saves(id.into());
+        pages.stacks.insert(role, vec![view.clone()]);
+        let form = Page::new(format!("saves:{id}"), "存档")
+            .fields([Field::new(path, "路径").edit(1024).keep_edit()]);
+        let fresh = pages.grant(role, view.clone(), form);
+        assert_eq!(pages.authorize(role, fresh.revision, path, "save").is_some(), role == SAVES);
+        assert!(pages.authorize(role, fresh.revision, path, &"a".repeat(1025)).is_none());
+        for revision in &old {
+            assert!(pages.authorize(role, *revision, path, "old").is_none());
+        }
+        old.push(fresh.revision);
+        for field in [
+            Field::new(path, "路径").edit(1024).off(true),
+            Field::new(path, "路径").readonly(),
+        ] {
+            let page = Page::new("disabled", "存档").fields([field]);
+            let grant = pages.grant(role, view.clone(), page);
+            assert!(pages.authorize(role, grant.revision, path, "save").is_none());
+        }
+    }
+}
+
+fn enter_saves(core: &mut Core, game: &db::Record) -> Result<String> {
+    core.game_action(&game.id(), GameAction::Saves)?;
+    let (role, task, ..) = core.waiting.take().context("missing Saves handoff")?;
+    assert_eq!(role, SAVES);
+    core.present_management(role, &task)?;
+    assert_eq!(core.management_install(role), Some(game.install.id));
+    assert_eq!(core.pages.view(role), Some(View::Saves(game.id())));
+    assert!(core.pages.view(HOME).is_none());
+    Ok(task)
+}
+
+fn save_page(core: &Core) -> &Page {
+    &core.pages.permits[&SAVES].wire
+}
+
+fn save_press(core: &mut Core, key: &str) -> Result<()> {
+    let page = save_page(core);
+    assert!(page.accepts(page.revision, key, ""), "missing {key} on {}", page.id);
+    core.field(SAVES, page.revision, key, String::new())
+}
+
 fn finish_archive(core: &mut Core) -> Result<()> {
     let event = core.archives.events().recv_timeout(WAIT)?;
     let outputs = core.archives.handle(&core.db, event)?;
@@ -135,52 +184,116 @@ fn storage_actor_archive_replies_follow_the_install_and_generation() -> Result<(
     let second = publish_named(&mut core, "Second")?;
     fs::create_dir(first.install.root.join("save"))?;
     fs::write(first.install.root.join("save/slot"), b"fixture save")?;
-    let a = View::Saves(first.id());
-    let b = View::Saves(second.id());
-    core.push(HOME, a.clone())?;
+    let a = enter_saves(&mut core, &first)?;
     finish_archive(&mut core)?;
-    let revision = page(&core).revision;
-    core.field(HOME, revision, "manual-path", "save".into())?;
-    press(&mut core, "manual-add")?;
-    press(&mut core, "exchange-open")?;
-    press(&mut core, "exchange-export")?;
+    let revision = save_page(&core).revision;
+    core.field(HOME, revision, "manual-path", "wrong".into())?;
+    assert_eq!(save_page(&core).revision, revision);
+    assert!(core.push(HOME, View::Saves(first.id())).is_err());
+    assert!(core.push(SAVES, View::Saves(second.id())).is_err());
+    core.field(SAVES, revision, "manual-path", "save".into())?;
+    save_press(&mut core, "manual-add")?;
+    save_press(&mut core, "exchange-open")?;
+    save_press(&mut core, "exchange-export")?;
     let ticket = core
         .file_requests
         .last_pick()
         .context("missing archive ticket")?;
-    let first_owner = core.pages.archive.unwrap();
-    core.push(HOME, b.clone())?;
+    let first_owner = core.archives.view_ref(first.install.id).unwrap();
+    let b = enter_saves(&mut core, &second)?;
+    assert_ne!(a, b);
     finish_archive(&mut core)?;
-    let before = page(&core).revision;
+    let before = save_page(&core).revision;
     let epoch = core.focus.epoch;
+    core.field(SAVES, revision, "manual-path", "wrong".into())?;
     core.archive_selection(ticket, None)?;
     assert_eq!(core.focus.epoch, epoch);
-    assert_eq!(page(&core).revision, before);
-    assert_eq!(core.pages.view(HOME), Some(b.clone()));
+    assert_eq!(save_page(&core).revision, before);
+    assert_eq!(core.pages.view(SAVES), Some(View::Saves(second.id())));
     assert!(core.archives.picker_owner(ticket).is_none());
-    core.push(HOME, a.clone())?;
-    assert_eq!(core.pages.archive, Some(first_owner));
-    assert!(page(&core).field("exchange-export").is_some());
-    core.back(HOME)?;
-    let close = core.archives.back();
-    core.push(HOME, a.clone())?;
-    assert_ne!(core.pages.archive, Some(first_owner));
+    assert_eq!(enter_saves(&mut core, &first)?, a);
+    assert_eq!(core.archives.view_ref(first.install.id), Some(first_owner));
+    assert!(save_page(&core).field("exchange-export").is_some());
+    core.back(SAVES)?;
+    let close = core.archives.back(first_owner);
+    core.close_management(&a)?;
+    let reopened = enter_saves(&mut core, &first)?;
+    assert_ne!(reopened, a);
+    assert_ne!(core.archives.view_ref(first.install.id), Some(first_owner));
     core.save_result(close)?;
     core.archive_selection(ticket, None)?;
-    assert_eq!(core.pages.view(HOME), Some(a.clone()));
+    assert_eq!(core.pages.view(SAVES), Some(View::Saves(first.id())));
     finish_archive(&mut core)?;
-    press(&mut core, "clear-saves")?;
+    save_press(&mut core, "clear-saves")?;
     finish_archive(&mut core)?;
     assert!(core.archives.busy_for_repair(first.install.id));
-    core.push(HOME, b.clone())?;
+    let approval = save_page(&core).revision;
+    assert_eq!(enter_saves(&mut core, &second)?, b);
     assert!(!core.archives.busy_for_repair(second.install.id));
     assert!(core.archives.busy_for_repair(first.install.id));
-    core.back(HOME)?;
-    assert_eq!(core.pages.view(HOME), Some(a));
-    assert!(page(&core).field("change-confirm").is_some());
-    core.forget_page_client(HOME)?;
+    core.field(SAVES, approval, "change-confirm", String::new())?;
+    assert_eq!(enter_saves(&mut core, &first)?, reopened);
+    assert!(save_page(&core).field("change-confirm").is_some());
+    core.field(SAVES, approval, "change-confirm", String::new())?;
+    assert!(!core.archives.busy());
+    core.close_management(&b)?;
+    assert!(core.archives.view_ref(second.install.id).is_none());
+    assert!(core.archives.busy_for_repair(first.install.id));
+    core.lost_management(SAVES)?;
     assert!(!core.archives.busy_for_repair(first.install.id));
     assert!(first.install.root.join("save/slot").is_file());
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs isolated Xvfb, network namespace and built Home"]
+fn storage_actor_save_file_requests_are_bound_to_the_requesting_instance() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated check only");
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(actor_paths(&temp)?, false, tx, updates)?;
+    let first = publish(&mut core)?;
+    let second = publish_named(&mut core, "Second")?;
+    let mut offers = Vec::new();
+    for (game, browser, key) in [(&first, 8, "exchange-export"), (&second, 9, "exchange-import")] {
+        enter_saves(&mut core, game)?;
+        finish_archive(&mut core)?;
+        save_press(&mut core, "exchange-open")?;
+        save_press(&mut core, key)?;
+        let events = core.file_requests.offer(70);
+        let [Event::FileRequest {
+            request,
+            purpose: FilePurpose::Pick(pick),
+            ..
+        }] = events.as_slice()
+        else {
+            anyhow::bail!("missing Saves request");
+        };
+        let owner = core.archives.view_ref(game.install.id).unwrap();
+        assert_eq!(core.archives.picker_owner(*pick), Some(owner));
+        offers.push((*request, *pick, owner));
+        core.file_tab_lifecycle(70, FileTabCommand::Opened { request: *request, browser })?;
+    }
+    let (a, first_pick, first_owner) = offers[0];
+    let (b, second_pick, second_owner) = offers[1];
+    assert!(matches!(first_pick, Pick::LocalDirectory(_)));
+    assert!(matches!(second_pick, Pick::LocalFile(_)));
+    core.finish_file_request(70, 0, a, 9, 0, None)?;
+    core.finish_file_request(69, 0, b, 9, 0, None)?;
+    assert_eq!(core.archives.picker_owner(first_pick), Some(first_owner));
+    assert_eq!(core.archives.picker_owner(second_pick), Some(second_owner));
+    core.finish_file_request(70, 0, b, 9, 0, None)?;
+    assert!(core.archives.picker_owner(second_pick).is_none());
+    assert_eq!(core.archives.picker_owner(first_pick), Some(first_owner));
+    assert!(save_page(&core).field("exchange-import").is_some());
+    let revision = save_page(&core).revision;
+    core.file_tab_lifecycle(70, FileTabCommand::Current { browser: Some(8) })?;
+    core.finish_file_request(70, 0, b, 9, 0, None)?;
+    core.finish_file_request(70, 0, a, 8, 0, None)?;
+    assert!(core.archives.picker_owner(first_pick).is_none());
+    assert_eq!(save_page(&core).revision, revision);
+    assert!(core.archives.page(first.install.id).unwrap().field("exchange-export").is_some());
     Ok(())
 }
 

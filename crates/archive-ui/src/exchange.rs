@@ -6,6 +6,8 @@ use wdeck_saves::exchange::{
 };
 
 const PAGE_SIZE: usize = 10;
+// Both outstanding Files requests can finish before either review is read.
+const MAX_EXCHANGE_WORKERS: usize = wdeck_protocol::FILE_REQUESTS;
 const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
 
 #[derive(Clone, Copy)]
@@ -35,7 +37,9 @@ impl Form {
     pub(super) fn has_review(&self) -> bool {
         matches!(
             self.state,
-            Some(Step::Export(..) | Step::Import(..) | Step::Restore(_))
+            Some(
+                Step::Export(..) | Step::Import(..) | Step::Restore(_) | Step::Unlink | Step::Abandon
+            )
         )
     }
     pub(super) fn is_open(&self) -> bool {
@@ -240,8 +244,13 @@ impl Archives {
         self
     }
 
-    pub fn exchange_context(&mut self, game: String, protected: Vec<PathBuf>) -> Option<Page> {
-        let view = self.views.get_mut(&self.active?)?;
+    pub fn exchange_context(
+        &mut self,
+        id: Uuid,
+        game: String,
+        protected: Vec<PathBuf>,
+    ) -> Option<Page> {
+        let view = self.views.get_mut(&id)?;
         if view.exchange.is_open()
             && view
                 .exchange
@@ -251,7 +260,7 @@ impl Archives {
         {
             // Keep the original proof while a worker still owns its inputs.
             if view.running.is_some() {
-                return self.page();
+                return self.page(id);
             }
             reset_exchange(view);
         }
@@ -260,7 +269,7 @@ impl Archives {
             device: self.exchange_device.clone(),
             protected,
         });
-        self.page()
+        self.page(id)
     }
 
     pub fn exchange_scope_matches(
@@ -286,22 +295,6 @@ impl Archives {
         }).map(View::reference)
     }
 
-    pub fn cancel_pickers(&mut self) -> Vec<Outcome> {
-        let owners: Vec<_> = self
-            .views
-            .values()
-            .filter_map(|view| {
-                matches!(view.exchange.state, Some(Step::Choose(..))).then_some(view.install)
-            })
-            .collect();
-        let mut results = Vec::new();
-        for id in owners {
-            reset_exchange(self.views.get_mut(&id).unwrap());
-            results.extend(self.updated_for(id));
-        }
-        results
-    }
-
     pub fn exchange_picked(&mut self, picker: Pick, selection: Option<PickedPath>) -> Vec<Outcome> {
         let Some(owner) = self.picker_owner(picker) else {
             return Vec::new();
@@ -325,8 +318,8 @@ impl Archives {
         self.updated_for(owner.install)
     }
 
-    pub(super) fn exchange_field(&mut self, key: &str) -> Vec<Outcome> {
-        let Some(view) = self.active.and_then(|id| self.views.get_mut(&id)) else {
+    pub(super) fn exchange_field(&mut self, id: Uuid, key: &str) -> Vec<Outcome> {
+        let Some(view) = self.views.get_mut(&id) else {
             return Vec::new();
         };
         if view.exchange.context.is_none() {
@@ -335,24 +328,23 @@ impl Archives {
         match key {
             "exchange-open" => {
                 view.exchange.state = Some(Step::Menu);
-                return self.updated();
+                return self.updated_for(id);
             }
-            "exchange-back" => return self.back(),
             "exchange-unlink" => {
                 view.exchange.state = Some(Step::Unlink);
-                return self.updated();
+                return self.updated_for(id);
             }
             "exchange-abandon" => {
                 view.exchange.state = Some(Step::Abandon);
-                return self.updated();
+                return self.updated_for(id);
             }
             "exchange-next" => {
                 view.exchange.page += 1;
-                return self.updated();
+                return self.updated_for(id);
             }
             "exchange-previous" => {
                 view.exchange.page = view.exchange.page.saturating_sub(1);
-                return self.updated();
+                return self.updated_for(id);
             }
             _ => {}
         }
@@ -363,15 +355,15 @@ impl Archives {
             _ => None,
         };
         if let Some(purpose) = choice {
-            if self.exchange_worker.is_some() {
+            if self.exchange_workers.contains_key(&id) {
                 view.status = "上一项存档传输仍在退出，请稍后重试".into();
-                return self.updated();
+                return self.updated_for(id);
             }
             self.serial = self.serial.saturating_add(1);
             view.exchange.state = Some(Step::Choose(purpose, self.serial));
             view.status.clear();
             let owner = view.reference();
-            let mut result = self.updated();
+            let mut result = self.updated_for(id);
             result.push(Outcome::Pick(owner, purpose.picker(self.serial)));
             return result;
         }
@@ -397,10 +389,9 @@ impl Archives {
             _ => None,
         };
         if let Some(job) = job {
-            let install = view.install;
-            self.start_exchange(install, job);
+            self.start_exchange(id, job);
         }
-        self.updated()
+        self.updated_for(id)
     }
 
     pub(super) fn start_exchange(&mut self, id: Uuid, job: Job) {
@@ -411,13 +402,16 @@ impl Archives {
         else {
             return;
         };
-        if view.running.is_some() || self.exchange_worker.is_some() {
-            view.status = "上一项存档操作仍在退出，请稍后重试".into();
+        if view.running.is_some()
+            || self.exchange_workers.contains_key(&id)
+            || self.exchange_workers.len() >= MAX_EXCHANGE_WORKERS
+        {
+            view.status = "存档传输仍在进行，请稍后重试".into();
             return;
         }
         self.serial = self.serial.saturating_add(1);
         let serial = self.serial;
-        self.exchange_worker = Some(serial);
+        self.exchange_workers.insert(id, serial);
         self.workers.insert(serial, (view.install, job.writes()));
         view.running = Some(serial);
         view.exchange.state = Some(Step::Working(job.description(), Instant::now()));
@@ -430,7 +424,7 @@ impl Archives {
         let policy = view.policy.clone();
         let send = self.send.clone();
         let cancel = Cancellation::default();
-        view.read_cancel = Some(cancel.clone());
+        view.read_cancel = (!job.writes()).then(|| cancel.clone());
         std::thread::spawn(move || {
             let result = SaveStore::open(&root)
                 .and_then(|store| {
@@ -463,10 +457,10 @@ impl Archives {
     }
 
     pub(super) fn exchange_done(&mut self, event: WorkerEvent) -> Vec<Outcome> {
-        if self.exchange_worker != Some(event.serial) {
+        if self.exchange_workers.get(&event.install) != Some(&event.serial) {
             return Vec::new();
         }
-        self.exchange_worker = None;
+        self.exchange_workers.remove(&event.install);
         let changed = event
             .result
             .as_ref()
@@ -483,6 +477,7 @@ impl Archives {
             view.running = None;
             view.read_cancel = None;
             view.exchange.page = 0;
+            view.status.clear();
             match event.result {
                 Ok(work) => {
                     if let Some(complete) = work.exchange {
@@ -523,27 +518,28 @@ impl Archives {
     }
 
     pub fn exchange_tick(&mut self) -> Vec<Outcome> {
-        let Some(worker) = self.exchange_worker else {
-            return Vec::new();
-        };
-        let Some(&(id, _)) = self.workers.get(&worker) else {
-            return Vec::new();
-        };
-        let Some(view) = self
-            .views
-            .get_mut(&id)
-            .filter(|v| v.running == Some(worker))
-        else {
-            return Vec::new();
-        };
-        if !matches!(view.exchange.state, Some(Step::Working(_, since)) if since.elapsed() > WAIT_LIMIT)
-        {
-            return Vec::new();
+        let mut expired = Vec::new();
+        for (&id, &worker) in &self.exchange_workers {
+            let Some(view) = self.views.get_mut(&id).filter(|v| v.running == Some(worker)) else {
+                continue;
+            };
+            let Some(Step::Working(_, since)) = view.exchange.state else {
+                continue;
+            };
+            if !view.status.is_empty() || since.elapsed() <= WAIT_LIMIT {
+                continue;
+            }
+            if view.read_cancel.is_some() {
+                reset_exchange(view);
+                view.exchange.state = Some(Step::Menu);
+                view.status = "读取等待超时。挂载仍可能在返回，请稍后重新核对。".into();
+            } else {
+                // Keep the committed worker attached until its real receipt.
+                view.status = "正在等待存档写入完成，可先返回。".into();
+            }
+            expired.push(id);
         }
-        reset_exchange(view);
-        view.exchange.state = Some(Step::Menu);
-        view.status = "读取或发布等待超时。挂载仍可能在返回，请稍后重新核对。".into();
-        self.updated_for(id)
+        expired.into_iter().flat_map(|id| self.updated_for(id)).collect()
     }
 }
 
@@ -914,10 +910,9 @@ pub(super) fn render(view: &View, mut page: Page) -> Page {
     page.push(
         button(
             "exchange-back",
-            if matches!(
-                step,
-                Step::Working(..) | Step::Export(..) | Step::Import(..) | Step::Restore(..)
-            ) {
+            if matches!(step, Step::Export(..) | Step::Import(..) | Step::Restore(..))
+                || (matches!(step, Step::Working(..)) && view.read_cancel.is_some())
+            {
                 "取消"
             } else {
                 "返回"

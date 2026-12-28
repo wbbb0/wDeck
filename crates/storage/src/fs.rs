@@ -156,6 +156,23 @@ pub(crate) fn mount_id(fd: BorrowedFd<'_>) -> io::Result<u64> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "mount identity unavailable"))
 }
 
+/// Bounded snapshot of the current mount namespace. Includes bind mounts
+/// that do not produce inotify events in the directory they cover.
+pub(crate) fn mount_snapshot() -> io::Result<(Vec<u8>, [u8; 32])> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    const MOUNTINFO_BYTES: u64 = 2 * 1024 * 1024;
+    let mut table = Vec::new();
+    File::open("/proc/self/mountinfo")?
+        .take(MOUNTINFO_BYTES + 1)
+        .read_to_end(&mut table)?;
+    if table.is_empty() || table.len() as u64 > MOUNTINFO_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let epoch = Sha256::digest(&table).into();
+    Ok((table, epoch))
+}
+
 fn with_mount<T>(file: &File, f: impl FnOnce(MountRecord<'_>) -> io::Result<T>) -> io::Result<T> {
     use std::io::Read;
     let id = mount_id(file.as_fd())?;

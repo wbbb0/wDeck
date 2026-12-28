@@ -248,6 +248,16 @@ impl Tasks {
             && self.ids.get("steam") == Some(&w.app_id)
             && self.owner(w) == Some("steam")
     }
+    pub(super) fn dialogs<'a>(&'a self, task: &'a str) -> impl Iterator<Item = &'a WindowInfo> {
+        self.windows
+            .iter()
+            .filter(move |w| w.dialog() && !w.override_redirect && self.candidate(w) == Some(task))
+    }
+    pub(super) fn sole_dialog<'a>(&'a self, task: &'a str) -> Option<&'a WindowInfo> {
+        let mut dialogs = self.dialogs(task);
+        let dialog = dialogs.next()?;
+        dialogs.next().is_none().then_some(dialog)
+    }
     pub fn close_dialog(&self, task: &str, parent: u32) -> Option<u32> {
         // WM_DELETE can map a confirmation without moving X keyboard focus.
         // A different task's dialog, a menu or an unrelated modal must not
@@ -428,7 +438,7 @@ pub(crate) mod tests {
         pending.insert("app:files".into(), std::time::Instant::now());
         check(&tasks, &pending, false);
     }
-    fn steam_record() -> Record {
+    pub(crate) fn steam_record() -> Record {
         Record {
             install: wdeck_workflow::Installation {
                 native_id: None,

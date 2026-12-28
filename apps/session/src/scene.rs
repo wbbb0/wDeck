@@ -242,51 +242,51 @@ fn role_of(task: &str) -> Option<Role> {
     }
 }
 
-// _NET_ACTIVE_WINDOW is only a hint. A pinned desktop client can ask to
-// activate a sibling without ever retaining X keyboard focus. Require two
-// live, ordinary windows of the very same verified foreground process.
+// An activation hint can only refer to the current pinned scene. A suspended
+// native menu must additionally prove the source of its own focus handoff.
+fn activation_scene(focus: &Focus, request: platform::Activation) -> Option<&Scene> {
+    let scene = focus.current.as_ref()?;
+    let base = &scene.base;
+    if focus.phase != Phase::Idle
+        || focus.closing.is_some()
+        || (focus.confirmed && request.generation != focus.compositor)
+        || base.window != request.base
+        || base.app_id != request.app_id
+        || base.window == request.window
+        || base.app_id == 0
+        || scene.layer.as_ref().is_some_and(|l| !l.passthrough())
+    {
+        return None;
+    }
+    Some(scene)
+}
+
 fn requested_sibling(
     focus: &focus::Focus,
     guard: &FocusGuard,
     tasks: &Tasks,
     request: platform::Activation,
 ) -> Option<Target> {
-    let scene = focus.current.as_ref()?;
-    let base = &scene.base;
-    let window = request.window;
-    if focus.phase != Phase::Idle
-        || focus.closing.is_some()
-        || base.role.is_some()
-        || base.window != request.base
-        || base.app_id != request.app_id
-        || base.window == window
-        || base.app_id == 0
-        || tasks.install(&base.task).is_some()
-        || base.task.starts_with("window:")
-        || scene.layer.as_ref().is_some_and(|l| !l.passthrough())
-    {
+    let base = &activation_scene(focus, request)?.base;
+    if base.role.is_some() || base.task.starts_with("window:") {
         return None;
     }
-    let ordinary = |xid| {
+    let owned = |xid| {
         tasks.windows.iter().find(|w| {
             w.window == xid
                 && w.mapped
                 && !w.overlay
-                && w.kind == platform::WindowKind::Normal
-                && !w.dialog()
-                && w.supports_delete
                 && !tasks.ephemeral(w)
-                && w.app_id == base.app_id
                 && tasks.owner(w) == Some(&base.task)
         })
     };
-    let parent = ordinary(base.window)?;
-    let child = ordinary(window)?;
-    if focus.confirmed {
-        if request.generation != focus.compositor {
-            return None;
-        }
-    } else {
+    let window = request.window;
+    let parent = owned(base.window)?;
+    let child = owned(window)?;
+    if parent.app_id != base.app_id || parent.dialog() {
+        return None;
+    }
+    if !focus.confirmed {
         // Only the menu which suspended this exact foreground scene can
         // replace its recovery target. Do not re-enable the old input lease.
         let menu = guard.menu.as_ref()?;
@@ -305,7 +305,26 @@ fn requested_sibling(
             return None;
         }
     }
-    (child.pid == parent.pid && child.start_time == parent.start_time).then(|| Target {
+    // A direct transient can belong to another verified process in the same
+    // task. It can inherit the base AppID, never replace a conflicting one.
+    let eligible = if child.dialog() {
+        child.transient_for == Some(parent.window)
+            && [0, base.app_id].contains(&child.app_id)
+            && tasks
+                .sole_dialog(&base.task)
+                .is_some_and(|w| w.window == window)
+    } else {
+        tasks.install(&base.task).is_none()
+            && parent.kind == platform::WindowKind::Normal
+            && parent.supports_delete
+            && child.kind == platform::WindowKind::Normal
+            && child.supports_delete
+            && child.app_id == base.app_id
+            && child.pid == parent.pid
+            && child.start_time == parent.start_time
+            && tasks.dialogs(&base.task).next().is_none()
+    };
+    eligible.then(|| Target {
         window,
         ..base.clone()
     })
@@ -717,19 +736,10 @@ impl Core {
             // A game launch can require a decision in the managed launcher
             // before any game process exists. Give only its verified window
             // the normal focus handoff, without completing the game's launch.
-            if scene.layer.is_none()
-                && scene.base.role == Some(Role::Home)
-                && self.launch_steam_prompt(&w)
-            {
-                return self.request_focus(Scene {
-                    base: Target {
-                        task: "steam".into(),
-                        role: None,
-                        window: w.window,
-                        app_id: w.app_id,
-                    },
-                    layer: None,
-                });
+            if scene.layer.is_none() && scene.base.role == Some(Role::Home) {
+                if let Some(base) = self.launch_steam_prompt(w.window) {
+                    return self.request_focus(Scene { base, layer: None });
+                }
             }
         }
         if self
@@ -1166,6 +1176,24 @@ impl Core {
         }
         Ok(())
     }
+    fn activation_target(&mut self, request: platform::Activation) -> Option<Target> {
+        if self
+            .focus
+            .base()
+            .is_some_and(|base| base.role == Some(Role::Home))
+        {
+            let scene = activation_scene(&self.focus, request)?;
+            if !self.focus.confirmed
+                || !owns_scene(&self.ui, &self.tasks, scene, &self.tasks.windows)
+                || self.tasks.sole_dialog("steam")?.window != request.window
+            {
+                return None;
+            }
+            return self.launch_steam_prompt(request.window);
+        }
+        requested_sibling(&self.focus, &self.focus_guard, &self.tasks, request)
+    }
+
     pub(super) fn display(&mut self, msg: X) -> Result<()> {
         let activation = match &msg {
             X::ActivationRequested { request, .. } => Some(*request),
@@ -1199,7 +1227,6 @@ impl Core {
                 }
                 self.run.observe_windows(procs);
                 self.ready_window()?;
-                self.find_launch()?;
                 // The same inventory can also retire the native menu. Resolve
                 // the client's choice before defaulting back to the parent.
                 if let Some(request) = activation.filter(|_| {
@@ -1209,13 +1236,14 @@ impl Core {
                         && !self.switching.blocks_commands()
                         && self.waiting.is_none()
                 }) {
-                    if let Some(base) =
-                        requested_sibling(&self.focus, &self.focus_guard, &self.tasks, request)
-                            .filter(|base| !self.ending_task(&base.task))
+                    if let Some(base) = self
+                        .activation_target(request)
+                        .filter(|base| !self.ending_task(&base.task))
                     {
                         self.request_focus(Scene { base, layer: None })?;
                     }
                 }
+                self.find_launch()?;
                 if self
                     .focus_guard
                     .recovery
@@ -2530,7 +2558,7 @@ mod tests {
                 4 => invalid.kind = platform::WindowKind::Menu,
                 5 => invalid.kind = platform::WindowKind::Tooltip,
                 6 => invalid.modal = true,
-                7 => invalid.transient_for = Some(main.window),
+                7 => invalid.transient_for = Some(main.window + 99),
                 8 => invalid.overlay = true,
                 _ => invalid.supports_delete = false,
             }
@@ -2544,9 +2572,28 @@ mod tests {
         };
         tasks.windows[1].pid = other.pid;
         tasks.groups.insert("background".into(), vec![other]);
+        tasks.windows[1].transient_for = Some(main.window);
         assert!(request(&focus, &tasks).is_none());
         tasks.groups.remove("background");
         tasks.groups.get_mut(task).unwrap().push(other);
+        assert_eq!(request(&focus, &tasks), Some(sibling.window));
+        tasks.windows[1].app_id = 0;
+        assert_eq!(request(&focus, &tasks), Some(sibling.window));
+        tasks.windows[1].app_id = main.app_id + 1;
+        assert!(request(&focus, &tasks).is_none());
+        tasks.windows[1].app_id = main.app_id;
+        tasks.windows[1].kind = platform::WindowKind::Menu;
+        assert!(request(&focus, &tasks).is_none());
+        tasks.windows[1].kind = platform::WindowKind::Dialog;
+        tasks.windows.push(WindowInfo {
+            window: sibling.window + 1,
+            ..tasks.windows[1].clone()
+        });
+        assert!(request(&focus, &tasks).is_none());
+        tasks.windows.pop();
+        tasks.windows[1].transient_for = None;
+        assert!(request(&focus, &tasks).is_none());
+        tasks.windows[1].kind = platform::WindowKind::Normal;
         assert!(request(&focus, &tasks).is_none());
         tasks.windows[1].pid = owner.pid;
         tasks.groups.insert("other".into(), vec![owner]);

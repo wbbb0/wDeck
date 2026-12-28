@@ -17,8 +17,8 @@ client, send, expect, card, xd = (
 )
 
 
-def hud(layout="horizontal", dock="top_left", fps=600):
-    return {"Hud": dict(layout=layout, items=["fps", "gpu", "battery"], dock=dock,
+def hud(layout="horizontal", dock="top_left", fps=600, keyboard=None):
+    return {"Hud": dict(layout=layout, items=["fps", "gpu", "battery"], dock=dock, keyboard=keyboard,
                         sample=dict(fps_tenths=fps, gpu_percent=0, frame_us=16667,
                                     intervals_us=[17021, 15542, 19001, 16910]))}
 
@@ -70,6 +70,19 @@ def shell(binary, tmp):
             assert not difference(first, shot(link, 9))
             send(link, hud(dock="bottom_right"))
             bottom = shot(link, 10)
+            # A built-in editor in another process only publishes its occupied
+            # edge. It must not open a second keyboard on the passive host.
+            send(link, hud(dock="bottom_right", keyboard="bottom"))
+            remote = difference(blank, shot(link, 20))
+            assert remote and remote[3] < blank.height / 2, remote
+            send(link, hud(dock="bottom_right", keyboard="top"))
+            assert not difference(bottom, shot(link, 21))
+            send(link, hud(keyboard="top"))
+            remote = difference(blank, shot(link, 22))
+            assert remote and remote[1] > blank.height / 2, remote
+            send(link, hud())
+            assert not difference(first, shot(link, 23))
+            send(link, hud(dock="bottom_right"))
             send(link, {"TouchKeyboard": dict(token=8)})
             moved = shot(link, 11)
             send(link, {"Hud": None})
@@ -98,6 +111,11 @@ def switcher(binary, tmp):
         changed = difference(original, overlay)
         unit = min(original.width / 960, original.height / 536)
         assert changed and changed[1] > 51 * unit, changed
+        send(link, hud(keyboard="top"))
+        moved = difference(original, shot(link, 24, 1))
+        assert moved and moved[1] > original.height / 2, moved
+        send(link, hud(keyboard="bottom"))
+        assert not difference(overlay, shot(link, 25, 1))
         send(link, hud(fps=123))
         assert difference(overlay, shot(link, 17, 1))
         send(link, {"Hud": None})

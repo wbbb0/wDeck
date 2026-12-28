@@ -4,6 +4,7 @@ export struct HudReading { label: string, value: string, available: bool }
 export struct HudData {
     rows: [HudReading], columns: int, width: float, height: float,
     vertical: bool, curve: image, scale-label: string, right: bool, bottom: bool,
+    editor-visible: bool, editor-top: bool,
 }
 export struct HudRect { x: float, y: float, width: float, height: float }
 export struct HudArea {

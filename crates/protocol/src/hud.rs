@@ -155,12 +155,29 @@ impl HudEditor {
     }
 }
 
+/// The only information about an underlying editor that a passive HUD needs.
+/// This describes a painted area and cannot authorize keyboard input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyboardEdge {
+    Top,
+    Bottom,
+}
+
+impl KeyboardEdge {
+    pub fn shown(visible: bool, top: bool) -> Option<Self> {
+        visible.then_some(if top { Self::Top } else { Self::Bottom })
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HudView {
     pub layout: HudLayout,
     pub items: Vec<HudItem>,
     pub dock: HudDock,
     pub sample: HudSample,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard: Option<KeyboardEdge>,
 }
 
 #[cfg(test)]
@@ -186,11 +203,29 @@ mod tests {
     }
 
     #[test]
+    fn old_editor_messages_default_to_the_bottom_and_hidden_has_no_edge() {
+        use crate::Command;
+        let old = r#"{"Editor":{"token":9,"visible":true}}"#;
+        let Command::Editor { visible, top, .. } = serde_json::from_str(old).unwrap() else {
+            panic!("expected editor");
+        };
+        assert_eq!(KeyboardEdge::shown(visible, top), Some(KeyboardEdge::Bottom));
+        assert_eq!(KeyboardEdge::shown(true, true), Some(KeyboardEdge::Top));
+        assert_eq!(KeyboardEdge::shown(false, true), None);
+        let close = Command::Editor { token: 0, visible: false, top: false };
+        assert_eq!(
+            serde_json::to_value(close).unwrap(),
+            serde_json::json!({"Editor":{"token":0,"visible":false}})
+        );
+    }
+
+    #[test]
     fn hud_projection_and_clear_round_trip_without_an_editing_permit() {
         let view = HudView {
             layout: HudLayout::Vertical,
             items: vec![HudItem::Gpu, HudItem::Cpu],
             dock: HudDock::BottomLeft,
+            keyboard: Some(KeyboardEdge::Top),
             sample: HudSample::default(),
         };
         for expected in [Some(Box::new(view)), None] {

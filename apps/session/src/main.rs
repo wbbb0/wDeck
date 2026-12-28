@@ -494,6 +494,7 @@ impl Core {
         let status = Status {
             auto_keyboard: keyboard.auto,
             keyboard_routing: managed,
+            hud_enabled: hud.enabled,
             clock,
             weekday,
             ..Default::default()
@@ -725,6 +726,7 @@ impl Core {
             .sidebar_minutes(&self.focus, Instant::now());
         s.auto_keyboard = self.control.keyboard.auto;
         s.keyboard_routing = self.managed;
+        s.hud_enabled = self.hud_enabled();
         s.bottom_keyboard =
             self.control.keyboard.auto_bottom() && self.ui.window(Role::Bottom).is_some();
         s.has_warnings = self.monitor.warnings.visible();

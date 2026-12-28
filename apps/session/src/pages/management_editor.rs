@@ -100,7 +100,7 @@ impl Core {
         revision: u64,
         key: String,
         token: u64,
-        visible: bool,
+        keyboard: Option<KeyboardEdge>,
     ) -> Result<()> {
         let Some(client) = self.ui.epoch(role) else { return Ok(()) };
         let grant = Grant {
@@ -110,12 +110,22 @@ impl Core {
             return Ok(());
         }
         if revision == 0 {
-            if grant.key.is_empty() && !visible && self.pages.release_management_editor(&grant) {
+            if !grant.key.is_empty() || keyboard.is_some() {
+                return Ok(());
+            }
+            if self.managed {
+                if !self.pages.release_management_editor(&grant) {
+                    return Ok(());
+                }
                 self.editor_target(role, 0, false)?;
             }
+            self.release_editor_bounds(role, token)?;
         } else if self.editor_field_live(&grant) {
-            self.pages.management_editor = Some(grant);
-            self.editor_target(role, token, visible)?;
+            if self.managed {
+                self.pages.management_editor = Some(grant);
+                self.editor_target(role, token, keyboard.is_some())?;
+            }
+            self.editor_bounds(role, token, keyboard)?;
         }
         Ok(())
     }

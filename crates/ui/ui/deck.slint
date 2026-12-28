@@ -11,7 +11,7 @@ import {OrderedList} from "ordered-list.slint";
 import {EditorTabs} from "editor-tabs.slint";
 import {Sheet,Document} from "sheet.slint";
 import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect} from "theme.slint";
-import {Keycap, Editor, PrimaryKeyboard, TouchPanel, WordBar} from "keyboard.slint";
+import {Keycap, Editor, PrimaryKeyboard, TouchPanel, WordBar, KeyboardMotion} from "keyboard.slint";
 export {WordBar}
 import {Sidebar,Switcher,TaskArt,ReaderCard} from "layers.slint";
 import {NoticeContent, NoticeBody} from "notice.slint";
@@ -287,18 +287,13 @@ export component Deck inherits Window {
     // Keep one motion timeline across the live keyboard and the sidebar's
     // inert copy. Neither the visual tail nor its position grants input.
     private property <bool> keyboard-shown: keyboard-live || keyboard-backdrop;
-    out property <float> keyboard-progress: keyboard-shown ? 1 : 0;
-    animate keyboard-progress {
-        duration: Palette.reduced ? 0ms : root.keyboard-shown ? 175ms : 125ms;
-        easing: cubic-bezier(0.2,0.78,0.23,1);
+    local-motion := KeyboardMotion {
+        screen-height:root.height; panel-height:root.keyboard-height;
+        shown:root.keyboard-shown; top:root.keyboard-top;
     }
-    out property <float> keyboard-dock: keyboard-top ? 1 : 0;
-    animate keyboard-dock {
-        duration: Palette.reduced || root.keyboard-progress<=0 ? 0ms : 195ms;
-        easing: cubic-bezier(0.22,0.75,0.22,1);
-    }
-    out property <length> keyboard-y: (self.height - keyboard-height)*(1 - keyboard-dock)
-        + keyboard-height*(1 - keyboard-progress)*(1 - 2*keyboard-dock);
+    out property <float> keyboard-progress: local-motion.progress;
+    out property <float> keyboard-dock: local-motion.dock;
+    out property <length> keyboard-y: local-motion.position;
     private property <bool> keyboard-settled: keyboard-progress>=1
         && (keyboard-top ? keyboard-dock>=1 : keyboard-dock<=0);
     in property <bool> keyboard;
@@ -459,6 +454,10 @@ export component Deck inherits Window {
                 ? (1 - root.enter-progress)*TaskGrid.entry-shift/Palette.u : 0);
         private property <float> controls: root.task-grid && root.switcher-data.total>0
             ? (TaskGrid.card-top + TaskGrid.close-inset + TaskGrid.close-size)/Palette.u : 0;
+        editor-motion := KeyboardMotion {
+            screen-height:root.height; panel-height:root.keyboard-height;
+            shown:root.hud.editor-visible; top:root.hud.editor-top;
+        }
         private property <HudRect> bounds: root.hud-position({
             width: root.view-w, height: root.full-h,
             panel-width: root.hud.width, panel-height: root.hud.height,
@@ -468,6 +467,8 @@ export component Deck inherits Window {
                 {x: 0, y: root.full-h - self.footer, width: root.view-w, height: self.footer},
                 {x: 0, y: root.keyboard-y / Palette.u, width: root.view-w,
                     height: root.keyboard-progress > 0 ? root.keyboard-height / Palette.u : 0},
+                {x: 0, y: editor-motion.position / Palette.u, width: root.view-w,
+                    height: editor-motion.progress > 0 ? root.keyboard-height / Palette.u : 0},
                 {x: (root.view-w - self.dialog) / 2, y: 0, width: self.dialog, height: root.full-h},
                 {x: root.view-w - self.notice, y: 0, width: self.notice,
                     height: root.toast-visible ? (Palette.notice-height + Palette.notice-margin) / Palette.u : 0},

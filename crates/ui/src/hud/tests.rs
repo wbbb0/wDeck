@@ -5,6 +5,7 @@ fn view(layout: HudLayout) -> HudView {
         layout,
         items: HudItem::ALL.to_vec(),
         dock: HudDock::TopLeft,
+        keyboard: None,
         sample: HudSample::default(),
     }
 }
@@ -107,6 +108,22 @@ fn hidden_metrics_do_not_refresh_the_panel() {
         wdeck_protocol::Event::Hud(None),
     ] {
         assert_eq!(event.frame_content(42), 42);
+    }
+}
+
+#[test]
+fn changing_only_the_underlying_keyboard_moves_the_panel_without_changing_the_sample() {
+    let mut v = view(HudLayout::Vertical);
+    let mut last = v.clone();
+    for edge in [Some(KeyboardEdge::Bottom), Some(KeyboardEdge::Top), None] {
+        v.keyboard = edge;
+        assert!(!same_display(&last, &v));
+        assert!(same_readings(&last, &v));
+        assert_eq!(history(&last), history(&v));
+        let panel = project(&v);
+        assert_eq!(panel.editor_visible, edge.is_some());
+        assert_eq!(panel.editor_top, edge == Some(KeyboardEdge::Top));
+        last = v.clone();
     }
 }
 

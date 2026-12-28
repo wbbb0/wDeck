@@ -52,8 +52,10 @@ def exercise(link, role):
         write(link, {"EditorKey": dict(token=token, sequence=sequence, code=code,
                                       ctrl=False, alt=False, shift=False)})
 
-    def editor(task, revision):
+    def editor(task, revision, top=None):
         binding = command()["ManagementEditor"]
+        if top is not None:
+            assert binding["visible"] and binding.get("top", False) == top, binding
         assert binding["task"] == task, binding
         assert binding["revision"] == revision, binding
         assert binding["field"] == ("name" if revision else ""), binding
@@ -72,7 +74,8 @@ def exercise(link, role):
         reply(link, "FrameReady", frame)
         write(link, {"CommitFrame": frame} if commit else {"CancelFrame": target})
 
-    write(link, {"Hello": dict(role={"app": role}, theme={}, status=dict(keyboard_routing=True))})
+    write(link, {"Hello": dict(role={"app": role}, theme={},
+                               status=dict(keyboard_routing=True, hud_enabled=True))})
     window = command()["Online"]["window"]
     smoke["xd"]("windowfocus", "--sync", window)
     activate(1, A, page(A, 1, "row-30"))
@@ -84,7 +87,12 @@ def exercise(link, role):
 
     activate(2, B, page(B, 2, "name"))
     nav("a")
-    old = editor(B, 2)
+    old = editor(B, 2, top=False)
+    # Move the local editor twice. The identity, task and field stay fixed.
+    nav("down", "down", "right", "right", "a")
+    assert editor(B, 2, top=True) == old
+    nav("a")
+    assert editor(B, 2, top=False) == old
     key(old, 1, "x")
     fence()
     write(link, {"SuspendPage": dict(revision=2)})

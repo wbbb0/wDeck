@@ -199,6 +199,9 @@ impl Context {
             Some(PopupAction::Move) => {
                 self.keyboard.cancel_touch();
                 self.w.set_keyboard_top(!self.w.get_keyboard_top());
+                if self.status.hud_enabled {
+                    self.publish_editor();
+                }
             }
             Some(PopupAction::Hide) if self.cancel_word() => {}
             Some(PopupAction::Hide) => self.editor_keyboard(false),

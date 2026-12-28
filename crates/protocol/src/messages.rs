@@ -154,6 +154,8 @@ pub enum Command {
     Editor {
         token: u64,
         visible: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        top: bool,
     },
     /// Window-scoped, independent of the editor's focus and input lease.
     PrivateSurface(Privacy),
@@ -250,6 +252,8 @@ pub enum Command {
         field: String,
         token: u64,
         visible: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        top: bool,
     },
     Quick,
     Home,

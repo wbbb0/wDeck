@@ -246,8 +246,8 @@ impl Core {
             return Ok(());
         }
         match msg.command {
-            Command::ManagementEditor { task, revision, field, token, visible } if r.is_management() => {
-                self.management_editor(r, task, revision, field, token, visible)?;
+            Command::ManagementEditor { task, revision, field, token, visible, top } if r.is_management() => {
+                self.management_editor(r, task, revision, field, token, KeyboardEdge::shown(visible, top))?;
             }
             Command::ManagementReturn { revision, target } if r.is_management() && r != pages::SETTINGS => {
                 self.tool_return(r, revision, target)?;
@@ -255,11 +255,14 @@ impl Core {
             Command::SettingsReturn { revision, target } if r == pages::SETTINGS => {
                 self.settings_return(revision, target)?;
             }
-            Command::Editor { token, visible } if !r.is_management() => {
-                self.editor_target(r, token, visible)?;
-                if r == Role::Import && token == 0 {
-                    self.refresh_import()?;
+            Command::Editor { token, visible, top } if !r.is_management() => {
+                if self.managed {
+                    self.editor_target(r, token, visible)?;
+                    if r == Role::Import && token == 0 {
+                        self.refresh_import()?;
+                    }
                 }
+                self.editor_bounds(r, token, KeyboardEdge::shown(visible, top))?;
             }
             Command::Home => self.home_shortcut()?,
             Command::ShowHome if r == Role::Switcher => self.show_home()?,

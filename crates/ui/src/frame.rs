@@ -421,7 +421,7 @@ mod settings_tests {
             ..Gate::default()
         };
         let register = |revision, token| Command::ManagementEditor {
-            task: "settings:1".into(), revision, field: "bottom.seconds".into(), token, visible: true,
+            task: "settings:1".into(), revision, field: "bottom.seconds".into(), token, visible: true, top: true,
         };
         let edit = Edit::Field {
             revision: 23,
@@ -442,7 +442,7 @@ mod settings_tests {
         assert!(!gate.take_management_editor(Some(&edit), 51, Some(23)));
         assert!(gate.outgoing(register(23, 50)).is_none());
         assert!(gate.outgoing(Command::ManagementEditor {
-            task: "settings:1".into(), revision: 0, field: String::new(), token: 50, visible: false,
+            task: "settings:1".into(), revision: 0, field: String::new(), token: 50, visible: false, top: false,
         }).is_none());
         assert!(!gate.take_management_editor(Some(&edit), 50, Some(23)));
         assert!(gate.outgoing(register(23, 50)).is_none());
@@ -452,7 +452,7 @@ mod settings_tests {
         // A recycled host can see the same edit key and token in two tasks.
         assert!(gate.outgoing(Command::ManagementEditor {
             task: "settings:2".into(), revision: 23, field: "bottom.seconds".into(),
-            token: 50, visible: true,
+            token: 50, visible: true, top: false,
         }).is_none());
         assert!(!gate.take_management_editor(Some(&edit), 50, Some(23)));
         let conflicted = Edit::Field {

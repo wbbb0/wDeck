@@ -304,9 +304,10 @@ impl Core {
     }
 
     pub(super) fn archive_visible(&self, owner: wdeck_archive_ui::ViewRef) -> bool {
-        self.pages.archive == Some(owner)
-            && self.pages.view(Role::Home)
-                == Some(crate::pages::View::Saves(owner.install.to_string()))
+        self.management_install(crate::pages::SAVES) == Some(owner.install)
+            && self.pages.archive == Some(owner)
+            && self.archives.view_ref(owner.install) == Some(owner)
+            && self.pages.view(crate::pages::SAVES) == Some(View::Saves(owner.install.to_string()))
     }
 
     pub(super) fn archive_selection(
@@ -353,15 +354,19 @@ impl Core {
         }
     }
 
+    pub(super) fn archive_write_ready(&self, id: &str) -> bool {
+        !self.tasks.present(id)
+            && !self.pending_launch.contains_key(id)
+            && !self.dispatched.contains(id)
+            && !self.pending_backups.contains(id)
+            && !self.updater.prevent_sleep()
+            && !self.workflow.busy()
+    }
+
     pub(super) fn exchange_ready(&self, id: &str) -> Result<bool> {
         if !self.archive_available(id)?
             || !self.archive_binding_matches(id)?
-            || self.tasks.present(id)
-            || self.pending_launch.contains_key(id)
-            || self.dispatched.contains(id)
-            || self.pending_backups.contains(id)
-            || self.updater.prevent_sleep()
-            || self.workflow.busy()
+            || !self.archive_write_ready(id)
         {
             return Ok(false);
         }
@@ -390,7 +395,7 @@ impl Core {
             let protected = self.exchange_protected(&g);
             Ok(self
                 .archives
-                .exchange_context(g.install.name, protected)
+                .exchange_context(g.install.id, g.install.name, protected)
                 .unwrap_or(page))
         } else {
             self.archives.detached_view(&self.db, Uuid::parse_str(id)?)

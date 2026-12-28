@@ -27,6 +27,7 @@ use super::*;
 pub(super) use quick_layout::QuickLayout;
 pub(super) const SETTINGS: Role = Role::App(ManagementKind::Settings);
 pub(super) const STORAGE: Role = Role::App(ManagementKind::Storage);
+pub(super) const SAVES: Role = Role::App(ManagementKind::Saves);
 use wdeck_device::{AudioStatus, PairingScope};
 use wdeck_layouts::LayoutEffect;
 
@@ -383,6 +384,8 @@ pub(super) struct Pages {
     settings_back: Option<u64>,
     // Client identity and focus generation are checked before dispatch.
     settings_editor: Option<(u64, u64, String)>,
+    // Only the projection currently granted to the shared Saves window.
+    // Other instances keep their own draft and generation in Archives.
     pub(super) archive: Option<wdeck_archive_ui::ViewRef>,
 }
 
@@ -635,7 +638,8 @@ impl Pages {
     }
     fn authorize(&self, r: Role, revision: u64, key: &str, value: &str) -> Option<(View, u64)> {
         let p = self.permits.get(&r)?;
-        if p.scope.as_ref().is_some_and(|scope| !scope.live())
+        if matches!(p.view, View::Saves(_)) != (r == SAVES)
+            || p.scope.as_ref().is_some_and(|scope| !scope.live())
             || self.view(r).as_ref() != Some(&p.view)
         {
             return None;
@@ -979,9 +983,19 @@ impl Core {
                 let effect = self.layouts.back(&self.db)?;
                 self.layout_result(effect)
             }
-            Some(View::Saves(_)) if self.pages.archive.is_none() => self.pop(role),
-            Some(View::Saves(_)) => {
-                let out = self.archives.back();
+            Some(View::Saves(id)) => {
+                if role != SAVES
+                    || self.management_install(role) != Some(uuid::Uuid::parse_str(&id)?)
+                {
+                    return Ok(());
+                }
+                let Some(owner) = self.pages.archive else {
+                    return self.return_from_management(role);
+                };
+                if !self.archive_visible(owner) {
+                    return Ok(());
+                }
+                let out = self.archives.back(owner);
                 self.save_result(out)
             }
             Some(View::Repair(id)) => self.repair_back(id),
@@ -1155,9 +1169,14 @@ impl Core {
                 }
             }
             View::Saves(id) => {
+                let install = uuid::Uuid::parse_str(id)?;
+                ensure!(
+                    r == SAVES && self.management_install(r) == Some(install),
+                    "wrong Saves instance"
+                );
                 if self.archive_available(id)? {
                     let page = self.archive_page(id)?;
-                    self.pages.archive = self.archives.current_ref();
+                    self.pages.archive = self.archives.view_ref(install);
                     page
                 } else {
                     self.pages.archive = None;
@@ -1649,6 +1668,11 @@ impl Core {
                 if key == "back" {
                     return self.back(r);
                 }
+                let Some(owner) = self.pages.archive.filter(|&owner| {
+                    self.archive_visible(owner) && self.archives.current_revision(owner, inner)
+                }) else {
+                    return Ok(());
+                };
                 if !self.archive_available(id)? || !self.archive_binding_matches(id)? {
                     self.inform("游戏或存档配置已变化，请重新核对");
                     return self.render_page(r);
@@ -1660,28 +1684,21 @@ impl Core {
                     self.inform("请退出此游戏并完成相关文件操作，再重新核对存档");
                     return self.render_page(r);
                 }
-                if key == "change-confirm" {
+                if matches!(key, "change-confirm" | "restore-confirm" | "recover" | "snapshot") {
                     let scope = self
                         .game(id)
                         .ok()
                         .map(|g| self.clear_scope(&g))
                         .transpose()?
                         .flatten();
-                    if !self
-                        .archives
-                        .clearance_matches(uuid::Uuid::parse_str(id)?, scope.as_ref())
-                        || self.tasks.present(id)
-                        || self.pending_launch.contains_key(id)
-                        || self.dispatched.contains(id)
-                        || self.pending_backups.contains(id)
-                        || self.updater.prevent_sleep()
-                        || self.workflow.busy()
+                    if !self.archives.clearance_matches(owner.install, scope.as_ref())
+                        || !self.archive_write_ready(id)
                     {
                         self.inform("游戏或文件操作状态已变化，请重新核对");
                         return self.render_page(r);
                     }
                 }
-                let outcome = self.archives.edit(&self.db, inner, key, value)?;
+                let outcome = self.archives.edit(&self.db, owner, inner, key, value)?;
                 self.save_result(outcome)
             }
             View::Device(section) => {

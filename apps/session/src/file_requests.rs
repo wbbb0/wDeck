@@ -417,7 +417,9 @@ impl Core {
             Step::Root => self.pages.contains_view(owner.role, &View::Storage),
             Step::Repair { draft, purpose } => self.repair.picker_matches(draft, purpose),
             Step::Transfer { install, purpose } => self.transfers.picker_matches(install, purpose),
-            Step::Archive { view, purpose } => self.archives.picker_owner(purpose) == Some(view),
+            Step::Archive { view, purpose } => {
+                owner.role == pages::SAVES && self.archives.picker_owner(purpose) == Some(view)
+            }
             Step::Steam(purpose) => {
                 self.pages.contains_view(owner.role, &View::SteamList)
                     && self.steam_list_picker_matches(purpose)

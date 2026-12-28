@@ -985,8 +985,7 @@ impl Core {
             }
             GameAction::Details => self.push(home, View::Details(id.into()))?,
             GameAction::Profile => self.push(home, View::Layout(Some(id.into())))?,
-            GameAction::Saves if r.steam.is_none() => self.push(home, View::Saves(id.into()))?,
-            GameAction::Saves => self.inform("Steam 游戏使用客户端管理的存档"),
+            GameAction::Saves => self.open_saves(&r)?,
             GameAction::Favorite => {
                 r.favorite = !r.favorite;
                 self.save_game(&r)?;
@@ -1718,6 +1717,18 @@ impl Core {
         self.cards();
         self.refresh_import()
     }
+    pub(super) fn open_saves(&mut self, game: &db::Record) -> Result<()> {
+        if game.steam.is_some() {
+            self.inform("Steam 游戏使用客户端管理的存档");
+            return Ok(());
+        }
+        self.open_management(
+            ManagementKind::Saves,
+            Some(game.install.id),
+            Some(View::Saves(game.id())),
+        )
+    }
+
     pub(super) fn save_result(&mut self, items: Vec<wdeck_archive_ui::Outcome>) -> Result<()> {
         use wdeck_archive_ui::Outcome as S;
         for item in items {
@@ -1726,12 +1737,12 @@ impl Core {
                     if self.archive_visible(owner)
                         && self.archives.current_revision(owner, page.revision)
                     {
-                        self.present(Role::Home, View::Saves(owner.install.to_string()), *page);
+                        self.present(pages::SAVES, View::Saves(owner.install.to_string()), *page);
                     }
                 }
                 S::Close(owner) => {
                     if self.archive_visible(owner) {
-                        self.pop(Role::Home)?;
+                        self.return_from_management(pages::SAVES)?;
                     }
                 }
                 S::Notify(t) => self.banner(t),
@@ -1741,7 +1752,7 @@ impl Core {
                         && self.archives.picker_owner(purpose) == Some(owner)
                     {
                         self.request_file_pick(
-                            Role::Home,
+                            pages::SAVES,
                             file_requests::Step::Archive {
                                 view: owner,
                                 purpose,
@@ -1758,7 +1769,7 @@ impl Core {
     fn refresh_save_summary(&mut self, install: uuid::Uuid) -> Result<()> {
         self.invalidate_usage(install)?;
         let id = install.to_string();
-        for role in [Role::Home, Role::Shell] {
+        for role in [Role::App(ManagementKind::Game), Role::Shell] {
             if self.pages.view(role) == Some(View::Details(id.clone())) {
                 self.render_page(role)?;
             }

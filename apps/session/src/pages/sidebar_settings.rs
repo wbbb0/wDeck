@@ -34,7 +34,6 @@ pub(super) enum Destination {
     Settings(View),
     Game(String),
     Layout(Option<String>),
-    Saves(String),
 }
 
 impl Destination {
@@ -44,13 +43,12 @@ impl Destination {
             Self::Game(id) => (None, View::Game(id)),
             Self::Layout(Some(id)) => (Some(View::Game(id.clone())), View::Layout(Some(id))),
             Self::Layout(None) => (None, View::Layout(None)),
-            Self::Saves(id) => (Some(View::Game(id.clone())), View::Saves(id)),
         })
     }
 
     fn game(&self) -> Option<&str> {
         match self {
-            Self::Game(id) | Self::Layout(Some(id)) | Self::Saves(id) => Some(id),
+            Self::Game(id) | Self::Layout(Some(id)) => Some(id),
             _ => None,
         }
     }
@@ -183,7 +181,6 @@ fn destination(view: &View, action: SidebarAction, owner: Option<String>) -> Opt
             cursor: None,
         }),
         (View::Layout(owner), _) => Destination::Layout(owner.clone()),
-        (View::Saves(id), _) => Destination::Saves(id.clone()),
         _ => return None,
     })
 }
@@ -271,7 +268,6 @@ impl Core {
                     matches!(
                         view,
                         View::Repair(_)
-                            | View::Saves(_)
                             | View::LibraryTransfer(_)
                             | View::SteamList
                     )

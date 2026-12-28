@@ -146,21 +146,30 @@ fn sidebar_actor_layout_cold_entry_hot_switch_and_abandoned_launch() -> Result<(
     core.field(role, draft.revision, "layout.save", String::new())?;
     assert_eq!(core.pages.permits[&role].wire.id, "layout.main");
     confirm(&mut core, home.clone());
-    let intent = uuid::Uuid::new_v4();
+    assert!(core.open_launch_layout(game.install.id, uuid::Uuid::new_v4()).is_err());
+    core.game_action(&id, GameAction::Play)?;
+    let intent = core.monitor.launch_intent.as_ref().context("planned Play")?.id;
+    let cold_epoch = core.focus.epoch;
     core.open_launch_layout(game.install.id, intent)?;
+    assert_eq!(core.focus.epoch, cold_epoch);
     confirm(&mut core, host.clone());
     core.present_management(role, &task)?;
     let chooser = core.pages.permits[&role].wire.clone();
     assert_eq!(chooser.id, "layout.launch");
+    // Preparing the first frame alone does not authorize the write.
+    core.field(role, chooser.revision, "layout.launch", String::new())?;
+    assert!(core.layouts.needs_choice(&core.db, &id)?);
+    core.activated(Scene { base: host.clone(), layer: None })?;
     core.open_launch_layout(game.install.id, intent)?;
     assert_eq!(core.pages.permits[&role].wire.revision, chooser.revision);
     core.request_focus(Scene {
         base: home.clone(),
         layer: None,
     })?;
-    confirm(&mut core, home);
+    assert!(core.monitor.launch_intent.is_none());
+    confirm(&mut core, home.clone());
     core.go(&task)?;
-    confirm(&mut core, host);
+    confirm(&mut core, host.clone());
     core.present_management(role, &task)?;
     let inactive = &core.pages.permits[&role].wire;
     assert_ne!(inactive.revision, chooser.revision);
@@ -169,7 +178,42 @@ fn sidebar_actor_layout_cold_entry_hot_switch_and_abandoned_launch() -> Result<(
     core.field(role, chooser.revision, "layout.launch", String::new())?;
     assert!(core.layouts.needs_choice(&core.db, &id)?);
     assert!(!core.pending_launch.contains_key(&id));
-    assert!(core.pages.layout_call.is_none());
+    assert!(core.monitor.launch_intent.is_none());
+    confirm(&mut core, home.clone());
+    core.game_action(&id, GameAction::Play)?;
+    let next = core.monitor.launch_intent.as_ref().context("new Play")?.id;
+    assert_ne!(next, intent);
+    confirm(&mut core, host.clone());
+    core.present_management(role, &task)?;
+    core.activated(Scene { base: host.clone(), layer: None })?;
+    let revision = core.pages.permits[&role].wire.revision;
+    core.finish_launch_layout(game.install.id, intent, true)?;
+    core.field(role, chooser.revision, "layout.launch", String::new())?;
+    assert!(core.layouts.needs_choice(&core.db, &id)?);
+    assert_eq!(core.monitor.launch_intent.as_ref().map(|call| call.id), Some(next));
+    core.back(role)?;
+    assert!(core.monitor.launch_intent.is_none());
+    assert!(core.layouts.needs_choice(&core.db, &id)?);
+    assert!(core.waiting.as_ref().is_some_and(|(target, ..)| *target == Role::Home));
+    confirm(&mut core, home.clone());
+    core.game_action(&id, GameAction::Play)?;
+    confirm(&mut core, host.clone());
+    core.present_management(role, &task)?;
+    core.activated(Scene { base: host, layer: None })?;
+    let confirmed = core.pages.permits[&role].wire.revision;
+    assert_ne!(confirmed, revision);
+    core.field(role, confirmed, "layout.launch", String::new())?;
+    assert!(!core.layouts.needs_choice(&core.db, &id)?);
+    assert!(!core.pending_launch.contains_key(&id));
+    let resume = core.monitor.launch_intent.as_ref().context("planned Home")?.id;
+    core.finish_launch_layout(game.install.id, resume, true)?;
+    assert_eq!(core.monitor.launch_intent.as_ref().map(|call| call.id), Some(resume));
+    // A new user request for Home cannot impersonate the pending handoff.
+    core.go("home")?;
+    confirm(&mut core, home.clone());
+    core.activated(Scene { base: home, layer: None })?;
+    assert!(core.monitor.launch_intent.is_none());
+    assert!(!core.pending_launch.contains_key(&id));
     core.enter_management_page(role, View::Layout(None))?;
     let restored = &core.pages.permits[&role].wire;
     assert_eq!(restored.fields, draft.fields);
@@ -177,5 +221,62 @@ fn sidebar_actor_layout_cold_entry_hot_switch_and_abandoned_launch() -> Result<(
     core.forget_page_client(role)?;
     core.enter_management_page(role, View::Layout(None))?;
     assert_eq!(core.pages.permits[&role].wire.id, "layout.main");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires isolated X11 and built Home"]
+fn sidebar_actor_launch_dispatches_once_after_the_planned_home_commit() -> Result<()> {
+    ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+    let temp = tempfile::tempdir()?;
+    let (tx, _signals) = crossbeam_channel::unbounded();
+    let (updates, _clients) = crossbeam_channel::unbounded();
+    let mut core = Core::create(fixture_paths(temp.path())?, false, tx, updates)?;
+    let (sender, requests) = crossbeam_channel::unbounded();
+    core.run.requests = sender;
+    let record = super::disk_tests::publish(&mut core)?;
+    let id = record.id();
+    let home = Scene {
+        base: Target::ui(Role::Home, 1, "home".into()),
+        layer: None,
+    };
+    core.focus.current = Some(home.clone());
+    core.focus.confirmed = true;
+    core.game_action(&id, GameAction::Play)?;
+    let (role, task, ..) = core.waiting.take().context("cold layout request")?;
+    assert_eq!(role, LAYOUTS);
+    let scene = Scene {
+        base: Target::ui(role, 2, task.clone()),
+        layer: None,
+    };
+    core.focus.target = Some(scene.clone());
+    core.focus.phase = focus::Phase::Present;
+    core.present_management(role, &task)?;
+    core.focus.phase = focus::Phase::Verify;
+    let generation = core.focus.compositor;
+    let committed = core.focus.commit(generation).context("layout commit")?;
+    core.activated(committed)?;
+    let revision = core.pages.permits[&role].wire.revision;
+    core.field(role, revision, "layout.launch", String::new())?;
+    core.field(role, revision, "layout.launch", String::new())?;
+    assert!(!core.layouts.needs_choice(&core.db, &id)?);
+    assert!(requests.is_empty());
+    let (role, task, ..) = core.waiting.take().context("planned Home return")?;
+    assert_eq!((role, task.as_str()), (Role::Home, "home"));
+    core.focus.target = Some(home.clone());
+    core.focus.phase = focus::Phase::Present;
+    core.launch_window_focused()?;
+    assert!(requests.is_empty());
+    core.focus.phase = focus::Phase::Verify;
+    let generation = core.focus.compositor;
+    let committed = core.focus.commit(generation).context("Home commit")?;
+    core.activated(committed)?;
+    assert!(matches!(requests.try_recv(), Ok(crate::run::Start::Game(game, ..))
+        if game.install.id == record.install.id));
+    assert!(core.monitor.launch_intent.is_none());
+    assert!(core.pending_launch.contains_key(&id));
+    core.launch_window_focused()?;
+    core.game_action(&id, GameAction::Play)?;
+    assert!(requests.is_empty());
     Ok(())
 }

@@ -744,6 +744,7 @@ impl Core {
         }
         if let Some((role, _, _, at)) = self.waiting.clone() {
             if self.monitor.seat.checks_focus_timeout() && at.elapsed() > Duration::from_secs(15) {
+                self.cancel_launch_host(role);
                 if let Some(epoch) = self.ui.epoch(role) {
                     self.lost(role, epoch)?;
                 } else {

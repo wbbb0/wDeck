@@ -15,7 +15,7 @@ impl Step {
     fn role(self) -> Role {
         match self {
             Self::Runtime => pages::GAME,
-            Self::Layout => Role::App(ManagementKind::Layouts),
+            Self::Layout => pages::LAYOUTS,
             Self::Home => Role::Home,
         }
     }
@@ -24,6 +24,7 @@ impl Step {
 pub(crate) struct LaunchIntent {
     pub(crate) id: Uuid,
     source: Target,
+    previous: Option<Target>,
     game: db::Record,
     steam_root: Option<wdeck_launcher::SteamRoot>,
     pub(super) step: Option<Step>,
@@ -36,6 +37,7 @@ impl LaunchIntent {
         Self {
             id: Uuid::new_v4(),
             source,
+            previous: None,
             game: game.clone(),
             steam_root: None,
             step: None,
@@ -66,9 +68,27 @@ impl LaunchIntent {
     }
 
     pub(crate) fn plan(&mut self, step: Step) {
+        self.previous = self.active.take().map(|(target, _)| target);
         self.step = Some(step);
         self.destination = None;
-        self.active = None;
+    }
+
+    pub(crate) fn depends_on_task(&self, task: &str) -> bool {
+        self.source.task == task
+            || self.destination.as_deref() == Some(task)
+            || self.previous.as_ref().is_some_and(|t| t.task == task)
+    }
+
+    pub(crate) fn depends_on_role(&self, role: Role) -> bool {
+        self.source.role == Some(role)
+            || self.step.map(Step::role) == Some(role)
+            || self.previous.as_ref().is_some_and(|t| t.role == Some(role))
+    }
+
+    pub(crate) fn awaiting(&self, role: Role, task: &str) -> bool {
+        self.active.is_none()
+            && self.step.map(Step::role) == Some(role)
+            && self.destination.as_deref() == Some(task)
     }
 
     pub(crate) fn register(&mut self, role: Role, task: &str) -> bool {
@@ -103,46 +123,100 @@ impl LaunchIntent {
 
 impl Core {
     pub(crate) fn cancel_launch_intent(&mut self) {
-        self.monitor.launch_intent = None;
+        if let Some(launch) = self.monitor.launch_intent.take().filter(|launch| launch.step == Some(Step::Layout)) {
+            self.retire_launch_layout(launch.game.install.id, launch.id);
+        }
     }
 
-    pub(crate) fn current_launch_step(&self, install: Uuid, id: Uuid, step: Step) -> bool {
+    pub(crate) fn cancel_launch_task(&mut self, task: &str) {
+        if self.monitor.launch_intent.as_ref().is_some_and(|launch| launch.depends_on_task(task)) {
+            self.cancel_launch_intent();
+        }
+    }
+
+    pub(crate) fn cancel_launch_host(&mut self, role: Role) {
+        if self.monitor.launch_intent.as_ref().is_some_and(|launch| launch.depends_on_role(role)) {
+            self.cancel_launch_intent();
+        }
+    }
+
+    pub(crate) fn planned_launch_step(&self, install: Uuid, id: Uuid, step: Step) -> bool {
+        self.monitor.launch_intent.as_ref().is_some_and(|launch| {
+            launch.id == id && launch.game.install.id == install && launch.step == Some(step)
+        })
+    }
+
+    pub(crate) fn launch_window_registered(&self, id: Uuid) -> bool {
+        self.monitor.launch_intent.as_ref().is_some_and(|launch| {
+            launch.id == id && launch.destination.is_some()
+        })
+    }
+
+    pub(crate) fn launch_step_foreground(&self, install: Uuid, id: Uuid, step: Step) -> bool {
         self.monitor.launch_intent.as_ref().is_some_and(|launch| {
             launch.game.install.id == install
+                && self.focus.confirmed
+                && self.focus.phase == focus::Phase::Idle
+                && self.accepts_page_reply(step.role(), self.focus.epoch)
                 && self.focus.active().is_some_and(|active| {
                     launch.accepts(id, step, &active, self.focus.epoch)
                 })
         })
     }
 
+    pub(crate) fn current_launch_step(&self, install: Uuid, id: Uuid, step: Step) -> bool {
+        self.launch_step_foreground(install, id, step)
+            && self.monitor.launch_intent.as_ref().is_some_and(|launch| {
+                (step == Step::Runtime || launch.steam_root.as_ref() == self.launch_root(&launch.game))
+                    && self.games.iter().any(|game| launch.applies(game))
+            })
+    }
+
+    pub(crate) fn launch_step_available(&self, game: &db::Record) -> bool {
+        let install = game.install.id;
+        let id = game.id();
+        !game.hidden
+            && !self.disk.blocks(install)
+            && !self.transfers.blocks(install)
+            && !self.workflow.reserves_install(&game.install)
+            && !self.repairing(install)
+            && !self.preparing_game(install)
+            && !self.pending_backups.contains(&id)
+            && !self.archives.busy_for_repair(install)
+            && !self.tasks.present(&id)
+            && !self.dispatched.contains(&id)
+            && !self.pending_launch.contains_key(&id)
+            && !self.monitor.game_launches.contains_key(&id)
+    }
+
     pub(crate) fn cancel_launch_step(&mut self, install: Uuid, id: Uuid, step: Step) {
-        if self.monitor.launch_intent.as_ref().is_some_and(|launch| {
-            launch.id == id && launch.game.install.id == install && launch.step == Some(step)
-        }) {
+        if self.planned_launch_step(install, id, step) {
             self.cancel_launch_intent();
         }
     }
 
-    // Called synchronously by go() after resolving a UI task. ready_window()
-    // re-enters go() once for the same cold destination.
+    // Only go() can register the next task. The cold-window callback resumes
+    // the already registered request without registering another navigation.
     pub(crate) fn launch_window_requested(&mut self, role: Role, task: &str) {
-        if let Some(launch) = self.monitor.launch_intent.as_mut() {
-            if launch.destination.as_deref() == Some(task)
-                && self.waiting.as_ref().is_some_and(|(host, id, passive, _)| {
-                    *host == role && id == task && !*passive
-                })
-            {
-                return;
-            }
-            if !launch.register(role, task) {
-                self.cancel_launch_intent();
-            }
+        if self.monitor.launch_intent.as_mut().is_some_and(|launch| !launch.register(role, task)) {
+            self.cancel_launch_intent();
+        }
+    }
+
+    pub(crate) fn launch_focus_to(&mut self, role: Option<Role>, task: &str) {
+        if self.monitor.launch_intent.as_ref().is_some_and(|launch| {
+            !role.is_some_and(|role| launch.awaiting(role, task))
+        }) {
+            self.cancel_launch_intent();
         }
     }
 
     // Called after the selected instance and its page have been installed,
     // with input enabled for this generation. Replaying a page never calls it.
     pub(crate) fn launch_window_focused(&mut self) -> Result<()> {
+        if self.monitor.launch_intent.is_none() || !self.focus.confirmed || self.focus.phase != focus::Phase::Idle {
+            return Ok(());
+        }
         let Some(target) = self.focus.active() else {
             self.cancel_launch_intent();
             return Ok(());
@@ -163,7 +237,9 @@ impl Core {
             && (self.management_install(pages::GAME) != Some(install)
                 || !matches!(self.pages.view(pages::GAME),
                     Some(View::Runtime(review)) if review.launches(install, id)));
-        if !unchanged || wrong_review
+        let wrong_layout = step == Some(Step::Layout)
+            && self.pages.view(pages::LAYOUTS) != Some(View::LaunchLayout { install, intent: id });
+        if wrong_review || wrong_layout
             || !target.role.is_some_and(|role| self.accepts_page_reply(role, self.focus.epoch))
         {
             self.cancel_launch_intent();
@@ -172,6 +248,10 @@ impl Core {
         if self.known_task(&task) {
             self.cancel_launch_intent();
             return self.open_task(&task);
+        }
+        if !unchanged {
+            self.cancel_launch_intent();
+            return Ok(());
         }
         if step == Some(Step::Home) {
             if let Some(launch) = self.take_launch_step(install, id, Step::Home) {
@@ -221,17 +301,14 @@ impl Core {
         id: Uuid,
         step: Step,
     ) -> Option<LaunchIntent> {
-        let launch = self.monitor.launch_intent.as_ref()?;
-        if launch.id != id || launch.game.install.id != install || launch.step != Some(step) {
+        if !self.planned_launch_step(install, id, step) {
             return None;
         }
-        let launch = self.monitor.launch_intent.take()?;
-        let active = self.focus.active()?;
-        (self.accepts_page_reply(step.role(), self.focus.epoch)
-            && launch.accepts(id, step, &active, self.focus.epoch)
-            && (step == Step::Runtime || launch.steam_root.as_ref() == self.launch_root(&launch.game))
-            && self.games.iter().any(|game| launch.applies(game)))
-        .then_some(launch)
+        if !self.current_launch_step(install, id, step) {
+            self.cancel_launch_intent();
+            return None;
+        }
+        self.monitor.launch_intent.take()
     }
 
     pub(crate) fn finish_launch_layout(
@@ -240,12 +317,18 @@ impl Core {
         intent: Uuid,
         accepted: bool,
     ) -> Result<()> {
-        if let Some(launch) = self.take_launch_step(install, intent, Step::Layout) {
-            if accepted {
-                self.continue_play(launch)?;
-            }
+        if self.pages.view(pages::LAYOUTS) != Some(View::LaunchLayout { install, intent }) {
+            return Ok(());
         }
-        Ok(())
+        let Some(launch) = self.take_launch_step(install, intent, Step::Layout) else {
+            return Ok(());
+        };
+        self.enter_layout(View::Layout(Some(install.to_string())))?;
+        if accepted {
+            self.continue_play(launch)
+        } else {
+            self.return_from_management(pages::LAYOUTS)
+        }
     }
 
     pub(crate) fn finish_launch_runtime(

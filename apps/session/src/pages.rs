@@ -159,7 +159,10 @@ pub(super) enum View {
     Saves(String),
     Layout(Option<String>),
     Sensitivity,
-    LaunchLayout(String),
+    LaunchLayout {
+        install: uuid::Uuid,
+        intent: uuid::Uuid,
+    },
     Import(String),
     Shelf(ShelfTab),
     Notice(String),
@@ -379,7 +382,6 @@ pub(super) struct Pages {
     wifi_scans: HashMap<Role, wifi::Scan>,
     reread_display: HashSet<Role>,
     proxy: proxy::State,
-    layout_call: Option<(uuid::Uuid, uuid::Uuid)>,
     pub(super) shelf: ShelfTab,
     pub(super) pending_reader: Option<(u64, Reader)>,
     sidebar_settings: Option<(u64, sidebar_settings::Destination)>,
@@ -804,7 +806,7 @@ impl Core {
             self.pages.proxy = proxy::State::default();
         }
         if role == LAYOUTS {
-            self.pages.layout_call = None;
+            self.cancel_launch_host(role);
             for command in self.layouts.close().commands {
                 self.send_input(command)?;
             }
@@ -825,7 +827,7 @@ impl Core {
             return self.open_layout(owner);
         }
         ensure!(
-            !matches!(view, View::LaunchLayout(_) | View::Sensitivity),
+            !matches!(view, View::LaunchLayout { .. } | View::Sensitivity),
             "layout host required"
         );
         if role == SETTINGS {
@@ -919,7 +921,7 @@ impl Core {
     pub(super) fn back(&mut self, role: Role) -> Result<()> {
         match self.pages.view(role) {
             Some(View::Proxy) if self.pages.proxy.back() => self.render_page(role),
-            Some(View::Sensitivity | View::Layout(_) | View::LaunchLayout(_)) => {
+            Some(View::Sensitivity | View::Layout(_) | View::LaunchLayout { .. }) => {
                 ensure!(role == LAYOUTS, "layout host required");
                 if self
                     .pages
@@ -1121,7 +1123,7 @@ impl Core {
                         .fields([Field::new("back", "返回").cancel()])
                 }
             }
-            View::Layout(_) | View::LaunchLayout(_) | View::Sensitivity => {
+            View::Layout(_) | View::LaunchLayout { .. } | View::Sensitivity => {
                 ensure!(r == LAYOUTS, "layout host required");
                 return self.repaint_layout(view);
             }
@@ -1457,7 +1459,7 @@ impl Core {
         let Some((view, inner)) = self.pages.authorize(r, revision, key, &value) else {
             return Ok(());
         };
-        if r == GAME && !self.accepts_page_reply(r, self.focus.epoch) {
+        if r == GAME && (!self.focus.confirmed || !self.accepts_page_reply(r, self.focus.epoch)) {
             return Ok(());
         }
         if !self.game_view_live(r, &view) {
@@ -1565,16 +1567,14 @@ impl Core {
                 let out = result?;
                 self.import_result(out, true)
             }
-            View::Sensitivity | View::Layout(_) | View::LaunchLayout(_) => {
-                if r != LAYOUTS || !self.focus.confirmed || !self.focus.valid(self.focus.epoch, r) {
+            View::Sensitivity | View::Layout(_) | View::LaunchLayout { .. } => {
+                if r != LAYOUTS || !self.focus.confirmed || !self.accepts_page_reply(r, self.focus.epoch) {
                     return Ok(());
                 }
                 if !self.layout_target_live(&view) {
                     return self.retire_missing_layout();
                 }
-                if key == "layout.launch"
-                    && !matches!(&view, View::LaunchLayout(id) if self.pages.layout_intent(id).is_some())
-                {
+                if key == "layout.launch" && !self.layout_launch_allowed(&view)? {
                     return Ok(());
                 }
                 if matches!(key, "layout.name" | "layout.binding.keys")

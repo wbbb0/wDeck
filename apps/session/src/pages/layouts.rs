@@ -1,33 +1,21 @@
 //! Layouts has one window and one active projection. The service keeps the
 //! ordinary drafts. Only a one-shot call may complete a launch step.
 use super::*;
+use crate::library::intent::Step;
 use uuid::Uuid;
 
+fn layout_reply(origin: &View, chosen: Option<&str>) -> Option<(Uuid, Uuid, bool)> {
+    let View::LaunchLayout { install, intent } = origin else {
+        return None;
+    };
+    let accepted = chosen.is_some_and(|owner| Uuid::try_parse(owner).ok() == Some(*install));
+    Some((*install, *intent, accepted))
+}
+
 impl Pages {
-    pub(super) fn layout_intent(&self, owner: &str) -> Option<(Uuid, Uuid)> {
-        self.layout_call
-            .filter(|(install, _)| Uuid::try_parse(owner).ok() == Some(*install))
-    }
-
-    fn take_layout_reply(
-        &mut self,
-        origin: &View,
-        chosen: Option<&str>,
-        foreground: bool,
-    ) -> Option<(Uuid, Uuid, bool)> {
-        let call = self.layout_call.take()?;
-        let View::LaunchLayout(owner) = origin else {
-            return None;
-        };
-        if !foreground || Uuid::try_parse(owner).ok() != Some(call.0) {
-            return None;
-        }
-        Some((call.0, call.1, chosen == Some(owner.as_str())))
-    }
-
     pub(crate) fn layout_editor_allowed(&self, revision: u64, key: &str) -> bool {
         self.permits.get(&LAYOUTS).is_some_and(|permit| {
-            matches!(permit.view, View::Layout(_) | View::LaunchLayout(_))
+            matches!(permit.view, View::Layout(_) | View::LaunchLayout { .. })
                 && self.view(LAYOUTS).as_ref() == Some(&permit.view)
                 && permit.wire.revision == revision
                 && permit.wire.field(key).is_some_and(|field| {
@@ -52,29 +40,26 @@ impl Core {
     }
 
     pub(crate) fn open_launch_layout(&mut self, install: Uuid, intent: Uuid) -> Result<()> {
-        ensure!(!intent.is_nil(), "missing launch intent");
-        let call = (install, intent);
-        if self.pages.layout_call == Some(call) {
+        ensure!(
+            !intent.is_nil() && self.planned_launch_step(install, intent, Step::Layout),
+            "missing launch intent"
+        );
+        let view = View::LaunchLayout { install, intent };
+        if self.launch_window_registered(intent) {
             return Ok(());
         }
-        let view = View::LaunchLayout(install.to_string());
         ensure!(self.layout_target_live(&view), "installation missing");
-        // A cold client has no projection yet. A hot one may still show an
-        // older call for the very same owner until the handoff completes.
-        self.layout_focus_to(None);
-        self.pages.layout_call = Some(call);
-        if let Err(error) = self.open_management(ManagementKind::Layouts, None, Some(view)) {
-            self.pages.layout_call = None;
-            return Err(error);
-        }
-        Ok(())
+        self.open_management(ManagementKind::Layouts, None, Some(view))
     }
 
     pub(super) fn layout_target_live(&self, view: &View) -> bool {
         match view {
             View::Layout(None) | View::Sensitivity => true,
-            View::Layout(Some(owner)) | View::LaunchLayout(owner) => {
+            View::Layout(Some(owner)) => {
                 Uuid::try_parse(owner).is_ok_and(|id| self.games.iter().any(|g| g.install.id == id))
+            }
+            View::LaunchLayout { install, .. } => {
+                self.games.iter().any(|g| g.install.id == *install && !g.hidden)
             }
             _ => false,
         }
@@ -96,30 +81,33 @@ impl Core {
         self.enter_layout(View::Layout(None))
     }
 
-    pub(super) fn enter_layout(&mut self, view: View) -> Result<()> {
+    pub(crate) fn enter_layout(&mut self, view: View) -> Result<()> {
         self.stop_layout_observation()?;
+        if let Some(old @ View::LaunchLayout { install, intent }) = self.pages.view(LAYOUTS) {
+            if old != view {
+                self.cancel_launch_step(install, intent, Step::Layout);
+            }
+        }
         if !self.layout_target_live(&view) {
             ensure!(
-                matches!(view, View::Layout(_) | View::LaunchLayout(_)),
+                matches!(view, View::Layout(_) | View::LaunchLayout { .. }),
                 "invalid layout page"
             );
             return self.retire_missing_layout();
         }
         let view = match view {
-            View::LaunchLayout(id) if self.pages.layout_intent(&id).is_none() => {
-                View::Layout(Some(id))
+            View::LaunchLayout { install, intent }
+                if !self.planned_launch_step(install, intent, Step::Layout) => {
+                View::Layout(Some(install.to_string()))
             }
             view => view,
         };
-        if !matches!(view, View::LaunchLayout(_)) {
-            self.pages.layout_call = None;
-        }
         // Revoke the previous permit before switching the service. A failed
         // open must leave no way to send edits to either installation.
         self.pages.stacks.insert(LAYOUTS, vec![view.clone()]);
         self.pages.permits.remove(&LAYOUTS);
         let effect = match &view {
-            View::LaunchLayout(id) => self.layouts.open_launch(&self.db, id),
+            View::LaunchLayout { install, .. } => self.layouts.open_launch(&self.db, &install.to_string()),
             View::Layout(owner) => self.layouts.resume(&self.db, owner.as_deref()),
             View::Sensitivity => self.layouts.open_sensitivity(&self.db),
             _ => anyhow::bail!("invalid layout page"),
@@ -127,7 +115,9 @@ impl Core {
         match effect {
             Ok(effect) => self.layout_result(effect),
             Err(error) => {
-                self.pages.layout_call = None;
+                if let View::LaunchLayout { install, intent } = &view {
+                    self.cancel_launch_step(*install, *intent, Step::Layout);
+                }
                 let page = Page::new("layout.unavailable", "布局暂不可用").note(error.to_string());
                 self.present(LAYOUTS, view, page);
                 Ok(())
@@ -138,7 +128,7 @@ impl Core {
     pub(super) fn repaint_layout(&mut self, view: View) -> Result<()> {
         let page = match &view {
             View::Layout(owner) => self.layouts.retained_page(owner.as_deref(), false),
-            View::LaunchLayout(owner) => self.layouts.retained_page(Some(owner), true),
+            View::LaunchLayout { install, .. } => self.layouts.retained_page(Some(&install.to_string()), true),
             _ => None,
         };
         if let Some(page) = page {
@@ -149,8 +139,8 @@ impl Core {
     }
 
     fn present_layout(&mut self, view: View, mut page: Page) {
-        if let View::LaunchLayout(owner) = &view {
-            if self.pages.layout_intent(owner).is_none() {
+        if let View::LaunchLayout { install, intent } = &view {
+            if !self.planned_launch_step(*install, *intent, Step::Layout) {
                 if let Some(action) = page.fields.iter_mut().find(|f| f.key == "layout.launch") {
                     action.disabled = true;
                     action.unavailable = "启动已取消，请从游戏重新发起".into();
@@ -161,13 +151,9 @@ impl Core {
         self.present(LAYOUTS, view, page);
     }
 
-    pub(crate) fn layout_focus_to(&mut self, role: Option<Role>) {
-        if role == Some(LAYOUTS) || self.pages.layout_call.take().is_none() {
-            return;
-        }
-        // A passive banner never comes through here. On an actual departure,
-        // retire the caller before republishing any pending editor.
-        if let Some(view @ View::LaunchLayout(_)) = self.pages.view(LAYOUTS) {
+    pub(crate) fn retire_launch_layout(&mut self, install: Uuid, intent: Uuid) {
+        let view = View::LaunchLayout { install, intent };
+        if self.pages.view(LAYOUTS).as_ref() == Some(&view) {
             if let Some(permit) = self.pages.permits.remove(&LAYOUTS) {
                 let mut page = permit.wire;
                 page.revision = permit.original;
@@ -176,24 +162,45 @@ impl Core {
         }
     }
 
+    // Layouts.edit stores the selection before returning its effect. Check
+    // the live call before that write, and consume it only on the resulting
+    // successful back/launch effect.
+    pub(super) fn layout_launch_allowed(&mut self, view: &View) -> Result<bool> {
+        let View::LaunchLayout { install, intent } = *view else {
+            return Ok(false);
+        };
+        if !self.launch_step_foreground(install, intent, Step::Layout) {
+            return Ok(false);
+        }
+        let id = install.to_string();
+        if self.known_task(&id) {
+            self.cancel_launch_step(install, intent, Step::Layout);
+            self.open_task(&id)?;
+            return Ok(false);
+        }
+        if !self.current_launch_step(install, intent, Step::Layout)
+            || !self.game(&id).is_ok_and(|game| self.launch_step_available(&game))
+            || !self.layouts.needs_choice(&self.db, &id)?
+            || !self.admit_task()
+        {
+            self.cancel_launch_step(install, intent, Step::Layout);
+            self.inform("游戏或布局状态已变化，请重新启动");
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn finish_layout(&mut self, launch: Option<String>) -> Result<()> {
         let Some(origin) = self.pages.view(LAYOUTS) else {
             return Ok(());
         };
-        // Consume the request before any callback can start another call.
-        let reply = self.pages.take_layout_reply(
-            &origin,
-            launch.as_deref(),
-            self.focus.confirmed && self.focus.valid(self.focus.epoch, LAYOUTS),
-        );
-        let resume = match origin {
-            View::LaunchLayout(owner) => View::Layout(Some(owner)),
-            view => view,
-        };
-        // The singleton remains switchable and must not replay a spent confirmation.
-        self.enter_layout(resume)?;
-        if let Some((install, intent, accepted)) = reply {
-            return self.finish_launch_layout(install, intent, accepted);
+        if let Some((install, intent, accepted)) = layout_reply(&origin, launch.as_deref()) {
+            if self.current_launch_step(install, intent, Step::Layout) {
+                return self.finish_launch_layout(install, intent, accepted);
+            }
+            self.enter_layout(View::Layout(Some(install.to_string())))?;
+        } else {
+            self.enter_layout(origin)?;
         }
         self.return_from_management(LAYOUTS)
     }
@@ -313,32 +320,29 @@ mod tests {
     fn only_the_requested_installation_can_answer_a_launch_step() {
         let install = Uuid::new_v4();
         let intent = Uuid::new_v4();
-        let mut pages = Pages {
-            layout_call: Some((install, intent)),
-            ..Default::default()
-        };
-        assert_eq!(pages.layout_intent(&Uuid::new_v4().to_string()), None);
         let id = install.to_string();
-        let view = View::LaunchLayout(id.clone());
-        assert_eq!(pages.layout_intent(&id), Some((install, intent)));
+        let view = View::LaunchLayout { install, intent };
+        assert_eq!(layout_reply(&view, Some(&id)), Some((install, intent, true)));
+        assert_eq!(layout_reply(&view, None), Some((install, intent, false)));
         assert_eq!(
-            pages.take_layout_reply(&view, Some(&id), true),
-            Some((install, intent, true))
-        );
-        assert_eq!(pages.take_layout_reply(&view, Some(&id), true), None);
-        pages.layout_call = Some((install, intent));
-        assert_eq!(
-            pages.take_layout_reply(&view, None, true),
+            layout_reply(&view, Some(&Uuid::new_v4().to_string())),
             Some((install, intent, false))
         );
-        for (origin, foreground) in [
-            (view, false),
-            (View::Layout(Some(id.clone())), true),
-            (View::LaunchLayout(Uuid::new_v4().to_string()), true),
-        ] {
-            pages.layout_call = Some((install, intent));
-            assert_eq!(pages.take_layout_reply(&origin, Some(&id), foreground), None);
-            assert_eq!(pages.layout_intent(&id), None);
-        }
+        assert_eq!(layout_reply(&View::Layout(Some(id.clone())), Some(&id)), None);
+
+        // Reopening the same owner for a new intent must invalidate even
+        // identical controls issued for an earlier choice.
+        let mut pages = Pages::default();
+        pages.stacks.insert(LAYOUTS, vec![view.clone()]);
+        let wire = pages.grant(
+            LAYOUTS,
+            view,
+            Page::new("layout.launch", "选择游戏按键布局").fields([
+                Field::new("layout.launch", "保存并启动").confirm(Emphasis::Primary),
+            ]),
+        );
+        assert!(pages.authorize(LAYOUTS, wire.revision, "layout.launch", "").is_some());
+        pages.stacks.insert(LAYOUTS, vec![View::LaunchLayout { install, intent: Uuid::new_v4() }]);
+        assert!(pages.authorize(LAYOUTS, wire.revision, "layout.launch", "").is_none());
     }
 }

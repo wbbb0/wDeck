@@ -372,16 +372,7 @@ impl Core {
                         .as_ref()
                         .and_then(|state| state.ready())
                         == review.checked_root.as_ref()))
-            && !self.disk.blocks(game.install.id)
-            && !self.transfers.blocks(game.install.id)
-            && !self.workflow.reserves_install(&game.install)
-            && !self.repairing(game.install.id)
-            && !self.preparing_game(game.install.id)
-            && !self.pending_backups.contains(&review.id)
-            && !self.archives.busy_for_repair(game.install.id)
-            && !self.tasks.present(&review.id)
-            && !self.dispatched.contains(&review.id)
-            && !self.pending_launch.contains_key(&review.id)
+            && self.launch_step_available(&game)
     }
     pub(super) fn review_page(&self, review: &Review) -> Page {
         let game = self.game(&review.id).ok();
@@ -538,6 +529,7 @@ impl Core {
             return Ok(());
         };
         let current = role == GAME
+            && self.focus.confirmed
             && self.accepts_page_reply(role, epoch)
             && self.management_install(role).is_some_and(|install| Some(install) == review.install());
         let launch = if current {
@@ -698,8 +690,14 @@ mod tests {
         launch.plan(Step::Runtime);
         assert!(!launch.activate(&game_window, 4));
         assert!(launch.register(GAME, &game_window.task));
+        assert!(launch.awaiting(GAME, &game_window.task));
+        assert!(!launch.awaiting(GAME, &other.task));
+        assert!(!launch.awaiting(Role::Home, &game_window.task));
+        assert!(launch.depends_on_task("home"));
+        assert!(!launch.depends_on_task(&other.task));
         assert!(!launch.activate(&other, 4));
         assert!(launch.activate(&game_window, 4));
+        assert!(!launch.awaiting(GAME, &game_window.task));
         assert!(launch.accepts(token, Step::Runtime, &game_window, 4));
         assert!(!launch.accepts(token, Step::Layout, &game_window, 4));
         assert!(!launch.accepts(uuid::Uuid::new_v4(), Step::Runtime, &game_window, 4));
@@ -718,6 +716,8 @@ mod tests {
         assert!(!launch.applies(&game(None)));
         assert!(launch.applies(&original));
         launch.plan(Step::Layout);
+        assert!(launch.depends_on_task(&game_window.task));
+        assert!(launch.depends_on_role(GAME));
         assert!(!launch.accepts(token, Step::Runtime, &game_window, 4));
         assert!(!launch.register(GAME, &game_window.task));
         assert!(!launch.activate(&game_window, 6));
@@ -921,6 +921,8 @@ mod tests {
         let (tx, _signals) = crossbeam_channel::unbounded();
         let (updates, _clients) = crossbeam_channel::unbounded();
         let mut core = Core::create(paths, false, tx, updates)?;
+        let (sender, launches) = crossbeam_channel::unbounded();
+        core.run.requests = sender;
         let root = core.paths.home.join("Example Game");
         fs::create_dir_all(&root)?;
         let mut record = game(None);
@@ -976,7 +978,8 @@ mod tests {
         core.focus.phase = crate::focus::Phase::Idle;
         core.focus.confirmed = true;
         core.present_management(GAME, &task)?;
-        core.launch_window_focused()?;
+        let committed = core.focus.current.clone().context("Game focus")?;
+        core.activated(committed)?;
         assert!(core.monitor.launch_intent.is_some());
         assert_eq!(core.pages.permits[&GAME].wire.id, "runtime.choose");
         assert!(
@@ -1022,6 +1025,38 @@ mod tests {
             0
         );
         assert!(!core.pending_launch.contains_key(&id));
+
+        // A fresh Play may adopt a runtime and hand the same intent to the
+        // singleton layout chooser. Closing that cold destination revokes it.
+        core.save_game(&record)?;
+        core.focus.current = Some(crate::focus::Scene {
+            base: crate::focus::Target::ui(Role::Home, 1, "home".into()),
+            layer: None,
+        });
+        core.game_action(&id, GameAction::Play)?;
+        let intent = core.monitor.launch_intent.as_ref().context("second Play")?.id;
+        let (role, destination, ..) = core.waiting.take().context("Game review")?;
+        assert_eq!((role, &destination), (GAME, &task));
+        let review = crate::focus::Scene {
+            base: crate::focus::Target::ui(role, 2, destination.clone()),
+            layer: None,
+        };
+        core.focus.current = Some(review.clone());
+        core.focus.phase = crate::focus::Phase::Idle;
+        core.focus.confirmed = true;
+        core.present_management(role, &destination)?;
+        core.activated(review)?;
+        press(&mut core, "proton-10")?;
+        press(&mut core, "adopt")?;
+        finish(&mut core)?;
+        let (role, layout, ..) = core.waiting.clone().context("layout after adoption")?;
+        assert_eq!(role, LAYOUTS);
+        assert_eq!(core.monitor.launch_intent.as_ref().map(|call| call.id), Some(intent));
+        assert_eq!(core.game(&id)?.options.runtime, Some(pin));
+        core.close_internal(&layout)?;
+        assert!(core.monitor.launch_intent.is_none());
+        core.finish_launch_layout(record.install.id, intent, true)?;
+        assert!(launches.is_empty());
 
         let new_library = core.paths.home.join("new-external-library");
         let destination = new_library.join("published-game");

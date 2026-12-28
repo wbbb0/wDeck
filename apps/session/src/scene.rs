@@ -370,6 +370,7 @@ impl Core {
         let Some(command) = self.focus_guard.suspend(&mut self.focus, scene, identity) else {
             return Ok(());
         };
+        self.cancel_launch_intent();
         self.stop_layout_observation()?;
         self.send_input(command)?;
         self.refresh_focus_guard()
@@ -522,6 +523,7 @@ impl Core {
         self.go("home")
     }
     fn recover_scene(&mut self, scene: Scene) -> Result<()> {
+        self.cancel_launch_intent();
         self.cancel_frame();
         if !self.monitor.seat.checks_focus_timeout() {
             return Ok(());
@@ -601,6 +603,7 @@ impl Core {
         else {
             return Ok(());
         };
+        self.cancel_launch_intent();
         // A passive toast shares the app's focus. Remove it before following
         // a dialog instead of sending a new layer request to the old parent.
         if scene.layer.as_ref().is_some_and(|l| l.passive())
@@ -695,8 +698,18 @@ impl Core {
         if self.ending_task(id) {
             return Ok(());
         }
+        let role = self.task_role(id);
+        if let Some(role) = role {
+            self.launch_window_requested(role, id);
+        } else {
+            self.cancel_launch_intent();
+        }
+        self.go_registered(id, role)
+    }
+
+    fn go_registered(&mut self, id: &str, role: Option<Role>) -> Result<()> {
         self.management.abandon_other_entry(id);
-        if let Some(role) = self.task_role(id) {
+        if let Some(role) = role {
             if role == Role::Import && !self.known_task(id) {
                 return Ok(());
             }
@@ -733,7 +746,9 @@ impl Core {
         } else {
             Some(role)
         };
-        self.layout_focus_to(owner);
+        if !passive {
+            self.launch_focus_to(owner, task);
+        }
         self.exchange_focus_to(owner)?;
         self.files_tasks.retire_focus();
         self.plan_departure_preview(role == Role::Switcher || !role.is_layer());
@@ -856,8 +871,9 @@ impl Core {
         self.cancel_frame();
         self.remember_game_input();
         self.pages.cancel_sidebar_settings();
-        self.layout_focus_to(scene.active_host());
         self.keyboard_handoff(&mut scene);
+        let owner = scene.owner();
+        self.launch_focus_to(owner.role, &owner.task);
         self.plan_departure_preview(
             self.focus.base() != Some(&scene.base)
                 || (scene.active_host() == Some(Role::Switcher)
@@ -937,7 +953,11 @@ impl Core {
             self.pause.continue_home(self.focus.epoch);
             Ok(())
         } else {
-            self.go(&id)
+            if self.ending_task(&id) || self.task_role(&id) != Some(role) {
+                self.cancel_launch_task(&id);
+                return self.go("home");
+            }
+            self.go_registered(&id, Some(role))
         }
     }
     pub(super) fn client_reaped(&mut self, exit: clients::Reaped) -> Result<()> {
@@ -955,6 +975,7 @@ impl Core {
             .ui
             .start(&self.paths.bin, role, &self.theme, &self.status)
         {
+            self.cancel_launch_host(role);
             if role.is_builtin_app() && role != Role::Home {
                 self.inform("应用未能启动，请稍后重试");
                 return self.go("home");
@@ -1296,6 +1317,7 @@ impl Core {
         let active = self.monitor.seat.active();
         self.control.idle.seat_changed(active, observed_at);
         if !active {
+            self.cancel_launch_intent();
             self.stop_layout_observation()?;
             if !self.monitor.seat.checks_control_timeout() || self.monitor.sequence == 0 {
                 self.monitor.clear_control_loss();
@@ -1503,6 +1525,7 @@ impl Core {
                 }
             },
             InputEvent::OutputLost { generation, reason } if generation == self.focus.epoch => {
+                self.cancel_launch_intent();
                 self.stop_layout_observation()?;
                 self.monitor.input_history.invalidate();
                 self.monitor.route.reset();
@@ -1584,6 +1607,7 @@ impl Core {
     }
     pub(super) fn retire_client(&mut self, role: Role) {
         debug_assert!(role.is_builtin_app() && role != Role::Home);
+        self.cancel_launch_host(role);
         if matches!(role, Role::Import | Role::Files) {
             if let Some(epoch) = self.ui.epoch(role) {
                 self.workers.retire_browser(role, epoch);
@@ -1674,6 +1698,11 @@ impl Core {
                     self.find_launch()?;
                 }
             }
+        }
+        // present_scene() is provisional. Only a committed input generation
+        // may arm a chooser or dispatch the final return to Home.
+        if self.focus.epoch == generation && self.focus.current.as_ref() == Some(&s) {
+            self.launch_window_focused()?;
         }
         Ok(())
     }
@@ -1842,6 +1871,7 @@ impl Core {
         if !self.ui.lost(role, epoch) {
             return Ok(());
         }
+        self.cancel_launch_host(role);
         if matches!(role, Role::Import | Role::Files) {
             self.workers.retire_browser(role, epoch);
         }

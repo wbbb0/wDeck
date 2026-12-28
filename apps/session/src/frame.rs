@@ -311,6 +311,7 @@ impl Core {
         });
         let restart = (plan.host == Role::Home && self.ui.epoch(plan.host) == Some(plan.epoch))
             .then_some(plan.epoch);
+        self.cancel_launch_intent();
         self.cancel_frame();
         self.monitor.motion.cancel();
         if let Some(scene) = source {

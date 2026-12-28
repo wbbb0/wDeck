@@ -641,7 +641,10 @@ impl Core {
                     self.retire_client(Role::Files);
                 }
             }
-            k if self.management.role(k).is_some() => self.close_management(k)?,
+            k if self.management.role(k).is_some() => {
+                self.cancel_launch_task(k);
+                self.close_management(k)?;
+            }
             _ => return Ok(()),
         }
         self.cards();

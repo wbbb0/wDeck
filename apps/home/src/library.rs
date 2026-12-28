@@ -4,8 +4,11 @@ use std::{
     collections::{BTreeMap, BinaryHeap},
     time::{Duration, Instant},
 };
-use wdeck_protocol::{name_key, search_key, Game, GameState, Nav, PlatformId, Runner, SearchIndex};
+use wdeck_protocol::{
+    name_key, search_key, Game, GameAction, GameState, Nav, PlatformId, Runner, SearchIndex,
+};
 use wdeck_ui::scroll::{Axis, Drag, Pan, Surface};
+use wdeck_ui::LibraryView;
 
 #[derive(Debug, PartialEq)]
 pub enum Gesture {
@@ -25,13 +28,20 @@ pub struct Target {
     pub featured: bool,
     pub item: usize,
 }
-#[derive(Clone, Copy)]
+#[derive(Debug, PartialEq)]
+struct Hit {
+    target: Target,
+    slot: usize,
+    input_context: i32,
+    // The overflow entry has no installation or game command.
+    game: Option<(String, GameAction, GameState)>,
+}
 struct Press {
     pan: Pan,
     offset: f32,
     shift: f32,
     scroll: f32,
-    target: Option<Target>,
+    hit: Option<Hit>,
 }
 struct Bookmark {
     featured: Option<String>,
@@ -67,7 +77,7 @@ pub struct Library {
     pub category: String,
     pub maker: Option<(String, String)>,
     search: Vec<OnceCell<SearchIndex>>,
-    last: Option<(Target, String, Instant, f32, f32)>,
+    last: Option<(Hit, Instant, f32, f32)>,
     pointer: Option<Press>,
     pub dragged: bool,
     pub direct: bool,
@@ -238,7 +248,22 @@ impl Library {
 
     pub fn set_state(&mut self, id: &str, state: GameState) {
         if let Some(game) = self.games.iter_mut().find(|game| game.id == id) {
+            if game.state == state {
+                return;
+            }
             game.state = state;
+            // A transient change (for example start, then cancel) also
+            // invalidates a pending command. Keep active pans intact.
+            let changed = |hit: &Hit| hit.game.as_ref().is_some_and(|(old, _, _)| old == id);
+            if self.last.as_ref().is_some_and(|(hit, ..)| changed(hit)) {
+                self.last = None;
+            }
+            if let Some(p) = self.pointer.as_mut() {
+                if p.hit.as_ref().is_some_and(changed) {
+                    p.hit = None;
+                    self.last = None;
+                }
+            }
             self.adjust_hero();
         }
     }
@@ -295,8 +320,9 @@ impl Library {
             }
         }
         let moving = self.pointer.is_some() || self.dragged;
-        let interrupted =
-            moving && ((self.snap < 1. && featured_changed) || (self.snap > 0. && grid_changed));
+        let interrupted = moving
+            && ((self.tracking(true) && featured_changed)
+                || (self.tracking(false) && grid_changed));
         if !moving || interrupted {
             self.cancel();
             self.reveal();
@@ -542,8 +568,8 @@ impl Library {
         let interrupted = moving
             && (self.featured.is_empty() != featured.is_empty()
                 || (self.grid.len() > FEATURED_LIMIT) != (grid.len() > FEATURED_LIMIT)
-                || (self.snap < 1. && changed(&self.featured, &featured))
-                || (self.snap > 0. && changed(&self.grid, &grid)));
+                || (self.tracking(true) && changed(&self.featured, &featured))
+                || (self.tracking(false) && changed(&self.grid, &grid)));
 
         self.index = self.anchor(&grid, old_grid, self.index);
         self.featured_game_index = self.anchor(&featured, old_game, self.featured_game_index);
@@ -647,6 +673,21 @@ impl Library {
         self.dragged = false;
         self.lock = None;
     }
+    // During a page animation snap already names the destination, but a
+    // finger can still be holding a card on the outgoing page.
+    fn tracking(&self, featured: bool) -> bool {
+        let visible = if featured {
+            self.snap < 1.
+        } else {
+            self.snap > 0.
+        };
+        visible
+            || self
+                .pointer
+                .as_ref()
+                .and_then(|p| p.hit.as_ref())
+                .is_some_and(|hit| hit.target.featured == featured)
+    }
     pub fn nav(&mut self, nav: Nav) {
         let now = Instant::now();
         if self.lock.is_some_and(|(old, t)| old == nav && now < t) {
@@ -740,42 +781,70 @@ impl Library {
         }
         self.reveal();
     }
-    fn coord(&self, x: f32, y: f32) -> Option<Target> {
-        let col = (x - 36.) / self.step();
-        if col < 0. || col >= self.cols() as f32 || col.fract() * self.step() > self.step() - 16. {
+    fn coord(&self, view: &LibraryView, x: f32, y: f32) -> Option<Hit> {
+        if !(0.0..view.width).contains(&x) || !(0.0..view.height).contains(&y) {
             return None;
         }
-        if self.top {
-            let dy = self.height - 28. - y;
-            if !(0.0..=self.tile_h()).contains(&dy) {
+        // Subtract the painted origin before testing gaps, including the
+        // clipped first/last card at a fractional viewport offset.
+        let cell = |distance: f32, pitch: f32, size: f32| {
+            (distance >= 0. && distance % pitch < size).then(|| (distance / pitch).floor() as usize)
+        };
+        let (featured, item, slot, index) = if y < view.grid_clip {
+            if !(0.0..view.th).contains(&(y - view.featured_y)) {
                 return None;
             }
-            let item = (col + self.shift).floor() as usize;
-            (item < self.featured_len()).then_some(Target {
-                featured: true,
-                item,
-            })
+            let item = cell(x - view.featured_x, view.pitch, view.tw)?;
+            let slot = item.checked_sub(view.featured_first as usize)?;
+            let window = self.featured_window();
+            if slot >= view.featured_count as usize
+                || !window.contains(&item)
+                || slot != item - window.start
+            {
+                return None;
+            }
+            (true, item, slot, self.featured.get(item))
         } else {
-            let row = (y - 74.) / self.row() + self.scroll;
-            if row < 0. || row.fract() * self.row() > self.tile_h() {
+            let col = cell(x - view.grid_x, view.pitch, view.tw)?;
+            let row = cell(y - view.grid_y, view.line, view.th)?;
+            if col >= self.cols() {
                 return None;
             }
-            let item = row.floor() as usize * self.cols() + col.floor() as usize;
-            self.grid.get(item).map(|_| Target {
-                featured: false,
-                item,
-            })
-        }
+            let item = row * self.cols() + col;
+            let count = view.grid_count as usize;
+            let window = self.window();
+            // grid_slots rotates a fixed-size window by its starting index.
+            if item.checked_sub(view.grid_first as usize)? >= count
+                || !window.contains(&item)
+                || item % count != item % window.len()
+            {
+                return None;
+            }
+            (false, item, item % count, Some(self.grid.get(item)?))
+        };
+        let game = index.map(|&i| {
+            let g = &self.games[i];
+            (g.id.clone(), g.primary_action(), g.state)
+        });
+        Some(Hit {
+            target: Target { featured, item },
+            slot,
+            input_context: view.input_context,
+            game,
+        })
     }
     fn focus(&mut self, t: Target) {
         self.direct = false;
         self.hero = None;
         self.top = t.featured;
+        self.snap = if self.top { 0. } else { 1. };
         if self.top {
-            self.featured_index = t.item
+            self.featured_index = t.item;
+            self.shift = self.strip().reveal(self.shift, t.item);
         } else {
             self.index = t.item;
             self.column = t.item % self.cols();
+            self.scroll = self.rows().reveal(self.scroll, t.item / self.cols());
         }
         self.remember_featured();
     }
@@ -834,21 +903,37 @@ impl Library {
             self.remember_featured();
         }
     }
-    pub fn gesture(&mut self, mode: &str, x: f32, y: f32) -> Option<Gesture> {
-        self.gesture_at(mode, x, y, Instant::now())
-    }
-    fn gesture_at(&mut self, mode: &str, x: f32, y: f32, now: Instant) -> Option<Gesture> {
+    pub fn pointer_input(
+        &mut self,
+        view: &LibraryView,
+        mode: &str,
+        x: f32,
+        y: f32,
+        now: Instant,
+    ) -> Option<Gesture> {
+        // ScrollPress has already stopped a fling. Until a matching frame
+        // exists, do not move focus, arm a tap, or guess a drag origin.
+        let continuing_pan = self.dragged && matches!(mode, "move" | "up");
+        if !continuing_pan && (!view.valid || view.favorites != self.favorite) {
+            self.cancel();
+            return None;
+        }
         match mode {
             "context" => {
                 self.cancel();
-                let t = self.coord(x, y)?;
-                self.focus(t);
+                let hit = self.coord(view, x, y)?;
+                self.focus(hit.target);
                 Some(Gesture::Navigate(Nav::Y))
             }
             "down" | "brake" => {
                 self.direct = true;
                 self.hero = None;
-                if mode == "brake" {
+                let hit = if mode == "down" {
+                    self.coord(view, x, y)
+                } else {
+                    None
+                };
+                if hit.is_none() {
                     self.last = None;
                 }
                 self.pointer = Some(Press {
@@ -856,11 +941,7 @@ impl Library {
                     offset: self.snap,
                     shift: self.shift,
                     scroll: self.scroll,
-                    target: if mode == "down" {
-                        self.coord(x, y)
-                    } else {
-                        None
-                    },
+                    hit,
                 });
                 None
             }
@@ -868,12 +949,10 @@ impl Library {
                 let mut p = self.pointer.take()?;
                 let release = mode == "up";
                 let drag = p.pan.update_at(x, y, now);
-                if !release {
-                    self.pointer = Some(p);
-                }
                 self.dragged = !release && drag.is_some();
                 if let Some(drag) = drag {
                     self.last = None;
+                    p.hit = None;
                     match drag {
                         Drag::Horizontal(dx) if self.top => {
                             let axis = self.strip();
@@ -910,32 +989,34 @@ impl Library {
                             }
                         }
                     }
+                    if !release {
+                        self.pointer = Some(p);
+                    }
                     return None;
                 }
                 if !release {
+                    self.pointer = Some(p);
                     return None;
                 }
-                let t = p.target?;
-                if !p.pan.tap(now) || self.coord(x, y) != Some(t) {
+                let hit = p.hit?;
+                if !p.pan.tap(now) || self.coord(view, x, y).as_ref() != Some(&hit) {
                     self.last = None;
                     return None;
                 }
-                self.focus(t);
+                self.focus(hit.target);
                 if self.library_entry() {
                     self.open_grid();
                     return None;
                 }
-                let id = self.select()?.id.clone();
-                if self.last.as_ref().is_some_and(|(prev, old, end, sx, sy)| {
-                    t == *prev
-                        && id == *old
+                if self.last.as_ref().is_some_and(|(prev, end, sx, sy)| {
+                    hit == *prev
                         && now.duration_since(*end).as_millis() <= 365
                         && (x - sx).hypot(y - sy) < 14.
                 }) {
                     self.last = None;
                     return Some(Gesture::Navigate(Nav::A));
                 }
-                self.last = Some((t, id, now, x, y));
+                self.last = Some((hit, now, x, y));
                 None
             }
             _ => {
@@ -948,6 +1029,42 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Library {
+        fn settled(&self) -> LibraryView {
+            let grid_clip = if self.featured.is_empty() {
+                69.
+            } else {
+                (1. - self.snap) * self.height + 69.
+            };
+            LibraryView {
+                valid: true,
+                favorites: self.favorite,
+                width: self.width,
+                height: self.height,
+                pitch: self.step(),
+                line: self.row(),
+                tw: self.step() - 16.,
+                th: self.tile_h(),
+                featured_x: 36. - self.shift * self.step(),
+                featured_y: self.height - self.tile_h() - 28. - self.snap * self.height,
+                featured_first: self.featured_window().start as i32,
+                featured_count: self.featured_window().len() as i32,
+                grid_x: 36.,
+                grid_y: grid_clip + 5. - self.scroll * self.row(),
+                grid_clip,
+                grid_first: self.window().start as i32,
+                grid_count: self.window().len() as i32,
+                ..Default::default()
+            }
+        }
+        fn gesture(&mut self, mode: &str, x: f32, y: f32) -> Option<Gesture> {
+            self.gesture_at(mode, x, y, Instant::now())
+        }
+        fn gesture_at(&mut self, mode: &str, x: f32, y: f32, now: Instant) -> Option<Gesture> {
+            self.pointer_input(&self.settled(), mode, x, y, now)
+        }
+    }
     fn lib(n: usize) -> Library {
         let mut l = Library::default();
         l.resize(960., 426.);
@@ -1485,6 +1602,192 @@ mod tests {
         l.reconcile(Some(vec![]));
         assert!(!l.top);
         assert!(l.select().is_none());
+    }
+    #[test]
+    fn fractional_strip_gap_moves_with_the_cards() {
+        let mut l = lib(30);
+        l.shift = 1.5;
+        let gap = 36. + 0.5 * l.step() - 8.;
+        assert_eq!(l.gesture("context", gap, 310.), None);
+        let card = 36. + l.step() - 8.;
+        assert_eq!(
+            l.gesture("context", card, 310.),
+            Some(Gesture::Navigate(Nav::Y))
+        );
+        assert_eq!(l.select().unwrap().id, "2");
+    }
+
+    #[test]
+    fn moving_and_reversing_views_hit_the_painted_card_not_the_navigation_target() {
+        let mut l = lib(80);
+        let mut view = l.settled();
+        view.featured_x -= 0.25 * view.pitch;
+        for _ in 0..5 {
+            l.nav(Nav::Right);
+        }
+        assert_eq!(l.select().unwrap().id, "5");
+        assert_eq!(l.shift, 2.);
+        let now = Instant::now();
+        l.pointer_input(&view, "down", 56., 310., now);
+        l.pointer_input(&view, "up", 56., 310., now);
+        assert_eq!(l.select().unwrap().id, "0");
+        assert_eq!(l.shift, 0.);
+
+        view.featured_x -= view.pitch;
+        assert_eq!(
+            l.pointer_input(&view, "context", 56., 310., now),
+            Some(Gesture::Navigate(Nav::Y))
+        );
+        assert_eq!(l.select().unwrap().id, "1");
+
+        l.open_grid();
+        let mut grid = l.settled();
+        grid.grid_y -= 0.25 * grid.line;
+        l.scroll = 2.;
+        assert!(l.coord(&grid, 56., grid.grid_clip - 1.).is_none());
+        assert!(l.coord(&grid, 56., grid.height).is_none());
+        assert_eq!(
+            l.pointer_input(&grid, "context", 56., 120., now),
+            Some(Gesture::Navigate(Nav::Y))
+        );
+        assert_eq!(l.select().unwrap().id, "0");
+        assert_eq!(l.scroll, 0.);
+    }
+
+    #[test]
+    fn release_requires_the_same_visible_installation_region_slot_and_context() {
+        let mut l = lib(80);
+        l.nav(Nav::Right);
+        let strip = l.settled();
+        let now = Instant::now();
+        let mut grid = strip.clone();
+        grid.grid_clip = 260.;
+        grid.grid_y = 265.;
+        grid.featured_y -= l.height - 191.;
+        for changed in [
+            grid.clone(),
+            LibraryView {
+                valid: false,
+                ..strip.clone()
+            },
+            LibraryView {
+                input_context: 1,
+                ..strip.clone()
+            },
+            LibraryView {
+                featured_count: 0,
+                ..strip.clone()
+            },
+            LibraryView {
+                featured_x: strip.featured_x - strip.pitch,
+                ..strip.clone()
+            },
+        ] {
+            l.pointer_input(&strip, "down", 56., 310., now);
+            l.pointer_input(&changed, "up", 56., 310., now);
+            assert_eq!(l.select().unwrap().id, "1");
+            assert!(l.last.is_none());
+        }
+        l.pointer_input(&strip, "down", 56., 310., now);
+        l.games[0].id = "replacement".into();
+        l.pointer_input(&strip, "up", 56., 310., now);
+        assert_eq!(l.select().unwrap().id, "1");
+        assert!(l.last.is_none());
+        l.pointer_input(&grid, "context", 56., 310., now);
+        assert!(!l.top && l.snap == 1.);
+        assert_eq!(l.select().unwrap().id, "replacement");
+    }
+
+    #[test]
+    fn unconfirmed_frame_keeps_hero_focus_and_outgoing_reorder_cancels_press() {
+        let mut l = lib(80);
+        let now = Instant::now();
+        l.nav(Nav::Up);
+        let unknown = LibraryView::default();
+        l.pointer_input(&unknown, "down", 56., 310., now);
+        l.pointer_input(&l.settled(), "up", 56., 310., now);
+        assert_eq!(l.hero_action(), Some(HeroAction::Play));
+        assert!(l.last.is_none());
+
+        let strip = l.settled();
+        l.open_grid();
+        l.pointer_input(&strip, "down", 56., 310., now);
+        assert!(l.visit("39", 100));
+        assert!(l.pointer.is_none());
+        l.pointer_input(&strip, "up", 56., 310., now);
+        assert!(!l.top);
+    }
+
+    #[test]
+    fn braking_cancellation_and_relayout_never_count_as_clicks() {
+        let mut l = lib(40);
+        let now = Instant::now();
+        for interruption in ["brake", "cancel", "resize", "changed", "drag"] {
+            l.cancel();
+            l.gesture_at("down", 56., 310., now);
+            l.gesture_at("up", 56., 310., now);
+            let op = if interruption == "brake" {
+                "brake"
+            } else {
+                "down"
+            };
+            l.gesture_at(op, 56., 310., now);
+            match interruption {
+                "cancel" => l.cancel(),
+                "resize" => {
+                    l.resize(980., 426.);
+                    l.resize(960., 426.);
+                }
+                "changed" => {
+                    l.set_state(
+                        "0",
+                        GameState {
+                            starting: true,
+                            ..Default::default()
+                        },
+                    );
+                    l.set_state("0", GameState::default());
+                }
+                "drag" => {
+                    l.gesture_at("move", 64., 310., now);
+                }
+                _ => {}
+            }
+            assert_eq!(l.gesture_at("up", 56., 310., now), None);
+            l.gesture_at("down", 56., 310., now);
+            assert_eq!(l.gesture_at("up", 56., 310., now), None);
+            l.gesture_at("down", 56., 310., now);
+            assert_eq!(
+                l.gesture_at("up", 56., 310., now),
+                Some(Gesture::Navigate(Nav::A))
+            );
+        }
+    }
+
+    #[test]
+    fn changed_action_or_a_missed_tap_breaks_a_double_click() {
+        for miss in [false, true] {
+            let mut l = lib(30);
+            l.games[0].runner = Runner::Steam;
+            l.gesture("down", 56., 310.);
+            assert_eq!(l.gesture("up", 56., 310.), None);
+            if miss {
+                l.gesture("down", 35., 310.);
+                l.gesture("up", 35., 310.);
+            } else {
+                l.set_state(
+                    "0",
+                    GameState {
+                        running: true,
+                        ..Default::default()
+                    },
+                );
+            }
+            l.gesture("down", 56., 310.);
+            assert_eq!(l.gesture("up", 56., 310.), None);
+            l.gesture("down", 56., 310.);
+            assert_eq!(l.gesture("up", 56., 310.), Some(Gesture::Navigate(Nav::A)));
+        }
     }
     #[test]
     fn click_twice_and_cancel_drag() {

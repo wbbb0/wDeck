@@ -121,10 +121,19 @@ impl Instances {
 
 impl Core {
     pub(crate) fn management_install(&self, role: Role) -> Option<Uuid> {
-        let target = self.focus.active().filter(|target| target.role == Some(role));
-        let task = target.as_ref().map(|target| target.task.as_str())
+        let target = self
+            .focus
+            .active()
+            .filter(|target| target.role == Some(role));
+        let task = target
+            .as_ref()
+            .map(|target| target.task.as_str())
             .or_else(|| self.last_scene.get(&role).map(|(_, task)| task.as_str()))?;
-        self.management.live.get(task).filter(|item| item.role == role)?.install
+        self.management
+            .live
+            .get(task)
+            .filter(|item| item.role == role)?
+            .install
     }
 
     pub(crate) fn open_management(
@@ -165,7 +174,10 @@ impl Core {
                 "retired installation"
             );
         }
-        let mut view = self.management.entry.as_mut()
+        let mut view = self
+            .management
+            .entry
+            .as_mut()
             .filter(|entry| entry.task == task)
             .and_then(|entry| entry.view.take());
         if view.is_none() && role == pages::SETTINGS && self.pages.view(role).is_none() {

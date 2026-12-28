@@ -409,6 +409,39 @@ def exercise(app,dir,tmp):
         key("Return")
         request = read(link)["command"]["Field"]
         assert request == {"revision":23,"key":"f4","value":""}, request
+
+        def refresh_held(revision):
+            send(link, {"Page": dict(page, revision=revision)})
+            send(link, {"Ping": revision})
+            assert read(link)["command"] == {"Pong": revision}
+
+        # The first motion can arrive after the page update. A vertical pan
+        # still belongs to this sheet, but a pending tap cannot borrow a new permit.
+        key("Page_Up")
+        xd("mousemove", 260, 535, "mousedown", 1, "sleep", .04)
+        refresh_held(24)
+        xd("mousemove", 260, 269, "sleep", .14, "mouseup", 1)
+        key("Return")
+        request = read(link)["command"]
+        assert request == {"Field": dict(revision=24, key="f4", value="")}, request
+        key("Page_Up")
+        xd("mousemove", 420, 375, "mousedown", 1, "sleep", .04)
+        refresh_held(25)
+        xd("mouseup", 1)
+        key("Return")
+        request = read(link)["command"]
+        assert request == {"Field": dict(revision=25, key="f0", value="")}, request
+
+        # Reacquiring the same window must not resurrect the previous drag.
+        xd("mousemove", 260, 535, "mousedown", 1, "sleep", .04)
+        for generation, active in [(2, False), (3, True)]:
+            send(link, {"Activation": dict(generation=generation, active=active,
+                                            visible=True, task="home")})
+        refresh_held(26)
+        xd("mousemove", 260, 269, "sleep", .14, "mouseup", 1)
+        key("Return")
+        request = read(link)["command"]
+        assert request == {"Field": dict(revision=26, key="f0", value="")}, request
         send(link, {"Ping":1})
         assert read(link)["command"] == {"Pong":1}
         click(80)

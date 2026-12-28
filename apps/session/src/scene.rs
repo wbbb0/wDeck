@@ -955,9 +955,10 @@ impl Core {
     fn resume_committed_source(&mut self) -> Result<()> {
         if let Some(scene) = self.focus.current.clone().filter(|scene| {
             self.switcher_target(&scene.base.task).as_ref() == Some(&scene.base)
-                && scene.layer.as_ref().is_none_or(|layer| {
-                    self.window_for(layer.host()) == Some(layer.window)
-                })
+                && scene
+                    .layer
+                    .as_ref()
+                    .is_none_or(|layer| self.window_for(layer.host()) == Some(layer.window))
         }) {
             return self.request_focus(scene);
         }

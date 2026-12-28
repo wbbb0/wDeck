@@ -80,7 +80,8 @@ impl Context {
             // only accept input after Session has issued a new revision.
             debug_assert!(!self.active);
             if let Some(sheet) = &self.remote {
-                self.revoked_through = Some(self.revoked_through.unwrap_or(0).max(sheet.page.revision));
+                self.revoked_through =
+                    Some(self.revoked_through.unwrap_or(0).max(sheet.page.revision));
             }
         }
         // Only services that renewed the same non-private edit may receive

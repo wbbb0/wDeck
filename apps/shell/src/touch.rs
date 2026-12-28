@@ -17,6 +17,7 @@ pub struct Bottom {
     seq: u64,
     contact: Option<Contact>,
     surface: Surface,
+    selection: u64,
     keys: TouchKeys,
     layouts: [Layout; 2],
     lit: bool,
@@ -27,7 +28,7 @@ pub struct Bottom {
 struct BottomTarget {
     token: u64,
     restore: Option<Surface>,
-    overridden: bool,
+    selection: u64,
 }
 
 impl Default for Bottom {
@@ -36,6 +37,7 @@ impl Default for Bottom {
             seq: 0,
             contact: None,
             surface: Surface::default(),
+            selection: 0,
             keys: TouchKeys::default(),
             layouts: [Layout::bottom(false), Layout::bottom(true)],
             lit: false,
@@ -113,7 +115,12 @@ impl Bottom {
     fn target(&mut self, c: &mut Context, token: u64, show: bool) {
         let changed = self.target.token != token;
         let was_auto = self.target.restore.is_some();
-        let overridden = !changed && self.target.overridden;
+        // Adjacent fields renew the grant within one automatic visit.
+        // A user selection wins even if its override is still in flight.
+        if self.target.token == 0 {
+            self.target.selection = self.selection;
+        }
+        let overridden = self.target.selection != self.selection;
         let surface = if show && token != 0 && !overridden {
             if self.target.restore.is_none() {
                 self.target.restore = Some(self.surface);
@@ -125,26 +132,30 @@ impl Bottom {
                 self.surface
             }
         } else {
-            self.target.restore.take().unwrap_or(self.surface)
+            self.target
+                .restore
+                .take()
+                .filter(|_| !overridden)
+                .unwrap_or(self.surface)
         };
         if changed || self.surface != surface || was_auto != self.target.restore.is_some() {
-            self.end(c, false);
+            if !matches!(self.contact, Some(Contact::Wake)) {
+                self.end(c, false);
+            }
             self.keys = TouchKeys::default();
         }
         self.surface = surface;
         self.target.token = token;
-        self.target.overridden = overridden;
     }
 
     fn select(&mut self, c: &mut Context, surface: Surface) {
         self.surface = surface;
-        self.target.restore = None;
-        if self.target.token != 0 && !self.target.overridden {
-            self.target.overridden = true;
+        if self.target.token != 0 && self.target.selection == self.selection {
             c.send(Command::BottomOverride {
                 token: self.target.token,
             });
         }
+        self.selection = self.selection.wrapping_add(1);
         if c.status.keyboard_routing {
             c.send(Command::BottomSurface {
                 keyboard: surface != Surface::Pad,
@@ -318,7 +329,10 @@ impl wdeck_ui::Application for Bottom {
                 };
                 self.tap(c, None);
             }
-            Action::Resize if matches!(self.contact, Some(Contact::Key)) => self.end(c, false),
+            Action::Resize | Action::WindowBlur if matches!(self.contact, Some(Contact::Key)) => {
+                self.end(c, false);
+                self.keys = TouchKeys::default();
+            }
             Action::Touch(kind, x, y) => self.touch(c, &kind, x, y),
             _ => {}
         }
@@ -456,7 +470,6 @@ impl Overlay {
             return false;
         }
         let action = match event {
-            Action::Custom(s) if s == "HideKeyboard" => Some(PopupAction::Hide),
             Action::Touch(op, x, y) => self.keys.touch(op, *x, *y),
             Action::Receive(Event::KeyboardPad {
                 token: source,

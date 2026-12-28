@@ -25,7 +25,7 @@ use std::{
 pub enum LayerMode {
     Active,
     Passthrough,
-    /// Pointer input belongs to the layer, keyboard input stays on the base.
+    /// Only the rendered keyboard band receives pointer presses. The base keeps key focus.
     Keyboard,
     Hidden,
 }

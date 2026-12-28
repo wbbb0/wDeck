@@ -250,7 +250,7 @@ export component Deck inherits Window {
     in property <bool> main-ctrl;
     in property <bool> main-alt;
     in property <bool> main-shortcuts;
-    private property <length> keyboard-height:self.height*0.51;
+    out property <length> keyboard-height:self.height*0.51;
     private property <bool> keyboard-live: (main-keyboard && !active)
         || (editing && editor-keys && !sidebar-view);
     // Keep one motion timeline across the live keyboard and the sidebar's
@@ -266,7 +266,7 @@ export component Deck inherits Window {
         duration: Palette.reduced || root.keyboard-progress<=0 ? 0ms : 195ms;
         easing: cubic-bezier(0.22,0.75,0.22,1);
     }
-    private property <length> keyboard-y: (self.height - keyboard-height)*(1 - keyboard-dock)
+    out property <length> keyboard-y: (self.height - keyboard-height)*(1 - keyboard-dock)
         + keyboard-height*(1 - keyboard-progress)*(1 - 2*keyboard-dock);
     private property <bool> keyboard-settled: keyboard-progress>=1
         && (keyboard-top ? keyboard-dock>=1 : keyboard-dock<=0);
@@ -623,9 +623,6 @@ export component Deck inherits Window {
         keyboard-height:root.keyboard-height; shortcuts:root.editor-keys && root.main-shortcuts;
         init=>{self.take-focus();}
         action(s)=>{root.action("Editor/" + root.word-bar.revision + "/" + s);}
-    }
-    if role=="shell" && root.main-keyboard && !root.active : TouchArea {
-        clicked=>{if root.keyboard-settled {root.action("HideKeyboard");}}
     }
     if !keyboard-backdrop && (keyboard-live || (keyboard-progress>0 &&
         (role=="shell" ? !active && scene-visible : active && !sidebar-view))) : PrimaryKeyboard {

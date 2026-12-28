@@ -278,6 +278,8 @@ pub struct Context {
     input_epoch: u64,
     pub task: String,
     keyboard: Keyboard,
+    keyboard_region: Option<window::KeyboardRegion>,
+    editor_manual: bool,
     words: keyboard::compose::Composition,
     pub remote: Option<Panel>,
     remote_suspended: bool,
@@ -573,7 +575,12 @@ impl Context {
         self.words.begin(&self.w, self.editor_token);
         self.w.set_reveal_password(false);
         self.w.set_secret(secret);
-        self.keyboard = Keyboard::default();
+        if self.editor_manual {
+            // A direct field replacement keeps only the visual selection.
+            self.keyboard.reset();
+        } else {
+            self.keyboard = Keyboard::default();
+        }
         self.keyboard.render(&self.w);
         if self.w.get_keyboard_progress() <= 0. {
             self.w.set_keyboard_top(false);
@@ -583,7 +590,9 @@ impl Context {
         self.w
             .set_value(if secret { "".into() } else { initial.into() });
         self.w.set_editor_keys(
-            self.status.auto_keyboard || (!self.pointer_action && !self.status.bottom_keyboard),
+            self.editor_manual
+                || self.status.auto_keyboard
+                || (!self.pointer_action && !self.status.bottom_keyboard),
         );
         self.w.set_editing(true);
         let _ = self.w.get_keyboard_progress();
@@ -602,6 +611,7 @@ impl Context {
         }
     }
     fn editor_keyboard(&mut self, show: bool) {
+        self.editor_manual = show;
         if self.w.get_editor_keys() != show {
             self.keyboard.reset();
             self.keyboard.render(&self.w);
@@ -621,6 +631,7 @@ impl Context {
         self.w.set_reveal_password(false);
         self.w.set_secret(false);
         self.w.set_editing(false);
+        self.editor_manual = false;
         self.w.set_editor_keys(false);
         let _ = self.w.get_keyboard_progress();
         self.keyboard.reset();
@@ -1258,8 +1269,11 @@ impl Runtime {
             }
             Action::Receive(Event::Status(status)) => {
                 let routing_started = status.keyboard_routing && !c.status.keyboard_routing;
+                let auto_ended = c.status.auto_keyboard && !status.auto_keyboard;
                 c.status = status;
-                if routing_started && c.edit.is_some() {
+                if auto_ended && c.edit.is_some() && !c.editor_manual && c.w.get_editor_keys() {
+                    c.editor_keyboard(false);
+                } else if routing_started && c.edit.is_some() {
                     c.publish_editor();
                 }
                 window::status(&c.w, &c.status);

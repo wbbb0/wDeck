@@ -864,12 +864,38 @@ fn gamescope_contract_checks_keyboard_base_and_graphics_identity() {
     assert_eq!(get(&connection, overlay, b"STEAM_INPUT_FOCUS"), [0]);
     assert_eq!(pointer_click(&connection, root), second);
 
+    // Simulate Gamescope's focus properties only. XTest still exercises
+    // the real X11 input shape, independently of the compositor's pointer.
+    set(&connection, overlay, b"_WDECK_KEYBOARD_REGION", &[98, 200]);
+    platform
+        .commands
+        .send(Command::Layer {
+            generation: 5,
+            window: overlay,
+            base: second,
+            app_id: 20,
+            mode: LayerMode::Keyboard,
+        })
+        .unwrap();
+    wait_event(&platform, |e| {
+        *e == Event::Focused {
+            generation: 5,
+            window: second,
+        }
+    });
+    assert_eq!(get(&connection, overlay, b"STEAM_INPUT_FOCUS"), [2]);
+    assert_eq!(
+        connection.get_input_focus().unwrap().reply().unwrap().focus,
+        second
+    );
+    assert_eq!(pointer_click(&connection, root), second);
+
     // A stale passive request cannot reselect the previous app. Hiding the
     // helper leaves the compositor's current base control untouched as well.
     platform
         .commands
         .send(Command::Layer {
-            generation: 5,
+            generation: 6,
             window: overlay,
             base: first,
             app_id: 10,
@@ -877,7 +903,7 @@ fn gamescope_contract_checks_keyboard_base_and_graphics_identity() {
         })
         .unwrap();
     wait_event(&platform, |event| {
-        matches!(event, Event::Failed { generation: 5, .. })
+        matches!(event, Event::Failed { generation: 6, .. })
     });
     assert_eq!(
         get(&connection, root, b"GAMESCOPECTRL_BASELAYER_WINDOW"),
@@ -886,7 +912,7 @@ fn gamescope_contract_checks_keyboard_base_and_graphics_identity() {
     platform
         .commands
         .send(Command::Layer {
-            generation: 6,
+            generation: 7,
             window: overlay,
             base: first,
             app_id: 10,
@@ -912,7 +938,7 @@ fn gamescope_contract_checks_keyboard_base_and_graphics_identity() {
     platform
         .commands
         .send(Command::Layer {
-            generation: 7,
+            generation: 8,
             window: overlay,
             base: second,
             app_id: 20,
@@ -920,7 +946,7 @@ fn gamescope_contract_checks_keyboard_base_and_graphics_identity() {
         })
         .unwrap();
     wait_event(&platform, |event| {
-        matches!(event, Event::Failed { generation: 7, .. })
+        matches!(event, Event::Failed { generation: 8, .. })
     });
     assert_eq!(
         connection
@@ -1212,6 +1238,113 @@ fn mapped_dialog_is_cataloged_before_external_focus_and_retires_old_confirmation
         ));
         matches!(event, Event::Failed { generation: 2, .. })
     });
+    platform.commands.send(Command::Shutdown).unwrap();
+    platform.thread.join().unwrap();
+}
+
+#[test]
+#[ignore = "requires a local Xvfb executable; launches a private display"]
+fn keyboard_region_routes_each_drag_once_and_releases_to_the_sidebar() {
+    let server = Server::start();
+    let (app, root) = server.connect();
+    let (shell, _) = server.connect();
+    let base = window(&app, root, b"app", true);
+    let overlay = window(&shell, root, b"keyboard", false);
+    let platform = spawn(Some(server.display.clone())).unwrap();
+    wait_event(
+        &platform,
+        |e| matches!(e, Event::Windows(w) if w.len() == 2),
+    );
+    focus(&app, base);
+    let layer = |generation, mode| {
+        let window = if mode == LayerMode::Active {
+            overlay
+        } else {
+            base
+        };
+        platform
+            .commands
+            .send(Command::Layer {
+                generation,
+                window: overlay,
+                base,
+                app_id: 100,
+                mode,
+            })
+            .unwrap();
+        wait_event(&platform, |e| *e == Event::Focused { generation, window });
+        assert_eq!(
+            app.get_input_focus().unwrap().reply().unwrap().focus,
+            window
+        );
+    };
+    let region = |start, end| {
+        set(&shell, overlay, b"_WDECK_KEYBOARD_REGION", &[start, end]);
+    };
+    let wait_region = |start: i16, end: i16| {
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let rects = shell
+                .shape_get_rectangles(overlay, SK::INPUT)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .rectangles;
+            if matches!(&rects[..], [r] if r.y == start && r.height == (end-start) as u16 && r.width == 350)
+            {
+                return;
+            }
+            assert!(Instant::now() < until, "wrong region {rects:?}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let drag = |y: i16, release_y: i16, owner: Window| {
+        for (kind, detail, pos) in [(6, 0, y), (4, 1, y), (6, 0, release_y), (5, 1, release_y)] {
+            app.xtest_fake_input(kind, detail, 0, root, 80, 30 + pos, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+        for (client, id) in [(&app, base), (&shell, overlay)] {
+            client.get_input_focus().unwrap().reply().unwrap();
+            let mut buttons = Vec::new();
+            while let Some(event) = client.poll_for_event().unwrap() {
+                match event {
+                    XEvent::ButtonPress(e) => buttons.push((e.event, true)),
+                    XEvent::ButtonRelease(e) => buttons.push((e.event, false)),
+                    _ => {}
+                }
+            }
+            if id == owner {
+                assert_eq!(buttons, [(owner, true), (owner, false)]);
+            } else {
+                assert!(buttons.is_empty(), "duplicate delivery {buttons:?}");
+            }
+        }
+    };
+    region(98, 200);
+    layer(1, LayerMode::Keyboard);
+    wait_region(98, 200);
+    drag(97, 97, base);
+    drag(97, 180, base);
+    drag(98, 5, overlay);
+    region(0, 102);
+    wait_region(0, 102);
+    drag(101, 170, overlay);
+    drag(102, 5, base);
+    assert_eq!(app.get_input_focus().unwrap().reply().unwrap().focus, base);
+    layer(2, LayerMode::Active);
+    region(98, 200);
+    wait_region(0, 200);
+    drag(20, 190, overlay);
+    layer(3, LayerMode::Keyboard);
+    wait_region(98, 200);
+    layer(4, LayerMode::Passthrough);
+    region(0, 102);
+    drag(10, 10, base);
+    drag(170, 170, base);
+    layer(5, LayerMode::Hidden);
+    wait_region(0, 200);
     platform.commands.send(Command::Shutdown).unwrap();
     platform.thread.join().unwrap();
 }

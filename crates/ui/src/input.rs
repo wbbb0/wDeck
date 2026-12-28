@@ -156,6 +156,7 @@ impl Context {
             "enter" | "menu" => return self.submit_editor(),
             "f10" if modifiers.shift => return self.submit_editor(),
             "escape" if self.cancel_word() => {}
+            "escape" if self.editor_manual => {}
             "escape" => {
                 if self.w.get_editor_keys() {
                     self.editor_keyboard(false);
@@ -527,7 +528,7 @@ impl Context {
         if self.active && self.edit.is_some() {
             match &event {
                 Action::Receive(Event::ToggleKeyboard) => {
-                    self.editor_keyboard(!self.w.get_editor_keys());
+                    self.editor_keyboard(true);
                     return None;
                 }
                 Action::Receive(Event::KeyboardPad {
@@ -604,6 +605,12 @@ impl Context {
             }
             event = match text {
                 "Accept" if self.edit.is_some() => return self.submit_editor(),
+                "EditorOutside" if self.editor_manual => return None,
+                "EditorEscape" if self.editor_manual => {
+                    self.cancel_word();
+                    return None;
+                }
+                "EditorOutside" | "EditorEscape" => Action::Nav(Nav::B),
                 "EditorReveal" => {
                     self.toggle_password();
                     return None;

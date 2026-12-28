@@ -1,16 +1,25 @@
-//! A sidebar can borrow the visible *picture* of a keyboard. Input authority
+//! A sidebar or task switcher can park a keyboard. Input authority
 //! never crosses that boundary: both the worker and the UI get new leases.
 use super::*;
 use crate::{focus::Target, tasks::WindowIdentity};
 use platform::WindowInfo;
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Cover {
+    Editor,
+    Sidebar,
+    WaitingForSwitcher,
+    Switcher(u32),
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct Backdrop {
     base: Target,
     identity: WindowIdentity,
     shell: u32,
     client: u64,
-    sidebar_epoch: u64,
+    cover: Cover,
+    cover_epoch: u64,
     editor_verified: bool,
 }
 
@@ -24,16 +33,53 @@ fn identity(window: u32, windows: &[WindowInfo]) -> Option<WindowIdentity> {
 }
 
 impl Backdrop {
+    fn covered_by(&self, scene: &Scene) -> bool {
+        match self.cover {
+            Cover::Sidebar => scene.sidebar_host() == Some(self.shell),
+            Cover::Editor | Cover::WaitingForSwitcher => scene.keyboard_host() == Some(self.shell),
+            Cover::Switcher(host) => scene.switcher() == Some(host),
+        }
+    }
+
+    fn return_epoch(&self) -> u64 {
+        self.cover_epoch + u64::from(self.cover != Cover::Editor)
+    }
+
     fn matches(&self, scene: &Scene, windows: &[WindowInfo], client: Option<u64>) -> bool {
         self.base == scene.base
-            && scene.keyboard_host().or_else(|| scene.sidebar_host()) == Some(self.shell)
+            && (scene.keyboard_host() == Some(self.shell) || self.covered_by(scene))
             && client == Some(self.client)
             && identity(self.base.window, windows) == Some(self.identity)
     }
 
+    fn continue_cover(&mut self, epoch: u64, current: &Scene, next: &Scene) -> bool {
+        let Some(host) = next.switcher() else {
+            return false;
+        };
+        if self.cover_epoch != epoch
+            || !self.covered_by(current)
+            || self.base != current.base
+            || self.base != next.base
+        {
+            return false;
+        }
+        match self.cover {
+            Cover::WaitingForSwitcher if !next.sidebar_over_switcher() => {}
+            Cover::Switcher(old)
+                if host == old
+                    && current.sidebar_over_switcher() != next.sidebar_over_switcher() => {}
+            _ => return false,
+        }
+        self.cover = Cover::Switcher(host);
+        self.cover_epoch += 1;
+        true
+    }
+
     fn can_return(&self, epoch: u64, current: &Scene, next: &Scene) -> bool {
-        self.sidebar_epoch == epoch
-            && current.sidebar_host() == Some(self.shell)
+        self.cover_epoch == epoch
+            && !matches!(self.cover, Cover::WaitingForSwitcher | Cover::Editor)
+            && self.covered_by(current)
+            && !current.sidebar_over_switcher()
             && current.base == self.base
             && next.keyboard_host() == Some(self.shell)
             && next.base == self.base
@@ -41,25 +87,24 @@ impl Backdrop {
 }
 
 impl Core {
-    fn make_backdrop(&self, next: &Scene) -> Option<Backdrop> {
+    fn make_backdrop(&self, cover: Cover) -> Option<Backdrop> {
         let kb = &self.control.keyboard;
-        let shell = next.sidebar_host()?;
         let current = self.focus.current.as_ref()?;
+        let shell = current.keyboard_host()?;
         if kb.visible.is_none()
             || !self.focus.passive_shell_visible()
-            || current.base != next.base
-            || current.keyboard_host() != Some(shell)
             || self.control.idle.input_blocked()
             || self.control.leaving.is_some()
         {
             return None;
         }
         Some(Backdrop {
-            base: next.base.clone(),
-            identity: identity(next.base.window, &self.tasks.windows)?,
+            base: current.base.clone(),
+            identity: identity(current.base.window, &self.tasks.windows)?,
             shell,
             client: self.ui.epoch(Role::Shell)?,
-            sidebar_epoch: self.focus.epoch + 1,
+            cover,
+            cover_epoch: self.focus.epoch + u64::from(cover != Cover::Editor),
             editor_verified: !kb.automatic,
         })
     }
@@ -88,7 +133,17 @@ impl Core {
         if base != saved.base {
             return None;
         }
-        let next = current.return_to_keyboard()?;
+        let next = if let Cover::Switcher(host) = saved.cover {
+            if self.window_for(Role::Switcher) != Some(host) {
+                return None;
+            }
+            Scene {
+                base,
+                layer: Some(focus::Layer::keyboard(saved.shell)),
+            }
+        } else {
+            current.return_to_keyboard()?
+        };
         saved
             .can_return(self.focus.epoch, current, &next)
             .then_some(next)
@@ -104,25 +159,101 @@ impl Core {
             }
             // Recovery/retry must never resurrect a prior interactive overlay.
             next.layer = None;
-        } else if let Some(saved) = self.make_backdrop(next) {
-            let kb = &mut self.control.keyboard;
-            if let Some(probe) = kb.probe.as_mut() {
-                let result = if kb.automatic {
-                    probe.park()
+        } else if let Some(current) = self.focus.current.as_ref() {
+            if self
+                .control
+                .keyboard
+                .backdrop
+                .as_mut()
+                .is_some_and(|saved| saved.continue_cover(self.focus.epoch, current, next))
+            {
+                self.end_keyboard_routes(true);
+                return;
+            }
+            if current.base == next.base {
+                let cover = if next.sidebar_host().is_some()
+                    && next.sidebar_host() == current.keyboard_host()
+                {
+                    Some(Cover::Sidebar)
                 } else {
-                    probe.target(0, 0, 0)
+                    next.switcher()
+                        .filter(|_| !next.sidebar_over_switcher())
+                        .map(Cover::Switcher)
                 };
-                if result.is_err() {
-                    kb.probe = None;
+                if let Some(saved) = cover.and_then(|cover| self.make_backdrop(cover)) {
+                    return self.park_keyboard(saved);
                 }
             }
-            kb.visible = None;
-            kb.backdrop = Some(saved);
-            self.ui.emit(Role::Shell, Event::KeyboardBackdrop);
-            self.end_keyboard_routes(true);
-            return;
         }
         self.reset_keyboard(true);
+    }
+
+    pub(crate) fn keyboard_waiting_for(&mut self, role: Role) {
+        if role == Role::Switcher {
+            if let Some(saved) = self.make_backdrop(Cover::WaitingForSwitcher) {
+                return self.park_keyboard(saved);
+            }
+        }
+        self.reset_keyboard(true);
+    }
+
+    fn park_keyboard(&mut self, saved: Backdrop) {
+        let kb = &mut self.control.keyboard;
+        if let Some(probe) = kb.probe.as_mut() {
+            let result = if kb.automatic {
+                probe.park()
+            } else {
+                probe.target(0, 0, 0)
+            };
+            if result.is_err() {
+                kb.probe = None;
+            }
+        }
+        kb.visible = None;
+        kb.backdrop = Some(saved);
+        self.ui.emit(Role::Shell, Event::KeyboardBackdrop);
+        self.end_keyboard_routes(true);
+    }
+
+    // XI2 observes the real lower-window press without replaying it. Do not
+    // carry held keys or the previous AT-SPI field across the selection.
+    pub(super) fn rechecking_external_press(&self) -> bool {
+        self.control
+            .keyboard
+            .backdrop
+            .as_ref()
+            .is_some_and(|b| b.cover == Cover::Editor)
+    }
+
+    pub(super) fn external_keyboard_press(&mut self) -> Result<()> {
+        if self
+            .focus
+            .active()
+            .is_none_or(|target| target.role.is_some())
+        {
+            return Ok(());
+        }
+        if self.bottom_keyboard_active() {
+            self.defer_bottom_restore();
+        } else {
+            self.renew_bottom_keyboard();
+        }
+        if self.rechecking_external_press() {
+            // Another press may precede the worker's acknowledgement.
+            let kb = &mut self.control.keyboard;
+            if let Some(saved) = &mut kb.backdrop {
+                saved.editor_verified = !kb.automatic;
+            }
+        } else if let Some(saved) = self.make_backdrop(Cover::Editor) {
+            self.control.keyboard.visible = None;
+            self.control.keyboard.backdrop = Some(saved);
+            self.ui.emit(Role::Shell, Event::KeyboardBackdrop);
+            self.claim_overlay()?;
+        } else if self.control.keyboard.automatic && self.control.keyboard.backdrop.is_none() {
+            // A click may also invalidate an uncommitted cold opening.
+            self.hide_keyboard()?;
+        }
+        Ok(())
     }
 
     pub(crate) fn reserve_keyboard_return(&mut self) -> Option<u64> {
@@ -144,7 +275,7 @@ impl Core {
             .backdrop
             .as_ref()
             .is_some_and(|saved| {
-                saved.sidebar_epoch + 1 == self.focus.epoch
+                saved.return_epoch() == self.focus.epoch
                     && saved.matches(scene, windows, self.ui.epoch(Role::Shell))
                     && identity(saved.shell, windows)
                         .is_some_and(|w| self.ui.pid(Role::Shell) == Some(w.pid))
@@ -170,9 +301,7 @@ impl Core {
             .keyboard
             .backdrop
             .as_ref()
-            .is_some_and(|saved| {
-                !saved.editor_verified && saved.sidebar_epoch + 1 == self.focus.epoch
-            })
+            .is_some_and(|saved| !saved.editor_verified && saved.return_epoch() == self.focus.epoch)
             && self.focus.passive_shell_visible()
     }
 
@@ -243,7 +372,8 @@ mod tests {
             identity: WindowIdentity::from(&w),
             shell: 88,
             client: 13,
-            sidebar_epoch: 9,
+            cover: Cover::Sidebar,
+            cover_epoch: 9,
             editor_verified: true,
         };
         let next = side.return_to_keyboard().unwrap();
@@ -253,6 +383,31 @@ mod tests {
         assert!(saved.can_return(9, &side, &next));
         assert!(!saved.can_return(10, &side, &next));
         assert!(!saved.matches(&next, std::slice::from_ref(&w), Some(14)));
+        let mut cards = side.clone();
+        cards.layer = Some(Layer::new(Role::Switcher, 130, false));
+        let nested = cards.with_sidebar(true).unwrap();
+        let mut parked = Backdrop {
+            cover: Cover::WaitingForSwitcher,
+            cover_epoch: 8,
+            ..saved.clone()
+        };
+        assert!(!parked.can_return(8, &next, &next));
+        assert!(!parked.continue_cover(8, &next, &nested));
+        assert!(parked.continue_cover(8, &next, &cards));
+        assert!(parked.can_return(9, &cards, &next));
+        assert!(!parked.can_return(9, &nested, &next));
+        assert!(parked.continue_cover(9, &cards, &nested));
+        assert!(parked.continue_cover(10, &nested, &cards));
+        assert!(parked.can_return(11, &cards, &next));
+        assert!(!parked.can_return(9, &cards, &next));
+        assert!(!parked.can_return(11, &side, &next));
+        let mut foreign = nested.clone();
+        foreign.base.task = "another".into();
+        assert!(!parked.continue_cover(11, &cards, &foreign));
+        foreign = nested.clone();
+        foreign.layer.as_mut().unwrap().window += 1;
+        assert!(!parked.continue_cover(11, &cards, &foreign));
+        assert!(!parked.continue_cover(11, &cards, &cards));
         w.title = "title can change".into();
         assert!(same(&next, &w));
         for i in 0..6 {

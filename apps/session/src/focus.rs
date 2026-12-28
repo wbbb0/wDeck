@@ -69,7 +69,7 @@ impl Layer {
     pub fn passive(&self) -> bool {
         matches!(self.surface, Surface::Passive | Surface::Keyboard)
     }
-    fn keyboard(window: u32) -> Self {
+    pub(super) fn keyboard(window: u32) -> Self {
         Self {
             window,
             surface: Surface::Keyboard,

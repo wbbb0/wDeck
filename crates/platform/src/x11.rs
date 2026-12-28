@@ -34,7 +34,7 @@ atom_manager! {
         _NET_WM_WINDOW_TYPE, _NET_WM_WINDOW_TYPE_NORMAL, _NET_WM_WINDOW_TYPE_DIALOG,
         _NET_WM_WINDOW_TYPE_MENU, _NET_WM_WINDOW_TYPE_DROPDOWN_MENU, _NET_WM_WINDOW_TYPE_POPUP_MENU,
         _NET_WM_WINDOW_TYPE_TOOLTIP, _NET_WM_WINDOW_TYPE_COMBO, _NET_WM_WINDOW_TYPE_DND,
-        _NET_WM_STATE, _NET_WM_STATE_MODAL,
+        _NET_WM_STATE, _NET_WM_STATE_MODAL, _WDECK_KEYBOARD_REGION,
         STEAM_GAME, STEAM_OVERLAY, STEAM_INPUT_FOCUS, GAMESCOPE_EXTERNAL_OVERLAY, _NET_WM_WINDOW_OPACITY,
         GAMESCOPE_FOCUSED_WINDOW, GAMESCOPE_FOCUSED_APP_GFX, GAMESCOPE_FOCUSABLE_WINDOWS,
         GAMESCOPE_CURSOR_VISIBLE_FEEDBACK,
@@ -79,6 +79,7 @@ struct Layer {
     original_mapped: bool,
     mapped: bool,
     shape: Option<Vec<Rectangle>>,
+    keyboard: bool,
     base: Option<Window>,
 }
 
@@ -210,6 +211,15 @@ impl Display {
                 WindowChange::None
             };
             (change, focus || new_backend)
+        } else if atom == a._WDECK_KEYBOARD_REGION {
+            // The compositor owns the input shape. A late frame cannot narrow
+            // a sidebar, or make a hidden/banner-only window interactive.
+            if self.layers.get(&window).is_some_and(|l| l.keyboard) {
+                if let Err(error) = self.shape_layer(window, LayerMode::Keyboard) {
+                    eprintln!("wDeck keyboard region: {error}");
+                }
+            }
+            (WindowChange::None, false)
         } else if [a._NET_WM_NAME, a.WM_NAME].contains(&atom) {
             (WindowChange::Title, false)
         } else if [
@@ -693,6 +703,7 @@ impl Display {
             original_mapped: initial,
             mapped: initial,
             shape: None,
+            keyboard: false,
             base: None,
         });
         let expected = if mode == LayerMode::Active {
@@ -722,11 +733,11 @@ impl Display {
                 // Keep our overlay mapped, fully transparent and non-interactive.
                 self.write_leased(window, self.atoms.STEAM_INPUT_FOCUS, &[0])?;
                 self.write_leased(window, self.atoms._NET_WM_WINDOW_OPACITY, &[0])?;
-                self.shape_layer(window, true)?;
+                self.shape_layer(window, LayerMode::Passthrough)?;
                 self.restore_lease(window, self.atoms.STEAM_GAME)?;
             } else {
                 self.map_layer(window, false)?;
-                self.shape_layer(window, false)?;
+                self.shape_layer(window, LayerMode::Hidden)?;
             }
         }
         self.ensure_window(base, true)?;
@@ -757,7 +768,7 @@ impl Display {
         };
         if mapped {
             // Core XTest buttons follow the pointer independently of Gamescope's focus.
-            self.shape_layer(window, mode == LayerMode::Passthrough)?;
+            self.shape_layer(window, mode)?;
         }
         if self.gamescope {
             if mapped {
@@ -822,49 +833,89 @@ impl Display {
         })
     }
 
-    fn shape_layer(&mut self, window: Window, transparent: bool) -> Result<(), String> {
+    // Use the rendered half-open vertical band, in physical client pixels.
+    // X11 retains the implicit grab on the original recipient across drags.
+    fn keyboard_region(&self, window: Window) -> Result<Rectangle, String> {
+        let geometry = self.connection.get_geometry(window).map_err(xerror)?;
+        let reply = self
+            .connection
+            .get_property(
+                false,
+                window,
+                self.atoms._WDECK_KEYBOARD_REGION,
+                AtomEnum::CARDINAL,
+                0,
+                2,
+            )
+            .map_err(xerror)?
+            .reply()
+            .map_err(xerror)?;
+        let size = geometry.reply().map_err(xerror)?;
+        let mut words = reply.value32().ok_or("missing keyboard geometry")?;
+        let (Some(top), Some(end)) = (words.next(), words.next()) else {
+            return Err("incomplete keyboard geometry".into());
+        };
+        if reply.bytes_after != 0
+            || top > end
+            || end > u32::from(size.height)
+            || top > i16::MAX as u32
+            || end - top >= u32::from(size.height)
+        {
+            return Err("invalid keyboard geometry".into());
+        }
+        Ok(Rectangle {
+            x: 0,
+            y: top as i16,
+            width: size.width,
+            height: (end - top) as u16,
+        })
+    }
+
+    fn shape_layer(&mut self, window: Window, mode: LayerMode) -> Result<(), String> {
+        let keyboard = mode == LayerMode::Keyboard;
+        let band = keyboard
+            .then(|| self.keyboard_region(window))
+            .transpose()?
+            .filter(|r| r.height != 0);
         let layer = self.layers.get_mut(&window).expect("known overlay");
-        match (transparent, layer.shape.as_ref()) {
-            (true, None) => {
-                let original = self
-                    .connection
+        let restricted = keyboard || mode == LayerMode::Passthrough;
+        if !keyboard && !layer.keyboard && restricted == layer.shape.is_some() {
+            return Ok(());
+        }
+        let original = if restricted && layer.shape.is_none() {
+            Some(
+                self.connection
                     .shape_get_rectangles(window, shape::SK::INPUT)
                     .map_err(xerror)?
                     .reply()
                     .map_err(xerror)?
-                    .rectangles;
-                self.connection
-                    .shape_rectangles(
-                        shape::SO::SET,
-                        shape::SK::INPUT,
-                        ClipOrdering::UNSORTED,
-                        window,
-                        0,
-                        0,
-                        &[],
-                    )
-                    .map_err(xerror)?
-                    .check()
-                    .map_err(xerror)?;
-                layer.shape = Some(original);
-            }
-            (false, Some(original)) => {
-                self.connection
-                    .shape_rectangles(
-                        shape::SO::SET,
-                        shape::SK::INPUT,
-                        ClipOrdering::UNSORTED,
-                        window,
-                        0,
-                        0,
-                        original,
-                    )
-                    .map_err(xerror)?
-                    .check()
-                    .map_err(xerror)?;
-                layer.shape = None;
-            }
-            _ => (),
+                    .rectangles,
+            )
+        } else {
+            None
+        };
+        let rectangles = if restricted {
+            band.as_slice()
+        } else {
+            layer.shape.as_deref().expect("original input region")
+        };
+        self.connection
+            .shape_rectangles(
+                shape::SO::SET,
+                shape::SK::INPUT,
+                ClipOrdering::UNSORTED,
+                window,
+                0,
+                0,
+                rectangles,
+            )
+            .map_err(xerror)?
+            .check()
+            .map_err(xerror)?;
+        // Commit the cached policy only after X11 accepted the change.
+        layer.keyboard = keyboard;
+        if !restricted || original.is_some() {
+            layer.shape = original;
         }
         Ok(())
     }

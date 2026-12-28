@@ -7,6 +7,9 @@ const FRAME_AGE: Duration = Duration::from_millis(750);
 const PROCESS_AGE: Duration = Duration::from_millis(2500);
 const DEVICE_AGE: Duration = Duration::from_secs(5);
 const HISTORY: usize = 512;
+const MIN_FRAMES: usize = 6;
+const MIN_FRAME_NS: u64 = 1_000_000;
+const MAX_FRAME_NS: u64 = 200_000_000;
 const UPDATE: Duration = Duration::from_millis(300);
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -85,18 +88,21 @@ struct Frames {
 
 impl Frames {
     fn push(&mut self, at: Instant, ns: u64) -> bool {
-        if !(1_000_000..=200_000_000).contains(&ns) {
+        // A reply can be early after a late one. Only reject a sustained
+        // burst faster than the shortest supported presentation interval.
+        if !(MIN_FRAME_NS..=MAX_FRAME_NS).contains(&ns)
+            || (self.history.len() >= MIN_FRAMES
+                && at.saturating_duration_since(self.history[self.history.len() - MIN_FRAMES].0)
+                    < Duration::from_nanos(MIN_FRAME_NS * MIN_FRAMES as u64))
+        {
             self.history.clear();
             return false;
         }
-        if let Some(&(previous, _)) = self.history.back() {
-            let gap = at.saturating_duration_since(previous).as_nanos();
-            // An immediate repeat of the last value is not a new frame.
-            // A missing interval ends the line instead of bridging a pause.
-            if gap < u128::from(ns / 4) || gap > u128::from(ns + (ns / 2).max(3_000_000)) {
-                self.history.clear();
-                return false;
-            }
+        // Break the curve across a pause even when the socket is healthy.
+        if self.history.back().is_some_and(|&(previous, _)| {
+            at.saturating_duration_since(previous) > Duration::from_nanos(MAX_FRAME_NS)
+        }) {
+            self.history.clear();
         }
         if self.history.len() == HISTORY {
             self.history.pop_front();
@@ -105,7 +111,7 @@ impl Frames {
         true
     }
 
-    fn span(&self, start: Instant, end: Instant) -> Option<(u64, u64)> {
+    fn span(&self, start: Instant, end: Instant, counter_window: bool) -> Option<(u64, u64)> {
         let elapsed = end.checked_duration_since(start)?;
         if elapsed < Duration::from_millis(250) || elapsed > SECOND * 2 {
             return None;
@@ -125,21 +131,25 @@ impl Frames {
                 count += 1;
             }
         }
-        // Compare actual coverage, not the number of worker wakeups. Allow
-        // for the two partial intervals at the edges of a counter window.
-        let (head, head_ns) = first?;
-        let (tail, tail_ns) = last?;
-        if head.duration_since(start) > Duration::from_nanos(head_ns + 3_000_000)
-            || end.duration_since(tail) > Duration::from_nanos(tail_ns + 3_000_000)
-        {
-            return None;
+        // GPU work belongs to a fixed counter window and needs both edges.
+        // Rolling FPS only needs aggregate coverage: delivery jitter at a
+        // window boundary need not match a single presentation interval.
+        if counter_window {
+            let (head, head_ns) = first?;
+            let (tail, tail_ns) = last?;
+            if head.duration_since(start) > Duration::from_nanos(head_ns + 3_000_000)
+                || end.duration_since(tail) > Duration::from_nanos(tail_ns + 3_000_000)
+            {
+                return None;
+            }
         }
         let expected = elapsed.as_nanos() as u64;
-        (count >= 6 && total.abs_diff(expected) <= expected / 10).then_some((count, total))
+        (count >= MIN_FRAMES as u64 && total.abs_diff(expected) <= expected / 10)
+            .then_some((count, total))
     }
 
     fn count(&self, start: Instant, end: Instant) -> Option<u64> {
-        self.span(start, end).map(|(count, _)| count)
+        self.span(start, end, true).map(|(count, _)| count)
     }
 
     fn gpu_average(&self, start: Instant, end: Instant, work: Option<u64>) -> Option<u32> {
@@ -161,7 +171,7 @@ impl Frames {
             .checked_sub(Duration::from_nanos(duration))
             .unwrap_or(first);
         let start = start.max(end.checked_sub(SECOND).unwrap_or(start));
-        let Some((count, total)) = self.span(start, end) else {
+        let Some((count, total)) = self.span(start, end, false) else {
             return;
         };
         data.fps_tenths = Some(((10_000_000_000 * count + total / 2) / total) as u32);
@@ -929,8 +939,91 @@ mod tests {
     }
 
     #[test]
+    fn long_and_short_presentations_keep_their_order_despite_delivery_jitter() {
+        let start = Instant::now();
+        let mut at = start;
+        let mut frames = Frames::default();
+        for i in 0..60 {
+            let (present, read) = match i {
+                45 => (24_916, 18_893),
+                46 => (8_299, 14_612),
+                47 => (16_591, 15_185),
+                _ => (16_667, 16_667),
+            };
+            at += Duration::from_micros(read);
+            assert!(frames.push(at, present * 1000));
+        }
+        let mut sample = HudSample::default();
+        frames.project(at, &mut sample, true);
+        assert_eq!(sample.fps_tenths, Some(600));
+        assert_eq!(&sample.intervals_us[45..48], &[24_916, 8_299, 16_591]);
+        assert_eq!(frames.gpu_average(start, at, Some(240_000_000)), Some(4000));
+    }
+
+    #[test]
+    fn paired_late_and_early_replies_keep_rolling_fps_but_not_incomplete_gpu_windows() {
+        for (hz, ns) in [(60, 16_666_667), (120, 8_333_333)] {
+            let start = Instant::now();
+            let mut at = start;
+            let mut frames = Frames::default();
+            for i in 0..hz * 3 {
+                let gap = if i % 2 == 0 {
+                    2 * ns - 100_000
+                } else {
+                    100_000
+                };
+                at += Duration::from_nanos(gap);
+                assert!(frames.push(at, ns));
+                if i >= hz / 2 {
+                    let mut sample = HudSample::default();
+                    frames.project(at, &mut sample, false);
+                    assert_eq!(sample.fps_tenths, Some(hz * 10));
+                }
+            }
+            assert_eq!(frames.gpu_average(start, start + SECOND, Some(1000)), None);
+        }
+    }
+
+    #[test]
+    fn a_pause_starts_a_fresh_curve_without_waiting_for_a_reconnect() {
+        let start = Instant::now();
+        let mut frames = Frames::default();
+        for i in 1..=60 {
+            assert!(frames.push(start + Duration::from_millis(i * 10), 10_000_000));
+        }
+        let resumed = start + Duration::from_millis(820);
+        assert!(frames.push(resumed, 20_000_000));
+        let mut sample = HudSample::default();
+        frames.project(resumed, &mut sample, true);
+        assert_eq!(sample, HudSample::default());
+        for i in 1..=13 {
+            assert!(frames.push(resumed + Duration::from_millis(i * 20), 20_000_000));
+        }
+        let end = resumed + Duration::from_millis(260);
+        frames.project(end, &mut sample, true);
+        assert_eq!(sample.fps_tenths, Some(500));
+        assert_eq!(sample.intervals_us, vec![20_000; 14]);
+        assert_eq!(frames.gpu_average(start, end, Some(1000)), None);
+    }
+
+    #[test]
+    fn immediate_replies_cannot_spin_forever_or_refresh_the_last_sample() {
+        let at = Instant::now();
+        let mut frames = Frames::default();
+        for _ in 0..MIN_FRAMES {
+            assert!(frames.push(at, 16_667_000));
+        }
+        assert!(!frames.push(at, 16_667_000));
+        assert!(frames.history.is_empty());
+        for ns in [0, MIN_FRAME_NS - 1, MAX_FRAME_NS + 1, u64::MAX] {
+            assert!(!frames.push(at, ns));
+            assert!(frames.history.is_empty());
+        }
+    }
+
+    #[test]
     fn sparse_or_repeated_feedback_cannot_become_fps_or_per_frame_gpu_work() {
-        for step in [1, 75] {
+        for step in [1, 8, 25, 75] {
             let start = Instant::now();
             let mut frames = Frames::default();
             for i in 1..=60 {

@@ -83,7 +83,11 @@ impl Limiter {
         let deadline = Instant::now() + TIMEOUT;
         let mut durations = Vec::with_capacity(usize::from(samples));
         for _ in 0..samples {
-            durations.push(self.interval(app_id, deadline)?);
+            let ns = self.interval(app_id, deadline)?;
+            if ns == 0 {
+                return Err("Gamescope has not measured an application frame time".into());
+            }
+            durations.push(ns);
         }
         durations.sort_unstable();
         let median_micros = durations[durations.len() / 2] / 1000;
@@ -93,9 +97,21 @@ impl Limiter {
         })
     }
 
+    /// A zero is a complete reply with no measured interval. Only the
+    /// passive reader can skip one, still within its original deadline.
+    pub(super) fn observe_interval(&mut self, app_id: u32, deadline: Instant) -> Option<u64> {
+        for _ in 0..2 {
+            let ns = self.interval(app_id, deadline).ok()?;
+            if ns != 0 {
+                return Some(ns);
+            }
+        }
+        None
+    }
+
     /// One request, one matching reply. On timeout callers discard the
     /// connection so an old reply cannot be mistaken for a later request.
-    pub(super) fn interval(&mut self, app_id: u32, deadline: Instant) -> Result<u64, String> {
+    fn interval(&mut self, app_id: u32, deadline: Instant) -> Result<u64, String> {
         self.send_word(CONTROL, 6, app_id)?;
         loop {
             let (object, opcode, payload) = self.event(deadline)?;
@@ -104,11 +120,7 @@ impl Limiter {
             }
             let low = word(payload, 4).ok_or("Gamescope performance sample was incomplete")?;
             let high = word(payload, 8).ok_or("Gamescope performance sample was incomplete")?;
-            let nanoseconds = (u64::from(high) << 32) | u64::from(low);
-            if nanoseconds == 0 {
-                return Err("Gamescope has not measured an application frame time".into());
-            }
-            return Ok(nanoseconds);
+            return Ok((u64::from(high) << 32) | u64::from(low));
         }
     }
 
@@ -253,6 +265,27 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_interval_is_a_reply_but_not_a_frame_limit_sample() {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let mut reader = Limiter::new(socket);
+        for ns in [0, 16_667_000, 0, 0, 0, 8_333_000] {
+            send(&mut peer, CONTROL, 3, &words(&[327, ns, 0]));
+        }
+        let deadline = Instant::now() + TIMEOUT;
+        assert_eq!(reader.observe_interval(327, deadline), Some(16_667_000));
+        assert!(reader.sample(327, 1).is_err());
+        assert_eq!(reader.observe_interval(327, deadline), None);
+        peer.set_nonblocking(true).unwrap();
+        for _ in 0..5 {
+            assert_eq!(recv(&mut peer), (CONTROL, 6, words(&[327])));
+        }
+        assert_eq!(
+            peer.read(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
     fn consecutive_frame_replies_reuse_the_payload_and_socket_timeout() {
         let (socket, mut peer) = UnixStream::pair().unwrap();
         let mut reader = Limiter::new(socket);
@@ -276,12 +309,20 @@ mod tests {
 
     #[test]
     fn stalled_feedback_obeys_the_request_deadline() {
-        let (socket, mut peer) = UnixStream::pair().unwrap();
-        let mut reader = Limiter::new(socket);
-        assert!(reader
-            .interval(27, Instant::now() + Duration::from_millis(20))
-            .is_err());
-        assert_eq!(recv(&mut peer), (CONTROL, 6, words(&[27])));
+        for unmeasured in [false, true] {
+            let (socket, mut peer) = UnixStream::pair().unwrap();
+            let mut reader = Limiter::new(socket);
+            if unmeasured {
+                send(&mut peer, CONTROL, 3, &words(&[27, 0, 0]));
+            }
+            let deadline = Instant::now() + Duration::from_millis(20);
+            assert_eq!(reader.observe_interval(27, deadline), None);
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(recv(&mut peer), (CONTROL, 6, words(&[27])));
+            if unmeasured {
+                assert_eq!(recv(&mut peer), (CONTROL, 6, words(&[27])));
+            }
+        }
     }
 
     #[test]

@@ -304,7 +304,12 @@ impl Actor {
         let mut keyboard_mapping = false;
         let mut shortcuts = Vec::new();
         let mut full_batch = true;
-        for _ in 0..X11_EVENT_BATCH {
+        // If an activation straddles the batch boundary, allow at most one
+        // more batch to observe a following unmap, destroy or reparent.
+        for index in 0..2 * X11_EVENT_BATCH {
+            if index == X11_EVENT_BATCH && activation.is_none() {
+                break;
+            }
             let Some(event) = self
                 .display
                 .connection
@@ -392,6 +397,11 @@ impl Actor {
                     shortcuts.push(Event::Shortcut(shortcut));
                 }
             }
+        }
+        // A still full queue cannot vouch for the target's lifetime. Drop
+        // the hint instead of carrying it across command turns.
+        if full_batch {
+            activation = None;
         }
         inspect_focus |= activation.is_some()
             || self

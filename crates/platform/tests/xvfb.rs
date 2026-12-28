@@ -1586,6 +1586,20 @@ fn pinned_base_reports_client_activation_even_when_keyboard_focus_returns() {
     });
 
     let active = atom(&c, b"_NET_ACTIVE_WINDOW");
+    let padding = atom(&c, b"_WDECK_X11_BATCH_FIXTURE");
+    let fill = |count| {
+        for index in 0..count {
+            c.change_property32(
+                PropMode::REPLACE,
+                root,
+                padding,
+                AtomEnum::CARDINAL,
+                &[index],
+            )
+            .unwrap()
+            .ignore_error();
+        }
+    };
     let request = |window, source| {
         let message = ClientMessageEvent::new(32, window, active, [source, CURRENT_TIME, 0, 0, 0]);
         c.send_event(
@@ -1602,6 +1616,11 @@ fn pinned_base_reports_client_activation_even_when_keyboard_focus_returns() {
         // X batch. A remapped window must receive its own fresh request.
         c.grab_server().unwrap().check().unwrap();
         c.map_window(child).unwrap().ignore_error();
+        // The map yields a root and a window event. A valid request at
+        // the end of the usual 64-event batch must still be delivered.
+        if round == 0 {
+            fill(62);
+        }
         request(child, 1);
         c.set_input_focus(InputFocus::PARENT, child, CURRENT_TIME)
             .unwrap()
@@ -1627,6 +1646,9 @@ fn pinned_base_reports_client_activation_even_when_keyboard_focus_returns() {
         // A request cannot follow a later unmap/remap or reparent, including
         // when the final inventory would show the same XID and process.
         c.grab_server().unwrap().check().unwrap();
+        // Put the activation at the original limit. The lifetime change
+        // following it must cancel the old intent even if the XID survives.
+        fill(63);
         request(child, 1);
         if round == 0 {
             c.unmap_window(child).unwrap().ignore_error();

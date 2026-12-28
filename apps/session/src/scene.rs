@@ -43,6 +43,9 @@ struct NativeMenu {
 struct Recovery {
     epoch: u64,
     scene: Scene,
+    // The X actor can report a sibling activation after the output worker
+    // has already retired focus. Only the first recovery scan may use it.
+    activation: Option<(u64, tasks::WindowIdentity)>,
     attempts: u8,
     scans: u8,
     menu: Option<tasks::WindowIdentity>,
@@ -286,7 +289,17 @@ fn requested_sibling(
     if parent.app_id != base.app_id || parent.dialog() {
         return None;
     }
-    if !focus.confirmed {
+    if !focus.confirmed && guard.menu.is_none() {
+        let recovery = guard.recovery.as_ref()?;
+        if recovery.epoch != focus.epoch
+            || focus.current.as_ref() != Some(&recovery.scene)
+            || recovery.activation
+                != Some((request.generation, tasks::WindowIdentity::from(parent)))
+            || child.dialog()
+        {
+            return None;
+        }
+    } else if !focus.confirmed {
         // Only the menu which suspended this exact foreground scene can
         // replace its recovery target. Do not re-enable the old input lease.
         let menu = guard.menu.as_ref()?;
@@ -489,6 +502,7 @@ impl Core {
         if recovery.epoch != self.focus.epoch {
             return Ok(());
         }
+        recovery.activation = None;
         if let Some(menu) = recovery
             .menu
             .and_then(|identity| {
@@ -639,6 +653,14 @@ impl Core {
         self.go("home")
     }
     fn recover_scene(&mut self, scene: Scene) -> Result<()> {
+        self.recover_from(scene, None)
+    }
+
+    fn recover_from(
+        &mut self,
+        scene: Scene,
+        activation: Option<(u64, tasks::WindowIdentity)>,
+    ) -> Result<()> {
         self.cancel_launch_intent();
         self.cancel_frame();
         if !self.monitor.seat.checks_focus_timeout() {
@@ -687,6 +709,7 @@ impl Core {
         self.focus_guard.recovery = Some(Recovery {
             epoch: self.focus.epoch,
             scene,
+            activation,
             attempts,
             scans: 0,
             menu,
@@ -1748,6 +1771,9 @@ impl Core {
                 }
             },
             InputEvent::OutputLost { generation, reason } if generation == self.focus.epoch => {
+                if let Some(recovery) = self.focus_guard.recovery.as_mut() {
+                    recovery.activation = None;
+                }
                 self.cancel_launch_intent();
                 self.stop_layout_observation()?;
                 self.monitor.input_history.invalidate();
@@ -1761,10 +1787,27 @@ impl Core {
                 let return_home = match reason {
                     OutputLoss::SeatUnavailable => return Ok(()),
                     OutputLoss::TargetGone | OutputLoss::FocusChanged => {
-                        return match self.intended_scene().cloned() {
-                            Some(scene) => self.recover_scene(scene),
-                            None => self.go("home"),
+                        let Some(scene) = self.intended_scene().cloned() else {
+                            return self.go("home");
                         };
+                        let activation = if matches!(reason, OutputLoss::FocusChanged)
+                            && self.focus.phase == Phase::Idle
+                            && self.focus.confirmed
+                            && self.focus.current.as_ref() == Some(&scene)
+                            && scene.base.role.is_none()
+                            && scene.layer.as_ref().is_none_or(Layer::passthrough)
+                            && self.focus.closing.is_none()
+                            && owns_scene(&self.ui, &self.tasks, &scene, &self.tasks.windows)
+                        {
+                            self.tasks
+                                .windows
+                                .iter()
+                                .find(|w| w.window == scene.base.window)
+                                .map(|w| (self.focus.compositor, tasks::WindowIdentity::from(w)))
+                        } else {
+                            None
+                        };
+                        return self.recover_from(scene, activation);
                     }
                     OutputLoss::Device(message) => {
                         if self.monitor.errors.insert("input devices") {
@@ -2681,6 +2724,94 @@ mod tests {
         assert_eq!(focus.phase, Phase::Release);
         assert!(focus.active().is_none());
         assert!(focus.ack_window(request.generation, request.base).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires isolated X11 and built Home"]
+    fn frame_actor_focus_changed_accepts_only_the_original_activation_before_recovery() -> Result<()>
+    {
+        ensure!(enabled("WD_ISOLATED"));
+        let temp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(pages::fixture_paths(temp.path())?, false, tx, updates)?;
+        pages::present_actor(&mut core, Role::Home)?;
+        core.managed = true;
+        let task = "app:fixture";
+        let mut parent = tasks::tests::window();
+        parent.app_id = 42;
+        let child = WindowInfo {
+            window: parent.window - 1,
+            ..parent.clone()
+        };
+        let owner = ProcessIdentity {
+            pid: parent.pid,
+            start_ticks: parent.start_time.unwrap(),
+        };
+        for case in ["current", "gone", "old", "reused", "late", "seat"] {
+            core.tasks.groups.insert(task.into(), vec![owner]);
+            core.tasks.windows = vec![parent.clone(), child.clone()];
+            core.tasks.select(task, parent.window);
+            core.focus_guard.cancel();
+            core.focus.epoch += 1;
+            core.focus.compositor += 2;
+            core.focus.phase = Phase::Idle;
+            core.focus.confirmed = true;
+            core.focus.target = None;
+            core.focus.current = Some(Scene {
+                base: core.tasks.target(task, |_| false).unwrap(),
+                layer: None,
+            });
+            let mut request = platform::Activation {
+                generation: core.focus.compositor,
+                base: parent.window,
+                app_id: parent.app_id,
+                window: child.window,
+            };
+            let loss = if case == "gone" {
+                OutputLoss::TargetGone
+            } else {
+                OutputLoss::FocusChanged
+            };
+            core.input(InputEvent::OutputLost {
+                generation: core.focus.epoch,
+                reason: loss,
+            })?;
+            assert!(!core.focus.confirmed && core.focus.target.is_none());
+            assert_ne!(core.focus.compositor, request.generation);
+            match case {
+                "old" => request.generation -= 1,
+                "reused" => {
+                    core.tasks.groups.get_mut(task).unwrap()[0].start_ticks += 1;
+                    for w in &mut core.tasks.windows {
+                        w.start_time = Some(owner.start_ticks + 1);
+                    }
+                }
+                "late" => core.display(X::Windows(core.tasks.windows.clone()))?,
+                "seat" => core.input(InputEvent::OutputLost {
+                    generation: core.focus.epoch,
+                    reason: OutputLoss::SeatUnavailable,
+                })?,
+                _ => {}
+            }
+            core.display(X::ActivationRequested {
+                request,
+                windows: core.tasks.windows.clone(),
+            })?;
+            let expected = if case == "current" {
+                child.window
+            } else {
+                parent.window
+            };
+            assert_eq!(
+                core.focus.target.as_ref().unwrap().base.window,
+                expected,
+                "{case}"
+            );
+            assert!(core.focus.active().is_none());
+            assert_eq!(core.focus.phase, Phase::Release);
+        }
+        Ok(())
     }
 
     #[test]

@@ -14,6 +14,7 @@ mod jobs;
 mod names;
 mod operations;
 pub mod patch;
+pub mod patch_archive;
 mod preview;
 mod protection;
 mod rar;

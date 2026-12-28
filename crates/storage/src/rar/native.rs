@@ -4,6 +4,10 @@
 use super::{Damage, RecoveryStep};
 use crate::fs::Dir;
 use crate::names::{archive_path, ArchivePaths};
+use crate::patch_archive::{
+    catalog::{max_bytes, Output, PATH_BYTES},
+    decoder, PasswordError,
+};
 use crate::tree::check_space;
 use crate::{issue, problem, Issue, Limits, Result, SessionPassword};
 use libc::{c_char, c_int, c_long, c_uint, c_void, wchar_t};
@@ -96,31 +100,26 @@ struct HeaderData {
     reserved: [c_uint; 982],
 }
 
-struct Library(*mut c_void);
+pub(crate) struct Library(*mut c_void);
 
 impl Library {
-    fn open() -> Result<Self> {
-        let handle = unsafe {
-            libc::dlopen(
-                c"/native-unrar.so".as_ptr(),
-                libc::RTLD_NOW | libc::RTLD_LOCAL,
-            )
-        };
+    pub(crate) fn open(path: &std::ffi::CStr) -> Result<Self> {
+        let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
         if handle.is_null() {
             return Err(problem(
                 Issue::BackendUnavailable,
-                "native UnRAR library cannot be loaded",
+                "native archive library cannot be loaded",
             ));
         }
         Ok(Self(handle))
     }
 
-    fn lookup(&self, symbol: &std::ffi::CStr) -> Result<*mut c_void> {
+    pub(crate) fn lookup(&self, symbol: &std::ffi::CStr) -> Result<*mut c_void> {
         let address = unsafe { libc::dlsym(self.0, symbol.as_ptr()) };
         if address.is_null() {
             return Err(problem(
                 Issue::BackendUnavailable,
-                "native UnRAR symbol unavailable",
+                "native archive symbol unavailable",
             ));
         }
         Ok(address)
@@ -248,6 +247,7 @@ struct Context {
     root: Dir,
     limits: Limits,
     file: Option<File>,
+    discard: bool,
     left: u64,
     output_bytes: u64,
     checked_space_at: u64,
@@ -291,6 +291,9 @@ impl Context {
             .checked_add(count)
             .filter(|written| *written <= self.limits.bytes)
             .ok_or_else(|| problem(Issue::Limit, "RAR output exceeds byte limit"))?;
+        if self.discard {
+            return Ok(());
+        }
         if self.output_bytes - self.checked_space_at >= 4 * 1024 * 1024 {
             check_space(&self.root, count, self.limits.keep_free_bytes)?;
             self.checked_space_at = self.output_bytes;
@@ -382,10 +385,17 @@ fn password(context: &Context, message: c_uint, first: c_long, second: c_long) -
     Ok(())
 }
 
-fn extract(first: &str, context: &mut Context) -> Result<()> {
-    let library = Library::open()?;
+fn extract(first: &str, context: &mut Context, mut patch: Option<Output>) -> Result<()> {
+    let library = Library::open(c"/native-unrar.so")?;
     let archive = Archive::open(&library, first, context)?;
-    let mut paths = ArchivePaths::new(context.limits, usize::MAX);
+    let mut paths = ArchivePaths::new(
+        context.limits,
+        if patch.is_some() {
+            PATH_BYTES
+        } else {
+            usize::MAX
+        },
+    );
     let mut notices = 0;
     while let Some((header, name)) = archive.header(context)? {
         context.encrypted |= header.flags & 4 != 0;
@@ -418,23 +428,36 @@ fn extract(first: &str, context: &mut Context) -> Result<()> {
         let path = archive_path(&name, directory, context.limits.depth)?;
         let length = (u64::from(header.unpacked_high) << 32) | u64::from(header.unpacked_size);
         paths.reserve(&path, (!directory).then_some(length))?;
-        let (parent, name) = context.root.path_parent(&path, true)?;
-        if directory {
-            if length != 0 {
-                return Err(problem(
-                    Issue::InvalidArchive,
-                    "directory entry declares file contents",
-                ));
+        if directory && length != 0 {
+            return Err(problem(
+                Issue::InvalidArchive,
+                "directory entry declares file contents",
+            ));
+        }
+        if length > context.limits.bytes.saturating_sub(context.output_bytes) {
+            return Err(problem(Issue::Limit, "RAR output exceeds byte limit"));
+        }
+        let target = match &mut patch {
+            Some(output) => output.record(&path, (!directory).then_some(length))?,
+            None => Some(path.as_path()),
+        };
+        context.discard = target.is_none();
+        let destination = target
+            .map(|p| context.root.path_parent(p, true))
+            .transpose()?;
+        if let Some((parent, name)) = &destination {
+            if directory {
+                parent.ensure_child(name, 0o755)?.sync()?;
+            } else {
+                check_space(&context.root, length, context.limits.keep_free_bytes)?;
+                let mode = 0o644
+                    | if unix && patch.is_none() {
+                        attributes & 0o111
+                    } else {
+                        0
+                    };
+                context.file = Some(parent.create_file(name, mode)?);
             }
-            parent.ensure_child(&name, 0o755)?.sync()?;
-        } else {
-            let remaining = context.limits.bytes.saturating_sub(context.output_bytes);
-            if length > remaining {
-                return Err(problem(Issue::Limit, "RAR output exceeds byte limit"));
-            }
-            check_space(&context.root, length, context.limits.keep_free_bytes)?;
-            let mode = 0o644 | if unix { attributes & 0o111 } else { 0 };
-            context.file = Some(parent.create_file(&name, mode)?);
         }
         context.left = length;
         archive.read_contents(context)?;
@@ -447,8 +470,11 @@ fn extract(first: &str, context: &mut Context) -> Result<()> {
         if let Some(file) = context.file.take() {
             file.sync_all()?;
         }
-        parent.sync()?;
-        if !directory
+        if let Some((parent, _)) = destination {
+            parent.sync()?;
+        }
+        if patch.is_none()
+            && !directory
             && notices < crate::ENTRY_PREVIEW_LIMIT
             && crate::EntryKind::from_name(&path).is_some()
         {
@@ -458,6 +484,9 @@ fn extract(first: &str, context: &mut Context) -> Result<()> {
     }
     if paths.is_empty() {
         return Err(problem(Issue::InvalidArchive, "RAR archive has no entries"));
+    }
+    if let Some(output) = patch {
+        output.finish()?;
     }
     context.root.sync()?;
     Ok(())
@@ -472,7 +501,8 @@ fn limits() -> Result<(String, Limits)> {
         ));
     };
     if !first.starts_with("archive.")
-        || !first.ends_with(".rar")
+        || !(first.ends_with(".rar")
+            || patch_mode() && matches!(first.as_str(), "archive.zip" | "archive.7z"))
         || !first
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'.')
@@ -550,24 +580,45 @@ fn setup() -> Result<(String, Limits, Option<SessionPassword>)> {
     }
     unsafe { libc::setlocale(libc::LC_CTYPE, c"C.UTF-8".as_ptr()) };
     let (first, limits) = limits()?;
-    limit(libc::RLIMIT_FSIZE, limits.bytes)?;
+    let size = if patch_mode() {
+        limits.bytes.max(max_bytes(limits))
+    } else {
+        limits.bytes
+    };
+    limit(libc::RLIMIT_FSIZE, size)?;
     Ok((first, limits, read_password()?))
+}
+
+fn patch_mode() -> bool {
+    std::env::var_os("WDECK_PATCH").is_some()
 }
 
 fn run() -> Result<()> {
     let (first, limits, password) = setup()?;
+    let root = Dir::open(Path::new("/output"))?;
+    let patch = patch_mode().then(|| Output::open(&root)).transpose()?;
+    if !first.ends_with(".rar") {
+        return decoder::run(
+            &first,
+            limits,
+            password,
+            root,
+            patch.ok_or_else(|| problem(Issue::BackendUnavailable, "missing patch selection"))?,
+        );
+    }
     let mut context = Context {
         password,
         encrypted: false,
-        root: Dir::open(Path::new("/output"))?,
+        root,
         limits,
         file: None,
+        discard: false,
         left: 0,
         output_bytes: 0,
         checked_space_at: 0,
         failure: None,
     };
-    extract(&first, &mut context)
+    extract(&first, &mut context, patch)
 }
 
 pub(super) fn main() -> i32 {
@@ -605,6 +656,7 @@ fn status(result: Result<bool>) -> i32 {
     match result {
         Ok(true) => 0,
         Ok(false) => 52,
+        Err(error) if error.is::<PasswordError>() => 53,
         Err(error) if error.is::<Damage>() => match error.downcast_ref::<Damage>() {
             Some(Damage::Corrupt) => 50,
             _ => 51,
@@ -629,21 +681,27 @@ pub(super) fn worker_status(status: Option<i32>) -> Result<()> {
         Some(0) => return Ok(()),
         Some(50) => return Err(Damage::Corrupt.error()),
         Some(51) => return Err(Damage::Missing.error()),
-        Some(40) => (Issue::NeedPassword, "RAR password required"),
-        Some(41) => (Issue::BadPassword, "RAR password did not match"),
+        Some(40) => (Issue::NeedPassword, "archive password required"),
+        Some(41) => (Issue::BadPassword, "archive password did not match"),
         Some(42) => (Issue::MissingVolume, "RAR volume sequence is incomplete"),
-        Some(43) => (Issue::InvalidArchive, "RAR archive failed verification"),
-        Some(44) => (Issue::NoSpace, "not enough space to unpack RAR archive"),
+        Some(43) => (Issue::InvalidArchive, "archive failed verification"),
+        Some(44) => (Issue::NoSpace, "not enough space to unpack archive"),
         Some(45) => (
             Issue::UnsafePath,
-            "RAR archive contains an unsafe path or entry type",
+            "archive contains an unsafe path or entry type",
         ),
-        Some(46) => (Issue::Limit, "RAR archive exceeds resource limits"),
-        Some(47) => (Issue::Conflict, "RAR archive contains colliding paths"),
-        Some(49) => (Issue::Io, "RAR worker failed to complete local I/O"),
+        Some(46) => (Issue::Limit, "archive exceeds resource limits"),
+        Some(47) => (Issue::Conflict, "archive contains colliding paths"),
+        Some(49) => (Issue::Io, "archive worker failed to complete local I/O"),
+        Some(53) => {
+            return Err(
+                problem(Issue::Unsupported, "archive encryption is unsupported")
+                    .context(PasswordError::Unsupported),
+            )
+        }
         _ => (
             Issue::BackendUnavailable,
-            "native UnRAR worker or sandbox failed to start",
+            "native archive worker or sandbox failed to start",
         ),
     };
     Err(problem(issue, display))

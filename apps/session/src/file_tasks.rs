@@ -264,8 +264,15 @@ impl FileTasks {
     }
 
     pub(super) fn local_browser(&self, epoch: u64, selection: LocalSelection) -> bool {
-        self.network_browser(epoch, selection.browser)
-            && self.browser_serial == Some(selection.serial)
+        self.browser_page(epoch, selection.browser, selection.serial)
+    }
+
+    pub(super) fn browser_page(&self, epoch: u64, browser: u64, serial: u64) -> bool {
+        self.network_browser(epoch, browser) && self.browser_serial == Some(serial)
+    }
+
+    pub(super) fn can_pick_patch(&self, epoch: u64, browser: u64, serial: u64) -> bool {
+        self.browser_page(epoch, browser, serial) && !self.blocks_switch()
     }
 
     pub(super) fn browsing(&mut self, epoch: u64, request: &BrowseRequest) -> bool {
@@ -1103,6 +1110,7 @@ impl Core {
             return Ok(());
         }
         if self.files_tasks.busy()
+            || self.patch_jobs.busy()
             || self.transfers.busy()
             || self.updater.prevent_sleep()
             || !self.admit_task()

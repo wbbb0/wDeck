@@ -34,6 +34,7 @@ mod nup;
 mod osk;
 mod overlay;
 mod pages;
+mod patch_picker;
 mod pause;
 mod playtime;
 mod previews;
@@ -473,6 +474,7 @@ struct Core {
     steam_roots: Vec<PathBuf>,
     file_requests: file_requests::Requests,
     local_sources: local_sources::Sources,
+    patch_picker: patch_picker::Service,
     overlays: overlay::Overlays,
     volume_indicator: audio::Indicator,
     waiting: Option<(Role, String, bool, Instant)>,
@@ -664,6 +666,7 @@ impl Core {
             activity: Default::default(),
             file_requests: Default::default(),
             local_sources: Default::default(),
+            patch_picker: patch_picker::Service::start()?,
             repair: repair::State::default(),
             overlays: overlay::Overlays::new(changed_at),
             volume_indicator: Default::default(),
@@ -768,6 +771,10 @@ impl Core {
         self.refresh_game_input()?;
         self.release_unused_importer();
         self.file_request_tick()?;
+        self.expire_patch_queries()?;
+        for event in self.poll_patch_jobs() {
+            self.patch_job_event(event)?;
+        }
         let drawing = self.monitor.frame.as_ref().and_then(frame::Plan::drawing);
         for (role, epoch) in self.ui.slow(drawing) {
             self.lost(role, epoch)?;
@@ -898,6 +905,7 @@ impl Core {
         let repairs = self.repair.receive.clone();
         let saves = self.archives.events().clone();
         let file_actions = self.files_tasks.reports.clone();
+        let picker_reports = self.patch_picker.reports.clone();
         let transfer_reports = self.transfers.reports.clone();
         let steam_list_reports = self.steam_list.reports.clone();
         let system = self.notices.events().clone();
@@ -985,6 +993,7 @@ impl Core {
                     Ok(out)=>self.save_result(out)?,Err(_)=>self.inform("存档操作未完成，请检查备份位置"),
                 },
                 recv(file_actions)->ev=>self.file_report(ev?)?,
+                recv(picker_reports)->ev=>self.patch_query_result(ev?)?,
                 recv(transfer_reports)->ev=>self.transfer_report(ev?)?,
                 recv(steam_list_reports)->ev=>self.steam_list_report(ev?)?,
                 recv(system)->ev=>self.system_notice(ev?)?,

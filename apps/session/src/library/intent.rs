@@ -195,6 +195,7 @@ impl Core {
         let install = game.install.id;
         let id = game.id();
         !game.hidden
+            && !self.patch_reserves(game)
             && !self.disk.blocks(install)
             && !self.transfers.blocks(install)
             && !self.workflow.reserves_install(&game.install)

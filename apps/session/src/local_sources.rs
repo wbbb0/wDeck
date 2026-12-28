@@ -115,6 +115,17 @@ pub(super) struct Sources {
 }
 
 impl Sources {
+    pub(super) fn patch_page(&self, epoch: u64, browser: u64, serial: u64) -> Option<&PickPage> {
+        let view = self
+            .views
+            .iter()
+            .find(|view| view.matches(Role::Files, epoch, browser, serial))?;
+        match &view.phase {
+            Phase::Ready(page) => Some(page),
+            _ => None,
+        }
+    }
+
     pub(super) fn forget_import(&mut self, task: &str) {
         self.views
             .retain(|view| view.destination.task() != Some(task));

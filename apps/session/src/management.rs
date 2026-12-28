@@ -48,18 +48,24 @@ pub(super) struct Instances {
 }
 
 impl Instances {
+    fn existing(&self, role: Role, install: Option<Uuid>) -> Option<&str> {
+        self.live.iter().find_map(|(task, item)| {
+            (item.role == role && item.install == install).then_some(task.as_str())
+        })
+    }
+
+    pub(super) fn by_install(&self, role: Role, install: Uuid) -> Option<&str> {
+        self.existing(role, Some(install))
+    }
+
     fn resolve(&mut self, kind: ManagementKind, install: Option<Uuid>) -> Result<String> {
         let role = Role::App(kind);
         ensure!(
             matches!(role.instance_policy(), InstancePolicy::PerInstallation) == install.is_some(),
             "wrong instance key"
         );
-        if let Some((task, _)) = self
-            .live
-            .iter()
-            .find(|(_, item)| item.role == role && item.install == install)
-        {
-            return Ok(task.clone());
+        if let Some(task) = self.existing(role, install) {
+            return Ok(task.to_owned());
         }
         let task = format!("app:{}", Uuid::new_v4());
         self.live.insert(
@@ -223,6 +229,9 @@ impl Core {
 
     fn discard_entry(&mut self, entry: Entry) {
         if let Some(view) = entry.view {
+            if let View::Patch(_, request) = view {
+                self.discard_patch_entry(request);
+            }
             if self.management.role(&entry.task) == Some(pages::STORAGE) {
                 self.abandon_storage_entry(&view);
             }
@@ -294,6 +303,7 @@ impl Core {
     }
 
     pub(super) fn finish_app_return(&mut self, task: &str) -> Result<()> {
+        self.commit_patch_entry(task)?;
         let pending = self.management.finish_return(task);
         if task != Role::Home.task() {
             self.management.forget_hidden_origin();
@@ -301,6 +311,9 @@ impl Core {
         let Some(pending) = pending else {
             return Ok(());
         };
+        if self.finish_patch_return(&pending.from)? {
+            return Ok(());
+        }
         if pending.from == Role::Home.task() && self.pages.view(Role::Home) == Some(View::Hidden) {
             self.pop(Role::Home)?;
         } else if pending.close {
@@ -315,6 +328,11 @@ impl Core {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn return_patch_to(&mut self, task: &str, target: &str) -> Result<()> {
+        self.management.returning = Some(Return::resume(task.to_owned(), target));
+        self.resume_management_source(target)
     }
 
     // Restoring the owner of a temporary surface preserves its own caller.
@@ -456,6 +474,7 @@ impl Core {
             self.discard_entry(entry);
         }
         let item = self.management.forget(task)?;
+        self.forget_patch(task);
         if self.waiting.as_ref().is_some_and(|wait| wait.1 == task) {
             self.waiting = None;
         }

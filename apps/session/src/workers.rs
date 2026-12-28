@@ -520,6 +520,10 @@ impl Workers {
         tx.try_send(w).is_ok()
     }
 
+    pub(super) fn steam_locations(&self) -> std::sync::Arc<Vec<wdeck_launcher::SteamLibrary>> {
+        self.directories.steam_locations()
+    }
+
     pub(super) fn set_steam_locations(
         &mut self,
         locations: Vec<wdeck_launcher::SteamLibrary>,

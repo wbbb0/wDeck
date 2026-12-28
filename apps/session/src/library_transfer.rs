@@ -583,6 +583,7 @@ impl Core {
                 && !self.pending_backups.contains(&id)
                 && !self.archives.busy_for_repair(install.id)
                 && !self.updater.prevent_sleep()
+                && !self.patch_jobs.busy()
                 && !self.files_tasks.busy(),
             "请先退出游戏并结束相关操作"
         );

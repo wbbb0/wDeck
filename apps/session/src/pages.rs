@@ -10,6 +10,8 @@ mod management_editor;
 mod notice_feed;
 #[cfg(test)]
 mod observation_tests;
+#[cfg(test)]
+mod patch_tests;
 pub(crate) mod proxy;
 mod quick_layout;
 mod settings_navigation;
@@ -187,6 +189,7 @@ pub(super) enum View {
         adapter: Option<String>,
     },
     Game(String),
+    Patch(uuid::Uuid, u64),
     Details(String),
     Repair(uuid::Uuid),
     LibraryTransfer(uuid::Uuid),
@@ -229,6 +232,7 @@ impl View {
     fn accepts_data_host(&self, role: Role) -> bool {
         match self {
             View::Hidden => role == Role::Home,
+            View::Patch(..) => role == GAME,
             View::Saves(_) => role == SAVES,
             View::SteamList => role == STEAM_LIST,
             View::Storage | View::Disk(_) | View::Legacy | View::LibraryTransfer(_) => {
@@ -1153,6 +1157,7 @@ impl Core {
                 self.pop_back(role)
             }
             Some(View::SteamList) => self.steam_list_back(),
+            Some(View::Patch(install, request)) => self.patch_back(install, request),
             Some(View::Hidden) if role == Role::Home => self.leave_hidden_games(),
             Some(View::Import(ref id)) => {
                 let out = self.workflow.back(&self.db, id)?;
@@ -1289,6 +1294,7 @@ impl Core {
                 self.hud_control_page()
             }
             View::Game(id) => self.game_page(&self.game(id)?)?,
+            View::Patch(install, request) => self.patch_page(*install, *request),
             View::Details(id) => self.details(&self.game(id)?),
             View::Repair(id) => self.repair_page(*id),
             View::LibraryTransfer(id) => self.transfer_page(*id),
@@ -1894,6 +1900,14 @@ impl Core {
                 if key == "back" {
                     return self.back(r);
                 }
+                if self
+                    .games
+                    .iter()
+                    .any(|game| game.id() == *id && self.patch_reserves(game))
+                {
+                    self.inform("请等待游戏补丁安装完成");
+                    return Ok(());
+                }
                 let Some(owner) = self.pages.archive.filter(|&owner| {
                     self.archive_visible(owner) && self.archives.current_revision(owner, inner)
                 }) else {
@@ -2062,6 +2076,7 @@ impl Core {
             | View::Remove(id)
             | View::SteamInstall { id, .. } => self.game_field(r, id, key, value),
             View::Repair(id) => self.repair_field(*id, key),
+            View::Patch(install, request) => self.patch_field(*install, *request, key, value),
             View::LibraryTransfer(id) => self.transfer_field(*id, key, value),
             View::SteamList => self.steam_list_field(key, &value),
             _ => self.system_field(r, view, key, value),

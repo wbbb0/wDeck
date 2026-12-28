@@ -70,6 +70,7 @@ if command -v bwrap >/dev/null; then
         cargo test --locked -p wdeck-session banana_actor -- --ignored
 fi
 "${ns[@]}" dbus-run-session -- "${x[@]}" env WD_STORAGE_BIN="$bin" cargo test --locked -p wdeck-session storage_actor -- --ignored
+"${ns[@]}" dbus-run-session -- "${x[@]}" env WD_STORAGE_BIN="$bin" cargo test --locked -p wdeck-session patch_actor -- --ignored --test-threads=1
 # Each actor starts a session that owns focus and grabs keys on this X server.
 "${ns[@]}" dbus-run-session -- "${x[@]}" env WD_STORAGE_BIN="$bin" WD_HUD_SETTINGS_FIXTURE="$scratch/out/hud-settings.json" WD_SWITCH_REVIEW_FIXTURE="$scratch/out/switch-review.json" cargo test --locked -p wdeck-session -- --ignored --test-threads=1 frame_actor warnings_actor sidebar_actor stop_actor
 "${ns[@]}" dbus-run-session -- "${x[@]}" python3 -I -B tests/updates/test_switch_ui.py "$bin/wdeck-home" "$scratch/out/switch-review.json"

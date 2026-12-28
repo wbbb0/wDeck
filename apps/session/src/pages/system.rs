@@ -438,6 +438,7 @@ impl Core {
             || self.workflow.busy()
             || self.network.writing()
             || self.files_tasks.busy()
+            || self.patch_jobs.has_work()
             || self.transfers.busy()
             || self.archives.busy()
     }

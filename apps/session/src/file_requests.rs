@@ -346,6 +346,7 @@ impl PickPage {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Check {
     parent: PathBuf,
     pub(super) remote: bool,
@@ -354,6 +355,13 @@ pub(crate) struct Check {
 }
 
 impl Check {
+    pub(super) fn path(&self) -> PathBuf {
+        match &self.child {
+            Some((relative, ..)) => self.parent.join(relative),
+            None => self.parent.clone(),
+        }
+    }
+
     pub(super) fn directory(&self) -> bool {
         self.child
             .as_ref()

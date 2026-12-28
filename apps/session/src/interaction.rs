@@ -89,6 +89,9 @@ impl Core {
         if r == Role::Files {
             if let Command::FileTab(command) = &msg.command {
                 if !matches!(command, FileTabCommand::Finish { .. }) {
+                    if self.patch_picker_ticket(r).is_some() {
+                        return Ok(());
+                    }
                     return self.file_tab_lifecycle(epoch, *command);
                 }
             }
@@ -255,6 +258,28 @@ impl Core {
             && !matches!(msg.command, Command::Back | Command::Home)
         {
             return Ok(());
+        }
+        if matches!(r, Role::Files | pages::GAME) {
+            if let Command::Patch(command) = msg.command {
+                if self.accepts_page_reply(r, generation) {
+                    self.patch_command(r, epoch, command)?;
+                }
+                return Ok(());
+            }
+            // A picker is a modal step. Authorize neither the underlying tab nor
+            // a covered management page while its client is resolving a choice.
+            if self.patch_picker_ticket(r).is_some()
+                && !matches!(
+                    msg.command,
+                    Command::Home
+                        | Command::Exit
+                        | Command::Editor { .. }
+                        | Command::ManagementEditor { .. }
+                        | Command::HideKeyboard { .. }
+                )
+            {
+                return Ok(());
+            }
         }
         match msg.command {
             Command::ManagementEditor {
@@ -551,13 +576,20 @@ impl Core {
             Update::VerifiedLocal(ticket, result) => self.verified_local(ticket, result)?,
             Update::Listed {
                 role,
-                page,
+                mut page,
                 epoch,
                 proof,
             } if self.ui.epoch(role) == Some(epoch) => {
                 use workers::directory::PageProof;
                 let permit = match proof {
                     Some(PageProof::Local { source, actions }) => {
+                        if role == Role::Files
+                            && self
+                                .files_tasks
+                                .browser_page(epoch, page.browser, page.serial)
+                        {
+                            patch_picker::offer(&mut page, &source);
+                        }
                         self.local_sources.listed(role, epoch, &page, source);
                         actions.and_then(|proof| {
                             self.files_tasks

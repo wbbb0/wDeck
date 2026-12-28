@@ -354,6 +354,9 @@ impl Core {
         }
         if self.file_requests.has_delegation()
             || self.files_tasks.blocks_switch()
+            || self.patch_jobs.has_work()
+            || self.patch_picker_ticket(Role::Files).is_some()
+            || self.patch_picker_ticket(GAME).is_some()
             || self.network.blocks_switch()
         {
             return Some("请先处理文件选择、文件操作或网络请求");

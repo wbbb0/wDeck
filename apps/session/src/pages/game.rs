@@ -523,6 +523,10 @@ impl Core {
         {
             return Ok(());
         }
+        if key != "back" && self.patch_reserves(&g) {
+            self.inform("请等待游戏补丁安装完成");
+            return Ok(());
+        }
         if key == "library-transfer" {
             return self.begin_transfer(g.install.id);
         }

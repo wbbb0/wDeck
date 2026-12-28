@@ -302,6 +302,10 @@ impl DirectoryWorkers {
         }
     }
 
+    pub(super) fn steam_locations(&self) -> Arc<Vec<SteamLibrary>> {
+        self.steam.clone()
+    }
+
     pub(super) fn set_steam_locations(&mut self, locations: Vec<SteamLibrary>) -> bool {
         if *self.steam == locations {
             return false;

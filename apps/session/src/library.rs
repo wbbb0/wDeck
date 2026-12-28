@@ -204,17 +204,22 @@ impl Core {
         game
     }
 
+    pub(super) fn apply_maker_aliases(&self, game: &mut Game) {
+        for maker in &mut game.makers {
+            if let Some(aliases) = self.maker_aliases.get(&maker.id) {
+                maker.aliases.clone_from(aliases);
+            }
+        }
+    }
+
     pub(super) fn library(&mut self) {
+        self.patch_picker.invalidate_games();
         let games: Vec<_> = self
             .games
             .iter()
             .map(|r| {
                 let mut game = self.library_game(r);
-                for maker in &mut game.makers {
-                    if let Some(aliases) = self.maker_aliases.get(&maker.id) {
-                        maker.aliases.clone_from(aliases);
-                    }
-                }
+                self.apply_maker_aliases(&mut game);
                 game.outside_library =
                     r.steam.is_none() && self.workflow.outside_library(&r.install);
                 game
@@ -602,6 +607,10 @@ impl Core {
         self.monitor.install_pending || self.steam_list.install_pending()
     }
     pub(super) fn shutdown_steam(&mut self) -> Result<()> {
+        if self.patch_jobs.busy() {
+            self.inform("请等待游戏补丁安装完成");
+            return Ok(());
+        }
         self.request_steam_exit(None, None)
     }
     pub(super) fn request_switch_steam_exit(
@@ -611,7 +620,7 @@ impl Core {
         self.request_steam_exit(None, Some(switch))
     }
     pub(super) fn restart_steam(&mut self) -> Result<()> {
-        if !self.tasks.steam_ready || self.updater.restart.is_some() {
+        if !self.tasks.steam_ready || self.updater.restart.is_some() || self.patch_jobs.busy() {
             self.inform("Steam 尚未就绪，请稍后重试");
             return Ok(());
         }
@@ -725,6 +734,22 @@ impl Core {
         Ok(())
     }
     fn launch(&mut self, id: &str, action: Start, app: Option<u32>) -> Result<()> {
+        if self.patch_jobs.busy()
+            && (matches!(
+                action,
+                Start::Steam {
+                    installed: false,
+                    ..
+                } | Start::Client
+                    | Start::SteamLibrary(_)
+            ) || self
+                .games
+                .iter()
+                .any(|game| game.id() == id && self.patch_reserves(game)))
+        {
+            self.inform("请等待游戏补丁安装完成");
+            return Ok(());
+        }
         if !self.admit_task()
             || (self.updater.active() || self.updater.restart.is_some())
                 && matches!(
@@ -836,6 +861,7 @@ impl Core {
     }
     pub(super) fn can_install(&self, game: &db::Record) -> bool {
         game.steam.is_some()
+            && !self.patch_jobs.busy()
             && !game.hidden
             && !self.tasks.present(&game.id())
             && !self.pending_launch.contains_key(&game.id())
@@ -939,6 +965,15 @@ impl Core {
             return Ok(());
         }
         let home = Role::Home;
+        if self.patch_reserves(&r)
+            && !matches!(
+                action,
+                GameAction::Details | GameAction::Patch | GameAction::Favorite
+            )
+        {
+            self.inform("请等待游戏补丁安装完成");
+            return Ok(());
+        }
         if self.transfers.blocks(r.install.id) && continuation.is_some() {
             self.inform("请先完成此游戏的跨盘迁移");
             return Ok(());
@@ -1160,6 +1195,7 @@ impl Core {
                 self.import_result(out, true)?;
             }
             GameAction::Settings => self.open_game_view(r.install.id, View::Game(id.into()))?,
+            GameAction::Patch => self.open_game_patch(r.install.id)?,
             GameAction::Remove
                 if self.tasks.present(id) || self.pending_launch.contains_key(id) =>
             {

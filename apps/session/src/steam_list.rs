@@ -783,6 +783,7 @@ impl Core {
     fn confirm_install_from_list(&mut self, receipt: Receipt) -> Result<()> {
         let epoch = self.focus.epoch;
         if self.steam_install_pending()
+            || self.patch_jobs.busy()
             || self.activity.closing("steam")
             || self.updater.frontend.writing()
             || self.updater.active()

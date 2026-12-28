@@ -765,6 +765,7 @@ impl Core {
         self.focus.retire_input();
         self.focus.target = None;
         self.focus.phase = Phase::Release;
+        self.patch_focus_changed()?;
         self.focus.since = Some(Instant::now());
         self.send_input(Input::BeginFocus {
             generation: self.focus.epoch,
@@ -895,6 +896,7 @@ impl Core {
         self.waiting = None;
         self.ui.resources.focus(&scene);
         let generation = self.focus.request(scene);
+        self.patch_focus_changed()?;
         self.pause_target();
         self.monitor
             .motion
@@ -1671,6 +1673,9 @@ impl Core {
     }
     pub(super) fn retire_client(&mut self, role: Role) {
         debug_assert!(role.is_builtin_app() && role != Role::Home);
+        if role == Role::Files {
+            self.forget_file_patch();
+        }
         if role == Role::Import {
             self.withdraw_file_client(role);
         }
@@ -1703,6 +1708,7 @@ impl Core {
         }
     }
     pub(super) fn activated(&mut self, s: Scene) -> Result<()> {
+        self.patch_focus_changed()?;
         if s.active_host().is_none() || s.base.role.is_some() {
             self.monitor.input_history.invalidate();
         }
@@ -1929,6 +1935,9 @@ impl Core {
     pub(super) fn lost(&mut self, role: Role, epoch: u64) -> Result<()> {
         if !self.ui.lost(role, epoch) {
             return Ok(());
+        }
+        if role == Role::Files {
+            self.forget_file_patch();
         }
         self.cancel_launch_host(role);
         if matches!(role, Role::Import | Role::Files) {

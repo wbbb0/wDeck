@@ -323,6 +323,14 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Local scans sort directories first. Keep the proof array aligned when
+    /// a directory-only picker takes a narrower view of that same scan.
+    pub fn directories_only(&mut self) {
+        let count = self.entries.partition_point(|entry| entry.directory);
+        self.entries.truncate(count);
+        self.inodes.truncate(count);
+    }
+
     pub fn bytes(&self) -> usize {
         self.bytes
     }

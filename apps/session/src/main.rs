@@ -15,6 +15,7 @@ mod frame;
 mod gamepads;
 mod handheld;
 mod hardware;
+mod hud_sample;
 mod idle;
 mod imports;
 mod interaction;
@@ -184,6 +185,7 @@ impl Services {
 }
 #[derive(Default)]
 struct Monitoring {
+    hud_sampling: hud_sample::Sampling,
     playtime: playtime::Clock,
     seat: scene::SeatEvidence,
     motion: motion::Motion,
@@ -743,6 +745,7 @@ impl Core {
         self.check_frame_timeout()?;
         self.checkpoint(false)?;
         self.idle_tick()?;
+        self.hud_sampling_tick()?;
         self.refresh_game_input()?;
         self.release_unused_importer();
         self.file_request_tick()?;
@@ -962,6 +965,7 @@ impl Core {
             if self.monitor.route.epoch().is_some() {
                 self.sync_native()?;
             }
+            self.retire_stale_hud();
             self.track_playtime();
         }
         Ok(())

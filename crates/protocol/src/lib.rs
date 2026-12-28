@@ -4,6 +4,8 @@ mod catalog;
 pub use catalog::*;
 mod hud;
 pub use hud::*;
+mod hud_sample;
+pub use hud_sample::HudSample;
 mod messages;
 mod remote;
 pub use remote::*;

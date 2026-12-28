@@ -12,8 +12,8 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fmt, thread, time::Duration};
 pub use system::{
-    has_bottom_panel, AudioCommand, AudioLevel, AudioReading, AudioStatus, AudioTarget, Backlight,
-    PowerState,
+    has_bottom_panel, power as power_state, AudioCommand, AudioLevel, AudioReading, AudioStatus,
+    AudioTarget, Backlight, PowerState,
 };
 use system::{BOTTOM, MAIN};
 use wdeck_protocol::{Control, Emphasis, Field, Page, Status, Style};

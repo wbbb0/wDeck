@@ -265,6 +265,8 @@ impl Panel {
             || Metrics::new(old, width, compact, hide_title)
                 != Metrics::new(next, width, compact, hide_title)
             || (old.style == Style::Reader && (old.title != next.title || old.body != next.body))
+            || (old.style == Style::Feed
+                && (old.notice_expanded != next.notice_expanded || old.body != next.body))
         {
             return false;
         }
@@ -369,8 +371,17 @@ impl Panel {
             && (!same
                 || page.title != self.page.title
                 || binding::selected_tab(&page) != binding::selected_tab(&self.page));
-        let retain = same && !locate && !binding_changed;
-        let key = if retain {
+        // Action names are local to the expanded notice. A newly opened
+        // header must not inherit e.g. action 0 from another sender.
+        let notice_target = if locate {
+            None
+        } else {
+            crate::notice::focus_target(&self.page, self.index, &page)
+        };
+        let retain = same && !locate && !binding_changed && notice_target.is_none();
+        let key = if let Some(header) = notice_target {
+            header
+        } else if retain {
             self.page
                 .fields
                 .get(self.index)
@@ -404,10 +415,15 @@ impl Panel {
         if !same || binding_changed {
             self.offset = 0;
             self.flow = Flow::default();
+        } else if page.style == Style::Feed && !retain {
+            self.flow.follow_focus();
         }
         let (width, compact, hide_title) = self.viewport.unwrap_or((960., false, false));
-        self.flow
-            .build(&page, Metrics::new(&page, width, compact, hide_title));
+        let mut metrics = Metrics::new(&page, width, compact, hide_title);
+        if same && page.style == Style::Feed && self.page.notice_expanded == page.notice_expanded {
+            metrics.notice_body_height = self.flow.metrics.notice_body_height;
+        }
+        self.flow.build(&page, metrics);
         if let Some(offset) = anchor {
             self.restore_anchor(offset);
         }
@@ -503,7 +519,7 @@ impl Panel {
     }
 
     pub fn field(&self) -> Option<&Field> {
-        if self.button.is_some() || self.flow.reading() {
+        if self.button.is_some() || self.flow.reading() || self.flow.hidden_header(self.index) {
             return None;
         }
         self.page.fields.get(self.index)
@@ -621,11 +637,18 @@ impl Panel {
             metrics.gap = 5.;
             metrics.pad = 12.;
         }
-        if p.style == Style::Reader {
+        let expanded = p.style == Style::Feed && !p.notice_expanded.is_empty();
+        if p.style == Style::Reader || expanded {
             w.set_measure_width(width - 2. * metrics.pad);
-            w.set_measure_title(p.title.as_str().into());
-            w.set_measure_body(p.body.as_str().into());
-            metrics.head = w.get_document_height().ceil();
+            if w.get_measure_body().as_str() != p.body {
+                w.set_measure_body(p.body.as_str().into());
+            }
+            if expanded {
+                metrics.notice_body_height = w.get_notice_body_height().ceil();
+            } else {
+                w.set_measure_title(p.title.as_str().into());
+                metrics.head = w.get_document_height().ceil();
+            }
         }
         if self.flow.metrics != metrics {
             let anchor = self.flow.row_y(self.index).map(|y| y - self.flow.scroll);
@@ -720,6 +743,9 @@ impl Panel {
                 } else {
                     line(field, cache)
                 };
+                if p.style == Style::Feed && crate::notice::header(&field.key) {
+                    item.kind = "notice".into();
+                }
                 if p.tabs && matches!(field.control, Control::Text { secret: false, .. }) {
                     item.value = field.value.as_str().into();
                     if p.step == 1 {
@@ -811,14 +837,21 @@ impl Panel {
             foot: footer,
             extent: self.flow.extent,
             scroll: self.flow.scroll,
-            ease,
+            ease: ease && !(expanded && w.get_notice_landing()),
             title: p.title.as_str().into(),
             note: p.note.as_str().into(),
-            body: p.body.as_str().into(),
+            body: if expanded { w.get_measure_body() } else { p.body.as_str().into() },
+            marked: p.notice_expanded.as_str().into(),
+            notice_body_top: self.flow.notice_body_top(),
+            notice_body_height: metrics.notice_body_height,
             image: cache.get(&p.art, Size::Detail),
             logo: cache.get(&p.logo, Size::Detail),
             total: p.fields.len() as i32,
-            focus: if focus && self.button.is_none() && !self.flow.reading() {
+            focus: if focus
+                && self.button.is_none()
+                && !self.flow.reading()
+                && !self.flow.hidden_header(self.index)
+            {
                 self.index as i32
             } else {
                 -1
@@ -850,7 +883,7 @@ fn image_line(f: &Field, cache: &mut Cache, image_size: Size) -> Line {
         },
         deferred: f.effect == wdeck_protocol::EffectTime::NextLaunch,
         timestamp: f.timestamp.as_str().into(),
-        unread: f.unread,
+        notice_new: f.notice_new,
         icon: f.icon.as_str().into(),
         value: f.value.as_str().into(),
         primary: f.primary,

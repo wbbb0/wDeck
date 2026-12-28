@@ -1646,7 +1646,7 @@ def exercise_shared_status(home, out, tmp):
 
 def exercise_warning_status(home, out, tmp):
     status = dict(clock="21:36", weekday=0, battery="86%", plugged=True,
-                  wifi=True, wifi_bars=3, bluetooth=True, bluetooth_connected=True, unread=1)
+                  wifi=True, wifi_bars=3, bluetooth=True, bluetooth_connected=True)
 
     for role in ("home", "files", "import", "shell", "switcher"):
         app = home.with_name(f"wdeck-{role}")
@@ -2945,28 +2945,48 @@ def exercise_wireless(app, out, tmp, role="shell"):
 
 def exercise_notices(app, out, tmp):
     with client(app, "shell", tmp) as (link, _):
-        link.settimeout(3)
+        link.settimeout(4)
+        receipts = []
+
         def expect(command):
-            actual=read(link)["command"]
-            assert actual==command,(actual,command)
+            while True:
+                actual = read(link)["command"]
+                if isinstance(actual, dict) and "NoticePresented" in actual:
+                    receipts.append(actual["NoticePresented"])
+                    continue
+                assert actual == command, (actual, command)
+                return
+
+        def presented(rev, key):
+            expected = dict(revision=rev, key=key)
+            if not receipts or receipts[-1] != expected:
+                actual = read(link)["command"]
+                assert actual == {"NoticePresented": expected}, (expected, actual, receipts)
+                receipts.append(expected)
+
         def fence():
-            send(link, {"Ping":31})
-            expect({"Pong":31})
+            send(link, {"Ping": 31})
+            expect({"Pong": 31})
+
         def nav(*keys):
             for k in keys:
-                send(link, {"Navigate":k})
-        def field(rev,name):
-            expect({"Field":dict(revision=rev,key=name,value="")})
+                send(link, {"Navigate": k})
+
+        def field(rev, name):
+            expect({"Field": dict(revision=rev, key=name, value="")})
+
         def snap(name):
             time.sleep(.24)
-            return screenshot(out, "notice-"+name)
+            return screenshot(out, "notice-" + name)
+
         def show(page):
-            send(link,{"Page":page})
+            send(link, {"Page": page})
             fence()
-        send(link,{"Tabs":{"tab":"notices"}})
-        page=quick_page(30,40,40,0,"rail.notices","")["Page"]
-        page.update(title="通知",style="Feed",note="")
-        base=dict(page["fields"][2],icon="",value="",control="Action")
+
+        send(link, {"Tabs": {"tab": "notices"}})
+        page = quick_page(30, 40, 40, 0, "rail.notices", "")["Page"]
+        page.update(title="通知", style="Feed", note="")
+        base = dict(page["fields"][2], icon="", value="", control="Action")
         titles=[
             ("导入任务","等待确认入库","星空旅人 已完成解压，请核对游戏目录和启动入口。","17:40"),
             ("文件管理","复制完成","已将 32 个文件复制到 Games。","17:26"),
@@ -2974,24 +2994,50 @@ def exercise_notices(app, out, tmp):
             ("系统通知","已连接蓝牙耳机","现在通过耳机播放声音。","16:21"),
             ("任务通知","存档备份完成","已保存一份新的本地快照。","15:36"),
         ]
-        entries=[dict(base,key=f"open.{i}",label=t,detail=d,value=source,timestamp=stamp,unread=i<2)
-                 for i,(source,t,d,stamp) in enumerate(titles)]
-        def shortcut(key,label):
-            return dict(base,key=key,label=label,footer=dict(nav="x",emphasis="Normal"))
-        page["fields"]=entries+[shortcut("read_all","全部已读")]
+        def header(i):
+            return f"notices.open.{i}"
+
+        entries = [dict(base, key=header(i), label=t, detail=d, value=source,
+                        timestamp=stamp, notice_new=i < 2)
+                   for i, (source, t, d, stamp) in enumerate(titles)]
+
+        def shortcut(key, label, button="x"):
+            return dict(base, key=key, label=label, footer=dict(nav=button, emphasis="Normal"))
+
+        clear = shortcut("notices.clear", "清空通知")
+        latest = shortcut("notices.latest", "回到最新", "y")
+        page["fields"] = entries + [clear, latest]
         show(page)
+        presented(30, header(0))
         snap("feed")
-        # The compact sidebar omits key badges. Footer-only operations still
-        # appear as touch targets after their fields move out of the list.
-        xd("mousemove", 865, 685, "click", 1)
-        field(30,"read_all")
+        # Merely moving the cursor must not invoke a business operation.
+        nav("down")
+        presented(30, header(1))
         nav("a")
-        field(30,"open.0")
-        nav("x")
-        field(30,"read_all")
-        nav("down","a")
-        field(30,"open.1")
-        remove=shortcut("remove","移除")
+        field(30, header(1))
+        nav("x", "x")
+        field(30, "notices.clear")
+        fence()
+        nav("y")
+        field(30, "notices.latest")
+        # A new projection starts a new clear snapshot. Keep the touch
+        # target on the regular compact Footer even without a key badge.
+        show(dict(page, revision=31))
+        presented(31, header(1))
+        xd("mousemove", 865, 685, "click", 1)
+        field(31, "notices.clear")
+        nav("left")
+        presented(31, "")
+        show(dict(page, revision=32))
+        presented(32, "")
+        nav("x", "x")
+        field(32, "notices.clear")
+        fence()
+        nav("right")
+        presented(32, header(1))
+        # Retain generic document, missing-row fallback and reader scrolling
+        # coverage independently of the notification accordion.
+        remove = shortcut("remove", "移除")
         doc=dict(page,id="article.1",revision=31,title="复制完成",style="Reader",
             note="文件管理 · 17:26",body="已将 32 个文件复制到 Games。\n\n所有文件均已校验，原件已保留。",fields=[remove])
         show(doc)
@@ -3002,9 +3048,9 @@ def exercise_notices(app, out, tmp):
         expect("Back")
         show(page)
         nav("a")
-        field(30,"open.1")
+        field(30,header(1))
         nav("up","a")
-        field(30,"open.0")
+        field(30,header(0))
         action=dict(base,key="open-task",label="查看导入任务")
         doc.update(id="article.2",revision=32,title="等待确认入库",note="导入任务 · 17:40",
                    body="星空旅人 已完成解压。\n\n请核对游戏目录和启动入口，确认后即可将游戏加入库。",fields=[action,remove])
@@ -3071,52 +3117,115 @@ def exercise_notices(app, out, tmp):
         snap("empty")
         nav("a","x")
         fence()
-        # Promote the already mapped, passive shell without going via the shelf.
-        send(link,{"Theme":dict(light=False,accent=4)})
+        # A passive banner has no pointer target. The physical sidebar
+        # route, simulated here by its validated projection, opens the feed.
+        send(link, {"Theme": dict(light=False, accent=4)})
         def activate(gen, active):
-            send(link,{"Activation":dict(generation=gen,active=active,visible=True,task="shell")})
-        activate(2,False)
-        send(link,{"Toast":dict(id="item",generation=7,title="等待确认入库",
-                                body="星空旅人 已完成解压。请核对游戏目录和启动入口。")})
-        banner=snap("banner")
-        xd("mousemove",1200,75,"click",1)
-        expect({"Notice":dict(id="item",revision=7)})
-        popup=dict(doc,id="popup.notices.detail.item",revision=39,title="等待确认入库",
-                   note="导入任务 · 17:40",body="星空旅人 已完成解压。\n\n请核对游戏目录和启动入口，确认后即可将游戏加入库。",
-                   fields=[action,dict(action,label="打开文件管理",key="folder"),remove])
-        send(link,{"Page":None})
-        show(popup)
-        activate(3,True)
-        send(link,{"Toast":None})
-        expanded=snap("popup")
-        # Top right only, no tab rail or background tint. The second action
-        # must be reachable after unhandled rail/shoulder inputs.
-        def extent(frame):
-            background=frame.getpixel((0,0))
-            return [y for y in range(720) if frame.getpixel((800,y)) != background]
-        compact,full=extent(banner),extent(expanded)
-        assert compact and full and abs(min(full)-min(compact))<=2
-        assert max(compact)+100 < max(full) < 680
-        assert expanded.getpixel((780,660))==expanded.getpixel((0,0))
-        nav("left","lb","rb","down","a")
-        field(39,"folder")
-        nav("up","a")
-        field(39,"open-task")
-        show(dict(popup,revision=40,body="第一行\n"+"这是较长的正文。\n"*70))
-        nav("a")
+            send(link, {"Activation": dict(generation=gen, active=active, visible=True, task="shell")})
+        activate(2, False)
+        toast = dict(id="0", generation=7, title=entries[0]["label"], body=entries[0]["detail"])
+        send(link, {"Toast": toast})
+        banner = snap("banner")
+        # The right-hand prompt is visible, but has no hit target.
+        icon = banner.crop(header_coordinates(banner, (896, 48, 925, 75)))
+        assert icon.getextrema()[0][1] > 160, "missing sidebar glyph"
+        assert banner.getpixel((920, 340)) == banner.getpixel((0, 0))
+        xd("mousemove", 1200, 75, "click", 1)
         fence()
-        nav(*(["rt"]*14))
-        snap("popup-scroll")
-        nav("a")
-        field(40,"folder")
+        send(link, {"Toast": None})
+        action = dict(base, key="notices.task", label="查看导入任务")
+        remove = dict(base, key="notices.close", label="移除")
+        expanded = dict(page, revision=39, cursor=header(0), cursor_request=1,
+                        notice_expanded=header(0), notice_banner=7, body=toast["body"],
+                        fields=[entries[0], action, remove] + entries[1:] + [clear, latest])
+        before = len(receipts)
+        show(expanded)
+        assert len(receipts) == before, "a hidden projection was acknowledged"
+        activate(3, True)
+        presented(39, header(0))
+        landed = snap("expanded")
+        assert landed.getpixel((920, 340)) != landed.getpixel((0, 0)), "missing expanded shelf"
+        nav("down", "a")
+        field(39, "notices.task")
+        nav("down", "a")
+        field(39, "notices.close")
+        nav("x", "x")
+        field(39, "notices.clear")
+        fence()
         nav("b")
         expect("Back")
-        activate(4,False)
-        activate(5,True)
-        show(page)
+        show(dict(page, revision=40, cursor=header(0), cursor_request=2))
+        presented(40, header(0))
+        nav("b")
+        expect("Back")
+        # A full feed uses one measured scroll gap before its twelve actions.
+        actions = [dict(base, key=f"notices.action.{i}", label=f"操作 {i}") for i in range(12)]
+        history = entries + [dict(base, key=header(i), label=f"通知 {i}") for i in range(5, 192)]
+        long = dict(expanded, revision=41, notice_banner=0, cursor_request=3,
+                    body="逐项检查游戏目录，保留原有存档。\n" * 100,
+                    fields=[history[0]] + actions + [remove] + history[1:] + [clear, latest])
+        show(long)
+        presented(41, header(0))
+        top = snap("accordion-top")
+        nav("rt", "a")
+        fence()  # The header has left the screen, the actions are still below it.
+        middle = snap("accordion-middle")
+        region = (885, 98, 1230, 520)
+        assert top.crop(region).tobytes() != middle.crop(region).tobytes()
+        nav("lt", "a")
+        field(41, header(0))
+        # Updating the body and appending a new arrival must preserve the
+        # selected native action, even when all twelve actions are present.
+        short = dict(long, revision=42, body="操作失败，请重试。", error="通知来源暂不可用")
+        show(short)
+        presented(42, header(0))
+        nav(*(["down"] * 12), "a")
+        field(42, "notices.action.11")
+        show(dict(short, revision=43, fields=short["fields"][:-2] + [
+            dict(base, key=header(192), label="新到通知"), clear, latest]))
+        presented(43, "")
         nav("a")
-        field(30,"open.0")
-        print("Shell notification feed, floating reader, focus and actions passed")
+        field(43, "notices.action.11")
+        # Operating a real dialog must suppress the feed shortcuts.
+        modal = dict(page, id="confirm", revision=44, style="Dialog",
+                     fields=[dict(base, key="ok", label="确认")])
+        show(modal)
+        nav("x", "b")
+        expect("Back")
+        fence()
+        send(link, {"Theme": dict(light=True, reduced=True)})
+        show(dict(page, revision=45, cursor=header(0), cursor_request=4))
+        presented(45, header(0))
+        snap("reduced")
+        # Moving to a second header by pointer reports it even if a new
+        # page is about to replace the current projection.
+        xd("mousemove", 1010, 235, "click", 1)
+        field(45, header(1))
+        presented(45, header(1))
+        show(dict(doc, id="popup.warnings", revision=46, title="系统警告", body="存储空间不足",
+                  fields=[dict(base, key="warning.tasks", label="查看任务")]))
+        nav("a")
+        field(46, "warning.tasks")
+        nav("b")
+        expect("Back")
+
+    with client(app.with_name("wdeck-switcher"), "switcher", tmp) as (link, _):
+        send(link, {"Theme": dict(reduced=True)})
+        send(link, {"Toast": toast})
+        screenshot(out, "notice-nested-banner")
+        send(link, {"Activation": dict(generation=2, active=True, visible=True, sidebar=True,
+                                       task="switcher")})
+        send(link, {"Toast": None})
+        send(link, {"Tabs": {"tab": "notices"}})
+        send(link, {"Page": expanded})
+        actual = read(link)
+        assert actual["generation"] == 2
+        assert actual["command"] == {"NoticePresented": dict(revision=39, key=header(0))}, actual
+        send(link, {"Navigate": "x"})
+        assert read(link)["command"] == {"Field": dict(revision=39, key="notices.clear", value="")}
+        screenshot(out, "notice-nested-expanded")
+    print("Both notification hosts, inline actions, scrolling and independent readers passed")
+
 
 def settled_content(region):
     # Wait for the 220 ms viewport transition and verify two actual samples.

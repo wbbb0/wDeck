@@ -41,6 +41,7 @@ pub(crate) struct Metrics {
     grid: bool,
     control_center: bool,
     document: bool,
+    pub notice_body_height: f32,
     binding_width: f32,
 }
 impl Metrics {
@@ -146,6 +147,7 @@ impl Metrics {
             grid,
             control_center: p.style == Style::ControlCenter,
             document: p.style == Style::Reader,
+            notice_body_height: 0.,
             binding_width: if binding::is_picker(&p.id) {
                 available.max(1.)
             } else {
@@ -171,6 +173,14 @@ pub(crate) struct MouseOutline {
     pub width: f32,
     pub height: f32,
 }
+/// Inline text occupies a gap after its header, never a selectable row.
+#[derive(Clone, Copy)]
+struct InlineText {
+    header: usize,
+    top: f32,
+    bottom: f32,
+}
+
 #[derive(Default)]
 pub(crate) struct Flow {
     pub metrics: Metrics,
@@ -178,6 +188,7 @@ pub(crate) struct Flow {
     pub extent: f32,
     pub scroll: f32,
     pub mouse: MouseOutline,
+    text: Option<InlineText>,
     initialized: bool,
     viewport: f32,
     manual: bool,
@@ -190,6 +201,7 @@ impl Flow {
             self.manual = false;
         }
         self.rows.clear();
+        self.text = None;
         self.mouse = MouseOutline::default();
         self.metrics = metrics;
         let mut top = metrics.head;
@@ -231,7 +243,13 @@ impl Flow {
                 0.
             };
             let y = top + if f.section.is_empty() { 0. } else { 26. } + separation;
-            let height = if image { 182. } else { metrics.height };
+            let height = if image {
+                182.
+            } else if p.style == Style::Feed && !crate::notice::header(&f.key) {
+                53.
+            } else {
+                metrics.height
+            };
             self.rows.push(Row {
                 height,
                 image,
@@ -241,6 +259,14 @@ impl Flow {
                 cells: Vec::new(),
             });
             top = y + height + metrics.gap;
+            if p.style == Style::Feed && !p.notice_expanded.is_empty() && f.key == p.notice_expanded {
+                self.text = Some(InlineText {
+                    header: i,
+                    top: y + height,
+                    bottom: y + height + metrics.notice_body_height,
+                });
+                top += metrics.notice_body_height;
+            }
         }
         if metrics.binding_width > 0. {
             for row in &mut self.rows {
@@ -352,6 +378,22 @@ impl Flow {
     pub fn follow_focus(&mut self) {
         self.manual = false;
     }
+    pub fn notice_body_top(&self) -> f32 {
+        self.text.map_or(0., |text| text.top)
+    }
+
+    // Include the first action so a short expansion near the bottom of the
+    // viewport shows what can be done without pushing the header offscreen.
+    fn text_end(&self, text: InlineText) -> f32 {
+        self.rows
+            .get(self.row(text.header) + 1)
+            .map_or(text.bottom, |next| next.y + next.height)
+    }
+
+    pub fn hidden_header(&self, index: usize) -> bool {
+        self.text.is_some_and(|text| index == text.header && self.scroll >= text.top)
+    }
+
     pub fn reading(&self) -> bool {
         self.metrics.document
             && (self.rows.is_empty()
@@ -359,6 +401,21 @@ impl Flow {
     }
     /// Traverse continuous text before moving between the actions below it.
     pub fn read_step(&mut self, index: usize, nav: Nav) -> bool {
+        if let Some(text) = self.text.filter(|text| index == text.header) {
+            let start = (text.top - self.metrics.height - 8.).max(0.);
+            let end = self.text_end(text) + 8. - self.viewport;
+            let target = match nav {
+                Nav::Up if self.scroll > start + 0.5 => (self.scroll - 72.).max(start),
+                Nav::Down if self.scroll < end - 0.5 => (self.scroll + 72.).min(end),
+                Nav::Rt if self.scroll < end - 0.5 => {
+                    (self.scroll + (self.viewport - 40.).max(72.)).min(end)
+                }
+                _ => return false,
+            };
+            let before = self.scroll;
+            self.pan(index, target - before, false);
+            return self.scroll != before;
+        }
         if !self.metrics.document || index != 0 {
             return false;
         }
@@ -384,6 +441,13 @@ impl Flow {
         self.scroll = bounds.clamp(self.scroll + dy);
         if self.rows.is_empty() || self.reading() {
             return 0;
+        }
+        if let Some(text) = self.text {
+            if self.scroll > text.top - self.metrics.height
+                && self.scroll + self.viewport < self.text_end(text)
+            {
+                return text.header;
+            }
         }
         let first = self
             .rows
@@ -420,14 +484,20 @@ impl Flow {
             // The query and source selectors stay fixed as the result list scrolls.
         } else if let Some(r) = self.rows.get(i) {
             // Preserve a manual position across refresh while focus stays visible.
-            self.manual &= r.y >= self.scroll && r.y + r.height <= self.scroll + view;
+            self.manual &= (r.y >= self.scroll && r.y + r.height <= self.scroll + view)
+                || self.text.is_some_and(|text| {
+                    index == text.header && self.scroll >= r.y && self.scroll < text.bottom
+                });
             if self.metrics.document && i == 0 {
                 // Enter at the heading even if the first button is many screens away.
                 self.scroll = self.scroll.min((r.y - 8.).max(0.));
             } else if !self.manual {
-                let bottom = r.y + r.height + 8.;
-                self.scroll =
-                    bounds.reveal(self.scroll, (if i == 0 { 0. } else { r.top - 8. })..bottom);
+                let start = if i == 0 { 0. } else { r.top - 8. };
+                let bottom = match self.text.filter(|text| text.header == index) {
+                    Some(text) => (self.text_end(text) + 8.).min(start + view),
+                    None => r.y + r.height + 8.,
+                };
+                self.scroll = bounds.reveal(self.scroll, start..bottom);
             }
         } else if !self.metrics.document {
             self.scroll = 0.;
@@ -452,6 +522,67 @@ impl Flow {
 mod tests {
     use super::*;
     use wdeck_protocol::Field;
+
+    #[test]
+    fn opening_a_low_header_reveals_the_text_and_first_action_together() {
+        let mut p = Page::new("rail.notices", "").style(Style::Feed);
+        for i in 0..4 {
+            p.push(Field::new(format!("notices.open.{i}"), "").action());
+        }
+        p.notice_expanded = "notices.open.3".into();
+        p.push(Field::new("notices.close", "").action());
+        let mut m = Metrics::new(&p, 337., true, true);
+        m.notice_body_height = 80.;
+        let mut flow = Flow::default();
+        flow.build(&p, m);
+        flow.reveal(3, &mut 0, 380.);
+        assert!(flow.scroll > 0. && flow.rows[3].y >= flow.scroll);
+        assert!(flow.rows[4].y + flow.rows[4].height <= flow.scroll + 380.);
+    }
+
+    #[test]
+    fn expanded_feed_scrolls_text_before_exposing_actions_and_keeps_a_bounded_window() {
+        let mut p = Page::new("rail.notices", "").style(Style::Feed);
+        p.notice_expanded = "notices.open.0".into();
+        p.push(Field::new(p.notice_expanded.clone(), "").action());
+        for index in 0..12 {
+            p.push(Field::new(format!("notices.action.{index}"), "").action());
+        }
+        for i in 1..192 {
+            p.push(Field::new(format!("notices.open.{i}"), "").action());
+        }
+        let mut m = Metrics::new(&p, 337., true, true);
+        m.notice_body_height = 2200.;
+        let mut flow = Flow::default();
+        flow.build(&p, m);
+        assert_eq!(flow.rows.len(), 204);
+        assert_eq!(flow.rows[1].y, flow.notice_body_top() + 2200. + m.gap);
+        let mut offset = 0;
+        flow.reveal(0, &mut offset, 380.);
+        assert!(flow.read_step(0, Nav::Rt));
+        assert!(flow.hidden_header(0));
+        let before = flow.scroll;
+        let (window, _) = flow.reveal(0, &mut offset, 380.);
+        assert_eq!(before, flow.scroll);
+        assert!(window.len() < 24);
+        assert_eq!(flow.pan(0, 400., true), 0);
+        for _ in 0..10 {
+            if !flow.read_step(0, Nav::Rt) {
+                break;
+            }
+            flow.reveal(0, &mut offset, 380.);
+        }
+        assert!(!flow.read_step(0, Nav::Down));
+        assert_eq!(flow.target(0, Nav::Down), 1);
+        assert!(flow.rows[1].y + flow.rows[1].height <= flow.scroll + 380.);
+        flow.follow_focus();
+        flow.reveal(1, &mut offset, 380.);
+        assert!(!flow.hidden_header(1));
+        assert_eq!(flow.target(1, Nav::Up), 0);
+        flow.follow_focus();
+        flow.reveal(0, &mut offset, 380.);
+        assert_eq!(flow.scroll, 0.);
+    }
 
     #[test]
     fn source_navigation_stays_in_the_selected_column_and_only_scrolls_results() {

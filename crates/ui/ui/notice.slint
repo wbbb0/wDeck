@@ -1,0 +1,72 @@
+import {Palette, Glyph, Label, Line} from "theme.slint";
+
+// The passive banner, its moving header and the destination row share one
+// layout. No input surface lives in this component.
+export component NoticeContent inherits Rectangle {
+    in property <Line> data;
+    in property <bool> selected;
+    in property <bool> hovered;
+    in property <bool> expanded;
+    in property <float> prompt;
+    private property <length> inset:(13 + 19*prompt)*Palette.u;
+    private property <length> text-width:max(1px,self.width - inset - (13 + 45*prompt)*Palette.u);
+    clip:true;
+    background:Palette.raised;
+    if selected || hovered : Rectangle {background:Palette.pick;opacity:1 - root.prompt;}
+    border-radius:14*Palette.u*prompt;
+    border-width:prompt*1px;border-color:Palette.line;
+    if prompt>0 : Rectangle {
+        opacity:root.prompt;
+        Rectangle {x:14*Palette.u;y:16*Palette.u;width:3*Palette.u;height:parent.height - 2*self.y;background:Palette.accent;border-radius:3*Palette.u;}
+        Glyph {
+            kind:"sidebar";width:25*Palette.u;ink:Palette.ink;
+            x:parent.width - 44*Palette.u;y:(parent.height - self.height)/2;
+            accessible-role:image;accessible-label:"打开侧栏通知";
+        }
+    }
+    if prompt<1 : Rectangle {
+        y:-19*root.prompt*Palette.u;
+        opacity:1 - root.prompt;
+        if root.data.notice-new && !root.selected : Glyph {
+            x:12*Palette.u;y:10*Palette.u;width:15*Palette.u;kind:"bell";
+            accessible-role:image;accessible-label:"新通知";
+        }
+        Label {
+            x:(root.data.notice-new && !root.selected ? 32 : 13)*Palette.u;y:8*Palette.u;
+            height:20*Palette.u;width:parent.width - self.x - 64*Palette.u;
+            text:root.data.value;font-size:11.5*Palette.u;color:Palette.subtle;
+        }
+        Label {
+            x:parent.width - 61*Palette.u;y:8*Palette.u;height:20*Palette.u;width:48*Palette.u;
+            text:root.data.timestamp;font-size:11*Palette.u;color:Palette.subtle;horizontal-alignment:right;
+        }
+    }
+    Label {
+        x:root.inset;y:(29 - 17*root.prompt)*Palette.u;width:root.text-width;
+        height:(root.data.note=="" ? 49 - 23*root.prompt
+            : root.expanded ? 23 + 26*max(0,1 - 2*root.prompt) : 23)*Palette.u;
+        font-size:(15 + root.prompt)*Palette.u;font-weight:700;text:root.data.title;
+        wrap:root.data.note=="" || (root.expanded && root.prompt<0.5) ? word-wrap : no-wrap;
+    }
+    if data.note!="" && (!expanded || prompt>0) : Label {
+        x:root.inset;y:(54 - 19*root.prompt)*Palette.u;width:root.text-width;
+        height:(22 + 23*root.prompt)*Palette.u;opacity:root.expanded ? max(0,2*root.prompt - 1) : 1;
+        font-size:13*Palette.u;color:Palette.subtle;text:root.data.note;wrap:word-wrap;
+    }
+}
+
+// Measurement and painting use the same width and wrapping. This is the
+// only variable-height part of a feed, independent of its history length.
+export component NoticeBody inherits Rectangle {
+    in property <string> content;
+    // Fade the colors directly. A long body does not need a translucent
+    // off-screen layer the size of the entire paragraph.
+    in property <float> reveal:1;
+    background:Palette.raised.with-alpha(reveal);
+    height:content=="" ? 0px : paragraph.height + 20*Palette.u;
+    paragraph:=Text {
+        x:13*Palette.u;y:3*Palette.u;width:max(1px,parent.width - 2*self.x);
+        height:self.preferred-height;wrap:char-wrap;font-size:14*Palette.u;
+        color:Palette.ink.with-alpha(root.reveal);text:root.content;
+    }
+}

@@ -41,7 +41,7 @@ export struct Line {
     range-token: string,
     live-range: bool,
     details: bool,
-    id: string, title: string, note: string, value: string, icon: string, timestamp: string, unread: bool,
+    id: string, title: string, note: string, value: string, icon: string, timestamp: string, notice-new: bool,
     kind: string, pix: image, snapshot: image, on: bool, disabled: bool, primary: bool, deferred: bool,
     fraction: float, shade: int, section: string, column: int, columns: int, top: float,
     left: float, width: float, height: float, binding-style: string,
@@ -83,6 +83,7 @@ export struct SheetData {
     scroll: float, extent: float, ease: bool, row-height: float, gap: float, pad: float, head: float, foot: float,
     image: image, logo: image, lines: [Line], focus: int, offset: int, total: int, steps: [string], step: int, tabs: bool, editing: bool,
     marked: string, binding: bool,
+    notice-body-top: float, notice-body-height: float,
     mouse-left: float, mouse-top: float, mouse-width: float, mouse-height: float,
 }
 
@@ -107,6 +108,7 @@ export component Glyph inherits Rectangle {
         root.kind=="settings" ? @image-url("tabler/settings.svg") :
         root.kind=="wifi" ? @image-url("tabler/wifi.svg") :
         root.kind=="bluetooth" ? @image-url("tabler/bluetooth.svg") :
+        root.kind=="sidebar" ? @image-url("sidebar.svg") :
         root.kind=="bell" ? @image-url("tabler/bell.svg") :
         root.kind=="power" ? @image-url("tabler/power.svg") :
         root.kind=="file" ? @image-url("tabler/file.svg") :

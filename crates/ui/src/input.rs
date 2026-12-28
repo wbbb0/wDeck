@@ -452,6 +452,12 @@ impl Context {
         let (revision, key) =
             self.panel()?
                 .footer_command(nav, std::time::Instant::now(), fresh_y)?;
+        if key == "notices.clear"
+            && self.notice_feed().is_some()
+            && !self.clear_notice_once(revision)
+        {
+            return None;
+        }
         let remote = self.local.take().is_none();
         self.submit(revision, key, String::new(), remote)
     }
@@ -463,6 +469,7 @@ impl Context {
         self.focus_settings_content();
         if shell {
             self.w.set_sidebar_focus(SidebarFocus::Content);
+            self.notice_selection();
         }
         if amount.is_none()
             && self
@@ -749,6 +756,15 @@ impl Context {
         }
         let shell = self.shell_panel() && !floating;
         let rail = shell && self.w.get_on_rail();
+        // These shortcuts belong to the entire notice tab, including its
+        // rail and expanded action rows. A modal has its own footer instead.
+        if shell && self.panel()?.page.style == Style::Feed {
+            if let Action::Nav(nav @ (Nav::X | Nav::Y)) = event {
+                if self.panel()?.footer(nav).is_some() {
+                    return self.page_shortcut(nav, false);
+                }
+            }
+        }
         if shell
             && (matches!(
                 event,

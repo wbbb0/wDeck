@@ -1111,7 +1111,8 @@ impl Runtime {
             let pending = self.c.frame.pending();
             if self.c.frame_event(event, self.app.as_mut()) {
                 if pending && !self.c.frame.pending() {
-                    self.app.finish_frame(&mut self.c, matches!(event, Event::CommitFrame(_)));
+                    self.app
+                        .finish_frame(&mut self.c, matches!(event, Event::CommitFrame(_)));
                 }
                 return;
             }

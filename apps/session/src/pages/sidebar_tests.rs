@@ -272,6 +272,9 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
         assert_eq!(core.pages.view(SETTINGS), Some(wifi));
         let ticket = core.pages.device[&SETTINGS];
         core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false)?;
+        // This fixture supplies its own window. Mirror the successful frame
+        // commit which makes Files the return target in the real session.
+        core.management.commit(&task, Some("files"));
         let first = &core.pages.permits[&SETTINGS].wire;
         assert_eq!(first.cursor, selected);
         assert_eq!(first.cursor_request, ticket);
@@ -336,7 +339,10 @@ fn sidebar_actor_settings_and_sidebar_ignore_an_older_volume_reply() -> Result<(
     let output = "device.audio.output.volume";
     let reading = |percent| AudioReading {
         target: audio::tests::target(47),
-        level: AudioLevel { percent, muted: false },
+        level: AudioLevel {
+            percent,
+            muted: false,
+        },
     };
     core.control.snapshot.output_volume = Some(reading(40));
     let grant = |core: &mut Core, role| {
@@ -374,7 +380,10 @@ fn sidebar_actor_settings_and_sidebar_ignore_an_older_volume_reply() -> Result<(
     core.update_audio_views()?;
     // A continuous gesture retains its own old revision, never that of a
     // covered Settings page. No physical volume command leaves this fixture.
-    assert!(core.pages.authorize(Role::Shell, shell_revision, output, "70").is_some());
+    assert!(core
+        .pages
+        .authorize(Role::Shell, shell_revision, output, "70")
+        .is_some());
     assert!(core.pages.authorize(SETTINGS, old, output, "70").is_none());
     assert!(issue(&mut core, 103, shell.clone(), 70));
     let reply = |ticket, scope, percent| {
@@ -393,7 +402,16 @@ fn sidebar_actor_settings_and_sidebar_ignore_an_older_volume_reply() -> Result<(
     grant(&mut core, SETTINGS);
     core.update_audio_views()?;
     core.work(reply(101, settings, 45))?;
-    assert_eq!(core.control.snapshot.output_volume.as_ref().unwrap().level.percent, 70);
+    assert_eq!(
+        core.control
+            .snapshot
+            .output_volume
+            .as_ref()
+            .unwrap()
+            .level
+            .percent,
+        70
+    );
     for role in [SETTINGS, Role::Shell] {
         let field = core.pages.permits[&role].wire.field(output).unwrap();
         assert!(matches!(field.control, Control::Range { value: 70, .. }));

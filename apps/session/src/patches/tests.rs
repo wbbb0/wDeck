@@ -283,12 +283,16 @@ fn storage_actor_patch_failed_page_retries_the_bound_directory_and_cursor() -> R
     assert_eq!((page.total, page.cursor), (120, 119));
     assert!(page.start > 0 && page.subtitle.ends_with("Existing"));
 
-    // A retry must not grant selection on an unverified replacement with
-    // the same path, even though a page turn can use the cached snapshot.
-    let failed = fail_page(&mut core, 0)?;
+    // Neither a page turn nor a retry may accept a replaced directory.
+    let ticket = page.ticket;
     fs::rename(&path, tmp.path().join("Previous"))?;
     fs::create_dir(&path)?;
     fs::create_dir(path.join("Replacement"))?;
+    core.patch_action(ticket, PatchAction::Page(0))?;
+    settle(&mut core)?;
+    let failed = picker(&core).ticket;
+    assert!(picker(&core).note.contains("改变"));
+    assert_eq!(picker(&core).total, 0);
     core.patch_action(failed, PatchAction::Hidden(false))?;
     settle(&mut core)?;
     let page = picker(&core);

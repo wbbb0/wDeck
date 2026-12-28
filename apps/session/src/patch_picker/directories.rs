@@ -75,16 +75,32 @@ impl Browser {
         let path = location.path;
         let locations = path.as_os_str().is_empty();
         ensure!(!wdeck_browse::uses_remote_lane(&path), "补丁只支持本地目录");
-        if let Some(check) = &location.check {
+        let entering = location
+            .check
+            .as_ref()
+            .filter(|c| c.listed_directory().is_none());
+        if let Some(check) = entering {
             ensure!(verify(check)? == path, "选择的目录已改变");
         }
-        let binding = target
-            .as_ref()
-            .map(|game| -> Result<_> {
-                let (_, dir) = destination(game.path(), game.origin(), &path)?;
-                Ok(ListedDirectory::from_dir(&dir)?)
-            })
-            .transpose()?;
+        // A previously visited directory may have gained or lost entries.
+        // Bind the fresh scan to the same directory and mount, never reuse a
+        // stale row or carry its authority into the replacement snapshot.
+        let binding = if locations {
+            None
+        } else {
+            let dir = match &target {
+                Some(game) => destination(game.path(), game.origin(), &path)?.1,
+                None => Dir::open(&path)?,
+            };
+            let now = ListedDirectory::from_dir(&dir)?;
+            if let Some(check) = &location.check {
+                ensure!(!check.remote && check.path() == path, "选择的目录已改变");
+                if let Some(previous) = check.listed_directory() {
+                    ensure!(previous.same_directory(now), "选择的目录已改变");
+                }
+            }
+            Some(now)
+        };
         let request = BrowseRequest {
             path: path.clone(),
             serial: ticket.revision,
@@ -101,7 +117,7 @@ impl Browser {
                 && old.path == path
                 && old.hidden == hidden
                 && old.binding == binding
-                && location.check.is_none()
+                && entering.is_none()
         }) {
             let steam = if locations {
                 SteamLocations::discover_while(
@@ -140,10 +156,15 @@ impl Browser {
             None
         } else {
             let (scanned, _) = snapshot.page_rows(&page).context("无法核实本地目录")?;
-            ensure!(binding.is_none_or(|b| b == scanned), "安装位置已改变");
+            if let Some(before) = binding {
+                ensure!(
+                    before == scanned && ListedDirectory::from_dir(&Dir::open(&path)?)? == scanned,
+                    "目录已变化，请重新选择"
+                );
+            }
             Some(PickPage::from_snapshot(&page, snapshot).context("请选择本地目录")?)
         };
-        if let Some(check) = &location.check {
+        if let Some(check) = entering {
             ensure!(verify(check)? == path, "选择的目录已变化");
         }
         let current = proof

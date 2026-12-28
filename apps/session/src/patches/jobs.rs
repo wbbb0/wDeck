@@ -114,7 +114,7 @@ impl Draft {
         true
     }
 
-    fn scanned(&mut self, result: Result<Arc<Source>>) -> Result<Next> {
+    fn scanned(&mut self, core: &mut Core, result: Result<Arc<Source>>) -> Result<Next> {
         match result {
             Ok(source) => {
                 self.source = Some(source);
@@ -123,11 +123,12 @@ impl Draft {
             Err(e) => {
                 if !self.needs_password(&e) {
                     self.encrypted = false;
-                    self.step(if self.caller.is_none() {
-                        Screen::Source
-                    } else {
-                        Screen::Finished
-                    });
+                    if self.caller.is_none() {
+                        self.check = None;
+                        self.step(Screen::Source);
+                        return self.relist(core, &e);
+                    }
+                    self.step(Screen::Finished);
                     self.error = message(&e);
                 }
             }
@@ -208,7 +209,7 @@ impl Core {
                 d.checked(core, result)
             }
             JobEvent::Scanned(_, result) if matches!(d.screen, Screen::Scanning(_)) => {
-                d.scanned(result)
+                d.scanned(core, result)
             }
             JobEvent::Previewed(_, result) if matches!(d.screen, Screen::Previewing(_)) => {
                 if result.as_ref().is_err_and(|error| d.needs_password(error)) {

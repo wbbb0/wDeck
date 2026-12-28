@@ -323,11 +323,7 @@ impl Draft {
         self.error.clear();
         let ticket = self.ticket;
         let browser = self.browser();
-        // Pagination sends no check to allow the worker to reuse its snapshot.
-        // Retain the verified current directory for an explicit fresh read.
-        if location.check.is_some() || browser.location.path != location.path {
-            browser.location = location.clone();
-        }
+        browser.location = location.clone();
         browser.rows = None;
         browser.cursor = cursor;
         browser.pending = Some(ticket);
@@ -336,6 +332,14 @@ impl Draft {
             return Err(e);
         }
         Ok(Next::Show)
+    }
+
+    pub(super) fn relist(&mut self, core: &mut Core, error: &anyhow::Error) -> Result<Next> {
+        let browser = self.browser();
+        let (location, cursor) = (browser.location.clone(), browser.cursor);
+        let next = self.list(core, location, cursor)?;
+        self.error = jobs::message(error);
+        Ok(next)
     }
 
     pub(super) fn browse_back(&mut self, core: &mut Core, cancel: bool) -> Result<Next> {
@@ -393,10 +397,7 @@ impl Draft {
             }
             PatchAction::Current => rows.current.clone(),
             PatchAction::Page(cursor) if cursor < rows.total => {
-                let location = Location {
-                    path: rows.path.clone(),
-                    check: None,
-                };
+                let location = browser.location.clone();
                 return self.list(core, location, cursor);
             }
             _ => return Ok(Next::Ignore),
@@ -467,7 +468,10 @@ impl Core {
         };
         self.with_patch(install, |core, d| {
             d.step(Screen::Target);
-            d.subdirectory = result?;
+            d.subdirectory = match result {
+                Ok(target) => target,
+                Err(error) => return d.relist(core, &error),
+            };
             d.approved = None;
             d.step(Screen::Members);
             d.preview(core)

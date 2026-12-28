@@ -355,6 +355,12 @@ pub(crate) struct Check {
 }
 
 impl Check {
+    /// Only the directory itself can be relisted. A row still needs its
+    /// original parent stamp and inode before it can be entered.
+    pub(super) fn listed_directory(&self) -> Option<ListedDirectory> {
+        self.child.is_none().then_some(self.binding)
+    }
+
     pub(super) fn path(&self) -> PathBuf {
         match &self.child {
             Some((relative, ..)) => self.parent.join(relative),

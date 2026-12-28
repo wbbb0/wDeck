@@ -100,6 +100,7 @@ fn patch_actor_orphan_receipt_is_reviewable_without_touching_files() -> Result<(
 fn patch_actor_from_game_to_confirmed_files() -> Result<()> {
     ensure!(crate::enabled("WD_ISOLATED"), "isolated only");
     let home = tempfile::tempdir()?;
+    let xdg = tempfile::tempdir()?;
     let status = std::process::Command::new(std::env::current_exe()?)
         .args([
             "--ignored",
@@ -109,6 +110,9 @@ fn patch_actor_from_game_to_confirmed_files() -> Result<()> {
         ])
         .env("HOME", home.path())
         .env("WD_PATCH_TEST_HOME", home.path())
+        .env("XDG_CONFIG_HOME", xdg.path().join("config"))
+        .env("XDG_CACHE_HOME", xdg.path().join("cache"))
+        .env("XDG_STATE_HOME", xdg.path().join("state"))
         .env_remove("WDECK_PLATFORM")
         .env_remove("XDG_DATA_HOME")
         .status()?;
@@ -158,7 +162,23 @@ fn isolated_game_wizard() -> Result<()> {
     let i = row(&core, "主目录");
     act(&mut core, PatchAction::Open(i))?;
     let i = row(&core, "patch");
+    // A sibling created while the picker is open invalidates the selection.
+    // Reload the same directory, never replay the old row against the new list.
+    let old = picker(&core).ticket;
+    fs::create_dir(home.join("Another"))?;
     act(&mut core, PatchAction::Select(i))?;
+    assert!(picker(&core).note.contains("文件选择"));
+    row(&core, "Another");
+    core.patch_action(old, PatchAction::Select(i))?;
+    let i = row(&core, "patch");
+    act(&mut core, PatchAction::Select(i))?;
+    assert!(matches!(
+        picker(&core).content,
+        PatchContent::Rows {
+            mode: PatchMode::Members,
+            ..
+        }
+    ));
     let stale = picker(&core).ticket;
     act(&mut core, PatchAction::SelectAll)?;
     core.patch_action(stale, PatchAction::SelectAll)?;
@@ -166,6 +186,11 @@ fn isolated_game_wizard() -> Result<()> {
     assert_eq!(shown(&core).id, "patch.preview");
     let first = click(&mut core, "patch.target")?;
     settle(&mut core)?;
+    let i = row(&core, "Content");
+    fs::create_dir(game.join("Another"))?;
+    act(&mut core, PatchAction::Select(i))?;
+    assert!(picker(&core).note.contains("变化"));
+    row(&core, "Another");
     let i = row(&core, "Content");
     act(&mut core, PatchAction::Select(i))?;
     assert_eq!(shown(&core).id, "patch.preview");

@@ -72,6 +72,12 @@ pub(crate) fn verify_tree_name(path: &Path) -> Result<()> {
 pub struct ListedDirectory(Identity, Stamp, u64);
 
 impl ListedDirectory {
+    /// A new listing may observe changed contents in the same directory.
+    /// Selecting or changing a listed item still requires full equality.
+    pub fn same_directory(self, other: Self) -> bool {
+        self.0 == other.0 && self.2 == other.2
+    }
+
     pub fn from_dir(directory: &Dir) -> std::io::Result<Self> {
         Ok(Self(
             directory.identity()?,

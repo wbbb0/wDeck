@@ -499,7 +499,7 @@ impl Core {
         page
     }
 
-    pub(super) fn frontend_pending(&self) -> Option<&str> {
+    pub(crate) fn frontend_pending(&self) -> Option<&str> {
         let f = &self.updater.frontend;
         let running = f.running()?;
         let selected = f.status.as_ref()?.selected.as_str();

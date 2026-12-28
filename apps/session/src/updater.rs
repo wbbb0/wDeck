@@ -863,6 +863,7 @@ impl Core {
                 && (self.updater.frontend.installing() || self.tasks.groups.is_empty())
         };
         let writing = self.updater.frontend.writing();
+        let pending = self.frontend_pending().is_some();
         while let Some(change) = self.updater.frontend.poll(allow) {
             *render |= match self.pages.view(UPDATES) {
                 Some(View::Updates(Screen::Frontend | Screen::Hub)) => true,
@@ -890,6 +891,9 @@ impl Core {
                     });
                 }
             }
+        }
+        if pending != self.frontend_pending().is_some() {
+            self.refresh_startup_page()?;
         }
         Ok(())
     }

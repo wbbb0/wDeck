@@ -254,7 +254,8 @@ impl Core {
                     .glyph("power"),
                 ];
                 if self.startup_supported() {
-                    power.push(self.control.startup.field());
+                    let pending = self.frontend_pending().is_some();
+                    power.push(self.control.startup.field(pending));
                 }
                 power.push(Field::new("power", "电源菜单").glyph("power"));
                 power

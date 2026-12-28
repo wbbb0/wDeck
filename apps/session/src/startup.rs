@@ -49,13 +49,16 @@ impl Startup {
     pub(super) fn writing(&self) -> bool {
         matches!(self.pending, Some(Request::Set(_)))
     }
-    pub(super) fn field(&self) -> Field {
+    pub(super) fn field(&self, switch_pending: bool) -> Field {
         let field =
             Field::new("startup.default", "开机进入 wDeck").toggle(self.enabled.unwrap_or(false));
         match (self.pending, self.enabled) {
             (Some(Request::Read), _) => field.unavailable_if(true, "正在读取…"),
             (Some(Request::Set(_)), _) => field.unavailable_if(true, "正在保存…"),
             (None, None) => field.unavailable_if(true, "无法确认启动配置，请重新进入此页"),
+            (None, Some(false)) if switch_pending => {
+                field.unavailable_if(true, "切换到已安装的 wDeck 版本后即可开启")
+            }
             (None, Some(_)) => field.note("每次开机仅自动进入一次，退出或启动失败后返回 Steam。"),
         }
     }
@@ -78,6 +81,7 @@ impl Core {
         let state = &self.control.startup;
         if !self.pages.settings_current(role, &POWER)
             || !self.startup_supported()
+            || (enabled && self.frontend_pending().is_some())
             || state.pending.is_some()
             || state.enabled != Some(!enabled)
         {
@@ -102,9 +106,31 @@ impl Core {
                 self.inform("未能确认启动设置，请检查系统更新和启动配置");
             }
         }
+        self.refresh_startup_page()
+    }
+    pub(super) fn refresh_startup_page(&mut self) -> Result<()> {
         if self.pages.view(pages::SETTINGS) == Some(POWER) {
             self.render_page(pages::SETTINGS)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_selected_release_can_enable_startup_but_either_can_disable_it() {
+        let mut startup = Startup {
+            enabled: Some(false),
+            pending: None,
+        };
+        assert!(startup.field(true).disabled);
+        assert!(!startup.field(false).disabled);
+        startup.enabled = Some(true);
+        assert!(!startup.field(true).disabled);
+        startup.pending = Some(Request::Set(false));
+        assert!(startup.field(true).disabled);
     }
 }

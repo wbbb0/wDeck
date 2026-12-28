@@ -5,7 +5,7 @@ use super::{
 };
 use wdeck_protocol::Emphasis;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum GroupSource {
     Buttons(Button, BindingTab),
     Stick(bool),
@@ -20,7 +20,7 @@ impl GroupSource {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum BindingSource {
     Button(Button),
     Direction(GroupSource, Direction),

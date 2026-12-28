@@ -14,6 +14,26 @@ pub struct SettingsSnapshot {
     draft: Option<(Edit, SharedString)>,
 }
 
+impl SettingsSnapshot {
+    /// Supply only a visual parent to a new dialog. Back still requires the
+    /// service to issue a fresh projection for the original history entry.
+    pub fn behind_dialog(&self, dialog: &Page) -> Option<Self> {
+        let target = dialog.management_navigation.as_ref()?;
+        if !dialog.dialog() || !matches!(target.movement, SettingsMove::Open | SettingsMove::Push) {
+            return None;
+        }
+        let parent = self.underlay.as_ref().or(self.sheet.as_ref())?;
+        let source = parent.page.management_navigation.as_ref()?;
+        if source.task != target.task || parent.page.dialog() || !parent.can_park() {
+            return None;
+        }
+        Some(Self {
+            underlay: Some(parent.backdrop()),
+            ..Self::default()
+        })
+    }
+}
+
 impl Context {
     pub fn staging_management(&self) -> bool {
         self.role.is_management() && self.frame.pending()
@@ -369,6 +389,61 @@ impl Context {
             true
         } else {
             false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(task: &str, id: u64) -> Page {
+        let mut page = Page::new(format!("entry-{id}"), "页面");
+        page.revision = id + 40;
+        page.management_navigation = Some(ManagementNavigation {
+            task: task.into(),
+            entry: id,
+            movement: SettingsMove::Push,
+        });
+        page
+    }
+
+    #[test]
+    fn dialog_background_is_visual_only_and_confined_to_one_task() {
+        let mut full = Panel::new(entry("a", 1).fields([
+            Field::new("first", "首行"),
+            Field::new("next", "次行"),
+            Field::new("back", "返回").cancel(),
+        ]));
+        assert!(full.locate("next"));
+        let saved = SettingsSnapshot {
+            sheet: Some(full),
+            choice: Some(Panel::new(Page::new("choice", "菜单"))),
+            ..Default::default()
+        };
+        let dialog = entry("a", 2).style(Style::Confirm);
+        let view = saved.behind_dialog(&dialog).unwrap();
+        assert!(view.sheet.is_none() && view.choice.is_none() && view.draft.is_none());
+        let visual = view.underlay.as_ref().unwrap();
+        assert_eq!(visual.page.revision, 0);
+        assert_eq!(visual.field().unwrap().key, "next");
+        assert!(visual.footer(Nav::B).is_some());
+        assert_eq!(saved.sheet.as_ref().unwrap().page.revision, 41);
+        assert!(saved.behind_dialog(&entry("a", 3)).is_none());
+        assert!(saved.behind_dialog(&entry("b", 2).style(Style::Confirm)).is_none());
+        assert!(view.behind_dialog(&entry("a", 3).style(Style::Dialog)).is_some());
+        let mut replay = dialog.clone();
+        replay.management_navigation.as_mut().unwrap().movement = SettingsMove::Replay;
+        assert!(saved.behind_dialog(&replay).is_none());
+        for page in [
+            entry("a", 1).fields([Field::new("password", "密码").password()]),
+            entry("a", 1).style(Style::Confirm),
+        ] {
+            let private = SettingsSnapshot {
+                sheet: Some(Panel::new(page)),
+                ..Default::default()
+            };
+            assert!(private.behind_dialog(&dialog).is_none());
         }
     }
 }

@@ -50,6 +50,11 @@ def logo_shade(app, out, tmp):
                 assert max(left) > 75 and max(right) < 20, (left, right)
 
 
+def focus_outline(frame, left, right, top=234):
+    strip = frame.crop(ui["header_coordinates"](frame, (left, top, right, top + 8)))
+    return sum(g > 210 and g > r + 20 and r > b + 35 for r, g, b in strip.getdata()) > 45
+
+
 def exercise(app, out, tmp):
     games = ui["fixtures"](tmp)
     cover = tmp / "cover.png"
@@ -73,10 +78,6 @@ def exercise(app, out, tmp):
 
         def banner(frame):
             return frame.crop(ui["header_coordinates"](frame, (535, 68, 955, 218)))
-
-        def focus_outline(frame, left, right):
-            strip = frame.crop(ui["header_coordinates"](frame, (left, 234, right, 242)))
-            return sum(g > 210 and g > r + 20 and r > b + 35 for r, g, b in strip.getdata()) > 45
 
         def expect(action):
             assert read(link)["command"] == {"Game": {"id": "fixture-0", "action": action}}
@@ -311,9 +312,17 @@ def grid_reuse(app, out, tmp):
                 time.sleep(.06)
             time.sleep(.38)
 
+        centers = [92 + x * 904 / 7 for x in range(7)]
+
+        def outline(name, col, top):
+            frame = ui["screenshot"](out, name)
+            highlighted = [i for i, center in enumerate(centers)
+                           if focus_outline(frame, center - 22, center + 22, top)]
+            assert highlighted == [col], (name, highlighted, col)
+
         def row(name, entries, col):
             frame = ui["screenshot"](out, name)
-            points = [ui["header_coordinates"](frame, (92 + x * 904 / 7, 206)) for x in range(7)]
+            points = [ui["header_coordinates"](frame, (x, 206)) for x in centers]
             for game, point in zip(entries, points, strict=True):
                 expected = colors[game["id"]]
                 actual = frame.getpixel(point)
@@ -321,10 +330,16 @@ def grid_reuse(app, out, tmp):
                     name, point, game["id"], expected, actual)
             # A click selects only. Check which game Return would launch.
             xd("mousemove", *points[col], "click", 1)
+            time.sleep(.2)
+            outline(name + "-focus", col, 127)
             key("Return")
             assert read(link)["command"] == {"Game": {"id": entries[col]["id"], "action": "Play"}}
 
         publish()
+        # The selected strip entry stays centered after horizontal scrolling.
+        move("right", 10)
+        outline("featured-scrolled-focus", 3, 303)
+        move("left", 10)
         move("down", 1)  # Unplayed games now have a featured row too.
         move("down", 16)
         move("up", 4)

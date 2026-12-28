@@ -230,7 +230,12 @@ impl Application for Management {
                 }
             }
             Projection::Refresh => c.set_page(Some(page)),
-            Projection::Restore(state) => c.restore_settings(state, Some(page)),
+            Projection::Restore(state) => {
+                let state = state.or_else(|| {
+                    instance.history.committed_source()?.behind_dialog(&page)
+                });
+                c.restore_settings(state, Some(page));
+            }
         }
     }
 

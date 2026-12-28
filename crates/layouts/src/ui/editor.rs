@@ -387,7 +387,8 @@ impl Layouts {
             let mut combo = Field::new("layout.binding.keys", "按键或组合键")
                 .note("例如 Enter、Ctrl+Shift+S")
                 .value(value)
-                .edit(100);
+                .edit(100)
+                .keep_edit();
             combo.inline = true;
             model.add(combo, Action::Keys(source));
             if let BindingSource::Button(button) = source {

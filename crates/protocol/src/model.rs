@@ -636,6 +636,10 @@ pub struct Field {
     /// Leave off for accounts, indexed resources and destructive actions.
     #[serde(default)]
     pub keep_edit: bool,
+    /// Disambiguate editors that share a field key across different objects.
+    /// Presentation identity only. Submission still needs a current revision.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub edit_generation: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub timestamp: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1638,6 +1642,21 @@ impl Pick {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_generation_is_optional_and_separates_identical_text_fields() {
+        let mut page = Page::new("edit", "").fields([Field::new("name", "").edit(64).keep_edit()]);
+        let wire = serde_json::to_value(&page.fields[0]).unwrap();
+        assert!(wire.get("edit_generation").is_none());
+        assert_eq!(serde_json::from_value::<Field>(wire).unwrap().edit_generation, 0);
+        page.fields[0].edit_generation = 42;
+        let mut next: Page = serde_json::from_slice(&serde_json::to_vec(&page).unwrap()).unwrap();
+        assert!(page.preserves_edit(&next, "name"));
+        next.fields[0].edit_generation += 1;
+        assert!(!page.preserves_edit(&next, "name"));
+        next.fields[0].value = "other".into();
+        assert!(!page.text_conflict(&next, "name"));
+    }
 
     #[test]
     fn navigation_scopes_presentation_and_never_renews_a_write() {

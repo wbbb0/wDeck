@@ -389,7 +389,7 @@ impl Device {
     }
 
     fn snapshot(&mut self) -> io::Result<PhysicalEvent> {
-        let (held, axes) = self.read_state()?;
+        let (held, axes) = self.read_state(None)?;
         Ok(PhysicalEvent::Connect {
             info: self.info.clone(),
             held,
@@ -397,7 +397,10 @@ impl Device {
         })
     }
 
-    fn read_state(&mut self) -> io::Result<(Vec<Button>, [f32; 6])> {
+    fn read_state(
+        &mut self,
+        native: Option<&mut Vec<PhysicalEvent>>,
+    ) -> io::Result<(Vec<Button>, [f32; 6])> {
         let keys = self.raw.get_key_state()?;
         let mut held = Vec::new();
         for (&code, &button) in &self.keys {
@@ -408,7 +411,8 @@ impl Device {
         let mut axes = [0.0; 6];
         // Key-only InputPlumber targets, including the reserved-key keyboard,
         // have no absolute state to query or resynchronize.
-        if !self.axes.is_empty() || self.has_hat.iter().any(|present| *present) {
+        if native.is_some() || !self.axes.is_empty() || self.has_hat.iter().any(|present| *present)
+        {
             let abs = self.raw.get_abs_state()?;
             for (index, code) in [HAT_X, HAT_Y].into_iter().enumerate() {
                 self.hat[index] = self.has_hat[index]
@@ -418,6 +422,15 @@ impl Device {
             }
             for (&code, &(axis, calibration)) in &self.axes {
                 axes[axis.index()] = calibration.normalize(axis, abs[usize::from(code)].value);
+            }
+            if let Some(report) = native {
+                // The engine and the native pad must see the same raw snapshot.
+                native_snapshot(
+                    self.info.id,
+                    &keys,
+                    |code| abs[usize::from(code)].value,
+                    report,
+                );
             }
         }
         Ok((held, axes))
@@ -484,6 +497,59 @@ pub(super) struct NativeSource {
 }
 
 const MAX_MAPPED_REPORT: usize = 64;
+
+// After SYN_DROPPED the next evdev read can still contain old reports. Discard
+// through a complete SYN_REPORT and stop at EAGAIN. Never spin on a busy fd.
+fn drain_overrun(raw: &mut RawDevice, batch: &[InputEvent]) -> bool {
+    let mut last = batch.last().copied();
+    for _ in 0..32 {
+        match raw.fetch_events() {
+            Ok(events) => {
+                last = events.last();
+                if last.is_none() {
+                    break;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return last.is_some_and(|e| {
+                    matches!(
+                        e.destructure(),
+                        EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _)
+                    )
+                });
+            }
+            Err(_) => break,
+        }
+    }
+    false
+}
+
+fn native_snapshot(
+    device: u64,
+    keys: &evdev::AttributeSet<KeyCode>,
+    axis: impl Fn(u16) -> i32,
+    report: &mut Vec<PhysicalEvent>,
+) {
+    let mut push = |kind, code, value| {
+        report.push(PhysicalEvent::NativeControl {
+            device,
+            kind,
+            code,
+            value,
+        });
+    };
+    for (_, code) in XBOX_KEYS {
+        push(1, code, i32::from(keys.contains(KeyCode(code))));
+    }
+    for code in Axis::ALL
+        .iter()
+        .copied()
+        .map(default_axis)
+        .chain([HAT_X, HAT_Y])
+    {
+        push(3, code, axis(code));
+    }
+}
 
 fn decode_managed(
     device: &mut Device,
@@ -764,8 +830,13 @@ impl Devices {
         Ok(vec![PhysicalEvent::Disconnect { device: id }, snapshot])
     }
 
-    pub fn poll(&mut self, now: Instant) -> Vec<Result<PhysicalEvent, String>> {
+    pub fn poll(
+        &mut self,
+        now: Instant,
+        native_xbox: Option<u64>,
+    ) -> Vec<Result<PhysicalEvent, String>> {
         let mut out = Vec::new();
+        let mut recovered = Vec::new();
         if self.next_scan.is_none_or(|next| now >= next) {
             self.next_scan = Some(now + SCAN_INTERVAL);
             if !self.selectors.is_empty() {
@@ -792,12 +863,27 @@ impl Devices {
             } else {
                 None
             };
+            let native = native_xbox == Some(device.info.id);
             if self.raw_events.iter().any(|event| {
                 matches!(
                     event.destructure(),
                     EventSummary::Synchronization(_, SynchronizationCode::SYN_DROPPED, _)
                 )
             }) {
+                // Only the native route consumes levels. Do not reconstruct
+                // edges for keyboard shortcuts or mapped inputs.
+                if native && drain_overrun(&mut device.raw, &self.raw_events) {
+                    if let Ok((held, axes)) = device.read_state(Some(&mut recovered)) {
+                        device.frame.clear();
+                        device.frame_retired = false;
+                        out.push(Ok(PhysicalEvent::Resynchronized {
+                            device: device.info.id,
+                            held,
+                            axes,
+                        }));
+                        return true;
+                    }
+                }
                 return resynchronize(device, path, &mut self.generation, &mut out);
             }
             if device.frame_retired
@@ -814,7 +900,7 @@ impl Devices {
                         if device.frame_retired {
                             device.frame.clear();
                             device.frame_retired = false;
-                            return match device.read_state() {
+                            return match device.read_state(native.then_some(&mut recovered)) {
                                 Ok((held, axes)) => {
                                     out.push(Ok(PhysicalEvent::Resynchronized {
                                         device: device.info.id,
@@ -892,6 +978,9 @@ impl Devices {
         self.ordered
             .sort_by_key(|(timestamp, xbox, _)| (*timestamp, *xbox));
         out.extend(self.ordered.drain(..).map(|(_, _, event)| Ok(event)));
+        // A simultaneous shortcut on the paired keyboard must suspend the pad
+        // before any level is forwarded. NativeControl still checks the route.
+        out.extend(recovered.into_iter().map(Ok));
         out
     }
 
@@ -1135,6 +1224,51 @@ pub(super) fn default_axis(axis: Axis) -> u16 {
 #[cfg(test)]
 mod filter_tests {
     use super::*;
+
+    #[test]
+    fn native_snapshot_restores_levels_without_synthesizing_shortcut_edges() {
+        let mut keys = evdev::AttributeSet::new();
+        keys.insert(KeyCode(304));
+        keys.insert(KeyCode(316)); // Guide must never be forwarded.
+        let mut report = Vec::new();
+        native_snapshot(
+            17,
+            &keys,
+            |code| if code == 2 { 190 } else { 0 },
+            &mut report,
+        );
+        let mut controls = gamepad::Controls::default();
+        controls.update(1, 305, 1);
+        controls.update(3, 0, 16000);
+        controls.update(3, HAT_Y, -1);
+        let mut changed = Vec::new();
+        for event in report {
+            let PhysicalEvent::NativeControl {
+                device,
+                kind,
+                code,
+                value,
+            } = event
+            else {
+                panic!("snapshot must not generate shortcut presses");
+            };
+            assert_eq!(device, 17);
+            assert!(gamepad::Controls::accepts(kind, code, value));
+            if controls.update(kind, code, value) {
+                changed.push((kind, code, value));
+            }
+        }
+        assert_eq!(
+            changed,
+            [
+                (1, 304, 1),
+                (1, 305, 0),
+                (3, 0, 0),
+                (3, 2, 190),
+                (3, HAT_Y, 0)
+            ]
+        );
+    }
 
     #[test]
     fn managed_scan_uses_only_leased_paths_and_direct_selectors_still_discover() {

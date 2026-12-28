@@ -364,6 +364,18 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
             pad: Some(p[i].clone()),
         });
     };
+    // Block the input worker inside its periodic focus check and overflow
+    // the real evdev queue without changing the focused game.
+    let overflow = |xb: &mut VirtualDevice, button, stick, hat| {
+        x.grab_server().unwrap().check().unwrap();
+        thread::sleep(Duration::from_millis(100));
+        xb.emit(&[key(button), E::new(3, 16, hat)]).unwrap();
+        for n in 0..1024 {
+            xb.emit(&[E::new(3, 0, n + 1)]).unwrap();
+        }
+        xb.emit(&[E::new(3, 0, stick)]).unwrap();
+        x.ungrab_server().unwrap().check().unwrap();
+    };
     let mut elapsed = vec![];
     // Resting Xbox axes need not be exactly zero across a focus handoff.
     xb.emit(&[E::new(3, 0, 639), E::new(3, 1, 95)]).unwrap();
@@ -381,6 +393,39 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
         active(true);
         // A residual axis must not be replayed into the newly focused game.
         assert_eq!(read[i].get_abs_state().unwrap()[0].value, 0);
+        if !mapped && g == 1 {
+            xb.emit(&[key(1)]).unwrap();
+            let until = Instant::now() + Duration::from_secs(1);
+            while !held(i) {
+                assert!(Instant::now() < until);
+                thread::sleep(Duration::from_millis(1));
+            }
+            for (button, stick, hat) in [(1, 23111, -1), (0, 0, 0)] {
+                overflow(&mut xb, button, stick, hat);
+                let until = Instant::now() + Duration::from_secs(2);
+                loop {
+                    for event in w.events.try_iter() {
+                        assert!(
+                            !matches!(
+                                event,
+                                InputEvent::DeviceRemoved { .. }
+                                    | InputEvent::DeviceAdded(_)
+                                    | InputEvent::OutputLost { .. }
+                                    | InputEvent::GamepadState { .. }
+                            ),
+                            "native Xbox overrun interrupted the route: {event:?}"
+                        );
+                    }
+                    let axes = read[i].get_abs_state().unwrap();
+                    if axes[0].value == stick && axes[16].value == hat && held(i) == (button != 0) {
+                        break;
+                    }
+                    assert!(Instant::now() < until, "Xbox state was not reconciled");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert!(!held(1 - i));
+            }
+        }
         kb.emit(&[E::new(1, 185, 1)]).unwrap();
         if mapped {
             expect(&w, |e| {
@@ -404,6 +449,41 @@ fn xbox_handoffs(mapped: bool, seat: bool) {
         xb.emit(&[key(0)]).unwrap();
         kb.emit(&[E::new(1, 185, 0)]).unwrap();
         active(true);
+        if !mapped && g == 1 {
+            // Overflow while Fn has suspended the route. Releasing Fn
+            // must wait for the physical controls without replaying them,
+            // even transiently, to the still-focused game.
+            use std::os::fd::AsRawFd;
+            kb.emit(&[E::new(1, 185, 1)]).unwrap();
+            expect(&w, |event| {
+                matches!(
+                    event,
+                    InputEvent::GamepadState {
+                        state: PadState::FunctionLayer,
+                        ..
+                    }
+                )
+            });
+            let monitor = RawDevice::open(p[i].node()).unwrap();
+            overflow(&mut xb, 1, 23111, -1);
+            kb.emit(&[E::new(1, 185, 0)]).unwrap();
+            expect(&w, |event| {
+                matches!(
+                    event,
+                    InputEvent::GamepadState {
+                        state: PadState::WaitingRelease,
+                        ..
+                    }
+                )
+            });
+            assert!(!held(i) && !held(1 - i));
+            xb.emit(&[key(0), E::new(3, 0, 0), E::new(3, 16, 0)])
+                .unwrap();
+            active(true);
+            let mut fds = [crate::wake::readable(monitor.as_raw_fd())];
+            crate::wake::wait(&mut fds, Some(Duration::ZERO)).unwrap();
+            assert_eq!(fds[0].revents, 0, "Fn overrun leaked a gamepad report");
+        }
         if mapped && g == 1 {
             use x11rb::protocol::xproto::KeyButMask;
             x.warp_pointer(0u32, windows[i], 0, 0, 0, 0, 40, 40)

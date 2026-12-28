@@ -176,8 +176,13 @@ impl Core {
         }
         Ok(())
     }
+    fn live_editor_target(&self, generation: u64, to: Destination) -> bool {
+        self.focus.valid(generation, to.role)
+            && (to.role != pages::SETTINGS || self.pages.settings_editor_live(to.token))
+    }
+
     pub(crate) fn editor_target(&mut self, role: Role, token: u64, visible: bool) -> Result<()> {
-        if !matches!(role, Role::Home | Role::Import | Role::Files) {
+        if !matches!(role, Role::Home | Role::Import | Role::Files | pages::SETTINGS) {
             return Ok(());
         }
         let target = (token != 0).then_some(Destination { role, token });
@@ -227,7 +232,7 @@ impl Core {
             return self.refresh_pad_routes(id);
         }
         if let Some(editor) = self.control.keyboard.routing.editor {
-            if self.focus.valid(self.focus.epoch, editor.role) {
+            if self.live_editor_target(self.focus.epoch, editor) {
                 self.emit_page(editor.role, Event::ToggleKeyboard);
             }
             return Ok(());
@@ -257,7 +262,7 @@ impl Core {
             && !self.control.idle.input_blocked()
         {
             if let Some(to) = self.control.keyboard.routing.controller_target(id) {
-                if self.focus.valid(generation, to.role)
+                if self.live_editor_target(generation, to)
                     || (to.role == Role::Shell
                         && self.control.keyboard.visible == Some(to.token)
                         && self.focus.passive_shell_visible())
@@ -488,7 +493,7 @@ impl Core {
             if self.control.bottom_lit
                 && !self.control.idle.input_blocked()
                 && self.focus.confirmed
-                && self.focus.valid(generation, to.role)
+                && self.live_editor_target(generation, to)
             {
                 self.emit_page(
                     to.role,
@@ -536,7 +541,7 @@ impl Core {
         let Some(to) = self.control.keyboard.routing.editor_target(id) else {
             return Ok(());
         };
-        if self.focus.valid(generation, to.role) {
+        if self.live_editor_target(generation, to) {
             let code = serde_json::to_value(key)?
                 .as_str()
                 .context("key encoding")?

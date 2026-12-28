@@ -957,6 +957,76 @@ impl SettingsCategory {
     }
 }
 
+/// Only public Settings destinations. No field value, device path or write
+/// authority is carried in navigation history.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsDevice {
+    Wifi,
+    Bluetooth,
+    Display,
+    Audio,
+    Power,
+}
+
+impl SettingsDevice {
+    pub fn section(self) -> &'static str {
+        match self {
+            Self::Wifi => "wifi",
+            Self::Bluetooth => "bluetooth",
+            Self::Display => "display",
+            Self::Audio => "audio",
+            Self::Power => "power",
+        }
+    }
+
+    pub fn from_section(value: &str) -> Option<Self> {
+        [Self::Wifi, Self::Bluetooth, Self::Display, Self::Audio, Self::Power]
+            .into_iter()
+            .find(|d| d.section() == value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsRoute {
+    Category(SettingsCategory),
+    Device(SettingsDevice),
+    Theme,
+    Idle,
+    QuickLayout,
+    Proxy,
+}
+
+impl SettingsRoute {
+    pub fn parent(self) -> Option<Self> {
+        use SettingsCategory::*;
+        Some(Self::Category(match self {
+            Self::Category(_) => return None,
+            Self::Device(SettingsDevice::Wifi | SettingsDevice::Bluetooth) | Self::Proxy => Network,
+            Self::Device(SettingsDevice::Display | SettingsDevice::Audio) => Display,
+            Self::Device(SettingsDevice::Power) | Self::Idle => Power,
+            Self::Theme | Self::QuickLayout => Appearance,
+        }))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsMove {
+    Open,
+    Push,
+    Category,
+    Back,
+    Replay,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SettingsNavigation {
+    pub route: SettingsRoute,
+    pub movement: SettingsMove,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SettingsPage {
     pub active: SettingsCategory,
@@ -1169,6 +1239,9 @@ pub struct Page {
     pub progress: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<SettingsPage>,
+    /// Attached to the outgoing UI copy only, never used as an action permit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_navigation: Option<SettingsNavigation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_map: Option<DeviceMap>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

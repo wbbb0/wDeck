@@ -198,6 +198,16 @@ pub enum Command {
         tab: ShelfTab,
     },
     SettingsCategory(SettingsCategory),
+    SettingsReturn {
+        revision: u64,
+        target: Option<SettingsRoute>,
+    },
+    SettingsEditor {
+        revision: u64,
+        field: String,
+        token: u64,
+        visible: bool,
+    },
     Quick,
     Home,
     ShowHome,
@@ -330,6 +340,7 @@ pub enum Event {
     PresentFrame(Frame),
     CommitFrame(Frame),
     CancelFrame(FrameTarget),
+    SettingsBack { revision: u64 },
     ImportProgress(crate::ImportHeader),
     /// Retire only this task's window state, even when another task owns the host.
     ImportClosed { task: String },

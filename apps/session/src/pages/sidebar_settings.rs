@@ -1,4 +1,4 @@
-//! The sidebar can open settings, while editable pages belong to Home.
+//! The sidebar can point at a Settings object but never transfer authorization.
 use super::*;
 
 const SETTINGS_KEY: &str = "sidebar.settings.";
@@ -31,35 +31,21 @@ impl SidebarAction {
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum Destination {
-    System(SettingsCategory),
-    Device(String, Option<String>),
-    Proxy,
+    Settings(View),
     Game(String),
     Layout(Option<String>),
     Saves(String),
 }
 
 impl Destination {
-    fn views(self) -> (Option<View>, View) {
-        match self {
-            Self::System(category) => (None, View::System(category)),
-            Self::Device(section, _) => {
-                let category = match section.as_str() {
-                    "bluetooth" | "wifi" => SettingsCategory::Network,
-                    "power" => SettingsCategory::Power,
-                    _ => SettingsCategory::Display,
-                };
-                (Some(View::System(category)), View::Device(section))
-            }
-            Self::Proxy => (Some(View::System(SettingsCategory::Network)), View::Proxy),
+    fn legacy_views(self) -> Option<(Option<View>, View)> {
+        Some(match self {
+            Self::Settings(_) => return None,
             Self::Game(id) => (None, View::Game(id)),
             Self::Layout(Some(id)) => (Some(View::Game(id.clone())), View::Layout(Some(id))),
-            Self::Layout(None) => (
-                Some(View::System(SettingsCategory::Input)),
-                View::Layout(None),
-            ),
+            Self::Layout(None) => (None, View::Layout(None)),
             Self::Saves(id) => (Some(View::Game(id.clone())), View::Saves(id)),
-        }
+        })
     }
 
     fn game(&self) -> Option<&str> {
@@ -163,7 +149,7 @@ pub(super) fn project(view: &View, page: &mut Page) {
 }
 
 // Cursor hints are derived from a trusted menu id, never supplied by the
-// client. They carry no capability. Re-read and match the row on Home.
+// client. They carry no capability. Re-read and match the row in Settings.
 fn device_cursor(section: &str, page: &Page) -> Option<String> {
     if section == "display" && page.field(BOTTOM_TIMEOUT).is_some() {
         return Some("bottom.seconds".into());
@@ -185,10 +171,13 @@ fn destination(view: &View, action: SidebarAction, owner: Option<String>) -> Opt
         }
         (View::Game(id) | View::Details(id), SidebarAction::Open) => Destination::Game(id.clone()),
         (View::System(_), SidebarAction::Layout) => Destination::Layout(None),
-        (View::System(category), SidebarAction::Open) => Destination::System(*category),
-        (View::System(SettingsCategory::Network), SidebarAction::Proxy) => Destination::Proxy,
+        (View::System(category), SidebarAction::Open) => Destination::Settings(View::System(*category)),
+        (View::System(SettingsCategory::Network), SidebarAction::Proxy) => Destination::Settings(View::Proxy),
         (_, SidebarAction::Proxy) => return None,
-        (View::Device(section), _) => Destination::Device(section.clone(), None),
+        (View::Device(section), _) => Destination::Settings(View::SettingsTarget {
+            device: SettingsDevice::from_section(section)?,
+            cursor: None,
+        }),
         (View::Layout(owner), _) => Destination::Layout(owner.clone()),
         (View::Saves(id), _) => Destination::Saves(id.clone()),
         _ => return None,
@@ -228,11 +217,14 @@ impl Core {
             return Ok(());
         }
         let owner = self.focused_install().map(|(id, _)| id.to_owned());
-        let Some(mut destination) = destination(view, action, owner) else {
+        let Some(destination) = destination(view, action, owner) else {
             return Ok(());
         };
-        if let Destination::Device(section, cursor) = &mut destination {
-            *cursor = device_cursor(section, &self.pages.permits[&role].wire);
+        if let Destination::Settings(mut target) = destination {
+            if let View::SettingsTarget { device, cursor } = &mut target {
+                *cursor = device_cursor(device.section(), &self.pages.permits[&role].wire);
+            }
+            return self.open_management(ManagementKind::Settings, None, Some(target));
         }
         if self.window_for(Role::Home).is_none() {
             self.inform("设置窗口尚未就绪，请稍后重试");
@@ -280,11 +272,7 @@ impl Core {
         if !retained {
             self.clear(Role::Home)?;
         }
-        let cursor = match &destination {
-            Destination::Device(_, row) => row.clone(),
-            _ => None,
-        };
-        let (parent, target) = destination.views();
+        let Some((parent, target)) = destination.legacy_views() else { return Ok(false) };
         if let Some(parent) = parent.filter(|_| !retained) {
             self.pages.stacks.insert(Role::Home, vec![parent]);
         }
@@ -293,8 +281,6 @@ impl Core {
                 self.clear(Role::Home)?;
             }
             self.inform("无法打开设置，请稍后重试");
-        } else if let (Some(key), Some(&ticket)) = (cursor, self.pages.device.get(&Role::Home)) {
-            self.pages.device_cursor = Some((ticket, key));
         }
         Ok(true)
     }
@@ -305,7 +291,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proxy_entry_opens_home_without_an_editor_or_old_permissions() {
+    fn proxy_entry_opens_settings_without_an_editor_or_old_permissions() {
         let view = View::System(SettingsCategory::Network);
         let mut page = Page::new("settings", "网络")
             .fields([Field::new("proxy", "网络代理").glyph("settings")]);
@@ -316,8 +302,8 @@ mod tests {
         assert!(field.checked("") && !field.checked("0") && field.value.is_empty());
         let action = SidebarAction::from_key(key).unwrap();
         assert_eq!(
-            destination(&view, action, None).unwrap().views(),
-            (Some(view.clone()), View::Proxy)
+            destination(&view, action, None),
+            Some(Destination::Settings(View::Proxy))
         );
         assert!(destination(&View::System(SettingsCategory::Input), action, None).is_none());
     }
@@ -393,10 +379,10 @@ mod tests {
         assert!(page.field("device.bt.pair").is_none());
         assert!(page.field("device.bt.connect").unwrap().checked(""));
         assert_eq!(
-            destination(&view, SidebarAction::Open, None)
-                .unwrap()
-                .views(),
-            (Some(View::System(SettingsCategory::Network)), view)
+            destination(&view, SidebarAction::Open, None),
+            Some(Destination::Settings(View::SettingsTarget {
+                device: SettingsDevice::Bluetooth, cursor: None,
+            }))
         );
 
         let view = View::Shelf(ShelfTab::System);
@@ -458,7 +444,7 @@ mod tests {
     #[test]
     fn settings_handoff_is_one_shot_and_accepts_only_its_focus_generation() {
         let mut pages = Pages::default();
-        let display = || Destination::Device("display".into(), None);
+        let display = || Destination::Layout(None);
         pages.sidebar_settings = Some((10, display()));
         assert_eq!(pages.take_sidebar_settings(11), None);
         assert_eq!(pages.take_sidebar_settings(10), None);
@@ -467,19 +453,16 @@ mod tests {
         assert_eq!(pages.take_sidebar_settings(12), None);
         pages.sidebar_settings = Some((13, display()));
         assert_eq!(
-            pages.take_sidebar_settings(13).unwrap().views(),
-            (
-                Some(View::System(SettingsCategory::Display)),
-                View::Device("display".into())
-            )
+            pages.take_sidebar_settings(13).unwrap().legacy_views(),
+            Some((None, View::Layout(None)))
         );
         assert_eq!(pages.take_sidebar_settings(13), None);
     }
 
     #[test]
-    fn covering_home_can_keep_a_display_draft_without_a_device_capability() {
+    fn covering_settings_can_keep_a_display_draft_without_a_device_capability() {
         let mut pages = Pages::default();
-        let role = Role::Home;
+        let role = SETTINGS;
         let view = View::Device("display".into());
         let mut page = Page::new("device.display", "屏幕设置");
         bottom_time_fields(&mut page, 60);
@@ -489,7 +472,7 @@ mod tests {
         assert!(pages
             .authorize(role, previous.revision, "bottom.seconds", "45")
             .is_some());
-        assert_eq!(pages.suspend_home_device(), Some(previous.revision));
+        assert_eq!(pages.suspend_device(role), Some(previous.revision));
         assert!(!scope.live());
         assert!(pages.scope(role).is_none());
         assert!(pages

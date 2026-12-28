@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn scan_defers_to_foreground_and_uses_the_returned_list_revision_once() {
-        for role in [Role::Home, Role::Shell] {
+        for role in [Role::Home, Role::Shell, SETTINGS] {
             let mut pages = Pages::default();
             let token = enter(&mut pages, role);
             let mut cached = list();

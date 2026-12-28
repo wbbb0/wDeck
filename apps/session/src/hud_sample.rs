@@ -996,22 +996,54 @@ mod tests {
             };
             assert!(!allowed(Some(other), &host));
             for invalid in [
-                platform::WindowInfo { overlay: false, ..host.clone() },
-                platform::WindowInfo { mapped: false, ..host.clone() },
-                platform::WindowInfo { window: 77, ..host.clone() },
-                platform::WindowInfo { pid_verified: false, ..host.clone() },
-                platform::WindowInfo { pid: 4, ..host.clone() },
-                platform::WindowInfo { start_time: None, ..host.clone() },
-                platform::WindowInfo { start_time: Some(3), ..host.clone() },
-                platform::WindowInfo { app_id: 0, ..host.clone() },
-                platform::WindowInfo { app_id: other.app_id(), ..host.clone() },
+                platform::WindowInfo {
+                    overlay: false,
+                    ..host.clone()
+                },
+                platform::WindowInfo {
+                    mapped: false,
+                    ..host.clone()
+                },
+                platform::WindowInfo {
+                    window: 77,
+                    ..host.clone()
+                },
+                platform::WindowInfo {
+                    pid_verified: false,
+                    ..host.clone()
+                },
+                platform::WindowInfo {
+                    pid: 4,
+                    ..host.clone()
+                },
+                platform::WindowInfo {
+                    start_time: None,
+                    ..host.clone()
+                },
+                platform::WindowInfo {
+                    start_time: Some(3),
+                    ..host.clone()
+                },
+                platform::WindowInfo {
+                    app_id: 0,
+                    ..host.clone()
+                },
+                platform::WindowInfo {
+                    app_id: other.app_id(),
+                    ..host.clone()
+                },
             ] {
                 assert!(!allowed(Some(role), &invalid), "{invalid:?}");
             }
             let windows = std::slice::from_ref(&host);
-            assert!(!builtin_frame_feed(&home, Some(role), windows, |_, _| false));
+            assert!(!builtin_frame_feed(&home, Some(role), windows, |_, _| {
+                false
+            }));
             assert!(!builtin_frame_feed(
-                &home, Some(Role::Home), windows, |_, _| true
+                &home,
+                Some(Role::Home),
+                windows,
+                |_, _| true
             ));
         }
     }
@@ -1059,7 +1091,10 @@ mod tests {
         // Repeated host projections over a stationary base receive no feedback.
         for i in 0..35 {
             let now = start + Duration::from_millis(i * 25);
-            assert_eq!(sample.report(&frames, now, demand).data, HudSample::default());
+            assert_eq!(
+                sample.report(&frames, now, demand).data,
+                HudSample::default()
+            );
         }
         for i in 1..=120 {
             let now = start + SECOND + Duration::from_nanos(i * 8_333_333);
@@ -1068,7 +1103,10 @@ mod tests {
         let now = start + SECOND * 2;
         let live = sample.report(&frames, now, demand);
         assert_eq!(live.data.fps_tenths, Some(1200));
-        assert_eq!(live.data.intervals_us.len(), 120.min(HudSample::MAX_INTERVALS));
+        assert_eq!(
+            live.data.intervals_us.len(),
+            120.min(HudSample::MAX_INTERVALS)
+        );
         assert_eq!(live.fresh(now + SECOND), HudSample::default());
     }
 

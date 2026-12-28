@@ -10,6 +10,7 @@ pub(crate) struct Sidebar {
 impl Sidebar {
     pub(crate) fn close(&mut self, c: &mut Context) {
         self.page = None;
+        c.w.set_previous_control(Default::default());
         if let Some(rail) = self.saved_focus.take() {
             c.w.set_sidebar_focus(rail);
         }
@@ -119,10 +120,31 @@ impl wdeck_ui::Application for Sidebar {
             c.w.set_shelf_tabs(model(tabs.collect()));
         }
         c.w.set_tab(self.tab.index() as i32);
-        // The regular sidebar shows only actions that need a touch target.
-        // The stand-alone reader retains its dismissal prompt.
+        // A card can have two independent actions. Keep the same footer
+        // height when crossing grid cells or moving to its inner list.
         if c.w.get_floating_reader() {
             hints(&c.w, &[(Nav::B, "收起")]);
+        } else if let Some(panel) = c.remote.as_ref().filter(|p| {
+            matches!(p.page.style, Style::ControlCenter | Style::ControlDetail)
+        }) {
+            let expanded = panel.page.style == Style::ControlDetail;
+            let field = panel.field().filter(|f| !c.w.get_on_rail() && !f.disabled);
+            let actions: &[(Nav, &str)] = match field {
+                Some(f) if !f.details.is_empty() && matches!(f.control, Control::Toggle(_)) => {
+                    if expanded {
+                        &[(Nav::Y, "切换"), (Nav::B, "收起")]
+                    } else {
+                        &[(Nav::A, "展开"), (Nav::Y, "切换")]
+                    }
+                }
+                _ if c.adjusted_control().is_some() => &[(Nav::B, "完成")],
+                _ if expanded => &[(Nav::B, "收起")],
+                Some(f) if !f.details.is_empty() => &[(Nav::A, "展开")],
+                Some(f) if matches!(f.control, Control::Range { .. }) => &[(Nav::A, "调整")],
+                Some(f) if matches!(f.control, Control::Toggle(_)) => &[(Nav::A, "切换")],
+                _ => &[(Nav::B, "关闭")],
+            };
+            hints(&c.w, actions);
         } else if c
             .remote
             .as_ref()

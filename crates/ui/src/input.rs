@@ -761,26 +761,41 @@ impl Context {
         if self.settings_input(&event) {
             return None;
         }
-        if shell {
-            let detail = match &event {
-                Action::Custom(action) => action.strip_prefix("Details:"),
-                Action::Nav(Nav::Y) if !rail && self.adjusting.is_none() => self
-                    .remote
-                    .as_ref()?
-                    .field()
-                    .map(|field| field.key.as_str()),
+        if shell
+            && matches!(
+                self.remote.as_ref()?.page.style,
+                Style::ControlCenter | Style::ControlDetail
+            )
+        {
+            let panel = self.remote.as_ref()?;
+            let card = match &event {
+                Action::Custom(action) => action
+                    .strip_prefix("Details:")
+                    .and_then(|key| panel.page.field(key)),
+                Action::Nav(Nav::A | Nav::Y) if !rail && self.adjusting.is_none() => panel.field(),
                 _ => None,
-            }
-            .and_then(|key| {
-                let page = &self.remote.as_ref()?.page;
-                let field = page.field(key)?;
-                (!field.details.is_empty()).then(|| (page.revision, key.to_owned()))
-            });
-            if let Some((revision, key)) = detail {
+            };
+            if let Some(card) = card.filter(|field| !field.details.is_empty()) {
+                if matches!(event, Action::Nav(Nav::Y)) {
+                    if fresh_y && matches!(card.control, Control::Toggle(_)) {
+                        return self.field(None, 0);
+                    }
+                    return None;
+                }
+                let expanded = panel.page.style == Style::ControlDetail;
+                if !expanded && card.disabled {
+                    return None;
+                }
+                let revision = panel.page.revision;
+                let key = card.key.clone();
                 self.remote.as_mut()?.locate(&key);
                 self.adjusting = None;
                 self.w.set_sidebar_focus(SidebarFocus::Content);
-                self.send(Command::Details { revision, key });
+                self.send(if expanded {
+                    Command::Back
+                } else {
+                    Command::Details { revision, key }
+                });
                 return None;
             }
         }

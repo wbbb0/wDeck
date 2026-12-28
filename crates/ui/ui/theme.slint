@@ -74,6 +74,7 @@ export struct PreviewView {
     visible: bool, tile: Cover, hero: image, logo: image, shade: image,
 }
 export struct SheetData {
+    control-header: Line,
     fixed: float, inset: float, rail: [Line], source: int, preview: PreviewView,
     order: OrderView,
     capacity: CapacityView,
@@ -91,11 +92,12 @@ export component Label inherits Text {
 }
 export component Glyph inherits Rectangle {
     in property <string> kind;
+    in property <angle> turn;
     in property <color> ink: Palette.accent-edge;
     width: 24*Palette.u; height: self.width;
     Image {
         width:parent.width;height:parent.height;
-        colorize:root.ink;image-fit:contain;
+        colorize:root.ink;image-fit:contain;rotation-angle:root.turn;
         source:
         root.kind=="volume" ? @image-url("tabler/volume.svg") :
         root.kind=="sun" ? @image-url("tabler/sun.svg") :

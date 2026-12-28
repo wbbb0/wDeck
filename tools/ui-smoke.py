@@ -3683,6 +3683,8 @@ def exercise_control_center(app, out, tmp):
             ("quick.mute", "静音", "volume", False, "audio"),
             ("quick.light", "浅色模式", "palette", False, ""),
             ("reduced", "减少动态效果", "quick", False, ""),
+            ("quick.auto_keyboard", "自动弹出键盘", "edit", True, ""),
+            ("quick.hud", "性能显示", "gamepad", False, "hud"),
         ]
         fields = [dict(label, key=key, label=title, icon=icon, details=details, span=1,
                        control={"Toggle": on}, value="已开启" if on else "已关闭")
@@ -3693,18 +3695,43 @@ def exercise_control_center(app, out, tmp):
         def nav(*buttons):
             for button in buttons:
                 send(link, {"Navigate": button})
-        nav("a")
+
+        def idle(n):
+            send(link, {"Ping": n})
+            assert read(link)["command"] == {"Pong": n}
+
+        nav("y")
         assert read(link)["command"] == {"Field": {"revision": 1, "key": "quick.wifi", "value": "false"}}
         fields[0] = dict(fields[0], disabled=True, unavailable="正在应用…")
         send(link, {"Page": dict(page, revision=2)})
         nav("a")
-        send(link, {"Ping": 1})
-        assert read(link)["command"] == {"Pong": 1}
+        idle(1)
         time.sleep(.22)
         screenshot(out, "control-center")
-        nav("right", "y")
+        nav("right", "a")
         assert read(link)["command"] == {"Details": {"revision": 2, "key": "quick.bluetooth"}}
-        details = dict(sample, id="device.bluetooth", revision=3, style="List", fields=[])
+        rows = [dict(label, key=f"device.bt.device.{i}", label=f"耳机 {i}", control="Action")
+                for i in range(24)]
+        details = dict(sample, id="device.bluetooth", revision=3, style="ControlDetail",
+                       fields=[fields[1], *rows])
+        send(link, {"Page": details})
+        nav("down", "a")
+        assert read(link)["command"] == {"Field": {"revision": 3, "key": rows[0]["key"], "value": ""}}
+        nav("up", "y")
+        assert read(link)["command"] == {"Field": {"revision": 3, "key": "quick.bluetooth", "value": "true"}}
+        nav(*(["down"] * len(rows)), "a")
+        assert read(link)["command"] == {"Field": {"revision": 3, "key": rows[-1]["key"], "value": ""}}
+        time.sleep(.27)
+        screenshot(out, "control-center-expanded")
+        # The title stays fixed while only the inner list scrolls.
+        xd("mousemove", 954, 120, "click", 1)
+        assert read(link)["command"] == {"Field": {"revision": 3, "key": "quick.bluetooth", "value": "true"}}
+        cancel = dict(label, key="cancel", control="Action", footer=dict(nav="b", emphasis="Normal"))
+        confirm = dict(label, key="yes", control="Action", footer=dict(nav="y", emphasis="Warning"))
+        send(link, {"Page": dict(sample, id="confirm.quick.bluetooth", style="Confirm", revision=4,
+                                  fields=[cancel, confirm])})
+        nav("b")
+        assert read(link)["command"] == {"Field": {"revision": 4, "key": "cancel", "value": ""}}
         send(link, {"Page": details})
         nav("b")
         assert read(link)["command"] == "Back"
@@ -3716,19 +3743,61 @@ def exercise_control_center(app, out, tmp):
             send(link, {"Activation": dict(generation=1, active=active, visible=active, task="shell")})
         send(link, {"Tabs": {"tab": "controls"}})
         send(link, {"Page": dict(page, revision=4)})
-        nav("a")
+        nav("y")
         assert read(link)["command"] == {"Field": {"revision": 4, "key": "quick.bluetooth", "value": "true"}}
         # Even a temporarily disabled first cell is a real grid neighbor.
-        nav("left", "right", "y")
+        nav("left", "right", "a")
         assert read(link)["command"] == {"Details": {"revision": 4, "key": "quick.bluetooth"}}
         nav("left", "left", "down")
         assert read(link)["command"] == {"Shelf": {"tab": "system"}}
         nav("up")
         assert read(link)["command"] == {"Shelf": {"tab": "controls"}}
+        fields[0] = dict(fields[0], disabled=False, unavailable="")
+        send(link, {"Page": dict(page, revision=5)})
         time.sleep(.25)
+        xd("mousemove", 954, 120, "mousedown", 1, "mousemove", 1025, 120, "mouseup", 1)
+        xd("mousemove", 1025, 120, "mousedown", 1, "mousemove", 954, 120, "mouseup", 1)
+        idle(2)
+        xd("mousemove", 1025, 120, "mousedown", 1)
+        time.sleep(.07)
+        send(link, {"Page": dict(page, revision=6)})
+        idle(3)
+        xd("mouseup", 1)
+        idle(4)
+        xd("mousemove", 954, 120, "click", 1)
+        assert read(link)["command"] == {"Field": {"revision": 6, "key": "quick.wifi", "value": "false"}}
         xd("mousemove", 1025, 120, "click", 1)
-        assert read(link)["command"] == {"Details": {"revision": 4, "key": "quick.wifi"}}
-        print("Control Center grid, toggle, pending guard and details passed")
+        assert read(link)["command"] == {"Details": {"revision": 6, "key": "quick.wifi"}}
+        nav("down", "a")
+        assert read(link)["command"] == {"Field": {"revision": 6, "key": "quiet", "value": "true"}}
+
+        # Select the last card in either column. Both must survive a round trip
+        # through a disabled HUD's layout list.
+        for count in (7, 8):
+            ordered = fields[:count - 1] + [fields[7]] + fields[-2:]
+            last = dict(page, revision=count, fields=ordered)
+            send(link, {"Page": dict(last, cursor="quick.hud", cursor_request=count)})
+            nav("a")
+            assert read(link)["command"] == {"Details": {"revision": count, "key": "quick.hud"}}
+            choices = [dict(label, key=f"hud.layout.{i}", label=text, control="Action",
+                            value="✓" if i == 0 else "") for i, text in enumerate(("横向", "紧凑", "纵向"))]
+            send(link, {"Page": dict(sample, id="controls.hud", revision=count + 10,
+                                      style="ControlDetail", fields=[fields[7], *choices])})
+            nav("up", "up", "up", "down", "down", "a")
+            assert read(link)["command"] == {"Field": {"revision": count + 10, "key": "hud.layout.1", "value": ""}}
+            if count == 7:
+                nav("b")
+            else:
+                time.sleep(.26)
+                xd("mousemove", 1245, 120, "click", 1)
+            assert read(link)["command"] == "Back"
+            send(link, {"Page": last})
+            nav("y")
+            assert read(link)["command"] == {"Field": {"revision": count, "key": "quick.hud", "value": "true"}}
+        send(link, {"Page": dict(page, revision=20, fields=fields[:7] + fields[-2:])})
+        nav("a", "right")
+        assert read(link)["command"] == {"Field": {"revision": 20, "key": "brightness", "value": "46"}}
+        print("Control Center expansion, touch ownership, controls and layout choices passed")
 
 
 if __name__=="__main__":

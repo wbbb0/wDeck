@@ -304,7 +304,7 @@ def control_layout():
             return [(card["id"], card["visible"]) for card in json.loads(row[0])]
 
         default_order = ["quick.wifi", "quick.bluetooth", "quiet", "quick.mute", "quick.light", "reduced",
-                         "quick.keyboard", "quick.auto_keyboard", "sidebar.debug-dark"]
+                         "quick.keyboard", "quick.auto_keyboard", "sidebar.debug-dark", "quick.hud"]
         hidden = [(card, True) for card in default_order[1:]] + [("quick.wifi", False)]
         assert cards() == hidden
         # X grabs the focused inactive row. B cancels without leaving the page.

@@ -23,10 +23,11 @@ pub(crate) enum QuickControl {
     Keyboard,
     AutoKeyboard,
     DebugDark,
+    Hud,
 }
 
 impl QuickControl {
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 10] = [
         Self::Wifi,
         Self::Bluetooth,
         Self::Quiet,
@@ -36,6 +37,7 @@ impl QuickControl {
         Self::Keyboard,
         Self::AutoKeyboard,
         Self::DebugDark,
+        Self::Hud,
     ];
 
     pub(super) fn definition(self) -> (&'static str, &'static str, &'static str, &'static str) {
@@ -44,6 +46,7 @@ impl QuickControl {
             Self::Bluetooth => ("quick.bluetooth", "蓝牙", "bluetooth", "bluetooth"),
             Self::Quiet => ("quiet", "免打扰", "bell", ""),
             Self::Mute => ("quick.mute", "静音", "volume", "audio"),
+            Self::Hud => ("quick.hud", "性能显示", "gamepad", "hud"),
             Self::Light => ("quick.light", "浅色模式", "palette", ""),
             Self::Keyboard => ("quick.keyboard", "触摸键盘", "keyboard", ""),
             Self::AutoKeyboard => ("quick.auto_keyboard", "自动弹出键盘", "edit", ""),
@@ -418,7 +421,7 @@ impl Core {
         p
     }
 
-    fn quick_card(&self, control: QuickControl) -> Field {
+    pub(super) fn quick_card(&self, control: QuickControl) -> Field {
         let s = &self.control.snapshot;
         let (key, label, glyph, details) = control.definition();
         let field = Field::new(key, label).glyph(glyph).details(details).span(1);
@@ -431,6 +434,7 @@ impl Core {
                 self.managed,
             ),
             QuickControl::Quiet => (Some(self.theme.quiet), true),
+            QuickControl::Hud => (Some(self.hud_enabled()), true),
             QuickControl::Light => (Some(self.theme.light), true),
             QuickControl::Keyboard => {
                 return field.value("打开").unavailable_if(
@@ -442,7 +446,7 @@ impl Core {
             QuickControl::Reduced => (Some(self.theme.reduced), true),
         };
         let pending = self.pages.quick_toggles.get(&control);
-        let confirmed = pending.map(|(_, old)| *old).or(actual);
+        let confirmed = pending.map(|(_, old, _)| *old).or(actual);
         let state = control.state_label(confirmed);
         if let Some(on) = confirmed.filter(|_| can_write || pending.is_some()) {
             field
@@ -454,7 +458,14 @@ impl Core {
         }
     }
 
-    fn quick_action(&mut self, role: Role, control: QuickControl, value: &str) -> Result<()> {
+    pub(super) fn quick_action(&mut self, role: Role, control: QuickControl, value: &str) -> Result<()> {
+        if control == QuickControl::Hud {
+            if let Ok(enabled) = value.parse::<bool>() {
+                self.set_hud_enabled(enabled)?;
+                self.update_quick()?;
+            }
+            return Ok(());
+        }
         if control == QuickControl::Keyboard {
             return self.open_keyboard();
         }
@@ -468,17 +479,13 @@ impl Core {
             return Ok(());
         }
         if value.is_empty() {
-            let details = control.definition().3;
-            if !details.is_empty() {
-                return self.push(role, View::Device(details.into()));
-            }
-        } else if control.radio() && value == "false" {
+            return Ok(());
+        }
+        if control.radio() && value == "false" {
             let adapter = self.control.snapshot.bluetooth_switch.clone();
             return self.push(role, View::QuickDisconnect { control, adapter });
-        } else {
-            return self.request_quick_toggle(role, control, value == "true");
         }
-        Ok(())
+        self.request_quick_toggle(role, control, value == "true")
     }
 
     fn request_quick_toggle(&mut self, role: Role, control: QuickControl, on: bool) -> Result<()> {
@@ -532,9 +539,9 @@ impl Core {
             ticket,
             target,
             on,
-            scope,
+            scope: scope.clone(),
         }) {
-            self.pages.quick_toggles.insert(control, (ticket, actual));
+            self.pages.quick_toggles.insert(control, (ticket, actual, scope));
             self.update_quick()?;
         } else {
             self.inform("设备正忙，请稍后重试");
@@ -547,11 +554,11 @@ impl Core {
         ticket: u64,
         result: std::result::Result<QuickReadback, wdeck_device::DeviceError>,
     ) -> Result<()> {
-        let Some(control) = self
+        let Some((control, live)) = self
             .pages
             .quick_toggles
             .iter()
-            .find_map(|(control, (id, _))| (*id == ticket).then_some(*control))
+            .find_map(|(control, (id, _, scope))| (*id == ticket).then(|| (*control, scope.live())))
         else {
             return Ok(());
         };
@@ -564,6 +571,15 @@ impl Core {
             Ok(QuickReadback::Radio(radio)) => {
                 self.control.snapshot.merge_radio(radio);
                 self.status();
+                // A completed write can update shared status, but must not
+                // replace a menu or restart a newly opened card's discovery.
+                if live && self.pages.expanded_control() == Some(control)
+                    && self.pages.permits.get(&Role::Shell)
+                        .is_some_and(|permit| permit.wire.style == Style::ControlDetail)
+                    && self.focus.displayed_page().is_some_and(|t| t.role == Some(Role::Shell))
+                {
+                    return self.render_page(Role::Shell);
+                }
             }
             Err(error) => self.inform(format!("{}未调整，{error}", control.definition().1)),
         }
@@ -722,7 +738,9 @@ impl Core {
                     && (adapter.is_none() || adapter != &self.control.snapshot.bluetooth_switch)
                 {
                     self.inform("蓝牙适配器已更换，请重新选择");
-                } else if self.pages.view(r) == Some(View::Shelf(ShelfTab::Controls)) {
+                } else if self.pages.view(r) == Some(View::Shelf(ShelfTab::Controls))
+                    || self.pages.expanded_control() == Some(*control)
+                {
                     self.request_quick_toggle(r, *control, false)?;
                 }
                 return Ok(());

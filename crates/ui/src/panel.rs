@@ -69,9 +69,7 @@ impl Panel {
             .style(Style::Dialog)
             .fields(items.iter().enumerate().map(|(i, label)| {
                 let key = values.map_or_else(|| i.to_string(), |ids| ids[i].clone());
-                Field::new(key, label)
-                    .value(if *index == i { "✓" } else { "" })
-                    .action()
+                Field::choice_row(key, label, *index == i)
             }));
         Some((page, (*index).min(items.len() - 1)))
     }
@@ -568,6 +566,7 @@ impl Panel {
         };
         let dropdown = self.choice.is_some();
         let hide_title = dropdown
+            || p.style == Style::ControlDetail
             || p.tabs
             || !p.dialog()
                 && (w.get_subpage() || (compact && p.shelf_root() && p.style != Style::Quick));
@@ -725,7 +724,22 @@ impl Panel {
         } else if p.dialog() {
             w.get_dialog_data()
         } else {
-            w.get_data()
+            let previous = w.get_data();
+            if compact && matches!((previous.style.as_str(), p.style),
+                ("controlcenter", Style::ControlDetail) | ("controldetail", Style::ControlCenter))
+            {
+                // Swap the two existing models. An outgoing sheet stays
+                // paintable during the transition, never interactive.
+                let other = w.get_previous_control();
+                w.set_previous_control(previous);
+                other
+            } else {
+                if compact && !matches!(p.style, Style::ControlCenter | Style::ControlDetail)
+                    && !w.get_previous_control().style.is_empty() {
+                    w.set_previous_control(Default::default());
+                }
+                previous
+            }
         };
         let mut lines = previous.lines;
         use slint::Model as _;
@@ -750,6 +764,11 @@ impl Panel {
         }
         sync_rows(lines.clone(), items, |updated| lines = updated);
         SheetData {
+            control_header: if p.style == Style::ControlDetail {
+                p.fields.first().map(|f| line(f, cache)).unwrap_or_default()
+            } else {
+                Default::default()
+            },
             rail,
             source: metrics.source().map_or(0, |i| i as i32),
             preview,

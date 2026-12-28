@@ -4,6 +4,8 @@ use crate::{binding, scroll::Bounds};
 use std::ops::Range;
 use wdeck_protocol::{Control, Nav, Page, Style};
 
+const CONTROL_CARD_HEIGHT: f32 = 60.;
+
 #[derive(Clone, Copy, PartialEq)]
 struct Sources {
     first_result: usize,
@@ -40,12 +42,16 @@ pub(crate) struct Metrics {
     gallery: bool,
     grid: bool,
     control_center: bool,
+    pinned_card: bool,
     document: bool,
     binding_width: f32,
 }
 impl Metrics {
     pub fn rail_len(self) -> usize {
         self.sources.map_or(0, |s| s.first_result)
+    }
+    fn fixed_fields(self) -> usize {
+        self.rail_len() + usize::from(self.pinned_card)
     }
     pub fn source(self) -> Option<usize> {
         self.sources.map(|s| s.current)
@@ -62,7 +68,7 @@ impl Metrics {
             _ if p.capacity.is_some() => (48., 7., 32.),
             Style::Tiles => (116., 16., 39.),
             Style::Appearance => (76., 16., 39.),
-            Style::ControlCenter => (60., 9., 12.),
+            Style::ControlCenter => (CONTROL_CARD_HEIGHT, 9., 12.),
             Style::Feed => (86., 8., 12.),
             Style::Reader => (46., 8., 18.),
             Style::Browser => (47., 5., 34.),
@@ -123,7 +129,12 @@ impl Metrics {
         } else {
             56.
         };
-        let fixed = if p.tabs { 56. } else { 0. } + if sources.is_some() { 64. } else { 0. };
+        let pinned_card = p.style == Style::ControlDetail && !p.fields.is_empty();
+        let fixed = if pinned_card {
+            pad + CONTROL_CARD_HEIGHT
+        } else {
+            (if p.tabs { 56. } else { 0. }) + if sources.is_some() { 64. } else { 0. }
+        };
         let preview = if p.game_preview.is_some() && inset == 0. {
             318.
         } else {
@@ -145,6 +156,7 @@ impl Metrics {
             columns,
             grid,
             control_center: p.style == Style::ControlCenter,
+            pinned_card,
             document: p.style == Style::Reader,
             binding_width: if binding::is_picker(&p.id) {
                 available.max(1.)
@@ -193,7 +205,7 @@ impl Flow {
         self.mouse = MouseOutline::default();
         self.metrics = metrics;
         let mut top = metrics.head;
-        for (i, f) in p.fields.iter().enumerate().skip(metrics.rail_len()) {
+        for (i, f) in p.fields.iter().enumerate().skip(metrics.fixed_fields()) {
             let image = metrics.gallery && matches!(f.control, Control::Image(_));
             let pair = if metrics.gallery {
                 self.rows
@@ -271,7 +283,7 @@ impl Flow {
         self.extent = top + if p.dialog() { 12. } else { 4. };
     }
     pub fn row_y(&self, index: usize) -> Option<f32> {
-        if index < self.metrics.rail_len() || self.metrics.document {
+        if index < self.metrics.fixed_fields() || self.metrics.document {
             return None;
         }
         self.rows.get(self.row(index)).map(|row| row.y)
@@ -280,7 +292,7 @@ impl Flow {
         self.rows.partition_point(|r| r.fields.end <= index)
     }
     pub fn siblings(&self, index: usize) -> bool {
-        index >= self.metrics.rail_len()
+        index >= self.metrics.fixed_fields()
             && !self.metrics.grid
             && self
                 .rows
@@ -288,6 +300,17 @@ impl Flow {
                 .is_some_and(|r| r.fields.len() > 1)
     }
     pub fn target(&self, index: usize, nav: Nav) -> usize {
+        if self.metrics.pinned_card {
+            if index == 0 {
+                return match nav {
+                    Nav::Down | Nav::Rt if !self.rows.is_empty() => 1,
+                    _ => 0,
+                };
+            }
+            if index == 1 && nav == Nav::Up {
+                return 0;
+            }
+        }
         if let Some(s) = self.metrics.sources {
             if index < s.first_result {
                 return match nav {
@@ -416,8 +439,8 @@ impl Flow {
         }
         self.viewport = view;
         let i = self.row(index);
-        if index < self.metrics.rail_len() {
-            // The query and source selectors stay fixed as the result list scrolls.
+        if index < self.metrics.fixed_fields() {
+            // A pinned title or source rail stays fixed as the list scrolls.
         } else if let Some(r) = self.rows.get(i) {
             // Preserve a manual position across refresh while focus stays visible.
             self.manual &= r.y >= self.scroll && r.y + r.height <= self.scroll + view;
@@ -518,6 +541,34 @@ mod tests {
         flow.reveal(10, &mut offset, 300.);
         assert!(flow.rows[3].y + flow.rows[3].height <= flow.scroll + 300.);
         assert!(flow.rows[3].height > flow.rows[4].height);
+    }
+
+    #[test]
+    fn a_pinned_card_and_the_scrollable_device_rows_share_one_focus_chain() {
+        let mut p = Page::new("detail", "").style(Style::ControlDetail);
+        p.push(Field::new("head", "Wi-Fi").toggle(true));
+        for i in 0..32 {
+            p.push(Field::new(i.to_string(), "row").action());
+        }
+        let m = Metrics::new(&p, 337., true, true);
+        let mut flow = Flow::default();
+        flow.build(&p, m);
+        assert_eq!(m.fixed, 72.);
+        assert_eq!(flow.rows[0].fields, 1..2);
+        assert_eq!(flow.target(0, Nav::Down), 1);
+        assert_eq!(flow.target(1, Nav::Up), 0);
+        assert_eq!(flow.target(0, Nav::Right), 0);
+        let mut offset = 0;
+        flow.reveal(32, &mut offset, 340. - m.fixed);
+        let scroll = flow.scroll;
+        assert!(scroll > 0.);
+        flow.reveal(0, &mut offset, 340. - m.fixed);
+        assert_eq!(flow.scroll, scroll);
+        flow.reveal(1, &mut offset, 340. - m.fixed);
+        assert_eq!(flow.scroll, 0.);
+        p.fields.truncate(1);
+        flow.build(&p, m);
+        assert_eq!(flow.target(0, Nav::Down), 0);
     }
 
     #[test]

@@ -208,6 +208,7 @@ mod tests {
                 QuickControl::Keyboard,
                 QuickControl::AutoKeyboard,
                 QuickControl::DebugDark,
+                QuickControl::Hud,
             ]
         );
         db::set(&db, PREFERENCE, &"malformed preference")?;

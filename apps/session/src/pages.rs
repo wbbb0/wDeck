@@ -1,5 +1,6 @@
 //! Each UI gets a stack of typed views. A page revision is a short-lived
 //! capability scoped to its UI, route, owner and the module's own revision.
+mod control_center;
 #[cfg(test)]
 mod disk_tests;
 mod game;
@@ -125,6 +126,7 @@ pub(super) enum View {
     Proxy,
     Theme,
     QuickLayout,
+    QuickHud,
     Device(String),
     // Trusted deep link, resolved before installing a page permit.
     SettingsTarget {
@@ -366,7 +368,7 @@ pub(super) struct Pages {
     scopes: HashMap<Role, DeviceViewScope>,
     audio: HashMap<Role, AudioStatus>,
     busy: HashMap<Role, (PendingAction, Page)>,
-    quick_toggles: HashMap<system::QuickControl, (u64, bool)>,
+    quick_toggles: HashMap<system::QuickControl, (u64, bool, audio::Scope)>,
     pairing: HashMap<Role, PairingView>,
     wifi_scans: HashMap<Role, wifi::Scan>,
     reread_display: HashSet<Role>,
@@ -695,6 +697,7 @@ impl Core {
                 page.id = format!("popup.{}", page.id);
             }
             sidebar_settings::project(&view, &mut page);
+            self.project_control(&mut page);
         }
         if let Some(main) = page
             .fields
@@ -1010,6 +1013,10 @@ impl Core {
             View::Power => self.power_page(),
             View::Confirm(key) => self.confirm_page(key),
             View::QuickDisconnect { control, .. } => self.quick_disconnect_page(*control),
+            View::QuickHud => {
+                self.pages.scopes.entry(r).or_default();
+                self.hud_control_page()
+            }
             View::Game(id) => self.game_page(&self.game(id)?)?,
             View::Details(id) => self.details(&self.game(id)?),
             View::Repair(id) => self.repair_page(*id),
@@ -1182,25 +1189,27 @@ impl Core {
         {
             return Ok(());
         }
-        let Some(section) = permit.wire.field(key).map(|field| field.details.as_str()) else {
+        let Some(control) = system::QuickControl::for_key(key) else { return Ok(()) };
+        if role != Role::Shell || !permit.wire.field(key).is_some_and(|field| {
+            !field.disabled && !field.details.is_empty() && field.details == control.definition().3
+        }) {
             return Ok(());
-        };
-        if matches!(section, "wifi" | "bluetooth" | "audio") {
-            return self.push(role, View::Device(section.into()));
+        }
+        if let Some(view) = control.detail_view() {
+            self.push(role, view)?;
         }
         Ok(())
     }
 
     pub(super) fn update_quick(&mut self) -> Result<()> {
-        if matches!(
-            self.pages.view(Role::Shell),
-            Some(View::Shelf(ShelfTab::Controls | ShelfTab::System))
-        ) && self
-            .focus
-            .displayed_page()
-            .is_some_and(|t| t.role == Some(Role::Shell))
-        {
-            self.render_page(Role::Shell)?;
+        if self.focus.displayed_page().is_some_and(|t| t.role == Some(Role::Shell)) {
+            match self.pages.view(Role::Shell) {
+                Some(View::Shelf(ShelfTab::Controls | ShelfTab::System) | View::QuickHud) => {
+                    self.render_page(Role::Shell)?;
+                }
+                Some(View::Device(_)) => self.refresh_control_header(),
+                _ => {}
+            }
         }
         Ok(())
     }
@@ -1422,7 +1431,7 @@ impl Core {
     fn needs_device_page(&self, role: Role) -> bool {
         matches!(
             self.pages.view(role),
-            Some(View::Device(_) | View::Shelf(ShelfTab::Controls))
+            Some(View::Device(_) | View::Shelf(ShelfTab::Controls) | View::QuickHud)
         ) && !self.pages.permits.contains_key(&role)
             && !self.pages.device.contains_key(&role)
     }
@@ -1449,6 +1458,17 @@ impl Core {
         if r == Role::Shell {
             if view == View::Shelf(ShelfTab::System) && inner != self.focus.epoch {
                 return self.update_quick();
+            }
+            if let Some(card) = self.pages.expanded_control() {
+                if key == card.definition().0 {
+                    if self.pages.device.contains_key(&r) {
+                        return Ok(());
+                    }
+                    return self.quick_action(r, card, &value);
+                }
+                if view == View::QuickHud {
+                    return self.hud_control_field(key);
+                }
             }
             if let Some(action) = sidebar_settings::SidebarAction::from_key(key) {
                 return self.open_sidebar_settings(revision, &view, action, &value);

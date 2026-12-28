@@ -4,11 +4,10 @@ use crate::fs::{
     classify_filesystem, mount_id, mount_path, mount_records, open_component, Dir, MountClass,
     Stamp,
 };
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
-use std::io::{self, Read};
+use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, AsRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -17,7 +16,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-const MOUNTINFO_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DEPTH: usize = 64;
 const MAX_ENTRIES_PER_ROOT: usize = 250_000;
 const MAX_ENTRIES: usize = 1_000_000;
@@ -86,13 +84,7 @@ pub struct Catalog {
 
 impl Catalog {
     pub fn discover(home: &Path) -> io::Result<Self> {
-        let mut table = Vec::new();
-        File::open("/proc/self/mountinfo")?
-            .take(MOUNTINFO_BYTES + 1)
-            .read_to_end(&mut table)?;
-        if table.len() as u64 > MOUNTINFO_BYTES {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
+        let (table, mount_epoch) = crate::fs::mount_snapshot()?;
         let root = File::open("/")?;
         let root_mount = mount_id(root.as_fd())?;
         let mut catalog = Self {
@@ -101,7 +93,7 @@ impl Catalog {
             mounts: HashMap::new(),
             local_points: HashMap::new(),
             home: None,
-            mount_epoch: Sha256::digest(&table).into(),
+            mount_epoch,
             volume_keys: HashMap::new(),
             volumes: Vec::new(),
         };

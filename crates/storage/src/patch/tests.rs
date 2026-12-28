@@ -482,6 +482,80 @@ fn ambiguous_or_unsafe_targets_are_blocked_without_writes() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires a private mount namespace and mount --bind"]
+fn last_callback_bind_over_scanned_child_invalidates_preview() -> Result<()> {
+    // Run the bind in a new private namespace. The parent owns the temporary
+    // tree and only removes it after the child and its mounts are gone.
+    const FIXTURE: &str = "WD_PATCH_LATE_MOUNT";
+    let Some(base) = std::env::var_os(FIXTURE) else {
+        let temp = tempfile::tempdir()?;
+        let status = std::process::Command::new("unshare")
+            .args(["--mount", "--propagation", "private"])
+            .arg(std::env::current_exe()?)
+            .args([
+                "--ignored",
+                "--exact",
+                "patch::tests::last_callback_bind_over_scanned_child_invalidates_preview",
+                "--nocapture",
+            ])
+            .env(FIXTURE, temp.path())
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    };
+    let base = PathBuf::from(base);
+    let source = base.join("source");
+    let game = base.join("game");
+    let overlay = base.join("overlay");
+    let nested = source.join("data");
+    fs::create_dir_all(&nested)?;
+    fs::create_dir(&game)?;
+    fs::create_dir(&overlay)?;
+    fs::write(nested.join("one"), b"old")?;
+    fs::write(overlay.join("one"), b"other bytes")?;
+    let folder = scan(&source)?;
+    let selected = child(folder.index(), None, "data");
+    let origin = RootIdentity::capture(&game)?;
+    let unrelated = base.join("unrelated");
+    fs::create_dir(&unrelated)?;
+    let elsewhere = overlay.clone();
+    let other = Cancellation::default().with_progress(Some(std::sync::Arc::new(move |p| {
+        if p.phase == WorkPhase::Scan && p.entries == 2 {
+            assert!(std::process::Command::new("mount")
+                .arg("--bind")
+                .arg(&elsewhere)
+                .arg(&unrelated)
+                .status()
+                .unwrap()
+                .success());
+        }
+    })));
+    assert_eq!(
+        folder
+            .preview(None, &[selected], root(&game, &origin), &other)?
+            .bytes,
+        3
+    );
+    let worker = Cancellation::default().with_progress(Some(std::sync::Arc::new(move |p| {
+        if p.phase == WorkPhase::Scan && p.entries == 2 {
+            assert!(std::process::Command::new("mount")
+                .arg("--bind")
+                .arg(&overlay)
+                .arg(&nested)
+                .status()
+                .unwrap()
+                .success());
+        }
+    })));
+    let result = folder.preview(None, &[selected], root(&game, &origin), &worker);
+    assert_eq!(fs::read(source.join("data/one"))?, b"other bytes");
+    assert_eq!(Stamp::of(&fs::metadata(&source)?), folder.stamp);
+    assert_eq!(issue(&result.unwrap_err()), Issue::SourceChanged);
+    assert!(game.read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[test]
 fn preview_rejects_in_place_rewrite_from_last_scan_callback() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let src = temp.path().join("patch");

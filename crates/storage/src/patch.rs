@@ -5,8 +5,7 @@ use crate::{
     fs::{Dir, Stamp},
     names::{absolute_path, archive_path, component_key, target_key, ArchivePaths},
     problem,
-    relocation::Changes,
-    tree::scan_patch_inventory,
+    tree::{scan_patch_inventory, PatchWatch},
     Cancellation, Issue, Limits, Result, RootIdentity,
 };
 use anyhow::Context;
@@ -241,7 +240,7 @@ impl Folder {
         Ok(dir)
     }
 
-    fn begin_check(&self, cancel: &Cancellation) -> Result<Option<Changes>> {
+    fn begin_check(&self, cancel: &Cancellation) -> Result<Option<PatchWatch>> {
         cancel.check()?;
         let dir = self.open_current()?;
         let (tree, changes) = scan_patch_inventory(&dir, self.index.limits, cancel, PATH_BYTES)?;
@@ -264,23 +263,37 @@ impl Folder {
         Ok(changes)
     }
 
-    fn finish_check(&self, changes: Option<Changes>, cancel: &Cancellation) -> Result<()> {
+    fn finish_check(&self, changes: Option<PatchWatch>, cancel: &Cancellation) -> Result<()> {
         cancel.check()?;
         let root = self.open_current()?;
-        if let Some(changes) = changes {
-            changes.check()?;
-        } else {
-            // The filesystem or watch budget may prevent a complete watch.
-            // Re-probe every recorded path after the last callback and target
-            // lookup. No progress callbacks during this final metadata pass.
+        let current = crate::fs::mount_snapshot()?.1;
+        // A bind over a child is invisible to the directory watch. If the
+        // namespace changed, resolve the original members without crossing
+        // mounts, just as for an incomplete watch. Unrelated mounts are OK.
+        if changes
+            .as_ref()
+            .is_none_or(|watch| watch.mount_epoch != current)
+        {
             for member in &self.index.members {
                 cancel.check()?;
-                let info = root.metadata_path(&member.path)?;
+                let info = root.metadata_path(&member.path).map_err(|e| {
+                    if e.raw_os_error() == Some(libc::EXDEV) {
+                        changed()
+                    } else {
+                        e.into()
+                    }
+                })?;
                 if member.stamp != Some(Stamp::of(&info)) || (info.is_file() && info.nlink() != 1) {
                     return Err(changed());
                 }
             }
             self.open_current()?;
+            if crate::fs::mount_snapshot()?.1 != current {
+                return Err(changed());
+            }
+        }
+        if let Some(watch) = changes {
+            watch.changes.check()?;
         }
         cancel.check()
     }

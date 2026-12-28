@@ -633,12 +633,18 @@ pub(crate) fn scan_for_publication(
     Ok((walk.finish()?, changes))
 }
 
+pub(crate) struct PatchWatch {
+    pub(crate) changes: Changes,
+    pub(crate) mount_epoch: [u8; 32],
+}
+
 pub(crate) fn scan_patch_inventory(
     dir: &Dir,
     limits: Limits,
     cancel: &Cancellation,
     path_bytes: usize,
-) -> Result<(Tree, Option<Changes>)> {
+) -> Result<(Tree, Option<PatchWatch>)> {
+    let mount_epoch = crate::fs::mount_snapshot()?.1;
     let options = scan_options(limits, cancel);
     let mut walk = TreeWalk::index(&options, cancel, WorkPhase::Scan);
     walk.limit_index_paths(path_bytes);
@@ -648,7 +654,13 @@ pub(crate) fn scan_patch_inventory(
     if let Some(watch) = &changes {
         watch.check()?;
     }
-    Ok((tree, changes))
+    Ok((
+        tree,
+        changes.map(|changes| PatchWatch {
+            changes,
+            mount_epoch,
+        }),
+    ))
 }
 
 fn scan_options(limits: Limits, cancel: &Cancellation) -> WorkOptions {

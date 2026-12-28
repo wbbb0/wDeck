@@ -4,7 +4,7 @@
 
 - 会话发送单调递增的 `BeginFocus { generation }`，等待 `Stopped`，再更改合成器焦点。合成器确认后发送相同代次的 `ConfirmFocus`。XTest 验证实际键盘焦点后返回 `FocusReady`。当收到故障事件或合成器报告外部切换时，以新代次重建上下文。`Target::Ui { window: 0 }` 可在 XID 尚未取得时提供 UI 导航。窗口 XID 明确后，副屏键盘和触摸板才能发送 XTest。
 - 分层路由在 `BeginFocus` 后、`ConfirmFocus` 前提交 `SetRoutes`，确认时传 `keyboard_capture: None`。成功后返回 `RoutesReady { generation, revision }` 和 `FocusReady`。未使用规则表的旧调用者可继续通过 `keyboard_capture` 和 `KeyboardCaptureReady` 在确认时接管手柄。两种路径在同一代次互斥。
-- 物理 Home 短按回主页，按住 520 ms 切换多任务。启用双击时，松开后等待 230 ms 判定是否切换到上一应用。关闭双击时，短按在松开时结算。
+- 物理 Home 短按由会话按前台状态处理，在主页主界面切回上一应用，在应用中回主页。按住 400 ms 切换多任务。启用双击时，松开后等待 230 ms 判定是否切换到上一应用。关闭双击时，短按在松开时结算。
 - 横幅只与侧栏动作关联。免打扰、替换、到期和收起由会话统一处理，Home 的手势结算不读取横幅。
 - 副屏控制端发送 `BottomContacts`，其中 `count` 是完整帧的触点数，同一接触组始终发送同一 `sequence`，下一组使用更大的序号。软键盘和触摸板发的 `BottomAction` 使用对应序号及当前焦点代次。亮度协调端收到 `BottomWake` 后只恢复副屏临时亮度，再按请求号回传 `BottomBrightness`。等待期间的整个接触组都被消费。`BottomIdle` 默认在 60 秒无接触后请求熄灯，`SetBottomTimeout` 可改为 5 到 3600 秒，0 表示始终开启。请求发出前封闭新接触，熄灯成功后回写 `SetBottomState(Off)`。恢复时用硬件实际读数核实亮度，未确认时继续阻止触摸输出。锁屏、合盖或副屏断开改用 `Suspended`。
 - 预设编辑用 `Preset::desktop`、`Preset::gamepad`、`Preset::binding`、`Preset::validate`、`StickConfig::for_mode`，并使用各枚举的 `ALL`。缺省按钮继承对应模式的映射，`Disabled` 显式关闭。轴和扳机阈值都在归一化后的范围内。使用 `StartObservation { generation, observation }` 提交焦点代次和 `Observation { device, generation }`。后者的观察代次在输入线程生命周期内单调递增。新观察等待设备和同手柄配对节点释放、回中，之后由 `Observed` 携带原观察身份与样本。结束时发送 `StopObservation(observation)`，仅匹配的观察会停止。失焦、休眠、断线或手柄通道被接管后须重新开始。首次启用带代次的观察后，不再接受旧 `ObserveDevice` 命令。设备校准保存到选择器的 `calibration`，使重连后沿用。

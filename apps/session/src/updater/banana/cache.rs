@@ -227,6 +227,46 @@ fn valid_pack(pack: &Path, title: u64) -> Result<()> {
     }
 }
 
+fn packer_message(text: &str, shown: &mut Option<(&'static str, u8)>) -> Option<String> {
+    if let Some(s) = text.strip_prefix("stage: ") {
+        *shown = None;
+        let stage = if s.starts_with("Downloading") {
+            "下载配套工具"
+        } else if s.starts_with("Setting up") {
+            "安装工具并准备游戏"
+        } else if s.starts_with("checking the shader library") {
+            "检查着色器库"
+        } else if s.contains("shader") {
+            "编译着色器"
+        } else {
+            "生成准备包"
+        };
+        return Some(stage.into());
+    }
+
+    // AppRun may append a stage name and details. Never display raw output.
+    let mut fields = text.strip_prefix("progress ")?.split_ascii_whitespace();
+    let mut count = || {
+        let value = fields.next()?;
+        if !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        value.parse::<u64>().ok()
+    };
+    let done = count()?;
+    let total = count()?;
+    if total == 0 || done > total {
+        return None;
+    }
+    let phase = match fields.next() {
+        Some("translate") => "翻译着色器",
+        _ => "准备当前阶段",
+    };
+    let percent = (u128::from(done) * 100 / u128::from(total)) as u8;
+    let current = (phase, percent);
+    (shown.replace(current) != Some(current)).then(|| format!("{phase} · {percent}%"))
+}
+
 fn packer(job: &Job, cmd: &mut std::process::Command) -> Result<()> {
     let mut line = Vec::new();
     let mut shown = None;
@@ -240,31 +280,8 @@ fn packer(job: &Job, cmd: &mut std::process::Command) -> Result<()> {
                 continue;
             }
             let text = std::str::from_utf8(&line).unwrap_or("");
-            if let Some(s) = text.strip_prefix("stage: ") {
-                let stage = if s.starts_with("Downloading") {
-                    "下载配套工具"
-                } else if s.starts_with("Setting up") {
-                    "安装 Python 和 .NET"
-                } else if s.contains("shader") {
-                    "编译着色器"
-                } else {
-                    "生成准备包"
-                };
-                job.progress(stage);
-                shown = None;
-            } else if let Some((done, total)) = text
-                .strip_prefix("progress ")
-                .and_then(|s| s.split_once(' '))
-            {
-                if let (Ok(d), Ok(n)) = (done.parse::<u64>(), total.parse::<u64>()) {
-                    if n > 0 && d <= n {
-                        let p = d.saturating_mul(100) / n;
-                        if shown != Some(p) {
-                            job.progress(format!("准备当前阶段 · {p}%"));
-                            shown = Some(p);
-                        }
-                    }
-                }
+            if let Some(message) = packer_message(text, &mut shown) {
+                job.progress(message);
             }
             line.clear();
         }
@@ -402,6 +419,59 @@ pub(super) fn launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packer_reports_safe_stages_and_deduplicates_each_phase() {
+        let mut shown = None;
+        let messages: Vec<_> = [
+            "stage: Setting up /private/tools",
+            "stage: checking the shader library /private/game",
+            "progress 0 42847 translate",
+            "progress 1 42847 translate",
+            "progress 1856 42847 translate",
+            "progress 1857 42847 translate /private/file",
+            "progress 4 100 /private/file",
+            "progress 4 100",
+            "stage: creating pack",
+            "progress 4 100",
+            "progress 18446744073709551615 18446744073709551615",
+        ]
+        .into_iter()
+        .filter_map(|line| packer_message(line, &mut shown))
+        .collect();
+        assert_eq!(
+            messages,
+            [
+                "安装工具并准备游戏",
+                "检查着色器库",
+                "翻译着色器 · 0%",
+                "翻译着色器 · 4%",
+                "准备当前阶段 · 4%",
+                "生成准备包",
+                "准备当前阶段 · 4%",
+                "准备当前阶段 · 100%",
+            ]
+        );
+    }
+
+    #[test]
+    fn malformed_packer_counts_do_not_change_progress() {
+        let mut shown = Some(("翻译着色器", 4));
+        for line in [
+            "progress ",
+            "progress 1",
+            "progress 0 0 translate",
+            "progress 3 2",
+            "progress -1 2",
+            "progress +1 2",
+            "progress 1 2x translate",
+            "progress 1 18446744073709551616",
+        ] {
+            assert_eq!(packer_message(line, &mut shown), None);
+            assert_eq!(shown, Some(("翻译着色器", 4)));
+        }
+    }
+
     #[test]
     fn incomplete_prepare_and_unreferenced_pack_are_reclaimed_only_after_recovery() {
         let tmp = tempfile::tempdir().unwrap();

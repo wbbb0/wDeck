@@ -5,6 +5,8 @@ mod engine;
 #[cfg(target_os = "linux")]
 mod linux;
 mod preset;
+mod routing;
+mod sidebar;
 #[cfg(test)]
 mod tests;
 #[cfg(target_os = "linux")]
@@ -14,7 +16,9 @@ mod worker;
 #[cfg(target_os = "linux")]
 pub use linux::Gamepad;
 pub use preset::*;
+pub use routing::*;
 use serde::{Deserialize, Serialize};
+pub use sidebar::*;
 pub use worker::{spawn, spawn_simulated, InputCommands, InputWorker};
 
 #[cfg(not(target_os = "linux"))]
@@ -188,8 +192,53 @@ pub enum BottomAction {
     Scroll { horizontal: i8, vertical: i8 },
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Observation {
+    pub device: u64,
+    pub generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DeviceSample {
+    Button {
+        button: Button,
+        pressed: bool,
+    },
+    Axis {
+        axis: Axis,
+        raw: i32,
+        normalized: f32,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub enum InputCommand {
+    /// Atomic snapshot for a confirmed target, or staged between BeginFocus and ConfirmFocus.
+    SetRoutes {
+        generation: u64,
+        routes: Box<InputRoutes>,
+    },
+    Contact {
+        generation: u64,
+        /// Required on press. Continuations follow their captured press identity.
+        revision: u64,
+        contact: Contact,
+        phase: InputPhase,
+    },
+    StartObservation {
+        generation: u64,
+        observation: Observation,
+    },
+    StopObservation(Observation),
+    /// Session already validated the keyboard/editor token under this snapshot.
+    RoutedKey {
+        generation: u64,
+        revision: u64,
+        key: Key,
+        ctrl: bool,
+        alt: bool,
+        shift: bool,
+    },
     TouchKey {
         generation: u64,
         key: Key,
@@ -233,6 +282,11 @@ pub enum InputCommand {
     KeyboardCapture {
         generation: u64,
         token: u64,
+    },
+    /// Opt into SidebarGesture for QuickAccess and Sidebar mappings. Does not alter Home.
+    RecordSidebarBanner {
+        changed_at: std::time::Instant,
+        banner: SidebarBanner,
     },
     SetNotice(Option<Notice>),
     SetQuiet(bool),
@@ -383,6 +437,20 @@ impl Eq for SeatActivity {}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
+    RoutesReady {
+        generation: u64,
+        revision: u64,
+    },
+    Routed {
+        generation: u64,
+        owner: InputOwner,
+        action: RoutedAction,
+        phase: InputPhase,
+    },
+    Observed {
+        observation: Observation,
+        sample: DeviceSample,
+    },
     SeatActivity(SeatActivity),
     MainGate {
         awake: bool,
@@ -453,6 +521,10 @@ pub enum InputEvent {
         generation: u64,
         action: HomeAction,
     },
+    SidebarGesture {
+        press: SidebarPress,
+        fn_held: bool,
+    },
     QuickAccess {
         generation: u64,
         /// Sampled on the release edge, even if the previous rumble route
@@ -487,6 +559,13 @@ pub enum InputEvent {
 /// Synthetic events are available through `spawn_simulated`, without Linux devices.
 #[derive(Clone, Debug)]
 pub enum PhysicalEvent {
+    /// Only for sources whose event clock is verified. Untimed controls cannot
+    /// prove which banner was visible when the user pressed the button.
+    Timed {
+        device: u64,
+        at: std::time::Instant,
+        sample: DeviceSample,
+    },
     #[doc(hidden)]
     MappedFrameStart {
         device: u64,

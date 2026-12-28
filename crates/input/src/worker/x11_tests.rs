@@ -232,6 +232,87 @@ fn two_x11_windows_100_round_trips_route_chords_without_leaking_keys() {
         }
     }
 
+    // A staged keyboard lease has no interval in which a held game chord can
+    // leak. Updating the lease must also cancel a UI press without typing it.
+    generation += 1;
+    route.begin(generation);
+    let mut table = InputRoutes::new(1);
+    let foreground = InputOwner {
+        layer: InputLayer::Foreground,
+        instance: 1,
+    };
+    let keyboard = InputOwner {
+        layer: InputLayer::Keyboard,
+        instance: 2,
+    };
+    table
+        .set(foreground, &[InputRule::receive(InputMask::ALL)])
+        .unwrap();
+    table
+        .set(keyboard, &[InputRule::receive(InputMask::GAMEPAD)])
+        .unwrap();
+    let snapshot = |routes: InputRoutes| InputCommand::SetRoutes {
+        generation,
+        routes: Box::new(routes),
+    };
+    route.command(snapshot(table.clone()));
+    assert!(route.observed.try_recv().is_err());
+    route.confirm(generation, windows[0], &presets[0]);
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::RoutesReady {
+            generation,
+            revision: 1
+        }
+    );
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::FocusReady { generation }
+    );
+    route.button(true);
+    let input = |phase| InputEvent::Routed {
+        generation,
+        owner: keyboard,
+        action: RoutedAction::Navigation(Navigation::Confirm),
+        phase,
+    };
+    assert_eq!(route.observed.try_recv().unwrap(), input(InputPhase::Press));
+    route.command(InputCommand::RoutedKey {
+        generation,
+        revision: 1,
+        key: Key::A,
+        ctrl: false,
+        alt: false,
+        shift: false,
+    });
+    let key = chord_codes[0].1;
+    assert_eq!(keys(), [(windows[0], key, true), (windows[0], key, false)]);
+    table.revision = 2;
+    table.disable(keyboard).unwrap();
+    route.command(snapshot(table));
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        input(InputPhase::Cancel)
+    );
+    assert_eq!(
+        route.observed.try_recv().unwrap(),
+        InputEvent::RoutesReady {
+            generation,
+            revision: 2
+        }
+    );
+    route.button(false);
+    route.command(InputCommand::RoutedKey {
+        generation,
+        revision: 1,
+        key: Key::A,
+        ctrl: false,
+        alt: false,
+        shift: false,
+    });
+    assert!(keys().is_empty());
+    assert!(route.observed.try_recv().is_err());
+
     // The actual keyboard focus can move before the compositor updates its base property.
     connection
         .set_input_focus(InputFocus::PARENT, windows[1], CURRENT_TIME)

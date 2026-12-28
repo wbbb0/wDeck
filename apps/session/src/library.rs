@@ -393,7 +393,13 @@ impl Core {
                 ..Default::default()
             });
         }
-        list.extend(self.workflow.cards());
+        list.extend(self.workflow.cards().into_iter().filter_map(|mut card| {
+            if self.imports.hidden(&card.id) {
+                return None;
+            }
+            card.close = self.import_close_action(&card.id);
+            Some(card)
+        }));
         list.extend(self.tasks.cards(
             &self.games,
             &self.apps,
@@ -549,6 +555,7 @@ impl Core {
         match action {
             TaskClose::EndGame { run } => self.stop_game_run(task, uuid::Uuid::try_parse(&run)?)?,
             TaskClose::Steam => self.shutdown_steam()?,
+            TaskClose::Import { action, .. } => return self.close_import(task, action),
             TaskClose::Internal { .. } => return self.close_internal(task),
             TaskClose::Window {
                 window,
@@ -590,21 +597,15 @@ impl Core {
         {
             return Ok(());
         }
-        match task {
-            "files" => {
-                let active = self.owner_task().as_deref() == Some("files");
-                self.retire_files();
-                if active {
-                    self.base_closed("files")?;
-                } else {
-                    self.retire_client(Role::Files);
-                }
-            }
-            k if k.starts_with("import:") => {
-                let outcomes = self.workflow.cancel(&self.db, k)?;
-                self.import_result(outcomes, true)?;
-            }
-            _ => return Ok(()),
+        if task != "files" {
+            return Ok(());
+        }
+        let active = self.owner_task().as_deref() == Some("files");
+        self.retire_files();
+        if active {
+            self.base_closed("files")?;
+        } else {
+            self.retire_client(Role::Files);
         }
         self.cards();
         Ok(())
@@ -1614,7 +1615,12 @@ impl Core {
             if !self.has_internal_editor() && !self.control.keyboard.busy() {
                 self.workflow.show_pending_failure(&t.task);
             }
-            if let Some(p) = self.workflow.page(&t.task) {
+            if let Some(p) = self
+                .workflow
+                .page(&t.task)
+                .filter(|_| self.workflow.has_card(&t.task))
+            {
+                self.imports.attach(&t.task);
                 self.present(Role::Import, View::Import(t.task), p);
             } else {
                 self.go("home")?;
@@ -1638,7 +1644,7 @@ impl Core {
         }
         self.move_guards
             .retain(|id, _| self.workflow.relocating(id));
-        let mut refresh_notices = false;
+        let mut refresh_notices = self.sync_import_views();
         for item in items {
             match item {
                 Outcome::Inform(message) => self.inform(message),
@@ -1654,17 +1660,6 @@ impl Core {
                 Outcome::Progress(_) | Outcome::Show(_) => {}
                 Outcome::Dismiss(id) => {
                     self.refresh_task_notice(&id)?;
-                    if !self.known_task(&id) {
-                        refresh_notices |= self.notices.retire_task(&id);
-                        if self
-                            .last_scene
-                            .get(&Role::Import)
-                            .is_some_and(|(_, task)| task == &id)
-                        {
-                            self.network.forget_ui(Role::Import);
-                        }
-                        self.focus.forget(&id);
-                    }
                     self.base_closed(&id)?;
                 }
                 Outcome::Notify(t) => {
@@ -1693,7 +1688,6 @@ impl Core {
                     }
                 }
                 Outcome::OpenPicker(purpose, path) => {
-                    self.network.forget_ui(Role::Import);
                     self.ui.emit(Role::Import, Event::Pick { purpose, path })
                 }
                 Outcome::Published(_) => self.reload()?,

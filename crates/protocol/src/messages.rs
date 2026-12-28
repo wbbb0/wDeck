@@ -283,6 +283,10 @@ pub struct TaskMemory {
 #[derive(Clone, Serialize, Deserialize)]
 pub enum Event {
     ImportProgress(crate::ImportHeader),
+    /// Retire only this task's window state, even when another task owns the host.
+    ImportClosed { task: String },
+    /// A workflow transition invalidated the selection step, not the task.
+    ImportPickerClosed { task: String },
     Network(crate::NetworkEvent),
     ToggleKeyboard,
     KeyboardPad {

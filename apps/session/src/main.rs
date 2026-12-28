@@ -15,6 +15,7 @@ mod handheld;
 mod hardware;
 mod idle;
 mod interaction;
+mod imports;
 mod legacy;
 mod library;
 mod library_transfer;
@@ -351,6 +352,7 @@ struct Core {
     run: run::Runtime,
     pause: pause::State,
     workflow: wdeck_workflow::Workflow,
+    imports: imports::Views,
     network: network::State,
     repair: repair::State,
     archives: wdeck_archive_ui::Archives,
@@ -512,6 +514,7 @@ impl Core {
             services,
             workers,
             run,
+            imports: imports::Views::new(&workflow),
             workflow,
             network,
             archives,

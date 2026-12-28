@@ -1239,7 +1239,20 @@ fn exe_hint_stays_with_its_directory_and_stale_cancel_cannot_erase_the_task() ->
         while w.busy() {
             event(&mut w, &f, register)?;
         }
-        assert!(w.page(key).unwrap().field("confirm-cancel").is_some());
+        let refreshed = w.page(key).unwrap();
+        assert!(refreshed.field("confirm-cancel").is_some());
+        assert_ne!(refreshed.revision, prompt.revision);
+        assert!(w
+            .field(
+                &f.db,
+                key,
+                prompt.revision,
+                "confirm-cancel",
+                "".into(),
+                register
+            )?
+            .is_empty());
+        assert!(w.has_card(key) && !w.busy());
         w.back(&f.db, key)?;
         assert!(w
             .field(
@@ -2277,6 +2290,29 @@ fn metadata_worker_stays_busy_after_closing_its_page() -> Result<()> {
     assert!(wizard.busy());
     event(&mut wizard, &fixture, register)?;
     assert!(!wizard.busy());
+    Ok(())
+}
+
+#[test]
+fn retaining_the_card_through_cleanup_keeps_the_published_record() -> Result<()> {
+    use wdeck_protocol::ImportClose;
+    let fixture = Fixture::new()?;
+    let mut wizard = fixture.open()?;
+    let key = start_copy(&mut wizard, &fixture)?;
+    reach_confirm(&mut wizard, &fixture, &key)?;
+    let cancel = wizard.close_policy(&key).unwrap();
+    assert_eq!(cancel.action, ImportClose::CancelJob);
+    field(&mut wizard, &fixture, &key, "confirm", "")?;
+    assert!(wizard.confirm_close(&fixture.db, &key, cancel)?.is_empty());
+    while wizard.busy() {
+        let policy = wizard.close_policy(&key).unwrap();
+        assert_eq!(policy.action, ImportClose::CloseView);
+        assert!(wizard.confirm_close(&fixture.db, &key, policy)?.is_empty());
+        event(&mut wizard, &fixture, register)?;
+    }
+    assert!(wizard.close_policy(&key).unwrap().can_hide);
+    assert!(wizard.has_card(&key) && wizard.page(&key).is_some());
+    assert_eq!(fixture.count()?, 1);
     Ok(())
 }
 

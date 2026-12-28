@@ -207,7 +207,7 @@ impl Core {
                 Role::Files => self.close_internal("files")?,
                 Role::Import => {
                     if let Some(key) = self.owner_task() {
-                        self.close_internal(&key)?;
+                        self.close_import_window(&key)?;
                     }
                 }
                 Role::Home => self.open(r, Route::Power)?,
@@ -242,7 +242,9 @@ impl Core {
             {
                 self.update_task(true)?
             }
-            Command::Switch { id } if r == Role::Switcher && self.switchable_task(&id) => {
+            Command::Switch { id }
+                if r == Role::Switcher && self.switchable_task(&id) && !self.imports.hidden(&id) =>
+            {
                 self.depart(&id, 0)?
             }
             Command::Switch { .. } if r == Role::Switcher => self.cards(),
@@ -367,13 +369,12 @@ impl Core {
             Command::DismissPicker if r == Role::Import => {
                 if let Some(key) = self.owner_task() {
                     self.workflow.dismiss_picker(&key);
-                    self.network.forget_ui(r);
+                    self.sync_import_views();
                 }
             }
             Command::Select { purpose, selection } if r == Role::Import => {
                 if let Some(key) = self.owner_task() {
                     let result = self.workflow.select(&self.db, &key, purpose, selection)?;
-                    self.network.forget_ui(r);
                     self.import_result(result, true)?;
                 }
             }

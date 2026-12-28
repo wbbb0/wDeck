@@ -74,6 +74,64 @@ fn backing_out_discards_only_an_untouched_empty_draft() -> Result<()> {
 }
 
 #[test]
+fn draft_back_and_confirmations_respect_the_task_and_pending_picker() -> Result<()> {
+    use wdeck_protocol::ImportClose;
+    let db = Connection::open_in_memory()?;
+    let mut w = Workflow::open(&db, "/library".into(), "/art".into())?;
+    let a = shown_task(w.add(&db)?);
+    let b = shown_task(w.add(&db)?);
+    let original = w.close_policy(&a).unwrap();
+    assert_eq!(original.action, ImportClose::DiscardDraft);
+    assert!(w.confirm_close(&db, &b, original)?.is_empty());
+    w.picker(&a, Pick::Source)?;
+    w.picker(&b, Pick::Source)?;
+    w.back(&db, &a)?;
+    assert!(w.picking(&a) && w.picking(&b));
+    w.select(&db, &a, Pick::Source, directory("/picked"))?;
+    assert!(w.confirm_close(&db, &a, original)?.is_empty());
+    assert_eq!(w.local_draft_source(&a), Some(Path::new("/picked")));
+    let current = w.close_policy(&a).unwrap();
+    w.confirm_close(&db, &a, current)?;
+    assert!(!w.has_card(&a) && w.picking(&b));
+    assert!(w.confirm_close(&db, &a, current)?.is_empty());
+    w.dismiss_all_pickers();
+    assert!(w.has_card(&b) && !w.picking(&b));
+    w.task(&b)?.name = "old draft".into();
+    w.back(&db, &b)?;
+    assert!(w.has_card(&b));
+    Ok(())
+}
+
+#[test]
+fn action_versions_follow_lifecycle_instead_of_progress() -> Result<()> {
+    use wdeck_protocol::ImportClose;
+    let db = Connection::open_in_memory()?;
+    let mut w = Workflow::open(&db, "/library".into(), "/art".into())?;
+    let key = shown_task(w.add(&db)?);
+    let draft = w.close_policy(&key).unwrap();
+    w.task(&key)?.step = Step::Preparing;
+    let copying = w.close_policy(&key).unwrap();
+    assert_eq!(copying.action, ImportClose::CancelJob);
+    w.task(&key)?.bump();
+    assert_eq!(w.close_policy(&key), Some(copying));
+    assert!(w.confirm_close(&db, &key, draft)?.is_empty());
+    for step in [Step::Publishing, Step::Cancelling, Step::Done, Step::Review] {
+        w.task(&key)?.step = step;
+        let policy = w.close_policy(&key).unwrap();
+        assert_eq!(policy.action, ImportClose::CloseView);
+        assert_eq!(policy.can_hide, step != Step::Review);
+        assert!(w.confirm_close(&db, &key, copying)?.is_empty());
+        assert!(w.confirm_close(&db, &key, policy)?.is_empty());
+        assert!(w.has_card(&key));
+        assert!(!w.parked.contains(&key));
+    }
+    w.task(&key)?.step = Step::Done;
+    w.task(&key)?.issue = Some(Issue::Io);
+    assert!(!w.close_policy(&key).unwrap().can_hide);
+    Ok(())
+}
+
+#[test]
 fn legacy_draft_is_moved_once_without_rewriting_its_data() -> Result<()> {
     let db = Connection::open_in_memory()?;
     let mut workflow = Workflow::open(&db, "/library".into(), "/art".into())?;

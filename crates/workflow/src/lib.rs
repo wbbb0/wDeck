@@ -8,6 +8,7 @@ mod draft_tests;
 mod editor;
 mod entry;
 mod failure_log;
+mod lifecycle;
 mod local_worker;
 mod maintenance;
 pub mod makers;
@@ -21,6 +22,7 @@ mod previews;
 mod progress;
 mod worker;
 
+pub use lifecycle::ClosePolicy;
 #[doc(hidden)]
 pub use local_worker::metadata_worker_main;
 pub use local_worker::LocalBackend;
@@ -489,21 +491,6 @@ impl Workflow {
                         .into()
                 },
                 art: task.art.icon.clone(),
-                close: Some(wdeck_protocol::TaskClose::Internal {
-                    label: if matches!(task.step, Step::Done | Step::Review) {
-                        "关闭".into()
-                    } else if task.step == Step::Cancelling {
-                        "关闭面板".into()
-                    } else if task.existing.is_some() {
-                        "取消编辑".into()
-                    } else if task.relocation.is_some() {
-                        "取消移动".into()
-                    } else if matches!(task.step, Step::TrashConfirm | Step::Trashing) {
-                        "关闭".into()
-                    } else {
-                        "取消导入".into()
-                    },
-                }),
                 attention: task.issue.is_some()
                     || matches!(
                         task.step,
@@ -979,14 +966,7 @@ impl Workflow {
         }
         match task.step {
             _ if task.editing_during_prepare() => self.editor_back(db, key),
-            Step::Source
-                if task.is_draft()
-                    && task.source.is_none()
-                    && !task.mode_explicit
-                    && task.mode == ImportMode::Reference =>
-            {
-                self.cancel(db, key)
-            }
+            Step::Source if self.untouched(key, task) => self.cancel(db, key),
             Step::Entry
             | Step::Source
             | Step::Trashing
@@ -1084,6 +1064,7 @@ impl Workflow {
         save(&tx, key, &next)?;
         tx.commit()?;
         self.tasks.insert(key.into(), next);
+        self.pickers.remove(key);
         self.stop_discovery(key);
         self.pending.retain(|(other, _)| other != key);
         let wait_for_worker = self

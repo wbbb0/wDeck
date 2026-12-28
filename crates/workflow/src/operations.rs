@@ -47,9 +47,6 @@ impl OperationView {
             title: task.map_or_else(|| self.title().into(), Task::title),
             subtitle: self.subtitle().into(),
             art: task.map_or_else(String::new, |task| task.art.icon.clone()),
-            close: Some(wdeck_protocol::TaskClose::Internal {
-                label: "关闭".into(),
-            }),
             attention: self.working.is_none(),
             ..Default::default()
         }

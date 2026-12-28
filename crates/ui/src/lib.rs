@@ -5,6 +5,7 @@ pub mod browser;
 mod capacity;
 mod device_map;
 mod images;
+mod import_context;
 mod input;
 pub mod keyboard;
 mod launch;
@@ -18,6 +19,7 @@ mod transport;
 pub mod uri;
 mod window;
 pub use images::Size;
+pub use import_context::ImportContext;
 pub use panel::Panel;
 pub use slint;
 pub use wdeck_protocol as protocol;
@@ -1327,7 +1329,8 @@ impl Runtime {
                     c.input_epoch = c.input_epoch.saturating_add(1);
                     c.invalidate_dialog_press();
                     c.adjusting = None;
-                    if c.local.as_ref().is_some_and(|p| p.choice.is_some()) {
+                    if c.role != Role::Import && c.local.as_ref().is_some_and(|p| p.choice.is_some())
+                    {
                         c.local = None;
                     }
                     if let Some(p) = &mut c.remote {
@@ -1365,10 +1368,12 @@ impl Runtime {
                 }
                 if !active || switched {
                     c.adjusting = None;
-                    if c.w.get_secret() || switched {
+                    if c.w.get_secret() || switched && c.role != Role::Import {
                         c.end_edit();
                     }
-                    if switched || (!active && c.w.get_floating_reader()) {
+                    // Import hands its panels to the outgoing Wizard in Activation.
+                    if c.role != Role::Import && (switched || (!active && c.w.get_floating_reader()))
+                    {
                         c.local = None;
                         c.set_page(None);
                     }
@@ -1419,7 +1424,8 @@ impl Runtime {
                 }
                 return;
             }
-            Action::Receive(Event::Page(ref mut page)) => {
+            // Import must attach the task's panels before resolving focus and edit continuity.
+            Action::Receive(Event::Page(ref mut page)) if c.role != Role::Import => {
                 c.set_page(page.take().map(|p| *p));
                 // The application can reconcile navigation such as the shell tab.
             }

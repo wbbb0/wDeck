@@ -1208,7 +1208,7 @@ impl Core {
         Ok(())
     }
     fn previous(&mut self) -> Result<()> {
-        let key = self.focus.last(|k| self.switchable_task(k));
+        let key = self.focus.last(|k| self.switchable_task(k) && !self.imports.hidden(k));
         self.slide_task(&key)
     }
     fn shortcut(&mut self, action: Shortcut) -> Result<()> {
@@ -1599,7 +1599,7 @@ impl Core {
                 .base()
                 .is_some_and(|base| base.role != Some(Role::Import))
             && !self.monitor.motion.closing(self.focus.epoch)
-            && self.workflow.can_release_ui()
+            && !self.imports.any_open()
         {
             self.retire_client(Role::Import);
         }
@@ -1685,12 +1685,11 @@ impl Core {
                     .map(|p| p.1.clone())
                     .unwrap_or_else(|| role.task().into())
             };
-            // A transition can replace the base while the switcher still owns focus.
-            if role == Role::Import {
-                if let Some((_, old)) = self.last_scene.get(&role).filter(|(_, old)| *old != task) {
-                    self.workflow.dismiss_picker(old);
-                    self.network.forget_ui(role);
-                }
+            // A task switch revokes the old page, not the workflow selection step.
+            if role == Role::Import
+                && self.last_scene.get(&role).is_some_and(|(_, old)| *old != task)
+            {
+                self.pages.forget_client(role);
             }
             self.last_scene.insert(role, (active, task.clone()));
             self.ui.emit(
@@ -1854,10 +1853,11 @@ impl Core {
             self.revoke_device_view(page);
         }
         eprintln!("wDeck: lost {role:?} UI");
-        if let Some((_, task)) = self.last_scene.remove(&role) {
-            if role == Role::Import {
-                self.workflow.dismiss_picker(&task);
-            }
+        self.last_scene.remove(&role);
+        if role == Role::Import {
+            self.imports.disconnected();
+            self.workflow.dismiss_all_pickers();
+            self.pages.forget_client(role);
         }
         if role == Role::Home {
             self.monitor.motion.clear_anchors();

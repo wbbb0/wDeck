@@ -87,6 +87,29 @@ fn sidebar_actor_uses_the_verified_application_and_keeps_overrides_separate() ->
     let index = core.games.iter().position(|r| r.id() == game).unwrap();
     core.games[index].options.performance.profile = Some(Eco);
     let saved = core.layouts.summary(&core.db, Some(&game))?.name;
+    // A nested candidate must render the game underneath without granting
+    // that candidate permission to change the game or its settings.
+    let phase = core.focus.phase;
+    let mut grid = core.focus.current.clone().unwrap();
+    grid.layer = Some(Layer::new(Role::Switcher, 77, false));
+    let target = core.focus.target.replace(grid.with_sidebar(true).unwrap());
+    core.focus.phase = crate::focus::Phase::Frame;
+    core.focus.confirmed = false;
+    core.render_page(shell)?;
+    let candidate = &core.pages.permits[&shell].wire;
+    assert!(candidate.fields[2].checked(""));
+    assert!(
+        matches!(&candidate.fields[1].control, Control::Choice { items, .. }
+        if items[0] == "跟随应用设置（节能）")
+    );
+    assert!(core.focused_install().is_none());
+    assert!(core
+        .focus
+        .page_receiver(core.focus.epoch, Role::Switcher)
+        .is_none());
+    core.focus.target = target;
+    core.focus.phase = phase;
+    core.focus.confirmed = true;
     core.render_page(shell)?;
     let page = &core.pages.permits[&shell].wire;
     assert!(page.fields[2].checked(""));
@@ -248,7 +271,7 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
         core.present_management(SETTINGS, &task)?;
         assert_eq!(core.pages.view(SETTINGS), Some(wifi));
         let ticket = core.pages.device[&SETTINGS];
-        core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false);
+        core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false)?;
         let first = &core.pages.permits[&SETTINGS].wire;
         assert_eq!(first.cursor, selected);
         assert_eq!(first.cursor_request, ticket);
@@ -259,7 +282,7 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
         // request, even when the same row is still present.
         let refresh = core.pages.next();
         core.pages.device.insert(SETTINGS, refresh);
-        core.device_page(SETTINGS, refresh, Ok(list(selected)), None, false);
+        core.device_page(SETTINGS, refresh, Ok(list(selected)), None, false)?;
         let refreshed = &core.pages.permits[&SETTINGS].wire;
         assert!(refreshed.cursor.is_empty());
         assert_eq!(refreshed.cursor_request, 0);
@@ -284,9 +307,9 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
             SettingsMove::Open,
         )?;
         let next = core.pages.device[&SETTINGS];
-        core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false);
+        core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false)?;
         assert_eq!(core.pages.device.get(&SETTINGS), Some(&next));
-        core.device_page(SETTINGS, next, Ok(list(other)), None, false);
+        core.device_page(SETTINGS, next, Ok(list(other)), None, false)?;
         assert_eq!(core.pages.view(SETTINGS), Some(origin));
         let restored = &core.pages.permits[&SETTINGS].wire;
         assert!(restored.field(other).is_none());

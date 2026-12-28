@@ -500,6 +500,101 @@ def finish_file_request(link, ticket, listing, selection=None, pending=False):
     assert read(link)["command"] == {"FileTab": {"Closed": dict(request=ticket, empty=False)}}
 
 
+def network_operation(link, kind, browser, request=None):
+    operation = read(link)["command"]["Network"][kind]
+    assert operation["browser"] == browser and operation["serial"] > 0, (kind, browser)
+    if kind == "Save":
+        assert operation["request"] == request, (browser, request)
+    return operation
+
+
+def network_closed(link, browser):
+    command = read(link)["command"]
+    assert command == {"Network": {"Close": dict(browser=browser)}}, command
+
+
+def open_delegated_tab(link, ticket, purpose, path=""):
+    # FileTab lifecycle receipts can precede the frame commit. Directory reads cannot.
+    send(link, {"FileRequest": dict(request=ticket, purpose=purpose, path=path)})
+    send(link, {"Ping": ticket})
+    command = read(link)["command"]
+    assert "Opened" in command.get("FileTab", {}), ("missing FileTab.Opened", ticket, command)
+    opened = command["FileTab"]["Opened"]
+    browser = opened["browser"]
+    assert browser > 0 and opened == dict(request=ticket, browser=browser), opened
+    assert read(link)["command"] == {"FileTab": {"Current": dict(browser=browser)}}
+    assert read(link)["command"] == {"Pong": ticket}
+    return browser
+
+
+def retire_network_tab(link, ticket, browser):
+    send(link, {"RetireFileRequest": ticket})
+    network_closed(link, browser)
+    assert read(link)["command"] == {"FileTab": {"Closed": dict(request=ticket, empty=False)}}
+
+
+def exercise_files_frame_setup(app, tmp):
+    with client(app, "files", tmp) as (link, window):
+        initial = read(link)["command"]["Browse"]
+        browse_reply(link, initial)
+        browse_applied(link)
+
+        def prepare(generation):
+            target = dict(window=window, task="files", generation=generation, sidebar=False)
+            write(link, {"PrepareFrame": target})
+            frame_reply(link, "FramePrepared", target)
+            write(link, {"Activation": dict(generation=generation, active=True,
+                                             visible=True, task="files")})
+            return dict(target=target, content=0)
+
+        def present(frame):
+            write(link, {"PresentFrame": frame})
+            frame_reply(link, "FrameReady", frame)
+            serial = frame["target"]["generation"]
+            write(link, {"Ping": serial})
+            assert read(link)["command"] == {"Pong": serial}, "setup escaped before commit"
+
+        cancelled = prepare(2)
+        picker = open_delegated_tab(link, 1, {"Pick": "Root"}, "/tmp")
+        assert picker != initial["browser"]
+        present(cancelled)
+        write(link, {"CancelFrame": cancelled["target"]})
+        retry = prepare(3)
+        present(retry)
+        write(link, {"CommitFrame": retry})
+        reply = read(link)
+        request = reply["command"]["Browse"]
+        assert reply["generation"] == 3 and request["browser"] == picker and request["path"] == "/tmp"
+        browse_reply(link, request)
+        browse_applied(link)
+        write(link, {"Navigate": "close"})
+        finish_file_request(link, 1, request)
+
+        # Session binds the network request to the temporary browser only after Opened.
+        cancelled = prepare(4)
+        browser = open_delegated_tab(link, 2, {"Network": 41})
+        add = {"Network": {"Add": dict(request=41, browser=browser)}}
+        write(link, {"Network": {"Catalog": []}})
+        write(link, add)
+        present(cancelled)
+        write(link, {"CancelFrame": cancelled["target"]})
+        retry = prepare(5)
+        write(link, add)
+        present(retry)
+        write(link, {"CommitFrame": retry})
+        write(link, {"Ping": 6})
+        reply = read(link)
+        query = reply["command"]["Network"]["Query"]
+        assert reply["generation"] == 5 and query["browser"] == browser and query["serial"] > 0
+        assert query["query"] == "Discover" and query["password"] is None
+        assert read(link)["command"] == {"Pong": 6}, "cancelled discovery was replayed"
+        write(link, {"Navigate": "b"})
+        assert read(link)["command"] == {"Network": {"Cancel": query["serial"]}}
+        assert read(link)["command"] == {"Network": {"EndDiscovery": query["serial"]}}
+        assert read(link)["command"] == {"Network": {"CancelAdd": add["Network"]["Add"]}}
+        retire_network_tab(link, 2, browser)
+
+
 def exercise_files(app, out, tmp, brand):
     with client(app, "files", tmp) as (link, win):
         assert xd("getwindowname", win).strip()=="wDeck · 文件管理"
@@ -3554,6 +3649,7 @@ if __name__=="__main__":
         if not args.shell_only:
             brand=exercise(home, args.out, Path(path))
             exercise_dialog(home,args.out,Path(path))
+            exercise_files_frame_setup(home.with_name("wdeck-files"), Path(path))
             exercise_files(home.with_name("wdeck-files"), args.out, Path(path), brand)
             exercise_file_actions(home.with_name("wdeck-files"), Path(path))
             exercise_network(home.with_name("wdeck-files"), args.out, Path(path))

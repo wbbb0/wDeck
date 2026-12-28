@@ -433,9 +433,10 @@ impl Core {
             QuickControl::Quiet => (Some(self.theme.quiet), true),
             QuickControl::Light => (Some(self.theme.light), true),
             QuickControl::Keyboard => {
-                return field
-                    .value("打开")
-                    .unavailable_if(self.focus.nested_sidebar(), "请先切换到应用")
+                return field.value("打开").unavailable_if(
+                    self.focus.page_host(Role::Shell) == Role::Switcher,
+                    "请先切换到应用",
+                )
             }
             QuickControl::AutoKeyboard => (Some(self.control.keyboard.auto), true),
             QuickControl::Reduced => (Some(self.theme.reduced), true),
@@ -569,7 +570,9 @@ impl Core {
         self.update_quick()
     }
     pub(super) fn sidebar_system_page(&mut self) -> Page {
-        let owner = self.focused_install().map(|(id, _)| id);
+        let install = self.displayed_install();
+        let owner = install.map(|(id, _)| id);
+        let profile = install.and_then(|(_, game)| game.options.performance.profile);
         let registered = owner.is_some();
         let summary = self.layouts.summary(&self.db, owner).ok();
         let name = summary.as_ref().map_or("默认", |s| s.name.as_str());
@@ -593,11 +596,15 @@ impl Core {
             layout = layout.note(note);
         } else if !registered
             && self.control.layout_override == Some(BuiltinLayout::Xbox)
-            && self.focus.base().is_some_and(|base| base.role.is_none())
+            && self
+                .focus
+                .displayed_base()
+                .is_some_and(|base| base.role.is_none())
         {
             layout = layout.note("当前窗口没有独立手柄");
         }
-        let mut page = Page::new("system", "系统").fields([layout, self.profile_override_field()]);
+        let mut page =
+            Page::new("system", "系统").fields([layout, self.profile_override_field(profile)]);
         if let Some(mode) = self.control.capabilities.cpu_acceleration {
             page.push(
                 Field::new("cpu-acceleration", "CPU 加速")

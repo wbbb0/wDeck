@@ -23,6 +23,11 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    pub(super) fn drawing(&self) -> Option<(Role, u64)> {
+        matches!(self.stage, Stage::Preparing | Stage::Presenting(_))
+            .then_some((self.host, self.epoch))
+    }
+
     fn matches(&self, role: Role, epoch: u64, target: &FrameTarget) -> bool {
         self.host == role && self.epoch == epoch && &self.target == target
     }
@@ -81,7 +86,7 @@ impl Core {
             .as_ref()
             .and_then(Scene::active_host)
             .and_then(|r| self.ui.epoch(r));
-        self.focus.phase = Phase::Frame;
+        self.focus.phase = Phase::Preparing;
         self.monitor.frame = Some(Plan {
             host,
             epoch,
@@ -206,6 +211,7 @@ impl Core {
             // controller must not consume the Home client restart budget.
             self.monitor.home_focused = true;
         }
+        self.ui.frame_received(role, epoch);
         self.trace("frame-ready");
         self.release_frame_output()
     }
@@ -243,6 +249,10 @@ impl Core {
         self.focus.phase = Phase::Output;
         if let Some(output) = plan.output.take() {
             self.send_input(output)?;
+        } else if let Some(generation) = self.focus.output_ready(self.focus.epoch) {
+            // A replacement page arrived during final verification. The same
+            // output was already prepared, but its window must be rechecked.
+            self.send_x(platform::Command::VerifyFocus { generation })?;
         }
         Ok(())
     }
@@ -290,10 +300,15 @@ impl Core {
             {
                 return self.abort_frame();
             }
-            if self.ui.content(host) != Some(content)
-                || (self.managed && self.monitor.sequence == 0 && !self.monitor.controls_ready())
-            {
+            if self.managed && self.monitor.sequence == 0 && !self.monitor.controls_ready() {
                 return self.request_focus(scene.clone());
+            }
+            if self.ui.content(host) != Some(content) {
+                // Keep the navigation, pending setup and transition token.
+                // Only the superseded frame proof needs replacing.
+                self.focus.phase = Phase::Frame;
+                self.present_frame();
+                return Ok(());
             }
         }
         let same_task = self.focus.current.as_ref().is_some_and(|old| old.base.task == scene.base.task);
@@ -329,6 +344,7 @@ impl Core {
             if plan.host == Role::Files {
                 self.commit_files_preview();
             }
+            self.monitor.motion.arm(self.focus.epoch);
             self.trace("input-ready");
         }
         self.activated(scene)
@@ -339,6 +355,9 @@ impl Core {
             if plan.host == pages::SETTINGS {
                 self.pages.finish_settings_frame(plan.target.generation, false);
             }
+            // In particular, seat loss may leave the target around for
+            // recovery. It no longer owns a displayed page or verification.
+            self.focus.phase = Phase::Idle;
             if self.ui.epoch(plan.host) == Some(plan.epoch) {
                 self.ui.emit(plan.host, Event::CancelFrame(plan.target));
             }
@@ -456,6 +475,10 @@ mod tests {
             core.checkpoint(false)?;
             assert!(!heartbeat.exists());
             assert!(!core.monitor.accepts(true, &Command::Open(Route::Add)));
+            // A newer page has to be presented even if the previous
+            // acknowledgement was already queued in the session.
+            core.ui.emit(home, Event::HomeTab(HomeTab::System));
+            let generation = msg.generation;
             core.request(home, epoch, msg)?;
             assert!(!heartbeat.exists());
             if !devices_first {
@@ -465,6 +488,23 @@ mod tests {
                 assert!(core.monitor.controller_missing.is_some());
                 devices(&mut core)?;
                 assert!(core.focus.since.is_some());
+            }
+            let (role, client, msg) = pump(&mut core, true)?.unwrap();
+            assert_eq!((role, client, msg.generation), (home, epoch, generation));
+            core.checkpoint(false)?;
+            assert!(!heartbeat.exists());
+            assert!(!core.monitor.accepts(true, &Command::Open(Route::Add)));
+            assert_eq!(core.focus.phase, Phase::Frame);
+            core.request(home, epoch, msg)?;
+            assert!(!heartbeat.exists());
+            if devices_first {
+                // Replace the page *after* ConfirmFocus was sent. Reuse that
+                // preparation, but require fresh frame and display evidence.
+                core.ui.emit(home, Event::HomeTab(HomeTab::Library));
+                let (role, client, next) = pump(&mut core, true)?.unwrap();
+                assert_eq!((role, client, next.generation), (home, epoch, generation));
+                assert!(!heartbeat.exists());
+                core.request(role, client, next)?;
             }
             pump(&mut core, false)?;
             assert_eq!(core.monitor.sequence, 1);

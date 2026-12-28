@@ -775,7 +775,7 @@ impl Core {
             }
             self.send_input(Input::SetMainAwake(!blocked))?;
             if blocked {
-                self.discard_covered_keyboard();
+                self.suspend_keyboard_input()?;
             }
             self.control
                 .idle

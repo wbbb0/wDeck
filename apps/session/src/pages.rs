@@ -1142,7 +1142,7 @@ impl Core {
         if !self.monitor.motion.closing(self.focus.epoch)
             && self
                 .focus
-                .active()
+                .displayed_page()
                 .is_some_and(|t| t.role == Some(Role::Shell))
             && matches!(
                 self.pages.view(Role::Shell),
@@ -1197,7 +1197,7 @@ impl Core {
             Some(View::Shelf(ShelfTab::Controls | ShelfTab::System))
         ) && self
             .focus
-            .active()
+            .displayed_page()
             .is_some_and(|t| t.role == Some(Role::Shell))
         {
             self.render_page(Role::Shell)?;

@@ -116,11 +116,8 @@ impl Core {
         )
     }
 
-    pub(super) fn profile_override_field(&self) -> Field {
+    pub(super) fn profile_override_field(&self, game_profile: Option<Profile>) -> Field {
         let caps = &self.control.capabilities;
-        let game_profile = self
-            .focused_game_performance()
-            .and_then(|(_, settings)| settings.profile);
         let Some(profile) = caps.effective_profile(game_profile, None) else {
             return Field::new("profile", "性能预设").value("不可用").readonly();
         };

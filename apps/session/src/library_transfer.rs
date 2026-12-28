@@ -1,6 +1,9 @@
 //! Session-owned migration of one registered installation across local volumes.
 use super::*;
-use crate::{db::Record, pages::View};
+use crate::{
+    db::Record,
+    pages::{View, STORAGE},
+};
 use rusqlite::{params, Transaction};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,7 +14,7 @@ use std::{
         Arc,
     },
 };
-use std::{ffi::OsStr, path::Path};
+use std::{ffi::OsStr, os::fd::AsRawFd, path::Path};
 use uuid::Uuid;
 use wdeck_archive_ui::Policy;
 use wdeck_saves::InstallGuard;
@@ -20,10 +23,11 @@ use wdeck_storage::file_actions::{
     transfer::{self as storage, CategoryApproval, MoveRequest, OldCopy, PublishedMove},
     Intent, Phase,
 };
-use wdeck_storage::{Cancellation, Issue, Progress, WorkOptions};
+use wdeck_storage::{Cancellation, Issue, PathWatch, Progress, WorkOptions};
 use wdeck_workflow::{Installation, ManagedRoot};
 
 const LIMIT: usize = 32;
+pub(super) const NAME_LIMIT: usize = 180;
 const HISTORY: usize = 64;
 const MAX_RECORD: usize = 256 * 1024;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(12);
@@ -103,7 +107,33 @@ struct Draft {
 
 struct RouteCheck {
     request: u64,
-    permit: Option<(u64, Option<View>)>,
+    permit: Option<(Role, u64, Option<View>)>,
+}
+
+// Bind the worker's mount-id comparison to both path chains until the
+// session consumes it. Renames can be undone; an overmount can leave both
+// names unchanged. procfs signals changes to the current mount namespace.
+pub(super) struct RouteEvidence {
+    cross: bool,
+    paths: PathWatch,
+    mounts: std::fs::File,
+}
+
+impl RouteEvidence {
+    fn verify(self) -> Result<bool> {
+        let mut event = libc::pollfd {
+            fd: self.mounts.as_raw_fd(),
+            events: libc::POLLPRI,
+            revents: 0,
+        };
+        // SAFETY: the descriptor and the single pollfd live through poll.
+        ensure!(
+            unsafe { libc::poll(&mut event, 1, 0) } == 0,
+            "挂载已变化"
+        );
+        self.paths.check()?;
+        Ok(self.cross)
+    }
 }
 
 struct Review {
@@ -174,7 +204,7 @@ impl ControlRequest {
 
 pub(super) enum Report {
     Reviewed(u64, Uuid, Result<Box<Transfer>>),
-    DefaultRoute(u64, Box<Installation>, PathBuf, Result<bool>),
+    DefaultRoute(u64, Box<Installation>, PathBuf, Result<RouteEvidence>),
     Progress(Uuid, Progress),
     Journal(Uuid, ControlRequest, Box<Intent>, Sender<bool>),
     Switch(Uuid, ControlRequest, Box<PublishedMove>, Sender<bool>),
@@ -379,6 +409,20 @@ impl Transfers {
         }
     }
 
+    // Read-only checks may complete off screen. Never carry a confirmation
+    // into a new visit, or retire a job that the service has already accepted.
+    pub(super) fn covered(&mut self, id: Uuid) -> bool {
+        let mut changed = self.decisions.remove(&id).is_some();
+        if let Some(draft) = self.drafts.get_mut(&id) {
+            changed |= draft.review.take().is_some();
+            if draft.category_approval.take().is_some() {
+                draft.error = "";
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn retire_draft(&mut self, id: Uuid) {
         self.decisions.remove(&id);
         if let Some(review) = self.reviewing.as_ref().filter(|r| r.install == id) {
@@ -570,9 +614,15 @@ impl Core {
 
     pub(super) fn route_default_move(&mut self, game: Record) -> Result<()> {
         if self.transfers.routing.is_some() {
-            self.inform("正在核对游戏库所在卷");
+            self.transfers.revoke_route();
+            self.inform("上次核对尚未结束，已取消移动，请稍后再试");
             return Ok(());
         }
+        let Some(role @ (Role::Home | Role::App(ManagementKind::Game))) =
+            self.focus.active().and_then(|target| target.role)
+        else {
+            return Ok(());
+        };
         self.transfer_ready(&game, false)?;
         let home = self.paths.home.clone();
         let target = self.workflow.root().to_owned();
@@ -583,7 +633,7 @@ impl Core {
         let request = self.transfers.serial;
         self.transfers.routing = Some(RouteCheck {
             request,
-            permit: Some((self.focus.epoch, self.pages.view(Role::Home))),
+            permit: Some((role, self.focus.epoch, self.pages.view(role))),
         });
         std::thread::spawn(move || {
             let result = install
@@ -591,7 +641,15 @@ impl Core {
                 .as_ref()
                 .context("缺少目录证据")
                 .and_then(|origin| {
-                    storage::needs_cross_volume(&install.root, origin, &scope, &target, &home)
+                    let mounts = std::fs::File::open("/proc/self/mountinfo")?;
+                    let paths = PathWatch::new(&[&install.root, &target])?;
+                    let cross =
+                        storage::needs_cross_volume(&install.root, origin, &scope, &target, &home)?;
+                    Ok(RouteEvidence {
+                        cross,
+                        paths,
+                        mounts,
+                    })
                 });
             let _ = control.send(Report::DefaultRoute(
                 request,
@@ -603,7 +661,16 @@ impl Core {
         Ok(())
     }
 
+    pub(crate) fn abandon_storage_entry(&mut self, view: &View) {
+        if let View::LibraryTransfer(id) = view {
+            if !self.pages.contains_view(STORAGE, view) {
+                self.release_transfer(*id);
+            }
+        }
+    }
+
     pub(super) fn begin_transfer(&mut self, id: Uuid) -> Result<()> {
+        self.transfers.revoke_route();
         if !self.transfers.pending.contains_key(&id)
             && self
                 .transfers
@@ -623,8 +690,12 @@ impl Core {
     }
 
     fn open_transfer_view(&mut self, id: Uuid) -> Result<()> {
-        if let Err(error) = self.push(Role::Home, View::LibraryTransfer(id)) {
-            self.release_transfer(id);
+        if let Err(error) = self.open_management(
+            ManagementKind::Storage,
+            None,
+            Some(View::LibraryTransfer(id)),
+        ) {
+            self.abandon_storage_entry(&View::LibraryTransfer(id));
             return Err(error);
         }
         Ok(())
@@ -830,7 +901,7 @@ impl Core {
                 page.push(
                     Field::new("transfer-name", "游戏文件夹名")
                         .value(&draft.name)
-                        .edit(180)
+                        .edit(NAME_LIMIT)
                         .keep_edit()
                         .off(self.transfers.reviewing_for(id)),
                 );
@@ -1020,7 +1091,7 @@ impl Core {
                 draft.category_approval = None;
                 let path = draft.target.clone().unwrap_or_default();
                 return self.request_file_pick(
-                    Role::Home,
+                    STORAGE,
                     file_requests::Step::Transfer {
                         install: id,
                         purpose,
@@ -1079,7 +1150,7 @@ impl Core {
             }
             _ => return Ok(()),
         }
-        self.render_page(Role::Home)
+        self.render_page(STORAGE)
     }
 
     pub(super) fn release_transfer(&mut self, id: Uuid) {
@@ -1088,13 +1159,13 @@ impl Core {
     }
 
     pub(super) fn transfer_back(&mut self) -> Result<()> {
-        let Some(View::LibraryTransfer(id)) = self.pages.view(Role::Home) else {
+        let Some(View::LibraryTransfer(id)) = self.pages.view(STORAGE) else {
             return Ok(());
         };
         if self.transfers.decisions.remove(&id).is_some() {
-            return self.render_page(Role::Home);
+            return self.render_page(STORAGE);
         }
-        self.pop(Role::Home)
+        self.pop(STORAGE)
     }
 
     pub(super) fn transfer_selected(
@@ -1116,6 +1187,7 @@ impl Core {
             draft.target = Some(picked.path);
             draft.error = "";
             draft.category_approval = None;
+            self.transfers.revoke_route();
         }
         self.refresh_transfer(id)?;
         Ok(true)
@@ -1198,7 +1270,7 @@ impl Core {
             })();
             let _ = worker.send(Report::Reviewed(token, id, reviewed));
         });
-        self.render_page(Role::Home)
+        self.render_page(STORAGE)
     }
 
     fn run_transfer(&mut self, task: Transfer, job: Job) -> Result<()> {
@@ -1250,7 +1322,7 @@ impl Core {
             body: "可从通知返回并查看迁移进度".into(),
             ..Default::default()
         });
-        self.render_page(Role::Home)
+        self.render_page(STORAGE)
     }
 
     fn use_old_copy(&mut self, id: Uuid) -> Result<()> {
@@ -1304,7 +1376,7 @@ impl Core {
                 result,
             ));
         });
-        self.render_page(Role::Home)
+        self.render_page(STORAGE)
     }
 
     fn transfer_protected(&self, game: &Installation, token: Uuid) -> Vec<PathBuf> {
@@ -1332,28 +1404,26 @@ impl Core {
                     {
                         return Ok(());
                     }
-                    let Some((epoch, view)) =
+                    let Some((role, epoch, view)) =
                         self.transfers.routing.take().and_then(|route| route.permit)
                     else {
                         return Ok(());
                     };
-                    if !self.accepts_page_reply(Role::Home, epoch)
-                        || view != self.pages.view(Role::Home)
+                    if !self.accepts_page_reply(role, epoch)
+                        || view != self.pages.view(role)
                         || target != self.workflow.root()
                     {
                         return Ok(());
                     }
                     let current = self.game(&previous.id.to_string())?;
-                    if current.install.root != previous.root
-                        || current.install.origin != previous.origin
-                        || current.install.position_version != previous.position_version
+                    if current.install != *previous
                         || self.transfers.blocks(current.install.id)
                         || self.transfer_ready(&current, false).is_err()
                     {
                         self.inform("游戏或目标库已变化，请重新打开迁移");
                         return Ok(());
                     }
-                    match result {
+                    match result.and_then(RouteEvidence::verify) {
                         Ok(true) => {
                             let name = current
                                 .install
@@ -1558,8 +1628,8 @@ impl Core {
     }
 
     fn refresh_transfer(&mut self, id: Uuid) -> Result<()> {
-        if self.pages.view(Role::Home) == Some(View::LibraryTransfer(id)) {
-            self.render_page(Role::Home)?;
+        if self.pages.view(STORAGE) == Some(View::LibraryTransfer(id)) {
+            self.render_page(STORAGE)?;
         }
         Ok(())
     }

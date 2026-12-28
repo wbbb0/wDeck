@@ -26,6 +26,7 @@ mod wifi;
 use super::*;
 pub(super) use quick_layout::QuickLayout;
 pub(super) const SETTINGS: Role = Role::App(ManagementKind::Settings);
+pub(super) const STORAGE: Role = Role::App(ManagementKind::Storage);
 use wdeck_device::{AudioStatus, PairingScope};
 use wdeck_layouts::LayoutEffect;
 
@@ -441,6 +442,26 @@ impl Pages {
             Some(View::Shelf(ShelfTab::System))
         )
     }
+
+    pub(crate) fn storage_editor_allowed(&self, revision: u64, key: &str) -> bool {
+        self.permits.get(&STORAGE).is_some_and(|permit| {
+            key == "transfer-name"
+                && permit.wire.revision == revision
+                && matches!(permit.view, View::LibraryTransfer(_))
+                && self.view(STORAGE).as_ref() == Some(&permit.view)
+                && permit.wire.field(key).is_some_and(|field| {
+                    !field.disabled
+                        && matches!(
+                            field.control,
+                            Control::Text {
+                                secret: false,
+                                limit: library_transfer::NAME_LIMIT
+                            }
+                        )
+                })
+        })
+    }
+
     pub(super) fn contains_view(&self, role: Role, view: &View) -> bool {
         self.stacks
             .get(&role)
@@ -633,15 +654,25 @@ impl Pages {
     }
 }
 impl Core {
+    pub(crate) fn cover_storage(&mut self) -> Result<()> {
+        match self.pages.view(STORAGE) {
+            Some(View::Disk(disk::Screen::Confirm(_))) => self.pop(STORAGE),
+            Some(View::LibraryTransfer(id)) if self.transfers.covered(id) => {
+                self.render_page(STORAGE)
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn replace_disk_screen(&mut self, screen: disk::Screen) -> Result<()> {
         if let Some(view @ View::Disk(_)) = self
             .pages
             .stacks
-            .get_mut(&Role::Home)
+            .get_mut(&STORAGE)
             .and_then(|s| s.last_mut())
         {
             *view = View::Disk(screen);
-            self.render_page(Role::Home)?;
+            self.render_page(STORAGE)?;
         }
         Ok(())
     }
@@ -777,15 +808,20 @@ impl Core {
 
     pub(super) fn forget_page_client(&mut self, role: Role) -> Result<()> {
         self.withdraw_file_client(role);
-        if role == Role::Home {
+        if matches!(role, Role::Home | Role::App(ManagementKind::Game)) {
             self.transfers.revoke_route();
+        }
+        if role == Role::Home {
             for view in self.pages.stacks.remove(&role).unwrap_or_default() {
                 self.release_tool_view(view);
             }
         }
         self.pages.forget_client(role);
-        if role == Role::Home {
+        if role == STORAGE {
             self.disk.leave();
+            self.monitor.legacy.leave();
+        }
+        if role == Role::Home {
             self.pages.retained_home_device = false;
         }
         if self.pages.layout == Some(role) {
@@ -806,11 +842,23 @@ impl Core {
         if role == SETTINGS {
             return self.push_settings(view);
         }
+        ensure!(
+            matches!(
+                view,
+                View::Storage | View::Disk(_) | View::Legacy | View::LibraryTransfer(_)
+            ) == (role == STORAGE),
+            "wrong storage host"
+        );
         let stack = self.pages.stacks.entry(role).or_default();
         let added = stack.last() != Some(&view);
         let reuse = matches!(
             view,
-            View::Repair(_) | View::LibraryTransfer(_) | View::Saves(_) | View::SteamList
+            View::Repair(_)
+                | View::LibraryTransfer(_)
+                | View::Saves(_)
+                | View::SteamList
+                | View::Storage
+                | View::Disk(disk::Screen::Overview)
         )
         .then(|| stack.iter().position(|entry| entry == &view))
         .flatten();
@@ -836,7 +884,16 @@ impl Core {
             }
         }
         let prior = self.pages.layout;
-        if let Err(error) = self.render_page(role) {
+        let start_scan = view == View::Disk(disk::Screen::Overview) && !self.disk.active;
+        let result = if start_scan {
+            self.scan_disk(false).and_then(|()| self.render_page(role))
+        } else {
+            self.render_page(role)
+        };
+        if let Err(error) = result {
+            if start_scan {
+                self.disk.leave();
+            }
             self.pages.layout = prior;
             if added {
                 self.pages.stacks.entry(role).or_default().pop();
@@ -844,18 +901,36 @@ impl Core {
             return Err(error);
         }
         if added {
-            if role == Role::Home {
+            if matches!(role, Role::Home | Role::App(ManagementKind::Game)) {
                 self.transfers.revoke_route();
             }
             let stack = self.pages.stacks.get_mut(&role).expect("pushed view");
             if let Some(index) = reuse {
                 stack.remove(index);
+                // A new explicit entry supersedes the previous drill-down.
+                // Keep unrelated installations and their outstanding picks.
+                match view {
+                    View::Storage => {
+                        stack.retain(|v| !matches!(v, View::Legacy));
+                        self.monitor.legacy.leave();
+                    }
+                    View::Disk(disk::Screen::Overview) => {
+                        stack.retain(|v| !matches!(v, View::Disk(_)) || *v == view);
+                    }
+                    _ => {}
+                }
             }
             if let Some((_, covered)) = stack.split_last_mut() {
                 match covered.last_mut() {
                     Some(View::Runtime(review)) => review.covered(),
                     Some(View::SteamList) => self.steam_list.covered(),
                     Some(View::Repair(id)) => self.repair.covered(*id),
+                    Some(View::LibraryTransfer(id)) => {
+                        self.transfers.covered(*id);
+                    }
+                    Some(View::Disk(disk::Screen::Confirm(_))) => {
+                        stack.remove(stack.len() - 2);
+                    }
                     _ => {}
                 }
             }
@@ -877,12 +952,15 @@ impl Core {
         if removed == Some(View::Disk(disk::Screen::Overview)) {
             self.disk.leave();
         }
+        if removed == Some(View::Legacy) {
+            self.monitor.legacy.leave();
+        }
         if removed == Some(View::Proxy) && self.pages.proxy.idle() {
             self.pages.proxy = proxy::State::default();
         }
         if let Some(view) = removed {
             self.withdraw_file_view(role, &view);
-            if role == Role::Home {
+            if matches!(role, Role::Home | Role::App(ManagementKind::Game)) {
                 self.transfers.revoke_route();
             }
             self.release_tool_view(view);
@@ -942,12 +1020,17 @@ impl Core {
             Route::Files(path) => self.open_files(path),
             Route::Updates => self.push(r, View::Updates(updater::Screen::Hub)),
             Route::System => self.open_management(ManagementKind::Settings, None, None),
-            Route::Storage => self.push(r, View::Storage),
+            Route::Storage => {
+                self.open_management(ManagementKind::Storage, None, Some(View::Storage))
+            }
             Route::SteamList if r == Role::Home => self.open_steam_list(),
             Route::SteamList => Ok(()),
             Route::Disk if r == Role::Home && self.pages.view(r).is_none() => {
-                self.scan_disk(false)?;
-                self.push(r, View::Disk(disk::Screen::Overview))
+                self.open_management(
+                    ManagementKind::Storage,
+                    None,
+                    Some(View::Disk(disk::Screen::Overview)),
+                )
             }
             Route::Disk => Ok(()),
             Route::Hidden => self.push(r, View::Hidden),
@@ -2003,12 +2086,13 @@ impl Core {
         );
         self.workflow
             .save_root(path, |root| db::set(&self.db, "games", &root))?;
+        self.transfers.revoke_route();
         for role in [Role::Import, Role::Files] {
             self.ui.emit(role, Event::LocationsChanged);
         }
         self.library();
-        if self.pages.view(Role::Home) == Some(View::Storage) {
-            self.render_page(Role::Home)?;
+        if self.pages.view(STORAGE) == Some(View::Storage) {
+            self.render_page(STORAGE)?;
         }
         Ok(())
     }

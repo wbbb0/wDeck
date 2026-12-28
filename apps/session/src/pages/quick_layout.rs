@@ -35,15 +35,16 @@ impl Default for QuickLayout {
 impl QuickLayout {
     fn from_saved(saved: Vec<SavedCard>) -> Self {
         let mut seen = HashSet::new();
-        let cards = saved
+        let enabled: Vec<_> = saved
             .into_iter()
             .filter_map(|card| QuickControl::for_key(&card.id).map(|id| (id, card.visible)))
             .chain(QuickControl::ALL.map(|id| (id, true)))
             .filter(|(id, _)| seen.insert(*id))
+            .filter_map(|(id, visible)| visible.then_some(id))
             .collect();
-        let mut layout = Self { cards };
-        layout.normalize();
-        layout
+        Self {
+            cards: catalog(&enabled, &QuickControl::ALL).collect(),
+        }
     }
 
     pub(crate) fn load(db: &Connection) -> Result<Self> {
@@ -75,16 +76,6 @@ impl QuickLayout {
             .filter_map(|(id, visible)| visible.then_some(*id))
     }
 
-    fn normalize(&mut self) {
-        // Preserve the old visible order. Hidden cards always use catalog order.
-        self.cards.sort_by_key(|&(id, enabled)| {
-            if enabled {
-                0
-            } else {
-                1 + QuickControl::ALL.iter().position(|&c| c == id).unwrap()
-            }
-        });
-    }
     pub(super) fn page(&self, debug_dark: bool) -> Page {
         let supported = |card: &QuickControl| *card != QuickControl::DebugDark || debug_dark;
         let mut page = Page::new("controls.layout", "控制中心布局").catalog_list(
@@ -114,41 +105,64 @@ impl QuickLayout {
             return;
         }
         let Some(card) = parse_card(key) else { return };
-        let Some(index) = self.cards.iter().position(|(id, _)| *id == card) else {
-            return;
-        };
-        let target = if value.is_empty() {
-            if self.cards[index].1 {
-                ListDrop::Disable
-            } else {
-                ListDrop::End
-            }
-        } else if let Some(drop) = ListDrop::parse(value) {
-            drop
-        } else {
-            return;
-        };
-        let next = match target {
-            ListDrop::Disable => {
-                self.cards[index].1 = false;
-                self.normalize();
-                return;
-            }
-            ListDrop::End => self.visible().count(),
-            ListDrop::Before(other) => {
-                let Some(id) = parse_card(other).filter(|id| *id != card) else {
-                    return;
-                };
-                let Some(position) = self.visible().position(|c| c == id) else {
-                    return;
-                };
-                position
-            }
-        };
-        self.cards.remove(index);
-        self.cards
-            .insert(next - usize::from(index < next), (card, true));
+        let mut visible: Vec<_> = self.visible().collect();
+        edit_catalog(&mut visible, card, value, parse_card);
+        self.cards = catalog(&visible, &QuickControl::ALL).collect();
     }
+}
+
+// Both editors keep a user-ordered prefix and a catalog-ordered hidden column.
+pub(super) fn catalog<'a, T: Copy + Eq>(
+    enabled: &'a [T],
+    all: &'a [T],
+) -> impl Iterator<Item = (T, bool)> + 'a {
+    enabled.iter().map(|&id| (id, true)).chain(
+        all.iter()
+            .filter(move |id| !enabled.contains(id))
+            .map(|&id| (id, false)),
+    )
+}
+
+pub(super) fn edit_catalog<T: Copy + Eq>(
+    enabled: &mut Vec<T>,
+    item: T,
+    value: &str,
+    parse: fn(&str) -> Option<T>,
+) {
+    let origin = enabled.iter().position(|&id| id == item);
+    let target = if value.is_empty() {
+        if origin.is_some() {
+            ListDrop::Disable
+        } else {
+            ListDrop::End
+        }
+    } else if let Some(drop) = ListDrop::parse(value) {
+        drop
+    } else {
+        return;
+    };
+    let next = match target {
+        ListDrop::Disable => {
+            if let Some(index) = origin {
+                enabled.remove(index);
+            }
+            return;
+        }
+        ListDrop::End => enabled.len(),
+        ListDrop::Before(key) => {
+            let Some(other) = parse(key).filter(|&id| id != item) else {
+                return;
+            };
+            let Some(index) = enabled.iter().position(|&id| id == other) else {
+                return;
+            };
+            index
+        }
+    };
+    if let Some(index) = origin {
+        enabled.remove(index);
+    }
+    enabled.insert(next - usize::from(origin.is_some_and(|i| i < next)), item);
 }
 
 impl Core {

@@ -5,7 +5,9 @@ component ListRow inherits Rectangle {
     in property <Line> item;
     in property <bool> holding;
     in property <length> handle;
-    private property <bool> selected:item.on && !item.disabled;
+    // A capacity-limited catalog can have only disabled rows in one column.
+    // Keep its focus visible while the label and handle reflect availability.
+    private property <bool> selected:item.on;
     private property <bool> picked:selected && holding;
     private property <color> title-ink:picked ? Palette.on-accent : item.disabled ? Palette.low : item.danger ? Palette.danger : Palette.ink;
     background:picked ? Palette.accent : selected ? Palette.pick : Palette.paper;

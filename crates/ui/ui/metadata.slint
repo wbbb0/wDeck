@@ -1,46 +1,7 @@
-import { Palette, Label, Glyph, ButtonPrompt, Line, PreviewView } from "theme.slint";
+import { Palette, Label, Glyph, Line, PreviewView } from "theme.slint";
 import { LibraryBackdrop, FeaturedHero, Tile } from "library.slint";
 import { FocusRing } from "focus.slint";
 import { ScrollSurface } from "scroll.slint";
-
-export component EditorTabs inherits Rectangle {
-    in property <[string]> names;
-    in property <int> current;
-    in property <bool> interactive;
-    in property <int> input-context;
-    callback select(int);
-    callback shoulder(string);
-    background:Palette.paper;
-    Rectangle {height:1px;y:parent.height - 1px;background:Palette.line;}
-    Rectangle {
-        x:(parent.width - self.width)/2;width:min(710*Palette.u,parent.width - 32*Palette.u);height:parent.height;
-        for nav[i] in ["LB","RB"] : Rectangle {
-            x:i==0 ? 0px : parent.width - self.width;width:52*Palette.u;height:parent.height;
-            ButtonPrompt {x:(parent.width - self.width)/2;y:(parent.height - self.height)/2;code:nav;ink:Palette.ink;}
-            ScrollSurface {
-                enabled:root.interactive;identity:nav;input-context:root.input-context;
-                tap=>{root.shoulder(nav);}
-            }
-        }
-        Rectangle {
-            x:52*Palette.u;width:parent.width - 2*self.x;height:parent.height;
-            for name[i] in root.names : Rectangle {
-                width:parent.width/max(root.names.length,1);x:self.width*i;
-                Rectangle {
-                    x:3*Palette.u;y:8*Palette.u;width:parent.width - 2*self.x;height:parent.height - 2*self.y;
-                    background:i==root.current ? Palette.raised : tab.has-hover ? Palette.pick : transparent;
-                    border-radius:9*Palette.u;
-                    Label {text:name;horizontal-alignment:center;font-size:15*Palette.u;
-                        font-weight:i==root.current ? 750 : 550;color:i==root.current ? Palette.accent-ink : Palette.subtle;}
-                    tab:=ScrollSurface {
-                        enabled:root.interactive;identity:name;input-context:root.input-context;
-                        tap=>{root.select(i);}
-                    }
-                }
-            }
-        }
-    }
-}
 
 // The query and selectors stay in place while the result list scrolls.
 export component SourceRail inherits Rectangle {

@@ -52,6 +52,7 @@ export enum SidebarFocus { content, tab, power }
 export struct ShelfItem { id: string, title: string, icon: string, }
 export struct OrderView {
     active: bool, catalog: bool, enabled-count: int, disabled-count: int,
+    list-x: float, list-y: float, tabs-height: float,
     ghost: int, holding: bool, width: float, handle: float, edge: bool,
     target-left: float, target-top: float, first-scroll: float, second-scroll: float,
 }

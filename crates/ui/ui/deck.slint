@@ -8,6 +8,7 @@ import {Library, LibraryBackdrop, LibraryView} from "library.slint";
 export {LibraryView}
 import {AppGrid} from "appgrid.slint";
 import {OrderedList} from "ordered-list.slint";
+import {EditorTabs} from "editor-tabs.slint";
 import {Sheet,Document} from "sheet.slint";
 import {Palette, Glyph, Label, Hint, HintTone, Line, SheetData, OrderView, Cover, SidebarFocus, ShelfItem, MotionPhase, HomeEntry, LaunchBounds, CapacityView, CapacityBlock, CapacityRect} from "theme.slint";
 import {Keycap, Editor, PrimaryKeyboard, TouchPanel, WordBar} from "keyboard.slint";
@@ -508,11 +509,40 @@ export component Deck inherits Window {
         interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
         click(id)=>{root.click(id);}
     }
-    if sheet-mode && page && !map-visible && data.order.active : OrderedList {
-        interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
-        input-context:root.dialog-context;
-        x:0px;y:root.head;width:parent.width;height:root.content;data:root.data;
-        gesture(op,px,py)=>{root.gesture("order:" + op,px,py);}
+    if sheet-mode && page && !map-visible && data.order.active : Rectangle {
+        x:0px;y:root.head;width:parent.width;height:root.content;
+        private property <bool> interactive:root.active && !root.modal && !root.editing && !root.motion-busy;
+        private property <length> tabs:root.data.order.tabs-height*Palette.u;
+        private property <length> list-x:root.data.order.list-x*Palette.u;
+        private property <length> list-y:root.data.order.list-y*Palette.u;
+        if root.data.order.tabs-height>0 : EditorTabs {
+            x:0px;y:0px;width:parent.width;height:parent.tabs;
+            names:root.data.steps;current:root.data.step;
+            interactive:parent.interactive && !root.data.order.holding;input-context:root.dialog-context;
+            select(i)=>{root.click("hud.tab." + i);}shoulder(key)=>{root.action(key);}
+        }
+        if root.data.order.tabs-height>0 : Rectangle {
+            x:0px;y:parent.tabs;
+            width:parent.list-x>0px ? parent.list-x : parent.width;
+            height:parent.list-x>0px ? parent.height - self.y : parent.list-y - self.y;
+            private property <length> label-height:min(30*Palette.u,self.height / 3);
+            clip:true;
+            Label {
+                x:0px;y:0px;width:parent.width;height:parent.label-height;
+                text:"预览 · 示例数据";horizontal-alignment:center;color:Palette.subtle;font-size:13*Palette.u;
+            }
+            HudPanel {
+                x:12*Palette.u;y:parent.label-height;
+                width:max(0px,parent.width - 2*self.x);height:max(0px,parent.height - self.y - 6*Palette.u);
+                data:root.hud-preview;
+            }
+        }
+        OrderedList {
+            interactive:parent.interactive;input-context:root.dialog-context;
+            x:parent.list-x;y:parent.list-y;width:parent.width - self.x;height:parent.height - self.y;
+            data:root.data;
+            gesture(op,px,py)=>{root.gesture("order:" + op,px,py);}
+        }
     }
     if sheet-mode && page && !map-visible && !data.order.active && (!root.settings-page || root.settings-wide || !root.categories-focused) : Sheet {
         focus-active:root.show-focus && !root.progress-open && !root.modal && !root.editing && !root.dropdown && (!root.settings-page || !root.categories-focused);

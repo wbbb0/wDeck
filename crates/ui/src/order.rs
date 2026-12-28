@@ -5,13 +5,24 @@ use crate::{
 };
 use slint::Model;
 use std::time::Instant;
-use wdeck_protocol::{EditableList, ListDrop, Nav, Page};
+use wdeck_protocol::{EditableList, HudLayout, ListDrop, Nav, Page};
 
 const PITCH: f32 = 60.;
 const HANDLE: f32 = 54.;
 const PAD: f32 = 30.;
 const GUTTER: f32 = 20.;
 const THRESHOLD: f32 = 7.;
+const TABS: f32 = 56.;
+
+// The same origin is sent to Slint and subtracted from the Rust viewport.
+// OrderedList's ScrollSurface continues to deliver board-local coordinates.
+fn viewport(layout: Option<HudLayout>, width: f32, height: f32) -> (f32, f32) {
+    match layout {
+        None => (0., 0.),
+        Some(HudLayout::Horizontal) => (0., TABS + (height * 0.24).min(96.)),
+        Some(HudLayout::Compact | HudLayout::Vertical) => (width / 3., TABS),
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Slot {
@@ -66,6 +77,15 @@ pub(crate) enum Response {
 use Response::*;
 
 impl Order {
+    pub fn offsets(&self) -> [f32; 2] {
+        self.scroll
+    }
+
+    pub fn restore_offsets(&mut self, offsets: [f32; 2]) {
+        self.scroll = offsets;
+        self.follow = true;
+    }
+
     pub fn load(&mut self, page: &Page, list: &EditableList) {
         self.catalog = matches!(list, EditableList::Catalog { .. });
         let n = page.fields.len();
@@ -436,6 +456,26 @@ impl Order {
     }
 
     pub fn event(&mut self, event: &Action, index: &mut usize, page: &Page) -> Response {
+        if let Some(editor) = &page.hud_editor {
+            let count = HudLayout::ALL.len();
+            let target = match event {
+                Action::Nav(Nav::Lb) => Some((editor.layout.index() + count - 1) % count),
+                Action::Nav(Nav::Rb) => Some((editor.layout.index() + 1) % count),
+                Action::Click(key) => editor.tab(key).map(HudLayout::index),
+                _ => None,
+            };
+            if let Some(tab) = target {
+                if self.grab.is_some() || self.touch.is_some() || self.pending {
+                    return Handled;
+                }
+                let key = format!("hud.tab.{tab}");
+                if !page.accepts(page.revision, &key, "") {
+                    return Handled;
+                }
+                self.pending = true;
+                return Send(key, String::new());
+            }
+        }
         match event {
             Action::Nav(nav) => self.navigate(*nav, index, page),
             Action::Gesture(s, x, y) if s.starts_with("order:") => {
@@ -471,7 +511,9 @@ impl Order {
     }
 
     pub fn render(&mut self, page: &Page, idx: usize, cache: &mut Cache, w: &Deck) -> SheetData {
-        let width = (w.get_view_w() - 2. * PAD).max(1.);
+        let layout = page.hud_editor.as_ref().map(|editor| editor.layout);
+        let (list_x, list_y) = viewport(layout, w.get_view_w(), w.get_view_h());
+        let width = (w.get_view_w() - list_x - 2. * PAD).max(1.);
         let head = if self.catalog {
             48.
         } else if page.note.is_empty() {
@@ -485,7 +527,7 @@ impl Order {
             &page.error
         };
         let foot = if status.is_empty() { 8. } else { 38. };
-        let height = (w.get_view_h() - head - foot).max(1.);
+        let height = (w.get_view_h() - list_y - head - foot).max(1.);
         if self.width != width || self.height != height {
             self.width = width;
             self.height = height;
@@ -553,11 +595,20 @@ impl Order {
             }
             rows[i] = item;
         }
+        let steps = if layout.is_none() {
+            Default::default()
+        } else if self.refresh_rows {
+            crate::strings(HudLayout::ALL.map(HudLayout::label))
+        } else {
+            w.get_data().steps
+        };
         self.refresh_rows = false;
         sync_rows(lines.clone(), rows, |items| lines = items);
         SheetData {
             lines,
             title: page.title.as_str().into(),
+            steps,
+            step: layout.map_or(0, |l| l.index() as i32),
             note: page.note.as_str().into(),
             footer: status.as_str().into(),
             waiting: !page.progress.is_empty() && page.error.is_empty(),
@@ -568,6 +619,9 @@ impl Order {
             order: OrderView {
                 active: true,
                 catalog: self.catalog,
+                list_x,
+                list_y,
+                tabs_height: if layout.is_some() { TABS } else { 0. },
                 enabled_count: self.cols[0].len() as i32,
                 disabled_count: self.cols[1].len() as i32,
                 edge: self.edge_speed() != 0.,
@@ -621,6 +675,79 @@ mod tests {
     fn touch(p: &mut Panel, op: &str, x: f32, y: f32) -> Response {
         input(p, Action::Gesture(format!("order:{op}"), x, y))
     }
+
+    #[test]
+    fn editor_tabs_use_one_path_and_stay_put_during_a_grab_or_pending_submission() {
+        use wdeck_protocol::{HudEditor, HudItem, HudLayout};
+        let mut page = list(true);
+        page.hud_editor = Some(HudEditor {
+            layout: HudLayout::Horizontal,
+            items: vec![HudItem::Fps, HudItem::Gpu],
+        });
+        let mut p = panel(true);
+        p.replace(page.clone());
+        let tab = || Action::Click("hud.tab.1".into());
+        let change = || Send("hud.tab.1".into(), String::new());
+        assert_eq!(nav(&mut p, Nav::X), Handled);
+        assert_eq!(nav(&mut p, Nav::Rb), Handled);
+        assert_eq!(input(&mut p, tab()), Handled);
+        assert!(p.order.as_ref().unwrap().holding());
+        assert_eq!(nav(&mut p, Nav::B), Handled);
+        assert_eq!(input(&mut p, tab()), change());
+        assert_eq!(nav(&mut p, Nav::Rb), Handled);
+        p.replace(page.clone());
+        assert_eq!(touch(&mut p, "down", 420., 10.), Handled);
+        assert_eq!(touch(&mut p, "move", 420., 80.), Handled);
+        assert!(p.order.as_ref().unwrap().holding());
+        assert_eq!(input(&mut p, tab()), Handled);
+        assert_eq!(nav(&mut p, Nav::Rb), Handled);
+        assert_eq!(touch(&mut p, "cancel", 0., 0.), Handled);
+        assert_eq!(nav(&mut p, Nav::Rb), change());
+        p.replace(page);
+        assert_eq!(nav(&mut p, Nav::Lb), Send("hud.tab.2".into(), String::new()));
+        let mut quick = panel(true);
+        assert_eq!(input(&mut quick, tab()), Handled);
+        assert_eq!(nav(&mut quick, Nav::Rb), Handled);
+    }
+
+    #[test]
+    fn order_viewport_follows_the_template_in_both_screen_orientations() {
+        use wdeck_protocol::HudLayout::*;
+        for (w, h) in [(1200., 600.), (660., 800.)] {
+            assert_eq!(viewport(None, w, h), (0., 0.));
+            let top = viewport(Some(Horizontal), w, h);
+            assert_eq!(top.0, 0.);
+            for layout in [Compact, Vertical] {
+                let left = viewport(Some(layout), w, h);
+                assert_eq!(left.0, w / 3.);
+                assert!(left.1 > 0. && left.1 < top.1);
+                assert!(h - top.1 > 2. * PITCH);
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_bookmark_restores_the_row_key_and_both_independent_offsets() {
+        let mut p = panel(true);
+        assert!(p.locate("a"));
+        let order = p.order.as_mut().unwrap();
+        order.height = PITCH;
+        order.scroll = [0.75, 0.];
+        let saved = crate::Bookmark::capture(&p).unwrap();
+        let mut other = list(true);
+        other.id = "another".into();
+        p.replace(other);
+        assert_eq!(p.order.as_ref().unwrap().offsets(), [0., 0.]);
+        p.replace(list(true));
+        assert!(p.locate(&saved.restore(&p.page).unwrap()));
+        let order = p.order.as_mut().unwrap();
+        order.height = PITCH;
+        order.restore_offsets(saved.columns.unwrap());
+        order.reveal(p.index);
+        assert_eq!(order.offsets(), [0.75, 0.]);
+        assert_eq!(p.field().unwrap().key, "a");
+    }
+
     #[test]
     fn sortable_rows_exclude_shortcuts_and_only_submit_on_drop() {
         let mut p = panel(false);

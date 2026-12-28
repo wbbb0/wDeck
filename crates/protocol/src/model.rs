@@ -1018,6 +1018,8 @@ pub enum SettingsRoute {
     Theme,
     Idle,
     QuickLayout,
+    Hud,
+    HudEditor,
     Proxy,
 }
 
@@ -1029,7 +1031,8 @@ impl SettingsRoute {
             Self::Device(SettingsDevice::Wifi | SettingsDevice::Bluetooth) | Self::Proxy => Network,
             Self::Device(SettingsDevice::Display | SettingsDevice::Audio) => Display,
             Self::Device(SettingsDevice::Power) | Self::Idle => Power,
-            Self::Theme | Self::QuickLayout => Appearance,
+            Self::Theme | Self::QuickLayout | Self::Hud => Appearance,
+            Self::HudEditor => return Some(Self::Hud),
         }))
     }
 }
@@ -1248,6 +1251,9 @@ pub struct Page {
     pub fields: Vec<Field>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list: Option<EditableList>,
+    /// A catalog preview. Importer tabs and their step permissions are unrelated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hud_editor: Option<crate::HudEditor>,
     pub cursor: String,
     /// Nonzero only for explicit navigation. Replaying a page does not
     /// issue another request, even when the write revision changes.
@@ -1488,7 +1494,14 @@ impl Page {
         };
         match ListDrop::parse(value) {
             Some(ListDrop::Before(key)) => {
-                key != source.key && active(key) && self.field(key).is_some_and(Field::movable_row)
+                // The last HUD reading cannot be removed, but a second
+                // reading may still be inserted before that fixed anchor.
+                key != source.key && active(key) && self.field(key).is_some_and(|target| {
+                    target.movable_row()
+                        || self.hud_editor.as_ref().is_some_and(|editor| {
+                            matches!(editor.items.as_slice(), [only] if only.key() == key)
+                        })
+                })
             }
             Some(ListDrop::End) => true,
             Some(ListDrop::Disable) => {
@@ -1521,6 +1534,10 @@ impl Page {
             && (self
                 .field(key)
                 .is_some_and(|f| f.checked(value) || self.accepts_drop(f, value))
+                || value.is_empty()
+                    && matches!(self.list, Some(EditableList::Catalog { .. }))
+                    && self.hud_editor.as_ref().and_then(|e| e.tab(key)).is_some()
+                    && !self.fields.iter().any(|field| field.key == key)
                 || self.tabs
                     && !self.dialog()
                     && value.is_empty()

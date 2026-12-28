@@ -260,6 +260,7 @@ pub enum Edit {
 struct Bookmark {
     current: String,
     offset: Option<f32>,
+    columns: Option<[f32; 2]>,
     neighbors: [Option<String>; 2],
 }
 impl Bookmark {
@@ -276,6 +277,7 @@ impl Bookmark {
             current,
             neighbors,
             offset: panel.anchor(),
+            columns: panel.order.as_ref().map(order::Order::offsets),
         })
     }
     fn restore(&self, page: &Page) -> Option<String> {
@@ -916,11 +918,14 @@ impl Context {
             } else {
                 None
             };
-            let restore = bookmark.and_then(|b| Some((b.restore(&p)?, b.offset)));
+            let restore = bookmark.and_then(|b| Some((b.restore(&p)?, b.offset, b.columns)));
             let panel = self.remote.get_or_insert_with(Panel::default);
             panel.replace(p);
-            if let Some((key, offset)) = restore {
+            if let Some((key, offset, columns)) = restore {
                 if panel.locate(&key) {
+                    if let Some((order, saved)) = panel.order.as_mut().zip(columns) {
+                        order.restore_offsets(saved);
+                    }
                     if let Some(offset) = offset {
                         panel.restore_anchor(offset);
                     }

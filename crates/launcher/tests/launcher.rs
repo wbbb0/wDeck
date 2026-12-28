@@ -17,6 +17,9 @@ use wdeck_launcher::{
     SteamClient, SteamInstallState, SteamSettings, SteamShutdown, SteamStatus,
 };
 
+#[path = "launcher/steam_patch.rs"]
+mod steam_patch;
+
 fn script(path: &Path, text: &str) {
     // Keep executable writers out of the test process. Concurrent spawns can
     // inherit its open descriptors before exec closes even CLOEXEC handles.

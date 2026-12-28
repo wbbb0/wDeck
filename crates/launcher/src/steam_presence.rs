@@ -29,22 +29,28 @@ pub struct SteamProduct {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Stamp {
+pub(crate) struct Stamp {
     device: u64,
     inode: u64,
     size: u64,
     times: [i64; 4],
 }
 
+impl From<&fs::Metadata> for Stamp {
+    fn from(m: &fs::Metadata) -> Self {
+        Self {
+            device: m.dev(),
+            inode: m.ino(),
+            size: m.len(),
+            times: [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()],
+        }
+    }
+}
+
 impl Stamp {
     fn of(path: &Path) -> io::Result<Option<Self>> {
         match fs::symlink_metadata(path) {
-            Ok(m) if m.is_file() || m.is_dir() => Ok(Some(Self {
-                device: m.dev(),
-                inode: m.ino(),
-                size: m.len(),
-                times: [m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()],
-            })),
+            Ok(m) if m.is_file() || m.is_dir() => Ok(Some(Self::from(&m))),
             Ok(_) => Err(io::Error::from(io::ErrorKind::InvalidData)),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
@@ -264,9 +270,7 @@ impl SteamPresence {
                 .map(|app| (app, SteamPresenceKind::Unknown)),
         );
         let observed = Instant::now();
-        complete &= watches
-            .iter()
-            .all(|(path, stamp)| Stamp::of(path).ok().as_ref() == Some(stamp));
+        complete &= unchanged(&watches);
         Ok(Self {
             root,
             libraries,
@@ -348,6 +352,12 @@ impl SteamPresence {
         }
         Ok(())
     }
+}
+
+pub(crate) fn unchanged(watches: &[(PathBuf, Option<Stamp>)]) -> bool {
+    watches
+        .iter()
+        .all(|(path, stamp)| Stamp::of(path).ok().as_ref() == Some(stamp))
 }
 
 fn watch(watches: &mut Vec<(PathBuf, Option<Stamp>)>, path: &Path) -> bool {

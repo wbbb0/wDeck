@@ -13,6 +13,19 @@ use std::{
 type Threads = BTreeMap<(u32, u64), (u64, u64)>; // (tid, start) -> (run ns, wait ns)
 type Engines = BTreeMap<(u64, u64), (u64, u64)>; // (device, client) -> (work ns, capacity)
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CounterSelection {
+    pub cpu: bool,
+    pub queue: bool,
+    pub gpu: bool,
+}
+
+impl CounterSelection {
+    pub fn any(self) -> bool {
+        self.cpu || self.queue || self.gpu
+    }
+}
+
 pub struct Reading {
     threads: Option<Threads>,
     wait_available: bool,
@@ -34,15 +47,23 @@ impl Reading {
 
     /// Anchor frame coverage at the GPU read, excluding time spent walking
     /// the thread list. CPU-only readers use the midpoint of the thread scan.
-    pub fn read(pid: u32, start: u64) -> Option<(Instant, Self)> {
+    pub fn read(pid: u32, start: u64, selection: CounterSelection) -> Option<(Instant, Self)> {
         if !Self::matches(pid, start) {
             return None;
         }
         let root = PathBuf::from(format!("/proc/{pid}"));
         let begin = Instant::now();
-        let threads = threads(&root, begin + Duration::from_millis(40));
+        let threads = if selection.cpu || selection.queue {
+            threads(&root, begin + Duration::from_millis(40))
+        } else {
+            None
+        };
         let gpu = Instant::now();
-        let engines = engines(&root, gpu + Duration::from_millis(40));
+        let engines = if selection.gpu {
+            engines(&root, gpu + Duration::from_millis(40))
+        } else {
+            None
+        };
         let at = if engines.is_some() {
             gpu + gpu.elapsed() / 2
         } else {
@@ -50,7 +71,7 @@ impl Reading {
         };
         // Runtime still advances when schedstats is disabled. Queue wait
         // may then stay frozen at zero, which is not a measurement.
-        let wait_available = text(Path::new("/proc/sys/kernel/sched_schedstats"))
+        let wait_available = selection.queue && text(Path::new("/proc/sys/kernel/sched_schedstats"))
             .is_some_and(|s| s.trim() == "1");
         Self::matches(pid, start).then_some((at, Self { threads, wait_available, engines }))
     }
@@ -276,10 +297,27 @@ mod tests {
     }
 
     #[test]
+    fn disabled_counter_groups_are_never_enumerated() {
+        let pid = std::process::id();
+        let ticks = process_start(pid).unwrap();
+        let (_, reading) = Reading::read(pid, ticks, CounterSelection::default()).unwrap();
+        assert!(reading.threads.is_none() && reading.engines.is_none());
+        assert!(!reading.wait_available);
+        let cpu = CounterSelection { cpu: true, ..Default::default() };
+        let (_, reading) = Reading::read(pid, ticks, cpu).unwrap();
+        assert!(reading.engines.is_none());
+        assert!(!reading.wait_available);
+        let gpu = CounterSelection { gpu: true, ..Default::default() };
+        let (_, reading) = Reading::read(pid, ticks, gpu).unwrap();
+        assert!(reading.threads.is_none());
+        assert!(!reading.wait_available);
+    }
+
+    #[test]
     fn no_identity_no_sample_and_threads_never_follow_a_reused_pid() {
         let pid = std::process::id();
         let ticks = super::super::process_start(pid).unwrap();
-        assert!(Reading::read(pid, ticks + 1).is_none());
-        assert!(Reading::read(0, 0).is_none());
+        assert!(Reading::read(pid, ticks + 1, CounterSelection::default()).is_none());
+        assert!(Reading::read(0, 0, CounterSelection::default()).is_none());
     }
 }

@@ -1,7 +1,7 @@
 //! Narrow, synchronous registry and `gamescope_control` v6 transport.
 use crate::FrameSample;
 use std::{
-    io::{Read, Write},
+    io::{BufReader, Read, Write},
     os::unix::net::UnixStream,
     path::Path,
     time::{Duration, Instant},
@@ -12,12 +12,22 @@ const CALLBACK: u32 = 3;
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) struct Limiter {
-    stream: UnixStream,
+    stream: BufReader<UnixStream>,
+    payload: Vec<u8>,
+    read_timeout: Option<Duration>,
 }
 
 impl Limiter {
+    fn new(stream: UnixStream) -> Self {
+        Self {
+            stream: BufReader::with_capacity(1024, stream),
+            payload: Vec::new(),
+            read_timeout: None,
+        }
+    }
+
     pub fn stream(&self) -> &UnixStream {
-        &self.stream
+        self.stream.get_ref()
     }
 
     pub fn connect(path: &Path) -> Result<Self, String> {
@@ -27,25 +37,25 @@ impl Limiter {
 
     pub(super) fn bind(stream: UnixStream, timeout: Duration) -> Result<Self, String> {
         stream.set_write_timeout(Some(timeout)).map_err(io_error)?;
-        let mut client = Self { stream };
-        client.send(1, 1, &words(&[2]))?;
-        client.send(1, 0, &words(&[CALLBACK]))?;
+        let mut client = Self::new(stream);
+        client.send_word(1, 1, 2)?;
+        client.send_word(1, 0, CALLBACK)?;
         let deadline = Instant::now() + timeout;
         let mut control = None;
         loop {
             let (object, opcode, payload) = client.event(deadline)?;
-            if object == 1 && opcode == 1 && word(&payload, 0) == Some(CALLBACK) {
+            if object == 1 && opcode == 1 && word(payload, 0) == Some(CALLBACK) {
                 break;
             }
             if object == 2 && opcode == 0 {
-                word(&payload, 0).ok_or("invalid Wayland registry event")?;
-                let size = word(&payload, 4).ok_or("invalid Wayland registry name")? as usize;
+                word(payload, 0).ok_or("invalid Wayland registry event")?;
+                let size = word(payload, 4).ok_or("invalid Wayland registry name")? as usize;
                 let name_end = size
                     .checked_add(8)
                     .ok_or("invalid Wayland registry name size")?;
                 let version_at = name_end.next_multiple_of(4);
                 if payload.get(8..name_end) == Some(b"gamescope_control\0")
-                    && word(&payload, version_at).is_some_and(|version| version >= 6)
+                    && word(payload, version_at).is_some_and(|version| version >= 6)
                 {
                     control = Some(payload[..version_at].to_vec());
                 }
@@ -86,14 +96,14 @@ impl Limiter {
     /// One request, one matching reply. On timeout callers discard the
     /// connection so an old reply cannot be mistaken for a later request.
     pub(super) fn interval(&mut self, app_id: u32, deadline: Instant) -> Result<u64, String> {
-        self.send(CONTROL, 6, &words(&[app_id]))?;
+        self.send_word(CONTROL, 6, app_id)?;
         loop {
             let (object, opcode, payload) = self.event(deadline)?;
-            if object != CONTROL || opcode != 3 || word(&payload, 0) != Some(app_id) {
+            if object != CONTROL || opcode != 3 || word(payload, 0) != Some(app_id) {
                 continue;
             }
-            let low = word(&payload, 4).ok_or("Gamescope performance sample was incomplete")?;
-            let high = word(&payload, 8).ok_or("Gamescope performance sample was incomplete")?;
+            let low = word(payload, 4).ok_or("Gamescope performance sample was incomplete")?;
+            let high = word(payload, 8).ok_or("Gamescope performance sample was incomplete")?;
             let nanoseconds = (u64::from(high) << 32) | u64::from(low);
             if nanoseconds == 0 {
                 return Err("Gamescope has not measured an application frame time".into());
@@ -103,23 +113,32 @@ impl Limiter {
     }
 
     fn sync(&mut self, deadline: Instant) -> Result<(), String> {
-        self.send(1, 0, &words(&[CALLBACK]))?;
+        self.send_word(1, 0, CALLBACK)?;
         loop {
             let (object, opcode, payload) = self.event(deadline)?;
-            if object == 1 && opcode == 1 && word(&payload, 0) == Some(CALLBACK) {
+            if object == 1 && opcode == 1 && word(payload, 0) == Some(CALLBACK) {
                 return Ok(());
             }
         }
+    }
+
+    // Registry, sync and per-presentation requests all carry a single word.
+    fn send_word(&self, object: u32, opcode: u32, value: u32) -> Result<(), String> {
+        let mut packet = [0; 12];
+        packet[..4].copy_from_slice(&object.to_ne_bytes());
+        packet[4..8].copy_from_slice(&(12 << 16 | opcode).to_ne_bytes());
+        packet[8..].copy_from_slice(&value.to_ne_bytes());
+        self.stream().write_all(&packet).map_err(io_error)
     }
 
     fn send(&mut self, object: u32, opcode: u32, payload: &[u8]) -> Result<(), String> {
         let size = u16::try_from(8 + payload.len()).map_err(|_| "Wayland message is too large")?;
         let mut wire = words(&[object, u32::from(size) << 16 | opcode]);
         wire.extend(payload);
-        self.stream.write_all(&wire).map_err(io_error)
+        self.stream().write_all(&wire).map_err(io_error)
     }
 
-    fn event(&mut self, deadline: Instant) -> Result<(u32, u32, Vec<u8>), String> {
+    fn event(&mut self, deadline: Instant) -> Result<(u32, u32, &[u8]), String> {
         let mut header = [0; 8];
         self.read(&mut header, deadline)?;
         let object = word(&header, 0).expect("fixed-size Wayland header");
@@ -128,13 +147,15 @@ impl Limiter {
         if size < 8 || !size.is_multiple_of(4) {
             return Err("invalid Gamescope Wayland event size".into());
         }
-        let mut payload = vec![0; size - 8];
+        let mut payload = std::mem::take(&mut self.payload);
+        payload.resize(size - 8, 0);
         self.read(&mut payload, deadline)?;
+        self.payload = payload;
         let opcode = info & 65535;
         if object == 1 && opcode == 0 {
             return Err("Gamescope rejected the Wayland control request".into());
         }
-        Ok((object, opcode, payload))
+        Ok((object, opcode, &self.payload))
     }
 
     fn read(&mut self, mut buffer: &mut [u8], deadline: Instant) -> Result<(), String> {
@@ -142,9 +163,19 @@ impl Limiter {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
                 .ok_or("Gamescope Wayland control timed out")?;
-            self.stream
-                .set_read_timeout(Some(remaining))
-                .map_err(io_error)?;
+            // The header and body usually arrive together. Buffered bytes
+            // need no socket option, and consecutive frame requests normally
+            // share the same timeout. Recheck the absolute deadline even for
+            // fragmented or unrelated events.
+            if self.stream.buffer().is_empty() {
+                let timeout = Duration::from_millis(
+                    remaining.as_nanos().div_ceil(1_000_000).max(1) as u64,
+                );
+                if self.read_timeout != Some(timeout) {
+                    self.stream().set_read_timeout(Some(timeout)).map_err(io_error)?;
+                    self.read_timeout = Some(timeout);
+                }
+            }
             match self.stream.read(buffer) {
                 Ok(0) => return Err("Gamescope closed its Wayland control connection".into()),
                 Ok(count) => buffer = &mut buffer[count..],
@@ -212,7 +243,7 @@ mod tests {
                 send(&mut peer, CONTROL, 3, &words(&[327, duration, 0]));
             }
         });
-        let mut reader = Limiter { stream: socket };
+        let mut reader = Limiter::new(socket);
         let durations: Vec<_> = (0..3)
             .map(|_| reader.interval(327, Instant::now() + TIMEOUT).unwrap())
             .collect();
@@ -221,9 +252,31 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_frame_replies_reuse_the_payload_and_socket_timeout() {
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        let mut reader = Limiter::new(socket);
+        let mut packets = Vec::new();
+        for ns in [10_000_000, 12_000_000] {
+            packets.extend(words(&[CONTROL, 20 << 16 | 3, 52, ns, 0]));
+        }
+        peer.write_all(&packets).unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        assert_eq!(reader.interval(52, deadline).unwrap(), 10_000_000);
+        let storage = reader.payload.as_ptr();
+        let timeout = reader.read_timeout;
+        assert!(timeout.is_some());
+        assert_eq!(reader.interval(52, deadline).unwrap(), 12_000_000);
+        assert_eq!(reader.payload.as_ptr(), storage);
+        assert_eq!(reader.read_timeout, timeout);
+        for _ in 0..2 {
+            assert_eq!(recv(&mut peer), (CONTROL, 6, words(&[52])));
+        }
+    }
+
+    #[test]
     fn stalled_feedback_obeys_the_request_deadline() {
         let (socket, mut peer) = UnixStream::pair().unwrap();
-        let mut reader = Limiter { stream: socket };
+        let mut reader = Limiter::new(socket);
         assert!(reader.interval(27, Instant::now() + Duration::from_millis(20)).is_err());
         assert_eq!(recv(&mut peer), (CONTROL, 6, words(&[27])));
     }

@@ -153,7 +153,12 @@ impl Core {
         {
             return Ok(());
         }
-        let old = routes.capture.and_then(|g| routes.controller_target(g.id));
+        // A visible internal editor may already have a touch in flight while
+        // the worker acknowledgement for its controller is still outstanding.
+        let old = routes
+            .capture
+            .map(|g| g.destination)
+            .filter(|to| to.token != 0);
         let token = routes.reserve(target);
         if target.is_some() {
             self.stop_layout_observation()?;
@@ -235,17 +240,18 @@ impl Core {
             return self.refresh_pad_routes(id);
         }
         if let Some(editor) = self.control.keyboard.routing.editor {
-            if self.live_editor_target(self.focus.epoch, editor) {
-                self.emit_page(editor.role, Event::ToggleKeyboard);
+            if !self.live_editor_target(self.focus.epoch, editor) {
+                return self.reject_keyboard_request();
             }
+            self.emit_page(editor.role, Event::ToggleKeyboard);
             return Ok(());
         }
         let Some(owner) = self.focus.active() else {
-            return Ok(());
+            return self.reject_keyboard_request();
         };
         if owner.task.starts_with("window:") {
             self.inform("当前窗口不支持模拟输入");
-            return Ok(());
+            return self.reject_keyboard_request();
         }
         self.ui
             .start(&self.paths.bin, Role::Shell, &self.theme, &self.status)?;
@@ -253,40 +259,13 @@ impl Core {
         self.ready_keyboard()
     }
 
-    pub(crate) fn keyboard_pad(
-        &self,
-        generation: u64,
-        id: u64,
-        nav: Nav,
-        pressed: bool,
-    ) -> Result<()> {
-        if generation == self.focus.epoch
-            && self.focus.confirmed
-            && !self.control.idle.input_blocked()
-        {
-            if let Some(to) = self.control.keyboard.routing.controller_target(id) {
-                if self.live_editor_target(generation, to)
-                    || (to.role == Role::Shell
-                        && self.control.keyboard.visible == Some(to.token)
-                        && self.focus.passive_shell_visible())
-                {
-                    self.emit_page(
-                        to.role,
-                        Event::KeyboardPad {
-                            token: to.token,
-                            nav,
-                            pressed,
-                        },
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-    pub(crate) fn cancel_keyboard_press(&self, id: u64) {
-        if let Some(to) = self.control.keyboard.routing.controller_target(id) {
-            self.emit_page(to.role, Event::KeyboardReset { token: to.token });
-        }
+    pub(crate) fn keyboard_pad_target(&self, generation: u64, id: u64) -> Option<(Role, u64)> {
+        let to = self.control.keyboard.routing.controller_target(id)?;
+        (self.live_editor_target(generation, to)
+            || (to.role == Role::Shell
+                && self.control.keyboard.visible == Some(to.token)
+                && self.focus.passive_shell_visible()))
+        .then_some((to.role, to.token))
     }
 
     pub(crate) fn keyboard_reset(&mut self, generation: u64, id: u64) -> Result<()> {
@@ -689,6 +668,60 @@ mod tests {
         assert_eq!(r.controller_target(9).unwrap().token, 13);
         assert!(r.controller_target(13).is_none());
     }
+    #[test]
+    #[ignore = "requires isolated X11 and built Home"]
+    fn dark_screen_revokes_both_live_and_opening_keyboard_grants() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+        let temp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(
+            crate::pages::fixture_paths(temp.path())?,
+            false,
+            tx,
+            updates,
+        )?;
+        core.focus.current = Some(Scene {
+            base: focus::Target::ui(Role::Home, 1, "home".into()),
+            layer: None,
+        });
+        core.focus.epoch = 7;
+        core.focus.phase = focus::Phase::Idle;
+        core.focus.confirmed = true;
+        core.waiting = None;
+        core.editor_target(Role::Home, 11, true)?;
+        let old = core.control.keyboard.routing.capture.unwrap().id;
+        core.keyboard_ready(7, old)?;
+        let old_revision = core.monitor.pad_routes.revision();
+        core.suspend_keyboard_input()?;
+        assert!(core.monitor.pad_routes.revision() > old_revision);
+        assert!(core
+            .control
+            .keyboard
+            .routing
+            .controller_target(old)
+            .is_none());
+        assert!(core.has_internal_editor());
+        core.editor_target(Role::Home, 11, true)?;
+        let new = core.control.keyboard.routing.capture.unwrap().id;
+        assert_ne!(old, new);
+        core.keyboard_ready(7, old)?;
+        assert!(!core.control.keyboard.routing.ready());
+        core.suspend_keyboard_input()?;
+        core.keyboard_ready(7, new)?;
+        assert!(core.control.keyboard.routing.capture.is_none());
+        core.editor_target(Role::Home, 0, false)?;
+        core.claim_overlay()?;
+        let id = core.control.keyboard.routing.capture.unwrap().id;
+        core.keyboard_ready(7, id)?;
+        core.control.keyboard.visible = core.control.keyboard.routing.attach_overlay();
+        assert_eq!(core.control.keyboard.visible, Some(id));
+        core.suspend_keyboard_input()?;
+        assert!(core.control.keyboard.visible.is_none());
+        assert!(core.control.keyboard.routing.capture.is_none());
+        Ok(())
+    }
+
     #[test]
     fn only_the_lit_active_keyboard_gets_extra_priority() {
         let now = Instant::now();

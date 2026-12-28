@@ -39,13 +39,16 @@ impl Application for Management {
                 self.revision = next.revision;
             }
             if let Some(plan) = page.as_mut().and_then(|p| p.settings_navigation.take()) {
-                let reposition = c.staging_settings() && !self.history.staging()
+                let reposition = c.staging_settings()
+                    && !self.history.staging()
                     && plan.movement == SettingsMove::Open
                     && page.as_ref().is_some_and(|p| p.cursor_request != 0)
                     && !c.settings_dirty();
                 if self.history.shown() != Some(plan.route) || reposition {
                     if c.staging_settings() {
-                        let state = self.history.stage(plan, c.settings_dirty(), c.park_settings());
+                        let state = self
+                            .history
+                            .stage(plan, c.settings_dirty(), c.park_settings());
                         c.restore_settings(state, page);
                         return;
                     }

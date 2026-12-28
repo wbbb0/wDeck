@@ -145,6 +145,7 @@ pub(super) enum QuickReadback {
 
 pub enum Update {
     VerifiedFile(u64, Option<PickedPath>),
+    VerifiedLocal(u64, Option<PickedPath>),
     AudioReset(String),
     Memory(u64, Vec<TaskMemory>),
     Startup(crate::startup::Readback),
@@ -524,6 +525,10 @@ impl Workers {
         usage: directory::BrowseUse,
     ) -> bool {
         self.directories.visit(role, epoch, request, root, usage)
+    }
+
+    pub fn verify_local(&self, ticket: u64, check: crate::file_requests::Check) -> bool {
+        self.directories.verify(ticket, check)
     }
 
     pub fn cancel_browse(&self, role: Role, epoch: u64, browser: u64, serial: u64) {

@@ -828,6 +828,9 @@ impl Layouts {
                 self.devices.remove(device);
                 return self.devices_changed(db);
             }
+            InputEvent::ObservationLost(observation) if self.observed == Some(*observation) => {
+                return self.stop_observation(db);
+            }
             InputEvent::Observed {
                 observation,
                 sample: DeviceSample::Button { button, pressed },

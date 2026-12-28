@@ -12,6 +12,9 @@ pub(crate) struct Routes {
     last_keyboard: u64,
     owner: Option<InputOwner>,
     acknowledged: bool,
+    // Engine holds coalesce sources with the same owner and action. A bit
+    // records that the corresponding Press also reached a live UI target.
+    delivered: u16,
 }
 
 fn scene_layer(role: Option<Role>) -> InputLayer {
@@ -77,6 +80,9 @@ impl Routes {
         // Its old press may still be queued. The worker sends RoutesReady in
         // order, after cancelling the old sources and before the new presses.
         self.acknowledged &= previous == self.owner;
+        if !self.acknowledged {
+            self.delivered = 0;
+        }
         Input::SetRoutes {
             generation,
             routes: Box::new(rules),
@@ -93,12 +99,70 @@ impl Routes {
             .map(|o| o.instance)
     }
 
+    // While verifying focus there is no active() yet. Reaffirm the existing
+    // foreground without deriving a new target or disturbing a newer capture.
+    fn reject_keyboard(&mut self, generation: u64) -> Option<Input> {
+        if self.generation != generation || self.owner?.layer != InputLayer::Foreground {
+            return None;
+        }
+        Some(self.publish(generation, None, None))
+    }
+
+    fn admit(
+        &mut self,
+        generation: u64,
+        owner: InputOwner,
+        action: Navigation,
+        phase: InputPhase,
+        ready: bool,
+    ) -> bool {
+        if !self.accepts(generation, owner) {
+            return false;
+        }
+        let bit = 1_u16 << action as u8;
+        let held = self.delivered & bit != 0;
+        match phase {
+            InputPhase::Press if ready => {
+                self.delivered |= bit;
+                !held
+            }
+            InputPhase::Repeat if ready => held,
+            InputPhase::Move => false,
+            _ => {
+                self.delivered &= !bit;
+                ready && held
+            }
+        }
+    }
+
     fn accepts(&self, generation: u64, owner: InputOwner) -> bool {
         self.acknowledged && generation == self.generation && self.owner == Some(owner)
     }
 }
 
 impl Core {
+    pub(super) fn keyboard_request(&mut self, generation: u64, allowed: bool) -> Result<()> {
+        if generation != self.focus.epoch {
+            return Ok(());
+        }
+        if allowed
+            && self.managed
+            && self.focus.confirmed
+            && !self.control.idle.input_blocked()
+            && !self.monitor.motion.closing(generation)
+        {
+            return self.toggle_keyboard();
+        }
+        self.reject_keyboard_request()
+    }
+
+    pub(crate) fn reject_keyboard_request(&mut self) -> Result<()> {
+        if let Some(command) = self.monitor.pad_routes.reject_keyboard(self.focus.epoch) {
+            self.send_input(command)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn refresh_pad_routes(&mut self, keyboard: Option<u64>) -> Result<()> {
         if self.focus.epoch == 0 {
             return Ok(());
@@ -151,25 +215,46 @@ impl Core {
         owner: InputOwner,
         action: RoutedAction,
         phase: InputPhase,
+        interactive: bool,
     ) -> Result<()> {
         let RoutedAction::Navigation(action) = action else {
             return Ok(());
         };
-        if generation != self.focus.epoch
-            || !self.focus.confirmed
-            || !self.monitor.pad_routes.accepts(generation, owner)
-            || self.control.idle.input_blocked()
+        let keyboard = owner.layer == InputLayer::Keyboard;
+        let target = if keyboard {
+            self.keyboard_pad_target(generation, owner.instance)
+        } else {
+            None
+        };
+        let ready = interactive
+            && generation == self.focus.epoch
+            && self.focus.confirmed
+            && !self.control.idle.input_blocked()
+            && if keyboard {
+                target.is_some()
+            } else {
+                !self.monitor.motion.closing(generation) || action == Navigation::Back
+            };
+        if !self
+            .monitor
+            .pad_routes
+            .admit(generation, owner, action, phase, ready)
         {
             return Ok(());
         }
-        let down = matches!(phase, InputPhase::Press | InputPhase::Repeat);
-        if owner.layer == InputLayer::Keyboard {
-            if phase == InputPhase::Cancel {
-                self.cancel_keyboard_press(owner.instance);
+        let pressed = matches!(phase, InputPhase::Press | InputPhase::Repeat);
+        if let Some((role, token)) = target {
+            let event = if phase == InputPhase::Cancel {
+                Event::KeyboardReset { token }
             } else {
-                self.keyboard_pad(generation, owner.instance, navigation(action), down)?;
-            }
-        } else if down {
+                Event::KeyboardPad {
+                    token,
+                    nav: navigation(action),
+                    pressed,
+                }
+            };
+            self.emit_page(role, event);
+        } else if pressed {
             self.navigate_current(generation, action)?;
         }
         Ok(())
@@ -288,6 +373,126 @@ mod tests {
             panic!("missing routes")
         };
         routes
+    }
+
+    #[test]
+    #[ignore = "requires isolated X11 and built Home"]
+    fn session_drops_a_direction_held_across_verify_and_answers_a_denied_shortcut() -> Result<()> {
+        ensure!(enabled("WD_ISOLATED"), "isolated checks only");
+        let temp = tempfile::tempdir()?;
+        let (tx, _signals) = crossbeam_channel::unbounded();
+        let (updates, _clients) = crossbeam_channel::unbounded();
+        let mut core = Core::create(
+            crate::pages::fixture_paths(temp.path())?,
+            false,
+            tx,
+            updates,
+        )?;
+        core.waiting = None;
+        core.focus.epoch = 7;
+        core.focus.phase = Phase::Verify;
+        core.focus.target = Some(Scene {
+            base: focus::Target::ui(Role::Home, 1, "home".into()),
+            layer: None,
+        });
+        core.focus.confirmed = false;
+        core.monitor.pad_routes.publish(7, Some(Role::Home), None);
+        core.input(InputEvent::RoutesReady {
+            generation: 7,
+            revision: 1,
+        })?;
+        let edge = |phase| InputEvent::Routed {
+            generation: 7,
+            owner: InputOwner {
+                layer: InputLayer::Foreground,
+                instance: 7,
+            },
+            action: RoutedAction::Navigation(Navigation::Down),
+            phase,
+        };
+        core.input(edge(InputPhase::Press))?;
+        assert_eq!(core.monitor.pad_routes.delivered, 0);
+        let request = |generation| InputEvent::System {
+            generation,
+            action: wdeck_input::SystemAction::ToggleKeyboard,
+        };
+        core.input(request(6))?;
+        assert_eq!(core.monitor.pad_routes.revision(), 1);
+        core.input(request(7))?;
+        assert_eq!(core.monitor.pad_routes.revision(), 2);
+        core.input(InputEvent::RoutesReady {
+            generation: 7,
+            revision: 2,
+        })?;
+        core.focus.current = core.focus.target.take();
+        core.focus.confirmed = true;
+        core.focus.phase = Phase::Idle;
+        core.input(edge(InputPhase::Repeat))?;
+        core.input(edge(InputPhase::Release))?;
+        assert_eq!(core.monitor.pad_routes.delivered, 0);
+        core.input(edge(InputPhase::Press))?;
+        assert_ne!(core.monitor.pad_routes.delivered, 0);
+        core.input(edge(InputPhase::Release))?;
+        assert_eq!(core.monitor.pad_routes.delivered, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn navigation_continuations_need_a_delivered_press_even_after_focus_or_keyboard_is_ready() {
+        for (keyboard, action) in [
+            (None, Navigation::Right),
+            (Some(21), Navigation::Options),
+            (Some(21), Navigation::PreviousTab),
+            (Some(21), Navigation::Left),
+        ] {
+            let mut routes = Routes::default();
+            routes.publish(7, Some(Role::Home), keyboard);
+            let owner = routes.owner.unwrap();
+            // A press before RoutesReady must not be resurrected by the receipt.
+            assert!(!routes.admit(7, owner, action, InputPhase::Press, true));
+            routes.acknowledge(7, 1);
+            assert!(!routes.admit(7, owner, action, InputPhase::Repeat, true));
+            assert!(!routes.admit(7, owner, action, InputPhase::Release, true));
+            // After RoutesReady the compositor or the cold keyboard can still be pending.
+            assert!(!routes.admit(7, owner, action, InputPhase::Press, false));
+            assert!(!routes.admit(7, owner, action, InputPhase::Repeat, true));
+            assert!(!routes.admit(7, owner, action, InputPhase::Release, true));
+            assert!(routes.admit(7, owner, action, InputPhase::Press, true));
+            routes.publish(7, Some(Role::Home), keyboard);
+            assert!(routes.admit(7, owner, action, InputPhase::Repeat, true));
+            assert!(!routes.admit(6, owner, action, InputPhase::Cancel, true));
+            assert!(routes.admit(7, owner, action, InputPhase::Cancel, true));
+            assert!(!routes.admit(7, owner, action, InputPhase::Repeat, true));
+            assert!(routes.admit(7, owner, action, InputPhase::Press, true));
+            // A cancellation during an inactive frame must still retire the press.
+            assert!(!routes.admit(7, owner, action, InputPhase::Cancel, false));
+            assert!(!routes.admit(7, owner, action, InputPhase::Repeat, true));
+            assert!(routes.admit(7, owner, action, InputPhase::Press, true));
+            routes.publish(7, Some(Role::Home), Some(22));
+            routes.acknowledge(7, 3);
+            let replacement = routes.owner.unwrap();
+            assert!(!routes.admit(7, replacement, action, InputPhase::Repeat, true));
+            assert!(routes.admit(7, replacement, action, InputPhase::Press, true));
+            assert!(!routes.admit(7, owner, action, InputPhase::Release, true));
+            assert!(routes.admit(7, replacement, action, InputPhase::Release, true));
+        }
+    }
+
+    #[test]
+    fn rejecting_a_shortcut_before_verification_renews_only_its_foreground() {
+        let mut routes = Routes::default();
+        let first = table(routes.publish(7, Some(Role::Home), None));
+        routes.acknowledge(7, 1);
+        assert!(routes.reject_keyboard(6).is_none());
+        let renewed = table(routes.reject_keyboard(7).unwrap());
+        assert_eq!(renewed.revision, 2);
+        assert_eq!(
+            renewed.resolve(InputMask::DPAD, Screen::Main, None),
+            first.resolve(InputMask::DPAD, Screen::Main, None)
+        );
+        routes.publish(7, Some(Role::Home), Some(18));
+        assert!(routes.reject_keyboard(7).is_none());
+        assert_eq!(routes.acknowledge(7, 3), Some(18));
     }
 
     #[test]

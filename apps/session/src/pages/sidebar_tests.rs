@@ -87,6 +87,29 @@ fn sidebar_actor_uses_the_verified_application_and_keeps_overrides_separate() ->
     let index = core.games.iter().position(|r| r.id() == game).unwrap();
     core.games[index].options.performance.profile = Some(Eco);
     let saved = core.layouts.summary(&core.db, Some(&game))?.name;
+    // A nested candidate must render the game underneath without granting
+    // that candidate permission to change the game or its settings.
+    let phase = core.focus.phase;
+    let mut grid = core.focus.current.clone().unwrap();
+    grid.layer = Some(Layer::new(Role::Switcher, 77, false));
+    let target = core.focus.target.replace(grid.with_sidebar(true).unwrap());
+    core.focus.phase = crate::focus::Phase::Frame;
+    core.focus.confirmed = false;
+    core.render_page(shell)?;
+    let candidate = &core.pages.permits[&shell].wire;
+    assert!(candidate.fields[2].checked(""));
+    assert!(
+        matches!(&candidate.fields[1].control, Control::Choice { items, .. }
+        if items[0] == "跟随应用设置（节能）")
+    );
+    assert!(core.focused_install().is_none());
+    assert!(core
+        .focus
+        .page_receiver(core.focus.epoch, Role::Switcher)
+        .is_none());
+    core.focus.target = target;
+    core.focus.phase = phase;
+    core.focus.confirmed = true;
     core.render_page(shell)?;
     let page = &core.pages.permits[&shell].wire;
     assert!(page.fields[2].checked(""));
@@ -248,7 +271,10 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
         core.present_management(SETTINGS, &task)?;
         assert_eq!(core.pages.view(SETTINGS), Some(wifi));
         let ticket = core.pages.device[&SETTINGS];
-        core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false);
+        core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false)?;
+        // This fixture supplies its own window. Mirror the successful frame
+        // commit which makes Files the return target in the real session.
+        core.management.commit(&task, Some("files"));
         let first = &core.pages.permits[&SETTINGS].wire;
         assert_eq!(first.cursor, selected);
         assert_eq!(first.cursor_request, ticket);
@@ -259,7 +285,7 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
         // request, even when the same row is still present.
         let refresh = core.pages.next();
         core.pages.device.insert(SETTINGS, refresh);
-        core.device_page(SETTINGS, refresh, Ok(list(selected)), None, false);
+        core.device_page(SETTINGS, refresh, Ok(list(selected)), None, false)?;
         let refreshed = &core.pages.permits[&SETTINGS].wire;
         assert!(refreshed.cursor.is_empty());
         assert_eq!(refreshed.cursor_request, 0);
@@ -284,9 +310,9 @@ fn sidebar_actor_settings_deep_link_is_one_shot_and_never_selects_a_replacement(
             SettingsMove::Open,
         )?;
         let next = core.pages.device[&SETTINGS];
-        core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false);
+        core.device_page(SETTINGS, ticket, Ok(list(selected)), None, false)?;
         assert_eq!(core.pages.device.get(&SETTINGS), Some(&next));
-        core.device_page(SETTINGS, next, Ok(list(other)), None, false);
+        core.device_page(SETTINGS, next, Ok(list(other)), None, false)?;
         assert_eq!(core.pages.view(SETTINGS), Some(origin));
         let restored = &core.pages.permits[&SETTINGS].wire;
         assert!(restored.field(other).is_none());
@@ -313,7 +339,10 @@ fn sidebar_actor_settings_and_sidebar_ignore_an_older_volume_reply() -> Result<(
     let output = "device.audio.output.volume";
     let reading = |percent| AudioReading {
         target: audio::tests::target(47),
-        level: AudioLevel { percent, muted: false },
+        level: AudioLevel {
+            percent,
+            muted: false,
+        },
     };
     core.control.snapshot.output_volume = Some(reading(40));
     let grant = |core: &mut Core, role| {
@@ -351,7 +380,10 @@ fn sidebar_actor_settings_and_sidebar_ignore_an_older_volume_reply() -> Result<(
     core.update_audio_views()?;
     // A continuous gesture retains its own old revision, never that of a
     // covered Settings page. No physical volume command leaves this fixture.
-    assert!(core.pages.authorize(Role::Shell, shell_revision, output, "70").is_some());
+    assert!(core
+        .pages
+        .authorize(Role::Shell, shell_revision, output, "70")
+        .is_some());
     assert!(core.pages.authorize(SETTINGS, old, output, "70").is_none());
     assert!(issue(&mut core, 103, shell.clone(), 70));
     let reply = |ticket, scope, percent| {
@@ -370,7 +402,16 @@ fn sidebar_actor_settings_and_sidebar_ignore_an_older_volume_reply() -> Result<(
     grant(&mut core, SETTINGS);
     core.update_audio_views()?;
     core.work(reply(101, settings, 45))?;
-    assert_eq!(core.control.snapshot.output_volume.as_ref().unwrap().level.percent, 70);
+    assert_eq!(
+        core.control
+            .snapshot
+            .output_volume
+            .as_ref()
+            .unwrap()
+            .level
+            .percent,
+        70
+    );
     for role in [SETTINGS, Role::Shell] {
         let field = core.pages.permits[&role].wire.field(output).unwrap();
         assert!(matches!(field.control, Control::Range { value: 70, .. }));

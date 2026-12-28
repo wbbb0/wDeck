@@ -38,7 +38,9 @@ fn settings_view(route: SettingsRoute) -> View {
 
 impl Pages {
     pub(crate) fn begin_settings_frame(&mut self, generation: u64) {
-        let source = self.pending_settings.as_ref()
+        let source = self
+            .pending_settings
+            .as_ref()
             .map_or_else(|| self.view(SETTINGS), |pending| pending.origin.clone());
         self.settings_candidate = Some(Candidate { generation, source });
     }
@@ -50,8 +52,11 @@ impl Pages {
     }
 
     pub(crate) fn settings_projection_ready(&self, generation: u64) -> bool {
-        self.settings_candidate.as_ref().is_some_and(|c| c.generation == generation)
-            && !self.retained_settings_device && self.pending_settings.is_none()
+        self.settings_candidate
+            .as_ref()
+            .is_some_and(|c| c.generation == generation)
+            && !self.retained_settings_device
+            && self.pending_settings.is_none()
             && self.permits.get(&SETTINGS).is_some_and(|permit| {
                 (!matches!(permit.view, View::Device(_)) || permit.scope.is_some())
                     && self.settings_permit(permit.wire.revision).is_some()
@@ -59,8 +64,12 @@ impl Pages {
     }
 
     pub(crate) fn finish_settings_frame(&mut self, generation: u64, committed: bool) {
-        let Some(candidate) = self.settings_candidate.take_if(|c| c.generation == generation)
-        else { return };
+        let Some(candidate) = self
+            .settings_candidate
+            .take_if(|c| c.generation == generation)
+        else {
+            return;
+        };
         if committed {
             return;
         }
@@ -409,12 +418,20 @@ mod tests {
     #[test]
     fn shared_settings_include_inactive_category_previews_and_skip_editors() {
         let mut pages = Pages::default();
-        for view in [View::System(SettingsCategory::Appearance),
-            View::System(SettingsCategory::Network), View::Theme] {
+        for view in [
+            View::System(SettingsCategory::Appearance),
+            View::System(SettingsCategory::Network),
+            View::Theme,
+        ] {
             pages.stacks.insert(SETTINGS, vec![view]);
             assert!(pages.projects_shared_settings());
         }
-        for view in [View::Device("wifi".into()), View::Proxy, View::QuickLayout, View::Idle] {
+        for view in [
+            View::Device("wifi".into()),
+            View::Proxy,
+            View::QuickLayout,
+            View::Idle,
+        ] {
             pages.stacks.insert(SETTINGS, vec![view]);
             assert!(!pages.projects_shared_settings());
         }

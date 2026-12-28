@@ -161,6 +161,7 @@ impl Core {
                 Event::ImportPickerClosed { task } => task,
                 _ => unreachable!(),
             };
+            self.local_sources.forget_import(key);
             self.network.forget_import(key);
             self.ui.emit(Role::Import, event);
         }
@@ -199,6 +200,7 @@ impl Core {
                 view.open = false;
                 view.picking = false;
                 self.workflow.dismiss_picker(task);
+                self.local_sources.forget_import(task);
                 self.network.forget_import(task);
                 self.ui
                     .emit(Role::Import, Event::ImportClosed { task: task.into() });

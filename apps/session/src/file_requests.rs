@@ -7,7 +7,7 @@ use uuid::Uuid;
 use wdeck_storage::{file_actions::ListedDirectory, fs::Dir};
 
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(15);
-const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
+pub(super) const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Step {
@@ -291,62 +291,55 @@ impl Requests {
     }
 }
 
-/// Only the visible slice of each delegated directory is retained. Location
+/// Only the visible slice of each selectable directory is retained. Location
 /// shortcuts must first be opened so they refer to a real mounted directory.
 pub(crate) struct PickPage {
     parent: PathBuf,
+    pub(super) remote: bool,
     binding: ListedDirectory,
     rows: Vec<(PathBuf, u64, bool)>,
 }
 
 impl PickPage {
     pub(crate) fn from_snapshot(page: &Listing, snapshot: &wdeck_browse::Snapshot) -> Option<Self> {
-        let parent = page.parent.clone()?;
-        if wdeck_browse::uses_remote_lane(&parent) {
-            return None;
-        }
-        let (binding, inodes) = snapshot.page_rows(page)?;
-        let rows = page
-            .entries
-            .iter()
-            .zip(inodes)
-            .map(|(item, &inode)| (item.path.clone(), inode, item.directory))
-            .collect();
-        Some(Self {
-            parent,
-            binding,
-            rows,
-        })
+        Self::import_page(page, snapshot).filter(|proof| !proof.remote)
     }
 
-    fn choice(&self, choice: FileChoice) -> Option<Check> {
+    /// Import may read an existing system mount. This never authorizes
+    /// file actions or an ordinary delegated picker on that mount.
+    pub(super) fn import_page(page: &Listing, snapshot: &wdeck_browse::Snapshot) -> Option<Self> {
+        let parent = page.parent.clone()?;
+        let remote = wdeck_browse::uses_remote_lane(&parent);
+        let (binding, inodes) = snapshot.page_rows(page)?;
+        let rows = page.entries.iter().zip(inodes).map(|(item, &inode)| {
+            (item.path.clone(), inode, item.directory)
+        }).collect();
+        Some(Self { parent, remote, binding, rows })
+    }
+
+    pub(super) fn choice(&self, choice: FileChoice) -> Option<Check> {
         let child = match choice {
             FileChoice::Current => None,
             FileChoice::Row(index) => Some(self.rows.get(index)?.clone()),
         };
-        Some(Check {
-            parent: self.parent.clone(),
-            binding: self.binding,
-            child,
-        })
+        Some(Check { parent: self.parent.clone(), remote: self.remote, binding: self.binding, child })
     }
 }
 
 pub(crate) struct Check {
     parent: PathBuf,
+    pub(super) remote: bool,
     binding: ListedDirectory,
     child: Option<(PathBuf, u64, bool)>,
 }
 
 impl Check {
-    fn directory(&self) -> bool {
-        self.child
-            .as_ref()
-            .is_none_or(|(_, _, directory)| *directory)
+    pub(super) fn directory(&self) -> bool {
+        self.child.as_ref().is_none_or(|(_, _, directory)| *directory)
     }
 
     pub(crate) fn verify(self) -> Option<PickedPath> {
-        if wdeck_browse::uses_remote_lane(&self.parent) {
+        if wdeck_browse::uses_remote_lane(&self.parent) != self.remote {
             return None;
         }
         let parent = Dir::open(&self.parent).ok()?;

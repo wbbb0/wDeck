@@ -21,6 +21,7 @@ mod interaction;
 mod legacy;
 mod library;
 mod library_transfer;
+mod local_sources;
 mod management;
 mod motion;
 mod network;
@@ -461,6 +462,7 @@ struct Core {
     activity: activity::History,
     steam_roots: Vec<PathBuf>,
     file_requests: file_requests::Requests,
+    local_sources: local_sources::Sources,
     notice: Option<wdeck_input::Notice>,
     deferred_toast: Option<Toast>,
     volume_indicator: audio::Indicator,
@@ -642,6 +644,7 @@ impl Core {
             pending_backups: HashSet::new(),
             activity: Default::default(),
             file_requests: Default::default(),
+            local_sources: Default::default(),
             repair: repair::State::default(),
             notice: None,
             deferred_toast: None,
@@ -740,7 +743,8 @@ impl Core {
         self.refresh_game_input()?;
         self.release_unused_importer();
         self.file_request_tick()?;
-        for (role, epoch) in self.ui.slow() {
+        let drawing = self.monitor.frame.as_ref().and_then(frame::Plan::drawing);
+        for (role, epoch) in self.ui.slow(drawing) {
             self.lost(role, epoch)?;
         }
         if let Some((role, _, _, at)) = self.waiting.clone() {
@@ -870,14 +874,7 @@ impl Core {
             let pause_due = self.pause.timer.as_ref().unwrap_or(&never);
             let preview = self.monitor.preview_timer.as_ref().unwrap_or(&never);
             let launched = self.monitor.launch_timer.as_ref().unwrap_or(&never);
-            // An animation timeout is not a first-frame acknowledgement.
-            let motion = self
-                .monitor
-                .motion
-                .timer
-                .as_ref()
-                .filter(|_| self.monitor.frame.is_none())
-                .unwrap_or(&never);
+            let motion = self.monitor.motion.timer.as_ref().unwrap_or(&never);
             let keyboard = self.control.keyboard.events();
             let keyboard_exit = self.control.keyboard.exit.as_ref().unwrap_or(&never);
             crossbeam_channel::select! {

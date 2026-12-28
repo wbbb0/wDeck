@@ -114,6 +114,14 @@ impl Network {
         self.login_cancelling = false;
         Some(query)
     }
+    pub(super) fn discard_discovery(&mut self, serial: u64) {
+        if matches!(self.pending, Some((id, NetworkQuery::Discover)) if id == serial) {
+            self.pending = None;
+            self.add = None;
+            self.active = false;
+            self.delegation = None;
+        }
+    }
     pub fn leave_editor(&mut self, c: &mut Context, picker: bool, visible: bool) {
         let dialog = self.plain_ftp.take().is_some();
         let probe_prompt = self.challenge.take_if(PasswordPrompt::is_probe).is_some();
@@ -1271,6 +1279,22 @@ impl Network {
             )
         }
     }
+}
+
+#[test]
+fn abandoned_discovery_only_resets_the_matching_delegation() {
+    let mut network = Network {
+        active: true,
+        delegation: Some(11),
+        pending: Some((4, NetworkQuery::Discover)),
+        add: Some(AddPage::default()),
+        ..Default::default()
+    };
+    network.discard_discovery(3);
+    assert!(network.active && network.delegation == Some(11) && network.pending.is_some());
+    network.discard_discovery(4);
+    assert!(!network.active && network.delegation.is_none());
+    assert!(network.add.is_none() && network.pending.is_none());
 }
 
 #[test]

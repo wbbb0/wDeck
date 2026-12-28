@@ -1159,7 +1159,7 @@ impl Core {
         if !self.monitor.motion.closing(self.focus.epoch)
             && self
                 .focus
-                .active()
+                .displayed_page()
                 .is_some_and(|t| t.role == Some(Role::Shell))
             && matches!(
                 self.pages.view(Role::Shell),
@@ -1214,7 +1214,7 @@ impl Core {
             Some(View::Shelf(ShelfTab::Controls | ShelfTab::System))
         ) && self
             .focus
-            .active()
+            .displayed_page()
             .is_some_and(|t| t.role == Some(Role::Shell))
         {
             self.render_page(Role::Shell)?;
@@ -1265,7 +1265,8 @@ impl Core {
             if audio.is_some() {
                 // A submitted profile change can outlive its window. Obtain
                 // fresh hardware state without replaying an obsolete page.
-                self.workers.queue(Work::Refresh(workers::DeviceLane::Audio));
+                self.workers
+                    .queue(Work::Refresh(workers::DeviceLane::Audio));
             }
             return Ok(());
         }

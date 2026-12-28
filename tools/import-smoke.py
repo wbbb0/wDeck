@@ -37,12 +37,14 @@ def exercise_task_switch(link):
         smoke.send(link, {"Page": page})
         ping(link, gen)
 
+    listings = {}
     for gen, name in [(2, "a"), (3, "b")]:
         activate(gen, name)
         path = "/" + name
         smoke.send(link, {"Pick": dict(purpose="Entry", path=path)})
         request = smoke.read(link)["command"]["Browse"]
         assert request["path"] == path, request
+        listings[name] = request
         entries = [dict(path=item, name=item, directory=False, size=None, detail="", icon="")
                    for item in ("one.exe", "two.exe")]
         smoke.browse_reply(link, request, entries, parent=path)
@@ -52,13 +54,14 @@ def exercise_task_switch(link):
 
     for gen in range(4, 15):
         activate(gen, "ab"[gen % 2])
-    for gen, path in [(14, "/a/two.exe"), (15, "/b/one.exe")]:
+    for gen, name, row in [(14, "a", 1), (15, "b", 0)]:
         if gen == 15:
             activate(gen, "b")
         navigate(link, "a")
         smoke.send(link, {"Ping": 100 + gen})
-        controls.expect(link, {"Select": dict(purpose="Entry", path=path, directory=False)})
+        controls.expect(link, smoke.local_selection(listings[name], "Entry", row))
         controls.expect(link, {"Pong": 100 + gen})
+        smoke.send(link, {"ImportPickerClosed": dict(task="import:" + name)})
     print("Independent importer pickers and selection after ten task switches passed")
 
 
@@ -135,7 +138,8 @@ def exercise_late_listing(link):
     smoke.browse_applied(link)
     smoke.send(link, {"ImportPickerClosed": dict(task="import:a")})
     navigate(link, "a")
-    controls.expect(link, {"Select": dict(purpose="Entry", path="/b/B.exe", directory=False)})
+    controls.expect(link, smoke.local_selection(b, "Entry", 0))
+    smoke.send(link, {"ImportPickerClosed": dict(task="import:b")})
     smoke.send(link, {"Activation": dict(generation=32, active=True, visible=True, task="import:a")})
     data = smoke.quick_page(32, 0, 0, 0, "import:a/review", "")["Page"]
     data.update(style="List", fields=[field("review", "核对")])

@@ -427,7 +427,7 @@ impl Core {
         Ok(())
     }
 
-    fn send_x(&self, x: Display) -> Result<()> {
+    pub(super) fn send_x(&self, x: Display) -> Result<()> {
         self.services
             .display
             .send(x)
@@ -449,11 +449,15 @@ impl Core {
     }
     /// Resolve the application under overlays, never the selected task card.
     pub(crate) fn focused_install(&self) -> Option<(&str, &db::Record)> {
-        let base = self.focus.base()?;
-        if !self.focus.confirmed
-            || base.role.is_some()
-            || !owns_target(&self.ui, &self.tasks, base, &self.tasks.windows)
-        {
+        if !self.focus.confirmed {
+            return None;
+        }
+        self.displayed_install()
+    }
+    /// Read-only identity for sidebar presentation while the seat is gated.
+    pub(crate) fn displayed_install(&self) -> Option<(&str, &db::Record)> {
+        let base = self.focus.displayed_base()?;
+        if base.role.is_some() || !owns_target(&self.ui, &self.tasks, base, &self.tasks.windows) {
             return None;
         }
         let id = self.tasks.install(&base.task)?;
@@ -951,9 +955,10 @@ impl Core {
     fn resume_committed_source(&mut self) -> Result<()> {
         if let Some(scene) = self.focus.current.clone().filter(|scene| {
             self.switcher_target(&scene.base.task).as_ref() == Some(&scene.base)
-                && scene.layer.as_ref().is_none_or(|layer| {
-                    self.window_for(layer.host()) == Some(layer.window)
-                })
+                && scene
+                    .layer
+                    .as_ref()
+                    .is_none_or(|layer| self.window_for(layer.host()) == Some(layer.window))
         }) {
             return self.request_focus(scene);
         }
@@ -1367,16 +1372,40 @@ impl Core {
         if seat_active {
             self.idle_input(&ev)?;
         }
-        if (!seat_active
-            || self.control.leaving.is_some()
-            || !self.monitor.interactive(self.managed))
+        let interactive =
+            seat_active && self.control.leaving.is_none() && self.monitor.interactive(self.managed);
+        // The worker has already fenced ordinary controls for this shortcut.
+        // Resolve a denied request even in the frame/verification gap.
+        match &ev {
+            InputEvent::System {
+                generation,
+                action: wdeck_input::SystemAction::ToggleKeyboard,
+            } => return self.keyboard_request(*generation, interactive),
+            InputEvent::MappedSystem {
+                generation,
+                request,
+                action: wdeck_input::SystemAction::ToggleKeyboard,
+            } => {
+                if !self.monitor.route.accepts(*request, true) {
+                    return Ok(());
+                }
+                let allowed = interactive
+                    && self.accepts_mapped_system(
+                        *generation,
+                        *request,
+                        wdeck_input::SystemAction::ToggleKeyboard,
+                    );
+                return self.keyboard_request(*generation, allowed);
+            }
+            _ => {}
+        }
+        if !interactive
             && matches!(
                 &ev,
                 InputEvent::Home { .. }
                     | InputEvent::System { .. }
                     | InputEvent::MappedSystem { .. }
                     | InputEvent::QuickAccess { .. }
-                    | InputEvent::Routed { .. }
                     | InputEvent::BottomEditorContact { .. }
                     | InputEvent::BottomEditorKey { .. }
             )
@@ -1408,31 +1437,15 @@ impl Core {
                     })?;
                 }
             }
-            InputEvent::System {
-                generation,
-                action: wdeck_input::SystemAction::ToggleKeyboard,
-            } if self.managed
-                && generation == self.focus.epoch
-                && self.focus.confirmed
-                && !self.control.idle.input_blocked()
-                && !self.monitor.motion.closing(generation) =>
-            {
-                self.toggle_keyboard()?;
-            }
             InputEvent::MappedSystem {
                 generation,
                 request,
                 action,
             } if self.accepts_mapped_system(generation, request, action) => {
-                if action == wdeck_input::SystemAction::ToggleKeyboard {
-                    self.toggle_keyboard()?;
-                } else {
-                    self.mapped_action(action)?;
-                }
+                self.mapped_action(action)?;
             }
             InputEvent::System { generation, action }
                 if self.managed
-                    && action != wdeck_input::SystemAction::ToggleKeyboard
                     && self.monitor.route.epoch() != Some(generation)
                     && self.focus.game_target(generation).is_some_and(|owner| {
                         owns_target(&self.ui, &self.tasks, owner, &self.tasks.windows)
@@ -1468,7 +1481,8 @@ impl Core {
                 action,
                 phase,
             } => {
-                self.route_navigation(generation, owner, action, phase)?;
+                // Even an inactive frame must retire the old press on release or cancel.
+                self.route_navigation(generation, owner, action, phase, interactive)?;
             }
             InputEvent::RoutesReady {
                 generation,
@@ -1604,6 +1618,7 @@ impl Core {
             }
             InputEvent::DeviceAdded(_)
             | InputEvent::DeviceRemoved { .. }
+            | InputEvent::ObservationLost(_)
             | InputEvent::Observed { .. } => {
                 if let InputEvent::DeviceAdded(d) = &ev {
                     eprintln!(
@@ -1625,6 +1640,7 @@ impl Core {
             self.withdraw_file_client(role);
         }
         if matches!(role, Role::Import | Role::Files) {
+            self.local_sources.retire(role);
             if let Some(epoch) = self.ui.epoch(role) {
                 self.workers.retire_browser(role, epoch);
             }
@@ -1873,6 +1889,7 @@ impl Core {
             return Ok(());
         }
         if matches!(role, Role::Import | Role::Files) {
+            self.local_sources.retire(role);
             self.workers.retire_browser(role, epoch);
         }
         if role == Role::Import {

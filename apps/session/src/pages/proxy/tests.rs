@@ -27,7 +27,10 @@ fn save(state: &mut State, key: &str, value: &str) {
     state.pending = Some(9);
     assert!(!state.page().accepts(0, key, value));
     assert_eq!(state.complete(8, Reply::Error("late")), Completion::Stale);
-    assert_eq!(state.complete(9, Reply::Saved(change.next)), Completion::Current);
+    assert_eq!(
+        state.complete(9, Reply::Saved(change.next)),
+        Completion::Current
+    );
 }
 
 #[test]
@@ -63,8 +66,14 @@ fn closing_a_slow_save_drops_the_draft_and_approval_but_settles_its_ticket() {
         assert!(current.settings.is_none() && !current.exclusive());
         assert!(current.page().field("yes").is_none());
         current.pending = Some(8);
-        assert_eq!(current.complete(7, Reply::Error("stale")), Completion::Stale);
-        assert_eq!(current.complete(8, Reply::Loaded(Settings::default())), Completion::Current);
+        assert_eq!(
+            current.complete(7, Reply::Error("stale")),
+            Completion::Stale
+        );
+        assert_eq!(
+            current.complete(8, Reply::Loaded(Settings::default())),
+            Completion::Current
+        );
         assert!(current.page().field("profiles").is_some());
         assert!(current.page().field("url").is_none());
     }
@@ -141,7 +150,10 @@ fn bypass_draft_discard_and_failed_save_never_publish() {
         assert!(route.endpoint().is_none() && route.no_proxy().contains("example.test"));
     }
     state.pending = Some(3);
-    assert_eq!(state.complete(3, Reply::Error("保存失败")), Completion::Current);
+    assert_eq!(
+        state.complete(3, Reply::Error("保存失败")),
+        Completion::Current
+    );
     assert_eq!(state.page().field("address").unwrap().value, "example.test");
     assert_eq!(state.settings, Some(Settings::default()));
     save(&mut state, "save", "");

@@ -1610,19 +1610,13 @@ fn pinned_base_reports_client_activation_even_when_keyboard_focus_returns() {
             .unwrap()
             .ignore_error();
         c.ungrab_server().unwrap().check().unwrap();
-        let mut mapped = false;
         wait_event(&platform, |event| match event {
-            Event::Windows(windows) => {
-                mapped |= windows
+            Event::ActivationRequested { request, windows } => {
+                assert_eq!(request.generation, 1);
+                assert_eq!(request.window, child);
+                assert!(windows
                     .iter()
-                    .any(|w| w.window == child && w.mapped && w.pid_verified);
-                false
-            }
-            Event::ActivationRequested {
-                generation: 1,
-                window,
-            } => {
-                assert!(mapped && *window == child);
+                    .any(|w| w.window == child && w.mapped && w.pid_verified));
                 true
             }
             Event::ExternalFocus { .. } => panic!("a request is not actual keyboard focus"),
@@ -1630,6 +1624,26 @@ fn pinned_base_reports_client_activation_even_when_keyboard_focus_returns() {
         });
         // X11 cannot commit a focus change without the session's handoff.
         assert_eq!(get(&c, root, b"GAMESCOPECTRL_BASELAYER_WINDOW"), [base]);
+        // A request cannot follow a later unmap/remap or reparent, including
+        // when the final inventory would show the same XID and process.
+        c.grab_server().unwrap().check().unwrap();
+        request(child, 1);
+        if round == 0 {
+            c.unmap_window(child).unwrap().ignore_error();
+            c.map_window(child).unwrap().ignore_error();
+        } else {
+            c.reparent_window(child, base, 0, 0).unwrap().ignore_error();
+            c.reparent_window(child, root, 0, 0).unwrap().ignore_error();
+        }
+        c.ungrab_server().unwrap().check().unwrap();
+        platform
+            .commands
+            .send(Command::VerifyFocus { generation: 1 })
+            .unwrap();
+        wait_event(&platform, |event| {
+            assert!(!matches!(event, Event::ActivationRequested { .. }));
+            matches!(event, Event::FocusVerified { generation: 1, .. })
+        });
         request(base, 1);
         request(child, 2);
         c.unmap_window(child).unwrap().check().unwrap();
@@ -1638,10 +1652,106 @@ fn pinned_base_reports_client_activation_even_when_keyboard_focus_returns() {
             matches!(event, Event::Windows(windows) if windows.iter().any(|w| w.window == child && !w.mapped))
         });
         if round == 1 {
+            c.grab_server().unwrap().check().unwrap();
+            request(child, 1);
             c.destroy_window(child).unwrap().check().unwrap();
+            c.ungrab_server().unwrap().check().unwrap();
+            wait_event(&platform, |event| {
+                assert!(!matches!(event, Event::ActivationRequested { .. }));
+                matches!(event, Event::Windows(windows) if windows.iter().all(|w| w.window != child))
+            });
+        }
+    }
+    // The auxiliary window is already mapped on a retry. Exercise a followed
+    // menu as well as one whose keyboard focus suspended the session lease.
+    let menu = native_menu(&c, root);
+    set(&c, menu, b"STEAM_GAME", &[42]);
+    c.map_window(replacement).unwrap().check().unwrap();
+    let nested = window(&c, base, b"nested", true);
+    let leaf = window(&c, nested, b"leaf", true);
+    for generation in 2..=4 {
+        let send = |command| platform.commands.send(command).unwrap();
+        send(Command::Focus {
+            generation,
+            window: base,
+            app_id: 42,
+        });
+        wait_event(
+            &platform,
+            |event| matches!(event, Event::Focused { generation: g, .. } if *g == generation),
+        );
+        let follow = generation != 2;
+        if follow {
+            send(Command::FollowMenus { generation });
+            send(Command::VerifyFocus { generation });
             wait_event(
                 &platform,
-                |event| matches!(event, Event::Windows(windows) if windows.iter().all(|w| w.window != child)),
+                |event| matches!(event, Event::FocusVerified { generation: g, .. } if *g == generation),
+            );
+        }
+        c.map_window(menu).unwrap().check().unwrap();
+        focus(&c, menu);
+        if follow {
+            send(Command::VerifyFocus { generation });
+            wait_event(
+                &platform,
+                |event| matches!(event, Event::FocusVerified { generation: g, .. } if *g == generation),
+            );
+        } else {
+            wait_event(
+                &platform,
+                |event| matches!(event, Event::ExternalFocus { window: Some(w) } if *w == menu),
+            );
+        }
+        c.grab_server().unwrap().check().unwrap();
+        request(base, 1);
+        request(replacement, 1);
+        if generation != 4 {
+            c.set_input_focus(InputFocus::PARENT, root, CURRENT_TIME)
+                .unwrap()
+                .ignore_error();
+        }
+        if generation == 3 {
+            c.unmap_window(menu).unwrap().ignore_error();
+            c.set_input_focus(InputFocus::PARENT, leaf, CURRENT_TIME)
+                .unwrap()
+                .ignore_error();
+        }
+        c.ungrab_server().unwrap().check().unwrap();
+        wait_event(&platform, |event| match event {
+            Event::ActivationRequested { request, windows } => {
+                assert_eq!(
+                    request,
+                    &wdeck_platform::Activation {
+                        generation,
+                        base,
+                        app_id: 42,
+                        window: replacement
+                    }
+                );
+                assert!(windows.iter().any(|w| w.window == replacement && w.mapped));
+                true
+            }
+            Event::ExternalFocus { .. } => panic!("menu fallback preceded its activation"),
+            _ => false,
+        });
+        if generation == 4 {
+            focus(&c, root);
+        }
+        if generation != 3 {
+            wait_event(&platform, |event| {
+                matches!(event, Event::ExternalFocus { window: None })
+            });
+            send(Command::VerifyFocus { generation });
+            wait_event(&platform, |event| {
+                assert!(!matches!(event, Event::FocusVerified { .. }));
+                matches!(event, Event::Failed { generation: g, .. } if *g == generation)
+            });
+            c.unmap_window(menu).unwrap().check().unwrap();
+            focus(&c, leaf);
+            wait_event(
+                &platform,
+                |event| matches!(event, Event::ExternalFocus { window: Some(w) } if *w == base),
             );
         }
     }
@@ -1649,13 +1759,8 @@ fn pinned_base_reports_client_activation_even_when_keyboard_focus_returns() {
     platform.thread.join().unwrap();
 }
 
-#[test]
-#[ignore = "requires a local Xvfb executable; Gamescope properties are simulated"]
-fn keyboard_mouse_menu_keeps_base_until_ownership_changes() {
-    let server = Server::start();
-    let (c, root) = server.connect();
-    let base = window(&c, root, b"base", true);
-    let menu = window(&c, root, b"menu", false);
+fn native_menu(c: &RustConnection, root: Window) -> Window {
+    let menu = window(c, root, b"menu", false);
     c.change_window_attributes(
         menu,
         &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().override_redirect(1),
@@ -1666,13 +1771,23 @@ fn keyboard_mouse_menu_keeps_base_until_ownership_changes() {
     c.change_property32(
         PropMode::REPLACE,
         menu,
-        atom(&c, b"_NET_WM_WINDOW_TYPE"),
+        atom(c, b"_NET_WM_WINDOW_TYPE"),
         AtomEnum::ATOM,
-        &[atom(&c, b"_NET_WM_WINDOW_TYPE_POPUP_MENU")],
+        &[atom(c, b"_NET_WM_WINDOW_TYPE_POPUP_MENU")],
     )
     .unwrap()
     .check()
     .unwrap();
+    menu
+}
+
+#[test]
+#[ignore = "requires a local Xvfb executable; Gamescope properties are simulated"]
+fn keyboard_mouse_menu_keeps_base_until_ownership_changes() {
+    let server = Server::start();
+    let (c, root) = server.connect();
+    let base = window(&c, root, b"base", true);
+    let menu = native_menu(&c, root);
     for w in [menu, base] {
         set(&c, w, b"STEAM_GAME", &[42]);
     }

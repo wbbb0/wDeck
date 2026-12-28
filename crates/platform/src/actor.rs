@@ -68,8 +68,8 @@ pub(crate) fn spawn(display: Option<String>, control: crate::FocusControl) -> io
                 verify_requested: None,
             };
             actor.register_shortcuts();
-            actor.scan(None);
-            actor.observe_focus(false);
+            actor.scan();
+            actor.observe_focus(false, None);
             loop {
                 let mut handled = 0;
                 for command in bridge_rx.try_iter().take(COMMAND_BATCH) {
@@ -162,14 +162,11 @@ impl Actor {
         }
     }
 
-    fn scan(&mut self, activation: Option<u32>) {
+    fn scan(&mut self) {
         match self.display.scan() {
             Ok(Some(windows)) => self.report(Event::Windows(windows)),
             Ok(None) => (),
-            Err(message) => return self.report(Event::Error(message)),
-        }
-        if let (Some(window), Some((generation, _))) = (activation, self.confirmed) {
-            self.report(Event::ActivationRequested { generation, window });
+            Err(message) => self.report(Event::Error(message)),
         }
     }
 
@@ -263,7 +260,7 @@ impl Actor {
                 message,
             }),
         }
-        self.observe_focus(false);
+        self.observe_focus(false, None);
     }
 
     fn verify_focus(&mut self, generation: u64) {
@@ -276,7 +273,7 @@ impl Actor {
             return;
         };
         let windows = self.display.focus_windows(expected);
-        self.observe_focus(false);
+        self.observe_focus(false, None);
         match windows {
             Ok(windows)
                 if self
@@ -317,14 +314,23 @@ impl Actor {
                 full_batch = false;
                 break;
             };
+            // Collapse inventory churn, never a window lifetime boundary.
+            let retired = match &event {
+                XEvent::DestroyNotify(e) => Some(e.window),
+                XEvent::UnmapNotify(e) => Some(e.window),
+                XEvent::ReparentNotify(e) => Some(e.window),
+                _ => None,
+            };
+            if activation.is_some() && retired == activation {
+                activation = None;
+            }
             match &event {
                 // A pinned Gamescope base can take focus back before the end
                 // of this batch. Keep the last explicit client request separate
                 // from the actual keyboard focus and refresh its identity first.
                 XEvent::ClientMessage(event) if self.display.client_activation(event) => {
-                    activation = self.confirmed.and_then(|(_, expected)| {
-                        (event.window != expected.keyboard).then_some(event.window)
-                    });
+                    activation =
+                        (self.generation != 0 && self.pending.is_none()).then_some(event.window);
                 }
                 XEvent::FocusIn(_) | XEvent::FocusOut(_) => inspect_focus = true,
                 XEvent::DestroyNotify(event) => {
@@ -393,7 +399,7 @@ impl Actor {
                 .as_ref()
                 .is_some_and(|pending| !shortcuts.is_empty() || Instant::now() >= pending.deadline);
         if inspect_focus {
-            scan = self.observe_focus(scan);
+            scan = self.observe_focus(scan, activation.filter(|_| shortcuts.is_empty()));
         }
         for shortcut in shortcuts {
             self.report(shortcut);
@@ -402,13 +408,13 @@ impl Actor {
             self.register_shortcuts();
         }
         let renamed = !titles.is_empty();
-        if scan || (renamed && full_batch) || (activation.is_some() && self.confirmed.is_some()) {
-            self.scan(activation);
+        if scan || (renamed && full_batch) {
+            self.scan();
         } else if renamed {
             match self.display.refresh_titles(titles) {
                 Ok(Some(windows)) => self.report(Event::Windows(windows)),
                 Ok(None) => (),
-                Err(_) => self.scan(None),
+                Err(_) => self.scan(),
             }
         }
         let verify = self.verify_requested.take();
@@ -455,7 +461,7 @@ impl Actor {
         }
     }
 
-    fn observe_focus(&mut self, mut scan: bool) -> bool {
+    fn observe_focus(&mut self, mut scan: bool, activation: Option<u32>) -> bool {
         let mut actual = self.observed_focus();
         if let Some(pending) = &self.pending {
             if self.display.matches_focus(actual, pending.expected) {
@@ -481,13 +487,29 @@ impl Actor {
                 return scan;
             }
         }
-        if self.last_focus != actual {
+        let request =
+            activation.and_then(|window| self.display.activation(actual, self.generation, window));
+        if self.last_focus != actual || request.is_some() {
             // When a newly mapped child has become the focus, the catalog must
             // identify it before the session attempts to recover its owner.
             self.display.force_scan();
-            self.scan(None);
+            let windows = self.display.scan();
             scan = false;
             actual = self.observed_focus();
+            match windows {
+                Ok(Some(windows)) => {
+                    let request = request.filter(|r| {
+                        windows.iter().any(|w| w.window == r.window && w.mapped)
+                            && self.display.activation(actual, r.generation, r.window) == Some(*r)
+                    });
+                    self.report(match request {
+                        Some(request) => Event::ActivationRequested { request, windows },
+                        None => Event::Windows(windows),
+                    });
+                }
+                Ok(None) => (),
+                Err(message) => self.report(Event::Error(message)),
+            }
         }
         if self.last_focus != actual {
             self.last_focus = actual;

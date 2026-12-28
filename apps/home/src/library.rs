@@ -90,13 +90,9 @@ pub fn can_stop(game: &Game) -> bool {
     game.state.stoppable && game.state.running && !game.state.starting
 }
 
-fn access(game: &Game) -> Reverse<i64> {
-    Reverse(game.added.max(game.last_played))
-}
-
 fn access_order(a: &Game, b: &Game) -> Ordering {
-    access(a)
-        .cmp(&access(b))
+    a.access_key()
+        .cmp(&b.access_key())
         .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         .then_with(|| a.id.cmp(&b.id))
 }
@@ -105,7 +101,7 @@ fn featured_games(games: &[Game], grid: &[usize]) -> Vec<usize> {
     let mut best = BinaryHeap::with_capacity(FEATURED_LIMIT.min(grid.len()));
     for &index in grid {
         let game = &games[index];
-        let at = access(game);
+        let at = game.access_key();
         if best.len() == FEATURED_LIMIT && best.peek().is_some_and(|&(time, _, _, _)| at > time) {
             continue;
         }
@@ -188,21 +184,6 @@ fn credits(game: &Game) -> impl Iterator<Item = (String, &str)> {
         }))
 }
 
-fn index_game(g: &Game) -> SearchIndex {
-    SearchIndex::new(
-        [g.name.as_str(), &g.developer]
-            .into_iter()
-            .chain(
-                g.runner
-                    .platform()
-                    .into_iter()
-                    .flat_map(|platform| platform.aliases().iter().copied()),
-            )
-            .chain(g.aliases.iter().map(String::as_str))
-            .chain(g.makers.iter().flat_map(|m| m.names())),
-    )
-}
-
 fn same_names(a: &Game, b: &Game) -> bool {
     a.id == b.id
         && a.runner.platform() == b.runner.platform()
@@ -273,9 +254,9 @@ impl Library {
         else {
             return false;
         };
-        let previous = access(game);
+        let previous = game.access_key();
         game.last_played = game.last_played.max(at);
-        if access(game) == previous || (self.favorite && self.sort != BY_ACCESS) {
+        if game.access_key() == previous || (self.favorite && self.sort != BY_ACCESS) {
             return false;
         }
         let Some(grid_position) = self.grid.iter().position(|&i| i == index) else {
@@ -535,7 +516,10 @@ impl Library {
                         .maker
                         .as_ref()
                         .is_none_or(|(key, _)| credits(g).any(|(k, _)| &k == key))
-                    && (q.is_empty() || self.search[*i].get_or_init(|| index_game(g)).contains(&q))
+                    && (q.is_empty()
+                        || self.search[*i]
+                            .get_or_init(|| g.search_index())
+                            .contains(&q))
             })
             .map(|(i, _)| i)
             .collect();
@@ -544,7 +528,7 @@ impl Library {
             let g = &games[i];
             (
                 match self.sort {
-                    BY_ACCESS => access(g),
+                    BY_ACCESS => g.access_key(),
                     2 => Reverse(g.added),
                     _ => Reverse(0),
                 },

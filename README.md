@@ -1,6 +1,6 @@
 # wDeck
 
-wDeck 是面向 Linux 掌机的游戏库和游戏会话。主页、输入路由、侧边栏、通知和后台切换器可以独立于 Steam 运行。同一份 ARM64 安装包支持运行 Armada 的 AYANEO Pocket DS 和 AYN Odin 3。按设备树识别机型，单屏设备不启动副屏服务。安装后默认保留原版游戏模式。Pocket DS 可以选择开机进入 wDeck。
+wDeck 是面向 Linux 掌机的游戏库和游戏会话。主页、输入路由、侧边栏、通知和后台切换器可以独立于 Steam 运行。同一份 ARM64 安装包支持运行 Armada 的 AYANEO Pocket DS 和 AYN Odin 3。按设备树识别机型，单屏设备不启动副屏服务。Armada 全新安装默认开启「开机进入 wDeck」，升级保留已有选择。
 
 Linux x86_64 另提供 [ROG Ally 系列试用入口](docs/install-ally.md)，支持只看示例库的窗口预览。正式登录要求单独的 Gamescope 会话，硬件适配仍待实机验收。开发进度与限制见[逐项设计](docs/plans/index.md)。
 
@@ -11,7 +11,7 @@ Linux x86_64 另提供 [ROG Ally 系列试用入口](docs/install-ally.md)，支
 - 在独立 KDE 桌面保存工作，关闭游戏和 Steam，选择 **进入 wDeck**。桌面会注销。嵌套桌面中先返回宿主。
 - 在原版 Steam 游戏模式，等游戏、下载、云同步和系统更新结束，在掌机终端或已连接的 SSH 会话运行 `~/.local/share/wdeck/current/platform/armada/enter`。加 `--check` 只检查条件。会话脚本请求 Steam 正常退出。
 - 主页没有可返回的上级时按 **B / Esc**，或从 **系统 → 系统设置 → 电源 → 电源菜单** 打开电源菜单。选择 **返回原版 Steam** 或 **进入桌面** 并确认。先结束游戏、退出客户端、完成或取消作业。本次开机内再次进入游戏模式仍使用 Steam。
-- 在 Pocket DS 正式会话中，打开 **系统 → 系统设置 → 电源 → 开机进入 wDeck**。开启后，每次开机首次进入游戏模式会尝试启动 wDeck。关闭可恢复默认进入 Steam。详见[启动与故障回退](docs/install.md#开机进入-wdeck)。
+- 在 Armada 正式会话中，打开 **系统 → 系统设置 → 电源 → 开机进入 wDeck**。开启后，每次开机首次进入游戏模式会尝试启动 wDeck。关闭可恢复默认进入 Steam。详见[启动与故障回退](docs/install.md#开机进入-wdeck)。
 - 顶部横排推荐接下来玩的游戏。新入库或切回前台的游戏排在前面。超过 32 款时，末尾的“游戏库”卡片可直接进入全部游戏网格。在游戏库菜单打开「Steam 游戏清单」，可以导入 AppID 文本、wDeck 清单或已有的 Valve GetOwnedGames JSON，在多份清单之间切换，再交给 Steam 安装。选择「在 Steam 看完整库」可查看当前账号的完整库。清单不会自动同步账号授权。[来源与限制](docs/plans/steam-account-library.md)
 
 ## 操作

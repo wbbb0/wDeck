@@ -90,17 +90,18 @@ verify_vendor() { return 0; }
 arm_main "$@"
 ''', action)
 
-    def entry(self, token):
+    def entry(self, token, *, dual=True):
         return self.shell(self.scripts / "entry", '''
-verify_vendor() { panel_layout=dual; }
+model=$2
+verify_vendor() { panel_layout=$model; }
 stock_launcher="$WDECK_RELEASE_DIR/bin/stock"
 local_session() { printf 'c7\n'; }
 prepare_vendor() {
     printf '%s\n' 'printf "launch:%s:%s\\n" "$WDECK_SESSION_ID" "$WDECK_SUPERVISOR"' >"$3/launcher"
     : >"$3/steam"
 }
-entry_main "$@"
-''', token)
+entry_main "$1"
+''', token, "dual" if dual else "single")
 
     def start_enter(self, hooks="", mode=(), *, real_idle=False):
         body = r'''
@@ -173,11 +174,20 @@ startup_main "$1"
     def new_boot(self):
         self.boot.write_text("00000000-0000-0000-0000-000000000000\n")
 
+    def test_single_panel_default_follows_the_same_boot_policy(self):
+        self.prepare_policy()
+        self.assert_command(self.startup("wdeck", dual=False))
+        self.assertEqual(self.startup("status", dual=False).stdout, "wdeck\n")
+        self.assertIn("stock:steam", self.entry("default", dual=False).stdout)
+        self.new_boot()
+        self.assertIn("launch:c7:", self.entry("default", dual=False).stdout)
+        self.assertIn("stock:steam", self.entry("default", dual=False).stdout)
+        self.assert_command(self.startup("steam", dual=False))
+        self.assertFalse(self.policy.exists())
+
     def test_default_and_return_to_steam_once_per_boot(self):
         self.prepare_policy()
         self.assertEqual(self.startup("status").stdout, "steam\n")
-        self.assert_command(self.startup("wdeck", dual=False), 1)
-        self.assertFalse(self.policy.exists())
         self.assert_command(self.startup("wdeck"))
         self.assertEqual(self.startup("status").stdout, "wdeck\n")
         self.assertIn("ExecStart=:/usr/bin/bash", self.policy.read_text())

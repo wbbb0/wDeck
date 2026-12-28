@@ -82,7 +82,7 @@ change_policy() {
     if [[ "$target" == wdeck ]]; then
         valid_entry_path "$release/platform/armada/entry" &&
             [[ "$(realpath -e -- "$install_root/current")" == "$release" ]] &&
-            verify_vendor && [[ "$panel_layout" == dual ]] &&
+            verify_vendor &&
             check_system_idle && record_boot manual || return 1
         mkdir -p -- "$policy_dir" && safe_policy_dir || return 1
     fi

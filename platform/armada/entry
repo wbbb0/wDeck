@@ -231,7 +231,7 @@ entry_main() {
     exec {arm_lock}>&-
     verify_vendor || stock_fallback 'stock launch scripts no longer match the verified Armada build'
     if [[ "$identifier" == default ]]; then
-        [[ "$panel_layout" == dual && -r "$armada_dir/controller.sh" && -r "$armada_dir/supervise" &&
+        [[ -r "$armada_dir/controller.sh" && -r "$armada_dir/supervise" &&
            -x "$release/bin/wdeck-session" && -x "$release/bin/wdeck-performance-recover" ]] ||
             stock_fallback 'automatic entry is not supported on this installation'
         check_controller || stock_fallback 'stock controller is unavailable'

@@ -80,6 +80,48 @@ class Installer(unittest.TestCase):
         self.assertEqual(self.current.readlink(), Path("releases/two"))
         return self.root / "releases/one"
 
+    def test_only_the_first_successful_install_can_set_startup(self):
+        main = SPEC["main"]
+        def first_boot(release):
+            self.assertEqual(release, self.current.resolve(strict=True))
+        def install(tag, sha=None):
+            args = [str(INSTALL), tag]
+            if sha:
+                args.extend(["--archive", str(self.bundle), "--sha256", sha])
+            with mock.patch.object(sys, "argv", args):
+                main()
+        env = {"HOME": str(self.home), "XDG_RUNTIME_DIR": str(self.runtime),
+               "XDG_DATA_HOME": str(self.home/".local/share")}
+        hook = mock.Mock(side_effect=first_boot)
+        old_mask = os.umask(0o077)
+        self.addCleanup(os.umask, old_mask)
+        with mock.patch.dict(os.environ, env), mock.patch.dict(main.__globals__, enable_first_boot=hook):
+            with self.assertRaises(SystemExit):
+                install("bad", self.pack(forged=True))
+            hook.assert_not_called()
+            install("one", self.pack())
+            install("two", self.pack())
+            install("one")
+            self.current.unlink()
+            install("repair", self.pack())
+            hook.assert_called_once_with(self.root / "releases/one")
+
+    def test_startup_is_optional_and_never_run_as_root(self):
+        script = self.home / "platform/armada/startup"
+        script.parent.mkdir(parents=True)
+        with mock.patch.object(subprocess, "run") as run:
+            with mock.patch.object(os, "geteuid", return_value=1000):
+                SPEC["enable_first_boot"](self.home)
+                run.assert_not_called()
+                script.touch()
+                run.side_effect = subprocess.CalledProcessError(1, "startup")
+                with mock.patch.object(sys, "stderr", io.StringIO()) as warning:
+                    SPEC["enable_first_boot"](self.home)
+                    self.assertIn("Power settings", warning.getvalue())
+            with mock.patch.object(os, "geteuid", return_value=0):
+                SPEC["enable_first_boot"](self.home)
+            run.assert_called_once_with(["/usr/bin/bash", script, "wdeck"], timeout=48, check=True)
+
     def test_arm_helper_syntax_is_checked_without_executing_it_on_any_host(self):
         path = self.home / "platform/armada/armada-oled"
         path.parent.mkdir(parents=True)

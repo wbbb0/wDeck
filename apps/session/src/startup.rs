@@ -63,7 +63,7 @@ impl Startup {
 
 impl Core {
     pub(super) fn startup_supported(&self) -> bool {
-        self.managed && !enabled("WDECK_TRIAL") && wdeck_device::has_bottom_panel()
+        self.managed && !enabled("WDECK_TRIAL") && self.updater.armada_supported()
     }
     pub(super) fn read_startup(&mut self) {
         if self.startup_supported() && self.control.startup.pending.is_none() {

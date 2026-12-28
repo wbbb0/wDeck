@@ -9,6 +9,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import uuid
@@ -351,6 +352,17 @@ def select_release(release, base, restore, *, before_switch=None):
         undo.unlink(missing_ok=True)
 
 
+def enable_first_boot(release):
+    # Only the normal installer selects a first release. Updates, repairs and
+    # rollback must preserve the existing user unit, including its absence.
+    startup = release / "platform/armada/startup"
+    if os.geteuid() == 0 or not startup.is_file():
+        return
+    try:
+        subprocess.run(["/usr/bin/bash", startup, "wdeck"], timeout=48, check=True)
+    except (OSError, subprocess.SubprocessError):
+        print("Could not enable automatic startup. Check Power settings in wDeck.", file=sys.stderr)
+
 def main():
     os.umask(0o077)
     cli = argparse.ArgumentParser(description=__doc__)
@@ -375,6 +387,7 @@ def main():
         if any(os.path.lexists(base / name) for name in ("update-state.json", "update-trust.json")):
             raise SystemExit("Use the signed update tool to install or withdraw a registered release")
         check(current.is_symlink() or not current.exists(), "current is not a symlink")
+        first_install = bool(opt.archive) and not current.is_symlink() and not any(releases.iterdir())
         if opt.archive:
             check(not final.exists() and not final.is_symlink(), "release already exists")
             with opt.archive.open("rb") as stream:
@@ -392,6 +405,8 @@ def main():
             private(final)
             verify(final)
         select_release(final, base, opt.restore_v1)
+        if first_install:
+            enable_first_boot(final)
         print("Selected", final.name, "for the next wDeck start")
 
 if __name__ == "__main__":

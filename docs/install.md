@@ -81,7 +81,7 @@ entry="$HOME/.local/share/wdeck/current/platform/armada/enter"
 
 ## 开机进入 wDeck
 
-Pocket DS 的正式会话在 **系统 → 系统设置 → 电源** 提供「开机进入 wDeck」。安装不会自动打开开关。设置只影响当前用户，下一次系统启动生效。选择桌面仍然可以进入桌面。使用 SSH 时也可以操作同一份配置。
+Armada 正式会话在 **系统 → 系统设置 → 电源** 提供「开机进入 wDeck」，单屏和双屏均可使用。以普通用户全新安装时，安装器在选中首个版本后自动开启。升级、修复与回退保留已有选择。若系统正在更新、厂商启动脚本未通过验证或用户服务不可用，安装器会提示稍后从电源设置开启。设置只影响当前用户，下一次系统启动生效。选择桌面仍然可以进入桌面。使用 SSH 时也可以操作同一份配置。
 
 ```sh
 startup="$HOME/.local/share/wdeck/current/platform/armada/startup"
